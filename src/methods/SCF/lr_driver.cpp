@@ -60,7 +60,6 @@ lr_driver::lr_driver(simple_dyson& dyson, nda::array<double, 1> const& q_vec)
   app_log(1, "  q is Gamma point: {}\n", _lr_dyson.is_q_gamma() ? "yes" : "no");
 
   for (auto& v : {"LR_SCF", "LR_DRIVER_SETUP",
-                  "LR_DRIVER_SETUP_W_FULL", "LR_DRIVER_SETUP_W_TRPQ", "LR_DRIVER_SETUP_WC0",
                   "LR_DRIVER_SETUP_G_TAU", "LR_DRIVER_SETUP_G_R",
                   "LR_DRIVER_SETUP_DELTAMU", "LR_DRIVER_SETUP_ALLOC", "LR_DRIVER_SETUP_IBC", "LR_RESET",
                   "LR_DYSON", "LR_HF", "LR_GW_SIGMA",
@@ -105,11 +104,10 @@ lr_kernel_spec kernel_spec_from_method(std::string const& name) {
 // (utils::lr_W_tau_local_dist returns it), which is what lets both
 // Fourier transforms write straight into their output with no staging buffer.
 //
-//   W_c in:              (w,q,P,Q), q-dist (utils::lr_W_tau_local_dist)
-//   lr_setup_W:
+//   W operands, built by the caller (build_lr_W_operands) from W_c(w,q,P,Q), q-dist (utils::lr_W_tau_local_dist):
 //     w_to_tau:          q-dist → (t,q,P,Q) straight onto the τ-dist tiling
-//     lr_Wc_to_Wfull:    + Z(q) in place on the ω copy → W_full(iω) [cached]
-//     lr_precompute_W_tRPQ: q→R in place on the τ copy → (t,R,P,Q), τ-dist [cached]
+//     lr_precompute_W_full: + Z(q) in place on the ω copy → W_full(iω)
+//     lr_precompute_W_tRPQ: q→R in place on the τ copy → (t,R,P,Q), τ-dist
 //
 //   evaluate_lr_Pi:      → (t,q,P,Q), τ-dist
 //   solve_lr_dyson_W (in-place):
@@ -121,56 +119,10 @@ lr_kernel_spec kernel_spec_from_method(std::string const& name) {
 //     output:            τ-dist (overwrites input)
 //   evaluate_sigma_*:    τ-dist in (t,q) order, i.e. ΔW is consumed as produced
 
-/**
- * Build the two cached W operands the ΔΣ/ΔW pipeline reads every iteration, from
- * the single W_c(iω) the caller hands in:
- *
- *   dW_full_wqPQ = W_c(iω) + Z(q), the ΔW Dyson operand (gw_full only)
- *   dW_tRPQ      = W_c(t,R,P,Q),   the ΔΣ = −ΔG⊙W_c operand
- *
- * Ordering is load-bearing: dW_tRPQ carries the *correlation-only* W_c, so Z is
- * added to the ω array only once the τ copy has been taken.
- *
- * Out-params rather than a return value because the two operands are owned by
- * the caller's scope, and each is absent on the paths that do not need it.
- */
-void lr_driver::lr_setup_W(dArr_4D_t* dW_wqPQ_in, thc_reader_t& thc, bool gw_full,
-                           solvers::lr_scr_coulomb_t* lr_scr,
-                           std::optional<dArr_4D_t>& opt_dW_full_wqPQ,
-                           std::optional<dArr_4D_t>& opt_dW_tRPQ) {
-  // The canonical LR q-local (t,q,P,Q) tiling every τ-side operand shares, and
-  // the target of the ω→τ transform below. The fused ΔΣ loop pairs the P/Q tile
-  // of W_c (from dW_tqPQ → dW_tRPQ) with that of ΔW and the G^R cache, both
-  // built via lr_W_q_local_dist, so a W_c on a different tiling makes the fused
-  // pairing abort: the contiguous PQ split disagrees whenever Np % np_P != 0
-  // (bsize=1 vs bsize=Np/np_P round differently).
-  long nt_half = (_nts % 2 == 0) ? _nts / 2 : _nts / 2 + 1;
-  auto [tq_pgrid, tq_bsize] =
-      utils::lr_W_q_local_dist(_mpi->comm.size(), nt_half, thc.Np());
-
-  _Timer.start("LR_DRIVER_SETUP_W_FULL");
-  // One ω→τ, landing directly on the LR τ tiling. The ω array survives it only
-  // when the ΔW Dyson needs it as W_full; otherwise the FT releases it before
-  // allocating the output, which a caller-side reset cannot do.
-  solvers::scr_coulomb_fourier_t setup_ft(_dyson.FT());
-  auto dW_tqPQ = setup_ft.w_to_tau(*dW_wqPQ_in, tq_pgrid, tq_bsize,
-                                   /*reset_input=*/!gw_full,
-                                   __app_verbosity__ >= 3);
-  if (gw_full) {
-    lr_scr->lr_Wc_to_Wfull(*dW_wqPQ_in, thc);
-    opt_dW_full_wqPQ.emplace(std::move(*dW_wqPQ_in));
-  }
-  _Timer.stop("LR_DRIVER_SETUP_W_FULL");
-
-  _Timer.start("LR_DRIVER_SETUP_W_TRPQ");
-  opt_dW_tRPQ.emplace(lr_precompute_W_tRPQ(dW_tqPQ, thc));
-  _Timer.stop("LR_DRIVER_SETUP_W_TRPQ");
-}
-
 void lr_driver::lr_setup(
     const sArray_t<Array_view_5D_t>& sG_wskij,
     thc_reader_t& thc,
-    dArr_4D_t* dW_wqPQ_in,
+    const lr_W_operands* W_ops,
     const lr_params& p) {
 
   const lr_kernel_spec& K = p.kernel;
@@ -342,29 +294,31 @@ void lr_driver::lr_setup(
     _lr_scr = std::make_unique<solvers::lr_scr_coulomb_t>(_dyson.FT(), _lr_dyson.q_vec());
   }
 
-  // HSEX kernel, taken BEFORE lr_setup_W: that call consumes dW_wqPQ_in (it is
-  // either moved into W_full or released by the ω→τ transform), and it also adds
-  // Z(q) to the ω array in place, which would double-count the bare V here.
-  if (p.exchange_static_W || p.precond_hsex) {
-    _Timer.start("LR_DRIVER_SETUP_WC0");
-    _opt_dWc0_qPQ.emplace(lr_precompute_Wc_static(*dW_wqPQ_in));
-    // eps_inv_head_w holds ε⁻¹ - 1, q→0 extrapolated, on the PH-symmetric ω
-    // half-axis whose index 0 is ν = 0.
-    _hsex_head_factor = 1.0 + (*p.eps_inv_head_w)(0).real();
-    app_log(1, "  HSEX ε⁻¹(iν=0) = {:.6f}", _hsex_head_factor);
-    _Timer.stop("LR_DRIVER_SETUP_WC0");
+  // The W operands this kernel reads, built by the caller
+  const bool needs_hsex = p.exchange_static_W || p.precond_hsex;
+  if (K.has_sigma() || needs_hsex) {
+    utils::check(W_ops != nullptr, "lr_driver::lr_setup: the kernel needs W operands (lr_W_operands), got none.");
   }
-
   if (K.has_sigma()) {
-    lr_setup_W(dW_wqPQ_in, thc, K.sigma_G_dW, _lr_scr.get(),
-               _opt_dW_full_wqPQ, _opt_dW_tRPQ);
-  } else if (dW_wqPQ_in != nullptr) {
-    // Nothing below reads the ω-axis W; whatever wanted it above has taken its
-    // slice (today that is only HSEX's ν=0 one). Keyed on the array still being
-    // there rather than on which option asked for it, so a future borrower needs
-    // no change here. The caller keeps it alive to the end of the call, so
-    // release it rather than carry the whole ω W through the SCF loop.
-    dW_wqPQ_in->reset();
+    utils::check(W_ops->dW_tRPQ.has_value(), "lr_driver::lr_setup: the kernel has a Σ but lr_W_operands has no dW_tRPQ.");
+    // The fused ΔΣ loop pairs the P/Q tile of W_c with that of ΔW and the G^R cache, all built via lr_W_q_local_dist,
+    // so a W_c on a different tiling makes the pairing abort: the contiguous PQ split disagrees whenever Np % np_P != 0
+    long nt_half = (_nts % 2 == 0) ? _nts / 2 : _nts / 2 + 1;
+    auto [tq_pgrid, tq_bsize] = utils::lr_W_q_local_dist(_mpi->comm.size(), nt_half, thc.Np());
+    utils::check(W_ops->dW_tRPQ->grid() == tq_pgrid,
+                 "lr_driver::lr_setup: lr_W_operands::dW_tRPQ is not on the LR τ-dist tiling of this communicator.");
+  }
+  if (K.sigma_G_dW) {
+    utils::check(W_ops->dW_full_wqPQ.has_value(),
+                 "lr_driver::lr_setup: the kernel has the ΔW rung but lr_W_operands has no dW_full_wqPQ.");
+  }
+  if (needs_hsex) {
+    utils::check(W_ops->dWc0_qPQ.has_value(), "lr_driver::lr_setup: HSEX needs lr_W_operands::dWc0_qPQ.");
+  }
+  _W_ops = W_ops;
+  if (K.sigma_G_dW) {
+    // The Q≠Γ Dyson operand W_full(q+Q) is a copy of W_full(q) permuted by q → q+Q
+    _lr_scr->build_W_full_qpQ(*_W_ops->dW_full_wqPQ, thc);
   }
 
   // Precompute the unperturbed G^R(τ)/G^R(β−τ) pair in aux basis (constant
@@ -434,7 +388,7 @@ void lr_driver::lr_setup(
         p.sDeltaX_left->local(), p.sDeltaX_right->local(),
         _lr_dyson.kpq_map(),
         p.Dm_ab, &(*_sG_tskij),
-        _opt_dW_tRPQ ? &(*_opt_dW_tRPQ) : nullptr,
+        K.has_sigma() ? &(*_W_ops->dW_tRPQ) : nullptr,
         K.hartree, K.exchange, K.has_sigma(),
         p.keep_F_PQ));
 
@@ -469,7 +423,7 @@ void lr_driver::apply_kernel_gw(
     // The term-1 divergence correction is applied inside the evaluator.
     auto S_loc = sS_skij.local();
     gw_solver.evaluate_sigma_DeltaG(
-        sSigma_tskij_out, sDeltaG_tskij.local(), *_opt_dW_tRPQ, thc, ibc_ptr,
+        sSigma_tskij_out, sDeltaG_tskij.local(), *_W_ops->dW_tRPQ, thc, ibc_ptr,
         &S_loc, p.eps_inv_head);
     // up_Σ(δΣ_imp - δΣ_dc[δG^loc, 0]): W is frozen, so δW^loc = 0
     if (dc) {
@@ -505,7 +459,7 @@ void lr_driver::apply_kernel_gw(
 
   // Step 3c-3d: ΔW_c(τ) via solve_lr_dyson_W (in-place, uses cached W_full)
   _Timer.start("LR_GW_W");
-  _lr_scr->solve_lr_dyson_W(dDeltaPi_tqPQ, *_opt_dW_full_wqPQ, thc);
+  _lr_scr->solve_lr_dyson_W(dDeltaPi_tqPQ, *_W_ops->dW_full_wqPQ, thc);
   // dDeltaPi_tqPQ now contains ΔW_c(τ) in q-local distribution
   auto& dDeltaW_tqPQ = dDeltaPi_tqPQ;  // alias for clarity
 
@@ -542,7 +496,7 @@ void lr_driver::apply_kernel_gw(
     // is cached per (term1,term2) combination.
     auto S_loc = sS_skij.local();
     gw_solver.evaluate_sigma_DeltaG(
-        sSigma_tskij_out, sDeltaG_tskij.local(), *_opt_dW_tRPQ, thc, ibc_ptr,
+        sSigma_tskij_out, sDeltaG_tskij.local(), *_W_ops->dW_tRPQ, thc, ibc_ptr,
         &S_loc, p.eps_inv_head);
     _lr_gw2->evaluate_sigma_DeltaW(
         *sDeltaSigma_term2_tskij, _sG_tskij->local(), dDeltaW_tqPQ, thc,
@@ -560,7 +514,7 @@ void lr_driver::apply_kernel_gw(
     // Both terms, fused: ΔΣ = -ΔG ⊙ W_c - G ⊙ ΔW in a single R-space pass.
     auto S_loc = sS_skij.local();
     gw_solver.evaluate_sigma(
-        sSigma_tskij_out, sDeltaG_tskij.local(), *_opt_dW_tRPQ,
+        sSigma_tskij_out, sDeltaG_tskij.local(), *_W_ops->dW_tRPQ,
         _sG_tskij->local(), dDeltaW_tqPQ, thc,
         *_opt_dG_tsRPQ, *_opt_dG_mtau_tsRPQ, ibc_ptr,
         &S_loc, p.eps_inv_head, &delta_eps_inv_head);
@@ -581,8 +535,8 @@ void lr_driver::apply_kernel_gw(
 
 std::optional<solvers::lr_hf::hsex_kernel_t> lr_driver::hsex_kernel() {
   using hsex_kernel_t = solvers::lr_hf::hsex_kernel_t;
-  if (!_opt_dWc0_qPQ) return std::nullopt;
-  return hsex_kernel_t{&(*_opt_dWc0_qPQ), _hsex_head_factor};
+  if (!_W_ops || !_W_ops->dWc0_qPQ) return std::nullopt;
+  return hsex_kernel_t{&(*_W_ops->dWc0_qPQ), _W_ops->hsex_head_factor};
 }
 
 
@@ -1401,9 +1355,6 @@ void lr_driver::print_setup_timers() {
   app_log(2, "\n  LR_DRIVER_SETUP timers");
   app_log(2, "  -----------------------");
   app_log(2, "    LR Driver Setup:            {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_DRIVER_SETUP"), _Timer.number_of_calls("LR_DRIVER_SETUP"));
-  app_log(2, "      - W_full(iω):             {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_DRIVER_SETUP_W_FULL"), _Timer.number_of_calls("LR_DRIVER_SETUP_W_FULL"));
-  app_log(2, "      - W_tRPQ:                 {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_DRIVER_SETUP_W_TRPQ"), _Timer.number_of_calls("LR_DRIVER_SETUP_W_TRPQ"));
-  app_log(2, "      - W_c(iν=0) (HSEX):       {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_DRIVER_SETUP_WC0"), _Timer.number_of_calls("LR_DRIVER_SETUP_WC0"));
   app_log(2, "      - G(τ) fit of G(iω):      {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_DRIVER_SETUP_G_TAU"), _Timer.number_of_calls("LR_DRIVER_SETUP_G_TAU"));
   app_log(2, "      - G^R pair precompute:    {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_DRIVER_SETUP_G_R"), _Timer.number_of_calls("LR_DRIVER_SETUP_G_R"));
   app_log(2, "      - Δμ response precompute: {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_DRIVER_SETUP_DELTAMU"), _Timer.number_of_calls("LR_DRIVER_SETUP_DELTAMU"));

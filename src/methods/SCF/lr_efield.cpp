@@ -454,14 +454,12 @@ void write_efield_results(std::string const& out_file, efield_results const& res
  * if the phase kernel has it}: run_lr's precond_method = "HSEX" always carries H; default precond_tol and
  * precond_max_iter) unless iter_alg is DIIS, which cannot take a preconditioner; the preconditioner changes the rate,
  * not the answer.
- * Each phase builds its own lr_driver, destroys it at its end, and gets the W that lr_driver::lr_setup consumes from
- * load_lr_W with the user's flags, as run_lr does. W memory at a time, per case:
- *   default (read from file)  1 W: every phase reads the file again
- *   reuse_W                   2 W: the W cache (kept after the call) plus the phase's copy
- *   recompute_W               2 W: W is computed once in the A1 load and kept for X and A2 in this call only (not in
- *                             the W cache); A1 and X take a copy, A2 takes it
- *   recompute_W with reuse_W  2 W, as reuse_W: the cache keeps the recomputed W
- * G(τ) is released after the A1 load; it is read only by a W recompute.
+ * Each phase builds its own lr_driver and destroys it at its end. The W operands (lr_W_operands) are loaded and built once
+ * with load_lr_W and build_lr_W_operands, with the user's flags as run_lr does, and the three phases only read them:
+ * W_c(t,R) for GW0 and GW, W_full(iω) for GW (kept through phase X, which does not read it), W_c(iν=0) for the
+ * HSEX preconditioner. W memory during the phases, in every case (read from file, recompute_W, reuse_W): 1 W for GW0,
+ * 2 W for GW; with reuse_W the operands are also kept for the next call, as the same arrays.
+ * G(τ) is released after the W load; it is read only by a W recompute.
  *
  * Called by Python `run_lr_efield`. Writes <output>.mbpt.h5:linear_response_efield/ (replaced if present).
  *
@@ -530,7 +528,8 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
   const bool has_sigma = kernel_a.has_sigma();
 
   utils::TimerManager init_timer;
-  for (auto& timer : {"LR_INIT_DYSON", "LR_INIT_READ_SCF", "LR_INIT_UPDATE_G", "LR_INIT_LOAD_W"}) init_timer.add(timer);
+  for (auto& timer : {"LR_INIT_DYSON", "LR_INIT_READ_SCF", "LR_INIT_UPDATE_G", "LR_INIT_LOAD_W",
+                      "LR_INIT_W_FULL", "LR_INIT_W_TRPQ", "LR_INIT_WC0"}) init_timer.add(timer);
   imag_axes_ft::IAFT ft(imag_axes_ft::read_iaft(input_file, false));
   const long nw = ft.nw_f(), nt = ft.nt_f(), ns = mf->nspin(), nk = mf->nkpts_ibz(), nb = mf->nbnd();
   const double volume = mf->volume();
@@ -556,30 +555,26 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
                method, has_sigma ? "with" : "without", input_file,
                has_sigma_gs ? "carries one (use method = 'GW0' or 'GW')" : "has Σ = 0 (use method = 'HF' or lower)");
   app_log(2, "run_lr_efield_calc: method {}, K_a = {{{}}}, K^X = {{{}}}; U = {:.2f} MB, efield arrays ≈ 7U per node "
-             "(W: one copy per phase, plus the W cache with reuse_W or the kept W with recompute_W; "
+             "(W: the operands shared by the phases, also the W cache with reuse_W; "
              "lr_driver::lr_setup prints the solver's memory estimate)",
           method, kernel_a.to_string(), kernel_x.to_string(), U_MB);
 
-  // W_c(iω), the ε⁻¹ heads and the divergence treatments of phase A1, loaded as in run_lr_calc; G(τ) is read only by a W recompute
-  auto W_first = load_lr_W(*mpi, thc, ft, input_file, input_grp, pt, has_sigma, recompute_W, reuse_W,
-                           screened_interaction_file, "checkpoint", &*state.opt_sG_tskij, nullptr, init_timer);
-  utils::check(!W_first.div_treatment.ends_with("_metal"),
+  // W operands shared by the three phases, loaded as in run_lr_calc: W_c(t,R) for any Σ, W_full(iω) for the ΔW rung of
+  // K_a, W_c(iν=0) for the HSEX preconditioner of the phases that have a Σ; G(τ) is read only by a W recompute
+  const lr_iter_params iter_params = read_lr_iter_params(pt, /*qp_static_sigma=*/false);
+  const bool use_precond = iter_params.alg == "GCR" || iter_params.alg == "damping";  // true unless DIIS, which takes no preconditioner
+  if (has_sigma && !use_precond)
+    app_log(2, "  - iter_alg DIIS takes no preconditioner: the HSEX preconditioner is dropped");
+  const lr_W_needs W_needs{.W_tRPQ = has_sigma, .W_full = kernel_a.sigma_G_dW, .Wc0 = has_sigma && use_precond};
+  auto W = load_lr_W(*mpi, thc, ft, input_file, input_grp, pt, W_needs, recompute_W, reuse_W,
+                     screened_interaction_file, "checkpoint", &*state.opt_sG_tskij, nullptr, init_timer);
+  utils::check(!W.div_treatment.ends_with("_metal"),
                "run_lr_efield_calc: a '*_metal' div_treatment ('{}') is not supported, ε∞ needs the gapped "
-               "treatment (note sec:largeDN).", W_first.div_treatment);
+               "treatment (note sec:largeDN).", W.div_treatment);
   state.opt_sG_tskij.reset();
-
-  // The W of phases X and A2
-  const bool keep_W_local = recompute_W && !reuse_W;  // true when W is computed once and kept in this call, not in the W cache
-  std::optional<lr_W_inputs> opt_W_local;
-  if (keep_W_local) opt_W_local = W_first;
-  auto W_for_phase = [&](bool last_phase) {
-    if (keep_W_local) { // Copy the W computed in the A1 load; the last phase takes it
-      return last_phase ? std::move(*opt_W_local) : lr_W_inputs(*opt_W_local);
-    }
-    // Reuse the W cache (reuse_W) or read the file again
-    return load_lr_W(*mpi, thc, ft, input_file, input_grp, pt, has_sigma, /*recompute_W=*/false, reuse_W,
-                     screened_interaction_file, "checkpoint", nullptr, nullptr, init_timer);
-  };
+  build_lr_W_operands(*mpi, thc, ft, W_needs, W, init_timer);
+  app_log(2, "run_lr_efield_calc: W operands: W_full(iω) {:.3f} sec, W_tRPQ {:.3f} sec, W_c(iν=0) (HSEX) {:.3f} sec",
+          init_timer.elapsed("LR_INIT_W_FULL"), init_timer.elapsed("LR_INIT_W_TRPQ"), init_timer.elapsed("LR_INIT_WC0"));
 
   // 3. v0_α into a node-shared (ns, nk, 3, nb, nb) array, read once per node
   auto sv0_skxij = math::shm::make_shared_array<nda::array_view<ComplexType, 5>>(*mpi, {ns, nk, n_dirs, nb, nb});
@@ -597,14 +592,9 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
   if (has_sigma) opt_sDeltaSigma.emplace(math::shm::make_shared_array<Array_view_5D_t>(*mpi, {nt, ns, nk, nb, nb}));
   auto* pDeltaSigma = opt_sDeltaSigma ? &(*opt_sDeltaSigma) : nullptr;
 
-  const lr_iter_params iter_params = read_lr_iter_params(pt, /*qp_static_sigma=*/false);
-  const bool use_precond = iter_params.alg == "GCR" || iter_params.alg == "damping";  // true unless DIIS, which takes no preconditioner
-  if (has_sigma && !use_precond)
-    app_log(2, "  - iter_alg DIIS takes no preconditioner: the HSEX preconditioner is dropped");
-
   // The lr_params of one phase; `DeltaH_wskij_source` is a view of its dynamic source (std::nullopt: none), which must
   // stay valid while p is used.
-  // W must outlive the lr_driver that p is given to.
+  // W.ops must outlive the lr_driver that p is given to.
   // exclude_hartree_head stays false: at Q = 0 the THC Coulomb has no G = 0 term, so V is already V̄ (lr_hf::build_Uq_PQ).
   auto make_params = [&](lr_kernel_spec const& kernel, lr_W_inputs const& W,
                          opt_const_view_5D_t DeltaH_wskij_source) {
@@ -623,10 +613,9 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
 
   // 4. Phase A1: G' and B = S + ΔF + ΔΣ(iω), from the response to ΔH0 = S
   {
-    lr_W_inputs W = std::move(W_first);  // lr_driver::lr_setup consumes W
     lr_driver driver(gs_dyson, q_vec);
     auto p = make_params(kernel_a, W, /*DeltaH_wskij_source=*/std::nullopt);
-    driver.lr_setup(sG_wskij, thc, W.opt_dW ? &(*W.opt_dW) : nullptr, p);
+    driver.lr_setup(sG_wskij, thc, W.ops.get(), p);
     // 4.1 ΔH0 = S solve, ΔF and ΔΣ(τ) of its final Dyson pass
     res.niter(0) = std::get<0>(driver.lr_solve_one(sDeltaG_tskij, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma,
                                                    sS_skij.local(), thc, p));
@@ -644,10 +633,9 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
 
   // 5. Phase X: v_α (ΔH0 = v0_α) and Σ'' (source 2 B G B) with K^X, then terms 2 and 3
   {
-    lr_W_inputs W = W_for_phase(/*last_phase=*/false);  // lr_driver::lr_setup consumes W
     lr_driver driver(gs_dyson, q_vec);
     auto p = make_params(kernel_x, W, /*DeltaH_wskij_source=*/std::nullopt);
-    driver.lr_setup(sG_wskij, thc, W.opt_dW ? &(*W.opt_dW) : nullptr, p);
+    driver.lr_setup(sG_wskij, thc, W.ops.get(), p);
     decltype(nda::range::all) all;
     // 5.1 v_α = ΔH0 + ΔF + ΔΣ(iω) of the solve with ΔH0 = v0_α and no dynamic source
     for (long a = 0; a < n_dirs; ++a) {
@@ -683,14 +671,13 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
 
   // 7. Phase A2: G^E_α with K_a and the source V^E_α, with the stationary hessian over the three modes
   {
-    lr_W_inputs W = W_for_phase(/*last_phase=*/true);  // lr_driver::lr_setup consumes W
     lr_driver driver(gs_dyson, q_vec);
     // The source of mode a is V^E_a, a view of the node-shared stack; mode 0's for lr_driver::lr_setup, which reads only its presence
     decltype(nda::range::all) all;
     auto p = make_params(kernel_a, W, sVE_xwskij.local()(0, all, all, all, all, all));
     p.hessian_nmodes = n_dirs;
     p.hessian_stationary = true;
-    driver.lr_setup(sG_wskij, thc, W.opt_dW ? &(*W.opt_dW) : nullptr, p);
+    driver.lr_setup(sG_wskij, thc, W.ops.get(), p);
     lr_hessian_t hessian(mpi, ft, k_weight, spin_factor, n_dirs, has_sigma, ns, nk, nb, /*plain_only=*/false,
                          /*has_dynamic_source=*/true);
     const auto S_norm_sk = norm_S_sk(sS_skij);
@@ -713,6 +700,7 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
     mpi->comm.barrier();
   }
 
+  W.ops.reset();  // the W operands are not read after phase A2 (with reuse_W the cache keeps them)
   thc.release_dZ_cache();
 
   // 8. χ̄⁽²⁾ = ½(T + Tᵀ), T = term 1 + term 2 + term 3; ε∞ = δ - 4π Re χ̄⁽²⁾

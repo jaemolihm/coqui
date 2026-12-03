@@ -113,7 +113,7 @@ namespace methods {
       void evaluate_sigma(
           sArrv_5D_t& sDeltaSigma_tskij,
           const nda::array_view<ComplexType, 5>& DeltaG_tskij,
-          dArr_4D_t& dW_tRPQ,
+          dArr_4D_t const& dW_tRPQ,
           const nda::array_view<ComplexType, 5>& G_tskij,
           dArr_4D_t& dDeltaW_tqPQ,
           thc_reader_t& thc,
@@ -141,7 +141,7 @@ namespace methods {
       void evaluate_sigma_DeltaG(
           sArrv_5D_t& sDeltaSigma_tskij,
           const nda::array_view<ComplexType, 5>& DeltaG_tskij,
-          dArr_4D_t& dW_tRPQ,
+          dArr_4D_t const& dW_tRPQ,
           thc_reader_t& thc,
           const lr_ibc_DeltaX* ibc = nullptr,
           const nda::array_view<ComplexType, 4>* S_skij = nullptr,
@@ -319,7 +319,7 @@ namespace methods {
           sArrv_5D_t& sDeltaSigma_tskij,
           thc_reader_t& thc,
           const nda::array_view<ComplexType, 5>* DeltaG_tskij,
-          dArr_4D_t* dW_tRPQ,
+          dArr_4D_t const* dW_tRPQ,
           const nda::array_view<ComplexType, 5>* G_tskij,
           dArr_4D_t* dDeltaW_tqPQ,
           const lr_ibc_DeltaX* ibc = nullptr,

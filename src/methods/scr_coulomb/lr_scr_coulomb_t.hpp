@@ -68,21 +68,18 @@ namespace solvers {
     ~lr_scr_coulomb_t() {}
 
     /**
-     * Add the bare interaction: W_c(iω) → W_full(iω) = W_c(iω) + Z(q) in place,
-     * then build the Q≠Γ (q+Q) Dyson operand from the result.
+     * Build the Q≠Γ Dyson (q+Q) operand W_full(q+Q) into _dW_full_qpQ_wqPQ:
+     *   dW_full_qpQ[iw, iq, P, Q] = dW_full_wqPQ[iw, kpq_map(iq), P, Q]
+     * via an Alltoallv within the q-pool subgroup. No-op for Q=Γ (the Dyson then
+     * reuses W_full(q) for both operands). Called once by lr_driver::lr_setup on the
+     * caller's W_full(iω) (lr_precompute_W_full); solve_lr_dyson_W reads the result.
+     * Concrete (not templated on the array type) so it can touch the concrete member
+     * cache directly.
      *
-     * Must run *after* every consumer of the correlation-only W_c (ΔΣ = −ΔG⊙W_c
-     * reads it through dW_tRPQ): Z is added in place, so adding it first would
-     * corrupt them.
-     *
-     * Concrete (not templated on the array type) for the same reason as
-     * _build_W_full_qpQ: it touches the concrete member cache directly.
-     *
-     * @param dW_c_wqPQ - [IN/OUT] W_c(iω) on entry, W_full(iω) on exit. Must be
-     *                    on the q-dist distribution (utils::lr_W_tau_local_dist).
-     * @param thc       - [IN] THC-ERI handler (supplies Z(q))
+     * @param dW_full_wqPQ - [IN] W_full(iω) on the q-dist distribution (utils::lr_W_tau_local_dist), not consumed
+     * @param thc          - [IN] THC-ERI handler
      */
-    void lr_Wc_to_Wfull(dArr4D_concrete_t& dW_c_wqPQ, THC_ERI auto& thc);
+    void build_W_full_qpQ(const dArr4D_concrete_t& dW_full_wqPQ, THC_ERI auto& thc);
 
     /**
      * LR W Dyson: ΔΠ(τ) → ΔW_c(τ), in-place.
@@ -115,7 +112,7 @@ namespace solvers {
      *
      * Stateless: both W operands are passed in (not read from a member), so the
      * function is a pure function of its arguments. solve_lr_dyson_W supplies the
-     * (q+Q) operand from _dW_full_qpQ_wqPQ (built once in lr_Wc_to_Wfull);
+     * (q+Q) operand from _dW_full_qpQ_wqPQ (built once in build_W_full_qpQ);
      * for Q=Γ it passes dW_full_wqPQ for both, since W_full(q+Q) = W_full(q).
      *
      * @param dDeltaPi_wqPQ    - [IN/OUT] ΔΠ on input, ΔW_c on output
@@ -174,15 +171,6 @@ namespace solvers {
     std::optional<dArr4D_concrete_t> _dW_full_qpQ_wqPQ;
 
     void _init_kpq_map(THC_ERI auto& thc);
-
-    /**
-     * Build the Q≠Γ Dyson (q+Q) operand W_full(q+Q) into _dW_full_qpQ_wqPQ:
-     *   dW_full_qpQ[iw, iq, P, Q] = dW_full_wqPQ[iw, kpq_map(iq), P, Q]
-     * via an Alltoallv within the q-pool subgroup. No-op for Q=Γ (the Dyson then
-     * reuses W_full(q) for both operands). Precondition: _kpq_map populated.
-     */
-    void _build_W_full_qpQ(const dArr4D_concrete_t& dW_full_wqPQ,
-                           THC_ERI auto& thc);
 
   }; // lr_scr_coulomb_t
 

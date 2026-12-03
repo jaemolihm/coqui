@@ -22,6 +22,7 @@
 #ifndef COQUI_LR_PRECOMPUTE_HPP
 #define COQUI_LR_PRECOMPUTE_HPP
 
+#include <algorithm>
 #include <functional>
 
 #include "IO/app_loggers.h"
@@ -201,6 +202,63 @@ auto lr_precompute_Wc_static(memory::darray_t<Array_4D_t, communicator_t> const&
   comm->barrier();
 
   return dWc0_qPQ;
+}
+
+/**
+ * @brief W_c(iω) → W_full(iω) = W_c(iω) + Z(q), in place: the ΔW Dyson operand.
+ *
+ * Called by build_lr_W_operands (gw_mode = full) and lr_gw_W_calc. It must run after every consumer of the
+ * correlation-only W_c (the ν = 0 slice and the τ copy), since Z is added in place. The Q ≠ Γ (q+Q) operand is built
+ * from the result by lr_scr_coulomb_t::build_W_full_qpQ.
+ *
+ * @param dW_c_wqPQ - [IN/OUT] W_c(iω) on entry, W_full(iω) on exit; q-dist distribution (utils::lr_W_tau_local_dist)
+ * @param thc       - [IN] THC-ERI handler (supplies Z(q))
+ */
+template<nda::MemoryArray Array_4D_t, typename communicator_t>
+void lr_precompute_W_full(memory::darray_t<Array_4D_t, communicator_t>& dW_c_wqPQ, THC_ERI auto& thc) {
+  auto w_pgrid = dW_c_wqPQ.grid();
+  auto [nw_half, nqpts, NP, NQ] = dW_c_wqPQ.global_shape();
+
+  // 1. Local block of each (w, q) slice. PQ may be split across the wq_intra subgroup, so use the sub-block thc.Z
+  auto [nw_loc, nq_loc, NP_loc, NQ_loc] = dW_c_wqPQ.local_shape();
+  auto [w_origin, q_origin, P_origin, Q_origin] = dW_c_wqPQ.origin();
+  auto P_rng = dW_c_wqPQ.local_range(2);
+  auto Q_rng = dW_c_wqPQ.local_range(3);
+
+  // q_intra_comm groups ranks that share the same q-tile (varying w, P, Q). thc.Z's sub-block API uses it to allreduce
+  // the full Z across the wq subgrid before slicing to (P_rng, Q_rng).
+  mpi3::communicator q_intra_comm = thc.mpi()->comm.split(q_origin, thc.mpi()->comm.rank());
+  utils::check((long)q_intra_comm.size() == w_pgrid[0] * w_pgrid[2] * w_pgrid[3],
+               "lr_precompute_W_full: q_intra_comm size {} != pgrid[0]*pgrid[2]*pgrid[3] = {}",
+               (long)q_intra_comm.size(), w_pgrid[0] * w_pgrid[2] * w_pgrid[3]);
+
+  // q-pool id matches the convention in scr_coulomb_t::dyson_W_in_place: when q tiles are uneven, the leftover
+  // q-points sit on the trailing tiles.
+  long nq_loc_max = nq_loc;
+  thc.mpi()->comm.broadcast_n(&nq_loc_max, 1, 0);
+  long qpool_id = (nq_loc == nq_loc_max)
+                  ? q_origin / std::max(nq_loc, 1L)
+                  : (q_origin - nqpts % w_pgrid[1]) / std::max(nq_loc, 1L);
+
+  // 2. W_full(w, q) = W_c(w, q) + Z(q)
+  auto W_c_loc = dW_c_wqPQ.local();
+  for (long iq_loc = 0; iq_loc < nq_loc; ++iq_loc) {
+    long iq = q_origin + iq_loc;
+    auto Z_PQ = thc.Z(iq, P_rng, Q_rng, qpool_id, w_pgrid[1], q_intra_comm);
+    for (long iw = 0; iw < nw_loc; ++iw) {
+      W_c_loc(iw, iq_loc, nda::range::all, nda::range::all) += Z_PQ;
+    }
+  }
+  // 3. Prevent dead block in thc.Z() when q-tiles are uneven (some ranks have fewer local q-points). Same idiom as
+  //    scr_coulomb_t::dyson_W_in_place.
+  for (long iq_loc = nq_loc; iq_loc < nq_loc_max; ++iq_loc) {
+    auto Z_PQ = thc.Z(0L, P_rng, Q_rng, qpool_id, w_pgrid[1], q_intra_comm);
+    (void)Z_PQ;
+  }
+
+  app_log(2, "  lr_precompute_W_full:");
+  app_log(2, "    - q-dist pgrid: ({}, {}, {}, {})", w_pgrid[0], w_pgrid[1], w_pgrid[2], w_pgrid[3]);
+  app_log(2, "    - W_full shape: ({}, {}, {}, {})", nw_half, nqpts, NP, NQ);
 }
 
 /**

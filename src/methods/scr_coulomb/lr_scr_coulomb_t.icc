@@ -30,65 +30,6 @@ namespace methods {
 namespace solvers {
 
 /**
- * W_c(iω) → W_full(iω) = W_c(iω) + V, in place, plus the Q≠Γ (q+Q) operand.
- */
-void lr_scr_coulomb_t::lr_Wc_to_Wfull(
-    dArr4D_concrete_t& dW_c_wqPQ, THC_ERI auto& thc) {
-
-  auto w_pgrid = dW_c_wqPQ.grid();
-  auto [nw_half, nqpts, NP, NQ] = dW_c_wqPQ.global_shape();
-
-  // Add bare interaction Z(q) at each (w, q) slice. PQ may be split across the
-  // wq_intra subgroup, so use the sub-block version of thc.Z.
-  auto [nw_loc, nq_loc, NP_loc, NQ_loc] = dW_c_wqPQ.local_shape();
-  auto [w_origin, q_origin, P_origin, Q_origin] = dW_c_wqPQ.origin();
-  auto P_rng = dW_c_wqPQ.local_range(2);
-  auto Q_rng = dW_c_wqPQ.local_range(3);
-
-  // q_intra_comm groups ranks that share the same q-tile (varying w, P, Q).
-  // thc.Z's sub-block API uses this to allreduce the full Z across the
-  // wq subgrid before slicing to (P_rng, Q_rng).
-  mpi3::communicator q_intra_comm =
-      thc.mpi()->comm.split(q_origin, thc.mpi()->comm.rank());
-  utils::check(
-      (long)q_intra_comm.size() == w_pgrid[0] * w_pgrid[2] * w_pgrid[3],
-      "lr_Wc_to_Wfull: q_intra_comm size {} != pgrid[0]*pgrid[2]*pgrid[3] = {}",
-      (long)q_intra_comm.size(), w_pgrid[0] * w_pgrid[2] * w_pgrid[3]);
-
-  // q-pool id matches the convention in scr_coulomb_t::dyson_W_in_place:
-  // when q tiles are uneven, the leftover q-points sit on the trailing tiles.
-  long nq_loc_max = nq_loc;
-  thc.mpi()->comm.broadcast_n(&nq_loc_max, 1, 0);
-  long qpool_id = (nq_loc == nq_loc_max)
-                  ? q_origin / std::max(nq_loc, 1L)
-                  : (q_origin - nqpts % w_pgrid[1]) / std::max(nq_loc, 1L);
-
-  auto W_c_loc = dW_c_wqPQ.local();
-  for (long iq_loc = 0; iq_loc < nq_loc; ++iq_loc) {
-    long iq = q_origin + iq_loc;
-    auto Z_PQ = thc.Z(iq, P_rng, Q_rng, qpool_id, w_pgrid[1], q_intra_comm);
-    for (long iw = 0; iw < nw_loc; ++iw) {
-      W_c_loc(iw, iq_loc, nda::range::all, nda::range::all) += Z_PQ;
-    }
-  }
-  // Prevent dead block in thc.Z() when q-tiles are uneven (some ranks have
-  // fewer local q-points). Same idiom as scr_coulomb_t::dyson_W_in_place.
-  for (long iq_loc = nq_loc; iq_loc < nq_loc_max; ++iq_loc) {
-    auto Z_PQ = thc.Z(0L, P_rng, Q_rng, qpool_id, w_pgrid[1], q_intra_comm);
-    (void)Z_PQ;
-  }
-
-  app_log(2, "  lr_Wc_to_Wfull:");
-  app_log(2, "    - q-dist pgrid: ({}, {}, {}, {})",
-          w_pgrid[0], w_pgrid[1], w_pgrid[2], w_pgrid[3]);
-  app_log(2, "    - W_full shape: ({}, {}, {}, {})", nw_half, nqpts, NP, NQ);
-
-  // Eagerly build the Q≠Γ left operand _dW_full_qpQ_wqPQ = W_full(q+Q).
-  // This is used for the Dyson equation for DeltaW at Q≠Γ.
-  _build_W_full_qpQ(dW_c_wqPQ, thc);
-}
-
-/**
  * Lazily initialize the q+Q mapping. No-op for Q=Γ — the Γ branch in
  * lr_dyson_W_in_place uses _is_q_gamma directly and never reads _kpq_map.
  */
@@ -106,13 +47,12 @@ void lr_scr_coulomb_t::_init_kpq_map(THC_ERI auto& thc) {
  *   dW_full_qpQ[iw, iq, P, Q] = dW_full_wqPQ[iw, kpq_map(iq), P, Q]
  * via an Alltoallv inside the q-pool subgroup (ranks sharing the same w/P/Q
  * tile, varying q-tile). No-op for Q=Γ (the Dyson then reuses W_full(q) for both
- * operands). Built once from lr_Wc_to_Wfull — W_full is constant across the
- * SCF loop. Concrete (not templated on the array type) so it can touch the
- * concrete member cache directly, keeping lr_Wc_to_Wfull's call out of an
- * `if constexpr` (and pinning setup to the concrete LR instantiation — a future
+ * operands). Built once per driver from W_full(iω) (lr_precompute_W_full) — W_full is constant
+ * across the SCF loop. Concrete (not templated on the array type) so it can touch the
+ * concrete member cache directly (and pinning setup to the concrete LR instantiation — a future
  * GPU build fails to compile here; see TODO_lr_cleanup.md).
  */
-void lr_scr_coulomb_t::_build_W_full_qpQ(
+void lr_scr_coulomb_t::build_W_full_qpQ(
     const dArr4D_concrete_t& dW_full_wqPQ, THC_ERI auto& thc) {
   if (_is_q_gamma) return;  // W_full(q+Q) = W_full(q); no separate operand needed
   _init_kpq_map(thc);
@@ -139,7 +79,7 @@ void lr_scr_coulomb_t::_build_W_full_qpQ(
   long color = w_idx * (pgrid[2] * pgrid[3]) + P_idx * pgrid[3] + Q_idx;
   mpi3::communicator q_pool_comm = comm.split(color, q_idx);
   utils::check((long)q_pool_comm.size() == pgrid[1],
-               "_build_W_full_qpQ: q_pool_comm size {} != pgrid[1] {}",
+               "build_W_full_qpQ: q_pool_comm size {} != pgrid[1] {}",
                (long)q_pool_comm.size(), pgrid[1]);
 
   // q-pool decomposition (bsize[1]==1, contiguous chunks).
@@ -162,7 +102,7 @@ void lr_scr_coulomb_t::_build_W_full_qpQ(
   for (long iq = 0; iq < nq_g; ++iq) {
     long jq = _kpq_map(iq);
     utils::check(jq >= 0 && jq < nq_g && kpq_inv(jq) == -1,
-                 "_build_W_full_qpQ: kpq_map is not a valid permutation");
+                 "build_W_full_qpQ: kpq_map is not a valid permutation");
     kpq_inv(jq) = iq;
   }
 
@@ -223,7 +163,7 @@ void lr_scr_coulomb_t::_build_W_full_qpQ(
     }
   }
   utils::check(offset == total_send,
-               "_build_W_full_qpQ: send pack offset mismatch ({} != {})",
+               "build_W_full_qpQ: send pack offset mismatch ({} != {})",
                offset, total_send);
 
   q_pool_comm.all_to_all_v_n(
@@ -242,7 +182,7 @@ void lr_scr_coulomb_t::_build_W_full_qpQ(
     }
   }
   utils::check(offset == total_recv,
-               "_build_W_full_qpQ: recv unpack offset mismatch ({} != {})",
+               "build_W_full_qpQ: recv unpack offset mismatch ({} != {})",
                offset, total_recv);
 
   _Timer.stop("LR_W_COMM_QPQ");
@@ -399,7 +339,7 @@ void lr_scr_coulomb_t::solve_lr_dyson_W(
   _Timer.stop("LR_W_FT_TAU_TO_W");
 
   // LR Dyson in ω-space (overwrites dDeltaPi_wqPQ with ΔW_c(iω)). The (q+Q)
-  // operand is built once in lr_Wc_to_Wfull; thread the member cache into
+  // operand is built once in build_W_full_qpQ; thread the member cache into
   // the (stateless) Dyson. For Q=Γ, W_full(q+Q) = W_full(q) → pass dW_full_wqPQ
   // for both operands.
   if (_is_q_gamma) {
@@ -407,7 +347,7 @@ void lr_scr_coulomb_t::solve_lr_dyson_W(
   } else {
     utils::check(_dW_full_qpQ_wqPQ.has_value(),
                  "solve_lr_dyson_W: W_full(q+Q) not prepared for Q≠Γ "
-                 "(lr_Wc_to_Wfull must run before the SCF loop)");
+                 "(build_W_full_qpQ must run before the SCF loop)");
     lr_dyson_W_in_place(dDeltaPi_wqPQ, dW_full_wqPQ, *_dW_full_qpQ_wqPQ);
   }
 

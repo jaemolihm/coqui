@@ -80,7 +80,7 @@ namespace methods {
     void lr_gw::evaluate_sigma(
         sArrv_5D_t& sDeltaSigma_tskij,
         const nda::array_view<ComplexType, 5>& DeltaG_tskij,
-        dArr_4D_t& dW_tRPQ,
+        dArr_4D_t const& dW_tRPQ,
         const nda::array_view<ComplexType, 5>& G_tskij,
         dArr_4D_t& dDeltaW_tqPQ,
         thc_reader_t& thc,
@@ -121,7 +121,7 @@ namespace methods {
     void lr_gw::evaluate_sigma_DeltaG(
         sArrv_5D_t& sDeltaSigma_tskij,
         const nda::array_view<ComplexType, 5>& DeltaG_tskij,
-        dArr_4D_t& dW_tRPQ,
+        dArr_4D_t const& dW_tRPQ,
         thc_reader_t& thc,
         const lr_ibc_DeltaX* ibc,
         const nda::array_view<ComplexType, 4>* S_skij,
@@ -331,7 +331,7 @@ namespace methods {
         sArrv_5D_t& sDeltaSigma_tskij,
         thc_reader_t& thc,
         const nda::array_view<ComplexType, 5>* DeltaG_tskij,
-        dArr_4D_t* dW_tRPQ,
+        dArr_4D_t const* dW_tRPQ,
         const nda::array_view<ComplexType, 5>* G_tskij,
         dArr_4D_t* dDeltaW_tqPQ,
         const lr_ibc_DeltaX* ibc,
@@ -369,7 +369,7 @@ namespace methods {
       // either is one contiguous local block.
       // The PQ grid/block parameters are re-derived from dW_ref inside
       // _setup_workspace; here we only need the local PQ shape for the loop.
-      dArr_4D_t& dW_ref = do_term1 ? *dW_tRPQ : *dDeltaW_tqPQ;
+      dArr_4D_t const& dW_ref = do_term1 ? *dW_tRPQ : *dDeltaW_tqPQ;
       auto dW_lshape = dW_ref.local_shape();
       auto NP_loc = dW_lshape[2], NQ_loc = dW_lshape[3];
 
