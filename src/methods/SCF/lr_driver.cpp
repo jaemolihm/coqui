@@ -303,8 +303,7 @@ void lr_driver::lr_setup(
     utils::check(W_ops->dW_tRPQ.has_value(), "lr_driver::lr_setup: the kernel has a Σ but lr_W_operands has no dW_tRPQ.");
     // The fused ΔΣ loop pairs the P/Q tile of W_c with that of ΔW and the G^R cache, all built via lr_W_q_local_dist,
     // so a W_c on a different tiling makes the pairing abort: the contiguous PQ split disagrees whenever Np % np_P != 0
-    long nt_half = (_nts % 2 == 0) ? _nts / 2 : _nts / 2 + 1;
-    auto [tq_pgrid, tq_bsize] = utils::lr_W_q_local_dist(_mpi->comm.size(), nt_half, thc.Np());
+    auto [tq_pgrid, tq_bsize] = utils::lr_W_tRPQ_dist(_mpi->comm.size(), _nts, thc.Np());
     utils::check(W_ops->dW_tRPQ->grid() == tq_pgrid,
                  "lr_driver::lr_setup: lr_W_operands::dW_tRPQ is not on the LR τ-dist tiling of this communicator.");
   }

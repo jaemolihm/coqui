@@ -459,6 +459,7 @@ lr_unperturbed_state load_lr_unperturbed_state(utils::mpi_context_t<mpi3::commun
 struct lr_W_inputs {
   /// The processed W operands, with the ε⁻¹ heads from load_lr_W; null iff !needs.any(). Shared with the reuse_W cache when
   /// this call builds the operands for it (keep_in_cache), so the caller may drop it without freeing the cache's.
+  /// Written only while `opt_dW` is set (a build); on a reuse_W hit it is the cache's and must not be written.
   std::shared_ptr<lr_W_operands> ops;
   /// The raw W_c(iω) that load_lr_W read or recomputed and build_lr_W_operands consumes; empty when `ops` came from the cache.
   std::optional<lr_W_t> opt_dW;

@@ -153,6 +153,7 @@ struct lr_W_needs {
   bool W_full  = false;  ///< W_full(iω) for the ΔW Dyson: a kernel with the ΔW rung (lr_kernel_spec::sigma_G_dW)
   bool Wc0     = false;  ///< W_c(iν=0) for HSEX: exchange_static_W or precond_hsex
   bool Wloc_gs = false;  ///< ground-state W^loc(iω) of the GW+EDMFT double counting (run_lr_calc only)
+  /// Wloc_gs alone does not build operands: W_full and Wloc_gs require W_tRPQ (checked by build_lr_W_operands)
   bool any() const { return W_tRPQ || W_full || Wc0; }
 };
 

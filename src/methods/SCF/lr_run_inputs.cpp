@@ -36,7 +36,7 @@ namespace {
 /// it. lr_W_operands holds only arrays whose destructors make no MPI call, so destruction after MPI_Finalize is safe.
 std::shared_ptr<lr_W_operands> W_cache;
 
-/// Number of τ (ω) points of the PH-symmetric half axis of a bosonic IAFT grid with `n` points
+/// Length of the PH-symmetric half of an IAFT axis with `n` points
 long half_axis(long n) { return n % 2 == 0 ? n / 2 : n / 2 + 1; }
 
 /**
@@ -44,7 +44,8 @@ long half_axis(long n) { return n % 2 == 0 ? n / 2 : n / 2 + 1; }
  *
  * Called by load_lr_W on every rank under reuse_W. The caller guarantees that the kept operands belong to this call's
  * ground state; this checks only that they hold every operand `needs` asks for and that the shapes and the tiling are
- * those a build of this call would produce.
+ * those a build of this call would produce. The tiling is checked against `comm_size` for dW_tRPQ only; the other
+ * operands are checked by shape, so the cache assumes every reuse_W call runs on the same communicator.
  */
 std::string lr_W_cache_mismatch(lr_W_operands const& ops, lr_W_needs const& needs, imag_axes_ft::IAFT const& ft,
                                 thc_reader_t& thc, long comm_size) {
@@ -56,7 +57,7 @@ std::string lr_W_cache_mismatch(lr_W_operands const& ops, lr_W_needs const& need
   // 2. Each present operand has the shape and tiling of a build of this call
   long nkpts = thc.MF()->nkpts(), Np = thc.Np();
   long nt_half = half_axis(ft.nt_b()), nw_half = half_axis(ft.nw_b());
-  auto [tq_pgrid, tq_bsize] = utils::lr_W_q_local_dist(comm_size, half_axis(ft.nt_f()), Np);
+  auto [tq_pgrid, tq_bsize] = utils::lr_W_tRPQ_dist(comm_size, ft.nt_f(), Np);
   using shape4_t = std::array<long, 4>;
   if (ops.dW_tRPQ && (ops.dW_tRPQ->global_shape() != shape4_t{nt_half, nkpts, Np, Np} || ops.dW_tRPQ->grid() != tq_pgrid))
     return "kept W has another shape";
@@ -260,6 +261,7 @@ void build_lr_W_operands(utils::mpi_context_t<mpi3::communicator>& mpi, thc_read
                          imag_axes_ft::IAFT const& ft, lr_W_needs const& needs, lr_W_inputs& W,
                          utils::TimerManager& init_timer) {
   if (!W.opt_dW) return;  // no W is needed, or W.ops came from the reuse_W cache
+  utils::check((!needs.W_full && !needs.Wloc_gs) || needs.W_tRPQ, "lr_W_needs: W_full and Wloc_gs require W_tRPQ");
   auto& ops = *W.ops;
   auto& dW_wqPQ = *W.opt_dW;
   utils::memlog("build_lr_W_operands: before");
@@ -279,7 +281,7 @@ void build_lr_W_operands(utils::mpi_context_t<mpi3::communicator>& mpi, thc_read
     //    shares: a W_c on a different tiling makes the fused ΔΣ pairing abort). The ω array survives it only when the
     //    ΔW Dyson needs it as W_full; otherwise the FT releases it before allocating the output.
     init_timer.start("LR_INIT_W_FULL");
-    auto [tq_pgrid, tq_bsize] = utils::lr_W_q_local_dist(mpi.comm.size(), half_axis(ft.nt_f()), thc.Np());
+    auto [tq_pgrid, tq_bsize] = utils::lr_W_tRPQ_dist(mpi.comm.size(), ft.nt_f(), thc.Np());
     solvers::scr_coulomb_fourier_t setup_ft(&ft);
     auto dW_tqPQ = setup_ft.w_to_tau(dW_wqPQ, tq_pgrid, tq_bsize, /*reset_input=*/!needs.W_full,
                                      __app_verbosity__ >= 3);

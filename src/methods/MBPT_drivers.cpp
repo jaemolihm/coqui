@@ -1672,6 +1672,8 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
     // W^loc(iω) is built from the raw W_c(iω) on a build and read from the kept operands on a reuse_W hit
     if (W.opt_dW) W.ops->Wloc_gs_wabcd.emplace(embed_eri.downfold_W(thc_l, *W.opt_dW, opt_sB_qIPab->local(), W.ops->eps_inv_head_w));
     auto const& W_wabcd = *W.ops->Wloc_gs_wabcd;
+    utils::check(W_wabcd.shape() == std::array<long, 5>{W_wabcd.shape(0), n, n, n, n},
+                 "run_lr_calc: the kept W^loc (reuse_W) was built for another projector; call release_lr_W_cache()");
     Wloc_gs_tabcd = nda::array<ComplexType, 5>(nt_half, n, n, n, n);
     ft.w_to_tau_PHsym(W_wabcd, Wloc_gs_tabcd);
     apply_permut_symm(Wloc_gs_tabcd, "8-fold", "Wloc");

@@ -470,7 +470,8 @@ void write_efield_results(std::string const& out_file, efield_results const& res
  *   iter_alg.*      as run_lr
  *   reuse_W, recompute_W, screened_interaction_file   as run_lr (load_lr_W, shared with run_lr_calc): W is read
  *                   from the file or recomputed from G(τ) and kept in the W cache only if reuse_W is set; a W kept by
- *                   an earlier run_lr or run_lr_efield call is reused with reuse_W and otherwise left as it is.
+ *                   an earlier run_lr or run_lr_efield call is reused with reuse_W if it holds the operands this call
+ *                   needs, else rebuilt and replaced; without reuse_W it is left as it is.
  * The kernel, hessian, fix_density and preconditioner keys of run_lr are driven here and rejected if given.
  *
  * Requires a full-BZ, npol = 1 mean field with the velocity matrix v0 (pw2coqui add_velocity), and a ground state
