@@ -301,21 +301,14 @@ void lr_driver::lr_setup(
   }
   if (K.has_sigma()) {
     utils::check(W_ops->dW_tRPQ.has_value(), "lr_driver::lr_setup: the kernel has a Σ but lr_W_operands has no dW_tRPQ.");
-    // The fused ΔΣ loop pairs the P/Q tile of W_c with that of ΔW and the G^R cache, all built via lr_W_q_local_dist,
-    // so a W_c on a different tiling makes the pairing abort: the contiguous PQ split disagrees whenever Np % np_P != 0
-    auto [tq_pgrid, tq_bsize] = utils::lr_W_tRPQ_dist(_mpi->comm.size(), _nts, thc.Np());
-    utils::check(W_ops->dW_tRPQ->grid() == tq_pgrid,
-                 "lr_driver::lr_setup: lr_W_operands::dW_tRPQ is not on the LR τ-dist tiling of this communicator.");
-  }
-  if (K.sigma_G_dW) {
-    utils::check(W_ops->dW_full_wqPQ.has_value(),
-                 "lr_driver::lr_setup: the kernel has the ΔW rung but lr_W_operands has no dW_full_wqPQ.");
   }
   if (needs_hsex) {
     utils::check(W_ops->dWc0_qPQ.has_value(), "lr_driver::lr_setup: HSEX needs lr_W_operands::dWc0_qPQ.");
   }
   _W_ops = W_ops;
-  if (K.sigma_G_dW) {
+  if (K.sigma_G_dW) {  // the kernel has the ΔW rung: it needs W_full
+    utils::check(W_ops->dW_full_wqPQ.has_value(),
+                 "lr_driver::lr_setup: the kernel has the ΔW rung but lr_W_operands has no dW_full_wqPQ.");
     // The Q≠Γ Dyson operand W_full(q+Q) is a copy of W_full(q) permuted by q → q+Q
     _lr_scr->build_W_full_qpQ(*_W_ops->dW_full_wqPQ, thc);
   }
@@ -532,9 +525,8 @@ void lr_driver::apply_kernel_gw(
 }
 
 
-std::optional<solvers::lr_hf::hsex_kernel_t> lr_driver::hsex_kernel() {
+solvers::lr_hf::hsex_kernel_t lr_driver::hsex_kernel() {
   using hsex_kernel_t = solvers::lr_hf::hsex_kernel_t;
-  if (!_W_ops || !_W_ops->dWc0_qPQ) return std::nullopt;
   return hsex_kernel_t{&(*_W_ops->dWc0_qPQ), _W_ops->hsex_head_factor};
 }
 
@@ -553,7 +545,7 @@ void lr_driver::apply_kernel(
   // The operator alone takes the static inputs and the IBC correction.
   const lr_kernel_spec& terms = precond ? p.precond_kernel : p.kernel;
   if (terms.has_F()) {
-    auto hsex = (precond ? p.precond_hsex : p.exchange_static_W) ? hsex_kernel() : std::nullopt;
+    auto hsex = (precond ? p.precond_hsex : p.exchange_static_W) ? std::optional(hsex_kernel()) : std::nullopt;
     _Timer.start("LR_HF");
     (precond ? *_lr_hf_pc : *_lr_hf).evaluate(
         sDeltaF_out, sDeltaDm_skij, thc, _dyson.sS_skij().local(),

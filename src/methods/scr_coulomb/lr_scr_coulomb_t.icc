@@ -42,8 +42,7 @@ void lr_scr_coulomb_t::_init_kpq_map(THC_ERI auto& thc) {
   _kpq_map_initialized = true;
 }
 
-// Contract in lr_scr_coulomb_t.hpp. Concrete dArr4D_concrete_t pins setup to the concrete LR instantiation: a future
-// GPU build fails to compile here.
+// Contract in lr_scr_coulomb_t.hpp.
 void lr_scr_coulomb_t::build_W_full_qpQ(
     const dArr4D_concrete_t& dW_full_wqPQ, THC_ERI auto& thc) {
   if (_is_q_gamma) return;  // W_full(q+Q) = W_full(q); no separate operand needed

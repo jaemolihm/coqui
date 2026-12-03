@@ -152,12 +152,12 @@ struct embedding_info {
  * operand is set only if the run needs it (lr_W_needs).
  */
 struct lr_W_operands {
-  using dArr3_t = memory::darray_t<nda::array<ComplexType, 3>, mpi3::communicator>;
-  using dArr4_t = memory::darray_t<nda::array<ComplexType, 4>, mpi3::communicator>;
+  using dArr_3D_t = memory::darray_t<nda::array<ComplexType, 3>, mpi3::communicator>;
+  using dArr_4D_t = memory::darray_t<nda::array<ComplexType, 4>, mpi3::communicator>;
 
-  std::optional<dArr4_t> dW_tRPQ;       ///< W_c(t,R,P,Q), τ-dist (utils::lr_W_q_local_dist)
-  std::optional<dArr4_t> dW_full_wqPQ;  ///< W_c(iω) + Z(q), q-dist (utils::lr_W_tau_local_dist)
-  std::optional<dArr3_t> dWc0_qPQ;      ///< W_c(iν=0)(q,P,Q) on utils::lr_aux_kernel_pgrid, HSEX kernel
+  std::optional<dArr_4D_t> dW_tRPQ;       ///< W_c(t,R,P,Q), τ-dist (utils::lr_W_q_local_dist)
+  std::optional<dArr_4D_t> dW_full_wqPQ;  ///< W_c(iω) + Z(q), q-dist (utils::lr_W_tau_local_dist)
+  std::optional<dArr_3D_t> dWc0_qPQ;      ///< W_c(iν=0)(q,P,Q) on utils::lr_aux_kernel_pgrid, HSEX kernel
   double hsex_head_factor = 1.0;        ///< Re ε⁻¹(iν=0) = 1 + Re eps_inv_head_w(0), the q→0 Madelung scale of dWc0_qPQ
   nda::array<ComplexType, 1> eps_inv_head;    ///< ε⁻¹ - 1 head on τ (lr_gw term-1 correction)
   nda::array<ComplexType, 1> eps_inv_head_w;  ///< the same head on ω (HSEX ν = 0, GW+EDMFT downfold)
@@ -577,9 +577,9 @@ private:
                      opt_const_view_5D_t DeltaH_wskij,
                      thc_reader_t& thc, const lr_params& p);
 
-  /// The HSEX kernel V + W_c(iν=0) lr_hf contracts. Empty unless the operator or
-  /// the preconditioner is HSEX.
-  std::optional<solvers::lr_hf::hsex_kernel_t> hsex_kernel();
+  /// The HSEX kernel V + W_c(iν=0) lr_hf contracts; called only when the operator or the preconditioner is HSEX,
+  /// for which lr_setup has checked that `_W_ops` holds dWc0_qPQ.
+  solvers::lr_hf::hsex_kernel_t hsex_kernel();
 
   simple_dyson& _dyson;
   std::shared_ptr<mpi_context_t> _mpi;

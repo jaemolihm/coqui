@@ -56,18 +56,15 @@ std::string lr_W_cache_mismatch(lr_W_operands const& ops, lr_W_needs const& need
   // 2. Each present operand has the shape and tiling of a build of this call
   long nkpts = thc.MF()->nkpts(), Np = thc.Np();
   long nt_half = (ft.nt_b() + 1) / 2, nw_half = (ft.nw_b() + 1) / 2;  // PH-symmetric halves of the bosonic axes
-  auto [tq_pgrid, tq_bsize] = utils::lr_W_tRPQ_dist(comm_size, ft.nt_f(), Np);
-  using shape4_t = std::array<long, 4>;
-  if (ops.dW_tRPQ && (ops.dW_tRPQ->global_shape() != shape4_t{nt_half, nkpts, Np, Np} || ops.dW_tRPQ->grid() != tq_pgrid))
-    return "kept W has another shape";
-  if (ops.dW_full_wqPQ && ops.dW_full_wqPQ->global_shape() != shape4_t{nw_half, nkpts, Np, Np})
-    return "kept W has another shape";
-  if (ops.dWc0_qPQ && ops.dWc0_qPQ->global_shape() != std::array<long, 3>{nkpts, Np, Np})
-    return "kept W has another shape";
-  if (needs.Wloc_gs &&
-      ops.Wloc_gs_wabcd->shape() != std::array<long, 5>{nw_half, n_imp, n_imp, n_imp, n_imp})
-    return "kept W has another shape";
-  return "";
+  auto [tq_pgrid, tq_bsize] = utils::lr_W_tRPQ_dist(comm_size, ft.nt_f(), Np);  // the τ tiling of dW_tRPQ is set from the fermionic axis, its length from the bosonic one (as in the build)
+  const bool shapes_match =
+      (!ops.dW_tRPQ || (ops.dW_tRPQ->global_shape() == std::array<long, 4>{nt_half, nkpts, Np, Np} &&
+                        ops.dW_tRPQ->grid() == tq_pgrid)) &&
+      (!ops.dW_full_wqPQ || ops.dW_full_wqPQ->global_shape() == std::array<long, 4>{nw_half, nkpts, Np, Np}) &&
+      (!ops.dWc0_qPQ || ops.dWc0_qPQ->global_shape() == std::array<long, 3>{nkpts, Np, Np}) &&
+      (!needs.Wloc_gs ||
+       ops.Wloc_gs_wabcd->shape() == std::array<long, 5>{nw_half, n_imp, n_imp, n_imp, n_imp});
+  return shapes_match ? "" : "kept W has another shape";
 }
 
 } // namespace
@@ -187,7 +184,7 @@ lr_W_inputs load_lr_W(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_
   // Exchange side: needed whenever ΔF carries exchange, independently of W.
   // Absent on pre-stash checkpoints, in which case this falls back to "gygi".
   W.hf_div_treatment = read_hf_div_treatment(mpi, input_file, input_grp);
-  // HSEX needs W too, for the single ν=0 slice its exchange kernel adds to V.
+  const long n_imp = needs.Wloc_gs ? mb_local->proj_boson.value().nImpOrbs() : 0;  // read only for the W^loc shape check
   if (needs.any()) {
     init_timer.start("LR_INIT_LOAD_W");
     if (unperturbed == "mf_dft") {
@@ -207,8 +204,7 @@ lr_W_inputs load_lr_W(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_
     bool reuse_W_done = false;
     if (reuse_W) {
       const bool kept = (W_cache != nullptr);
-      std::string mismatch = kept ? lr_W_cache_mismatch(*W_cache, needs, ft, thc, mpi.comm.size(),
-                                                         needs.Wloc_gs ? mb_local->proj_boson.value().nImpOrbs() : 0) : "";
+      std::string mismatch = kept ? lr_W_cache_mismatch(*W_cache, needs, ft, thc, mpi.comm.size(), n_imp) : "";
       int usable = (kept && mismatch.empty()) ? 1 : 0;
       mpi.comm.all_reduce_in_place_n(&usable, 1, std::plus<>{});
       reuse_W_done = (usable == mpi.comm.size());  // reuse is done only if the kept operands serve this call on all ranks
@@ -219,13 +215,12 @@ lr_W_inputs load_lr_W(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_
         if (!kept) app_log(1, "reuse_W: building W (nothing kept)");
         else if (!mismatch.empty()) app_log(1, "reuse_W: rebuilding W ({})", mismatch);
         else app_log(1, "reuse_W: rebuilding W (kept W is not usable on every rank)");
-        W_cache.reset();
       }
     }
     if (!reuse_W_done) {
       // W is not reused from memory, either recompute or read from file
       W.ops = std::make_shared<lr_W_operands>();
-      W.keep_in_cache = reuse_W;  // true when reuse_W is set and this call builds the operands, build_lr_W_operands keeps them
+      if (reuse_W) W_cache = W.ops;  // replaces any kept set; build_lr_W_operands fills it in place
       if (recompute_W) {
         // Recompute W using Green's functions
         app_log(2, "Recomputing W from checkpoint Green's function ({})...",
@@ -233,14 +228,14 @@ lr_W_inputs load_lr_W(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_
         utils::check(sG_tskij != nullptr, "load_lr_W: recompute_W needs G(tau)");
         auto [dW, eps_inv, eps_inv_w] = recompute_W_and_eps_inv_head(
             mpi, thc, ft, *sG_tskij, W.div_treatment, mb_local);
-        W.opt_dW.emplace(std::move(dW));
+        W.opt_dWc_wqPQ.emplace(std::move(dW));
         W.ops->eps_inv_head = std::move(eps_inv);
         W.ops->eps_inv_head_w = std::move(eps_inv_w);
       } else {
         // Read W from disk
         auto [dW, eps_inv, eps_inv_w, div_str] = lr_load_W_omega(
             mpi, thc, ft, input_file, input_grp, screened_interaction_file);
-        W.opt_dW.emplace(std::move(dW));
+        W.opt_dWc_wqPQ.emplace(std::move(dW));
         W.ops->eps_inv_head = std::move(eps_inv);
         W.ops->eps_inv_head_w = std::move(eps_inv_w);
         // W carries its own stash; a disagreement means the W file and the
@@ -260,48 +255,50 @@ lr_W_inputs load_lr_W(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_
 }
 
 void build_lr_W_operands(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_t& thc,
-                         imag_axes_ft::IAFT const& ft, lr_W_needs const& needs, lr_W_inputs& W,
-                         utils::TimerManager& init_timer) {
-  if (!W.opt_dW) return;  // no W is needed, or W.ops came from the reuse_W cache
+                         imag_axes_ft::IAFT const& ft, lr_W_needs const& needs, lr_W_inputs& W) {
+  if (!W.opt_dWc_wqPQ) return;  // no W is needed, or W.ops came from the reuse_W cache
   auto& ops = *W.ops;
-  auto& dW_wqPQ = *W.opt_dW;
+  auto& dWc_wqPQ = *W.opt_dWc_wqPQ;
+  utils::TimerManager timer;
+  for (auto& v : {"W_TAU", "W_TRPQ", "WC0"}) timer.add(v);
   utils::memlog("build_lr_W_operands: before");
 
   // 1. W_c(iν=0) for HSEX, taken from the correlation-only W_c (before Z is added in place below)
   if (needs.Wc0) {
-    init_timer.start("LR_INIT_WC0");
-    ops.dWc0_qPQ.emplace(lr_precompute_Wc_static(dW_wqPQ));
+    timer.start("WC0");
+    ops.dWc0_qPQ.emplace(lr_precompute_Wc_static(dWc_wqPQ));
     // eps_inv_head_w holds ε⁻¹ - 1, q→0 extrapolated, on the PH-symmetric ω half-axis whose index 0 is ν = 0.
     ops.hsex_head_factor = 1.0 + ops.eps_inv_head_w(0).real();
     app_log(1, "  HSEX ε⁻¹(iν=0) = {:.6f}", ops.hsex_head_factor);
-    init_timer.stop("LR_INIT_WC0");
+    timer.stop("WC0");
   }
 
   if (needs.W_tRPQ) {
     // 2. One ω→τ, landing directly on the LR τ tiling (the canonical q-local (t,q,P,Q) tiling every τ-side operand
     //    shares: a W_c on a different tiling makes the fused ΔΣ pairing abort). The ω array survives it only when the
     //    ΔW Dyson needs it as W_full; otherwise the FT releases it before allocating the output.
-    init_timer.start("LR_INIT_W_FULL");
+    timer.start("W_TAU");
     auto [tq_pgrid, tq_bsize] = utils::lr_W_tRPQ_dist(mpi.comm.size(), ft.nt_f(), thc.Np());
     solvers::scr_coulomb_fourier_t setup_ft(&ft);
-    auto dW_tqPQ = setup_ft.w_to_tau(dW_wqPQ, tq_pgrid, tq_bsize, /*reset_input=*/!needs.W_full,
+    auto dW_tqPQ = setup_ft.w_to_tau(dWc_wqPQ, tq_pgrid, tq_bsize, /*reset_input=*/!needs.W_full,
                                      __app_verbosity__ >= 3);
     // 3. W_full(iω) = W_c(iω) + Z(q) in place, only after the τ copy and the ν = 0 slice have been taken
     if (needs.W_full) {
-      lr_precompute_W_full(dW_wqPQ, thc);
-      ops.dW_full_wqPQ.emplace(std::move(dW_wqPQ));
+      lr_precompute_W_full(dWc_wqPQ, thc);
+      ops.dW_full_wqPQ.emplace(std::move(dWc_wqPQ));
     }
-    init_timer.stop("LR_INIT_W_FULL");
+    timer.stop("W_TAU");
 
     // 4. q→R in place on the τ copy: W_c(t,R,P,Q)
-    init_timer.start("LR_INIT_W_TRPQ");
+    timer.start("W_TRPQ");
     ops.dW_tRPQ.emplace(lr_precompute_W_tRPQ(dW_tqPQ, thc));
-    init_timer.stop("LR_INIT_W_TRPQ");
+    timer.stop("W_TRPQ");
   }
 
   // 5. The raw W_c(iω) is consumed: moved into W_full, released by the ω→τ transform, or only a source of the ν = 0 slice
-  W.opt_dW.reset();
-  if (W.keep_in_cache) W_cache = W.ops;
+  W.opt_dWc_wqPQ.reset();
+  app_log(2, "  build_lr_W_operands: ω→τ (+ W_full(iω)) {:.3f} sec, W_tRPQ {:.3f} sec, W_c(iν=0) {:.3f} sec",
+          timer.elapsed("W_TAU"), timer.elapsed("W_TRPQ"), timer.elapsed("WC0"));
   utils::memlog("build_lr_W_operands: after");
 }
 

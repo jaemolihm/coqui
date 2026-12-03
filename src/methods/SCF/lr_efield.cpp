@@ -529,8 +529,7 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
   const bool has_sigma = kernel_a.has_sigma();
 
   utils::TimerManager init_timer;
-  for (auto& timer : {"LR_INIT_DYSON", "LR_INIT_READ_SCF", "LR_INIT_UPDATE_G", "LR_INIT_LOAD_W",
-                      "LR_INIT_W_FULL", "LR_INIT_W_TRPQ", "LR_INIT_WC0"}) init_timer.add(timer);
+  for (auto& timer : {"LR_INIT_DYSON", "LR_INIT_READ_SCF", "LR_INIT_UPDATE_G", "LR_INIT_LOAD_W"}) init_timer.add(timer);
   imag_axes_ft::IAFT ft(imag_axes_ft::read_iaft(input_file, false));
   const long nw = ft.nw_f(), nt = ft.nt_f(), ns = mf->nspin(), nk = mf->nkpts_ibz(), nb = mf->nbnd();
   const double volume = mf->volume();
@@ -573,9 +572,7 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
                "run_lr_efield_calc: a '*_metal' div_treatment ('{}') is not supported, ε∞ needs the gapped "
                "treatment (note sec:largeDN).", W.div_treatment);
   state.opt_sG_tskij.reset();
-  build_lr_W_operands(*mpi, thc, ft, W_needs, W, init_timer);
-  app_log(2, "run_lr_efield_calc: W operands: W_full(iω) {:.3f} sec, W_tRPQ {:.3f} sec, W_c(iν=0) (HSEX) {:.3f} sec",
-          init_timer.elapsed("LR_INIT_W_FULL"), init_timer.elapsed("LR_INIT_W_TRPQ"), init_timer.elapsed("LR_INIT_WC0"));
+  build_lr_W_operands(*mpi, thc, ft, W_needs, W);
 
   // 3. v0_α into a node-shared (ns, nk, 3, nb, nb) array, read once per node
   auto sv0_skxij = math::shm::make_shared_array<nda::array_view<ComplexType, 5>>(*mpi, {ns, nk, n_dirs, nb, nb});

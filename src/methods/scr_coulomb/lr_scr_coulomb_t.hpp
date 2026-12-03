@@ -74,7 +74,8 @@ namespace solvers {
      * reuses W_full(q) for both operands). Called once per solver, on the caller's W_full(iω)
      * (lr_precompute_W_full), by lr_driver::lr_setup and by lr_gw_W_calc; solve_lr_dyson_W reads the result.
      * Concrete (not templated on the array type) so it can touch the concrete member
-     * cache directly.
+     * cache directly; this pins the setup to the concrete LR instantiation, so a future GPU build fails to
+     * compile at the definition.
      *
      * @param dW_full_wqPQ - [IN] W_full(iω) on the q-dist distribution (utils::lr_W_tau_local_dist), not consumed
      * @param thc          - [IN] THC-ERI handler

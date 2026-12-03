@@ -1177,11 +1177,14 @@ std::optional<double> read_fixed_mu(mpi_context_t& mpi,
  *                          (hessian only, no extra kernel evaluation) or "symmetric"
  *                          (plain + the stationary functional)
  *   fix_density            compute Δμ to enforce ΔN = 0 (default false)
- *   reuse_W                take the W operands (W_c(t,R), plus W_full(iω), W_c(iν=0) and the GW+EDMFT
- *                          W^loc(iω) when the run needs them) and the ε⁻¹ heads from the process-wide cache if a kept set holds
- *                          what this call needs, otherwise build them from the source and keep them
- *                          (default false; release_lr_W_cache() drops them). The caller guarantees that
- *                          the kept W belongs to this call's ground state, THC and projector
+ *   reuse_W                take the W operands (W_c(t,R), plus W_full(iω),
+ *                          W_c(iν=0) and the GW+EDMFT W^loc(iω) when the run
+ *                          needs them) and the ε⁻¹ heads from the process-wide
+ *                          cache if a kept set holds what this call needs,
+ *                          otherwise build them from the source and keep them
+ *                          (default false; release_lr_W_cache() drops them).
+ *                          The caller guarantees that the kept W belongs to
+ *                          this call's ground state, THC and projector
  *   translate_home_cell    translate the local projector to the home cell (default false;
  *                          read only when the local projection is requested)
  *   iter_alg.{alg, mixing, max_subsp_size, diis_warmup}
@@ -1472,7 +1475,7 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   utils::TimerManager lr_init_timer;
   for (auto& v : {"LR_INIT", "LR_INIT_DYSON", "LR_INIT_READ_SCF",
                   "LR_INIT_UPDATE_G", "LR_INIT_LOAD_W", "LR_INIT_GS_LOCAL",
-                  "LR_INIT_W_FULL", "LR_INIT_W_TRPQ", "LR_INIT_WC0", "LR_DUMP"}) {
+                  "LR_DUMP"}) {
     lr_init_timer.add(v);
   }
   lr_init_timer.start("LR_INIT");
@@ -1644,7 +1647,7 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
     opt_embedding->B_qIPab.rebind(opt_sB_qIPab->local());
   }
 
-  // Load W and eps_inv_head if GW self-energy is requested (or HSEX needs its ν = 0 slice)
+  // The W operands this run reads, from the kernel, the HSEX exchange or preconditioner, and GW+EDMFT
   const lr_W_needs W_needs{.W_tRPQ = include_gw_sigma, .W_full = total_kernel.sigma_G_dW,
                            .Wc0 = exchange_static_W || precond_hsex, .Wloc_gs = gw_edmft};
   auto W = load_lr_W(*mpi, eri.corr_eri->get(), ft, input_file, input_grp, pt,
@@ -1669,11 +1672,11 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
     Gloc_gs_tsIab = proj_boson.proj_fermi().downfold_loc<true>(sG_tskij, "Gloc");
 
     embed_eri_t embed_eri(*mf, div_treatment, hf_div_treatment, "default");
-    // W^loc(iω) is built from the raw W_c(iω) on a build and read from the kept operands on a reuse_W hit
-    if (W.opt_dW) W.ops->Wloc_gs_wabcd.emplace(embed_eri.downfold_W(thc_l, *W.opt_dW, opt_sB_qIPab->local(), W.ops->eps_inv_head_w));
-    auto const& W_wabcd = *W.ops->Wloc_gs_wabcd;
+    if (!W.ops->Wloc_gs_wabcd) {  // not in the reuse_W cache: downfold the raw W_c(iω)
+      W.ops->Wloc_gs_wabcd.emplace(embed_eri.downfold_W(thc_l, *W.opt_dWc_wqPQ, opt_sB_qIPab->local(), W.ops->eps_inv_head_w));
+    }
     Wloc_gs_tabcd = nda::array<ComplexType, 5>(nt_half, n, n, n, n);
-    ft.w_to_tau_PHsym(W_wabcd, Wloc_gs_tabcd);
+    ft.w_to_tau_PHsym(*W.ops->Wloc_gs_wabcd, Wloc_gs_tabcd);
     apply_permut_symm(Wloc_gs_tabcd, "8-fold", "Wloc");
     Vloc_gs_abcd = embed_eri.downfold_V(thc_l, opt_sB_qIPab->local());
     apply_permut_symm(Vloc_gs_abcd, "8-fold", "Vloc");
@@ -1711,7 +1714,7 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   // The ground-state G(τ) is read only by the W recompute and the GW+EDMFT G^loc above; release it before the W
   // operands are built, so it is not held through the W transforms
   opt_sG_tskij.reset();
-  build_lr_W_operands(*mpi, eri.corr_eri->get(), ft, W_needs, W, lr_init_timer);
+  build_lr_W_operands(*mpi, eri.corr_eri->get(), ft, W_needs, W);
 
   // Bcast presence flag for optional inputs so non-root ranks know whether
   // to participate in make_shared_from_root_input.
@@ -1755,14 +1758,8 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
           lr_init_timer.elapsed("LR_INIT_READ_SCF"), lr_init_timer.number_of_calls("LR_INIT_READ_SCF"));
   app_log(2, "      - update_G (G unpert.):   {0:8.3f} sec  {1:4d} calls",
           lr_init_timer.elapsed("LR_INIT_UPDATE_G"), lr_init_timer.number_of_calls("LR_INIT_UPDATE_G"));
-  app_log(2, "      - load W + eps_inv_head:  {0:8.3f} sec  {1:4d} calls",
+  app_log(2, "      - load W + eps_inv_head:  {0:8.3f} sec  {1:4d} calls\n",
           lr_init_timer.elapsed("LR_INIT_LOAD_W"), lr_init_timer.number_of_calls("LR_INIT_LOAD_W"));
-  app_log(2, "      - W_full(iω):             {0:8.3f} sec  {1:4d} calls",
-          lr_init_timer.elapsed("LR_INIT_W_FULL"), lr_init_timer.number_of_calls("LR_INIT_W_FULL"));
-  app_log(2, "      - W_tRPQ:                 {0:8.3f} sec  {1:4d} calls",
-          lr_init_timer.elapsed("LR_INIT_W_TRPQ"), lr_init_timer.number_of_calls("LR_INIT_W_TRPQ"));
-  app_log(2, "      - W_c(iν=0) (HSEX):       {0:8.3f} sec  {1:4d} calls\n",
-          lr_init_timer.elapsed("LR_INIT_WC0"), lr_init_timer.number_of_calls("LR_INIT_WC0"));
 
   utils::memlog("run_lr_calc: before driver.lr_setup");
 

@@ -220,8 +220,8 @@ void lr_precompute_W_full(memory::darray_t<Array_4D_t, communicator_t>& dW_c_wqP
   auto [nw_half, nqpts, NP, NQ] = dW_c_wqPQ.global_shape();
 
   // 1. Local block of each (w, q) slice. PQ may be split across the wq_intra subgroup, so use the sub-block thc.Z
-  auto [nw_loc, nq_loc, NP_loc, NQ_loc] = dW_c_wqPQ.local_shape();
-  auto [w_origin, q_origin, P_origin, Q_origin] = dW_c_wqPQ.origin();
+  const long nw_loc = dW_c_wqPQ.local_shape()[0], nq_loc = dW_c_wqPQ.local_shape()[1];
+  const long q_origin = dW_c_wqPQ.origin()[1];
   auto P_rng = dW_c_wqPQ.local_range(2);
   auto Q_rng = dW_c_wqPQ.local_range(3);
 
