@@ -1666,7 +1666,7 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
     auto& thc_l = eri.corr_eri->get();
     auto const& proj_boson = opt_mb_local->proj_boson.value();
     const long n = proj_boson.nImpOrbs();
-    const long nt_half = (ft.nt_b() % 2 == 0) ? ft.nt_b() / 2 : ft.nt_b() / 2 + 1;
+    const long nt_half = (ft.nt_b() + 1) / 2;
     app_log(2, "Ground-state local factors G^loc, W^loc, V^loc of the double counting...");
 
     Gloc_gs_tsIab = proj_boson.proj_fermi().downfold_loc<true>(sG_tskij, "Gloc");
@@ -1699,7 +1699,7 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
       }
       if (auto it = resp.find("Pi"); it != resp.end()) {
         auto const& Pi_w = it->second;
-        const long nw_half = (ft.nw_b() % 2 == 0) ? ft.nw_b() / 2 : ft.nw_b() / 2 + 1;
+        const long nw_half = (ft.nw_b() + 1) / 2;
         utils::check(Pi_w.shape() == std::array<long, 5>{nw_half, n, n, n, n},
                      "run_lr_calc: lr_impurity_response['Pi'] must have shape (nw_half, n, n, n, n) = ({}, {}, {}, {}, {}), "
                      "got ({}, {}, {}, {}, {}).", nw_half, n, n, n, n, Pi_w.shape(0), Pi_w.shape(1), Pi_w.shape(2),

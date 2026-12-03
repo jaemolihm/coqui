@@ -56,7 +56,8 @@ std::string lr_W_cache_mismatch(lr_W_operands const& ops, lr_W_needs const& need
   // 2. Each present operand has the shape and tiling of a build of this call
   long nkpts = thc.MF()->nkpts(), Np = thc.Np();
   long nt_half = (ft.nt_b() + 1) / 2, nw_half = (ft.nw_b() + 1) / 2;  // PH-symmetric halves of the bosonic axes
-  auto [tq_pgrid, tq_bsize] = utils::lr_W_tRPQ_dist(comm_size, ft.nt_f(), Np);  // the τ tiling of dW_tRPQ is set from the fermionic axis, its length from the bosonic one (as in the build)
+  // τ tiling of dW_tRPQ from the fermionic axis, τ length from the bosonic one, as in the build
+  auto [tq_pgrid, tq_bsize] = utils::lr_W_tRPQ_dist(comm_size, ft.nt_f(), Np);
   const bool shapes_match =
       (!ops.dW_tRPQ || (ops.dW_tRPQ->global_shape() == std::array<long, 4>{nt_half, nkpts, Np, Np} &&
                         ops.dW_tRPQ->grid() == tq_pgrid)) &&
@@ -220,7 +221,7 @@ lr_W_inputs load_lr_W(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_
     if (!reuse_W_done) {
       // W is not reused from memory, either recompute or read from file
       W.ops = std::make_shared<lr_W_operands>();
-      if (reuse_W) W_cache = W.ops;  // replaces any kept set; build_lr_W_operands fills it in place
+      if (reuse_W) W_cache = W.ops;  // replaces any kept set; filled in place by build_lr_W_operands (W^loc by run_lr_calc)
       if (recompute_W) {
         // Recompute W using Green's functions
         app_log(2, "Recomputing W from checkpoint Green's function ({})...",

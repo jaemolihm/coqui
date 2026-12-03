@@ -412,8 +412,6 @@ auto recompute_W_and_eps_inv_head(
                          std::move(eps_inv_head_q0_w));
 }
 
-using lr_W_t = lr_W_operands::dArr_4D_t;
-
 /// Drop the W operands kept by a reuse_W call of load_lr_W (run_lr_calc or run_lr_efield_calc). No-op if none
 /// is kept. Called by Python `release_lr_W_cache` (declared in MBPT_drivers.h as well).
 void release_lr_W_cache();
@@ -474,8 +472,9 @@ struct lr_W_inputs {
   /// under reuse_W, so the caller may drop it without freeing the cache's.
   /// On a reuse_W hit this is the cache's set and is only read.
   std::shared_ptr<lr_W_operands> ops;
-  /// The raw W_c(iω) that load_lr_W read or recomputed and build_lr_W_operands consumes; empty when `ops` came from the cache.
-  std::optional<lr_W_t> opt_dWc_wqPQ;
+  /// The raw W_c(iω) that load_lr_W read or recomputed and build_lr_W_operands consumes; empty when `ops` came from
+  /// the cache.
+  std::optional<lr_W_operands::dArr_4D_t> opt_dWc_wqPQ;
   std::string div_treatment = "gygi";
   std::string hf_div_treatment;
 };
@@ -489,8 +488,9 @@ struct lr_W_inputs {
  * `sG_tskij` (only read when W is recomputed, else may be nullptr; RPA, or GW+EDMFT when `mb_local` is non-null), or the
  * operands kept by an earlier reuse_W call are taken from the process-wide cache (released by release_lr_W_cache). A
  * kept set is used only if it holds every operand of `needs` with this call's shapes; else it is dropped and
- * rebuilt from the source, and the call keeps the new set (under reuse_W `W.ops` is that set, filled by build_lr_W_operands). On a build, `W.opt_dWc_wqPQ` holds W_c(iω) on the q-dist distribution
- * (utils::lr_W_tau_local_dist) and `W.ops` the heads; build_lr_W_operands turns them into the operands. `needs.any()` is
+ * rebuilt from the source, and the call keeps the new set (under reuse_W `W.ops` is that set, filled by
+ * build_lr_W_operands, and W^loc by run_lr_calc). On a build, `W.opt_dWc_wqPQ` holds W_c(iω) on the q-dist
+ * distribution (utils::lr_W_tau_local_dist) and `W.ops` the heads; build_lr_W_operands turns them into the operands. `needs.any()` is
  * false when the kernel carries neither a Σ nor the HSEX exchange; then only the divergence treatment of the
  * exchange side is read. `init_timer` carries LR_INIT_LOAD_W.
  */
@@ -501,7 +501,8 @@ lr_W_inputs load_lr_W(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_
                       sArray_t<Array_view_5D_t>* sG_tskij, MBState* mb_local, utils::TimerManager& init_timer);
 
 /**
- * Builds the W operands of `needs` from the raw W_c(iω) of load_lr_W, in place in `W.ops`. No-op when `W.opt_dWc_wqPQ` is empty (no W needed, or the operands came from the cache).
+ * Builds the W operands of `needs` from the raw W_c(iω) of load_lr_W, in place in `W.ops` (all but W^loc, which
+ * run_lr_calc fills). No-op when `W.opt_dWc_wqPQ` is empty (no W needed, or the operands came from the cache).
  *
  * Called by run_lr_calc and run_lr_efield_calc once per run, before any lr_driver::lr_setup, which then only reads
  * `W.ops`. It exists so that the Q-independent W work (ω → τ, Z(q), q → R, the HSEX slice) is done once and shared by
