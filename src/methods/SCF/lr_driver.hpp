@@ -145,20 +145,6 @@ struct embedding_info {
 };
 
 /**
- * Which processed screened-interaction operands (lr_W_operands) an LR run reads; derived by the caller from the
- * kernel and the preconditioner, and passed to load_lr_W and build_lr_W_operands.
- */
-struct lr_W_needs {
-  bool W_tRPQ  = false;  ///< W_c(t,R,P,Q) for ΔΣ: a kernel with a Σ (lr_kernel_spec::has_sigma)
-  bool W_full  = false;  ///< W_full(iω) for the ΔW Dyson: a kernel with the ΔW rung (lr_kernel_spec::sigma_G_dW)
-  bool Wc0     = false;  ///< W_c(iν=0) for HSEX: exchange_static_W or precond_hsex
-  /// ground-state W^loc(iω) of the GW+EDMFT double counting (run_lr_calc only; requires W_tRPQ, which run_lr_calc
-  /// guarantees by requiring include_gw_sigma for GW+EDMFT)
-  bool Wloc_gs = false;
-  bool any() const { return W_tRPQ || W_full || Wc0; }
-};
-
-/**
  * The screened-interaction operands of an LR run, built from the raw W_c(iω) by build_lr_W_operands. They are
  * constant over perturbations, iterations and (efield) phases.
  *
@@ -172,7 +158,7 @@ struct lr_W_operands {
   std::optional<dArr4_t> dW_tRPQ;       ///< W_c(t,R,P,Q), τ-dist (utils::lr_W_q_local_dist)
   std::optional<dArr4_t> dW_full_wqPQ;  ///< W_c(iω) + Z(q), q-dist (utils::lr_W_tau_local_dist)
   std::optional<dArr3_t> dWc0_qPQ;      ///< W_c(iν=0)(q,P,Q) on utils::lr_aux_kernel_pgrid, HSEX kernel
-  double hsex_head_factor = 1.0;        ///< 1 + Re ε⁻¹_w(0), the q→0 Madelung scale of dWc0_qPQ
+  double hsex_head_factor = 1.0;        ///< Re ε⁻¹(iν=0) = 1 + Re eps_inv_head_w(0), the q→0 Madelung scale of dWc0_qPQ
   nda::array<ComplexType, 1> eps_inv_head;    ///< ε⁻¹ - 1 head on τ (lr_gw term-1 correction)
   nda::array<ComplexType, 1> eps_inv_head_w;  ///< the same head on ω (HSEX ν = 0, GW+EDMFT downfold)
   /// Ground-state W^loc(iω) of the GW+EDMFT double counting (embed_eri_t::downfold_W of the raw W_c(iω)); it needs

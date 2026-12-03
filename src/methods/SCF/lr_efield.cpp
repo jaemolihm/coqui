@@ -597,8 +597,7 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
   // stay valid while p is used.
   // W.ops must outlive the lr_driver that p is given to.
   // exclude_hartree_head stays false: at Q = 0 the THC Coulomb has no G = 0 term, so V is already V̄ (lr_hf::build_Uq_PQ).
-  auto make_params = [&](lr_kernel_spec const& kernel, lr_W_inputs const& W,
-                         opt_const_view_5D_t DeltaH_wskij_source) {
+  auto make_params = [&](lr_kernel_spec const& kernel, opt_const_view_5D_t DeltaH_wskij_source) {
     lr_params p;
     fill_lr_kernel_params(p, kernel, W, iter_params, max_iter, tol, /*fix_density=*/false, /*save_DeltaG=*/false);
     if (DeltaH_wskij_source) p.DeltaH_wskij.emplace(*DeltaH_wskij_source);
@@ -615,7 +614,7 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
   // 4. Phase A1: G' and B = S + ΔF + ΔΣ(iω), from the response to ΔH0 = S
   {
     lr_driver driver(gs_dyson, q_vec);
-    auto p = make_params(kernel_a, W, /*DeltaH_wskij_source=*/std::nullopt);
+    auto p = make_params(kernel_a, /*DeltaH_wskij_source=*/std::nullopt);
     driver.lr_setup(sG_wskij, thc, W.ops.get(), p);
     // 4.1 ΔH0 = S solve, ΔF and ΔΣ(τ) of its final Dyson pass
     res.niter(0) = std::get<0>(driver.lr_solve_one(sDeltaG_tskij, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma,
@@ -635,7 +634,7 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
   // 5. Phase X: v_α (ΔH0 = v0_α) and Σ'' (source 2 B G B) with K^X, then terms 2 and 3
   {
     lr_driver driver(gs_dyson, q_vec);
-    auto p = make_params(kernel_x, W, /*DeltaH_wskij_source=*/std::nullopt);
+    auto p = make_params(kernel_x, /*DeltaH_wskij_source=*/std::nullopt);
     driver.lr_setup(sG_wskij, thc, W.ops.get(), p);
     decltype(nda::range::all) all;
     // 5.1 v_α = ΔH0 + ΔF + ΔΣ(iω) of the solve with ΔH0 = v0_α and no dynamic source
@@ -675,7 +674,7 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
     lr_driver driver(gs_dyson, q_vec);
     // The source of mode a is V^E_a, a view of the node-shared stack; mode 0's for lr_driver::lr_setup, which reads only its presence
     decltype(nda::range::all) all;
-    auto p = make_params(kernel_a, W, sVE_xwskij.local()(0, all, all, all, all, all));
+    auto p = make_params(kernel_a, sVE_xwskij.local()(0, all, all, all, all, all));
     p.hessian_nmodes = n_dirs;
     p.hessian_stationary = true;
     driver.lr_setup(sG_wskij, thc, W.ops.get(), p);

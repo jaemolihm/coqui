@@ -1177,11 +1177,11 @@ std::optional<double> read_fixed_mu(mpi_context_t& mpi,
  *                          (hessian only, no extra kernel evaluation) or "symmetric"
  *                          (plain + the stationary functional)
  *   fix_density            compute Δμ to enforce ΔN = 0 (default false)
- *   reuse_W                take the W operands (W_c(t,R), plus W_full(iω) and W_c(iν=0) when the kernel
- *                          needs them) and the ε⁻¹ heads from the process-wide cache if a kept set holds
+ *   reuse_W                take the W operands (W_c(t,R), plus W_full(iω), W_c(iν=0) and the GW+EDMFT
+ *                          W^loc(iω) when the run needs them) and the ε⁻¹ heads from the process-wide cache if a kept set holds
  *                          what this call needs, otherwise build them from the source and keep them
  *                          (default false; release_lr_W_cache() drops them). The caller guarantees that
- *                          the kept W belongs to this call's ground state and THC
+ *                          the kept W belongs to this call's ground state, THC and projector
  *   translate_home_cell    translate the local projector to the home cell (default false;
  *                          read only when the local projection is requested)
  *   iter_alg.{alg, mixing, max_subsp_size, diis_warmup}

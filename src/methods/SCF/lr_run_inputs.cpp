@@ -41,8 +41,8 @@ std::shared_ptr<lr_W_operands> W_cache;
  *
  * Called by load_lr_W on every rank under reuse_W. The caller guarantees that the kept operands belong to this call's
  * ground state; this checks only that they hold every operand `needs` asks for and that the shapes and the tiling are
- * those a build of this call would produce (W^loc: the impurity size `n_imp` of this call's projector, 0 without
- * GW+EDMFT). The tiling is checked against `comm_size` for dW_tRPQ only; the other operands are checked by shape. The
+ * those a build of this call would produce (W^loc: the impurity size `n_imp` of this call's projector, read when
+ * `needs.Wloc_gs`). The tiling is checked against `comm_size` for dW_tRPQ only; the other operands are checked by shape. The
  * kept distributed arrays point to the communicator of the call that built them, so every reuse_W call must run on
  * that same communicator object, which must stay alive.
  */
@@ -64,7 +64,7 @@ std::string lr_W_cache_mismatch(lr_W_operands const& ops, lr_W_needs const& need
     return "kept W has another shape";
   if (ops.dWc0_qPQ && ops.dWc0_qPQ->global_shape() != std::array<long, 3>{nkpts, Np, Np})
     return "kept W has another shape";
-  if (ops.Wloc_gs_wabcd && n_imp > 0 &&
+  if (needs.Wloc_gs &&
       ops.Wloc_gs_wabcd->shape() != std::array<long, 5>{nw_half, n_imp, n_imp, n_imp, n_imp})
     return "kept W has another shape";
   return "";
@@ -208,7 +208,7 @@ lr_W_inputs load_lr_W(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_
     if (reuse_W) {
       const bool kept = (W_cache != nullptr);
       std::string mismatch = kept ? lr_W_cache_mismatch(*W_cache, needs, ft, thc, mpi.comm.size(),
-                                                         mb_local ? mb_local->proj_boson->nImpOrbs() : 0) : "";
+                                                         needs.Wloc_gs ? mb_local->proj_boson.value().nImpOrbs() : 0) : "";
       int usable = (kept && mismatch.empty()) ? 1 : 0;
       mpi.comm.all_reduce_in_place_n(&usable, 1, std::plus<>{});
       reuse_W_done = (usable == mpi.comm.size());  // reuse is done only if the kept operands serve this call on all ranks

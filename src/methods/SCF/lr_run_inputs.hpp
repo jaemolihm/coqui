@@ -453,6 +453,20 @@ lr_unperturbed_state load_lr_unperturbed_state(utils::mpi_context_t<mpi3::commun
                                                utils::TimerManager& init_timer);
 
 /**
+ * Which processed screened-interaction operands (lr_W_operands) an LR run reads; derived by the caller from the
+ * kernel and the preconditioner, and passed to load_lr_W and build_lr_W_operands.
+ */
+struct lr_W_needs {
+  bool W_tRPQ  = false;  ///< W_c(t,R,P,Q) for ΔΣ: a kernel with a Σ (lr_kernel_spec::has_sigma)
+  bool W_full  = false;  ///< W_full(iω) for the ΔW Dyson: a kernel with the ΔW rung (lr_kernel_spec::sigma_G_dW)
+  bool Wc0     = false;  ///< W_c(iν=0) for HSEX: exchange_static_W or precond_hsex
+  /// ground-state W^loc(iω) of the GW+EDMFT double counting (run_lr_calc only; requires W_tRPQ, which run_lr_calc
+  /// guarantees by requiring include_gw_sigma for GW+EDMFT)
+  bool Wloc_gs = false;
+  bool any() const { return W_tRPQ || W_full || Wc0; }
+};
+
+/**
  * The screened interaction an LR run reads and the divergence treatments; built by load_lr_W, completed by
  * build_lr_W_operands.
  */
