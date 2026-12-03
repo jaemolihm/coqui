@@ -71,8 +71,8 @@ namespace solvers {
      * Build the Q≠Γ Dyson (q+Q) operand W_full(q+Q) into _dW_full_qpQ_wqPQ:
      *   dW_full_qpQ[iw, iq, P, Q] = dW_full_wqPQ[iw, kpq_map(iq), P, Q]
      * via an Alltoallv within the q-pool subgroup. No-op for Q=Γ (the Dyson then
-     * reuses W_full(q) for both operands). Called once by lr_driver::lr_setup on the
-     * caller's W_full(iω) (lr_precompute_W_full); solve_lr_dyson_W reads the result.
+     * reuses W_full(q) for both operands). Called once per solver, on the caller's W_full(iω)
+     * (lr_precompute_W_full), by lr_driver::lr_setup and by lr_gw_W_calc; solve_lr_dyson_W reads the result.
      * Concrete (not templated on the array type) so it can touch the concrete member
      * cache directly.
      *

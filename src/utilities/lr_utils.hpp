@@ -154,10 +154,10 @@ inline auto lr_W_q_local_dist(long nproc, long nt, long NP)
 
 /// lr_W_q_local_dist of the PH-symmetric half of a fermionic τ axis with `nt_f` points: the tiling of W_c(t,R,P,Q)
 /// (lr_W_operands::dW_tRPQ). The build and both checks of it (lr_W_cache_mismatch, lr_driver::lr_setup) use this one.
-inline auto lr_W_tRPQ_dist(long comm_size, long nt_f, long NP)
+inline auto lr_W_tRPQ_dist(long nproc, long nt_f, long NP)
 {
   long nt_half = (nt_f % 2 == 0) ? nt_f / 2 : nt_f / 2 + 1;
-  return lr_W_q_local_dist(comm_size, nt_half, NP);
+  return lr_W_q_local_dist(nproc, nt_half, NP);
 }
 
 /**

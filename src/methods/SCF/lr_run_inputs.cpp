@@ -36,19 +36,18 @@ namespace {
 /// it. lr_W_operands holds only arrays whose destructors make no MPI call, so destruction after MPI_Finalize is safe.
 std::shared_ptr<lr_W_operands> W_cache;
 
-/// Length of the PH-symmetric half of an IAFT axis with `n` points
-long half_axis(long n) { return n % 2 == 0 ? n / 2 : n / 2 + 1; }
-
 /**
  * Why the kept W operands cannot serve this call, in words for the log ("" if they can).
  *
  * Called by load_lr_W on every rank under reuse_W. The caller guarantees that the kept operands belong to this call's
  * ground state; this checks only that they hold every operand `needs` asks for and that the shapes and the tiling are
- * those a build of this call would produce. The tiling is checked against `comm_size` for dW_tRPQ only; the other
- * operands are checked by shape, so the cache assumes every reuse_W call runs on the same communicator.
+ * those a build of this call would produce (W^loc: the impurity size `n_imp` of this call's projector, 0 without
+ * GW+EDMFT). The tiling is checked against `comm_size` for dW_tRPQ only; the other operands are checked by shape. The
+ * kept distributed arrays point to the communicator of the call that built them, so every reuse_W call must run on
+ * that same communicator object, which must stay alive.
  */
 std::string lr_W_cache_mismatch(lr_W_operands const& ops, lr_W_needs const& needs, imag_axes_ft::IAFT const& ft,
-                                thc_reader_t& thc, long comm_size) {
+                                thc_reader_t& thc, long comm_size, long n_imp) {
   // 1. Every needed operand is present
   if (needs.W_tRPQ && !ops.dW_tRPQ) return "kept W lacks W_tRPQ";
   if (needs.W_full && !ops.dW_full_wqPQ) return "kept W lacks W_full";
@@ -56,7 +55,7 @@ std::string lr_W_cache_mismatch(lr_W_operands const& ops, lr_W_needs const& need
   if (needs.Wloc_gs && !ops.Wloc_gs_wabcd) return "kept W lacks W^loc";
   // 2. Each present operand has the shape and tiling of a build of this call
   long nkpts = thc.MF()->nkpts(), Np = thc.Np();
-  long nt_half = half_axis(ft.nt_b()), nw_half = half_axis(ft.nw_b());
+  long nt_half = (ft.nt_b() + 1) / 2, nw_half = (ft.nw_b() + 1) / 2;  // PH-symmetric halves of the bosonic axes
   auto [tq_pgrid, tq_bsize] = utils::lr_W_tRPQ_dist(comm_size, ft.nt_f(), Np);
   using shape4_t = std::array<long, 4>;
   if (ops.dW_tRPQ && (ops.dW_tRPQ->global_shape() != shape4_t{nt_half, nkpts, Np, Np} || ops.dW_tRPQ->grid() != tq_pgrid))
@@ -65,7 +64,9 @@ std::string lr_W_cache_mismatch(lr_W_operands const& ops, lr_W_needs const& need
     return "kept W has another shape";
   if (ops.dWc0_qPQ && ops.dWc0_qPQ->global_shape() != std::array<long, 3>{nkpts, Np, Np})
     return "kept W has another shape";
-  if (ops.Wloc_gs_wabcd && ops.Wloc_gs_wabcd->shape(0) != nw_half) return "kept W has another shape";
+  if (ops.Wloc_gs_wabcd && n_imp > 0 &&
+      ops.Wloc_gs_wabcd->shape() != std::array<long, 5>{nw_half, n_imp, n_imp, n_imp, n_imp})
+    return "kept W has another shape";
   return "";
 }
 
@@ -206,7 +207,8 @@ lr_W_inputs load_lr_W(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_
     bool reuse_W_done = false;
     if (reuse_W) {
       const bool kept = (W_cache != nullptr);
-      std::string mismatch = kept ? lr_W_cache_mismatch(*W_cache, needs, ft, thc, mpi.comm.size()) : "";
+      std::string mismatch = kept ? lr_W_cache_mismatch(*W_cache, needs, ft, thc, mpi.comm.size(),
+                                                         mb_local ? mb_local->proj_boson->nImpOrbs() : 0) : "";
       int usable = (kept && mismatch.empty()) ? 1 : 0;
       mpi.comm.all_reduce_in_place_n(&usable, 1, std::plus<>{});
       reuse_W_done = (usable == mpi.comm.size());  // reuse is done only if the kept operands serve this call on all ranks
@@ -261,7 +263,6 @@ void build_lr_W_operands(utils::mpi_context_t<mpi3::communicator>& mpi, thc_read
                          imag_axes_ft::IAFT const& ft, lr_W_needs const& needs, lr_W_inputs& W,
                          utils::TimerManager& init_timer) {
   if (!W.opt_dW) return;  // no W is needed, or W.ops came from the reuse_W cache
-  utils::check((!needs.W_full && !needs.Wloc_gs) || needs.W_tRPQ, "lr_W_needs: W_full and Wloc_gs require W_tRPQ");
   auto& ops = *W.ops;
   auto& dW_wqPQ = *W.opt_dW;
   utils::memlog("build_lr_W_operands: before");
