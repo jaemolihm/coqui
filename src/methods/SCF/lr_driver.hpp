@@ -145,6 +145,28 @@ struct embedding_info {
 };
 
 /**
+ * The screened-interaction operands of an LR run, built from the raw W_c(iω) by build_lr_W_operands. They are
+ * constant over perturbations, iterations and (efield) phases.
+ *
+ * Caller-owned: lr_driver::lr_setup only reads them, and they must outlive every driver they are given to. Each
+ * operand is set only if the run needs it (lr_W_needs).
+ */
+struct lr_W_operands {
+  using dArr_3D_t = memory::darray_t<nda::array<ComplexType, 3>, mpi3::communicator>;
+  using dArr_4D_t = memory::darray_t<nda::array<ComplexType, 4>, mpi3::communicator>;
+
+  std::optional<dArr_4D_t> dW_tRPQ;         ///< W_c(t,R,P,Q), τ-dist (utils::lr_W_q_local_dist)
+  std::optional<dArr_4D_t> dW_full_wqPQ;    ///< W_c(iω) + Z(q), q-dist (utils::lr_W_tau_local_dist)
+  std::optional<dArr_3D_t> dWc0_qPQ;        ///< W_c(iν=0)(q,P,Q) on utils::lr_aux_kernel_pgrid, HSEX kernel
+  double hsex_head_factor = 1.0;            ///< Re ε⁻¹(iν=0) = 1 + Re eps_inv_head_w(0), the q→0 Madelung scale of dWc0_qPQ
+  nda::array<ComplexType, 1> eps_inv_head;   ///< ε⁻¹ - 1 head on τ (lr_gw term-1 correction)
+  nda::array<ComplexType, 1> eps_inv_head_w; ///< the same head on ω (HSEX ν = 0, GW+EDMFT downfold)
+  /// Ground-state W^loc(iω) of the GW+EDMFT double counting (embed_eri_t::downfold_W of the raw W_c(iω)); it needs
+  /// the embedding library, so run_lr_calc fills it
+  std::optional<nda::array<ComplexType, 5>> Wloc_gs_wabcd;
+};
+
+/**
  * Everything an LR solve needs that does not depend on the perturbation ΔH0:
  * which terms are active, how the SCF iterates, and the optional inputs shared
  * by every perturbation at this q.
@@ -176,7 +198,7 @@ struct lr_params {
   /// A kernel substitution inside the existing exchange path, not a new
   /// self-energy channel: no τ axis, no ΔΣ buffer, one aux<->primary transform
   /// pair per iteration exactly as bare-exchange LR-HF has. Requires
-  /// kernel.exchange and a W_c on the ω axis handed to lr_setup.
+  /// kernel.exchange and lr_W_operands::dWc0_qPQ.
   ///
   /// A flag on the exchange channel rather than a component of lr_kernel_spec:
   /// X_sex is not on the none ⊂ H ⊂ HF ⊂ GW0 ⊂ GW ladder.
@@ -285,11 +307,9 @@ public:
   using sArray_t = math::shm::shared_array<Array_base_t>;
   using Array_view_4D_t = nda::array_view<ComplexType, 4>;
   using Array_view_5D_t = nda::array_view<ComplexType, 5>;
-  // Concrete distributed-array types of W and the cached aux-basis operands. The
+  // Concrete distributed-array type of the cached aux-basis operands. The
   // LR path is instantiated for THC + host mpi3 only (see lr_gw /
-  // lr_scr_coulomb_t), so naming them concretely here costs no generality.
-  using dArr_3D_t = memory::darray_t<nda::array<ComplexType, 3>, mpi3::communicator>;
-  using dArr_4D_t = memory::darray_t<nda::array<ComplexType, 4>, mpi3::communicator>;
+  // lr_scr_coulomb_t), so naming it concretely here costs no generality.
   using dArr_5D_t = memory::darray_t<nda::array<ComplexType, 5>, mpi3::communicator>;
 
   /**
@@ -320,9 +340,9 @@ public:
    * The solvers and buffers built here are shaped by `p` — which solvers exist
    * (kernel, split_sigma_terms, qp_static), the previous-iterate sizes, the DIIS
    * capacity — so every lr_solve_one must be handed the same `p`, except `p.DeltaH_wskij`, which the caller sets to the
-   * current mode's source (or std::nullopt) before each lr_solve_one. `dW_wqPQ_in` is
-   * consumed: it becomes dW_full(iω) and dW_c(t,R,P,Q) in place, so the caller
-   * must not use it afterwards.
+   * current mode's source (or std::nullopt) before each lr_solve_one. `W_ops` is only read (it may be shared by
+   * several drivers) and must outlive the driver; it must hold the operands `p` needs (dW_tRPQ for a Σ,
+   * dW_full_wqPQ for the ΔW rung, dWc0_qPQ for HSEX) and may be null if `p` needs none.
    *
    * `sG_wskij` is the exact unperturbed G(iω) (Dyson: simple_dyson::solve_dyson's G_w; mean field:
    * update_G_omega) and the only unperturbed G the driver takes: lr_dyson linearizes about it, and the G(τ) of the
@@ -337,7 +357,7 @@ public:
   void lr_setup(
       const sArray_t<Array_view_5D_t>& sG_wskij,
       thc_reader_t& thc,
-      dArr_4D_t* dW_wqPQ_in,
+      const lr_W_operands* W_ops,
       const lr_params& p);
 
   /**
@@ -469,26 +489,11 @@ public:
 
   // Accessors
   bool is_q_gamma() const { return _lr_dyson.is_q_gamma(); }
-  /// ε⁻¹(iν=0), the HSEX exchange Madelung scale. Only meaningful when
-  /// exchange_static_W is set.
-  double hsex_head_factor() const { return _hsex_head_factor; }
-
   /// δW^loc(τ) (nt_half, n, n, n, n) of the last kernel evaluation of the current lr_solve_one
   /// (lr_params::embedding); empty if it ran none.
   const std::optional<nda::array<ComplexType, 5>>& DeltaWloc() const { return _DeltaWloc_tabcd; }
 
 private:
-  /**
-   * Turn the caller's W_c(iω) into the two operands the SCF loop reads every
-   * iteration: W_full(iω) for the ΔW Dyson (gw_full only) and W_c(t,R,P,Q) for
-   * ΔΣ = −ΔG⊙W_c. Consumes dW_wqPQ_in. See the definition for the ordering
-   * constraint between them.
-   */
-  void lr_setup_W(dArr_4D_t* dW_wqPQ_in, thc_reader_t& thc, bool gw_full,
-                  solvers::lr_scr_coulomb_t* lr_scr,
-                  std::optional<dArr_4D_t>& opt_dW_full_wqPQ,
-                  std::optional<dArr_4D_t>& opt_dW_tRPQ);
-
   /**
    * Apply one whole kernel — the operator's p.kernel or the preconditioner's
    * p.precond_kernel — to the supplied ΔDm / ΔG. Both branches are optional — a
@@ -572,9 +577,9 @@ private:
                      opt_const_view_5D_t DeltaH_wskij,
                      thc_reader_t& thc, const lr_params& p);
 
-  /// The HSEX kernel V + W_c(iν=0) lr_hf contracts. Empty unless the operator or
-  /// the preconditioner is HSEX.
-  std::optional<solvers::lr_hf::hsex_kernel_t> hsex_kernel();
+  /// The HSEX kernel V + W_c(iν=0) lr_hf contracts; called only when the operator or the preconditioner is HSEX,
+  /// for which lr_setup has checked that `_W_ops` holds dWc0_qPQ.
+  solvers::lr_hf::hsex_kernel_t hsex_kernel();
 
   simple_dyson& _dyson;
   std::shared_ptr<mpi_context_t> _mpi;
@@ -605,10 +610,7 @@ private:
 
   // --- Cached operands (constant across perturbations and SCF iterations) ---
   std::optional<sArray_t<Array_view_5D_t>> _sG_tskij;  // unperturbed G(τ), fitted from lr_setup's G(iω)
-  std::optional<dArr_4D_t> _opt_dW_full_wqPQ;    // W_full(iω), q-dist
-  std::optional<dArr_4D_t> _opt_dW_tRPQ;         // W_c(t,R,P,Q), τ-dist
-  std::optional<dArr_3D_t> _opt_dWc0_qPQ;        // W_c(iν=0)(q,P,Q), HSEX kernel
-  double _hsex_head_factor = 1.0;                // ... and its q→0 Madelung scale
+  const lr_W_operands* _W_ops = nullptr;         // caller-owned W operands, read only (set by lr_setup)
   std::optional<dArr_5D_t> _opt_dG_tsRPQ, _opt_dG_mtau_tsRPQ;  // G^R(τ)/G^R(β−τ)
   std::optional<lr_ibc_DeltaX> _opt_ibc;
 

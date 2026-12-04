@@ -137,7 +137,7 @@ namespace coqui_py {
     return kpq_map;
   }
 
-  /// Drop the W kept by run_lr or run_lr_efield with reuse_W = true.
+  /// Drop the W operands and eps^-1 heads kept by run_lr or run_lr_efield with reuse_W = True
   void release_lr_W_cache() { methods::release_lr_W_cache(); }
 
 

@@ -21,6 +21,7 @@
 #ifndef COQUI_LR_RUN_INPUTS_HPP
 #define COQUI_LR_RUN_INPUTS_HPP
 
+#include <memory>
 #include <optional>
 #include <string>
 #include <filesystem>
@@ -411,9 +412,7 @@ auto recompute_W_and_eps_inv_head(
                          std::move(eps_inv_head_q0_w));
 }
 
-using lr_W_t = memory::darray_t<memory::array<HOST_MEMORY, ComplexType, 4>, mpi3::communicator>;
-
-/// Drop the W_c(iω) and ε⁻¹ head kept by a reuse_W call of load_lr_W (run_lr_calc or run_lr_efield_calc). No-op if none
+/// Drop the W operands kept by a reuse_W call of load_lr_W (run_lr_calc or run_lr_efield_calc). No-op if none
 /// is kept. Called by Python `release_lr_W_cache` (declared in MBPT_drivers.h as well).
 void release_lr_W_cache();
 
@@ -451,39 +450,72 @@ lr_unperturbed_state load_lr_unperturbed_state(utils::mpi_context_t<mpi3::commun
                                                long input_iter, std::string const& unperturbed,
                                                utils::TimerManager& init_timer);
 
-/// W_c(iω), the ε⁻¹ heads and the divergence treatments an LR run hands to lr_driver; built by load_lr_W.
+/**
+ * Which processed screened-interaction operands (lr_W_operands) an LR run reads; derived by the caller from the
+ * kernel and the preconditioner, and passed to load_lr_W and build_lr_W_operands.
+ */
+struct lr_W_needs {
+  bool W_tRPQ  = false;  ///< W_c(t,R,P,Q) for ΔΣ: a kernel with a Σ (lr_kernel_spec::has_sigma)
+  bool W_full  = false;  ///< W_full(iω) for the ΔW Dyson: a kernel with the ΔW rung (lr_kernel_spec::sigma_G_dW)
+  bool Wc0     = false;  ///< W_c(iν=0) for HSEX: exchange_static_W or precond_hsex
+  /// ground-state W^loc(iω) of the GW+EDMFT double counting (run_lr_calc only)
+  bool Wloc_gs = false;
+  bool any() const { return W_tRPQ || W_full || Wc0 || Wloc_gs; }
+};
+
+/**
+ * The screened interaction an LR run reads and the divergence treatments; built by load_lr_W, completed by
+ * build_lr_W_operands.
+ */
 struct lr_W_inputs {
-  std::optional<lr_W_t> opt_dW;
-  std::optional<nda::array<ComplexType, 1>> opt_eps_inv;
-  /// The same head on the ω axis; HSEX reads its ν = 0 component.
-  std::optional<nda::array<ComplexType, 1>> opt_eps_inv_w;
+  /// The processed W operands, with the ε⁻¹ heads from load_lr_W; null iff !needs.any(). Shared with the reuse_W cache
+  /// under reuse_W, so the caller may drop it without freeing the cache's.
+  /// On a reuse_W hit this is the cache's set and is only read.
+  std::shared_ptr<lr_W_operands> ops;
+  /// The raw W_c(iω) that load_lr_W read or recomputed and build_lr_W_operands consumes; empty when `ops` came from
+  /// the cache.
+  std::optional<lr_W_operands::dArr_4D_t> opt_dWc_wqPQ;
   std::string div_treatment = "gygi";
   std::string hf_div_treatment;
 };
 
 /**
- * Loads (or recomputes, or reuses) the screened interaction W_c(iω) of an LR run, with the ε⁻¹ heads, and reads
- * the divergence treatments of the ground state.
+ * Loads (or recomputes, or takes from the reuse_W cache) the raw screened interaction W_c(iω) of an LR run, with the
+ * ε⁻¹ heads, and reads the divergence treatments of the ground state.
  *
- * Called once per run by run_lr_calc and once per phase by run_lr_efield_calc (recompute_W only in its first call), after
- * the unperturbed state is built. W is either read
+ * Called once per run by run_lr_calc and run_lr_efield_calc, after the unperturbed state is built. W is either read
  * from disk (explicit screened_interaction_file, else the path derived from the checkpoint), recomputed on the fly from the G(τ)
- * `sG_tskij` (only read when W is recomputed, else may be nullptr; RPA, or GW+EDMFT when `mb_local` is non-null), or taken from the process-wide W cache (`reuse_W`, released by release_lr_W_cache).
- * Both hand W to lr_driver as W_c(iω) on the q-dist distribution (utils::lr_W_tau_local_dist). `needs_W` is
+ * `sG_tskij` (only read when W is recomputed, else may be nullptr; RPA, or GW+EDMFT when `mb_local` is non-null), or the
+ * operands kept by an earlier reuse_W call are taken from the process-wide cache (released by release_lr_W_cache). A
+ * kept set is used only if it holds every operand of `needs` with this call's shapes; else it is dropped and
+ * rebuilt from the source, and the call keeps the new set (under reuse_W `W.ops` is that set, filled by
+ * build_lr_W_operands, and W^loc by run_lr_calc). On a build, `W.opt_dWc_wqPQ` holds W_c(iω) on the q-dist
+ * distribution (utils::lr_W_tau_local_dist) and `W.ops` the heads; build_lr_W_operands turns them into the operands. `needs.any()` is
  * false when the kernel carries neither a Σ nor the HSEX exchange; then only the divergence treatment of the
  * exchange side is read. `init_timer` carries LR_INIT_LOAD_W.
  */
 lr_W_inputs load_lr_W(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_t& thc, imag_axes_ft::IAFT const& ft,
                       std::string const& input_file, std::string const& input_grp, ptree const& pt,
-                      bool needs_W, bool recompute_W, bool reuse_W,
+                      lr_W_needs const& needs, bool recompute_W, bool reuse_W,
                       std::string const& screened_interaction_file, std::string const& unperturbed,
                       sArray_t<Array_view_5D_t>* sG_tskij, MBState* mb_local, utils::TimerManager& init_timer);
 
 /**
+ * Builds the W operands of `needs` from the raw W_c(iω) of load_lr_W, in place in `W.ops` (all but W^loc, which
+ * run_lr_calc fills). No-op when `W.opt_dWc_wqPQ` is empty (no W needed, or the operands came from the cache).
+ *
+ * Called by run_lr_calc and run_lr_efield_calc once per run, before any lr_driver::lr_setup, which then only reads
+ * `W.ops`. It exists so that the Q-independent W work (ω → τ, Z(q), q → R, the HSEX slice) is done once and shared by
+ * every driver of the run. Consumes `W.opt_dWc_wqPQ`. Logs its own timings (ω→τ, W_tRPQ, W_c(iν=0)).
+ */
+void build_lr_W_operands(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_t& thc,
+                         imag_axes_ft::IAFT const& ft, lr_W_needs const& needs, lr_W_inputs& W);
+
+/**
  * Sets the kernel, solver and W fields of `p` that every LR driver takes from its inputs.
  *
- * Called by run_lr_calc and run_lr_efield_calc right before lr_driver::lr_setup. The pointers into `W` stay valid only while `W` lives, which is as
- * long as the lr_driver that `p` is given to.
+ * Called by run_lr_calc and run_lr_efield_calc right before lr_driver::lr_setup. The pointers into `W.ops` stay valid only while
+ * `W.ops` lives, which is as long as the lr_driver that `p` is given to.
  */
 void fill_lr_kernel_params(lr_params& p, lr_kernel_spec const& kernel, lr_W_inputs const& W,
                            lr_iter_params const& iter_params, long max_iter, double tol, bool fix_density,

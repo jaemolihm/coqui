@@ -287,7 +287,7 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
                                      const lr_local_inputs* local = nullptr,
                                      std::optional<nda::array<ComplexType, 6>> const& DeltaH_mwskij_root = std::nullopt);
 
-/// Drop the W_c(iw) and eps^-1 head kept by run_lr_calc or run_lr_efield_calc with reuse_W = true. No-op if none is kept.
+/// Drop the W operands and eps^-1 heads kept by run_lr_calc or run_lr_efield_calc with reuse_W = true. No-op if none is kept.
 void release_lr_W_cache();
 
 /**

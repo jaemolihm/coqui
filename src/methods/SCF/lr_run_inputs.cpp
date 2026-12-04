@@ -21,6 +21,9 @@
 #include "methods/SCF/lr_run_inputs.hpp"
 #include "methods/ERI/thc_reader_t.hpp"
 #include "methods/scr_coulomb/scr_coulomb_t.h"
+#include "methods/scr_coulomb/scr_coulomb_fourier_t.h"
+#include "methods/SCF/lr_precompute.hpp"
+#include "utilities/lr_utils.hpp"
 
 // The inputs run_lr_calc and run_lr_efield_calc share, declared in lr_run_inputs.hpp: the unperturbed state, the
 // screened interaction with its process-wide cache, and the lr_params fields taken from them.
@@ -29,15 +32,41 @@ namespace methods {
 
 namespace {
 
-/// W_c(iω) and the ε⁻¹ heads kept by a reuse_W call. No member calls MPI in its destructor, so destruction after
-/// MPI_Finalize is safe.
-struct lr_W_cache {
-  lr_W_t W_c_wqPQ;
-  nda::array<ComplexType, 1> eps_inv_head, eps_inv_head_w;
-};
+/// The W operands kept by the last reuse_W call that built them (one instance per process); release_lr_W_cache() drops
+/// it. lr_W_operands holds only arrays whose destructors make no MPI call, so destruction after MPI_Finalize is safe.
+std::shared_ptr<lr_W_operands> W_cache;
 
-/// The W kept by the last reuse_W call that built one (one instance per process); release_lr_W_cache() drops it.
-std::optional<lr_W_cache> W_cache;
+/**
+ * Why the kept W operands cannot serve this call, in words for the log ("" if they can).
+ *
+ * Called by load_lr_W on every rank under reuse_W. The caller guarantees that the kept operands belong to this call's
+ * ground state; this checks only that they hold every operand `needs` asks for and that the shapes and the tiling are
+ * those a build of this call would produce (W^loc: the impurity size `n_imp` of this call's projector, read when
+ * `needs.Wloc_gs`). The tiling is checked against `comm_size` for dW_tRPQ only; the other operands are checked by shape. The
+ * kept distributed arrays point to the communicator of the call that built them, so every reuse_W call must run on
+ * that same communicator object, which must stay alive.
+ */
+std::string lr_W_cache_mismatch(lr_W_operands const& ops, lr_W_needs const& needs, imag_axes_ft::IAFT const& ft,
+                                thc_reader_t& thc, long comm_size, long n_imp) {
+  // 1. Every needed operand is present
+  if (needs.W_tRPQ && !ops.dW_tRPQ) return "kept W lacks W_tRPQ";
+  if (needs.W_full && !ops.dW_full_wqPQ) return "kept W lacks W_full";
+  if (needs.Wc0 && !ops.dWc0_qPQ) return "kept W lacks W_c(iν=0)";
+  if (needs.Wloc_gs && !ops.Wloc_gs_wabcd) return "kept W lacks W^loc";
+  // 2. Each present operand has the shape and tiling of a build of this call
+  long nkpts = thc.MF()->nkpts(), Np = thc.Np();
+  long nt_half = (ft.nt_b() + 1) / 2, nw_half = (ft.nw_b() + 1) / 2;  // PH-symmetric halves of the bosonic axes
+  // τ tiling of dW_tRPQ from the fermionic axis, τ length from the bosonic one, as in the build
+  auto [tq_pgrid, tq_bsize] = utils::lr_W_tRPQ_dist(comm_size, ft.nt_f(), Np);
+  const bool shapes_match =
+      (!ops.dW_tRPQ || (ops.dW_tRPQ->global_shape() == std::array<long, 4>{nt_half, nkpts, Np, Np} &&
+                        ops.dW_tRPQ->grid() == tq_pgrid)) &&
+      (!ops.dW_full_wqPQ || ops.dW_full_wqPQ->global_shape() == std::array<long, 4>{nw_half, nkpts, Np, Np}) &&
+      (!ops.dWc0_qPQ || ops.dWc0_qPQ->global_shape() == std::array<long, 3>{nkpts, Np, Np}) &&
+      (!needs.Wloc_gs ||
+       ops.Wloc_gs_wabcd->shape() == std::array<long, 5>{nw_half, n_imp, n_imp, n_imp, n_imp});
+  return shapes_match ? "" : "kept W has another shape";
+}
 
 } // namespace
 
@@ -135,7 +164,7 @@ lr_unperturbed_state load_lr_unperturbed_state(utils::mpi_context_t<mpi3::commun
 
 lr_W_inputs load_lr_W(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_t& thc, imag_axes_ft::IAFT const& ft,
                       std::string const& input_file, std::string const& input_grp, ptree const& pt,
-                      bool needs_W, bool recompute_W, bool reuse_W,
+                      lr_W_needs const& needs, bool recompute_W, bool reuse_W,
                       std::string const& screened_interaction_file, std::string const& unperturbed,
                       sArray_t<Array_view_5D_t>* sG_tskij, MBState* mb_local, utils::TimerManager& init_timer) {
   auto mf = thc.MF();
@@ -156,9 +185,8 @@ lr_W_inputs load_lr_W(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_
   // Exchange side: needed whenever ΔF carries exchange, independently of W.
   // Absent on pre-stash checkpoints, in which case this falls back to "gygi".
   W.hf_div_treatment = read_hf_div_treatment(mpi, input_file, input_grp);
-  // HSEX needs W too, for the single ν=0 slice its exchange kernel adds to V.
-  // The ω array is released inside lr_driver::lr_setup once that slice is taken.
-  if (needs_W) {
+  const long n_imp = needs.Wloc_gs ? mb_local->proj_boson.value().nImpOrbs() : 0;  // read only for the W^loc shape check
+  if (needs.any()) {
     init_timer.start("LR_INIT_LOAD_W");
     if (unperturbed == "mf_dft") {
       // G0W0@DFT: W0 is the RPA screened interaction built from the DFT G0.
@@ -172,32 +200,28 @@ lr_W_inputs load_lr_W(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_
     } else {
       W.div_treatment = read_div_treatment(mpi, input_file, input_grp);
     }
-    // reuse_W: the caller guarantees that the kept W belongs to this call's ground state and THC; only the
-    // THC size is checked. W is reused only if every rank keeps one (a release on some ranks rebuilds on all).
+    // reuse_W: the caller guarantees that the kept operands belong to this call's ground state and THC. They are
+    // used only if every rank keeps a set that holds what this call needs (a release on some ranks rebuilds on all).
     bool reuse_W_done = false;
     if (reuse_W) {
-      int kept = W_cache.has_value();
-      mpi.comm.all_reduce_in_place_n(&kept, 1, std::plus<>{});
-      reuse_W_done = (kept == mpi.comm.size());  // reuse is done only if the cache is present in all ranks
+      const bool kept = (W_cache != nullptr);
+      std::string mismatch = kept ? lr_W_cache_mismatch(*W_cache, needs, ft, thc, mpi.comm.size(), n_imp) : "";
+      int usable = (kept && mismatch.empty()) ? 1 : 0;
+      mpi.comm.all_reduce_in_place_n(&usable, 1, std::plus<>{});
+      reuse_W_done = (usable == mpi.comm.size());  // reuse is done only if the kept operands serve this call on all ranks
       if (reuse_W_done) {
-        auto const& Wshape = W_cache->W_c_wqPQ.global_shape();
-        long nw_half = (ft.nw_b() + 1) / 2;
-        utils::check(Wshape[0] == nw_half && Wshape[1] == mf->nkpts() && Wshape[2] == thc.Np() && Wshape[3] == thc.Np(),
-                     "load_lr_W: reuse_W keeps W_c(iw) of shape ({}, {}, {}, {}), but this call needs "
-                     "({}, {}, {}, {}). reuse_W requires the ground state and THC the kept W was built with; "
-                     "call coqui.mbpt.release_lr_W_cache() before switching.",
-                     Wshape[0], Wshape[1], Wshape[2], Wshape[3], nw_half, mf->nkpts(), thc.Np(), thc.Np());
-        app_log(1, "reuse_W: W_c(iw) and eps^-1 head reused");
-        W.opt_dW.emplace(W_cache->W_c_wqPQ);
-        W.opt_eps_inv.emplace(W_cache->eps_inv_head);
-        W.opt_eps_inv_w.emplace(W_cache->eps_inv_head_w);
+        app_log(1, "reuse_W: W operands reused");
+        W.ops = W_cache;
       } else {
-        app_log(1, "reuse_W: building W (nothing kept)");
-        W_cache.reset();
+        if (!kept) app_log(1, "reuse_W: building W (nothing kept)");
+        else if (!mismatch.empty()) app_log(1, "reuse_W: rebuilding W ({})", mismatch);
+        else app_log(1, "reuse_W: rebuilding W (kept W is not usable on every rank)");
       }
     }
     if (!reuse_W_done) {
       // W is not reused from memory, either recompute or read from file
+      W.ops = std::make_shared<lr_W_operands>();
+      if (reuse_W) W_cache = W.ops;  // replaces any kept set; filled in place by build_lr_W_operands (W^loc by run_lr_calc)
       if (recompute_W) {
         // Recompute W using Green's functions
         app_log(2, "Recomputing W from checkpoint Green's function ({})...",
@@ -205,16 +229,16 @@ lr_W_inputs load_lr_W(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_
         utils::check(sG_tskij != nullptr, "load_lr_W: recompute_W needs G(tau)");
         auto [dW, eps_inv, eps_inv_w] = recompute_W_and_eps_inv_head(
             mpi, thc, ft, *sG_tskij, W.div_treatment, mb_local);
-        W.opt_dW.emplace(std::move(dW));
-        W.opt_eps_inv.emplace(std::move(eps_inv));
-        W.opt_eps_inv_w.emplace(std::move(eps_inv_w));
+        W.opt_dWc_wqPQ.emplace(std::move(dW));
+        W.ops->eps_inv_head = std::move(eps_inv);
+        W.ops->eps_inv_head_w = std::move(eps_inv_w);
       } else {
         // Read W from disk
         auto [dW, eps_inv, eps_inv_w, div_str] = lr_load_W_omega(
             mpi, thc, ft, input_file, input_grp, screened_interaction_file);
-        W.opt_dW.emplace(std::move(dW));
-        W.opt_eps_inv.emplace(std::move(eps_inv));
-        W.opt_eps_inv_w.emplace(std::move(eps_inv_w));
+        W.opt_dWc_wqPQ.emplace(std::move(dW));
+        W.ops->eps_inv_head = std::move(eps_inv);
+        W.ops->eps_inv_head_w = std::move(eps_inv_w);
         // W carries its own stash; a disagreement means the W file and the
         // checkpoint came from different runs, and Σ would mix two treatments.
         // (mf_dft always recomputes W, so this branch reads the checkpoint value.)
@@ -226,12 +250,57 @@ lr_W_inputs load_lr_W(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_
         W.div_treatment = div_str;
       }
     }
-    if (reuse_W && !reuse_W_done) {
-      W_cache.emplace(lr_W_cache{*W.opt_dW, *W.opt_eps_inv, *W.opt_eps_inv_w});
-    }
     init_timer.stop("LR_INIT_LOAD_W");
   }
   return W;
+}
+
+void build_lr_W_operands(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_t& thc,
+                         imag_axes_ft::IAFT const& ft, lr_W_needs const& needs, lr_W_inputs& W) {
+  if (!W.opt_dWc_wqPQ) return;  // no W is needed, or W.ops came from the reuse_W cache
+  auto& ops = *W.ops;
+  auto& dWc_wqPQ = *W.opt_dWc_wqPQ;
+  utils::TimerManager timer;
+  for (auto& v : {"W_TAU", "W_TRPQ", "WC0"}) timer.add(v);
+  utils::memlog("build_lr_W_operands: before");
+
+  // 1. W_c(iν=0) for HSEX, taken from the correlation-only W_c (before Z is added in place below)
+  if (needs.Wc0) {
+    timer.start("WC0");
+    ops.dWc0_qPQ.emplace(lr_precompute_Wc_static(dWc_wqPQ));
+    // eps_inv_head_w holds ε⁻¹ - 1, q→0 extrapolated, on the PH-symmetric ω half-axis whose index 0 is ν = 0.
+    ops.hsex_head_factor = 1.0 + ops.eps_inv_head_w(0).real();
+    app_log(1, "  HSEX ε⁻¹(iν=0) = {:.6f}", ops.hsex_head_factor);
+    timer.stop("WC0");
+  }
+
+  if (needs.W_tRPQ) {
+    // 2. One ω→τ, landing directly on the LR τ tiling (the canonical q-local (t,q,P,Q) tiling every τ-side operand
+    //    shares: a W_c on a different tiling makes the fused ΔΣ pairing abort). The ω array survives it only when the
+    //    ΔW Dyson needs it as W_full; otherwise the FT releases it before allocating the output.
+    timer.start("W_TAU");
+    auto [tq_pgrid, tq_bsize] = utils::lr_W_tRPQ_dist(mpi.comm.size(), ft.nt_f(), thc.Np());
+    solvers::scr_coulomb_fourier_t setup_ft(&ft);
+    auto dW_tqPQ = setup_ft.w_to_tau(dWc_wqPQ, tq_pgrid, tq_bsize, /*reset_input=*/!needs.W_full,
+                                     __app_verbosity__ >= 3);
+    // 3. W_full(iω) = W_c(iω) + Z(q) in place, only after the τ copy and the ν = 0 slice have been taken
+    if (needs.W_full) {
+      lr_precompute_W_full(dWc_wqPQ, thc);
+      ops.dW_full_wqPQ.emplace(std::move(dWc_wqPQ));
+    }
+    timer.stop("W_TAU");
+
+    // 4. q→R in place on the τ copy: W_c(t,R,P,Q)
+    timer.start("W_TRPQ");
+    ops.dW_tRPQ.emplace(lr_precompute_W_tRPQ(dW_tqPQ, thc));
+    timer.stop("W_TRPQ");
+  }
+
+  // 5. The raw W_c(iω) is consumed: moved into W_full, released by the ω→τ transform, or only a source of the ν = 0 slice
+  W.opt_dWc_wqPQ.reset();
+  app_log(2, "  build_lr_W_operands: ω→τ (+ W_full(iω)) {:.3f} sec, W_tRPQ {:.3f} sec, W_c(iν=0) {:.3f} sec",
+          timer.elapsed("W_TAU"), timer.elapsed("W_TRPQ"), timer.elapsed("WC0"));
+  utils::memlog("build_lr_W_operands: after");
 }
 
 void fill_lr_kernel_params(lr_params& p, lr_kernel_spec const& kernel, lr_W_inputs const& W,
@@ -244,8 +313,8 @@ void fill_lr_kernel_params(lr_params& p, lr_kernel_spec const& kernel, lr_W_inpu
   // dump_lr writes sDeltaG_tskij only under save_DeltaG.
   p.save_DeltaG      = save_DeltaG;
   p.iter_params      = iter_params;
-  p.eps_inv_head     = W.opt_eps_inv ? &(*W.opt_eps_inv) : nullptr;
-  p.eps_inv_head_w   = W.opt_eps_inv_w ? &(*W.opt_eps_inv_w) : nullptr;
+  p.eps_inv_head     = W.ops ? &W.ops->eps_inv_head : nullptr;
+  p.eps_inv_head_w   = W.ops ? &W.ops->eps_inv_head_w : nullptr;
   p.div_treatment    = W.div_treatment;
   p.hf_div_treatment = W.hf_div_treatment;
 }

@@ -152,6 +152,14 @@ inline auto lr_W_q_local_dist(long nproc, long nt, long NP)
   return {pgrid, bsize};
 }
 
+/// lr_W_q_local_dist of the PH-symmetric half of a fermionic τ axis with `nt_f` points: the tiling of W_c(t,R,P,Q)
+/// (lr_W_operands::dW_tRPQ). The build and the cache check (build_lr_W_operands, lr_W_cache_mismatch) use this one.
+inline auto lr_W_tRPQ_dist(long nproc, long nt_f, long NP)
+{
+  long nt_half = (nt_f + 1) / 2;
+  return lr_W_q_local_dist(nproc, nt_half, NP);
+}
+
 /**
  * The q-dist distribution for W(iω) on the LR path: pgrid = {1, nqpools, np_P,
  * np_Q}, i.e. the ω axis local, distributed over q and then (P, Q). Square,
