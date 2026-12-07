@@ -55,6 +55,9 @@ struct lr_hessian_result_t {
   nda::array<ComplexType, 1> Delta_mu_improved;
 };
 
+/// ‖A − A†‖_F / ‖A‖_F, 0 for an all-zero matrix.
+double herm_dev(nda::array_const_view<ComplexType, 2> A);
+
 /**
  * @class lr_hessian_t
  * @brief Variationally-stationary (quadratic-error) estimator of the free-energy
@@ -284,7 +287,7 @@ public:
    *        Dyson equation and contract the result against every other mode.
    *
    * One pass over the perturbations, and the only entry point that computes
-   * anything. Per mode p it takes views of mode p's ΔH0 and ΔH(iω) from the caller's stacks, puts mode p's
+   * anything. Per mode p it takes mode p's ΔH0 and ΔH(iω) views from the caller, puts mode p's
    * stored raw ΔF/ΔΣ back into shm, solves ΔX'_p = D[ΔH0_p + ΔF_p + ΔΣ_p], and
    * takes column p of all four terms of the functional against every stored λ.
    * Then it reduces, applies the prefactors, forms hessian_sym and measures the
@@ -302,7 +305,7 @@ public:
    * last checkpoint dump has run: ΔF/ΔΣ are overwritten with the rebuilt raw
    * values, ΔDm/ΔG with the extra solve's output, and none of it is persisted.
    *
-   * The ΔH0 and ΔH(iω) left operands are packed from the two stacks here.
+   * The ΔH0 and ΔH(iω) left operands are packed from the per-mode views here.
    *
    * Collective on mpi->comm; single-shot (the accumulators are reduced in place),
    * and every rank returns the same matrices.
@@ -312,11 +315,16 @@ public:
    * @param sDeltaF    - [OUT] scratch for the rebuilt raw ΔF_p
    * @param sDeltaSigma- [OUT] scratch for the rebuilt raw ΔΣ_p; null if Σ-free
    * @param sDeltaG    - [OUT] scratch for ΔG'_p; null if Σ-free and no source
-   * @param sDeltaH0_mskij - [INPUT] (nmodes,ns,nk,nb,nb) ΔH0 stack, node-shared; null: ΔH0 = 0 for every mode.
-   *                     Mode p's slice is handed to the extra solve as a view.
+   * @param DeltaH0_m  - [INPUT] size nmodes; mode m's ΔH0 view, node-shared; std::nullopt: ΔH0_m = 0.
+   *                     Handed to the extra solve of mode m and packed as the left operand of mode m.
    * @param fix_density- [INPUT] the flag the original solves used
-   * @param sDeltaH_mwskij - [INPUT] (nmodes,nw,ns,nk,nb,nb) source ΔH(iω) stack, node-shared; null without a
-   *                     source. Mode p's slice is handed to the extra solve as a view.
+   * @param DeltaH_m   - [INPUT] size nmodes, or empty for a batch without a source; mode m's source ΔH(iω)
+   *                     view, node-shared; std::nullopt: mode m has no ΔH(iω) (its Tr_ω(ΔH_m, ·) terms are
+   *                     skipped and its extra solve takes none). Not empty iff the hessian was built with
+   *                     a source, and at least one mode then has a value. The presence pattern must be the
+   *                     same on every rank (trace_matsubara is collective). A batch mixing static-source
+   *                     modes (ΔH0 only) with dynamic-source modes (ΔH(iω) only), as run_lr_efield's field
+   *                     and phonon modes, needs no zero-padded stack.
    */
   lr_hessian_result_t evaluate(
       lr_dyson& dyson,
@@ -324,9 +332,9 @@ public:
       sArray_t<Array_view_4D_t>& sDeltaF,
       sArray_t<Array_view_5D_t>* sDeltaSigma,
       sArray_t<Array_view_5D_t>* sDeltaG,
-      sArray_t<Array_view_5D_t> const* sDeltaH0_mskij,
+      std::vector<opt_const_view_4D_t> const& DeltaH0_m,
       bool fix_density,
-      sArray_t<Array_view_6D_t> const* sDeltaH_mwskij = nullptr);
+      std::vector<opt_const_view_5D_t> const& DeltaH_m = {});
 
   /// Report (verbosity 2) the whole hessian timing table: the stores, the shm
   /// rebuild, the extra Dyson, the pair contractions and the Matsubara tail.

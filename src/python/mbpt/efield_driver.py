@@ -36,7 +36,7 @@ _METHODS = ("none", "Hartree", "HF", "GW0", "GW")
 
 def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=None,
                   reuse_W=False, recompute_W=False,
-                  screened_interaction_file=None, born_charges=False):
+                  screened_interaction_file=None, born_charges=False, born_charges_phonon=False):
     r"""
     Electronic dielectric tensor eps_inf of an insulator from Q = 0 LR solves.
 
@@ -82,8 +82,23 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
         e-ph vertex at q = 0 (that of ``coqui.compute_bare_eph_vertex``, local + nonlocal), in Hartree/bohr. The
         layout is (n_atom, a, b), the force on atom kappa along b per unit field along a. Needs nspin = 1 and the
         ``vloc_radial`` and ``z_valence`` data of the mean-field h5 (both checked before the solves). The bare vertex
-        (nspin, 3 n_atom, nk, nb, nb) is held on rank 0 during the G^E_a solves; building it peaks at about twice
-        that size on rank 0.
+        (3 n_atom, nspin, nk, nb, nb) is held node-shared (one copy per node) during the A2 solves; building it peaks
+        at about twice that size on rank 0.
+    born_charges_phonon : bool
+        Needs ``born_charges``. Also solves the 3 n_atom phonon modes at Gamma (static source delta_{kappa b} H0 = g_{kappa b},
+        no dynamic source) in the same hessian batch as the three field modes, and writes the other two forms of the
+        Born charge next to ``Z_el`` (same layout (n_atom, a, b) and sign convention, a the field direction):
+
+            Z_E^el   = -Re H[(kappa b), a]       = -Omega <delta_{kappa b} H0, G^E_a>   (``Z_el``, the existing contraction)
+            Z_ph^el  = -Re H_plain[a, (kappa b)] = -Omega <V^E_a, delta_{kappa b} G>    (``Z_ph_el``)
+            Z_sym^el = -Re H_sym[(kappa b), a]   = the stationary form                  (``Z_sym_el``)
+
+        with H the LR free-energy hessian over the modes (field a, phonon (kappa b)). ``Z_el`` is the value of
+        eq. Zstar of the note. Z_ph and Z_sym equal it only if the kernel is self-adjoint under the hessian pairing:
+        they do for method none/Hartree/HF/GW0, and not for GW (the Q = 0 K^W term, issue #141), where their
+        difference from ``Z_el`` measures that asymmetry. Cost: 3 n_atom more full-kernel solves and extra Dyson
+        solves, and the hessian's Sigma/G omega stores grow from 3 to 3 + 3 n_atom modes. eps_inf and every other
+        output are unchanged.
 
     Returns
     -------
@@ -95,7 +110,8 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
         ``dkappa_dmu``, ``DeltaDm_Gp_rel``, ``B_minus_S_rel``, ``trace_GE_rel`` (3,), ``niter`` (8,); and
         ``method``, ``tol``, ``precond_method`` ("HSEX" or "none"). With ``born_charges``: ``Z_el``, ``Z_star``
         (n_atom, 3, 3), ``Z_sum_rule`` (3, 3) = sum over atoms of Z_star (zero for the exact Z*), and
-        ``Z_el_imag_max`` (max |Im| of the complex trace).
+        ``Z_el_imag_max`` (max |Im| of the complex trace). With ``born_charges_phonon``: ``Z_ph_el``, ``Z_sym_el``,
+        ``Z_ph_star``, ``Z_sym_star`` (n_atom, 3, 3) and ``Z_ph_sum_rule``, ``Z_sym_sum_rule`` (3, 3).
 
     Notes
     -----
@@ -117,6 +133,7 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
     efield_params["reuse_W"] = bool(reuse_W)
     efield_params["recompute_W"] = bool(recompute_W)
     efield_params["born_charges"] = bool(born_charges)
+    efield_params["born_charges_phonon"] = bool(born_charges_phonon)
     if screened_interaction_file is not None:
         efield_params["screened_interaction_file"] = str(screened_interaction_file)
 

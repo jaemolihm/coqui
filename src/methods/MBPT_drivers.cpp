@@ -1971,11 +1971,17 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   // after the last dump — so no array is allocated here and ΔDm' is never
   // persisted.
   if (opt_hessian) {
+    // Every mode carries both sources here: ΔH0_m, and ΔH_m(iω) iff the run has a dynamic source
+    std::vector<opt_const_view_4D_t> DeltaH0_m;
+    std::vector<opt_const_view_5D_t> DeltaH_m;
+    for (long m = 0; m < nmodes; ++m) {
+      DeltaH0_m.emplace_back(sDeltaH0_mskij.local()(m, nda::ellipsis{}));
+      if (has_dynamic_source) DeltaH_m.emplace_back(opt_sDeltaH_mwskij->local()(m, nda::ellipsis{}));
+    }
     auto c1 = opt_hessian->evaluate(
         driver.dyson(), sDeltaDm_skij, sDeltaF_skij, pDeltaSigma,
         (include_gw_sigma || has_dynamic_source) ? &sDeltaG_tskij : nullptr,
-        &sDeltaH0_mskij, fix_density,
-        has_dynamic_source ? &(*opt_sDeltaH_mwskij) : nullptr);
+        DeltaH0_m, fix_density, DeltaH_m);
     opt_hessian->print_timers();
 
     // Top-level linear_response/ group, NOT the per-mode subgroups: these are
