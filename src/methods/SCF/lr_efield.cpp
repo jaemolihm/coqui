@@ -361,15 +361,15 @@ nda::array<double, 2> norm_S_sk(sArray_t<Array_view_4D_t> const& sS_skij) {
  * @param k_weight       - [INPUT] k-point weights w_k (nk)
  * @param spin_factor    - [INPUT] 2 for spin-unpolarized, non-spinor; 1 otherwise
  * @param a              - [INPUT] field direction of the solve
- * @param Z_el_akb       - [OUTPUT] (3, n_atom, 3) complex, index (a, κ, β); the entries of direction a are set on the root
+ * @param Z_el_kab       - [OUTPUT] (n_atom, 3, 3) complex, index (κ, a, β); the entries of direction a are set on the root
  */
 void add_born_charge_direction(utils::mpi_context_t<mpi3::communicator>& mpi, nda::array<ComplexType, 5> const& g_smkij,
                                sArray_t<Array_view_4D_t> const& sDeltaDm_skij, nda::array<double, 1> const& k_weight,
-                               double spin_factor, long a, nda::array<ComplexType, 3>& Z_el_akb) {
+                               double spin_factor, long a, nda::array<ComplexType, 3>& Z_el_kab) {
   if (!mpi.comm.root()) return;
   const auto shp = sDeltaDm_skij.shape();
   const long ns = shp[0], nk = shp[1], nb = shp[2];
-  const long n_atom = Z_el_akb.extent(1);
+  const long n_atom = Z_el_kab.extent(0);
   auto dm = sDeltaDm_skij.local();
   for (long kappa = 0; kappa < n_atom; ++kappa)
     for (long b = 0; b < 3; ++b) {
@@ -378,12 +378,12 @@ void add_born_charge_direction(utils::mpi_context_t<mpi3::communicator>& mpi, nd
       for (long is = 0; is < ns; ++is)
         for (long ik = 0; ik < nk; ++ik) {
           ComplexType t_k = 0.0;
-          for (long m = 0; m < nb; ++m)
-            for (long n = 0; n < nb; ++n) t_k += g_smkij(is, 3 * kappa + b, ik, m, n) * dm(is, ik, n, m);
+          for (long n = 0; n < nb; ++n)  // m innermost: unit stride in dm(is, ik, n, m) and g(.., m, n) is read across rows
+            for (long m = 0; m < nb; ++m) t_k += g_smkij(is, 3 * kappa + b, ik, m, n) * dm(is, ik, n, m);
           t += k_weight(ik) * t_k;
         }
       // 2. Z^el = -spin t
-      Z_el_akb(a, kappa, b) = -spin_factor * t;
+      Z_el_kab(kappa, a, b) = -spin_factor * t;
     }
 }
 
@@ -441,7 +441,6 @@ struct efield_results {
   nda::array<double, 1> trace_GE_rel = nda::zeros<double>(n_dirs);
   nda::array<long, 1> niter = nda::zeros<long>(8);  ///< [A1, v_x, v_y, v_z, Σ'', G^E_x, G^E_y, G^E_z]
   // Born charges, written only if born_charges is set (index (κ, α, β): field direction α, displacement β)
-  bool born_charges = false;
   nda::array<double, 3> Z_el, Z_star;  ///< (n_atom, 3, 3) Z^el and Z* = Z_κ δ_αβ + Z^el
   nda::array<double, 2> Z_sum_rule = nda::zeros<double>(n_dirs, n_dirs);  ///< Σ_κ Z*_κ (3, 3), zero for the exact Z*
   double Z_el_imag_max = 0.0;          ///< max |Im Z^el| of the complex trace
@@ -479,7 +478,7 @@ void write_efield_results(std::string const& out_file, efield_results const& res
   h5::h5_write(grp, "dkappa_dmu", res.dkappa_dmu);
   nda::h5_write(grp, "trace_GE_rel", res.trace_GE_rel, false);
   nda::h5_write(grp, "niter", res.niter, false);
-  if (res.born_charges) {
+  if (res.Z_el.size() > 0) {  // born_charges was set
     nda::h5_write(grp, "Z_el", res.Z_el, false);
     nda::h5_write(grp, "Z_star", res.Z_star, false);
     nda::h5_write(grp, "Z_sum_rule", res.Z_sum_rule, false);
@@ -585,12 +584,12 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
   utils::check(!read_hf_div_treatment(*mpi, input_file, input_grp).ends_with("_metal"),
                "run_lr_efield_calc: a '*_metal' hf_div_treatment is not supported, ε∞ needs the gapped treatment.");
 
-  // Ionic charges Z_κ of the Born charges; the read also checks the vloc_radial/z_valence data the vertex needs
+  utils::check(!born_charges || mf->nspin() == 1,
+               "run_lr_efield_calc: born_charges needs nspin = 1 (bare e-ph vertex), got {}.", mf->nspin());
+  // Ionic charges Z_κ of the Born charges; the read also checks the vloc_radial/z_valence data the bare vertex needs,
+  // before any solve
   nda::array<double, 1> Z_ion;
-  if (born_charges) {
-    hamilt::pseudopot pp(*mf);
-    Z_ion = pp.valence_charges_of_atoms();
-  }
+  if (born_charges) Z_ion = hamilt::valence_charges_of_atoms(mf->filename());
 
   const lr_kernel_spec kernel_a = kernel_spec_from_method(method);
   lr_kernel_spec kernel_x = kernel_a;  // K^X: the Q → 0 limit of χ̄ takes no Hartree rung and no ΔW rung (fixed W)
@@ -737,12 +736,12 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
   for (auto& opt_sv : opt_sv_wskij) opt_sv.reset();
 
   // 7. Phase A2: G^E_α with K_a and the source V^E_α, with the stationary hessian over the three modes
-  // Bare ionic vertex g (root only) and the complex Z^el (3, n_atom, 3), filled by the A2 solves
+  // Bare ionic vertex g (root only) and the complex Z^el (n_atom, 3, 3), filled by the A2 solves
   nda::array<ComplexType, 5> g_born;
-  nda::array<ComplexType, 3> Z_el_akb;
+  nda::array<ComplexType, 3> Z_el_kab;
   if (born_charges) {
     g_born = orbitals::bare_eph_vertex(*mf, q_vec);
-    Z_el_akb = nda::zeros<ComplexType>(n_dirs, Z_ion.size(), n_dirs);
+    Z_el_kab = nda::zeros<ComplexType>(Z_ion.size(), n_dirs, n_dirs);
   }
   {
     lr_driver driver(gs_dyson, q_vec);
@@ -764,7 +763,7 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
       res.trace_GE_rel(a) = trace_GE_relative(driver.dyson().compute_lr_Nelec(sDeltaDm_skij), sDeltaDm_skij, S_norm_sk,
                                           k_weight, spin_factor);
       // 7.3 Z^el for the field direction a from δρ^E_a = ΔDm
-      if (born_charges) add_born_charge_direction(*mpi, g_born, sDeltaDm_skij, k_weight, spin_factor, a, Z_el_akb);
+      if (born_charges) add_born_charge_direction(*mpi, g_born, sDeltaDm_skij, k_weight, spin_factor, a, Z_el_kab);
       // 7.4 Store the mode for the hessian
       hessian.store_mode(a, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma, &sDeltaG_tskij);
       mpi->comm.barrier();
@@ -799,19 +798,18 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
       res.eps_inf_imag_max = std::max(res.eps_inf_imag_max, 4.0 * M_PI * std::abs(chi2(a, b).imag()));
     }
 
-  // 8b. Z* = Z_κ δ_αβ + Z^el, Z^el(κ, α, β) = Z_el_akb(α, κ, β); the sum rule Σ_κ Z*_κ = 0 is a diagnostic
+  // 8b. Z* = Z_κ δ_αβ + Z^el, Z^el(κ, α, β) = Re Z_el_kab(κ, α, β); the sum rule Σ_κ Z*_κ = 0 is a diagnostic
   if (born_charges) {
     const long n_atom = Z_ion.size();
-    res.born_charges = true;
     res.Z_el = nda::zeros<double>(n_atom, n_dirs, n_dirs);
     res.Z_star = nda::zeros<double>(n_atom, n_dirs, n_dirs);
     for (long kappa = 0; kappa < n_atom; ++kappa)
       for (long a = 0; a < n_dirs; ++a)
         for (long b = 0; b < n_dirs; ++b) {
-          res.Z_el(kappa, a, b) = Z_el_akb(a, kappa, b).real();
+          res.Z_el(kappa, a, b) = Z_el_kab(kappa, a, b).real();
           res.Z_star(kappa, a, b) = (a == b ? Z_ion(kappa) : 0.0) + res.Z_el(kappa, a, b);
           res.Z_sum_rule(a, b) += res.Z_star(kappa, a, b);
-          res.Z_el_imag_max = std::max(res.Z_el_imag_max, std::abs(Z_el_akb(a, kappa, b).imag()));
+          res.Z_el_imag_max = std::max(res.Z_el_imag_max, std::abs(Z_el_kab(kappa, a, b).imag()));
         }
   }
 
@@ -842,7 +840,7 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
     }
   }
   app_log(1, "\n  ε∞ (xx, yy, zz) = {:.6f}  {:.6f}  {:.6f}", eps_inf(0, 0), eps_inf(1, 1), eps_inf(2, 2));
-  if (born_charges && mpi->comm.root()) {  // Z_el_akb is filled on the root only
+  if (born_charges && mpi->comm.root()) {  // Z_el_kab is filled on the root only
     for (long kappa = 0; kappa < res.Z_star.extent(0); ++kappa)
       app_log(1, "  Z* atom {} (xx, yy, zz) = {:.6f}  {:.6f}  {:.6f}", kappa, res.Z_star(kappa, 0, 0),
               res.Z_star(kappa, 1, 1), res.Z_star(kappa, 2, 2));

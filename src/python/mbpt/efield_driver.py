@@ -81,8 +81,9 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
         of its species (``Hamiltonian/ncpp/z_valence``) and g^k_{kb}[m, n] = <phi_m| dV_ion/du_{kb} |phi_n> the bare
         e-ph vertex at q = 0 (that of ``coqui.compute_bare_eph_vertex``, local + nonlocal), in Hartree/bohr. The
         layout is (n_atom, a, b), the force on atom k along b per unit field along a. Needs nspin = 1 and the
-        ``vloc_radial`` and ``z_valence`` data of the mean-field h5 (checked before the solves). The bare vertex
-        (nspin, 3 n_atom, nk, nb, nb) is held on rank 0 during the G^E_a solves.
+        ``vloc_radial`` and ``z_valence`` data of the mean-field h5 (both checked before the solves). The bare vertex
+        (nspin, 3 n_atom, nk, nb, nb) is held on rank 0 during the G^E_a solves; building it peaks at about twice
+        that size on rank 0.
 
     Returns
     -------

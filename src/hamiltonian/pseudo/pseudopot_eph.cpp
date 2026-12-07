@@ -602,10 +602,11 @@ auto pseudopot::build_dvloc_ion(MF_t &mf, nda::array_const_view<double,1> q_crys
   return dv;
 }
 
-nda::array<double,1> pseudopot::valence_charges_of_atoms() const
+nda::array<double,1> valence_charges_of_atoms(std::string const& mf_h5_file)
 {
-  utils::check(ptype == pp_ncpp_t, "pseudopot::valence_charges_of_atoms: only NCPP is supported.");
-  auto geom = load_vloc_geom(input_file_name);   // checks that z_valence is in the h5
+  utils::check(std::filesystem::exists(mf_h5_file),
+               "valence_charges_of_atoms: the mean field has no h5 file '{}' (born_charges needs one).", mf_h5_file);
+  auto geom = load_vloc_geom(mf_h5_file);   // checks that z_valence is in the h5
   nda::array<double,1> Z(geom.nat);
   for(long a=0; a<geom.nat; ++a) Z(a) = geom.vsp[geom.aid(a)].zp;
   return Z;

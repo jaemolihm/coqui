@@ -272,13 +272,6 @@ class pseudopot
   auto build_d2vloc_ion(MF_t& mf)
     -> nda::array<ComplexType,2>;
 
-  /**
-   * Valence charge Z_κ (electrons) of the ion of each atom κ, (nat), from Hamiltonian/{pp_type}/z_valence of the
-   * mean-field h5 (the zp that build_dvloc_ion's radial local potential carries). NCPP from QE only.
-   * Called by methods::run_lr_efield_calc for the ionic part of the Born charges.
-   */
-  nda::array<double,1> valence_charges_of_atoms() const;
-
   // --- accessors for assembling the nonlocal e-ph vertex ---
   // number of projectors (per polarization)
   long n_proj() const { return Pskna.shape()[2]/npol; }
@@ -465,6 +458,14 @@ class pseudopot
 
 
 };
+
+/**
+ * Valence charge Z_κ (electrons) of the ion of each atom κ, (nat), from Hamiltonian/{pp_type}/z_valence of the
+ * mean-field h5 `mf_h5_file` (the zp that build_dvloc_ion's radial local potential carries). NCPP from QE only.
+ * A free function of the file, so that it needs no pseudopot object. Called by methods::run_lr_efield_calc, before any
+ * solve, for the ionic part of the Born charges; aborts if the vloc_radial/z_valence data are missing.
+ */
+nda::array<double,1> valence_charges_of_atoms(std::string const& mf_h5_file);
 
 // if mf.get_pseudopot() returns a valid shared pointer, return it.
 // otherwise, construct a new object managed by a shared pointer, 
