@@ -461,7 +461,7 @@ class pseudopot
 
 /**
  * Valence charge Z_κ (electrons) of the ion of each atom κ, (nat), from Hamiltonian/{pp_type}/z_valence of the
- * mean-field h5 `mf_h5_file` (the zp that build_dvloc_ion's radial local potential carries). NCPP from QE only.
+ * mean-field h5 `mf_h5_file` (the zp that build_dvloc_ion's radial local potential carries).
  * A free function of the file, so that it needs no pseudopot object. Called by methods::run_lr_efield_calc, before any
  * solve, for the ionic part of the Born charges; aborts if the vloc_radial/z_valence data are missing.
  */

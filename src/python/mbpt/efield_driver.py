@@ -74,13 +74,13 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
     born_charges : bool
         If True, also compute the Born effective charges from the same G^E_a solves,
 
-            Z*_{k,ab} = Z_k delta_ab + Z^el_{k,ab},   Z^el_{k,ab} = -Omega <delta_{kb} H0, G^E_a>
-                      = -sum_k w_k spin Tr[g^k_{kb} drho^{E,k}_a],
+            Z*_{kappa,ab} = Z_kappa delta_ab + Z^el_{kappa,ab},   Z^el_{kappa,ab} = -Omega <delta_{kappa b} H0, G^E_a>
+                          = -sum_k w_k spin Tr[g^k_{kappa b} drho^{E,k}_a],
 
-        with a the field direction (the A2 mode), b the displacement direction, k the atom, Z_k the valence charge
-        of its species (``Hamiltonian/ncpp/z_valence``) and g^k_{kb}[m, n] = <phi_m| dV_ion/du_{kb} |phi_n> the bare
+        with a the field direction (the A2 mode), b the displacement direction, kappa the atom, Z_kappa the valence charge
+        of its species (``Hamiltonian/ncpp/z_valence``) and g^k_{kappa b}[m, n] = <phi_mk| dV_ion/du_{kappa b} |phi_nk> the bare
         e-ph vertex at q = 0 (that of ``coqui.compute_bare_eph_vertex``, local + nonlocal), in Hartree/bohr. The
-        layout is (n_atom, a, b), the force on atom k along b per unit field along a. Needs nspin = 1 and the
+        layout is (n_atom, a, b), the force on atom kappa along b per unit field along a. Needs nspin = 1 and the
         ``vloc_radial`` and ``z_valence`` data of the mean-field h5 (both checked before the solves). The bare vertex
         (nspin, 3 n_atom, nk, nb, nb) is held on rank 0 during the G^E_a solves; building it peaks at about twice
         that size on rank 0.

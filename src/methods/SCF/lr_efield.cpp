@@ -347,15 +347,13 @@ nda::array<double, 2> norm_S_sk(sArray_t<Array_view_4D_t> const& sS_skij) {
  * Adds the field direction `a` to the electronic Born charges, Z^el_{κ,aβ} = -Σ_k w_k spin Tr[g^k_{κβ} δρ^{E,k}_a]
  * (note efield_lr.tex, eq:ZE: Z^el = -Ω <δ_{κβ}H0, G^E_a>, static δH0 so the pairing is a density-matrix trace).
  *
- * Called by run_lr_efield_calc on every rank after each phase A2 solve, with ΔDm = δρ^E_a of that solve, when
- * born_charges is set. Only the global root holds the bare vertex g (orbitals::bare_eph_vertex), and it reads ΔDm from
- * the node-shared array, so the contraction is a root-only loop over (mode, k) with no communication; the other ranks
- * return at once. g^k[m, n] = <φ_m|∂V/∂u|φ_n> and ΔDm^k[n, m] pair as Σ_mn g_mn ΔDm_nm.
+ * Called by run_lr_efield_calc on the global root after each phase A2 solve, with ΔDm = δρ^E_a of that solve, when
+ * born_charges is set. Only the root holds the bare vertex g (orbitals::bare_eph_vertex), and it reads ΔDm from the
+ * node-shared array, so the contraction is a root-only loop over (mode, k) with no communication. g^k[m, n] = <φ_m|∂V/∂u|φ_n> and ΔDm^k[n, m] pair as Σ_mn g_mn ΔDm_nm.
  *
  *   1. For each mode = 3κ + β: t = Σ_{s,k} w_k Σ_mn g(s,mode,k,m,n) ΔDm(s,k,n,m)
  *   2. Z^el(κ, a, β) = -spin_factor t
  *
- * @param mpi            - [INPUT] MPI context
  * @param g_smkij        - [INPUT] bare vertex (ns, 3 n_atom, nk, nb, nb), allocated on the global root only
  * @param sDeltaDm_skij  - [INPUT] ΔDm (ns, nk, nb, nb) of the G^E_a solve
  * @param k_weight       - [INPUT] k-point weights w_k (nk)
@@ -363,10 +361,9 @@ nda::array<double, 2> norm_S_sk(sArray_t<Array_view_4D_t> const& sS_skij) {
  * @param a              - [INPUT] field direction of the solve
  * @param Z_el_kab       - [OUTPUT] (n_atom, 3, 3) complex, index (κ, a, β); the entries of direction a are set on the root
  */
-void add_born_charge_direction(utils::mpi_context_t<mpi3::communicator>& mpi, nda::array<ComplexType, 5> const& g_smkij,
+void add_born_charge_direction(nda::array<ComplexType, 5> const& g_smkij,
                                sArray_t<Array_view_4D_t> const& sDeltaDm_skij, nda::array<double, 1> const& k_weight,
                                double spin_factor, long a, nda::array<ComplexType, 3>& Z_el_kab) {
-  if (!mpi.comm.root()) return;
   const auto shp = sDeltaDm_skij.shape();
   const long ns = shp[0], nk = shp[1], nb = shp[2];
   const long n_atom = Z_el_kab.extent(0);
@@ -763,7 +760,7 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
       res.trace_GE_rel(a) = trace_GE_relative(driver.dyson().compute_lr_Nelec(sDeltaDm_skij), sDeltaDm_skij, S_norm_sk,
                                           k_weight, spin_factor);
       // 7.3 Z^el for the field direction a from δρ^E_a = ΔDm
-      if (born_charges) add_born_charge_direction(*mpi, g_born, sDeltaDm_skij, k_weight, spin_factor, a, Z_el_kab);
+      if (born_charges && mpi->comm.root()) add_born_charge_direction(g_born, sDeltaDm_skij, k_weight, spin_factor, a, Z_el_kab);
       // 7.4 Store the mode for the hessian
       hessian.store_mode(a, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma, &sDeltaG_tskij);
       mpi->comm.barrier();
