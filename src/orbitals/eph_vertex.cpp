@@ -28,6 +28,7 @@
 #include "nda/blas.hpp"
 
 #include "orbitals/eph_vertex.h"
+#include "hamiltonian/pseudo/pseudopot.h"
 
 namespace orbitals
 {
@@ -135,5 +136,17 @@ auto eph_vertex_local(mf::MF& mf,
 template auto eph_vertex_local<HOST_MEMORY>(
     mf::MF&, nda::array_const_view<ComplexType,2>, nda::array_const_view<double,1>)
   -> nda::array<ComplexType,5>;
+
+auto bare_eph_vertex(mf::MF& mf, nda::array_const_view<double,1> q_cryst)
+  -> nda::array<ComplexType,5>
+{
+  // 1. Local part from the ionic dV_loc on the FFT grid
+  hamilt::pseudopot pp(mf);
+  auto dv = pp.build_dvloc_ion(mf, q_cryst);                     // (nmodes, nnr), Ha
+  auto g = eph_vertex_local<HOST_MEMORY>(mf, dv(), q_cryst);
+  // 2. Nonlocal part (root only, as the local part)
+  g += pp.eph_vertex_nonlocal(mf, q_cryst);
+  return g;
+}
 
 } // namespace orbitals
