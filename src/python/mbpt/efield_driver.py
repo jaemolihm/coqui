@@ -91,12 +91,13 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
 
             Z_E^el   = -Re H[(kappa b), a]       = -Omega <delta_{kappa b} H0, G^E_a>   (``Z_el``, the existing contraction)
             Z_ph^el  = -Re H_plain[a, (kappa b)] = -Omega <V^E_a, delta_{kappa b} G>    (``Z_ph_el``)
-            Z_sym^el = -Re H_sym[(kappa b), a]   = the stationary form                  (``Z_sym_el``)
+            Z_sym^el = -Re H_sym[(kappa b), a]   = the stationary estimate of Z_E^el    (``Z_sym_el``)
 
         with H the LR free-energy hessian over the modes (field a, phonon (kappa b)). ``Z_el`` is the value of
-        eq. Zstar of the note. Z_ph and Z_sym equal it only if the kernel is self-adjoint under the hessian pairing:
-        they do for method none/Hartree/HF/GW0, and not for GW (the Q = 0 K^W term, issue #141), where their
-        difference from ``Z_el`` measures that asymmetry. Cost: 3 n_atom more full-kernel solves and extra Dyson
+        eq. Zstar of the note. Z_sym converges to it for any kernel (error bilinear in the two
+        solve errors for a self-adjoint kernel, linear in the field-solve error for GW). Z_ph equals it only if the
+        kernel is self-adjoint under the hessian pairing: method none/Hartree/HF/GW0, not GW (the Q = 0 K^W term,
+        issue #141), so only ``Z_ph_el - Z_el`` measures that asymmetry. Cost: 3 n_atom more full-kernel solves and extra Dyson
         solves, and the hessian's Sigma/G omega stores grow from 3 to 3 + 3 n_atom modes. eps_inf and every other
         output are unchanged.
 

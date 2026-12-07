@@ -323,8 +323,7 @@ public:
    *                     skipped and its extra solve takes none). Not empty iff the hessian was built with
    *                     a source, and at least one mode then has a value. The presence pattern must be the
    *                     same on every rank (trace_matsubara is collective). A batch mixing static-source
-   *                     modes (ΔH0 only) with dynamic-source modes (ΔH(iω) only), as run_lr_efield's field
-   *                     and phonon modes, needs no zero-padded stack.
+   *                     modes (ΔH0 only) with dynamic-source modes (ΔH(iω) only) is allowed.
    */
   lr_hessian_result_t evaluate(
       lr_dyson& dyson,

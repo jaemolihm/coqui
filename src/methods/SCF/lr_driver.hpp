@@ -215,8 +215,8 @@ struct lr_params {
   /// (ΔF, ΔΣ) (ΔF alone for a Σ-free kernel).
   double tol = 1e-8;
   bool fix_density = false;       ///< compute Δμ to enforce ΔN = 0
-  /// Whether the checkpoint reads sDeltaG_tskij after the solve. The hessian path
-  /// reads it regardless when the kernel has a Σ (see lr_solve_one).
+  /// Whether the caller reads sDeltaG_tskij after the solve (checkpoint dump or a hessian store_mode).
+  /// A batch that mixes solves with and without a dynamic source sets it.
   bool save_DeltaG = true;
   lr_iter_params iter_params{};   ///< GCR, DIIS or damping
 
@@ -378,8 +378,8 @@ public:
    * overwritten. qp mode requires sDeltaVcorr_skij: ΔV_QPGW is iterated in it.
    *
    * sDeltaG_tskij is the one exception: it holds the ΔG(τ) of the returned ΔDm
-   * only if p.save_DeltaG is set or p.hessian() and the kernel has a Σ (the
-   * hessian's Σ refresh reads it).
+   * only if p.save_DeltaG is set or p.hessian() with a dynamic source
+   * (p.has_dynamic_source(); the hessian's Σ refresh reads it).
    *
    * `p.DeltaH_wskij`, when set, is a dynamic one-body source ΔH(iω); it is a constant of the affine map
    * ΔF, ΔΣ -> ΔDm, ΔG (see lr_params). `DeltaH0_skij` is a view of node-replicated ΔH0 (ns, nk, nb, nb);

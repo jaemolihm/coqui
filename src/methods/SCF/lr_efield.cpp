@@ -548,9 +548,11 @@ void write_efield_results(std::string const& out_file, efield_results const& res
  *                   the fields, 3 + 3κ + β the phonons), and writes the other two forms of eq:Zforms next to Z_el:
  *                   Z_ph_el = -Re H_plain[a, (κβ)] = -Re <V^E_a, δ_κβ G> and Z_sym_el = -Re H_sym[(κβ), a]
  *                   (n_atom, a, β), with Z_ph_star, Z_sym_star (+ Z_κ δ_aβ) and Z_ph_sum_rule, Z_sym_sum_rule (3, 3).
- *                   Z_el (= -Re H_plain[(κβ), a], eq:ZE) is the value eq:Zstar gives; Z_ph and Z_sym equal it
- *                   only for a self-adjoint kernel (none, Hartree, HF, GW0), not for GW (K^W at Q = 0, issue #141),
- *                   where their difference from Z_el measures the kernel asymmetry. Cost: 3 n_atom more full-kernel
+ *                   Z_el (= -Re H_plain[(κβ), a], eq:ZE) is the value eq:Zstar gives. Z_sym converges to Z_el
+ *                   for any kernel (a converged solve gives H_sym[(κβ), a] = H_plain[(κβ), a]); its error is bilinear in
+ *                   the two solve errors when the kernel is self-adjoint and linear in the field-solve error for GW.
+ *                   Z_ph equals Z_el only for a self-adjoint kernel (none, Hartree, HF, GW0), not for GW (K^W at
+ *                   Q = 0, issue #141), so Z_ph - Z_el is the measure of the kernel asymmetry. Cost: 3 n_atom more full-kernel
  *                   solves and extra Dyson solves, and the hessian's ΔΣ/ΔG ω stores grow from 3 to 3 + 3 n_atom modes.
  *                   eps_inf and every other output are unchanged.
  * The kernel, hessian, fix_density and preconditioner keys of run_lr are driven here and rejected if given.
@@ -804,7 +806,7 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
       hessian.store_mode(a, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma, &sDeltaG_tskij);
       mpi->comm.barrier();
     }
-    // 7.5 The phonon modes 3 + m: the static source ΔH0 = g_m and no ΔH(iω); no fix_density, as for the fields
+    // 7.5 The phonon modes 3 + m: the static source ΔH0 = g_m and no ΔH(iω); no fix_density, as for the fields (the pairing of the phonon perturbation with ΔG' is ∂μ of the force, which vanishes for T << gap)
     p.DeltaH_wskij.reset();
     for (long m = 0; m < n_phonon_modes; ++m) {
       const long niter_phonon = std::get<0>(driver.lr_solve_one(sDeltaG_tskij, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma,
@@ -831,12 +833,9 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
   // The herm_* results are those of the 3 x 3 field block (the full-matrix values of a batch with phonon modes are
   // in the hessian log), so that they do not depend on born_charges_phonon
   {
-    nda::array<ComplexType, 2> H_plain_field = res.hess.hessian_plain(nda::range(n_dirs), nda::range(n_dirs));
-    nda::array<ComplexType, 2> H_sym_field = res.hess.hessian_sym(nda::range(n_dirs), nda::range(n_dirs));
-    nda::array<ComplexType, 2> M_field = res.hess.M(nda::range(n_dirs), nda::range(n_dirs));
-    res.hess.herm_plain = herm_dev(H_plain_field);
-    res.hess.herm_sym = herm_dev(H_sym_field);
-    res.hess.herm_M = herm_dev(M_field);
+    res.hess.herm_plain = herm_dev(res.hess.hessian_plain(nda::range(n_dirs), nda::range(n_dirs)));
+    res.hess.herm_sym = herm_dev(res.hess.hessian_sym(nda::range(n_dirs), nda::range(n_dirs)));
+    res.hess.herm_M = herm_dev(res.hess.M(nda::range(n_dirs), nda::range(n_dirs)));
   }
 
   // 8. χ̄⁽²⁾ = ½(T + Tᵀ), T = term 1 + term 2 + term 3; ε∞ = δ - 4π Re χ̄⁽²⁾
