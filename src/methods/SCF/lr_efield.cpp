@@ -576,7 +576,8 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
   utils::check(mf->npol() == 1, "run_lr_efield_calc: npol = {} is not supported, only npol = 1.", mf->npol());
   utils::check(mf->has_v0(),
                "run_lr_efield_calc: the mean field has no velocity matrix Orbitals/v0_skxij. Regenerate it with "
-               "pw2coqui add_velocity = .true. (augmented mean fields carry none).");
+               "pw2coqui add_velocity = .true.; for an augmented basis, run pw2coqui with coqui_orbitals_file = its "
+               "IBZ h5 and copy Orbitals/v0_skxij into that file before unfolding.");
   std::string input_file = prefix + ".mbpt.h5";
   utils::check(std::filesystem::exists(input_file), "run_lr_efield_calc: Input checkpoint {} does not exist!", input_file);
   utils::check(!read_hf_div_treatment(*mpi, input_file, input_grp).ends_with("_metal"),
