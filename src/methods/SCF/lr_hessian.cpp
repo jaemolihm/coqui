@@ -360,7 +360,8 @@ lr_hessian_result_t lr_hessian_t::evaluate(
   // once.
   //
   // trace_matsubara is COLLECTIVE, so every rank must reach both loops with the
-  // same bounds. _nmodes, _has_sigma and _has_dynamic_source are identical on every rank, so they do.
+  // same bounds. _nmodes, _has_sigma and _has_dynamic_source are identical on every rank, and so is the presence
+  // pattern of modes[l].DeltaH that gates the Tr_ω(ΔH_l, ·) terms (the lr_mode_source contract), so they do.
 
   // 3. For every mode p: the extra Dyson solve and column p of the four terms
   for (long p = 0; p < _nmodes; ++p) {

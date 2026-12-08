@@ -786,33 +786,35 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
   // born_charges_phonon it is also the node-shared stack (3 n_atom, 1, nk, nb, nb), whose slices are the ΔH0 of the
   // phonon modes; the complex Z^el (n_atom, 3, 3) is filled by the A2 solves
   decltype(nda::range::all) all;
-  nda::array<ComplexType, 5> g_root_skij;                               // root only, (ns, 3 n_atom, nk, nb, nb)
-  std::optional<sArray_5D_t> opt_sg_mskij;
-  std::optional<nda::array_const_view<ComplexType, 4>> opt_g_mkij;     // root only, (3 n_atom, nk, nb, nb)
   nda::array<ComplexType, 3> Z_el_kab;
-  if (born_charges) {
-    g_root_skij = orbitals::bare_eph_vertex(*mf, q_vec);
-    if (born_charges_phonon) {
-      // Using the node-shared stack: one copy of the contiguous spin-0 block, then to every node; free the root's copy
-      opt_sg_mskij.emplace(math::shm::make_shared_array<Array_view_5D_t>(*mpi, {3 * Z_ion.size(), ns, nk, nb, nb}));
-      if (mpi->comm.root()) opt_sg_mskij->local()(all, 0, nda::ellipsis{}) = g_root_skij(0, nda::ellipsis{});
-      g_root_skij = nda::array<ComplexType, 5>();
-      opt_sg_mskij->broadcast_to_nodes(0);
-      if (mpi->comm.root()) opt_g_mkij.emplace(opt_sg_mskij->local()(all, 0, nda::ellipsis{}));
-    } else if (mpi->comm.root()) {
-      // Using the root's array alone
-      opt_g_mkij.emplace(g_root_skij(0, nda::ellipsis{}));
-    }
-    Z_el_kab = nda::zeros<ComplexType>(Z_ion.size(), n_dirs, n_dirs);
-  }
+  if (born_charges) Z_el_kab = nda::zeros<ComplexType>(Z_ion.size(), n_dirs, n_dirs);
   const long n_phonon_modes = born_charges_phonon ? 3 * Z_ion.size() : 0;  // phonon modes of the A2 hessian batch
   const long n_modes = n_dirs + n_phonon_modes;                            // modes 0..2: fields, 3 + 3κ + β: phonons
-  // One source record per mode, used by the mode's solve and by the hessian: field a has ΔH = V^E_a, phonon m ΔH0 = g_m
-  std::vector<lr_mode_source> modes(n_modes);
-  for (long a = 0; a < n_dirs; ++a) modes[a].DeltaH.emplace(sVE_xwskij.local()(a, all, all, all, all, all));
-  for (long m = 0; m < n_phonon_modes; ++m)
-    modes[n_dirs + m].DeltaH0.emplace(opt_sg_mskij->local()(m, nda::ellipsis{}));
   {
+    std::optional<sArray_5D_t> opt_sg_mskij;
+    std::optional<nda::array_const_view<ComplexType, 4>> opt_g_mkij;  // root only, (3 n_atom, nk, nb, nb)
+    nda::array<ComplexType, 5> g_root_skij;                            // root only, (ns, 3 n_atom, nk, nb, nb)
+    if (born_charges) {
+      g_root_skij = orbitals::bare_eph_vertex(*mf, q_vec);
+      if (born_charges_phonon) {
+        // Using the node-shared stack: ns = 1, so the root's array reshapes to (3 n_atom, 1, nk, nb, nb) without a copy
+        std::optional<nda::array<ComplexType, 5>> g_mskij_root;
+        if (mpi->comm.root())
+          g_mskij_root = nda::reshape(std::move(g_root_skij), std::array<long, 5>{3 * Z_ion.size(), ns, nk, nb, nb});
+        opt_sg_mskij.emplace(math::shm::make_shared_from_root_input<ComplexType, 5>(*mpi, g_mskij_root));
+        g_mskij_root.reset();
+        if (mpi->comm.root()) opt_g_mkij.emplace(opt_sg_mskij->local()(all, 0, nda::ellipsis{}));
+      } else if (mpi->comm.root()) {
+        // Using the root's array alone
+        opt_g_mkij.emplace(g_root_skij(0, nda::ellipsis{}));
+      }
+    }
+    // One source record per mode, used by the mode's solve and by the hessian: field a has ΔH = V^E_a, phonon m
+    // ΔH0 = g_m
+    std::vector<lr_mode_source> modes(n_modes);
+    for (long a = 0; a < n_dirs; ++a) modes[a].DeltaH.emplace(sVE_xwskij.local()(a, all, all, all, all, all));
+    for (long m = 0; m < n_phonon_modes; ++m)
+      modes[n_dirs + m].DeltaH0.emplace(opt_sg_mskij->local()(m, nda::ellipsis{}));
     lr_driver driver(gs_dyson, q_vec);
     // lr_driver::lr_setup reads only the presence of the dynamic source, here mode 0's
     auto p = make_params(kernel_a, modes[0].DeltaH);
@@ -845,7 +847,7 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
       mpi->comm.barrier();
     }
     // 7.5 Phonon modes 3 + m: static source ΔH0 = g_m, no ΔH(iω); no fix_density, as for the fields
-    //     (ΔN = Tr δG_κβ = 0 for T << gap)
+    //     (ΔN ∝ e^{-gap/2T} ≈ 0, as for κ̄)
     for (long m = 0; m < n_phonon_modes; ++m) {
       const long niter_phonon = solve_mode(n_dirs + m);
       app_log(1, "  phonon mode {} (atom {}, direction {}): {} iterations", m, m / 3, m % 3, niter_phonon);
@@ -857,11 +859,11 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
                                 /*fix_density=*/false);
     hessian.print_timers();
     mpi->comm.barrier();
+    // The bare vertex and the records that view it are not read after phase A2
+    opt_g_mkij.reset();
+    opt_sg_mskij.reset();
   }
 
-  opt_sg_mskij.reset();  // the bare vertex is not read after phase A2
-  opt_g_mkij.reset();
-  g_root_skij = nda::array<ComplexType, 5>();
   W.ops.reset();  // the W operands are not read after phase A2 (with reuse_W the cache keeps them)
   thc.release_dZ_cache();
 

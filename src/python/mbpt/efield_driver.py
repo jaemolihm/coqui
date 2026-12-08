@@ -78,7 +78,8 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
                           = -sum_k w_k spin Tr[g^k_{kappa b} drho^{E,k}_a],
 
         with a the field direction (the A2 mode), b the displacement direction, kappa the atom, Z_kappa the valence
-        charge of its species (``Hamiltonian/ncpp/z_valence``) and g^k_{kappa b}[m, n] = <phi_mk| dV_ion/du_{kappa b} |phi_nk>
+        charge of its species (``Hamiltonian/ncpp/z_valence``) and
+        g^k_{kappa b}[m, n] = <phi_mk| dV_ion/du_{kappa b} |phi_nk>
         the bare e-ph vertex at q = 0 (that of ``coqui.compute_bare_eph_vertex``, local + nonlocal), in Hartree/bohr.
         The layout is (n_atom, a, b), the force on atom kappa along b per unit field along a. Needs nspin = 1 and the
         ``vloc_radial`` and ``z_valence`` data of the mean-field h5 (both checked before the solves). The bare vertex
@@ -109,8 +110,8 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
         The datasets of ``linear_response_efield/`` of ``<output>.mbpt.h5``, the same on every rank: ``eps_inf``,
         ``chi2`` (3, 3); its terms ``chi2_GE_sym``, ``chi2_GE_plain``, ``chi2_vGpvGp``, ``chi2_Sigma2``; the
         diagnostics ``herm_plain``, ``herm_sym``, ``herm_M``, ``eps_inf_imag_max``, ``trace_G_half_beta``
-        (max |tr G(beta/2)| of the ground state: an amplitude, the square root of the thermal occupation), ``kappa_bar``,
-        ``dkappa_dmu``, ``DeltaDm_Gp_rel``, ``B_minus_S_rel``, ``trace_GE_rel`` (3,), ``niter`` (8,); and
+        (max |tr G(beta/2)| of the ground state: an amplitude, the square root of the thermal occupation),
+        ``kappa_bar``, ``dkappa_dmu``, ``DeltaDm_Gp_rel``, ``B_minus_S_rel``, ``trace_GE_rel`` (3,), ``niter`` (8,); and
         ``method``, ``tol``, ``precond_method`` ("HSEX" or "none"). With ``born_charges`` (or ``born_charges_phonon``):
         ``Z_el``, ``Z_star`` (n_atom, 3, 3), ``Z_sum_rule`` (3, 3) = sum over atoms of Z_star (zero for the exact Z*), and
         ``Z_el_imag_max`` (max |Im| of the complex trace). With ``born_charges_phonon``: ``Z_ph_el``, ``Z_sym_el``,

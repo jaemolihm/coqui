@@ -252,10 +252,10 @@ public:
    * @param nmodes      - [INPUT] perturbations solved in this batch
    * @param has_sigma   - [INPUT] the kernel carries a dynamic ΔΣ, so `Tr_ω` is live
    * @param ns, nk_ibz, nbnd - [INPUT] band-array dimensions
-   * @param has_dynamic_source  - [INPUT] the solves carry a dynamic one-body source ΔH(iω): the left
+   * @param has_dynamic_source  - [INPUT] some solve carries a dynamic one-body source ΔH(iω): the left
    *                      operand of the plain and static' terms gains Tr_ω(ΔH_λ, ΔG_p) and
    *                      Tr_ω(ΔH_λ, ΔG'_p), the ΔH(iω) store is kept (it is used only by the contraction;
-   *                      the extra solve takes ΔH(iω) from the caller's stack), and ΔG(iω) is stored for
+   *                      the extra solve takes ΔH(iω) from the mode's lr_mode_source), and ΔG(iω) is stored for
    *                      every kernel, Σ-free ones included.
    * @param plain_only  - [INPUT] set by run_lr(hessian="plain"): compute `hessian_plain`
    *                      only, for a run whose ΔF/ΔΣ are not K of the returned ΔDm/ΔG
