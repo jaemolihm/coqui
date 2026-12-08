@@ -58,6 +58,33 @@ namespace hamilt
 namespace {
   constexpr int d2_pair_i[6] = {0, 1, 2, 0, 0, 1};
   constexpr int d2_pair_j[6] = {0, 1, 2, 1, 2, 2};
+
+  // Normalizes atomic_id to 0-based (mirrors read_vnl_h5; robust to 1-based files).
+  void normalize_atomic_id(nda::array<int,1>& aid, std::string const& who) {
+    int id_min = *std::min_element(aid.begin(), aid.end());
+    utils::check(id_min==0 or id_min==1, "{}: invalid atomic_id array (min id:{}).", who, id_min);
+    aid() -= id_min;
+  }
+
+  // The block-diagonal factorization of the nonlocal e-ph vertex uses only the diagonal D_ii. This is
+  // exact for ONCV pseudos (diagonal dion) but drops off-diagonal D_ij (same-l
+  // multi-projector NCPP). Abort if dion (nsp, nh, nh) has significant off-diagonal weight.
+  // Called by eph_vertex_nonlocal and by valence_charges_of_atoms (early check of run_lr_efield).
+  void check_dion_diagonal(nda::array_const_view<ComplexType,3> D) {
+    long nsp = D.shape(0), nhm = D.shape(1);
+    double maxdiag = 0.0, maxoff = 0.0;
+    for(long it=0; it<nsp; ++it)
+      for(long i=0; i<nhm; ++i)
+        for(long j=0; j<nhm; ++j) {
+          double a = std::abs(D(it,i,j));
+          if(i==j) maxdiag = std::max(maxdiag, a);
+          else     maxoff  = std::max(maxoff, a);
+        }
+    utils::check(maxoff <= 1e-6*(maxdiag+1e-30),
+                 "pseudopot e-ph vertex: dion has significant off-diagonal "
+                 "terms (max_offdiag={:.3e}, max_diag={:.3e}); only diagonal D "
+                 "(e.g. ONCV) is supported.", maxoff, maxdiag);
+  }
 }
 
 template<typename MF_t>
@@ -212,24 +239,7 @@ auto pseudopot::eph_vertex_nonlocal(MF_t &mf, nda::array_const_view<double,1> q_
     for(int j=0; j<nh(ityp(ia)); ++j) { proj_atom(ofs(ia)+j)=ia; proj_ih(ofs(ia)+j)=j; }
 
   auto D = Dion();   // (nsp, nhm, nhm), Hartree
-  // The block-diagonal factorization below uses only the diagonal D_ii. This is
-  // exact for ONCV pseudos (diagonal dion) but drops off-diagonal D_ij (same-l
-  // multi-projector NCPP). Abort if dion has significant off-diagonal weight.
-  {
-    long nsp = D.shape(0), nhm = D.shape(1);
-    double maxdiag = 0.0, maxoff = 0.0;
-    for(long it=0; it<nsp; ++it)
-      for(long i=0; i<nhm; ++i)
-        for(long j=0; j<nhm; ++j) {
-          double a = std::abs(D(it,i,j));
-          if(i==j) maxdiag = std::max(maxdiag, a);
-          else     maxoff  = std::max(maxoff, a);
-        }
-    utils::check(maxoff <= 1e-6*(maxdiag+1e-30),
-                 "pseudopot::eph_vertex_nonlocal: dion has significant off-diagonal "
-                 "terms (max_offdiag={:.3e}, max_diag={:.3e}); only diagonal D "
-                 "(e.g. ONCV) is supported.", maxoff, maxdiag);
-  }
+  check_dion_diagonal(D());
   long M = 6*nproj;
   double s2 = std::sqrt(2.0);
 
@@ -492,11 +502,7 @@ namespace {
     nda::h5_read(sys, "atomic_id",          G.aid);
     G.nat = G.tau.shape(0);
 
-    // normalize atomic_id to 0-based (mirror read_vnl_h5; robust to 1-based files)
-    int id_min = *std::min_element(G.aid.begin(), G.aid.end());
-    utils::check(id_min==0 or id_min==1,
-                 "load_vloc_geom: invalid atomic_id array (min id:{}).", id_min);
-    G.aid() -= id_min;
+    normalize_atomic_id(G.aid, "load_vloc_geom");
 
     G.Omega = std::abs(
         latt(0,0)*(latt(1,1)*latt(2,2)-latt(1,2)*latt(2,1))
@@ -602,13 +608,53 @@ auto pseudopot::build_dvloc_ion(MF_t &mf, nda::array_const_view<double,1> q_crys
   return dv;
 }
 
-nda::array<double,1> valence_charges_of_atoms(std::string const& mf_h5_file)
+nda::array<double,1> valence_charges_of_atoms(mpi3::communicator& comm, std::string const& mf_h5_file)
 {
-  utils::check(std::filesystem::exists(mf_h5_file),
-               "valence_charges_of_atoms: the mean field has no h5 file '{}' (born_charges needs one).", mf_h5_file);
-  auto geom = load_vloc_geom(mf_h5_file);   // checks that z_valence is in the h5
-  nda::array<double,1> Z(geom.nat);
-  for(long a=0; a<geom.nat; ++a) Z(a) = geom.vsp[geom.aid(a)].zp;
+  // 1. Root reads only the metadata: atomic_id, pp_type, z_valence, dion; the vloc_radial tables are left to the vertex build
+  nda::array<double,1> Z;
+  long nat = 0;
+  if(comm.root()) {
+    utils::check(std::filesystem::exists(mf_h5_file),
+                 "valence_charges_of_atoms: the mean field has no h5 file '{}' (born_charges needs one).", mf_h5_file);
+    h5::file file(mf_h5_file, 'r');
+    h5::group grp0(file);
+    nda::array<int,1> aid;
+    nda::h5_read(grp0.open_group("System"), "atomic_id", aid);
+    normalize_atomic_id(aid, "valence_charges_of_atoms");
+    nat = aid.size();
+
+    h5::group ham = grp0.open_group("Hamiltonian");
+    std::string type(""); h5::h5_read_attribute(ham, "pp_type", type);
+    // 2. The requirements of the vertex build: NCPP only, vloc_radial/z_valence present, diagonal D
+    utils::check(type == "ncpp", "valence_charges_of_atoms: the e-ph vertex supports only NCPP, pp_type is '{}'.", type);
+    h5::group ncpp = ham.open_group(type);
+    utils::check(ncpp.has_subgroup("vloc_radial") and ncpp.has_dataset("z_valence"),
+                 "valence_charges_of_atoms: the mean-field h5 '{}' is missing the "
+                 "'vloc_radial' group / 'z_valence' dataset needed for the e-ph "
+                 "local vertex. Regenerate the mean field with the updated pw2coqui "
+                 "(which writes the per-species radial local pseudopotential).",
+                 mf_h5_file);
+    h5::group vrg = ncpp.open_group("vloc_radial");
+    nda::array<double,1> zval;
+    nda::h5_read(ncpp, "z_valence", zval);
+    long nsp = *std::max_element(aid.begin(), aid.end()) + 1;
+    for(long it=0; it<nsp; ++it)
+      utils::check(vrg.has_subgroup("sp"+std::to_string(it)),
+                   "valence_charges_of_atoms: missing vloc_radial/sp{} in {}.", it, mf_h5_file);
+    // dion of the spin-orbit pseudopotentials is stored as dion_so; the vertex build checks it
+    int lspinorb = 0; h5::h5_read_attribute(ncpp, "lspinorbit_nl", lspinorb);
+    if(lspinorb == 0) {
+      nda::array<double,3> dion;
+      nda::h5_read(ncpp, "dion", dion);
+      check_dion_diagonal(nda::array<ComplexType,3>(dion));
+    }
+    Z.resize(nat);
+    for(long a=0; a<nat; ++a) Z(a) = zval(aid(a));
+  }
+  // 3. Z_kappa to all ranks (a failed check above aborts the job on the root)
+  comm.broadcast_n(&nat, 1, 0);
+  if(!comm.root()) Z.resize(nat);
+  comm.broadcast_n(Z.data(), nat, 0);
   return Z;
 }
 

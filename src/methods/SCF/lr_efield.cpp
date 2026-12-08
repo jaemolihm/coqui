@@ -68,8 +68,8 @@ namespace {
 constexpr long n_dirs = 3;
 
 using matrix_t = nda::matrix<ComplexType>;
-/// Σ_ij A_ij B_ji = tr[A B]
-inline ComplexType trace_of_product(matrix_t const& A, matrix_t const& B) {
+/// Σ_ij A_ij B_ji = tr[A B], e.g. Σ_mn g(m,n) Δρ(n,m)
+inline ComplexType trace_of_product(nda::matrix_const_view<ComplexType> A, nda::matrix_const_view<ComplexType> B) {
   ComplexType t = 0.0;
   const long n = A.extent(0);
   for (long i = 0; i < n; ++i)
@@ -369,15 +369,14 @@ void add_born_charge_direction(nda::array<ComplexType, 5> const& g_smkij,
   const long ns = shp[0], nk = shp[1], nb = shp[2];
   const long n_atom = Z_el_kab.extent(0);
   auto dm = sDeltaDm_skij.local();
+  decltype(nda::range::all) all;
   for (long kappa = 0; kappa < n_atom; ++kappa)
     for (long b = 0; b < 3; ++b) {
       // 1. t = Σ_{s,k} w_k Σ_mn g_mn ΔDm_nm
       ComplexType t = 0.0;
       for (long is = 0; is < ns; ++is)
         for (long ik = 0; ik < nk; ++ik) {
-          ComplexType t_k = 0.0;
-          for (long n = 0; n < nb; ++n)  // m innermost: unit stride in dm(is, ik, n, m) and g(.., m, n) is read across rows
-            for (long m = 0; m < nb; ++m) t_k += g_smkij(is, 3 * kappa + b, ik, m, n) * dm(is, ik, n, m);
+          ComplexType t_k = trace_of_product(g_smkij(is, 3 * kappa + b, ik, all, all), dm(is, ik, all, all));
           t += k_weight(ik) * t_k;
         }
       // 2. Z^el = -spin t
@@ -585,10 +584,10 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
 
   utils::check(!born_charges || mf->nspin() == 1,
                "run_lr_efield_calc: born_charges needs nspin = 1 (bare e-ph vertex), got {}.", mf->nspin());
-  // Ionic charges Z_κ of the Born charges; the read also checks the vloc_radial/z_valence data the bare vertex needs,
-  // before any solve
+  // Ionic charges Z_κ of the Born charges; the read also checks, before any solve, the pseudopotential
+  // requirements of the bare vertex (NCPP, vloc_radial/z_valence, diagonal D)
   nda::array<double, 1> Z_ion;
-  if (born_charges) Z_ion = hamilt::valence_charges_of_atoms(mf->filename());
+  if (born_charges) Z_ion = hamilt::valence_charges_of_atoms(mpi->comm, mf->filename());
 
   const lr_kernel_spec kernel_a = kernel_spec_from_method(method);
   lr_kernel_spec kernel_x = kernel_a;  // K^X: the Q → 0 limit of χ̄ takes no Hartree rung and no ΔW rung (fixed W)
