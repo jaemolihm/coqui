@@ -36,7 +36,7 @@ _METHODS = ("none", "Hartree", "HF", "GW0", "GW")
 
 def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=None,
                   reuse_W=False, recompute_W=False,
-                  screened_interaction_file=None):
+                  screened_interaction_file=None, born_charges=False):
     r"""
     Electronic dielectric tensor eps_inf of an insulator from Q = 0 LR solves.
 
@@ -71,6 +71,20 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
         (``release_lr_W_cache()`` drops them); without ``reuse_W`` the W of this call is released at its end and a W
         kept by an earlier call is neither read nor changed.
 
+    born_charges : bool
+        If True, also compute the Born effective charges from the same G^E_a solves,
+
+            Z*_{kappa,ab} = Z_kappa delta_ab + Z^el_{kappa,ab},   Z^el_{kappa,ab} = -Omega <delta_{kappa b} H0, G^E_a>
+                          = -sum_k w_k spin Tr[g^k_{kappa b} drho^{E,k}_a],
+
+        with a the field direction (the A2 mode), b the displacement direction, kappa the atom, Z_kappa the valence charge
+        of its species (``Hamiltonian/ncpp/z_valence``) and g^k_{kappa b}[m, n] = <phi_mk| dV_ion/du_{kappa b} |phi_nk> the bare
+        e-ph vertex at q = 0 (that of ``coqui.compute_bare_eph_vertex``, local + nonlocal), in Hartree/bohr. The
+        layout is (n_atom, a, b), the force on atom kappa along b per unit field along a. Needs nspin = 1 and the
+        ``vloc_radial`` and ``z_valence`` data of the mean-field h5 (both checked before the solves). The bare vertex
+        (nspin, 3 n_atom, nk, nb, nb) is held on rank 0 during the G^E_a solves; building it peaks at about twice
+        that size on rank 0.
+
     Returns
     -------
     dict
@@ -79,7 +93,9 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
         diagnostics ``herm_plain``, ``herm_sym``, ``herm_M``, ``eps_inf_imag_max``, ``trace_G_half_beta`` (max |tr G(beta/2)| of the
         ground state: an amplitude, the square root of the thermal occupation), ``kappa_bar``,
         ``dkappa_dmu``, ``DeltaDm_Gp_rel``, ``B_minus_S_rel``, ``trace_GE_rel`` (3,), ``niter`` (8,); and
-        ``method``, ``tol``, ``precond_method`` ("HSEX" or "none").
+        ``method``, ``tol``, ``precond_method`` ("HSEX" or "none"). With ``born_charges``: ``Z_el``, ``Z_star``
+        (n_atom, 3, 3), ``Z_sum_rule`` (3, 3) = sum over atoms of Z_star (zero for the exact Z*), and
+        ``Z_el_imag_max`` (max |Im| of the complex trace).
 
     Notes
     -----
@@ -100,6 +116,7 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
     efield_params["iter_alg"] = dict(iter_alg or {})
     efield_params["reuse_W"] = bool(reuse_W)
     efield_params["recompute_W"] = bool(recompute_W)
+    efield_params["born_charges"] = bool(born_charges)
     if screened_interaction_file is not None:
         efield_params["screened_interaction_file"] = str(screened_interaction_file)
 

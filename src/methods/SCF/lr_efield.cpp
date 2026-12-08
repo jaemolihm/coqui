@@ -38,6 +38,8 @@
 #include "methods/SCF/lr_dyson.hpp"
 #include "methods/SCF/simple_dyson.h"
 #include "methods/MBPT_drivers.h"
+#include "hamiltonian/pseudo/pseudopot.h"
+#include "orbitals/eph_vertex.h"
 #include "nda/blas.hpp"
 #include "utilities/check.hpp"
 #include "numerics/imag_axes_ft/iaft_utils.hpp"
@@ -66,8 +68,8 @@ namespace {
 constexpr long n_dirs = 3;
 
 using matrix_t = nda::matrix<ComplexType>;
-/// Σ_ij A_ij B_ji = tr[A B]
-inline ComplexType trace_of_product(matrix_t const& A, matrix_t const& B) {
+/// Σ_ij A_ij B_ji = tr[A B], e.g. Σ_mn g(m,n) Δρ(n,m)
+inline ComplexType trace_of_product(nda::matrix_const_view<ComplexType> A, nda::matrix_const_view<ComplexType> B) {
   ComplexType t = 0.0;
   const long n = A.extent(0);
   for (long i = 0; i < n; ++i)
@@ -342,6 +344,47 @@ nda::array<double, 2> norm_S_sk(sArray_t<Array_view_4D_t> const& sS_skij) {
 }
 
 /**
+ * Adds the field direction `a` to the electronic Born charges, Z^el_{κ,aβ} = -Σ_k w_k spin Tr[g^k_{κβ} δρ^{E,k}_a]
+ * (note efield_lr.tex, eq:ZE: Z^el = -Ω <δ_{κβ}H0, G^E_a>, static δH0 so the pairing is a density-matrix trace).
+ *
+ * Called by run_lr_efield_calc on the global root after each phase A2 solve, with ΔDm = δρ^E_a of that solve, when
+ * born_charges is set. Only the root holds the bare vertex g (orbitals::bare_eph_vertex), and it reads ΔDm from the
+ * node-shared array, so the contraction is a root-only loop over (mode, k) with no communication.
+ * g^k[m, n] = <φ_m|∂V/∂u|φ_n> and ΔDm^k[n, m] pair as Σ_mn g_mn ΔDm_nm.
+ *
+ *   1. For each mode = 3κ + β: t = Σ_{s,k} w_k Σ_mn g(s,mode,k,m,n) ΔDm(s,k,n,m)
+ *   2. Z^el(κ, a, β) = -spin_factor t
+ *
+ * @param g_smkij        - [INPUT] bare vertex (ns, 3 n_atom, nk, nb, nb), allocated on the global root only
+ * @param sDeltaDm_skij  - [INPUT] ΔDm (ns, nk, nb, nb) of the G^E_a solve
+ * @param k_weight       - [INPUT] k-point weights w_k (nk)
+ * @param spin_factor    - [INPUT] 2 for spin-unpolarized, non-spinor; 1 otherwise
+ * @param a              - [INPUT] field direction of the solve
+ * @param Z_el_kab       - [OUTPUT] (n_atom, 3, 3) complex, index (κ, a, β); the entries of direction a are set on the root
+ */
+void add_born_charge_direction(nda::array<ComplexType, 5> const& g_smkij,
+                               sArray_t<Array_view_4D_t> const& sDeltaDm_skij, nda::array<double, 1> const& k_weight,
+                               double spin_factor, long a, nda::array<ComplexType, 3>& Z_el_kab) {
+  const auto shp = sDeltaDm_skij.shape();
+  const long ns = shp[0], nk = shp[1];
+  const long n_atom = Z_el_kab.extent(0);
+  auto dm = sDeltaDm_skij.local();
+  decltype(nda::range::all) all;
+  for (long kappa = 0; kappa < n_atom; ++kappa)
+    for (long b = 0; b < 3; ++b) {
+      // 1. t = Σ_{s,k} w_k Σ_mn g_mn ΔDm_nm
+      ComplexType t = 0.0;
+      for (long is = 0; is < ns; ++is)
+        for (long ik = 0; ik < nk; ++ik) {
+          ComplexType t_k = trace_of_product(g_smkij(is, 3 * kappa + b, ik, all, all), dm(is, ik, all, all));
+          t += k_weight(ik) * t_k;
+        }
+      // 2. Z^el = -spin t
+      Z_el_kab(kappa, a, b) = -spin_factor * t;
+    }
+}
+
+/**
  * trace_GE_relative = |ΔN| / (spin Σ_{s,k} w_k ‖S_sk‖ ‖ΔDm_sk‖), the charge response of one G^E_α solve.
  *
  * Called by run_lr_efield_calc after each phase A2 solve. ΔN = Tr[S ΔDm] (`dN`), and the denominator, its
@@ -394,6 +437,10 @@ struct efield_results {
          dkappa_dmu = 0.0;
   nda::array<double, 1> trace_GE_rel = nda::zeros<double>(n_dirs);
   nda::array<long, 1> niter = nda::zeros<long>(8);  ///< [A1, v_x, v_y, v_z, Σ'', G^E_x, G^E_y, G^E_z]
+  // Born charges, written only if born_charges is set (index (κ, α, β): field direction α, displacement β)
+  nda::array<double, 3> Z_el, Z_star;  ///< (n_atom, 3, 3) Z^el and Z* = Z_κ δ_αβ + Z^el
+  nda::array<double, 2> Z_sum_rule = nda::zeros<double>(n_dirs, n_dirs);  ///< Σ_κ Z*_κ (3, 3), zero for the exact Z*
+  double Z_el_imag_max = 0.0;          ///< max |Im Z^el| of the complex trace
 };
 
 /**
@@ -428,6 +475,12 @@ void write_efield_results(std::string const& out_file, efield_results const& res
   h5::h5_write(grp, "dkappa_dmu", res.dkappa_dmu);
   nda::h5_write(grp, "trace_GE_rel", res.trace_GE_rel, false);
   nda::h5_write(grp, "niter", res.niter, false);
+  if (res.Z_el.size() > 0) {  // born_charges was set
+    nda::h5_write(grp, "Z_el", res.Z_el, false);
+    nda::h5_write(grp, "Z_star", res.Z_star, false);
+    nda::h5_write(grp, "Z_sum_rule", res.Z_sum_rule, false);
+    h5::h5_write(grp, "Z_el_imag_max", res.Z_el_imag_max);
+  }
   // 3. The run's settings
   h5::h5_write_attribute(grp, "method", res.method);
   h5::h5_write_attribute(grp, "precond_method", res.precond_method);
@@ -472,6 +525,11 @@ void write_efield_results(std::string const& out_file, efield_results const& res
  *                   from the file or recomputed from G(τ) and kept in the W cache only if reuse_W is set; a W kept by
  *                   an earlier run_lr or run_lr_efield call is reused with reuse_W if it holds the operands this call
  *                   needs, else rebuilt and replaced; without reuse_W it is left as it is.
+ *   born_charges    false; if true, also the Born effective charges Z* = Z_κ δ_αβ + Z^el_κ,αβ (note efield_lr.tex,
+ *                   eq:Zstar, form eq:ZE) from the same A2 solves: Z^el_κ,αβ = -Σ_k w_k spin Tr[g_κβ δρ^E_α], the
+ *                   bare ionic vertex g contracted with ΔDm after each G^E_α solve. Writes Z_el, Z_star
+ *                   (n_atom, 3, 3), Z_sum_rule (3, 3) = Σ_κ Z*, Z_el_imag_max. Needs nspin = 1 and the
+ *                   vloc_radial/z_valence data of the mean-field h5 (those of Python compute_bare_eph_vertex).
  * The kernel, hessian, fix_density and preconditioner keys of run_lr are driven here and rejected if given.
  *
  * Requires a full-BZ, npol = 1 mean field with the velocity matrix v0 (pw2coqui add_velocity), and a ground state
@@ -498,6 +556,7 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
   auto reuse_W = io::get_value_with_default<bool>(pt, "reuse_W", false);
   auto recompute_W = io::get_value_with_default<bool>(pt, "recompute_W", false);
   auto screened_interaction_file = io::get_value_with_default<std::string>(pt, "screened_interaction_file", "");
+  auto born_charges = io::get_value_with_default<bool>(pt, "born_charges", false);
   utils::check(tol >= 0.0, "run_lr_efield_calc: tol must be >= 0, got {}.", tol);
   utils::check(max_iter >= 1, "run_lr_efield_calc: max_iter must be >= 1, got {}.", max_iter);
   utils::check(method == "none" || method == "Hartree" || method == "HF" || method == "GW0" || method == "GW",
@@ -516,11 +575,19 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
   utils::check(mf->npol() == 1, "run_lr_efield_calc: npol = {} is not supported, only npol = 1.", mf->npol());
   utils::check(mf->has_v0(),
                "run_lr_efield_calc: the mean field has no velocity matrix Orbitals/v0_skxij. Regenerate it with "
-               "pw2coqui add_velocity = .true. (augmented mean fields carry none).");
+               "pw2coqui add_velocity = .true.; for an augmented basis, run pw2coqui with coqui_orbitals_file = its "
+               "IBZ h5 and copy Orbitals/v0_skxij into that file before unfolding.");
   std::string input_file = prefix + ".mbpt.h5";
   utils::check(std::filesystem::exists(input_file), "run_lr_efield_calc: Input checkpoint {} does not exist!", input_file);
   utils::check(!read_hf_div_treatment(*mpi, input_file, input_grp).ends_with("_metal"),
                "run_lr_efield_calc: a '*_metal' hf_div_treatment is not supported, ε∞ needs the gapped treatment.");
+
+  utils::check(!born_charges || mf->nspin() == 1,
+               "run_lr_efield_calc: born_charges needs nspin = 1 (bare e-ph vertex), got {}.", mf->nspin());
+  // Ionic charges Z_κ of the Born charges; the read also checks, before any solve, the pseudopotential
+  // requirements of the bare vertex (NCPP, vloc_radial/z_valence, diagonal D)
+  nda::array<double, 1> Z_ion;
+  if (born_charges) Z_ion = hamilt::valence_charges_of_atoms(mpi->comm, mf->filename());
 
   const lr_kernel_spec kernel_a = kernel_spec_from_method(method);
   lr_kernel_spec kernel_x = kernel_a;  // K^X: the Q → 0 limit of χ̄ takes no Hartree rung and no ΔW rung (fixed W)
@@ -667,6 +734,13 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
   for (auto& opt_sv : opt_sv_wskij) opt_sv.reset();
 
   // 7. Phase A2: G^E_α with K_a and the source V^E_α, with the stationary hessian over the three modes
+  // Bare ionic vertex g (root only) and the complex Z^el (n_atom, 3, 3), filled by the A2 solves
+  nda::array<ComplexType, 5> g_born;
+  nda::array<ComplexType, 3> Z_el_kab;
+  if (born_charges) {
+    g_born = orbitals::bare_eph_vertex(*mf, q_vec);
+    Z_el_kab = nda::zeros<ComplexType>(Z_ion.size(), n_dirs, n_dirs);
+  }
   {
     lr_driver driver(gs_dyson, q_vec);
     // The source of mode a is V^E_a, a view of the node-shared stack; mode 0's for lr_driver::lr_setup, which reads only its presence
@@ -686,17 +760,21 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
       // 7.2 trace_GE_rel = |ΔN_a| / (spin Σ_{s,k} w_k ‖S_k‖ ‖ΔDm_a,k‖), the Cauchy-Schwarz scale of ΔN = Tr[S ΔDm]
       res.trace_GE_rel(a) = trace_GE_relative(driver.dyson().compute_lr_Nelec(sDeltaDm_skij), sDeltaDm_skij, S_norm_sk,
                                           k_weight, spin_factor);
-      // 7.3 Store the mode for the hessian
+      // 7.3 Z^el for the field direction a from δρ^E_a = ΔDm
+      if (born_charges && mpi->comm.root())
+        add_born_charge_direction(g_born, sDeltaDm_skij, k_weight, spin_factor, a, Z_el_kab);
+      // 7.4 Store the mode for the hessian
       hessian.store_mode(a, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma, &sDeltaG_tskij);
       mpi->comm.barrier();
     }
-    // 7.4 H_plain, H_sym (term 1) from the stored modes; ΔH0 = 0 for every mode (no ΔH0 stack)
+    // 7.5 H_plain, H_sym (term 1) from the stored modes; ΔH0 = 0 for every mode (no ΔH0 stack)
     res.hess = hessian.evaluate(driver.dyson(), sDeltaDm_skij, sDeltaF_skij, pDeltaSigma, &sDeltaG_tskij,
                             /*sDeltaH0_mskij=*/nullptr, /*fix_density=*/false, &sVE_xwskij);
     hessian.print_timers();
     mpi->comm.barrier();
   }
 
+  g_born = nda::array<ComplexType, 5>();  // the bare vertex is not read after phase A2
   W.ops.reset();  // the W operands are not read after phase A2 (with reuse_W the cache keeps them)
   thc.release_dZ_cache();
 
@@ -718,6 +796,21 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
       eps_inf(a, b) = (a == b ? 1.0 : 0.0) - 4.0 * M_PI * chi2(a, b).real();
       res.eps_inf_imag_max = std::max(res.eps_inf_imag_max, 4.0 * M_PI * std::abs(chi2(a, b).imag()));
     }
+
+  // 8b. Z* = Z_κ δ_αβ + Z^el, Z^el(κ, α, β) = Re Z_el_kab(κ, α, β); the sum rule Σ_κ Z*_κ = 0 is a diagnostic
+  if (born_charges) {
+    const long n_atom = Z_ion.size();
+    res.Z_el = nda::zeros<double>(n_atom, n_dirs, n_dirs);
+    res.Z_star = nda::zeros<double>(n_atom, n_dirs, n_dirs);
+    for (long kappa = 0; kappa < n_atom; ++kappa)
+      for (long a = 0; a < n_dirs; ++a)
+        for (long b = 0; b < n_dirs; ++b) {
+          res.Z_el(kappa, a, b) = Z_el_kab(kappa, a, b).real();
+          res.Z_star(kappa, a, b) = (a == b ? Z_ion(kappa) : 0.0) + res.Z_el(kappa, a, b);
+          res.Z_sum_rule(a, b) += res.Z_star(kappa, a, b);
+          res.Z_el_imag_max = std::max(res.Z_el_imag_max, std::abs(Z_el_kab(kappa, a, b).imag()));
+        }
+  }
 
   // 9. Diagnostics (note sec:diagnostics): one root-rank warning per failed check
   // |κ̄| 4π / |ε∞_xx - 1|; infinite for a vanishing ε∞_xx - 1 unless κ̄ = 0 too
@@ -746,6 +839,14 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
     }
   }
   app_log(1, "\n  ε∞ (xx, yy, zz) = {:.6f}  {:.6f}  {:.6f}", eps_inf(0, 0), eps_inf(1, 1), eps_inf(2, 2));
+  if (born_charges && mpi->comm.root()) {  // Z_el_kab is filled on the root only
+    for (long kappa = 0; kappa < res.Z_star.extent(0); ++kappa)
+      app_log(1, "  Z* atom {} (xx, yy, zz) = {:.6f}  {:.6f}  {:.6f}", kappa, res.Z_star(kappa, 0, 0),
+              res.Z_star(kappa, 1, 1), res.Z_star(kappa, 2, 2));
+    double sum_rule_max = 0.0;
+    for (double z : res.Z_sum_rule) sum_rule_max = std::max(sum_rule_max, std::abs(z));
+    app_log(1, "  sum rule max|Σ_κ Z*| = {:.2e}, max|Im Z^el| = {:.2e}", sum_rule_max, res.Z_el_imag_max);
+  }
 
   // 10. The root writes linear_response_efield/
   res.precond_method = has_sigma && use_precond ? "HSEX" : "none";

@@ -241,11 +241,7 @@ namespace coqui_py {
     /// root consumes it downstream). Requires npol=1 and a full-BZ k-grid.
     nda::array<ComplexType, 5> compute_bare_eph_vertex(
         nda::array_const_view<double, 1> q_cryst) const {
-      hamilt::pseudopot pp(*_mf);
-      auto dv = pp.build_dvloc_ion(*_mf, q_cryst);                        // (nmodes,nnr) Ha
-      auto g  = orbitals::eph_vertex_local<HOST_MEMORY>(*_mf, dv(), q_cryst);
-      g += pp.eph_vertex_nonlocal(*_mf, q_cryst);
-      return g;
+      return orbitals::bare_eph_vertex(*_mf, q_cryst);
     }
 
     /// Plane-wave matrix elements M(G,s,k,i,j) = <phi_{k+q,i}| e^{i(q+G)r} |phi_{k,j}>
