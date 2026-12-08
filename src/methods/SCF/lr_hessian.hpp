@@ -41,7 +41,8 @@ namespace methods {
  * The one-body sources of one perturbation mode: a static ΔH0 and/or a dynamic ΔH(iω), as zero-copy views of the
  * caller's node-shared stacks (std::nullopt: absent). A mode may carry both. The caller builds one record per mode and
  * hands the same record to the mode's original lr_solve_one (ΔH0 argument, lr_params::DeltaH_wskij) and to
- * lr_hessian_t::evaluate, so the original and the improved solves use the same operands.
+ * lr_hessian_t::evaluate, so the original and the improved solves use the same operands. Which of ΔH0 / ΔH is set must
+ * be the same on every rank: evaluate gates collective traces (trace_matsubara) on it.
  */
 struct lr_mode_source {
   opt_const_view_4D_t DeltaH0;  ///< static source (ns, nk, nb, nb)
