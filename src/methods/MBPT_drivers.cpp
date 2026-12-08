@@ -1810,6 +1810,14 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   nda::array<ComplexType, 4> F_PQ_skij;
   nda::array<ComplexType, 4> DeltaF_PQ_skij;
 
+  // One source record per mode, used by the mode's solve below and by the hessian: ΔH0_m, and ΔH_m(iω) iff the run has
+  // a dynamic source
+  std::vector<lr_mode_source> modes;
+  for (long m = 0; m < nmodes; ++m) {
+    modes.push_back({.DeltaH0 = sDeltaH0_mskij.local()(m, nda::ellipsis{})});
+    if (has_dynamic_source) modes.back().DeltaH.emplace(opt_sDeltaH_mwskij->local()(m, nda::ellipsis{}));
+  }
+
   lr_params p;
   fill_lr_kernel_params(p, total_kernel, W, iter_params, max_iter, tol, fix_density, save_DeltaG);
   p.include_xc       = include_xc;
@@ -1825,7 +1833,7 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   p.keep_F_PQ        = output_aux_fock;
   p.hessian_nmodes = hessian ? nmodes : 0;
   // Mode 0's ΔH(iω) for lr_setup, which reads only its presence; set to mode m's in the mode loop
-  if (has_dynamic_source) p.DeltaH_wskij.emplace(opt_sDeltaH_mwskij->local()(0, nda::ellipsis{}));
+  if (modes[0].DeltaH) p.DeltaH_wskij.emplace(*modes[0].DeltaH);
   p.precond_kernel   = precond_kernel;
   p.precond_hsex     = precond_hsex;
   p.precond_tol      = precond_tol;
@@ -1855,10 +1863,10 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
       app_log(1, "\n===== perturbation mode {} of {} =====", m + 1, nmodes);
 
     // Mode m's slices of the node-shared stacks
-    if (has_dynamic_source) p.DeltaH_wskij.emplace(opt_sDeltaH_mwskij->local()(m, nda::ellipsis{}));
+    if (modes[m].DeltaH) p.DeltaH_wskij.emplace(*modes[m].DeltaH);
     auto [niter, Delta_mu] = driver.lr_solve_one(
         sDeltaG_tskij, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma,
-        sDeltaH0_mskij.local()(m, nda::ellipsis{}), thc, p,
+        modes[m].DeltaH0, thc, p,
         pDeltaSigma2, pDeltaVcorr,
         output_aux_fock ? &DeltaF_ibc_skij : nullptr,
         output_aux_fock ? &F_PQ_skij : nullptr,
@@ -1971,17 +1979,10 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   // after the last dump — so no array is allocated here and ΔDm' is never
   // persisted.
   if (opt_hessian) {
-    // Every mode carries both sources here: ΔH0_m, and ΔH_m(iω) iff the run has a dynamic source
-    std::vector<opt_const_view_4D_t> DeltaH0_m;
-    std::vector<opt_const_view_5D_t> DeltaH_m;
-    for (long m = 0; m < nmodes; ++m) {
-      DeltaH0_m.emplace_back(sDeltaH0_mskij.local()(m, nda::ellipsis{}));
-      if (has_dynamic_source) DeltaH_m.emplace_back(opt_sDeltaH_mwskij->local()(m, nda::ellipsis{}));
-    }
     auto c1 = opt_hessian->evaluate(
         driver.dyson(), sDeltaDm_skij, sDeltaF_skij, pDeltaSigma,
         (include_gw_sigma || has_dynamic_source) ? &sDeltaG_tskij : nullptr,
-        DeltaH0_m, fix_density, DeltaH_m);
+        modes, fix_density);
     opt_hessian->print_timers();
 
     // Top-level linear_response/ group, NOT the per-mode subgroups: these are

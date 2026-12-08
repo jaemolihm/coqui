@@ -378,8 +378,9 @@ public:
    * overwritten. qp mode requires sDeltaVcorr_skij: ΔV_QPGW is iterated in it.
    *
    * sDeltaG_tskij is the one exception: it holds the ΔG(τ) of the returned ΔDm
-   * only if p.save_DeltaG is set or p.hessian() with a dynamic source
-   * (p.has_dynamic_source(); the hessian's Σ refresh reads it).
+   * only if p.save_DeltaG or p.embedding is set, or p.hessian() with a dynamic source ΔH(iω)
+   * (p.has_dynamic_source()): the hessian's Tr_ω(ΔH, ΔG) term and its ΔG store read it. A kernel with
+   * a Σ materializes it in every Dyson pass anyway.
    *
    * `p.DeltaH_wskij`, when set, is a dynamic one-body source ΔH(iω); it is a constant of the affine map
    * ΔF, ΔΣ -> ΔDm, ΔG (see lr_params). `DeltaH0_skij` is a view of node-replicated ΔH0 (ns, nk, nb, nb);

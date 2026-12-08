@@ -294,44 +294,35 @@ lr_hessian_result_t lr_hessian_t::evaluate(
     sArray_t<Array_view_4D_t>& sDeltaF,
     sArray_t<Array_view_5D_t>* sDeltaSigma,
     sArray_t<Array_view_5D_t>* sDeltaG,
-    std::vector<opt_const_view_4D_t> const& DeltaH0_m,
-    bool fix_density,
-    std::vector<opt_const_view_5D_t> const& DeltaH_m) {
+    std::span<const lr_mode_source> modes,
+    bool fix_density) {
 
   // The accumulators are reduced and rescaled in place, so this is single-shot,
   // after every mode is stored.
   lr_hessian_result_t r;
 
   // 1. The source operands ΔH0_λ, ΔH_λ(iω), the left operands of every λ in the loops below, from the caller's views
-  utils::check(static_cast<long>(DeltaH0_m.size()) == _nmodes,
-               "lr_hessian_t::evaluate: {} ΔH0 views were passed, but the hessian was built for {} modes.",
-               DeltaH0_m.size(), _nmodes);
-  utils::check(_has_dynamic_source == !DeltaH_m.empty(),
-               "lr_hessian_t::evaluate: the ΔH(iω) views are passed iff the hessian was built with a source.");
-  utils::check(DeltaH_m.empty() || static_cast<long>(DeltaH_m.size()) == _nmodes,
-               "lr_hessian_t::evaluate: {} ΔH(iω) views were passed, but the hessian was built for {} modes.",
-               DeltaH_m.size(), _nmodes);
-  // has_Hw[l] is true when mode l has a source ΔH_l(iω); its Tr_ω(ΔH_l, ·) terms are skipped otherwise
-  std::vector<bool> has_Hw(_nmodes, false);
+  utils::check(static_cast<long>(modes.size()) == _nmodes,
+               "lr_hessian_t::evaluate: {} mode sources were passed, but the hessian was built for {} modes.",
+               modes.size(), _nmodes);
+  const bool batch_has_dynamic_source =
+      std::any_of(modes.begin(), modes.end(), [](auto const& m) { return m.DeltaH.has_value(); });
+  utils::check(_has_dynamic_source == batch_has_dynamic_source,
+               "lr_hessian_t::evaluate: some mode has a ΔH(iω) iff the hessian was built with a dynamic source.");
   for (long l = 0; l < _nmodes; ++l) {
-    if (DeltaH0_m[l])
-      _dH0[l] = pack_static(*DeltaH0_m[l], /*weighted=*/false);
+    if (modes[l].DeltaH0)
+      _dH0[l] = pack_static(*modes[l].DeltaH0, /*weighted=*/false);
     else
       _dH0[l] = nda::zeros<ComplexType>(_nloc);   // ΔH0 = 0
-    if (_has_dynamic_source && DeltaH_m[l]) {
-      _Hw[l] = pack_omega(*DeltaH_m[l]);
-      has_Hw[l] = true;
-    }
+    if (modes[l].DeltaH) _Hw[l] = pack_omega(*modes[l].DeltaH);   // a mode without ΔH(iω) skips its Tr_ω(ΔH_l, ·) terms
   }
-  utils::check(!_has_dynamic_source || std::any_of(has_Hw.begin(), has_Hw.end(), [](bool b) { return b; }),
-               "lr_hessian_t::evaluate: the hessian was built with a source, but no mode has a ΔH(iω).");
 
   // 2. Plain only: Tr(ΔH0_λ, ΔDm_p) [+ Tr_ω(ΔH_λ, ΔG_p)] from the stores, no Dyson solve.
   if (_plain_only) {
     for (long p = 0; p < _nmodes; ++p)
       for (long l = 0; l < _nmodes; ++l) {
         _plain_stat(l, p) += trace_static_local(_dH0[l], _dDm[p]);
-        if (has_Hw[l]) _plain_dyn(l, p) += trace_matsubara(_Hw[l], _Gw[p]);
+        if (modes[l].DeltaH) _plain_dyn(l, p) += trace_matsubara(_Hw[l], _Gw[p]);
       }
     _mpi->comm.all_reduce_in_place_n(_plain_stat.data(), _nmodes * _nmodes, std::plus<>{});
     r.hessian_plain = nda::array<ComplexType, 2>(_nmodes, _nmodes);
@@ -375,8 +366,8 @@ lr_hessian_result_t lr_hessian_t::evaluate(
   for (long p = 0; p < _nmodes; ++p) {
 
     // 3.1 Mode p's sources; std::nullopt when there is no such source
-    const opt_const_view_4D_t DeltaH0_skij_p = DeltaH0_m[p];
-    const opt_const_view_5D_t DeltaH_wskij_p = _has_dynamic_source ? DeltaH_m[p] : std::nullopt;
+    const opt_const_view_4D_t DeltaH0_skij_p = modes[p].DeltaH0;
+    const opt_const_view_5D_t DeltaH_wskij_p = modes[p].DeltaH;
 
     // 3.2 Mode p's ΔF/ΔΣ = K(ΔDm_p, ΔG_p) out of the stores and back into shm, which is
     // the form the Dyson solver takes its right-hand side in.
@@ -408,7 +399,7 @@ lr_hessian_result_t lr_hessian_t::evaluate(
         _M_dyn(l, p)  += trace_matsubara(_Sw[l], _Gw[p]);
         _Mp_dyn(l, p) += trace_matsubara(_Sw[l], Gw_prime);
       }
-      if (has_Hw[l]) {
+      if (modes[l].DeltaH) {
         _plain_dyn(l, p)        += trace_matsubara(_Hw[l], _Gw[p]);
         _static_prime_dyn(l, p) += trace_matsubara(_Hw[l], Gw_prime);
       }

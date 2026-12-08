@@ -24,6 +24,7 @@
 
 #include <memory>
 #include <optional>
+#include <span>
 #include <vector>
 
 #include "nda/nda.hpp"
@@ -35,6 +36,17 @@
 #include "methods/SCF/lr_dyson.hpp"
 
 namespace methods {
+
+/**
+ * The one-body sources of one perturbation mode: a static ΔH0 and/or a dynamic ΔH(iω), as zero-copy views of the
+ * caller's node-shared stacks (std::nullopt: absent). A mode may carry both. The caller builds one record per mode and
+ * hands the same record to the mode's original lr_solve_one (ΔH0 argument, lr_params::DeltaH_wskij) and to
+ * lr_hessian_t::evaluate, so the original and the improved solves use the same operands.
+ */
+struct lr_mode_source {
+  opt_const_view_4D_t DeltaH0;  ///< static source (ns, nk, nb, nb)
+  opt_const_view_5D_t DeltaH;   ///< dynamic source ΔH(iω) (nw, ns, nk, nb, nb)
+};
 
 /**
  * Mode-pair matrices of one hessian evaluation. Every entry carries the k-weight
@@ -315,15 +327,15 @@ public:
    * @param sDeltaF    - [OUT] scratch for the rebuilt raw ΔF_p
    * @param sDeltaSigma- [OUT] scratch for the rebuilt raw ΔΣ_p; null if Σ-free
    * @param sDeltaG    - [OUT] scratch for ΔG'_p; null if Σ-free and no source
-   * @param DeltaH0_m  - [INPUT] size nmodes; mode m's ΔH0 view, node-shared; std::nullopt: ΔH0_m = 0.
-   *                     Handed to the extra solve of mode m and packed as the left operand of mode m.
+   * @param modes      - [INPUT] size nmodes; mode m's source record (lr_mode_source): its ΔH0 view and its
+   *                     ΔH(iω) view, node-shared, std::nullopt for an absent one. ΔH0 is handed to the extra
+   *                     solve of mode m and packed as the left operand of mode m; ΔH(iω) likewise (a mode
+   *                     without it skips its Tr_ω(ΔH_m, ·) terms and its extra solve takes none). The hessian
+   *                     was built with a dynamic source iff at least one record has a ΔH(iω); the presence
+   *                     pattern must be the same on every rank (trace_matsubara is collective). A batch mixing
+   *                     static-source modes (ΔH0 only) with dynamic-source modes (ΔH(iω) only), as run_lr_efield's
+   *                     phonon and field modes, needs no zero-padded stack.
    * @param fix_density- [INPUT] the flag the original solves used
-   * @param DeltaH_m   - [INPUT] size nmodes, or empty for a batch without a source; mode m's source ΔH(iω)
-   *                     view, node-shared; std::nullopt: mode m has no ΔH(iω) (its Tr_ω(ΔH_m, ·) terms are
-   *                     skipped and its extra solve takes none). Not empty iff the hessian was built with
-   *                     a source, and at least one mode then has a value. The presence pattern must be the
-   *                     same on every rank (trace_matsubara is collective). A batch mixing static-source
-   *                     modes (ΔH0 only) with dynamic-source modes (ΔH(iω) only) is allowed.
    */
   lr_hessian_result_t evaluate(
       lr_dyson& dyson,
@@ -331,9 +343,8 @@ public:
       sArray_t<Array_view_4D_t>& sDeltaF,
       sArray_t<Array_view_5D_t>* sDeltaSigma,
       sArray_t<Array_view_5D_t>* sDeltaG,
-      std::vector<opt_const_view_4D_t> const& DeltaH0_m,
-      bool fix_density,
-      std::vector<opt_const_view_5D_t> const& DeltaH_m = {});
+      std::span<const lr_mode_source> modes,
+      bool fix_density);
 
   /// Report (verbosity 2) the whole hessian timing table: the stores, the shm
   /// rebuild, the extra Dyson, the pair contractions and the Matsubara tail.

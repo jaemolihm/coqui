@@ -77,40 +77,42 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
             Z*_{kappa,ab} = Z_kappa delta_ab + Z^el_{kappa,ab},   Z^el_{kappa,ab} = -Omega <delta_{kappa b} H0, G^E_a>
                           = -sum_k w_k spin Tr[g^k_{kappa b} drho^{E,k}_a],
 
-        with a the field direction (the A2 mode), b the displacement direction, kappa the atom, Z_kappa the valence charge
-        of its species (``Hamiltonian/ncpp/z_valence``) and g^k_{kappa b}[m, n] = <phi_mk| dV_ion/du_{kappa b} |phi_nk> the bare
-        e-ph vertex at q = 0 (that of ``coqui.compute_bare_eph_vertex``, local + nonlocal), in Hartree/bohr. The
-        layout is (n_atom, a, b), the force on atom kappa along b per unit field along a. Needs nspin = 1 and the
+        with a the field direction (the A2 mode), b the displacement direction, kappa the atom, Z_kappa the valence
+        charge of its species (``Hamiltonian/ncpp/z_valence``) and g^k_{kappa b}[m, n] = <phi_mk| dV_ion/du_{kappa b} |phi_nk>
+        the bare e-ph vertex at q = 0 (that of ``coqui.compute_bare_eph_vertex``, local + nonlocal), in Hartree/bohr.
+        The layout is (n_atom, a, b), the force on atom kappa along b per unit field along a. Needs nspin = 1 and the
         ``vloc_radial`` and ``z_valence`` data of the mean-field h5 (both checked before the solves). The bare vertex
-        (3 n_atom, nspin, nk, nb, nb) is held node-shared (one copy per node) during the A2 solves; building it peaks
-        at about twice that size on rank 0.
+        (3 n_atom, nk, nb, nb) is held on rank 0 only (it is read by the contraction there); building it peaks at about
+        twice that size. This is the cheap path: no phonon solves.
     born_charges_phonon : bool
-        Needs ``born_charges``. Also solves the 3 n_atom phonon modes at Gamma (static source delta_{kappa b} H0 = g_{kappa b},
-        no dynamic source) in the same hessian batch as the three field modes, and writes the other two forms of the
-        Born charge next to ``Z_el`` (same layout (n_atom, a, b) and sign convention, a the field direction):
+        Implies ``born_charges`` (``Z_el``, ``Z_star``, ``Z_sum_rule``, ``Z_el_imag_max`` are written too). Also solves
+        the 3 n_atom phonon modes at Gamma (static source delta_{kappa b} H0 = g_{kappa b}, no dynamic source) in the
+        same hessian batch as the three field modes, and writes the other two forms of the Born charge next to
+        ``Z_el`` (same layout (n_atom, a, b) and sign convention, a the field direction):
 
-            Z_E^el   = -Re H[(kappa b), a]       = -Omega <delta_{kappa b} H0, G^E_a>   (``Z_el``, the existing contraction)
-            Z_ph^el  = -Re H_plain[a, (kappa b)] = -Omega <V^E_a, delta_{kappa b} G>    (``Z_ph_el``)
-            Z_sym^el = -Re H_sym[(kappa b), a]   = the stationary estimate of Z_E^el    (``Z_sym_el``)
+            Z_E^el   = -Re H[(kappa b), a]       = -Omega <delta_{kappa b} H0, G^E_a>
+                (``Z_el``, the existing contraction)
+            Z_ph^el  = -Re H_plain[a, (kappa b)] = -Omega <V^E_a, delta_{kappa b} G>   (``Z_ph_el``)
+            Z_sym^el = -Re H_sym[(kappa b), a]   = the stationary estimate of Z_E^el   (``Z_sym_el``)
 
         with H the LR free-energy hessian over the modes (field a, phonon (kappa b)). ``Z_el`` is the value of
-        eq. Zstar of the note. Z_sym converges to it for any kernel (error bilinear in the two
-        solve errors for a self-adjoint kernel, linear in the field-solve error for GW). Z_ph equals it only if the
-        kernel is self-adjoint under the hessian pairing: method none/Hartree/HF/GW0, not GW (the Q = 0 K^W term,
-        issue #141), so only ``Z_ph_el - Z_el`` measures that asymmetry. Cost: 3 n_atom more full-kernel solves and extra Dyson
-        solves, and the hessian's Sigma/G omega stores grow from 3 to 3 + 3 n_atom modes. eps_inf and every other
-        output are unchanged.
+        eq. Zstar of the note. Z_sym converges to it for any kernel (error bilinear in the two solve errors for a
+        self-adjoint kernel, linear in the field-solve error for GW). Z_ph equals it only if the kernel is
+        self-adjoint under the hessian pairing: method none/Hartree/HF/GW0, not GW (the Q = 0 K^W term, issue #141),
+        so only ``Z_ph_el - Z_el`` measures that asymmetry. Cost: 3 n_atom more full-kernel solves and extra Dyson
+        solves, the bare vertex held node-shared (one copy per node), and the hessian's Sigma/G omega stores grow
+        from 3 to 3 + 3 n_atom modes. eps_inf and every other output are unchanged.
 
     Returns
     -------
     dict
         The datasets of ``linear_response_efield/`` of ``<output>.mbpt.h5``, the same on every rank: ``eps_inf``,
         ``chi2`` (3, 3); its terms ``chi2_GE_sym``, ``chi2_GE_plain``, ``chi2_vGpvGp``, ``chi2_Sigma2``; the
-        diagnostics ``herm_plain``, ``herm_sym``, ``herm_M``, ``eps_inf_imag_max``, ``trace_G_half_beta`` (max |tr G(beta/2)| of the
-        ground state: an amplitude, the square root of the thermal occupation), ``kappa_bar``,
+        diagnostics ``herm_plain``, ``herm_sym``, ``herm_M``, ``eps_inf_imag_max``, ``trace_G_half_beta``
+        (max |tr G(beta/2)| of the ground state: an amplitude, the square root of the thermal occupation), ``kappa_bar``,
         ``dkappa_dmu``, ``DeltaDm_Gp_rel``, ``B_minus_S_rel``, ``trace_GE_rel`` (3,), ``niter`` (8,); and
-        ``method``, ``tol``, ``precond_method`` ("HSEX" or "none"). With ``born_charges``: ``Z_el``, ``Z_star``
-        (n_atom, 3, 3), ``Z_sum_rule`` (3, 3) = sum over atoms of Z_star (zero for the exact Z*), and
+        ``method``, ``tol``, ``precond_method`` ("HSEX" or "none"). With ``born_charges`` (or ``born_charges_phonon``):
+        ``Z_el``, ``Z_star`` (n_atom, 3, 3), ``Z_sum_rule`` (3, 3) = sum over atoms of Z_star (zero for the exact Z*), and
         ``Z_el_imag_max`` (max |Im| of the complex trace). With ``born_charges_phonon``: ``Z_ph_el``, ``Z_sym_el``,
         ``Z_ph_star``, ``Z_sym_star`` (n_atom, 3, 3) and ``Z_ph_sum_rule``, ``Z_sym_sum_rule`` (3, 3).
 
