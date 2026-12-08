@@ -366,7 +366,7 @@ void add_born_charge_direction(nda::array<ComplexType, 5> const& g_smkij,
                                sArray_t<Array_view_4D_t> const& sDeltaDm_skij, nda::array<double, 1> const& k_weight,
                                double spin_factor, long a, nda::array<ComplexType, 3>& Z_el_kab) {
   const auto shp = sDeltaDm_skij.shape();
-  const long ns = shp[0], nk = shp[1], nb = shp[2];
+  const long ns = shp[0], nk = shp[1];
   const long n_atom = Z_el_kab.extent(0);
   auto dm = sDeltaDm_skij.local();
   decltype(nda::range::all) all;

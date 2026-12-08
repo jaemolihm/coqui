@@ -463,9 +463,9 @@ class pseudopot
  * Valence charge Z_κ (electrons) of the ion of each atom κ, (nat), from Hamiltonian/{pp_type}/z_valence of the
  * mean-field h5 `mf_h5_file` (the zp that build_dvloc_ion's radial local potential carries).
  * A free function of the file, so that it needs no pseudopot object. Called by methods::run_lr_efield_calc, before any
- * solve, for the ionic part of the Born charges. The global root reads only the metadata (atomic_id, pp_type, z_valence,
- * dion, presence of vloc_radial/sp{it}) and aborts, before any solve, on what the e-ph vertex build rejects later: non-NCPP,
- * missing vloc_radial/z_valence, off-diagonal dion (not checked for spin-orbit pseudopotentials). Z_κ is broadcast over `comm`.
+ * solve, for the ionic part of the Born charges. The global root reads only the metadata (atomic_id, pp_type,
+ * z_valence, dion, presence of vloc_radial/sp{it}) and aborts, before any solve, on what the e-ph vertex build rejects
+ * later: non-NCPP, missing vloc_radial/z_valence, off-diagonal dion. Z_κ is broadcast over `comm`.
  */
 nda::array<double,1> valence_charges_of_atoms(mpi3::communicator& comm, std::string const& mf_h5_file);
 

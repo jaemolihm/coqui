@@ -69,7 +69,7 @@ namespace {
   // The block-diagonal factorization of the nonlocal e-ph vertex uses only the diagonal D_ii. This is
   // exact for ONCV pseudos (diagonal dion) but drops off-diagonal D_ij (same-l
   // multi-projector NCPP). Abort if dion (nsp, nh, nh) has significant off-diagonal weight.
-  // Called by eph_vertex_nonlocal and by valence_charges_of_atoms (early check of run_lr_efield).
+  // Called by eph_vertex_nonlocal, eph_vertex_nonlocal_d2 and valence_charges_of_atoms (early check of run_lr_efield).
   void check_dion_diagonal(nda::array_const_view<ComplexType,3> D) {
     long nsp = D.shape(0), nhm = D.shape(1);
     double maxdiag = 0.0, maxoff = 0.0;
@@ -84,6 +84,27 @@ namespace {
                  "pseudopot e-ph vertex: dion has significant off-diagonal "
                  "terms (max_offdiag={:.3e}, max_diag={:.3e}); only diagonal D "
                  "(e.g. ONCV) is supported.", maxoff, maxdiag);
+  }
+
+  // Checks that Hamiltonian/{pp_type} (`ncpp`) holds z_valence and vloc_radial/sp{it} for every species of the
+  // 0-based `aid`, and returns z_valence. Called by load_vloc_geom and valence_charges_of_atoms.
+  nda::array<double,1> read_z_valence_checked(h5::group& ncpp, nda::array<int,1> const& aid, std::string const& who,
+                                              std::string const& file) {
+    utils::check(ncpp.has_subgroup("vloc_radial") and ncpp.has_dataset("z_valence"),
+                 "{}: the mean-field h5 '{}' is missing the "
+                 "'vloc_radial' group / 'z_valence' dataset needed for the e-ph "
+                 "local vertex. Regenerate the mean field with the updated pw2coqui "
+                 "(which writes the per-species radial local pseudopotential).",
+                 who, file);
+    h5::group vrg = ncpp.open_group("vloc_radial");
+    nda::array<double,1> zval;
+    nda::h5_read(ncpp, "z_valence", zval);
+    const long nsp = *std::max_element(aid.begin(), aid.end()) + 1;
+    utils::check(zval.size() >= nsp, "{}: z_valence has {} entries, atomic_id needs {} species, in {}.", who,
+                 zval.size(), nsp, file);
+    for(long it=0; it<nsp; ++it)
+      utils::check(vrg.has_subgroup("sp"+std::to_string(it)), "{}: missing vloc_radial/sp{} in {}.", who, it, file);
+    return zval;
   }
 }
 
@@ -335,21 +356,7 @@ auto pseudopot::eph_vertex_nonlocal_d2(MF_t &mf)
 
   // per-projector atom index and diagonal KB strength D_mu (Hartree, ONCV)
   auto D = Dion();   // (nsp, nhm, nhm)
-  {
-    long nsp = D.shape(0), nhm = D.shape(1);
-    double maxdiag = 0.0, maxoff = 0.0;
-    for(long it=0; it<nsp; ++it)
-      for(long i=0; i<nhm; ++i)
-        for(long j=0; j<nhm; ++j) {
-          double a = std::abs(D(it,i,j));
-          if(i==j) maxdiag = std::max(maxdiag, a);
-          else     maxoff  = std::max(maxoff, a);
-        }
-    utils::check(maxoff <= 1e-6*(maxdiag+1e-30),
-                 "pseudopot::eph_vertex_nonlocal_d2: dion has significant off-diagonal "
-                 "terms (max_offdiag={:.3e}, max_diag={:.3e}); only diagonal D "
-                 "(e.g. ONCV) is supported.", maxoff, maxdiag);
-  }
+  check_dion_diagonal(D);
 
   // maps 3x3 direction pair (i,j) -> symmetric pair index p (inverse of d2_pair_*)
   auto pair_of = [](int i, int j) {
@@ -512,20 +519,11 @@ namespace {
     h5::group ham = grp0.open_group("Hamiltonian");
     std::string type(""); h5::h5_read_attribute(ham, "pp_type", type);
     h5::group ncpp = ham.open_group(type);
-    utils::check(ncpp.has_subgroup("vloc_radial") and ncpp.has_dataset("z_valence"),
-                 "load_vloc_geom: the mean-field h5 '{}' is missing the "
-                 "'vloc_radial' group / 'z_valence' dataset needed for the e-ph "
-                 "local vertex. Regenerate the mean field with the updated pw2coqui "
-                 "(which writes the per-species radial local pseudopotential).",
-                 input_file_name);
+    auto zval = read_z_valence_checked(ncpp, G.aid, "load_vloc_geom", input_file_name);
     h5::group vrg = ncpp.open_group("vloc_radial");
-    nda::array<double,1> zval;
-    nda::h5_read(ncpp, "z_valence", zval);
     for(long a=0;a<G.nat;++a) G.nsp = std::max(G.nsp, long(G.aid(a))+1);
     G.vsp.resize(G.nsp);
     for(long it=0; it<G.nsp; ++it) {
-      utils::check(vrg.has_subgroup("sp"+std::to_string(it)),
-                   "load_vloc_geom: missing vloc_radial/sp{} in {}.", it, input_file_name);
       h5::group sp = vrg.open_group("sp"+std::to_string(it));
       nda::array<double,1> r, rab, vloc;
       nda::h5_read(sp, "r",    r);
@@ -610,7 +608,8 @@ auto pseudopot::build_dvloc_ion(MF_t &mf, nda::array_const_view<double,1> q_crys
 
 nda::array<double,1> valence_charges_of_atoms(mpi3::communicator& comm, std::string const& mf_h5_file)
 {
-  // 1. Root reads only the metadata: atomic_id, pp_type, z_valence, dion; the vloc_radial tables are left to the vertex build
+  // 1. Root reads only the metadata: atomic_id, pp_type, z_valence, dion; the vloc_radial tables are left to the
+  //    vertex build
   nda::array<double,1> Z;
   long nat = 0;
   if(comm.root()) {
@@ -626,28 +625,13 @@ nda::array<double,1> valence_charges_of_atoms(mpi3::communicator& comm, std::str
     h5::group ham = grp0.open_group("Hamiltonian");
     std::string type(""); h5::h5_read_attribute(ham, "pp_type", type);
     // 2. The requirements of the vertex build: NCPP only, vloc_radial/z_valence present, diagonal D
-    utils::check(type == "ncpp", "valence_charges_of_atoms: the e-ph vertex supports only NCPP, pp_type is '{}'.", type);
+    utils::check(type == "ncpp", "valence_charges_of_atoms: the e-ph vertex supports only NCPP, pp_type is '{}'.",
+                 type);
     h5::group ncpp = ham.open_group(type);
-    utils::check(ncpp.has_subgroup("vloc_radial") and ncpp.has_dataset("z_valence"),
-                 "valence_charges_of_atoms: the mean-field h5 '{}' is missing the "
-                 "'vloc_radial' group / 'z_valence' dataset needed for the e-ph "
-                 "local vertex. Regenerate the mean field with the updated pw2coqui "
-                 "(which writes the per-species radial local pseudopotential).",
-                 mf_h5_file);
-    h5::group vrg = ncpp.open_group("vloc_radial");
-    nda::array<double,1> zval;
-    nda::h5_read(ncpp, "z_valence", zval);
-    long nsp = *std::max_element(aid.begin(), aid.end()) + 1;
-    for(long it=0; it<nsp; ++it)
-      utils::check(vrg.has_subgroup("sp"+std::to_string(it)),
-                   "valence_charges_of_atoms: missing vloc_radial/sp{} in {}.", it, mf_h5_file);
-    // dion of the spin-orbit pseudopotentials is stored as dion_so; the vertex build checks it
-    int lspinorb = 0; h5::h5_read_attribute(ncpp, "lspinorbit_nl", lspinorb);
-    if(lspinorb == 0) {
-      nda::array<double,3> dion;
-      nda::h5_read(ncpp, "dion", dion);
-      check_dion_diagonal(nda::array<ComplexType,3>(dion));
-    }
+    auto zval = read_z_valence_checked(ncpp, aid, "valence_charges_of_atoms", mf_h5_file);
+    nda::array<double,3> dion;
+    nda::h5_read(ncpp, "dion", dion);
+    check_dion_diagonal(nda::array<ComplexType,3>(dion));
     Z.resize(nat);
     for(long a=0; a<nat; ++a) Z(a) = zval(aid(a));
   }
