@@ -819,6 +819,7 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
     // lr_driver::lr_setup reads only the presence of the dynamic source, here mode 0's
     auto p = make_params(kernel_a, modes[0].DeltaH);
     p.hessian_nmodes = n_modes;
+    p.hessian_nmodes_dynamic = n_dirs;  // only the field modes carry ΔH = V^E
     p.hessian_stationary = true;
     // The hessian stores ΔG of every mode; a phonon solve of a Σ-free kernel has no dynamic source to trigger it
     p.save_DeltaG = born_charges_phonon;
@@ -859,9 +860,6 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
                                 /*fix_density=*/false);
     hessian.print_timers();
     mpi->comm.barrier();
-    // The bare vertex and the records that view it are not read after phase A2
-    opt_g_mkij.reset();
-    opt_sg_mskij.reset();
   }
 
   W.ops.reset();  // the W operands are not read after phase A2 (with reuse_W the cache keeps them)

@@ -281,6 +281,9 @@ struct lr_params {
   /// A count rather than a flag because print_memory_estimate sizes the ω stores
   /// from it. See lr_hessian.hpp for the functional and its conventions.
   long hessian_nmodes = 0;
+  /// The number of the hessian_nmodes modes whose lr_mode_source carries ΔH(iω); sizes the ΔH(iω) store in the
+  /// memory report.
+  long hessian_nmodes_dynamic = 0;
 
   bool has_deltax() const { return sDeltaX_left && sDeltaX_right; }
   bool has_dynamic_source() const { return DeltaH_wskij.has_value(); }
@@ -450,7 +453,8 @@ public:
    * `hessian_nmodes` is the perturbation batch of the stationary hessian estimator
    * (0 = off). Its two striped ω stores scale with it and are the largest thing the
    * feature allocates, so they are listed here with everything else rather than
-   * reported separately by lr_hessian_t.
+   * reported separately by lr_hessian_t. `hessian_nmodes_dynamic` of them carry a ΔH(iω), which sizes the
+   * ΔH(iω) store.
    *
    * `has_dynamic_source` adds the caller's ΔH(iω) array and, with a hessian, its ω store (and the
    * ΔG ω store a Σ-free kernel does not otherwise keep).
@@ -462,7 +466,8 @@ public:
                              bool need_Delta_mu = false,
                              bool exchange_static_W = false,
                              long hessian_nmodes = 0,
-                             bool has_dynamic_source = false);
+                             bool has_dynamic_source = false,
+                             long hessian_nmodes_dynamic = 0);
 
   /**
    * Report (verbosity 2) the MPI distribution (proc-grid) each family of large
