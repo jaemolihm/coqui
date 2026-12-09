@@ -205,9 +205,12 @@ double herm_dev(nda::array_const_view<ComplexType, 2> A);
  * The collectives are: one all_reduce per mode PAIR inside trace_matsubara (the
  * striped c(iω_n) has to be summed before the FT that closes the ω sum), the
  * reduction of the static accumulators of evaluate() (plain before the stationary loop, the other three at the
- * end), and the shm completions in rebuild_raw_kernel (see its COST NOTE — one per τ point, not one per mode).
+ * end), and the shm completions in rebuild_raw_kernel (see its COST NOTE — one per τ point, not one per column).
  * The per-pair reduction is the deliberate cost of `Tr_ω` being a function that
- * returns a number; it is 2·nmodes² small collectives, so a large mode batch pays
+ * returns a number; it is one small collective per (λ, p) pair the loops visit, i.e.
+ * n_dyn·nmodes (plain) + 2·n·nmodes (M, M', with Σ) + n·n_dyn (static'), plus one in
+ * self_pairing (with Σ), with n the
+ * stationary columns and n_dyn the modes carrying ΔH(iω), so a large mode batch pays
  * for it in latency rather than in bytes.
  *
  * ## 6. Hermiticity is measured, never assumed
@@ -310,11 +313,9 @@ public:
    *        `n_stationary_columns` columns (for each, the extra Dyson equation is solved and contracted against
    *        every other mode).
    *
-   * The only entry point that computes anything. It first takes the plain contraction of every column from the
-   * stores. Then, per stationary column p, it takes mode p's ΔH0 and ΔH(iω) views from the caller, puts mode p's
-   * stored raw ΔF/ΔΣ back into shm, solves ΔX'_p = D[ΔH0_p + ΔF_p + ΔΣ_p], and takes column p of M, static' and M'
-   * against every stored λ. Then it reduces, applies the prefactors, forms hessian_sym and measures the
-   * diagnostics.
+   * The only entry point that computes anything; after the contractions it reduces, applies the prefactors, forms
+   * hessian_sym and measures the diagnostics. A stationary column p takes mode p's ΔH0 and ΔH(iω) views from the
+   * caller, puts mode p's stored raw ΔF/ΔΣ back into shm and solves ΔX'_p = D[ΔH0_p + ΔF_p + ΔΣ_p].
    *
    * Only the first n = `n_stationary_columns` columns p get the extra Dyson solve and the
    * primed and unprimed-M contractions (the stationary form is entrywise, so a column needs
@@ -380,7 +381,7 @@ private:
    * one completion collective per τ point; the τ axis is never split, which is why
    * the partition runs over the (s,k,i,j) elements only.
    *
-   * COST NOTE. That is `nt` internode allgathervs per mode (~100 at production),
+   * COST NOTE. That is `nt` internode allgathervs per stationary column (~100 at production),
    * serialized on the node root, where a single ΔΣ-wide completion was budgeted.
    * The total bytes are the same and it is a no-op on one node
    * (`complete_node_slices` returns immediately for n_nodes <= 1), so nothing below
@@ -406,8 +407,8 @@ private:
    *
    * COLLECTIVE on mpi->comm, unlike trace_static_local — c is striped, so it has to
    * be reduced before the FT, and doing the FT here means the reduction happens per
-   * mode PAIR. That is 2·nmodes² all_reduces of nw elements rather than one of
-   * nw·nmodes²: far fewer bytes, but latency in proportion to the batch, so a large
+   * mode PAIR. That is one all_reduce of nw elements per pair the loops visit (see §5) rather than one
+   * for all pairs: far fewer bytes, but latency in proportion to the batch, so a large
    * mode batch pays for the clean signature in collective count. The FT itself is
    * nothing either way.
    */

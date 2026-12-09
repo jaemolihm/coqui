@@ -128,7 +128,7 @@ void lr_driver::lr_setup(
   const lr_kernel_spec& K = p.kernel;
   const bool qp = (p.qp_static != nullptr);
 
-  // The count of modes carrying ΔH(iω) is within the batch and nonzero iff the run has a dynamic source
+  // The count of mode records carrying ΔH(iω) is nonzero iff the run has a dynamic source
   utils::check(p.nmodes_dynamic_source >= 0 && (p.nmodes_dynamic_source > 0) == p.has_dynamic_source(),
                "lr_driver::lr_setup: nmodes_dynamic_source = {} must be > 0 iff the run has a dynamic source ΔH(iω).",
                p.nmodes_dynamic_source);

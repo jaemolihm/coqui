@@ -361,13 +361,6 @@ lr_hessian_result_t lr_hessian_t::evaluate(
   // leading n × n block are built and no symmetry is assumed anywhere; the Hermiticity
   // numbers at the end are measurements of that block.
   //
-  // Why the traces sit inside the p loop rather than in one double loop after it:
-  // the PRIMED right operands ΔDm'_p / ΔG'_p exist only between this mode's Dyson
-  // solve and the next mode's, and are never stored — keeping them for every mode
-  // would be a third ω store beside _Sw and _Gw, +50% on the largest allocation
-  // this object makes. The unprimed operands are in the stores and could be
-  // contracted at any later point; they ride along here.
-  //
   // trace_matsubara is COLLECTIVE, so every rank must reach the loops with the
   // same bounds. _nmodes, n, _has_sigma and _has_dynamic_source are identical on every rank, and so is the presence
   // pattern of modes[l].DeltaH that gates the Tr_ω(ΔH_l, ·) terms (the lr_mode_source contract), so they do.
@@ -520,7 +513,7 @@ void lr_hessian_t::print_timers() {
           _Timer.elapsed("LR_HESS_STORE"), _Timer.number_of_calls("LR_HESS_STORE"));
   app_log(2, "    Rebuild raw ΔF/ΔΣ in shm:  {0:8.3f} sec  {1:4d} calls",
           _Timer.elapsed("LR_HESS_REBUILD"), _Timer.number_of_calls("LR_HESS_REBUILD"));
-  app_log(2, "    Extra Dyson (per mode):    {0:8.3f} sec  {1:4d} calls",
+  app_log(2, "    Extra Dyson (per column):  {0:8.3f} sec  {1:4d} calls",
           _Timer.elapsed("LR_HESS_DYSON"), _Timer.number_of_calls("LR_HESS_DYSON"));
   app_log(2, "    Pair contractions:         {0:8.3f} sec  {1:4d} calls\n",
           _Timer.elapsed("LR_HESS_CONTRACT"), _Timer.number_of_calls("LR_HESS_CONTRACT"));
