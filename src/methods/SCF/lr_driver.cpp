@@ -134,6 +134,9 @@ void lr_driver::lr_setup(
                p.hessian_nmodes_dynamic, p.hessian_nmodes);
   utils::check(!p.hessian() || (p.hessian_nmodes_dynamic > 0) == p.has_dynamic_source(),
                "lr_driver::lr_setup: hessian_nmodes_dynamic > 0 iff the run has a dynamic source ΔH(iω).");
+  utils::check(p.nmodes_dynamic_source >= 0 && (p.nmodes_dynamic_source > 0) == p.has_dynamic_source(),
+               "lr_driver::lr_setup: nmodes_dynamic_source = {} must be > 0 iff the run has a dynamic source ΔH(iω).",
+               p.nmodes_dynamic_source);
 
   // The double counting of a GW+EDMFT ground state needs the plain unsplit ΔΣ (run_lr_calc has already rejected
   // a kernel without Σ).
@@ -273,7 +276,8 @@ void lr_driver::lr_setup(
                         p.exchange_static_W || p.precond_hsex,
                         p.hessian_stationary ? p.hessian_nmodes : 0,
                         p.has_dynamic_source(),
-                        p.hessian_stationary ? p.hessian_nmodes_dynamic : 0);
+                        p.hessian_stationary ? p.hessian_nmodes_dynamic : 0,
+                        p.nmodes_dynamic_source);
   print_distribution_summary(thc.Np(), K.has_sigma(), K.sigma_G_dW);
 
   _Timer.start("LR_DRIVER_SETUP");
@@ -1087,7 +1091,8 @@ void lr_driver::print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
                                       bool exchange_static_W,
                                       long hessian_nmodes,
                                       bool has_dynamic_source,
-                                      long hessian_nmodes_dynamic) {
+                                      long hessian_nmodes_dynamic,
+                                      long nmodes_dynamic_source) {
   // Dimensions of the large arrays.
   const long nt   = _nts;                          // # imaginary-time points (full grid)
   const long nw   = _dyson.FT()->nw_f();           // # fermionic Matsubara frequencies (G(iω))
@@ -1140,11 +1145,10 @@ void lr_driver::print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
   if (any_Sigma) {
     arrays.push_back({"sDeltaSigma_tskij", shp5b(nt), band5(nt), false, PERSIST});
   }
-  // The caller's node-shared ΔH(iω) stack, one slice per mode record that carries a dynamic source (the count is
-  // known only with the hessian, whose records are counted by count_dynamic_modes).
-  if (has_dynamic_source && hessian_nmodes_dynamic > 0) {
-    arrays.push_back({"ΔH(iω) stack of the caller", fmt::format("{}x{}", hessian_nmodes_dynamic, shp5b(nw)),
-                      double(hessian_nmodes_dynamic) * band5(nw), false, PERSIST});
+  // The caller's node-shared ΔH(iω) stack, one slice per mode record that carries a dynamic source.
+  if (nmodes_dynamic_source > 0) {
+    arrays.push_back({"ΔH(iω) caller stack", fmt::format("{}x{}", nmodes_dynamic_source, shp5b(nw)),
+                      double(nmodes_dynamic_source) * band5(nw), false, PERSIST});
   }
   // The preconditioner's gathered residual ΔΣ part.
   if (precond) {

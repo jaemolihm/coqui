@@ -306,9 +306,7 @@ lr_hessian_result_t lr_hessian_t::evaluate(
   utils::check(static_cast<long>(modes.size()) == _nmodes,
                "lr_hessian_t::evaluate: {} mode sources were passed, but the hessian was built for {} modes.",
                modes.size(), _nmodes);
-  const bool batch_has_dynamic_source =
-      std::any_of(modes.begin(), modes.end(), [](auto const& m) { return m.DeltaH.has_value(); });
-  utils::check(_has_dynamic_source == batch_has_dynamic_source,
+  utils::check(_has_dynamic_source == (count_dynamic_modes(modes) > 0),
                "lr_hessian_t::evaluate: some mode has a ΔH(iω) iff the hessian was built with a dynamic source.");
   for (long l = 0; l < _nmodes; ++l) {
     if (modes[l].DeltaH0)
@@ -318,18 +316,21 @@ lr_hessian_result_t lr_hessian_t::evaluate(
     if (modes[l].DeltaH) _Hw[l] = pack_omega(*modes[l].DeltaH);   // a mode without ΔH(iω) skips its Tr_ω(ΔH_l, ·) terms
   }
 
-  // 2. Plain only: Tr(ΔH0_λ, ΔDm_p) [+ Tr_ω(ΔH_λ, ΔG_p)] from the stores, no Dyson solve.
-  if (_plain_only) {
+  // 2. The plain estimator, every column p: Tr(ΔH0_λ, ΔDm_p) [+ Tr_ω(ΔH_λ, ΔG_p)] from the stores, no Dyson solve.
+  // Both paths use it; the stationary one only adds the terms of its first n columns below.
+  for (long p = 0; p < _nmodes; ++p)
+    for (long l = 0; l < _nmodes; ++l) {
+      _plain_stat(l, p) += trace_static_local(_dH0[l], _dDm[p]);
+      if (modes[l].DeltaH) _plain_dyn(l, p) += trace_matsubara(_Hw[l], _Gw[p]);
+    }
+  _mpi->comm.all_reduce_in_place_n(_plain_stat.data(), _nmodes * _nmodes, std::plus<>{});
+  r.hessian_plain = nda::array<ComplexType, 2>(_nmodes, _nmodes);
+  for (long l = 0; l < _nmodes; ++l)
     for (long p = 0; p < _nmodes; ++p)
-      for (long l = 0; l < _nmodes; ++l) {
-        _plain_stat(l, p) += trace_static_local(_dH0[l], _dDm[p]);
-        if (modes[l].DeltaH) _plain_dyn(l, p) += trace_matsubara(_Hw[l], _Gw[p]);
-      }
-    _mpi->comm.all_reduce_in_place_n(_plain_stat.data(), _nmodes * _nmodes, std::plus<>{});
-    r.hessian_plain = nda::array<ComplexType, 2>(_nmodes, _nmodes);
-    for (long l = 0; l < _nmodes; ++l)
-      for (long p = 0; p < _nmodes; ++p)
-        r.hessian_plain(l, p) = ComplexType(_spin_factor) * (_plain_stat(l, p) + _plain_dyn(l, p));
+      r.hessian_plain(l, p) = ComplexType(_spin_factor) * (_plain_stat(l, p) + _plain_dyn(l, p));
+
+  // 2.1 Plain only: done
+  if (_plain_only) {
     r.herm_plain = herm_dev(r.hessian_plain);
     app_log(1, "\n  Plain free-energy-hessian diagnostics");
     app_log(1, "    ||H_plain - H_plain^dag||/||H_plain|| = {:.3e}\n", r.herm_plain);
@@ -344,7 +345,7 @@ lr_hessian_result_t lr_hessian_t::evaluate(
   r.Delta_mu_improved = nda::array<ComplexType, 1>(n);
   r.Delta_mu_improved() = 0.0;
 
-  // The equation, term by term. Every trace of it is taken in the loop below:
+  // The equation, term by term. plain is taken above for every column; the other traces are taken in the loop below:
   //
   //   plain  [λ,p] = Tr  (ΔH0_λ, ΔDm_p ) + Tr_ω(ΔH_λ, ΔG_p )     (ΔH: dynamic source, if any)
   //   M      [λ,p] = Tr  (ΔF_λ,  ΔDm_p ) + Tr_ω(ΔΣ_λ, ΔG_p )
@@ -354,7 +355,7 @@ lr_hessian_result_t lr_hessian_t::evaluate(
   //   H_plain = spin · plain                  (nmodes, nmodes)
   //   H_sym   = spin · (static' + M' − M)     (nmodes, n), n = n_stationary_columns
   //
-  // plain is taken for every column p; the three primed/M terms only for p < n. Both triangles of the
+  // plain is taken for every column p; M, static' and M' only for p < n. Both triangles of the
   // leading n × n block are built and no symmetry is assumed anywhere; the Hermiticity
   // numbers at the end are measurements of that block.
   //
@@ -363,26 +364,14 @@ lr_hessian_result_t lr_hessian_t::evaluate(
   // solve and the next mode's, and are never stored — keeping them for every mode
   // would be a third ω store beside _Sw and _Gw, +50% on the largest allocation
   // this object makes. The unprimed operands are in the stores and could be
-  // contracted at any later point; they ride along here so the equation is written
-  // once.
+  // contracted at any later point; they ride along here.
   //
-  // trace_matsubara is COLLECTIVE, so every rank must reach both loops with the
+  // trace_matsubara is COLLECTIVE, so every rank must reach the loops with the
   // same bounds. _nmodes, n, _has_sigma and _has_dynamic_source are identical on every rank, and so is the presence
   // pattern of modes[l].DeltaH that gates the Tr_ω(ΔH_l, ·) terms (the lr_mode_source contract), so they do.
 
-  // 3. For every mode p: the plain column, and for p < n the extra Dyson solve and the other three terms
-  for (long p = 0; p < _nmodes; ++p) {
-
-    // 3.0 Columns p >= n: plain only
-    if (p >= n) {
-      _Timer.start("LR_HESS_CONTRACT");
-      for (long l = 0; l < _nmodes; ++l) {
-        _plain_stat(l, p) += trace_static_local(_dH0[l], _dDm[p]);
-        if (modes[l].DeltaH) _plain_dyn(l, p) += trace_matsubara(_Hw[l], _Gw[p]);
-      }
-      _Timer.stop("LR_HESS_CONTRACT");
-      continue;
-    }
+  // 3. For every stationary column p < n: the extra Dyson solve and the other three terms
+  for (long p = 0; p < n; ++p) {
 
     // 3.1 Mode p's sources; std::nullopt when there is no such source
     const opt_const_view_4D_t DeltaH0_skij_p = modes[p].DeltaH0;
@@ -410,7 +399,6 @@ lr_hessian_result_t lr_hessian_t::evaluate(
     if (_has_Gw) pack_to_omega(*sDeltaG, Gw_prime, /*weighted=*/true);
 
     for (long l = 0; l < _nmodes; ++l) {
-      _plain_stat(l, p)        += trace_static_local(_dH0[l], _dDm[p]);
       _M_stat(l, p)            += trace_static_local(_dF[l],  _dDm[p]);
       _static_prime_stat(l, p) += trace_static_local(_dH0[l], dDm_prime);
       _Mp_stat(l, p)           += trace_static_local(_dF[l],  dDm_prime);
@@ -418,10 +406,7 @@ lr_hessian_result_t lr_hessian_t::evaluate(
         _M_dyn(l, p)  += trace_matsubara(_Sw[l], _Gw[p]);
         _Mp_dyn(l, p) += trace_matsubara(_Sw[l], Gw_prime);
       }
-      if (modes[l].DeltaH) {
-        _plain_dyn(l, p)        += trace_matsubara(_Hw[l], _Gw[p]);
-        _static_prime_dyn(l, p) += trace_matsubara(_Hw[l], Gw_prime);
-      }
+      if (modes[l].DeltaH) _static_prime_dyn(l, p) += trace_matsubara(_Hw[l], Gw_prime);
     }
     _Timer.stop("LR_HESS_CONTRACT");
     _mpi->comm.barrier();
@@ -436,19 +421,15 @@ lr_hessian_result_t lr_hessian_t::evaluate(
   // _static_prime_dyn) came back complete from trace_matsubara, which reduced them itself, so they
   // are left alone here — reducing them again would multiply them by the rank count.
   const long nm2 = _nmodes * _nmodes;
-  for (auto* a : {&_plain_stat, &_static_prime_stat, &_M_stat, &_Mp_stat})
+  for (auto* a : {&_static_prime_stat, &_M_stat, &_Mp_stat})
     _mpi->comm.all_reduce_in_place_n(a->data(), nm2, std::plus<>{});
 
-  r.hessian_plain = nda::array<ComplexType, 2>(_nmodes, _nmodes);
   r.M             = nda::array<ComplexType, 2>(_nmodes, n);
   r.M_prime       = nda::array<ComplexType, 2>(_nmodes, n);
   r.static_prime  = nda::array<ComplexType, 2>(_nmodes, n);
   r.hessian_sym   = nda::array<ComplexType, 2>(_nmodes, n);
 
   const ComplexType sf(_spin_factor);
-  for (long l = 0; l < _nmodes; ++l)
-    for (long p = 0; p < _nmodes; ++p)
-      r.hessian_plain(l, p) = sf * (_plain_stat(l, p) + _plain_dyn(l, p));
   for (long l = 0; l < _nmodes; ++l)
     for (long p = 0; p < n; ++p) {
       r.static_prime(l, p)  = sf * (_static_prime_stat(l, p) + _static_prime_dyn(l, p));

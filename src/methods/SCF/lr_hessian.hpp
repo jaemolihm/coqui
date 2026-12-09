@@ -307,14 +307,14 @@ public:
                   sArray_t<Array_view_5D_t> const* sDeltaG);
 
   /**
-   * @brief Evaluate the whole functional: for every stored mode, solve the extra
-   *        Dyson equation and contract the result against every other mode.
+   * @brief Evaluate the hessian: the plain estimator for every mode pair, and the stationary one for the first
+   *        `n_stationary_columns` columns (for each, the extra Dyson equation is solved and contracted against
+   *        every other mode).
    *
-   * One pass over the perturbations, and the only entry point that computes
-   * anything. Per mode p it takes mode p's ΔH0 and ΔH(iω) views from the caller, puts mode p's
-   * stored raw ΔF/ΔΣ back into shm, solves ΔX'_p = D[ΔH0_p + ΔF_p + ΔΣ_p], and
-   * takes column p of all four terms of the functional against every stored λ.
-   * Then it reduces, applies the prefactors, forms hessian_sym and measures the
+   * The only entry point that computes anything. It first takes the plain contraction of every column from the
+   * stores. Then, per stationary column p, it takes mode p's ΔH0 and ΔH(iω) views from the caller, puts mode p's
+   * stored raw ΔF/ΔΣ back into shm, solves ΔX'_p = D[ΔH0_p + ΔF_p + ΔΣ_p], and takes column p of M, static' and M'
+   * against every stored λ. Then it reduces, applies the prefactors, forms hessian_sym and measures the
    * diagnostics.
    *
    * Only the first n = `n_stationary_columns` columns p get the extra Dyson solve and the

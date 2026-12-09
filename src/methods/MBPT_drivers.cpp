@@ -1833,6 +1833,7 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   p.keep_F_PQ        = output_aux_fock;
   p.hessian_nmodes = hessian ? nmodes : 0;
   p.hessian_nmodes_dynamic = hessian ? count_dynamic_modes(modes) : 0;
+  p.nmodes_dynamic_source = count_dynamic_modes(modes);
   // Mode 0's ΔH(iω) for lr_setup, which reads only its presence; set to mode m's in the mode loop
   if (modes[0].DeltaH) p.DeltaH_wskij.emplace(*modes[0].DeltaH);
   p.precond_kernel   = precond_kernel;

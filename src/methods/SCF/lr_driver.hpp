@@ -275,15 +275,19 @@ struct lr_params {
   bool keep_F_PQ = false;
   /// Evaluate the free-energy hessian through the variationally-stationary
   /// (quadratic-error) functional as well as the plain contraction, for a batch of
-  /// this many perturbations; 0 leaves it off. Opt-in: it costs one extra Dyson
-  /// solve and one kernel evaluation per perturbation, plus two striped ω stores.
+  /// this many perturbations; 0 leaves it off. Opt-in: it costs one kernel evaluation per
+  /// perturbation and one extra Dyson solve per stationary column, plus two striped ω stores.
   ///
   /// A count rather than a flag because print_memory_estimate sizes the ω stores
   /// from it. See lr_hessian.hpp for the functional and its conventions.
   long hessian_nmodes = 0;
-  /// count_dynamic_modes of the hessian_nmodes mode records: the modes carrying ΔH(iω); sizes the caller's ΔH(iω) stack and the ΔH(iω) store in the
-  /// memory report.
+  /// count_dynamic_modes of the hessian_nmodes mode records: the modes carrying ΔH(iω). Sizes the hessian's striped
+  /// ΔH(iω) store in the memory report (not the caller's stack, see nmodes_dynamic_source).
   long hessian_nmodes_dynamic = 0;
+  /// count_dynamic_modes of the caller's mode records: the number of ΔH(iω) slices of the caller's node-shared stack.
+  /// Sizes the "ΔH(iω) caller stack" line of the memory report; > 0 iff the run has a dynamic source
+  /// (checked in lr_setup). Independent of the hessian.
+  long nmodes_dynamic_source = 0;
 
   bool has_deltax() const { return sDeltaX_left && sDeltaX_right; }
   bool has_dynamic_source() const { return DeltaH_wskij.has_value(); }
@@ -454,10 +458,11 @@ public:
    * (0 = off). Its two striped ω stores scale with it and are the largest thing the
    * feature allocates, so they are listed here with everything else rather than
    * reported separately by lr_hessian_t. `hessian_nmodes_dynamic` of them carry a ΔH(iω), which sizes the
-   * ΔH(iω) store.
+   * hessian's ΔH(iω) store.
    *
-   * `has_dynamic_source` adds the caller's ΔH(iω) array and, with a hessian, its ω store (and the
-   * ΔG ω store a Σ-free kernel does not otherwise keep).
+   * `nmodes_dynamic_source` is the number of ΔH(iω) slices of the caller's node-shared stack (0: no dynamic
+   * source); it sizes the "ΔH(iω) caller stack" line. `has_dynamic_source` adds, with a hessian, the
+   * hessian's ΔH(iω) ω store (and the ΔG ω store a Σ-free kernel does not otherwise keep).
    */
   void print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
                              long n_sigma_prev = 0,
@@ -467,7 +472,8 @@ public:
                              bool exchange_static_W = false,
                              long hessian_nmodes = 0,
                              bool has_dynamic_source = false,
-                             long hessian_nmodes_dynamic = 0);
+                             long hessian_nmodes_dynamic = 0,
+                             long nmodes_dynamic_source = 0);
 
   /**
    * Report (verbosity 2) the MPI distribution (proc-grid) each family of large

@@ -100,8 +100,8 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
         eq. Zstar of the note. Z_sym converges to it for any kernel (error bilinear in the two solve errors for a
         self-adjoint kernel, linear in the field-solve error for GW). Z_ph equals it only if the kernel is
         self-adjoint under the hessian pairing: method none/Hartree/HF/GW0, not GW (the Q = 0 K^W term, issue #141),
-        so only ``Z_ph_el - Z_el`` measures that asymmetry. Cost: 3 n_atom more full-kernel solves and extra Dyson
-        solves, the bare vertex held node-shared (one copy per node), and the hessian's Sigma/G omega stores grow
+        so only ``Z_ph_el - Z_el`` measures that asymmetry. Cost: 3 n_atom more full-kernel solves (no extra Dyson
+        solves: only the three field columns are stationary), the bare vertex held node-shared (one copy per node), and the hessian's Sigma/G omega stores grow
         from 3 to 3 + 3 n_atom modes. eps_inf and every other output are unchanged.
 
     Returns
