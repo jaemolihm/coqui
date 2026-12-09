@@ -281,12 +281,9 @@ struct lr_params {
   /// A count rather than a flag because print_memory_estimate sizes the ω stores
   /// from it. See lr_hessian.hpp for the functional and its conventions.
   long hessian_nmodes = 0;
-  /// count_dynamic_modes of the hessian_nmodes mode records: the modes carrying ΔH(iω). Sizes the hessian's striped
-  /// ΔH(iω) store in the memory report (not the caller's stack, see nmodes_dynamic_source).
-  long hessian_nmodes_dynamic = 0;
   /// count_dynamic_modes of the caller's mode records: the number of ΔH(iω) slices of the caller's node-shared stack.
-  /// Sizes the "ΔH(iω) caller stack" line of the memory report; > 0 iff the run has a dynamic source
-  /// (checked in lr_setup). Independent of the hessian.
+  /// Sizes the "ΔH(iω) caller stack" line of the memory report and, with a hessian, its striped ΔH(iω) store;
+  /// > 0 iff DeltaH_wskij is set at lr_setup (checked there; a phase that sets its source after lr_setup keeps 0).
   long nmodes_dynamic_source = 0;
 
   bool has_deltax() const { return sDeltaX_left && sDeltaX_right; }
@@ -457,12 +454,11 @@ public:
    * `hessian_nmodes` is the perturbation batch of the stationary hessian estimator
    * (0 = off). Its two striped ω stores scale with it and are the largest thing the
    * feature allocates, so they are listed here with everything else rather than
-   * reported separately by lr_hessian_t. `hessian_nmodes_dynamic` of them carry a ΔH(iω), which sizes the
-   * hessian's ΔH(iω) store.
+   * reported separately by lr_hessian_t.
    *
    * `nmodes_dynamic_source` is the number of ΔH(iω) slices of the caller's node-shared stack (0: no dynamic
-   * source); it sizes the "ΔH(iω) caller stack" line. `has_dynamic_source` adds, with a hessian, the
-   * hessian's ΔH(iω) ω store (and the ΔG ω store a Σ-free kernel does not otherwise keep).
+   * source); it sizes the "ΔH(iω) caller stack" line and, with a hessian, the hessian's ΔH(iω) ω store (and
+   * the ΔG ω store a Σ-free kernel does not otherwise keep).
    */
   void print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
                              long n_sigma_prev = 0,
@@ -471,8 +467,6 @@ public:
                              bool need_Delta_mu = false,
                              bool exchange_static_W = false,
                              long hessian_nmodes = 0,
-                             bool has_dynamic_source = false,
-                             long hessian_nmodes_dynamic = 0,
                              long nmodes_dynamic_source = 0);
 
   /**

@@ -204,9 +204,8 @@ double herm_dev(nda::array_const_view<ComplexType, 2> A);
  *
  * The collectives are: one all_reduce per mode PAIR inside trace_matsubara (the
  * striped c(iω_n) has to be summed before the FT that closes the ω sum), the
- * reduction of the four static accumulators at the end of evaluate(), and the shm
- * completions
- * in rebuild_raw_kernel (see its COST NOTE — one per τ point, not one per mode).
+ * reduction of the static accumulators of evaluate() (plain before the stationary loop, the other three at the
+ * end), and the shm completions in rebuild_raw_kernel (see its COST NOTE — one per τ point, not one per mode).
  * The per-pair reduction is the deliberate cost of `Tr_ω` being a function that
  * returns a number; it is 2·nmodes² small collectives, so a large mode batch pays
  * for it in latency rather than in bytes.
@@ -228,17 +227,17 @@ double herm_dev(nda::array_const_view<ComplexType, 2> A);
  * next one: ΔF/ΔΣ and ΔDm/ΔG live in shm windows the next solve overwrites in
  * place. Storing is a copy-out, not a first half of the arithmetic.
  *
- * Evaluation is then all of `evaluate`: one loop over p that solves ΔX'_p and
- * takes column p of all four terms against every stored λ, followed by the
- * reduction and the combination. The equation appears in exactly one place.
+ * Evaluation is then all of `evaluate`: a double loop over (λ, p) that takes the plain
+ * term from the stores, then one loop over the stationary columns p < n that solves ΔX'_p
+ * and takes column p of M, static' and M' against every stored λ, followed by the
+ * reduction and the combination.
  *
- * Why the traces are inside that loop rather than in one double loop after it: only
- * the PRIMED right operands force it. ΔDm'_p / ΔG'_p are dropped as soon as mode p
+ * Why the static' and M' traces are inside the p loop rather than in a double loop after it:
+ * only the PRIMED right operands force it. ΔDm'_p / ΔG'_p are dropped as soon as mode p
  * is done, so their traces have to be taken while they exist. Keeping them for every
  * mode instead would add a THIRD ω store beside `_Sw` and `_Gw` — +50% on the
- * largest allocation the feature makes. The unprimed operands are in the stores and
- * could have been contracted at any later point; they ride along in the same loop
- * because splitting them out bought nothing but a second copy of the equation.
+ * largest allocation the feature makes. The unprimed M operands are in the stores and
+ * could have been contracted at any later point; they ride along in the same loop.
  *
  * ## 8. Entry points
  *

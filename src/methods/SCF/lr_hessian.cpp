@@ -120,7 +120,7 @@ lr_hessian_t::lr_hessian_t(
     app_log(1, "\n  Stationary free-energy-hessian estimator: ON");
     app_log(1, "    perturbations = {}, dynamic ΔΣ = {}, dynamic source ΔH(iω) = {}",
             _nmodes, _has_sigma ? "yes" : "no", _has_dynamic_source ? "yes" : "no");
-    app_log(1, "    plus one extra LR Dyson solve per perturbation");
+    app_log(1, "    plus one extra LR Dyson solve per stationary column");
   }
   app_log(2, "    this rank owns {} of {} elements", _nloc, _nF);
 }
@@ -318,12 +318,14 @@ lr_hessian_result_t lr_hessian_t::evaluate(
 
   // 2. The plain estimator, every column p: Tr(ΔH0_λ, ΔDm_p) [+ Tr_ω(ΔH_λ, ΔG_p)] from the stores, no Dyson solve.
   // Both paths use it; the stationary one only adds the terms of its first n columns below.
+  _Timer.start("LR_HESS_CONTRACT");
   for (long p = 0; p < _nmodes; ++p)
     for (long l = 0; l < _nmodes; ++l) {
       _plain_stat(l, p) += trace_static_local(_dH0[l], _dDm[p]);
       if (modes[l].DeltaH) _plain_dyn(l, p) += trace_matsubara(_Hw[l], _Gw[p]);
     }
   _mpi->comm.all_reduce_in_place_n(_plain_stat.data(), _nmodes * _nmodes, std::plus<>{});
+  _Timer.stop("LR_HESS_CONTRACT");
   r.hessian_plain = nda::array<ComplexType, 2>(_nmodes, _nmodes);
   for (long l = 0; l < _nmodes; ++l)
     for (long p = 0; p < _nmodes; ++p)
@@ -392,7 +394,7 @@ lr_hessian_result_t lr_hessian_t::evaluate(
     _mpi->comm.barrier();
     _Timer.stop("LR_HESS_DYSON");
 
-    // 3.4 Column p of all four terms, against every stored λ.
+    // 3.4 Column p of M, static' and M', against every stored λ.
     _Timer.start("LR_HESS_CONTRACT");
     auto dDm_prime = pack_static(sDeltaDm.local(), /*weighted=*/true);
     nda::array<ComplexType, 2> Gw_prime;

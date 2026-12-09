@@ -129,11 +129,6 @@ void lr_driver::lr_setup(
   const bool qp = (p.qp_static != nullptr);
 
   // The count of modes carrying ΔH(iω) is within the batch and nonzero iff the run has a dynamic source
-  utils::check(p.hessian_nmodes_dynamic >= 0 && p.hessian_nmodes_dynamic <= p.hessian_nmodes,
-               "lr_driver::lr_setup: hessian_nmodes_dynamic = {} must be in [0, hessian_nmodes = {}].",
-               p.hessian_nmodes_dynamic, p.hessian_nmodes);
-  utils::check(!p.hessian() || (p.hessian_nmodes_dynamic > 0) == p.has_dynamic_source(),
-               "lr_driver::lr_setup: hessian_nmodes_dynamic > 0 iff the run has a dynamic source ΔH(iω).");
   utils::check(p.nmodes_dynamic_source >= 0 && (p.nmodes_dynamic_source > 0) == p.has_dynamic_source(),
                "lr_driver::lr_setup: nmodes_dynamic_source = {} must be > 0 iff the run has a dynamic source ΔH(iω).",
                p.nmodes_dynamic_source);
@@ -275,8 +270,6 @@ void lr_driver::lr_setup(
                         p.fix_density && _lr_dyson.is_q_gamma(),
                         p.exchange_static_W || p.precond_hsex,
                         p.hessian_stationary ? p.hessian_nmodes : 0,
-                        p.has_dynamic_source(),
-                        p.hessian_stationary ? p.hessian_nmodes_dynamic : 0,
                         p.nmodes_dynamic_source);
   print_distribution_summary(thc.Np(), K.has_sigma(), K.sigma_G_dW);
 
@@ -1090,8 +1083,6 @@ void lr_driver::print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
                                       bool need_Delta_mu,
                                       bool exchange_static_W,
                                       long hessian_nmodes,
-                                      bool has_dynamic_source,
-                                      long hessian_nmodes_dynamic,
                                       long nmodes_dynamic_source) {
   // Dimensions of the large arrays.
   const long nt   = _nts;                          // # imaginary-time points (full grid)
@@ -1187,10 +1178,10 @@ void lr_driver::print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
     }
     // With a source, the ΔH(iω) and ΔG(iω) stores are kept for every kernel; the ΔG store is
     // the one already listed above when the kernel has a Σ.
-    if (has_dynamic_source) {
+    if (nmodes_dynamic_source > 0) {
       arrays.push_back({"hessian ω stores (ΔH)",
-                        fmt::format("{}x{}", hessian_nmodes_dynamic, shp5b(nw)),
-                        double(hessian_nmodes_dynamic) * band5(nw), true, PERSIST});
+                        fmt::format("{}x{}", nmodes_dynamic_source, shp5b(nw)),
+                        double(nmodes_dynamic_source) * band5(nw), true, PERSIST});
       if (!any_Sigma) {
         arrays.push_back({"hessian ω stores (ΔG)",
                           fmt::format("{}x{}", hessian_nmodes, shp5b(nw)),

@@ -572,9 +572,9 @@ void write_efield_results(std::string const& out_file, efield_results const& res
  *                   bilinear in the two solve errors when the kernel is self-adjoint and linear in the field-solve
  *                   error for GW. Z_ph equals Z_el only for a self-adjoint kernel (none, Hartree, HF, GW0), not for
  *                   GW (K^W at Q = 0, issue #141), so Z_ph - Z_el is the measure of the kernel asymmetry. Cost:
- *                   3 n_atom more full-kernel solves (no extra Dyson solves: only the three field columns are stationary), the bare vertex held node-shared
- *                   (with born_charges alone it is on the root only), and the hessian's ΔΣ/ΔG ω stores grow from 3
- *                   to 3 + 3 n_atom modes.
+ *                   3 n_atom more full-kernel solves (no extra Dyson solves: only the three field columns are
+ *                   stationary), the bare vertex held node-shared (with born_charges alone it is on the root
+ *                   only), and the hessian's ΔΣ/ΔG ω stores grow from 3 to 3 + 3 n_atom modes.
  *                   eps_inf and every other output are unchanged.
  * The kernel, hessian, fix_density and preconditioner keys of run_lr are driven here and rejected if given.
  *
@@ -819,7 +819,6 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
     // lr_driver::lr_setup reads only the presence of the dynamic source, here mode 0's
     auto p = make_params(kernel_a, modes[0].DeltaH);
     p.hessian_nmodes = n_modes;
-    p.hessian_nmodes_dynamic = count_dynamic_modes(modes);
     p.nmodes_dynamic_source = count_dynamic_modes(modes);
     p.hessian_stationary = true;
     // The hessian stores ΔG of every mode; a phonon solve of a Σ-free kernel has no dynamic source to trigger it
