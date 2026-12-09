@@ -1140,9 +1140,11 @@ void lr_driver::print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
   if (any_Sigma) {
     arrays.push_back({"sDeltaSigma_tskij", shp5b(nt), band5(nt), false, PERSIST});
   }
-  // The caller's dynamic one-body source ΔH(iω), read at every outer Dyson pass.
-  if (has_dynamic_source) {
-    arrays.push_back({"ΔH(iω), one mode (caller holds the stack)", shp5b(nw), band5(nw), false, PERSIST});
+  // The caller's node-shared ΔH(iω) stack, one slice per mode record that carries a dynamic source (the count is
+  // known only with the hessian, whose records are counted by count_dynamic_modes).
+  if (has_dynamic_source && hessian_nmodes_dynamic > 0) {
+    arrays.push_back({"ΔH(iω) stack of the caller", fmt::format("{}x{}", hessian_nmodes_dynamic, shp5b(nw)),
+                      double(hessian_nmodes_dynamic) * band5(nw), false, PERSIST});
   }
   // The preconditioner's gathered residual ΔΣ part.
   if (precond) {

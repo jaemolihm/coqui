@@ -281,7 +281,7 @@ struct lr_params {
   /// A count rather than a flag because print_memory_estimate sizes the ω stores
   /// from it. See lr_hessian.hpp for the functional and its conventions.
   long hessian_nmodes = 0;
-  /// The number of the hessian_nmodes modes whose lr_mode_source carries ΔH(iω); sizes the ΔH(iω) store in the
+  /// count_dynamic_modes of the hessian_nmodes mode records: the modes carrying ΔH(iω); sizes the caller's ΔH(iω) stack and the ΔH(iω) store in the
   /// memory report.
   long hessian_nmodes_dynamic = 0;
 

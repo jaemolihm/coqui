@@ -22,6 +22,7 @@
 #ifndef COQUI_LR_HESSIAN_HPP
 #define COQUI_LR_HESSIAN_HPP
 
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <span>
@@ -49,21 +50,29 @@ struct lr_mode_source {
   opt_const_view_5D_t DeltaH;   ///< dynamic source ΔH(iω) (nw, ns, nk, nb, nb)
 };
 
+/// The number of mode records that carry a dynamic source ΔH(iω): the ΔH(iω) slices the caller's node-shared stack holds.
+inline long count_dynamic_modes(std::span<const lr_mode_source> modes) {
+  return std::count_if(modes.begin(), modes.end(), [](auto const& m) { return m.DeltaH.has_value(); });
+}
+
 /**
  * Mode-pair matrices of one hessian evaluation. Every entry carries the k-weight
  * and spin factor already, so each is directly comparable with the Python
  * reference implementation.
  */
 struct lr_hessian_result_t {
-  nda::array<ComplexType, 2> hessian_plain;  ///< Tr(ΔH0_λ, ΔDm_p) [+ Tr_ω(ΔH_λ, ΔG_p)], the plain estimator
-  nda::array<ComplexType, 2> hessian_sym;    ///< static' + M' − M, the stationary one
-  nda::array<ComplexType, 2> M;              ///< ⟨K ΔX_λ, ΔX_p⟩, computed in full
-  nda::array<ComplexType, 2> M_prime;        ///< ⟨K ΔX_λ, ΔX'_p⟩
-  nda::array<ComplexType, 2> static_prime;   ///< Tr(ΔH0_λ, ΔDm'_p) [+ Tr_ω(ΔH_λ, ΔG'_p)]
+  /// Tr(ΔH0_λ, ΔDm_p) [+ Tr_ω(ΔH_λ, ΔG_p)], the plain estimator, (nmodes, nmodes)
+  nda::array<ComplexType, 2> hessian_plain;
+  /// static' + M' − M, the stationary one, (nmodes, n) with n = n_stationary_columns of evaluate
+  nda::array<ComplexType, 2> hessian_sym;
+  nda::array<ComplexType, 2> M;              ///< ⟨K ΔX_λ, ΔX_p⟩, (nmodes, n)
+  nda::array<ComplexType, 2> M_prime;        ///< ⟨K ΔX_λ, ΔX'_p⟩, (nmodes, n)
+  nda::array<ComplexType, 2> static_prime;   ///< Tr(ΔH0_λ, ΔDm'_p) [+ Tr_ω(ΔH_λ, ΔG'_p)], (nmodes, n)
+  /// The three herm_* values are those of the leading n × n block (all modes when n = nmodes).
   double herm_plain = 0.0;   ///< ‖hessian_plain − hessian_plain†‖ / ‖hessian_plain‖
   double herm_sym = 0.0;     ///< ‖hessian_sym − hessian_sym†‖ / ‖hessian_sym‖
   double herm_M = 0.0;       ///< ‖M − M†‖ / ‖M‖  (self-adjointness of K, measured)
-  /// Δμ of each mode's extra Dyson solve, as that solve recomputed it. Zero
+  /// Δμ of each of the n extra Dyson solves, as that solve recomputed it. Zero
   /// throughout unless the run is fix_density at q = Γ.
   nda::array<ComplexType, 1> Delta_mu_improved;
 };
@@ -123,7 +132,9 @@ double herm_dev(nda::array_const_view<ComplexType, 2> A);
  * for self-adjoint D and K, δE = 2 Re⟨K δX, D ΔV − ΔX⟩ = 0 at the fixed point ΔX = D ΔV.
  * The source s enters only through ΔV, so a dynamic ΔH(iω) changes `static'` (and
  * `plain`) and leaves M, M' and the form unchanged. The price is
- * the one extra Dyson solve per mode. At convergence ΔX' = ΔX and the correction
+ * the one extra Dyson solve per column p that is wanted stationary (the first
+ * `n_stationary_columns` of `evaluate`); the form is entrywise in (λ, p), so the
+ * other columns need no extra solve. At convergence ΔX' = ΔX and the correction
  * `M' − M + static' − plain` cancels identically, which is what
  * `evaluate` reports as ‖hessian_sym − hessian_plain‖.
  *
@@ -306,6 +317,13 @@ public:
    * Then it reduces, applies the prefactors, forms hessian_sym and measures the
    * diagnostics.
    *
+   * Only the first n = `n_stationary_columns` columns p get the extra Dyson solve and the
+   * primed and unprimed-M contractions (the stationary form is entrywise, so a column needs
+   * nothing from another one); the columns p >= n get the plain contraction only.
+   * hessian_plain is (nmodes, nmodes); hessian_sym, M, M_prime, static_prime are (nmodes, n);
+   * herm_plain, herm_sym and herm_M, and ‖H_sym − H_plain‖/‖H_plain‖, are those of the leading
+   * n × n block.
+   *
    * Every mode must already be stored: λ runs over all of them, so nothing can be
    * contracted until store_mode has seen the last one.
    *
@@ -337,6 +355,8 @@ public:
    *                     static-source modes (ΔH0 only) with dynamic-source modes (ΔH(iω) only), as run_lr_efield's
    *                     phonon and field modes, needs no zero-padded stack.
    * @param fix_density- [INPUT] the flag the original solves used
+   * @param n_stationary_columns - [INPUT] number n of leading columns with the stationary terms, in
+   *                     (0, nmodes]; the same on every rank. Ignored by a plain-only hessian.
    */
   lr_hessian_result_t evaluate(
       lr_dyson& dyson,
@@ -345,7 +365,8 @@ public:
       sArray_t<Array_view_5D_t>* sDeltaSigma,
       sArray_t<Array_view_5D_t>* sDeltaG,
       std::span<const lr_mode_source> modes,
-      bool fix_density);
+      bool fix_density,
+      long n_stationary_columns);
 
   /// Report (verbosity 2) the whole hessian timing table: the stores, the shm
   /// rebuild, the extra Dyson, the pair contractions and the Matsubara tail.

@@ -819,7 +819,7 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
     // lr_driver::lr_setup reads only the presence of the dynamic source, here mode 0's
     auto p = make_params(kernel_a, modes[0].DeltaH);
     p.hessian_nmodes = n_modes;
-    p.hessian_nmodes_dynamic = n_dirs;  // only the field modes carry ΔH = V^E
+    p.hessian_nmodes_dynamic = count_dynamic_modes(modes);
     p.hessian_stationary = true;
     // The hessian stores ΔG of every mode; a phonon solve of a Σ-free kernel has no dynamic source to trigger it
     p.save_DeltaG = born_charges_phonon;
@@ -855,21 +855,15 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
       hessian.store_mode(n_dirs + m, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma, &sDeltaG_tskij);
       mpi->comm.barrier();
     }
-    // 7.6 H_plain, H_sym from the stored modes
+    // 7.6 H_plain from the stored modes, H_sym for the field columns (the only stationary columns the outputs read)
     res.hess = hessian.evaluate(driver.dyson(), sDeltaDm_skij, sDeltaF_skij, pDeltaSigma, &sDeltaG_tskij, modes,
-                                /*fix_density=*/false);
+                                /*fix_density=*/false, /*n_stationary_columns=*/n_dirs);
     hessian.print_timers();
     mpi->comm.barrier();
   }
 
   W.ops.reset();  // the W operands are not read after phase A2 (with reuse_W the cache keeps them)
   thc.release_dZ_cache();
-
-  // The herm_* results are those of the 3 x 3 field block (the full-matrix values of a batch with phonon modes are
-  // in the hessian log), so that they do not depend on born_charges_phonon
-  res.hess.herm_plain = herm_dev(res.hess.hessian_plain(nda::range(n_dirs), nda::range(n_dirs)));
-  res.hess.herm_sym = herm_dev(res.hess.hessian_sym(nda::range(n_dirs), nda::range(n_dirs)));
-  res.hess.herm_M = herm_dev(res.hess.M(nda::range(n_dirs), nda::range(n_dirs)));
 
   // 8. χ̄⁽²⁾ = ½(T + Tᵀ), T = term 1 + term 2 + term 3; ε∞ = δ - 4π Re χ̄⁽²⁾
   nda::array<ComplexType, 2> T(n_dirs, n_dirs);

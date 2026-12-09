@@ -1832,7 +1832,7 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   p.split_sigma_terms = (pDeltaSigma2 != nullptr);
   p.keep_F_PQ        = output_aux_fock;
   p.hessian_nmodes = hessian ? nmodes : 0;
-  p.hessian_nmodes_dynamic = (hessian && has_dynamic_source) ? nmodes : 0;  // every mode carries ΔH(iω) or none does
+  p.hessian_nmodes_dynamic = hessian ? count_dynamic_modes(modes) : 0;
   // Mode 0's ΔH(iω) for lr_setup, which reads only its presence; set to mode m's in the mode loop
   if (modes[0].DeltaH) p.DeltaH_wskij.emplace(*modes[0].DeltaH);
   p.precond_kernel   = precond_kernel;
@@ -1983,7 +1983,7 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
     auto c1 = opt_hessian->evaluate(
         driver.dyson(), sDeltaDm_skij, sDeltaF_skij, pDeltaSigma,
         (include_gw_sigma || has_dynamic_source) ? &sDeltaG_tskij : nullptr,
-        modes, fix_density);
+        modes, fix_density, /*n_stationary_columns=*/nmodes);
     opt_hessian->print_timers();
 
     // Top-level linear_response/ group, NOT the per-mode subgroups: these are
