@@ -39,7 +39,7 @@ namespace iter_scf {
    *  - max_subsp_size: "5" Maximal dimension of the extrapolation subspace
    *  - diis_warmup: "3" Number of damping iterations before the DIIS extrapolation.
    *  - diis_restart_cond: "1e4" A DIIS step whose condition number of the Jacobi-scaled residual
-   *    overlap matrix exceeds it keeps only the newest entry and damps. {<= 0: never restart}
+   *    overlap matrix exceeds it keeps only the newest entry and damps. {> 1 or <= 0 (off)}
    *  - diis_start: deprecated alias of diis_warmup.
    *  - residual_type: "commutator" ("vector_diff" for eigenvalue-only scGW). {choices: "commutator", "vector_diff"}
    * The DIIS history, max_subsp_size trial vectors (F, Sigma) plus max_subsp_size residuals, is
@@ -73,6 +73,9 @@ namespace iter_scf {
               pt, "residual_type", is_evscf ? "vector_diff" : "commutator");
             io::tolower(residual_type);
             auto restart_cond = io::get_value_with_default<double>(pt, "diis_restart_cond", default_diis_restart_cond);
+            utils::check(restart_cond <= 0 or restart_cond > 1,
+                         "iter_alg: diis_restart_cond = {} is in (0, 1], so DIIS would restart at every step "
+                         "(cond >= 1 always); use a value > 1, or <= 0 to turn the restart off.", restart_cond);
             auto diis_start = io::get_value_with_default<size_t>(pt,"diis_start",-1);
             if (diis_start != -1) {
               app_log(1, "[WARNING] 'diis_start' is deprecated. Please use 'diis_warmup' instead \n"

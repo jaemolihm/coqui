@@ -265,9 +265,10 @@ public:
     double cond = 0.0;  // cond(Jacobi-scaled B)
     auto C = compute_diis_coefs_c1(_B, L, &cond); // identical on every rank (B replicated)
     diis_timers::mix_coefs.stop();
-    // The stored residuals are nearly collinear. An exactly singular or zero B (cond = inf, NaN) keeps
-    // the pseudoinverse / singular-damp path below. cond is a function of the replicated B, so every rank restarts.
-    if (_cfg.restart_cond > 0.0 and std::isfinite(cond) and cond > _cfg.restart_cond) {
+    // The stored residuals are nearly collinear. cond = inf (exactly singular B) restarts, cond = NaN (B = 0) does
+    // not (the comparison is false) and takes the singular-damp path below. cond is a function of the replicated B,
+    // so every rank restarts.
+    if (_cfg.restart_cond > 0.0 and cond > _cfg.restart_cond) {
       restart_history(cond);
       damp();
       return false;
@@ -321,7 +322,7 @@ private:
    * with nearly collinear residuals the coefficients c = B^+ 1 / sum(B^+ 1) are large and of
    * alternating sign (sum|c_i| >> 1), so the extrapolation amplifies the components of the trials
    * that the residuals barely resolve. The step that restarts damps (mix() calls damp()); with
-   * mixing >= 1 that step returns the trial unmixed.
+   * mixing = 1 that step returns the trial unmixed.
    */
   void restart_history(double cond) {
     const size_t n_dropped = _n - 1;
@@ -372,7 +373,8 @@ private:
     diis_timers::mix_B_comm.start();
     comm.all_reduce_in_place_n(col.data(), static_cast<long>(n), std::plus<>{});
     // Take rank 0's column, so B is bitwise the same on every rank by construction and so is the
-    // restart decision of mix(), which changes _n and with it the next all_reduce
+    // restart decision of mix(), which changes _n and with it the next all_reduce (as far as
+    // eigenelements is bitwise identical across ranks, i.e. the same node type)
     comm.broadcast_n(col.data(), static_cast<long>(n), 0);
     diis_timers::mix_B_comm.stop();
 

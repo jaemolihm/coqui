@@ -69,8 +69,7 @@ namespace iter_scf {
       app_log(2, "    max subspace size        = {}", max_subsp_size);
       app_log(2, "    warmup iteration         = {}", warmup_iter);
       app_log(2, "    residual type (qp SCF)   = {}", residual_type);
-      app_log(2, "    restart condition number = {} (keep only the newest entry and damp when "
-                 "cond(Jacobi-scaled B) exceeds it; <= 0: off)\n", restart_cond);
+      app_log(2, "    restart cond (Jacobi B)  = {}\n", restart_cond);
     }
 
     double mixing = 0.2;

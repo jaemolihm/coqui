@@ -155,7 +155,8 @@ def run_hf(params, h_int, h_int_exchange=None):
           - ``diis_restart_cond`` *(float, optional, default ``1e4``)* — restart threshold
             of the DIIS history: a step whose condition number of the Jacobi-scaled residual
             overlap matrix exceeds it keeps only the newest (trial, residual) entry and damps
-            with ``mixing``; ``<= 0`` disables the restart (ignored for ``"damping"``).
+            with ``mixing``; must be ``> 1`` or ``<= 0`` (off), since a value in ``(0, 1]`` would restart
+            at every step (ignored for ``"damping"``).
           - ``residual_type`` *(str, optional, default ``"commutator"``; ``"vector_diff"``
             for ``run_evgw``)* — residual definition for DIIS in the quasiparticle SCF
             (``run_evgw``, ``run_qpgw``): ``"commutator"`` (the commutator of the

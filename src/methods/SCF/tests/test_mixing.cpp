@@ -859,8 +859,9 @@ TEST_CASE("diis_mixer_restart_on_collinear_residuals", "[methods_scf]") {
     }
   }
 
-  // (a') An exactly singular Jacobi-scaled B (a vanishing residual: B~ = diag(1, 0), cond = inf) is
-  // not a restart: the step is the pseudoinverse extrapolation of the restart-free mixer.
+  // (a') An exactly singular Jacobi-scaled B (r_0 = u, r_1 = 0 exactly: B~ = diag(1, 0), cond = inf) restarts:
+  // not extrapolated, one entry (the newest trial, with its zero residual), damped. The history equals that of a
+  // reference mixer fed only (trial 1, r_1 = 0): after one more push both give the same step bit for bit.
   {
     nda::matrix<ComplexType> Bsing(2, 2);
     Bsing() = 0;
@@ -868,25 +869,33 @@ TEST_CASE("diis_mixer_restart_on_collinear_residuals", "[methods_scf]") {
     double cond = 0.0;
     iter_scf::compute_diis_coefs_c1(Bsing, 2, &cond);
     REQUIRE(std::isinf(cond));
-    iter_scf::diis_mixer with({m, 5, 0, 2, 2, kappa}), without({m, 5, 0, 2, 2});
-    nda::array<ComplexType, 1> F, S;
-    for (auto* d : {&with, &without}) {
-      for (long k = 0; k < 2; ++k) {
-        trial(k, F, S);
-        nda::array<ComplexType, 1> RF(nF), RS(nS);
-        residual(0, 0.0, RF, RS);  // r_0 = u
-        if (k == 1) { RF() = 0; RS() = 0; }  // r_1 = 0
-        iter_scf::hist_vec res_vec;
-        layout1.store_slice(res_vec, RF, RS);
-        d->push(self, layout1, F, S, res_vec);
-      }
-    }
-    auto Fa = F, Sa = S, Fb = F, Sb = S;
-    const bool xa = with.mix(layout1, Fa, Sa, prev_vec), xb = without.mix(layout1, Fb, Sb, prev_vec);
-    REQUIRE(xa == xb);
-    REQUIRE(with.size() == 2);
-    REQUIRE(nda::sum(nda::abs(nda::array<ComplexType, 1>(Fa - Fb))) == 0.0);
-    REQUIRE(nda::sum(nda::abs(nda::array<ComplexType, 1>(Sa - Sb))) == 0.0);
+    iter_scf::diis_mixer diis({m, 5, 0, 2, 2, kappa}), ref({m, 5, 0, 2, 2, kappa});
+    nda::array<ComplexType, 1> F, S, Fr, Sr;
+    auto push_zero_residual = [&](iter_scf::diis_mixer& d, long k, nda::array<ComplexType, 1>& Fk,
+                                  nda::array<ComplexType, 1>& Sk) {
+      trial(k, Fk, Sk);
+      nda::array<ComplexType, 1> RF(nF), RS(nS);
+      residual(0, 0.0, RF, RS);  // r_0 = u
+      if (k == 1) { RF() = 0; RS() = 0; }  // r_1 = 0
+      iter_scf::hist_vec res_vec;
+      layout1.store_slice(res_vec, RF, RS);
+      d.push(self, layout1, Fk, Sk, res_vec);
+    };
+    push_zero_residual(diis, 0, F, S);
+    push_zero_residual(diis, 1, F, S);
+    auto Fx = F, Sx = S;
+    REQUIRE(not diis.mix(layout1, Fx, Sx, prev_vec));
+    REQUIRE(diis.size() == 1);
+    REQUIRE(is_damped(Fx, Sx, F, S));
+    REQUIRE(nda::sum(nda::abs(nda::array<ComplexType, 1>(diis.newest_trial().F - F))) == 0.0);
+    push_zero_residual(ref, 1, Fr, Sr);
+    REQUIRE(nda::sum(nda::abs(nda::array<ComplexType, 1>(ref.newest_trial().F - diis.newest_trial().F))) == 0.0);
+    push(self, layout1, diis, 2, 1.0e2, F, S);
+    push(self, layout1, ref, 2, 1.0e2, Fr, Sr);
+    auto Fy = F, Sy = S, Fry = Fr, Sry = Sr;
+    REQUIRE(diis.mix(layout1, Fy, Sy, prev_vec) == ref.mix(layout1, Fry, Sry, prev_vec));
+    REQUIRE(nda::sum(nda::abs(nda::array<ComplexType, 1>(Fy - Fry))) == 0.0);
+    REQUIRE(nda::sum(nda::abs(nda::array<ComplexType, 1>(Sy - Sry))) == 0.0);
   }
 
   // (b) Residuals of cond < kappa: bit-identical steps with and without the restart option
