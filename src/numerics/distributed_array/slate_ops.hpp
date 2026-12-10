@@ -332,8 +332,8 @@ long least_squares_solve(DistributedMatrix auto&& A, DistributedMatrix auto&& B)
 
 /**
  * Right solve B <- B * A^{-1} for C-ordered distributed square matrices A and B on the same
- * communicator, through an LU factorization with partial pivoting of A. A is overwritten by its
- * LU factors. Returns the LAPACK/SLATE info (0 on success).
+ * communicator, through an LU factorization with partial pivoting of A. A is overwritten (by the
+ * LU factors of A^T, see below). Returns the LAPACK/SLATE info (0 on success).
  *
  * Used by scr_coulomb_t::dyson_W_in_place for W = Z [I - Pi Z]^{-1} - Z. lu_solve needs a
  * Fortran-ordered (or Hermitian) A; here A = I - Pi Z is C-ordered and general. C-ordered local

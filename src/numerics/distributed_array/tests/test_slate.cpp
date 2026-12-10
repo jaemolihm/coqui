@@ -999,8 +999,8 @@ static std::vector<std::array<long, 3>> dyson_grids(long world_size, long N, lon
 // Distributed LU solve (slate_ops::lu_solve_right): W = Z [I - Pi*Z]^{-1} - Z against
 // W_ref = [I - Z*Pi]^{-1} Z - Z (dense nda::inverse on every rank), relative Frobenius error below
 // 1e-12, at sizes not divisible by the tile size or the rank count. Run on grids over the world
-// communicator (SLATE branch) and on a one-rank communicator per rank (serial LAPACK branch, the
-// P,Q sub-communicator of size 1 of scGW).
+// communicator (SLATE branch) and on a one-rank communicator per rank (serial LAPACK branch:
+// dyson_W_in_place's wq_intra_comm when the (P, Q) grid is 1x1).
 TEST_CASE("distributed_dyson_lu_solve", "[math]")
 {
   auto world = boost::mpi3::environment::get_world_instance();
@@ -1027,16 +1027,16 @@ TEST_CASE("distributed_dyson_lu_solve", "[math]")
 
       dyson_W_via_lu_solve(dZ, dPi, dA, dX);
 
-      double err_lu = 0.0;
+      double err = 0.0;
       auto Xloc = dX.local();
       for (auto [i, in] : itertools::enumerate(dX.local_range(0)))
         for (auto [j, jn] : itertools::enumerate(dX.local_range(1)))
-          err_lu += std::norm(Xloc(i, j) - W_ref(in, jn));
-      err_lu = std::sqrt(comm.all_reduce_value(err_lu, std::plus<>{})) / W_ref_norm;
+          err += std::norm(Xloc(i, j) - W_ref(in, jn));
+      err = std::sqrt(comm.all_reduce_value(err, std::plus<>{})) / W_ref_norm;
       app_log(2, "  dyson lu_solve ({}): N = {}, pgrid = ({}, {}), bsize = {}, rel err = {:.3e}",
-              label, N, np_i, np_j, bsize, err_lu);
+              label, N, np_i, np_j, bsize, err);
       INFO(label << ": N = " << N << ", pgrid = (" << np_i << ", " << np_j << "), bsize = " << bsize);
-      CHECK(err_lu < 1e-12);
+      CHECK(err < 1e-12);
     };
 
     // Grids over the world communicator
