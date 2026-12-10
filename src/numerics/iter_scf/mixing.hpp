@@ -265,7 +265,9 @@ public:
     double cond = 0.0;  // cond(Jacobi-scaled B)
     auto C = compute_diis_coefs_c1(_B, L, &cond); // identical on every rank (B replicated)
     diis_timers::mix_coefs.stop();
-    if (_cfg.restart_cond > 0.0 and cond > _cfg.restart_cond) { // The stored residuals are nearly collinear
+    // The stored residuals are nearly collinear. An exactly singular or zero B (cond = inf, NaN) keeps
+    // the pseudoinverse / singular-damp path below. cond is a function of the replicated B, so every rank restarts.
+    if (_cfg.restart_cond > 0.0 and std::isfinite(cond) and cond > _cfg.restart_cond) {
       restart_history(cond);
       damp();
       return false;
@@ -318,21 +320,23 @@ private:
    * @brief Keep only the newest entry. Called by mix() when cond(Jacobi-scaled B) > restart_cond:
    * with nearly collinear residuals the coefficients c = B^+ 1 / sum(B^+ 1) are large and of
    * alternating sign (sum|c_i| >> 1), so the extrapolation amplifies the components of the trials
-   * that the residuals barely resolve.
-   *   1. The newest entry moves to slot 0 with head 0 (push() grows the buffer only at head 0).
-   *   2. B shrinks to the 1x1 matrix B_nn = <r_n|r_n>.
+   * that the residuals barely resolve. The step that restarts damps (mix() calls damp()); with
+   * mixing >= 1 that step returns the trial unmixed.
    */
   void restart_history(double cond) {
     const size_t n_dropped = _n - 1;
     app_log(1, "DIIS: restart: cond(Jacobi-scaled B) = {:.3e} > {:.3e}; dropped {} of {} entries "
                "(kept the newest) and damping (mixing = {})",
             cond, _cfg.restart_cond, n_dropped, _n, _cfg.mixing);
+    // 1. B <- the 1x1 matrix <r_n|r_n> of the newest residual
     const ComplexType B_newest = _B(_n - 1, _n - 1);
-    std::swap(_entries[0], _entries[entry_index(_n - 1)]);
-    _head = 0;
-    _n = 1;
     _B = nda::matrix<ComplexType>(1, 1);
     _B(0, 0) = B_newest;
+    // 2. The newest entry moves to slot 0 and head = 0, so that push() may grow the buffer again
+    std::swap(_entries[0], _entries[entry_index(_n - 1)]);
+    _head = 0;
+    // 3. One live entry
+    _n = 1;
   }
 
   /// Forget the oldest entry and the first row and column of B.
@@ -367,6 +371,9 @@ private:
     // Sum the slices over all ranks, so every rank holds the same B
     diis_timers::mix_B_comm.start();
     comm.all_reduce_in_place_n(col.data(), static_cast<long>(n), std::plus<>{});
+    // Take rank 0's column, so B is bitwise the same on every rank by construction and so is the
+    // restart decision of mix(), which changes _n and with it the next all_reduce
+    comm.broadcast_n(col.data(), static_cast<long>(n), 0);
     diis_timers::mix_B_comm.stop();
 
     // Bnew = [[B, col], [col^H, col(n-1)]]

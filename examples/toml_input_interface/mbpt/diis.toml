@@ -28,4 +28,5 @@ div_treatment = "gygi"
 alg            = "diis"
 max_subsp_size = 6
 diis_warmup    = 4
+diis_restart_cond = 1e4
 mixing         = 0.7

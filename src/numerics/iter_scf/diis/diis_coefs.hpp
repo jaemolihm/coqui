@@ -90,9 +90,10 @@ inline std::optional<nda::array<double, 1>> compute_diis_coefs_c1(const nda::mat
 
   const double eig_thresh = 1E-14;
 
-  if (cond_out) *cond_out = nda::max_element(eig_abs) / eig_min_abs;
+  const double cond = nda::max_element(eig_abs) / eig_min_abs;
+  if (cond_out) *cond_out = cond;
   if (eig_min_abs > 0.0)
-    app_log(log_level, "DIIS: Condition number of Jacobi-scaled B: {}", nda::max_element(eig_abs) / eig_min_abs);
+    app_log(log_level, "DIIS: Condition number of Jacobi-scaled B: {}", cond);
   else
     app_log(log_level, "DIIS: Jacobi-scaled B is singular");
 

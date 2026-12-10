@@ -814,15 +814,17 @@ TEST_CASE("diis_mixer_restart_on_collinear_residuals", "[methods_scf]") {
     return e == 0.0;
   };
 
-  // (a) Collinear residuals. max_subsp 5: the restart fires with 3 of 5 slots in use, then the
-  // history refills past the buffer (eviction, wrap) with well-conditioned residuals; max_subsp 3:
-  // the restart fires from a wrapped, full buffer (head != 0).
+  // (a) Collinear residuals. max_subsp 5: the restart fires with 3 of 5 slots in use (head 0, newest
+  // in slot 2), then the history refills past the buffer (eviction, wrap) with well-conditioned residuals.
+  // max_subsp 3 with 5 pushes: two evictions, so head = 2 and the newest entry sits in slot 1; the
+  // restart must swap it into slot 0. After the restart the history equals that of a mixer fed only the
+  // newest (trial, residual): the refill steps agree bit for bit with such a reference mixer.
   for (size_t max_subsp : {5ul, 3ul}) {
     INFO("max_subsp = " << max_subsp);
     iter_scf::diis_mixer diis({m, max_subsp, 0, 2, 2, kappa});
     iter_scf::diis_mixer control({m, max_subsp, 0, 2, 2});  // restart_cond = 0: never restarts
     nda::array<ComplexType, 1> F, S, Fc, Sc;
-    const long n_collinear = (max_subsp == 5) ? 3 : 4;
+    const long n_collinear = (max_subsp == 5) ? 3 : 5;
     for (long k = 0; k < n_collinear; ++k) {
       push(self, layout1, diis, k, 1e-4, F, S);
       push(self, layout1, control, k, 1e-4, Fc, Sc);
@@ -838,13 +840,53 @@ TEST_CASE("diis_mixer_restart_on_collinear_residuals", "[methods_scf]") {
     // The newest trial survived the restart
     REQUIRE(nda::sum(nda::abs(nda::array<ComplexType, 1>(diis.newest_trial().F - F))) == 0.0);
 
-    // Refill with independent residuals beyond the buffer size: no abort, depth grows to max_subsp
+    // Reference: a fresh mixer holding only the newest (trial, residual) of the collinear phase
+    iter_scf::diis_mixer ref({m, max_subsp, 0, 2, 2, kappa});
+    nda::array<ComplexType, 1> Fr, Sr;
+    push(self, layout1, ref, n_collinear - 1, 1e-4, Fr, Sr);
+    // Refill with independent residuals beyond the buffer size: no abort, depth grows to max_subsp,
+    // and every step equals the reference's (the kept residual and B(0,0) are the newest entry's)
     for (long k = n_collinear; k < n_collinear + long(max_subsp) + 2; ++k) {
       push(self, layout1, diis, k, 1.0e2, F, S);
+      push(self, layout1, ref, k, 1.0e2, Fr, Sr);
       REQUIRE(diis.size() == std::min<size_t>(k - n_collinear + 2, max_subsp));
       Fx = F; Sx = S;
+      auto Frx = Fr, Srx = Sr;
       REQUIRE(diis.mix(layout1, Fx, Sx, prev_vec));
+      REQUIRE(ref.mix(layout1, Frx, Srx, prev_vec));
+      REQUIRE(nda::sum(nda::abs(nda::array<ComplexType, 1>(Fx - Frx))) == 0.0);
+      REQUIRE(nda::sum(nda::abs(nda::array<ComplexType, 1>(Sx - Srx))) == 0.0);
     }
+  }
+
+  // (a') An exactly singular Jacobi-scaled B (a vanishing residual: B~ = diag(1, 0), cond = inf) is
+  // not a restart: the step is the pseudoinverse extrapolation of the restart-free mixer.
+  {
+    nda::matrix<ComplexType> Bsing(2, 2);
+    Bsing() = 0;
+    Bsing(0, 0) = 1.0;
+    double cond = 0.0;
+    iter_scf::compute_diis_coefs_c1(Bsing, 2, &cond);
+    REQUIRE(std::isinf(cond));
+    iter_scf::diis_mixer with({m, 5, 0, 2, 2, kappa}), without({m, 5, 0, 2, 2});
+    nda::array<ComplexType, 1> F, S;
+    for (auto* d : {&with, &without}) {
+      for (long k = 0; k < 2; ++k) {
+        trial(k, F, S);
+        nda::array<ComplexType, 1> RF(nF), RS(nS);
+        residual(0, 0.0, RF, RS);  // r_0 = u
+        if (k == 1) { RF() = 0; RS() = 0; }  // r_1 = 0
+        iter_scf::hist_vec res_vec;
+        layout1.store_slice(res_vec, RF, RS);
+        d->push(self, layout1, F, S, res_vec);
+      }
+    }
+    auto Fa = F, Sa = S, Fb = F, Sb = S;
+    const bool xa = with.mix(layout1, Fa, Sa, prev_vec), xb = without.mix(layout1, Fb, Sb, prev_vec);
+    REQUIRE(xa == xb);
+    REQUIRE(with.size() == 2);
+    REQUIRE(nda::sum(nda::abs(nda::array<ComplexType, 1>(Fa - Fb))) == 0.0);
+    REQUIRE(nda::sum(nda::abs(nda::array<ComplexType, 1>(Sa - Sb))) == 0.0);
   }
 
   // (b) Residuals of cond < kappa: bit-identical steps with and without the restart option

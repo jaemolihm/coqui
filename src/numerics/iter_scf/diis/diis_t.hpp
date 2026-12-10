@@ -33,6 +33,9 @@
 #include "numerics/iter_scf/iter_scf_type_e.hpp"
 
 namespace iter_scf {
+  /// Default restart threshold of the DIIS history (diis_t::restart_cond).
+  inline constexpr double default_diis_restart_cond = 1e4;
+
   /**
    * Parameters of DIIS: the damping factor of the warmup and fallback steps, the number
    * of stored (trial, residual) entries, the number of damping-only steps, the residual
@@ -46,7 +49,7 @@ namespace iter_scf {
 
     diis_t() = default;
     diis_t(double mixing_, size_t max_subsp_size_, size_t warmup_iter_,
-           std::string residual_type_ = "commutator", double restart_cond_ = 1e4):
+           std::string residual_type_ = "commutator", double restart_cond_ = default_diis_restart_cond):
         mixing(mixing_),
         max_subsp_size(max_subsp_size_),
         warmup_iter(warmup_iter_),
@@ -74,7 +77,7 @@ namespace iter_scf {
     size_t max_subsp_size = 5;
     size_t warmup_iter = 5;
     std::string residual_type = "commutator";
-    double restart_cond = 1e4;
+    double restart_cond = default_diis_restart_cond;
 
   private:
     static std::string normalize_residual_type(std::string residual_type) {

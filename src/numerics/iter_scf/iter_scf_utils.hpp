@@ -72,7 +72,7 @@ namespace iter_scf {
             auto residual_type = io::get_value_with_default<std::string>(
               pt, "residual_type", is_evscf ? "vector_diff" : "commutator");
             io::tolower(residual_type);
-            auto restart_cond = io::get_value_with_default<double>(pt, "diis_restart_cond", 1e4);
+            auto restart_cond = io::get_value_with_default<double>(pt, "diis_restart_cond", default_diis_restart_cond);
             auto diis_start = io::get_value_with_default<size_t>(pt,"diis_start",-1);
             if (diis_start != -1) {
               app_log(1, "[WARNING] 'diis_start' is deprecated. Please use 'diis_warmup' instead \n"
