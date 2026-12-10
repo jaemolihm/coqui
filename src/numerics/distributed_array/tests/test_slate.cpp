@@ -23,6 +23,11 @@
 
 #include "catch2/catch.hpp"
 
+#include <algorithm>
+#include <chrono>
+#include <random>
+#include <sstream>
+
 #include "mpi3/environment.hpp"
 #include "mpi3/communicator.hpp"
 #include "mpi3/shared_communicator.hpp"
@@ -933,6 +938,183 @@ TEST_CASE("test_solve","[math]")
 
 }
 */
+
+
+// Distributed fill of Z (Hermitian PSD) and Pi (general complex, small norm so that I - Z*Pi is
+// well conditioned) from one global seed, so every rank sees the same global matrices.
+static void dyson_random_inputs(long N, nda::matrix<ComplexType>& Z, nda::matrix<ComplexType>& Pi)
+{
+  std::mt19937 gen(12345);
+  std::normal_distribution<double> dist(0.0, 1.0);
+  nda::matrix<ComplexType> G(N, N);
+  for (long i = 0; i < N; ++i)
+    for (long j = 0; j < N; ++j) {
+      G(i, j) = ComplexType(dist(gen), dist(gen));
+      Pi(i, j) = ComplexType(dist(gen), dist(gen)) * (0.05 / std::sqrt(double(N)));
+    }
+  nda::matrix<ComplexType> Gh(N, N);
+  for (long i = 0; i < N; ++i)
+    for (long j = 0; j < N; ++j) Gh(i, j) = std::conj(G(j, i));
+  Z = G * Gh;
+  Z *= 1.0 / double(N);
+}
+
+// Subtracts the identity from a distributed square matrix using global indices.
+static void dyson_subtract_identity(auto& dA)
+{
+  auto Aloc = dA.local();
+  for (auto [i, in] : itertools::enumerate(dA.local_range(0)))
+    for (auto [j, jn] : itertools::enumerate(dA.local_range(1)))
+      if (in == jn) Aloc(i, j) -= ComplexType(1.0);
+}
+
+// W = [I - Z*Pi]^{-1} Z - Z through multiply + inverse + multiply (dyson_W_in_place before the LU solve).
+// dPi, dZ are inputs; dA is scratch; W lands in dW.
+static void dyson_W_via_inverse(auto& dZ, auto& dPi, auto& dA, auto& dW)
+{
+  math::nda::slate_ops::multiply(dZ, dPi, dA);
+  dyson_subtract_identity(dA);
+  dA.local() *= -1.0;
+  math::nda::slate_ops::inverse(dA);
+  dyson_subtract_identity(dA);
+  math::nda::slate_ops::multiply(dA, dZ, dW);
+}
+
+// W = Z [I - Pi*Z]^{-1} - Z through multiply + lu_solve_right, as in dyson_W_in_place.
+// dPi, dZ are inputs; dA is scratch; W lands in dX.
+static void dyson_W_via_lu_solve(auto& dZ, auto& dPi, auto& dA, auto& dX)
+{
+  math::nda::slate_ops::multiply(dPi, dZ, dA);
+  dyson_subtract_identity(dA);
+  dA.local() *= -1.0;
+  dX.local() = dZ.local();
+  long info = math::nda::slate_ops::lu_solve_right(dA, dX);
+  REQUIRE(info == 0);
+  dX.local() -= dZ.local();
+}
+
+// Grids and block sizes the Dyson solve runs on: band axis over all ranks, over a single rank
+// column, and the near-square grid. SLATE needs square blocks no larger than N/np on each axis.
+static std::vector<std::array<long, 3>> dyson_grids(long world_size, long N, long bsize_max)
+{
+  std::vector<std::array<long, 3>> grids;
+  auto add = [&](long np_i, long np_j) {
+    if (np_i * np_j != world_size or N < np_i or N < np_j) return;
+    long bsize = std::min({bsize_max, N / np_i, N / np_j});
+    if (bsize >= 1) grids.push_back({np_i, np_j, bsize});
+  };
+  add(world_size, 1);
+  add(1, world_size);
+  long nx = utils::find_proc_grid_min_diff(world_size, N, N);
+  add(nx, world_size / nx);
+  return grids;
+}
+
+// Distributed LU solve (slate_ops::lu_solve_right) vs the inverse-based Dyson
+// equation: W = Z [I - Pi*Z]^{-1} - Z against W_ref = [I - Z*Pi]^{-1} Z - Z (dense nda::inverse on
+// every rank), relative Frobenius error below 1e-12, at sizes not divisible by the tile size or
+// the rank count. Also compared against the old multiply+inverse+multiply path.
+TEST_CASE("distributed_dyson_lu_solve", "[math]")
+{
+  auto world = boost::mpi3::environment::get_world_instance();
+
+  for (long N : {40l, 41l, 97l, 257l}) {
+    nda::matrix<ComplexType> Z(N, N), Pi(N, N);
+    dyson_random_inputs(N, Z, Pi);
+    nda::matrix<ComplexType> A(-(Z * Pi));
+    for (long i = 0; i < N; ++i) A(i, i) += 1.0;
+    nda::matrix<ComplexType> W_ref(nda::inverse(A) * Z - Z);
+    double W_ref_norm = nda::frobenius_norm(W_ref);
+
+    for (auto [np_i, np_j, bsize] : dyson_grids(world.size(), N, 64)) {
+      using Array_2D_t = nda::array<ComplexType, 2>;
+      auto make = [&]() {
+        return make_distributed_array<Array_2D_t>(world, shape_t<2>{np_i, np_j}, shape_t<2>{N, N},
+                                                  shape_t<2>{bsize, bsize}, true);
+      };
+      auto dZ = make(), dPi = make(), dA = make(), dX = make(), dW = make();
+      dZ.local() = Z(dZ.local_range(0), dZ.local_range(1));
+      dPi.local() = Pi(dPi.local_range(0), dPi.local_range(1));
+
+      dyson_W_via_lu_solve(dZ, dPi, dA, dX);
+      dyson_W_via_inverse(dZ, dPi, dA, dW);
+
+      double err_lu = 0.0, err_inv = 0.0;
+      auto Xloc = dX.local();
+      auto Wloc = dW.local();
+      for (auto [i, in] : itertools::enumerate(dX.local_range(0)))
+        for (auto [j, jn] : itertools::enumerate(dX.local_range(1))) {
+          err_lu += std::norm(Xloc(i, j) - W_ref(in, jn));
+          err_inv += std::norm(Wloc(i, j) - W_ref(in, jn));
+        }
+      err_lu = std::sqrt(world.all_reduce_value(err_lu, std::plus<>{})) / W_ref_norm;
+      err_inv = std::sqrt(world.all_reduce_value(err_inv, std::plus<>{})) / W_ref_norm;
+      app_log(2, "  dyson lu_solve: N = {}, pgrid = ({}, {}), bsize = {}, rel err lu = {:.3e}, inverse = {:.3e}",
+              N, np_i, np_j, bsize, err_lu, err_inv);
+      INFO("N = " << N << ", pgrid = (" << np_i << ", " << np_j << "), bsize = " << bsize);
+      CHECK(err_lu < 1e-12);
+      CHECK(err_inv < 1e-12);
+    }
+  }
+}
+
+// Micro-benchmark, not run by default: median wall seconds of one (Z, Pi) -> W evaluation through
+// multiply + inverse + multiply vs multiply + lu_solve on the same distributed random inputs.
+// COQUI_BENCH_NP = comma-separated sizes (default 512,1024,2048,3072), COQUI_BENCH_REPS (default 5).
+TEST_CASE("bench_dyson_lu_solve", "[.][bench]")
+{
+  auto world = boost::mpi3::environment::get_world_instance();
+
+  std::vector<long> sizes;
+  {
+    std::string list = "512,1024,2048,3072";
+    if (const char* env = std::getenv("COQUI_BENCH_NP")) list = env;
+    std::stringstream ss(list);
+    for (std::string tok; std::getline(ss, tok, ',');) sizes.push_back(std::stol(tok));
+  }
+  long reps = 5;
+  if (const char* env = std::getenv("COQUI_BENCH_REPS")) reps = std::stol(env);
+
+  auto median = [](std::vector<double> v) {
+    std::sort(v.begin(), v.end());
+    return v[v.size() / 2];
+  };
+
+  for (long N : sizes) {
+    nda::matrix<ComplexType> Z(N, N), Pi(N, N);
+    dyson_random_inputs(N, Z, Pi);
+    auto grids = dyson_grids(world.size(), N, 512);
+    // near-square grid is the last entry
+    auto [np_i, np_j, bsize] = grids.back();
+    using Array_2D_t = nda::array<ComplexType, 2>;
+    auto make = [&]() {
+      return make_distributed_array<Array_2D_t>(world, shape_t<2>{np_i, np_j}, shape_t<2>{N, N},
+                                                shape_t<2>{bsize, bsize}, true);
+    };
+    auto dZ = make(), dPi = make(), dA = make(), dW = make();
+    dZ.local() = Z(dZ.local_range(0), dZ.local_range(1));
+    dPi.local() = Pi(dPi.local_range(0), dPi.local_range(1));
+
+    std::vector<double> t_inv, t_lu;
+    for (long r = 0; r < reps + 1; ++r) {  // first repetition is a warm-up
+      world.barrier();
+      auto t0 = std::chrono::steady_clock::now();
+      dyson_W_via_inverse(dZ, dPi, dA, dW);
+      world.barrier();
+      auto t1 = std::chrono::steady_clock::now();
+      dyson_W_via_lu_solve(dZ, dPi, dA, dW);
+      world.barrier();
+      auto t2 = std::chrono::steady_clock::now();
+      if (r > 0) {
+        t_inv.push_back(std::chrono::duration<double>(t1 - t0).count());
+        t_lu.push_back(std::chrono::duration<double>(t2 - t1).count());
+      }
+    }
+    if (world.root())
+      app_log(0, "BENCH dyson N = {:5d} np = {:3d} pgrid = ({}, {}) bsize = {}: inverse path {:.4f} s, lu_solve path {:.4f} s, ratio {:.3f}",
+              N, world.size(), np_i, np_j, bsize, median(t_inv), median(t_lu), median(t_lu) / median(t_inv));
+  }
+}
 
 
 } // bdft_tests
