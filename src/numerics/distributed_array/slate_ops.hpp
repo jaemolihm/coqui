@@ -335,10 +335,10 @@ long least_squares_solve(DistributedMatrix auto&& A, DistributedMatrix auto&& B)
  * communicator, through an LU factorization with partial pivoting of A. A is overwritten by its
  * LU factors. Returns the LAPACK/SLATE info (0 on success).
  *
- * Used by scr_coulomb_t::dyson_W_in_place, where Z*[I - Pi*Z]^{-1} = [I - Z*Pi]^{-1}*Z replaces an
- * explicit inverse followed by a multiply. C-ordered local blocks are the Fortran-ordered blocks of
- * A^T and B^T, so the solve is the left solve A^T * X = B^T on the transposed matrices
- * (X = (B*A^{-1})^T), which slate::lu_solve takes without any data movement.
+ * Used by scr_coulomb_t::dyson_W_in_place for W = Z [I - Pi Z]^{-1} - Z. lu_solve needs a
+ * Fortran-ordered (or Hermitian) A; here A = I - Pi Z is C-ordered and general. C-ordered local
+ * blocks are the Fortran blocks of A^T and B^T, so this is the left solve A^T X = B^T on the same
+ * tiles, with no copy.
  */
 long lu_solve_right(DistributedMatrix auto&& A, DistributedMatrix auto&& B)
 {
