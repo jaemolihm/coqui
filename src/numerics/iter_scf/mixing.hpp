@@ -159,7 +159,8 @@ void damp_slices(hist_vec_layout const& layout, double mixing, AF&& F_skij, AS&&
  * blocks, each rank forming its slice of the dot products and one all_reduce
  * completing them, so that every rank holds the same B and the same coefficients.
  * Extrapolation needs more than `warmup` steps and at least `min_subsp` stored entries;
- * otherwise, or when the coefficients do not exist, the step damps.
+ * otherwise, or when the coefficients do not exist, the step damps. With restart_cond > 0 a
+ * step whose B is nearly collinear also damps, and restarts the history (restart_history).
  */
 class diis_mixer {
 public:
@@ -169,6 +170,9 @@ public:
     size_t warmup;       ///< steps that only damp
     size_t min_subsp;    ///< entries needed to extrapolate
     int log_level;
+    /// Restart threshold kappa_max: a step whose cond(Jacobi-scaled B) exceeds it drops all but
+    /// the newest entry and damps. <= 0: no restart.
+    double restart_cond = 0.0;
   };
 
   /// A max_subsp below min_subsp can never extrapolate: the engine then only damps.
@@ -258,8 +262,14 @@ public:
 
     // Coefficients c = B^+ 1 / sum(B^+ 1), or none when B is singular
     diis_timers::mix_coefs.start();
-    auto C = compute_diis_coefs_c1(_B, L); // identical on every rank (B replicated)
+    double cond = 0.0;  // cond(Jacobi-scaled B)
+    auto C = compute_diis_coefs_c1(_B, L, &cond); // identical on every rank (B replicated)
     diis_timers::mix_coefs.stop();
+    if (_cfg.restart_cond > 0.0 and cond > _cfg.restart_cond) { // The stored residuals are nearly collinear
+      restart_history(cond);
+      damp();
+      return false;
+    }
     if (not C) { // Singular B: damp instead of extrapolating
       app_log(1, "[WARNING] DIIS: the residual-overlap matrix is singular (the residuals vanish "
                  "or are linearly dependent to machine precision); skipping the extrapolation "
@@ -303,6 +313,27 @@ private:
 
   /// Position in _entries of the i-th oldest live entry.
   size_t entry_index(size_t i) const { return (_head + i) % _entries.size(); }
+
+  /**
+   * @brief Keep only the newest entry. Called by mix() when cond(Jacobi-scaled B) > restart_cond:
+   * with nearly collinear residuals the coefficients c = B^+ 1 / sum(B^+ 1) are large and of
+   * alternating sign (sum|c_i| >> 1), so the extrapolation amplifies the components of the trials
+   * that the residuals barely resolve.
+   *   1. The newest entry moves to slot 0 with head 0 (push() grows the buffer only at head 0).
+   *   2. B shrinks to the 1x1 matrix B_nn = <r_n|r_n>.
+   */
+  void restart_history(double cond) {
+    const size_t n_dropped = _n - 1;
+    app_log(1, "DIIS: restart: cond(Jacobi-scaled B) = {:.3e} > {:.3e}; dropped {} of {} entries "
+               "(kept the newest) and damping (mixing = {})",
+            cond, _cfg.restart_cond, n_dropped, _n, _cfg.mixing);
+    const ComplexType B_newest = _B(_n - 1, _n - 1);
+    std::swap(_entries[0], _entries[entry_index(_n - 1)]);
+    _head = 0;
+    _n = 1;
+    _B = nda::matrix<ComplexType>(1, 1);
+    _B(0, 0) = B_newest;
+  }
 
   /// Forget the oldest entry and the first row and column of B.
   void evict_oldest() {

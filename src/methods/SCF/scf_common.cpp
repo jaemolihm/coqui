@@ -519,7 +519,8 @@ void init_mixing_state(utils::mpi_context_t<comm_t> &context, iter_scf::iter_scf
   std::optional<iter_scf::diis_mixer::config> cfg;
   if (auto* dp = iter_solver.diis())
     cfg = iter_scf::diis_mixer::config{dp->mixing, dp->max_subsp_size, dp->warmup_iter,
-                                         /*min_subsp=*/2, /*log_level=*/2};
+                                         /*min_subsp=*/2, /*log_level=*/2,
+                                         dp->restart_cond};
   // Cut this rank's slices of the flattened F and Sigma (no Sigma: zero shape)
   std::array<long, 5> S_shape{};
   if (sSigma_tskij) S_shape = sSigma_tskij->shape();

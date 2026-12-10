@@ -38,6 +38,8 @@ namespace iter_scf {
    *  - mixing: "0.7" For initial damping
    *  - max_subsp_size: "5" Maximal dimension of the extrapolation subspace
    *  - diis_warmup: "3" Number of damping iterations before the DIIS extrapolation.
+   *  - diis_restart_cond: "1e4" A DIIS step whose condition number of the Jacobi-scaled residual
+   *    overlap matrix exceeds it keeps only the newest entry and damps. {<= 0: never restart}
    *  - diis_start: deprecated alias of diis_warmup.
    *  - residual_type: "commutator" ("vector_diff" for eigenvalue-only scGW). {choices: "commutator", "vector_diff"}
    * The DIIS history, max_subsp_size trial vectors (F, Sigma) plus max_subsp_size residuals, is
@@ -70,6 +72,7 @@ namespace iter_scf {
             auto residual_type = io::get_value_with_default<std::string>(
               pt, "residual_type", is_evscf ? "vector_diff" : "commutator");
             io::tolower(residual_type);
+            auto restart_cond = io::get_value_with_default<double>(pt, "diis_restart_cond", 1e4);
             auto diis_start = io::get_value_with_default<size_t>(pt,"diis_start",-1);
             if (diis_start != -1) {
               app_log(1, "[WARNING] 'diis_start' is deprecated. Please use 'diis_warmup' instead \n"
@@ -83,7 +86,7 @@ namespace iter_scf {
               warmup_iter = diis_start;
             }
 
-            return iter_scf_t(diis_t(mixing, max_subsp_size, warmup_iter, residual_type));
+            return iter_scf_t(diis_t(mixing, max_subsp_size, warmup_iter, residual_type, restart_cond));
 
           } else {
             utils::check(false, "Unrecognized algorithm type for iterative solver. ");

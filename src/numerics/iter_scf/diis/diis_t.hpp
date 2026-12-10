@@ -35,8 +35,10 @@
 namespace iter_scf {
   /**
    * Parameters of DIIS: the damping factor of the warmup and fallback steps, the number
-   * of stored (trial, residual) entries, the number of damping-only steps, and the residual
-   * definition ("commutator" or "vector_diff"). The history lives in iter_scf::mixing_state.
+   * of stored (trial, residual) entries, the number of damping-only steps, the residual
+   * definition ("commutator" or "vector_diff"), and the restart threshold restart_cond: a step
+   * whose cond(Jacobi-scaled residual overlap matrix) exceeds it keeps only the newest entry and
+   * damps (<= 0: never). The history lives in iter_scf::mixing_state.
    */
   struct diis_t {
     static constexpr iter_alg_e iter_alg = DIIS;
@@ -44,11 +46,12 @@ namespace iter_scf {
 
     diis_t() = default;
     diis_t(double mixing_, size_t max_subsp_size_, size_t warmup_iter_,
-           std::string residual_type_ = "commutator"):
+           std::string residual_type_ = "commutator", double restart_cond_ = 1e4):
         mixing(mixing_),
         max_subsp_size(max_subsp_size_),
         warmup_iter(warmup_iter_),
-        residual_type(normalize_residual_type(std::move(residual_type_))) {}
+        residual_type(normalize_residual_type(std::move(residual_type_))),
+        restart_cond(restart_cond_) {}
 
     void metadata_log() const {
       app_log(2, "\nIterative algorithm for SCF");
@@ -62,13 +65,16 @@ namespace iter_scf {
       app_log(2, "    mixing                   = {}", mixing);
       app_log(2, "    max subspace size        = {}", max_subsp_size);
       app_log(2, "    warmup iteration         = {}", warmup_iter);
-      app_log(2, "    residual type (qp SCF)   = {}\n", residual_type);
+      app_log(2, "    residual type (qp SCF)   = {}", residual_type);
+      app_log(2, "    restart condition number = {} (keep only the newest entry and damp when "
+                 "cond(Jacobi-scaled B) exceeds it; <= 0: off)\n", restart_cond);
     }
 
     double mixing = 0.2;
     size_t max_subsp_size = 5;
     size_t warmup_iter = 5;
     std::string residual_type = "commutator";
+    double restart_cond = 1e4;
 
   private:
     static std::string normalize_residual_type(std::string residual_type) {

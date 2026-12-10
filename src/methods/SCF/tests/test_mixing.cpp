@@ -748,6 +748,152 @@ TEST_CASE("diis_mixer_fallback_to_damping", "[methods_scf]") {
   });
 }
 
+// diis_mixer restart (config::restart_cond): residuals r_k = u + eps w_k of cond(Jacobi-scaled B)
+// far above restart_cond make mix() keep only the newest entry and damp against prev_vec, and the
+// history then grows again (also from a not yet full buffer and from a wrapped, evicted one); residuals
+// of cond below restart_cond give results bit-identical to restart_cond = 0; every rank decides alike.
+TEST_CASE("diis_mixer_restart_on_collinear_residuals", "[methods_scf]") {
+  constexpr long nF = 12, nS = 14;
+  const double m = 0.3, kappa = 1e4;
+  // Full F, S of trial k, and its residual: u + w_k with w_k of size eps (collinear), or an
+  // independent vector of O(1) size (well conditioned).
+  auto trial = [&](long k, nda::array<ComplexType, 1>& F, nda::array<ComplexType, 1>& S) {
+    F.resize(nF);
+    S.resize(nS);
+    for (long i = 0; i < nF; ++i) F(i) = ComplexType(std::sin(0.7 * i + 1.9 * k), std::cos(0.3 * i - 0.8 * k));
+    for (long i = 0; i < nS; ++i) S(i) = ComplexType(std::cos(0.5 * i + 1.1 * k), std::sin(0.9 * i + 0.4 * k));
+  };
+  auto residual = [&](long k, double eps, nda::array<ComplexType, 1>& RF, nda::array<ComplexType, 1>& RS) {
+    RF.resize(nF);
+    RS.resize(nS);
+    for (long i = 0; i < nF; ++i)
+      RF(i) = ComplexType(1.0 + 0.1 * i, 0.5) + eps * ComplexType(std::sin(1.3 * i + 2.1 * k + 0.4), std::cos(0.9 * i + 1.7 * k));
+    for (long i = 0; i < nS; ++i)
+      RS(i) = ComplexType(0.2 * i - 1.0, 1.0) + eps * ComplexType(std::cos(1.1 * i + 2.3 * k), std::sin(0.6 * i + 1.9 * k + 0.2));
+  };
+  // Pure-math cond of the residuals of k = 0..n-1: B_ij = <r_i|r_j>, through compute_diis_coefs_c1
+  auto cond_of = [&](long n, double eps) {
+    std::vector<nda::array<ComplexType, 1>> rF(n), rS(n);
+    for (long k = 0; k < n; ++k) residual(k, eps, rF[k], rS[k]);
+    nda::matrix<ComplexType> B(n, n);
+    for (long i = 0; i < n; ++i)
+      for (long j = 0; j < n; ++j) B(i, j) = nda::blas::dotc(rF[i], rF[j]) + nda::blas::dotc(rS[i], rS[j]);
+    double cond = 0.0;
+    iter_scf::compute_diis_coefs_c1(B, 2, &cond);
+    return cond;
+  };
+  REQUIRE(cond_of(3, 1e-4) > 1e3 * kappa);
+  REQUIRE(cond_of(3, 1.0e2) < kappa);
+
+  auto world = mpi3::environment::get_world_instance();
+  auto self = world.split(world.rank(), 0);
+  utils::part_map pmap1;
+  pmap1.nparts = 1;
+  const iter_scf::hist_vec_layout layout1(pmap1, nF, nS);
+  nda::array<ComplexType, 1> F0, S0;
+  trial(-1, F0, S0);
+  iter_scf::hist_vec prev_vec;
+  layout1.store_slice(prev_vec, F0, S0);
+
+  // Pushes trial k with its residual; returns the trial for the following mix().
+  auto push = [&](auto& comm, auto const& layout, iter_scf::diis_mixer& diis, long k, double eps,
+                  nda::array<ComplexType, 1>& F, nda::array<ComplexType, 1>& S) {
+    trial(k, F, S);
+    nda::array<ComplexType, 1> RF, RS;
+    residual(k, eps, RF, RS);
+    iter_scf::hist_vec res_vec;
+    layout.store_slice(res_vec, RF, RS);
+    diis.push(comm, layout, F, S, res_vec);
+  };
+  // The step is the damping m*trial + (1-m)*prev, bit for bit
+  auto is_damped = [&](nda::array<ComplexType, 1> const& Fx, nda::array<ComplexType, 1> const& Sx,
+                       nda::array<ComplexType, 1> const& Ft, nda::array<ComplexType, 1> const& St) {
+    double e = 0.0;
+    for (long i = 0; i < nF; ++i) e = std::max(e, std::abs(Fx(i) - (m * Ft(i) + (1.0 - m) * F0(i))));
+    for (long i = 0; i < nS; ++i) e = std::max(e, std::abs(Sx(i) - (m * St(i) + (1.0 - m) * S0(i))));
+    return e == 0.0;
+  };
+
+  // (a) Collinear residuals. max_subsp 5: the restart fires with 3 of 5 slots in use, then the
+  // history refills past the buffer (eviction, wrap) with well-conditioned residuals; max_subsp 3:
+  // the restart fires from a wrapped, full buffer (head != 0).
+  for (size_t max_subsp : {5ul, 3ul}) {
+    INFO("max_subsp = " << max_subsp);
+    iter_scf::diis_mixer diis({m, max_subsp, 0, 2, 2, kappa});
+    iter_scf::diis_mixer control({m, max_subsp, 0, 2, 2});  // restart_cond = 0: never restarts
+    nda::array<ComplexType, 1> F, S, Fc, Sc;
+    const long n_collinear = (max_subsp == 5) ? 3 : 4;
+    for (long k = 0; k < n_collinear; ++k) {
+      push(self, layout1, diis, k, 1e-4, F, S);
+      push(self, layout1, control, k, 1e-4, Fc, Sc);
+    }
+    REQUIRE(diis.size() == std::min<size_t>(n_collinear, max_subsp));
+    auto Fx = F, Sx = S, Fcx = Fc, Scx = Sc;
+    // Restarted: not extrapolated, one entry, damped; the control extrapolates with all its entries
+    REQUIRE(not diis.mix(layout1, Fx, Sx, prev_vec));
+    REQUIRE(diis.size() == 1);
+    REQUIRE(is_damped(Fx, Sx, F, S));
+    REQUIRE(control.mix(layout1, Fcx, Scx, prev_vec));
+    REQUIRE(control.size() == std::min<size_t>(n_collinear, max_subsp));
+    // The newest trial survived the restart
+    REQUIRE(nda::sum(nda::abs(nda::array<ComplexType, 1>(diis.newest_trial().F - F))) == 0.0);
+
+    // Refill with independent residuals beyond the buffer size: no abort, depth grows to max_subsp
+    for (long k = n_collinear; k < n_collinear + long(max_subsp) + 2; ++k) {
+      push(self, layout1, diis, k, 1.0e2, F, S);
+      REQUIRE(diis.size() == std::min<size_t>(k - n_collinear + 2, max_subsp));
+      Fx = F; Sx = S;
+      REQUIRE(diis.mix(layout1, Fx, Sx, prev_vec));
+    }
+  }
+
+  // (b) Residuals of cond < kappa: bit-identical steps with and without the restart option
+  {
+    iter_scf::diis_mixer with({m, 4, 1, 2, 2, kappa}), without({m, 4, 1, 2, 2});
+    nda::array<ComplexType, 1> F, S;
+    for (long k = 0; k < 7; ++k) {
+      push(self, layout1, with, k, 1.0e2, F, S);
+      push(self, layout1, without, k, 1.0e2, F, S);
+      auto Fa = F, Sa = S, Fb = F, Sb = S;
+      const bool xa = with.mix(layout1, Fa, Sa, prev_vec), xb = without.mix(layout1, Fb, Sb, prev_vec);
+      REQUIRE(xa == xb);
+      REQUIRE(with.size() == without.size());
+      REQUIRE(nda::sum(nda::abs(nda::array<ComplexType, 1>(Fa - Fb))) == 0.0);
+      REQUIRE(nda::sum(nda::abs(nda::array<ComplexType, 1>(Sa - Sb))) == 0.0);
+      if (k >= 2) REQUIRE(xa);
+    }
+  }
+
+  auto prev_slices = [&](iter_scf::hist_vec_layout const& layout) {
+    iter_scf::hist_vec v;
+    layout.store_slice(v, F0, S0);
+    return v;
+  };
+
+  // (c) Every rank takes the same decision (history size and step), on the node layouts
+  for_each_synthetic_layout("diis_mixer_restart", [&](auto& ctx, std::string const& tag) {
+    INFO(tag);
+    const iter_scf::hist_vec_layout layout(utils::make_part_map(ctx), nF, nS);
+    iter_scf::diis_mixer diis({m, 5, 0, 2, 2, kappa});
+    nda::array<ComplexType, 1> F, S;
+    for (long k = 0; k < 3; ++k) push(ctx.comm, layout, diis, k, 1e-4, F, S);
+    auto Fx = F, Sx = S;
+    const bool extrapolated = diis.mix(layout, Fx, Sx, prev_slices(layout));
+    REQUIRE(not extrapolated);
+    const long n = diis.size();
+    REQUIRE(ctx.comm.all_reduce_value(n, mpi3::min<>{}) == 1);
+    REQUIRE(ctx.comm.all_reduce_value(n, mpi3::max<>{}) == 1);
+    // This rank's slice of the step is the damping of its slice of the trial
+    auto Fs = layout.F_view_slice(Fx), Ss = layout.S_view_slice(Sx);
+    auto Ft = layout.F_view_slice(F), St = layout.S_view_slice(S);
+    auto F0s = layout.F_view_slice(F0), S0s = layout.S_view_slice(S0);
+    double e = 0.0;
+    for (long i = 0; i < Fs.size(); ++i) e = std::max(e, std::abs(Fs(i) - (m * Ft(i) + (1.0 - m) * F0s(i))));
+    for (long i = 0; i < Ss.size(); ++i) e = std::max(e, std::abs(Ss(i) - (m * St(i) + (1.0 - m) * S0s(i))));
+    REQUIRE(ctx.comm.all_reduce_value(e, mpi3::max<>{}) == 0.0);
+  });
+}
+
 /**
  * The DIIS restart edge stages the previous accepted (F, Sigma) from the
  * checkpoint. Each rank reads only the flat element range it owns, which is not
