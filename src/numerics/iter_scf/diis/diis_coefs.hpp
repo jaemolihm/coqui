@@ -49,13 +49,15 @@ namespace iter_scf {
  *
  * @param m_B       residual-overlap matrix (n x n).
  * @param log_level verbosity level of the condition-number message.
+ * @param cond_out  if not null, receives cond(Bt) = max|eig| / min|eig| of the Jacobi-scaled B
+ *                  (inf for a singular Bt, NaN for Bt = 0), set also when nullopt is returned.
  * @return          real extrapolation coefficients (length n), summing to 1; nullopt if
  *                  |sum_i x_i| * max_i B_ii < 1e-14 (x = B^+ 1, unnormalized), or the sum is
  *                  not finite. The product is scale-free; it is 0 when no eigenvalue of the
  *                  scaled B survives the pseudoinverse cut (B = 0 for vanishing residuals).
  */
 inline std::optional<nda::array<double, 1>> compute_diis_coefs_c1(const nda::matrix<ComplexType>& m_B,
-                                                                  int log_level = 2) {
+                                                                  int log_level = 2, double* cond_out = nullptr) {
   auto B = nda::make_regular(nda::real(m_B)); // only real part is needed due to constraint to real coefs
   const long n = B.shape()[0];
 
@@ -88,8 +90,10 @@ inline std::optional<nda::array<double, 1>> compute_diis_coefs_c1(const nda::mat
 
   const double eig_thresh = 1E-14;
 
+  const double cond = nda::max_element(eig_abs) / eig_min_abs;
+  if (cond_out) *cond_out = cond;
   if (eig_min_abs > 0.0)
-    app_log(log_level, "DIIS: Condition number of Jacobi-scaled B: {}", nda::max_element(eig_abs) / eig_min_abs);
+    app_log(log_level, "DIIS: Condition number of Jacobi-scaled B: {}", cond);
   else
     app_log(log_level, "DIIS: Jacobi-scaled B is singular");
 

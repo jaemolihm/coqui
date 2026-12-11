@@ -159,7 +159,9 @@ void damp_slices(hist_vec_layout const& layout, double mixing, AF&& F_skij, AS&&
  * blocks, each rank forming its slice of the dot products and one all_reduce
  * completing them, so that every rank holds the same B and the same coefficients.
  * Extrapolation needs more than `warmup` steps and at least `min_subsp` stored entries;
- * otherwise, or when the coefficients do not exist, the step damps.
+ * otherwise, or when the coefficients do not exist, the step damps. With restart_cond > 0 a
+ * step with more than min_subsp entries (so one extrapolating step runs between restarts) whose B is nearly
+ * collinear and whose residual stalled also damps, and restarts the history (restart_history).
  */
 class diis_mixer {
 public:
@@ -169,6 +171,14 @@ public:
     size_t warmup;       ///< steps that only damp
     size_t min_subsp;    ///< entries needed to extrapolate
     int log_level;
+    // The restart fields default to 0 = off, which the LR relies on (aggregate init in lr_driver.cpp);
+    // the Dyson and qp SCF defaults come from diis_t (init_mixing_state).
+    /// Restart threshold kappa_max: a step with more than min_subsp entries (so one extrapolating step runs between
+    /// restarts) whose cond(Jacobi-scaled B) exceeds it drops all but the newest entry and damps. <= 0: no restart.
+    double restart_cond = 0.0;
+    /// Stall ratio of the restart: with > 0, the restart also needs |r_newest| >= restart_stall |r_prev|,
+    /// |r| = sqrt(B_ii) of the two newest entries (the residual has stopped decreasing). <= 0: cond alone.
+    double restart_stall = 0.0;
   };
 
   /// A max_subsp below min_subsp can never extrapolate: the engine then only damps.
@@ -258,8 +268,27 @@ public:
 
     // Coefficients c = B^+ 1 / sum(B^+ 1), or none when B is singular
     diis_timers::mix_coefs.start();
-    auto C = compute_diis_coefs_c1(_B, L); // identical on every rank (B replicated)
+    double cond = 0.0;  // cond(Jacobi-scaled B)
+    auto C = compute_diis_coefs_c1(_B, L, &cond); // identical on every rank (B replicated)
     diis_timers::mix_coefs.stop();
+    // Restart when the stored residuals are nearly collinear (cond > restart_cond) and the residual has stopped
+    // decreasing (|r_newest| >= restart_stall |r_prev|, B in push order). More than min_subsp entries are needed, so
+    // one extrapolating step runs between restarts and a slow linear mode is not locked into damping.
+    // cond = inf (exactly singular B) restarts only if the residual also stalled: with restart_stall > 0 an
+    // exactly-zero newest residual has ratio 0 and takes the extrapolation path. cond = NaN (B = 0) does not restart
+    // (the comparison is false) and takes the singular-damp path below. cond and the ratio are functions of the
+    // replicated B, so every rank restarts.
+    double residual_ratio = std::nan("");  // |r_newest| / |r_prev|
+    bool restart = false;                  // true when the history is collinear, stalled, and has more than min_subsp entries
+    if (_cfg.restart_cond > 0.0 and _n > _cfg.min_subsp and cond > _cfg.restart_cond) {
+      residual_ratio = std::sqrt(std::real(_B(_n - 1, _n - 1)) / std::real(_B(_n - 2, _n - 2)));
+      restart = _cfg.restart_stall <= 0.0 or residual_ratio >= _cfg.restart_stall;
+    }
+    if (restart) {
+      restart_history(cond, residual_ratio);
+      damp();
+      return false;
+    }
     if (not C) { // Singular B: damp instead of extrapolating
       app_log(1, "[WARNING] DIIS: the residual-overlap matrix is singular (the residuals vanish "
                  "or are linearly dependent to machine precision); skipping the extrapolation "
@@ -304,6 +333,33 @@ private:
   /// Position in _entries of the i-th oldest live entry.
   size_t entry_index(size_t i) const { return (_head + i) % _entries.size(); }
 
+  /**
+   * @brief Keep only the newest entry. Called by mix() when the history has more than min_subsp entries,
+   * cond(Jacobi-scaled B) > restart_cond, and the residual has stalled (|r_newest| / |r_prev| =
+   * residual_ratio >= restart_stall): with nearly collinear residuals the coefficients
+   * c = B^+ 1 / sum(B^+ 1) are large and of alternating sign (sum|c_i| >> 1), so the extrapolation amplifies
+   * the components of the trials that the residuals barely resolve; a residual that still decreases is left to
+   * the extrapolation. The step that restarts damps (mix() calls damp()); with mixing = 1 that step returns the
+   * trial unmixed.
+   */
+  void restart_history(double cond, double residual_ratio) {
+    const size_t n_dropped = _n - 1;
+    const std::string stall_str = _cfg.restart_stall > 0.0
+        ? fmt::format(", |r_k|/|r_k-1| = {:.3e} >= {:.3e}", residual_ratio, _cfg.restart_stall) : "";
+    app_log(1, "DIIS: restart: cond(Jacobi-scaled B) = {:.3e} > {:.3e}{}; dropped {} of {} entries "
+               "(kept the newest) and damping (mixing = {})",
+            cond, _cfg.restart_cond, stall_str, n_dropped, _n, _cfg.mixing);
+    // 1. B <- the 1x1 matrix <r_n|r_n> of the newest residual
+    const ComplexType B_newest = _B(_n - 1, _n - 1);
+    _B = nda::matrix<ComplexType>(1, 1);
+    _B(0, 0) = B_newest;
+    // 2. The newest entry moves to slot 0 and head = 0, so that push() may grow the buffer again
+    std::swap(_entries[0], _entries[entry_index(_n - 1)]);
+    _head = 0;
+    // 3. One live entry
+    _n = 1;
+  }
+
   /// Forget the oldest entry and the first row and column of B.
   void evict_oldest() {
     const size_t n = _B.shape()[0];
@@ -336,6 +392,10 @@ private:
     // Sum the slices over all ranks, so every rank holds the same B
     diis_timers::mix_B_comm.start();
     comm.all_reduce_in_place_n(col.data(), static_cast<long>(n), std::plus<>{});
+    // Take rank 0's column, so B is bitwise the same on every rank by construction and so is the
+    // restart decision of mix(), which changes _n and with it the next all_reduce (as far as
+    // eigenelements is bitwise identical across ranks, i.e. the same node type)
+    comm.broadcast_n(col.data(), static_cast<long>(n), 0);
     diis_timers::mix_B_comm.stop();
 
     // Bnew = [[B, col], [col^H, col(n-1)]]
