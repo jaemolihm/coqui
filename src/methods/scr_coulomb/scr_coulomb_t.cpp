@@ -218,28 +218,25 @@ namespace solvers {
       long iq = q_origin + iq_loc;
       Z_PQ = thc.Z(iq, P_rng, Q_rng, qpool_id, pgrid[1], q_intra_comm);
 
-      // W(w) = [ I - Z * Pi(w)]^{-1} * Z - Z
+      // W(w) = [I - Z*Pi(w)]^{-1} Z - Z = Z [I - Pi(w)*Z]^{-1} - Z, evaluated with one LU solve
       for (size_t n = 0; n < nw_loc; ++n) {
         Pi_PQ = Pi_wqPQ(n, iq_loc, nda::ellipsis{});
 
-        // A = Z * Pi(w)
-        math::nda::slate_ops::multiply(dZ_PQ, dPi_PQ, dA_PQ);
-        // A = I - Z * Pi(w)
+        // 1. A = Pi(w) * Z
+        math::nda::slate_ops::multiply(dPi_PQ, dZ_PQ, dA_PQ);
+        // 2. A = I - Pi(w) * Z
         for (auto idx: diag_idx) {
           A_PQ(idx.first, idx.second) -= ComplexType(1.0);
         }
         A_PQ *= -1.0;
 
-        // A = [I - Z*Pi(w)]^{-1}
-        math::nda::slate_ops::inverse(dA_PQ);
+        // 3. X = Z [I - Pi*Z]^{-1} (Pi storage is free after step 1)
+        Pi_PQ = Z_PQ;
+        long info = math::nda::slate_ops::lu_solve_right(dA_PQ, dPi_PQ);
+        utils::check(info == 0, "dyson_W_in_place: lu_solve_right info: {}.", info);
 
-        // A = [I - Z*Pi(w)]^{-1} - I
-        for (auto idx: diag_idx) {
-          A_PQ(idx.first, idx.second) -= ComplexType(1.0);
-        }
-
-        // W = ([I - Z*Pi(w)]^{-1} - I) * Z
-        math::nda::slate_ops::multiply(dA_PQ, dZ_PQ, dPi_PQ);
+        // 4. W = X - Z
+        Pi_PQ -= Z_PQ;
         Pi_wqPQ(n, iq_loc, nda::ellipsis{}) = Pi_PQ;
       }
     }

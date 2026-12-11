@@ -330,6 +330,59 @@ long least_squares_solve(DistributedMatrix auto&& A, DistributedMatrix auto&& B)
   return info;
 }
 
+/**
+ * Right solve B <- B * A^{-1} for C-ordered distributed square matrices A and B on the same
+ * communicator, through an LU factorization with partial pivoting of A. A is overwritten (by the
+ * LU factors of A^T, see below). Returns the LAPACK/SLATE info (0 on success).
+ *
+ * Used by scr_coulomb_t::dyson_W_in_place for W = Z [I - Pi Z]^{-1} - Z. lu_solve needs a
+ * Fortran-ordered (or Hermitian) A; here A = I - Pi Z is C-ordered and general. C-ordered local
+ * blocks are the Fortran blocks of A^T and B^T, so this is the left solve A^T X = B^T on the same
+ * tiles, with no copy.
+ */
+long lu_solve_right(DistributedMatrix auto&& A, DistributedMatrix auto&& B)
+{
+  using dA_t = typename std::decay_t<decltype(A)>;
+  using dB_t = typename std::decay_t<decltype(B)>;
+  static_assert(dA_t::is_stride_order_C() and dB_t::is_stride_order_C(), "lu_solve_right: C-ordered matrices required.");
+  static_assert(std::is_same_v<typename dA_t::value_type, typename dB_t::value_type>, "Value mismatch");
+  utils::check(A.global_shape()[0] == A.global_shape()[1], "Shape mismatch in lu_solve_right.");
+  utils::check(*(A.communicator()) == *(B.communicator()), "Communicator mismatch");
+  long info = 0;
+
+  if (A.communicator()->size() == 1) {
+    // Serial LAPACK on the transposed (Fortran-ordered) local views
+    auto Al_t = ::nda::transpose(A.local());
+    auto Bl_t = ::nda::transpose(B.local());
+    ::nda::basic_array<int, 1, ::nda::C_layout, 'A',
+                       ::nda::heap<::nda::mem::get_addr_space<typename dA_t::Array_t>>> ipiv(Al_t.extent(0));
+    info = ::nda::lapack::getrf(Al_t, ipiv);
+    if (info != 0) return info;
+    return ::nda::lapack::getrs(Al_t, Bl_t, ipiv);
+  }
+
+#if defined(ENABLE_SLATE)
+  // Distributed SLATE LU on the transposed matrices
+  auto As = detail::to_slate_view<true>(A);
+  auto Bs = detail::to_slate_view<true>(B);
+  if constexpr (::nda::mem::on_host<typename dA_t::Array_t>) {
+    info = slate::lu_solve(As, Bs
+#if defined(USE_SLATE_HOSTBATCH)
+      ,{ { slate::Option::Target, slate::Target::HostBatch} }
+#endif
+      );
+  } else {
+    info = slate::lu_solve(As, Bs, {
+      // Set execution target to GPU Devices
+      { slate::Option::Target, slate::Target::Devices },
+      { slate::Option::Lookahead, 1 }});
+  }
+#else
+  utils::check(false, "lu_solve_right: requires SLATE, compile with ENABLE_SLATE.");
+#endif
+  return info;
+}
+
 void inverse(DistributedMatrix auto&& A)
 {
   using dA_t = typename std::decay_t<decltype(A)>;

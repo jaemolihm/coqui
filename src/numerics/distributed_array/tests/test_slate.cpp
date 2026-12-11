@@ -23,6 +23,9 @@
 
 #include "catch2/catch.hpp"
 
+#include <algorithm>
+#include <random>
+
 #include "mpi3/environment.hpp"
 #include "mpi3/communicator.hpp"
 #include "mpi3/shared_communicator.hpp"
@@ -934,5 +937,114 @@ TEST_CASE("test_solve","[math]")
 }
 */
 
+
+// Distributed fill of Z (Hermitian PSD) and Pi (general complex, small norm so that I - Z*Pi is
+// well conditioned) from one global seed, so every rank sees the same global matrices.
+static void dyson_random_inputs(long N, nda::matrix<ComplexType>& Z, nda::matrix<ComplexType>& Pi)
+{
+  std::mt19937 gen(12345);
+  std::normal_distribution<double> dist(0.0, 1.0);
+  nda::matrix<ComplexType> G(N, N);
+  for (long i = 0; i < N; ++i)
+    for (long j = 0; j < N; ++j) {
+      G(i, j) = ComplexType(dist(gen), dist(gen));
+      Pi(i, j) = ComplexType(dist(gen), dist(gen)) * (0.05 / std::sqrt(double(N)));
+    }
+  nda::matrix<ComplexType> Gh(N, N);
+  for (long i = 0; i < N; ++i)
+    for (long j = 0; j < N; ++j) Gh(i, j) = std::conj(G(j, i));
+  Z = G * Gh;
+  Z *= 1.0 / double(N);
+}
+
+// Subtracts the identity from a distributed square matrix using global indices.
+static void dyson_subtract_identity(auto& dA)
+{
+  auto Aloc = dA.local();
+  for (auto [i, in] : itertools::enumerate(dA.local_range(0)))
+    for (auto [j, jn] : itertools::enumerate(dA.local_range(1)))
+      if (in == jn) Aloc(i, j) -= ComplexType(1.0);
+}
+
+// W = Z [I - Pi*Z]^{-1} - Z through multiply + lu_solve_right, as in dyson_W_in_place.
+// dPi, dZ are inputs; dA is scratch; W lands in dX.
+static void dyson_W_via_lu_solve(auto& dZ, auto& dPi, auto& dA, auto& dX)
+{
+  math::nda::slate_ops::multiply(dPi, dZ, dA);
+  dyson_subtract_identity(dA);
+  dA.local() *= -1.0;
+  dX.local() = dZ.local();
+  long info = math::nda::slate_ops::lu_solve_right(dA, dX);
+  REQUIRE(info == 0);
+  dX.local() -= dZ.local();
+}
+
+// Grids and block sizes the Dyson solve runs on: band axis over all ranks, over a single rank
+// column, and the near-square grid. SLATE needs square blocks no larger than N/np on each axis.
+static std::vector<std::array<long, 3>> dyson_grids(long world_size, long N, long bsize_max)
+{
+  std::vector<std::array<long, 3>> grids;
+  auto add = [&](long np_i, long np_j) {
+    if (np_i * np_j != world_size or N < np_i or N < np_j) return;
+    long bsize = std::min({bsize_max, N / np_i, N / np_j});
+    if (bsize >= 1) grids.push_back({np_i, np_j, bsize});
+  };
+  add(world_size, 1);
+  add(1, world_size);
+  long nx = utils::find_proc_grid_min_diff(world_size, N, N);
+  add(nx, world_size / nx);
+  return grids;
+}
+
+// Distributed LU solve (slate_ops::lu_solve_right): W = Z [I - Pi*Z]^{-1} - Z against
+// W_ref = [I - Z*Pi]^{-1} Z - Z (dense nda::inverse on every rank), relative Frobenius error below
+// 1e-12, at sizes not divisible by the tile size or the rank count. Run on grids over the world
+// communicator (SLATE branch) and on a one-rank communicator per rank (serial LAPACK branch:
+// dyson_W_in_place's wq_intra_comm when the (P, Q) grid is 1x1).
+TEST_CASE("distributed_dyson_lu_solve", "[math]")
+{
+  auto world = boost::mpi3::environment::get_world_instance();
+  auto self = world.split(world.rank());
+
+  for (long N : {40l, 41l, 97l, 257l}) {
+    nda::matrix<ComplexType> Z(N, N), Pi(N, N);
+    dyson_random_inputs(N, Z, Pi);
+    nda::matrix<ComplexType> A(-(Z * Pi));
+    for (long i = 0; i < N; ++i) A(i, i) += 1.0;
+    nda::matrix<ComplexType> W_ref(nda::inverse(A) * Z - Z);
+    double W_ref_norm = nda::frobenius_norm(W_ref);
+
+    // Relative error of the LU-solve W on the given communicator and grid
+    auto check_grid = [&](auto& comm, long np_i, long np_j, long bsize, const char* label) {
+      using Array_2D_t = nda::array<ComplexType, 2>;
+      auto make = [&]() {
+        return make_distributed_array<Array_2D_t>(comm, shape_t<2>{np_i, np_j}, shape_t<2>{N, N},
+                                                  shape_t<2>{bsize, bsize}, true);
+      };
+      auto dZ = make(), dPi = make(), dA = make(), dX = make();
+      dZ.local() = Z(dZ.local_range(0), dZ.local_range(1));
+      dPi.local() = Pi(dPi.local_range(0), dPi.local_range(1));
+
+      dyson_W_via_lu_solve(dZ, dPi, dA, dX);
+
+      double err = 0.0;
+      auto Xloc = dX.local();
+      for (auto [i, in] : itertools::enumerate(dX.local_range(0)))
+        for (auto [j, jn] : itertools::enumerate(dX.local_range(1)))
+          err += std::norm(Xloc(i, j) - W_ref(in, jn));
+      err = std::sqrt(comm.all_reduce_value(err, std::plus<>{})) / W_ref_norm;
+      app_log(2, "  dyson lu_solve ({}): N = {}, pgrid = ({}, {}), bsize = {}, rel err = {:.3e}",
+              label, N, np_i, np_j, bsize, err);
+      INFO(label << ": N = " << N << ", pgrid = (" << np_i << ", " << np_j << "), bsize = " << bsize);
+      CHECK(err < 1e-12);
+    };
+
+    // Grids over the world communicator
+    for (auto [np_i, np_j, bsize] : dyson_grids(world.size(), N, 64))
+      check_grid(world, np_i, np_j, bsize, "world");
+    // One 1x1 grid per rank (serial getrf/getrs branch)
+    check_grid(self, 1, 1, std::min(64l, N), "self");
+  }
+}
 
 } // bdft_tests
