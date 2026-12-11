@@ -44,7 +44,8 @@ namespace iter_scf {
    * definition ("commutator" or "vector_diff"), and the restart threshold restart_cond: a step
    * whose cond(Jacobi-scaled residual overlap matrix) exceeds it keeps only the newest entry and
    * damps (<= 0: never), provided the residual has stopped decreasing, |r_newest| >= restart_stall |r_prev|
-   * (restart_stall <= 0: cond alone). The history lives in iter_scf::mixing_state.
+   * (restart_stall <= 0: cond alone); a restart needs at least 3 entries, so a slow
+   * linear mode is not locked into damping. The history lives in iter_scf::mixing_state.
    */
   struct diis_t {
     static constexpr iter_alg_e iter_alg = DIIS;

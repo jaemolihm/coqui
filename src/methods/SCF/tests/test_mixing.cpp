@@ -860,11 +860,13 @@ TEST_CASE("diis_mixer_restart_on_collinear_residuals", "[methods_scf]") {
     }
   }
 
-  // (a') An exactly singular Jacobi-scaled B (r_0 = u, r_1 = 0 exactly: B~ = diag(1, 0), cond = inf) restarts:
-  // not extrapolated, one entry (the newest trial, with its zero residual), damped. The history equals that of a
-  // reference mixer fed only (trial 1, r_1 = 0): after one more push both give the same step bit for bit.
+  // (a') An exactly singular Jacobi-scaled B (r_0 = u, r_1 = r_2 = 0 exactly: B~ = diag(1, 0, 0), cond = inf) restarts
+  // when the stall gate is off (restart_stall = 0, the config default used here): not extrapolated, one entry (the
+  // newest trial, with its zero residual), damped. The history equals that of a reference mixer fed only
+  // (trial 2, r_2 = 0): after one more push both give the same step bit for bit. (With the default stall 0.9 the
+  // exactly-zero newest residual has ratio 0 and does not restart.)
   {
-    nda::matrix<ComplexType> Bsing(2, 2);
+    nda::matrix<ComplexType> Bsing(3, 3);
     Bsing() = 0;
     Bsing(0, 0) = 1.0;
     double cond = 0.0;
@@ -877,34 +879,34 @@ TEST_CASE("diis_mixer_restart_on_collinear_residuals", "[methods_scf]") {
       trial(k, Fk, Sk);
       nda::array<ComplexType, 1> RF(nF), RS(nS);
       residual(0, 0.0, RF, RS);  // r_0 = u
-      if (k == 1) { RF() = 0; RS() = 0; }  // r_1 = 0
+      if (k >= 1) { RF() = 0; RS() = 0; }  // r_1 = r_2 = 0
       iter_scf::hist_vec res_vec;
       layout1.store_slice(res_vec, RF, RS);
       d.push(self, layout1, Fk, Sk, res_vec);
     };
-    push_zero_residual(diis, 0, F, S);
-    push_zero_residual(diis, 1, F, S);
+    for (long k = 0; k < 3; ++k) push_zero_residual(diis, k, F, S);
     auto Fx = F, Sx = S;
     REQUIRE(not diis.mix(layout1, Fx, Sx, prev_vec));
     REQUIRE(diis.size() == 1);
     REQUIRE(is_damped(Fx, Sx, F, S));
     REQUIRE(nda::sum(nda::abs(nda::array<ComplexType, 1>(diis.newest_trial().F - F))) == 0.0);
-    push_zero_residual(ref, 1, Fr, Sr);
+    push_zero_residual(ref, 2, Fr, Sr);
     REQUIRE(nda::sum(nda::abs(nda::array<ComplexType, 1>(ref.newest_trial().F - diis.newest_trial().F))) == 0.0);
-    push(self, layout1, diis, 2, 1.0e2, F, S);
-    push(self, layout1, ref, 2, 1.0e2, Fr, Sr);
+    push(self, layout1, diis, 3, 1.0e2, F, S);
+    push(self, layout1, ref, 3, 1.0e2, Fr, Sr);
     auto Fy = F, Sy = S, Fry = Fr, Sry = Sr;
     REQUIRE(diis.mix(layout1, Fy, Sy, prev_vec) == ref.mix(layout1, Fry, Sry, prev_vec));
     REQUIRE(nda::sum(nda::abs(nda::array<ComplexType, 1>(Fy - Fry))) == 0.0);
     REQUIRE(nda::sum(nda::abs(nda::array<ComplexType, 1>(Sy - Sry))) == 0.0);
   }
 
-  // (d), (e) Stall gate (config::restart_stall = 0.9) on a collinear history (cond > kappa): residuals
-  // 0.5^k (u + eps w_k) still decrease by |r_k| = 0.5 |r_{k-1}| < 0.9 |r_{k-1}|, so there is no restart and the
-  // steps equal those of the restart-free mixer bit for bit; residuals (u + eps w_k) with |r_k| ~ |r_{k-1}|
-  // stall, so the restart fires (one entry, damped step).
-  for (double decay : {0.5, 1.0}) {
-    INFO("residual decay per step = " << decay);
+  // (d), (e) Stall gate (config::restart_stall = 0.9) on a collinear history (cond > kappa) of 3 entries; only the
+  // newest pair decides. (d) residual scales (1, 1, 0.5): |r_2| = 0.5 |r_1| < 0.9 |r_1|, so there is no restart and the
+  // step equals that of the restart-free mixer bit for bit. (e) scales (0.5, 0.5, 1): |r_2| = |r_1|, stalled, so the
+  // restart fires (one entry, damped step).
+  for (auto scales : {std::array<double, 3>{1.0, 1.0, 0.5}, std::array<double, 3>{0.5, 0.5, 1.0}}) {
+    const bool decreasing = scales[2] < scales[1];
+    INFO("newest residual " << (decreasing ? "decreases" : "stalls"));
     iter_scf::diis_mixer gated({m, 5, 0, 2, 2, kappa, 0.9}), control({m, 5, 0, 2, 2});
     nda::array<ComplexType, 1> F, S;
     for (auto* d : {&gated, &control}) {
@@ -912,8 +914,8 @@ TEST_CASE("diis_mixer_restart_on_collinear_residuals", "[methods_scf]") {
         trial(k, F, S);
         nda::array<ComplexType, 1> RF, RS;
         residual(k, 1e-4, RF, RS);
-        RF *= std::pow(decay, double(k));
-        RS *= std::pow(decay, double(k));
+        RF *= scales[k];
+        RS *= scales[k];
         iter_scf::hist_vec res_vec;
         layout1.store_slice(res_vec, RF, RS);
         d->push(self, layout1, F, S, res_vec);
@@ -922,7 +924,7 @@ TEST_CASE("diis_mixer_restart_on_collinear_residuals", "[methods_scf]") {
     auto Fa = F, Sa = S, Fb = F, Sb = S;
     const bool xa = gated.mix(layout1, Fa, Sa, prev_vec), xb = control.mix(layout1, Fb, Sb, prev_vec);
     REQUIRE(xb);  // the restart-free mixer extrapolates
-    if (decay < 1.0) {  // (d) no restart
+    if (decreasing) {  // (d) no restart
       REQUIRE(xa);
       REQUIRE(gated.size() == 3);
       REQUIRE(nda::sum(nda::abs(nda::array<ComplexType, 1>(Fa - Fb))) == 0.0);
@@ -932,6 +934,37 @@ TEST_CASE("diis_mixer_restart_on_collinear_residuals", "[methods_scf]") {
       REQUIRE(gated.size() == 1);
       REQUIRE(is_damped(Fa, Sa, F, S));
     }
+  }
+
+  // (d') One slow linear mode, residuals 0.95^k (u + eps w_k) (cond > kappa at every step, ratio 0.95 >= 0.9 stalled):
+  // a restart needs 3 entries, so the 2-entry step after a restart extrapolates and there are never two consecutive
+  // restarts: the entry counts at the restarts are 3, 3, 3, ... and the steps with 2 entries extrapolate.
+  {
+    iter_scf::diis_mixer gated({m, 5, 0, 2, 2, kappa, 0.9});
+    nda::array<ComplexType, 1> F, S;
+    int n_restarts = 0;
+    bool previous_restarted = false;
+    for (long k = 0; k < 9; ++k) {
+      trial(k, F, S);
+      nda::array<ComplexType, 1> RF, RS;
+      residual(k, 1e-4, RF, RS);
+      RF *= std::pow(0.95, double(k));
+      RS *= std::pow(0.95, double(k));
+      iter_scf::hist_vec res_vec;
+      layout1.store_slice(res_vec, RF, RS);
+      gated.push(self, layout1, F, S, res_vec);
+      if (gated.size() < 2) continue;  // the first push
+      const size_t n_before = gated.size();
+      auto Fx = F, Sx = S;
+      const bool extrapolated = gated.mix(layout1, Fx, Sx, prev_vec);
+      const bool restarted = gated.size() == 1;
+      INFO("step " << k << ", entries " << n_before);
+      REQUIRE(not (restarted and previous_restarted));
+      if (n_before == 2) REQUIRE(extrapolated);
+      if (restarted) { REQUIRE(n_before == 3); ++n_restarts; }
+      previous_restarted = restarted;
+    }
+    REQUIRE(n_restarts >= 2);
   }
 
   // (b) Residuals of cond < kappa: bit-identical steps with and without the restart option

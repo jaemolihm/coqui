@@ -155,8 +155,10 @@ def run_hf(params, h_int, h_int_exchange=None):
           - ``diis_restart_cond`` *(float, optional, default ``1e4``)* — restart threshold
             of the DIIS history: a step whose condition number of the Jacobi-scaled residual
             overlap matrix exceeds it keeps only the newest (trial, residual) entry and damps
-            with ``mixing`` (if the residual has also stalled, see ``diis_restart_stall``); must be ``> 1`` or ``<= 0`` (off), since a value in ``(0, 1]`` would restart
-            at every step (ignored for ``"damping"``).
+            with ``mixing`` (if the residual has also stalled, see ``diis_restart_stall``).
+            A restart needs at least 3 entries, so a slow linear mode is not locked into
+            damping. Must be ``> 1`` or ``<= 0`` (off), since a value in ``(0, 1]`` would
+            restart at every step (ignored for ``"damping"``).
           - ``diis_restart_stall`` *(float, optional, default ``0.9``)* — a restart needs the
             history to be collinear (``diis_restart_cond``) and the residual to have stopped
             decreasing, ``|r_k| >= ratio * |r_{k-1}|``; ``<= 0`` restarts on ``diis_restart_cond``
