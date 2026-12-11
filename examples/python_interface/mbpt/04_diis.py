@@ -36,7 +36,8 @@ gw_params = {
         "max_subsp_size": 6, # maximum size of the DIIS subspace
         "diis_warmup": 3,    # number of initial iterations before DIIS is turned on
         "mixing": 0.7,       # mixing parameter before DIIS is turned on
-        "diis_restart_cond": 1e4, # keep only the newest entry and damp when cond(Jacobi-scaled B) exceeds it; <= 0: off
+        "diis_restart_cond": 1e4, # restart (keep only the newest entry, damp) when the history is collinear: cond(Jacobi-scaled B) > this; <= 0: off
+        "diis_restart_stall": 0.9, # ... and the residual stopped decreasing: |r_k| >= this * |r_{k-1}|; <= 0: restart on cond alone
     }
 }
 coqui.run_gw(params=gw_params, h_int = svo_thc)

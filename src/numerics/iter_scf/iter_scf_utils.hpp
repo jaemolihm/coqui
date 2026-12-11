@@ -39,7 +39,10 @@ namespace iter_scf {
    *  - max_subsp_size: "5" Maximal dimension of the extrapolation subspace
    *  - diis_warmup: "3" Number of damping iterations before the DIIS extrapolation.
    *  - diis_restart_cond: "1e4" A DIIS step whose condition number of the Jacobi-scaled residual
-   *    overlap matrix exceeds it keeps only the newest entry and damps. {> 1 or <= 0 (off)}
+   *    overlap matrix exceeds it keeps only the newest entry and damps, but only if the residual has stalled
+   *    (see diis_restart_stall). {> 1 or <= 0 (off)}
+   *  - diis_restart_stall: "0.9" A restart needs the history to be collinear (diis_restart_cond) and the residual to
+   *    have stopped decreasing, |r_k| >= ratio |r_{k-1}|. {<= 0: restart on diis_restart_cond alone}
    *  - diis_start: deprecated alias of diis_warmup.
    *  - residual_type: "commutator" ("vector_diff" for eigenvalue-only scGW). {choices: "commutator", "vector_diff"}
    * The DIIS history, max_subsp_size trial vectors (F, Sigma) plus max_subsp_size residuals, is
@@ -76,6 +79,7 @@ namespace iter_scf {
             utils::check(restart_cond <= 0 or restart_cond > 1,
                          "iter_alg: diis_restart_cond = {} is in (0, 1], so DIIS would restart at every step "
                          "(cond >= 1 always); use a value > 1, or <= 0 to turn the restart off.", restart_cond);
+            auto restart_stall = io::get_value_with_default<double>(pt, "diis_restart_stall", default_diis_restart_stall);
             auto diis_start = io::get_value_with_default<size_t>(pt,"diis_start",-1);
             if (diis_start != -1) {
               app_log(1, "[WARNING] 'diis_start' is deprecated. Please use 'diis_warmup' instead \n"
@@ -89,7 +93,7 @@ namespace iter_scf {
               warmup_iter = diis_start;
             }
 
-            return iter_scf_t(diis_t(mixing, max_subsp_size, warmup_iter, residual_type, restart_cond));
+            return iter_scf_t(diis_t(mixing, max_subsp_size, warmup_iter, residual_type, restart_cond, restart_stall));
 
           } else {
             utils::check(false, "Unrecognized algorithm type for iterative solver. ");

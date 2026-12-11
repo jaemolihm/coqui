@@ -751,7 +751,8 @@ TEST_CASE("diis_mixer_fallback_to_damping", "[methods_scf]") {
 // diis_mixer restart (config::restart_cond): residuals r_k = u + eps w_k of cond(Jacobi-scaled B)
 // far above restart_cond make mix() keep only the newest entry and damp against prev_vec, and the
 // history then grows again (also from a not yet full buffer and from a wrapped, evicted one); residuals
-// of cond below restart_cond give results bit-identical to restart_cond = 0; every rank decides alike.
+// of cond below restart_cond give results bit-identical to restart_cond = 0; with restart_stall > 0 a collinear
+// history whose residual still decreases is not restarted; every rank decides alike.
 TEST_CASE("diis_mixer_restart_on_collinear_residuals", "[methods_scf]") {
   constexpr long nF = 12, nS = 14;
   const double m = 0.3, kappa = 1e4;
@@ -896,6 +897,41 @@ TEST_CASE("diis_mixer_restart_on_collinear_residuals", "[methods_scf]") {
     REQUIRE(diis.mix(layout1, Fy, Sy, prev_vec) == ref.mix(layout1, Fry, Sry, prev_vec));
     REQUIRE(nda::sum(nda::abs(nda::array<ComplexType, 1>(Fy - Fry))) == 0.0);
     REQUIRE(nda::sum(nda::abs(nda::array<ComplexType, 1>(Sy - Sry))) == 0.0);
+  }
+
+  // (d), (e) Stall gate (config::restart_stall = 0.9) on a collinear history (cond > kappa): residuals
+  // 0.5^k (u + eps w_k) still decrease by |r_k| = 0.5 |r_{k-1}| < 0.9 |r_{k-1}|, so there is no restart and the
+  // steps equal those of the restart-free mixer bit for bit; residuals (u + eps w_k) with |r_k| ~ |r_{k-1}|
+  // stall, so the restart fires (one entry, damped step).
+  for (double decay : {0.5, 1.0}) {
+    INFO("residual decay per step = " << decay);
+    iter_scf::diis_mixer gated({m, 5, 0, 2, 2, kappa, 0.9}), control({m, 5, 0, 2, 2});
+    nda::array<ComplexType, 1> F, S;
+    for (auto* d : {&gated, &control}) {
+      for (long k = 0; k < 3; ++k) {
+        trial(k, F, S);
+        nda::array<ComplexType, 1> RF, RS;
+        residual(k, 1e-4, RF, RS);
+        RF *= std::pow(decay, double(k));
+        RS *= std::pow(decay, double(k));
+        iter_scf::hist_vec res_vec;
+        layout1.store_slice(res_vec, RF, RS);
+        d->push(self, layout1, F, S, res_vec);
+      }
+    }
+    auto Fa = F, Sa = S, Fb = F, Sb = S;
+    const bool xa = gated.mix(layout1, Fa, Sa, prev_vec), xb = control.mix(layout1, Fb, Sb, prev_vec);
+    REQUIRE(xb);  // the restart-free mixer extrapolates
+    if (decay < 1.0) {  // (d) no restart
+      REQUIRE(xa);
+      REQUIRE(gated.size() == 3);
+      REQUIRE(nda::sum(nda::abs(nda::array<ComplexType, 1>(Fa - Fb))) == 0.0);
+      REQUIRE(nda::sum(nda::abs(nda::array<ComplexType, 1>(Sa - Sb))) == 0.0);
+    } else {  // (e) restart
+      REQUIRE(not xa);
+      REQUIRE(gated.size() == 1);
+      REQUIRE(is_damped(Fa, Sa, F, S));
+    }
   }
 
   // (b) Residuals of cond < kappa: bit-identical steps with and without the restart option

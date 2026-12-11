@@ -160,7 +160,7 @@ void damp_slices(hist_vec_layout const& layout, double mixing, AF&& F_skij, AS&&
  * completing them, so that every rank holds the same B and the same coefficients.
  * Extrapolation needs more than `warmup` steps and at least `min_subsp` stored entries;
  * otherwise, or when the coefficients do not exist, the step damps. With restart_cond > 0 a
- * step whose B is nearly collinear also damps, and restarts the history (restart_history).
+ * step whose B is nearly collinear and whose residual stalled also damps, and restarts the history (restart_history).
  */
 class diis_mixer {
 public:
@@ -173,6 +173,9 @@ public:
     /// Restart threshold kappa_max: a step whose cond(Jacobi-scaled B) exceeds it drops all but
     /// the newest entry and damps. <= 0: no restart.
     double restart_cond = 0.0;
+    /// Stall ratio of the restart: with > 0, the restart also needs |r_newest| >= restart_stall |r_prev|,
+    /// |r| = sqrt(B_ii) of the two newest entries (the residual has stopped decreasing). <= 0: cond alone.
+    double restart_stall = 0.0;
   };
 
   /// A max_subsp below min_subsp can never extrapolate: the engine then only damps.
@@ -265,11 +268,15 @@ public:
     double cond = 0.0;  // cond(Jacobi-scaled B)
     auto C = compute_diis_coefs_c1(_B, L, &cond); // identical on every rank (B replicated)
     diis_timers::mix_coefs.stop();
-    // The stored residuals are nearly collinear. cond = inf (exactly singular B) restarts, cond = NaN (B = 0) does
-    // not (the comparison is false) and takes the singular-damp path below. cond is a function of the replicated B,
-    // so every rank restarts.
-    if (_cfg.restart_cond > 0.0 and cond > _cfg.restart_cond) {
-      restart_history(cond);
+    // Restart when the stored residuals are nearly collinear (cond > restart_cond) and the residual has stopped
+    // decreasing (|r_newest| >= restart_stall |r_prev|, B in push order). cond = inf (exactly singular B) restarts,
+    // cond = NaN (B = 0) does not (the comparison is false) and takes the singular-damp path below. cond and the
+    // ratio are functions of the replicated B, so every rank restarts.
+    double residual_ratio = std::nan("");  // |r_newest| / |r_prev|
+    if (_n >= 2) residual_ratio = std::sqrt(std::real(_B(_n - 1, _n - 1)) / std::real(_B(_n - 2, _n - 2)));
+    const bool stalled = _cfg.restart_stall <= 0.0 or (_n >= 2 and residual_ratio >= _cfg.restart_stall);
+    if (_cfg.restart_cond > 0.0 and cond > _cfg.restart_cond and stalled) {
+      restart_history(cond, residual_ratio);
       damp();
       return false;
     }
@@ -318,17 +325,18 @@ private:
   size_t entry_index(size_t i) const { return (_head + i) % _entries.size(); }
 
   /**
-   * @brief Keep only the newest entry. Called by mix() when cond(Jacobi-scaled B) > restart_cond:
+   * @brief Keep only the newest entry. Called by mix() when cond(Jacobi-scaled B) > restart_cond and
+   * the residual has stalled (|r_newest| / |r_prev| = residual_ratio >= restart_stall):
    * with nearly collinear residuals the coefficients c = B^+ 1 / sum(B^+ 1) are large and of
    * alternating sign (sum|c_i| >> 1), so the extrapolation amplifies the components of the trials
-   * that the residuals barely resolve. The step that restarts damps (mix() calls damp()); with
+   * that the residuals barely resolve; a residual that still decreases is left to the extrapolation. The step that restarts damps (mix() calls damp()); with
    * mixing = 1 that step returns the trial unmixed.
    */
-  void restart_history(double cond) {
+  void restart_history(double cond, double residual_ratio) {
     const size_t n_dropped = _n - 1;
-    app_log(1, "DIIS: restart: cond(Jacobi-scaled B) = {:.3e} > {:.3e}; dropped {} of {} entries "
-               "(kept the newest) and damping (mixing = {})",
-            cond, _cfg.restart_cond, n_dropped, _n, _cfg.mixing);
+    app_log(1, "DIIS: restart: cond(Jacobi-scaled B) = {:.3e} > {:.3e}, |r_k|/|r_k-1| = {:.3e} >= {:.3e}; "
+               "dropped {} of {} entries (kept the newest) and damping (mixing = {})",
+            cond, _cfg.restart_cond, residual_ratio, _cfg.restart_stall, n_dropped, _n, _cfg.mixing);
     // 1. B <- the 1x1 matrix <r_n|r_n> of the newest residual
     const ComplexType B_newest = _B(_n - 1, _n - 1);
     _B = nda::matrix<ComplexType>(1, 1);
