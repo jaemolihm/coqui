@@ -22,8 +22,10 @@
 #ifndef COQUI_LR_HESSIAN_HPP
 #define COQUI_LR_HESSIAN_HPP
 
+#include <algorithm>
 #include <memory>
 #include <optional>
+#include <span>
 #include <vector>
 
 #include "nda/nda.hpp"
@@ -37,23 +39,46 @@
 namespace methods {
 
 /**
+ * The one-body sources of one perturbation mode: a static ΔH0 and/or a dynamic ΔH(iω), as zero-copy views of the
+ * caller's node-shared stacks (std::nullopt: absent). A mode may carry both. The caller builds one record per mode and
+ * hands the same record to the mode's original lr_solve_one (ΔH0 argument, lr_params::DeltaH_wskij) and to
+ * lr_hessian_t::evaluate, so the original and the improved solves use the same operands. Which of ΔH0 / ΔH is set must
+ * be the same on every rank: evaluate gates collective traces (trace_matsubara) on it.
+ */
+struct lr_mode_source {
+  opt_const_view_4D_t DeltaH0;  ///< static source (ns, nk, nb, nb)
+  opt_const_view_5D_t DeltaH;   ///< dynamic source ΔH(iω) (nw, ns, nk, nb, nb)
+};
+
+/// The number of mode records that carry a dynamic source ΔH(iω): the ΔH(iω) slices the caller's node-shared stack holds.
+inline long count_dynamic_modes(std::span<const lr_mode_source> modes) {
+  return std::count_if(modes.begin(), modes.end(), [](auto const& m) { return m.DeltaH.has_value(); });
+}
+
+/**
  * Mode-pair matrices of one hessian evaluation. Every entry carries the k-weight
  * and spin factor already, so each is directly comparable with the Python
  * reference implementation.
  */
 struct lr_hessian_result_t {
-  nda::array<ComplexType, 2> hessian_plain;  ///< Tr(ΔH0_λ, ΔDm_p) [+ Tr_ω(ΔH_λ, ΔG_p)], the plain estimator
-  nda::array<ComplexType, 2> hessian_sym;    ///< static' + M' − M, the stationary one
-  nda::array<ComplexType, 2> M;              ///< ⟨K ΔX_λ, ΔX_p⟩, computed in full
-  nda::array<ComplexType, 2> M_prime;        ///< ⟨K ΔX_λ, ΔX'_p⟩
-  nda::array<ComplexType, 2> static_prime;   ///< Tr(ΔH0_λ, ΔDm'_p) [+ Tr_ω(ΔH_λ, ΔG'_p)]
+  /// Tr(ΔH0_λ, ΔDm_p) [+ Tr_ω(ΔH_λ, ΔG_p)], the plain estimator, (nmodes, nmodes)
+  nda::array<ComplexType, 2> hessian_plain;
+  /// static' + M' − M, the stationary one, (nmodes, n) with n = n_stationary_columns of evaluate
+  nda::array<ComplexType, 2> hessian_sym;
+  nda::array<ComplexType, 2> M;              ///< ⟨K ΔX_λ, ΔX_p⟩, (nmodes, n)
+  nda::array<ComplexType, 2> M_prime;        ///< ⟨K ΔX_λ, ΔX'_p⟩, (nmodes, n)
+  nda::array<ComplexType, 2> static_prime;   ///< Tr(ΔH0_λ, ΔDm'_p) [+ Tr_ω(ΔH_λ, ΔG'_p)], (nmodes, n)
+  /// The three herm_* values are those of the leading n × n block (all modes when n = nmodes).
   double herm_plain = 0.0;   ///< ‖hessian_plain − hessian_plain†‖ / ‖hessian_plain‖
   double herm_sym = 0.0;     ///< ‖hessian_sym − hessian_sym†‖ / ‖hessian_sym‖
   double herm_M = 0.0;       ///< ‖M − M†‖ / ‖M‖  (self-adjointness of K, measured)
-  /// Δμ of each mode's extra Dyson solve, as that solve recomputed it. Zero
+  /// Δμ of each of the n extra Dyson solves, as that solve recomputed it. Zero
   /// throughout unless the run is fix_density at q = Γ.
   nda::array<ComplexType, 1> Delta_mu_improved;
 };
+
+/// ‖A − A†‖_F / ‖A‖_F, 0 for an all-zero matrix.
+double herm_dev(nda::array_const_view<ComplexType, 2> A);
 
 /**
  * @class lr_hessian_t
@@ -107,7 +132,9 @@ struct lr_hessian_result_t {
  * for self-adjoint D and K, δE = 2 Re⟨K δX, D ΔV − ΔX⟩ = 0 at the fixed point ΔX = D ΔV.
  * The source s enters only through ΔV, so a dynamic ΔH(iω) changes `static'` (and
  * `plain`) and leaves M, M' and the form unchanged. The price is
- * the one extra Dyson solve per mode. At convergence ΔX' = ΔX and the correction
+ * the one extra Dyson solve per column p that is wanted stationary (the first
+ * `n_stationary_columns` of `evaluate`); the form is entrywise in (λ, p), so the
+ * other columns need no extra solve. At convergence ΔX' = ΔX and the correction
  * `M' − M + static' − plain` cancels identically, which is what
  * `evaluate` reports as ‖hessian_sym − hessian_plain‖.
  *
@@ -177,11 +204,13 @@ struct lr_hessian_result_t {
  *
  * The collectives are: one all_reduce per mode PAIR inside trace_matsubara (the
  * striped c(iω_n) has to be summed before the FT that closes the ω sum), the
- * reduction of the four static accumulators at the end of evaluate(), and the shm
- * completions
- * in rebuild_raw_kernel (see its COST NOTE — one per τ point, not one per mode).
+ * reduction of the static accumulators of evaluate() (plain before the stationary loop, the other three at the
+ * end), and the shm completions in rebuild_raw_kernel (see its COST NOTE — one per τ point, not one per column).
  * The per-pair reduction is the deliberate cost of `Tr_ω` being a function that
- * returns a number; it is 2·nmodes² small collectives, so a large mode batch pays
+ * returns a number; it is one small collective per (λ, p) pair the loops visit, i.e.
+ * n_dyn·nmodes (plain) + 2·n·nmodes (M, M', with Σ) + n·n_dyn (static'), plus one in
+ * self_pairing (with Σ), with n the
+ * stationary columns and n_dyn the modes carrying ΔH(iω), so a large mode batch pays
  * for it in latency rather than in bytes.
  *
  * ## 6. Hermiticity is measured, never assumed
@@ -201,17 +230,17 @@ struct lr_hessian_result_t {
  * next one: ΔF/ΔΣ and ΔDm/ΔG live in shm windows the next solve overwrites in
  * place. Storing is a copy-out, not a first half of the arithmetic.
  *
- * Evaluation is then all of `evaluate`: one loop over p that solves ΔX'_p and
- * takes column p of all four terms against every stored λ, followed by the
- * reduction and the combination. The equation appears in exactly one place.
+ * Evaluation is then all of `evaluate`: a double loop over (λ, p) that takes the plain
+ * term from the stores, then one loop over the stationary columns p < n that solves ΔX'_p
+ * and takes column p of M, static' and M' against every stored λ, followed by the
+ * reduction and the combination.
  *
- * Why the traces are inside that loop rather than in one double loop after it: only
- * the PRIMED right operands force it. ΔDm'_p / ΔG'_p are dropped as soon as mode p
+ * Why the static' and M' traces are inside the p loop rather than in a double loop after it:
+ * only the PRIMED right operands force it. ΔDm'_p / ΔG'_p are dropped as soon as mode p
  * is done, so their traces have to be taken while they exist. Keeping them for every
  * mode instead would add a THIRD ω store beside `_Sw` and `_Gw` — +50% on the
- * largest allocation the feature makes. The unprimed operands are in the stores and
- * could have been contracted at any later point; they ride along in the same loop
- * because splitting them out bought nothing but a second copy of the equation.
+ * largest allocation the feature makes. The unprimed M operands are in the stores and
+ * could have been contracted at any later point; they ride along in the same loop.
  *
  * ## 8. Entry points
  *
@@ -237,10 +266,10 @@ public:
    * @param nmodes      - [INPUT] perturbations solved in this batch
    * @param has_sigma   - [INPUT] the kernel carries a dynamic ΔΣ, so `Tr_ω` is live
    * @param ns, nk_ibz, nbnd - [INPUT] band-array dimensions
-   * @param has_dynamic_source  - [INPUT] the solves carry a dynamic one-body source ΔH(iω): the left
+   * @param has_dynamic_source  - [INPUT] some solve carries a dynamic one-body source ΔH(iω): the left
    *                      operand of the plain and static' terms gains Tr_ω(ΔH_λ, ΔG_p) and
    *                      Tr_ω(ΔH_λ, ΔG'_p), the ΔH(iω) store is kept (it is used only by the contraction;
-   *                      the extra solve takes ΔH(iω) from the caller's stack), and ΔG(iω) is stored for
+   *                      the extra solve takes ΔH(iω) from the mode's lr_mode_source), and ΔG(iω) is stored for
    *                      every kernel, Σ-free ones included.
    * @param plain_only  - [INPUT] set by run_lr(hessian="plain"): compute `hessian_plain`
    *                      only, for a run whose ΔF/ΔΣ are not K of the returned ΔDm/ΔG
@@ -280,15 +309,20 @@ public:
                   sArray_t<Array_view_5D_t> const* sDeltaG);
 
   /**
-   * @brief Evaluate the whole functional: for every stored mode, solve the extra
-   *        Dyson equation and contract the result against every other mode.
+   * @brief Evaluate the hessian: the plain estimator for every mode pair, and the stationary one for the first
+   *        `n_stationary_columns` columns (for each, the extra Dyson equation is solved and contracted against
+   *        every other mode).
    *
-   * One pass over the perturbations, and the only entry point that computes
-   * anything. Per mode p it takes views of mode p's ΔH0 and ΔH(iω) from the caller's stacks, puts mode p's
-   * stored raw ΔF/ΔΣ back into shm, solves ΔX'_p = D[ΔH0_p + ΔF_p + ΔΣ_p], and
-   * takes column p of all four terms of the functional against every stored λ.
-   * Then it reduces, applies the prefactors, forms hessian_sym and measures the
-   * diagnostics.
+   * The only entry point that computes anything; after the contractions it reduces, applies the prefactors, forms
+   * hessian_sym and measures the diagnostics. A stationary column p takes mode p's ΔH0 and ΔH(iω) views from the
+   * caller, puts mode p's stored raw ΔF/ΔΣ back into shm and solves ΔX'_p = D[ΔH0_p + ΔF_p + ΔΣ_p].
+   *
+   * Only the first n = `n_stationary_columns` columns p get the extra Dyson solve and the
+   * primed and unprimed-M contractions (the stationary form is entrywise, so a column needs
+   * nothing from another one); the columns p >= n get the plain contraction only.
+   * hessian_plain is (nmodes, nmodes); hessian_sym, M, M_prime, static_prime are (nmodes, n);
+   * herm_plain, herm_sym and herm_M, and ‖H_sym − H_plain‖/‖H_plain‖, are those of the leading
+   * n × n block.
    *
    * Every mode must already be stored: λ runs over all of them, so nothing can be
    * contracted until store_mode has seen the last one.
@@ -302,7 +336,7 @@ public:
    * last checkpoint dump has run: ΔF/ΔΣ are overwritten with the rebuilt raw
    * values, ΔDm/ΔG with the extra solve's output, and none of it is persisted.
    *
-   * The ΔH0 and ΔH(iω) left operands are packed from the two stacks here.
+   * The ΔH0 and ΔH(iω) left operands are packed from the per-mode views here.
    *
    * Collective on mpi->comm; single-shot (the accumulators are reduced in place),
    * and every rank returns the same matrices.
@@ -312,11 +346,17 @@ public:
    * @param sDeltaF    - [OUT] scratch for the rebuilt raw ΔF_p
    * @param sDeltaSigma- [OUT] scratch for the rebuilt raw ΔΣ_p; null if Σ-free
    * @param sDeltaG    - [OUT] scratch for ΔG'_p; null if Σ-free and no source
-   * @param sDeltaH0_mskij - [INPUT] (nmodes,ns,nk,nb,nb) ΔH0 stack, node-shared; null: ΔH0 = 0 for every mode.
-   *                     Mode p's slice is handed to the extra solve as a view.
+   * @param modes      - [INPUT] size nmodes; mode m's source record (lr_mode_source): its ΔH0 view and its
+   *                     ΔH(iω) view, node-shared, std::nullopt for an absent one. ΔH0 is handed to the extra
+   *                     solve of mode m and packed as the left operand of mode m; ΔH(iω) likewise (a mode
+   *                     without it skips its Tr_ω(ΔH_m, ·) terms and its extra solve takes none). The hessian
+   *                     was built with a dynamic source iff at least one record has a ΔH(iω); the presence
+   *                     pattern must be the same on every rank (trace_matsubara is collective). A batch mixing
+   *                     static-source modes (ΔH0 only) with dynamic-source modes (ΔH(iω) only), as run_lr_efield's
+   *                     phonon and field modes, needs no zero-padded stack.
    * @param fix_density- [INPUT] the flag the original solves used
-   * @param sDeltaH_mwskij - [INPUT] (nmodes,nw,ns,nk,nb,nb) source ΔH(iω) stack, node-shared; null without a
-   *                     source. Mode p's slice is handed to the extra solve as a view.
+   * @param n_stationary_columns - [INPUT] number n of leading columns with the stationary terms, in
+   *                     (0, nmodes]; the same on every rank. Ignored by a plain-only hessian.
    */
   lr_hessian_result_t evaluate(
       lr_dyson& dyson,
@@ -324,9 +364,9 @@ public:
       sArray_t<Array_view_4D_t>& sDeltaF,
       sArray_t<Array_view_5D_t>* sDeltaSigma,
       sArray_t<Array_view_5D_t>* sDeltaG,
-      sArray_t<Array_view_5D_t> const* sDeltaH0_mskij,
+      std::span<const lr_mode_source> modes,
       bool fix_density,
-      sArray_t<Array_view_6D_t> const* sDeltaH_mwskij = nullptr);
+      long n_stationary_columns);
 
   /// Report (verbosity 2) the whole hessian timing table: the stores, the shm
   /// rebuild, the extra Dyson, the pair contractions and the Matsubara tail.
@@ -341,7 +381,7 @@ private:
    * one completion collective per τ point; the τ axis is never split, which is why
    * the partition runs over the (s,k,i,j) elements only.
    *
-   * COST NOTE. That is `nt` internode allgathervs per mode (~100 at production),
+   * COST NOTE. That is `nt` internode allgathervs per stationary column (~100 at production),
    * serialized on the node root, where a single ΔΣ-wide completion was budgeted.
    * The total bytes are the same and it is a no-op on one node
    * (`complete_node_slices` returns immediately for n_nodes <= 1), so nothing below
@@ -367,8 +407,8 @@ private:
    *
    * COLLECTIVE on mpi->comm, unlike trace_static_local — c is striped, so it has to
    * be reduced before the FT, and doing the FT here means the reduction happens per
-   * mode PAIR. That is 2·nmodes² all_reduces of nw elements rather than one of
-   * nw·nmodes²: far fewer bytes, but latency in proportion to the batch, so a large
+   * mode PAIR. That is one all_reduce of nw elements per pair the loops visit (see §5) rather than one
+   * for all pairs: far fewer bytes, but latency in proportion to the batch, so a large
    * mode batch pays for the clean signature in collective count. The FT itself is
    * nothing either way.
    */

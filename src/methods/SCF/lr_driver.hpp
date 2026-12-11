@@ -215,8 +215,9 @@ struct lr_params {
   /// (ΔF, ΔΣ) (ΔF alone for a Σ-free kernel).
   double tol = 1e-8;
   bool fix_density = false;       ///< compute Δμ to enforce ΔN = 0
-  /// Whether the checkpoint reads sDeltaG_tskij after the solve. The hessian path
-  /// reads it regardless when the kernel has a Σ (see lr_solve_one).
+  /// Whether the caller reads sDeltaG_tskij after the solve (checkpoint dump or a hessian store_mode).
+  /// A batch that mixes solves with and without a dynamic source sets it; this matters only for a Σ-free kernel,
+  /// since a kernel with a Σ forms ΔG(τ) in every pass.
   bool save_DeltaG = true;
   lr_iter_params iter_params{};   ///< GCR, DIIS or damping
 
@@ -274,12 +275,16 @@ struct lr_params {
   bool keep_F_PQ = false;
   /// Evaluate the free-energy hessian through the variationally-stationary
   /// (quadratic-error) functional as well as the plain contraction, for a batch of
-  /// this many perturbations; 0 leaves it off. Opt-in: it costs one extra Dyson
-  /// solve and one kernel evaluation per perturbation, plus two striped ω stores.
+  /// this many perturbations; 0 leaves it off. Opt-in: it costs one kernel evaluation per
+  /// perturbation and one extra Dyson solve per stationary column, plus two striped ω stores.
   ///
   /// A count rather than a flag because print_memory_estimate sizes the ω stores
   /// from it. See lr_hessian.hpp for the functional and its conventions.
   long hessian_nmodes = 0;
+  /// count_dynamic_modes of the caller's mode records: the number of ΔH(iω) slices of the caller's node-shared stack.
+  /// Sizes the "ΔH(iω) caller stack" line of the memory report and, with a hessian, its striped ΔH(iω) store;
+  /// > 0 iff DeltaH_wskij is set at lr_setup (checked there; a phase that sets its source after lr_setup keeps 0).
+  long nmodes_dynamic_source = 0;
 
   bool has_deltax() const { return sDeltaX_left && sDeltaX_right; }
   bool has_dynamic_source() const { return DeltaH_wskij.has_value(); }
@@ -378,8 +383,9 @@ public:
    * overwritten. qp mode requires sDeltaVcorr_skij: ΔV_QPGW is iterated in it.
    *
    * sDeltaG_tskij is the one exception: it holds the ΔG(τ) of the returned ΔDm
-   * only if p.save_DeltaG is set or p.hessian() and the kernel has a Σ (the
-   * hessian's Σ refresh reads it).
+   * only if p.save_DeltaG or p.embedding is set, or p.hessian() with a dynamic source ΔH(iω)
+   * (p.has_dynamic_source()): the hessian's Tr_ω(ΔH, ΔG) term and its ΔG store read it. A kernel with
+   * a Σ materializes it in every Dyson pass anyway.
    *
    * `p.DeltaH_wskij`, when set, is a dynamic one-body source ΔH(iω); it is a constant of the affine map
    * ΔF, ΔΣ -> ΔDm, ΔG (see lr_params). `DeltaH0_skij` is a view of node-replicated ΔH0 (ns, nk, nb, nb);
@@ -450,8 +456,9 @@ public:
    * feature allocates, so they are listed here with everything else rather than
    * reported separately by lr_hessian_t.
    *
-   * `has_dynamic_source` adds the caller's ΔH(iω) array and, with a hessian, its ω store (and the
-   * ΔG ω store a Σ-free kernel does not otherwise keep).
+   * `nmodes_dynamic_source` is the number of ΔH(iω) slices of the caller's node-shared stack (0: no dynamic
+   * source); it sizes the "ΔH(iω) caller stack" line and, with a hessian, the hessian's ΔH(iω) ω store (and
+   * the ΔG ω store a Σ-free kernel does not otherwise keep).
    */
   void print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
                              long n_sigma_prev = 0,
@@ -460,7 +467,7 @@ public:
                              bool need_Delta_mu = false,
                              bool exchange_static_W = false,
                              long hessian_nmodes = 0,
-                             bool has_dynamic_source = false);
+                             long nmodes_dynamic_source = 0);
 
   /**
    * Report (verbosity 2) the MPI distribution (proc-grid) each family of large
