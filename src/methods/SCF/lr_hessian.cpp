@@ -27,6 +27,9 @@
 #include "numerics/imag_axes_ft/iaft_utils.hpp"
 #include "nda/blas.hpp"
 #include "utilities/check.hpp"
+#include "methods/tools/chkpt_utils.h"
+#include "h5/h5.hpp"
+#include "nda/h5.hpp"
 #include "IO/app_loggers.h"
 
 namespace methods {
@@ -42,6 +45,44 @@ double herm_dev(nda::array_const_view<ComplexType, 2> A) {
   return (a2 > 0.0) ? std::sqrt(d2 / a2) : 0.0;
 }
 
+
+void write_lr_hessian(std::string const& file, lr_hessian_result_t const& r, nda::range modes, bool stationary) {
+  // hessian_call_index is the 0-based index within the written block; for run_phonon the phonon mode 3κ+α
+  const long nmodes = modes.size();
+  nda::array<long, 1> hessian_call_index(nmodes);
+  for (long m = 0; m < nmodes; ++m) hessian_call_index(m) = m;
+
+  // 1. The plain block, written to the top-level group, not the per-mode subgroups: these are mode-PAIR matrices
+  h5::file h5file(file, 'a');
+  auto lr_grp = chkpt::lr_group(h5file);
+  auto const hessian_plain = r.hessian_plain(modes, modes);
+  nda::h5_write(lr_grp, "hessian", hessian_plain, false);
+  nda::h5_write(lr_grp, "hessian_call_index", hessian_call_index, false);
+  h5::h5_write(lr_grp, "hessian_herm_dev", herm_dev(hessian_plain));
+  if (!stationary) {
+    // 2a. A plain run has the plain block only, and removes the stationary block an earlier run may have left in
+    //     the file
+    for (auto k : {"hessian_sym", "hessian_M", "hessian_M_prime", "hessian_static_prime", "Delta_mu_improved",
+                   "hessian_sym_herm_dev", "hessian_M_herm_dev"})
+      if (lr_grp.has_dataset(k)) H5Ldelete(h5::hid_t(lr_grp), k, H5P_DEFAULT);
+  } else {
+    // 2b. The stationary block: columns `modes` of the (nmodes, n) stationary matrices
+    utils::check(modes.last() <= r.hessian_sym.extent(1),
+                 "write_lr_hessian: modes [{}, {}) are not all stationary columns (the result has {}).",
+                 modes.first(), modes.last(), r.hessian_sym.extent(1));
+    auto const hessian_sym = r.hessian_sym(modes, modes);
+    auto const M = r.M(modes, modes);
+    nda::h5_write(lr_grp, "hessian_sym", hessian_sym, false);
+    nda::h5_write(lr_grp, "hessian_M", M, false);
+    nda::h5_write(lr_grp, "hessian_M_prime", r.M_prime(modes, modes), false);
+    nda::h5_write(lr_grp, "hessian_static_prime", r.static_prime(modes, modes), false);
+    nda::h5_write(lr_grp, "Delta_mu_improved", r.Delta_mu_improved(modes), false);
+    h5::h5_write(lr_grp, "hessian_sym_herm_dev", herm_dev(hessian_sym));
+    h5::h5_write(lr_grp, "hessian_M_herm_dev", herm_dev(M));
+  }
+  app_log(2, "  - {1} ({0}x{0}) written to \"linear_response/\"", nmodes,
+          stationary ? "hessian / hessian_sym" : "hessian");
+}
 
 lr_hessian_t::lr_hessian_t(
     std::shared_ptr<mpi_context_t> mpi,

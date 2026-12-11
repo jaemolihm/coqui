@@ -22,6 +22,8 @@
 
 #include <string>
 
+#include <filesystem>
+
 #include "configuration.hpp"
 #include "mpi3/environment.hpp"
 #include "mpi3/communicator.hpp"
@@ -32,11 +34,13 @@
 #include "IO/ptree/ptree_utilities.hpp"
 
 #include "hamiltonian/pseudo/pseudopot.h"
+#include "orbitals/eph_vertex.h"
 #include "utilities/mpi_context.h"
 #include "mean_field/MF.hpp"
 #include "mean_field/mf_utils.hpp"
 #include "methods/ERI/mb_eri_context.h"
 #include "methods/mb_state/mb_state.hpp"
+#include "methods/SCF/born_charge_form.hpp"
 #include "methods/SCF/lr_driver.hpp"
 #include "methods/SCF/lr_hessian.hpp"
 #include "methods/SCF/lr_run_inputs.hpp"
@@ -1986,45 +1990,7 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
         modes, fix_density, /*n_stationary_columns=*/nmodes);
     opt_hessian->print_timers();
 
-    // Top-level linear_response/ group, NOT the per-mode subgroups: these are
-    // mode-PAIR matrices. dump_lr rebinds its group to mode{m} for a batched run,
-    // which is why the write does not go through it.
-    if (mpi->comm.root()) {
-      // The block spans the perturbations solved in THIS call, so its axes are
-      // (npert, npert) and never padded to the full mode count.
-      //
-      // The index written here is the 0-based perturbation index WITHIN the call
-      // — the only thing the C++ knows, since run_lr is handed a bare ΔH0 stack
-      // and no mode numbering. It is deliberately NOT called "hessian_modes":
-      // the phonon drivers write a dataset of that name holding 1-based phonon
-      // mode numbers, and a consumer that confused the two would be off by one
-      // and on the wrong subset.
-      nda::array<long, 1> hessian_call_index(nmodes);
-      for (long m = 0; m < nmodes; ++m) hessian_call_index(m) = m;
-
-      h5::file file(output + ".mbpt.h5", 'a');
-      auto lr_grp = chkpt::lr_group(file);
-      nda::h5_write(lr_grp, "hessian", c1.hessian_plain, false);
-      nda::h5_write(lr_grp, "hessian_call_index", hessian_call_index, false);
-      h5::h5_write(lr_grp, "hessian_herm_dev", c1.herm_plain);
-      // A plain run has the plain block only, and removes the stationary
-      // block an earlier run may have left in the same file.
-      if (!hessian_stationary) {
-        for (auto k : {"hessian_sym", "hessian_M", "hessian_M_prime", "hessian_static_prime",
-                       "Delta_mu_improved", "hessian_sym_herm_dev", "hessian_M_herm_dev"})
-          if (lr_grp.has_dataset(k)) H5Ldelete(h5::hid_t(lr_grp), k, H5P_DEFAULT);
-      } else {
-        nda::h5_write(lr_grp, "hessian_sym", c1.hessian_sym, false);
-        nda::h5_write(lr_grp, "hessian_M", c1.M, false);
-        nda::h5_write(lr_grp, "hessian_M_prime", c1.M_prime, false);
-        nda::h5_write(lr_grp, "hessian_static_prime", c1.static_prime, false);
-        nda::h5_write(lr_grp, "Delta_mu_improved", c1.Delta_mu_improved, false);
-        h5::h5_write(lr_grp, "hessian_sym_herm_dev", c1.herm_sym);
-        h5::h5_write(lr_grp, "hessian_M_herm_dev", c1.herm_M);
-      }
-      app_log(2, "  - {1} ({0}x{0}) written to \"linear_response/\"", nmodes,
-              hessian_stationary ? "hessian / hessian_sym" : "hessian");
-    }
+    if (mpi->comm.root()) write_lr_hessian(output + ".mbpt.h5", c1, nda::range(nmodes), hessian_stationary);
     mpi->comm.barrier();
   }
 
@@ -2061,6 +2027,166 @@ template std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_calc
     std::optional<nda::array<ComplexType, 3>> const&,
     const lr_local_inputs*,
     std::optional<nda::array<ComplexType, 6>> const&);
+
+
+/**
+ * Phonon linear response at q: the bare phonon perturbations g_κα(q) of CoQuí's own bare vertex, solved as one batch.
+ *
+ * Called by Python `run_phonon`. It only dispatches, so that every solver and writer is the one run_lr or run_lr_efield
+ * uses: without "efield" the stack g is handed to run_lr_calc (any q, output identical to run_lr with the same stack);
+ * with it the stack g is the extra static modes of run_lr_efield_calc (q = 0), and the per-mode dumps, the phonon block
+ * of the hessian, Z_ph and Z_sym are written here from its results. The key list and the output layout are on the
+ * declaration in MBPT_drivers.h.
+ */
+template<typename eri_t>
+std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
+run_phonon_calc(eri_t &eri, ptree const& pt, nda::array<double, 1> const& q_vec) {
+  auto mf = eri.corr_eri->get().MF();
+  auto& mpi = eri.corr_eri->get().mpi();
+  const std::string err = "run_phonon_calc - Incorrect input - ";
+
+  // 1. Checks, before any collective work and before the output is touched
+  auto prefix = io::get_value<std::string>(pt, "prefix", err + "prefix");
+  auto output = io::get_value_with_default<std::string>(pt, "output", prefix);
+  auto method = io::get_value_with_default<std::string>(pt, "method", "");
+  auto hessian = io::get_value_with_default<std::string>(pt, "lr_hessian", "none");
+  // true: the phonon modes are solved in the run_lr_efield_calc phases
+  const bool with_efield = io::get_value_with_default<bool>(pt, "efield", false);
+  utils::check(q_vec.size() == 3, "run_phonon_calc: q_vec must have 3 components, got {}.", q_vec.size());
+  utils::check(hessian == "none" || hessian == "plain" || hessian == "symmetric",
+               "run_phonon_calc: hessian must be 'none', 'plain' or 'symmetric', got '{}'.", hessian);
+  utils::check(mf->nspin() == 1 && mf->npol() == 1,
+               "run_phonon_calc: needs nspin = 1 and npol = 1 (bare e-ph vertex), got nspin = {}, npol = {}.",
+               mf->nspin(), mf->npol());
+  utils::check(mf->nkpts() == mf->nkpts_ibz(),
+               "run_phonon_calc: the mean field is symmetry-reduced (nkpts_ibz = {} < nkpts = {}). Unfold it to the "
+               "full BZ first (mean_field.unfold_mf and post_proc.unfold_checkpoint).", mf->nkpts_ibz(), mf->nkpts());
+  utils::check(std::filesystem::exists(output + ".mbpt.h5"),
+               "run_phonon_calc: output {}.mbpt.h5 must exist (the per-mode results are appended to it).", output);
+  if (with_efield) {
+    utils::check(q_vec(0) == 0.0 && q_vec(1) == 0.0 && q_vec(2) == 0.0,
+                 "run_phonon_calc: efield = true needs q = 0, got ({}, {}, {}).", q_vec(0), q_vec(1), q_vec(2));
+    utils::check(!io::get_value_with_default<bool>(pt, "fix_density", false),
+                 "run_phonon_calc: efield = true runs at fixed μ: fix_density must be false.");
+    utils::check(io::get_value_with_default<std::string>(pt, "precond_method", "none") == "none" &&
+                     !io::check_child_exists(pt, "precond_tol") && !io::check_child_exists(pt, "precond_max_iter"),
+                 "run_phonon_calc: efield = true sets the HSEX preconditioner itself: precond_method must be "
+                 "'none' and precond_tol, precond_max_iter unset.");
+    utils::check(mf->has_v0(), "run_phonon_calc: efield = true, but the mean field has no velocity matrix "
+                               "Orbitals/v0_skxij (pw2coqui add_velocity).");
+  }
+  app_log(1, "run_phonon_calc: method '{}' on checkpoint '{}', efield = {}. The phonon block is the exact derivative "
+             "of the checkpoint's ground-state map only for none on a bare-G0 checkpoint, HF on HF and GW on scGW; "
+             "GW0 on scGW or Hartree on HF run, but are not that derivative.", method, prefix, with_efield);
+
+  // 2. The output describes this run only: drop the result groups any earlier LR run left in it
+  if (mpi->comm.root()) {
+    h5::file file(output + ".mbpt.h5", 'a');
+    h5::group root_grp(file);
+    for (std::string name : {"linear_response", "linear_response_efield"})
+      if (root_grp.has_subgroup(name)) {
+        H5Ldelete(h5::hid_t(root_grp), name.c_str(), H5P_DEFAULT);
+        app_log(1, "run_phonon_calc: removed {}/ of an earlier run from {}.mbpt.h5", name, output);
+      }
+  }
+  mpi->comm.barrier();
+
+  // 3. g (ns, 3 n_atom, nk, nb, nb) on the root, as the stack (3 n_atom, ns, nk, nb, nb) of either branch (ns = 1)
+  auto g_skij = orbitals::bare_eph_vertex(*mf, q_vec);
+  std::optional<nda::array<ComplexType, 5>> g_mskij;
+  if (mpi->comm.root()) {
+    const std::array<long, 5> shape_mskij{g_skij.extent(1), g_skij.extent(0), g_skij.extent(2), g_skij.extent(3),
+                                          g_skij.extent(4)};
+    g_mskij = nda::reshape(std::move(g_skij), shape_mskij);
+  }
+
+  // 4. efield = false: the stack is the ΔH0 of run_lr_calc
+  if (!with_efield) return run_lr_calc(eri, pt, q_vec, g_mskij);
+
+  // 5. efield = true: the stack is the extra static modes of the run_lr_efield_calc phases (the phonon modes 3 + 3κ + β)
+  //    The efield run drives the kernel, the hessian, fix_density and the preconditioner itself, and rejects those keys
+  ptree pt_efield(pt);
+  for (auto key : {"fix_density", "lr_hessian", "precond_method", "efield"})
+    if (io::check_child_exists(pt_efield, key)) pt_efield.erase(key);
+  pt_efield.put("born_charges", true);  // Z_E and Z_ion (Z_ph, Z_sym need Z_κ; Z_E is checked against H_plain below)
+  const bool save_DeltaG = io::get_value_with_default<bool>(pt, "save_DeltaG", true);
+  std::optional<long> nbnd_save;
+  if (io::check_exists<long>(pt, "nbnd_save")) nbnd_save = io::get_value<long>(pt, "nbnd_save");
+  auto sg_mskij = math::shm::make_shared_from_root_input<ComplexType, 5>(*mpi, g_mskij);
+  g_mskij.reset();
+  const bool phonon_block_stationary = hessian == "symmetric";  // true: the phonon columns of the hessian are stationary
+  const long n_modes = sg_mskij.shape()[0];                     // 3 n_atom
+
+  // 5.1 Each phonon solve to linear_response/mode{m+1}, as run_lr (Δμ = 0: no fix_density)
+  lr_extra_static_modes extra;
+  extra.DeltaH0_mskij = &sg_mskij;
+  extra.stationary_hessian = phonon_block_stationary;
+  using sArray_5D_t = math::shm::shared_array<nda::array_view<ComplexType, 5>>;
+  using sArray_4D_t = math::shm::shared_array<nda::array_view<ComplexType, 4>>;
+  extra.on_solve = [&](long m, long niter, sArray_5D_t const& sDeltaG_tskij, sArray_4D_t const& sDeltaDm_skij,
+                       sArray_4D_t const& sDeltaF_skij, sArray_5D_t const* pDeltaSigma,
+                       lr_efield_solve_labels const& labels) {
+    app_log(1, "  phonon mode {} (atom {}, direction {}): {} iterations", m, m / 3, m % 3, niter);
+    const sArray_5D_t* no_DeltaSigma2 = nullptr;  // no split-term ΔΣ
+    const sArray_4D_t* no_DeltaVcorr = nullptr;   // no IBC correction
+    chkpt::dump_lr(mpi->comm, output + ".mbpt.h5", q_vec, sDeltaG_tskij, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma,
+                   ComplexType(0.0), niter, labels.hartree, labels.exchange, no_DeltaSigma2, no_DeltaVcorr,
+                   std::optional<long>(m + 1), save_DeltaG, nbnd_save, labels.gw_mode, labels.precond_method,
+                   std::nullopt, /*exclude_hartree_head=*/false);
+  };
+  // The bare vertex of Z_E is the stack already built, spin 0; passed on every rank: run_lr_efield_calc skips the
+  // collective vertex build only if all ranks do
+  decltype(nda::range::all) all;
+  std::optional<nda::array_const_view<ComplexType, 4>> bare_vertex_mkij(sg_mskij.local()(all, 0, nda::ellipsis{}));
+  auto out = run_lr_efield_calc(eri, pt_efield, extra, bare_vertex_mkij);
+
+  // 5.2 On the root (out.Z_el is filled there only): the phonon x phonon block of the hessian as run_lr writes it, and
+  //     Z_ph^el(κ, a, β) = -Re H_plain[a, 3+3κ+β], Z_sym^el(κ, a, β) = -Re H_sym[3+3κ+β, a] (the hessian omits the 1/Ω
+  //     of the pairing, as Z_el); Z_E = -Re H_plain[3+3κ+β, a] is checked against Z_el
+  if (mpi->comm.root()) {
+    auto const& hess = out.hess;
+    if (hessian != "none")
+      write_lr_hessian(output + ".mbpt.h5", hess, nda::range(n_dirs, n_dirs + n_modes), phonon_block_stationary);
+    const long n_atom = out.Z_ion.size();
+    double Z_E_identity_max = 0.0, Z_ph_imag_max = 0.0, Z_sym_imag_max = 0.0;
+    nda::array<double, 3> Z_ph_el = nda::zeros<double>(n_atom, n_dirs, n_dirs);
+    nda::array<double, 3> Z_sym_el = nda::zeros<double>(n_atom, n_dirs, n_dirs);
+    for (long kappa = 0; kappa < n_atom; ++kappa)
+      for (long a = 0; a < n_dirs; ++a)
+        for (long b = 0; b < n_dirs; ++b) {
+          const long mode = n_dirs + 3 * kappa + b;
+          const ComplexType z_ph = -hess.hessian_plain(a, mode), z_sym = -hess.hessian_sym(mode, a);
+          Z_ph_el(kappa, a, b) = z_ph.real();
+          Z_sym_el(kappa, a, b) = z_sym.real();
+          Z_E_identity_max =
+              std::max(Z_E_identity_max, std::abs(out.Z_el(kappa, a, b) + hess.hessian_plain(mode, a).real()));
+          Z_ph_imag_max = std::max(Z_ph_imag_max, std::abs(z_ph.imag()));
+          Z_sym_imag_max = std::max(Z_sym_imag_max, std::abs(z_sym.imag()));
+        }
+    const auto Z_ph = make_born_charge_form(std::move(Z_ph_el), out.Z_ion);
+    const auto Z_sym = make_born_charge_form(std::move(Z_sym_el), out.Z_ion);
+
+    // 5.3 The two forms, next to Z_el, in linear_response_efield/ of run_lr_efield_calc, and their log lines
+    {
+      h5::file file(output + ".mbpt.h5", 'a');
+      h5::group root_grp(file);
+      auto grp = root_grp.open_group("linear_response_efield");
+      write_born_charge_form(grp, "ph_", Z_ph);
+      write_born_charge_form(grp, "sym_", Z_sym);
+    }
+    log_born_charge_stars("Z_ph*", Z_ph);
+    log_born_charge_stars("Z_sym*", Z_sym);
+    app_log(1, "  sum rule max|Σ_κ Z_ph*| = {:.2e}, max|Σ_κ Z_sym*| = {:.2e}; max|Im Z_ph^el| = {:.2e}, "
+               "max|Im Z_sym^el| = {:.2e}; max|Z_el + Re H_plain[(κβ), a]| = {:.2e}", max_abs_sum_rule(Z_ph),
+            max_abs_sum_rule(Z_sym), Z_ph_imag_max, Z_sym_imag_max, Z_E_identity_max);
+  }
+  mpi->comm.barrier();
+  return std::make_tuple(std::move(out.niter_extra), nda::zeros<ComplexType>(n_modes));
+}
+
+// run_phonon_calc instantiation (THC only, as run_lr_calc)
+template std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>> run_phonon_calc(
+    mb_eri_t<thc_reader_t, thc_reader_t, thc_reader_t, thc_reader_t>&, ptree const&, nda::array<double, 1> const&);
 
 
 /**

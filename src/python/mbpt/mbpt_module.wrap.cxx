@@ -346,6 +346,14 @@ static auto const fun_17 = c2py::dispatcher_f_kw_t{c2py::cfun(
     },
     "efield_params", "h_int")};
 
+// run_phonon
+static auto const fun_18 = c2py::dispatcher_f_kw_t{c2py::cfun(
+    [](const std::string &phonon_params, coqui_py::ThcCoulomb &h_int,
+       const nda::array<double, 1> &q_vec) {
+      return coqui_py::run_phonon(phonon_params, h_int, q_vec);
+    },
+    "phonon_params", "h_int", "q_vec")};
+
 // release_lr_W_cache
 static auto const fun_16 = c2py::dispatcher_f_kw_t{
     c2py::cfun([]() { return coqui_py::release_lr_W_cache(); })};
@@ -810,6 +818,33 @@ Returns
      {c2py::python_typename<const nda::array<double, 1> &>()},
      {c2py::python_typename<std::optional<nda::array<ComplexType, 2>>>()}},
     {c2py::python_typename<nda::array<ComplexType, 5>>()});
+static const auto doc_d_18 = fun_18.doc(
+    R"DOC(
+Phonon linear response at q from CoQuí's own bare phonon vertex (see methods::run_phonon_calc)
+
+Parameters
+----------
+phonon_params : {par_0}
+   - [INPUT] JSON parameters: the run_lr keys (prefix, output, method, lr_hessian, max_iter, tol,
+     fix_density, iter_alg, precond_*, reuse_W, recompute_W, screened_interaction_file,
+     save_DeltaG, nbnd_save, ...) and efield. Results are written to "linear_response/" of
+     <output>.mbpt.h5 (an existing file, whose linear_response/ and linear_response_efield/ groups of any
+     earlier LR run are deleted first), and with efield also to "linear_response_efield/"
+h_int : {par_1}
+   - [INPUT] THC ERI handler
+q_vec : {par_2}
+   - [INPUT] Phonon wavevector in crystal coords (3,); must be 0 with efield
+
+Returns
+-------
+{ret_0}
+   - [OUTPUT] Tuple of per-phonon-mode (niter, Delta_mu) arrays
+)DOC",
+    {{c2py::python_typename<const std::string &>()},
+     {c2py::python_typename<coqui_py::ThcCoulomb &>()},
+     {c2py::python_typename<const nda::array<double, 1> &>()}},
+    {c2py::python_typename<
+        std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>>()});
 static const auto doc_d_16 = fun_16.doc(R"DOC(
 Drop the W operands and eps^-1 heads kept by run_lr or run_lr_efield with reuse_W = True
 )DOC");
@@ -868,6 +903,8 @@ static PyMethodDef module_methods[] = {
      doc_d_14.c_str()},
     {"run_lr_efield", (PyCFunction)c2py::pyfkw<fun_17>,
      METH_VARARGS | METH_KEYWORDS, doc_d_17.c_str()},
+    {"run_phonon", (PyCFunction)c2py::pyfkw<fun_18>,
+     METH_VARARGS | METH_KEYWORDS, doc_d_18.c_str()},
     {nullptr, nullptr, 0, nullptr} // Sentinel
 };
 

@@ -62,9 +62,10 @@ auto eph_vertex_local(mf::MF& mf,
  *   g(s, mode, k, m, n) = ⟨φ_{m,k+q}| ∂V_ion/∂u_mode |φ_{n,k}⟩  (Hartree/bohr),  mode = 3·κ + β,
  *
  * the local part (pseudopot::build_dvloc_ion + eph_vertex_local) plus the nonlocal part
- * (pseudopot::eph_vertex_nonlocal). Called by Python compute_bare_eph_vertex and by methods::run_lr_efield_calc, which
- * contracts it with ΔDm for the Born charges. Requires npol = 1, nspin = 1, a full-BZ k grid and the vloc_radial data
- * in the mean-field h5. Collective on the mean field's communicator. On the root the peak is about twice the size of g
+ * (pseudopot::eph_vertex_nonlocal). Called by Python compute_bare_eph_vertex, by methods::run_phonon_calc (the phonon
+ * perturbations) and by methods::run_lr_efield_calc, which contracts it with ΔDm for the Born charges. Requires
+ * npol = 1, nspin = 1, a full-BZ k grid and the vloc_radial data in the mean-field h5. Collective on the mean
+ * field's communicator. On the root the peak is about twice the size of g
  * (the local part and the nonlocal part it is added to); the returned g is the size that stays held.
  *
  * @return g (nspin, 3·nat, nkpts, nbnd, nbnd) on the MPI root; empty elsewhere

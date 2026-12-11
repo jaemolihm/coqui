@@ -1,0 +1,101 @@
+/**
+ * ==========================================================================
+ * CoQuí: Correlated Quantum ínterface
+ *
+ * Copyright (c) 2022-2026 Simons Foundation & The CoQuí developer team
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ * ==========================================================================
+ */
+
+#ifndef COQUI_BORN_CHARGE_FORM_HPP
+#define COQUI_BORN_CHARGE_FORM_HPP
+
+#include <algorithm>
+#include <cmath>
+#include <string>
+#include <utility>
+
+#include "IO/app_loggers.h"
+#include <h5/h5.hpp>
+#include <nda/nda.hpp>
+#include <nda/h5.hpp>
+
+namespace methods {
+
+/// The number of field directions x, y, z.
+constexpr long n_dirs = 3;
+
+/// One form of the Born charges (eq:Zforms), index (κ, α, β): field direction α, displacement β.
+struct born_charge_form {
+  nda::array<double, 3> el, star;  ///< (n_atom, 3, 3) Z^el and Z* = Z_κ δ_αβ + Z^el; empty if the form was not computed
+  nda::array<double, 2> sum_rule = nda::zeros<double>(n_dirs, n_dirs);  ///< Σ_κ Z*_κ (3, 3), zero for the exact Z*
+};
+
+/**
+ * The Born charges of one form from its Z^el: Z*(κ, α, β) = Z_κ δ_αβ + Z^el(κ, α, β) and the sum rule Σ_κ Z*_κ.
+ *
+ * Called by run_lr_efield_calc for the field form Z_E and by run_phonon_calc for Z_ph and Z_sym, so that the three
+ * share one definition of Z* and of the sum-rule diagnostic.
+ *
+ * @param Z_el  - [INPUT] (n_atom, 3, 3) Z^el of the form
+ * @param Z_ion - [INPUT] (n_atom) ionic valence charges Z_κ
+ */
+inline born_charge_form make_born_charge_form(nda::array<double, 3> Z_el, nda::array<double, 1> const& Z_ion) {
+  born_charge_form form;
+  form.el = std::move(Z_el);
+  form.star = nda::zeros<double>(form.el.shape());
+  for (long kappa = 0; kappa < form.el.extent(0); ++kappa)
+    for (long a = 0; a < n_dirs; ++a)
+      for (long b = 0; b < n_dirs; ++b) {
+        // 1. Z* = Z_κ δ_αβ + Z^el;  2. sum rule Σ_κ Z*
+        form.star(kappa, a, b) = (a == b ? Z_ion(kappa) : 0.0) + form.el(kappa, a, b);
+        form.sum_rule(a, b) += form.star(kappa, a, b);
+      }
+  return form;
+}
+
+/**
+ * Writes the datasets Z_<tag>el, Z_<tag>star, Z_<tag>sum_rule of one Born charge form to `grp`.
+ *
+ * Called on the global root by write_efield_results (tag "", the field form Z_E) and by run_phonon_calc (tags "ph_" and
+ * "sym_", appended to the linear_response_efield/ group that run_lr_efield_calc wrote).
+ *
+ * @param grp  - [INPUT] open linear_response_efield/ group
+ * @param tag  - [INPUT] "" | "ph_" | "sym_"
+ * @param form - [INPUT] the form to write
+ */
+inline void write_born_charge_form(h5::group& grp, std::string const& tag, born_charge_form const& form) {
+  nda::h5_write(grp, fmt::format("Z_{}el", tag), form.el, false);
+  nda::h5_write(grp, fmt::format("Z_{}star", tag), form.star, false);
+  nda::h5_write(grp, fmt::format("Z_{}sum_rule", tag), form.sum_rule, false);
+}
+
+/// Logs one line per atom with Z*_κ,xx, Z*_κ,yy, Z*_κ,zz of `form`, labelled `label` ("Z*", "Z_ph*", "Z_sym*").
+/// Called on the global root by run_lr_efield_calc (Z_E) and run_phonon_calc (Z_ph, Z_sym).
+inline void log_born_charge_stars(std::string const& label, born_charge_form const& form) {
+  for (long kappa = 0; kappa < form.star.extent(0); ++kappa)
+    app_log(1, "  {} atom {} (xx, yy, zz) = {:.6f}  {:.6f}  {:.6f}", label, kappa, form.star(kappa, 0, 0),
+            form.star(kappa, 1, 1), form.star(kappa, 2, 2));
+}
+
+/// max |Σ_κ Z*_κ,αβ| of `form`, the sum-rule diagnostic that the callers log.
+inline double max_abs_sum_rule(born_charge_form const& form) {
+  double sum_rule_max = 0.0;
+  for (double z : form.sum_rule) sum_rule_max = std::max(sum_rule_max, std::abs(z));
+  return sum_rule_max;
+}
+
+} // namespace methods
+
+#endif // COQUI_BORN_CHARGE_FORM_HPP

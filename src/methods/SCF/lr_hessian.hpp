@@ -26,6 +26,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 #include "nda/nda.hpp"
@@ -79,6 +80,20 @@ struct lr_hessian_result_t {
 
 /// ‖A − A†‖_F / ‖A‖_F, 0 for an all-zero matrix.
 double herm_dev(nda::array_const_view<ComplexType, 2> A);
+
+/**
+ * Writes the hessian datasets of run_lr over the modes `modes` (rows and columns) to the top-level `linear_response/`
+ * group of `file` (an existing .mbpt.h5).
+ *
+ * Called on the global root only, by run_lr_calc (all modes of its call) and by run_phonon_calc with efield (modes
+ * [3, 3 + 3 n_atom) of the hessian that run_lr_efield_calc returns). The datasets are written from views of `r`, and the
+ * herm_dev values are measured on the written block. `hessian`, `hessian_call_index` (0..n-1, the index within the
+ * written block) and `hessian_herm_dev` are always written; with `stationary` also hessian_sym, hessian_M,
+ * hessian_M_prime, hessian_static_prime, Delta_mu_improved, hessian_sym_herm_dev and hessian_M_herm_dev, which needs
+ * every column of `modes` stationary in `r` (checked). Without `stationary` the stationary datasets an earlier run
+ * left in the file are deleted.
+ */
+void write_lr_hessian(std::string const& file, lr_hessian_result_t const& r, nda::range modes, bool stationary);
 
 /**
  * @class lr_hessian_t
@@ -353,7 +368,7 @@ public:
    *                     was built with a dynamic source iff at least one record has a ΔH(iω); the presence
    *                     pattern must be the same on every rank (trace_matsubara is collective). A batch mixing
    *                     static-source modes (ΔH0 only) with dynamic-source modes (ΔH(iω) only), as run_lr_efield's
-   *                     phonon and field modes, needs no zero-padded stack.
+   *                     extra and field modes, needs no zero-padded stack.
    * @param fix_density- [INPUT] the flag the original solves used
    * @param n_stationary_columns - [INPUT] number n of leading columns with the stationary terms, in
    *                     (0, nmodes]; the same on every rank. Ignored by a plain-only hessian.
