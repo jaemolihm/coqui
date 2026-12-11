@@ -861,9 +861,9 @@ TEST_CASE("diis_mixer_restart_on_collinear_residuals", "[methods_scf]") {
   }
 
   // (a') An exactly singular Jacobi-scaled B (r_0 = u, r_1 = r_2 = 0 exactly: B~ = diag(1, 0, 0), cond = inf) restarts
-  // when the stall gate is off (restart_stall = 0, the config default used here): not extrapolated, one entry (the
+  // when the stall gate is off (restart_stall = 0, the config default, used here): not extrapolated, one entry (the
   // newest trial, with its zero residual), damped. The history equals that of a reference mixer fed only
-  // (trial 2, r_2 = 0): after one more push both give the same step bit for bit. (With the default stall 0.9 the
+  // (trial 2, r_2 = 0): after one more push both give the same step bit for bit. (With restart_stall = 0.9 the
   // exactly-zero newest residual has ratio 0 and does not restart.)
   {
     nda::matrix<ComplexType> Bsing(3, 3);
@@ -901,10 +901,10 @@ TEST_CASE("diis_mixer_restart_on_collinear_residuals", "[methods_scf]") {
   }
 
   // (d), (e) Stall gate (config::restart_stall = 0.9) on a collinear history (cond > kappa) of 3 entries; only the
-  // newest pair decides. (d) residual scales (1, 1, 0.5): |r_2| = 0.5 |r_1| < 0.9 |r_1|, so there is no restart and the
-  // step equals that of the restart-free mixer bit for bit. (e) scales (0.5, 0.5, 1): |r_2| = |r_1|, stalled, so the
-  // restart fires (one entry, damped step).
-  for (auto scales : {std::array<double, 3>{1.0, 1.0, 0.5}, std::array<double, 3>{0.5, 0.5, 1.0}}) {
+  // newest pair decides. (d) residual scales (0.5, 1, 0.5): |r_2| = 0.5 |r_1| < 0.9 |r_1| (but |r_2| = |r_0|), so there
+  // is no restart and the step equals that of the restart-free mixer bit for bit. (e) scales (1, 0.5, 0.5):
+  // |r_2| = |r_1| stalled (but |r_2| < |r_0|), so the restart fires (one entry, damped step).
+  for (auto scales : {std::array<double, 3>{0.5, 1.0, 0.5}, std::array<double, 3>{1.0, 0.5, 0.5}}) {
     const bool decreasing = scales[2] < scales[1];
     INFO("newest residual " << (decreasing ? "decreases" : "stalls"));
     iter_scf::diis_mixer gated({m, 5, 0, 2, 2, kappa, 0.9}), control({m, 5, 0, 2, 2});
@@ -964,7 +964,7 @@ TEST_CASE("diis_mixer_restart_on_collinear_residuals", "[methods_scf]") {
       if (restarted) { REQUIRE(n_before == 3); ++n_restarts; }
       previous_restarted = restarted;
     }
-    REQUIRE(n_restarts >= 2);
+    REQUIRE(n_restarts == 4);  // at k = 2, 4, 6, 8
   }
 
   // (b) Residuals of cond < kappa: bit-identical steps with and without the restart option

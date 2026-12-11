@@ -41,7 +41,7 @@ namespace iter_scf {
    *  - diis_restart_cond: "1e4" A DIIS step whose condition number of the Jacobi-scaled residual
    *    overlap matrix exceeds it keeps only the newest entry and damps, but only if the residual has stalled
    *    (see diis_restart_stall); a restart needs at least 3 entries, so a slow
-   *    linear mode is not locked into damping. {> 1 or <= 0 (off)}
+   *    linear mode is not locked into damping and max_subsp_size = 2 never restarts. {> 1 or <= 0 (off)}
    *  - diis_restart_stall: "0.9" A restart needs the history to be collinear (diis_restart_cond) and the residual to
    *    have stopped decreasing, |r_k| >= ratio |r_{k-1}|. {<= 0: restart on diis_restart_cond alone}
    *  - diis_start: deprecated alias of diis_warmup.

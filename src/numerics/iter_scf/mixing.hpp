@@ -160,8 +160,8 @@ void damp_slices(hist_vec_layout const& layout, double mixing, AF&& F_skij, AS&&
  * completing them, so that every rank holds the same B and the same coefficients.
  * Extrapolation needs more than `warmup` steps and at least `min_subsp` stored entries;
  * otherwise, or when the coefficients do not exist, the step damps. With restart_cond > 0 a
- * step with at least 3 entries whose B is nearly collinear and whose residual stalled also damps, and restarts the
- * history (restart_history).
+ * step with more than min_subsp entries (so one extrapolating step runs between restarts) whose B is nearly
+ * collinear and whose residual stalled also damps, and restarts the history (restart_history).
  */
 class diis_mixer {
 public:
@@ -173,8 +173,8 @@ public:
     int log_level;
     // The restart fields default to 0 = off, which the LR relies on (aggregate init in lr_driver.cpp);
     // the Dyson and qp SCF defaults come from diis_t (init_mixing_state).
-    /// Restart threshold kappa_max: a step with at least 3 entries whose cond(Jacobi-scaled B) exceeds it drops
-    /// all but the newest entry and damps. <= 0: no restart.
+    /// Restart threshold kappa_max: a step with more than min_subsp entries (so one extrapolating step runs between
+    /// restarts) whose cond(Jacobi-scaled B) exceeds it drops all but the newest entry and damps. <= 0: no restart.
     double restart_cond = 0.0;
     /// Stall ratio of the restart: with > 0, the restart also needs |r_newest| >= restart_stall |r_prev|,
     /// |r| = sqrt(B_ii) of the two newest entries (the residual has stopped decreasing). <= 0: cond alone.
@@ -272,15 +272,15 @@ public:
     auto C = compute_diis_coefs_c1(_B, L, &cond); // identical on every rank (B replicated)
     diis_timers::mix_coefs.stop();
     // Restart when the stored residuals are nearly collinear (cond > restart_cond) and the residual has stopped
-    // decreasing (|r_newest| >= restart_stall |r_prev|, B in push order). At least 3 entries are needed, so after a
-    // restart one 2-entry DIIS step runs before the next restart, and a slow linear mode is not locked into damping.
-    // cond = inf (exactly singular B) restarts only if the residual also stalled: with the default stall an
+    // decreasing (|r_newest| >= restart_stall |r_prev|, B in push order). More than min_subsp entries are needed, so
+    // one extrapolating step runs between restarts and a slow linear mode is not locked into damping.
+    // cond = inf (exactly singular B) restarts only if the residual also stalled: with restart_stall > 0 an
     // exactly-zero newest residual has ratio 0 and takes the extrapolation path. cond = NaN (B = 0) does not restart
     // (the comparison is false) and takes the singular-damp path below. cond and the ratio are functions of the
     // replicated B, so every rank restarts.
     double residual_ratio = std::nan("");  // |r_newest| / |r_prev|
-    bool restart = false;                  // true when the history is collinear, stalled, and has >= 3 entries
-    if (_cfg.restart_cond > 0.0 and _n >= 3 and cond > _cfg.restart_cond) {
+    bool restart = false;                  // true when the history is collinear, stalled, and has more than min_subsp entries
+    if (_cfg.restart_cond > 0.0 and _n > _cfg.min_subsp and cond > _cfg.restart_cond) {
       residual_ratio = std::sqrt(std::real(_B(_n - 1, _n - 1)) / std::real(_B(_n - 2, _n - 2)));
       restart = _cfg.restart_stall <= 0.0 or residual_ratio >= _cfg.restart_stall;
     }
@@ -334,7 +334,7 @@ private:
   size_t entry_index(size_t i) const { return (_head + i) % _entries.size(); }
 
   /**
-   * @brief Keep only the newest entry. Called by mix() when the history has at least 3 entries,
+   * @brief Keep only the newest entry. Called by mix() when the history has more than min_subsp entries,
    * cond(Jacobi-scaled B) > restart_cond, and the residual has stalled (|r_newest| / |r_prev| =
    * residual_ratio >= restart_stall): with nearly collinear residuals the coefficients
    * c = B^+ 1 / sum(B^+ 1) are large and of alternating sign (sum|c_i| >> 1), so the extrapolation amplifies

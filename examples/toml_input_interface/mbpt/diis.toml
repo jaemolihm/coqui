@@ -25,9 +25,9 @@ outdir    = "./"
 prefix    = "scgw"
 div_treatment = "gygi"
 [gw.iter_alg]
-alg            = "diis"
-max_subsp_size = 6
-diis_warmup    = 4
-diis_restart_cond = 1e4   # restart (keep the newest entry, damp) when the history is collinear: cond > this; <= 0: off
-diis_restart_stall = 0.9  # ... and the residual stopped decreasing: |r_k| >= this*|r_{k-1}|; <= 0: cond alone
-mixing         = 0.7
+alg                = "diis"
+max_subsp_size     = 6
+diis_warmup        = 4
+diis_restart_cond  = 1e4   # restart (keep the newest entry, damp) when the history is collinear: cond > this; <= 0: off
+diis_restart_stall = 0.9   # ... and the residual stopped decreasing: |r_k| >= this*|r_{k-1}|; <= 0: cond alone
+mixing             = 0.7
