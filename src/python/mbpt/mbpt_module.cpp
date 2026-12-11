@@ -121,6 +121,27 @@ namespace coqui_py {
 
 
   /**
+   * @brief Phonon linear response at q from CoQuí's own bare phonon vertex (see methods::run_phonon_calc)
+   *
+   * @param phonon_params - [INPUT] JSON parameters: the run_lr keys (prefix, output, method, lr_hessian, max_iter, tol,
+   *                        fix_density, iter_alg, precond_*, reuse_W, recompute_W, screened_interaction_file,
+   *                        save_DeltaG, nbnd_save, ...) and efield. Results are written to "linear_response/" of
+   *                        <output>.mbpt.h5 (an existing file, whose linear_response/ and linear_response_efield/
+   *                        groups of any earlier LR run are deleted first), and with efield also to
+   *                        "linear_response_efield/"
+   * @param h_int         - [INPUT] THC ERI handler
+   * @param q_vec         - [INPUT] Phonon wavevector in crystal coords (3,); must be 0 with efield
+   * @return              - [OUTPUT] Tuple of per-phonon-mode (niter, Delta_mu) arrays
+   */
+  std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>> run_phonon(
+      const std::string &phonon_params, ThcCoulomb &h_int, nda::array<double, 1> const& q_vec) {
+    auto parser = InputParser(phonon_params);
+    methods::mb_eri_t mb_eri(h_int.get_eri());
+    return methods::run_phonon_calc(mb_eri, parser.get_root(), q_vec);
+  }
+
+
+  /**
    * @brief Compute k+q mapping for linear response calculations
    *
    * @param kpts_crys   - [INPUT] k-points in crystal coordinates (nkpts, 3)

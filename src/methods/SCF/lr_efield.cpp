@@ -35,6 +35,7 @@
 #include "mean_field/MF.hpp"
 #include "methods/ERI/mb_eri_context.h"
 #include "methods/SCF/lr_driver.hpp"
+#include "methods/SCF/born_charge_form.hpp"
 #include "methods/SCF/lr_hessian.hpp"
 #include "methods/SCF/lr_run_inputs.hpp"
 #include "methods/SCF/lr_dyson.hpp"
@@ -65,9 +66,6 @@ namespace {
  * Why lr_hessian_t's pairing machinery is not reused here: terms 2 and 3 are products of four or five matrices at one
  * (iω, k), not pairings of two stored operands.
  */
-
-/// The number of field directions x, y, z.
-constexpr long n_dirs = 3;
 
 using matrix_t = nda::matrix<ComplexType>;
 /// Σ_ij A_ij B_ji = tr[A B], e.g. Σ_mn g(m,n) Δρ(n,m)
@@ -422,35 +420,6 @@ double trace_GE_relative(ComplexType dN, sArray_t<Array_view_4D_t> const& sDelta
 /// trace_G_half_beta is an amplitude, the square root of the thermal occupation, so its 1e-6 is an occupation of ~1e-12.
 constexpr double efield_diagnostic_tol = 1e-6;
 
-/// One form of the Born charges (eq:Zforms), index (κ, α, β): field direction α, displacement β.
-struct born_charge_form {
-  nda::array<double, 3> el, star;  ///< (n_atom, 3, 3) Z^el and Z* = Z_κ δ_αβ + Z^el; empty if the form was not computed
-  nda::array<double, 2> sum_rule = nda::zeros<double>(n_dirs, n_dirs);  ///< Σ_κ Z*_κ (3, 3), zero for the exact Z*
-};
-
-/**
- * The Born charges of one form from its Z^el: Z*(κ, α, β) = Z_κ δ_αβ + Z^el(κ, α, β) and the sum rule Σ_κ Z*_κ.
- *
- * Called by run_lr_efield_calc once for each form it computed (Z_el, Z_ph_el, Z_sym_el), so that the three share one
- * definition of Z* and of the sum-rule diagnostic.
- *
- * @param Z_el  - [INPUT] (n_atom, 3, 3) Z^el of the form
- * @param Z_ion - [INPUT] (n_atom) ionic valence charges Z_κ
- */
-born_charge_form make_born_charge_form(nda::array<double, 3> Z_el, nda::array<double, 1> const& Z_ion) {
-  born_charge_form form;
-  form.el = std::move(Z_el);
-  form.star = nda::zeros<double>(form.el.shape());
-  for (long kappa = 0; kappa < form.el.extent(0); ++kappa)
-    for (long a = 0; a < n_dirs; ++a)
-      for (long b = 0; b < n_dirs; ++b) {
-        // 1. Z* = Z_κ δ_αβ + Z^el;  2. sum rule Σ_κ Z*
-        form.star(kappa, a, b) = (a == b ? Z_ion(kappa) : 0.0) + form.el(kappa, a, b);
-        form.sum_rule(a, b) += form.star(kappa, a, b);
-      }
-  return form;
-}
-
 /// The results of run_lr_efield_calc, filled phase by phase; the field names are the names of the h5 datasets.
 struct efield_results {
   std::string method, precond_method;  ///< attributes of linear_response_efield/
@@ -464,10 +433,8 @@ struct efield_results {
          dkappa_dmu = 0.0;
   nda::array<double, 1> trace_GE_rel = nda::zeros<double>(n_dirs);
   nda::array<long, 1> niter = nda::zeros<long>(8);  ///< [A1, v_x, v_y, v_z, Σ'', G^E_x, G^E_y, G^E_z]
-  // Born charges, written only if born_charges (Z_E) or born_charges_phonon (Z_ph, Z_sym) is set
+  // Born charges, written only if born_charges is set
   born_charge_form Z_E;    ///< Z_el, Z_star, Z_sum_rule: Z^el = -Re H_plain[(κβ), a], field solves contracted with g
-  born_charge_form Z_ph;   ///< Z_ph_el = -Re H_plain[a, (κβ)] (phonon solves, source g), Z_ph_star, Z_ph_sum_rule
-  born_charge_form Z_sym;  ///< Z_sym_el = -Re H_sym[(κβ), a], Z_sym_star, Z_sym_sum_rule
   double Z_el_imag_max = 0.0;  ///< max |Im Z^el| of the complex trace of Z_E
 };
 
@@ -503,16 +470,11 @@ void write_efield_results(std::string const& out_file, efield_results const& res
   h5::h5_write(grp, "dkappa_dmu", res.dkappa_dmu);
   nda::h5_write(grp, "trace_GE_rel", res.trace_GE_rel, false);
   nda::h5_write(grp, "niter", res.niter, false);
-  // The Born charge forms; the datasets of form `tag` are Z_<tag>el, Z_<tag>star, Z_<tag>sum_rule
-  const std::array<std::pair<std::string, born_charge_form const*>, 3> forms{
-      {{"", &res.Z_E}, {"ph_", &res.Z_ph}, {"sym_", &res.Z_sym}}};
-  for (auto const& [tag, form] : forms) {
-    if (form->el.size() == 0) continue;  // the form was not computed
-    nda::h5_write(grp, fmt::format("Z_{}el", tag), form->el, false);
-    nda::h5_write(grp, fmt::format("Z_{}star", tag), form->star, false);
-    nda::h5_write(grp, fmt::format("Z_{}sum_rule", tag), form->sum_rule, false);
+  // The Born charge form Z_E
+  if (res.Z_E.el.size() > 0) {
+    write_born_charge_form(grp, "", res.Z_E);
+    h5::h5_write(grp, "Z_el_imag_max", res.Z_el_imag_max);
   }
-  if (res.Z_E.el.size() > 0) h5::h5_write(grp, "Z_el_imag_max", res.Z_el_imag_max);
   // 3. The run's settings
   h5::h5_write_attribute(grp, "method", res.method);
   h5::h5_write_attribute(grp, "precond_method", res.precond_method);
@@ -546,7 +508,8 @@ void write_efield_results(std::string const& out_file, efield_results const& res
  * 2 W for GW; with reuse_W the operands are also kept for the next call, as the same arrays.
  * G(τ) is released after the W load; it is read only by a W recompute.
  *
- * Called by Python `run_lr_efield`. Writes <output>.mbpt.h5:linear_response_efield/ (replaced if present).
+ * Called by Python `run_lr_efield` (`extra` unset) and by methods::run_phonon_calc, for Python `run_phonon` with
+ * efield = True (`extra` set). Writes <output>.mbpt.h5:linear_response_efield/ (replaced if present).
  *
  * Keys read from `pt`:
  *   prefix, output (default prefix), input_type ("scf"), input_iter (-1), h0_source ("compute")
@@ -562,27 +525,29 @@ void write_efield_results(std::string const& out_file, efield_results const& res
  *                   bare ionic vertex g contracted with ΔDm after each G^E_α solve. Writes Z_el, Z_star
  *                   (n_atom, 3, 3), Z_sum_rule (3, 3) = Σ_κ Z*, Z_el_imag_max. Needs nspin = 1 and the
  *                   vloc_radial/z_valence data of the mean-field h5 (those of Python compute_bare_eph_vertex).
- *   born_charges_phonon  false; implies born_charges. Phase A2 also solves the 3 n_atom phonon modes at Γ (static
- *                   source ΔH0 = g_κβ, no ΔH(iω)) in the same hessian batch as the three field modes (modes 0..2 are
- *                   the fields, 3 + 3κ + β the phonons), and writes the other two forms of eq:Zforms next to Z_el:
- *                   Z_ph_el = -Re H_plain[a, (κβ)] = -Re <V^E_a, δ_κβ G> and Z_sym_el = -Re H_sym[(κβ), a]
- *                   (n_atom, a, β), with Z_ph_star, Z_sym_star (+ Z_κ δ_aβ) and Z_ph_sum_rule, Z_sym_sum_rule (3, 3).
- *                   Z_el (= -Re H_plain[(κβ), a], eq:ZE) is the value eq:Zstar gives. Z_sym converges to Z_el
- *                   for any kernel (a converged solve gives H_sym[(κβ), a] = H_plain[(κβ), a]); its error is
- *                   bilinear in the two solve errors when the kernel is self-adjoint and linear in the field-solve
- *                   error for GW. Z_ph equals Z_el only for a self-adjoint kernel (none, Hartree, HF, GW0), not for
- *                   GW (K^W at Q = 0, issue #141), so Z_ph - Z_el is the measure of the kernel asymmetry. Cost:
- *                   3 n_atom more full-kernel solves (no extra Dyson solves: only the three field columns are
- *                   stationary), the bare vertex held node-shared (with born_charges alone it is on the root
- *                   only), and the hessian's ΔΣ/ΔG ω stores grow from 3 to 3 + 3 n_atom modes.
- *                   eps_inf and every other output are unchanged.
  * The kernel, hessian, fix_density and preconditioner keys of run_lr are driven here and rejected if given.
+ *
+ * Extra static modes (`extra` set). Phase A2 also solves the n_extra modes of the stack extra->DeltaH0_mskij, in the same
+ * hessian batch as the three field modes and after them (modes 0..2 are the fields, 3 + m the extra modes): static
+ * source ΔH0 = slice m, no ΔH(iω), the field kernel at fixed μ (no fix_density), as the field solves.
+ *   - After each extra-mode solve the driver calls extra->on_solve (m, iteration count, ΔG(τ), ΔDm, ΔF, ΔΣ(τ) and the
+ *     solve's lr_efield_solve_labels); the driver itself writes nothing of the extra modes.
+ *   - The hessian columns of the extra modes are stationary only if extra->stationary_hessian; the three field columns
+ *     always are. The returned hessian covers all 3 + n_extra modes; extra mode m is mode 3 + m.
+ *   - Cost: n_extra more full-kernel solves, and the hessian's ΔΣ/ΔG ω stores grow from 3 to 3 + n_extra modes.
+ *   - The field outputs (eps_inf and the other linear_response_efield/ datasets of the field-only run) do not depend on
+ *     the extra modes: herm_plain, herm_sym, herm_M are those of the 3 x 3 field block.
+ *   - Phase A2 runs at fixed μ (no fix_density), as the field solves do.
+ * The returned lr_efield_output also carries Z_ion and the field form Z^el when born_charges is set.
  *
  * Requires a full-BZ, npol = 1 mean field with the velocity matrix v0 (pw2coqui add_velocity), and a ground state
  * whose self-energy is that of `method` (Σ = 0 for none/Hartree/HF, the GW Σ for GW0 and GW).
+ *
+ * @return the hessian of all modes, the extra-mode iteration counts, Z_ion and Z^el of the field solves
  */
 template<typename eri_t>
-void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
+lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<lr_extra_static_modes> const& extra,
+                                    std::optional<nda::array_const_view<ComplexType, 4>> const& bare_vertex_mkij) {
   auto& thc = eri.corr_eri->get();
   auto mf = thc.MF();
   auto& mpi = thc.mpi();
@@ -603,7 +568,7 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
   auto recompute_W = io::get_value_with_default<bool>(pt, "recompute_W", false);
   auto screened_interaction_file = io::get_value_with_default<std::string>(pt, "screened_interaction_file", "");
   auto born_charges = io::get_value_with_default<bool>(pt, "born_charges", false);
-  auto born_charges_phonon = io::get_value_with_default<bool>(pt, "born_charges_phonon", false);
+  const bool with_extra = extra.has_value();  // true only if called by run_phonon_calc (efield = True)
   utils::check(tol >= 0.0, "run_lr_efield_calc: tol must be >= 0, got {}.", tol);
   utils::check(max_iter >= 1, "run_lr_efield_calc: max_iter must be >= 1, got {}.", max_iter);
   utils::check(method == "none" || method == "Hartree" || method == "HF" || method == "GW0" || method == "GW",
@@ -629,13 +594,25 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
   utils::check(!read_hf_div_treatment(*mpi, input_file, input_grp).ends_with("_metal"),
                "run_lr_efield_calc: a '*_metal' hf_div_treatment is not supported, ε∞ needs the gapped treatment.");
 
-  born_charges = born_charges || born_charges_phonon;  // the phonon route also writes Z_el, Z_star, Z_sum_rule
   utils::check(!born_charges || mf->nspin() == 1,
                "run_lr_efield_calc: born_charges needs nspin = 1 (bare e-ph vertex), got {}.", mf->nspin());
   // Ionic charges Z_κ of the Born charges; the read also checks, before any solve, the pseudopotential
   // requirements of the bare vertex (NCPP, vloc_radial/z_valence, diagonal D)
   nda::array<double, 1> Z_ion;
   if (born_charges) Z_ion = hamilt::valence_charges_of_atoms(mpi->comm, mf->filename());
+  utils::check(born_charges || !bare_vertex_mkij.has_value(),
+               "run_lr_efield_calc: bare_vertex_mkij is the vertex of Z_E and needs born_charges.");
+  utils::check(!bare_vertex_mkij.has_value() || !mpi->comm.root() ||
+                   (bare_vertex_mkij->shape() == std::array<long, 4>{3 * Z_ion.size(), mf->nkpts_ibz(), mf->nbnd(), mf->nbnd()}),
+               "run_lr_efield_calc: bare_vertex_mkij must have the shape (3 n_atom, nk, nb, nb) = ({}, {}, {}, {}).",
+               3 * Z_ion.size(), mf->nkpts_ibz(), mf->nbnd(), mf->nbnd());
+  if (with_extra) {
+    auto const shape_extra = extra->DeltaH0_mskij->shape();
+    utils::check(shape_extra[1] == mf->nspin() && shape_extra[2] == mf->nkpts_ibz() && shape_extra[3] == mf->nbnd() &&
+                     shape_extra[4] == mf->nbnd() && static_cast<bool>(extra->on_solve),
+                 "run_lr_efield_calc: the extra modes need a stack (n_extra, {}, {}, {}, {}) and a callback.",
+                 mf->nspin(), mf->nkpts_ibz(), mf->nbnd(), mf->nbnd());
+  }
 
   const lr_kernel_spec kernel_a = kernel_spec_from_method(method);
   lr_kernel_spec kernel_x = kernel_a;  // K^X: the Q → 0 limit of χ̄ takes no Hartree rung and no ΔW rung (fixed W)
@@ -678,6 +655,7 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
   // K_a, W_c(iν=0) for the HSEX preconditioner of the phases that have a Σ; G(τ) is read only by a W recompute
   const lr_iter_params iter_params = read_lr_iter_params(pt, /*qp_static_sigma=*/false);
   const bool use_precond = iter_params.alg == "GCR" || iter_params.alg == "damping";  // true unless DIIS, which takes no preconditioner
+  const std::string precond_name = has_sigma && use_precond ? "HSEX" : "none";  // precond_method of the A1/X/A2 solves
   if (has_sigma && !use_precond)
     app_log(2, "  - iter_alg DIIS takes no preconditioner: the HSEX preconditioner is dropped");
   const lr_W_needs W_needs{.W_tRPQ = has_sigma, .W_full = kernel_a.sigma_G_dW, .Wc0 = has_sigma && use_precond};
@@ -782,47 +760,42 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
   for (auto& opt_sv : opt_sv_wskij) opt_sv.reset();
 
   // 7. Phase A2: G^E_α with K_a and the source V^E_α, with the stationary hessian over the three modes
-  // Bare ionic vertex g, spin 0 (born_charges needs nspin = 1): the operand of Z_el, read on the root only. With
-  // born_charges_phonon it is also the node-shared stack (3 n_atom, 1, nk, nb, nb), whose slices are the ΔH0 of the
-  // phonon modes; the complex Z^el (n_atom, 3, 3) is filled by the A2 solves
+  // Bare ionic vertex g, spin 0 (born_charges needs nspin = 1): the operand of Z_el, read on the root only; the
+  // complex Z^el (n_atom, 3, 3) is filled by the A2 solves
   decltype(nda::range::all) all;
   nda::array<ComplexType, 3> Z_el_kab;
   if (born_charges) Z_el_kab = nda::zeros<ComplexType>(Z_ion.size(), n_dirs, n_dirs);
-  const long n_phonon_modes = born_charges_phonon ? 3 * Z_ion.size() : 0;  // phonon modes of the A2 hessian batch
-  const long n_modes = n_dirs + n_phonon_modes;                            // modes 0..2: fields, 3 + 3κ + β: phonons
+  const long n_extra = with_extra ? extra->DeltaH0_mskij->shape()[0] : 0;  // extra modes of the A2 hessian batch
+  const long n_modes = n_dirs + n_extra;                                    // modes 0..2: fields, 3 + m: extra modes
+  lr_efield_output out;
+  out.niter_extra = nda::zeros<long>(n_extra);
   {
-    std::optional<sArray_5D_t> opt_sg_mskij;
     std::optional<nda::array_const_view<ComplexType, 4>> opt_g_mkij;  // root only, (3 n_atom, nk, nb, nb)
     nda::array<ComplexType, 5> g_root_skij;                            // root only, (ns, 3 n_atom, nk, nb, nb)
     if (born_charges) {
-      g_root_skij = orbitals::bare_eph_vertex(*mf, q_vec);
-      if (born_charges_phonon) {
-        // Using the node-shared stack: ns = 1, so the root's array reshapes to (3 n_atom, 1, nk, nb, nb) without a copy
-        std::optional<nda::array<ComplexType, 5>> g_mskij_root;
-        if (mpi->comm.root())
-          g_mskij_root = nda::reshape(std::move(g_root_skij), std::array<long, 5>{3 * Z_ion.size(), ns, nk, nb, nb});
-        opt_sg_mskij.emplace(math::shm::make_shared_from_root_input<ComplexType, 5>(*mpi, g_mskij_root));
-        g_mskij_root.reset();
-        if (mpi->comm.root()) opt_g_mkij.emplace(opt_sg_mskij->local()(all, 0, nda::ellipsis{}));
-      } else if (mpi->comm.root()) {
-        // Using the root's array alone
-        opt_g_mkij.emplace(g_root_skij(0, nda::ellipsis{}));
+      if (bare_vertex_mkij) {
+        // Using the caller's vertex
+        if (mpi->comm.root()) opt_g_mkij.emplace(*bare_vertex_mkij);
+      } else {
+        // Computing the vertex
+        g_root_skij = orbitals::bare_eph_vertex(*mf, q_vec);
+        if (mpi->comm.root()) opt_g_mkij.emplace(g_root_skij(0, nda::ellipsis{}));
       }
     }
-    // One source record per mode, used by the mode's solve and by the hessian: field a has ΔH = V^E_a, phonon m
-    // ΔH0 = g_m
+    // One source record per mode, used by the mode's solve and by the hessian: field a has ΔH = V^E_a, extra mode m
+    // ΔH0 = slice m of the stack
     std::vector<lr_mode_source> modes(n_modes);
     for (long a = 0; a < n_dirs; ++a) modes[a].DeltaH.emplace(sVE_xwskij.local()(a, all, all, all, all, all));
-    for (long m = 0; m < n_phonon_modes; ++m)
-      modes[n_dirs + m].DeltaH0.emplace(opt_sg_mskij->local()(m, nda::ellipsis{}));
+    for (long m = 0; m < n_extra; ++m)
+      modes[n_dirs + m].DeltaH0.emplace(extra->DeltaH0_mskij->local()(m, nda::ellipsis{}));
     lr_driver driver(gs_dyson, q_vec);
     // lr_driver::lr_setup reads only the presence of the dynamic source, here mode 0's
     auto p = make_params(kernel_a, modes[0].DeltaH);
     p.hessian_nmodes = n_modes;
     p.nmodes_dynamic_source = count_dynamic_modes(modes);
     p.hessian_stationary = true;
-    // The hessian stores ΔG of every mode; a phonon solve of a Σ-free kernel has no dynamic source to trigger it
-    p.save_DeltaG = born_charges_phonon;
+    // The hessian stores ΔG of every mode; an extra-mode solve of a Σ-free kernel has no dynamic source to trigger it
+    p.save_DeltaG = with_extra;
     driver.lr_setup(sG_wskij, thc, W.ops.get(), p);
     lr_hessian_t hessian(mpi, ft, k_weight, spin_factor, n_modes, has_sigma, ns, nk, nb, /*plain_only=*/false,
                          /*has_dynamic_source=*/true);
@@ -847,23 +820,38 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
       hessian.store_mode(a, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma, &sDeltaG_tskij);
       mpi->comm.barrier();
     }
-    // 7.5 Phonon modes 3 + m: static source ΔH0 = g_m, no ΔH(iω); no fix_density, as for the fields
-    //     (ΔN ∝ e^{-gap/2T} ≈ 0, as for κ̄)
-    for (long m = 0; m < n_phonon_modes; ++m) {
-      const long niter_phonon = solve_mode(n_dirs + m);
-      app_log(1, "  phonon mode {} (atom {}, direction {}): {} iterations", m, m / 3, m % 3, niter_phonon);
+    const lr_efield_solve_labels labels{.hartree = kernel_a.hartree,
+                                        .exchange = kernel_a.exchange,
+                                        .gw_mode = kernel_a.sigma_G_dW ? "full" : kernel_a.sigma_dG_W ? "fixed_W" : "none",
+                                        .precond_method = precond_name != "none" ? precond_name : std::string()};
+    // 7.5 Extra modes 3 + m: static source ΔH0 = slice m, no ΔH(iω); no fix_density, as for the fields
+    for (long m = 0; m < n_extra; ++m) {
+      out.niter_extra(m) = solve_mode(n_dirs + m);
+      extra->on_solve(m, out.niter_extra(m), sDeltaG_tskij, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma, labels);
       hessian.store_mode(n_dirs + m, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma, &sDeltaG_tskij);
       mpi->comm.barrier();
     }
-    // 7.6 H_plain from the stored modes, H_sym for the field columns (the only stationary columns the outputs read)
+    // 7.6 H_plain from the stored modes; H_sym for the field columns, which ε∞ reads, and for the extra
+    //     columns too if they are stationary
     res.hess = hessian.evaluate(driver.dyson(), sDeltaDm_skij, sDeltaF_skij, pDeltaSigma, &sDeltaG_tskij, modes,
-                                /*fix_density=*/false, /*n_stationary_columns=*/n_dirs);
+                                /*fix_density=*/false,
+                                /*n_stationary_columns=*/with_extra && extra->stationary_hessian ? n_modes : n_dirs);
     hessian.print_timers();
     mpi->comm.barrier();
   }
 
   W.ops.reset();  // the W operands are not read after phase A2 (with reuse_W the cache keeps them)
   thc.release_dZ_cache();
+
+  // The herm_* results are those of the 3 x 3 field block, so that they do not depend on the extra modes (evaluate
+  // measures the leading n x n block, all modes with stationary extra columns; those values are in the hessian log)
+  {
+    const auto field = nda::range(n_dirs);
+    out.hess = res.hess;  // the returned hessian keeps evaluate's values
+    res.hess.herm_plain = herm_dev(res.hess.hessian_plain(field, field));
+    res.hess.herm_sym = herm_dev(res.hess.hessian_sym(field, field));
+    res.hess.herm_M = herm_dev(res.hess.M(field, field));
+  }
 
   // 8. χ̄⁽²⁾ = ½(T + Tᵀ), T = term 1 + term 2 + term 3; ε∞ = δ - 4π Re χ̄⁽²⁾
   nda::array<ComplexType, 2> T(n_dirs, n_dirs);
@@ -894,28 +882,8 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
           res.Z_el_imag_max = std::max(res.Z_el_imag_max, std::abs(Z_el_kab(kappa, a, b).imag()));
         }
     res.Z_E = make_born_charge_form(std::move(Z_el), Z_ion);
-  }
-
-  // 8c. Z_ph^el(κ, a, β) = -Re H_plain[a, 3+3κ+β], Z_sym^el(κ, a, β) = -Re H_sym[3+3κ+β, a] (the hessian omits the 1/Ω
-  //     of the pairing, as Z_el); Z_E = -Re H_plain[3+3κ+β, a] is checked against Z_el
-  double Z_E_identity_max = 0.0, Z_ph_imag_max = 0.0, Z_sym_imag_max = 0.0;
-  if (born_charges_phonon) {
-    nda::array<double, 3> Z_ph_el = nda::zeros<double>(Z_ion.size(), n_dirs, n_dirs);
-    nda::array<double, 3> Z_sym_el = nda::zeros<double>(Z_ion.size(), n_dirs, n_dirs);
-    for (long kappa = 0; kappa < Z_ion.size(); ++kappa)
-      for (long a = 0; a < n_dirs; ++a)
-        for (long b = 0; b < n_dirs; ++b) {
-          const long mode = n_dirs + 3 * kappa + b;
-          const ComplexType Z_ph = -res.hess.hessian_plain(a, mode), Z_sym = -res.hess.hessian_sym(mode, a);
-          Z_ph_el(kappa, a, b) = Z_ph.real();
-          Z_sym_el(kappa, a, b) = Z_sym.real();
-          Z_E_identity_max = std::max(Z_E_identity_max,
-                                      std::abs(res.Z_E.el(kappa, a, b) + res.hess.hessian_plain(mode, a).real()));
-          Z_ph_imag_max = std::max(Z_ph_imag_max, std::abs(Z_ph.imag()));
-          Z_sym_imag_max = std::max(Z_sym_imag_max, std::abs(Z_sym.imag()));
-        }
-    res.Z_ph = make_born_charge_form(std::move(Z_ph_el), Z_ion);
-    res.Z_sym = make_born_charge_form(std::move(Z_sym_el), Z_ion);
+    out.Z_ion = Z_ion;
+    out.Z_el = res.Z_E.el;
   }
 
   // 9. Diagnostics (note sec:diagnostics): one root-rank warning per failed check
@@ -946,35 +914,20 @@ void run_lr_efield_calc(eri_t &eri, ptree const& pt) {
   }
   app_log(1, "\n  ε∞ (xx, yy, zz) = {:.6f}  {:.6f}  {:.6f}", eps_inf(0, 0), eps_inf(1, 1), eps_inf(2, 2));
   if (born_charges && mpi->comm.root()) {  // Z_el_kab is filled on the root only
-    for (long kappa = 0; kappa < res.Z_E.star.extent(0); ++kappa)
-      app_log(1, "  Z* atom {} (xx, yy, zz) = {:.6f}  {:.6f}  {:.6f}", kappa, res.Z_E.star(kappa, 0, 0),
-              res.Z_E.star(kappa, 1, 1), res.Z_E.star(kappa, 2, 2));
-    double sum_rule_max = 0.0;
-    for (double z : res.Z_E.sum_rule) sum_rule_max = std::max(sum_rule_max, std::abs(z));
-    app_log(1, "  sum rule max|Σ_κ Z*| = {:.2e}, max|Im Z^el| = {:.2e}", sum_rule_max, res.Z_el_imag_max);
-  }
-  if (born_charges_phonon && mpi->comm.root()) {
-    for (long kappa = 0; kappa < res.Z_ph.star.extent(0); ++kappa) {
-      app_log(1, "  Z_ph* atom {} (xx, yy, zz) = {:.6f}  {:.6f}  {:.6f}", kappa, res.Z_ph.star(kappa, 0, 0),
-              res.Z_ph.star(kappa, 1, 1), res.Z_ph.star(kappa, 2, 2));
-      app_log(1, "  Z_sym* atom {} (xx, yy, zz) = {:.6f}  {:.6f}  {:.6f}", kappa, res.Z_sym.star(kappa, 0, 0),
-              res.Z_sym.star(kappa, 1, 1), res.Z_sym.star(kappa, 2, 2));
-    }
-    double ph_sum_max = 0.0, sym_sum_max = 0.0;
-    for (double z : res.Z_ph.sum_rule) ph_sum_max = std::max(ph_sum_max, std::abs(z));
-    for (double z : res.Z_sym.sum_rule) sym_sum_max = std::max(sym_sum_max, std::abs(z));
-    app_log(1, "  sum rule max|Σ_κ Z_ph*| = {:.2e}, max|Σ_κ Z_sym*| = {:.2e}; max|Im Z_ph^el| = {:.2e}, "
-               "max|Im Z_sym^el| = {:.2e}; max|Z_el + Re H_plain[(κβ), a]| = {:.2e}", ph_sum_max, sym_sum_max,
-            Z_ph_imag_max, Z_sym_imag_max, Z_E_identity_max);
+    log_born_charge_stars("Z*", res.Z_E);
+    app_log(1, "  sum rule max|Σ_κ Z*| = {:.2e}, max|Im Z^el| = {:.2e}", max_abs_sum_rule(res.Z_E), res.Z_el_imag_max);
   }
 
   // 10. The root writes linear_response_efield/
-  res.precond_method = has_sigma && use_precond ? "HSEX" : "none";
+  res.precond_method = precond_name;
   if (mpi->comm.root()) write_efield_results(output + ".mbpt.h5", res);
   mpi->comm.barrier();
+  return out;
 }
 
 // run_lr_efield_calc instantiation (THC only, as run_lr_calc)
-template void run_lr_efield_calc(mb_eri_t<thc_reader_t, thc_reader_t, thc_reader_t, thc_reader_t>&, ptree const&);
+template lr_efield_output run_lr_efield_calc(mb_eri_t<thc_reader_t, thc_reader_t, thc_reader_t, thc_reader_t>&,
+                                             ptree const&, std::optional<lr_extra_static_modes> const&,
+                                             std::optional<nda::array_const_view<ComplexType, 4>> const&);
 
 } // namespace methods

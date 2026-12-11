@@ -341,9 +341,7 @@ def read_lr_hessian(filename: str) -> dict:
 
     ``hessian_call_index`` is the 0-based perturbation index WITHIN the run_lr
     call, which is all the C++ knows: it is handed a bare DeltaH0 stack and no
-    mode numbering. It is not a phonon mode number, and deliberately not named
-    like the ``hessian_modes`` dataset the phonon drivers write (1-based phonon
-    modes) — mapping one to the other is the caller's job.
+    mode numbering; mapping it to a phonon mode number is the caller's job.
 
     Under MPI, prefer calling on rank 0 only: concurrent h5py opens of the same
     file can contend on the file lock.

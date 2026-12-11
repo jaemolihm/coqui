@@ -22,6 +22,7 @@
 #ifndef METHODS_MBPT_DRIVERS_H
 #define METHODS_MBPT_DRIVERS_H
 
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -38,6 +39,7 @@
 #include "mean_field/MF.hpp"
 #include "methods/mb_state/mb_state.hpp"
 #include "methods/SCF/lr_driver.hpp"
+#include "methods/SCF/lr_hessian.hpp"
 
 namespace mpi3 = boost::mpi3;
 namespace methods
@@ -290,19 +292,88 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
 /// Drop the W operands and eps^-1 heads kept by run_lr_calc or run_lr_efield_calc with reuse_W = true. No-op if none is kept.
 void release_lr_W_cache();
 
+/// Labels of an A2 solve of run_lr_efield_calc that chkpt::dump_lr records and only that driver knows.
+struct lr_efield_solve_labels {
+  bool hartree = false, exchange = false;  ///< kernel rungs of the solve (dump_lr include_hartree, include_exchange)
+  std::string gw_mode;                     ///< "full" | "fixed_W" | "none" (dump_lr gw_mode)
+  std::string precond_method;              ///< "HSEX", or empty if the solve is not preconditioned (dump_lr precond_method)
+};
+
+/**
+ * Extra static-source modes that run_lr_efield_calc solves in its phase A2 hessian batch after the three field modes
+ * (mode 3 + m is slice m of the stack). They are solved with the field kernel at fixed μ, ΔH0 = slice, no ΔH(iω).
+ */
+struct lr_extra_static_modes {
+  /// ΔH0 of every extra mode, node-shared (n_extra, ns, nk, nb, nb); owned by the caller, valid during the call
+  const math::shm::shared_array<nda::array_view<ComplexType, 5>>* DeltaH0_mskij = nullptr;
+  /// true: the hessian columns of the extra modes are stationary too (one extra Dyson solve each); false: only the
+  /// three field columns are
+  bool stationary_hessian = false;
+  /// Called on every rank after the solve of extra mode m (0-based) with its iteration count, ΔG(τ), ΔDm, ΔF and ΔΣ(τ)
+  /// (nullptr for a Σ-free kernel), before the next solve; ΔG(τ) is always filled
+  std::function<void(long m, long niter, math::shm::shared_array<nda::array_view<ComplexType, 5>> const& sDeltaG_tskij,
+                     math::shm::shared_array<nda::array_view<ComplexType, 4>> const& sDeltaDm_skij,
+                     math::shm::shared_array<nda::array_view<ComplexType, 4>> const& sDeltaF_skij,
+                     math::shm::shared_array<nda::array_view<ComplexType, 5>> const* pDeltaSigma, lr_efield_solve_labels const&)>
+      on_solve;
+};
+
+/// What run_lr_efield_calc returns besides the linear_response_efield/ datasets it writes.
+struct lr_efield_output {
+  lr_hessian_result_t hess;      ///< hessian of the 3 field modes and the extra modes (3 + n_extra), indexed by mode
+  nda::array<long, 1> niter_extra;  ///< iterations of each extra-mode solve (n_extra); empty without extra modes
+  nda::array<double, 1> Z_ion;   ///< (n_atom) ionic valence charges Z_κ; empty unless born_charges
+  nda::array<double, 3> Z_el;    ///< Z^el of the field solves (n_atom, 3, 3), filled on the global root, zeros on other ranks; empty unless born_charges
+};
+
 /**
  * Electronic dielectric tensor ε∞ from eight Q = 0 LR solves on one ground state (note efield_lr.tex).
  *
  * Needs a full-BZ, npol = 1 mean field with the velocity matrix v0 (pw2coqui add_velocity). Writes
  * linear_response_efield/ (eps_inf, chi2 and its three terms, hessian and thermal diagnostics) to <output>.mbpt.h5.
  *
- * @param eri - [INPUT] ERI handler (must be THC)
- * @param pt  - [INPUT] Parameters as property tree: prefix, output, method ("none", "Hartree", "HF", "GW0", "GW"), max_iter,
- *              tol, iter_alg.*, reuse_W, recompute_W, screened_interaction_file, h0_source,
- *              input_type, input_iter; the key list is on the definition in SCF/lr_efield.cpp.
+ * @param eri    - [INPUT] ERI handler (must be THC)
+ * @param pt     - [INPUT] Parameters as property tree: prefix, output, method ("none", "Hartree", "HF", "GW0",
+ *                 "GW"), max_iter, tol, iter_alg.*, reuse_W, recompute_W, screened_interaction_file, h0_source,
+ *                 input_type, input_iter, born_charges; the key list is on the definition in SCF/lr_efield.cpp.
+ * @param extra  - [INPUT] std::nullopt: the field-only run of run_lr_efield. Set (by run_phonon_calc): the extra static
+ *                 modes are solved in phase A2 and handed to extra->on_solve (see lr_extra_static_modes)
+ * @param bare_vertex_mkij - [INPUT] std::nullopt: with born_charges, Z_E contracts a bare vertex that the driver computes
+ *                 itself (orbitals::bare_eph_vertex). Set (requires born_charges; every rank must pass it): that vertex,
+ *                 spin 0, (3 n_atom, nk, nb, nb), read on the global root only
+ * @return the hessian of all modes, the extra-mode iteration counts, Z_ion and Z_el (see lr_efield_output)
  */
 template<typename eri_t>
-void run_lr_efield_calc(eri_t &eri, ptree const& pt);
+lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt,
+                                    std::optional<lr_extra_static_modes> const& extra = std::nullopt,
+                                    std::optional<nda::array_const_view<ComplexType, 4>> const& bare_vertex_mkij = std::nullopt);
+
+/**
+ * Phonon linear response at wavevector q = `q_vec`: the 3 n_atom bare phonon perturbations g_κα(q) of
+ * orbitals::bare_eph_vertex solved in one batch, in the fixed band basis (no IBC), with CoQuí's own vertex.
+ *
+ * Called by Python `run_phonon`. Dispatch only: with pt["efield"] = false (default) it forwards to run_lr_calc with the
+ * stack g_mskij = (3 n_atom, ns, nk, nb, nb), index m = 3κ+α, so the output (linear_response/mode{m+1}, and the
+ * top-level hessian datasets iff lr_hessian is not "none") is that of run_lr. With pt["efield"] = true (q = 0 only)
+ * it passes the stack g as the extra static modes of run_lr_efield_calc (born_charges = true) and writes from its results:
+ * the per-mode datasets (dump_lr) and the phonon block of the hessian as run_lr does, in linear_response/, and ε∞, Z_E
+ * (by run_lr_efield_calc), Z_ph, Z_sym (appended) in linear_response_efield/.
+ * The block is the phonon x phonon electronic part of the force constants only: no ionic, ⟨∂²V_ion⟩ or LO-TO term.
+ * It is the exact derivative of the checkpoint's ground-state map only for method none on a bare-G0 checkpoint, HF on
+ * HF and GW on scGW; other pairs (GW0 on scGW, Hartree on HF) run and are logged.
+ * Requires nspin = 1, npol = 1 and a full-BZ mean field with the radial pseudopotential data of the bare vertex.
+ * `output` must be an existing .mbpt.h5; its linear_response/ and linear_response_efield/ groups (of any earlier run_lr,
+ * run_lr_efield or run_phonon) are deleted after the input checks, before the solves.
+ *
+ * @param pt - [INPUT] the run_lr keys (prefix, output, method, lr_hessian, max_iter, tol, fix_density, iter_alg.*,
+ *             precond_*, reuse_W, recompute_W, screened_interaction_file, save_DeltaG, nbnd_save, input_type,
+ *             input_iter, h0_source) and "efield" (false). With efield: fix_density must be false, precond_method
+ *             "none", precond_tol and precond_max_iter unset (the driver chooses the preconditioner), and q_vec = 0.
+ * @return per phonon mode (3 n_atom) (number of iterations, Δμ), as run_lr_calc (Δμ = 0 with efield)
+ */
+template<typename eri_t>
+std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
+run_phonon_calc(eri_t &eri, ptree const& pt, nda::array<double, 1> const& q_vec);
 
 /**
  * @brief Linear response GW self-energy with fixed W (term 1)
