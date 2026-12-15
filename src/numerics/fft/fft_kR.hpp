@@ -24,6 +24,7 @@
 #include <array>
 #include <cmath>
 #include <map>
+#include <string>
 #include <vector>
 
 #include "configuration.hpp"
@@ -78,49 +79,34 @@ public:
 #if defined(ENABLE_FFTW)
     _n[0] = kp_grid(0); _n[1] = kp_grid(1); _n[2] = kp_grid(2);
     _nk = _n[0] * _n[1] * _n[2];
-    long nk_in = kpts_cart.shape(0);
     // Preconditions are the caller's responsibility (the LR path forbids
     // symmetry and guards the Γ-only case).
-    utils::check(nk_in == _nk,
-                 "fft_kR_t: k-point count {} does not match the MP-mesh product {}", nk_in, _nk);
     utils::check(_nk > 1,
                  "fft_kR_t: single-k (Γ-only) grid; the caller must handle this as a do-nothing copy");
 
-    constexpr double tpi = 2.0 * M_PI;
-    constexpr double tol = 1e-8;
-    _mesh_of_k.resize(_nk);
-    std::vector<bool> seen(_nk, false);
-    // Build _mesh_of_k and validate the grid: map each input k-point's crystal
-    // coords to its lexicographic MP-mesh slot; abort on any off-mesh
-    // point or duplicate slot (i.e. shifted / IBZ-reduced / non-mesh grids).
-    for (long q = 0; q < _nk; ++q) {
-      std::array<long, 3> m;
-      for (int i = 0; i < 3; ++i) {
-        // crystal coordinate: k·a_i / 2π
-        double kcry = (kpts_cart(q, 0) * lattv(i, 0) +
-                       kpts_cart(q, 1) * lattv(i, 1) +
-                       kpts_cart(q, 2) * lattv(i, 2)) / tpi;
-        double md = kcry * _n[i];
-        long mi = std::llround(md);
-        utils::check(std::abs(md - double(mi)) <= tol,
-                     "fft_kR_t: shifted / non-Monkhorst-Pack k-grid not supported "
-                     "(LR assumes an unshifted MP mesh; off-mesh crystal coord {})", md);
-        mi %= _n[i];
-        if (mi < 0) mi += _n[i];
-        m[i] = mi;
-      }
-      long p = (m[0] * _n[1] + m[1]) * _n[2] + m[2];
-      utils::check(!seen[p],
-                   "fft_kR_t: non-bijective k-grid (symmetry-reduced / IBZ?) not supported; "
-                   "the LR path forbids symmetry");
-      seen[p] = true;
-      _mesh_of_k[q] = p;
-    }
+    // Build _mesh_of_k and validate the grid (see validate_mesh).
+    const std::string mesh_error = validate_mesh(kpts_cart, lattv, kp_grid, _mesh_of_k);
+    utils::check(mesh_error.empty(), "fft_kR_t: {}", mesh_error);
     _scratch.resize(_block, _nk);
 #else
     (void)kpts_cart; (void)lattv; (void)kp_grid;
     utils::check(false, "fft_kR_t: requires an FFTW build");
 #endif
+  }
+
+  /**
+   * Can fft_kR_t be built on this k-point set? True iff it is the full Gamma-centered
+   * Monkhorst-Pack mesh (every point on the mesh, each mesh slot hit exactly once),
+   * i.e. exactly when the constructor does not abort. Never aborts.
+   * @param kpts_cart - [INPUT] k-points in CARTESIAN coordinates (nk, 3)
+   * @param lattv     - [INPUT] lattice vectors as rows (3, 3)
+   * @param kp_grid   - [INPUT] MP mesh dimensions (3)
+   */
+  static bool is_full_mp_mesh(::nda::ArrayOfRank<2> auto const& kpts_cart,
+                              ::nda::ArrayOfRank<2> auto const& lattv,
+                              ::nda::ArrayOfRank<1> auto const& kp_grid) {
+    std::vector<long> mesh_of_k;
+    return validate_mesh(kpts_cart, lattv, kp_grid, mesh_of_k).empty();
   }
 
   fft_kR_t(const fft_kR_t&) = delete;
@@ -154,6 +140,51 @@ public:
   }
 
 private:
+  /**
+   * Map each k-point to its lexicographic MP-mesh slot and validate the grid.
+   * Called by the constructor (which aborts on an error) and by is_full_mp_mesh.
+   * @param mesh_of_k - [OUTPUT] mesh_of_k[k] = mesh slot of k-point k (valid if the result is empty)
+   * @return empty string if the points are the full Gamma-centered mesh, else the reason it is not
+   */
+  static std::string validate_mesh(::nda::ArrayOfRank<2> auto const& kpts_cart,
+                                   ::nda::ArrayOfRank<2> auto const& lattv,
+                                   ::nda::ArrayOfRank<1> auto const& kp_grid,
+                                   std::vector<long>& mesh_of_k) {
+    const std::array<long, 3> n = {kp_grid(0), kp_grid(1), kp_grid(2)};
+    const long nk = n[0] * n[1] * n[2];
+    if (kpts_cart.shape(0) != nk)
+      return fmt::format("k-point count {} does not match the MP-mesh product {}",
+                         kpts_cart.shape(0), nk);
+    constexpr double tpi = 2.0 * M_PI;
+    constexpr double tol = 1e-8;
+    mesh_of_k.assign(nk, 0);
+    std::vector<bool> seen(nk, false);
+    for (long q = 0; q < nk; ++q) {
+      std::array<long, 3> m;
+      for (int i = 0; i < 3; ++i) {
+        // crystal coordinate: k·a_i / 2π
+        double kcry = (kpts_cart(q, 0) * lattv(i, 0) +
+                       kpts_cart(q, 1) * lattv(i, 1) +
+                       kpts_cart(q, 2) * lattv(i, 2)) / tpi;
+        double md = kcry * n[i];
+        long mi = std::llround(md);
+        if (std::abs(md - double(mi)) > tol)
+          return fmt::format("shifted / non-Monkhorst-Pack k-grid not supported "
+                             "(LR assumes an unshifted MP mesh; off-mesh crystal coord {})", md);
+        mi %= n[i];
+        if (mi < 0) mi += n[i];
+        m[i] = mi;
+      }
+      long p = (m[0] * n[1] + m[1]) * n[2] + m[2];
+      if (seen[p])
+        return "non-bijective k-grid (symmetry-reduced / IBZ?) not supported; "
+               "the LR path forbids symmetry";
+      seen[p] = true;
+      mesh_of_k[q] = p;
+    }
+    return "";
+  }
+
   void apply(::nda::MemoryArrayOfRank<2> auto const& in,
              ::nda::MemoryArrayOfRank<2> auto&& out,
              bool forward, double scale, bool perm_in, bool perm_out) {

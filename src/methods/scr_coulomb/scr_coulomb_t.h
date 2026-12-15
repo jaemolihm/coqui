@@ -22,6 +22,8 @@
 #ifndef COQUI_SCR_COULOMB_T_H
 #define COQUI_SCR_COULOMB_T_H
 
+#include <cstdlib>
+
 #include "configuration.hpp"
 #include "nda/nda.hpp"
 #include "nda/h5.hpp"
@@ -178,17 +180,38 @@ namespace solvers {
     }
 
     /**
-     * Does eval_Pi_rpa_Rspace take the blocked-FFT k<->R path? The FFT needs the
-     * full Gamma-centered MP mesh, hence nqpts_ibz == nkpts. The dense-gemm
-     * fallback stages through X_R_PQ; the FFT path transforms in place. Shared
-     * with the SCF memory report so its prediction matches what is allocated.
+     * Transform path of each leg of eval_Pi_rpa_Rspace (blocked FFT or dense gemm).
+     * Shared with the SCF memory report so its prediction matches what is allocated.
      */
-    static bool Pi_use_fft([[maybe_unused]] long nkpts,
-                           [[maybe_unused]] long nqpts_ibz) {
+    struct Pi_transform_paths_t {
+      bool k_fft;         // G(k) -> G(R) legs by FFT; else gemm with sf_Rk and X_R_PQ staging
+      bool q_fft;         // Pi(R) -> Pi(q) by FFT onto the (full) q mesh (nqpts_ibz == nkpts)
+      bool q_fft_gather;  // Pi(R) -> Pi(q) by FFT onto the full q mesh, then keep the IBZ rows
+      bool q_gemm() const { return !q_fft && !q_fft_gather; }  // Pi(R) -> Pi(q_ibz) by gemm with sf_qR
+    };
+
+    /**
+     * Decide the transform path of the k legs and of the q leg independently.
+     * The k legs need a full Gamma-centered MP k mesh (k_mesh_full_mp); the q leg
+     * needs the q mesh to be the full mesh (nqpts_ibz == nkpts), unless the
+     * temporary COQUI_JML_PI_QFFT switch selects FFT on the full q mesh followed by
+     * a gather of the IBZ rows (Qpts_ibz() is the first nqpts_ibz rows of Qpts()).
+     * @param k_mesh_full_mp - [INPUT] fft_kR_t::is_full_mp_mesh(MF->kpts(), ...)
+     */
+    static Pi_transform_paths_t Pi_transform_paths([[maybe_unused]] long nkpts,
+                                                   [[maybe_unused]] long nqpts,
+                                                   [[maybe_unused]] long nqpts_ibz,
+                                                   [[maybe_unused]] bool k_mesh_full_mp) {
 #if defined(ENABLE_FFTW)
-      return (nkpts != 1) && (nqpts_ibz == nkpts) && !utils::debug_gemm_ft();
+      const bool fft_allowed = (nkpts != 1) && !utils::debug_gemm_ft();
+      // JML: temporary switch to time the gather alternative for the q leg
+      const bool q_gather_requested = (std::getenv("COQUI_JML_PI_QFFT") != nullptr);
+      const bool q_fft = fft_allowed && (nqpts_ibz == nkpts);
+      return {fft_allowed && k_mesh_full_mp,
+              q_fft,
+              fft_allowed && !q_fft && q_gather_requested && (nqpts == nkpts)};
 #else
-      return false;
+      return {false, false, false};
 #endif
     }
 
@@ -309,7 +332,7 @@ namespace solvers {
 
     // Blocked-FFT engines for the spatial k<->R transform in eval_Pi_rpa_Rspace.
     // Built lazily; _fft_k transforms the kpts-indexed G, _fft_q the Qpts-indexed Pi.
-    // Used when COQUI_DEBUG_GEMM_FT is unset and the q-mesh is symmetry-unreduced.
+    // Used per leg as decided by Pi_transform_paths.
     std::optional<math::fft::fft_kR_t> _fft_k, _fft_q;
   public:
     utils::TimerManager& timer() { return _Timer; }
