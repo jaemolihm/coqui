@@ -126,7 +126,7 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
 
   // The single t-pool sub-communicator size of the run: Pi splits comm on t_origin
   // into np_P*np_Q, and the k-space Sigma splits dW_tqPQ's comm the same way
-  // (asserted equal at thc_gw.icc:269), so one divisor serves every t-pool row.
+  // (asserted equal in eval_Sigma_all_kspace), so one divisor serves every t-pool row.
   auto [pi_pgrid, pi_bsize] =
       solvers::scr_coulomb_t::Pi_tau_proc_grid(nproc, p.nth, p.nqi, p.ns, p.nk);
   const long ntpools  = std::max(1L, pi_pgrid[0]);
@@ -319,7 +319,8 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
       arrays.push_back({"sG_ttskij",    shp5b(p.nt_f), band5(p.nt_f), SHARED, G_SIGMA});
     } else {
       // Exact: none of the three is reset inside eval_Sigma_all_kspace.
-      arrays.push_back({"dSigma_skPQ",   shp4k(p.nki), auxk4(p.nki), TPOOL, G_SIGMA});
+      arrays.push_back({"Sigma_aux_isskPQ", fmt::format("({},{},{},{},{})", p.nsym_q, p.ns, p.nki, p.NP, p.NP),
+                        double(p.nsym_q) * auxk4(p.nki), TPOOL, G_SIGMA});
       arrays.push_back({"dG_skPQ",       shp4k(p.nk - p.nk_trev),
                         auxk4(p.nk - p.nk_trev), TPOOL, G_SIGMA});
       arrays.push_back({"Sigma_skij_partial", shp4b(), band4(), PERRANK, G_SIGMA});
@@ -439,7 +440,7 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
       std::array<long, 4> k_pgrid = {1, 1, np_P, np_Q};
       std::array<long, 4> k_bsize = {1, pi_bsize[1], pi_bsize[2], pi_bsize[3]};
       row("aux Σ, k-space", pg4(k_pgrid, "(s,k,P,Q)"), bs4(k_bsize),
-          "dSigma_skPQ, dG_skPQ  [on t_intra_comm]");
+          "dG_skPQ  [on t_intra_comm]");
     }
   }
 
