@@ -35,6 +35,7 @@
 #include "utilities/lr_utils.hpp"
 #include "utilities/mpi_context.h"
 #include "methods/ERI/detail/concepts.hpp"
+#include "methods/ERI/thc_dZ_layout.hpp"
 #include "methods/HF/thc_solver_comm.hpp"
 #include "mean_field/MF.hpp"
 
@@ -240,21 +241,28 @@ void lr_precompute_W_full(memory::darray_t<Array_4D_t, communicator_t>& dW_c_wqP
                   ? q_origin / std::max(nq_loc, 1L)
                   : (q_origin - nqpts % w_pgrid[1]) / std::max(nq_loc, 1L);
 
-  // 2. W_full(w, q) = W_c(w, q) + Z(q)
+  // 2. W_full(w, q) = W_c(w, q) + Z(q), with Z(q) of all local q from one redistribute when the w axis is
+  //    undivided and Z is in core (dZ_on_wqPQ_layout), else from thc.Z per q
+  auto dZ_qPQ = dZ_on_wqPQ_layout(dW_c_wqPQ, thc);
   auto W_c_loc = dW_c_wqPQ.local();
   for (long iq_loc = 0; iq_loc < nq_loc; ++iq_loc) {
     long iq = q_origin + iq_loc;
-    auto Z_PQ = thc.Z(iq, P_rng, Q_rng, qpool_id, w_pgrid[1], q_intra_comm);
+    nda::array<ComplexType, 2> Z_PQ;
+    if (dZ_qPQ)
+      Z_PQ = dZ_qPQ->local()(iq_loc, nda::ellipsis{});
+    else
+      Z_PQ = thc.Z(iq, P_rng, Q_rng, qpool_id, w_pgrid[1], q_intra_comm);
     for (long iw = 0; iw < nw_loc; ++iw) {
       W_c_loc(iw, iq_loc, nda::range::all, nda::range::all) += Z_PQ;
     }
   }
   // 3. Prevent dead block in thc.Z() when q-tiles are uneven (some ranks have fewer local q-points). Same idiom as
   //    scr_coulomb_t::dyson_W_in_place.
-  for (long iq_loc = nq_loc; iq_loc < nq_loc_max; ++iq_loc) {
-    auto Z_PQ = thc.Z(0L, P_rng, Q_rng, qpool_id, w_pgrid[1], q_intra_comm);
-    (void)Z_PQ;
-  }
+  if (!dZ_qPQ)
+    for (long iq_loc = nq_loc; iq_loc < nq_loc_max; ++iq_loc) {
+      auto Z_PQ = thc.Z(0L, P_rng, Q_rng, qpool_id, w_pgrid[1], q_intra_comm);
+      (void)Z_PQ;
+    }
 
   app_log(2, "  lr_precompute_W_full:");
   app_log(2, "    - q-dist pgrid: ({}, {}, {}, {})", w_pgrid[0], w_pgrid[1], w_pgrid[2], w_pgrid[3]);
