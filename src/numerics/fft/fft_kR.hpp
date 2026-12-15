@@ -79,8 +79,7 @@ public:
 #if defined(ENABLE_FFTW)
     _n[0] = kp_grid(0); _n[1] = kp_grid(1); _n[2] = kp_grid(2);
     _nk = _n[0] * _n[1] * _n[2];
-    // Preconditions are the caller's responsibility (the LR path forbids
-    // symmetry and guards the Γ-only case).
+    // Callers check is_full_mp_mesh or guarantee a full mesh, and handle the Γ-only case.
     utils::check(_nk > 1,
                  "fft_kR_t: single-k (Γ-only) grid; the caller must handle this as a do-nothing copy");
 
@@ -98,6 +97,8 @@ public:
    * Can fft_kR_t be built on this k-point set? True iff it is the full Gamma-centered
    * Monkhorst-Pack mesh (every point on the mesh, each mesh slot hit exactly once),
    * i.e. exactly when the constructor does not abort. Never aborts.
+   * For MF->kpts() the symmetry class already enforces nkpts == prod(kp_grid) and a
+   * regular grid (bz_symmetry.hpp), so this returns false there only for a shifted mesh.
    * @param kpts_cart - [INPUT] k-points in CARTESIAN coordinates (nk, 3)
    * @param lattv     - [INPUT] lattice vectors as rows (3, 3)
    * @param kp_grid   - [INPUT] MP mesh dimensions (3)
@@ -132,7 +133,7 @@ public:
           /*perm_in=*/true, /*perm_out=*/false);
   }
 
-  /// out(k, c) = Σ_R e^{+i k·R} in(R, c)
+  /// out(k, c) = Σ_R e^{+i k·R} in(R, c); out may hold only the first out.shape(0) <= nk k-points
   void R_to_k(::nda::MemoryArrayOfRank<2> auto const& in,
               ::nda::MemoryArrayOfRank<2> auto&& out) {
     apply(in, out, /*forward=*/false, 1.0,
@@ -170,15 +171,14 @@ private:
         long mi = std::llround(md);
         if (std::abs(md - double(mi)) > tol)
           return fmt::format("shifted / non-Monkhorst-Pack k-grid not supported "
-                             "(LR assumes an unshifted MP mesh; off-mesh crystal coord {})", md);
+                             "(k-point not on the Gamma-centered MP mesh, crystal coord {})", md);
         mi %= n[i];
         if (mi < 0) mi += n[i];
         m[i] = mi;
       }
       long p = (m[0] * n[1] + m[1]) * n[2] + m[2];
       if (seen[p])
-        return "non-bijective k-grid (symmetry-reduced / IBZ?) not supported; "
-               "the LR path forbids symmetry";
+        return "k-point set is not the full MP mesh (duplicate mesh slot; symmetry-reduced?)";
       seen[p] = true;
       mesh_of_k[q] = p;
     }
@@ -189,8 +189,10 @@ private:
              ::nda::MemoryArrayOfRank<2> auto&& out,
              bool forward, double scale, bool perm_in, bool perm_out) {
 #if defined(ENABLE_FFTW)
-    utils::check(in.shape(0) == _nk && out.shape(0) == _nk &&
-                 in.shape(1) == out.shape(1),
+    // perm_out (R_to_k) may write a prefix of the k rows
+    const long nrow_out = out.shape(0);
+    utils::check(in.shape(0) == _nk && in.shape(1) == out.shape(1) &&
+                 (nrow_out == _nk || (perm_out && nrow_out <= _nk)),
                  "fft_kR_t::apply: shape mismatch in=({},{}) out=({},{}) nk={}",
                  in.shape(0), in.shape(1), out.shape(0), out.shape(1), _nk);
     utils::check(in.indexmap().is_contiguous() && out.indexmap().is_contiguous(),
@@ -211,7 +213,7 @@ private:
       if (forward) impl::host::fwdfft(plan, s, s);
       else         impl::host::invfft(plan, s, s);
       // scatter (with scale): out(r, c0 + j) = scale * _scratch(j, p)
-      for (long r = 0; r < _nk; ++r) {
+      for (long r = 0; r < nrow_out; ++r) {
         const long p = perm_out ? _mesh_of_k[r] : r;
         for (long j = 0; j < b; ++j) out(r, c0 + j) = scale * _scratch(j, p);
       }

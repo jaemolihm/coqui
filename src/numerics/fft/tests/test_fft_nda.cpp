@@ -29,6 +29,7 @@
 
 #include "nda/nda.hpp"
 #include "numerics/fft/nda.hpp"
+#include "numerics/fft/fft_kR.hpp"
 #include "utilities/test_common.hpp"
 
 namespace bdft_tests
@@ -286,5 +287,62 @@ TEST_CASE("fft_nda", "[fft]")
  basic_plan_c<ComplexType,DEVICE_MEMORY>();
 #endif
 }
+
+
+#if defined(ENABLE_FFTW)
+// fft_kR_t::is_full_mp_mesh on a permuted full mesh, an IBZ-like subset, a half-shifted mesh and a
+// duplicated point; for the full mesh, R_to_k (full and first-rows-only output) vs the direct sum
+// out(k, c) = sum_R e^{+i k.R} in(R, c) with R the lexicographic mesh index.
+TEST_CASE("fft_kR_mesh_check", "[fft]")
+{
+  const std::array<long, 3> n = {2, 2, 3};
+  const long nk = n[0]*n[1]*n[2];
+  const double tpi = 2.0 * M_PI;
+  nda::array<double, 2> lattv = nda::eye<double>(3);
+  nda::array<long, 1> kp_grid = {n[0], n[1], n[2]};
+  // k-points (crystal coords x tpi) in reversed mesh order
+  auto make_kpts = [&](long nrows, double shift) {
+    nda::array<double, 2> kpts(nrows, 3);
+    for (long r = 0; r < nrows; ++r) {
+      long p = nk - 1 - r;
+      kpts(r, 0) = tpi * (double(p / (n[1]*n[2])) + shift) / n[0];
+      kpts(r, 1) = tpi * (double((p / n[2]) % n[1]) + shift) / n[1];
+      kpts(r, 2) = tpi * (double(p % n[2]) + shift) / n[2];
+    }
+    return kpts;
+  };
+  auto kpts = make_kpts(nk, 0.0);
+
+  // (a) permuted full mesh; (b) subset; (c) half-shifted mesh; (d) duplicate point with the right count
+  REQUIRE(math::fft::fft_kR_t::is_full_mp_mesh(kpts, lattv, kp_grid));
+  REQUIRE_FALSE(math::fft::fft_kR_t::is_full_mp_mesh(make_kpts(nk - 2, 0.0), lattv, kp_grid));
+  REQUIRE_FALSE(math::fft::fft_kR_t::is_full_mp_mesh(make_kpts(nk, 0.5), lattv, kp_grid));
+  auto kpts_dup = kpts;
+  kpts_dup(nk - 1, nda::range::all) = kpts(0, nda::range::all);
+  REQUIRE_FALSE(math::fft::fft_kR_t::is_full_mp_mesh(kpts_dup, lattv, kp_grid));
+
+  // R_to_k vs direct sum, all rows and a prefix of the rows
+  const long nc = 5;
+  nda::array<ComplexType, 2> in(nk, nc);
+  utils::fillRandomArray(in);
+  nda::array<ComplexType, 2> ref(nk, nc);
+  ref() = 0.0;
+  for (long r = 0; r < nk; ++r)
+    for (long p = 0; p < nk; ++p) {
+      long R0 = p / (n[1]*n[2]), R1 = (p / n[2]) % n[1], R2 = p % n[2];
+      double phase = kpts(r, 0)*R0 + kpts(r, 1)*R1 + kpts(r, 2)*R2;
+      ComplexType e(std::cos(phase), std::sin(phase));
+      for (long c = 0; c < nc; ++c) ref(r, c) += e * in(p, c);
+    }
+  math::fft::fft_kR_t fft(kpts, lattv, kp_grid);
+  nda::array<ComplexType, 2> out(nk, nc);
+  fft.R_to_k(in, out);
+  REQUIRE(nda::frobenius_norm(out - ref) / nda::frobenius_norm(ref) < 1e-12);
+  const long nk_prefix = 3;
+  nda::array<ComplexType, 2> out_prefix(nk_prefix, nc);
+  fft.R_to_k(in, out_prefix);
+  REQUIRE(nda::frobenius_norm(out_prefix - ref(nda::range(nk_prefix), nda::range::all)) / nda::frobenius_norm(ref) < 1e-12);
+}
+#endif
 
 } // bdft_tests

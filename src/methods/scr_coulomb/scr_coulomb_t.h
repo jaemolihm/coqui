@@ -181,37 +181,38 @@ namespace solvers {
 
     /**
      * Transform path of each leg of eval_Pi_rpa_Rspace (blocked FFT or dense gemm).
-     * Shared with the SCF memory report so its prediction matches what is allocated.
      */
     struct Pi_transform_paths_t {
-      bool k_fft;         // G(k) -> G(R) legs by FFT; else gemm with sf_Rk and X_R_PQ staging
-      bool q_fft;         // Pi(R) -> Pi(q) by FFT onto the (full) q mesh (nqpts_ibz == nkpts)
-      bool q_fft_gather;  // Pi(R) -> Pi(q) by FFT onto the full q mesh, then keep the IBZ rows
-      bool q_gemm() const { return !q_fft && !q_fft_gather; }  // Pi(R) -> Pi(q_ibz) by gemm with sf_qR
+      bool k_fft;  // G(k) -> G(R) legs by FFT; else gemm with sf_Rk and X_R_PQ staging
+      bool q_fft;  // Pi(R) -> Pi(q_ibz) by FFT on the full q mesh (first nqpts_ibz rows kept); else gemm with sf_qR
     };
 
     /**
      * Decide the transform path of the k legs and of the q leg independently.
-     * The k legs need a full Gamma-centered MP k mesh (k_mesh_full_mp); the q leg
-     * needs the q mesh to be the full mesh (nqpts_ibz == nkpts), unless the
-     * temporary COQUI_JML_PI_QFFT switch selects FFT on the full q mesh followed by
-     * a gather of the IBZ rows (Qpts_ibz() is the first nqpts_ibz rows of Qpts()).
-     * @param k_mesh_full_mp - [INPUT] fft_kR_t::is_full_mp_mesh(MF->kpts(), ...)
+     * Shared by eval_Pi_rpa_Rspace and the SCF memory report so the prediction
+     * matches what is allocated. The k legs need MF->kpts() to be the full
+     * Gamma-centered MP mesh; the q leg needs nqpts_ibz == nkpts (no q reduction),
+     * or the temporary COQUI_JML_PI_QFFT switch, which takes FFT on the full q mesh
+     * and keeps the first nqpts_ibz rows (Qpts_ibz() is a prefix of Qpts()).
+     * @param kpts_cart - [INPUT] MF->kpts() in Cartesian coordinates
+     * @param lattv     - [INPUT] lattice vectors as rows
+     * @param kp_grid   - [INPUT] MP mesh dimensions
+     * @param nqpts_ibz - [INPUT] number of irreducible q-points
      */
-    static Pi_transform_paths_t Pi_transform_paths([[maybe_unused]] long nkpts,
-                                                   [[maybe_unused]] long nqpts,
-                                                   [[maybe_unused]] long nqpts_ibz,
-                                                   [[maybe_unused]] bool k_mesh_full_mp) {
+    static Pi_transform_paths_t Pi_transform_paths(
+        [[maybe_unused]] ::nda::ArrayOfRank<2> auto const& kpts_cart,
+        [[maybe_unused]] ::nda::ArrayOfRank<2> auto const& lattv,
+        [[maybe_unused]] ::nda::ArrayOfRank<1> auto const& kp_grid,
+        [[maybe_unused]] long nqpts_ibz) {
 #if defined(ENABLE_FFTW)
+      const long nkpts = kpts_cart.shape(0);
       const bool fft_allowed = (nkpts != 1) && !utils::debug_gemm_ft();
-      // JML: temporary switch to time the gather alternative for the q leg
-      const bool q_gather_requested = (std::getenv("COQUI_JML_PI_QFFT") != nullptr);
-      const bool q_fft = fft_allowed && (nqpts_ibz == nkpts);
-      return {fft_allowed && k_mesh_full_mp,
-              q_fft,
-              fft_allowed && !q_fft && q_gather_requested && (nqpts == nkpts)};
+      // JML: temporary switch to time FFT + IBZ-row gather against gemm for the q leg
+      const bool q_fft_requested = (std::getenv("COQUI_JML_PI_QFFT") != nullptr);
+      return {fft_allowed && math::fft::fft_kR_t::is_full_mp_mesh(kpts_cart, lattv, kp_grid),
+              fft_allowed && (nqpts_ibz == nkpts || q_fft_requested)};
 #else
-      return {false, false, false};
+      return {false, false};
 #endif
     }
 

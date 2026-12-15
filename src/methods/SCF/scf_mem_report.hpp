@@ -29,7 +29,6 @@
 #include <vector>
 
 #include "utilities/mpi_context.h"
-#include "numerics/fft/fft_kR.hpp"
 #include "numerics/imag_axes_ft/IAFT.hpp"
 #include "numerics/iter_scf/iter_scf_t.hpp"
 #include "methods/ERI/detail/concepts.hpp"
@@ -56,7 +55,7 @@ struct scf_mem_params {
   long nq   = 0;         // full-BZ q-points
   long nqi  = 0;         // IBZ q-points
   long nk_trev = 0;      // time-reversal k pairs
-  bool k_mesh_full_mp = false;  // k-points are the full Gamma-centered MP mesh (FFT-able)
+  solvers::scr_coulomb_t::Pi_transform_paths_t pi_paths{false, false};  // RPA Pi transform paths
   long nb   = 0;         // nbnd
   long NP   = 0;         // THC auxiliary-basis rank
 
@@ -114,7 +113,7 @@ scf_mem_params make_scf_mem_params(mf_ptr_t mf, const imag_axes_ft::IAFT& FT,
   p.nq      = mf->nqpts();
   p.nqi     = mf->nqpts_ibz();
   p.nk_trev = mf->nkpts_trev_pairs();
-  p.k_mesh_full_mp = math::fft::fft_kR_t::is_full_mp_mesh(mf->kpts(), mf->lattv(), mf->kp_grid());
+  p.pi_paths = solvers::scr_coulomb_t::Pi_transform_paths(mf->kpts(), mf->lattv(), mf->kp_grid(), p.nqi);
   p.nb      = mf->nbnd();
 
   p.have_hf   = (mb_solver.hf != nullptr);
