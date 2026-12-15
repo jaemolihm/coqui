@@ -318,12 +318,11 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
       arrays.push_back({"dG_tskPQ (= dSigma)", shp5a(p.nth), aux5(p.nth), DIST, G_SIGMA});
       arrays.push_back({"sG_ttskij",    shp5b(p.nt_f), band5(p.nt_f), SHARED, G_SIGMA});
     } else {
-      // Exact: none of the four is reset inside eval_Sigma_all_kspace.
+      // Exact: none of the three is reset inside eval_Sigma_all_kspace.
       arrays.push_back({"dSigma_skPQ",   shp4k(p.nki), auxk4(p.nki), TPOOL, G_SIGMA});
-      arrays.push_back({"dSigma_skPQ_2", shp4k(p.nki), auxk4(p.nki), TPOOL, G_SIGMA});
       arrays.push_back({"dG_skPQ",       shp4k(p.nk - p.nk_trev),
                         auxk4(p.nk - p.nk_trev), TPOOL, G_SIGMA});
-      arrays.push_back({"sSigma_tskab",  shp5b(ntpools), band5(ntpools), SHARED, G_SIGMA});
+      arrays.push_back({"Sigma_skij_partial", shp4b(), band4(), PERRANK, G_SIGMA});
     }
   }
 
@@ -441,14 +440,6 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
       std::array<long, 4> k_bsize = {1, pi_bsize[1], pi_bsize[2], pi_bsize[3]};
       row("aux Σ, k-space", pg4(k_pgrid, "(s,k,P,Q)"), bs4(k_bsize),
           "dSigma_skPQ, dG_skPQ  [on t_intra_comm]");
-      // Mirrors thc_gw.icc:277-279 (the aux->primary redistribute target), whose
-      // input comm is t_intra_comm, i.e. nproc/ntpools ranks.
-      long qpools_2 = utils::find_proc_grid_max_npools(np_tpool, p.nki, 0.2);
-      long np_P_2 = utils::find_proc_grid_min_diff(np_tpool / qpools_2, 1, 1);
-      long np_Q_2 = (np_tpool / qpools_2) / np_P_2;
-      row("aux Σ→primary, k", fmt::format("(t,q,P,Q)=({},{},{},{})",
-                                          ntpools, qpools_2, np_P_2, np_Q_2),
-          "default", "dSigma_skPQ_2");
     }
   }
 

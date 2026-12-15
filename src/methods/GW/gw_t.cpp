@@ -64,8 +64,8 @@ namespace methods {
         app_log(2, "      - Alloc:               {0:.3f} sec", _Timer.elapsed("SIGMA_ALLOC_K"));
         app_log(2, "      - Gij -> Guv:          {0:.3f} sec", _Timer.elapsed("SIGMA_PRIM_TO_AUX"));
         app_log(2, "      - Hadamard product:    {0:.3f} sec", _Timer.elapsed("SIGMA_HADPROD_K"));
-        app_log(2, "      - Sigma_uv -> Sigma_ij (local projection + rotation): {0:.3f} sec", _Timer.elapsed("SIGMA_A2P_K"));
-        app_log(2, "      - t-pool reduce:       {0:.3f} sec", _Timer.elapsed("SIGMA_TREDUCE_K"));
+        app_log(2, "      - Sigma_uv -> Sigma_ij {0:.3f} sec", _Timer.elapsed("SIGMA_A2P_K"));
+        app_log(2, "      - node reduce (t-pool):{0:.3f} sec", _Timer.elapsed("SIGMA_TREDUCE_K"));
         app_log(2, "      - final all_reduce:    {0:.3f} sec", _Timer.elapsed("SIGMA_FINAL_REDUCE"));
       } else if (_Timer.elapsed("EVALUATE_SIGMA_R") > 0.0) {
         app_log(2, "    Evaluate Sigma (R):      {0:.3f} sec", _Timer.elapsed("EVALUATE_SIGMA_R"));
