@@ -21,6 +21,7 @@
 
 #undef NDEBUG
 
+#include <cstdint>
 #include "catch2/catch.hpp"
 
 #include "configuration.hpp"
@@ -29,6 +30,7 @@
 
 #include "nda/nda.hpp"
 #include "numerics/fft/nda.hpp"
+#include "numerics/fft/fft_kR.hpp"
 #include "utilities/test_common.hpp"
 
 namespace bdft_tests
@@ -286,5 +288,135 @@ TEST_CASE("fft_nda", "[fft]")
  basic_plan_c<ComplexType,DEVICE_MEMORY>();
 #endif
 }
+
+
+#if defined(ENABLE_FFTW)
+// fft_kR_t::is_full_mp_mesh on a permuted full mesh, an IBZ-like subset, a half-shifted mesh and a
+// duplicated point.
+TEST_CASE("fft_kR_mesh_check", "[fft]")
+{
+  const std::array<long, 3> n = {2, 2, 3};
+  const long nk = n[0]*n[1]*n[2];
+  const double tpi = 2.0 * M_PI;
+  nda::array<double, 2> lattv = nda::eye<double>(3);
+  nda::array<long, 1> kp_grid = {n[0], n[1], n[2]};
+  // k-points (crystal coords x tpi) in reversed mesh order
+  auto make_kpts = [&](long nrows, double shift) {
+    nda::array<double, 2> kpts(nrows, 3);
+    for (long r = 0; r < nrows; ++r) {
+      long p = nk - 1 - r;
+      kpts(r, 0) = tpi * (double(p / (n[1]*n[2])) + shift) / n[0];
+      kpts(r, 1) = tpi * (double((p / n[2]) % n[1]) + shift) / n[1];
+      kpts(r, 2) = tpi * (double(p % n[2]) + shift) / n[2];
+    }
+    return kpts;
+  };
+  auto kpts = make_kpts(nk, 0.0);
+
+  // (a) permuted full mesh; (b) subset; (c) half-shifted mesh; (d) duplicate point with the right count
+  REQUIRE(math::fft::fft_kR_t::is_full_mp_mesh(kpts, lattv, kp_grid));
+  REQUIRE_FALSE(math::fft::fft_kR_t::is_full_mp_mesh(make_kpts(nk - 2, 0.0), lattv, kp_grid));
+  REQUIRE_FALSE(math::fft::fft_kR_t::is_full_mp_mesh(make_kpts(nk, 0.5), lattv, kp_grid));
+  auto kpts_dup = kpts;
+  kpts_dup(nk - 1, nda::range::all) = kpts(0, nda::range::all);
+  REQUIRE_FALSE(math::fft::fft_kR_t::is_full_mp_mesh(kpts_dup, lattv, kp_grid));
+}
+
+// fft_kR_t with the k-points in lexicographic and in reversed order, 600 columns (a full 512-column
+// block and an 88-column tail): k_to_R, k_to_mR and R_to_k (transpose path), in place and out of place,
+// k_to_R_mesh_ordered (unnormalized) and R_to_k_clobber (strided path), also on an array whose 64-byte
+// alignment differs from that of the first strided call (so a separate cached plan), each vs the direct sum over the
+// lexicographic mesh index R.
+TEST_CASE("fft_kR_paths", "[fft]")
+{
+  const std::array<long, 3> n = {2, 3, 4};
+  const long nk = n[0]*n[1]*n[2];
+  const long nc = 600;
+  const double tpi = 2.0 * M_PI;
+  nda::array<double, 2> lattv = nda::eye<double>(3);
+  nda::array<long, 1> kp_grid = {n[0], n[1], n[2]};
+  using Arr = nda::array<ComplexType, 2>;
+  for (bool reversed : {false, true}) {
+    // slot_of(r): lexicographic mesh slot of k-point r
+    auto slot_of = [&](long r) { return reversed ? nk - 1 - r : r; };
+    nda::array<double, 2> kpts(nk, 3);
+    for (long r = 0; r < nk; ++r) {
+      long p = slot_of(r);
+      kpts(r, 0) = tpi * double(p / (n[1]*n[2])) / n[0];
+      kpts(r, 1) = tpi * double((p / n[2]) % n[1]) / n[1];
+      kpts(r, 2) = tpi * double(p % n[2]) / n[2];
+    }
+    // phase(p, q) = k_p . R_q with k_p, R_q the mesh points of slots p and q
+    auto phase = [&](long p, long q) {
+      double kR = 0.0;
+      long ps[3] = {p / (n[1]*n[2]), (p / n[2]) % n[1], p % n[2]};
+      long qs[3] = {q / (n[1]*n[2]), (q / n[2]) % n[1], q % n[2]};
+      for (int i = 0; i < 3; ++i) kR += tpi * double(ps[i]) * double(qs[i]) / double(n[i]);
+      return kR;
+    };
+    // direct sums: k_to_R(R, c) = 1/nk sum_k e^{-i k.R} in(k, c), R_to_k(k, c) = sum_R e^{+i k.R} in(R, c)
+    auto direct_k_to_R = [&](Arr const& in, double sign, double scale) {
+      Arr out(nk, nc); out() = 0.0;
+      for (long R = 0; R < nk; ++R)
+        for (long r = 0; r < nk; ++r) {
+          ComplexType e = scale * ComplexType(std::cos(phase(slot_of(r), R)), -sign * std::sin(phase(slot_of(r), R)));
+          for (long c = 0; c < nc; ++c) out(R, c) += e * in(r, c);
+        }
+      return out;
+    };
+    auto direct_R_to_k = [&](Arr const& in) {
+      Arr out(nk, nc); out() = 0.0;
+      for (long r = 0; r < nk; ++r)
+        for (long R = 0; R < nk; ++R) {
+          ComplexType e(std::cos(phase(slot_of(r), R)), std::sin(phase(slot_of(r), R)));
+          for (long c = 0; c < nc; ++c) out(r, c) += e * in(R, c);
+        }
+      return out;
+    };
+    auto rel = [](Arr const& a, Arr const& b) { return nda::frobenius_norm(a - b) / nda::frobenius_norm(b); };
+
+    Arr in(nk, nc);
+    utils::fillRandomArray(in);
+    math::fft::fft_kR_t fft(kpts, lattv, kp_grid);
+    const double tol = 1e-12;
+
+    // out of place and in place
+    Arr ref_f = direct_k_to_R(in, +1.0, 1.0 / nk), ref_b = direct_k_to_R(in, -1.0, 1.0 / nk), ref_k = direct_R_to_k(in);
+    Arr out(nk, nc);
+    fft.k_to_R(in, out);   REQUIRE(rel(out, ref_f) < tol);
+    fft.k_to_mR(in, out);  REQUIRE(rel(out, ref_b) < tol);
+    fft.R_to_k(in, out);   REQUIRE(rel(out, ref_k) < tol);
+    Arr work = in;
+    fft.k_to_R(work, work);  REQUIRE(rel(work, ref_f) < tol);
+    work = in;
+    fft.R_to_k(work, work);  REQUIRE(rel(work, ref_k) < tol);
+
+    // k_to_R_mesh_ordered: rows permuted to mesh order first
+    Arr mesh_in(nk, nc);
+    for (long r = 0; r < nk; ++r) mesh_in(fft.mesh_slot(r), nda::range::all) = in(r, nda::range::all);
+    Arr mesh_work = mesh_in;
+    fft.k_to_R_mesh_ordered(mesh_work);
+    REQUIRE(rel(Arr(mesh_work / double(nk)), ref_f) < tol);
+
+    // R_to_k_clobber
+    work = in;
+    fft.R_to_k_clobber(work, out);
+    REQUIRE(rel(out, ref_k) < tol);
+
+    // strided path on an array 16 bytes (mod 64) past the alignment of mesh_work, whose plan is cached above
+    auto slot16 = [](void const* ptr) { return long(reinterpret_cast<std::uintptr_t>(ptr) % 64 / 16); };
+    nda::array<ComplexType, 1> flat(nk * nc + 4);
+    const long off = ((slot16(mesh_work.data()) + 1 - slot16(flat.data())) % 4 + 4) % 4;
+    nda::array_view<ComplexType, 2> shifted(std::array<long, 2>{nk, nc}, flat.data() + off);
+    REQUIRE(slot16(shifted.data()) == (slot16(mesh_work.data()) + 1) % 4);
+    shifted = mesh_in;
+    fft.k_to_R_mesh_ordered(shifted);
+    REQUIRE(rel(Arr(shifted / double(nk)), ref_f) < tol);
+    shifted = in;
+    fft.R_to_k_clobber(shifted, out);
+    REQUIRE(rel(out, ref_k) < tol);
+  }
+}
+#endif
 
 } // bdft_tests

@@ -23,7 +23,11 @@
 
 #include <array>
 #include <cmath>
+#include <cstdint>
+#include <cstdlib>
 #include <map>
+#include <string>
+#include <tuple>
 #include <vector>
 
 #include "configuration.hpp"
@@ -41,16 +45,14 @@ namespace fft {
 
 /**
  * Blocked-FFT replacement for the dense k<->R Fourier-transform gemms used by
- * the LR solvers (gemm(f_Rk, ·) / gemm(f_kR, ·)).
+ * the LR solvers and the ground-state Pi (gemm(f_Rk, ·) / gemm(f_kR, ·)).
  *
- * Design note (why the existing gemm / plain batched-FFT paths are not reused):
- * the LR arrays are (nk, ncols) row-major with k as the SLOW axis. A batched
- * FFT directly on that layout (stride = ncols) is slower than the gemm
- * (cache-hostile). The measured win (2.4–4.1x over gemm at production shapes)
- * requires transposing blocks
- * of columns into a k-contiguous scratch, FFT-ing there, and scattering back —
- * plus a permutation of the k axis into lexicographic Monkhorst-Pack mesh
- * order, which no existing wrapper provides.
+ * The arrays are (nk, ncols) row-major with k as the SLOW axis. Two paths:
+ *  - Strided path (k_to_R_mesh_ordered, R_to_k_clobber: the caller supplies the rows in
+ *    mesh order, in place): unnormalized FFTW batched plan with element stride ncols over
+ *    blocks of _sblock columns. No transposes.
+ *  - Transpose path (k_to_R, k_to_mR, R_to_k): transpose blocks of _block columns into a
+ *    k-contiguous scratch, FFT there, scatter back with the row permutation and the scale.
  *
  * Conventions (matching utils::k_to_R_coefficients / R_to_k_coefficients with
  * unit R-weights and the lexicographic R enumeration used throughout the LR
@@ -78,49 +80,35 @@ public:
 #if defined(ENABLE_FFTW)
     _n[0] = kp_grid(0); _n[1] = kp_grid(1); _n[2] = kp_grid(2);
     _nk = _n[0] * _n[1] * _n[2];
-    long nk_in = kpts_cart.shape(0);
-    // Preconditions are the caller's responsibility (the LR path forbids
-    // symmetry and guards the Γ-only case).
-    utils::check(nk_in == _nk,
-                 "fft_kR_t: k-point count {} does not match the MP-mesh product {}", nk_in, _nk);
+    // Callers check is_full_mp_mesh or guarantee a full mesh, and handle the Γ-only case.
     utils::check(_nk > 1,
                  "fft_kR_t: single-k (Γ-only) grid; the caller must handle this as a do-nothing copy");
 
-    constexpr double tpi = 2.0 * M_PI;
-    constexpr double tol = 1e-8;
-    _mesh_of_k.resize(_nk);
-    std::vector<bool> seen(_nk, false);
-    // Build _mesh_of_k and validate the grid: map each input k-point's crystal
-    // coords to its lexicographic MP-mesh slot; abort on any off-mesh
-    // point or duplicate slot (i.e. shifted / IBZ-reduced / non-mesh grids).
-    for (long q = 0; q < _nk; ++q) {
-      std::array<long, 3> m;
-      for (int i = 0; i < 3; ++i) {
-        // crystal coordinate: k·a_i / 2π
-        double kcry = (kpts_cart(q, 0) * lattv(i, 0) +
-                       kpts_cart(q, 1) * lattv(i, 1) +
-                       kpts_cart(q, 2) * lattv(i, 2)) / tpi;
-        double md = kcry * _n[i];
-        long mi = std::llround(md);
-        utils::check(std::abs(md - double(mi)) <= tol,
-                     "fft_kR_t: shifted / non-Monkhorst-Pack k-grid not supported "
-                     "(LR assumes an unshifted MP mesh; off-mesh crystal coord {})", md);
-        mi %= _n[i];
-        if (mi < 0) mi += _n[i];
-        m[i] = mi;
-      }
-      long p = (m[0] * _n[1] + m[1]) * _n[2] + m[2];
-      utils::check(!seen[p],
-                   "fft_kR_t: non-bijective k-grid (symmetry-reduced / IBZ?) not supported; "
-                   "the LR path forbids symmetry");
-      seen[p] = true;
-      _mesh_of_k[q] = p;
-    }
-    _scratch.resize(_block, _nk);
+    // Build _mesh_of_k and validate the grid (see validate_mesh).
+    const std::string mesh_error = validate_mesh(kpts_cart, lattv, kp_grid, _mesh_of_k);
+    utils::check(mesh_error.empty(), "fft_kR_t: {}", mesh_error);
+    _scratch.resize(_block, _nk + _scratch_pad);
 #else
     (void)kpts_cart; (void)lattv; (void)kp_grid;
     utils::check(false, "fft_kR_t: requires an FFTW build");
 #endif
+  }
+
+  /**
+   * Can fft_kR_t be built on this k-point set? True iff it is the full Gamma-centered
+   * Monkhorst-Pack mesh (every point on the mesh, each mesh slot hit exactly once),
+   * i.e. exactly when the constructor does not abort. Never aborts.
+   * For MF->kpts() the symmetry class already enforces nkpts == prod(kp_grid) and a
+   * regular grid (bz_symmetry.hpp), so this returns false there only for a shifted mesh.
+   * @param kpts_cart - [INPUT] k-points in CARTESIAN coordinates (nk, 3)
+   * @param lattv     - [INPUT] lattice vectors as rows (3, 3)
+   * @param kp_grid   - [INPUT] MP mesh dimensions (3)
+   */
+  static bool is_full_mp_mesh(::nda::ArrayOfRank<2> auto const& kpts_cart,
+                              ::nda::ArrayOfRank<2> auto const& lattv,
+                              ::nda::ArrayOfRank<1> auto const& kp_grid) {
+    std::vector<long> mesh_of_k;
+    return validate_mesh(kpts_cart, lattv, kp_grid, mesh_of_k).empty();
   }
 
   fft_kR_t(const fft_kR_t&) = delete;
@@ -129,6 +117,7 @@ public:
   ~fft_kR_t() {
 #if defined(ENABLE_FFTW)
     for (auto& [w, p] : _plans) impl::host::destroy_plan(p);
+    for (auto& [key, p] : _strided_plans) impl::host::destroy_plan(p);
 #endif
   }
 
@@ -153,7 +142,85 @@ public:
           /*perm_in=*/false, /*perm_out=*/true);
   }
 
+  /// Lexicographic mesh slot of input k-point k.
+  long mesh_slot(long k) const { return _mesh_of_k[k]; }
+
+  /**
+   * In-place k -> R on X(nk, c) whose row mesh_slot(k) holds the data of k-point k, without the 1/nk
+   * of k_to_R (the caller folds it into its own scale): X(R, c) = Σ_k e^{-i k·R} X(slot(k), c).
+   * No row permutation, no transposes.
+   */
+  void k_to_R_mesh_ordered(::nda::MemoryArrayOfRank<2> auto&& X) {
+    utils::check(X.shape(0) == _nk && X.indexmap().is_contiguous(),
+                 "fft_kR_t::k_to_R_mesh_ordered: X must be contiguous with nk={} rows, got {}", _nk, X.shape(0));
+    strided_fft(X.data(), X.shape(1), /*forward=*/true);
+  }
+
+  /**
+   * R_to_k that overwrites `in` with its transform and copies the nk k rows to `out`:
+   * out(k, c) = Σ_R e^{+i k·R} in(R, c). Same result as R_to_k, but the FFT runs in place on `in`
+   * (strided, no transposes), so `in` is destroyed and must not alias `out`.
+   */
+  void R_to_k_clobber(::nda::MemoryArrayOfRank<2> auto&& in,
+                      ::nda::MemoryArrayOfRank<2> auto&& out) {
+    utils::check(in.shape(0) == _nk && out.shape(0) == _nk && in.shape(1) == out.shape(1),
+                 "fft_kR_t::R_to_k_clobber: shape mismatch in=({},{}) out=({},{}) nk={}",
+                 in.shape(0), in.shape(1), out.shape(0), out.shape(1), _nk);
+    utils::check(in.indexmap().is_contiguous() && out.indexmap().is_contiguous(),
+                 "fft_kR_t::R_to_k_clobber: arrays must be contiguous");
+    // (ranks without columns hold null data pointers)
+    utils::check(in.size() == 0 || in.data() != out.data(), "fft_kR_t::R_to_k_clobber: in and out must not alias");
+    // 1. strided in-place FFT of `in`: row p of the result is the k-point with mesh slot p
+    strided_fft(in.data(), in.shape(1), /*forward=*/false);
+    // 2. out(k, :) = in(slot(k), :)
+    for (long r = 0; r < _nk; ++r) out(r, ::nda::range::all) = in(_mesh_of_k[r], ::nda::range::all);
+  }
+
 private:
+  /**
+   * Map each k-point to its lexicographic MP-mesh slot and validate the grid.
+   * Called by the constructor (which aborts on an error) and by is_full_mp_mesh.
+   * @param mesh_of_k - [OUTPUT] mesh_of_k[k] = mesh slot of k-point k (valid if the result is empty)
+   * @return empty string if the points are the full Gamma-centered mesh, else the reason it is not
+   */
+  static std::string validate_mesh(::nda::ArrayOfRank<2> auto const& kpts_cart,
+                                   ::nda::ArrayOfRank<2> auto const& lattv,
+                                   ::nda::ArrayOfRank<1> auto const& kp_grid,
+                                   std::vector<long>& mesh_of_k) {
+    const std::array<long, 3> n = {kp_grid(0), kp_grid(1), kp_grid(2)};
+    const long nk = n[0] * n[1] * n[2];
+    if (kpts_cart.shape(0) != nk)
+      return fmt::format("k-point count {} does not match the MP-mesh product {}",
+                         kpts_cart.shape(0), nk);
+    constexpr double tpi = 2.0 * M_PI;
+    constexpr double tol = 1e-8;
+    mesh_of_k.assign(nk, 0);
+    std::vector<bool> seen(nk, false);
+    for (long q = 0; q < nk; ++q) {
+      std::array<long, 3> m;
+      for (int i = 0; i < 3; ++i) {
+        // crystal coordinate: k·a_i / 2π
+        double kcry = (kpts_cart(q, 0) * lattv(i, 0) +
+                       kpts_cart(q, 1) * lattv(i, 1) +
+                       kpts_cart(q, 2) * lattv(i, 2)) / tpi;
+        double md = kcry * n[i];
+        long mi = std::llround(md);
+        if (std::abs(md - double(mi)) > tol)
+          return fmt::format("shifted / non-Monkhorst-Pack k-grid not supported "
+                             "(k-point not on the Gamma-centered MP mesh, crystal coord {})", md);
+        mi %= n[i];
+        if (mi < 0) mi += n[i];
+        m[i] = mi;
+      }
+      long p = (m[0] * n[1] + m[1]) * n[2] + m[2];
+      if (seen[p])
+        return "k-point set is not the full MP mesh (duplicate mesh slot; symmetry-reduced?)";
+      seen[p] = true;
+      mesh_of_k[q] = p;
+    }
+    return "";
+  }
+
   void apply(::nda::MemoryArrayOfRank<2> auto const& in,
              ::nda::MemoryArrayOfRank<2> auto&& out,
              bool forward, double scale, bool perm_in, bool perm_out) {
@@ -165,6 +232,7 @@ private:
     utils::check(in.indexmap().is_contiguous() && out.indexmap().is_contiguous(),
                  "fft_kR_t::apply: arrays must be contiguous");
     const long nc = in.shape(1);
+
     ComplexType* s = _scratch.data();  // raw buffer for the in-place FFT
 
     // Process columns in blocks of width <= _block: transpose a block into
@@ -204,24 +272,69 @@ private:
     // plan of desired width does not exist, generate one
     // scratch space for FFT, reuse _scratch for all widths
     // (FFT_MEASURE may scribble on it during planning; no live data here)
-    auto s4 = ::nda::reshape(_scratch(::nda::range(width), ::nda::range::all),
-                             std::array<long, 4>{width, _n[0], _n[1], _n[2]});
-    auto plan = create_plan_many(s4, FFT_MEASURE);
+    const int n[3] = {int(_n[0]), int(_n[1]), int(_n[2])};
+    const int ld = int(_nk + _scratch_pad);
+    ComplexType* s = _scratch.data();
+    auto plan = impl::host::create_plan_many<3>(n, int(width), s, nullptr, 1, ld,
+                                                s, nullptr, 1, ld, FFT_MEASURE);
     auto [pos, inserted] = _plans.emplace(width, plan);
     return pos->second;
   }
 #endif
 
+  /**
+   * In-place unnormalized batched 3D FFT of the columns of a (nk, nc) row-major array whose rows
+   * are in mesh order. Columns are processed in blocks of _sblock with element stride nc.
+   */
+  void strided_fft(ComplexType* X, long nc, bool forward) {
+    for (long c0 = 0; c0 < nc; c0 += _sblock) {
+      const long b = std::min(_sblock, nc - c0);
+      ComplexType* blk = X + c0;
+      auto& plan = strided_plan(b, nc, blk);
+      if (forward) impl::host::fwdfft(plan, blk, blk);
+      else         impl::host::invfft(plan, blk, blk);
+    }
+  }
+
+  // In-place strided batched-FFT plan for `width` columns of an (nk, nc) array, cached by (width, nc,
+  // 64-byte alignment of the block): fftw_execute_dft requires the planned alignment. FFT_MEASURE
+  // overwrites its array, so it plans on a calloc'ed dummy with the actual alignment; only the
+  // pages the plan touches become resident.
+  fftplan_t& strided_plan(long width, long nc, ComplexType const* blk) {
+    const int al = int(reinterpret_cast<std::uintptr_t>(blk) % 64);
+    auto key = std::make_tuple(width, nc, al);
+    auto it = _strided_plans.find(key);
+    if (it != _strided_plans.end()) return it->second;
+
+    const size_t bytes = size_t((_nk - 1) * nc + width) * sizeof(ComplexType) + 128;
+    char* raw = static_cast<char*>(std::calloc(bytes, 1));
+    utils::check(raw != nullptr, "fft_kR_t: cannot allocate the FFT planning dummy of {} bytes", bytes);
+    auto a = reinterpret_cast<std::uintptr_t>(raw);
+    ComplexType* dummy = reinterpret_cast<ComplexType*>(raw + (al + 64 - a % 64) % 64);
+    const int n[3] = {int(_n[0]), int(_n[1]), int(_n[2])};
+    auto plan = impl::host::create_plan_many<3>(n, int(width), dummy, nullptr, int(nc), 1,
+                                                dummy, nullptr, int(nc), 1, FFT_MEASURE);
+    std::free(raw);
+    return _strided_plans.emplace(key, plan).first->second;
+  }
+
   // Cache tile for the hand-rolled transpose+FFT+transpose.
   // Columns are processed in groups of _block. Block size 128–256 was empirically optimal.
   long _block = 128;
+  // Column block of the strided path; the GS Pi FFT time was the same for 64 to 1024 (gap113, 96 ranks).
+  static constexpr long _sblock = 512;
+  // Padding (in elements) of the scratch row length: a power-of-two row length (nk = 512 -> 8 KiB)
+  // maps the transposed writes to one cache set (transposes 1.6-2.6x slower in a micro-benchmark).
+  static constexpr long _scratch_pad = 4;
   std::array<long, 3> _n = {0, 0, 0};     // MP mesh dimensions (n0, n1, n2)
   long _nk = 0;                           // total k-points = n0*n1*n2
   std::vector<long> _mesh_of_k;           // _mesh_of_k[k] = lexicographic mesh slot of input k-point k
-  ::nda::array<ComplexType, 2> _scratch;  // (_block, _nk) k-contiguous transpose buffer for the FFT
+  ::nda::array<ComplexType, 2> _scratch;  // (_block, _nk + _scratch_pad) k-contiguous transpose buffer for the FFT
 #if defined(ENABLE_FFTW)
   // FFT plans keyed by column width; see plan_for_width.
   std::map<long, fftplan_t> _plans;
+  // Strided FFT plans keyed by (width, nc, block alignment); see strided_plan.
+  std::map<std::tuple<long, long, int>, fftplan_t> _strided_plans;
 #endif
 };
 

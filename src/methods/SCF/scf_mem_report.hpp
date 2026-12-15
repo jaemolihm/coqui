@@ -56,6 +56,7 @@ struct scf_mem_params {
   long nqi  = 0;         // IBZ q-points
   long nk_trev = 0;      // time-reversal k pairs
   long nsym_q = 0;       // symmetry groups of the q-points (qsymms)
+  solvers::scr_coulomb_t::Pi_transform_paths_t pi_paths{false, false};  // RPA Pi transform paths
   long nb   = 0;         // nbnd
   long NP   = 0;         // THC auxiliary-basis rank
 
@@ -114,6 +115,7 @@ scf_mem_params make_scf_mem_params(mf_ptr_t mf, const imag_axes_ft::IAFT& FT,
   p.nqi     = mf->nqpts_ibz();
   p.nk_trev = mf->nkpts_trev_pairs();
   p.nsym_q  = mf->qsymms().size();
+  p.pi_paths = solvers::scr_coulomb_t::Pi_transform_paths(mf->kpts(), mf->lattv(), mf->kp_grid(), p.nqi);
   p.nb      = mf->nbnd();
 
   p.have_hf   = (mb_solver.hf != nullptr);

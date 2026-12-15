@@ -64,27 +64,30 @@ namespace solvers {
     auto [t_origin, q_origin, P_origin, Q_origin] = dPi_tqPQ.origin();
     auto [nt_loc, nq_loc, NP_loc, NQ_loc] = dPi_tqPQ.local_shape();
 
-    const bool use_fft = scr_coulomb_t::Pi_use_fft(nkpts, nqpts_ibz);
-    if (use_fft && !_fft_k) {
+    // Transform path of the k legs and of the q leg
+    const auto paths = scr_coulomb_t::Pi_transform_paths(MF->kpts(), MF->lattv(), MF->kp_grid(), nqpts_ibz);
+    if (paths.k_fft && !_fft_k)
       _fft_k.emplace(MF->kpts(), MF->lattv(), MF->kp_grid());
+    if (paths.q_fft && !_fft_q)
       _fft_q.emplace(MF->Qpts_ibz(), MF->lattv(), MF->kp_grid());
-    }
     if (nkpts != 1) {
       static bool pi_ft_path_logged = false;
       if (!pi_ft_path_logged) {
-        app_log(2, "  RPA Pi k<->R transform: {}", use_fft ? "FFT" : "gemm");
+        app_log(2, "  RPA Pi k<->R transform: k->R legs {}, R->q leg {}",
+                paths.k_fft ? "FFT" : "gemm", paths.q_fft ? "FFT" : "gemm");
         pi_ft_path_logged = true;
       }
     }
 
-    // Fourier transform matrices between k-space and R-space (dense-gemm path only)
-    math::shm::shared_array<nda::array_view<ComplexType,2>> sf_Rk(*mpi, {nkpts,nkpts});
-    math::shm::shared_array<nda::array_view<ComplexType,2>> sf_qR(*mpi,{nqpts_ibz,nkpts});
-    auto f_Rk = sf_Rk.local();
-    auto f_qR = sf_qR.local();
-    if (!use_fft) {
-      utils::k_to_R_coefficients(mpi->comm, nda::range(nkpts), MF->kpts(), MF->lattv(), MF->kp_grid(), sf_Rk);
-      utils::R_to_k_coefficients(mpi->comm, nda::range(nkpts), MF->Qpts_ibz(), MF->lattv(), MF->kp_grid(), sf_qR);
+    // Fourier transform matrices between k-space and R-space (dense-gemm legs only)
+    std::optional<math::shm::shared_array<nda::array_view<ComplexType,2>>> sf_Rk, sf_qR;
+    if (nkpts != 1 && !paths.k_fft) {
+      sf_Rk.emplace(*mpi, std::array<long,2>{long(nkpts),long(nkpts)});
+      utils::k_to_R_coefficients(mpi->comm, nda::range(nkpts), MF->kpts(), MF->lattv(), MF->kp_grid(), *sf_Rk);
+    }
+    if (nkpts != 1 && !paths.q_fft) {
+      sf_qR.emplace(*mpi, std::array<long,2>{long(nqpts_ibz),long(nkpts)});
+      utils::R_to_k_coefficients(mpi->comm, nda::range(nkpts), MF->Qpts_ibz(), MF->lattv(), MF->kp_grid(), *sf_qR);
     }
 
     // Setup t_intra_comm
@@ -98,10 +101,10 @@ namespace solvers {
         t_intra_comm, {1, 1, np_P, np_Q}, {ns, nkpts, Np, Np});
     auto dbuf_skPQ  = make_distributed_array<local_Array_4D_t>(
         t_intra_comm, {1, 1, np_P, np_Q}, {ns, nkpts_no_trev, Np, Np});
-    // gemm-path staging only: nda zero-fills on construction, so allocating this
+    // gemm k-leg staging only: nda zero-fills on construction, so allocating this
     // on the FFT path would fault in pages that are never read.
     nda::matrix<ComplexType> X_R_PQ;
-    if (!use_fft) X_R_PQ = nda::matrix<ComplexType>(nkpts, NP_loc*NQ_loc);
+    if (nkpts != 1 && !paths.k_fft) X_R_PQ = nda::matrix<ComplexType>(nkpts, NP_loc*NQ_loc);
     utils::check(dGp_sRPQ.local_shape()[2] == NP_loc, "dGp_sRPQ.local_shape[2] != NP_loc");
     utils::check(dGp_sRPQ.local_shape()[3] == NQ_loc, "dGp_sRPQ.local_shape[3] != NQ_loc");
     _Timer.stop("PI_ALLOC_R");
@@ -119,11 +122,13 @@ namespace solvers {
       thc_solver_comm::primary_to_aux(0, 0, G_tskij(it+t_origin,nda::ellipsis{}), dbuf_skPQ, thc, MF->kp_to_ibz(), MF->kp_trev());
       //thc_solver_comm::setup_G_thc(it+t_origin, G_tskij, dbuf_skPQ, thc, false,  MF->kp_to_ibz(), MF->kp_trev());
       _Timer.stop("PI_PRIM_TO_AUX");
+      // Rows of Gp_sRPQ in lexicographic mesh order on the FFT path (no permutation inside the FFT)
       for (size_t ik=0; ik<nkpts; ++ik) {
+        const long row = paths.k_fft ? _fft_k->mesh_slot(ik) : long(ik);
         if (kp_trev(ik)) {
-          Gp_sRPQ_loc(all,ik,all,all) = nda::conj(buf_skPQ_loc(all,kp_trev_pair(ik),all,all));
+          Gp_sRPQ_loc(all,row,all,all) = nda::conj(buf_skPQ_loc(all,kp_trev_pair(ik),all,all));
         } else {
-          Gp_sRPQ_loc(all,ik,all,all) = buf_skPQ_loc(all,ik,all,all);
+          Gp_sRPQ_loc(all,row,all,all) = buf_skPQ_loc(all,ik,all,all);
         }
       }
       if (nkpts!=1) {
@@ -131,10 +136,10 @@ namespace solvers {
         for (size_t is=0; is<ns; ++is) {
           auto GpR_2D = nda::reshape(Gp_sRPQ_loc(is, nda::ellipsis{}),
                                      shape_t<2>{nkpts, NP_loc * NQ_loc});
-          if (use_fft) {
-            _fft_k->k_to_R(GpR_2D, GpR_2D);
+          if (paths.k_fft) {
+            _fft_k->k_to_R_mesh_ordered(GpR_2D);
           } else {
-            math::detail::gemm_guarded(f_Rk, GpR_2D, X_R_PQ);
+            math::detail::gemm_guarded(sf_Rk->local(), GpR_2D, X_R_PQ);
             GpR_2D = X_R_PQ;
           }
         }
@@ -147,11 +152,13 @@ namespace solvers {
                                       dbuf_skPQ, thc, MF->kp_to_ibz(), MF->kp_trev());
       //thc_solver_comm::setup_G_thc(it+t_origin, G_tskij, dbuf_skPQ, thc, true, MF->kp_to_ibz(), MF->kp_trev()); // G_PQ(t)
       _Timer.stop("PI_PRIM_TO_AUX");
+      // Rows of Gn_sRPQ in lexicographic mesh order on the FFT path (no permutation inside the FFT)
       for (size_t ik=0; ik<nkpts; ++ik) {
+        const long row = paths.k_fft ? _fft_k->mesh_slot(ik) : long(ik);
         if (kp_trev(ik)) {
-          Gn_sRPQ_loc(all,ik,all,all) = nda::conj(buf_skPQ_loc(all,kp_trev_pair(ik),all,all));
+          Gn_sRPQ_loc(all,row,all,all) = nda::conj(buf_skPQ_loc(all,kp_trev_pair(ik),all,all));
         } else {
-          Gn_sRPQ_loc(all,ik,all,all) = buf_skPQ_loc(all,ik,all,all);
+          Gn_sRPQ_loc(all,row,all,all) = buf_skPQ_loc(all,ik,all,all);
         }
       }
       if (nkpts!=1) {
@@ -159,10 +166,10 @@ namespace solvers {
         for (size_t is=0; is<ns; ++is) {
           auto GnR_2D = nda::reshape(Gn_sRPQ_loc(is, nda::ellipsis{}),
                                      shape_t<2>{nkpts, NP_loc * NQ_loc});
-          if (use_fft) {
-            _fft_k->k_to_R(GnR_2D, GnR_2D);
+          if (paths.k_fft) {
+            _fft_k->k_to_R_mesh_ordered(GnR_2D);
           } else {
-            math::detail::gemm_guarded(f_Rk, GnR_2D, X_R_PQ);
+            math::detail::gemm_guarded(sf_Rk->local(), GnR_2D, X_R_PQ);
             GnR_2D = X_R_PQ;
           }
         }
@@ -181,7 +188,8 @@ namespace solvers {
         auto Gn_RPQ_s = Gn_sRPQ_loc(s,nda::ellipsis{});
         GG_RPQ += had_prod2(Gp_RPQ_s, nda::conj(Gn_RPQ_s));
       }
-      GG_RPQ *= sp_factor;
+      // The k->R FFTs are left unnormalized: each carries a factor nk
+      GG_RPQ *= paths.k_fft ? sp_factor / (double(nkpts) * double(nkpts)) : sp_factor;
       _Timer.stop("PI_HADPROD_R");
 
       if (nkpts != 1) {
@@ -190,10 +198,13 @@ namespace solvers {
         auto Piq_2D = nda::reshape(Pi_tqPQ_loc(it,nda::ellipsis{}),
                                    shape_t<2>{nqpts_ibz, NP_loc*NQ_loc});
         auto GGR_2D = nda::reshape(GG_RPQ, shape_t<2>{nkpts, NP_loc*NQ_loc});
-        if (use_fft) {
-          _fft_q->R_to_k(GGR_2D, Piq_2D);
+        if (paths.q_fft) {
+          // Using FFT on the full q mesh (nqpts_ibz == nkpts)
+          // (GG_RPQ is not used after this point)
+          _fft_q->R_to_k_clobber(GGR_2D, Piq_2D);
         } else {
-          math::detail::gemm_guarded(f_qR, GGR_2D, Piq_2D);
+          // Using gemm onto the IBZ q-points
+          math::detail::gemm_guarded(sf_qR->local(), GGR_2D, Piq_2D);
         }
         _Timer.stop("PI_FT_R");
       } else {

@@ -178,17 +178,35 @@ namespace solvers {
     }
 
     /**
-     * Does eval_Pi_rpa_Rspace take the blocked-FFT k<->R path? The FFT needs the
-     * full Gamma-centered MP mesh, hence nqpts_ibz == nkpts. The dense-gemm
-     * fallback stages through X_R_PQ; the FFT path transforms in place. Shared
-     * with the SCF memory report so its prediction matches what is allocated.
+     * Transform path of each leg of eval_Pi_rpa_Rspace (blocked FFT or dense gemm).
      */
-    static bool Pi_use_fft([[maybe_unused]] long nkpts,
-                           [[maybe_unused]] long nqpts_ibz) {
+    struct Pi_transform_paths_t {
+      bool k_fft;  // G(k) -> G(R) legs by FFT; else gemm with sf_Rk and X_R_PQ staging
+      bool q_fft;  // Pi(R) -> Pi(q) by FFT on the full q mesh (no q reduction); else gemm with sf_qR
+    };
+
+    /**
+     * Decide the transform path of the k legs and of the q leg independently.
+     * Shared by eval_Pi_rpa_Rspace and the SCF memory report so the prediction
+     * matches what is allocated. The k legs need MF->kpts() to be the full
+     * Gamma-centered MP mesh; the q leg needs nqpts_ibz == nkpts (no q reduction).
+     * @param kpts_cart - [INPUT] MF->kpts() in Cartesian coordinates
+     * @param lattv     - [INPUT] lattice vectors as rows
+     * @param kp_grid   - [INPUT] MP mesh dimensions
+     * @param nqpts_ibz - [INPUT] number of irreducible q-points
+     */
+    static Pi_transform_paths_t Pi_transform_paths(
+        [[maybe_unused]] ::nda::ArrayOfRank<2> auto const& kpts_cart,
+        [[maybe_unused]] ::nda::ArrayOfRank<2> auto const& lattv,
+        [[maybe_unused]] ::nda::ArrayOfRank<1> auto const& kp_grid,
+        [[maybe_unused]] long nqpts_ibz) {
 #if defined(ENABLE_FFTW)
-      return (nkpts != 1) && (nqpts_ibz == nkpts) && !utils::debug_gemm_ft();
+      const long nkpts = kpts_cart.shape(0);
+      const bool fft_allowed = (nkpts != 1) && !utils::debug_gemm_ft();
+      return {fft_allowed && math::fft::fft_kR_t::is_full_mp_mesh(kpts_cart, lattv, kp_grid),
+              fft_allowed && nqpts_ibz == nkpts};
 #else
-      return false;
+      return {false, false};
 #endif
     }
 
@@ -309,7 +327,7 @@ namespace solvers {
 
     // Blocked-FFT engines for the spatial k<->R transform in eval_Pi_rpa_Rspace.
     // Built lazily; _fft_k transforms the kpts-indexed G, _fft_q the Qpts-indexed Pi.
-    // Used when COQUI_DEBUG_GEMM_FT is unset and the q-mesh is symmetry-unreduced.
+    // Used per leg as decided by Pi_transform_paths.
     std::optional<math::fft::fft_kR_t> _fft_k, _fft_q;
   public:
     utils::TimerManager& timer() { return _Timer; }
