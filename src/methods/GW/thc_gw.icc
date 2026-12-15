@@ -1,6 +1,7 @@
 #ifndef COQUI_THC_GW_ICC
 #define COQUI_THC_GW_ICC
 
+#include <immintrin.h>
 #include "mpi3/communicator.hpp"
 #include "nda/nda.hpp"
 #include "nda/blas.hpp"
@@ -297,7 +298,8 @@ namespace methods {
       auto t_node_comm = t_intra_comm.split_shared();
       // rank-local partial Sigma_ij(s,k) from the (P,Q) block of this rank, summed over isym
       nda::array<ComplexType,4> Sigma_skij_partial(ns, nkpts_ibz, nbnd, nbnd);
-      nda::array<ComplexType,2> Ask_aQ(nbnd, NQ_loc);  // X^H Sigma_PQ of one (s,k)
+      nda::array<ComplexType,2> Ask_aQ(nbnd, NQ_loc);  // X(P_rng)^H Sigma_PQ of one (s,k)
+      nda::array<ComplexType,2> Sigma_X_Pb(NP_loc, nbnd);  // Sigma_PQ X(Q_rng) of one (s,k)
       nda::array<ComplexType,2> Oab_buffer(nbnd, nbnd);
       nda::array<ComplexType,2> Tm(nbnd,nbnd);
       _Timer.stop("SIGMA_ALLOC_K");
@@ -337,10 +339,19 @@ namespace methods {
           for (long is=0; is<ns; ++is) {
             for (long ik=0; ik<nkpts_ibz; ++ik) {
               auto X_Pa = thc.X(is, 0, ks_to_k(ik));
-              // 1. Oab_buffer = X(P_rng,:)^H * Sigma_PQ * X(Q_rng,:). Same GEMM pair as _aux_to_primary_impl,
-              //    without its per-k reduce: the partial stays rank-local until the one reduce per tau below.
-              math::detail::gemm_guarded(nda::dagger(X_Pa(P_rng, all)), Sigma_aux_isskPQ(isym, is, ik, all, all), Ask_aQ);
-              math::detail::gemm_guarded(Ask_aQ, X_Pa(Q_rng, all), Oab_buffer);
+              // 1. Oab_buffer = X(P_rng,:)^H * Sigma_PQ * X(Q_rng,:), contracting the longer of the P, Q local
+              //    extents first (b^2 (Q_loc-P_loc) fewer flops than the other order). Same GEMM pair as
+              //    _aux_to_primary_impl, without its per-k reduce: the partial stays rank-local until the one
+              //    reduce per tau below.
+              if (NP_loc <= NQ_loc) {
+                // Sigma_PQ X(Q_rng,:) first
+                math::detail::gemm_guarded(Sigma_aux_isskPQ(isym, is, ik, all, all), X_Pa(Q_rng, all), Sigma_X_Pb);
+                math::detail::gemm_guarded(nda::dagger(X_Pa(P_rng, all)), Sigma_X_Pb, Oab_buffer);
+              } else {
+                // X(P_rng,:)^H Sigma_PQ first
+                math::detail::gemm_guarded(nda::dagger(X_Pa(P_rng, all)), Sigma_aux_isskPQ(isym, is, ik, all, all), Ask_aQ);
+                math::detail::gemm_guarded(Ask_aQ, X_Pa(Q_rng, all), Oab_buffer);
+              }
               // 2. rotate and accumulate
               if (isym==0) {
                 // identity operation, no need to rotate
@@ -374,6 +385,109 @@ namespace methods {
       _Timer.stop("EVALUATE_SIGMA_K");
     }
 
+    namespace {
+      // conj_W_G: conj((W*G)f); G_conjW: (G*conj W)f; W_conjG: (W*conj G)f; G_W: (G*W)f
+      enum class had_branch { conj_W_G, G_conjW, W_conjG, G_W };
+      struct had_term_t {
+        had_branch branch;
+        const ComplexType *G_ptr;
+        const ComplexType *W_ptr;
+      };
+
+      /**
+       * S(i) = sum_terms kernel(G(i), W(i)) for i in [i0, i0+n), summed in the order of the terms from 0.
+       * Called by sum_had_terms_tile when the CPU has AVX2 (no FMA is used, so the products are the
+       * std::complex ones: (ac-bd, ad+bc) with every product rounded separately, then times factor).
+       */
+      __attribute__((target("avx2")))
+      void sum_had_terms_tile_avx2(double *S, const had_term_t *terms, long nterms, long i0, long n, double factor) {
+        const __m256d f_vec = _mm256_set1_pd(factor);
+        const __m256d odd_sign = _mm256_set_pd(-0.0, 0.0, -0.0, 0.0);   // flips the sign of the imaginary parts
+        long n_even = n - n%2;                                           // complex elements done 2 per vector
+        for (long i=0; i<2*n_even; i+=4) _mm256_storeu_pd(S + i, _mm256_setzero_pd());
+        for (long iterm=0; iterm<nterms; ++iterm) {
+          const double *G = reinterpret_cast<const double*>(terms[iterm].G_ptr + i0);
+          const double *W = reinterpret_cast<const double*>(terms[iterm].W_ptr + i0);
+          const had_branch branch = terms[iterm].branch;
+          // x is the first factor and y the second: x*y = (xr*yr - xi*yi, xi*yr + xr*yi)
+          const double *x_ptr = (branch == had_branch::conj_W_G or branch == had_branch::W_conjG) ? W : G;
+          const double *y_ptr = (x_ptr == W) ? G : W;
+          const bool conj_y = (branch == had_branch::G_conjW or branch == had_branch::W_conjG);
+          const bool conj_result = (branch == had_branch::conj_W_G);
+          for (long i=0; i<2*n_even; i+=4) {
+            __m256d x = _mm256_loadu_pd(x_ptr + i);
+            __m256d y = _mm256_loadu_pd(y_ptr + i);
+            if (conj_y) y = _mm256_xor_pd(y, odd_sign);
+            __m256d y_re = _mm256_movedup_pd(y);              // (yr, yr)
+            __m256d y_im = _mm256_permute_pd(y, 0xF);         // (yi, yi)
+            __m256d x_swap = _mm256_permute_pd(x, 0x5);       // (xi, xr)
+            __m256d prod = _mm256_addsub_pd(_mm256_mul_pd(x, y_re), _mm256_mul_pd(x_swap, y_im));
+            prod = _mm256_mul_pd(prod, f_vec);
+            if (conj_result) prod = _mm256_xor_pd(prod, odd_sign);
+            _mm256_storeu_pd(S + i, _mm256_add_pd(_mm256_loadu_pd(S + i), prod));
+          }
+        }
+      }
+
+      /**
+       * S(i) = sum_terms kernel(G(i), W(i)) for i in [i0, i0+n), summed in the order of the terms from 0.
+       * Called by eval_Sigma_all_k_impl for each (isym, s, k, tile). Dispatches the complex elements to the AVX2
+       * kernel when available and computes the same expressions on the real and imaginary parts otherwise
+       * (and for the odd last element), so the result does not depend on the CPU. No FMA contraction.
+       */
+      void sum_had_terms_tile(double *S, const had_term_t *terms, long nterms, long i0, long n, double factor) {
+#pragma clang fp contract(off)
+        long n_done = 0;   // complex elements done by the AVX2 kernel
+        if (__builtin_cpu_supports("avx2")) {
+          n_done = n - n%2;
+          sum_had_terms_tile_avx2(S, terms, nterms, i0, n_done, factor);
+        }
+        for (long i=2*n_done; i<2*n; ++i) S[i] = 0.0;
+        for (long iterm=0; iterm<nterms; ++iterm) {
+          const double *G = reinterpret_cast<const double*>(terms[iterm].G_ptr + i0);
+          const double *W = reinterpret_cast<const double*>(terms[iterm].W_ptr + i0);
+          switch (terms[iterm].branch) {
+            case had_branch::conj_W_G:
+              // S += conj((W*G)f)
+              for (long i=n_done; i<n; ++i) {
+                double xr = W[2*i], xi = W[2*i+1], yr = G[2*i], yi = G[2*i+1];
+                double re = xr*yr - xi*yi, im = xr*yi + xi*yr;
+                S[2*i]   += re*factor;
+                S[2*i+1] += -(im*factor);
+              }
+              break;
+            case had_branch::G_conjW:
+              // S += (G*conj W)f
+              for (long i=n_done; i<n; ++i) {
+                double xr = G[2*i], xi = G[2*i+1], yr = W[2*i], yi = -W[2*i+1];
+                double re = xr*yr - xi*yi, im = xr*yi + xi*yr;
+                S[2*i]   += re*factor;
+                S[2*i+1] += im*factor;
+              }
+              break;
+            case had_branch::W_conjG:
+              // S += (W*conj G)f
+              for (long i=n_done; i<n; ++i) {
+                double xr = W[2*i], xi = W[2*i+1], yr = G[2*i], yi = -G[2*i+1];
+                double re = xr*yr - xi*yi, im = xr*yi + xi*yr;
+                S[2*i]   += re*factor;
+                S[2*i+1] += im*factor;
+              }
+              break;
+            case had_branch::G_W:
+              // S += (G*W)f
+              for (long i=n_done; i<n; ++i) {
+                double xr = G[2*i], xi = G[2*i+1], yr = W[2*i], yi = W[2*i+1];
+                double re = xr*yr - xi*yi, im = xr*yi + xi*yr;
+                S[2*i]   += re*factor;
+                S[2*i+1] += im*factor;
+              }
+              break;
+          }
+        }
+      }
+    } // anonymous namespace
+
     /**
      * Sigma_k(P,Q) = -1/nk sum_{q in Qs(isym)} G(k-q)(P,Q) W(q)(P,Q) for every symmetry group isym, IBZ k-point
      * and spin, with G(k-q) or W(q) taken from the time-reversal partner (conj) when kp_trev/qp_trev.
@@ -387,7 +501,6 @@ namespace methods {
                                      const memory::darray_t<Array_4D_t, communicator_t> &dW_tqPQ,
                                      nda::array<ComplexType, 5> &Sigma_aux_isskPQ,
                                      [[maybe_unused]] THC_ERI auto &thc) {
-#pragma clang fp contract(off)
       auto MF = thc.MF();
       auto [nsym, ns, nkpts_ibz, Np_loc, Nq_loc] = Sigma_aux_isskPQ.shape();
       long nkpts = MF->nkpts();
@@ -404,14 +517,6 @@ namespace methods {
                    Sigma_aux_isskPQ.is_contiguous() and G_skPQ(0,0,nda::ellipsis{}).is_contiguous() and
                    W_tqPQ(0,0,nda::ellipsis{}).is_contiguous(),
                    "eval_Sigma_all_k_impl: G, W and Sigma local blocks must be contiguous and have the same shape");
-
-      // conj_W_G: conj((W*G)f); G_conjW: (G*conj W)f; W_conjG: (W*conj G)f; G_W: (G*W)f
-      enum class had_branch { conj_W_G, G_conjW, W_conjG, G_W };
-      struct had_term_t {
-        had_branch branch;
-        const ComplexType *G_ptr;
-        const ComplexType *W_ptr;
-      };
 
       // 1. Branch and (G, W) rows of each q-point of each (isym, s, k); term_begin(isk) .. term_begin(isk+1)
       std::vector<had_term_t> terms;
@@ -452,9 +557,10 @@ namespace methods {
         } // is
       } // isym
 
-      // 2. Tiles of the local (P,Q) block (elements): the G tiles of all k, the W tiles of all q and the
-      //    Sigma tiles of all (isym, s, k) stay in L2 while the tile is evaluated.
-      constexpr long tile_size = 64;
+      // 2. Tiles of the local (P,Q) block (elements): the G tiles of all k and the W tiles of all q are reused by
+      //    all (isym, s, k) of the tile, so G and W are streamed from memory once per tau. Tile size of 256 measured
+      //    fastest of 16..1024 on gap113 (Zen4, 96 ranks).
+      constexpr long tile_size = 256;
       const long block_size = Np_loc * Nq_loc;
       ComplexType *Sigma_base = Sigma_aux_isskPQ.data();
 
@@ -463,50 +569,8 @@ namespace methods {
         long i1 = std::min(i0 + tile_size, block_size);
         for (long isk=0; isk<nsym*ns*nkpts_ibz; ++isk) {
           // 3. Sigma(i) = sum_q kernel(G(i), W(i)) in the order of q, starting from 0
-          double *S = reinterpret_cast<double*>(Sigma_base + isk*block_size + i0);
-          for (long i=0; i<2*(i1-i0); ++i) S[i] = 0.0;
-          for (size_t iterm=term_begin[isk]; iterm<term_begin[isk+1]; ++iterm) {
-            const double *G = reinterpret_cast<const double*>(terms[iterm].G_ptr + i0);
-            const double *W = reinterpret_cast<const double*>(terms[iterm].W_ptr + i0);
-            switch (terms[iterm].branch) {
-              case had_branch::conj_W_G:
-                // Sigma += conj((W*G)f)
-                for (long i=0; i<i1-i0; ++i) {
-                  double xr = W[2*i], xi = W[2*i+1], yr = G[2*i], yi = G[2*i+1];
-                  double re = xr*yr - xi*yi, im = xr*yi + xi*yr;
-                  S[2*i]   += re*factor;
-                  S[2*i+1] += -(im*factor);
-                }
-                break;
-              case had_branch::G_conjW:
-                // Sigma += (G*conj W)f
-                for (long i=0; i<i1-i0; ++i) {
-                  double xr = G[2*i], xi = G[2*i+1], yr = W[2*i], yi = -W[2*i+1];
-                  double re = xr*yr - xi*yi, im = xr*yi + xi*yr;
-                  S[2*i]   += re*factor;
-                  S[2*i+1] += im*factor;
-                }
-                break;
-              case had_branch::W_conjG:
-                // Sigma += (W*conj G)f
-                for (long i=0; i<i1-i0; ++i) {
-                  double xr = W[2*i], xi = W[2*i+1], yr = G[2*i], yi = -G[2*i+1];
-                  double re = xr*yr - xi*yi, im = xr*yi + xi*yr;
-                  S[2*i]   += re*factor;
-                  S[2*i+1] += im*factor;
-                }
-                break;
-              case had_branch::G_W:
-                // Sigma += (G*W)f
-                for (long i=0; i<i1-i0; ++i) {
-                  double xr = G[2*i], xi = G[2*i+1], yr = W[2*i], yi = W[2*i+1];
-                  double re = xr*yr - xi*yi, im = xr*yi + xi*yr;
-                  S[2*i]   += re*factor;
-                  S[2*i+1] += im*factor;
-                }
-                break;
-            }
-          } // terms
+          sum_had_terms_tile(reinterpret_cast<double*>(Sigma_base + isk*block_size + i0), terms.data() + term_begin[isk],
+                             term_begin[isk+1] - term_begin[isk], i0, i1 - i0, factor);
         } // isk
       } // tiles
       _Timer.stop("SIGMA_HADPROD_K");
