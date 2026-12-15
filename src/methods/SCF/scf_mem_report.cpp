@@ -443,7 +443,7 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
       std::array<long, 4> k_pgrid = {1, 1, np_P, np_Q};
       std::array<long, 4> k_bsize = {1, pi_bsize[1], pi_bsize[2], pi_bsize[3]};
       row("aux Σ, k-space", pg4(k_pgrid, "(s,k,P,Q)"), bs4(k_bsize),
-          "dSigma_skPQ, dG_skPQ  [on t_intra_comm]");
+          "dG_skPQ  [on t_intra_comm]");
     }
   }
 
