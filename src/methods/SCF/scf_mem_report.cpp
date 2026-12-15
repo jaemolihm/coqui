@@ -265,8 +265,6 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
     arrays.push_back({"dPi_tqPQ",  shp4a(p.nth), aux4(p.nth), DIST, G_PI | G_T2W_IN});
     arrays.push_back({"dGp_sRPQ",  shp4k(p.nk),  auxk4(p.nk), TPOOL,   G_PI});
     arrays.push_back({"dGn_sRPQ",  shp4k(p.nk),  auxk4(p.nk), TPOOL,   G_PI});
-    arrays.push_back({"dbuf_skPQ", shp4k(p.nk - p.nk_trev), auxk4(p.nk - p.nk_trev),
-                      TPOOL, G_PI});
     // Rank-local scratch, so its "one copy" is the largest rank's local block.
     const long NP_loc = ceil_div(p.NP, np_P);
     const long NQ_loc = ceil_div(p.NP, np_Q);
@@ -386,7 +384,7 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
               (i == peak_grp) ? "  <- peak" : "");
   app_log(2, "    ranks/node = {}, nodes = {}, t-pools = {} (t-pool comm = {} ranks)",
           rpn, n_nodes, ntpools, np_tpool);
-  app_log(2, "    not modeled: HF Fock-build scratch (~nk·NP·nb); _Vxc; the W Dyson scratch");
+  app_log(2, "    not modeled: HF Fock-build scratch (~nk·NP·nb); _Vxc; the W Dyson scratch incl. the redistributed Z (nq_loc·NP_loc·NQ_loc)");
   if (p.n_thc_readers > 1)
     app_log(2, "    the {} THC readers are assumed to share the correlated reader's NP/nbnd/"
                "x_range shapes", p.n_thc_readers);
@@ -425,7 +423,7 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
     row("aux τ (q-local)", pg4(pi_pgrid, "(t,q,P,Q)"), bs4(pi_bsize),
         "dPi_tqPQ, dW_tqPQ");
     row("aux G^R pool", fmt::format("(s,R,P,Q)=(1,1,{},{})", np_P, np_Q), "(1,1,1,1)",
-        "dGp_sRPQ, dGn_sRPQ, dbuf_skPQ  [on t_intra_comm]");
+        "dGp_sRPQ, dGn_sRPQ  [on t_intra_comm]");
     row("aux FT buffer", pg4(ftb_pgrid, "(·,q,P,Q)"), bs4(ftb_bsize),
         "buffer_ti, buffer_wi");
     row("aux ω (W Dyson)", pg4(wo_pgrid, "(w,q,P,Q)"), bs4(wo_bsize), "W(iω) (dPi_wqPQ)");

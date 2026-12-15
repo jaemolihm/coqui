@@ -21,6 +21,7 @@
 
 #include <unordered_set>
 #include "methods/ERI/thc_reader_t.hpp"
+#include "methods/ERI/thc_dZ_layout.hpp"
 #include "methods/HF/thc_solver_comm.hpp"
 #include "methods/GW/g0_div_utils.hpp"
 #include "scr_coulomb_t.h"
@@ -210,13 +211,21 @@ namespace solvers {
       }
     }
 
+    // Z(q) blocks of all local q on the (q, P, Q) layout of Pi, from one redistribute (nullopt: per-q thc.Z)
+    auto dZ_qPQ = dZ_on_wqPQ_layout(dPi_wqPQ, thc);
+
     auto Pi_wqPQ = dPi_wqPQ.local();
     auto Pi_PQ = dPi_PQ.local();
     auto Z_PQ = dZ_PQ.local();
     auto A_PQ = dA_PQ.local();
     for (size_t iq_loc = 0; iq_loc < nq_loc; ++iq_loc) {
       long iq = q_origin + iq_loc;
-      Z_PQ = thc.Z(iq, P_rng, Q_rng, qpool_id, pgrid[1], q_intra_comm);
+      if (dZ_qPQ) {
+        // Z(q) block of this rank, already on the (q, P, Q) layout of Pi
+        Z_PQ = dZ_qPQ->local()(iq_loc, nda::ellipsis{});
+      } else {
+        Z_PQ = thc.Z(iq, P_rng, Q_rng, qpool_id, pgrid[1], q_intra_comm);
+      }
 
       // W(w) = [I - Z*Pi(w)]^{-1} Z - Z = Z [I - Pi(w)*Z]^{-1} - Z, evaluated with one LU solve
       for (size_t n = 0; n < nw_loc; ++n) {
@@ -241,8 +250,9 @@ namespace solvers {
       }
     }
     // prevent dead block in thc.Z() in case nq_loc is not the same for all processors
-    for (long iq_loc = nq_loc; iq_loc < nq_loc_max; ++iq_loc)
-      Z_PQ = thc.Z(0, P_rng, Q_rng, qpool_id, pgrid[1], q_intra_comm);
+    if (!dZ_qPQ)
+      for (long iq_loc = nq_loc; iq_loc < nq_loc_max; ++iq_loc)
+        Z_PQ = thc.Z(0, P_rng, Q_rng, qpool_id, pgrid[1], q_intra_comm);
 
     _Timer.stop("EVALUATE_W");
 
