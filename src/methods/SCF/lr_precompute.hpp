@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <vector>
 
 #include "IO/app_loggers.h"
 #include "nda/blas.hpp"
@@ -291,12 +292,15 @@ void lr_precompute_W_full(memory::darray_t<Array_4D_t, communicator_t>& dW_c_wqP
  *
  * @param G_tskij - [INPUT] Unperturbed G(τ), (nt_f, ns, nkpts_ibz, nbnd, nbnd)
  * @param thc     - [INPUT] THC-ERI handler
+ * @param t_rows  - [INPUT] optional (I/J/K chain): the half-τ indices cached, in place of 0..nt_half-1; the global
+ *                  τ extent is then t_rows->size(), and local row r is half-τ index (*t_rows)[r]
  * @return pair (dG_tsRPQ, dG_mtau_tsRPQ), global shape (nt_half, ns, nkpts, NP, NP),
  *         pgrid {tpools, 1, 1, np_P, np_Q}
  */
 template<THC_ERI THC_t>
 auto lr_precompute_G_R_pair(const nda::array_view<ComplexType, 5>& G_tskij,
-                            THC_t& thc) {
+                            THC_t& thc,
+                            const std::vector<long>* t_rows = nullptr) {
   using local_Array_4D_t = nda::array<ComplexType, 4>;
   using local_Array_5D_t = nda::array<ComplexType, 5>;
   using math::nda::make_distributed_array;
@@ -309,6 +313,7 @@ auto lr_precompute_G_R_pair(const nda::array_view<ComplexType, 5>& G_tskij,
   long nkpts = MF->nkpts();
   long Np = thc.Np();
   long nt_half = (nt_f % 2 == 0) ? nt_f / 2 : nt_f / 2 + 1;
+  if (t_rows) nt_half = t_rows->size();  // rows cached
 
   auto [tau_pgrid, tau_bsize] = utils::lr_W_q_local_dist(mpi->comm.size(), nt_half, Np);
   auto [tpools, q_dummy, np_P, np_Q] = tau_pgrid;
@@ -345,7 +350,7 @@ auto lr_precompute_G_R_pair(const nda::array_view<ComplexType, 5>& G_tskij,
   nda::matrix<ComplexType> ft_out(nkpts, NP_loc * NQ_loc);
 
   for (long it = 0; it < nt_loc; ++it) {
-    long it_g = t_origin + it;
+    long it_g = t_rows ? (*t_rows)[t_origin + it] : t_origin + it;
     for (int pass = 0; pass < 2; ++pass) {
       long idx = (pass == 0) ? it_g : nt_f - 1 - it_g;
       auto& target = (pass == 0) ? dG_tsRPQ : dG_mtau_tsRPQ;

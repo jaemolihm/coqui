@@ -324,7 +324,8 @@ void lr_driver::lr_setup(
   if (K.sigma_G_dW) {
     _Timer.start("LR_DRIVER_SETUP_G_R");
     utils::memlog("lr_driver::lr_setup: before G^R pair precompute");
-    auto [dG_tsRPQ, dG_mtau_tsRPQ] = lr_precompute_G_R_pair(_sG_tskij->local(), thc);
+    auto [dG_tsRPQ, dG_mtau_tsRPQ] = lr_precompute_G_R_pair(_sG_tskij->local(), thc,
+                                                            p.ijk_chain ? &p.ijk_chain->t_rows : nullptr);
     _opt_dG_tsRPQ.emplace(std::move(dG_tsRPQ));
     _opt_dG_mtau_tsRPQ.emplace(std::move(dG_mtau_tsRPQ));
     utils::memlog("lr_driver::lr_setup: after G^R pair precompute");
@@ -441,7 +442,7 @@ void lr_driver::apply_kernel_gw(
   _Timer.start("LR_GW_PI");
   auto dDeltaPi_tqPQ = _lr_pi->evaluate_lr_Pi(
       _sG_tskij->local(), sDeltaG_tskij.local(), thc,
-      *_opt_dG_tsRPQ, *_opt_dG_mtau_tsRPQ, ibc_ptr);
+      *_opt_dG_tsRPQ, *_opt_dG_mtau_tsRPQ, ibc_ptr, p.ijk_chain);
   // ΔΠ += upfold(δΠ_imp - δΠ_dc[δG^loc]), on ΔΠ's own blocks, before the ΔW solve
   nda::array<ComplexType, 5> dGloc_tsIab;
   if (dc) {
@@ -456,7 +457,11 @@ void lr_driver::apply_kernel_gw(
 
   // Step 3c-3d: ΔW_c(τ) via solve_lr_dyson_W (in-place, uses cached W_full)
   _Timer.start("LR_GW_W");
-  _lr_scr->solve_lr_dyson_W(dDeltaPi_tqPQ, *_W_ops->dW_full_wqPQ, thc);
+  // With the I/J/K chain the ΔW(ν_J) head is returned for the divergence correction (Q = Γ with a head treatment)
+  const bool need_head = p.div_treatment != "ignore_g0" && is_q_gamma();
+  nda::array<ComplexType, 2> eps_inv_J;
+  _lr_scr->solve_lr_dyson_W(dDeltaPi_tqPQ, *_W_ops->dW_full_wqPQ, thc, p.ijk_chain,
+                            (p.ijk_chain && need_head) ? &eps_inv_J : nullptr);
   // dDeltaPi_tqPQ now contains ΔW_c(τ) in q-local distribution
   auto& dDeltaW_tqPQ = dDeltaPi_tqPQ;  // alias for clarity
 
@@ -470,11 +475,20 @@ void lr_driver::apply_kernel_gw(
 
   // Extract Δeps_inv_head from ΔW for divergence correction term 2 (q_pert=0 only)
   nda::array<ComplexType, 1> delta_eps_inv_head;
-  if (p.div_treatment != "ignore_g0" && is_q_gamma()) {
-    auto [delta_eps_inv_q, delta_head] =
-        solvers::div_utils::eps_inv_head_t(
-            dDeltaW_tqPQ, thc, *thc.MF(), _dyson.FT(), p.div_treatment, /*is_lr=*/true);
-    delta_eps_inv_head = std::move(delta_head);
+  if (need_head) {
+    if (p.ijk_chain) {
+      // Using the I/J/K chain: the head is linear in ΔW, so Δε⁻¹(τ) = M_head Δε⁻¹(ν_J) on every half τ
+      nda::array<ComplexType, 2> eps_inv_t(p.ijk_chain->nt_half, eps_inv_J.extent(1));
+      nda::blas::gemm(p.ijk_chain->M_head_tJ, eps_inv_J, eps_inv_t);
+      delta_eps_inv_head = solvers::div_utils::eps_inv_q0_from_eps_inv_t(
+          eps_inv_t, *thc.MF(), _dyson.FT(), p.div_treatment, /*is_lr=*/true);
+    } else {
+      // Using the dense ΔW(τ)
+      auto [delta_eps_inv_q, delta_head] =
+          solvers::div_utils::eps_inv_head_t(
+              dDeltaW_tqPQ, thc, *thc.MF(), _dyson.FT(), p.div_treatment, /*is_lr=*/true);
+      delta_eps_inv_head = std::move(delta_head);
+    }
   }
 
   _mpi->comm.barrier();
@@ -514,7 +528,7 @@ void lr_driver::apply_kernel_gw(
         sSigma_tskij_out, sDeltaG_tskij.local(), *_W_ops->dW_tRPQ,
         _sG_tskij->local(), dDeltaW_tqPQ, thc,
         *_opt_dG_tsRPQ, *_opt_dG_mtau_tsRPQ, ibc_ptr,
-        &S_loc, p.eps_inv_head, &delta_eps_inv_head);
+        &S_loc, p.eps_inv_head, &delta_eps_inv_head, p.ijk_chain);
   }
   // up_Σ(δΣ_imp - δΣ_dc[δG^loc, δW^loc])
   if (dc) {

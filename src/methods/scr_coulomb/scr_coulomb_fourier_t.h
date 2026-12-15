@@ -83,13 +83,18 @@ namespace solvers {
      * per transform, so a hot path turns it off, and it is collective — every rank
      * must pass the same value. Callers gate it on __app_verbosity__, which is
      * rank-uniform.
+     *
+     * T (I/J/K chain of the LR-GW kernel, ijk_chain.hpp): non-null replaces the PH-symmetric IAFT matrix of the local
+     * transform by T, whose shape is (output extent × input extent) along axis 0; the global axis-0 extents of the
+     * output are then taken from T. The leakage check is skipped (it needs the full axis).
      */
     template<nda::MemoryArrayOfRank<4> local_Array_t, typename communicator_t>
     auto tau_to_w(memory::darray_t<local_Array_t, communicator_t> &dPi_tqPQ_pos,
                   std::array<long, 4> w_pgrid_out,
                   std::array<long, 4> w_bsize_out = {},
                   bool reset_input = false,
-                  bool check_leakage = true)
+                  bool check_leakage = true,
+                  nda::matrix<ComplexType> const* T = nullptr)
     -> memory::darray_t<local_Array_t, mpi3::communicator>;
 
     template<nda::MemoryArrayOfRank<4> local_Array_t, typename communicator_t>
@@ -97,7 +102,8 @@ namespace solvers {
                   std::array<long, 4> t_pgrid_out,
                   std::array<long, 4> t_bsize_out = {},
                   bool reset_input = false,
-                  bool check_leakage = true)
+                  bool check_leakage = true,
+                  nda::matrix<ComplexType> const* T = nullptr)
     -> memory::darray_t<local_Array_t, mpi3::communicator>;
 
     /**

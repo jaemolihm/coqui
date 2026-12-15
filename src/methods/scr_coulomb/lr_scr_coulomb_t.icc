@@ -26,6 +26,7 @@
 
 #include "numerics/distributed_array/slate_ops.hpp"
 #include "methods/scr_coulomb/wq_tail_balance.hpp"
+#include "methods/GW/g0_div_utils.hpp"
 
 namespace methods {
 namespace solvers {
@@ -319,9 +320,12 @@ template<nda::MemoryArrayOfRank<4> local_Array_t, typename communicator_t,
 void lr_scr_coulomb_t::solve_lr_dyson_W(
     memory::darray_t<local_Array_t, communicator_t>& dDeltaPi_tqPQ,
     const dW_full_t& dW_full_wqPQ,
-    THC_ERI auto& thc)
+    THC_ERI auto& thc,
+    const ijk_chain_t* chain,
+    nda::array<ComplexType, 2>* eps_inv_wq)
 {
   _Timer.start("SOLVE_LR_DYSON_W");
+  utils::check(chain != nullptr or eps_inv_wq == nullptr, "solve_lr_dyson_W: eps_inv_wq needs the I/J/K chain");
   _init_kpq_map(thc);
 
   // Leakage diagnostics inside the FT are verbosity-gated on the LR path: two
@@ -381,7 +385,9 @@ void lr_scr_coulomb_t::solve_lr_dyson_W(
 
   // FT ΔΠ: τ → ω, output on the q-dist distribution.
   _Timer.start("LR_W_FT_TAU_TO_W");
-  auto dDeltaPi_wqPQ = _scr_fourier.tau_to_w(dDeltaPi_tqPQ, w_pgrid, w_bsize, true, chk_leak);
+  // With the I/J/K chain: ΔΠ(ν_J) = F ΔΠ(τ_U), J rows instead of nw_half
+  auto dDeltaPi_wqPQ = _scr_fourier.tau_to_w(dDeltaPi_tqPQ, w_pgrid, w_bsize, true, chk_leak,
+                                             chain ? &chain->F_JU : nullptr);
   _Timer.stop("LR_W_FT_TAU_TO_W");
 
   // LR Dyson in ω-space (overwrites dDeltaPi_wqPQ with ΔW_c(iω)). The (q+Q)
@@ -399,10 +405,14 @@ void lr_scr_coulomb_t::solve_lr_dyson_W(
                         _W_full_qpQ_borrowed, *_pool_comm);
   }
 
-  // FT back: ω → τ, output in q-local (τ-dist) distribution
+  // I/J/K chain: the head of ΔW(ν_J), before the ω → τ transform consumes it
+  if (eps_inv_wq) *eps_inv_wq = div_utils::eval_eps_inv_q(dDeltaPi_wqPQ, thc, *thc.MF());
+
+  // FT back: ω → τ, output in q-local (τ-dist) distribution; with the chain ΔW(τ_U) = D ΔW(ν_J)
   auto [q_pgrid, q_bsize] = utils::lr_W_q_local_dist(nproc, nt_half, NP);
   _Timer.start("LR_W_FT_W_TO_TAU");
-  dDeltaPi_tqPQ = _scr_fourier.w_to_tau(dDeltaPi_wqPQ, q_pgrid, q_bsize, true, chk_leak);
+  dDeltaPi_tqPQ = _scr_fourier.w_to_tau(dDeltaPi_wqPQ, q_pgrid, q_bsize, true, chk_leak,
+                                        chain ? &chain->D_UJ : nullptr);
   _Timer.stop("LR_W_FT_W_TO_TAU");
 
   _Timer.stop("SOLVE_LR_DYSON_W");

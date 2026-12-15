@@ -157,6 +157,9 @@ struct lr_W_operands {
 
   std::optional<dArr_4D_t> dW_tRPQ;         ///< W_c(t,R,P,Q), τ-dist (utils::lr_W_q_local_dist)
   std::optional<dArr_4D_t> dW_full_wqPQ;    ///< W_c(iω) + Z(q), q-dist (utils::lr_W_tau_local_dist)
+  /// I/J/K chain (experimental, approximate derivative; ijk_chain.hpp): set iff the build had `ijk_rows`. dW_tRPQ then
+  /// has the |U| rows chain.t_rows on its τ axis and dW_full_wqPQ the J rows chain.rows_J on its ω axis.
+  std::optional<solvers::ijk_chain_t> ijk_chain;
   std::optional<dArr_3D_t> dWc0_qPQ;        ///< W_c(iν=0)(q,P,Q) on utils::lr_aux_kernel_pgrid, HSEX kernel
   double hsex_head_factor = 1.0;            ///< Re ε⁻¹(iν=0) = 1 + Re eps_inv_head_w(0), the q→0 Madelung scale of dWc0_qPQ
   nda::array<ComplexType, 1> eps_inv_head;   ///< ε⁻¹ - 1 head on τ (lr_gw term-1 correction)
@@ -241,6 +244,9 @@ struct lr_params {
   // --- Screened interaction ---
   /// Inverse dielectric head on the τ axis; required when the kernel has a Σ.
   const nda::array<ComplexType, 1>* eps_inv_head = nullptr;
+  /// I/J/K chain of the W operands (lr_W_operands::ijk_chain), or nullptr: the ΔΠ, ΔW and ΔΣ evaluations then sample
+  /// only the chain's rows. Rejected with the options its approximation does not cover (run_lr_calc).
+  const solvers::ijk_chain_t* ijk_chain = nullptr;
   /// The same head (ε⁻¹ - 1) on the ω axis, q→0 extrapolated. Required when
   /// exchange_static_W, which reads its ν = 0 component. Supplied on the ω axis
   /// rather than transformed back from eps_inv_head: for a "*_metal"

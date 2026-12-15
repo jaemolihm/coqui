@@ -25,20 +25,44 @@
 namespace methods {
 namespace solvers {
 
+  namespace {
+  /// X_out = T · X_in along axis 0 of two local blocks (rows × everything else), the matrix replacing the IAFT
+  /// transform when tau_to_w / w_to_tau get a T (the I/J/K chain).
+  template<typename Array_in_t, typename Array_out_t>
+  void apply_axis0_matrix(nda::matrix<ComplexType> const& T, Array_in_t&& X_in, Array_out_t&& X_out) {
+    utils::check(X_in.shape(0) == T.extent(1) and X_out.shape(0) == T.extent(0),
+                 "apply_axis0_matrix: T is {} x {}, input has {} rows, output {}", T.extent(0), T.extent(1),
+                 X_in.shape(0), X_out.shape(0));
+    long dim1 = std::accumulate(X_in.shape().begin() + 1, X_in.shape().end(), 1L, std::multiplies<>{});
+    if (dim1 == 0) return;  // empty local block
+    auto X_in_2D  = nda::reshape(X_in,  std::array<long, 2>{T.extent(1), dim1});
+    auto X_out_2D = nda::reshape(X_out, std::array<long, 2>{T.extent(0), dim1});
+    nda::blas::gemm(ComplexType(1.0), T, X_in_2D, ComplexType(0.0), X_out_2D);
+  }
+  } // namespace
+
   template<nda::MemoryArrayOfRank<4> local_Array_t, typename communicator_t>
   auto scr_coulomb_fourier_t::tau_to_w(
       memory::darray_t<local_Array_t, communicator_t> &dPi_tqPQ_pos,
       std::array<long, 4> w_pgrid_out, std::array<long, 4> w_bsize_out,
-      bool reset_input, bool check_leakage)
+      bool reset_input, bool check_leakage, nda::matrix<ComplexType> const* T)
   -> memory::darray_t<local_Array_t, mpi3::communicator>
   {
     using math::nda::make_distributed_array;
 
     _Timer.start("IMAG_FT_TtoW");
+    if (T) check_leakage = false;
+    // Local transform of axis 0: the IAFT PH-symmetric matrix, or T
+    auto local_tau_to_w = [&](auto&& X_ti, auto&& X_wi) {
+      if (T) apply_axis0_matrix(*T, X_ti, X_wi);
+      else _ft->tau_to_w_PHsym(X_ti, X_wi);
+    };
     auto comm = dPi_tqPQ_pos.communicator();
     long npts = dPi_tqPQ_pos.global_shape()[1];
     long Np = dPi_tqPQ_pos.global_shape()[3];
-    long nw_half = (_ft->nw_b()%2==0)? _ft->nw_b()/2 : _ft->nw_b()/2 + 1;
+    long nw_half = T ? long(T->extent(0)) : (_ft->nw_b()%2==0)? _ft->nw_b()/2 : _ft->nw_b()/2 + 1;
+    if (T) utils::check(T->extent(1) == dPi_tqPQ_pos.global_shape()[0],
+                        "tau_to_w: T has {} columns for an input with {} rows", T->extent(1), dPi_tqPQ_pos.global_shape()[0]);
     std::array<long, 4> w_gshape = {nw_half, npts, Np, Np};
     std::array<long, 4> t_gshape = dPi_tqPQ_pos.global_shape();
 
@@ -52,7 +76,7 @@ namespace solvers {
           *comm, {1, 1, 1, 1}, w_gshape, dPi_tqPQ_pos.block_size());
       auto Pi_ti_loc = dPi_tqPQ_pos.local();
       auto Pi_wi_loc = dPi_wqPQ.local();
-      _ft->tau_to_w_PHsym(Pi_ti_loc, Pi_wi_loc);
+      local_tau_to_w(Pi_ti_loc, Pi_wi_loc);
       if (reset_input) dPi_tqPQ_pos.reset();
       _Timer.stop("IMAG_FT_TtoW");
       return dPi_wqPQ;
@@ -74,7 +98,7 @@ namespace solvers {
       {
         auto Pi_ti_loc = dPi_tqPQ_pos.local();
         auto buf_wi_loc = buffer_wi.local();
-        _ft->tau_to_w_PHsym(Pi_ti_loc, buf_wi_loc);
+        local_tau_to_w(Pi_ti_loc, buf_wi_loc);
       }
       if (reset_input) dPi_tqPQ_pos.reset();
       if (w_pgrid_out == in_pgrid && w_bsize_out == in_bsize) {
@@ -109,7 +133,7 @@ namespace solvers {
           *comm, w_pgrid_out, w_gshape, w_bsize_out);
       auto buf_ti_loc = buffer_ti.local();
       auto Pi_wi_loc = dPi_wqPQ.local();
-      _ft->tau_to_w_PHsym(buf_ti_loc, Pi_wi_loc);
+      local_tau_to_w(buf_ti_loc, Pi_wi_loc);
       buffer_ti.reset();
       _Timer.stop("IMAG_FT_TtoW");
       return dPi_wqPQ;
@@ -123,7 +147,7 @@ namespace solvers {
     {
       auto buf_ti_loc = buffer_ti.local();
       auto buf_wi_loc = buffer_wi.local();
-      _ft->tau_to_w_PHsym(buf_ti_loc, buf_wi_loc);
+      local_tau_to_w(buf_ti_loc, buf_wi_loc);
     }
     buffer_ti.reset();
 
@@ -143,17 +167,25 @@ namespace solvers {
   auto scr_coulomb_fourier_t::w_to_tau(
       memory::darray_t<local_Array_t, communicator_t> &dW_wqPQ_pos,
       std::array<long, 4> t_pgrid_out, std::array<long, 4> t_bsize_out,
-      bool reset_input, bool check_leakage)
+      bool reset_input, bool check_leakage, nda::matrix<ComplexType> const* T)
   -> memory::darray_t<local_Array_t, mpi3::communicator>
   {
     using math::nda::make_distributed_array;
 
     _Timer.start("IMAG_FT_WtoT");
+    if (T) check_leakage = false;
+    // Local transform of axis 0: the IAFT PH-symmetric matrix, or T
+    auto local_w_to_tau = [&](auto&& X_wi, auto&& X_ti) {
+      if (T) apply_axis0_matrix(*T, X_wi, X_ti);
+      else _ft->w_to_tau_PHsym(X_wi, X_ti);
+    };
     auto comm = dW_wqPQ_pos.communicator();
     long npts = dW_wqPQ_pos.global_shape()[1];
     long Np = dW_wqPQ_pos.global_shape()[3];
     auto w_gshape = dW_wqPQ_pos.global_shape();
-    size_t nt_half = (_ft->nt_b()%2==0)? _ft->nt_b() / 2 : _ft->nt_b() / 2 + 1;
+    size_t nt_half = T ? size_t(T->extent(0)) : (_ft->nt_b()%2==0)? _ft->nt_b() / 2 : _ft->nt_b() / 2 + 1;
+    if (T) utils::check(T->extent(1) == w_gshape[0],
+                        "w_to_tau: T has {} columns for an input with {} rows", T->extent(1), w_gshape[0]);
     std::array<long, 4> t_gshape = {(long)nt_half, npts, Np, Np};
 
     // Single-rank fast path: the whole array is already local, so axis 0 (ω)
@@ -163,7 +195,7 @@ namespace solvers {
           *comm, {1, 1, 1, 1}, t_gshape);
       auto W_wi_loc = dW_wqPQ_pos.local();
       auto W_ti_loc = dW_tqPQ.local();
-      _ft->w_to_tau_PHsym(W_wi_loc, W_ti_loc);
+      local_w_to_tau(W_wi_loc, W_ti_loc);
       if (reset_input) dW_wqPQ_pos.reset();
       if (check_leakage) {
         _ft->check_leakage(dW_tqPQ, imag_axes_ft::boson, "screened interaction", true);
@@ -190,7 +222,7 @@ namespace solvers {
       {
         auto buf_wi_loc = buffer_wi.local();
         auto W_ti_loc = dW_tqPQ.local();
-        _ft->w_to_tau_PHsym(buf_wi_loc, W_ti_loc);
+        local_w_to_tau(buf_wi_loc, W_ti_loc);
       }
       buffer_wi.reset();
       if (check_leakage) {
@@ -212,7 +244,7 @@ namespace solvers {
       buffer_ti = make_distributed_array<local_Array_t>(*comm, b_pgrid, t_gshape, b_bsize);
       auto buf_wi_loc = dW_wqPQ_pos.local();
       auto buf_ti_loc = buffer_ti.local();
-      _ft->w_to_tau_PHsym(buf_wi_loc, buf_ti_loc);
+      local_w_to_tau(buf_wi_loc, buf_ti_loc);
       if (reset_input) dW_wqPQ_pos.reset();
     } else {
       // Input distribution differs from the buffer distribution: redistribute
@@ -228,7 +260,7 @@ namespace solvers {
       {
         auto buf_wi_loc = buffer_wi.local();
         auto buf_ti_loc = buffer_ti.local();
-        _ft->w_to_tau_PHsym(buf_wi_loc, buf_ti_loc);
+        local_w_to_tau(buf_wi_loc, buf_ti_loc);
       }
       buffer_wi.reset();
     }
@@ -254,11 +286,11 @@ namespace solvers {
 
   template memory::darray_t<Arr4D, mpi3::communicator>
   scr_coulomb_fourier_t::tau_to_w(memory::darray_t<Arr4D, mpi3::communicator> &,
-                 std::array<long, 4>, std::array<long, 4>, bool, bool);
+                 std::array<long, 4>, std::array<long, 4>, bool, bool, nda::matrix<ComplexType> const*);
 
   template memory::darray_t<Arr4D, mpi3::communicator>
   scr_coulomb_fourier_t::w_to_tau(memory::darray_t<Arr4D, mpi3::communicator> &,
-                 std::array<long, 4>, std::array<long, 4>, bool, bool);
+                 std::array<long, 4>, std::array<long, 4>, bool, bool, nda::matrix<ComplexType> const*);
 
 }  // solvers
 }  // methods

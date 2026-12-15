@@ -36,6 +36,7 @@
 #include "numerics/imag_axes_ft/IAFT.hpp"
 #include "methods/ERI/detail/concepts.hpp"
 #include "methods/SCF/lr_ibc.hpp"
+#include "methods/scr_coulomb/ijk_chain.hpp"
 
 namespace methods {
 
@@ -90,6 +91,9 @@ namespace methods {
        *                       Π's τ-dist. The G factor is always read from here.
        * @param dG_mtau_tsRPQ    - [IN] cached G^R(β−τ), same layout
        * @param ibc          - [IN] optional DeltaX IBC correction data
+       * @param chain        - [IN] optional I/J/K chain: ΔΠ then has the |U| rows chain->t_rows (global τ extent |U|,
+       *                       dG_tsRPQ / dG_mtau_tsRPQ on the same rows) and is computed only on the I rows, the other
+       *                       rows are zero
        * @return ΔP(τ,q,P,Q) distributed array (nt_half, nkpts, NP, NP)
        *         Distribution: τ-dist {tpools, 1, np_P, np_Q}.
        */
@@ -99,7 +103,8 @@ namespace methods {
           thc_reader_t& thc,
           const dArr_5D_t& dG_tsRPQ,
           const dArr_5D_t& dG_mtau_tsRPQ,
-          const lr_ibc_DeltaX* ibc = nullptr);
+          const lr_ibc_DeltaX* ibc = nullptr,
+          const ijk_chain_t* chain = nullptr);
 
     /// Print the LR Pi timer block (header + total + subclocks) at log level `level`.
     inline void print_timers(int level = 2) {

@@ -460,6 +460,11 @@ struct lr_W_needs {
   bool Wc0     = false;  ///< W_c(iν=0) for HSEX: exchange_static_W or precond_hsex
   /// ground-state W^loc(iω) of the GW+EDMFT double counting (run_lr_calc only)
   bool Wloc_gs = false;
+  /// I/J/K chain counts {I, J, K} (experimental, approximate derivative; ijk_chain.hpp); 0 = off. With it,
+  /// build_lr_W_operands builds lr_W_operands::ijk_chain from the ground state and carries W on the chain's rows;
+  /// needs W_tRPQ and W_full.
+  std::array<long, 3> ijk_rows{0, 0, 0};
+  bool ijk_chain() const { return ijk_rows[0] > 0; }
   bool any() const { return W_tRPQ || W_full || Wc0 || Wloc_gs; }
 };
 
@@ -507,9 +512,14 @@ lr_W_inputs load_lr_W(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_
  * Called by run_lr_calc and run_lr_efield_calc once per run, before any lr_driver::lr_setup, which then only reads
  * `W.ops`. It exists so that the Q-independent W work (ω → τ, Z(q), q → R, the HSEX slice) is done once and shared by
  * every driver of the run. Consumes `W.opt_dWc_wqPQ`. Logs its own timings (ω→τ, W_tRPQ, W_c(iν=0)).
+ *
+ * With `needs.ijk_rows` the I/J/K chain is built too (build_ijk_chain), from the ground-state G(τ) `sG_tskij` and Σ(τ)
+ * `sSigma_tskij` (both required then, and G(τ) must still be alive) and the raw W_c(iω).
  */
 void build_lr_W_operands(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_t& thc,
-                         imag_axes_ft::IAFT const& ft, lr_W_needs const& needs, lr_W_inputs& W);
+                         imag_axes_ft::IAFT const& ft, lr_W_needs const& needs, lr_W_inputs& W,
+                         sArray_t<Array_view_5D_t> const* sG_tskij = nullptr,
+                         sArray_t<Array_view_5D_t> const* sSigma_tskij = nullptr);
 
 /**
  * Sets the kernel, solver and W fields of `p` that every LR driver takes from its inputs.

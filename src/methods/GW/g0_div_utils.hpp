@@ -289,9 +289,26 @@ namespace methods {
 
         // Compute the head (i.e. G=G'=0 component) of the inverse dielectric function at finite q
         auto eps_inv_t = eval_eps_inv_q(dW_tqPQ, thc, mf);
+        auto eps_inv_q0_t = eps_inv_q0_from_eps_inv_t(eps_inv_t, mf, ft, div_treatment, is_lr);
+        return std::make_tuple(std::move(eps_inv_t), std::move(eps_inv_q0_t));
+      }
+
+      /**
+       * The q = 0 head of the inverse dielectric function on the imaginary-time axis, from its finite-q heads on the
+       * same axis: τ → ω, extrapolation to q = 0, ω → τ.
+       *
+       * Called by eps_inv_head_t, and by the I/J/K chain of the LR-GW kernel, which builds the finite-q head
+       * eps_inv_t (nt_half × nq) from the head of ΔW(ν_J) (linear in ΔW) without a dense ΔW(τ).
+       * @param eps_inv_t - [INPUT] finite-q head on the PH-symmetric half τ axis, (nt_half, nqpts_ibz)
+       * @param is_lr     - [INPUT] eps_inv_t is a linear response Δε⁻¹ (see extrapolate_eps_inv_q0)
+       */
+      static auto eps_inv_q0_from_eps_inv_t(nda::array<ComplexType, 2> const& eps_inv_t, mf::MF &mf,
+                                            const imag_axes_ft::IAFT *ft, std::string div_treatment="gygi",
+                                            bool is_lr=false)
+      -> nda::array<ComplexType, 1> {
         auto [nts, nqpts_ibz] = eps_inv_t.shape();
 
-        if (thc.MF()->nqpts_ibz() == 1 and div_treatment != "ignore_g0") {
+        if (mf.nqpts_ibz() == 1 and div_treatment != "ignore_g0") {
           app_log(2, "eps_inv_head_t: nqpts_ibz == 1 while div_treatment != ignore. "
                      "CoQui will take div_treatment = ignore_g0 anyway!");
           div_treatment = "ignore_g0";
@@ -312,7 +329,7 @@ namespace methods {
         auto eps_inv_q0_t_2D = nda::reshape(eps_inv_q0_t, std::array<long,2>{nts,1});
         ft->w_to_tau_PHsym(eps_inv_q0_w_2D, eps_inv_q0_t_2D);
 
-        return std::make_tuple(std::move(eps_inv_t), std::move(eps_inv_q0_t));
+        return eps_inv_q0_t;
       }
 
       /**

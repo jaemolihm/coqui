@@ -35,6 +35,7 @@
 #include "mean_field/MF.hpp"
 #include "methods/ERI/detail/concepts.hpp"
 #include "methods/SCF/lr_ibc.hpp"
+#include "methods/scr_coulomb/ijk_chain.hpp"
 
 namespace methods {
 
@@ -109,6 +110,9 @@ namespace methods {
        * @param eps_inv_head      - [INPUT] ε⁻¹−1 head of W, for the term-1 correction
        * @param delta_eps_inv_head - [INPUT] Δ(ε⁻¹) head of ΔW, for the term-2
        *   correction. Applied only at q_pert = 0.
+       * @param chain             - [INPUT] optional I/J/K chain: dW_tRPQ, dDeltaW_tqPQ and the G^R caches carry the
+       *   |U| rows chain->t_rows; ΔΣ is computed only at the fermion τ of chain->rows_K and interpolated to the rest
+       *   by chain->C_Sigma_tK, before the divergence corrections (which are applied at every τ)
        */
       void evaluate_sigma(
           sArrv_5D_t& sDeltaSigma_tskij,
@@ -122,7 +126,8 @@ namespace methods {
           const lr_ibc_DeltaX* ibc = nullptr,
           const nda::array_view<ComplexType, 4>* S_skij = nullptr,
           const nda::array<ComplexType, 1>* eps_inv_head = nullptr,
-          const nda::array<ComplexType, 1>* delta_eps_inv_head = nullptr);
+          const nda::array<ComplexType, 1>* delta_eps_inv_head = nullptr,
+          const ijk_chain_t* chain = nullptr);
 
       /**
        * Term 1 only: ΔΣ = -ΔG ⊙ W_c (R-space)
@@ -314,6 +319,8 @@ namespace methods {
        * @param dW_tRPQ        - [INPUT] W_c in R-space (t,R,P,Q), or nullptr
        * @param G_tskij        - [INPUT] Unperturbed Green's function (term 2), or nullptr
        * @param dDeltaW_tqPQ   - [INPUT] ΔW in q-space (t,q,P,Q), or nullptr
+       * @param chain          - [INPUT] optional I/J/K chain (see evaluate_sigma): the τ axis of every τ-side input is
+       *   chain->t_rows, only the τ slabs of chain->rows_K are written, then interpolated
        */
       void _eval_sigma_Rspace(
           sArrv_5D_t& sDeltaSigma_tskij,
@@ -324,7 +331,14 @@ namespace methods {
           dArr_4D_t* dDeltaW_tqPQ,
           const lr_ibc_DeltaX* ibc = nullptr,
           const dArr_5D_t* dG_tsRPQ = nullptr,
-          const dArr_5D_t* dG_mtau_tsRPQ = nullptr);
+          const dArr_5D_t* dG_mtau_tsRPQ = nullptr,
+          const ijk_chain_t* chain = nullptr);
+
+      /**
+       * ΔΣ(τ) = C_Σ ΔΣ(τ_K) on the fermion τ outside chain.rows_K, in place on the node-shared ΔΣ whose K slabs hold the
+       * computed values. Called by _eval_sigma_Rspace after the final reduce when the I/J/K chain interpolates Σ.
+       */
+      void _interpolate_sigma_tau(sArrv_5D_t& sDeltaSigma_tskij, const ijk_chain_t& chain);
 
       /**
        * LR-aware divergence correction: ΔΣ^div = factor · S(k+q) · ΔG · S(k)

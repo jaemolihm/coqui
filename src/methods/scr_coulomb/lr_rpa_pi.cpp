@@ -172,7 +172,8 @@ namespace methods {
         thc_reader_t& thc,
         const dArr_5D_t& dG_tsRPQ,
         const dArr_5D_t& dG_mtau_tsRPQ,
-        const lr_ibc_DeltaX* ibc)
+        const lr_ibc_DeltaX* ibc,
+        const ijk_chain_t* chain)
     {
       using local_Array_4D_t = nda::array<ComplexType, 4>;
       using math::nda::make_distributed_array;
@@ -198,6 +199,9 @@ namespace methods {
                    "lr_rpa_pi::evaluate_lr_Pi: G and DeltaG shape mismatch. G=({},{},{},{},{}), DeltaG=({},{},{},{},{})",
                    G_tskij.shape(0), G_tskij.shape(1), G_tskij.shape(2), G_tskij.shape(3), G_tskij.shape(4),
                    DeltaG_tskij.shape(0), DeltaG_tskij.shape(1), DeltaG_tskij.shape(2), DeltaG_tskij.shape(3), DeltaG_tskij.shape(4));
+
+      // With the I/J/K chain, Π carries only the half-τ rows of chain->t_rows
+      if (chain) nt_half = chain->n_rows();
 
       // τ-dist: distribute over τ and PQ
       auto [tau_pgrid, tau_bsize] = utils::lr_W_q_local_dist(mpi->comm.size(), nt_half, Np);
@@ -248,8 +252,15 @@ namespace methods {
       // Main loop over τ
       // ============================================
       for (long it = 0; it < nt_loc; ++it) {
-        long it_global = it + t_origin;
+        long it_row = it + t_origin;  // row of Π
+        long it_global = chain ? chain->t_rows[it_row] : it_row;  // half-τ index of that row
         long it_beta_minus = nt_f - it_global - 1;
+
+        // I/J/K chain: rows outside I are not computed
+        if (chain and not chain->Pi_row[it_row]) {
+          DeltaPi_tqPQ_loc(it, nda::ellipsis{}) = ComplexType(0.0);
+          continue;
+        }
 
         // ============================================
         // Term 1: ΔΠ^{(1),R} = ΔG^R(τ) · conj(G^R(β-τ))

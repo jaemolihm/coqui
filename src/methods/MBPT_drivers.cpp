@@ -1651,9 +1651,27 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
     opt_embedding->B_qIPab.rebind(opt_sB_qIPab->local());
   }
 
+  // I/J/K chain (experimental, approximate derivative): `ijk_rows.{I,J,K}` = number of half-τ rows of ΔΠ, half-ν rows
+  // of the ΔW sandwich and fermion-τ rows of ΔΣ; a missing key samples that step fully. All three counts 0 = off.
+  std::array<long, 3> ijk_rows{0, 0, 0};
+  if (io::check_child_exists(pt, "ijk_rows")) {
+    ijk_rows = {io::get_value_with_default<long>(pt, "ijk_rows.I", (ft.nt_b() + 1) / 2),
+                io::get_value_with_default<long>(pt, "ijk_rows.J", (ft.nw_b() + 1) / 2),
+                io::get_value_with_default<long>(pt, "ijk_rows.K", ft.nt_f())};
+    // The chain interpolates only the full-BZ ΔΠ, ΔW and ΔΣ of the fused kernel
+    utils::check(total_kernel.sigma_G_dW && !split_sigma_terms && local == nullptr && !has_pert_arrays && !qp_static_sigma &&
+                 unperturbed == "checkpoint" && !hessian && !has_dynamic_source,
+                 "run_lr_calc: ijk_rows needs gw_mode = 'full' (or method 'GW') and is incompatible with split_sigma_terms, the local "
+                 "projection (embedding), DeltaX/DeltaV_qPQ, qp_static_sigma, unperturbed = 'mf_dft', lr_hessian and "
+                 "the dynamic source.");
+    utils::check(ijk_rows[0] >= 1 && ijk_rows[1] >= 1 && ijk_rows[2] >= 1,
+                 "run_lr_calc: ijk_rows counts must be >= 1, got I = {}, J = {}, K = {}.",
+                 ijk_rows[0], ijk_rows[1], ijk_rows[2]);
+  }
+
   // The W operands this run reads, from the kernel, the HSEX exchange or preconditioner, and GW+EDMFT
   const lr_W_needs W_needs{.W_tRPQ = include_gw_sigma, .W_full = total_kernel.sigma_G_dW,
-                           .Wc0 = exchange_static_W || precond_hsex, .Wloc_gs = gw_edmft};
+                           .Wc0 = exchange_static_W || precond_hsex, .Wloc_gs = gw_edmft, .ijk_rows = ijk_rows};
   auto W = load_lr_W(*mpi, eri.corr_eri->get(), ft, input_file, input_grp, pt,
                      W_needs, recompute_W, reuse_W, screened_interaction_file,
                      unperturbed, &sG_tskij, gw_edmft ? &(*opt_mb_local) : nullptr, lr_init_timer);
@@ -1717,8 +1735,14 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
 
   // The ground-state G(τ) is read only by the W recompute and the GW+EDMFT G^loc above; release it before the W
   // operands are built, so it is not held through the W transforms
-  opt_sG_tskij.reset();
-  build_lr_W_operands(*mpi, eri.corr_eri->get(), ft, W_needs, W);
+  // (the I/J/K chain builds its Π(τ) basis from it, so it is released after the build then)
+  if (W_needs.ijk_chain()) {
+    build_lr_W_operands(*mpi, eri.corr_eri->get(), ft, W_needs, W, &sG_tskij, &state.sSigma_tskij);
+    opt_sG_tskij.reset();
+  } else {
+    opt_sG_tskij.reset();
+    build_lr_W_operands(*mpi, eri.corr_eri->get(), ft, W_needs, W);
+  }
 
   // Bcast presence flag for optional inputs so non-root ranks know whether
   // to participate in make_shared_from_root_input.

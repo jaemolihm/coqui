@@ -57,7 +57,7 @@ namespace methods {
                       "SIGMA_PRIM_TO_AUX", "SIGMA_FT_R",
                       "SIGMA_HADPROD_R", "SIGMA_AUX_TO_PRIM",
                       "SIGMA_FT_COEFF", "SIGMA_W_COPY",
-                      "SIGMA_FINAL_REDUCE",
+                      "SIGMA_FINAL_REDUCE", "SIGMA_CHAIN_INTERP",
                       "SIGMA_DIV_CORR",
                       "SIGMA_A2P_ALLOC", "SIGMA_A2P_GEMM",
                       "SIGMA_A2P_REDUCE"}) {
@@ -90,7 +90,8 @@ namespace methods {
         const lr_ibc_DeltaX* ibc,
         const nda::array_view<ComplexType, 4>* S_skij,
         const nda::array<ComplexType, 1>* eps_inv_head,
-        const nda::array<ComplexType, 1>* delta_eps_inv_head) {
+        const nda::array<ComplexType, 1>* delta_eps_inv_head,
+        const ijk_chain_t* chain) {
 
       _init_kpq_map(thc);
 
@@ -99,7 +100,7 @@ namespace methods {
 
       sDeltaSigma_tskij.set_zero();
       _eval_sigma_Rspace(sDeltaSigma_tskij, thc, &DeltaG_tskij, &dW_tRPQ, &G_tskij, &dDeltaW_tqPQ,
-                         ibc, &dG_tsRPQ, &dG_mtau_tsRPQ);
+                         ibc, &dG_tsRPQ, &dG_mtau_tsRPQ, chain);
 
       // Each divergence correction belongs to the term it corrects, so it is
       // applied here rather than by the caller. Both are no-ops under "ignore_g0".
@@ -337,7 +338,8 @@ namespace methods {
         dArr_4D_t* dDeltaW_tqPQ,
         const lr_ibc_DeltaX* ibc,
         const dArr_5D_t* dG_tsRPQ,
-        const dArr_5D_t* dG_mtau_tsRPQ) {
+        const dArr_5D_t* dG_mtau_tsRPQ,
+        const ijk_chain_t* chain) {
       _Timer.start("EVALUATE_SIGMA_R");
 
       bool do_term1 = (DeltaG_tskij != nullptr);
@@ -441,7 +443,15 @@ namespace methods {
 
       // === Step 2: Per-tau loop with inner minus_t loop ===
       for (long it_local = 0; it_local < nt_loc; ++it_local) {
-        long it_w = t_origin + it_local;  // global W tau index (first half: 0..nt_half-1)
+        // global W tau index (first half: 0..nt_half-1); with the I/J/K chain the local rows are chain->t_rows
+        long it_w = chain ? chain->t_rows[t_origin + it_local] : t_origin + it_local;
+
+        // I/J/K chain: this row serves the passes whose output τ is in K (a pass is also skipped at the midpoint)
+        if (chain) {
+          bool fwd_needed = chain->Sigma_out[it_w];
+          bool bwd_needed = it_w < static_cast<long>(nt / 2) and chain->Sigma_out[nt - 1 - it_w];
+          if (not fwd_needed and not bwd_needed) continue;
+        }
 
         // --- W slices once per tau (reused for both minus_t passes) ---
         // Term 1's W (dW_tRPQ, (t,R,P,Q)) is a contiguous leading-index slice,
@@ -479,6 +489,9 @@ namespace methods {
 
           long it_g = minus_t ? (nt - 1 - it_w) : it_w;
           long it_out = minus_t ? (nt - 1 - it_w) : it_w;
+
+          // I/J/K chain: ΔΣ is not computed at this τ
+          if (chain and not chain->Sigma_out[it_out]) continue;
 
           // Term 1: ΔG ⊙ W_c
           if (do_term1) {
@@ -563,6 +576,9 @@ namespace methods {
       sDeltaSigma_tskij.all_reduce_parallel();
       _Timer.stop("SIGMA_FINAL_REDUCE");
 
+      // I/J/K chain: ΔΣ(τ) = C_Σ ΔΣ(τ_K) on the slabs outside K, in place
+      if (chain and chain->sigma_interpolated()) _interpolate_sigma_tau(sDeltaSigma_tskij, *chain);
+
       // Precomputed IBC correction, added once per node after the reduction: every
       // τ slab was written above, and each node holds the full ΔΣ. Striped over the
       // node's ranks, as _sigma_div_correction.
@@ -583,6 +599,47 @@ namespace methods {
       }
 
       _Timer.stop("EVALUATE_SIGMA_R");
+    }
+
+
+    // =========================================================================
+    // _interpolate_sigma_tau: ΔΣ(τ) = C_Σ ΔΣ(τ_K) for the τ outside K (I/J/K chain)
+    //
+    // sDeltaSigma_tskij is shared memory and already holds the full ΔΣ on the K slabs on every node. The (s,k,i,j)
+    // columns are cut into chunks of a fixed width, dealt round-robin to the node's ranks; the chunk width, and so the
+    // gemm shapes, do not depend on the node size.
+    // =========================================================================
+    void lr_gw::_interpolate_sigma_tau(sArrv_5D_t& sDeltaSigma_tskij, const ijk_chain_t& chain) {
+      _Timer.start("SIGMA_CHAIN_INTERP");
+      const long nt_f = sDeltaSigma_tskij.shape()[0];
+      const long ncols = long(sDeltaSigma_tskij.size()) / nt_f;
+      const long K = chain.K;
+      utils::check(chain.C_Sigma_tK.extent(0) == nt_f and chain.C_Sigma_tK.extent(1) == K,
+                   "lr_gw::_interpolate_sigma_tau: C_Sigma is {} x {} for nt_f = {}, K = {}",
+                   chain.C_Sigma_tK.extent(0), chain.C_Sigma_tK.extent(1), nt_f, K);
+      constexpr long chunk = 512;
+      auto node_comm = sDeltaSigma_tskij.node_comm();
+      ComplexType* sigma = sDeltaSigma_tskij.local().data();
+      sDeltaSigma_tskij.win().fence();
+      long ichunk = 0;
+      for (long c0 = 0; c0 < ncols; c0 += chunk, ++ichunk) {
+        if (ichunk % node_comm->size() != node_comm->rank()) continue;
+        long w = std::min(chunk, ncols - c0);
+        // 1. ΔΣ(τ_K) on this column chunk
+        nda::matrix<ComplexType> S_K(K, w), S_all(nt_f, w);
+        for (long k = 0; k < K; ++k)
+          for (long j = 0; j < w; ++j) S_K(k, j) = sigma[chain.rows_K[k] * ncols + c0 + j];
+        // 2. ΔΣ(τ) = C_Σ ΔΣ(τ_K)
+        nda::blas::gemm(chain.C_Sigma_tK, S_K, S_all);
+        // 3. written outside K only: the K slabs keep their computed values
+        for (long t = 0; t < nt_f; ++t) {
+          if (chain.Sigma_out[t]) continue;
+          for (long j = 0; j < w; ++j) sigma[t * ncols + c0 + j] = S_all(t, j);
+        }
+      }
+      sDeltaSigma_tskij.win().fence();
+      sDeltaSigma_tskij.communicator()->barrier();
+      _Timer.stop("SIGMA_CHAIN_INTERP");
     }
 
 

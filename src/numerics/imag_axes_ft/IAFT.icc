@@ -62,15 +62,7 @@ void IAFT::tau_to_w_PHsym(Array_tau_t &&X_ti_pos, Array_w_t &&X_wi_pos) const {
   auto X_ti_2D  = nda::reshape(X_ti_pos, shape_t<2>{nt_half, dim1});
   auto X_wi_2D  = nda::reshape(X_wi_pos, shape_t<2>{nw_half, dim1});
 
-  auto Twt = Twt_bb();
-  nda::matrix<ComplexType> Twt_pos(nw_half, nt_half);
-  for (long n = 0; n < nw_half; ++n) {
-    long iw = nw_b()/2 + n;
-    for (long it = 0; it < nt_half; ++it) {
-      long imt = nt_b() - it - 1;
-      Twt_pos(n, it) = (it == imt)? Twt(iw, it) : Twt(iw, it) + Twt(iw, imt);
-    }
-  }
+  auto Twt_pos = Twt_pos_bb();
   // (w,i) = (w,t) * (t,i)
   nda::blas::gemm(ComplexType(1.0), Twt_pos, X_ti_2D, ComplexType(0.0), X_wi_2D);
 }
@@ -142,15 +134,7 @@ void IAFT::w_to_tau_PHsym(Array_w_t &&X_wi_pos, Array_tau_t &&X_ti_pos) const {
   auto X_ti_2D  = nda::reshape(X_ti_pos, shape_t<2>{nt_half, dim1});
   auto X_wi_2D  = nda::reshape(X_wi_pos, shape_t<2>{nw_half, dim1});
 
-  auto Ttw = Ttw_bb();
-  nda::matrix<ComplexType> Ttw_pos(nt_half, nw_half);
-  for (long it = 0; it < nt_half; ++it) {
-    for (long n = 0; n < nw_half; ++n) {
-      long iw = nw_b()/2 + n;
-      long imw = nw_b()/2 - n;
-      Ttw_pos(it, n) = (iw == imw)? Ttw(it, iw) : Ttw(it, iw) + Ttw(it, imw);
-    }
-  }
+  auto Ttw_pos = Ttw_pos_bb();
   // (w,i) = (w,t) * (t,i)
   nda::blas::gemm(ComplexType(1.0), Ttw_pos, X_wi_2D, ComplexType(0.0), X_ti_2D);
 }

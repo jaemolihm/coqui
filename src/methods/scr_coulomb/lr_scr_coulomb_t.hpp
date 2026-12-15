@@ -39,6 +39,7 @@
 #include "methods/ERI/detail/concepts.hpp"
 #include "methods/scr_coulomb/scr_coulomb_fourier_t.h"
 #include "methods/scr_coulomb/wq_tail_balance.hpp"
+#include "methods/scr_coulomb/ijk_chain.hpp"
 
 namespace methods {
 namespace solvers {
@@ -105,13 +106,20 @@ namespace solvers {
      * @param dW_full_wqPQ    - [IN] W_c(iω) + V on the q-dist distribution
      *                          (utils::lr_W_tau_local_dist), not consumed
      * @param thc             - [IN] THC-ERI handler
+     * @param chain           - [IN] optional I/J/K chain: ΔΠ(τ) has the |U| rows chain->t_rows and is transformed to the
+     *                          J rows chain->rows_J of ν by chain->F_JU (dW_full_wqPQ then has J rows), and ΔW(ν_J) back
+     *                          to the |U| rows by chain->D_UJ
+     * @param eps_inv_wq      - [OUT] optional, requires chain: the head of ΔW(ν_J) (J × nqpts, eval_eps_inv_q), for the
+     *                          divergence correction, which is linear in ΔW
      */
     template<nda::MemoryArrayOfRank<4> local_Array_t, typename communicator_t,
              typename dW_full_t>
     void solve_lr_dyson_W(
         memory::darray_t<local_Array_t, communicator_t>& dDeltaPi_tqPQ,
         const dW_full_t& dW_full_wqPQ,
-        THC_ERI auto& thc);
+        THC_ERI auto& thc,
+        const ijk_chain_t* chain = nullptr,
+        nda::array<ComplexType, 2>* eps_inv_wq = nullptr);
 
     /**
      * LR W Dyson in Matsubara frequency space (in-place).
