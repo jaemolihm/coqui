@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "numerics/distributed_array/slate_ops.hpp"
+#include "methods/scr_coulomb/wq_tail_balance.hpp"
 
 namespace methods {
 namespace solvers {
@@ -179,6 +180,19 @@ void lr_scr_coulomb_t::build_W_full_qpQ(
   _Timer.stop("LR_W_COMM_QPQ");
 }
 
+// Contract in lr_scr_coulomb_t.hpp.
+void lr_scr_coulomb_t::build_W_full_operands(
+    const dArr4D_concrete_t& dW_full_wqPQ, THC_ERI auto& thc) {
+  build_W_full_qpQ(dW_full_wqPQ, thc);
+  _Timer.start("LR_W_COMM_BALANCE");
+  _balance.emplace(dW_full_wqPQ);
+  if (_balance->active()) {
+    _balance->lend_rows(dW_full_wqPQ.local(), _W_full_borrowed);
+    if (not _is_q_gamma) _balance->lend_rows(_dW_full_qpQ_wqPQ->local(), _W_full_qpQ_borrowed);
+  }
+  _Timer.stop("LR_W_COMM_BALANCE");
+}
+
 /**
  * LR W Dyson in Matsubara frequency space (in-place):
  *   ΔW_c(q, iω) = W_full(q+Q, iω) · ΔΠ(q, iω) · W_full(q, iω)
@@ -188,16 +202,20 @@ void lr_scr_coulomb_t::build_W_full_qpQ(
  * For Q=Γ the (q+Q) sector is local; for Q≠Γ we fetch the required W_full slices
  * from peers within q_pool_comm via Alltoallv.
  *
- * The two PQ multiplies are routed through nda::slate_ops::multiply, which
- * batches over the (iw, iq) leading axes and dispatches a SLATE GEMM on the
- * (P, Q) subgrid.
+ * Each (iw, iq) matrix takes two SLATE GEMMs on the (P, Q) subgrid of its q pool.
+ * The matrices of the tail q that `balance` lends are computed by the borrowing
+ * pool, from the borrowed ΔΠ rows and the W_full rows it received at setup
+ * (W_borrowed, W_qpQ_borrowed), and returned.
  */
 template<nda::MemoryArray Array_4D_t, typename communicator_t,
          typename dW_full_t>
 void lr_scr_coulomb_t::lr_dyson_W_in_place(
     memory::darray_t<Array_4D_t, communicator_t>& dDeltaPi_wqPQ,
     const dW_full_t& dW_full_wqPQ,
-    const dW_full_t& dW_full_qpQ_wqPQ) {
+    const dW_full_t& dW_full_qpQ_wqPQ,
+    const wq_tail_balance_t& balance,
+    const nda::array<ComplexType, 3>& W_borrowed,
+    const nda::array<ComplexType, 3>& W_qpQ_borrowed) {
 
   _Timer.start("EVALUATE_LR_W");
 
@@ -231,21 +249,51 @@ void lr_scr_coulomb_t::lr_dyson_W_in_place(
           pgrid[0], pgrid[1], pgrid[2], pgrid[3]);
   app_log(3, "    - q_pert is Γ: {}", _is_q_gamma ? "yes" : "no");
 
-  // Intermediate buffer for matrix multiplication. Same distribution as ΔΠ.
-  using local_Array_t = std::decay_t<Array_4D_t>;
-  auto dTmp_wqPQ = math::nda::make_distributed_array<local_Array_t>(
-      comm, pgrid, dDeltaPi_wqPQ.global_shape(), bsize);
-
   // SLATE's tileInsert is not const-correct (takes scalar_t*, not const
   // scalar_t*) even though it does not write to the input matrix. Cast away
   // const for the call. This is also the convention in scr_coulomb_t::dyson_W_in_place.
-  auto& dW_full_nc     = const_cast<std::decay_t<dW_full_t>&>(dW_full_wqPQ);
-  auto& dW_full_qpQ_nc = const_cast<std::decay_t<dW_full_t>&>(dW_full_qpQ_wqPQ);
+  auto W_full_loc     = const_cast<std::decay_t<dW_full_t>&>(dW_full_wqPQ).local();
+  auto W_full_qpQ_loc = const_cast<std::decay_t<dW_full_t>&>(dW_full_qpQ_wqPQ).local();
+  auto& W_b     = const_cast<nda::array<ComplexType, 3>&>(W_borrowed);
+  auto& W_qpQ_b = const_cast<nda::array<ComplexType, 3>&>(W_qpQ_borrowed);
+  auto DeltaPi_loc = dDeltaPi_wqPQ.local();
+  auto [nw_loc, nq_loc, NP_loc, NQ_loc] = dDeltaPi_wqPQ.local_shape();
+  auto [nw_g, nq_g, NP_g, NQ_g] = dDeltaPi_wqPQ.global_shape();
+  auto origin = dDeltaPi_wqPQ.origin();
+  utils::check(balance.n_borrowed() == W_b.extent(0) and balance.n_borrowed() == W_qpQ_b.extent(0),
+               "lr_dyson_W_in_place: borrowed W_full rows ({}) do not match the balance ({} rows); "
+               "build_W_full_operands must run on this W_full", W_b.extent(0), balance.n_borrowed());
+
+  // Communicator of the q pool: the ranks sharing this (w, q) block, ordered by rank (the SLATE grid of a matrix)
+  auto pool_comm = comm.split(origin[0] + nw_g * origin[1], comm.rank());
+  // (P, Q) block of one matrix of this rank, as a SLATE operand on the pool's (P, Q) subgrid
+  auto as_PQ = [&](auto&& X_PQ) {
+    return math::nda::distributed_array_view<std::decay_t<decltype(X_PQ)>, decltype(pool_comm)>(
+        std::addressof(pool_comm), {pgrid[2], pgrid[3]}, {NP_g, NQ_g}, {origin[2], origin[3]},
+        {bsize[2], bsize[3]}, X_PQ);
+  };
+  nda::array<ComplexType, 2> Tmp_PQ(NP_loc, NQ_loc);
+  // ΔW = W_full(q+Q) · ΔΠ · W_full(q) of one matrix, in place in DP
+  auto lr_dyson_one = [&](auto&& Wl, auto&& DP, auto&& Wr) {
+    auto Tmp = as_PQ(Tmp_PQ());
+    auto DP_ = as_PQ(DP);
+    math::nda::slate_ops::multiply(as_PQ(Wl), DP_, Tmp);
+    math::nda::slate_ops::multiply(Tmp, as_PQ(Wr), DP_);
+  };
 
   // ΔW = W_full(q+Q) · ΔΠ · W_full(q). For Q=Γ the caller passes the same object
   // for both operands, since W_full(q+Q) = W_full(q).
-  math::nda::slate_ops::multiply(dW_full_qpQ_nc, dDeltaPi_wqPQ, dTmp_wqPQ);
-  math::nda::slate_ops::multiply(dTmp_wqPQ, dW_full_nc, dDeltaPi_wqPQ);
+  nda::array<ComplexType, 3> DeltaPi_borrowed;
+  if (balance.active()) balance.lend_rows(DeltaPi_loc, DeltaPi_borrowed);
+  for (long iq = 0; iq < nq_loc; ++iq) {
+    long nw_here = (iq == balance.tail()) ? balance.n_kept() : nw_loc;
+    for (long iw = 0; iw < nw_here; ++iw)
+      lr_dyson_one(W_full_qpQ_loc(iw, iq, nda::ellipsis{}), DeltaPi_loc(iw, iq, nda::ellipsis{}),
+                   W_full_loc(iw, iq, nda::ellipsis{}));
+  }
+  for (long row = 0; row < balance.n_borrowed(); ++row)
+    lr_dyson_one(W_qpQ_b(row, nda::ellipsis{}), DeltaPi_borrowed(row, nda::ellipsis{}), W_b(row, nda::ellipsis{}));
+  if (balance.active()) balance.return_rows(DeltaPi_borrowed, DeltaPi_loc);
 
   _Timer.stop("EVALUATE_LR_W");
 }
@@ -330,16 +378,17 @@ void lr_scr_coulomb_t::solve_lr_dyson_W(
   _Timer.stop("LR_W_FT_TAU_TO_W");
 
   // LR Dyson in ω-space (overwrites dDeltaPi_wqPQ with ΔW_c(iω)). The (q+Q)
-  // operand is built once in build_W_full_qpQ; thread the member cache into
-  // the (stateless) Dyson. For Q=Γ, W_full(q+Q) = W_full(q) → pass dW_full_wqPQ
+  // operand, the tail balance and the borrowed W_full rows are built once in
+  // build_W_full_operands; thread the member caches into the (stateless) Dyson.
+  // For Q=Γ, W_full(q+Q) = W_full(q) → pass dW_full_wqPQ and _W_full_borrowed
   // for both operands.
+  utils::check(_balance.has_value() and (_is_q_gamma or _dW_full_qpQ_wqPQ.has_value()),
+               "solve_lr_dyson_W: W_full operands not prepared (build_W_full_operands must run before the SCF loop)");
   if (_is_q_gamma) {
-    lr_dyson_W_in_place(dDeltaPi_wqPQ, dW_full_wqPQ, dW_full_wqPQ);
+    lr_dyson_W_in_place(dDeltaPi_wqPQ, dW_full_wqPQ, dW_full_wqPQ, *_balance, _W_full_borrowed, _W_full_borrowed);
   } else {
-    utils::check(_dW_full_qpQ_wqPQ.has_value(),
-                 "solve_lr_dyson_W: W_full(q+Q) not prepared for Q≠Γ "
-                 "(build_W_full_qpQ must run before the SCF loop)");
-    lr_dyson_W_in_place(dDeltaPi_wqPQ, dW_full_wqPQ, *_dW_full_qpQ_wqPQ);
+    lr_dyson_W_in_place(dDeltaPi_wqPQ, dW_full_wqPQ, *_dW_full_qpQ_wqPQ, *_balance, _W_full_borrowed,
+                        _W_full_qpQ_borrowed);
   }
 
   // FT back: ω → τ, output in q-local (τ-dist) distribution

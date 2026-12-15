@@ -43,6 +43,7 @@
 #include "utilities/test_common.hpp"
 #include "utilities/lr_utils.hpp"
 #include "methods/scr_coulomb/scr_coulomb_fourier_t.h"
+#include "methods/scr_coulomb/wq_tail_balance.hpp"
 
 namespace bdft_tests
 {
@@ -1044,6 +1045,63 @@ TEST_CASE("distributed_dyson_lu_solve", "[math]")
       check_grid(world, np_i, np_j, bsize, "world");
     // One 1x1 grid per rank (serial getrf/getrs branch)
     check_grid(self, 1, 1, std::min(64l, N), "self");
+  }
+}
+
+TEST_CASE("wq_tail_balance", "[math]")
+{
+  // wq_tail_balance_t on (w, q, P, Q) layouts with uneven q pools vs the plain layout: every lent row reaches its
+  // borrower unchanged, each rank processes floor or ceil of nq*nw/nqpools matrices, and a row changed on the
+  // borrower returns to the owner's slot (exact copies).
+  using methods::solvers::wq_tail_balance_t;
+  using Array_4D_t = nda::array<ComplexType, 4>;
+  auto world = boost::mpi3::environment::get_world_instance();
+  const long np = world.size();
+  const long nw = 7, NP = 6;
+  auto value = [](long w, long q, long P, long Q) { return ComplexType(w + 100 * q, P + 10 * Q); };
+
+  // (npools, np_P, np_Q, nq): q pools of single ranks, and of two ranks when np is even
+  std::vector<std::array<long, 4>> cases = {{np, 1, 1, 2 * np + 1}, {np, 1, 1, 3 * np - 1}};
+  if (np % 2 == 0) cases.push_back({np / 2, 2, 1, np + 1});
+  for (auto [npools, npP, npQ, nq] : cases) {
+    INFO("npools = " << npools << ", (P, Q) grid = (" << npP << ", " << npQ << "), nq = " << nq);
+    auto dX = make_distributed_array<Array_4D_t>(world, {1, npools, npP, npQ}, {nw, nq, NP, NP}, {1, 1, 1, 1});
+    auto X = dX.local();
+    auto [ow, oq, oP, oQ] = dX.origin();
+    for (long w = 0; w < X.extent(0); ++w)
+      for (long q = 0; q < X.extent(1); ++q)
+        for (long P = 0; P < X.extent(2); ++P)
+          for (long Q = 0; Q < X.extent(3); ++Q) X(w, q, P, Q) = value(w, q + oq, P + oP, Q + oQ);
+
+    wq_tail_balance_t balance(dX);
+    REQUIRE(balance.active() == (nq % npools != 0));
+    long nq_loc = X.extent(1);
+    long nmat = nq_loc * nw - (balance.tail() >= 0 ? nw - balance.n_kept() : 0) + balance.n_borrowed();
+    long nmax = world.all_reduce_value(nmat, boost::mpi3::max<>{});
+    long nmin = world.all_reduce_value(nmat, boost::mpi3::min<>{});
+    REQUIRE(nmax == (nq * nw + npools - 1) / npools);
+    REQUIRE(nmin == nq * nw / npools);
+
+    nda::array<ComplexType, 3> B;
+    balance.lend_rows(X, B);
+    long n = nq / npools, npq = npP * npQ;
+    for (auto const& seg : balance.borrowed()) {
+      long owner_pool = seg.peer / npq;
+      long q_tail = (owner_pool + 1) * (n + 1) - 1;
+      for (long w = seg.w0; w < seg.w1; ++w)
+        for (long P = 0; P < B.extent(1); ++P)
+          for (long Q = 0; Q < B.extent(2); ++Q)
+            REQUIRE(B(seg.row0 + w - seg.w0, P, Q) == value(w, q_tail, P + oP, Q + oQ));
+    }
+    B *= ComplexType(-1.0);
+    balance.return_rows(B, X);
+    long tail = balance.tail();
+    for (long w = 0; w < nw; ++w)
+      for (long q = 0; q < nq_loc; ++q) {
+        double sign = (q == tail and w >= balance.n_kept()) ? -1.0 : 1.0;
+        for (long P = 0; P < X.extent(2); ++P)
+          for (long Q = 0; Q < X.extent(3); ++Q) REQUIRE(X(w, q, P, Q) == sign * value(w, q + oq, P + oP, Q + oQ));
+      }
   }
 }
 

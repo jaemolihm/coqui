@@ -2675,7 +2675,7 @@ nda::array<ComplexType, 4> lr_gw_W_calc(
   solvers::lr_scr_coulomb_t lr_scr(&ft, q_pert);
   // W_c has no correlation-only consumer here, so += Z right away, in place.
   lr_precompute_W_full(dW_wqPQ, thc);
-  lr_scr.build_W_full_qpQ(dW_wqPQ, thc);
+  lr_scr.build_W_full_operands(dW_wqPQ, thc);
   lr_scr.solve_lr_dyson_W(dDeltaPi_tqPQ, dW_wqPQ, thc);
   // dDeltaPi_tqPQ now contains ΔW_c(τ)
   mpi->comm.barrier();

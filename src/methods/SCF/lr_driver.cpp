@@ -112,8 +112,8 @@ lr_kernel_spec kernel_spec_from_method(std::string const& name) {
 //   evaluate_lr_Pi:      → (t,q,P,Q), τ-dist
 //   solve_lr_dyson_W (in-place):
 //     tau_to_w:          τ-dist → q-dist
-//     lr_dyson_W_in_place: q-dist; SLATE GEMM batched over (iw, iq) on the
-//                          (P, Q) subgrid.
+//     lr_dyson_W_in_place: q-dist; SLATE GEMMs per (iw, iq) on the (P, Q)
+//                          subgrid; tail-q matrices lent to under-loaded q pools.
 //                          For Q≠Γ, gathers W_full(kpq_map(iq)) via Alltoallv on q_pool_comm.
 //     w_to_tau:          q-dist → τ-dist
 //     output:            τ-dist (overwrites input)
@@ -314,8 +314,8 @@ void lr_driver::lr_setup(
   if (K.sigma_G_dW) {  // the kernel has the ΔW rung: it needs W_full
     utils::check(W_ops->dW_full_wqPQ.has_value(),
                  "lr_driver::lr_setup: the kernel has the ΔW rung but lr_W_operands has no dW_full_wqPQ.");
-    // The Q≠Γ Dyson operand W_full(q+Q) is a copy of W_full(q) permuted by q → q+Q
-    _lr_scr->build_W_full_qpQ(*_W_ops->dW_full_wqPQ, thc);
+    // The Q≠Γ Dyson operand W_full(q+Q) (a copy of W_full(q) permuted by q → q+Q) and the borrowed W_full rows
+    _lr_scr->build_W_full_operands(*_W_ops->dW_full_wqPQ, thc);
   }
 
   // Precompute the unperturbed G^R(τ)/G^R(β−τ) pair in aux basis (constant

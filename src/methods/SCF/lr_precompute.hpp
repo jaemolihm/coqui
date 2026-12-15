@@ -210,7 +210,7 @@ auto lr_precompute_Wc_static(memory::darray_t<Array_4D_t, communicator_t> const&
  *
  * Called by build_lr_W_operands (gw_mode = full) and lr_gw_W_calc. It must run after every consumer of the
  * correlation-only W_c (the ν = 0 slice and the τ copy), since Z is added in place. The Q ≠ Γ (q+Q) operand is built
- * from the result by lr_scr_coulomb_t::build_W_full_qpQ.
+ * from the result by lr_scr_coulomb_t::build_W_full_operands.
  *
  * @param dW_c_wqPQ - [IN/OUT] W_c(iω) on entry, W_full(iω) on exit; q-dist distribution (utils::lr_W_tau_local_dist)
  * @param thc       - [IN] THC-ERI handler (supplies Z(q))

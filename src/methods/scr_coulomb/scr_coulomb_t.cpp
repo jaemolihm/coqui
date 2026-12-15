@@ -22,6 +22,7 @@
 #include <unordered_set>
 #include "methods/ERI/thc_reader_t.hpp"
 #include "methods/ERI/thc_dZ_layout.hpp"
+#include "methods/scr_coulomb/wq_tail_balance.hpp"
 #include "methods/HF/thc_solver_comm.hpp"
 #include "methods/GW/g0_div_utils.hpp"
 #include "scr_coulomb_t.h"
@@ -214,10 +215,39 @@ namespace solvers {
     // Z(q) blocks of all local q on the (q, P, Q) layout of Pi, from one redistribute (nullopt: per-q thc.Z)
     auto dZ_qPQ = dZ_on_wqPQ_layout(dPi_wqPQ, thc);
 
+    // Matrices of the tail q of over-loaded q pools lent to the other pools (wq_tail_balance_t), on the dZ path,
+    // where the Z(q) block to lend with them is local
+    std::optional<wq_tail_balance_t> balance;
+    if (dZ_qPQ) balance.emplace(dPi_wqPQ);
+    bool balanced = balance and balance->active();
+    nda::array<ComplexType, 3> Pi_borrowed, Z_borrowed;
+    if (balanced) {
+      balance->lend_rows(dPi_wqPQ.local(), Pi_borrowed);
+      balance->lend_matrix(dZ_qPQ->local()(std::max(balance->tail(), 0L), nda::ellipsis{}), Z_borrowed);
+    }
+
     auto Pi_wqPQ = dPi_wqPQ.local();
     auto Pi_PQ = dPi_PQ.local();
     auto Z_PQ = dZ_PQ.local();
     auto A_PQ = dA_PQ.local();
+    // W(w) = [I - Z*Pi(w)]^{-1} Z - Z = Z [I - Pi(w)*Z]^{-1} - Z of the matrix in dPi_PQ, in place, one LU solve
+    auto dyson_one = [&]() {
+      // 1. A = Pi(w) * Z
+      math::nda::slate_ops::multiply(dPi_PQ, dZ_PQ, dA_PQ);
+      // 2. A = I - Pi(w) * Z
+      for (auto idx: diag_idx) {
+        A_PQ(idx.first, idx.second) -= ComplexType(1.0);
+      }
+      A_PQ *= -1.0;
+
+      // 3. X = Z [I - Pi*Z]^{-1} (Pi storage is free after step 1)
+      Pi_PQ = Z_PQ;
+      long info = math::nda::slate_ops::lu_solve_right(dA_PQ, dPi_PQ);
+      utils::check(info == 0, "dyson_W_in_place: lu_solve_right info: {}.", info);
+
+      // 4. W = X - Z
+      Pi_PQ -= Z_PQ;
+    };
     for (size_t iq_loc = 0; iq_loc < nq_loc; ++iq_loc) {
       long iq = q_origin + iq_loc;
       if (dZ_qPQ) {
@@ -226,28 +256,24 @@ namespace solvers {
       } else {
         Z_PQ = thc.Z(iq, P_rng, Q_rng, qpool_id, pgrid[1], q_intra_comm);
       }
-
-      // W(w) = [I - Z*Pi(w)]^{-1} Z - Z = Z [I - Pi(w)*Z]^{-1} - Z, evaluated with one LU solve
-      for (size_t n = 0; n < nw_loc; ++n) {
+      long nw_here = (balanced and long(iq_loc) == balance->tail()) ? balance->n_kept() : long(nw_loc);
+      for (long n = 0; n < nw_here; ++n) {
         Pi_PQ = Pi_wqPQ(n, iq_loc, nda::ellipsis{});
-
-        // 1. A = Pi(w) * Z
-        math::nda::slate_ops::multiply(dPi_PQ, dZ_PQ, dA_PQ);
-        // 2. A = I - Pi(w) * Z
-        for (auto idx: diag_idx) {
-          A_PQ(idx.first, idx.second) -= ComplexType(1.0);
-        }
-        A_PQ *= -1.0;
-
-        // 3. X = Z [I - Pi*Z]^{-1} (Pi storage is free after step 1)
-        Pi_PQ = Z_PQ;
-        long info = math::nda::slate_ops::lu_solve_right(dA_PQ, dPi_PQ);
-        utils::check(info == 0, "dyson_W_in_place: lu_solve_right info: {}.", info);
-
-        // 4. W = X - Z
-        Pi_PQ -= Z_PQ;
+        dyson_one();
         Pi_wqPQ(n, iq_loc, nda::ellipsis{}) = Pi_PQ;
       }
+    }
+    if (balanced) {
+      // borrowed matrices, then back to their owners
+      for (auto [iseg, seg] : itertools::enumerate(balance->borrowed())) {
+        Z_PQ = Z_borrowed(iseg, nda::ellipsis{});
+        for (long row = seg.row0; row < seg.row0 + seg.w1 - seg.w0; ++row) {
+          Pi_PQ = Pi_borrowed(row, nda::ellipsis{});
+          dyson_one();
+          Pi_borrowed(row, nda::ellipsis{}) = Pi_PQ;
+        }
+      }
+      balance->return_rows(Pi_borrowed, Pi_wqPQ);
     }
     // prevent dead block in thc.Z() in case nq_loc is not the same for all processors
     if (!dZ_qPQ)
