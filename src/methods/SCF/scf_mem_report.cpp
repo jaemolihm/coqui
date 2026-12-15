@@ -232,6 +232,7 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
   // W_omega_proc_grid have no meaning (and reject NP = 0) without them.
   const bool aux_path = p.thc_eri and p.have_scr;
   std::array<long, 4> ftb_pgrid{}, ftb_bsize{}, wo_pgrid{}, wo_bsize{};
+  bool t_side_ft = false;
   if (aux_path) {
     // redistribute_alltoallv stages the local block of both endpoints and chunks
     // those buffers to a per-rank byte budget; nchunk follows the largest local
@@ -247,6 +248,11 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
     // W(iw) and w_to_tau straight out of it, so there is no omega-side staging
     // buffer and one redistribute each instead of two.
     const bool w_ft_fast = (wo_pgrid == ftb_pgrid and wo_bsize == ftb_bsize);
+    // When the τ axis of Π and W(τ) is undivided (one t-pool, the IBZ case) and
+    // W(iω) is not on the FT buffer distribution, both Fourier calls FT on the
+    // aux τ layout itself: no τ-side staging buffer, one ω-side buffer on the aux
+    // τ layout, and one ω-side redistribute each (scr_coulomb_fourier_t).
+    t_side_ft = (pi_pgrid[0] == 1 and not w_ft_fast);
     auto max_local = [&](std::array<long, 4> const& gs, std::array<long, 4> const& pg) {
       double n = 1.0;
       for (int i = 0; i < 4; ++i) n *= double(ceil_div(gs[i], std::max(1L, pg[i])));
@@ -260,9 +266,10 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
     const long nchunk_t = nchunk_of(max_local(t_gshape, pi_pgrid),
                                     max_local(t_gshape, ftb_pgrid));
     const long nchunk_w = nchunk_of(max_local(w_gshape, wo_pgrid),
-                                    max_local(w_gshape, ftb_pgrid));
+                                    max_local(w_gshape, t_side_ft ? pi_pgrid : ftb_pgrid));
 
-    arrays.push_back({"dPi_tqPQ",  shp4a(p.nth), aux4(p.nth), DIST, G_PI | G_T2W_IN});
+    arrays.push_back({"dPi_tqPQ",  shp4a(p.nth), aux4(p.nth), DIST,
+                      G_PI | G_T2W_IN | (t_side_ft ? G_T2W_FT : 0u)});
     arrays.push_back({"dGp_sRPQ",  shp4k(p.nk),  auxk4(p.nk), TPOOL,   G_PI});
     arrays.push_back({"dGn_sRPQ",  shp4k(p.nk),  auxk4(p.nk), TPOOL,   G_PI});
     if (p.nk_trev != 0)   // the lift is staged only when some k are time-reversal images (eval_Pi_rpa_Rspace)
@@ -283,13 +290,15 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
                         double(p.nqi) * p.nk, SHARED, G_PI});
 
     // ---------------- transient: W tau<->omega FT + W Dyson ----------------
-    // Each FT is redistribute -> FT -> redistribute; a staging buffer pair lives
-    // only inside a redistribute, and the τ- and ω-side arrays only overlap
+    // Each FT is redistribute -> FT -> redistribute, or under t_side_ft FT ->
+    // redistribute (τ -> ω) and redistribute -> FT (ω -> τ); a staging buffer pair
+    // lives only inside a redistribute, and the τ- and ω-side arrays only overlap
     // during the FT itself, so every array carries the moments it is alive in.
-    arrays.push_back({"buffer_ti (FT τ)", shp4a(p.nth), aux4(p.nth), DIST,
-                      G_T2W_IN | G_T2W_FT | G_W2T_FT | G_W2T_OUT});
+    if (!t_side_ft)
+      arrays.push_back({"buffer_ti (FT τ)", shp4a(p.nth), aux4(p.nth), DIST,
+                        G_T2W_IN | G_T2W_FT | G_W2T_FT | G_W2T_OUT});
     if (!w_ft_fast)
-      arrays.push_back({"buffer_wi (FT ω)", shp4a(p.nwh), aux4(p.nwh), DIST,
+      arrays.push_back({t_side_ft ? "buffer_wi (on Π layout)" : "buffer_wi (FT ω)", shp4a(p.nwh), aux4(p.nwh), DIST,
                         G_T2W_FT | G_T2W_OUT | G_W2T_IN | G_W2T_FT});
     arrays.push_back({"W(iω) (dPi_wqPQ)", shp4a(p.nwh), aux4(p.nwh), DIST,
                       w_ft_fast ? (G_T2W_FT | G_W2T_FT) : (G_T2W_OUT | G_W2T_IN)});
@@ -297,10 +306,11 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
     // contiguous buffers, chunked to a per-rank byte budget. Both endpoints of
     // the τ-side redistributes are aux τ grids and of the ω-side ones aux ω
     // grids, so each pair is 2 x that grid / nchunk.
-    arrays.push_back({"redistribute bufs (τ)",
-                      fmt::format("2 x {} / {}", shp4a(p.nth), nchunk_t),
-                      2.0 * aux4(p.nth) / double(nchunk_t), DIST,
-                      G_T2W_IN | G_W2T_OUT});
+    if (!t_side_ft)
+      arrays.push_back({"redistribute bufs (τ)",
+                        fmt::format("2 x {} / {}", shp4a(p.nth), nchunk_t),
+                        2.0 * aux4(p.nth) / double(nchunk_t), DIST,
+                        G_T2W_IN | G_W2T_OUT});
     if (!w_ft_fast)
       arrays.push_back({"redistribute bufs (ω)",
                         fmt::format("2 x {} / {}", shp4a(p.nwh), nchunk_w),
@@ -308,8 +318,9 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
                         G_T2W_OUT | G_W2T_IN});
 
     // W stays in (t,q) all the way to the Sigma solver, which frees it at
-    // scf_driver.cpp -- or keeps it to the end of the run under keep_w.
-    uint32_t w_mask = G_W2T_OUT | G_SIGMA;
+    // scf_driver.cpp -- or keeps it to the end of the run under keep_w. Under
+    // t_side_ft it is the FT output, so it is alive during the ω -> τ FT too.
+    uint32_t w_mask = G_W2T_OUT | G_SIGMA | (t_side_ft ? G_W2T_FT : 0u);
     if (p.keep_w) w_mask |= G_MIX | G_DYSON_W | G_DYSON_T;
     arrays.push_back({"dW_tqPQ", shp4a(p.nth), aux4(p.nth), DIST, w_mask});
   }
@@ -427,8 +438,11 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
         "dPi_tqPQ, dW_tqPQ");
     row("aux G^R pool", fmt::format("(s,R,P,Q)=(1,1,{},{})", np_P, np_Q), "(1,1,1,1)",
         "dGp_sRPQ, dGn_sRPQ, dbuf_skPQ  [on t_intra_comm]");
-    row("aux FT buffer", pg4(ftb_pgrid, "(·,q,P,Q)"), bs4(ftb_bsize),
-        "buffer_ti, buffer_wi");
+    if (t_side_ft)
+      row("aux FT buffer", pg4(pi_pgrid, "(·,q,P,Q)"), bs4(pi_bsize), "buffer_wi");
+    else
+      row("aux FT buffer", pg4(ftb_pgrid, "(·,q,P,Q)"), bs4(ftb_bsize),
+          "buffer_ti, buffer_wi");
     row("aux ω (W Dyson)", pg4(wo_pgrid, "(w,q,P,Q)"), bs4(wo_bsize), "W(iω) (dPi_wqPQ)");
   }
 
