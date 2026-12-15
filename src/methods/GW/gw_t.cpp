@@ -64,8 +64,9 @@ namespace methods {
         app_log(2, "      - Alloc:               {0:.3f} sec", _Timer.elapsed("SIGMA_ALLOC_K"));
         app_log(2, "      - Gij -> Guv:          {0:.3f} sec", _Timer.elapsed("SIGMA_PRIM_TO_AUX"));
         app_log(2, "      - Hadamard product:    {0:.3f} sec", _Timer.elapsed("SIGMA_HADPROD_K"));
-        app_log(2, "      - Sigma_uv -> Sigma_ij {0:.3f} sec", _Timer.elapsed("SIGMA_AUX_TO_PRIM"));
-        app_log(2, "      - Multiply dmat:       {0:.3f} sec", _Timer.elapsed("SIGMA_MULTIPLY_DMAT_K"));
+        app_log(2, "      - Sigma_uv -> Sigma_ij {0:.3f} sec", _Timer.elapsed("SIGMA_A2P_K"));
+        app_log(2, "      - node reduce (t-pool): {0:.3f} sec", _Timer.elapsed("SIGMA_TREDUCE_K"));
+        app_log(2, "      - final all_reduce:    {0:.3f} sec", _Timer.elapsed("SIGMA_FINAL_REDUCE"));
       } else if (_Timer.elapsed("EVALUATE_SIGMA_R") > 0.0) {
         app_log(2, "    Evaluate Sigma (R):      {0:.3f} sec", _Timer.elapsed("EVALUATE_SIGMA_R"));
         app_log(2, "      - Alloc:               {0:.3f} sec", _Timer.elapsed("SIGMA_ALLOC_R"));
@@ -75,6 +76,7 @@ namespace methods {
         app_log(2, "      - Hadamard product:    {0:.3f} sec", _Timer.elapsed("SIGMA_HADPROD_R"));
         app_log(2, "      - Sigma_uv -> Sigma_ij {0:.3f} sec", _Timer.elapsed("SIGMA_AUX_TO_PRIM"));
       }
+      app_log(2, "    Sigma head correction:   {0:.3f} sec", _Timer.elapsed("SIGMA_DIV"));
       app_log(2, "    Imaginary FT tau->w:     {0:.3f} sec", _Timer.elapsed("IMAG_FT_TtoW"));
       app_log(2, "    Imaginary FT w->tau:     {0:.3f} sec", _Timer.elapsed("IMAG_FT_WtoT"));
       app_log(2, "      - FT_REDISTRIBUTE:     {0:.3f} sec\n", _Timer.elapsed("FT_REDISTRIBUTE"));

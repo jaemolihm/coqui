@@ -88,9 +88,11 @@ namespace methods {
                      "EVALUATE_PI_K", "PI_ALLOC_K", "PI_HADPROD_K",
                      "EVALUATE_PI_R", "PI_ALLOC_R", "PI_FT_R", "PI_HADPROD_R",
                      "EVALUATE_W",
-                     "EVALUATE_SIGMA_K", "SIGMA_ALLOC_K", "SIGMA_HADPROD_K", "SIGMA_MULTIPLY_DMAT_K",
+                     "EVALUATE_SIGMA_K", "SIGMA_ALLOC_K", "SIGMA_HADPROD_K",
                      "EVALUATE_SIGMA_R", "SIGMA_ALLOC_R", "SIGMA_TRANSPOSE_R", "SIGMA_FT_R", "SIGMA_HADPROD_R",
-                     "IMAG_FT_TtoW", "IMAG_FT_WtoT", "FT_REDISTRIBUTE"} ) {
+                     "IMAG_FT_TtoW", "IMAG_FT_WtoT", "FT_REDISTRIBUTE",
+                     "SIGMA_A2P_K", "SIGMA_TREDUCE_K", "SIGMA_FINAL_REDUCE",
+                     "SIGMA_DIV"} ) {
         _Timer.add(v);
       }
 
@@ -131,7 +133,9 @@ namespace methods {
         eval_Sigma_all_kspace(G_tskij, dW_tqPQ, sSigma_tskij, thc, false);
         eval_Sigma_all_kspace(G_tskij, dW_tqPQ, sSigma_tskij, thc, true);
         // collect terms from all processors
+        _Timer.start("SIGMA_FINAL_REDUCE");
         sSigma_tskij.all_reduce();
+        _Timer.stop("SIGMA_FINAL_REDUCE");
       } else {
         utils::check(false, "Unkown algorithm for GW self-energy: {}. either \"R\" or \"k\"", alg);
       }
