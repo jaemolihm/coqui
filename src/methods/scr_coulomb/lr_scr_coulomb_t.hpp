@@ -83,9 +83,10 @@ namespace solvers {
     void build_W_full_qpQ(const dArr4D_concrete_t& dW_full_wqPQ, THC_ERI auto& thc);
 
     /**
-     * Build the W_full operands solve_lr_dyson_W reads besides W_full(q) itself: W_full(q+Q) (build_W_full_qpQ)
-     * and, when the q points do not divide evenly over the q pools, the wq_tail_balance_t plan of the q-dist
-     * layout with the W_full(q) and W_full(q+Q) rows of the lent matrices on their borrowing ranks. Called once
+     * Build the W_full operands solve_lr_dyson_W reads besides W_full(q) itself: W_full(q+Q) (build_W_full_qpQ),
+     * the q-pool communicator of the q-dist layout and, when the q points do not divide evenly over the q pools,
+     * the wq_tail_balance_t plan of that layout with the W_full(q) and W_full(q+Q) rows of the lent matrices on
+     * their borrowing ranks. Called once
      * per solver, on the caller's W_full(iω), by lr_driver::lr_setup and by lr_gw_W_calc, after which W_full must
      * not change while this solver is used.
      *
@@ -125,8 +126,8 @@ namespace solvers {
      *
      * Stateless: the W operands are passed in (not read from a member), so the
      * function is a pure function of its arguments. solve_lr_dyson_W supplies the
-     * (q+Q) operand from _dW_full_qpQ_wqPQ and the balance with the borrowed rows
-     * (all built once in build_W_full_operands); for Q=Γ it passes dW_full_wqPQ
+     * (q+Q) operand from _dW_full_qpQ_wqPQ, the balance with the borrowed rows and
+     * the q-pool communicator (all built once in build_W_full_operands); for Q=Γ it passes dW_full_wqPQ
      * and W_borrowed for both, since W_full(q+Q) = W_full(q).
      *
      * @param dDeltaPi_wqPQ    - [IN/OUT] ΔΠ on input, ΔW_c on output
@@ -135,6 +136,7 @@ namespace solvers {
      * @param balance          - [IN] tail balance of the q-dist layout (wq_tail_balance_t)
      * @param W_borrowed       - [IN] W_full(q) rows of the matrices this rank borrows
      * @param W_qpQ_borrowed   - [IN] W_full(q+Q) rows of the matrices this rank borrows
+     * @param pool_comm        - [IN] ranks of this rank's q pool, ordered by rank: the (P, Q) SLATE grid of a matrix
      */
     template<nda::MemoryArray Array_4D_t, typename communicator_t,
              typename dW_full_t>
@@ -144,7 +146,8 @@ namespace solvers {
         const dW_full_t& dW_full_qpQ_wqPQ,
         const wq_tail_balance_t& balance,
         const nda::array<ComplexType, 3>& W_borrowed,
-        const nda::array<ComplexType, 3>& W_qpQ_borrowed);
+        const nda::array<ComplexType, 3>& W_qpQ_borrowed,
+        mpi3::communicator& pool_comm);
 
   /**
    * Print the LR W Dyson timer block (header + total + subclocks) at log
@@ -171,7 +174,7 @@ namespace solvers {
     app_log(level, "{0}  - LR W FT (τ→ω):              {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("LR_W_FT_TAU_TO_W"), _Timer.number_of_calls("LR_W_FT_TAU_TO_W"));
     app_log(level, "{0}  - LR W Dyson (iω):            {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("EVALUATE_LR_W"), _Timer.number_of_calls("EVALUATE_LR_W"));
     app_log(level, "{0}  - LR W (q+Q)-operand comm:    {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("LR_W_COMM_QPQ"), _Timer.number_of_calls("LR_W_COMM_QPQ"));
-    app_log(level, "{0}  - LR W borrowed-rows comm:    {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("LR_W_COMM_BALANCE"), _Timer.number_of_calls("LR_W_COMM_BALANCE"));
+    app_log(level, "{0}  - LR W setup lent W_full rows:{1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("LR_W_COMM_BALANCE"), _Timer.number_of_calls("LR_W_COMM_BALANCE"));
     app_log(level, "{0}  - LR W FT (ω→τ):              {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("LR_W_FT_W_TO_TAU"), _Timer.number_of_calls("LR_W_FT_W_TO_TAU"));
     app_log(level, "{0}    - redistribute (τ→ω, ω→τ): {1:8.3f} sec  {2:4d} calls", indent, ftT.elapsed("FT_REDISTRIBUTE"), ftT.number_of_calls("FT_REDISTRIBUTE"));
   }
@@ -193,6 +196,7 @@ namespace solvers {
     // Tail balance of the q-dist layout and the W_full(q), W_full(q+Q) rows of the borrowed matrices
     // (build_W_full_operands); the W_full(q+Q) rows stay empty for Q=Γ.
     std::optional<wq_tail_balance_t> _balance;
+    std::optional<mpi3::communicator> _pool_comm;
     nda::array<ComplexType, 3> _W_full_borrowed;
     nda::array<ComplexType, 3> _W_full_qpQ_borrowed;
 

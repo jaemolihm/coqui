@@ -67,7 +67,6 @@ class wq_tail_balance_t {
     auto pgrid = dX_wqPQ.grid();
     auto [nw, nq, NP, NQ] = dX_wqPQ.global_shape();
     auto [nw_loc, nq_loc, NP_loc, NQ_loc] = dX_wqPQ.local_shape();
-    _nw = nw;
     _NP_loc = NP_loc;
     _NQ_loc = NQ_loc;
     _n_kept = nw;
@@ -133,12 +132,13 @@ class wq_tail_balance_t {
     B.resize(std::array<long, 3>{_n_borrowed, _NP_loc, _NQ_loc});
     exchange(true, [&](segment_t const& s, nda::array<ComplexType, 3>& buf) {
       for (long w = s.w0; w < s.w1; ++w) buf(w - s.w0, nda::ellipsis{}) = X_loc(w, _tail, nda::ellipsis{});
-    }, B);
+    }, B.data(), nullptr);
   }
 
-  /// Owner → borrower: the matrix M (the owner's tail-q block of a q-only quantity) once per borrowed segment, into
-  /// B(iseg, :, :) in the order of borrowed(). Collective over the communicator of X.
-  void lend_matrix(nda::ArrayOfRank<2> auto const& M, nda::array<ComplexType, 3>& B) const {
+  /// Owner → borrower: the tail-q block X(tail, :, :) of a q-only quantity X(q, P, Q) (local q blocks of this rank),
+  /// once per borrowed segment, into B(iseg, :, :) in the order of borrowed(). X is read only on owner ranks.
+  /// Collective over the communicator of the balanced array.
+  void lend_matrix(nda::ArrayOfRank<3> auto const& X_loc, nda::array<ComplexType, 3>& B) const {
     B.resize(std::array<long, 3>{long(_borrowed.size()), _NP_loc, _NQ_loc});
     std::vector<MPI_Request> req;
     for (auto [i, s] : itertools::enumerate(_borrowed)) {
@@ -147,7 +147,7 @@ class wq_tail_balance_t {
                 _comm->get(), &req.back());
     }
     nda::array<ComplexType, 2> M_copy;
-    if (not _lent.empty()) M_copy = M;
+    if (not _lent.empty()) M_copy = X_loc(_tail, nda::ellipsis{});
     for (auto const& s : _lent) {
       req.emplace_back();
       MPI_Isend(M_copy.data(), int(_NP_loc * _NQ_loc), MPI_CXX_DOUBLE_COMPLEX, s.peer, 0, _comm->get(),
@@ -160,14 +160,15 @@ class wq_tail_balance_t {
   void return_rows(nda::array<ComplexType, 3> const& B, nda::ArrayOfRank<4> auto&& X_loc) const {
     exchange(false, [&](segment_t const& s, nda::array<ComplexType, 3>& buf) {
       for (long w = s.w0; w < s.w1; ++w) X_loc(w, _tail, nda::ellipsis{}) = buf(w - s.w0, nda::ellipsis{});
-    }, const_cast<nda::array<ComplexType, 3>&>(B));
+    }, nullptr, B.data());
   }
 
  private:
-  /// lend == true: owners pack (pack(s, buf)) and send, borrowers receive into B rows.
-  /// lend == false: borrowers send B rows, owners receive and unpack (pack(s, buf) copies buf out).
+  /// lend == true: owners pack (pack(s, buf)) and send, borrowers receive into the rows of B_recv.
+  /// lend == false: borrowers send the rows of B_send, owners receive and unpack (pack(s, buf) copies buf out).
+  /// B_recv / B_send: data of the (n_borrowed, NP_loc, NQ_loc) borrow buffer; the one not used is nullptr.
   template<typename F>
-  void exchange(bool lend, F&& pack, nda::array<ComplexType, 3>& B) const {
+  void exchange(bool lend, F&& pack, ComplexType* B_recv, ComplexType const* B_send) const {
     long m = _NP_loc * _NQ_loc;
     std::vector<MPI_Request> req;
     std::vector<nda::array<ComplexType, 3>> owner_buf(_lent.size());
@@ -175,7 +176,7 @@ class wq_tail_balance_t {
     if (lend) {
       for (auto const& s : _borrowed) {
         req.emplace_back();
-        MPI_Irecv(B.data() + s.row0 * m, int((s.w1 - s.w0) * m), MPI_CXX_DOUBLE_COMPLEX, s.peer, 1, _comm->get(),
+        MPI_Irecv(B_recv + s.row0 * m, int((s.w1 - s.w0) * m), MPI_CXX_DOUBLE_COMPLEX, s.peer, 1, _comm->get(),
                   &req.back());
       }
       for (auto [i, s] : itertools::enumerate(_lent)) {
@@ -193,7 +194,7 @@ class wq_tail_balance_t {
       }
       for (auto const& s : _borrowed) {
         req.emplace_back();
-        MPI_Isend(B.data() + s.row0 * m, int((s.w1 - s.w0) * m), MPI_CXX_DOUBLE_COMPLEX, s.peer, 2, _comm->get(),
+        MPI_Isend(B_send + s.row0 * m, int((s.w1 - s.w0) * m), MPI_CXX_DOUBLE_COMPLEX, s.peer, 2, _comm->get(),
                   &req.back());
       }
       MPI_Waitall(int(req.size()), req.data(), MPI_STATUSES_IGNORE);
@@ -202,7 +203,7 @@ class wq_tail_balance_t {
   }
 
   boost::mpi3::communicator* _comm;
-  long _nw = 0, _NP_loc = 0, _NQ_loc = 0;
+  long _NP_loc = 0, _NQ_loc = 0;
   bool _active = false;
   long _tail = -1;
   long _n_kept = 0;

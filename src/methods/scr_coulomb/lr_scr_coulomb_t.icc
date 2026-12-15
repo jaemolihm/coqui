@@ -184,7 +184,12 @@ void lr_scr_coulomb_t::build_W_full_qpQ(
 void lr_scr_coulomb_t::build_W_full_operands(
     const dArr4D_concrete_t& dW_full_wqPQ, THC_ERI auto& thc) {
   build_W_full_qpQ(dW_full_wqPQ, thc);
+  // LR_W_COMM_BALANCE times this setup only; the per-call ΔΠ lend and return are part of EVALUATE_LR_W
   _Timer.start("LR_W_COMM_BALANCE");
+  // q pool of this rank: the ranks sharing its (w, q) block, ordered by rank (the SLATE grid of one matrix)
+  auto origin = dW_full_wqPQ.origin();
+  _pool_comm.emplace(dW_full_wqPQ.communicator()->split(origin[0] + dW_full_wqPQ.global_shape()[0] * origin[1],
+                                                         dW_full_wqPQ.communicator()->rank()));
   _balance.emplace(dW_full_wqPQ);
   if (_balance->active()) {
     _balance->lend_rows(dW_full_wqPQ.local(), _W_full_borrowed);
@@ -215,7 +220,8 @@ void lr_scr_coulomb_t::lr_dyson_W_in_place(
     const dW_full_t& dW_full_qpQ_wqPQ,
     const wq_tail_balance_t& balance,
     const nda::array<ComplexType, 3>& W_borrowed,
-    const nda::array<ComplexType, 3>& W_qpQ_borrowed) {
+    const nda::array<ComplexType, 3>& W_qpQ_borrowed,
+    mpi3::communicator& pool_comm) {
 
   _Timer.start("EVALUATE_LR_W");
 
@@ -264,11 +270,12 @@ void lr_scr_coulomb_t::lr_dyson_W_in_place(
                "lr_dyson_W_in_place: borrowed W_full rows ({}) do not match the balance ({} rows); "
                "build_W_full_operands must run on this W_full", W_b.extent(0), balance.n_borrowed());
 
-  // Communicator of the q pool: the ranks sharing this (w, q) block, ordered by rank (the SLATE grid of a matrix)
-  auto pool_comm = comm.split(origin[0] + nw_g * origin[1], comm.rank());
+  utils::check(long(pool_comm.size()) == pgrid[2] * pgrid[3],
+               "lr_dyson_W_in_place: q pool communicator of {} ranks for a ({}, {}) (P, Q) grid",
+               pool_comm.size(), pgrid[2], pgrid[3]);
   // (P, Q) block of one matrix of this rank, as a SLATE operand on the pool's (P, Q) subgrid
   auto as_PQ = [&](auto&& X_PQ) {
-    return math::nda::distributed_array_view<std::decay_t<decltype(X_PQ)>, decltype(pool_comm)>(
+    return math::nda::distributed_array_view<std::decay_t<decltype(X_PQ)>, mpi3::communicator>(
         std::addressof(pool_comm), {pgrid[2], pgrid[3]}, {NP_g, NQ_g}, {origin[2], origin[3]},
         {bsize[2], bsize[3]}, X_PQ);
   };
@@ -385,10 +392,11 @@ void lr_scr_coulomb_t::solve_lr_dyson_W(
   utils::check(_balance.has_value() and (_is_q_gamma or _dW_full_qpQ_wqPQ.has_value()),
                "solve_lr_dyson_W: W_full operands not prepared (build_W_full_operands must run before the SCF loop)");
   if (_is_q_gamma) {
-    lr_dyson_W_in_place(dDeltaPi_wqPQ, dW_full_wqPQ, dW_full_wqPQ, *_balance, _W_full_borrowed, _W_full_borrowed);
+    lr_dyson_W_in_place(dDeltaPi_wqPQ, dW_full_wqPQ, dW_full_wqPQ, *_balance, _W_full_borrowed, _W_full_borrowed,
+                        *_pool_comm);
   } else {
     lr_dyson_W_in_place(dDeltaPi_wqPQ, dW_full_wqPQ, *_dW_full_qpQ_wqPQ, *_balance, _W_full_borrowed,
-                        _W_full_qpQ_borrowed);
+                        _W_full_qpQ_borrowed, *_pool_comm);
   }
 
   // FT back: ω → τ, output in q-local (τ-dist) distribution

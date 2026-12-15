@@ -223,7 +223,7 @@ namespace solvers {
     nda::array<ComplexType, 3> Pi_borrowed, Z_borrowed;
     if (balanced) {
       balance->lend_rows(dPi_wqPQ.local(), Pi_borrowed);
-      balance->lend_matrix(dZ_qPQ->local()(std::max(balance->tail(), 0L), nda::ellipsis{}), Z_borrowed);
+      balance->lend_matrix(dZ_qPQ->local(), Z_borrowed);
     }
 
     auto Pi_wqPQ = dPi_wqPQ.local();
