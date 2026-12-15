@@ -388,14 +388,29 @@ namespace methods {
       auto qp_trev = MF->qp_trev();
       auto qminus = MF->qminus();
 
-      auto had_prod2 =
-          nda::map([factor](ComplexType x, ComplexType y) { return (x * y) * factor; });
-      auto had_prod2_conj =
-          nda::map([factor](ComplexType x, ComplexType y) { return (x * std::conj(y)) * factor; });
+      // Hadamard product kernels, one per (qp_trev, kp_trev) branch; factor = -1/nkpts is applied in each product
+      auto had_prod = [factor](ComplexType x, ComplexType y) { return (x * y) * factor; };
+      auto had_prod_conj = [factor](ComplexType x, ComplexType y) { return (x * std::conj(y)) * factor; };
 
       auto G_skPQ  = dG_skPQ.local();
       auto W_tqPQ = dW_tqPQ.local();
       auto Sigma_skPQ = dSigma_skPQ.local();
+
+      // Sigma_k(P,Q) += kernel[iq](G_row(P,Q), W_row(P,Q)), in the order of iq
+      enum class had_branch { conj_W_G, G_conjW, W_conjG, G_W };
+      struct had_term_t {
+        had_branch branch;
+        const ComplexType *G_ptr;
+        const ComplexType *W_ptr;
+      };
+      std::vector<had_term_t> terms(nqs);
+
+      // Elements per tile: the Sigma tile and the G and W tiles of one iq stay in L1/L2 across the iq loop
+      constexpr long tile_size = 1024;
+      long block_size = Np_loc * Nq_loc;
+      utils::check(G_skPQ.shape()[2] == Np_loc and G_skPQ.shape()[3] == Nq_loc and Sigma_skPQ(0,0,nda::ellipsis{}).is_contiguous() and
+                   G_skPQ(0,0,nda::ellipsis{}).is_contiguous() and W_tqPQ(0,0,nda::ellipsis{}).is_contiguous(),
+                   "eval_Sigma_all_k_impl: G, W and Sigma local blocks must be contiguous and have the same shape");
 
       _Timer.start("SIGMA_HADPROD_K");
       Sigma_skPQ() = 0.0;
@@ -403,33 +418,57 @@ namespace methods {
         size_t is = isk/nkpts_ibz;
         size_t ik = isk%nkpts_ibz;
         long ks = MF->ks_to_k(isym,ik);
-        auto Sigma_k = Sigma_skPQ(is,ik,nda::ellipsis{});
 
+        // 1. Branch and (G, W) rows of each q-point of this symmetry group
         for (size_t iq=0; iq<nqs; iq++) {
           long qp = MF->Qs(isym,iq);   // qpoint index in the 1st BZ which can be mapped to IBZ through isym
           long qs = MF->qp_to_ibz(qp); // associated qp index in the IBZ
-          auto W_q = W_tqPQ(it, qs, nda::ellipsis{});
+          terms[iq].W_ptr = W_tqPQ(it, qs, nda::ellipsis{}).data();
 
           if (qp_trev(qp)) {
             long ksmqs_m = MF->qk_to_k2(qminus(qs),ks); // ksmqs_m + G = ks + qs = ks - (-qs)
             if (kp_trev(ksmqs_m)) {
-              auto G_kmq = G_skPQ(is, kp_trev_pair(ksmqs_m), nda::ellipsis{});
-              Sigma_k += nda::conj(had_prod2(W_q, G_kmq));
+              terms[iq].branch = had_branch::conj_W_G;
+              terms[iq].G_ptr = G_skPQ(is, kp_trev_pair(ksmqs_m), nda::ellipsis{}).data();
             } else {
-              auto G_kmq = G_skPQ(is, ksmqs_m, nda::ellipsis{});
-              Sigma_k += had_prod2_conj(G_kmq, W_q);
+              terms[iq].branch = had_branch::G_conjW;
+              terms[iq].G_ptr = G_skPQ(is, ksmqs_m, nda::ellipsis{}).data();
             }
           } else {
             long ksmqs = MF->qk_to_k2(qs,ks);
             if (kp_trev(ksmqs)) {
-              auto G_kmq = G_skPQ(is, kp_trev_pair(ksmqs), nda::ellipsis{});
-              Sigma_k += had_prod2_conj(W_q, G_kmq);
+              terms[iq].branch = had_branch::W_conjG;
+              terms[iq].G_ptr = G_skPQ(is, kp_trev_pair(ksmqs), nda::ellipsis{}).data();
             } else {
-              auto G_kmq = G_skPQ(is, ksmqs, nda::ellipsis{});
-              Sigma_k += had_prod2(G_kmq, W_q);
+              terms[iq].branch = had_branch::G_W;
+              terms[iq].G_ptr = G_skPQ(is, ksmqs, nda::ellipsis{}).data();
             } // if ( kp_trev )
           } // if ( qp_trev )
         } // iq
+
+        // 2. Accumulate all q-points tile by tile, so that the Sigma tile is read and written once
+        ComplexType *Sigma_ptr = Sigma_skPQ(is,ik,nda::ellipsis{}).data();
+        for (long i0=0; i0<block_size; i0+=tile_size) {
+          long i1 = std::min(i0 + tile_size, block_size);
+          for (size_t iq=0; iq<nqs; iq++) {
+            const ComplexType *G_ptr = terms[iq].G_ptr;
+            const ComplexType *W_ptr = terms[iq].W_ptr;
+            switch (terms[iq].branch) {
+              case had_branch::conj_W_G:
+                for (long i=i0; i<i1; ++i) Sigma_ptr[i] += std::conj(had_prod(W_ptr[i], G_ptr[i]));
+                break;
+              case had_branch::G_conjW:
+                for (long i=i0; i<i1; ++i) Sigma_ptr[i] += had_prod_conj(G_ptr[i], W_ptr[i]);
+                break;
+              case had_branch::W_conjG:
+                for (long i=i0; i<i1; ++i) Sigma_ptr[i] += had_prod_conj(W_ptr[i], G_ptr[i]);
+                break;
+              case had_branch::G_W:
+                for (long i=i0; i<i1; ++i) Sigma_ptr[i] += had_prod(G_ptr[i], W_ptr[i]);
+                break;
+            }
+          } // iq
+        } // tiles
       } // isk
 
       /*for (size_t iq=0; iq<nqs; iq++) {
@@ -474,6 +513,7 @@ namespace methods {
           } // is
         } // if( qp_trev )
       }*/
+
       _Timer.stop("SIGMA_HADPROD_K");
     }
 
