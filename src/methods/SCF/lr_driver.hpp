@@ -473,14 +473,16 @@ public:
                              bool need_Delta_mu = false,
                              bool exchange_static_W = false,
                              long hessian_nmodes = 0,
-                             long nmodes_dynamic_source = 0);
+                             long nmodes_dynamic_source = 0,
+                             const solvers::ijk_chain_t* ijk_chain = nullptr);
 
   /**
    * Report (verbosity 2) the MPI distribution (proc-grid) each family of large
    * LR arrays uses, so the estimate above can be cross-checked against the
    * actual layouts. Printed right after print_memory_estimate.
    */
-  void print_distribution_summary(long NP, bool any_Sigma, bool needs_dW);
+  void print_distribution_summary(long NP, bool any_Sigma, bool needs_dW,
+                                  const solvers::ijk_chain_t* ijk_chain = nullptr);
 
   void print_setup_timers();
 

@@ -544,13 +544,15 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
         polarizabilities, projector): call release_lr_W_cache() before switching. Results are
         identical to a fresh call. Default False: nothing is kept or read.
     ijk_rows : dict, optional
-        EXPERIMENTAL, off by default (None). The I/J/K chain of the LR-GW kernel (gw_mode="full" only): ΔΠ is computed
-        at ``I`` of the half-τ rows, the ΔW sandwich at ``J`` of the half-ν rows, ΔΣ at ``K`` of the fermion-τ rows, and
-        each is interpolated to the full grid by an interpolant trained on the ground-state Π(τ), W_c(ν), Σ(τ).
-        Keys "I", "J", "K" (ints); a missing key samples that step fully. This is an APPROXIMATE derivative
-        (the exact derivative of the sampled map, not of the production ground-state map); incompatible with
-        split_sigma_terms, the local projection, DeltaX/DeltaV_qPQ, qp_static_sigma, unperturbed="mf_dft", hessian
-        and the dynamic source. With reuse_W the kept W operands carry the chain: another (I, J, K) rebuilds them.
+        EXPERIMENTAL, off by default (None). The I/J/K chain of the LR-GW kernel (gw_mode="full" or
+        method "GW"): ΔΠ is computed at ``I`` of the half-τ rows, the ΔW sandwich at ``J`` of the half-ν
+        rows, ΔΣ at ``K`` of the fermion-τ rows, and each is interpolated to the full grid by an
+        interpolant trained on the ground-state Π(τ), W_c(ν), Σ(τ). Keys "I", "J", "K" (ints; any other
+        key raises ValueError); a missing key samples that step fully. This is an APPROXIMATE derivative
+        (the exact derivative of the sampled map, not of the production ground-state map); incompatible
+        with split_sigma_terms, the local projection, DeltaX/DeltaV_qPQ, qp_static_sigma,
+        unperturbed="mf_dft", hessian and the dynamic source. With reuse_W the kept W operands carry the
+        chain: another (I, J, K) rebuilds them.
     split_sigma_terms : bool, optional
         If True, store the two one-shot ΔΣ terms separately (default False):
         DeltaSigma_tskij = term 1 (dG0·W_c0), DeltaSigma_term2_tskij = term 2
@@ -818,6 +820,9 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
     lr_params["recompute_W"] = bool(recompute_W)
     lr_params["reuse_W"] = bool(reuse_W)
     if ijk_rows is not None:
+        unknown = set(ijk_rows) - {"I", "J", "K"}
+        if unknown:
+            raise ValueError(f"run_lr: ijk_rows keys must be among 'I', 'J', 'K', got {sorted(unknown)}")
         lr_params["ijk_rows"] = {str(k): int(v) for k, v in ijk_rows.items()}
     lr_params["exclude_hartree_head"] = bool(exclude_hartree_head)
     # Unperturbed reference and split-term output (one-shot G0W0@DFT).

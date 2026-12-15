@@ -47,8 +47,8 @@ namespace imag_axes_ft {
  *
  * Called by the I/J/K chain setup, once per basis (W_c(ν), Π(τ), Σ(τ)). It is a tall-skinny QR instead of a Gram
  * matrix because the Gram eigenvalues of these data reach round-off at the modes the chain needs.
- * Steps: 1. X_r^T = Q_r R_r in column blocks (R_r is n × n, zero rows if m_r < n), 2. the R_r are summed into one
- * (nproc n) × n stack, 3. root: stack = Q R, SVD of R^T = U s W^H (X = R^T Q^T), 4. U and s are broadcast.
+ * Steps: 1. X_r^T = Q_r R_r in column blocks (R_r is n × n, zero rows if m_r < n), 2. the R_r are gathered on root
+ * into one (nproc n) × n stack, 3. root: stack = Q R, SVD of R^T = U s W^H (X = R^T Q^T), 4. U and s are broadcast.
  * Collective over comm.
  */
 template <typename comm_t>
@@ -77,12 +77,13 @@ std::pair<nda::matrix<ComplexType>, nda::vector<double>> tsqr_left_basis(
       for (long j = i; j < n; ++j) R_loc(i, j) = A(i, j);
   }
 
-  // 2. Stack of every rank's R_r (zero elsewhere), summed over the communicator
-  nda::array<ComplexType, 3> stack(nproc, n, n);
-  stack() = ComplexType(0.0);
+  // 2. Stack of every rank's R_r, gathered on root only (nproc n² values there, n² elsewhere)
+  nda::array<ComplexType, 2> R_c(n, n);
   for (long i = 0; i < n; ++i)
-    for (long j = 0; j < n; ++j) stack(comm.rank(), i, j) = R_loc(i, j);
-  if (nproc > 1) comm.all_reduce_in_place_n(stack.data(), stack.size(), std::plus<>{});
+    for (long j = 0; j < n; ++j) R_c(i, j) = R_loc(i, j);
+  nda::array<ComplexType, 3> stack(comm.rank() == 0 ? nproc : 0, n, n);
+  if (nproc > 1) comm.gather_n(R_c.data(), n * n, stack.data(), 0);
+  else stack(0, nda::ellipsis{}) = R_c;
 
   // 3. Root: stack = Q R, SVD of R^T
   nda::matrix<ComplexType> U(n, n);

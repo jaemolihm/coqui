@@ -270,8 +270,8 @@ void lr_driver::lr_setup(
                         p.fix_density && _lr_dyson.is_q_gamma(),
                         p.exchange_static_W || p.precond_hsex,
                         p.hessian_stationary ? p.hessian_nmodes : 0,
-                        p.nmodes_dynamic_source);
-  print_distribution_summary(thc.Np(), K.has_sigma(), K.sigma_G_dW);
+                        p.nmodes_dynamic_source, p.ijk_chain);
+  print_distribution_summary(thc.Np(), K.has_sigma(), K.sigma_G_dW, p.ijk_chain);
 
   _Timer.start("LR_DRIVER_SETUP");
 
@@ -1097,13 +1097,15 @@ void lr_driver::print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
                                       bool need_Delta_mu,
                                       bool exchange_static_W,
                                       long hessian_nmodes,
-                                      long nmodes_dynamic_source) {
+                                      long nmodes_dynamic_source,
+                                      const solvers::ijk_chain_t* ijk_chain) {
   // Dimensions of the large arrays.
   const long nt   = _nts;                          // # imaginary-time points (full grid)
   const long nw   = _dyson.FT()->nw_f();           // # fermionic Matsubara frequencies (G(iω))
   const long nwb  = _dyson.FT()->nw_b();           // # bosonic Matsubara frequencies (W(iω))
-  const long nwbh = (nwb % 2 == 0) ? nwb / 2 : nwb / 2 + 1;      // half bosonic ω-grid (W_full)
-  const long nth  = (_nts % 2 == 0) ? _nts / 2 : _nts / 2 + 1;   // half τ-grid (W/Π/G^R)
+  // half bosonic ω-grid (W_full) and half τ-grid (W/Π/G^R); with the I/J/K chain its J ν rows and |U| τ rows
+  const long nwbh = ijk_chain ? ijk_chain->J : (nwb % 2 == 0) ? nwb / 2 : nwb / 2 + 1;
+  const long nth  = ijk_chain ? ijk_chain->n_rows() : (_nts % 2 == 0) ? _nts / 2 : _nts / 2 + 1;
   const long ns   = _ns;
   const long nki  = _nkpts_ibz;                    // IBZ k-points (shared band-basis arrays)
   const long nq   = _nkpts;                        // full-BZ q/R points (distributed aux arrays)
@@ -1306,12 +1308,14 @@ void lr_driver::print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
 
 
 
-void lr_driver::print_distribution_summary(long NP, bool any_Sigma, bool needs_dW) {
+void lr_driver::print_distribution_summary(long NP, bool any_Sigma, bool needs_dW,
+                                           const solvers::ijk_chain_t* ijk_chain) {
   const long nproc = _mpi->comm.size();
   const long nw   = _dyson.FT()->nw_f();
   const long nwb  = _dyson.FT()->nw_b();
-  const long nwbh = (nwb % 2 == 0) ? nwb / 2 : nwb / 2 + 1;
-  const long nth  = (_nts % 2 == 0) ? _nts / 2 : _nts / 2 + 1;
+  // with the I/J/K chain the ν and τ axes carry its J and |U| rows
+  const long nwbh = ijk_chain ? ijk_chain->J : (nwb % 2 == 0) ? nwb / 2 : nwb / 2 + 1;
+  const long nth  = ijk_chain ? ijk_chain->n_rows() : (_nts % 2 == 0) ? _nts / 2 : _nts / 2 + 1;
   const long nq   = _nkpts;
   const long nki  = _nkpts_ibz;
 

@@ -62,15 +62,16 @@ std::string lr_W_cache_mismatch(lr_W_operands const& ops, lr_W_needs const& need
   // 2. Each present operand has the shape and tiling of a build of this call
   long nkpts = thc.MF()->nkpts(), Np = thc.Np();
   long nt_half = (ft.nt_b() + 1) / 2, nw_half = (ft.nw_b() + 1) / 2;  // PH-symmetric halves of the bosonic axes
-  // With the chain the τ axis of dW_tRPQ has the |U| rows of the chain and the ω axis of W_full its J rows
-  if (ops.ijk_chain) { nt_half = ops.ijk_chain->n_rows(); nw_half = ops.ijk_chain->J; }
+  // τ rows of dW_tRPQ and ω rows of W_full: the halves, or with the chain its |U| τ rows and J ω rows
+  long nt_rows = ops.ijk_chain ? ops.ijk_chain->n_rows() : nt_half;
+  long nw_rows = ops.ijk_chain ? ops.ijk_chain->J : nw_half;
   // τ tiling of dW_tRPQ from the fermionic axis, τ length from the bosonic one, as in the build
-  auto [tq_pgrid, tq_bsize] = ops.ijk_chain ? utils::lr_W_q_local_dist(comm_size, nt_half, Np)
+  auto [tq_pgrid, tq_bsize] = ops.ijk_chain ? utils::lr_W_q_local_dist(comm_size, nt_rows, Np)
                                             : utils::lr_W_tRPQ_dist(comm_size, ft.nt_f(), Np);
   const bool shapes_match =
-      (!ops.dW_tRPQ || (ops.dW_tRPQ->global_shape() == std::array<long, 4>{nt_half, nkpts, Np, Np} &&
+      (!ops.dW_tRPQ || (ops.dW_tRPQ->global_shape() == std::array<long, 4>{nt_rows, nkpts, Np, Np} &&
                         ops.dW_tRPQ->grid() == tq_pgrid)) &&
-      (!ops.dW_full_wqPQ || ops.dW_full_wqPQ->global_shape() == std::array<long, 4>{nw_half, nkpts, Np, Np}) &&
+      (!ops.dW_full_wqPQ || ops.dW_full_wqPQ->global_shape() == std::array<long, 4>{nw_rows, nkpts, Np, Np}) &&
       (!ops.dWc0_qPQ || ops.dWc0_qPQ->global_shape() == std::array<long, 3>{nkpts, Np, Np}) &&
       (!needs.Wloc_gs ||
        ops.Wloc_gs_wabcd->shape() == std::array<long, 5>{nw_half, n_imp, n_imp, n_imp, n_imp});
@@ -336,7 +337,7 @@ solvers::ijk_chain_t build_ijk_chain(utils::mpi_context_t<mpi3::communicator>& m
   {
     auto Wloc = dWc_wqPQ.local();
     long ncols = Wloc.size() / chain.nw_half;
-    auto X = nda::reshape(Wloc, std::array<long, 2>{chain.nw_half, ncols == 0 ? 0 : ncols});
+    auto X = nda::reshape(Wloc, std::array<long, 2>{chain.nw_half, ncols});
     auto [U, s] = imag_axes_ft::tsqr_left_basis(comm, nda::array_const_view<ComplexType, 2>(X));
     log_basis(s, "J (W_c(ν))");
     std::tie(chain.rows_J, C_W) = select(U, chain.J, "J");
