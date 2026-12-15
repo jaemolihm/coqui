@@ -227,8 +227,8 @@ namespace methods {
       template<nda::MemoryArray Array_4D_t, typename communicator_t>
       void eval_Sigma_all_k_impl(long it, const memory::darray_t<Array_4D_t, communicator_t> &dG_skPQ,
                                  const memory::darray_t<Array_4D_t, communicator_t> &dW_tqPQ,
-                                 memory::darray_t<Array_4D_t, communicator_t> &dSigma_skPQ,
-                                 THC_ERI auto &thc, long isym);
+                                 nda::array<ComplexType, 5> &Sigma_aux_isskPQ,
+                                 THC_ERI auto &thc);
 
       double thc_rpa_Xqindep(const nda::MemoryArrayOfRank<5> auto &G_tskij, THC_ERI auto &thc);
 
