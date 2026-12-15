@@ -184,4 +184,43 @@ TEST_CASE("row_interpolation_pool_balance", "[iaft][row_interpolation]") {
   }
 }
 
+// balance_rows_over_pools vs the ascending split of U on 20000 random small cases: max I rows + max K passes of the
+// busiest pools is never larger (a swap search from the greedy start alone ends above it on 3 of these cases)
+TEST_CASE("row_interpolation_pool_balance_random", "[iaft][row_interpolation]") {
+  std::mt19937 g(7);
+  long n_worse = 0;
+  for (int trial = 0; trial < 20000; ++trial) {
+    long nU = 2 + long(g() % 30);
+    long npools = 2 + long(g() % std::min<long>(nU - 1, 8));
+    std::vector<long> U(nU);
+    std::vector<char> in_I(nU);
+    std::vector<int> passes(nU);
+    for (long r = 0; r < nU; ++r) {
+      U[r] = r;
+      in_I[r] = (g() % 4 != 0);
+      passes[r] = in_I[r] ? int(g() % 3) : int(1 + g() % 2);  // a row of U is in I or serves a pass
+    }
+    auto out = methods::solvers::balance_rows_over_pools(U, in_I, passes, npools);
+    auto sorted_out = out;
+    std::sort(sorted_out.begin(), sorted_out.end());
+    REQUIRE(sorted_out == U);
+    auto max_loads = [&](std::vector<long> const& order) {
+      long mI = 0, mP = 0, s = 0;
+      for (long gp = 0; gp < npools; ++gp) {
+        long n = nU / npools + (gp < nU % npools ? 1 : 0), nI = 0, nP = 0;
+        for (long k = s; k < s + n; ++k) {
+          nI += in_I[order[k]];
+          nP += passes[order[k]];
+        }
+        s += n;
+        mI = std::max(mI, nI);
+        mP = std::max(mP, nP);
+      }
+      return mI + mP;
+    };
+    if (max_loads(out) > max_loads(U)) ++n_worse;
+  }
+  REQUIRE(n_worse == 0);
+}
+
 }  // namespace bdft_tests

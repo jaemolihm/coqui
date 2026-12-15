@@ -71,9 +71,10 @@ struct ijk_chain_t {
  * contiguous blocks (itertools::chunk_range: the first |U| % npools pools take one more row), and the time of ΔΠ is set
  * by the pool with the most I rows and that of ΔΣ by the pool with the most K passes (a row of U serves the passes
  * `passes[r]` ∈ {0, 1, 2}); with U sorted the pools get unequal shares (GaP 15/15/30: I rows [4, 6, 5]). Nothing else
- * depends on the order of U, so the rows are redistributed over the blocks: a greedy assignment of the rows with the
- * most passes first, then pairwise swaps between pools while (max I rows + max passes, sum of squared pool loads)
- * decreases. Deterministic, so every rank gets the same order. Rows inside a pool stay ascending.
+ * depends on the order of U, so the rows are redistributed over the blocks: pairwise swaps between pools while
+ * (max I rows + max passes, sum of squared pool loads) decreases, from two starts (a greedy assignment of the rows with
+ * the most passes first, and the ascending split), keeping the better; so the busiest pool is never worse than with
+ * U sorted. Deterministic, so every rank gets the same order. Rows inside a pool stay ascending.
  *
  * @param U       sorted half-τ rows
  * @param in_I    in_I[r] = 1 if U[r] is in I
@@ -85,10 +86,53 @@ inline std::vector<long> balance_rows_over_pools(std::vector<long> const& U, std
                                                  std::vector<int> const& passes, long npools) {
   long nU = U.size();
   if (npools <= 1 or nU <= 1) return U;
-  std::vector<long> cap(npools), pool_of(nU, -1), nI(npools, 0), nP(npools, 0), fill(npools, 0);
+  std::vector<long> cap(npools);
   for (long g = 0; g < npools; ++g) cap[g] = nU / npools + (g < nU % npools ? 1 : 0);
-  // 1. greedy: rows with the most passes (then I rows) first, each to the pool with room and the least load
-  std::vector<long> order(nU);
+  // objective of an assignment pool_of: (max_g nI + max_g nP, sum_g nI² + nP²), smaller is better
+  struct assignment_t {
+    std::vector<long> pool_of, nI, nP;
+    std::pair<long, long> objective() const {
+      long mI = 0, mP = 0, sq = 0;
+      for (size_t g = 0; g < nI.size(); ++g) {
+        mI = std::max(mI, nI[g]);
+        mP = std::max(mP, nP[g]);
+        sq += nI[g] * nI[g] + nP[g] * nP[g];
+      }
+      return {mI + mP, sq};
+    }
+  };
+  auto make_assignment = [&](std::vector<long> pool_of) {
+    assignment_t A{std::move(pool_of), std::vector<long>(npools, 0), std::vector<long>(npools, 0)};
+    for (long r = 0; r < nU; ++r) {
+      A.nI[A.pool_of[r]] += in_I[r];
+      A.nP[A.pool_of[r]] += passes[r];
+    }
+    return A;
+  };
+  // pairwise swaps between pools while the objective decreases
+  auto improve = [&](assignment_t& A) {
+    bool improved = true;
+    while (improved) {
+      improved = false;
+      for (long a = 0; a < nU; ++a)
+        for (long b = a + 1; b < nU; ++b) {
+          long ga = A.pool_of[a], gb = A.pool_of[b];
+          if (ga == gb) continue;
+          auto before = A.objective();
+          A.nI[ga] += in_I[b] - in_I[a]; A.nI[gb] += in_I[a] - in_I[b];
+          A.nP[ga] += passes[b] - passes[a]; A.nP[gb] += passes[a] - passes[b];
+          if (A.objective() < before) {
+            std::swap(A.pool_of[a], A.pool_of[b]);
+            improved = true;
+          } else {
+            A.nI[ga] -= in_I[b] - in_I[a]; A.nI[gb] -= in_I[a] - in_I[b];
+            A.nP[ga] -= passes[b] - passes[a]; A.nP[gb] -= passes[a] - passes[b];
+          }
+        }
+    }
+  };
+  // 1. greedy start: rows with the most passes (then I rows) first, each to the pool with room and the least load
+  std::vector<long> order(nU), pool_of(nU, -1), load(npools, 0), fill(npools, 0);
   std::iota(order.begin(), order.end(), 0L);
   std::stable_sort(order.begin(), order.end(), [&](long a, long b) {
     return std::make_pair(passes[a], long(in_I[a])) > std::make_pair(passes[b], long(in_I[b]));
@@ -97,48 +141,26 @@ inline std::vector<long> balance_rows_over_pools(std::vector<long> const& U, std
     long best = -1;
     for (long g = 0; g < npools; ++g) {
       if (fill[g] == cap[g]) continue;
-      if (best < 0 or nI[g] + nP[g] < nI[best] + nP[best]) best = g;
+      if (best < 0 or load[g] < load[best]) best = g;
     }
     pool_of[r] = best;
     ++fill[best];
-    nI[best] += in_I[r];
-    nP[best] += passes[r];
+    load[best] += in_I[r] + passes[r];
   }
-  // 2. pairwise swaps: the objective is (max_g nI + max_g nP, sum_g nI² + nP²), smaller is better
-  auto objective = [&]() {
-    long mI = 0, mP = 0, sq = 0;
-    for (long g = 0; g < npools; ++g) {
-      mI = std::max(mI, nI[g]);
-      mP = std::max(mP, nP[g]);
-      sq += nI[g] * nI[g] + nP[g] * nP[g];
-    }
-    return std::make_pair(mI + mP, sq);
-  };
-  bool improved = true;
-  while (improved) {
-    improved = false;
-    for (long a = 0; a < nU; ++a)
-      for (long b = a + 1; b < nU; ++b) {
-        long ga = pool_of[a], gb = pool_of[b];
-        if (ga == gb) continue;
-        auto before = objective();
-        nI[ga] += in_I[b] - in_I[a]; nI[gb] += in_I[a] - in_I[b];
-        nP[ga] += passes[b] - passes[a]; nP[gb] += passes[a] - passes[b];
-        if (objective() < before) {
-          std::swap(pool_of[a], pool_of[b]);
-          improved = true;
-        } else {
-          nI[ga] -= in_I[b] - in_I[a]; nI[gb] -= in_I[a] - in_I[b];
-          nP[ga] -= passes[b] - passes[a]; nP[gb] -= passes[a] - passes[b];
-        }
-      }
-  }
+  auto A = make_assignment(pool_of);
+  improve(A);
+  // 2. ascending start: the contiguous blocks of sorted U, so the result is never worse than the ascending split
+  for (long g = 0, r = 0; g < npools; ++g)
+    for (long n = 0; n < cap[g]; ++n, ++r) pool_of[r] = g;
+  auto B = make_assignment(pool_of);
+  improve(B);
+  if (B.objective() < A.objective()) A = std::move(B);
   // 3. pool blocks in order, ascending inside a pool
   std::vector<long> out;
   out.reserve(nU);
   for (long g = 0; g < npools; ++g)
     for (long r = 0; r < nU; ++r)
-      if (pool_of[r] == g) out.push_back(U[r]);
+      if (A.pool_of[r] == g) out.push_back(U[r]);
   return out;
 }
 

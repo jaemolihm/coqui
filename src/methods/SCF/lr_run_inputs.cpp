@@ -399,6 +399,23 @@ solvers::ijk_chain_t build_ijk_chain(utils::mpi_context_t<mpi3::communicator>& m
     }
     long npools = std::get<0>(utils::lr_W_q_local_dist(comm.size(), long(U.size()), thc.Np()))[0];
     chain.t_rows = solvers::balance_rows_over_pools(U, U_in_I, U_passes, npools);
+    // I rows (ΔΠ) and K passes (ΔΣ) of each τ pool
+    std::vector<long> I_of_t(chain.nt_half, 0), passes_of_t(chain.nt_half, 0);
+    for (size_t r = 0; r < U.size(); ++r) {
+      I_of_t[U[r]] = U_in_I[r];
+      passes_of_t[U[r]] = U_passes[r];
+    }
+    std::string loads;
+    for (long g = 0; g < npools; ++g) {
+      auto [r0, r1] = itertools::chunk_range(0, long(U.size()), npools, g);
+      long nI = 0, nP = 0;
+      for (long r = r0; r < r1; ++r) {
+        nI += I_of_t[chain.t_rows[r]];
+        nP += passes_of_t[chain.t_rows[r]];
+      }
+      loads += fmt::format(" {}|{}", nI, nP);
+    }
+    app_log(1, "  ijk_chain: τ pools ({}), I rows|K passes per pool:{}", npools, loads);
   }
   long nU = chain.t_rows.size();
   std::vector<long> row_of_t(chain.nt_half, -1);  // position of half-τ t in U
@@ -430,22 +447,6 @@ solvers::ijk_chain_t build_ijk_chain(utils::mpi_context_t<mpi3::communicator>& m
   nda::blas::gemm(Ttw_pos, C_W, chain.M_head_tJ);
   if (chain.K < chain.nt_f) chain.C_Sigma_tK = std::move(C_Sigma);
   app_log(1, "  ijk_chain: I/J/K = {}/{}/{}, |U| = {} half-τ rows", chain.I, chain.J, chain.K, nU);
-  {
-    // I rows (ΔΠ) and K passes (ΔΣ) of each τ pool
-    long npools = std::get<0>(utils::lr_W_q_local_dist(comm.size(), nU, thc.Np()))[0];
-    std::string loads;
-    for (long g = 0; g < npools; ++g) {
-      auto [r0, r1] = itertools::chunk_range(0, nU, npools, g);
-      long nI = 0, nP = 0;
-      for (long r = r0; r < r1; ++r) {
-        long t = chain.t_rows[r];
-        nI += chain.Pi_row[r];
-        nP += chain.Sigma_out[t] + (t < chain.nt_f / 2 and chain.Sigma_out[chain.nt_f - 1 - t]);
-      }
-      loads += fmt::format(" {}|{}", nI, nP);
-    }
-    app_log(1, "  ijk_chain: τ pools ({}), I rows|K passes per pool:{}", npools, loads);
-  }
   return chain;
 }
 
