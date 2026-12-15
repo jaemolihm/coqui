@@ -21,6 +21,7 @@
 #undef NDEBUG
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <random>
 
@@ -33,6 +34,7 @@
 
 #include "configuration.hpp"
 #include "numerics/imag_axes_ft/row_interpolation.hpp"
+#include "methods/scr_coulomb/ijk_chain.hpp"
 
 namespace bdft_tests {
 
@@ -140,6 +142,46 @@ TEST_CASE("row_interpolation_rows", "[iaft][row_interpolation]") {
   REQUIRE(vnorm(nda::vector<ComplexType>(xi - x)) <= 1e-12 * vnorm(x));
   // the sampled rows are reproduced exactly
   for (long k = 0; k < r; ++k) REQUIRE(std::abs(xi(rows[k]) - x(rows[k])) <= 1e-12 * vnorm(x));
+}
+
+// balance_rows_over_pools: a permutation of U in pool blocks whose busiest pool takes no more I rows and K passes
+// than the ascending split of U (GaP 15/15/30-like: |U| = 17 rows, 15 in I, 3 pools of 6/6/5 rows)
+TEST_CASE("row_interpolation_pool_balance", "[iaft][row_interpolation]") {
+  std::mt19937 g(11);
+  for (auto [nU, nI_tot, npools] : {std::array<long, 3>{17, 15, 3}, {25, 21, 3}, {22, 19, 2}, {10, 4, 8}, {7, 7, 1}}) {
+    std::vector<long> U(nU);
+    std::vector<char> in_I(nU, 0);
+    std::vector<int> passes(nU);
+    for (long r = 0; r < nU; ++r) U[r] = 2 * r + 1;
+    for (long r = 0; r < nI_tot; ++r) in_I[r] = 1;
+    std::shuffle(in_I.begin(), in_I.end(), g);
+    for (long r = 0; r < nU; ++r) passes[r] = long(g() % 3);
+    auto out = methods::solvers::balance_rows_over_pools(U, in_I, passes, npools);
+    // a permutation of U
+    auto sorted_out = out;
+    std::sort(sorted_out.begin(), sorted_out.end());
+    REQUIRE(sorted_out == U);
+    auto loads = [&](std::vector<long> const& order) {
+      long mI = 0, mP = 0, s = 0;
+      for (long gp = 0; gp < npools; ++gp) {
+        long n = nU / npools + (gp < nU % npools ? 1 : 0), nI = 0, nP = 0;
+        for (long k = s; k < s + n; ++k) {
+          long r = (order[k] - 1) / 2;
+          nI += in_I[r];
+          nP += passes[r];
+        }
+        s += n;
+        mI = std::max(mI, nI);
+        mP = std::max(mP, nP);
+      }
+      return std::make_pair(mI, mP);
+    };
+    auto [mI0, mP0] = loads(U);
+    auto [mI1, mP1] = loads(out);
+    CHECK(mI1 + mP1 <= mI0 + mP0);
+    // within one unit of the even share
+    CHECK(mI1 <= (nI_tot + npools - 1) / npools + 1);
+  }
 }
 
 }  // namespace bdft_tests

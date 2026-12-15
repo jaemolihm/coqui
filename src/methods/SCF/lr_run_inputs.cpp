@@ -381,14 +381,31 @@ solvers::ijk_chain_t build_ijk_chain(utils::mpi_context_t<mpi3::communicator>& m
   std::vector<char> in_U(chain.nt_half, 0);
   for (auto t : chain.rows_I) in_U[t] = 1;
   for (auto t : chain.rows_K) in_U[std::min(t, chain.nt_f - 1 - t)] = 1;
-  for (long t = 0; t < chain.nt_half; ++t)
-    if (in_U[t]) chain.t_rows.push_back(t);
+  chain.Sigma_out.assign(chain.nt_f, 0);
+  for (auto t : chain.rows_K) chain.Sigma_out[t] = 1;
+  // The rows of U in pool blocks of the τ tiling, each pool with about the same I rows and K passes
+  {
+    std::vector<long> U;
+    std::vector<char> in_I(chain.nt_half, 0);
+    for (auto t : chain.rows_I) in_I[t] = 1;
+    std::vector<char> U_in_I;
+    std::vector<int> U_passes;
+    for (long t = 0; t < chain.nt_half; ++t) {
+      if (not in_U[t]) continue;
+      U.push_back(t);
+      U_in_I.push_back(in_I[t]);
+      // forward pass at fermion τ = t, backward pass at nt_f-1-t (not at the midpoint), as in lr_gw::_eval_sigma_Rspace
+      U_passes.push_back(int(chain.Sigma_out[t]) + int(t < chain.nt_f / 2 and chain.Sigma_out[chain.nt_f - 1 - t]));
+    }
+    long npools = std::get<0>(utils::lr_W_q_local_dist(comm.size(), long(U.size()), thc.Np()))[0];
+    chain.t_rows = solvers::balance_rows_over_pools(U, U_in_I, U_passes, npools);
+  }
   long nU = chain.t_rows.size();
+  std::vector<long> row_of_t(chain.nt_half, -1);  // position of half-τ t in U
+  for (long r = 0; r < nU; ++r) row_of_t[chain.t_rows[r]] = r;
   chain.Pi_row.assign(nU, 0);
   for (long r = 0; r < nU; ++r)
     chain.Pi_row[r] = std::binary_search(chain.rows_I.begin(), chain.rows_I.end(), chain.t_rows[r]);
-  chain.Sigma_out.assign(chain.nt_f, 0);
-  for (auto t : chain.rows_K) chain.Sigma_out[t] = 1;
 
   // F = Twt[J,:] C_Π on the I columns, scattered to the U columns
   auto Twt_pos = ft.Twt_pos_bb();
@@ -400,7 +417,7 @@ solvers::ijk_chain_t build_ijk_chain(utils::mpi_context_t<mpi3::communicator>& m
   chain.F_JU = nda::matrix<ComplexType>(chain.J, nU);
   chain.F_JU() = ComplexType(0.0);
   for (long k = 0; k < chain.I; ++k) {
-    long r = std::lower_bound(chain.t_rows.begin(), chain.t_rows.end(), chain.rows_I[k]) - chain.t_rows.begin();
+    long r = row_of_t[chain.rows_I[k]];
     for (long j = 0; j < chain.J; ++j) chain.F_JU(j, r) = F_JI(j, k);
   }
   // D = Ttw[U,:] C_W (|U| × J), M_head = Ttw C_W (nt_half × J)
@@ -413,6 +430,22 @@ solvers::ijk_chain_t build_ijk_chain(utils::mpi_context_t<mpi3::communicator>& m
   nda::blas::gemm(Ttw_pos, C_W, chain.M_head_tJ);
   if (chain.K < chain.nt_f) chain.C_Sigma_tK = std::move(C_Sigma);
   app_log(1, "  ijk_chain: I/J/K = {}/{}/{}, |U| = {} half-τ rows", chain.I, chain.J, chain.K, nU);
+  {
+    // I rows (ΔΠ) and K passes (ΔΣ) of each τ pool
+    long npools = std::get<0>(utils::lr_W_q_local_dist(comm.size(), nU, thc.Np()))[0];
+    std::string loads;
+    for (long g = 0; g < npools; ++g) {
+      auto [r0, r1] = itertools::chunk_range(0, nU, npools, g);
+      long nI = 0, nP = 0;
+      for (long r = r0; r < r1; ++r) {
+        long t = chain.t_rows[r];
+        nI += chain.Pi_row[r];
+        nP += chain.Sigma_out[t] + (t < chain.nt_f / 2 and chain.Sigma_out[chain.nt_f - 1 - t]);
+      }
+      loads += fmt::format(" {}|{}", nI, nP);
+    }
+    app_log(1, "  ijk_chain: τ pools ({}), I rows|K passes per pool:{}", npools, loads);
+  }
   return chain;
 }
 

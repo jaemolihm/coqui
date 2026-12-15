@@ -605,9 +605,10 @@ namespace methods {
     // =========================================================================
     // _interpolate_sigma_tau: ΔΣ(τ) = C_Σ ΔΣ(τ_K) for the τ outside K (I/J/K chain)
     //
-    // sDeltaSigma_tskij is shared memory and already holds the full ΔΣ on the K slabs on every node. The (s,k,i,j)
-    // columns are cut into chunks of a fixed width, dealt round-robin to the node's ranks; the chunk width, and so the
-    // gemm shapes, do not depend on the node size.
+    // sDeltaSigma_tskij is shared memory and already holds the full ΔΣ on the K slabs on every node (all_reduce_parallel
+    // ends with a node sync). The (s,k,i,j) columns are cut into chunks of a fixed width, dealt round-robin to the node's
+    // ranks; the chunk width, and so the gemm shapes, do not depend on the node size. Every node interpolates its own
+    // copy, so only the node-wide window fence closes it: no barrier over all ranks.
     // =========================================================================
     void lr_gw::_interpolate_sigma_tau(sArrv_5D_t& sDeltaSigma_tskij, const ijk_chain_t& chain) {
       _Timer.start("SIGMA_CHAIN_INTERP");
@@ -620,7 +621,6 @@ namespace methods {
       constexpr long chunk = 512;
       auto node_comm = sDeltaSigma_tskij.node_comm();
       ComplexType* sigma = sDeltaSigma_tskij.local().data();
-      sDeltaSigma_tskij.win().fence();
       long ichunk = 0;
       for (long c0 = 0; c0 < ncols; c0 += chunk, ++ichunk) {
         if (ichunk % node_comm->size() != node_comm->rank()) continue;
@@ -638,7 +638,6 @@ namespace methods {
         }
       }
       sDeltaSigma_tskij.win().fence();
-      sDeltaSigma_tskij.communicator()->barrier();
       _Timer.stop("SIGMA_CHAIN_INTERP");
     }
 
