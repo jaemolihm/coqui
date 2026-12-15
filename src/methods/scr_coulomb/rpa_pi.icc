@@ -121,25 +121,29 @@ namespace solvers {
     auto Pi_tqPQ_loc  = dPi_tqPQ.local();
     auto Gp_sRPQ_loc  = dGp_sRPQ.local();
     auto Gn_sRPQ_loc  = dGn_sRPQ.local();
-    auto buf_skPQ_loc = lift_direct ? dGp_sRPQ.local() : dbuf_skPQ->local();   // read only if !lift_direct
+    // G(k) of one tau on the (s,k,P,Q) layout is lifted into dlift_p / dlift_n: into row k_row[k] of Gx_loc directly,
+    // or, with time-reversal images, into dbuf_skPQ (row k), then unpacked into row k_row[k] of Gx_loc as
+    // G(k) = conj(G(kp_trev_pair(k))) for the images.
+    auto& dlift_p = lift_direct ? dGp_sRPQ : *dbuf_skPQ;
+    auto& dlift_n = lift_direct ? dGn_sRPQ : *dbuf_skPQ;
+    const std::span<const long> lift_row = lift_direct ? std::span<const long>(k_row) : std::span<const long>();
+    auto unpack_trev = [&](auto&& Gx_loc) {
+      auto buf_skPQ_loc = dbuf_skPQ->local();
+      for (size_t ik=0; ik<nkpts; ++ik) {
+        if (kp_trev(ik)) {
+          Gx_loc(all,k_row[ik],all,all) = nda::conj(buf_skPQ_loc(all,kp_trev_pair(ik),all,all));
+        } else {
+          Gx_loc(all,k_row[ik],all,all) = buf_skPQ_loc(all,ik,all,all);
+        }
+      }
+    };
 
     for (size_t it=0; it<nt_loc; it++) {
       // setup Gp
       _Timer.start("PI_PRIM_TO_AUX");
-      if (lift_direct)
-        thc_solver_comm::primary_to_aux(0, 0, G_tskij(it+t_origin,nda::ellipsis{}), dGp_sRPQ, thc, MF->kp_to_ibz(), MF->kp_trev(), k_row);
-      else
-        thc_solver_comm::primary_to_aux(0, 0, G_tskij(it+t_origin,nda::ellipsis{}), *dbuf_skPQ, thc, MF->kp_to_ibz(), MF->kp_trev());
+      thc_solver_comm::primary_to_aux(0, 0, G_tskij(it+t_origin,nda::ellipsis{}), dlift_p, thc, MF->kp_to_ibz(), MF->kp_trev(), lift_row);
       _Timer.stop("PI_PRIM_TO_AUX");
-      if (!lift_direct) {
-        for (size_t ik=0; ik<nkpts; ++ik) {
-          if (kp_trev(ik)) {
-            Gp_sRPQ_loc(all,k_row[ik],all,all) = nda::conj(buf_skPQ_loc(all,kp_trev_pair(ik),all,all));
-          } else {
-            Gp_sRPQ_loc(all,k_row[ik],all,all) = buf_skPQ_loc(all,ik,all,all);
-          }
-        }
-      }
+      if (!lift_direct) unpack_trev(Gp_sRPQ_loc);
       if (nkpts!=1) {
         _Timer.start("PI_FT_R");
         for (size_t is=0; is<ns; ++is) {
@@ -157,22 +161,10 @@ namespace solvers {
 
       // setup Gn
       _Timer.start("PI_PRIM_TO_AUX");
-      if (lift_direct)
-        thc_solver_comm::primary_to_aux(0, 0, G_tskij(G_tskij.shape(0)-it-t_origin-1,nda::ellipsis{}),
-                                        dGn_sRPQ, thc, MF->kp_to_ibz(), MF->kp_trev(), k_row);
-      else
-        thc_solver_comm::primary_to_aux(0, 0, G_tskij(G_tskij.shape(0)-it-t_origin-1,nda::ellipsis{}),
-                                        *dbuf_skPQ, thc, MF->kp_to_ibz(), MF->kp_trev());
+      thc_solver_comm::primary_to_aux(0, 0, G_tskij(G_tskij.shape(0)-it-t_origin-1,nda::ellipsis{}),
+                                      dlift_n, thc, MF->kp_to_ibz(), MF->kp_trev(), lift_row);
       _Timer.stop("PI_PRIM_TO_AUX");
-      if (!lift_direct) {
-        for (size_t ik=0; ik<nkpts; ++ik) {
-          if (kp_trev(ik)) {
-            Gn_sRPQ_loc(all,k_row[ik],all,all) = nda::conj(buf_skPQ_loc(all,kp_trev_pair(ik),all,all));
-          } else {
-            Gn_sRPQ_loc(all,k_row[ik],all,all) = buf_skPQ_loc(all,ik,all,all);
-          }
-        }
-      }
+      if (!lift_direct) unpack_trev(Gn_sRPQ_loc);
       if (nkpts!=1) {
         _Timer.start("PI_FT_R");
         for (size_t is=0; is<ns; ++is) {

@@ -572,22 +572,20 @@ namespace methods {
         return;
       } else if (div_treatment.find("gygi") != std::string::npos) {
         auto MF = thc.MF();
-        auto mpi = thc.mpi();
         app_log(2, "    - madelung = {}", MF->madelung());
-        using math::shm::make_shared_array;
         auto [nts, ns, nkpts, nbnd, nbnd2] = sSigma_tskij.shape();
         auto nt_half = (nts%2==0)? nts / 2 : nts / 2 + 1;
 
-        int rank = mpi->comm.rank();
-        int size = mpi->comm.size();
-
         decltype(nda::range::all) all;
         nda::array<ComplexType, 2> buffer_ib(nbnd, nbnd);
+        nda::array<ComplexType, 2> buffer_ij(nbnd, nbnd);
 
-        auto sDelta_tskij = make_shared_array<Array_view_5D_t>(*mpi, sSigma_tskij.shape());
-        auto Delta_loc = sDelta_tskij.local();
-        sDelta_tskij.win().fence();
-        for (size_t tsk = rank; tsk < nts * ns * nkpts; tsk += size) {
+        // Sigma(t,s,k) += factor * S G S, the (t,s,k) slices split over the ranks of the node
+        int node_rank = sSigma_tskij.node_comm()->rank();
+        int node_size = sSigma_tskij.node_comm()->size();
+        auto Sigma_loc = sSigma_tskij.local();
+        sSigma_tskij.win().fence();
+        for (size_t tsk = node_rank; tsk < nts * ns * nkpts; tsk += node_size) {
           // tsk = it * ns*nkpts + is * nkpts + ik
           size_t it = tsk / (ns * nkpts);
           size_t is = (tsk / nkpts) % ns;
@@ -597,26 +595,13 @@ namespace methods {
           RealType factor = -1.0 * MF->madelung() * eps_inv_head(it_pos).real();
 
           auto G_ab = G_tskij(it, is, ik, nda::ellipsis{});
-          auto Delta_ij = Delta_loc(it, is, ik, nda::ellipsis{});
           auto Ssk = S_skij(is, ik, all, all);
           // Delta_ij = factor * S_ia * G_ab * S_bj
           math::detail::gemm_guarded(Ssk, G_ab, buffer_ib);
-          math::detail::gemm_guarded(ComplexType(factor), buffer_ib, Ssk, ComplexType(0.0), Delta_ij);
+          math::detail::gemm_guarded(ComplexType(factor), buffer_ib, Ssk, ComplexType(0.0), buffer_ij);
+          Sigma_loc(it, is, ik, nda::ellipsis{}) += buffer_ij;
         }
-        sDelta_tskij.win().fence();
-        sDelta_tskij.all_reduce();
-
-        // Sigma += Delta, the time slices split over the ranks of the node
-        {
-          int node_rank = sSigma_tskij.node_comm()->rank();
-          int node_size = sSigma_tskij.node_comm()->size();
-          auto Sigma_loc = sSigma_tskij.local();
-          auto Delta_all = sDelta_tskij.local();
-          sSigma_tskij.win().fence();
-          for (size_t it = node_rank; it < nts; it += node_size)
-            Sigma_loc(it, nda::ellipsis{}) += Delta_all(it, nda::ellipsis{});
-          sSigma_tskij.win().fence();
-        }
+        sSigma_tskij.win().fence();
         sSigma_tskij.communicator()->barrier();
       } else {
         utils::check(false, "Unsupported divergence treatment: {}", div_treatment);

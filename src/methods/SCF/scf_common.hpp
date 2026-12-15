@@ -246,8 +246,8 @@ auto distributed_tau_to_w(mpi3::communicator& comm,
     nda::array<ComplexType, 5> X_t_sub(nts, ns, nk_loc, ni_loc, nj_loc);
     X_t_sub = X_tau_shm.local()(all, all, k_rng, i_rng, j_rng);
 
-    // The leakage is checked on the (k,i,j) slab of each rank, instead of the whole node-shared array on every rank.
-    // The slabs of an exactly-zero X (static self-energy) are all skipped.
+    // Leakage of this rank's (k,i,j) slab; check_leakage takes the max over comm. Skipped when X is exactly zero
+    // on all ranks (static self-energy).
     int is_nonzero = check_leakage and nda::sum(X_t_sub) != ComplexType(0.0);   // true if this slab is nonzero
     comm.all_reduce_in_place_n(&is_nonzero, 1, mpi3::max<>{});
     if (is_nonzero) FT.check_leakage(X_t_sub, imag_axes_ft::fermion, std::addressof(comm), "self-energy");

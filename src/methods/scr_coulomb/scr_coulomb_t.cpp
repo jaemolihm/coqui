@@ -210,10 +210,10 @@ namespace solvers {
       }
     }
 
-    // One redistribution of the Coulomb matrix onto the (q, P, Q) layout of Pi replaces a Z(q) gather per q
-    // (a loop over all q pools of collectives); it needs a single w pool, so that (q, P, Q) tiles the communicator.
-    std::optional<decltype(thc.dZ(std::array<long, 3>{}))> dZ_qPQ;   // set when there is one w pool
-    if (pgrid[0] == 1) {
+    // Z(q) blocks of all local q on the (q, P, Q) layout of Pi, from one redistribute; needs one w pool so that
+    // (q, P, Q) tiles the communicator, and in-core Z (out-of-core dZ reads whole Z(q) on every rank).
+    std::optional<decltype(thc.dZ(std::array<long, 3>{}))> dZ_qPQ;   // set when there is one w pool and Z is in-core
+    if (pgrid[0] == 1 and thc.dZ_incore()) {
       dZ_qPQ.emplace(thc.dZ({pgrid[1], pgrid[2], pgrid[3]}, {block_size[1], block_size[2], block_size[3]}));
       utils::check(dZ_qPQ->local_range(0) == dPi_wqPQ.local_range(1) and dZ_qPQ->local_range(1) == P_rng and
                    dZ_qPQ->local_range(2) == Q_rng, "dyson_W_in_place: layout of Z differs from that of Pi");
