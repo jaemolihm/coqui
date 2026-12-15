@@ -373,6 +373,12 @@ namespace methods {
       _Timer.stop("EVALUATE_SIGMA_K");
     }
 
+    /**
+     * Sigma_k(P,Q) = -1/nk sum_{q in Qs(isym)} G(k-q)(P,Q) W(q)(P,Q), with G(k-q) or W(q) taken from the
+     * time-reversal partner (conj) when kp_trev/qp_trev. Accumulated tile by tile over the local (P,Q) block,
+     * so Sigma stays in cache across q (the per-q pass was bandwidth-bound). Called by the K-space Sigma
+     * evaluation for each symmetry isym.
+     */
     template<nda::MemoryArray Array_4D_t, typename communicator_t>
     void gw_t::eval_Sigma_all_k_impl(long it, const memory::darray_t<Array_4D_t, communicator_t> &dG_skPQ,
                                      const memory::darray_t<Array_4D_t, communicator_t> &dW_tqPQ,
@@ -388,7 +394,7 @@ namespace methods {
       auto qp_trev = MF->qp_trev();
       auto qminus = MF->qminus();
 
-      // Hadamard product kernels, one per (qp_trev, kp_trev) branch; factor = -1/nkpts is applied in each product
+      // x*y*f and x*conj(y)*f with f = -1/nkpts; reproduce nda::map's (x*y)*factor so the sum is bitwise identical to the untiled loop
       auto had_prod = [factor](ComplexType x, ComplexType y) { return (x * y) * factor; };
       auto had_prod_conj = [factor](ComplexType x, ComplexType y) { return (x * std::conj(y)) * factor; };
 
@@ -397,6 +403,7 @@ namespace methods {
       auto Sigma_skPQ = dSigma_skPQ.local();
 
       // Sigma_k(P,Q) += kernel[iq](G_row(P,Q), W_row(P,Q)), in the order of iq
+      // conj_W_G: conj((W*G)f); G_conjW: (G*conj W)f; W_conjG: (W*conj G)f; G_W: (G*W)f
       enum class had_branch { conj_W_G, G_conjW, W_conjG, G_W };
       struct had_term_t {
         had_branch branch;
@@ -408,7 +415,8 @@ namespace methods {
       // Elements per tile: the Sigma tile and the G and W tiles of one iq stay in L1/L2 across the iq loop
       constexpr long tile_size = 1024;
       long block_size = Np_loc * Nq_loc;
-      utils::check(G_skPQ.shape()[2] == Np_loc and G_skPQ.shape()[3] == Nq_loc and Sigma_skPQ(0,0,nda::ellipsis{}).is_contiguous() and
+      utils::check(G_skPQ.shape()[2] == Np_loc and G_skPQ.shape()[3] == Nq_loc and
+                   W_tqPQ.shape()[2] == Np_loc and W_tqPQ.shape()[3] == Nq_loc and Sigma_skPQ(0,0,nda::ellipsis{}).is_contiguous() and
                    G_skPQ(0,0,nda::ellipsis{}).is_contiguous() and W_tqPQ(0,0,nda::ellipsis{}).is_contiguous(),
                    "eval_Sigma_all_k_impl: G, W and Sigma local blocks must be contiguous and have the same shape");
 
@@ -470,49 +478,6 @@ namespace methods {
           } // iq
         } // tiles
       } // isk
-
-      /*for (size_t iq=0; iq<nqs; iq++) {
-        long qp = MF->Qs(isym,iq);   // qpoint index
-        long qs = MF->qp_to_ibz(qp); // associated qp index in the IBZ
-        auto W_q = W_tqPQ(it, qs, nda::ellipsis{});
-
-        if(qp_trev(qp)) {
-          long qs_m = qminus(qs);
-          for (size_t is=0; is<ns; is++) {
-            for (size_t ik=0; ik<nkpts_ibz; ik++) {
-              long ks = MF->ks_to_k(isym,ik);
-              long ksmqs_m = MF->qk_to_k2(qs_m, ks);  // ksmqs_m + G = ks + qs = ks - (-qs)
-              auto Sigma_k = Sigma_skPQ(is, ik, nda::ellipsis{});
-
-              if (kp_trev(ksmqs_m)) {
-                auto G_kmq = G_skPQ(is, kp_trev_pair(ksmqs_m), nda::ellipsis{});
-                Sigma_k += nda::conj(had_prod2(W_q, G_kmq));
-              } else {
-                auto G_kmq = G_skPQ(is, ksmqs_m, nda::ellipsis{});
-                Sigma_k += had_prod2_conj(G_kmq, W_q);
-              } // if ( kp_trev)
-
-            } // ik
-          } // is
-        } else {
-          for (size_t is=0; is<ns; is++) {
-            for (size_t ik=0; ik<nkpts_ibz; ik++) {
-              long ks = MF->ks_to_k(isym,ik);
-              long ksmqs = MF->qk_to_k2(qs, ks);
-              auto Sigma_k = Sigma_skPQ(is, ik, nda::ellipsis{});
-
-              if (kp_trev(ksmqs)) {
-                auto G_kmq = G_skPQ(is, kp_trev_pair(ksmqs), nda::ellipsis{});
-                Sigma_k += had_prod2_conj(W_q, G_kmq);
-              } else {
-                auto G_kmq = G_skPQ(is, ksmqs, nda::ellipsis{});
-                Sigma_k += had_prod2(G_kmq, W_q);
-              } // if ( kp_trev )
-
-            } // ik
-          } // is
-        } // if( qp_trev )
-      }*/
 
       _Timer.stop("SIGMA_HADPROD_K");
     }
