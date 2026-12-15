@@ -137,7 +137,7 @@ namespace solvers {
           auto GpR_2D = nda::reshape(Gp_sRPQ_loc(is, nda::ellipsis{}),
                                      shape_t<2>{nkpts, NP_loc * NQ_loc});
           if (paths.k_fft) {
-            _fft_k->k_to_R_mesh_ordered(GpR_2D, /*normalized=*/false);
+            _fft_k->k_to_R_mesh_ordered(GpR_2D);
           } else {
             math::detail::gemm_guarded(sf_Rk->local(), GpR_2D, X_R_PQ);
             GpR_2D = X_R_PQ;
@@ -167,7 +167,7 @@ namespace solvers {
           auto GnR_2D = nda::reshape(Gn_sRPQ_loc(is, nda::ellipsis{}),
                                      shape_t<2>{nkpts, NP_loc * NQ_loc});
           if (paths.k_fft) {
-            _fft_k->k_to_R_mesh_ordered(GnR_2D, /*normalized=*/false);
+            _fft_k->k_to_R_mesh_ordered(GnR_2D);
           } else {
             math::detail::gemm_guarded(sf_Rk->local(), GnR_2D, X_R_PQ);
             GnR_2D = X_R_PQ;

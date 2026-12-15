@@ -346,7 +346,7 @@ TEST_CASE("fft_kR_mesh_check", "[fft]")
 
 // fft_kR_t on a mesh in lexicographic order (strided path) and in reversed order (transpose path),
 // 600 columns (a full 512-column block and a 88-column tail): k_to_R, k_to_mR and R_to_k, in place and
-// out of place, k_to_R_mesh_ordered (unnormalized and normalized) and R_to_k_clobber with a prefix output,
+// out of place, k_to_R_mesh_ordered (unnormalized) and R_to_k_clobber with a prefix output,
 // each vs the direct sum over the lexicographic mesh index R.
 TEST_CASE("fft_kR_paths", "[fft]")
 {
@@ -417,9 +417,6 @@ TEST_CASE("fft_kR_paths", "[fft]")
     for (long r = 0; r < nk; ++r) mesh_in(fft.mesh_slot(r), nda::range::all) = in(r, nda::range::all);
     Arr mesh_work = mesh_in;
     fft.k_to_R_mesh_ordered(mesh_work);
-    REQUIRE(rel(mesh_work, ref_f) < tol);
-    mesh_work = mesh_in;
-    fft.k_to_R_mesh_ordered(mesh_work, /*normalized=*/false);
     REQUIRE(rel(Arr(mesh_work / double(nk)), ref_f) < tol);
 
     // R_to_k_clobber: all rows and a prefix of the rows
