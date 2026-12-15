@@ -356,7 +356,8 @@ namespace methods {
           auto DeltaPi_tq_2D = nda::reshape(DeltaPi_tqPQ_loc(it, nda::ellipsis{}),
                                               shape_t<2>{nkpts, NP_loc * NQ_loc});
           auto DeltaPi_R_2D = nda::reshape(DeltaPi_RPQ, shape_t<2>{nkpts, NP_loc * NQ_loc});
-          if (_fft_q) _fft_q->R_to_k(DeltaPi_R_2D, DeltaPi_tq_2D);
+          // DeltaPi_RPQ is rebuilt for the next tau, so the FFT may overwrite it
+          if (_fft_q) _fft_q->R_to_k_clobber(DeltaPi_R_2D, DeltaPi_tq_2D);
           else        math::detail::gemm_guarded(_sf_qR->local(), DeltaPi_R_2D, DeltaPi_tq_2D);
           _Timer.stop("PI_LR_FT_R");
         } else {

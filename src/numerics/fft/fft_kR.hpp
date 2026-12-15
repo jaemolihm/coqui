@@ -45,13 +45,16 @@ namespace fft {
  * the LR solvers (gemm(f_Rk, ·) / gemm(f_kR, ·)).
  *
  * Design note (why the existing gemm / plain batched-FFT paths are not reused):
- * the LR arrays are (nk, ncols) row-major with k as the SLOW axis. A batched
- * FFT directly on that layout (stride = ncols) is slower than the gemm
- * (cache-hostile). The measured win (2.4–4.1x over gemm at production shapes)
- * requires transposing blocks
- * of columns into a k-contiguous scratch, FFT-ing there, and scattering back —
- * plus a permutation of the k axis into lexicographic Monkhorst-Pack mesh
- * order, which no existing wrapper provides.
+ * the LR arrays are (nk, ncols) row-major with k as the SLOW axis, and the k axis
+ * is in the mesh order of the k-point list, not in lexicographic Monkhorst-Pack
+ * mesh order; no existing wrapper permutes it.
+ *  - Strided path (rows already in mesh order, i.e. identity permutation, or the
+ *    caller supplies them in mesh order): FFTW batched plan with element stride
+ *    ncols over blocks of _sblock columns, in place or out of place, with the scale
+ *    applied to the block while it is cache-resident. No transposes.
+ *  - Transpose path (any row permutation, or an output holding only a prefix of
+ *    the k rows): transpose blocks of _block columns into a k-contiguous scratch,
+ *    FFT there, scatter back with the permutation.
  *
  * Conventions (matching utils::k_to_R_coefficients / R_to_k_coefficients with
  * unit R-weights and the lexicographic R enumeration used throughout the LR
@@ -86,7 +89,9 @@ public:
     // Build _mesh_of_k and validate the grid (see validate_mesh).
     const std::string mesh_error = validate_mesh(kpts_cart, lattv, kp_grid, _mesh_of_k);
     utils::check(mesh_error.empty(), "fft_kR_t: {}", mesh_error);
-    _scratch.resize(_block, _nk);
+    _mesh_identity = true;
+    for (long k = 0; k < _nk; ++k) _mesh_identity = _mesh_identity && (_mesh_of_k[k] == k);
+    _scratch.resize(_block, _nk + _scratch_pad);
 #else
     (void)kpts_cart; (void)lattv; (void)kp_grid;
     utils::check(false, "fft_kR_t: requires an FFTW build");
@@ -116,6 +121,7 @@ public:
   ~fft_kR_t() {
 #if defined(ENABLE_FFTW)
     for (auto& [w, p] : _plans) impl::host::destroy_plan(p);
+    for (auto& [key, p] : _strided_plans) impl::host::destroy_plan(p);
 #endif
   }
 
@@ -138,6 +144,51 @@ public:
               ::nda::MemoryArrayOfRank<2> auto&& out) {
     apply(in, out, /*forward=*/false, 1.0,
           /*perm_in=*/false, /*perm_out=*/true);
+  }
+
+  /// Lexicographic mesh slot of input k-point k.
+  long mesh_slot(long k) const { return _mesh_of_k[k]; }
+
+  /**
+   * In-place k -> R on X(nk, c) whose row mesh_slot(k) holds the data of k-point k:
+   * X(R, c) = (1/nk or 1) Σ_k e^{-i k·R} X(slot(k), c). No row permutation, no transposes.
+   * @param normalized - [INPUT] true: include the 1/nk of k_to_R; false: leave it to the caller
+   */
+  void k_to_R_mesh_ordered(::nda::MemoryArrayOfRank<2> auto&& X, bool normalized = true) {
+#if defined(ENABLE_FFTW)
+    utils::check(X.shape(0) == _nk && X.indexmap().is_contiguous(),
+                 "fft_kR_t::k_to_R_mesh_ordered: X must be contiguous with nk={} rows, got {}", _nk, X.shape(0));
+    strided_fft(X.data(), X.data(), X.shape(1), /*forward=*/true, normalized ? 1.0 / double(_nk) : 1.0);
+#else
+    (void)X; (void)normalized;
+    utils::check(false, "fft_kR_t::k_to_R_mesh_ordered: built without FFTW");
+#endif
+  }
+
+  /**
+   * R_to_k that overwrites `in` with its transform and copies out.shape(0) <= nk k rows to `out`:
+   * out(k, c) = Σ_R e^{+i k·R} in(R, c). Same result as R_to_k, but the FFT runs in place on `in`
+   * (strided, no transposes), so `in` is destroyed.
+   */
+  void R_to_k_clobber(::nda::MemoryArrayOfRank<2> auto&& in,
+                      ::nda::MemoryArrayOfRank<2> auto&& out) {
+#if defined(ENABLE_FFTW)
+    const long nrow_out = out.shape(0);
+    utils::check(in.shape(0) == _nk && in.shape(1) == out.shape(1) && nrow_out <= _nk,
+                 "fft_kR_t::R_to_k_clobber: shape mismatch in=({},{}) out=({},{}) nk={}",
+                 in.shape(0), in.shape(1), out.shape(0), out.shape(1), _nk);
+    utils::check(in.indexmap().is_contiguous() && out.indexmap().is_contiguous(),
+                 "fft_kR_t::R_to_k_clobber: arrays must be contiguous");
+    const long nc = in.shape(1);
+    // 1. strided in-place FFT of `in`: row p of the result is the k-point with mesh slot p
+    strided_fft(in.data(), in.data(), nc, /*forward=*/false, 1.0);
+    // 2. out(k, :) = in(slot(k), :)
+    for (long r = 0; r < nrow_out; ++r)
+      for (long c = 0; c < nc; ++c) out(r, c) = in(_mesh_of_k[r], c);
+#else
+    (void)in; (void)out;
+    utils::check(false, "fft_kR_t::R_to_k_clobber: built without FFTW");
+#endif
   }
 
 private:
@@ -198,6 +249,15 @@ private:
     utils::check(in.indexmap().is_contiguous() && out.indexmap().is_contiguous(),
                  "fft_kR_t::apply: arrays must be contiguous");
     const long nc = in.shape(1);
+
+    // Strided path: full-height arrays whose row order already is the mesh order
+    // (in place if in and out are the same array)
+    if (nrow_out == _nk && (!perm_in || _mesh_identity) && (!perm_out || _mesh_identity)) {
+      strided_fft(in.data(), out.data(), nc, forward, scale);
+      return;
+    }
+
+    // Transpose path
     ComplexType* s = _scratch.data();  // raw buffer for the in-place FFT
 
     // Process columns in blocks of width <= _block: transpose a block into
@@ -237,24 +297,84 @@ private:
     // plan of desired width does not exist, generate one
     // scratch space for FFT, reuse _scratch for all widths
     // (FFT_MEASURE may scribble on it during planning; no live data here)
-    auto s4 = ::nda::reshape(_scratch(::nda::range(width), ::nda::range::all),
-                             std::array<long, 4>{width, _n[0], _n[1], _n[2]});
-    auto plan = create_plan_many(s4, FFT_MEASURE);
+    const int n[3] = {int(_n[0]), int(_n[1]), int(_n[2])};
+    const int ld = int(_nk + _scratch_pad);
+    ComplexType* s = _scratch.data();
+    auto plan = impl::host::create_plan_many<3>(n, int(width), s, nullptr, 1, ld,
+                                                s, nullptr, 1, ld, FFT_MEASURE);
     auto [pos, inserted] = _plans.emplace(width, plan);
     return pos->second;
   }
 #endif
 
+  /**
+   * Batched 3D FFT of the columns of a (nk, nc) row-major array whose rows are in mesh order,
+   * in place (in == out) or out of place, scaled by `scale` (1.0: no scaling pass).
+   * Columns are processed in blocks of _sblock with element stride nc, and each block is
+   * scaled right after its FFT while it is cache-resident.
+   */
+  void strided_fft(ComplexType const* in, ComplexType* out, long nc, bool forward, double scale) {
+    const bool in_place = (in == out);
+    for (long c0 = 0; c0 < nc; c0 += _sblock) {
+      const long b = std::min(_sblock, nc - c0);
+      ComplexType* in_blk = const_cast<ComplexType*>(in) + c0;
+      ComplexType* out_blk = out + c0;
+      auto& plan = strided_plan(b, nc, in_place, in_blk, out_blk);
+      if (forward) impl::host::fwdfft(plan, in_blk, out_blk);
+      else         impl::host::invfft(plan, in_blk, out_blk);
+      if (scale != 1.0)
+        for (long r = 0; r < _nk; ++r)
+          for (long j = 0; j < b; ++j) out_blk[r * nc + j] *= scale;
+    }
+  }
+
+  // Strided batched-FFT plan for `width` columns of an (nk, nc) array, cached by (width, nc,
+  // in place or not, 64-byte alignment of the input and output blocks): fftw_execute_dft
+  // requires the planned alignment. FFT_MEASURE overwrites its arrays, so it plans on
+  // calloc'ed dummies with the actual alignment; only the pages the plan touches become resident.
+  fftplan_t& strided_plan(long width, long nc, bool in_place, ComplexType const* in, ComplexType const* out) {
+    const int al_in  = int(reinterpret_cast<std::uintptr_t>(in)  % 64);
+    const int al_out = in_place ? al_in : int(reinterpret_cast<std::uintptr_t>(out) % 64);
+    auto key = std::make_tuple(width, nc, in_place, al_in, al_out);
+    auto it = _strided_plans.find(key);
+    if (it != _strided_plans.end()) return it->second;
+
+    const size_t bytes = size_t((_nk - 1) * nc + width) * sizeof(ComplexType) + 128;
+    auto aligned_dummy = [&](int al, char*& raw) {
+      raw = static_cast<char*>(std::calloc(bytes, 1));
+      utils::check(raw != nullptr, "fft_kR_t: cannot allocate the FFT planning dummy of {} bytes", bytes);
+      auto a = reinterpret_cast<std::uintptr_t>(raw);
+      return reinterpret_cast<ComplexType*>(raw + (al + 64 - a % 64) % 64);
+    };
+    char *raw_in = nullptr, *raw_out = nullptr;
+    ComplexType* dummy_in = aligned_dummy(al_in, raw_in);
+    ComplexType* dummy_out = in_place ? dummy_in : aligned_dummy(al_out, raw_out);
+    const int n[3] = {int(_n[0]), int(_n[1]), int(_n[2])};
+    auto plan = impl::host::create_plan_many<3>(n, int(width), dummy_in, nullptr, int(nc), 1,
+                                                dummy_out, nullptr, int(nc), 1, FFT_MEASURE);
+    std::free(raw_in);
+    std::free(raw_out);
+    return _strided_plans.emplace(key, plan).first->second;
+  }
+
   // Cache tile for the hand-rolled transpose+FFT+transpose.
   // Columns are processed in groups of _block. Block size 128–256 was empirically optimal.
   long _block = 128;
+  // Column block of the strided path; 64 to 1024 gave the same GS Pi FFT time (gap113, 96 ranks).
+  long _sblock = 512;
+  // Padding (in elements) of the scratch row length: a power-of-two row length (nk = 512 -> 8 KiB)
+  // maps the transposed writes to one cache set (transposes 1.6-2.6x slower in a micro-benchmark).
+  static constexpr long _scratch_pad = 4;
+  bool _mesh_identity = false;            // _mesh_of_k[k] == k for all k
   std::array<long, 3> _n = {0, 0, 0};     // MP mesh dimensions (n0, n1, n2)
   long _nk = 0;                           // total k-points = n0*n1*n2
   std::vector<long> _mesh_of_k;           // _mesh_of_k[k] = lexicographic mesh slot of input k-point k
-  ::nda::array<ComplexType, 2> _scratch;  // (_block, _nk) k-contiguous transpose buffer for the FFT
+  ::nda::array<ComplexType, 2> _scratch;  // (_block, _nk + _scratch_pad) k-contiguous transpose buffer for the FFT
 #if defined(ENABLE_FFTW)
   // FFT plans keyed by column width; see plan_for_width.
   std::map<long, fftplan_t> _plans;
+  // Strided FFT plans keyed by (width, nc, in place, input alignment, output alignment); see strided_plan.
+  std::map<std::tuple<long, long, bool, int, int>, fftplan_t> _strided_plans;
 #endif
 };
 

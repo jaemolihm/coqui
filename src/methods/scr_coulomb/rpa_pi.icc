@@ -122,11 +122,13 @@ namespace solvers {
       thc_solver_comm::primary_to_aux(0, 0, G_tskij(it+t_origin,nda::ellipsis{}), dbuf_skPQ, thc, MF->kp_to_ibz(), MF->kp_trev());
       //thc_solver_comm::setup_G_thc(it+t_origin, G_tskij, dbuf_skPQ, thc, false,  MF->kp_to_ibz(), MF->kp_trev());
       _Timer.stop("PI_PRIM_TO_AUX");
+      // Rows of Gp_sRPQ in lexicographic mesh order on the FFT path (no permutation inside the FFT)
       for (size_t ik=0; ik<nkpts; ++ik) {
+        const long row = paths.k_fft ? _fft_k->mesh_slot(ik) : long(ik);
         if (kp_trev(ik)) {
-          Gp_sRPQ_loc(all,ik,all,all) = nda::conj(buf_skPQ_loc(all,kp_trev_pair(ik),all,all));
+          Gp_sRPQ_loc(all,row,all,all) = nda::conj(buf_skPQ_loc(all,kp_trev_pair(ik),all,all));
         } else {
-          Gp_sRPQ_loc(all,ik,all,all) = buf_skPQ_loc(all,ik,all,all);
+          Gp_sRPQ_loc(all,row,all,all) = buf_skPQ_loc(all,ik,all,all);
         }
       }
       if (nkpts!=1) {
@@ -135,7 +137,7 @@ namespace solvers {
           auto GpR_2D = nda::reshape(Gp_sRPQ_loc(is, nda::ellipsis{}),
                                      shape_t<2>{nkpts, NP_loc * NQ_loc});
           if (paths.k_fft) {
-            _fft_k->k_to_R(GpR_2D, GpR_2D);
+            _fft_k->k_to_R_mesh_ordered(GpR_2D, /*normalized=*/false);
           } else {
             math::detail::gemm_guarded(sf_Rk->local(), GpR_2D, X_R_PQ);
             GpR_2D = X_R_PQ;
@@ -150,11 +152,13 @@ namespace solvers {
                                       dbuf_skPQ, thc, MF->kp_to_ibz(), MF->kp_trev());
       //thc_solver_comm::setup_G_thc(it+t_origin, G_tskij, dbuf_skPQ, thc, true, MF->kp_to_ibz(), MF->kp_trev()); // G_PQ(t)
       _Timer.stop("PI_PRIM_TO_AUX");
+      // Rows of Gn_sRPQ in lexicographic mesh order on the FFT path (no permutation inside the FFT)
       for (size_t ik=0; ik<nkpts; ++ik) {
+        const long row = paths.k_fft ? _fft_k->mesh_slot(ik) : long(ik);
         if (kp_trev(ik)) {
-          Gn_sRPQ_loc(all,ik,all,all) = nda::conj(buf_skPQ_loc(all,kp_trev_pair(ik),all,all));
+          Gn_sRPQ_loc(all,row,all,all) = nda::conj(buf_skPQ_loc(all,kp_trev_pair(ik),all,all));
         } else {
-          Gn_sRPQ_loc(all,ik,all,all) = buf_skPQ_loc(all,ik,all,all);
+          Gn_sRPQ_loc(all,row,all,all) = buf_skPQ_loc(all,ik,all,all);
         }
       }
       if (nkpts!=1) {
@@ -163,7 +167,7 @@ namespace solvers {
           auto GnR_2D = nda::reshape(Gn_sRPQ_loc(is, nda::ellipsis{}),
                                      shape_t<2>{nkpts, NP_loc * NQ_loc});
           if (paths.k_fft) {
-            _fft_k->k_to_R(GnR_2D, GnR_2D);
+            _fft_k->k_to_R_mesh_ordered(GnR_2D, /*normalized=*/false);
           } else {
             math::detail::gemm_guarded(sf_Rk->local(), GnR_2D, X_R_PQ);
             GnR_2D = X_R_PQ;
@@ -184,7 +188,8 @@ namespace solvers {
         auto Gn_RPQ_s = Gn_sRPQ_loc(s,nda::ellipsis{});
         GG_RPQ += had_prod2(Gp_RPQ_s, nda::conj(Gn_RPQ_s));
       }
-      GG_RPQ *= sp_factor;
+      // The k->R FFTs are left unnormalized: each carries a factor nk
+      GG_RPQ *= paths.k_fft ? sp_factor / (double(nkpts) * double(nkpts)) : sp_factor;
       _Timer.stop("PI_HADPROD_R");
 
       if (nkpts != 1) {
@@ -195,7 +200,8 @@ namespace solvers {
         auto GGR_2D = nda::reshape(GG_RPQ, shape_t<2>{nkpts, NP_loc*NQ_loc});
         if (paths.q_fft) {
           // Using FFT on the full q mesh, writing only the first nqpts_ibz rows (the IBZ q-points)
-          _fft_q->R_to_k(GGR_2D, Piq_2D);
+          // (GG_RPQ is not used after this point)
+          _fft_q->R_to_k_clobber(GGR_2D, Piq_2D);
         } else {
           // Using gemm onto the IBZ q-points
           math::detail::gemm_guarded(sf_qR->local(), GGR_2D, Piq_2D);
