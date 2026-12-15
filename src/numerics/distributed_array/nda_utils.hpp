@@ -939,8 +939,11 @@ void redistribute_alltoallv(Arr1_t& A, Arr2_t& B, get_value_t<Arr1_t> a = 1, get
     max_B = std::max(max_B, sb);
   }
 
-  std::vector<value_t> buffer_A(max_A);
-  std::vector<value_t> buffer_B(max_B);
+  // Staging buffers as nda arrays: the nda allocator takes complex arrays from calloc, whose fresh pages come zeroed
+  // from the kernel, so no write pass over the buffers precedes the exchange (every element is written by the pack
+  // or the all_to_all_v before it is read)
+  ::nda::array<value_t, 1> buffer_A(max_A);
+  ::nda::array<value_t, 1> buffer_B(max_B);
   std::vector<int> A_cnt(mpi_size, 0), A_disp(mpi_size, 0);
   std::vector<int> B_cnt(mpi_size, 0), B_disp(mpi_size, 0);
 

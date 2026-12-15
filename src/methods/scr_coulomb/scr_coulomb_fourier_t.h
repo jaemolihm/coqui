@@ -71,7 +71,11 @@ namespace solvers {
      * a full aux grid — the whole (τ/ω, q, P, Q) array in the ft_buffer_dist
      * layout, so ~1/nproc of it per rank — because the local IAFT kernel consumes
      * the entire τ/ω axis at once. A buffer is skipped when the caller's
-     * distribution already matches ft_buffer_dist.
+     * distribution already matches ft_buffer_dist. When the τ-side array (input
+     * of tau_to_w, output of w_to_tau) has its τ axis undivided (grid[0] == 1)
+     * and the ω-side array is not on ft_buffer_dist (the ground-state IBZ W layout
+     * with ω pools), the local FT runs on the τ-side array's own distribution
+     * instead: one redistribute per transform instead of two.
      *
      * check_leakage runs the IAFT leakage diagnostic on the τ-side array. It is a
      * caller-supplied flag rather than something decided here, matching
