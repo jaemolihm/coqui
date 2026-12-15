@@ -99,8 +99,17 @@ namespace solvers {
         t_intra_comm, {1, 1, np_P, np_Q}, {ns, nkpts, Np, Np});
     auto dGn_sRPQ = make_distributed_array<local_Array_4D_t>(
         t_intra_comm, {1, 1, np_P, np_Q}, {ns, nkpts, Np, Np});
-    auto dbuf_skPQ  = make_distributed_array<local_Array_4D_t>(
-        t_intra_comm, {1, 1, np_P, np_Q}, {ns, nkpts_no_trev, Np, Np});
+    // Row of k-point ik in dGp_sRPQ / dGn_sRPQ: its lexicographic mesh slot on the k FFT path (no permutation
+    // inside the FFT), ik on the gemm path.
+    std::vector<long> k_row(nkpts);
+    for (long ik = 0; ik < long(nkpts); ++ik) k_row[ik] = paths.k_fft ? _fft_k->mesh_slot(ik) : ik;
+    // The lift is staged in dbuf_skPQ only if some k are time-reversal images of others (kp_trev);
+    // otherwise it writes G(k) directly into row k_row[k] of dGp_sRPQ / dGn_sRPQ.
+    const bool lift_direct = (nkpts_no_trev == long(nkpts));   // no k-point is a time-reversal image
+    std::optional<std::decay_t<decltype(dGp_sRPQ)>> dbuf_skPQ;
+    if (!lift_direct)
+      dbuf_skPQ.emplace(make_distributed_array<local_Array_4D_t>(
+          t_intra_comm, {1, 1, np_P, np_Q}, {ns, nkpts_no_trev, Np, Np}));
     // gemm k-leg staging only: nda zero-fills on construction, so allocating this
     // on the FFT path would fault in pages that are never read.
     nda::matrix<ComplexType> X_R_PQ;
@@ -112,23 +121,23 @@ namespace solvers {
     auto Pi_tqPQ_loc  = dPi_tqPQ.local();
     auto Gp_sRPQ_loc  = dGp_sRPQ.local();
     auto Gn_sRPQ_loc  = dGn_sRPQ.local();
-    auto buf_skPQ_loc = dbuf_skPQ.local();
-
-    auto had_prod2 = nda::map([](ComplexType x, ComplexType y) { return (x * y); });
+    auto buf_skPQ_loc = lift_direct ? dGp_sRPQ.local() : dbuf_skPQ->local();   // read only if !lift_direct
 
     for (size_t it=0; it<nt_loc; it++) {
       // setup Gp
       _Timer.start("PI_PRIM_TO_AUX");
-      thc_solver_comm::primary_to_aux(0, 0, G_tskij(it+t_origin,nda::ellipsis{}), dbuf_skPQ, thc, MF->kp_to_ibz(), MF->kp_trev());
-      //thc_solver_comm::setup_G_thc(it+t_origin, G_tskij, dbuf_skPQ, thc, false,  MF->kp_to_ibz(), MF->kp_trev());
+      if (lift_direct)
+        thc_solver_comm::primary_to_aux(0, 0, G_tskij(it+t_origin,nda::ellipsis{}), dGp_sRPQ, thc, MF->kp_to_ibz(), MF->kp_trev(), k_row);
+      else
+        thc_solver_comm::primary_to_aux(0, 0, G_tskij(it+t_origin,nda::ellipsis{}), *dbuf_skPQ, thc, MF->kp_to_ibz(), MF->kp_trev());
       _Timer.stop("PI_PRIM_TO_AUX");
-      // Rows of Gp_sRPQ in lexicographic mesh order on the FFT path (no permutation inside the FFT)
-      for (size_t ik=0; ik<nkpts; ++ik) {
-        const long row = paths.k_fft ? _fft_k->mesh_slot(ik) : long(ik);
-        if (kp_trev(ik)) {
-          Gp_sRPQ_loc(all,row,all,all) = nda::conj(buf_skPQ_loc(all,kp_trev_pair(ik),all,all));
-        } else {
-          Gp_sRPQ_loc(all,row,all,all) = buf_skPQ_loc(all,ik,all,all);
+      if (!lift_direct) {
+        for (size_t ik=0; ik<nkpts; ++ik) {
+          if (kp_trev(ik)) {
+            Gp_sRPQ_loc(all,k_row[ik],all,all) = nda::conj(buf_skPQ_loc(all,kp_trev_pair(ik),all,all));
+          } else {
+            Gp_sRPQ_loc(all,k_row[ik],all,all) = buf_skPQ_loc(all,ik,all,all);
+          }
         }
       }
       if (nkpts!=1) {
@@ -148,17 +157,20 @@ namespace solvers {
 
       // setup Gn
       _Timer.start("PI_PRIM_TO_AUX");
-      thc_solver_comm::primary_to_aux(0, 0, G_tskij(G_tskij.shape(0)-it-t_origin-1,nda::ellipsis{}),
-                                      dbuf_skPQ, thc, MF->kp_to_ibz(), MF->kp_trev());
-      //thc_solver_comm::setup_G_thc(it+t_origin, G_tskij, dbuf_skPQ, thc, true, MF->kp_to_ibz(), MF->kp_trev()); // G_PQ(t)
+      if (lift_direct)
+        thc_solver_comm::primary_to_aux(0, 0, G_tskij(G_tskij.shape(0)-it-t_origin-1,nda::ellipsis{}),
+                                        dGn_sRPQ, thc, MF->kp_to_ibz(), MF->kp_trev(), k_row);
+      else
+        thc_solver_comm::primary_to_aux(0, 0, G_tskij(G_tskij.shape(0)-it-t_origin-1,nda::ellipsis{}),
+                                        *dbuf_skPQ, thc, MF->kp_to_ibz(), MF->kp_trev());
       _Timer.stop("PI_PRIM_TO_AUX");
-      // Rows of Gn_sRPQ in lexicographic mesh order on the FFT path (no permutation inside the FFT)
-      for (size_t ik=0; ik<nkpts; ++ik) {
-        const long row = paths.k_fft ? _fft_k->mesh_slot(ik) : long(ik);
-        if (kp_trev(ik)) {
-          Gn_sRPQ_loc(all,row,all,all) = nda::conj(buf_skPQ_loc(all,kp_trev_pair(ik),all,all));
-        } else {
-          Gn_sRPQ_loc(all,row,all,all) = buf_skPQ_loc(all,ik,all,all);
+      if (!lift_direct) {
+        for (size_t ik=0; ik<nkpts; ++ik) {
+          if (kp_trev(ik)) {
+            Gn_sRPQ_loc(all,k_row[ik],all,all) = nda::conj(buf_skPQ_loc(all,kp_trev_pair(ik),all,all));
+          } else {
+            Gn_sRPQ_loc(all,k_row[ik],all,all) = buf_skPQ_loc(all,ik,all,all);
+          }
         }
       }
       if (nkpts!=1) {
@@ -176,20 +188,24 @@ namespace solvers {
         _Timer.stop("PI_FT_R");
       }
 
-      // Hadamard product
+      // Hadamard product: GG_R(k) = scale * sum_s Gp_R(s,k) conj(Gn_R(s,k)), written over Gp_R(s=0), with
+      // scale = sp_factor on the gemm path and sp_factor / nk^2 on the FFT path (the k->R FFTs are left
+      // unnormalized: each carries a factor nk)
       _Timer.start("PI_HADPROD_R");
       auto GG_RPQ = Gp_sRPQ_loc(0, nda::ellipsis{});
-      auto Gn_RPQ = Gn_sRPQ_loc(0, nda::ellipsis{});
-      auto Gp_RPQ = Gp_sRPQ_loc(0, nda::ellipsis{});
-      // MAM: reusing memory
-      GG_RPQ = had_prod2(Gp_RPQ, nda::conj(Gn_RPQ));
-      for (long s = 1; s < ns; ++s) {
-        auto Gp_RPQ_s = Gp_sRPQ_loc(s,nda::ellipsis{});
-        auto Gn_RPQ_s = Gn_sRPQ_loc(s,nda::ellipsis{});
-        GG_RPQ += had_prod2(Gp_RPQ_s, nda::conj(Gn_RPQ_s));
+      {
+        const double scale = paths.k_fft ? sp_factor / (double(nkpts) * double(nkpts)) : sp_factor;
+        const long nR_PQ = nkpts * NP_loc * NQ_loc;
+        const long s_stride = nR_PQ;   // Gp_sRPQ_loc, Gn_sRPQ_loc are contiguous in (s, k, P, Q)
+        ComplexType* gg = Gp_sRPQ_loc.data();
+        const ComplexType* gn = Gn_sRPQ_loc.data();
+        for (long i = 0; i < nR_PQ; ++i) {
+          ComplexType acc = gg[i] * std::conj(gn[i]);
+          for (long s = 1; s < long(ns); ++s)
+            acc += gg[s * s_stride + i] * std::conj(gn[s * s_stride + i]);
+          gg[i] = acc * scale;
+        }
       }
-      // The k->R FFTs are left unnormalized: each carries a factor nk
-      GG_RPQ *= paths.k_fft ? sp_factor / (double(nkpts) * double(nkpts)) : sp_factor;
       _Timer.stop("PI_HADPROD_R");
 
       if (nkpts != 1) {

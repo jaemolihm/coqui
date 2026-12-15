@@ -233,9 +233,6 @@ auto distributed_tau_to_w(mpi3::communicator& comm,
   auto [nts, ns, nkpts, nbnd, _] = X_tau_shm.shape();
   auto nw = FT.nw_f();
 
-  if (check_leakage and nda::sum(X_tau_shm.local()) != ComplexType(0.0))
-    FT.check_leakage(X_tau_shm, imag_axes_ft::fermion, "self-energy");
-
   auto t_pgrid = dyson_tau_proc_grid(comm.size(), nkpts);
 
   auto dX_wskij = make_distributed_array<Array_5D_t>(comm, t_pgrid,
@@ -248,6 +245,12 @@ auto distributed_tau_to_w(mpi3::communicator& comm,
   {
     nda::array<ComplexType, 5> X_t_sub(nts, ns, nk_loc, ni_loc, nj_loc);
     X_t_sub = X_tau_shm.local()(all, all, k_rng, i_rng, j_rng);
+
+    // The leakage is checked on the (k,i,j) slab of each rank, instead of the whole node-shared array on every rank.
+    // The slabs of an exactly-zero X (static self-energy) are all skipped.
+    int is_nonzero = check_leakage and nda::sum(X_t_sub) != ComplexType(0.0);   // true if this slab is nonzero
+    comm.all_reduce_in_place_n(&is_nonzero, 1, mpi3::max<>{});
+    if (is_nonzero) FT.check_leakage(X_t_sub, imag_axes_ft::fermion, std::addressof(comm), "self-energy");
 
     auto X_w_loc = dX_wskij.local();
     FT.tau_to_w(X_t_sub, X_w_loc, imag_axes_ft::fermion);

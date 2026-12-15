@@ -210,13 +210,27 @@ namespace solvers {
       }
     }
 
+    // One redistribution of the Coulomb matrix onto the (q, P, Q) layout of Pi replaces a Z(q) gather per q
+    // (a loop over all q pools of collectives); it needs a single w pool, so that (q, P, Q) tiles the communicator.
+    std::optional<decltype(thc.dZ(std::array<long, 3>{}))> dZ_qPQ;   // set when there is one w pool
+    if (pgrid[0] == 1) {
+      dZ_qPQ.emplace(thc.dZ({pgrid[1], pgrid[2], pgrid[3]}, {block_size[1], block_size[2], block_size[3]}));
+      utils::check(dZ_qPQ->local_range(0) == dPi_wqPQ.local_range(1) and dZ_qPQ->local_range(1) == P_rng and
+                   dZ_qPQ->local_range(2) == Q_rng, "dyson_W_in_place: layout of Z differs from that of Pi");
+    }
+
     auto Pi_wqPQ = dPi_wqPQ.local();
     auto Pi_PQ = dPi_PQ.local();
     auto Z_PQ = dZ_PQ.local();
     auto A_PQ = dA_PQ.local();
     for (size_t iq_loc = 0; iq_loc < nq_loc; ++iq_loc) {
       long iq = q_origin + iq_loc;
-      Z_PQ = thc.Z(iq, P_rng, Q_rng, qpool_id, pgrid[1], q_intra_comm);
+      if (dZ_qPQ) {
+        // Z(q) block of this rank, already on the (q, P, Q) layout of Pi
+        Z_PQ = dZ_qPQ->local()(iq_loc, nda::ellipsis{});
+      } else {
+        Z_PQ = thc.Z(iq, P_rng, Q_rng, qpool_id, pgrid[1], q_intra_comm);
+      }
 
       // W(w) = [I - Z*Pi(w)]^{-1} Z - Z = Z [I - Pi(w)*Z]^{-1} - Z, evaluated with one LU solve
       for (size_t n = 0; n < nw_loc; ++n) {
@@ -241,8 +255,9 @@ namespace solvers {
       }
     }
     // prevent dead block in thc.Z() in case nq_loc is not the same for all processors
-    for (long iq_loc = nq_loc; iq_loc < nq_loc_max; ++iq_loc)
-      Z_PQ = thc.Z(0, P_rng, Q_rng, qpool_id, pgrid[1], q_intra_comm);
+    if (!dZ_qPQ)
+      for (long iq_loc = nq_loc; iq_loc < nq_loc_max; ++iq_loc)
+        Z_PQ = thc.Z(0, P_rng, Q_rng, qpool_id, pgrid[1], q_intra_comm);
 
     _Timer.stop("EVALUATE_W");
 

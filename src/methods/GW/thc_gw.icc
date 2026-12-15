@@ -606,8 +606,17 @@ namespace methods {
         sDelta_tskij.win().fence();
         sDelta_tskij.all_reduce();
 
-        if (sSigma_tskij.node_comm()->root())
-          sSigma_tskij.local() += sDelta_tskij.local();
+        // Sigma += Delta, the time slices split over the ranks of the node
+        {
+          int node_rank = sSigma_tskij.node_comm()->rank();
+          int node_size = sSigma_tskij.node_comm()->size();
+          auto Sigma_loc = sSigma_tskij.local();
+          auto Delta_all = sDelta_tskij.local();
+          sSigma_tskij.win().fence();
+          for (size_t it = node_rank; it < nts; it += node_size)
+            Sigma_loc(it, nda::ellipsis{}) += Delta_all(it, nda::ellipsis{});
+          sSigma_tskij.win().fence();
+        }
         sSigma_tskij.communicator()->barrier();
       } else {
         utils::check(false, "Unsupported divergence treatment: {}", div_treatment);
