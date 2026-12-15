@@ -88,10 +88,10 @@ namespace methods {
                      "EVALUATE_PI_K", "PI_ALLOC_K", "PI_HADPROD_K",
                      "EVALUATE_PI_R", "PI_ALLOC_R", "PI_FT_R", "PI_HADPROD_R",
                      "EVALUATE_W",
-                     "EVALUATE_SIGMA_K", "SIGMA_ALLOC_K", "SIGMA_HADPROD_K", "SIGMA_MULTIPLY_DMAT_K",
+                     "EVALUATE_SIGMA_K", "SIGMA_ALLOC_K", "SIGMA_HADPROD_K",
                      "EVALUATE_SIGMA_R", "SIGMA_ALLOC_R", "SIGMA_TRANSPOSE_R", "SIGMA_FT_R", "SIGMA_HADPROD_R",
                      "IMAG_FT_TtoW", "IMAG_FT_WtoT", "FT_REDISTRIBUTE",
-                     "SIGMA_ZERO_K", "SIGMA_REDIST_K", "SIGMA_A2P_K", "SIGMA_DUMMY_K", "SIGMA_FINAL_REDUCE",
+                     "SIGMA_A2P_K", "SIGMA_TREDUCE_K", "SIGMA_FINAL_REDUCE",
                      "SIGMA_DIV"} ) {
         _Timer.add(v);
       }

@@ -275,10 +275,6 @@ namespace methods {
       auto [t_origin, q_origin, P_origin, Q_origin] = dW_tqPQ.origin();
       auto [tpools, qpools, np_P, np_Q] = dW_tqPQ.grid();
       auto bsize = dW_tqPQ.block_size();   // (t, q, P, Q)
-      long nt_loc_max = nt_loc;
-      dW_tqPQ.communicator()->broadcast_n(&nt_loc_max, 1, 0);
-      long tpool_id = (nt_loc==nt_loc_max)? t_origin/nt_loc : (t_origin-nt_half%tpools)/nt_loc;
-
       utils::check(nq_loc == nqpts_ibz, "gw_t::eval_Sigma_all_kspace: nq_loc = {} != nqpts_ibz", nq_loc);
       utils::check(G_tskij.shape(2) == nkpts_ibz,
                    "gw_t::eval_Sigma_all_kspace: G_tskij.shape(2) != nkpts_ibz");
@@ -293,29 +289,30 @@ namespace methods {
       auto dSigma_skPQ = make_distributed_array<local_Array_4D_t>(
           t_intra_comm, {1, qpools, np_P, np_Q}, {ns, nkpts_ibz, NP, NQ},
           {1, bsize[1], bsize[2], bsize[3]});
-      // different types of distribution for sigma to improve performance of aux_to_primary()
-      long qpools_2 = utils::find_proc_grid_max_npools(t_intra_comm.size(), nkpts_ibz, 0.2);
-      int np_P_2 = utils::find_proc_grid_min_diff(t_intra_comm.size()/qpools_2, 1, 1);
-      int np_Q_2 = (t_intra_comm.size()/qpools_2) / np_P_2;
-      auto dSigma_skPQ_2 = make_distributed_array<local_Array_4D_t>(
-          t_intra_comm, {1, qpools_2, np_P_2, np_Q_2}, {ns, nkpts_ibz, NP, NQ});
       app_log(2, "  Self-energy from THC to primary basis:");
-      app_log(2, "    - processor grid for Sigma: (t, q, P, Q) = ({}, {}, {}, {})\n", tpools, qpools_2, np_P_2, np_Q_2);
+      app_log(2, "    - processor grid for Sigma: (t, q, P, Q) = ({}, {}, {}, {})\n", tpools, qpools, np_P, np_Q);
 
       auto dG_skPQ = make_distributed_array<local_Array_4D_t>(
           t_intra_comm, {1, qpools, np_P, np_Q}, {ns, nkpts_no_trev, NP, NQ},
           {1, bsize[1], bsize[2], bsize[3]});
-      // CNY: the t dimension is tpools not nt_half! Since each t_intra_comm processes one t-point
-      //      at a time, we only need tpools along t-axis.
-      auto sSigma_tskab = make_shared_array<nda::array_view<ComplexType, 5>>(
-          *sSigma_tskij.communicator(), *sSigma_tskij.internode_comm(), *sSigma_tskij.node_comm(),
-          std::array<long,5>{tpools,ns,nkpts_ibz,nbnd,nbnd} );
+      // Ranks of t_intra_comm on one node: their partial Sigma_ij are summed onto the node root, which adds
+      // them into the node-shared sSigma_tskij. The final all_reduce of sSigma_tskij sums over nodes.
+      auto t_node_comm = t_intra_comm.split_shared();
+      // rank-local partial Sigma_ij(s,k) from the (P,Q) block of this rank, summed over isym
+      nda::array<ComplexType,4> Sigma_skab_partial(ns, nkpts_ibz, nbnd, nbnd);
+      nda::array<ComplexType,2> Ask_aQ(nbnd, NQ_loc);
+      nda::array<ComplexType,2> Oab_buffer(nbnd, nbnd);
       nda::array<ComplexType,2> Tm(nbnd,nbnd);
       _Timer.stop("SIGMA_ALLOC_K");
 
       sSigma_tskij.win().fence();
+      auto Sigma_skPQ_loc = dSigma_skPQ.local();
+      nda::range P_rng(P_origin, P_origin + NP_loc);
+      nda::range Q_rng(Q_origin, Q_origin + NQ_loc);
       for (size_t it=0; it<nt_loc; it++) {
         long it_global = (minus_t)? nt-(it+t_origin)-1 : it+t_origin;
+        if (minus_t and it_global == nt_half-1) continue; // to avoid double counting at it_global == nt_half-1
+                                                          // when nt is an odd number
 
         _Timer.start("SIGMA_PRIM_TO_AUX");
         thc_solver_comm::primary_to_aux(
@@ -323,63 +320,56 @@ namespace methods {
             dG_skPQ, thc, MF->kp_to_ibz(), MF->kp_trev());
         _Timer.stop("SIGMA_PRIM_TO_AUX");
 
+        Sigma_skab_partial() = 0.0;
         for( auto isym : nda::range(MF->qsymms().size()) ) {
           // evaluate dSigma_skPQ. mpi over (P, Q)
           eval_Sigma_all_k_impl(it, dG_skPQ, dW_tqPQ, dSigma_skPQ, thc, isym);
 
-          _Timer.start("SIGMA_AUX_TO_PRIM");
-          _Timer.start("SIGMA_ZERO_K");
-          sSigma_tskab.set_zero();
-          _Timer.stop("SIGMA_ZERO_K");
-          // redistribute Sigma to improve locality of (P,Q) indices
-          _Timer.start("SIGMA_REDIST_K");
-          math::nda::redistribute(dSigma_skPQ, dSigma_skPQ_2);
-          _Timer.stop("SIGMA_REDIST_K");
+          // Local projection onto the primary basis, rotated to the IBZ k-point:
+          //   Sigma_ab(k) += sum_{PQ in local block} conj(X(P,a;ks)) Sigma_PQ(ks) X(Q,b;ks)
+          //   Sigma_ij(k) += sum_ab conj(D_isym,k(a,i)) Sigma_ab(k) D_isym,k(b,j)
           _Timer.start("SIGMA_A2P_K");
-          thc_solver_comm::aux_to_primary(0,0,tpool_id, ComplexType(1.0),dSigma_skPQ_2, sSigma_tskab, thc, MF->ks_to_k(isym));
-          _Timer.stop("SIGMA_A2P_K");
-          _Timer.stop("SIGMA_AUX_TO_PRIM");
-
-          _Timer.start("SIGMA_MULTIPLY_DMAT_K");
-          if (!minus_t or it_global != nt_half-1) { // to avoid double counting at it_global == nt_half-1
-            using math::sparse::T;                                    // when nt is an odd number
+          if (NP_loc > 0 and NQ_loc > 0) {
+            using math::sparse::T;
             using math::sparse::H;
             using math::sparse::csrmm;
-            for (long isk=t_intra_comm.rank(); isk<ns*nkpts_ibz; isk+=t_intra_comm.size()) {
-              long is = isk / nkpts_ibz;
-              long ik = isk % nkpts_ibz;
-              if (isym==0) {
-                // identity operation, no need to rotate
-                sSigma_tskij.local()(it_global,is,ik,all,all) += sSigma_tskab.local()(tpool_id,is,ik,all,all);
-              } else {
-                auto [cjg,D] = MF->symmetry_rotation(isym,ik);
-                utils::check(not cjg, "Oh oh.");
-                // Sigma_tskij = sum_ab conj(d[isym,k](a,i)) * Sigma_tskab * d[isym,k](b,j)
-                csrmm(ComplexType(1.0),H(*D),sSigma_tskab.local()(tpool_id,is,ik,all,all),
-                      ComplexType(0.0),Tm);
-                csrmm(ComplexType(1.0),T(*D),nda::transpose(Tm),
-                      ComplexType(1.0),nda::transpose(sSigma_tskij.local()(it_global,is,ik,all,all)));
+            auto ks_to_k = MF->ks_to_k(isym);
+            for (long is=0; is<ns; ++is) {
+              for (long ik=0; ik<nkpts_ibz; ++ik) {
+                auto X_Pa = thc.X(is, 0, ks_to_k(ik));
+                // 1. Oab_buffer = X(P_rng,:)^H * Sigma_PQ * X(Q_rng,:)
+                math::detail::gemm_guarded(nda::dagger(X_Pa(P_rng, all)), Sigma_skPQ_loc(is, ik, all, all), Ask_aQ);
+                math::detail::gemm_guarded(Ask_aQ, X_Pa(Q_rng, all), Oab_buffer);
+                // 2. rotate and accumulate
+                if (isym==0) {
+                  // identity operation, no need to rotate
+                  Sigma_skab_partial(is,ik,all,all) += Oab_buffer;
+                } else {
+                  auto [cjg,D] = MF->symmetry_rotation(isym,ik);
+                  utils::check(not cjg, "Oh oh.");
+                  // Sigma_ij += sum_ab conj(d[isym,k](a,i)) * Sigma_ab * d[isym,k](b,j)
+                  csrmm(ComplexType(1.0),H(*D),Oab_buffer,ComplexType(0.0),Tm);
+                  csrmm(ComplexType(1.0),T(*D),nda::transpose(Tm),
+                        ComplexType(1.0),nda::transpose(Sigma_skab_partial(is,ik,all,all)));
+                }
               }
             }
           }
-          _Timer.stop("SIGMA_MULTIPLY_DMAT_K");
-          sSigma_tskij.node_comm()->barrier();
+          _Timer.stop("SIGMA_A2P_K");
         } // isym
+
+        // Sum the partial Sigma_ij of this node's ranks of the t pool onto the node root, which adds it
+        // to the node-shared sSigma_tskij. t_node_comm is inside the t pool, so ranks of different pools
+        // (possibly with different nt_loc) never meet in a collective.
+        _Timer.start("SIGMA_TREDUCE_K");
+        for (size_t shift=0; shift<Sigma_skab_partial.size(); shift+=size_t(1e9)) {
+          size_t count = std::min(size_t(1e9), Sigma_skab_partial.size()-shift);
+          t_node_comm.reduce_in_place_n(Sigma_skab_partial.data()+shift, count, std::plus<>{}, 0);
+        }
+        if (t_node_comm.root())
+          sSigma_tskij.local()(it_global,all,all,all,all) += Sigma_skab_partial;
+        _Timer.stop("SIGMA_TREDUCE_K");
       } // it
-      // dummy loops to avoid dead blocks in case nt_loc are not consistent in different processors
-      _Timer.start("SIGMA_DUMMY_K");
-      if (nt_loc < nt_loc_max) {
-        auto Sigma_skPQ_loc = dSigma_skPQ.local();
-        Sigma_skPQ_loc() = 0.0;
-        for (size_t it=nt_loc; it<nt_loc_max; ++it) {
-          for (auto isym: nda::range(MF->qsymms().size())) {
-            sSigma_tskab.set_zero();
-            thc_solver_comm::aux_to_primary(0,0,tpool_id, ComplexType(1.0),dSigma_skPQ, sSigma_tskab, thc, MF->ks_to_k(isym));
-            sSigma_tskij.node_comm()->barrier();
-          } // isym
-        } // it
-      } // ( nt_loc < nt_loc_max )
-      _Timer.stop("SIGMA_DUMMY_K");
       sSigma_tskij.win().fence();
       _Timer.stop("EVALUATE_SIGMA_K");
     }
