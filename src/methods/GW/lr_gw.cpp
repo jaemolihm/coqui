@@ -26,6 +26,7 @@
 #include "nda/nda.hpp"
 #include "nda/blas.hpp"
 #include "numerics/gemm_guard.hpp"
+#include "numerics/hadamard_sum.hpp"
 #include "numerics/shared_array/nda.hpp"
 #include "numerics/distributed_array/nda.hpp"
 #include "numerics/nda_functions.hpp"
@@ -438,9 +439,6 @@ namespace methods {
       auto& opt_sf_qR = _sf_qR;
       _Timer.stop("SIGMA_ALLOC");
 
-      // Hadamard product lambda
-      auto neg_prod = nda::map([](ComplexType x, ComplexType y) { return -1.0 * (x * y); });
-
       // === Step 2: Per-tau loop with inner minus_t loop ===
       for (long it_local = 0; it_local < nt_loc; ++it_local) {
         long it_w = t_origin + it_local;  // global W tau index (first half: 0..nt_half-1)
@@ -448,24 +446,26 @@ namespace methods {
         // --- W slices once per tau (reused for both minus_t passes) ---
         // Term 1's W (dW_tRPQ, (t,R,P,Q)) is a contiguous leading-index slice,
         // taken as a view inside the pass loop. Term 2's ΔW (dDeltaW_tqPQ,
-        // (t,q,P,Q)) is copied out of its equally contiguous τ-slice because the
-        // q→R FT below overwrites it.
+        // (t,q,P,Q)) is transformed q→R out of place into W2_tau_RPQ (or copied
+        // there for a single k).
         if (do_term2) {
-          _Timer.start("SIGMA_W_COPY");
-          W2_tau_RPQ() = dDeltaW_tqPQ->local()(it_local, nda::ellipsis{});
-          _Timer.stop("SIGMA_W_COPY");
-
-          if (nkpts != 1) {
+          auto W2_in_2D = nda::reshape(dDeltaW_tqPQ->local()(it_local, nda::ellipsis{}),
+                                       shape_t<2>{nkpts, NP_loc * NQ_loc});
+          auto W2_2D = nda::reshape(W2_tau_RPQ, shape_t<2>{nkpts, NP_loc * NQ_loc});
+          if (nkpts == 1) {
+            // Single k: R = q, copy
+            _Timer.start("SIGMA_W_COPY");
+            W2_2D = W2_in_2D;
+            _Timer.stop("SIGMA_W_COPY");
+          } else if (_fft_q) {
+            // Using FFT (out of place: ΔW(q) is not overwritten, so no copy)
             _Timer.start("SIGMA_FT_R");
-            auto W2_2D = nda::reshape(W2_tau_RPQ, shape_t<2>{nkpts, NP_loc * NQ_loc});
-            if (_fft_q) {
-              // Blocked FFT is safe in-place (block-sequential), no copy-back.
-              _fft_q->k_to_R(W2_2D, W2_2D);
-            } else {
-              auto f_qR = opt_sf_qR->local();
-              math::detail::gemm_guarded(f_qR, W2_2D, ft_buffer);
-              W2_2D = ft_buffer;
-            }
+            _fft_q->k_to_R(W2_in_2D, W2_2D);
+            _Timer.stop("SIGMA_FT_R");
+          } else {
+            // Using the gemm path with explicit FT coefficients
+            _Timer.start("SIGMA_FT_R");
+            math::detail::gemm_guarded(opt_sf_qR->local(), W2_in_2D, W2_2D);
             _Timer.stop("SIGMA_FT_R");
           }
         }
@@ -479,11 +479,6 @@ namespace methods {
 
           long it_g = minus_t ? (nt - 1 - it_w) : it_w;
           long it_out = minus_t ? (nt - 1 - it_w) : it_w;
-
-          // --- Accumulate Sigma in R-space from active terms ---
-          // The first active term assigns, the rest accumulate, so the buffer
-          // needs no separate zeroing pass.
-          bool first_term = true;
 
           // Term 1: ΔG ⊙ W_c
           if (do_term1) {
@@ -515,37 +510,26 @@ namespace methods {
               _Timer.stop("SIGMA_FT_R");
             }
 
-            _Timer.start("SIGMA_HADPROD_R");
-            auto W1_tau_RPQ = dW_tRPQ->local()(it_local, nda::ellipsis{});
-            for (long s = 0; s < ns; ++s) {
-              auto G_RPQ = dG_skPQ.local()(s, nda::ellipsis{});
-              auto Sigma_RPQ = dSigma_sRPQ.local()(s, nda::ellipsis{});
-              if (first_term)
-                Sigma_RPQ = neg_prod(G_RPQ, W1_tau_RPQ);
-              else
-                Sigma_RPQ += neg_prod(G_RPQ, W1_tau_RPQ);
-            }
-            first_term = false;
-            _Timer.stop("SIGMA_HADPROD_R");
           }
 
-          // Term 2: G ⊙ ΔW. The unperturbed G^R is read from the precomputed
-          // cache (τ for the forward pass, β−τ for the backward pass), so the
-          // per-τ Primary→Aux + k→R FT are skipped.
-          if (do_term2) {
-            auto& cache = minus_t ? *dG_mtau_tsRPQ : *dG_tsRPQ;
-            _Timer.start("SIGMA_HADPROD_R");
-            for (long s = 0; s < ns; ++s) {
-              auto G_RPQ = cache.local()(it_local, s, nda::ellipsis{});
-              auto Sigma_RPQ = dSigma_sRPQ.local()(s, nda::ellipsis{});
-              if (first_term)
-                Sigma_RPQ = neg_prod(G_RPQ, W2_tau_RPQ);
-              else
-                Sigma_RPQ += neg_prod(G_RPQ, W2_tau_RPQ);
+          // ΔΣ^R(s) = -ΔG^R(s) ⊙ W_c^R - G^R(s) ⊙ ΔW^R, both terms in one tiled pass.
+          // Term 2 reads the unperturbed G^R from the precomputed cache (τ for the forward pass,
+          // β−τ for the backward pass), so the per-τ Primary→Aux + k→R FT are skipped.
+          _Timer.start("SIGMA_HADPROD_R");
+          for (long s = 0; s < ns; ++s) {
+            std::array<math::had_sum_term_t, 2> terms;
+            long nterms = 0;
+            if (do_term1)
+              terms[nterms++] = {_dG_skPQ->local()(s, nda::ellipsis{}).data(),
+                                 dW_tRPQ->local()(it_local, nda::ellipsis{}).data()};
+            if (do_term2) {
+              auto& cache = minus_t ? *dG_mtau_tsRPQ : *dG_tsRPQ;
+              terms[nterms++] = {cache.local()(it_local, s, nda::ellipsis{}).data(), W2_tau_RPQ.data()};
             }
-            first_term = false;
-            _Timer.stop("SIGMA_HADPROD_R");
+            auto Sigma_RPQ = dSigma_sRPQ.local()(s, nda::ellipsis{});
+            math::had_sum(Sigma_RPQ.data(), terms.data(), nterms, NP_loc * NQ_loc * nkpts, -1.0);
           }
+          _Timer.stop("SIGMA_HADPROD_R");
 
           // --- R→k FFT on accumulated Sigma (once); R-space → k-space alias ---
           if (nkpts != 1) {

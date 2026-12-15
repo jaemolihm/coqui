@@ -28,6 +28,7 @@
 #include "numerics/shared_array/nda.hpp"
 #include "numerics/distributed_array/nda.hpp"
 #include "numerics/gemm_guard.hpp"
+#include "numerics/hadamard_sum.hpp"
 #include "numerics/nda_functions.hpp"
 
 #include "IO/app_loggers.h"
@@ -50,8 +51,7 @@ namespace methods {
         _Timer() {
 
       for (auto& v: {"EVALUATE_LR_PI", "PI_LR_ALLOC", "PI_LR_PRIM_TO_AUX",
-                      "PI_LR_TREV_PHASE", "PI_LR_FT_R", "PI_LR_HADPROD",
-                      "PI_LR_SCALE"}) {
+                      "PI_LR_FT_R", "PI_LR_HADPROD"}) {
         _Timer.add(v);
       }
     }
@@ -244,8 +244,6 @@ namespace methods {
                      nt_loc, ns, nkpts, NP_loc, NQ_loc, t_origin, P_origin, Q_origin);
       }
 
-      auto had_prod2 = nda::map([](ComplexType x, ComplexType y) { return (x * y); });
-
       // ============================================
       // Main loop over τ
       // ============================================
@@ -278,19 +276,19 @@ namespace methods {
             else        math::detail::gemm_guarded(_sf_Rk->local(), DeltaG_2D, fft_out);
             _Timer.stop("PI_LR_FT_R");
 
+            // ΔΠ^{(1),R}(s) = sp_factor · ΔG^R(s,τ) · conj(G^R(s,β-τ)), summed over s
             _Timer.start("PI_LR_HADPROD");
-            auto A_3D = nda::reshape(fft_out, shape_t<3>{nkpts, NP_loc, NQ_loc});
-            auto B_3D = dG_mtau_tsRPQ.local()(it, is, nda::ellipsis{});
-            if (is == 0) DeltaPi_RPQ = had_prod2(A_3D, nda::conj(B_3D));
-            else         DeltaPi_RPQ += had_prod2(A_3D, nda::conj(B_3D));
+            math::had_sum_term_t term1{fft_out.data(), dG_mtau_tsRPQ.local()(it, is, nda::ellipsis{}).data(), true};
+            math::had_sum(DeltaPi_RPQ.data(), &term1, 1, DeltaPi_RPQ.size(), sp_factor, is > 0);
             _Timer.stop("PI_LR_HADPROD");
           }
         } else {
+          // nkpts == 1: R = 0 only, no FT; ΔΠ^{(1),R}(s) = sp_factor · ΔG(s,τ) · conj(G(s,β-τ)), summed over s
           _Timer.start("PI_LR_HADPROD");
-          auto Gm_skPQ = dG_mtau_tsRPQ.local()(it, nda::ellipsis{});
-          DeltaPi_RPQ = had_prod2(DeltaG_skPQ_loc(0, nda::ellipsis{}), nda::conj(Gm_skPQ(0, nda::ellipsis{})));
-          for (long s = 1; s < ns; ++s) {
-            DeltaPi_RPQ += had_prod2(DeltaG_skPQ_loc(s, nda::ellipsis{}), nda::conj(Gm_skPQ(s, nda::ellipsis{})));
+          for (long s = 0; s < ns; ++s) {
+            math::had_sum_term_t term1{DeltaG_skPQ_loc(s, nda::ellipsis{}).data(),
+                                       dG_mtau_tsRPQ.local()(it, s, nda::ellipsis{}).data(), true};
+            math::had_sum(DeltaPi_RPQ.data(), &term1, 1, DeltaPi_RPQ.size(), sp_factor, s > 0);
           }
           _Timer.stop("PI_LR_HADPROD");
         }
@@ -322,35 +320,29 @@ namespace methods {
             else        math::detail::gemm_guarded(f_minus_Rk, DeltaG_2D, fft_out);
             _Timer.stop("PI_LR_FT_R");
 
-            // Phase multiply on fft_out: e^{ip·R} for each R
-            _Timer.start("PI_LR_TREV_PHASE");
-            auto B_3D = nda::reshape(fft_out, shape_t<3>{nkpts, NP_loc, NQ_loc});
-            for (long iR = 0; iR < nkpts; ++iR) {
-              B_3D(iR, nda::ellipsis{}) *= phase_ipR(iR);
-            }
-            _Timer.stop("PI_LR_TREV_PHASE");
-
+            // ΔΠ^{(2),R}(s) += sp_factor · G^R(s,τ) · e^{ip·R} ΔG^{-R}(s,β-τ)^T, row by row in R for the phase
             _Timer.start("PI_LR_HADPROD");
-            auto A_3D = dG_tsRPQ.local()(it, is, nda::ellipsis{});
-            DeltaPi_RPQ += had_prod2(A_3D, B_3D);
+            const long ncols = NP_loc * NQ_loc;
+            const ComplexType* G_cached = dG_tsRPQ.local()(it, is, nda::ellipsis{}).data();
+            for (long iR = 0; iR < nkpts; ++iR) {
+              math::had_sum_term_t term2{G_cached + iR*ncols, fft_out.data() + iR*ncols, false, true, phase_ipR(iR)};
+              math::had_sum(DeltaPi_RPQ.data() + iR*ncols, &term2, 1, ncols, sp_factor, true);
+            }
             _Timer.stop("PI_LR_HADPROD");
           }
         } else {
-          // nkpts == 1: R = 0 only, where e^{ip·R} = 1
+          // nkpts == 1: R = 0 only, where e^{ip·R} = 1; ΔΠ^{(2),R}(s) += sp_factor · G(s,τ) · ΔG(s,β-τ)^T
           _Timer.start("PI_LR_HADPROD");
-          auto G_skPQ_cached = dG_tsRPQ.local()(it, nda::ellipsis{});
           for (long s = 0; s < ns; ++s) {
-            DeltaPi_RPQ += had_prod2(G_skPQ_cached(s, nda::ellipsis{}), DeltaG_skPQ_loc(s, nda::ellipsis{}));
+            math::had_sum_term_t term2{dG_tsRPQ.local()(it, s, nda::ellipsis{}).data(),
+                                       DeltaG_skPQ_loc(s, nda::ellipsis{}).data()};
+            math::had_sum(DeltaPi_RPQ.data(), &term2, 1, DeltaPi_RPQ.size(), sp_factor, true);
           }
           _Timer.stop("PI_LR_HADPROD");
         }
 
-        // === Step 10: sp_factor · (ΔΠ^{(1)} + ΔΠ^{(2)}) → ΔΠ^q  [R→q FT] ===
+        // === Step 10: ΔΠ^R = ΔΠ^{(1)} + ΔΠ^{(2)} (sp_factor applied inside the Hadamard sums) → ΔΠ^q  [R→q FT] ===
         //     Input: DeltaPi_RPQ. Output: DeltaPi_tqPQ_loc
-        _Timer.start("PI_LR_SCALE");
-        DeltaPi_RPQ *= sp_factor;
-        _Timer.stop("PI_LR_SCALE");
-
         if (nkpts != 1) {
           _Timer.start("PI_LR_FT_R");
           auto DeltaPi_tq_2D = nda::reshape(DeltaPi_tqPQ_loc(it, nda::ellipsis{}),

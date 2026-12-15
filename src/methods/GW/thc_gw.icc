@@ -1,14 +1,12 @@
 #ifndef COQUI_THC_GW_ICC
 #define COQUI_THC_GW_ICC
 
-#if defined(__x86_64__) || defined(_M_X64)
-#include <immintrin.h>
-#endif
 #include "mpi3/communicator.hpp"
 #include "nda/nda.hpp"
 #include "nda/blas.hpp"
 #include "numerics/shared_array/nda.hpp"
 #include "numerics/distributed_array/nda.hpp"
+#include "numerics/hadamard_sum.hpp"
 #include "numerics/nda_functions.hpp"
 #include "numerics/sparse/csr_blas.hpp"
 #include "numerics/shared_array/nda.hpp"
@@ -385,85 +383,6 @@ namespace methods {
       _Timer.stop("EVALUATE_SIGMA_K");
     }
 
-    namespace {
-      // One (G, W) pair of a q-point of one (isym, s, k): the term is (x*y')*f, conjugated when conj_result, with
-      // x = W (x_is_W) or G, y the other one, y' = conj(y) when conj_y.
-      struct had_term_t {
-        const ComplexType *G_ptr;
-        const ComplexType *W_ptr;
-        bool x_is_W;
-        bool conj_y;
-        bool conj_result;
-      };
-
-#if defined(__x86_64__) || defined(_M_X64)
-      /**
-       * S(i) = sum_terms kernel(G(i), W(i)) for i in [i0, i0+n), n even, summed in the order of the terms from 0.
-       * Called by sum_had_terms_tile when the CPU has AVX2 (no FMA is used, so the products are the
-       * std::complex ones: (ac-bd, ad+bc) with every product rounded separately, then times factor).
-       */
-      __attribute__((target("avx2")))
-      void sum_had_terms_tile_avx2(double *S, const had_term_t *terms, long nterms, long i0, long n, double factor) {
-        const __m256d f_vec = _mm256_set1_pd(factor);
-        const __m256d odd_sign = _mm256_set_pd(-0.0, 0.0, -0.0, 0.0);   // flips the sign of the imaginary parts
-        for (long i=0; i<2*n; i+=4) _mm256_storeu_pd(S + i, _mm256_setzero_pd());
-        for (long iterm=0; iterm<nterms; ++iterm) {
-          const double *G = reinterpret_cast<const double*>(terms[iterm].G_ptr + i0);
-          const double *W = reinterpret_cast<const double*>(terms[iterm].W_ptr + i0);
-          // x is the first factor and y the second: x*y = (xr*yr - xi*yi, xi*yr + xr*yi)
-          const double *x_ptr = terms[iterm].x_is_W ? W : G;
-          const double *y_ptr = terms[iterm].x_is_W ? G : W;
-          const bool conj_y = terms[iterm].conj_y;
-          const bool conj_result = terms[iterm].conj_result;
-          for (long i=0; i<2*n; i+=4) {
-            __m256d x = _mm256_loadu_pd(x_ptr + i);
-            __m256d y = _mm256_loadu_pd(y_ptr + i);
-            if (conj_y) y = _mm256_xor_pd(y, odd_sign);
-            __m256d y_re = _mm256_movedup_pd(y);              // (yr, yr)
-            __m256d y_im = _mm256_permute_pd(y, 0xF);         // (yi, yi)
-            __m256d x_swap = _mm256_permute_pd(x, 0x5);       // (xi, xr)
-            __m256d prod = _mm256_addsub_pd(_mm256_mul_pd(x, y_re), _mm256_mul_pd(x_swap, y_im));
-            prod = _mm256_mul_pd(prod, f_vec);
-            if (conj_result) prod = _mm256_xor_pd(prod, odd_sign);
-            _mm256_storeu_pd(S + i, _mm256_add_pd(_mm256_loadu_pd(S + i), prod));
-          }
-        }
-      }
-#endif
-
-      /**
-       * S(i) = sum_terms kernel(G(i), W(i)) for i in [i0, i0+n), summed in the order of the terms from 0.
-       * Called by eval_Sigma_all_k_impl for each (isym, s, k, tile). Dispatches the complex elements to the AVX2
-       * kernel when available and computes the same expressions on the real and imaginary parts otherwise
-       * (and for the odd last element), so the result does not depend on the CPU. No FMA contraction.
-       */
-      void sum_had_terms_tile(double *S, const had_term_t *terms, long nterms, long i0, long n, double factor) {
-#pragma STDC FP_CONTRACT OFF
-        long n_done = 0;   // complex elements done by the AVX2 kernel
-#if defined(__x86_64__) || defined(_M_X64)
-        if (__builtin_cpu_supports("avx2")) {
-          n_done = n - n%2;
-          sum_had_terms_tile_avx2(S, terms, nterms, i0, n_done, factor);
-        }
-#endif
-        for (long i=2*n_done; i<2*n; ++i) S[i] = 0.0;
-        for (long iterm=0; iterm<nterms; ++iterm) {
-          const double *G = reinterpret_cast<const double*>(terms[iterm].G_ptr + i0);
-          const double *W = reinterpret_cast<const double*>(terms[iterm].W_ptr + i0);
-          const double *x = terms[iterm].x_is_W ? W : G;
-          const double *y = terms[iterm].x_is_W ? G : W;
-          const bool conj_y = terms[iterm].conj_y;
-          const bool conj_result = terms[iterm].conj_result;
-          for (long i=n_done; i<n; ++i) {
-            double xr = x[2*i], xi = x[2*i+1], yr = y[2*i], yi = conj_y ? -y[2*i+1] : y[2*i+1];
-            double re = xr*yr - xi*yi, im = xr*yi + xi*yr;
-            S[2*i]   += re*factor;
-            S[2*i+1] += conj_result ? -(im*factor) : im*factor;
-          }
-        }
-      }
-    } // anonymous namespace
-
     /**
      * Sigma_k(P,Q) = -1/nk sum_{q in Qs(isym)} G(k-q)(P,Q) W(q)(P,Q) for every symmetry group isym, IBZ k-point
      * and spin, with G(k-q) or W(q) taken from the time-reversal partner (conj) when kp_trev/qp_trev.
@@ -495,7 +414,7 @@ namespace methods {
                    "eval_Sigma_all_k_impl: G, W and Sigma local blocks must be contiguous and have the same shape");
 
       // 1. Branch and (G, W) rows of each q-point of each (isym, s, k); term_begin(isk) .. term_begin(isk+1)
-      std::vector<had_term_t> terms;
+      std::vector<math::had_sum_term_t> terms;
       std::vector<size_t> term_begin(1, 0);
       for (long isym=0; isym<nsym; ++isym) {
         long nqs = MF->nq_per_s(isym); // # of q-points in the 1st BZ that use symmetry isym to map to IBZ
@@ -505,25 +424,26 @@ namespace methods {
             for (long iq=0; iq<nqs; ++iq) {
               long qp = MF->Qs(isym,iq);   // qpoint index in the 1st BZ which can be mapped to IBZ through isym
               long qs = MF->qp_to_ibz(qp); // associated qp index in the IBZ
-              had_term_t term;
-              term.W_ptr = W_tqPQ(it, qs, nda::ellipsis{}).data();
+              const ComplexType *W_ptr = W_tqPQ(it, qs, nda::ellipsis{}).data();
+              const ComplexType *G_ptr;
+              math::had_sum_term_t term;
               if (qp_trev(qp)) {
                 long ksmqs_m = MF->qk_to_k2(qminus(qs),ks); // ksmqs_m + G = ks + qs = ks - (-qs)
                 if (kp_trev(ksmqs_m)) {
-                  term.x_is_W = true; term.conj_y = false; term.conj_result = true;    // conj((W*G)f)
-                  term.G_ptr = G_skPQ(is, kp_trev_pair(ksmqs_m), nda::ellipsis{}).data();
+                  G_ptr = G_skPQ(is, kp_trev_pair(ksmqs_m), nda::ellipsis{}).data();
+                  term = {W_ptr, G_ptr, false, false, 1.0, true};    // conj((W*G)f)
                 } else {
-                  term.x_is_W = false; term.conj_y = true; term.conj_result = false;   // (G*conj W)f
-                  term.G_ptr = G_skPQ(is, ksmqs_m, nda::ellipsis{}).data();
+                  G_ptr = G_skPQ(is, ksmqs_m, nda::ellipsis{}).data();
+                  term = {G_ptr, W_ptr, true};                       // (G*conj W)f
                 }
               } else {
                 long ksmqs = MF->qk_to_k2(qs,ks);
                 if (kp_trev(ksmqs)) {
-                  term.x_is_W = true; term.conj_y = true; term.conj_result = false;    // (W*conj G)f
-                  term.G_ptr = G_skPQ(is, kp_trev_pair(ksmqs), nda::ellipsis{}).data();
+                  G_ptr = G_skPQ(is, kp_trev_pair(ksmqs), nda::ellipsis{}).data();
+                  term = {W_ptr, G_ptr, true};                       // (W*conj G)f
                 } else {
-                  term.x_is_W = false; term.conj_y = false; term.conj_result = false;  // (G*W)f
-                  term.G_ptr = G_skPQ(is, ksmqs, nda::ellipsis{}).data();
+                  G_ptr = G_skPQ(is, ksmqs, nda::ellipsis{}).data();
+                  term = {G_ptr, W_ptr};                             // (G*W)f
                 }
               }
               terms.push_back(term);
@@ -545,8 +465,8 @@ namespace methods {
         long i1 = std::min(i0 + tile_size, block_size);
         for (long isk=0; isk<nsym*ns*nkpts_ibz; ++isk) {
           // 3. Sigma(i) = sum_q kernel(G(i), W(i)) in the order of q, starting from 0
-          sum_had_terms_tile(reinterpret_cast<double*>(Sigma_base + isk*block_size + i0), terms.data() + term_begin[isk],
-                             term_begin[isk+1] - term_begin[isk], i0, i1 - i0, factor);
+          math::had_sum_tile(Sigma_base + isk*block_size + i0, terms.data() + term_begin[isk],
+                             term_begin[isk+1] - term_begin[isk], i0, i1 - i0, factor, false);
         } // isk
       } // tiles
       _Timer.stop("SIGMA_HADPROD_K");

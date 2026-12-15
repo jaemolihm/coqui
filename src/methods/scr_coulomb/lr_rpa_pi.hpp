@@ -115,10 +115,8 @@ namespace methods {
     inline void print_subclocks(int level, const std::string& indent) {
       app_log(level, "{0}  - Alloc:                      {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("PI_LR_ALLOC"), _Timer.number_of_calls("PI_LR_ALLOC"));
       app_log(level, "{0}  - Primary->Aux:               {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("PI_LR_PRIM_TO_AUX"), _Timer.number_of_calls("PI_LR_PRIM_TO_AUX"));
-      app_log(level, "{0}  - Trev unfold + phase:        {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("PI_LR_TREV_PHASE"), _Timer.number_of_calls("PI_LR_TREV_PHASE"));
       app_log(level, "{0}  - FT (k<->R):                 {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("PI_LR_FT_R"), _Timer.number_of_calls("PI_LR_FT_R"));
       app_log(level, "{0}  - Hadamard product:           {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("PI_LR_HADPROD"), _Timer.number_of_calls("PI_LR_HADPROD"));
-      app_log(level, "{0}  - Scale (sp_factor):          {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("PI_LR_SCALE"), _Timer.number_of_calls("PI_LR_SCALE"));
     }
 
     private:
