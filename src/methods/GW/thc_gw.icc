@@ -30,7 +30,9 @@ namespace methods {
                               const nda::MemoryArrayOfRank<1> auto &eps_inv_head) {
       eval_Sigma_all(G_tskij, dW_tqPQ, sSigma_tskij, thc,
                      (thc.MF()->nqpts() == thc.MF()->nqpts_ibz()? "R" : "k"));
+      _Timer.start("SIGMA_DIV");
       Sigma_div_correction(sSigma_tskij, G_tskij, S_skij, thc, eps_inv_head);
+      _Timer.stop("SIGMA_DIV");
     }
 
     template<nda::MemoryArray Array_primary_t, nda::MemoryArray Array_aux_t, typename communicator_t>
@@ -325,11 +327,17 @@ namespace methods {
           // evaluate dSigma_skPQ. mpi over (P, Q)
           eval_Sigma_all_k_impl(it, dG_skPQ, dW_tqPQ, dSigma_skPQ, thc, isym);
 
-          sSigma_tskab.set_zero();
           _Timer.start("SIGMA_AUX_TO_PRIM");
+          _Timer.start("SIGMA_ZERO_K");
+          sSigma_tskab.set_zero();
+          _Timer.stop("SIGMA_ZERO_K");
           // redistribute Sigma to improve locality of (P,Q) indices
+          _Timer.start("SIGMA_REDIST_K");
           math::nda::redistribute(dSigma_skPQ, dSigma_skPQ_2);
+          _Timer.stop("SIGMA_REDIST_K");
+          _Timer.start("SIGMA_A2P_K");
           thc_solver_comm::aux_to_primary(0,0,tpool_id, ComplexType(1.0),dSigma_skPQ_2, sSigma_tskab, thc, MF->ks_to_k(isym));
+          _Timer.stop("SIGMA_A2P_K");
           _Timer.stop("SIGMA_AUX_TO_PRIM");
 
           _Timer.start("SIGMA_MULTIPLY_DMAT_K");
@@ -359,6 +367,7 @@ namespace methods {
         } // isym
       } // it
       // dummy loops to avoid dead blocks in case nt_loc are not consistent in different processors
+      _Timer.start("SIGMA_DUMMY_K");
       if (nt_loc < nt_loc_max) {
         auto Sigma_skPQ_loc = dSigma_skPQ.local();
         Sigma_skPQ_loc() = 0.0;
@@ -370,6 +379,7 @@ namespace methods {
           } // isym
         } // it
       } // ( nt_loc < nt_loc_max )
+      _Timer.stop("SIGMA_DUMMY_K");
       sSigma_tskij.win().fence();
       _Timer.stop("EVALUATE_SIGMA_K");
     }
