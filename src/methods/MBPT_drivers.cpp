@@ -1658,12 +1658,12 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
     ijk_rows = {io::get_value_with_default<long>(pt, "ijk_rows.I", (ft.nt_b() + 1) / 2),
                 io::get_value_with_default<long>(pt, "ijk_rows.J", (ft.nw_b() + 1) / 2),
                 io::get_value_with_default<long>(pt, "ijk_rows.K", ft.nt_f())};
-    // The chain interpolates only the full-BZ ΔΠ, ΔW and ΔΣ of the fused kernel
+    // The chain interpolates only the full-BZ ΔΠ, ΔW and ΔΣ of the fused kernel. lr_hessian is allowed: it reads the
+    // returned ΔDm, ΔF, ΔΣ(τ) (all τ, after the Σ interpolation) and evaluates the kernel only through apply_kernel.
     utils::check(total_kernel.sigma_G_dW && !split_sigma_terms && local == nullptr && !has_pert_arrays && !qp_static_sigma &&
-                 unperturbed == "checkpoint" && !hessian && !has_dynamic_source,
+                 unperturbed == "checkpoint" && !has_dynamic_source,
                  "run_lr_calc: ijk_rows needs gw_mode = 'full' (or method 'GW') and is incompatible with split_sigma_terms, the local "
-                 "projection (embedding), DeltaX/DeltaV_qPQ, qp_static_sigma, unperturbed = 'mf_dft', lr_hessian and "
-                 "the dynamic source.");
+                 "projection (embedding), DeltaX/DeltaV_qPQ, qp_static_sigma, unperturbed = 'mf_dft' and the dynamic source.");
     utils::check(ijk_rows[0] >= 1 && ijk_rows[1] >= 1 && ijk_rows[2] >= 1,
                  "run_lr_calc: ijk_rows counts must be >= 1, got I = {}, J = {}, K = {}.",
                  ijk_rows[0], ijk_rows[1], ijk_rows[2]);
