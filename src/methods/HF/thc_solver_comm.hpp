@@ -195,57 +195,6 @@ namespace methods {
       }
 
       /**
-       * Basis transformation from the THC auxiliary basis to the primary basis for a given time index
-       * [array type]: distributed array -> shared memory array
-       * @param ip      - [INPUT] polarization index.
-       * @param iq      - [INPUT] polarization index.
-       * @param scl     - [INPUT] Multiplicative scalar. 
-       * @param it      - [INPUT] time index
-       * @param O_skPQ  - [INPUT] tensor in the auxiliary basis for polarization ip:: (ns, nkpts_ibz, Np, Np)
-       * @param O_tskab - [OUTPUT] tensor in the primary basis: (nts, ns, nkpts_ibz, nbnd, nbnd)
-       * @param thc     - [INPUT] THC-ERI instance
-       * @param kp_map  - [INPUT] mapping of k-points based on a given symmetry operation
-       */
-      template<nda::MemoryArrayOfRank<4> Array_aux_t, nda::MemoryArrayOfRank<5> Array_primary_t,
-          THC_ERI thc_t, typename communicator_t>
-      static void aux_to_primary(int ip, int iq, long it,
-                                 ComplexType scl,
-                                 const memory::darray_t<Array_aux_t, communicator_t> &O_skPQ,
-                                 sArray_t<Array_primary_t> &O_tskab,
-                                 thc_t &thc,
-                                 nda::ArrayOfRank<1> auto const& kp_map) {
-        using value_type = typename std::decay_t<Array_primary_t>::value_type;
-        auto pgrid = O_skPQ.grid();
-        auto s_rng = O_skPQ.local_range(0);
-        auto k_rng = O_skPQ.local_range(1);
-
-        auto [s_org, k_org, P_org, Q_org] = O_skPQ.origin();
-        auto [ns, nkpts, NP, NQ] = O_skPQ.global_shape();
-        utils::check(ns == O_skPQ.local_shape()[0], "aux_to_primary: Does not support mpi distributed along spin-axis.");
-
-        auto O_skab_loc = O_tskab.local()(it, s_rng, k_rng, nda::ellipsis{});
-        auto O_skPQ_loc = O_skPQ.local();
-
-        // Setup sk_intra_comm
-        communicator_t *comm = O_skPQ.communicator();
-        int color = s_org * nkpts + k_org;
-        int key = comm->rank();
-        communicator_t dim0_intra_comm = comm->split(color, key);
-        utils::check(dim0_intra_comm.size() == pgrid[2]*pgrid[3], "dim0_intra_comm.size() != pgrid[2]*pgrid[3]");
-
-        O_tskab.win().fence();
-        // to compensate for reduction
-        O_tskab.communicator()->barrier();
-        if(O_tskab.node_comm()->root())
-          O_tskab.local() /= value_type(O_tskab.internode_comm()->size());
-        O_tskab.node_comm()->barrier();
-        
-        _aux_to_primary_impl(ip,iq,dim0_intra_comm, scl, O_skPQ_loc, O_skab_loc, thc, kp_map, k_org, P_org, Q_org);
-        O_tskab.win().fence();
-        O_tskab.all_reduce();
-      }
-
-      /**
        * Basis transformation from the THC auxiliary basis to the primary basis
        * [arrary type]: distributed array -> shared memory array
        * @param ip      - [INPUT] polarization index.
