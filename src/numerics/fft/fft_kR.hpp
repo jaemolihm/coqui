@@ -146,6 +146,9 @@ public:
           /*perm_in=*/false, /*perm_out=*/true);
   }
 
+  /// Number of k-points of the mesh.
+  long nkpts() const { return _nk; }
+
   /// Lexicographic mesh slot of input k-point k.
   long mesh_slot(long k) const { return _mesh_of_k[k]; }
 

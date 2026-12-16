@@ -929,14 +929,23 @@ namespace methods {
     // one more distributed copy of the Coulomb matrix (nqpts_ibz*Np^2 complex) and stays
     // until release_dZ_cache(). Every call returns its own copy, since callers overwrite
     // it in place (U(q) -> U(R) in thc_hf).
+    //
+    // block = (origin, local shape) of this rank's (q, P, Q) block on pgrid, in place of the chunk layout of
+    // (pgrid, bsize): the orbit-aligned layout of pivot_permutation (pivot_orbit_block). It is not cached: the
+    // result is redistributed from _dZ on every call, so use_cache is ignored.
     template<MEMORY_SPACE MEM = HOST_MEMORY>
-    auto dZ(std::array<long, 3> pgrid, std::array<long, 3> bsize = {0, 0, 0}, bool use_cache = false) const {
+    auto dZ(std::array<long, 3> pgrid, std::array<long, 3> bsize = {0, 0, 0}, bool use_cache = false,
+            std::optional<std::pair<std::array<long, 3>, std::array<long, 3>>> block = std::nullopt) const {
       _check_initialized("dZ");
+      utils::check(not block.has_value() or MEM == HOST_MEMORY, "thc_reader_t::dZ: a block needs HOST_MEMORY");
       _Timer.start("READ_V");
-      use_cache = use_cache and _storage == eri_storage_e::incore;
+      use_cache = use_cache and _storage == eri_storage_e::incore and not block.has_value();
       bool hit = use_cache and _dZ_cache.dZ.has_value()
                  and _dZ_cache.pgrid == pgrid and _dZ_cache.bsize == bsize;
       dArray_t<HOST_MEMORY,3> dZ_qPQ = hit ? *_dZ_cache.dZ :
+          block.has_value() ?
+          dArray_t<HOST_MEMORY,3>(std::addressof(_mpi->comm), pgrid, {_nqpts_ibz, _Np, _Np}, block->second,
+                                  block->first, {1, 1, 1}) :
           math::nda::make_distributed_array<Array_t<HOST_MEMORY,3>>(_mpi->comm, pgrid, {_nqpts_ibz, _Np, _Np}, bsize);
       if (_storage == eri_storage_e::incore) {
         if (not hit) {

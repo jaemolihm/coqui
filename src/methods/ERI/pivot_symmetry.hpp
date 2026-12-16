@@ -194,8 +194,9 @@ inline std::vector<long> closed_block_starts(nda::array<long, 2> const& k_perm, 
 inline std::vector<long> pivot_block_cuts(std::vector<long> const& block_start, long Np, long n) {
   long nb = block_start.size();
   utils::check(nb >= n,
-               "pivot_permutation: {} closed pivot blocks cannot be cut into {} non-empty chunks. The pivots must be "
-               "listed orbit by orbit: relabel the THC file (relabel_thc_orbits.py).", nb, n);
+               "pivot_permutation: {} closed pivot blocks cannot be cut into {} non-empty chunks: either there are too "
+               "many ranks along one axis of the (P, Q) grid for this number of blocks, or the pivots are not listed "
+               "orbit by orbit (relabel the THC file with relabel_thc_orbits.py).", nb, n);
   std::vector<long> size(nb);
   for (long b = 0; b < nb; ++b) size[b] = (b + 1 < nb ? block_start[b + 1] : Np) - block_start[b];
   auto nchunks = [&](long M) {
@@ -222,6 +223,18 @@ inline std::vector<long> pivot_block_cuts(std::vector<long> const& block_start, 
   }
   utils::check(j == n - 1, "pivot_block_cuts: {} chunks instead of {}", j + 1, n);
   return cuts;
+}
+
+/**
+ * (P_origin, NP, Q_origin, NQ) of the (P, Q) block of rank `rank` on a grid of np_P x np_Q ranks (C order: Q fastest,
+ * then P) when the P and Q axes are cut at P_cuts and Q_cuts (pivot_block_cuts): the orbit-aligned layout of
+ * pivot_permutation. Called by scr_coulomb_t::Pi_tau_orbit_block and hf_t::thc_hf_Xqindep_perm.
+ */
+inline std::array<long, 4> pivot_orbit_block(long rank, long np_P, long np_Q,
+                                             std::vector<long> const& P_cuts, std::vector<long> const& Q_cuts) {
+  long iQ = rank % np_Q;
+  long iP = (rank / np_Q) % np_P;
+  return {P_cuts[iP], P_cuts[iP + 1] - P_cuts[iP], Q_cuts[iQ], Q_cuts[iQ + 1] - Q_cuts[iQ]};
 }
 
 /**

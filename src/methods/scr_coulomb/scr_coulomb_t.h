@@ -47,6 +47,7 @@
 #include "methods/mb_state/mb_state.hpp"
 #include "methods/ERI/detail/concepts.hpp"
 #include "methods/ERI/little_group_basis.hpp"
+#include "methods/ERI/pivot_symmetry.hpp"
 
 namespace methods {
 namespace solvers {
@@ -252,12 +253,11 @@ namespace solvers {
                                    std::vector<long> const& P_cuts, std::vector<long> const& Q_cuts)
     -> std::pair<std::array<long, 4>, std::array<long, 4>> {
       utils::check(t_pgrid[1] == 1, "Pi_tau_orbit_block: q axis must be undivided (pgrid[1] = {})", t_pgrid[1]);
-      long iQ = rank % t_pgrid[3];
-      long iP = (rank / t_pgrid[3]) % t_pgrid[2];
       long it = rank / (t_pgrid[3] * t_pgrid[2]);
       auto [t0, t1] = itertools::chunk_range(0, gshape[0], t_pgrid[0], it);
-      std::array<long, 4> origin = {t0, 0, P_cuts[iP], Q_cuts[iQ]};
-      std::array<long, 4> lshape = {t1 - t0, gshape[1], P_cuts[iP + 1] - P_cuts[iP], Q_cuts[iQ + 1] - Q_cuts[iQ]};
+      auto [P0, NP, Q0, NQ] = pivot_orbit_block(rank, t_pgrid[2], t_pgrid[3], P_cuts, Q_cuts);
+      std::array<long, 4> origin = {t0, 0, P0, Q0};
+      std::array<long, 4> lshape = {t1 - t0, gshape[1], NP, NQ};
       return {origin, lshape};
     }
 

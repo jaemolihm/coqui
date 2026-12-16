@@ -225,8 +225,9 @@ std::string restart_div_treatment(mpi_context_t& mpi, ptree const& pt, const std
  *  - pivot_permutation: "false" Opt-in (gw, IBZ THC, screen_type "rpa"): Pi and the self-energy lift G at the IBZ
  *             k-points only and permute it to the full BZ, and the self-energy sums the full-BZ q at the IBZ k-points
  *             with W permuted from the IBZ q, all on a (P, Q) layout cut at pivot orbits so that every permutation is
- *             rank-local. Requires THC pivots closed under the space group (pivot_file) and listed orbit by orbit
- *             (relabel_thc_orbits.py for an existing THC file); aborts otherwise.
+ *             rank-local. The HF exchange of the IBZ k-points is evaluated the same way, with Z in place of W and the
+ *             density matrix in place of G (also for solver "hf"). Requires THC pivots closed under the space group
+ *             (pivot_file) and listed orbit by orbit (relabel_thc_orbits.py for an existing THC file); aborts otherwise.
  *  - W_ranks_per_matrix: "0" Ranks of the SLATE grid of each matrix of the W Dyson step (0: the number the grid rule
  *             picks, printed as the (P, Q) grid in the W log). The (w, q) matrices are balanced over all ranks / W_ranks_per_matrix
  *             pools; another value changes W at round-off.
@@ -317,7 +318,8 @@ void mbpt(std::string solver_type, eri_t &eri, ptree const& pt)
   std::unique_ptr<iter_scf::iter_scf_t> iter_solver;
 
   using namespace solvers;
-  hf_t hf(hf_div_treatment);
+  auto pivot_permutation = io::get_value_with_default<bool>(pt, "pivot_permutation", false);
+  hf_t hf(hf_div_treatment, pivot_permutation);
   if(solver_type == "rpa") {
 
     simple_dyson dyson = make_dyson_with_h0_source(h0_source, mf.get(), &ft, output, mu_tol, mu_update_alg);
