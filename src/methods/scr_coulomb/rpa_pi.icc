@@ -66,12 +66,20 @@ namespace solvers {
       auto const& ps = thc.pivot_symmetry();
       auto P_cuts = pivot_block_cuts(ps.block_start, Np, np_P);
       auto Q_cuts = pivot_block_cuts(ps.block_start, Np, np_Q);
-      orbit_block = scr_coulomb_t::Pi_tau_orbit_block(mpi->comm.rank(), t_pgrid, {long(nt_half), long(nqpts_ibz), long(Np), long(Np)},
-                                                      P_cuts, Q_cuts);
-      long max_P = 0, max_Q = 0;
-      std::string P_str, Q_str;
-      for (long j = 0; j < np_P; ++j) { max_P = std::max(max_P, P_cuts[j+1] - P_cuts[j]); P_str += fmt::format(" {}", P_cuts[j+1] - P_cuts[j]); }
-      for (long j = 0; j < np_Q; ++j) { max_Q = std::max(max_Q, Q_cuts[j+1] - Q_cuts[j]); Q_str += fmt::format(" {}", Q_cuts[j+1] - Q_cuts[j]); }
+      orbit_block = scr_coulomb_t::Pi_tau_orbit_block(
+          mpi->comm.rank(), t_pgrid, {long(nt_half), long(nqpts_ibz), long(Np), long(Np)}, P_cuts, Q_cuts);
+      // chunk sizes and the largest one, for the log
+      auto chunk_sizes = [](std::vector<long> const& cuts, long& largest) {
+        std::string str;
+        largest = 0;
+        for (size_t j = 0; j + 1 < cuts.size(); ++j) {
+          largest = std::max(largest, cuts[j + 1] - cuts[j]);
+          str += fmt::format(" {}", cuts[j + 1] - cuts[j]);
+        }
+        return str;
+      };
+      long max_P, max_Q;
+      std::string P_str = chunk_sizes(P_cuts, max_P), Q_str = chunk_sizes(Q_cuts, max_Q);
       app_log(2, "    - orbit-aligned (P, Q) layout ({} closed pivot blocks): P chunk sizes{}, Q chunk sizes{}, "
                  "max/mean block size {:.3f}\n", ps.block_start.size(), P_str, Q_str,
               double(max_P) * double(max_Q) * double(np_P) * double(np_Q) / (double(Np) * double(Np)));
@@ -132,7 +140,7 @@ namespace solvers {
     std::vector<long> k_row(nkpts);
     for (long ik = 0; ik < long(nkpts); ++ik) k_row[ik] = paths.k_fft ? _fft_k->mesh_slot(ik) : ik;
     // The lift is staged in dbuf_skPQ if some k are time-reversal images of others (kp_trev; the nkpts_no_trev
-    // non-trev k, then unpack_trev), or under pivot_permutation (the nkpts_ibz IBZ k, then permute_rows);
+    // non-trev k, then unpack_trev), or under pivot_permutation (the nkpts_ibz IBZ k, then permute_pivot_rows);
     // otherwise it writes G(k) directly into row k_row[k] of dGp_sRPQ / dGn_sRPQ.
     const bool lift_direct = (nkpts_no_trev == long(nkpts)) and not orbit_block.has_value();
     std::optional<std::decay_t<decltype(dGp_sRPQ)>> dbuf_skPQ;
@@ -183,16 +191,17 @@ namespace solvers {
         perm_rows.push_back({kk, kp_to_ibz(kk), k_row[ik], bool(kp_trev(ik))});
       }
     }
-    auto permute_rows = [&](auto&& Gx_loc) {
-      auto buf_skPQ_loc = dbuf_skPQ->local();
-      for (size_t is = 0; is < ns; ++is)
-        permute_pivot_rows(buf_skPQ_loc(is, nda::ellipsis{}), Gx_loc(is, nda::ellipsis{}), *k_maps, perm_rows);
-    };
+    // dbuf_skPQ -> every row k_row[k] of Gx_loc (no-op when the lift wrote Gx_loc directly)
     auto unpack = [&](auto&& Gx_loc) {
       if (lift_direct) return;
       _Timer.start("PI_UNPACK");
-      if (orbit_block.has_value()) permute_rows(Gx_loc);
-      else unpack_trev(Gx_loc);
+      if (orbit_block.has_value()) {
+        auto buf_skPQ_loc = dbuf_skPQ->local();
+        for (size_t is = 0; is < ns; ++is)
+          permute_pivot_rows(buf_skPQ_loc(is, nda::ellipsis{}), Gx_loc(is, nda::ellipsis{}), *k_maps, perm_rows);
+      } else {
+        unpack_trev(Gx_loc);
+      }
       _Timer.stop("PI_UNPACK");
     };
 

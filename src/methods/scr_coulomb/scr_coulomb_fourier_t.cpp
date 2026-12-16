@@ -25,6 +25,22 @@
 namespace methods {
 namespace solvers {
 
+  namespace {
+  /**
+   * Distributed array of global shape gshape on the grid pgrid with this rank's block given explicitly (origin,
+   * local shape), and the block size make_distributed_array stores for (pgrid, gshape, bsize). Called by tau_to_w
+   * (ω-side buffer on the input's block) and w_to_tau (output on t_block_out): a τ-side layout that is not the
+   * chunk layout of its grid (the orbit-aligned one of pivot_permutation) passes through the τ↔ω FT unchanged.
+   */
+  template<nda::MemoryArrayOfRank<4> local_Array_t>
+  auto make_array_on_block(mpi3::communicator *comm, std::array<long, 4> pgrid, std::array<long, 4> gshape,
+                           std::array<long, 4> origin, std::array<long, 4> lshape, std::array<long, 4> bsize)
+  -> memory::darray_t<local_Array_t, mpi3::communicator> {
+    for (int n = 0; n < 4; ++n) bsize[n] = std::max(1L, std::min(std::max(1L, bsize[n]), gshape[n] / pgrid[n]));
+    return memory::darray_t<local_Array_t, mpi3::communicator>(comm, pgrid, gshape, lshape, origin, bsize);
+  }
+  } // namespace
+
   template<nda::MemoryArrayOfRank<4> local_Array_t, typename communicator_t>
   auto scr_coulomb_fourier_t::tau_to_w(
       memory::darray_t<local_Array_t, communicator_t> &dPi_tqPQ_pos,
@@ -75,8 +91,7 @@ namespace solvers {
       auto buf_lshape = dPi_tqPQ_pos.local_shape();
       buf_origin[0] = 0;
       buf_lshape[0] = nw_half;
-      memory::darray_t<local_Array_t, mpi3::communicator> buffer_wi(comm, in_pgrid, w_gshape, buf_lshape, buf_origin,
-                                                                    in_bsize);
+      auto buffer_wi = make_array_on_block<local_Array_t>(comm, in_pgrid, w_gshape, buf_origin, buf_lshape, in_bsize);
       {
         auto Pi_ti_loc = dPi_tqPQ_pos.local();
         auto buf_wi_loc = buffer_wi.local();
@@ -183,20 +198,18 @@ namespace solvers {
     // Buffer distributes over q AND PQ (tau/omega axis 0 stays undivided for FT).
     auto [b_pgrid, b_bsize] = ft_buffer_dist(comm->size(), t_gshape);
 
-    // τ-side output (or its ω-side twin of global shape gshape) on t_pgrid_out: the chunk layout, or the block
-    // t_block_out with the τ/ω axis whole when t_pgrid_out[0] == 1
+    // τ-side output (or, with gshape = w_gshape, its ω-side twin) on t_pgrid_out: the chunk layout of
+    // (t_pgrid_out, t_bsize_out), or the block t_block_out, whose τ/ω axis is whole when t_pgrid_out[0] == 1
     auto make_t_side = [&](std::array<long, 4> gshape) {
       if (not t_block_out.has_value())
         return make_distributed_array<local_Array_t>(*comm, t_pgrid_out, gshape, t_bsize_out);
       auto [origin, lshape] = t_block_out.value();
-      if (gshape[0] != t_gshape[0]) {
-        utils::check(t_pgrid_out[0] == 1, "w_to_tau: t_block_out on a τ-distributed grid needs the τ extent");
+      if (t_pgrid_out[0] == 1) {
         origin[0] = 0;
         lshape[0] = gshape[0];
       }
-      std::array<long, 4> bsize;
-      for (int n = 0; n < 4; ++n) bsize[n] = std::max(1L, std::min(std::max(1L, t_bsize_out[n]), gshape[n] / t_pgrid_out[n]));
-      return memory::darray_t<local_Array_t, mpi3::communicator>(comm, t_pgrid_out, gshape, lshape, origin, bsize);
+      utils::check(origin[0] + lshape[0] <= gshape[0], "w_to_tau: t_block_out exceeds the τ/ω extent {}", gshape[0]);
+      return make_array_on_block<local_Array_t>(comm, t_pgrid_out, gshape, origin, lshape, t_bsize_out);
     };
 
     // τ axis rank-local in the output and the input not on the buffer distribution:

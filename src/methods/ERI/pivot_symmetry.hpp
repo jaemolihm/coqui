@@ -2,8 +2,6 @@
 #define COQUI_PIVOT_SYMMETRY_HPP
 
 #include <algorithm>
-#include <cmath>
-#include <iterator>
 #include <vector>
 
 #include "nda/nda.hpp"

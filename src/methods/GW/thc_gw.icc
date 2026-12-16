@@ -405,8 +405,6 @@ namespace methods {
                                           sArray_t<Array_5D_t> &sSigma_tskij,
                                           THC_ERI auto &thc) {
       using local_Array_4D_t = nda::array<ComplexType, 4>;
-      using math::nda::make_distributed_array;
-      using math::shm::make_shared_array;
       decltype(nda::range::all) all;
 
       _Timer.start("EVALUATE_SIGMA_K");
