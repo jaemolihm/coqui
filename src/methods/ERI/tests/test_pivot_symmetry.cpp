@@ -27,16 +27,11 @@
 namespace bdft_tests {
 using namespace methods;
 
-// make_pair_orbit_maps on the 16 pivots of a 4x4x1 mesh under the C4 rotation group (grid
-// coordinates (a, b) -> Rinv (a, b)): for every pair (P, Q) the operation pair_op maps it onto its representative reps[pair_rep],
-// the representative is the smallest pair of the orbit, and the number of representatives is the Burnside count
-// (1/4) sum_g |Fix_g|^2 = (16^2 + 2^2 + 4^2 + 2^2) / 4 = 70.
-TEST_CASE("pair_orbit_maps_c4", "[pivot_symmetry]") {
-  const long n = 4, Np = n * n, nsym = 4;
-  // 1. C4 operations in crystal coordinates of a square lattice: R^k with R = [[0,-1],[1,0]]
-  std::vector<utils::symm_op> symm_list(nsym);
+// C4 rotation group in crystal coordinates of a square lattice: R^g with R = [[0,-1],[1,0]], Rinv = R^T, no translation.
+static std::vector<utils::symm_op> c4_symm_list() {
+  std::vector<utils::symm_op> symm_list(4);
   double Rg[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
-  for (long g = 0; g < nsym; ++g) {
+  for (long g = 0; g < 4; ++g) {
     for (int a = 0; a < 3; ++a)
       for (int b = 0; b < 3; ++b) { symm_list[g].R(a, b) = Rg[a][b]; symm_list[g].Rinv(a, b) = Rg[b][a]; }
     symm_list[g].ft = 0.0;
@@ -45,6 +40,17 @@ TEST_CASE("pair_orbit_maps_c4", "[pivot_symmetry]") {
     for (int a = 0; a < 3; ++a)
       for (int b = 0; b < 3; ++b) Rg[a][b] = next[a][b];
   }
+  return symm_list;
+}
+
+// make_pair_orbit_maps on the 16 pivots of a 4x4x1 mesh under the C4 rotation group (grid
+// coordinates (a, b) -> Rinv (a, b)): for every pair (P, Q) the operation pair_op maps it onto its representative reps[pair_rep],
+// the representative is the smallest pair of the orbit, and the number of representatives is the Burnside count
+// (1/4) sum_g |Fix_g|^2 = (16^2 + 2^2 + 4^2 + 2^2) / 4 = 70.
+TEST_CASE("pair_orbit_maps_c4", "[pivot_symmetry]") {
+  const long n = 4, Np = n * n, nsym = 4;
+  // 1. C4 operations
+  auto symm_list = c4_symm_list();
   // 2. pivots = every mesh point (a, b, 0), operation permutations from Rinv r
   pivot_symmetry_t ps;
   ps.mesh = nda::array<long, 1>{n, n, 1};
@@ -80,45 +86,38 @@ TEST_CASE("pair_orbit_maps_c4", "[pivot_symmetry]") {
     }
 }
 
-// detail::fill_pivot_maps on the 16 pivots of a 4x4x1 mesh under the C4 group for a point whose stored coordinate is
-// the image of its IBZ point only up to a reciprocal lattice vector: with x_ibz = (1/4, 1/2, 0), op = C4 (R = [[0,-1],[1,0]]),
-// y = R x_ibz = (-1/2, 1/4, 0), stored k = y + G0 = (1/2, 1/4, 0) (G0 = (1,0,0)),
-//   perm(P) = index of Rinv r_P,  phase(P) = exp(2 pi i y.r_P) / exp(2 pi i x_ibz.r_{perm(P)})  (unwrapped y, not stored k),
-// which differs from the stored-coordinate phase by exp(2 pi i G0.r_P) = exp(i pi a / 2) for P = (a, b); the same
-// point stored without the umklapp (k = y) gives the same phase.
+// detail::fill_pivot_maps on the 16 pivots of a 4x4x1 mesh under the C4 group against the physical law, for a point whose
+// stored coordinate is the image of its IBZ point only up to a reciprocal lattice vector: x_ibz = (1/4, 1/2, 0), op = C4,
+// y = Rinv^T x_ibz = (-1/2, 1/4, 0), stored k = y + G0 = (1/2, 1/4, 0) (G0 = (1,0,0)), and the same point stored as k = y.
+// For a random periodic u on the mesh and psi_ibz(r) = exp(2 pi i x_ibz.r) u(r), the collocation vectors X_ibz(P) = psi_ibz(r_P)
+// and X_k(P) = psi_ibz(Rinv r_P) (Rinv r_P not wrapped into the cell) must obey X_k(P) = phase(P) X_ibz(perm(P)) to round-off.
 TEST_CASE("fill_pivot_maps_umklapp_c4", "[pivot_symmetry]") {
-  const long n = 4, Np = n * n, nsym = 4;
-  std::vector<utils::symm_op> symm_list(nsym);
-  double Rg[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
-  for (long g = 0; g < nsym; ++g) {
-    for (int a = 0; a < 3; ++a)
-      for (int b = 0; b < 3; ++b) { symm_list[g].R(a, b) = Rg[a][b]; symm_list[g].Rinv(a, b) = Rg[b][a]; }
-    symm_list[g].ft = 0.0;
-    double next[3][3] = {{-Rg[1][0], -Rg[1][1], -Rg[1][2]}, {Rg[0][0], Rg[0][1], Rg[0][2]}, {Rg[2][0], Rg[2][1], Rg[2][2]}};
-    for (int a = 0; a < 3; ++a)
-      for (int b = 0; b < 3; ++b) Rg[a][b] = next[a][b];
-  }
+  const long n = 4, Np = n * n;
+  // 1. group, pivots (every mesh point), IBZ point and the operation C4 (index 1)
+  auto symm_list = c4_symm_list();
   nda::array<long, 1> mesh{n, n, 1}, pivots(Np);
   std::vector<std::pair<long, long>> sorted_pivots(Np);
   for (long P = 0; P < Np; ++P) { pivots(P) = P; sorted_pivots[P] = {P, P}; }
   nda::array<int, 1> i_ibz{0, 0}, op{0, 1};
   nda::array<bool, 1> skip{false, false};
   const double pi = 3.14159265358979323846;
+  // 2. random periodic u on the mesh
+  std::vector<ComplexType> u(Np);
+  for (long P = 0; P < Np; ++P) u[P] = ComplexType{std::sin(1.3 * P + 0.4), std::cos(0.7 * P * P + 0.2)};
 
   for (bool umklapp : {true, false}) {
     nda::array<double, 2> pts = {{0.25, 0.5, 0.0}, {umklapp ? 0.5 : -0.5, 0.25, 0.0}};
     nda::array<long, 2> perm;
     nda::array<ComplexType, 2> phase;
     detail::fill_pivot_maps(pts, i_ibz, op, skip, symm_list, pivots, mesh, sorted_pivots, perm, phase);
-    nda::array<double, 1> y{-0.5, 0.25, 0.0};
+    // 3. X_k(P) = phase(P) X_ibz(perm(P)) with Rinv r_P = (b, -a)/n
     for (long P = 0; P < Np; ++P) {
       long a = P / n, b = P % n;
-      // r_perm = Rinv r_P with Rinv = R^T of C4 = [[0,1],[-1,0]]: (a, b) -> (b, -a) mod n
-      long ia = ((b % n) + n) % n, ib = ((-a % n) + n) % n;
+      long ia = b, ib = (n - a) % n;
       REQUIRE(perm(1, P) == ia * n + ib);
-      double yr = y(0) * a / n + y(1) * b / n, xr = 0.25 * ia / n + 0.5 * ib / n;
-      ComplexType expected = std::exp(ComplexType{0.0, 2 * pi * (yr - xr)});
-      REQUIRE(std::abs(phase(1, P) - expected) < 1e-14);
+      ComplexType X_k = std::exp(ComplexType{0.0, 2 * pi * (0.25 * b - 0.5 * a) / n}) * u[ia * n + ib];
+      ComplexType X_ibz = std::exp(ComplexType{0.0, 2 * pi * (0.25 * ia + 0.5 * ib) / n}) * u[ia * n + ib];
+      REQUIRE(std::abs(X_k - phase(1, P) * X_ibz) < 1e-14);
     }
   }
 }

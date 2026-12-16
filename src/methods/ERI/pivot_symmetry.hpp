@@ -26,15 +26,13 @@ namespace methods {
  * inverse of kp_symm(k) on the pivot grid, see chol_metric_impl_ibz):
  *
  *   X(k)_{P,a} = k_phase(k,P) X(kp_to_ibz(k))_{k_perm(k,P),a},
- *   k_phase(k,P) = exp(i k.r_P) / exp(i k_ibz.r_{k_perm(k,P)}),   r_{k_perm(k,P)} = kp_symm(k)^{-1} r_P.
+ *   k_phase(k,P) = exp(i y.r_P) / exp(i k_ibz.r_{k_perm(k,P)}),   r_{k_perm(k,P)} = kp_symm(k)^{-1} r_P,
+ *   y = Rinv^T k_ibz with Rinv of kp_symm(k): k up to a reciprocal lattice vector (not the stored coordinate of k when
+ *   the stored operation maps k_ibz onto k with an umklapp, since exp(i G.r_P) != 1 on a fractional grid point).
  *
  * Auxiliary matrices that carry the pivot index on both sides (the lifted G, the screened interaction W) obey
  *
  *   M(k)_{PQ} = k_phase(k,P) conj(k_phase(k,Q)) M(k_ibz)_{k_perm(k,P),k_perm(k,Q)},
- *
- * with k_phase(k,P) = exp(i y.r_P) / exp(i x_ibz.r_{k_perm(k,P)}), where y = Rinv_op^T x_ibz is the image of the IBZ
- * point under the stored operation, not wrapped into the stored coordinate of k (they differ by a reciprocal lattice
- * vector when the stored operation maps x_ibz onto k with an umklapp),
  *
  * and likewise W(q) with q_perm, q_phase built from qp_symm, Qpts and qp_to_ibz. Rows of time-reversal images
  * (kp_trev, qp_trev) are not filled: they are the complex conjugate of their partners.
@@ -472,7 +470,7 @@ inline pivot_symmetry_t make_pivot_symmetry(mf::MF const& mf, nda::array<long, 1
   detail::fill_pivot_maps(kpts_c, kibz, kop, kskip, symm_list, pivots, mesh, sorted_pivots, ps.k_perm, ps.k_phase);
   detail::fill_pivot_maps(Qpts_c, qibz, qop, qskip, symm_list, pivots, mesh, sorted_pivots, ps.q_perm, ps.q_phase);
   ps.block_start = detail::closed_block_starts(ps.k_perm, kskip, ps.q_perm, qskip);
-  // 1. permutation of every operation (the pair orbits use all of them, not only the stored ones)
+  // permutation of every operation (the pair orbits use all of them, not only the stored ones)
   ps.op_perm = nda::array<long, 2>(symm_list.size(), pivots.size());
   for (long g = 0; g < long(symm_list.size()); ++g)
     ps.op_perm(g, nda::range::all) = detail::pivot_images(symm_list[g], pivots, mesh, sorted_pivots);
