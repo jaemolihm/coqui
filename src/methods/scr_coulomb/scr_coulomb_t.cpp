@@ -35,9 +35,10 @@ namespace solvers {
   scr_coulomb_t::scr_coulomb_t(const imag_axes_ft::IAFT *ft,
                                std::string screen_type,
                                std::string div,
-                               bool pivot_permutation):
+                               bool pivot_permutation, bool cache_G_R_reps):
     _ft(ft), _screen_type(screen_type),
-    _div_treatment(div), _pivot_permutation(pivot_permutation), _Timer(), _scr_fourier(ft) {
+    _div_treatment(div), _pivot_permutation(pivot_permutation), _cache_G_R_reps(cache_G_R_reps),
+    _Timer(), _scr_fourier(ft) {
 
     const std::unordered_set<std::string> valid_pi_scheme = {
         "rpa", "rpa_r", "rpa_k",
@@ -51,6 +52,8 @@ namespace solvers {
                  "scr_coulomb_t: unknown type of polarizability.");
     utils::check(not _pivot_permutation or _screen_type == "rpa",
                  "scr_coulomb_t: pivot_permutation requires screen_type = \"rpa\" (got \"{}\").", _screen_type);
+    utils::check(not _cache_G_R_reps or _pivot_permutation,
+                 "scr_coulomb_t: cache_G_R_reps requires pivot_permutation.");
 
     // Check if tau_mesh is symmetric w.r.t. beta/2
     auto tau_mesh = _ft->tau_mesh();
@@ -132,6 +135,7 @@ namespace solvers {
       app_log(level, "      - Alloc:             {0:8.3f} sec", pi("PI_ALLOC_R"));
       app_log(level, "      - Gij -> Guv:        {0:8.3f} sec", pi("PI_PRIM_TO_AUX"));
       if (_pivot_permutation) app_log(level, "      - Permute pairs:     {0:8.3f} sec", pi("PI_UNPACK"));
+      if (_cache_G_R_reps) app_log(level, "      - Cache G_R_reps:    {0:8.3f} sec", pi("PI_CACHE_G_R"));
       app_log(level, "      - FT (k<->R):        {0:8.3f} sec", pi("PI_FT_R"));
       app_log(level, "      - Hadamard product:  {0:8.3f} sec", pi("PI_HADPROD_R"));
       if (_pivot_permutation) app_log(level, "      - Unpack pair orbits:{0:8.3f} sec", pi("PI_UNPACK_ORBITS"));
@@ -394,7 +398,8 @@ namespace solvers {
       return eval_Pi_rpa_kspace(G_tskij, thc);
 
     // RPA polarizability
-    auto dPi_tqPQ = _pivot_permutation ? eval_Pi_rpa_perm(G_tskij, thc) : eval_Pi_rpa_Rspace(G_tskij, thc);
+    auto dPi_tqPQ = _pivot_permutation ? eval_Pi_rpa_perm(G_tskij, thc, _cache_G_R_reps ? &mb_state.G_R_reps : nullptr)
+                                       : eval_Pi_rpa_Rspace(G_tskij, thc);
     if (_screen_type.find("gw_edmft_rpa")!=std::string::npos or _screen_type=="rpa")
       return dPi_tqPQ;
 

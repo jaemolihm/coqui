@@ -80,6 +80,7 @@ struct scf_mem_params {
   // ---- options ----
   std::string screen_type;
   std::string sigma_alg;       // "R", "k" or "perm"
+  bool cache_G_R_reps = false; // scr_coulomb_t keeps G in R space on the representatives from Pi to the self-energy
   std::string div_treatment;
   std::string iter_alg;        // "damping" / "DIIS" ("" when no iterative solver)
   long max_subsp = 0;          // DIIS max subspace size
@@ -140,6 +141,7 @@ scf_mem_params make_scf_mem_params(mf_ptr_t mf, const imag_axes_ft::IAFT& FT,
   if (p.have_scr) {
     p.screen_type   = mb_solver.scr_eri->screen_type();
     p.div_treatment = mb_solver.scr_eri->div_treatment();
+    p.cache_G_R_reps = mb_solver.scr_eri->cache_G_R_reps();
   }
 
   // ERI reader properties. Only the correlated-solver reader's shapes are probed;

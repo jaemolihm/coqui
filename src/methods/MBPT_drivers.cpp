@@ -227,6 +227,10 @@ std::string restart_div_treatment(mpi_context_t& mpi, ptree const& pt, const std
  *             with W permuted from the IBZ q, all on a (P, Q) layout cut at pivot orbits so that every permutation is
  *             rank-local. Requires THC pivots closed under the space group (pivot_file) and listed orbit by orbit
  *             (relabel_thc_orbits.py for an existing THC file); aborts otherwise.
+ *  - cache_G_R_reps: "false" Opt-in (needs pivot_permutation): Pi keeps G(tau) and G(beta-tau) in R space on the pair-orbit
+ *             representatives (MBState::G_R_reps) and the self-energy of the same G reuses them instead of lifting,
+ *             permuting and Fourier transforming G again. Same results, nt_loc*2*ns*nk*nrep complex numbers per rank
+ *             (listed in the memory report) are held from Pi to the self-energy.
  *  - t_prescreen_thresh: "0.0" Threshold for prescreening in time (GF2 only for now)
  */
 template<typename eri_t>
@@ -340,7 +344,8 @@ void mbpt(std::string solver_type, eri_t &eri, ptree const& pt)
       iter_solver = nullptr;
     }
     auto pivot_permutation = io::get_value_with_default<bool>(pt, "pivot_permutation", false);
-    solvers::scr_coulomb_t scr_eri(&ft, screen_type, div_treatment, pivot_permutation);
+    auto cache_G_R_reps = io::get_value_with_default<bool>(pt, "cache_G_R_reps", false);
+    solvers::scr_coulomb_t scr_eri(&ft, screen_type, div_treatment, pivot_permutation, cache_G_R_reps);
     solvers::gw_t gw(&ft, div_treatment, output, pivot_permutation);
     if (screen_type.substr(0,8)=="gw_edmft") {
 

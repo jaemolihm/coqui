@@ -94,12 +94,17 @@ namespace solvers {
      *                            the IBZ k-points only, runs the k<->R FFTs on one pair per orbit of the space group
      *                            and unpacks the other pairs (pivot_symmetry_t, pair_orbit_maps_t). The layout gw_t's
      *                            "perm" self-energy needs; requires orbit-contiguous closed THC pivots.
+     * @param cache_G_R_reps    - opt-in (needs pivot_permutation): Pi keeps G(tau) and G(beta-tau) in R space on the
+     *                            representatives in MBState::G_R_reps for gw_t's "perm" self-energy of the same G, which
+     *                            then skips its own lift, permutation and k -> R FFT. Costs
+     *                            nt_loc*2*ns*nk*nrep complex numbers per rank until the self-energy is evaluated.
      */
     scr_coulomb_t(
         const imag_axes_ft::IAFT *ft,
         std::string screen_type,
       std::string div = "gygi",
-      bool pivot_permutation = false);
+      bool pivot_permutation = false,
+      bool cache_G_R_reps = false);
 
     scr_coulomb_t(scr_coulomb_t const&) = default;
     scr_coulomb_t(scr_coulomb_t &&) = default;
@@ -347,9 +352,11 @@ namespace solvers {
      * @param G_tskij - [INPUT] Green's function in a primary basis on shared memory:
      *                   (nts, ns , nkpts_ibz, nbnd, nbnd)
      * @param thc      - [INPUT] THC-ERI instance
+     * @param G_R_reps - [OUTPUT] if not null: G(tau) and G(beta-tau) of the representatives in R space (MBState::G_R_reps)
      * @return - Polarization function in k space on the orbit-aligned layout: (nts, nqpts_ibz, Np, Np)
      */
-    auto eval_Pi_rpa_perm(const nda::MemoryArrayOfRank<5> auto &G_tskij, THC_ERI auto &thc)
+    auto eval_Pi_rpa_perm(const nda::MemoryArrayOfRank<5> auto &G_tskij, THC_ERI auto &thc,
+                          std::optional<MBState::G_R_reps_t> *G_R_reps = nullptr)
     -> memory::darray_t<memory::array<HOST_MEMORY, ComplexType, 4>, mpi3::communicator>;
 
     /**
@@ -387,6 +394,7 @@ namespace solvers {
 
     std::string _div_treatment;
     bool _pivot_permutation = false;
+    bool _cache_G_R_reps = false;
     utils::TimerManager _Timer;
 
     // Distributed bosonic τ↔ω FT engine. The public tau_to_w / w_to_tau
@@ -410,6 +418,7 @@ namespace solvers {
 
     std::string div_treatment() const { return _div_treatment; }
     bool pivot_permutation() const { return _pivot_permutation; }
+    bool cache_G_R_reps() const { return _cache_G_R_reps; }
     std::string& screen_type() { return _screen_type; };
     std::string screen_type() const { return _screen_type; };
 

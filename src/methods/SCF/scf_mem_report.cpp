@@ -282,6 +282,11 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
                         double(p.ns) * p.nk * nrep_est, PERRANK, G_PI});
       arrays.push_back({"Gn_rep",  fmt::format("({},{},~{})", p.ns, p.nk, long(nrep_est)),
                         double(p.ns) * p.nk * nrep_est, PERRANK, G_PI});
+      // G_R_reps (MBState): G(tau) and G(beta-tau) of the local taus, alive from Pi until the self-energy has used it
+      if (p.cache_G_R_reps)
+        arrays.push_back({"G_R_reps", fmt::format("({},2,{},{},~{})", ceil_div(p.nth, ntpools), p.ns, p.nk, long(nrep_est)),
+                          double(ceil_div(p.nth, ntpools)) * 2.0 * p.ns * p.nk * nrep_est, PERRANK,
+                          G_PI | G_T2W_IN | G_T2W_FT | G_T2W_OUT | G_W2T_IN | G_W2T_FT | G_W2T_OUT | G_SIGMA});
       // the lift is staged at the IBZ k only, then permuted
       arrays.push_back({"dbuf_skPQ (IBZ k)", shp4k(p.nki), auxk4(p.nki), TPOOL, G_PI});
     } else {

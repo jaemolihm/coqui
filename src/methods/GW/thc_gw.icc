@@ -28,12 +28,13 @@ namespace methods {
                               sArray_t<Array_view_5D_t> &sSigma_tskij,
                               const nda::MemoryArrayOfRank<4> auto &S_skij,
                               THC_ERI auto &thc, dArray_4D_t &dW_tqPQ,
-                              const nda::MemoryArrayOfRank<1> auto &eps_inv_head) {
+                              const nda::MemoryArrayOfRank<1> auto &eps_inv_head,
+                              std::optional<MBState::G_R_reps_t> *G_R_reps) {
       bool ibz_run = thc.MF()->nqpts() != thc.MF()->nqpts_ibz();   // the W and Sigma are on the IBZ
       utils::check(ibz_run or not _pivot_permutation,
                    "gw_t: pivot_permutation requires an IBZ calculation (nqpts == nqpts_ibz here).");
       eval_Sigma_all(G_tskij, dW_tqPQ, sSigma_tskij, thc,
-                     (not ibz_run? "R" : (_pivot_permutation? "perm" : "k")));
+                     (not ibz_run? "R" : (_pivot_permutation? "perm" : "k")), G_R_reps);
       _Timer.start("SIGMA_DIV");
       Sigma_div_correction(sSigma_tskij, G_tskij, S_skij, thc, eps_inv_head);
       _Timer.stop("SIGMA_DIV");
@@ -406,7 +407,8 @@ namespace methods {
     void gw_t::eval_Sigma_all_perm(const nda::MemoryArrayOfRank<5> auto &G_tskij,
                                    const memory::darray_t<Array_4D_t, communicator_t> &dW_tqPQ,
                                    sArray_t<Array_5D_t> &sSigma_tskij,
-                                   THC_ERI auto &thc) {
+                                   THC_ERI auto &thc,
+                                   std::optional<MBState::G_R_reps_t> *G_R_reps) {
       using local_Array_4D_t = nda::array<ComplexType, 4>;
       decltype(nda::range::all) all;
 
@@ -475,6 +477,14 @@ namespace methods {
       nda::array<double, 2> k_ibz_crys(MF->kpts_crystal_ibz());
       auto orbits = make_pair_orbit_maps(ps, symm_list, k_ibz_crys, MF->kp_grid(), P_origin, NP_loc, Q_origin, NQ_loc);
       long nrep = orbits.reps.size();
+      // G in R space on the representatives from Pi: used as is, if its layout is that of this block
+      auto* G_R_cache = (G_R_reps != nullptr and G_R_reps->has_value()) ? std::addressof(G_R_reps->value()) : nullptr;
+      if (G_R_cache) {
+        utils::check(G_R_cache->G.shape() == std::array<long, 5>{nt_loc, 2, long(ns), nkpts, nrep} and
+                     G_R_cache->reps == orbits.reps,
+                     "gw_t::eval_Sigma_all_perm: G_R_reps does not match the local block of Sigma "
+                     "(written by Pi of another layout?)");
+      }
 
       _Timer.start("SIGMA_ALLOC_R");
       {
@@ -484,11 +494,16 @@ namespace methods {
       }
 
       // G of the IBZ k (lift) on the (P, Q) block of W
-      auto dGibz_skPQ = memory::darray_t<local_Array_4D_t, mpi3::communicator>(
-          std::addressof(t_intra_comm), {1, qpools, np_P, np_Q}, {long(ns), nkpts_ibz, NP, NQ},
-          {long(ns), nkpts_ibz, NP_loc, NQ_loc}, {0, 0, P_origin, Q_origin}, {1, 1, 1, 1});
-      // representatives of G (per spin) and of W at the mesh rows
-      nda::array<ComplexType, 3> G_rep(ns, nkpts, nrep);
+      // and the representatives of G (per spin), both unused when Pi kept G in R space (G_R_reps)
+      std::optional<memory::darray_t<local_Array_4D_t, mpi3::communicator>> dGibz_skPQ;
+      nda::array<ComplexType, 3> G_rep;
+      if (not G_R_cache) {
+        dGibz_skPQ.emplace(
+            std::addressof(t_intra_comm), std::array<long, 4>{1, qpools, np_P, np_Q}, std::array<long, 4>{long(ns), nkpts_ibz, NP, NQ},
+            std::array<long, 4>{long(ns), nkpts_ibz, NP_loc, NQ_loc}, std::array<long, 4>{0, 0, P_origin, Q_origin}, std::array<long, 4>{1, 1, 1, 1});
+        G_rep = nda::array<ComplexType, 3>(ns, nkpts, nrep);
+      }
+      // representatives of W at the mesh rows
       nda::array<ComplexType, 2> W_rep(nqpts, nrep);
       // Sigma_PQ of the local block for the IBZ k-points
       nda::array<ComplexType, 4> Sigma_aux_skPQ(ns, nkpts_ibz, NP_loc, NQ_loc);
@@ -518,37 +533,44 @@ namespace methods {
           if (minus_t and it_global == nt_half-1) continue; // to avoid double counting at it_global == nt_half-1
                                                             // when nt is an odd number
 
-          // 4. G(t) or G(beta-t) at the IBZ k-points, then its representatives at every k
-          _Timer.start("SIGMA_PRIM_TO_AUX");
-          thc_solver_comm::primary_to_aux(
-              0, 0, (minus_t)?G_tskij(G_tskij.shape(0)-it-t_origin-1,nda::ellipsis{}) : G_tskij(it+t_origin,nda::ellipsis{}),
-              dGibz_skPQ, thc, MF->kp_to_ibz(), MF->kp_trev());
-          _Timer.stop("SIGMA_PRIM_TO_AUX");
-          _Timer.start("SIGMA_PERM_G");
-          {
-            auto Gibz_loc = dGibz_skPQ.local();
-            for (long is = 0; is < long(ns); ++is)
-              permute_pivot_pairs(Gibz_loc(is, nda::ellipsis{}), G_rep(is, all, all), k_maps, orbits, G_rows);
+          // 4. G(t) or G(beta-t) at the IBZ k-points, then its representatives at every k, unless Pi kept
+          //    them in R space (G_R_reps)
+          if (not G_R_cache) {
+            _Timer.start("SIGMA_PRIM_TO_AUX");
+            thc_solver_comm::primary_to_aux(
+                0, 0, (minus_t)?G_tskij(G_tskij.shape(0)-it-t_origin-1,nda::ellipsis{}) : G_tskij(it+t_origin,nda::ellipsis{}),
+                *dGibz_skPQ, thc, MF->kp_to_ibz(), MF->kp_trev());
+            _Timer.stop("SIGMA_PRIM_TO_AUX");
+            _Timer.start("SIGMA_PERM_G");
+            {
+              auto Gibz_loc = dGibz_skPQ->local();
+              for (long is = 0; is < long(ns); ++is)
+                permute_pivot_pairs(Gibz_loc(is, nda::ellipsis{}), G_rep(is, all, all), k_maps, orbits, G_rows);
+            }
+            _Timer.stop("SIGMA_PERM_G");
           }
-          _Timer.stop("SIGMA_PERM_G");
 
           // 5. Sigma_R = -1/nk^2 G_R W_R (written over G_R), back to k (in place), Sigma_aux(k_ibz) of every pair
           for (long is = 0; is < long(ns); ++is) {
-            _Timer.start("SIGMA_FT_R");
-            _fft_k->k_to_R_mesh_ordered(G_rep(is, all, all), true);
-            _Timer.stop("SIGMA_FT_R");
+            // G_R of the representatives: the cached one (overwritten), or G_rep after its k -> R FFT
+            nda::array_view<ComplexType, 2> G_R = G_R_cache ? G_R_cache->G(it, long(minus_t), is, all, all) : G_rep(is, all, all);
+            if (not G_R_cache) {
+              _Timer.start("SIGMA_FT_R");
+              _fft_k->k_to_R_mesh_ordered(G_R, true);
+              _Timer.stop("SIGMA_FT_R");
+            }
             _Timer.start("SIGMA_HADPROD_R");
             for (long R = 0; R < nkpts; ++R) {
-              ComplexType* g = std::addressof(G_rep(is, R, 0));
+              ComplexType* g = std::addressof(G_R(R, 0));
               const ComplexType* w = std::addressof(W_rep(R, 0));
               for (long c = 0; c < nrep; ++c) g[c] = factor * (g[c] * w[c]);
             }
             _Timer.stop("SIGMA_HADPROD_R");
             _Timer.start("SIGMA_FT_R");
-            _fft_k->R_to_k_mesh_ordered(G_rep(is, all, all), true);
+            _fft_k->R_to_k_mesh_ordered(G_R, true);
             _Timer.stop("SIGMA_FT_R");
             _Timer.start("SIGMA_UNPACK_ORBITS");
-            unpack_pair_orbits(G_rep(is, all, all), Sigma_aux_skPQ(is, nda::ellipsis{}), orbits);
+            unpack_pair_orbits(G_R, Sigma_aux_skPQ(is, nda::ellipsis{}), orbits);
             _Timer.stop("SIGMA_UNPACK_ORBITS");
           }
 
@@ -584,6 +606,7 @@ namespace methods {
         } // minus_t
       } // it
       sSigma_tskij.win().fence();
+      if (G_R_cache) G_R_reps->reset();
       _Timer.stop("EVALUATE_SIGMA_R");
     }
 

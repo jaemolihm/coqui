@@ -129,6 +129,17 @@ public:
   std::optional<sArray_t<nda::array_view<ComplexType, 4> > > sS_skij;
   // Dynamically screened interaction w/o bare term, in (t, q, P, Q)
   std::optional<dArray_t<nda::array<ComplexType, 4> > > dW_tqPQ;
+  // G(tau) and G(beta-tau) of every local tau in R space (k -> R FFT done), on the representative pair of each pair
+  // orbit of the local (P, Q) block, shape (nt_loc, 2, ns, nk, nrep) with [it, 0] = tau and [it, 1] = beta - tau.
+  // Written by scr_coulomb_t::eval_Pi_rpa_perm when scr_coulomb_t(cache_G_R_reps=true) and read and released by
+  // gw_t::eval_Sigma_all_perm, which then skips its own lift, permutation and k -> R FFT of G. The caller makes sure
+  // the Sigma that consumes it uses the same G as the Pi that wrote it.
+  // Its tau layout is that of Pi(tau): W(tau) returns on Pi's (t_origin, nt_loc), which gw_t checks only through nt_loc.
+  struct G_R_reps_t {
+    nda::array<ComplexType, 5> G;
+    std::vector<std::pair<long, long>> reps;   // local (iP, iQ) of the representatives (pair_orbit_maps_t::reps)
+  };
+  std::optional<G_R_reps_t> G_R_reps;
   // Flag to determine screening recipe to calculate the dynamically screened interaction. 
   std::string screen_type = "";
   // Head (G=G'=0) of the inverse dielectric function in the long wavelength limit (q->0 and w->0)

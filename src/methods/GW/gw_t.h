@@ -97,13 +97,17 @@ namespace methods {
        * @param sSigma_tskij - [OUTPUT] Self-energy in primary basis: (nts, ns, nkpts_ibz, nbnd, nbnd)
        * @param thc          - [INPUT] THC ERI object
        * @param alg          - "R": convolution on R space; "k": convolution on k space
+       * @param G_R_reps     - [INPUT/OUTPUT] "perm" only: G in R space on the representatives written by
+       *                       scr_coulomb_t::eval_Pi_rpa_perm for this G (MBState::G_R_reps), used in place of the
+       *                       lift, permutation and k -> R FFT of G if it holds a value, and released
        */
       template<nda::MemoryArray Array_5D_t, nda::MemoryArray Array_4D_t, typename communicator_t>
       void eval_Sigma_all(const nda::MemoryArrayOfRank<5> auto &G_tskij,
                           memory::darray_t<Array_4D_t, communicator_t> &dW_tqPQ,
                           sArray_t<Array_5D_t> &sSigma_tskij,
                           THC_ERI auto &thc,
-                          std::string alg = "R");
+                          std::string alg = "R",
+                          std::optional<MBState::G_R_reps_t> *G_R_reps = nullptr);
 
 
       // external functions of Chol-GW
@@ -184,7 +188,8 @@ namespace methods {
                           sArray_t<Array_view_5D_t> &sSigma_tskij,
                           const nda::MemoryArrayOfRank<4> auto &S_skij,
                           THC_ERI auto &thc, dArray_4D_t &dW_tqPQ,
-                          const nda::MemoryArrayOfRank<1> auto &eps_inv_head);
+                          const nda::MemoryArrayOfRank<1> auto &eps_inv_head,
+                          std::optional<MBState::G_R_reps_t> *G_R_reps = nullptr);
 
       /**
        * transform self-energy from a THC auxiliary basis to a primary basis
@@ -233,13 +238,15 @@ namespace methods {
        * IBZ G and W by the pivot permutation and phase (pivot_symmetry_t) and Sigma_aux(k_ibz) of every pair unpacked
        * from the representatives (pair_orbit_maps_t), for both tau and beta-tau of every local tau. Replaces the
        * symmetry-group loop and the per-operation rotation of eval_Sigma_all_kspace; requires THC pivots closed
-       * under the space group.
+       * under the space group. With G_R_reps holding a value (Pi of the same G, scr_coulomb_t(cache_G_R_reps=true)),
+       * the G of the representatives in R space is taken from it, overwritten, and G_R_reps is reset.
        */
       template<nda::MemoryArray Array_5D_t, nda::MemoryArray Array_4D_t, typename communicator_t>
       void eval_Sigma_all_perm(const nda::MemoryArrayOfRank<5> auto &G_tskij,
                                       const memory::darray_t<Array_4D_t, communicator_t> &dW_tqPQ,
                                       sArray_t<Array_5D_t> &sSigma_tskij,
-                                      THC_ERI auto &thc);
+                                      THC_ERI auto &thc,
+                                      std::optional<MBState::G_R_reps_t> *G_R_reps = nullptr);
       // details of eval_Sigma_all_kspace
       template<nda::MemoryArray Array_4D_t, typename communicator_t>
       void eval_Sigma_all_k_impl(long it, const memory::darray_t<Array_4D_t, communicator_t> &dG_skPQ,
