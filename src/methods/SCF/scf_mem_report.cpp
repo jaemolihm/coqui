@@ -246,8 +246,10 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
     const std::array<long, 4> w_gshape = {p.nwh, p.nqi, p.NP, p.NP};
     std::tie(ftb_pgrid, ftb_bsize) =
         solvers::scr_coulomb_fourier_t::ft_buffer_dist(nproc, t_gshape);
-    std::tie(wo_pgrid, wo_bsize) =
-        solvers::scr_coulomb_t::W_omega_balanced_proc_grid(nproc, p.nqi, p.nw_b, p.NP);
+    // Out-of-core Z keeps the W_omega_proc_grid (dyson_W_from_Pi_tau)
+    std::tie(wo_pgrid, wo_bsize) = p.eri_incore
+        ? solvers::scr_coulomb_t::W_omega_balanced_proc_grid(nproc, p.nqi, p.nw_b, p.NP, p.W_ranks_per_matrix)
+        : solvers::scr_coulomb_t::W_omega_proc_grid(nproc, p.nqi, p.nw_b, p.NP);
     // When the W(iw) distribution is already the FT buffer distribution, both
     // Fourier calls take their fast branch: tau_to_w transforms straight into
     // W(iw) and w_to_tau straight out of it, so there is no omega-side staging

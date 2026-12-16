@@ -94,6 +94,9 @@ namespace solvers {
      *                            the IBZ k-points only, runs the k<->R FFTs on one pair per orbit of the space group
      *                            and unpacks the other pairs (pivot_symmetry_t, pair_orbit_maps_t). The layout gw_t's
      *                            "perm" self-energy needs; requires orbit-contiguous closed THC pivots.
+     * @param W_ranks_per_matrix - opt-in: ranks of the SLATE grid of each W Dyson matrix (W_omega_balanced_proc_grid),
+     *                            0: the number of W_omega_proc_grid. W changes at round-off; the (w, q) matrices are
+     *                            balanced over all nproc / W_ranks_per_matrix pools either way.
      * @param cache_G_R_reps    - opt-in (needs pivot_permutation): Pi keeps G(tau) and G(beta-tau) in R space on the
      *                            representatives in MBState::G_R_reps for gw_t's "perm" self-energy of the same G, which
      *                            then skips its own lift, permutation and k -> R FFT. Costs
@@ -104,7 +107,8 @@ namespace solvers {
         std::string screen_type,
       std::string div = "gygi",
       bool pivot_permutation = false,
-      bool cache_G_R_reps = false);
+      bool cache_G_R_reps = false,
+      long W_ranks_per_matrix = 0);
 
     scr_coulomb_t(scr_coulomb_t const&) = default;
     scr_coulomb_t(scr_coulomb_t &&) = default;
@@ -138,6 +142,11 @@ namespace solvers {
                              std::array<long, 4> w_bsize = {0, 0, 0, 0})
     -> memory::darray_t<local_Array_t, mpi3::communicator>;
 
+    /// Square (P, Q) block size of W(iω): at least one full block per task, at most 1024
+    static long W_omega_PQ_block_size(long Np, long np_P, long np_Q) {
+      return std::max(std::min({(long)1024, Np / np_P, Np / np_Q}), 1L);
+    }
+
     static auto W_omega_proc_grid(long nproc, long nqpts_ibz, long nw_b, long Np)
     -> std::tuple<std::array<long, 4>, std::array<long, 4>> {
       // setup pgrid for Pi_wPQ: maximize nqpools: a) nqpts = i * b; b) np = i * bb
@@ -164,7 +173,7 @@ namespace solvers {
       // Setup square block size: make sure block sizes produce at least one full block per task
       std::array<long, 4> w_bsize;
       w_bsize.fill(1);
-      w_bsize[2] = std::min( {(long)1024, Np/w_pgrid[2], Np/w_pgrid[3]});
+      w_bsize[2] = W_omega_PQ_block_size(Np, w_pgrid[2], w_pgrid[3]);
       w_bsize[3] = w_bsize[2];
 
       return std::make_tuple(w_pgrid, w_bsize);
@@ -176,13 +185,25 @@ namespace solvers {
      * ranks on the q axis, (1, nproc / (np_P np_Q), np_P, np_Q). The q pools can outnumber the q points (the
      * pools beyond the last q hold no matrix); dyson_W_in_place then balances the (ω, q) matrices over all pools
      * (wq_tail_balance_t) and takes Z(q) from one redistribute (dZ_on_wqPQ_layout), both of which need the undivided ω axis.
+     * Out-of-core Z has no such redistribute: dyson_W_from_Pi_tau then keeps W_omega_proc_grid.
      * Every matrix is computed on a grid of np_P np_Q ranks with the same block size, so the result equals that of
-     * W_omega_proc_grid.
+     * W_omega_proc_grid. With ranks_per_matrix > 0 the (P, Q) grid has that many ranks instead (opt-in: a different
+     * grid changes the summation order of each matrix, so W changes at round-off).
      * @return {pgrid, bsize} over the (w, q, P, Q) axes.
      */
-    static auto W_omega_balanced_proc_grid(long nproc, long nqpts_ibz, long nw_b, long Np)
+    static auto W_omega_balanced_proc_grid(long nproc, long nqpts_ibz, long nw_b, long Np, long ranks_per_matrix = 0)
     -> std::tuple<std::array<long, 4>, std::array<long, 4>> {
+      utils::check(ranks_per_matrix >= 0, "W_omega_balanced_proc_grid: ranks_per_matrix = {} < 0", ranks_per_matrix);
       auto [pgrid, bsize] = W_omega_proc_grid(nproc, nqpts_ibz, nw_b, Np);
+      if (ranks_per_matrix > 0) {
+        // Own number of ranks per matrix: a (P, Q) grid of ranks_per_matrix ranks, with the block size rule of W_omega_proc_grid
+        utils::check(nproc % ranks_per_matrix == 0, "W_omega_balanced_proc_grid: nproc = {} is not a multiple of "
+                     "ranks_per_matrix = {}", nproc, ranks_per_matrix);
+        pgrid[2] = utils::find_proc_grid_min_diff(ranks_per_matrix, 1, 1);
+        pgrid[3] = ranks_per_matrix / pgrid[2];
+        bsize[2] = W_omega_PQ_block_size(Np, pgrid[2], pgrid[3]);
+        bsize[3] = bsize[2];
+      }
       long np_PQ = pgrid[2] * pgrid[3];
       return std::make_tuple(std::array<long, 4>{1, nproc / np_PQ, pgrid[2], pgrid[3]}, bsize);
     }
@@ -395,6 +416,7 @@ namespace solvers {
     std::string _div_treatment;
     bool _pivot_permutation = false;
     bool _cache_G_R_reps = false;
+    long _W_ranks_per_matrix = 0;
     utils::TimerManager _Timer;
 
     // Distributed bosonic τ↔ω FT engine. The public tau_to_w / w_to_tau
@@ -419,6 +441,7 @@ namespace solvers {
     std::string div_treatment() const { return _div_treatment; }
     bool pivot_permutation() const { return _pivot_permutation; }
     bool cache_G_R_reps() const { return _cache_G_R_reps; }
+    long W_ranks_per_matrix() const { return _W_ranks_per_matrix; }
     std::string& screen_type() { return _screen_type; };
     std::string screen_type() const { return _screen_type; };
 

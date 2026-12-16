@@ -35,9 +35,9 @@ namespace solvers {
   scr_coulomb_t::scr_coulomb_t(const imag_axes_ft::IAFT *ft,
                                std::string screen_type,
                                std::string div,
-                               bool pivot_permutation, bool cache_G_R_reps):
+                               bool pivot_permutation, bool cache_G_R_reps, long W_ranks_per_matrix):
     _ft(ft), _screen_type(screen_type),
-    _div_treatment(div), _pivot_permutation(pivot_permutation), _cache_G_R_reps(cache_G_R_reps),
+    _div_treatment(div), _pivot_permutation(pivot_permutation), _cache_G_R_reps(cache_G_R_reps), _W_ranks_per_matrix(W_ranks_per_matrix),
     _Timer(), _scr_fourier(ft) {
 
     const std::unordered_set<std::string> valid_pi_scheme = {
@@ -160,8 +160,15 @@ namespace solvers {
   -> memory::darray_t<local_Array_t, mpi3::communicator>
   {
     if (w_pgrid[0]*w_pgrid[1]*w_pgrid[2]*w_pgrid[3] <= 0 or w_bsize[0]*w_bsize[1]*w_bsize[2]*w_bsize[3] <= 0) {
-      std::tie(w_pgrid, w_bsize) = scr_coulomb_t::W_omega_balanced_proc_grid(
-          thc.mpi()->comm.size(), thc.MF()->nqpts_ibz(), _ft->nw_b(), thc.Np());
+      if (thc.dZ_incore()) {
+        // Balanced (w, q) matrices: Z comes from one redistribute and the tail balance lends matrices
+        std::tie(w_pgrid, w_bsize) = scr_coulomb_t::W_omega_balanced_proc_grid(
+            thc.mpi()->comm.size(), thc.MF()->nqpts_ibz(), _ft->nw_b(), thc.Np(), _W_ranks_per_matrix);
+      } else {
+        // Out-of-core Z has no redistribute to the (w, q, P, Q) layout, so no tail balance: at most nq q pools
+        std::tie(w_pgrid, w_bsize) = scr_coulomb_t::W_omega_proc_grid(
+            thc.mpi()->comm.size(), thc.MF()->nqpts_ibz(), _ft->nw_b(), thc.Np());
+      }
     }
 
     // W(tau) comes back on the (origin, local shape) of Pi(tau): the chunk layout of (t_pgrid, t_bsize), or the
