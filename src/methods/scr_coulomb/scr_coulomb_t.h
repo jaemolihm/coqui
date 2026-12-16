@@ -122,7 +122,7 @@ namespace solvers {
      * @param dPi_tqPQ_pos - [INPUT] Polarization function with particle-hole symmetry
      * @param thc          - [INPUT] THC ERI
      * @param reset_input  - [INPUT] free the memory of dPi_tqPQ_pos
-     * @param w_pgrid      - [OPTIONAL] processor grid for W(iw)
+     * @param w_pgrid      - [OPTIONAL] processor grid for W(iw); default W_omega_balanced_proc_grid
      * @param w_bsize      - [OPTIONAL] block size for W(iw)
      * @return - Screened interaction W in the THC product basis
      */
@@ -163,6 +163,23 @@ namespace solvers {
       w_bsize[3] = w_bsize[2];
 
       return std::make_tuple(w_pgrid, w_bsize);
+    }
+
+    /**
+     * Processor grid and block size of W(iω) for the Dyson step of dyson_W_from_Pi_tau: the (P, Q) grid and block size
+     * of W_omega_proc_grid, i.e. the same SLATE grid for every matrix, with the ω axis undivided and all remaining
+     * ranks on the q axis, (1, nproc / (np_P np_Q), np_P, np_Q). The q pools can outnumber the q points (the
+     * pools beyond the last q hold no matrix); dyson_W_in_place then balances the (ω, q) matrices over all pools
+     * (wq_tail_balance_t) and takes Z(q) from one redistribute (dZ_on_wqPQ_layout), both of which need the undivided ω axis.
+     * Every matrix is computed on a grid of np_P np_Q ranks with the same block size, so the result equals that of
+     * W_omega_proc_grid.
+     * @return {pgrid, bsize} over the (w, q, P, Q) axes.
+     */
+    static auto W_omega_balanced_proc_grid(long nproc, long nqpts_ibz, long nw_b, long Np)
+    -> std::tuple<std::array<long, 4>, std::array<long, 4>> {
+      auto [pgrid, bsize] = W_omega_proc_grid(nproc, nqpts_ibz, nw_b, Np);
+      long np_PQ = pgrid[2] * pgrid[3];
+      return std::make_tuple(std::array<long, 4>{1, nproc / np_PQ, pgrid[2], pgrid[3]}, bsize);
     }
 
     /**

@@ -1051,7 +1051,8 @@ TEST_CASE("distributed_dyson_lu_solve", "[math]")
 TEST_CASE("wq_tail_balance", "[math]")
 {
   // wq_tail_balance_t on (w, q, P, Q) layouts with uneven q pools vs the plain layout: every lent row reaches its
-  // borrower unchanged, each rank processes floor or ceil of nq*nw/nqpools matrices, and a row changed on the
+  // borrower unchanged, each rank processes floor or ceil of nq*nw/nqpools matrices (also with fewer q points than
+  // pools: the pools beyond the last q borrow), and a row changed on the
   // borrower returns to the owner's slot (exact copies).
   using methods::solvers::wq_tail_balance_t;
   using Array_4D_t = nda::array<ComplexType, 4>;
@@ -1061,8 +1062,11 @@ TEST_CASE("wq_tail_balance", "[math]")
   auto value = [](long w, long q, long P, long Q) { return ComplexType(w + 100 * q, P + 10 * Q); };
 
   // (npools, np_P, np_Q, nq): q pools of single ranks, and of two ranks when np is even
-  std::vector<std::array<long, 4>> cases = {{np, 1, 1, 2 * np + 1}, {np, 1, 1, 3 * np - 1}};
+  // also fewer q points than pools (the pools beyond the last q hold none, as in W_omega_balanced_proc_grid)
+  std::vector<std::array<long, 4>> cases = {{np, 1, 1, 2 * np + 1}, {np, 1, 1, 3 * np - 1}, {np, 1, 1, np - np / 4 - 1},
+                                            {np, 1, 1, (np + 1) / 2}};
   if (np % 2 == 0) cases.push_back({np / 2, 2, 1, np + 1});
+  std::erase_if(cases, [](auto const& c) { return c[3] < 1; });
   for (auto [npools, npP, npQ, nq] : cases) {
     INFO("npools = " << npools << ", (P, Q) grid = (" << npP << ", " << npQ << "), nq = " << nq);
     auto dX = make_distributed_array<Array_4D_t>(world, {1, npools, npP, npQ}, {nw, nq, NP, NP}, {1, 1, 1, 1});

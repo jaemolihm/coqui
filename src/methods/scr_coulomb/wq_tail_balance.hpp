@@ -44,6 +44,7 @@ namespace solvers {
  * last local q (the tail q) and lends the others, in w order, to the pools j >= r, each of which borrows its share
  * from the concatenated list of lent frequencies. A lent matrix moves between the ranks at the same (P, Q) position
  * of the two pools, so the borrowing pool runs the same (P, Q) layout and block size, i.e. the same arithmetic.
+ * With fewer q points than pools (n = 0, W_omega_balanced_proc_grid) the pools beyond the last q hold no matrix and borrow.
  *
  * Callers: scr_coulomb_t::dyson_W_in_place (W(q, iω) = Z [I - Π Z]^{-1} - Z per matrix) and
  * lr_scr_coulomb_t::lr_dyson_W_in_place (ΔW = W_full(q+Q) ΔΠ W_full(q) per matrix). Both compute each matrix

@@ -247,7 +247,7 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
     std::tie(ftb_pgrid, ftb_bsize) =
         solvers::scr_coulomb_fourier_t::ft_buffer_dist(nproc, t_gshape);
     std::tie(wo_pgrid, wo_bsize) =
-        solvers::scr_coulomb_t::W_omega_proc_grid(nproc, p.nqi, p.nw_b, p.NP);
+        solvers::scr_coulomb_t::W_omega_balanced_proc_grid(nproc, p.nqi, p.nw_b, p.NP);
     // When the W(iw) distribution is already the FT buffer distribution, both
     // Fourier calls take their fast branch: tau_to_w transforms straight into
     // W(iw) and w_to_tau straight out of it, so there is no omega-side staging
@@ -268,6 +268,8 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
           std::max(1.0, double(math::nda::redistribute_chunk_cap_bytes()) / bytes_per);
       return long(std::min(double(nproc), std::max(1.0, std::ceil(std::max(m1, m2) / cap_elem))));
     };
+    const long NP_loc_w = ceil_div(p.NP, wo_pgrid[2]);   // local (P, Q) block of the W(iω) layout
+    const long NQ_loc_w = ceil_div(p.NP, wo_pgrid[3]);
     const long nchunk_t = nchunk_of(max_local(t_gshape, pi_pgrid),
                                     max_local(t_gshape, ftb_pgrid));
     const long nchunk_w = nchunk_of(max_local(w_gshape, wo_pgrid),
@@ -314,8 +316,21 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
     if (!w_ft_fast)
       arrays.push_back({t_side_ft ? "buffer_wi (on Π layout)" : "buffer_wi (FT ω)", shp4a(p.nwh), aux4(p.nwh), DIST,
                         G_T2W_FT | G_T2W_OUT | G_W2T_IN | G_W2T_FT});
-    arrays.push_back({"W(iω) (dPi_wqPQ)", shp4a(p.nwh), aux4(p.nwh), DIST,
-                      w_ft_fast ? (G_T2W_FT | G_W2T_FT) : (G_T2W_OUT | G_W2T_IN)});
+    // W(iω) has the undivided ω axis and nproc / (np_P np_Q) q pools of ceil(nq / pools) q points, so the busiest
+    // rank holds max_local(...), more than the global size / nproc when the pools outnumber the q points
+    const uint32_t w_iw_mask = w_ft_fast ? (G_T2W_FT | G_W2T_FT) : (G_T2W_OUT | G_W2T_IN);
+    arrays.push_back({"W(iω) (dPi_wqPQ)", shp4a(p.nwh), max_local(w_gshape, wo_pgrid), PERRANK, w_iw_mask});
+    // Matrices lent to the pools beyond the last q (wq_tail_balance_t): an upper bound of the borrowed Π rows and of
+    // the Z blocks, one per lending segment (at most one per q pool that holds an extra q point)
+    if (wo_pgrid[0] == 1 and p.nqi % wo_pgrid[1] != 0) {
+      const long n_q_floor = p.nqi / wo_pgrid[1];
+      const long rows_max = std::min(p.nwh, ceil_div(p.nqi * p.nwh, wo_pgrid[1]) - n_q_floor * p.nwh);
+      const long segs_max = std::min(rows_max, p.nqi % wo_pgrid[1]);
+      arrays.push_back({"Pi_borrowed (W Dyson)", fmt::format("<= {} x ({},{})", rows_max, NP_loc_w, NQ_loc_w),
+                        double(rows_max) * NP_loc_w * NQ_loc_w, PERRANK, w_iw_mask});
+      arrays.push_back({"Z_borrowed (W Dyson)", fmt::format("<= {} x ({},{})", segs_max, NP_loc_w, NQ_loc_w),
+                        double(segs_max) * NP_loc_w * NQ_loc_w, PERRANK, w_iw_mask});
+    }
     // redistribute_alltoallv stages the local block of *both* endpoints in
     // contiguous buffers, chunked to a per-rank byte budget. Both endpoints of
     // the τ-side redistributes are aux τ grids and of the ω-side ones aux ω

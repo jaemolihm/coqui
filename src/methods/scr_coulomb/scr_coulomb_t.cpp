@@ -156,7 +156,7 @@ namespace solvers {
   -> memory::darray_t<local_Array_t, mpi3::communicator>
   {
     if (w_pgrid[0]*w_pgrid[1]*w_pgrid[2]*w_pgrid[3] <= 0 or w_bsize[0]*w_bsize[1]*w_bsize[2]*w_bsize[3] <= 0) {
-      std::tie(w_pgrid, w_bsize) = scr_coulomb_t::W_omega_proc_grid(
+      std::tie(w_pgrid, w_bsize) = scr_coulomb_t::W_omega_balanced_proc_grid(
           thc.mpi()->comm.size(), thc.MF()->nqpts_ibz(), _ft->nw_b(), thc.Np());
     }
 
@@ -190,17 +190,21 @@ namespace solvers {
     auto Q_rng = dPi_wqPQ.local_range(3);
     auto pgrid = dPi_wqPQ.grid();
     auto block_size = dPi_wqPQ.block_size();
-    long qpool_id = (nq_loc==nq_loc_max)? q_origin/nq_loc : (q_origin-nqpts%pgrid[1])/nq_loc;
+    // (w, q) pool of this rank: ranks of a pool are consecutive and the pools are ordered as the (w, q) grid (row-major);
+    // a pool without q points (more q pools than q points) has no origin to read it from
+    long npq = pgrid[2] * pgrid[3];
+    long wq_pool_id = dPi_wqPQ.communicator()->rank() / npq;
+    long qpool_id = wq_pool_id % pgrid[1];
 
     app_log(2, "  Evaluation of the screened interaction:");
     app_log(2, "    - processor grid for Pi/W: (w, q, P, Q) = ({}, {}, {}, {})", pgrid[0], pgrid[1], pgrid[2], pgrid[3]);
     app_log(2, "    - block size: (w, q, P, Q) = ({}, {}, {}, {})\n", block_size[0], block_size[1], block_size[2], block_size[3]);
 
     // Setup wq_intra_comm
-    mpi3::communicator wq_intra_comm = thc.mpi()->comm.split(w_origin*nqpts + q_origin, thc.mpi()->comm.rank());
+    mpi3::communicator wq_intra_comm = thc.mpi()->comm.split(wq_pool_id, thc.mpi()->comm.rank());
     utils::check(wq_intra_comm.size() == pgrid[2]*pgrid[3], "wq_intra_comm.size() != pgrid[2]*pgrid[3]");
     // Setup q_intra_comm
-    mpi3::communicator q_intra_comm = thc.mpi()->comm.split(q_origin, thc.mpi()->comm.rank());
+    mpi3::communicator q_intra_comm = thc.mpi()->comm.split(qpool_id, thc.mpi()->comm.rank());
     utils::check(q_intra_comm.size() == pgrid[0]*pgrid[2]*pgrid[3], "q_intra_comm.size() != pgrid[0]*pgrid[2]*pgrid[3]");
 
     using Array_2D_t = memory::array<HOST_MEMORY, ComplexType, 2>;
@@ -257,6 +261,14 @@ namespace solvers {
       // 4. W = X - Z
       Pi_PQ -= Z_PQ;
     };
+    long n_matrices = 0;   // matrices solved by this rank (own, then borrowed)
+    double t_solve = 0.0;  // seconds in the solves of this rank, without the Z delivery and the lending exchanges
+    auto timed_dyson_one = [&]() {
+      double t0 = MPI_Wtime();
+      dyson_one();
+      t_solve += MPI_Wtime() - t0;
+      ++n_matrices;
+    };
     for (size_t iq_loc = 0; iq_loc < nq_loc; ++iq_loc) {
       long iq = q_origin + iq_loc;
       if (dZ_qPQ) {
@@ -268,7 +280,7 @@ namespace solvers {
       long nw_here = (balanced and long(iq_loc) == balance->tail()) ? balance->n_kept() : long(nw_loc);
       for (long n = 0; n < nw_here; ++n) {
         Pi_PQ = Pi_wqPQ(n, iq_loc, nda::ellipsis{});
-        dyson_one();
+        timed_dyson_one();
         Pi_wqPQ(n, iq_loc, nda::ellipsis{}) = Pi_PQ;
       }
     }
@@ -278,7 +290,7 @@ namespace solvers {
         Z_PQ = Z_borrowed(iseg, nda::ellipsis{});
         for (long row = seg.row0; row < seg.row0 + seg.w1 - seg.w0; ++row) {
           Pi_PQ = Pi_borrowed(row, nda::ellipsis{});
-          dyson_one();
+          timed_dyson_one();
           Pi_borrowed(row, nda::ellipsis{}) = Pi_PQ;
         }
       }
@@ -288,6 +300,17 @@ namespace solvers {
     if (!dZ_qPQ)
       for (long iq_loc = nq_loc; iq_loc < nq_loc_max; ++iq_loc)
         Z_PQ = thc.Z(0, P_rng, Q_rng, qpool_id, pgrid[1], q_intra_comm);
+
+    {
+      // Load of the (w, q) pools: matrices and solve time per rank, from one max and one sum reduction
+      auto& comm = thc.mpi()->comm;
+      std::array<double, 3> mx = {double(n_matrices), t_solve, -t_solve};   // max n, max t, -min t
+      std::array<double, 2> sm = {double(n_matrices), t_solve};
+      comm.all_reduce_in_place_n(mx.data(), mx.size(), boost::mpi3::max<>{});
+      comm.all_reduce_in_place_n(sm.data(), sm.size(), std::plus<>{});
+      app_log(2, "    - matrices per rank: max {:.0f}, mean {:.1f}; solve time per rank: min {:.3f}, mean {:.3f}, max {:.3f} sec\n",
+              mx[0], sm[0] / comm.size(), -mx[2], sm[1] / comm.size(), mx[1]);
+    }
 
     _Timer.stop("EVALUATE_W");
 
