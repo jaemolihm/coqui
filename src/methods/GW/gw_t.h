@@ -64,8 +64,12 @@ namespace methods {
       using shape_t = std::array<long,N>;
 
     public:
+      /**
+       * @param pivot_permutation - opt-in: evaluate the IBZ THC-GW self-energy with the pivot permutation kernel
+       *                            (eval_Sigma_all_kspace_perm); requires THC pivots closed under the space group
+       */
       gw_t(const imag_axes_ft::IAFT *ft, std::string div = "gygi",
-           std::string output = "coqui");
+           std::string output = "coqui", bool pivot_permutation = false);
 
       ~gw_t() {}
 
@@ -223,6 +227,17 @@ namespace methods {
                                  sArray_t<Array_5D_t> &sSigma_tskij,
                                  THC_ERI auto &thc,
                                  bool minus_t);
+      /**
+       * Evaluate GW self-energy on the k space at the IBZ k-points with the sum over all full-BZ q-points, W(q)
+       * obtained from the IBZ W by the pivot permutation and phase (pivot_symmetry_t), for both tau and beta-tau
+       * of every local tau. Replaces the symmetry-group loop and the per-operation rotation of
+       * eval_Sigma_all_kspace; requires THC pivots closed under the space group.
+       */
+      template<nda::MemoryArray Array_5D_t, nda::MemoryArray Array_4D_t, typename communicator_t>
+      void eval_Sigma_all_kspace_perm(const nda::MemoryArrayOfRank<5> auto &G_tskij,
+                                      const memory::darray_t<Array_4D_t, communicator_t> &dW_tqPQ,
+                                      sArray_t<Array_5D_t> &sSigma_tskij,
+                                      THC_ERI auto &thc);
       // details of eval_Sigma_all_kspace
       template<nda::MemoryArray Array_4D_t, typename communicator_t>
       void eval_Sigma_all_k_impl(long it, const memory::darray_t<Array_4D_t, communicator_t> &dG_skPQ,
@@ -254,6 +269,9 @@ namespace methods {
       const imag_axes_ft::IAFT* _ft = nullptr;
 
       std::string _div_treatment = "ignore_g0";
+
+      // evaluate the IBZ self-energy with the pivot permutation kernel (closed THC pivots)
+      bool _pivot_permutation = false;
 
       // current iteration in SCF. Modified externally.
       long _iter = 0;

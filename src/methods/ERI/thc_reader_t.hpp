@@ -37,6 +37,7 @@
 #include "h5/h5.hpp"
 
 #include "numerics/distributed_array/nda.hpp"
+#include "methods/ERI/pivot_symmetry.hpp"
 #include "numerics/distributed_array/h5.hpp"
 #include "numerics/shared_array/nda.hpp"
 
@@ -1054,6 +1055,37 @@ namespace methods {
     // guarantee MPI-independent r_P (ordinary THC pivot selection can be slightly
     // MPI-nondeterministic at loose thresholds).
     auto const& ri() const { return _rp; }
+
+    /**
+     * Permutation and phase maps of the pivots under the space group, built on first use (aborts if the pivots
+     * are not closed under the group). Called by the permutation GW self-energy once per run.
+     */
+    pivot_symmetry_t const& pivot_symmetry() const {
+      if (not _pivot_symmetry.has_value()) {
+        nda::array<long,1> rp(_rp.size());
+        rp = _rp;
+        _pivot_symmetry = make_pivot_symmetry(*_MF, rp, _rho_g.mesh());
+        // Check X(k)_P = k_phase(k,P) X(k_ibz)_{k_perm(k,P)} on the collocation matrix of every k that is not a
+        // time-reversal image: the relation the permutation kernels rely on
+        auto const& ps = _pivot_symmetry.value();
+        double dmax = 0.0, xmax = 0.0;
+        for (long is = 0; is < _ns; ++is)
+          for (long k = 0; k < _nkpts - _MF->nkpts_trev_pairs(); ++k) {
+            auto Xk = X(is, 0, k);
+            auto Xi = X(is, 0, _MF->kp_to_ibz(k));
+            for (long P = 0; P < _Np; ++P)
+              for (long a = 0; a < Xk.extent(1); ++a) {
+                dmax = std::max(dmax, std::abs(Xk(P, a) - ps.k_phase(k, P) * Xi(ps.k_perm(k, P), a)));
+                xmax = std::max(xmax, std::abs(Xk(P, a)));
+              }
+          }
+        app_log(2, "  Pivot symmetry: max |X(k) - phase * X(k_ibz)[perm]| = {:.2e} (max |X| = {:.2e})", dmax, xmax);
+        utils::check(dmax <= 1e-10 * xmax,
+                     "thc_reader_t::pivot_symmetry: X(k) is not the permuted X(k_ibz) (max defect {:.3e}, max |X| "
+                     "{:.3e}). Pivot closure or the symmetry conventions are violated.", dmax, xmax);
+      }
+      return _pivot_symmetry.value();
+    }
     int Np() const { return _Np; }
     int nkpts() const { return _nkpts; }
     int nkpts_ibz() const { return _nkpts_ibz; }
@@ -1252,6 +1284,7 @@ namespace methods {
     memory::array<HOST_MEMORY, ComplexType, 2> _Chi_head;
     memory::array<HOST_MEMORY, ComplexType, 2> _Chi_bar_head;
     memory::array<HOST_MEMORY, long, 1> _rp;
+    mutable std::optional<pivot_symmetry_t> _pivot_symmetry;
 
     mutable utils::TimerManager _Timer;
   };

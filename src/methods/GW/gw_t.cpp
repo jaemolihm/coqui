@@ -36,9 +36,10 @@
 namespace methods {
   namespace solvers {
 
-    gw_t::gw_t(const imag_axes_ft::IAFT *ft, std::string div, std::string output):
+    gw_t::gw_t(const imag_axes_ft::IAFT *ft, std::string div, std::string output, bool pivot_permutation):
        _ft(ft),
        _div_treatment(div),
+       _pivot_permutation(pivot_permutation),
        _output(output),
        _Timer() {}
 
@@ -63,6 +64,8 @@ namespace methods {
         app_log(2, "    Evaluate Sigma (K):      {0:.3f} sec", _Timer.elapsed("EVALUATE_SIGMA_K"));
         app_log(2, "      - Alloc:               {0:.3f} sec", _Timer.elapsed("SIGMA_ALLOC_K"));
         app_log(2, "      - Gij -> Guv:          {0:.3f} sec", _Timer.elapsed("SIGMA_PRIM_TO_AUX"));
+        if (_Timer.elapsed("SIGMA_PERM_W") > 0.0)
+          app_log(2, "      - W permutation:       {0:.3f} sec", _Timer.elapsed("SIGMA_PERM_W"));
         app_log(2, "      - Hadamard product:    {0:.3f} sec", _Timer.elapsed("SIGMA_HADPROD_K"));
         app_log(2, "      - Sigma_uv -> Sigma_ij {0:.3f} sec", _Timer.elapsed("SIGMA_A2P_K"));
         app_log(2, "      - node reduce (t-pool):{0:.3f} sec", _Timer.elapsed("SIGMA_TREDUCE_K"));

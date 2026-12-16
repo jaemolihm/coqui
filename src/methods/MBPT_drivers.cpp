@@ -222,6 +222,9 @@ std::string restart_div_treatment(mpi_context_t& mpi, ptree const& pt, const std
  *  - prefix: "bdft.mbpt" Prefix used when output is not provided.
  *  - restart: "false" Restart from a previous bdft.scf calculation. div_treatment and hf_div_treatment are taken from
  *             the checkpoint when it stores them; a value that would run differently is an error.
+ *  - pivot_permutation: "false" Opt-in (gw, IBZ THC): evaluate the self-energy at the IBZ k-points over the full-BZ q
+ *             with W permuted from the IBZ q by the pivot permutation. Requires THC pivots closed under the space
+ *             group (pivot_file); aborts otherwise.
  *  - t_prescreen_thresh: "0.0" Threshold for prescreening in time (GF2 only for now)
  */
 template<typename eri_t>
@@ -335,7 +338,8 @@ void mbpt(std::string solver_type, eri_t &eri, ptree const& pt)
       iter_solver = nullptr;
     }
     solvers::scr_coulomb_t scr_eri(&ft, screen_type, div_treatment);
-    solvers::gw_t gw(&ft, div_treatment, output);
+    auto pivot_permutation = io::get_value_with_default<bool>(pt, "pivot_permutation", false);
+    solvers::gw_t gw(&ft, div_treatment, output, pivot_permutation);
     if (screen_type.substr(0,8)=="gw_edmft") {
 
       auto wannier_file = io::get_value<std::string>(pt,"wannier_file",err+"wannier_file");
