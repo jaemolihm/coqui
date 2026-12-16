@@ -53,8 +53,8 @@ namespace methods
 namespace detail 
 {
 
-// encapsulates details of construction of rho_g 
-auto make_grid(utils::Communicator auto&& comm, double ecut, mf::MF& mf)
+// encapsulates details of construction of rho_g (origin-centred sphere |G|^2 <= 2 ecut)
+auto make_grid_origin(utils::Communicator auto&& comm, double ecut, mf::MF& mf)
 {
   // until you propagate the change everywhere
   if(not mf.has_wfc_grid() or (ecut <= 0) or (std::abs(ecut-mf.ecutrho()) < 1e-3) ) 
@@ -70,14 +70,42 @@ auto make_grid(utils::Communicator auto&& comm, double ecut, mf::MF& mf)
   }
 }
 
-// The interpolating vectors are truncated to rho_g before the ISDF fit, so at most
-// rho_g.size() of them can be linearly independent. Beyond that the THC overlap
+/*
+ * Construction of rho_g for ecut_center = "origin" | "q".
+ * "q": V(q) sums over the sphere |G - Q|^2 <= 2 ecut, and each slot of the THC mesh stands for the alias of G that
+ * lies in that sphere. The alias is unique for every q if ecut < grids::shifted_sphere_ecut_max(mesh), which the
+ * mesh of find_fft_mesh does not guarantee; the mesh is then enlarged by 2 per axis (and made symmetry consistent)
+ * until it holds, and the enlargement is logged.
+ */
+auto make_grid(utils::Communicator auto&& comm, double ecut, mf::MF& mf, std::string const& ecut_center)
+{
+  auto grid = make_grid_origin(comm,ecut,mf);
+  if(ecut_center == "origin") return grid;
+
+  // 1. the interpolating vectors must live on the G axis of an FFT mesh
+  utils::check(mf.has_wfc_grid(),
+               "thc: ecut_center = 'q' requires a mean field with orbitals on an FFT grid.");
+  // 2. enlarge the mesh until the alias of every slot in the sphere is unique
+  double ecut_grid = grid.ecut();
+  nda::array<int,1> mesh0(3);
+  for(int i=0; i<3; ++i) mesh0(i) = int(grid.mesh(i));
+  auto mesh = grids::enlarge_mesh_for_shifted_sphere(mesh0,ecut_grid,mf.recv(),mf.symm_list());
+  if( mesh(0) == mesh0(0) and mesh(1) == mesh0(1) and mesh(2) == mesh0(2) ) return grid;
+  app_log(1,"  ecut_center = q: ecut = {} a.u. is not below the alias-free limit {} a.u. of the FFT mesh "
+            "({},{},{}); using the mesh ({},{},{}) instead.",
+          ecut_grid, grids::shifted_sphere_ecut_max(mesh0,mf.recv()), mesh0(0), mesh0(1), mesh0(2),
+          mesh(0), mesh(1), mesh(2));
+  return grids::truncated_g_grid( ecut_grid, mesh, mf.recv() );
+}
+
+// The interpolating vectors are truncated to the Coulomb sphere S_q (rho_g for "origin") before the ISDF fit, so at
+// most npw = min_q |S_q| of them can be linearly independent. Beyond that the THC overlap
 // matrix S = Z*dagger(Z) is exactly singular; its LU inverse in thc::evaluate() still
 // returns info==0 on roundoff-sized pivots, so the integrals come out silently wrong
 // rather than failing. Refuse to build in that regime.
 void check_npts_vs_pw(long nIpts, long npw, double ecut, bool has_pw_basis)
 {
-  // rho_g.size() bounds nothing without a plane-wave basis.
+  // npw bounds nothing without a plane-wave basis.
   if (not has_pw_basis) return;
   utils::check( nIpts <= npw,
                 "thc::interpolating_points: number of interpolating points ({}) exceeds the "
@@ -111,6 +139,11 @@ auto make_wfc_to_rho(utils::mpi_context_t<mpi3::communicator>& mpi,
  *  Important options:
  *  - ecut: "1.4 * ecutwfc" (falls back to "0.4 * ecutrho" when no wfc grid is available),
  *          Plane wave cutoff used for the evaluation of coulomb matrix elements.
+ *  - ecut_center: "origin". "origin" sums V(q) over the plane waves |G|^2 <= 2 ecut for every q; "q" sums over
+ *          |G - Q|^2 <= 2 ecut, which keeps the umklapp elements of the little group of Q exact (see
+ *          make_thc_coulomb). With "q" the overlap S, the dual head and the inverse interpolating vectors are
+ *          also restricted to that sphere. Needs orbitals on an FFT grid. If the sphere does not fit the FFT mesh
+ *          alias-free, the mesh is enlarged (logged).
  *  - thresh: "1e-5", Threshold in cholesky decomposition.
  *  - band_weights: "true". For an augmented mean field, weight the bands by the
  *          stored augmentation singular values in the pivot search and zeta fit.
@@ -163,7 +196,8 @@ thc::thc(mf::MF *mf_,
   Timer(),
   ecut( io::get_value_with_default<double>(pt,"ecut",
           mf->has_wfc_grid() ? 1.4*mf->wfc_truncated_grid()->ecut() : 0.4*mf->ecutrho()) ),
-  rho_g( detail::make_grid(mpi->comm,ecut,*mf) ),
+  ecut_center( read_ecut_center(pt) ),
+  rho_g( detail::make_grid(mpi->comm,ecut,*mf,ecut_center) ),
   swfc_to_rho(detail::make_wfc_to_rho(*mpi,(mf->has_wfc_grid()?*(mf->wfc_truncated_grid()):rho_g),rho_g)),
   vG( io::check_child_exists(pt,"potential") ? io::find_child(pt,"potential") : ptree{}),
   default_block_size( io::get_value_with_default<int>(pt,"matrix_block_size",1024) ), 
@@ -352,6 +386,31 @@ thc::thc(mf::MF *mf_,
             by_default ? "default for nbnd_protected > 0" : "explicit", unprot_band_start, nb);
   }
 
+  // G axis of the interpolating vectors
+  if(ecut_center == "q") {
+    // 1. union over the IBZ q of the slots of the spheres |G - Q|^2 <= 2 ecut, rho_g.gv_to_fft() first
+    long nq = mf->nqpts_ibz();
+    nda::array<double,2> dk_list(nq,3);
+    for(long iq=0; iq<nq; ++iq)
+      for(int a=0; a<3; ++a) dk_list(iq,a) = -mf->Qpts()(iq,a);
+    auto U = grids::sphere_union_slots(rho_g.gv_to_fft(),rho_g.mesh(),mf->recv(),rho_g.ecut(),dk_list);
+    coul_slots = memory::unified_array<long,1>(U.size());
+    for(long i=0; i<U.size(); ++i) coul_slots(i) = U(i);
+    // 2. smallest sphere bounds the rank of the fit
+    npw_min = rho_g.size();
+    for(long iq=0; iq<nq; ++iq) {
+      auto [miller,gcart,in_sphere] = coulomb_sphere_labels(mf->Qpts()(iq,nda::range::all));
+      long cnt = 0;
+      for(long i=0; i<in_sphere.size(); ++i) if(in_sphere(i)) ++cnt;
+      npw_min = std::min(npw_min,cnt);
+    }
+  } else {
+    // the origin-centred sphere for every q
+    coul_slots = memory::unified_array<long,1>(rho_g.gv_to_fft().size());
+    for(long i=0; i<coul_slots.size(); ++i) coul_slots(i) = rho_g.gv_to_fft()(i);
+    npw_min = rho_g.size();
+  }
+
   if (print_metadata_) print_metadata();
 
   for( auto& v: {"TOTAL","IO_SAVE","IO_ORBS","ALLOC","ip_COMM","COMM","FFT","FFTPLAN","DistOrbs","IpIter",
@@ -376,6 +435,10 @@ void thc::print_metadata()
   app_log(1,"  ----------------------------");
   app_log(1,"  Energy cutoff                = {} a.u. | FFT mesh = ({},{},{}), Number of PWs = {}",
           ecut, rho_g.mesh(0),rho_g.mesh(1),rho_g.mesh(2), rho_g.size());
+  app_log(1,"  Coulomb sphere centre        = {}", ecut_center);
+  if(ecut_center == "q")
+    app_log(1,"  G axis of the interpolating vectors = {} slots (union of the spheres |G - Q|^2 <= 2 ecut over "
+              "the IBZ q)", coul_slots.size());
   app_log(2,"  Default Slate block size     = {}",default_block_size);
   app_log(2,"  Default cholesky block size  = {}",default_cholesky_block_size);
   app_log(1,"  Threshold                    = {}",thresh);
@@ -411,12 +474,12 @@ auto thc::interpolating_points(int iq, int max, nda::range a_range, nda::range b
   bool gamma = (Q(0)*Q(0)+Q(1)*Q(1)+Q(2)*Q(2) < 1e-8);
   if((a_range==b_range) and gamma and (mf->nkpts()!=mf->nkpts_ibz()) ) {
       auto return_v = chol_metric_impl_ibz<MEM,true,true>(iq,max,a_range,b_range,default_cholesky_block_size);
-      detail::check_npts_vs_pw(std::get<0>(return_v).size(), rho_g.size(), ecut, mf->has_wfc_grid());
+      detail::check_npts_vs_pw(std::get<0>(return_v).size(), npw_min, ecut, mf->has_wfc_grid());
       Timer.stop("TOTAL");
       return return_v;
   } else {
       auto return_v = chol_metric_impl<MEM,true,true>(iq,max,a_range,b_range,default_cholesky_block_size, C_skai);
-      detail::check_npts_vs_pw(std::get<0>(return_v).size(), rho_g.size(), ecut, mf->has_wfc_grid());
+      detail::check_npts_vs_pw(std::get<0>(return_v).size(), npw_min, ecut, mf->has_wfc_grid());
       Timer.stop("TOTAL");
       return return_v;
   }
@@ -448,7 +511,7 @@ auto thc::interpolating_points(nda::MemoryArrayOfRank<4> auto const& C_skai, int
   nda::range a_range(C_skai.extent(2));
   nda::range b_range(mf->nbnd());
   auto return_v = chol_metric_impl<MEM,true,true>(iq,max,a_range,b_range,default_cholesky_block_size,std::addressof(C_skai));
-  detail::check_npts_vs_pw(std::get<0>(return_v).size(), rho_g.size(), ecut, mf->has_wfc_grid());
+  detail::check_npts_vs_pw(std::get<0>(return_v).size(), npw_min, ecut, mf->has_wfc_grid());
   Timer.stop("TOTAL");
   return return_v;
 }
@@ -633,6 +696,8 @@ void thc::save(h5::group& gh5, std::string format, memory::array<MEM,long,1> con
       nda::h5_write(gh5, "interpolating_points", ri_h, false);
       nda::h5_write(gh5, "interpolating_vectors_G0", Z_head_qu, false);
       nda::h5_write(gh5, "dual_interpolating_vectors_G0", Zbar_head_qu, false);
+      // written only for "q", so that the file of the default build keeps its datasets
+      if(ecut_center == "q") h5::h5_write(gh5, "ecut_center", ecut_center);
     }
     // V [ q, u, v ]
     math::nda::h5_write(gh5, "coulomb_matrix", V);

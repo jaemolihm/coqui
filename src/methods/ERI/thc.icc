@@ -1836,10 +1836,10 @@ void thc::build_Vxc_quv(DArr_t const& Z_quG,
                 "thc::build_Vxc_quv: Z_quG must be host- or unified-resident.");
   long nqpts_ibz = mf->nqpts_ibz();
   long nIpts = Z_quG.global_shape()[1];
-  long nG = rho_g.size();
+  long nG = coul_slots.size();
   utils::check(Z_quG.global_shape()[2] == nG,
                "thc::build_Vxc_quv: the interpolating vectors are not in G-space "
-               "(shape(2) = {}, rho_g.size() = {}). Vxc requires a mean field with "
+               "(shape(2) = {}, G axis = {}). Vxc requires a mean field with "
                "orbitals on an FFT grid.", Z_quG.global_shape()[2], nG);
   // The kernel fields carry no spin index (QE dgradcorr, nspin = 1), and the
   // interpolating vectors are spin-summed, so there is nothing to pair a
@@ -1887,7 +1887,10 @@ void thc::build_Vxc_quv(DArr_t const& Z_quG,
     nda::stack_array<double,3> q_cart;
     for( int a=0; a<3; ++a ) q_cart(a) = Q(q,a);
 
-    auto Vxc_q = compute_Vxc_for_q(xc, rho_g, zeta_uG, q_cart, mf->volume(),
+    // G label of each column of zeta_uG: the slot of rho_g (dk = 0), or its alias in |G - Q|^2 <= 2 ecut
+    auto [miller,gcart,in_sphere] = coulomb_sphere_labels(q_cart);
+
+    auto Vxc_q = compute_Vxc_for_q(xc, miller, gcart, in_sphere, zeta_uG, q_cart, mf->volume(),
                                    vxc_block_size, q_comm);
 
     auto Vloc = dVxc.local();
@@ -2011,6 +2014,30 @@ auto thc::intvec_impl(nda::MemoryArrayOfRank<1> auto const& IPts,
 
   if constexpr (return_coul_matrix) {
 
+    // 1. Z(q,u,g) *= [slot g in S_q] under ecut_center = "q": S = Z Z^H, the head vectors, I(q,u,G) and the Coulomb
+    // matrix below then all sum over S_q = {G : |G - Q|^2 <= 2 ecut} (the fit itself is column by column in G).
+    // The G = 0 slot is in every S_q, so the head vectors keep their meaning.
+    if(ecut_center == "q") {
+      auto gv_to_fft_ = rho_g.gv_to_fft();
+      long g0_ = std::distance(gv_to_fft_.begin(), std::find(gv_to_fft_.begin(), gv_to_fft_.end(), 0));
+      memory::unified_array<ComplexType,1> mask(coul_slots.size());
+      for( auto [iq,q] : itertools::enumerate(Z_quG.local_range(0)) ) {
+        auto [miller,gcart,in_sphere] = coulomb_sphere_labels(Q(q,all));
+        utils::check(in_sphere(g0_), "thc::intvec_impl: the G = 0 slot is outside the sphere |G - Q|^2 <= 2 ecut "
+                                     "at iq = {}: |Q| is larger than the cutoff radius.", q);
+        for( long g=0; g<coul_slots.size(); ++g ) mask(g) = (in_sphere(g) ? ComplexType(1.0) : ComplexType(0.0));
+        auto Zl = Z_quG.local();
+        if constexpr (MEM==HOST_MEMORY) {
+          for( auto iu : nda::range(Z_quG.local_shape()[1]) )
+            for( auto [ig, g] : itertools::enumerate(Z_quG.local_range(2)) )
+              Zl(iq, iu, ig) *= mask(g);
+        } else {
+          nda::tensor::elementwise(ComplexType(1.0),mask(Z_quG.local_range(2)),"g",
+                                   ComplexType(1.0),Zl(iq,all,all),"ug",nda::tensor::op::MUL);
+        }
+      }
+    }
+
     // Semilocal xc kernel, contracted against the interpolating vectors while
     // Z_quG still holds them unweighted. Deliberately a separate object from
     // C_quv: Vxc is only valid in the direct (Hartree) channel, so it must not
@@ -2104,11 +2131,21 @@ auto thc::intvec_impl(nda::MemoryArrayOfRank<1> auto const& IPts,
     Timer.start("VCoul");
     Timer.start("ALLOC");
     nda::array<RealType,1> v_zero = {0.0,0.0,0.0};
-    memory::unified_array<ComplexType,1> sqrtVg(rho_g.size());
+    memory::unified_array<ComplexType,1> sqrtVg(coul_slots.size());
     Timer.stop("ALLOC");
-    // multiply Coulomb potential
+    // 2. Z(q,u,g) *= sqrt(v(|G_q - Q|)) (G_q = G for "origin"), the Coulomb potential
     for( auto [iq,q] : itertools::enumerate(Z_quG.local_range(0)) ) {
-      vG.evaluate(sqrtVg,mf->lattv(),rho_g.g_vectors(),v_zero,Q(q,all));
+      if(ecut_center == "q") {
+        // Using the labels G_q of the slots in S_q: sqrtVg(g) = sqrt(v(|G_q - Q|))
+        auto [miller,gcart,in_sphere] = coulomb_sphere_labels(Q(q,all));
+        memory::unified_array<RealType,2> gv_q(coul_slots.size(),3);
+        for( long g=0; g<coul_slots.size(); ++g )
+          for( int a=0; a<3; ++a ) gv_q(g,a) = gcart(g,a);
+        vG.evaluate(sqrtVg,mf->lattv(),gv_q,v_zero,Q(q,all));
+      } else {
+        // Using rho_g.g_vectors()
+        vG.evaluate(sqrtVg,mf->lattv(),rho_g.g_vectors(),v_zero,Q(q,all));
+      }
       for( auto& v: sqrtVg ) v = std::sqrt(v);
       if constexpr (MEM==HOST_MEMORY) {
         for( auto iu : nda::range(Z_quG.local_shape()[1]) )
