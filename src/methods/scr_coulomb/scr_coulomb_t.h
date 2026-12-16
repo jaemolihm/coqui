@@ -23,6 +23,8 @@
 #define COQUI_SCR_COULOMB_T_H
 
 #include <cstdlib>
+#include <optional>
+#include <vector>
 
 #include "configuration.hpp"
 #include "nda/nda.hpp"
@@ -86,10 +88,17 @@ namespace solvers {
     using shape_t = std::array<long,N>;
 
   public:
+    /**
+     * @param pivot_permutation - opt-in (screen_type "rpa" only): the tau-side Pi and W are laid out on (P, Q) blocks
+     *                            cut at closed pivot blocks (Pi_tau_orbit_block), and Pi lifts G at the IBZ k-points
+     *                            only and permutes it to the full BZ (pivot_symmetry_t). The layout gw_t's
+     *                            "kperm" self-energy needs; requires orbit-contiguous closed THC pivots.
+     */
     scr_coulomb_t(
         const imag_axes_ft::IAFT *ft,
         std::string screen_type,
-      std::string div = "gygi");
+      std::string div = "gygi",
+      bool pivot_permutation = false);
 
     scr_coulomb_t(scr_coulomb_t const&) = default;
     scr_coulomb_t(scr_coulomb_t &&) = default;
@@ -177,6 +186,26 @@ namespace solvers {
 
       return std::make_tuple(std::array<long, 4>{ntpools, 1, np_P, np_Q},
                              std::array<long, 4>{1, 1, 1, 1});
+    }
+
+    /**
+     * (origin, local shape) over the (t, q, P, Q) axes of rank `rank` on the tau-side grid t_pgrid (Pi_tau_proc_grid)
+     * when the P and Q axes are cut at P_cuts and Q_cuts (pivot_block_cuts) instead of evenly: the orbit-aligned
+     * layout of pivot_permutation, under which every pivot permutation is rank-local. Ranks are ordered as in
+     * make_distributed_array for C-order arrays (Q fastest, then P, then t); the t axis is chunked as there
+     * (block size 1) and q is whole. Called by eval_Pi_rpa_Rspace.
+     */
+    static auto Pi_tau_orbit_block(long rank, std::array<long, 4> t_pgrid, std::array<long, 4> gshape,
+                                   std::vector<long> const& P_cuts, std::vector<long> const& Q_cuts)
+    -> std::pair<std::array<long, 4>, std::array<long, 4>> {
+      utils::check(t_pgrid[1] == 1, "Pi_tau_orbit_block: q axis must be undivided (pgrid[1] = {})", t_pgrid[1]);
+      long iQ = rank % t_pgrid[3];
+      long iP = (rank / t_pgrid[3]) % t_pgrid[2];
+      long it = rank / (t_pgrid[3] * t_pgrid[2]);
+      auto [t0, t1] = itertools::chunk_range(0, gshape[0], t_pgrid[0], it);
+      std::array<long, 4> origin = {t0, 0, P_cuts[iP], Q_cuts[iQ]};
+      std::array<long, 4> lshape = {t1 - t0, gshape[1], P_cuts[iP + 1] - P_cuts[iP], Q_cuts[iQ + 1] - Q_cuts[iQ]};
+      return {origin, lshape};
     }
 
     /**
@@ -271,7 +300,8 @@ namespace solvers {
     auto w_to_tau(memory::darray_t<local_Array_t, communicator_t> &dW_wqPQ_pos,
                   std::array<long, 4> t_pgrid_out,
                   std::array<long, 4> t_bsize_out = {},
-                  bool reset_input = false)
+                  bool reset_input = false,
+                  std::optional<std::pair<std::array<long, 4>, std::array<long, 4>>> t_block_out = std::nullopt)
     -> memory::darray_t<local_Array_t, mpi3::communicator>;
 
     template<typename comm_t>
@@ -325,6 +355,7 @@ namespace solvers {
     std::string _screen_type = "";
 
     std::string _div_treatment;
+    bool _pivot_permutation = false;
     utils::TimerManager _Timer;
 
     // Distributed bosonic τ↔ω FT engine. The public tau_to_w / w_to_tau
@@ -347,6 +378,7 @@ namespace solvers {
     void print_timers(int level = 2);
 
     std::string div_treatment() const { return _div_treatment; }
+    bool pivot_permutation() const { return _pivot_permutation; }
     std::string& screen_type() { return _screen_type; };
     std::string screen_type() const { return _screen_type; };
 

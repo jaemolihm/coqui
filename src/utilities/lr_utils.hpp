@@ -257,8 +257,12 @@ auto transpose_axes_01(
       "transpose_axes_01: one of the first two axes must be undivided "
       "(pgrid[0]={}, pgrid[1]={})", g0, g1);
 
-  auto d_out = math::nda::make_distributed_array<Array_4D_t>(
-      comm, {g1, g0, g2, g3}, {s1, s0, s2, s3}, {b1, b0, b2, b3});
+  // output block = the input's block with axes 0 and 1 swapped (keeps an orbit-aligned (P, Q) block of
+  // pivot_permutation; for a chunk layout it is the block make_distributed_array gives the swapped grid)
+  auto [o0, o1, o2, o3] = d_in.origin();
+  auto [l0, l1, l2, l3] = d_in.local_shape();
+  memory::darray_t<Array_4D_t, communicator_t> d_out(
+      std::addressof(comm), {g1, g0, g2, g3}, {s1, s0, s2, s3}, {l1, l0, l2, l3}, {o1, o0, o2, o3}, {b1, b0, b2, b3});
 
   auto in_loc = d_in.local();
   auto out_loc = d_out.local();

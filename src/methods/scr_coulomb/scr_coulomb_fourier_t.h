@@ -92,12 +92,17 @@ namespace solvers {
                   bool check_leakage = true)
     -> memory::darray_t<local_Array_t, mpi3::communicator>;
 
+    /**
+     * t_block_out: optional (origin, local shape) of the τ-side output on t_pgrid_out (the orbit-aligned layout of
+     * pivot_permutation, scr_coulomb_t::Pi_tau_orbit_block); default: the chunk layout of (t_pgrid_out, t_bsize_out).
+     */
     template<nda::MemoryArrayOfRank<4> local_Array_t, typename communicator_t>
     auto w_to_tau(memory::darray_t<local_Array_t, communicator_t> &dW_wqPQ_pos,
                   std::array<long, 4> t_pgrid_out,
                   std::array<long, 4> t_bsize_out = {},
                   bool reset_input = false,
-                  bool check_leakage = true)
+                  bool check_leakage = true,
+                  std::optional<std::pair<std::array<long, 4>, std::array<long, 4>>> t_block_out = std::nullopt)
     -> memory::darray_t<local_Array_t, mpi3::communicator>;
 
     /**

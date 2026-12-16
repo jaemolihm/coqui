@@ -34,9 +34,10 @@ namespace solvers {
 
   scr_coulomb_t::scr_coulomb_t(const imag_axes_ft::IAFT *ft,
                                std::string screen_type,
-                               std::string div):
+                               std::string div,
+                               bool pivot_permutation):
     _ft(ft), _screen_type(screen_type),
-    _div_treatment(div), _Timer(), _scr_fourier(ft) {
+    _div_treatment(div), _pivot_permutation(pivot_permutation), _Timer(), _scr_fourier(ft) {
 
     const std::unordered_set<std::string> valid_pi_scheme = {
         "rpa", "rpa_r", "rpa_k",
@@ -48,6 +49,8 @@ namespace solvers {
     };
     utils::check(valid_pi_scheme.find(_screen_type)!=valid_pi_scheme.end(),
                  "scr_coulomb_t: unknown type of polarizability.");
+    utils::check(not _pivot_permutation or _screen_type == "rpa",
+                 "scr_coulomb_t: pivot_permutation requires screen_type = \"rpa\" (got \"{}\").", _screen_type);
 
     // Check if tau_mesh is symmetric w.r.t. beta/2
     auto tau_mesh = _ft->tau_mesh();
@@ -128,6 +131,7 @@ namespace solvers {
       app_log(level, "    Evaluate Pi (R):       {0:8.3f} sec", pi("EVALUATE_PI_R"));
       app_log(level, "      - Alloc:             {0:8.3f} sec", pi("PI_ALLOC_R"));
       app_log(level, "      - Gij -> Guv:        {0:8.3f} sec", pi("PI_PRIM_TO_AUX"));
+      app_log(level, "      - Unpack/permute:    {0:8.3f} sec", pi("PI_UNPACK"));
       app_log(level, "      - FT (k<->R):        {0:8.3f} sec", pi("PI_FT_R"));
       app_log(level, "      - Hadamard product:  {0:8.3f} sec", pi("PI_HADPROD_R"));
     } else if (pi("EVALUATE_PI_K") > 0.0) {
@@ -154,14 +158,17 @@ namespace solvers {
           thc.mpi()->comm.size(), thc.MF()->nqpts_ibz(), _ft->nw_b(), thc.Np());
     }
 
+    // W(tau) comes back on the (origin, local shape) of Pi(tau): the chunk layout of (t_pgrid, t_bsize), or the
+    // orbit-aligned layout of pivot_permutation
     auto t_pgrid = dPi_tqPQ_pos.grid();
     auto t_bsize = dPi_tqPQ_pos.block_size();
+    std::pair<std::array<long, 4>, std::array<long, 4>> t_block = {dPi_tqPQ_pos.origin(), dPi_tqPQ_pos.local_shape()};
     auto dPi_wqPQ = tau_to_w(dPi_tqPQ_pos, w_pgrid, w_bsize, reset_input);
     dyson_W_in_place(dPi_wqPQ, thc);
     if constexpr (w_out) {
       return dPi_wqPQ;
     } else {
-      return w_to_tau(dPi_wqPQ, t_pgrid, t_bsize, true);
+      return w_to_tau(dPi_wqPQ, t_pgrid, t_bsize, true, t_block);
     }
   }
 
@@ -436,10 +443,10 @@ namespace solvers {
   auto scr_coulomb_t::w_to_tau(
       memory::darray_t<local_Array_t, communicator_t> &dW_wqPQ_pos,
       std::array<long, 4> t_pgrid_out, std::array<long, 4> t_bsize_out,
-      bool reset_input)
+      bool reset_input, std::optional<std::pair<std::array<long, 4>, std::array<long, 4>>> t_block_out)
   -> memory::darray_t<local_Array_t, mpi3::communicator>
   {
-    return _scr_fourier.w_to_tau(dW_wqPQ_pos, t_pgrid_out, t_bsize_out, reset_input);
+    return _scr_fourier.w_to_tau(dW_wqPQ_pos, t_pgrid_out, t_bsize_out, reset_input, true, t_block_out);
   }
 
   template<typename comm_t>
@@ -512,7 +519,8 @@ namespace solvers {
 
   template memory::darray_t<Arr4D, mpi3::communicator>
   scr_coulomb_t::w_to_tau(memory::darray_t<Arr4D, mpi3::communicator> &,
-                 std::array<long, 4>, std::array<long, 4>, bool);
+                 std::array<long, 4>, std::array<long, 4>, bool,
+                 std::optional<std::pair<std::array<long, 4>, std::array<long, 4>>>);
 
   template memory::darray_t<Arr4D, mpi3::communicator>
   scr_coulomb_t::tau_to_w(memory::darray_t<Arr4D, mpi3::communicator> &,

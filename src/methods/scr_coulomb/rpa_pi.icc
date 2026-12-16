@@ -15,6 +15,7 @@
 #include "numerics/imag_axes_ft/iaft_utils.hpp"
 #include "methods/ERI/detail/concepts.hpp"
 #include "methods/HF/thc_solver_comm.hpp"
+#include "methods/ERI/pivot_symmetry.hpp"
 
 namespace methods {
 namespace solvers {
@@ -58,9 +59,30 @@ namespace solvers {
                "    - processor grid for Pi: (t, q, P, Q) = ({}, {}, {}, {})\n",
                ntpools, 1, np_P, np_Q);
 
+    // pivot_permutation: P and Q cut at closed pivot blocks (orbit-aligned layout), so that the permutation of G
+    // from the IBZ k to the full BZ is rank-local
+    std::optional<std::pair<std::array<long, 4>, std::array<long, 4>>> orbit_block;
+    if (_pivot_permutation) {
+      auto const& ps = thc.pivot_symmetry();
+      auto P_cuts = pivot_block_cuts(ps.block_start, Np, np_P);
+      auto Q_cuts = pivot_block_cuts(ps.block_start, Np, np_Q);
+      orbit_block = scr_coulomb_t::Pi_tau_orbit_block(mpi->comm.rank(), t_pgrid, {long(nt_half), long(nqpts_ibz), long(Np), long(Np)},
+                                                      P_cuts, Q_cuts);
+      long max_P = 0, max_Q = 0;
+      std::string P_str, Q_str;
+      for (long j = 0; j < np_P; ++j) { max_P = std::max(max_P, P_cuts[j+1] - P_cuts[j]); P_str += fmt::format(" {}", P_cuts[j+1] - P_cuts[j]); }
+      for (long j = 0; j < np_Q; ++j) { max_Q = std::max(max_Q, Q_cuts[j+1] - Q_cuts[j]); Q_str += fmt::format(" {}", Q_cuts[j+1] - Q_cuts[j]); }
+      app_log(2, "    - orbit-aligned (P, Q) layout ({} closed pivot blocks): P chunk sizes{}, Q chunk sizes{}, "
+                 "max/mean block size {:.3f}\n", ps.block_start.size(), P_str, Q_str,
+              double(max_P) * double(max_Q) * double(np_P) * double(np_Q) / (double(Np) * double(Np)));
+    }
+
     _Timer.start("PI_ALLOC_R");
-    auto dPi_tqPQ = make_distributed_array<local_Array_4D_t>(
-        mpi->comm, t_pgrid, {nt_half, nqpts_ibz, Np, Np}, t_bsize);
+    auto dPi_tqPQ = orbit_block.has_value() ?
+        memory::darray_t<local_Array_4D_t, mpi3::communicator>(
+            std::addressof(mpi->comm), t_pgrid, {long(nt_half), long(nqpts_ibz), long(Np), long(Np)},
+            orbit_block->second, orbit_block->first, t_bsize) :
+        make_distributed_array<local_Array_4D_t>(mpi->comm, t_pgrid, {nt_half, nqpts_ibz, Np, Np}, t_bsize);
     auto [t_origin, q_origin, P_origin, Q_origin] = dPi_tqPQ.origin();
     auto [nt_loc, nq_loc, NP_loc, NQ_loc] = dPi_tqPQ.local_shape();
 
@@ -94,22 +116,30 @@ namespace solvers {
     mpi3::communicator t_intra_comm = mpi->comm.split(t_origin, mpi->comm.rank());
     utils::check(t_intra_comm.size()==np_P*np_Q, "t_intra_comm.size() = {} != np_P*np_Q", t_intra_comm.size());
 
+    // (s, k, P, Q) arrays of the t pool on the (P, Q) block of dPi_tqPQ
+    auto make_tpool_array = [&](long nk_rows) {
+      if (not orbit_block.has_value())
+        return make_distributed_array<local_Array_4D_t>(t_intra_comm, {1, 1, np_P, np_Q}, {long(ns), nk_rows, long(Np), long(Np)});
+      return memory::darray_t<local_Array_4D_t, mpi3::communicator>(
+          std::addressof(t_intra_comm), {1, 1, np_P, np_Q}, {long(ns), nk_rows, long(Np), long(Np)},
+          {long(ns), nk_rows, NP_loc, NQ_loc}, {0, 0, P_origin, Q_origin}, {1, 1, 1, 1});
+    };
     // The total memory requirement is ntpools*ns*nkpts*Np*Np rather than nt*ns*nkpts*Np*Np
-    auto dGp_sRPQ = make_distributed_array<local_Array_4D_t>(
-        t_intra_comm, {1, 1, np_P, np_Q}, {ns, nkpts, Np, Np});
-    auto dGn_sRPQ = make_distributed_array<local_Array_4D_t>(
-        t_intra_comm, {1, 1, np_P, np_Q}, {ns, nkpts, Np, Np});
+    auto dGp_sRPQ = make_tpool_array(nkpts);
+    auto dGn_sRPQ = make_tpool_array(nkpts);
     // Row of k-point ik in dGp_sRPQ / dGn_sRPQ: its lexicographic mesh slot on the k FFT path (no permutation
     // inside the FFT), ik on the gemm path.
     std::vector<long> k_row(nkpts);
     for (long ik = 0; ik < long(nkpts); ++ik) k_row[ik] = paths.k_fft ? _fft_k->mesh_slot(ik) : ik;
-    // The lift is staged in dbuf_skPQ only if some k are time-reversal images of others (kp_trev);
+    // The lift is staged in dbuf_skPQ if some k are time-reversal images of others (kp_trev; the nkpts_no_trev
+    // non-trev k, then unpack_trev), or under pivot_permutation (the nkpts_ibz IBZ k, then permute_rows);
     // otherwise it writes G(k) directly into row k_row[k] of dGp_sRPQ / dGn_sRPQ.
-    const bool lift_direct = (nkpts_no_trev == long(nkpts));   // no k-point is a time-reversal image
+    const bool lift_direct = (nkpts_no_trev == long(nkpts)) and not orbit_block.has_value();
     std::optional<std::decay_t<decltype(dGp_sRPQ)>> dbuf_skPQ;
-    if (!lift_direct)
-      dbuf_skPQ.emplace(make_distributed_array<local_Array_4D_t>(
-          t_intra_comm, {1, 1, np_P, np_Q}, {ns, nkpts_no_trev, Np, Np}));
+    if (orbit_block.has_value())
+      dbuf_skPQ.emplace(make_tpool_array(MF->nkpts_ibz()));
+    else if (!lift_direct)
+      dbuf_skPQ.emplace(make_tpool_array(nkpts_no_trev));
     // gemm k-leg staging only: nda zero-fills on construction, so allocating this
     // on the FFT path would fault in pages that are never read.
     nda::matrix<ComplexType> X_R_PQ;
@@ -137,13 +167,41 @@ namespace solvers {
         }
       }
     };
+    // pivot_permutation: G(k) of every k from the IBZ lift (permute_pivot_rows; a trev k is conj of its partner)
+    std::optional<local_pivot_maps_t> k_maps;
+    std::vector<pivot_row_t> perm_rows;
+    if (orbit_block.has_value()) {
+      auto const& ps = thc.pivot_symmetry();
+      auto kp_to_ibz = MF->kp_to_ibz();
+      for (long ik = 0; ik < MF->nkpts_ibz(); ++ik)
+        utils::check(kp_to_ibz(ik) == ik and not kp_trev(ik),
+                     "scr_coulomb_t::eval_Pi_rpa_Rspace: IBZ k-point {} is not its own IBZ image", ik);
+      k_maps.emplace(make_local_pivot_maps(ps.k_perm, ps.k_phase, kp_trev, P_origin, NP_loc, Q_origin, NQ_loc));
+      for (long ik = 0; ik < long(nkpts); ++ik) {
+        long kk = kp_trev(ik) ? kp_trev_pair(ik) : ik;
+        utils::check(not kp_trev(kk), "scr_coulomb_t::eval_Pi_rpa_Rspace: the partner of trev k {} is a trev k", ik);
+        perm_rows.push_back({kk, kp_to_ibz(kk), k_row[ik], bool(kp_trev(ik))});
+      }
+    }
+    auto permute_rows = [&](auto&& Gx_loc) {
+      auto buf_skPQ_loc = dbuf_skPQ->local();
+      for (size_t is = 0; is < ns; ++is)
+        permute_pivot_rows(buf_skPQ_loc(is, nda::ellipsis{}), Gx_loc(is, nda::ellipsis{}), *k_maps, perm_rows);
+    };
+    auto unpack = [&](auto&& Gx_loc) {
+      if (lift_direct) return;
+      _Timer.start("PI_UNPACK");
+      if (orbit_block.has_value()) permute_rows(Gx_loc);
+      else unpack_trev(Gx_loc);
+      _Timer.stop("PI_UNPACK");
+    };
 
     for (size_t it=0; it<nt_loc; it++) {
       // setup Gp
       _Timer.start("PI_PRIM_TO_AUX");
       thc_solver_comm::primary_to_aux(0, 0, G_tskij(it+t_origin,nda::ellipsis{}), dlift_p, thc, MF->kp_to_ibz(), MF->kp_trev(), lift_row);
       _Timer.stop("PI_PRIM_TO_AUX");
-      if (!lift_direct) unpack_trev(Gp_sRPQ_loc);
+      unpack(Gp_sRPQ_loc);
       if (nkpts!=1) {
         _Timer.start("PI_FT_R");
         for (size_t is=0; is<ns; ++is) {
@@ -164,7 +222,7 @@ namespace solvers {
       thc_solver_comm::primary_to_aux(0, 0, G_tskij(G_tskij.shape(0)-it-t_origin-1,nda::ellipsis{}),
                                       dlift_n, thc, MF->kp_to_ibz(), MF->kp_trev(), lift_row);
       _Timer.stop("PI_PRIM_TO_AUX");
-      if (!lift_direct) unpack_trev(Gn_sRPQ_loc);
+      unpack(Gn_sRPQ_loc);
       if (nkpts!=1) {
         _Timer.start("PI_FT_R");
         for (size_t is=0; is<ns; ++is) {

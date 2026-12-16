@@ -64,6 +64,8 @@ namespace methods {
         app_log(2, "    Evaluate Sigma (K):      {0:.3f} sec", _Timer.elapsed("EVALUATE_SIGMA_K"));
         app_log(2, "      - Alloc:               {0:.3f} sec", _Timer.elapsed("SIGMA_ALLOC_K"));
         app_log(2, "      - Gij -> Guv:          {0:.3f} sec", _Timer.elapsed("SIGMA_PRIM_TO_AUX"));
+        if (_Timer.elapsed("SIGMA_PERM_G") > 0.0)
+          app_log(2, "      - G permutation:       {0:.3f} sec", _Timer.elapsed("SIGMA_PERM_G"));
         if (_Timer.elapsed("SIGMA_PERM_W") > 0.0)
           app_log(2, "      - W permutation:       {0:.3f} sec", _Timer.elapsed("SIGMA_PERM_W"));
         app_log(2, "      - Hadamard product:    {0:.3f} sec", _Timer.elapsed("SIGMA_HADPROD_K"));

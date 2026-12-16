@@ -70,7 +70,13 @@ namespace solvers {
       }
       auto in_pgrid = dPi_tqPQ_pos.grid();
       auto in_bsize = dPi_tqPQ_pos.block_size();
-      auto buffer_wi = make_distributed_array<local_Array_t>(*comm, in_pgrid, w_gshape, in_bsize);
+      // ω-side buffer on the input's (q, P, Q) block, ω axis whole (the input's τ axis is whole)
+      auto buf_origin = dPi_tqPQ_pos.origin();
+      auto buf_lshape = dPi_tqPQ_pos.local_shape();
+      buf_origin[0] = 0;
+      buf_lshape[0] = nw_half;
+      memory::darray_t<local_Array_t, mpi3::communicator> buffer_wi(comm, in_pgrid, w_gshape, buf_lshape, buf_origin,
+                                                                    in_bsize);
       {
         auto Pi_ti_loc = dPi_tqPQ_pos.local();
         auto buf_wi_loc = buffer_wi.local();
@@ -143,7 +149,8 @@ namespace solvers {
   auto scr_coulomb_fourier_t::w_to_tau(
       memory::darray_t<local_Array_t, communicator_t> &dW_wqPQ_pos,
       std::array<long, 4> t_pgrid_out, std::array<long, 4> t_bsize_out,
-      bool reset_input, bool check_leakage)
+      bool reset_input, bool check_leakage,
+      std::optional<std::pair<std::array<long, 4>, std::array<long, 4>>> t_block_out)
   -> memory::darray_t<local_Array_t, mpi3::communicator>
   {
     using math::nda::make_distributed_array;
@@ -176,17 +183,33 @@ namespace solvers {
     // Buffer distributes over q AND PQ (tau/omega axis 0 stays undivided for FT).
     auto [b_pgrid, b_bsize] = ft_buffer_dist(comm->size(), t_gshape);
 
+    // τ-side output (or its ω-side twin of global shape gshape) on t_pgrid_out: the chunk layout, or the block
+    // t_block_out with the τ/ω axis whole when t_pgrid_out[0] == 1
+    auto make_t_side = [&](std::array<long, 4> gshape) {
+      if (not t_block_out.has_value())
+        return make_distributed_array<local_Array_t>(*comm, t_pgrid_out, gshape, t_bsize_out);
+      auto [origin, lshape] = t_block_out.value();
+      if (gshape[0] != t_gshape[0]) {
+        utils::check(t_pgrid_out[0] == 1, "w_to_tau: t_block_out on a τ-distributed grid needs the τ extent");
+        origin[0] = 0;
+        lshape[0] = gshape[0];
+      }
+      std::array<long, 4> bsize;
+      for (int n = 0; n < 4; ++n) bsize[n] = std::max(1L, std::min(std::max(1L, t_bsize_out[n]), gshape[n] / t_pgrid_out[n]));
+      return memory::darray_t<local_Array_t, mpi3::communicator>(comm, t_pgrid_out, gshape, lshape, origin, bsize);
+    };
+
     // τ axis rank-local in the output and the input not on the buffer distribution:
     // one redistribute of the input onto the output's distribution, then FT straight
     // into the output, instead of one redistribute into the ω-side buffer and one out
     // of the τ-side one.
     if (t_pgrid_out[0] == 1 and not (dW_wqPQ_pos.grid() == b_pgrid && dW_wqPQ_pos.block_size() == b_bsize)) {
-      auto buffer_wi = make_distributed_array<local_Array_t>(*comm, t_pgrid_out, w_gshape, t_bsize_out);
+      auto buffer_wi = make_t_side(w_gshape);
       _Timer.start("FT_REDISTRIBUTE");
       math::nda::redistribute(dW_wqPQ_pos, buffer_wi);
       _Timer.stop("FT_REDISTRIBUTE");
       if (reset_input) dW_wqPQ_pos.reset();
-      auto dW_tqPQ = make_distributed_array<local_Array_t>(*comm, t_pgrid_out, t_gshape, t_bsize_out);
+      auto dW_tqPQ = make_t_side(t_gshape);
       {
         auto buf_wi_loc = buffer_wi.local();
         auto W_ti_loc = dW_tqPQ.local();
@@ -237,8 +260,7 @@ namespace solvers {
       _ft->check_leakage(buffer_ti, imag_axes_ft::boson, "screened interaction", true);
     }
 
-    auto dW_tqPQ = make_distributed_array<local_Array_t>(
-        *comm, t_pgrid_out, t_gshape, t_bsize_out);
+    auto dW_tqPQ = make_t_side(t_gshape);
 
     _Timer.start("FT_REDISTRIBUTE");
     math::nda::redistribute(buffer_ti, dW_tqPQ);
@@ -258,7 +280,8 @@ namespace solvers {
 
   template memory::darray_t<Arr4D, mpi3::communicator>
   scr_coulomb_fourier_t::w_to_tau(memory::darray_t<Arr4D, mpi3::communicator> &,
-                 std::array<long, 4>, std::array<long, 4>, bool, bool);
+                 std::array<long, 4>, std::array<long, 4>, bool, bool,
+                 std::optional<std::pair<std::array<long, 4>, std::array<long, 4>>>);
 
 }  // solvers
 }  // methods
