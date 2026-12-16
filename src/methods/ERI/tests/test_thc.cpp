@@ -1273,4 +1273,45 @@ TEST_CASE("thc_ecut_center_mesh_enlarge", "[methods]")
   REQUIRE( mesh3(0) == mesh2(0) );
 }
 
+// thc with ecut_center = "q" on a simple-cubic mean field (SrVO3, ecut = 1.4 ecutwfc): the FFT mesh of the origin sphere
+// (find_fft_mesh) is too small for the q-centred sphere, so the constructor enlarges it (and logs it); the build then
+// runs on the larger mesh (swfc_to_rho, pivot search, Muv). The mesh is the one of grids::enlarge_mesh_for_shifted_sphere
+// and holds the sphere alias-free, while "origin" keeps the find_fft_mesh mesh.
+TEST_CASE("thc_ecut_center_mesh_enlarge_wiring", "[methods]")
+{
+  auto& mpi = utils::make_unit_test_mpi_context();
+  auto mf = mf::default_MF(mpi, "qe_svo222_sym");
+  REQUIRE( mf.has_wfc_grid() );
+  double ecut = 1.4*mf.wfc_truncated_grid()->ecut();
+
+  auto pt_origin = make_thc_ptree(ecut,1,1024,1e-3,1);
+  methods::thc thc_origin(std::addressof(mf), *mpi, pt_origin);
+  auto mesh0 = thc_origin.get_fft_mesh();
+
+  auto pt_q = make_thc_ptree(ecut,1,1024,1e-3,1);
+  pt_q.put("ecut_center","q");
+  methods::thc thc_q(std::addressof(mf), *mpi, pt_q);
+  auto mesh = thc_q.get_fft_mesh();
+
+  // the origin mesh is not alias-free for this ecut, the enlarged one is
+  nda::array<int,1> m0(3);
+  for(int i=0; i<3; ++i) m0(i) = int(mesh0(i));
+  REQUIRE( ecut >= grids::shifted_sphere_ecut_max(m0,mf.recv()) );
+  auto expected = grids::enlarge_mesh_for_shifted_sphere(m0,thc_origin.get_rho_g().ecut(),mf.recv(),mf.symm_list());
+  for(int i=0; i<3; ++i) {
+    REQUIRE( mesh(i) == expected(i) );
+    REQUIRE( mesh(i) > mesh0(i) );
+  }
+  nda::array<int,1> m(3);
+  for(int i=0; i<3; ++i) m(i) = int(mesh(i));
+  REQUIRE( thc_q.get_rho_g().ecut() < grids::shifted_sphere_ecut_max(m,mf.recv()) );
+  // the same sphere of G at dk = 0
+  REQUIRE( thc_q.get_rho_g().size() == thc_origin.get_rho_g().size() );
+
+  // the build runs on the larger mesh
+  auto [ri,Xa,Xb] = thc_q.interpolating_points<HOST_MEMORY>();
+  REQUIRE( ri.size() > 0 );
+  auto Muv = thc_q.evaluate<HOST_MEMORY>(ri,Xa,Xb);
+}
+
 } // bdft_tests

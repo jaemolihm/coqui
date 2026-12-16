@@ -246,7 +246,7 @@ namespace detail
 {
 
 // Label of the FFT slot with Miller index m0 (the slot's index in the box of truncated_g_grid) that lies in the sphere
-// |G + dk|^2 <= 2 ecut: m0 itself when it does, else the first of its aliases m0 + t.mesh, t in {-1,0,1}^3, that does.
+// |G + dk|^2 <= 2 ecut: the one of m0 + t.mesh, t in {-1,0,1}^3, that does; aborts when two do.
 // Returns (found, Miller label, G cart). When no alias lies in the sphere, found is false and the label is m0.
 inline auto sphere_label_of_slot(std::array<long,3> const& m0, nda::ArrayOfRank<1> auto const& mesh,
                                  nda::ArrayOfRank<2> auto const& recv, double ecut2,
@@ -260,16 +260,20 @@ inline auto sphere_label_of_slot(std::array<long,3> const& m0, nda::ArrayOfRank<
     double hx = g[0] + dk(0), hy = g[1] + dk(1), hz = g[2] + dk(2);
     return hx*hx + hy*hy + hz*hz <= ecut2;
   };
-  std::array<double,3> g;
-  // 2. the stored label first, then the 26 neighbouring aliases
-  bool found = eval(m0,g);
+  std::array<double,3> g, gtry;
+  // 2. the stored label and its 26 neighbouring aliases: the first in the sphere is the label; a second one means the
+  // mesh is too small for this sphere (the check is exact, shifted_sphere_ecut_max is only sufficient)
+  bool found = false;
   std::array<long,3> m = m0;
-  for(long t0=-1; t0<=1 and not found; ++t0)
-  for(long t1=-1; t1<=1 and not found; ++t1)
-  for(long t2=-1; t2<=1 and not found; ++t2) {
-    if(t0==0 and t1==0 and t2==0) continue;
-    m = {m0[0]+t0*long(mesh(0)), m0[1]+t1*long(mesh(1)), m0[2]+t2*long(mesh(2))};
-    found = eval(m,g);
+  for(long t0=-1; t0<=1; ++t0)
+  for(long t1=-1; t1<=1; ++t1)
+  for(long t2=-1; t2<=1; ++t2) {
+    std::array<long,3> mt = {m0[0]+t0*long(mesh(0)), m0[1]+t1*long(mesh(1)), m0[2]+t2*long(mesh(2))};
+    if(not eval(mt,gtry)) continue;
+    utils::check(not found, "sphere_label_of_slot: FFT slot ({},{},{}) of mesh ({},{},{}) carries two G with "
+                            "|G + dk|^2 <= 2 ecut (({},{},{}) and ({},{},{})): the mesh is too small for the sphere.",
+                 m0[0], m0[1], m0[2], mesh(0), mesh(1), mesh(2), m[0], m[1], m[2], mt[0], mt[1], mt[2]);
+    found = true; m = mt; g = gtry;
   }
   if(not found) { m = m0; eval(m0,g); }
   return std::make_tuple(found, m, g);

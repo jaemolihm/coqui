@@ -1888,9 +1888,7 @@ void thc::build_Vxc_quv(DArr_t const& Z_quG,
     for( int a=0; a<3; ++a ) q_cart(a) = Q(q,a);
 
     // G label of each column of zeta_uG: the slot of rho_g (dk = 0), or its alias in |G - Q|^2 <= 2 ecut
-    nda::array<double,1> dk(3);
-    for( int a=0; a<3; ++a ) dk(a) = (ecut_center == "q" ? -q_cart(a) : 0.0);
-    auto [miller,gcart,in_sphere] = grids::sphere_labels(coul_slots,rho_g.mesh(),mf->recv(),rho_g.ecut(),dk);
+    auto [miller,gcart,in_sphere] = coulomb_sphere_labels(q_cart);
 
     auto Vxc_q = compute_Vxc_for_q(xc, miller, gcart, in_sphere, zeta_uG, q_cart, mf->volume(),
                                    vxc_block_size, q_comm);
@@ -2022,11 +2020,9 @@ auto thc::intvec_impl(nda::MemoryArrayOfRank<1> auto const& IPts,
     if(ecut_center == "q") {
       auto gv_to_fft_ = rho_g.gv_to_fft();
       long g0_ = std::distance(gv_to_fft_.begin(), std::find(gv_to_fft_.begin(), gv_to_fft_.end(), 0));
-      nda::array<double,1> dk(3);
       memory::unified_array<ComplexType,1> mask(coul_slots.size());
       for( auto [iq,q] : itertools::enumerate(Z_quG.local_range(0)) ) {
-        for( int a=0; a<3; ++a ) dk(a) = -Q(q,a);
-        auto [miller,gcart,in_sphere] = grids::sphere_labels(coul_slots,mesh,mf->recv(),rho_g.ecut(),dk);
+        auto [miller,gcart,in_sphere] = coulomb_sphere_labels(Q(q,all));
         utils::check(in_sphere(g0_), "thc::intvec_impl: the G = 0 slot is outside the sphere |G - Q|^2 <= 2 ecut "
                                      "at iq = {}: |Q| is larger than the cutoff radius.", q);
         for( long g=0; g<coul_slots.size(); ++g ) mask(g) = (in_sphere(g) ? ComplexType(1.0) : ComplexType(0.0));
@@ -2136,15 +2132,13 @@ auto thc::intvec_impl(nda::MemoryArrayOfRank<1> auto const& IPts,
     Timer.start("ALLOC");
     nda::array<RealType,1> v_zero = {0.0,0.0,0.0};
     memory::unified_array<ComplexType,1> sqrtVg(coul_slots.size());
-    memory::unified_array<RealType,2> gv_q(coul_slots.size(),3);
     Timer.stop("ALLOC");
-    // multiply Coulomb potential
+    // 2. Z(q,u,g) *= sqrt(v(|G_q - Q|)) (G_q = G for "origin"), the Coulomb potential
     for( auto [iq,q] : itertools::enumerate(Z_quG.local_range(0)) ) {
       if(ecut_center == "q") {
         // Using the labels G_q of the slots in S_q: sqrtVg(g) = sqrt(v(|G_q - Q|))
-        nda::array<double,1> dk(3);
-        for( int a=0; a<3; ++a ) dk(a) = -Q(q,a);
-        auto [miller,gcart,in_sphere] = grids::sphere_labels(coul_slots,mesh,mf->recv(),rho_g.ecut(),dk);
+        auto [miller,gcart,in_sphere] = coulomb_sphere_labels(Q(q,all));
+        memory::unified_array<RealType,2> gv_q(coul_slots.size(),3);
         for( long g=0; g<coul_slots.size(); ++g )
           for( int a=0; a<3; ++a ) gv_q(g,a) = gcart(g,a);
         vG.evaluate(sqrtVg,mf->lattv(),gv_q,v_zero,Q(q,all));

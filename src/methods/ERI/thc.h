@@ -57,6 +57,16 @@ namespace methods
 
 namespace mpi3 = boost::mpi3;
 
+// Value of the option "ecut_center" ("origin" by default), lower-cased and validated. Used by the thc constructor and
+// by make_thc, which compares it with the value saved in an existing THC file.
+inline std::string read_ecut_center(ptree const& pt)
+{
+  auto c = io::get_value_with_default<std::string>(pt,"ecut_center","origin");
+  io::tolower(c);
+  utils::check(c == "origin" or c == "q", "thc: Invalid ecut_center: '{}'. Valid values: 'origin', 'q'.", c);
+  return c;
+}
+
 class thc
 {
   template<int N>
@@ -362,6 +372,16 @@ class thc
   memory::unified_array<long,1> coul_slots;
   // smallest number of G in a sphere S_q over the IBZ q ("q"), else rho_g.size(); bounds the rank of the fit
   long npw_min = 0;
+
+  // Labels of the columns coul_slots in the Coulomb sphere of q: (Miller (n,3), G cartesian (n,3), in_sphere (n)).
+  // Called by intvec_impl (mask, v(|G - Q|)), build_Vxc_quv (xc kernel) and the constructor (npw_min) so that all see
+  // the same sphere: |G - Q|^2 <= 2 ecut for "q", the slots of rho_g (dk = 0) for "origin".
+  auto coulomb_sphere_labels(nda::ArrayOfRank<1> auto const& Qvec) const
+  {
+    nda::array<double,1> dk(3);
+    for(int a=0; a<3; ++a) dk(a) = (ecut_center == "q" ? -Qvec(a) : 0.0);
+    return grids::sphere_labels(coul_slots,rho_g.mesh(),mf->recv(),rho_g.ecut(),dk);
+  }
 
   // object that evaluates potential, v[G,Q]
   pots::potential_t vG;  

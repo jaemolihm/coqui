@@ -79,8 +79,6 @@ auto make_grid_origin(utils::Communicator auto&& comm, double ecut, mf::MF& mf)
  */
 auto make_grid(utils::Communicator auto&& comm, double ecut, mf::MF& mf, std::string const& ecut_center)
 {
-  utils::check(ecut_center == "origin" or ecut_center == "q",
-               "thc: Invalid ecut_center: '{}'. Valid values: 'origin', 'q'.", ecut_center);
   auto grid = make_grid_origin(comm,ecut,mf);
   if(ecut_center == "origin") return grid;
 
@@ -100,14 +98,14 @@ auto make_grid(utils::Communicator auto&& comm, double ecut, mf::MF& mf, std::st
   return grids::truncated_g_grid( ecut_grid, mesh, mf.recv() );
 }
 
-// The interpolating vectors are truncated to rho_g before the ISDF fit, so at most
-// rho_g.size() of them can be linearly independent. Beyond that the THC overlap
+// The interpolating vectors are truncated to the Coulomb sphere S_q (rho_g for "origin") before the ISDF fit, so at
+// most npw = min_q |S_q| of them can be linearly independent. Beyond that the THC overlap
 // matrix S = Z*dagger(Z) is exactly singular; its LU inverse in thc::evaluate() still
 // returns info==0 on roundoff-sized pivots, so the integrals come out silently wrong
 // rather than failing. Refuse to build in that regime.
 void check_npts_vs_pw(long nIpts, long npw, double ecut, bool has_pw_basis)
 {
-  // rho_g.size() bounds nothing without a plane-wave basis.
+  // npw bounds nothing without a plane-wave basis.
   if (not has_pw_basis) return;
   utils::check( nIpts <= npw,
                 "thc::interpolating_points: number of interpolating points ({}) exceeds the "
@@ -198,7 +196,7 @@ thc::thc(mf::MF *mf_,
   Timer(),
   ecut( io::get_value_with_default<double>(pt,"ecut",
           mf->has_wfc_grid() ? 1.4*mf->wfc_truncated_grid()->ecut() : 0.4*mf->ecutrho()) ),
-  ecut_center( io::get_value_with_default<std::string>(pt,"ecut_center","origin") ),
+  ecut_center( read_ecut_center(pt) ),
   rho_g( detail::make_grid(mpi->comm,ecut,*mf,ecut_center) ),
   swfc_to_rho(detail::make_wfc_to_rho(*mpi,(mf->has_wfc_grid()?*(mf->wfc_truncated_grid()):rho_g),rho_g)),
   vG( io::check_child_exists(pt,"potential") ? io::find_child(pt,"potential") : ptree{}),
@@ -401,8 +399,7 @@ thc::thc(mf::MF *mf_,
     // 2. smallest sphere bounds the rank of the fit
     npw_min = rho_g.size();
     for(long iq=0; iq<nq; ++iq) {
-      nda::array<double,1> dk = dk_list(iq,nda::range::all);
-      auto [miller,gcart,in_sphere] = grids::sphere_labels(coul_slots,rho_g.mesh(),mf->recv(),rho_g.ecut(),dk);
+      auto [miller,gcart,in_sphere] = coulomb_sphere_labels(mf->Qpts()(iq,nda::range::all));
       long cnt = 0;
       for(long i=0; i<in_sphere.size(); ++i) if(in_sphere(i)) ++cnt;
       npw_min = std::min(npw_min,cnt);

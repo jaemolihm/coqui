@@ -655,7 +655,7 @@ namespace methods {
         // a file without the dataset was built with the origin-centred sphere
         _ecut_center = "origin";
         if (grp.has_dataset("ecut_center")) h5::h5_read(grp, "ecut_center", _ecut_center);
-        app_log(1, "  THC ecut_center = {} (from file)", _ecut_center);
+        if (_ecut_center != "origin") app_log(1, "  THC ecut_center = {} (from file)", _ecut_center);
         nda::array<long, 1> fft_grid;
         nda::h5_read(grp, "fft_grid", fft_grid);
         _rho_g = grids::truncated_g_grid(_ecut, fft_grid, _MF->recv());

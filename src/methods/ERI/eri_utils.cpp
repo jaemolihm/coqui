@@ -95,7 +95,7 @@ auto make_thc(std::shared_ptr<mf::MF> mf, ptree const& pt) -> thc_reader_t {
   // ecut_center is a property of the file's Coulomb matrix, so an explicit request that differs from the saved one is
   // rejected, while an absent key takes the file's value (thc_reader_t::read logs it).
   if (not build_eri and io::check_child_exists(pt,"ecut_center")) {
-    auto requested = io::get_value_with_default<std::string>(pt,"ecut_center","origin");
+    auto requested = read_ecut_center(pt);
     std::string saved = "origin";   // a file without the dataset was built with the origin-centred sphere
     {
       h5::file file(save, 'r');
