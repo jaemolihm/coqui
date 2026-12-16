@@ -261,7 +261,7 @@ inline auto sphere_label_of_slot(std::array<long,3> const& m0, nda::ArrayOfRank<
     return hx*hx + hy*hy + hz*hz <= ecut2;
   };
   std::array<double,3> g, gtry;
-  // 2. the stored label and its 26 neighbouring aliases: the first in the sphere is the label; a second one means the
+  // 2. the stored label and its 26 neighbouring aliases: the one in the sphere is the label; a second one means the
   // mesh is too small for this sphere (the check is exact, shifted_sphere_ecut_max is only sufficient)
   bool found = false;
   std::array<long,3> m = m0;
@@ -275,7 +275,7 @@ inline auto sphere_label_of_slot(std::array<long,3> const& m0, nda::ArrayOfRank<
                  m0[0], m0[1], m0[2], mesh(0), mesh(1), mesh(2), m[0], m[1], m[2], mt[0], mt[1], mt[2]);
     found = true; m = mt; g = gtry;
   }
-  if(not found) { m = m0; eval(m0,g); }
+  if(not found) eval(m0,g);
   return std::make_tuple(found, m, g);
 }
 

@@ -71,7 +71,9 @@ def make_thc_coulomb(mf, params):
           and is not available with ``cd_dir`` or ``run_isdf``;
           ``lr_thc`` ``compute_delta_V`` rejects such a file. When ``save`` exists,
           an explicit ``ecut_center`` that differs from the file's is an error, and an
-          omitted one takes the file's value.
+          omitted one takes the file's value. With ``Vxc_file`` and ``"q"``, the
+          kernel mesh must hold the spheres S_q (labels up to one index beyond the THC
+          box, and the enlarged mesh if any).
         - ``storage`` *(str, optional, default ``"incore"``)* — how integrals are
           stored after construction. ``"incore"`` keeps them in memory;
           ``"outcore"`` reads them from the HDF5 file on demand.

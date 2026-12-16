@@ -1296,7 +1296,7 @@ TEST_CASE("thc_ecut_center_mesh_enlarge_wiring", "[methods]")
   // the origin mesh is not alias-free for this ecut, the enlarged one is
   nda::array<int,1> m0(3);
   for(int i=0; i<3; ++i) m0(i) = int(mesh0(i));
-  REQUIRE( ecut >= grids::shifted_sphere_ecut_max(m0,mf.recv()) );
+  REQUIRE( thc_origin.get_rho_g().ecut() >= grids::shifted_sphere_ecut_max(m0,mf.recv()) );
   auto expected = grids::enlarge_mesh_for_shifted_sphere(m0,thc_origin.get_rho_g().ecut(),mf.recv(),mf.symm_list());
   for(int i=0; i<3; ++i) {
     REQUIRE( mesh(i) == expected(i) );
