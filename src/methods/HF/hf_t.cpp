@@ -114,6 +114,7 @@ namespace methods {
       app_log(2, "    U(q)->U(R) FT:         {0:.3f} sec", _Timer.elapsed("U_FT"));
       if (_perm_evaluated) {
         app_log(2, "    Setup (maps, FFT plans): {0:.3f} sec", _Timer.elapsed("SETUP"));
+        app_log(2, "    Little-group projection: {0:.3f} sec", _Timer.elapsed("PROJECT_LG"));
         app_log(2, "    Z permute (orbits):    {0:.3f} sec", _Timer.elapsed("PERM_Z"));
         app_log(2, "    Dm permute (orbits):   {0:.3f} sec", _Timer.elapsed("PERM_DM"));
         app_log(2, "    k<->R FFT:             {0:.3f} sec", _Timer.elapsed("FT_R"));

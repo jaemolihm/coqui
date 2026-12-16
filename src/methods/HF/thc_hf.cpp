@@ -61,7 +61,7 @@ namespace methods {
       for( auto& v: {"TOTAL", "ALLOC",
                      "PRIM_TO_AUX", "AUX_TO_PRIM",
                      "COULOMB", "EXCHANGE", "READ_Z", "U_FT", "SYNC",
-                     "PERM_Z", "PERM_DM", "FT_R", "HADPROD_R", "UNPACK_ORBITS"} ) {
+                     "PROJECT_LG", "PERM_Z", "PERM_DM", "FT_R", "HADPROD_R", "UNPACK_ORBITS"} ) {
         _Timer.add(v);
       }
 

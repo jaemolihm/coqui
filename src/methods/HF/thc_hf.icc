@@ -554,6 +554,7 @@ namespace methods {
      * The exchange is the S3 self-energy kernel (gw_t::eval_Sigma_all_perm) with W -> Z and G(tau) -> Dm. The
      * convolution runs in R space on one representative pair (P0, Q0) per orbit {(pi_g P, pi_g Q)} of the local
      * (P, Q) block (pair_orbit_maps_t), and F_aux(k_ibz) of every pair is unpacked from the representatives:
+     *   0. Dm(k_ibz) and Z(q_ibz) projected onto the pair law of their little group (project_little_group)
      *   1. Z(q)_c of the representatives at every q from the IBZ Z, Dm(k)_c of the representatives at every k from
      *      Dm lifted at the IBZ k (permute_pivot_pairs): X(q) = conj(X(-q)), Dm(k) = conj(Dm(pair)) for a trev q / k
      *   2. F_R = -1/nk^2 Dm_R Z_R with X_R = sum_k e^{-ikR} X(k) (unnormalized FFTs)
@@ -667,6 +668,11 @@ namespace methods {
       auto F_aux = dF_skPQ.local();
       F_aux() = ComplexType(0.0);
       auto Dm_ibz = dDm_skPQ.local();
+      // Dm(k_ibz) projected onto the pair law of the little group of k_ibz (the pair orbits assume it)
+      _Timer.start("PROJECT_LG");
+      auto projector_k = make_little_group_projector(ps, symm_list, k_ibz_crys, P_origin, NP_loc, Q_origin, NQ_loc);
+      for (long is = 0; is < ns; ++is) project_little_group(Dm_ibz(is, nda::ellipsis{}), projector_k);
+      _Timer.stop("PROJECT_LG");
 
       // 5. Z of the IBZ q on the orbit-aligned layout (the block of this rank), used by the exchange and the Hartree term
       _Timer.start("READ_Z");
@@ -674,6 +680,13 @@ namespace methods {
                            std::make_pair(std::array<long, 3>{0, P_origin, Q_origin},
                                           std::array<long, 3>{nqpts_ibz, NP_loc, NQ_loc}));
       _Timer.stop("READ_Z");
+      // Z(q_ibz) projected onto the pair law of the little group of q_ibz
+      _Timer.start("PROJECT_LG");
+      nda::array<double, 2> q_ibz_crys = qpts_to_crystal(*MF, MF->Qpts_ibz());
+      auto projector_q = make_little_group_projector(ps, symm_list, q_ibz_crys, P_origin, NP_loc, Q_origin, NQ_loc);
+      auto Z_ibz = dZ_qPQ.local();
+      project_little_group(Z_ibz(nda::range(nqpts_ibz), nda::ellipsis{}), projector_q);
+      _Timer.stop("PROJECT_LG");
 
       // 6. Hartree: J_P = sum_Q Z(0)_{PQ} Dm_QQ, Dm_QQ = f/nk sum_{s,k} Dm(k)_{QQ} from Dm at the IBZ k (the diagonal
       //    pair (Q, Q) of the local block maps onto the local block); each rank sums its Q columns, one all_reduce

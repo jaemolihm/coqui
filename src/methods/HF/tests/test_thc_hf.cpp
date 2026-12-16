@@ -256,22 +256,23 @@ namespace bdft_tests {
   }
 
   // hf_t(pivot_permutation) (exchange on pair orbits, one projection per k_ibz) vs hf_t (sum of the symmetry groups with
-  // the D matrices) on LiH 2x2x2 with symmetry, THC pivots closed under the space group and listed orbit by orbit, a
-  // smeared density matrix; Fock matrix, exchange part and Hartree part, as ||F_perm - F_wsymm|| / S with S = ||exchange||.
-  // The Hartree part agrees to round-off level (tolerance 1e-8). The exchange agrees only up to the little-group
-  // asymmetry of the THC data (measured 5e-4 here), which grows with the number of pivots (unverified: the permuted Z
-  // of an umklapp image equals the stored Z only if Z is periodic in the q label, which the origin-centred Coulomb
-  // sphere is not), so its tolerance is 1e-2 (a wrong phase or operation direction in the orbit maps gives O(1)). The
-  // new path must be taken: the difference is nonzero. The k and q points of this MF are all time-reversal even, so the
-  // trev rows of the maps are not tested. A rank grid with more (P, Q) chunks than closed blocks aborts in
-  // pivot_block_cuts: the comparison is skipped then.
+  // the D matrices) on LiH 2x2x2 with symmetry, THC pivots closed under the space group and listed orbit by orbit
+  // (31 and 79 pivots), a smeared density matrix; Fock matrix, exchange part and Hartree part, as
+  // ||F_perm - F_wsymm|| / S with S = ||exchange||. The pair orbits take every pair from the representative of its orbit
+  // at another k, which is the pair at k_ibz only if Dm(k_ibz) and Z(q_ibz) obey the pair law of their little group; the
+  // path projects both onto it. Without the projection the exchange differs by 5e-4 (31 pivots) and 1.4 (79 pivots), because
+  // the little-group asymmetry of the THC data (1e-8 of Dm, 1e-7 to 1e-5 of Z) is amplified by the cancellation between the
+  // auxiliary matrices and the Fock matrix; with it the two paths agree to the tolerance below (round-off of the
+  // different summation orders). The new path must be taken: the difference is nonzero. The k and q points of this MF
+  // are all time-reversal even, so the trev rows of the maps are not tested. A rank grid with more (P, Q) chunks than
+  // closed blocks aborts in pivot_block_cuts: the comparison is skipped then.
   TEST_CASE("thc_hf_pivot_permutation_qe", "[methods][thc][hf][qe][pivot_permutation]") {
+   for (int nIpts_seed : {4, 8}) {   // 31 and 79 pivots after closing, 3 closed blocks
     auto& mpi = utils::make_unit_test_mpi_context();
     auto mf = std::make_shared<mf::MF>(mf::default_MF(mpi, "qe_lih222_sym"));
     long nspin = mf->nspin(), nkpts_ibz = mf->nkpts_ibz(), nbnd = mf->nbnd();
     std::string pivot_file = "pivots_closed_lih222.h5";
     std::string pivot_seed = "pivots_seed_lih222.h5";
-    int nIpts_seed = 4;   // 31 pivots after closing, 3 closed blocks
 
     // 1. pivots of the IBZ fit, closed under the space group: the orbit of every pivot, listed orbit by orbit
     auto pt = methods::make_thc_reader_ptree(nIpts_seed, "", "incore", "", "bdft", 0.0, 0.4*mf->ecutrho());
@@ -350,7 +351,7 @@ namespace bdft_tests {
         app_log(2, "thc_hf_pivot_permutation_qe skipped: {} closed blocks, rank grid {} x {}", nblocks, np_P, np / np_P);
         if (mpi->comm.root()) { remove(pivot_file.c_str()); remove(pivot_seed.c_str()); }
         mpi->comm.barrier();
-        return;
+        continue;
       }
     }
     auto fock = [&](bool pivot_permutation, bool hartree, bool exchange) {
@@ -376,11 +377,12 @@ namespace bdft_tests {
       nda::array<ComplexType, 4> dF(F_new - F_old);
       double rel = fnorm(dF) / S;
       app_log(2, "pivot_permutation F: hartree {} exchange {}: ||F_perm - F_wsymm|| / S = {:.3e}", hartree, exchange, rel);
-      REQUIRE(rel < (exchange ? 1e-2 : 1e-8));
+      REQUIRE(rel < 1e-6);   // measured up to 7e-8 (Hartree-only, 79 pivots: the Coulomb matrix of the fit obeys the little-group law to 3e-5); 5e-4 and 1.4 without the projection
       REQUIRE(rel > 1e-15);
     }
     if (mpi->comm.root()) { remove(pivot_file.c_str()); remove(pivot_seed.c_str()); }
     mpi->comm.barrier();
+   }
   }
 
   TEST_CASE("thc_hf_pyscf", "[methods][thc][hf][pyscf]") {
