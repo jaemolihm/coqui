@@ -32,6 +32,10 @@ namespace methods {
  *
  *   M(k)_{PQ} = k_phase(k,P) conj(k_phase(k,Q)) M(k_ibz)_{k_perm(k,P),k_perm(k,Q)},
  *
+ * with k_phase(k,P) = exp(i y.r_P) / exp(i x_ibz.r_{k_perm(k,P)}), where y = Rinv_op^T x_ibz is the image of the IBZ
+ * point under the stored operation, not wrapped into the stored coordinate of k (they differ by a reciprocal lattice
+ * vector when the stored operation maps x_ibz onto k with an umklapp),
+ *
  * and likewise W(q) with q_perm, q_phase built from qp_symm, Qpts and qp_to_ibz. Rows of time-reversal images
  * (kp_trev, qp_trev) are not filled: they are the complex conjugate of their partners.
  * Closed blocks: block_start lists the first pivot of each smallest index range [block_start[b], block_start[b+1])
@@ -86,7 +90,10 @@ inline nda::array<long, 1> pivot_images(utils::symm_op const& S,
 /**
  * perm(i,P), phase(i,P) for the points `pts` (crystal coordinates, one row per i) with i_ibz(i) their IBZ
  * partner and op(i) the symmetry operation that maps the IBZ point onto it; rows with skip(i) are left at the
- * identity permutation and phase 1. Called by make_pivot_symmetry for the k-points and for the q-points.
+ * identity permutation and phase 1. The phase uses the unwrapped coordinate y_i = Rinv_op^T x_ibz, which is the stored
+ * coordinate pts(i) shifted by the reciprocal lattice vector G0 = round(y_i - pts(i)) when the stored operation maps
+ * x_ibz onto pts(i) only up to an umklapp; G0 = 0 leaves the stored coordinate bit for bit. Called by
+ * make_pivot_symmetry for the k-points and for the q-points.
  */
 inline void fill_pivot_maps(nda::array<double, 2> const& pts,
                             nda::array<int, 1> const& i_ibz, nda::array<int, 1> const& op,
@@ -99,6 +106,7 @@ inline void fill_pivot_maps(nda::array<double, 2> const& pts,
   perm = nda::array<long, 2>(n, Np);
   phase = nda::array<ComplexType, 2>(n, Np);
   nda::array<ComplexType, 1> ph(Np), ph_ibz(Np);
+  nda::array<double, 1> y_i(3);
   std::vector<nda::array<long, 1>> img_of_op(symm_list.size());
   std::vector<bool> img_built(symm_list.size(), false);
   for (long i = 0; i < n; ++i) {
@@ -112,8 +120,13 @@ inline void fill_pivot_maps(nda::array<double, 2> const& pts,
       img_built[op(i)] = true;
     }
     auto const& img = img_of_op[op(i)];
-    // 2. phase(i,P) = exp(i p_i.r_P) / exp(i p_ibz.r_{perm(i,P)})
-    utils::rspace_phase_factor(pts(i, nda::range::all), mesh, pivots, ph);
+    // 2. phase(i,P) = exp(i y_i.r_P) / exp(i x_ibz.r_{perm(i,P)}), y_i = pts(i) + G0 = Rinv_op^T x_ibz
+    auto const& S = symm_list[op(i)];
+    for (int a = 0; a < 3; ++a) {
+      double y = S.Rinv(0, a) * pts(i_ibz(i), 0) + S.Rinv(1, a) * pts(i_ibz(i), 1) + S.Rinv(2, a) * pts(i_ibz(i), 2);
+      y_i(a) = pts(i, a) + std::round(y - pts(i, a));
+    }
+    utils::rspace_phase_factor(y_i, mesh, pivots, ph);
     utils::rspace_phase_factor(pts(i_ibz(i), nda::range::all), mesh, pivots, ph_ibz);
     for (long P = 0; P < Np; ++P) {
       perm(i, P) = img(P);
@@ -439,8 +452,7 @@ inline void unpack_pair_orbits(nda::ArrayOfRank<2> auto const& rep, nda::ArrayOf
 /**
  * Permutation and phase maps of the pivots (see pivot_symmetry_t) of an IBZ MF, from the pivot grid indices and
  * the FFT mesh of the THC. Aborts with the number of pivot images missing from the set if it is not closed under the
- * space group, or if a stored symmetry operation maps an IBZ k- or q-point onto its stored coordinate only up to a
- * reciprocal lattice vector (umklapp). Called once per THC reader by thc_reader_t::pivot_symmetry().
+ * space group. Called once per THC reader by thc_reader_t::pivot_symmetry().
  */
 inline pivot_symmetry_t make_pivot_symmetry(mf::MF const& mf, nda::array<long, 1> const& pivots,
                                             nda::ArrayOfRank<1> auto const& mesh_in) {
@@ -466,26 +478,6 @@ inline pivot_symmetry_t make_pivot_symmetry(mf::MF const& mf, nda::array<long, 1
     ps.op_perm(g, nda::range::all) = detail::pivot_images(symm_list[g], pivots, mesh, sorted_pivots);
   ps.pivots = pivots;
   ps.mesh = mesh;
-  // 2. the stored operation of every non-trev point must map its IBZ point onto the stored coordinate without
-  //    umklapp, since k_phase and q_phase evaluate exp(i k.r_P) at the stored coordinate
-  auto count_umklapp = [&](nda::array<double, 2> const& pts, nda::array<int, 1> const& i_ibz,
-                           nda::array<int, 1> const& op, nda::array<bool, 1> const& skip) {
-    long n = 0;
-    for (long i = 0; i < pts.extent(0); ++i) {
-      if (skip(i)) continue;
-      auto const& S = symm_list[op(i)];
-      for (int a = 0; a < 3; ++a) {
-        double y = S.Rinv(0, a) * pts(i_ibz(i), 0) + S.Rinv(1, a) * pts(i_ibz(i), 1) + S.Rinv(2, a) * pts(i_ibz(i), 2);
-        if (std::abs(y - pts(i, a)) > 1e-6) { ++n; break; }
-      }
-    }
-    return n;
-  };
-  long numk = count_umklapp(kpts_c, kibz, kop, kskip), numq = count_umklapp(Qpts_c, qibz, qop, qskip);
-  utils::check(numk == 0 and numq == 0,
-               "pivot_symmetry: the stored symmetry operation maps the IBZ point onto the stored coordinate only up to "
-               "a reciprocal lattice vector for {} k-points and {} q-points; the pivot phases of pivot_permutation "
-               "assume no umklapp.", numk, numq);
   app_log(2, "  Pivot symmetry: {} pivots closed under {} operations ({} k-points, {} q-points), {} closed blocks",
           pivots.size(), symm_list.size(), nkpts, nqpts, ps.block_start.size());
   return ps;

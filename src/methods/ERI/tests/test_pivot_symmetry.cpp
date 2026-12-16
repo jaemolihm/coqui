@@ -80,4 +80,47 @@ TEST_CASE("pair_orbit_maps_c4", "[pivot_symmetry]") {
     }
 }
 
+// detail::fill_pivot_maps on the 16 pivots of a 4x4x1 mesh under the C4 group for a point whose stored coordinate is
+// the image of its IBZ point only up to a reciprocal lattice vector: with x_ibz = (1/4, 1/2, 0), op = C4 (R = [[0,-1],[1,0]]),
+// y = R x_ibz = (-1/2, 1/4, 0), stored k = y + G0 = (1/2, 1/4, 0) (G0 = (1,0,0)),
+//   perm(P) = index of Rinv r_P,  phase(P) = exp(2 pi i y.r_P) / exp(2 pi i x_ibz.r_{perm(P)})  (unwrapped y, not stored k),
+// which differs from the stored-coordinate phase by exp(2 pi i G0.r_P) = exp(i pi a / 2) for P = (a, b); the same
+// point stored without the umklapp (k = y) gives the same phase.
+TEST_CASE("fill_pivot_maps_umklapp_c4", "[pivot_symmetry]") {
+  const long n = 4, Np = n * n, nsym = 4;
+  std::vector<utils::symm_op> symm_list(nsym);
+  double Rg[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+  for (long g = 0; g < nsym; ++g) {
+    for (int a = 0; a < 3; ++a)
+      for (int b = 0; b < 3; ++b) { symm_list[g].R(a, b) = Rg[a][b]; symm_list[g].Rinv(a, b) = Rg[b][a]; }
+    symm_list[g].ft = 0.0;
+    double next[3][3] = {{-Rg[1][0], -Rg[1][1], -Rg[1][2]}, {Rg[0][0], Rg[0][1], Rg[0][2]}, {Rg[2][0], Rg[2][1], Rg[2][2]}};
+    for (int a = 0; a < 3; ++a)
+      for (int b = 0; b < 3; ++b) Rg[a][b] = next[a][b];
+  }
+  nda::array<long, 1> mesh{n, n, 1}, pivots(Np);
+  std::vector<std::pair<long, long>> sorted_pivots(Np);
+  for (long P = 0; P < Np; ++P) { pivots(P) = P; sorted_pivots[P] = {P, P}; }
+  nda::array<int, 1> i_ibz{0, 0}, op{0, 1};
+  nda::array<bool, 1> skip{false, false};
+  const double pi = 3.14159265358979323846;
+
+  for (bool umklapp : {true, false}) {
+    nda::array<double, 2> pts = {{0.25, 0.5, 0.0}, {umklapp ? 0.5 : -0.5, 0.25, 0.0}};
+    nda::array<long, 2> perm;
+    nda::array<ComplexType, 2> phase;
+    detail::fill_pivot_maps(pts, i_ibz, op, skip, symm_list, pivots, mesh, sorted_pivots, perm, phase);
+    nda::array<double, 1> y{-0.5, 0.25, 0.0};
+    for (long P = 0; P < Np; ++P) {
+      long a = P / n, b = P % n;
+      // r_perm = Rinv r_P with Rinv = R^T of C4 = [[0,1],[-1,0]]: (a, b) -> (b, -a) mod n
+      long ia = ((b % n) + n) % n, ib = ((-a % n) + n) % n;
+      REQUIRE(perm(1, P) == ia * n + ib);
+      double yr = y(0) * a / n + y(1) * b / n, xr = 0.25 * ia / n + 0.5 * ib / n;
+      ComplexType expected = std::exp(ComplexType{0.0, 2 * pi * (yr - xr)});
+      REQUIRE(std::abs(phase(1, P) - expected) < 1e-14);
+    }
+  }
+}
+
 }
