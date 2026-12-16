@@ -459,7 +459,8 @@ namespace methods {
       auto dG_skPQ = make_distributed_array<local_Array_4D_t>(
           t_intra_comm, {1, qpools, np_P, np_Q}, {ns, nkpts_no_trev, NP, NQ},
           {1, bsize[1], bsize[2], bsize[3]});
-      // IBZ W of one tau on the whole (P,Q) matrix, one copy per node; the ranks of a node write disjoint blocks
+      // IBZ W of one tau on the whole (P,Q) matrix, one copy per node; the ranks of a node write their disjoint W
+      // blocks (at the origin of dW_tqPQ, which may differ from that of dG_skPQ)
       auto sW_full_qPQ = make_shared_array<nda::array_view<ComplexType, 3>>(
           t_intra_comm, t_internode_comm, t_node_comm, {nqpts_ibz, NP, NQ});
       // permuted W of the local (P,Q) block at the non-trev q-points
@@ -498,8 +499,10 @@ namespace methods {
           }
           term_begin.push_back(terms.size());
         }
-      utils::check(G_skPQ(0,0,nda::ellipsis{}).is_contiguous() and W_perm_qPQ.is_contiguous() and
-                   Sigma_aux_skPQ.is_contiguous(), "eval_Sigma_all_kspace_perm: blocks must be contiguous");
+      utils::check(G_skPQ.shape()[2] == NP_loc and G_skPQ.shape()[3] == NQ_loc and
+                   G_skPQ(0,0,nda::ellipsis{}).is_contiguous() and W_perm_qPQ.is_contiguous() and
+                   Sigma_aux_skPQ.is_contiguous(),
+                   "eval_Sigma_all_kspace_perm: G and W local blocks must be contiguous and have the same shape");
 
       sSigma_tskij.win().fence();
       for (size_t it=0; it<nt_loc; it++) {
@@ -508,8 +511,9 @@ namespace methods {
         sW_full_qPQ.set_zero();
         {
           auto W_full = sW_full_qPQ.local();
+          nda::range WP_rng(P_origin, P_origin + NP_loc), WQ_rng(Q_origin, Q_origin + NQ_loc);
           for (long iq = 0; iq < nqpts_ibz; ++iq)
-            W_full(iq, P_rng, Q_rng) = W_loc(it, iq, all, all);
+            W_full(iq, WP_rng, WQ_rng) = W_loc(it, iq, all, all);
         }
         sW_full_qPQ.all_reduce();
         {

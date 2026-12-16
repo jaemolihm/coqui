@@ -332,6 +332,19 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
       // copy that feeds primary_to_aux) is alive while dG_tskPQ already exists.
       arrays.push_back({"dG_tskPQ (= dSigma)", shp5a(p.nth), aux5(p.nth), DIST, G_SIGMA});
       arrays.push_back({"sG_ttskij",    shp5b(p.nt_f), band5(p.nt_f), SHARED, G_SIGMA});
+    } else if (p.sigma_alg == "kperm") {
+      // eval_Sigma_all_kspace_perm: Sigma_PQ of the IBZ k only, the permuted W of the non-trev q, and the IBZ W
+      // of one tau, one node-shared copy per t pool on each node (np_tpool >= rpn: one copy per node).
+      const long nslot = p.nq - p.nq_trev;
+      const long ncopy = std::max(1L, rpn / np_tpool);
+      arrays.push_back({"Sigma_aux_skPQ", shp4k(p.nki), auxk4(p.nki), TPOOL, G_SIGMA});
+      arrays.push_back({"dG_skPQ",       shp4k(p.nk - p.nk_trev),
+                        auxk4(p.nk - p.nk_trev), TPOOL, G_SIGMA});
+      arrays.push_back({"W_perm_qPQ", fmt::format("({},{},{})", nslot, p.NP, p.NP),
+                        double(nslot) * p.NP * p.NP, TPOOL, G_SIGMA});
+      arrays.push_back({"sW_full_qPQ", fmt::format("{} x ({},{},{})", ncopy, p.nqi, p.NP, p.NP),
+                        double(ncopy) * p.nqi * p.NP * p.NP, SHARED, G_SIGMA});
+      arrays.push_back({"Sigma_skij_partial", shp4b(), band4(), PERRANK, G_SIGMA});
     } else {
       // Exact: none of the three is reset inside eval_Sigma_all_kspace.
       arrays.push_back({"Sigma_aux_isskPQ", fmt::format("({},{},{},{},{})", p.nsym_q, p.ns, p.nki, p.NP, p.NP),

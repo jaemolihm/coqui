@@ -55,6 +55,7 @@ struct scf_mem_params {
   long nq   = 0;         // full-BZ q-points
   long nqi  = 0;         // IBZ q-points
   long nk_trev = 0;      // time-reversal k pairs
+  long nq_trev = 0;      // time-reversal q-points (qp_trev)
   long nsym_q = 0;       // symmetry groups of the q-points (qsymms)
   solvers::scr_coulomb_t::Pi_transform_paths_t pi_paths{false, false};  // RPA Pi transform paths
   long nb   = 0;         // nbnd
@@ -77,7 +78,7 @@ struct scf_mem_params {
 
   // ---- options ----
   std::string screen_type;
-  std::string sigma_alg;       // "R" or "k"
+  std::string sigma_alg;       // "R", "k" or "kperm"
   std::string div_treatment;
   std::string iter_alg;        // "damping" / "DIIS" ("" when no iterative solver)
   long max_subsp = 0;          // DIIS max subspace size
@@ -114,6 +115,8 @@ scf_mem_params make_scf_mem_params(mf_ptr_t mf, const imag_axes_ft::IAFT& FT,
   p.nq      = mf->nqpts();
   p.nqi     = mf->nqpts_ibz();
   p.nk_trev = mf->nkpts_trev_pairs();
+  for (long iq = 0; iq < p.nq; ++iq)
+    if (mf->qp_trev(iq)) ++p.nq_trev;
   p.nsym_q  = mf->qsymms().size();
   p.pi_paths = solvers::scr_coulomb_t::Pi_transform_paths(mf->kpts(), mf->lattv(), mf->kp_grid(), p.nqi);
   p.nb      = mf->nbnd();
@@ -170,10 +173,12 @@ scf_mem_params make_scf_mem_params(mf_ptr_t mf, const imag_axes_ft::IAFT& FT,
   count_reader(mb_eri.corr_eri);
   p.n_thc_readers = int(thc_readers.size());
 
-  // Self-energy algorithm. Mirrors gw_t::thc_gw_Xqindep (thc_gw.icc:31-32), which
-  // picks "R" only on a symmetry-unreduced q mesh, and gf2_t's direct path, which
-  // hardcodes "R" (thc_gf2.icc:153).
+  // Self-energy algorithm. Mirrors gw_t::thc_gw_Xqindep, which picks "R" only on a
+  // symmetry-unreduced q mesh and "kperm" on an IBZ mesh under pivot_permutation, and
+  // gf2_t's direct path, which hardcodes "R" (thc_gf2.icc:153).
   p.sigma_alg = p.is_gf2 ? "R" : ((p.nq == p.nqi) ? "R" : "k");
+  if constexpr (std::is_same_v<corr_solver_t, solvers::gw_t>)
+    if (p.sigma_alg == "k" and p.have_corr and mb_solver.corr->pivot_permutation()) p.sigma_alg = "kperm";
 
   if (iter_solver != nullptr) {
     p.iter_alg = iter_scf::alg_enum_to_string(iter_solver->iter_alg());
