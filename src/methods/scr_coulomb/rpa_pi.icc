@@ -326,29 +326,10 @@ namespace solvers {
 
     // 3. pair orbits of the local block (Pi at the IBZ q), and the maps of G at the IBZ k to every k
     auto symm_list = MF->symm_list();
-    nda::array<double, 2> q_ibz_crys(nqpts_ibz, 3);
-    {
-      // Qpts are stored in cartesian coordinates: qcrys = (recv^T)^{-1} qcart
-      nda::matrix<double> recvT(nda::transpose(MF->recv()));
-      nda::inverse3_in_place(recvT);
-      auto Qpts_ibz = MF->Qpts_ibz();
-      for (long iq = 0; iq < long(nqpts_ibz); ++iq)
-        for (long a = 0; a < 3; ++a)
-          q_ibz_crys(iq, a) = recvT(a, 0)*Qpts_ibz(iq, 0) + recvT(a, 1)*Qpts_ibz(iq, 1) + recvT(a, 2)*Qpts_ibz(iq, 2);
-    }
+    nda::array<double, 2> q_ibz_crys = qpts_to_crystal(*MF, MF->Qpts_ibz());
     auto orbits = make_pair_orbit_maps(ps, symm_list, q_ibz_crys, MF->kp_grid(), P_origin, NP_loc, Q_origin, NQ_loc);
     long nrep = orbits.reps.size();
-    {
-      // number of representatives over the t pool, for the log
-      std::vector<long> nrep_all(t_intra_comm.size());
-      t_intra_comm.all_gather_n(&nrep, 1, nrep_all.data());
-      long nrep_sum = 0;
-      for (long n : nrep_all) nrep_sum += n;
-      long nrep_max = *std::max_element(nrep_all.begin(), nrep_all.end());
-      app_log(2, "    - pair orbits: representatives per rank min/mean/max {}/{:.1f}/{}, max/mean {:.3f}\n",
-              *std::min_element(nrep_all.begin(), nrep_all.end()), double(nrep_sum) / nrep_all.size(), nrep_max,
-              double(nrep_max) * nrep_all.size() / double(nrep_sum));
-    }
+    log_pair_orbit_counts(t_intra_comm, nrep);
     for (long ik = 0; ik < long(nkpts_ibz); ++ik)
       utils::check(kp_to_ibz(ik) == ik and not kp_trev(ik),
                    "scr_coulomb_t::eval_Pi_rpa_perm: IBZ k-point {} is not its own IBZ image", ik);

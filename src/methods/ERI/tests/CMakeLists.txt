@@ -8,6 +8,7 @@ set( TEST_SRCS
      test_cholesky.cpp
      test_thc_reader.cpp
      test_chol_reader.cpp
+     test_pivot_symmetry.cpp
    )
 
 if(USE_DEVICE_COMPILER)

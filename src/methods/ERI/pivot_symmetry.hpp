@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <unordered_map>
 #include <vector>
 
 #include "nda/nda.hpp"
@@ -210,7 +209,7 @@ inline std::vector<long> pivot_block_cuts(std::vector<long> const& block_start, 
  * Permutation and phase of a pivot map (k_perm/k_phase or q_perm/q_phase) restricted to one rank's (P, Q) block
  * [P_origin, P_origin + NP) x [Q_origin, Q_origin + NQ), as local indices: perm_P(i, iP) = perm(i, P_origin + iP) -
  * P_origin, phase_P(i, iP) = phase(i, P_origin + iP), and likewise Q with the conjugate phase. Built by
- * make_local_pivot_maps for the orbit-aligned layout of pivot_permutation; read by permute_pivot_rows and permute_pivot_pairs.
+ * make_local_pivot_maps for the orbit-aligned layout of pivot_permutation; read by permute_pivot_pairs.
  */
 struct local_pivot_maps_t {
   nda::array<long, 2>        perm_P, perm_Q;          // (n, NP), (n, NQ)
@@ -280,6 +279,38 @@ struct pair_orbit_maps_t {
 };
 
 /**
+ * Crystal coordinates (n, 3) of q-points given in cartesian coordinates (Qpts are stored in cartesian coordinates:
+ * kcart = recv^T kcrys, so qcrys = (recv^T)^{-1} qcart). Called by make_pivot_symmetry (all q) and
+ * scr_coulomb_t::eval_Pi_rpa_perm (IBZ q), which need the q-points in the coordinates of the pivot phases.
+ */
+inline nda::array<double, 2> qpts_to_crystal(mf::MF const& mf, nda::ArrayOfRank<2> auto const& Qpts_cart) {
+  long n = Qpts_cart.extent(0);
+  nda::matrix<double> recvT(nda::transpose(mf.recv()));
+  nda::inverse3_in_place(recvT);
+  nda::array<double, 2> Qpts_c(n, 3);
+  for (long iq = 0; iq < n; ++iq)
+    for (long a = 0; a < 3; ++a)
+      Qpts_c(iq, a) = recvT(a, 0)*Qpts_cart(iq, 0) + recvT(a, 1)*Qpts_cart(iq, 1) + recvT(a, 2)*Qpts_cart(iq, 2);
+  return Qpts_c;
+}
+
+/**
+ * Logs the number of pair-orbit representatives per rank (min/mean/max and max/mean) over the ranks of `comm`.
+ * Collective over `comm`. Called after make_pair_orbit_maps by eval_Pi_rpa_perm and eval_Sigma_all_perm, with the
+ * t-pool communicator, to show how balanced the representative columns are.
+ */
+inline void log_pair_orbit_counts(auto& comm, long nrep) {
+  std::vector<long> nrep_all(comm.size());
+  comm.all_gather_n(&nrep, 1, nrep_all.data());
+  long nrep_sum = 0;
+  for (long n : nrep_all) nrep_sum += n;
+  long nrep_max = *std::max_element(nrep_all.begin(), nrep_all.end());
+  app_log(2, "    - pair orbits: representatives per rank min/mean/max {}/{:.1f}/{}, max/mean {:.3f}",
+          *std::min_element(nrep_all.begin(), nrep_all.end()), double(nrep_sum) / nrep_all.size(), nrep_max,
+          double(nrep_max) * nrep_all.size() / double(nrep_sum));
+}
+
+/**
  * pair_orbit_maps_t of the local (P, Q) block for the points x_crys (n_x, 3) (crystal coordinates), on the full
  * Gamma-centered mesh kp_grid. Aborts if an image of a local pivot leaves the block (the layout is not cut at closed
  * pivot blocks) or if R_g^T x is not a mesh point. Called once per call by scr_coulomb_t::eval_Pi_rpa_perm (x = IBZ q)
@@ -317,16 +348,18 @@ inline pair_orbit_maps_t make_pair_orbit_maps(pivot_symmetry_t const& ps, std::v
                "layout is not cut at closed pivot blocks.", nout, P_origin, P_origin + NP, Q_origin, Q_origin + NQ);
 
   // 2. columns: the pairs that are their own representative, in scan order
-  std::unordered_map<long, long> column_of_key;
+  nda::array<long, 2> column_of_pair = nda::array<long, 2>::zeros({NP, NQ});   // column of a representative pair
   for (long iP = 0; iP < NP; ++iP)
     for (long iQ = 0; iQ < NQ; ++iQ)
       if (rep_key(iP, iQ) == (P_origin + iP) * Np + Q_origin + iQ) {
-        column_of_key.emplace(rep_key(iP, iQ), long(m.reps.size()));
+        column_of_pair(iP, iQ) = long(m.reps.size());
         m.reps.emplace_back(iP, iQ);
       }
+  // every representative lies in the local block (checked in 1.), so its key decodes to local indices
   m.pair_rep = nda::array<long, 2>(NP, NQ);
   for (long iP = 0; iP < NP; ++iP)
-    for (long iQ = 0; iQ < NQ; ++iQ) m.pair_rep(iP, iQ) = column_of_key.at(rep_key(iP, iQ));
+    for (long iQ = 0; iQ < NQ; ++iQ)
+      m.pair_rep(iP, iQ) = column_of_pair(rep_key(iP, iQ) / Np - P_origin, rep_key(iP, iQ) % Np - Q_origin);
 
   // 3. source slot and theta of every (g, x)
   m.src_slot = nda::array<long, 2>(nsym, nx);
@@ -360,7 +393,7 @@ inline pair_orbit_maps_t make_pair_orbit_maps(pivot_symmetry_t const& ps, std::v
 
 /**
  * Matrix on the representative columns of the local block at the rows of `rows`, from a matrix on the IBZ points, by
- * the forward law (E2/E4) at the representatives c = (P0, Q0) of m.reps (a time-reversal image conjugates):
+ * the forward law (F1/F2) at the representatives c = (P0, Q0) of m.reps (a time-reversal image conjugates):
  *   1. v = phase_P(i, P0) conj(phase_Q(i, Q0)) in(in_row, perm_P(i, P0), perm_Q(i, Q0))
  *   2. out(out_row, column) = v, or conj(v) for a row with conj
  * Called by scr_coulomb_t::eval_Pi_rpa_perm (G of the IBZ k -> G(k) of every k, FFT mesh rows) and
@@ -371,6 +404,9 @@ inline void permute_pivot_pairs(nda::ArrayOfRank<3> auto const& in, nda::ArrayOf
                                 std::vector<pivot_row_t> const& rows) {
   long nrep = orbits.reps.size();
   utils::check(out.extent(1) == nrep, "permute_pivot_pairs: {} columns for {} representatives", out.extent(1), nrep);
+  utils::check(in.extent(1) == maps.perm_P.extent(1) and in.extent(2) == maps.perm_Q.extent(1),
+               "permute_pivot_pairs: input block ({}, {}) differs from the local maps ({}, {})",
+               in.extent(1), in.extent(2), maps.perm_P.extent(1), maps.perm_Q.extent(1));
   for (auto const& r : rows) {
     for (long c = 0; c < nrep; ++c) {
       auto [iP, iQ] = orbits.reps[c];
@@ -403,7 +439,8 @@ inline void unpack_pair_orbits(nda::ArrayOfRank<2> auto const& rep, nda::ArrayOf
 /**
  * Permutation and phase maps of the pivots (see pivot_symmetry_t) of an IBZ MF, from the pivot grid indices and
  * the FFT mesh of the THC. Aborts with the number of pivot images missing from the set if it is not closed under the
- * space group. Called once per THC reader by thc_reader_t::pivot_symmetry().
+ * space group, or if a stored symmetry operation maps an IBZ k- or q-point onto its stored coordinate only up to a
+ * reciprocal lattice vector (umklapp). Called once per THC reader by thc_reader_t::pivot_symmetry().
  */
 inline pivot_symmetry_t make_pivot_symmetry(mf::MF const& mf, nda::array<long, 1> const& pivots,
                                             nda::ArrayOfRank<1> auto const& mesh_in) {
@@ -418,16 +455,7 @@ inline pivot_symmetry_t make_pivot_symmetry(mf::MF const& mf, nda::array<long, 1
   pivot_symmetry_t ps;
   nda::array<int, 1> kop(mf.kp_symm()), kibz(mf.kp_to_ibz()), qop(mf.qp_symm()), qibz(mf.qp_to_ibz());
   nda::array<double, 2> kpts_c(mf.kpts_crystal());
-  // Qpts are stored in cartesian coordinates: kcart = recv^T kcrys, so qcrys = (recv^T)^{-1} qcart
-  nda::array<double, 2> Qpts_c(nqpts, 3);
-  {
-    nda::matrix<double> recvT(nda::transpose(mf.recv()));
-    nda::inverse3_in_place(recvT);
-    auto Qpts_cart = mf.Qpts();
-    for (long iq = 0; iq < nqpts; ++iq)
-      for (long a = 0; a < 3; ++a)
-        Qpts_c(iq, a) = recvT(a, 0)*Qpts_cart(iq, 0) + recvT(a, 1)*Qpts_cart(iq, 1) + recvT(a, 2)*Qpts_cart(iq, 2);
-  }
+  nda::array<double, 2> Qpts_c = qpts_to_crystal(mf, mf.Qpts());
   nda::array<bool, 1> kskip(mf.kp_trev()), qskip(mf.qp_trev());
   detail::fill_pivot_maps(kpts_c, kibz, kop, kskip, symm_list, pivots, mesh, sorted_pivots, ps.k_perm, ps.k_phase);
   detail::fill_pivot_maps(Qpts_c, qibz, qop, qskip, symm_list, pivots, mesh, sorted_pivots, ps.q_perm, ps.q_phase);
@@ -448,7 +476,7 @@ inline pivot_symmetry_t make_pivot_symmetry(mf::MF const& mf, nda::array<long, 1
       auto const& S = symm_list[op(i)];
       for (int a = 0; a < 3; ++a) {
         double y = S.Rinv(0, a) * pts(i_ibz(i), 0) + S.Rinv(1, a) * pts(i_ibz(i), 1) + S.Rinv(2, a) * pts(i_ibz(i), 2);
-        if (std::abs(y - pts(i, a)) > 1e-8) { ++n; break; }
+        if (std::abs(y - pts(i, a)) > 1e-6) { ++n; break; }
       }
     }
     return n;

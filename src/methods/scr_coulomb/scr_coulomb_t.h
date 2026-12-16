@@ -325,7 +325,8 @@ namespace solvers {
     /**
      * Evaluate polarization function by computing the convolution on the R space of one representative pivot pair
      * per orbit of the space group, then unpacking Pi(q_ibz) of every pair (pivot_permutation; see
-     * eval_Pi_rpa_perm in rpa_pi.icc)
+     * eval_Pi_rpa_perm in rpa_pi.icc). The Pi_transform_paths and utils::debug_gemm_ft() options of
+     * eval_Pi_rpa_Rspace are not read: the k <-> R transforms are always the strided mesh-ordered FFTs.
      * @param G_tskij - [INPUT] Green's function in a primary basis on shared memory:
      *                   (nts, ns , nkpts_ibz, nbnd, nbnd)
      * @param thc      - [INPUT] THC-ERI instance

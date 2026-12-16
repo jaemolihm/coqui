@@ -119,6 +119,7 @@ scf_mem_params make_scf_mem_params(mf_ptr_t mf, const imag_axes_ft::IAFT& FT,
   for (long iq = 0; iq < p.nq; ++iq)
     if (mf->qp_trev(iq)) ++p.nq_trev;
   p.nsym_q  = mf->qsymms().size();
+  p.nsym    = mf->symm_list().size();
   p.pi_paths = solvers::scr_coulomb_t::Pi_transform_paths(mf->kpts(), mf->lattv(), mf->kp_grid(), p.nqi);
   p.nb      = mf->nbnd();
 

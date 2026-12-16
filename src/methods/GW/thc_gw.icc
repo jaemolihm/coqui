@@ -472,23 +472,15 @@ namespace methods {
         W_rows.push_back({qq, long(qp_to_ibz(qq)), q_row[iq], bool(qp_trev(iq))});
       }
       auto symm_list = MF->symm_list();
-      nda::array<double, 2> k_ibz_crys(MF->kpts_crystal()(nda::range(nkpts_ibz), all));
+      nda::array<double, 2> k_ibz_crys(MF->kpts_crystal_ibz());
       auto orbits = make_pair_orbit_maps(ps, symm_list, k_ibz_crys, MF->kp_grid(), P_origin, NP_loc, Q_origin, NQ_loc);
       long nrep = orbits.reps.size();
 
       _Timer.start("SIGMA_ALLOC_R");
       {
-        // number of representatives over the t pool, for the log
-        std::vector<long> nrep_all(t_intra_comm.size());
-        t_intra_comm.all_gather_n(&nrep, 1, nrep_all.data());
-        long nrep_sum = 0;
-        for (long n : nrep_all) nrep_sum += n;
-        long nrep_max = *std::max_element(nrep_all.begin(), nrep_all.end());
         app_log(2, "  Self-energy from THC to primary basis (pivot permutation, R space on pair orbits):");
         app_log(2, "    - processor grid for Sigma: (t, q, P, Q) = ({}, {}, {}, {})", tpools, qpools, np_P, np_Q);
-        app_log(2, "    - pair orbits: representatives per rank min/mean/max {}/{:.1f}/{}, max/mean {:.3f}\n",
-                *std::min_element(nrep_all.begin(), nrep_all.end()), double(nrep_sum) / nrep_all.size(), nrep_max,
-                double(nrep_max) * nrep_all.size() / double(nrep_sum));
+        log_pair_orbit_counts(t_intra_comm, nrep);
       }
 
       // G of the IBZ k (lift) on the (P, Q) block of W

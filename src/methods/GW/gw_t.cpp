@@ -68,6 +68,18 @@ namespace methods {
         app_log(2, "      - Sigma_uv -> Sigma_ij {0:.3f} sec", _Timer.elapsed("SIGMA_A2P_K"));
         app_log(2, "      - node reduce (t-pool):{0:.3f} sec", _Timer.elapsed("SIGMA_TREDUCE_K"));
         app_log(2, "      - final all_reduce:    {0:.3f} sec", _Timer.elapsed("SIGMA_FINAL_REDUCE"));
+      } else if (_Timer.elapsed("SIGMA_UNPACK_ORBITS") > 0.0) {   // pivot_permutation
+        app_log(2, "    Evaluate Sigma (R, pair orbits): {0:.3f} sec", _Timer.elapsed("EVALUATE_SIGMA_R"));
+        app_log(2, "      - Alloc:               {0:.3f} sec", _Timer.elapsed("SIGMA_ALLOC_R"));
+        app_log(2, "      - Gij -> Guv:          {0:.3f} sec", _Timer.elapsed("SIGMA_PRIM_TO_AUX"));
+        app_log(2, "      - G permutation:       {0:.3f} sec", _Timer.elapsed("SIGMA_PERM_G"));
+        app_log(2, "      - W permutation:       {0:.3f} sec", _Timer.elapsed("SIGMA_PERM_W"));
+        app_log(2, "      - FT:                  {0:.3f} sec", _Timer.elapsed("SIGMA_FT_R"));
+        app_log(2, "      - Hadamard product:    {0:.3f} sec", _Timer.elapsed("SIGMA_HADPROD_R"));
+        app_log(2, "      - Unpack pair orbits:  {0:.3f} sec", _Timer.elapsed("SIGMA_UNPACK_ORBITS"));
+        app_log(2, "      - Sigma_uv -> Sigma_ij {0:.3f} sec", _Timer.elapsed("SIGMA_A2P_K"));
+        app_log(2, "      - node reduce (t-pool):{0:.3f} sec", _Timer.elapsed("SIGMA_TREDUCE_K"));
+        app_log(2, "      - final all_reduce:    {0:.3f} sec", _Timer.elapsed("SIGMA_FINAL_REDUCE"));
       } else if (_Timer.elapsed("EVALUATE_SIGMA_R") > 0.0) {
         app_log(2, "    Evaluate Sigma (R):      {0:.3f} sec", _Timer.elapsed("EVALUATE_SIGMA_R"));
         app_log(2, "      - Alloc:               {0:.3f} sec", _Timer.elapsed("SIGMA_ALLOC_R"));
@@ -76,14 +88,6 @@ namespace methods {
         app_log(2, "      - FT:                  {0:.3f} sec", _Timer.elapsed("SIGMA_FT_R"));
         app_log(2, "      - Hadamard product:    {0:.3f} sec", _Timer.elapsed("SIGMA_HADPROD_R"));
         app_log(2, "      - Sigma_uv -> Sigma_ij {0:.3f} sec", _Timer.elapsed("SIGMA_AUX_TO_PRIM"));
-        if (_Timer.elapsed("SIGMA_UNPACK_ORBITS") > 0.0) {   // pivot_permutation
-          app_log(2, "      - G permutation:       {0:.3f} sec", _Timer.elapsed("SIGMA_PERM_G"));
-          app_log(2, "      - W permutation:       {0:.3f} sec", _Timer.elapsed("SIGMA_PERM_W"));
-          app_log(2, "      - Unpack pair orbits:  {0:.3f} sec", _Timer.elapsed("SIGMA_UNPACK_ORBITS"));
-          app_log(2, "      - Sigma_uv -> Sigma_ij {0:.3f} sec", _Timer.elapsed("SIGMA_A2P_K"));
-          app_log(2, "      - node reduce (t-pool):{0:.3f} sec", _Timer.elapsed("SIGMA_TREDUCE_K"));
-          app_log(2, "      - final all_reduce:    {0:.3f} sec", _Timer.elapsed("SIGMA_FINAL_REDUCE"));
-        }
       }
       app_log(2, "    Sigma head correction:   {0:.3f} sec", _Timer.elapsed("SIGMA_DIV"));
       app_log(2, "    Imaginary FT tau->w:     {0:.3f} sec", _Timer.elapsed("IMAG_FT_TtoW"));
