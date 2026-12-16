@@ -91,7 +91,7 @@ namespace methods {
                      "EVALUATE_SIGMA_K", "SIGMA_ALLOC_K", "SIGMA_HADPROD_K",
                      "EVALUATE_SIGMA_R", "SIGMA_ALLOC_R", "SIGMA_TRANSPOSE_R", "SIGMA_FT_R", "SIGMA_HADPROD_R",
                      "IMAG_FT_TtoW", "IMAG_FT_WtoT", "FT_REDISTRIBUTE",
-                     "SIGMA_PERM_W", "SIGMA_PERM_G", "SIGMA_A2P_K", "SIGMA_TREDUCE_K", "SIGMA_FINAL_REDUCE",
+                     "SIGMA_PERM_W", "SIGMA_PERM_G", "SIGMA_UNPACK_ORBITS", "SIGMA_A2P_K", "SIGMA_TREDUCE_K", "SIGMA_FINAL_REDUCE",
                      "SIGMA_DIV"} ) {
         _Timer.add(v);
       }
@@ -136,19 +136,19 @@ namespace methods {
         _Timer.start("SIGMA_FINAL_REDUCE");
         sSigma_tskij.all_reduce();
         _Timer.stop("SIGMA_FINAL_REDUCE");
-      } else if (alg == "kperm") {
+      } else if (alg == "perm") {
         auto [tpools, qpools, np_P, np_Q] = dW_tqPQ.grid();
         app_log(2, "  Evaluation of GW self-energy:");
         app_log(2, "    - processor grid for W: (t, q, P, Q) = ({}, {}, {}, {})\n", tpools, qpools, np_P, np_Q);
 
         // t and beta-t of every local tau in one call: the IBZ W is permuted once per tau
-        eval_Sigma_all_kspace_perm(G_tskij, dW_tqPQ, sSigma_tskij, thc);
+        eval_Sigma_all_perm(G_tskij, dW_tqPQ, sSigma_tskij, thc);
         // collect terms from all processors
         _Timer.start("SIGMA_FINAL_REDUCE");
         sSigma_tskij.all_reduce();
         _Timer.stop("SIGMA_FINAL_REDUCE");
       } else {
-        utils::check(false, "Unkown algorithm for GW self-energy: {}. either \"R\", \"k\" or \"kperm\"", alg);
+        utils::check(false, "Unkown algorithm for GW self-energy: {}. either \"R\", \"k\" or \"perm\"", alg);
       }
     }
 

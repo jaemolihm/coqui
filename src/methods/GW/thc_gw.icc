@@ -33,7 +33,7 @@ namespace methods {
       utils::check(ibz_run or not _pivot_permutation,
                    "gw_t: pivot_permutation requires an IBZ calculation (nqpts == nqpts_ibz here).");
       eval_Sigma_all(G_tskij, dW_tqPQ, sSigma_tskij, thc,
-                     (not ibz_run? "R" : (_pivot_permutation? "kperm" : "k")));
+                     (not ibz_run? "R" : (_pivot_permutation? "perm" : "k")));
       _Timer.start("SIGMA_DIV");
       Sigma_div_correction(sSigma_tskij, G_tskij, S_skij, thc, eps_inv_head);
       _Timer.stop("SIGMA_DIV");
@@ -389,31 +389,33 @@ namespace methods {
     /**
      * Sigma(k_ibz) = -1/nk sum_{q in full BZ} G(k_ibz-q) W(q) in the THC auxiliary basis, projected once per IBZ
      * k-point onto the primary basis, for tau and beta-tau of every local tau (written to sSigma_tskij(t) and
-     * (beta-t) as eval_Sigma_all_kspace does). W(q) of the full-BZ q is the permuted IBZ W of the same tau:
-     *   W(q)_{PQ} = q_phase(q,P) conj(q_phase(q,Q)) W(q_ibz)_{q_perm(q,P), q_perm(q,Q)}   (q not a trev image),
-     *   W(q) = conj(W(-q))                                                                  (q a trev image)
-     * (pivot_symmetry_t). Called by eval_Sigma_all for alg = "kperm", i.e. gw_t(pivot_permutation=true) on an IBZ
-     * run with closed THC pivots; eval_Sigma_all_kspace instead sums the IBZ q of each symmetry group and rotates the
-     * projected Sigma with the D matrices (24 projections per k instead of one).
+     * (beta-t) as eval_Sigma_all_kspace does). The convolution runs in R space on one representative pair (P0, Q0)
+     * per orbit {(pi_g P, pi_g Q)} of the local (P, Q) block (pair_orbit_maps_t), at all k and q of the mesh, and
+     * Sigma_aux(k_ibz) of every pair is unpacked from the representatives:
+     *   1. G(k)_c, W(q)_c of the representatives from G lifted at the IBZ k and from the IBZ W (permute_pivot_pairs;
+     *      pivot_symmetry_t): W(q) = conj(W(-q)) and G(k) = conj(G(pair)) for a trev q / k-point
+     *   2. Sigma_R = -1/nk^2 G_R W_R with X_R = sum_k e^{-ikR} X(k) (unnormalized FFTs)
+     *   3. Sigma(k)_c = sum_R e^{ikR} Sigma_R at every k (in-place FFT), Sigma_aux(k_ibz)_{PQ} by unpack_pair_orbits
+     * Called by eval_Sigma_all for alg = "perm", i.e. gw_t(pivot_permutation=true) on an IBZ run with closed THC
+     * pivots; eval_Sigma_all_kspace instead sums the IBZ q of each symmetry group and rotates the projected Sigma
+     * with the D matrices (24 projections per k instead of one).
      * W must be on the orbit-aligned layout of scr_coulomb_t(pivot_permutation=true): every permutation then maps the
-     * local (P, Q) block onto itself, so W(q) and G(k) of the full BZ are rank-local gathers from the IBZ W and from G
-     * lifted at the IBZ k only (aborts otherwise).
+     * local (P, Q) block onto itself (aborts otherwise).
      */
     template<nda::MemoryArray Array_5D_t, nda::MemoryArray Array_4D_t, typename communicator_t>
-    void gw_t::eval_Sigma_all_kspace_perm(const nda::MemoryArrayOfRank<5> auto &G_tskij,
-                                          const memory::darray_t<Array_4D_t, communicator_t> &dW_tqPQ,
-                                          sArray_t<Array_5D_t> &sSigma_tskij,
-                                          THC_ERI auto &thc) {
+    void gw_t::eval_Sigma_all_perm(const nda::MemoryArrayOfRank<5> auto &G_tskij,
+                                   const memory::darray_t<Array_4D_t, communicator_t> &dW_tqPQ,
+                                   sArray_t<Array_5D_t> &sSigma_tskij,
+                                   THC_ERI auto &thc) {
       using local_Array_4D_t = nda::array<ComplexType, 4>;
       decltype(nda::range::all) all;
 
-      _Timer.start("EVALUATE_SIGMA_K");
+      _Timer.start("EVALUATE_SIGMA_R");
       auto MF = thc.MF();
       long nbnd = MF->nbnd();
       long nkpts = MF->nkpts();
       long nqpts = MF->nqpts();
       long nkpts_ibz = MF->nkpts_ibz();
-      long nkpts_no_trev = nkpts - MF->nkpts_trev_pairs();
       auto nt = G_tskij.shape(0);
       auto ns = G_tskij.shape(1);
 
@@ -421,113 +423,110 @@ namespace methods {
       auto [nt_loc, nq_loc, NP_loc, NQ_loc] = dW_tqPQ.local_shape();
       auto [t_origin, q_origin, P_origin, Q_origin] = dW_tqPQ.origin();
       auto [tpools, qpools, np_P, np_Q] = dW_tqPQ.grid();
-      utils::check(nq_loc == nqpts_ibz, "gw_t::eval_Sigma_all_kspace_perm: nq_loc = {} != nqpts_ibz", nq_loc);
-      utils::check(G_tskij.shape(2) == nkpts_ibz, "gw_t::eval_Sigma_all_kspace_perm: G_tskij.shape(2) != nkpts_ibz");
-      utils::check(qpools == 1, "gw_t::eval_Sigma_all_kspace_perm: qpools = {} != 1", qpools);
+      utils::check(nq_loc == nqpts_ibz, "gw_t::eval_Sigma_all_perm: nq_loc = {} != nqpts_ibz", nq_loc);
+      utils::check(G_tskij.shape(2) == nkpts_ibz, "gw_t::eval_Sigma_all_perm: G_tskij.shape(2) != nkpts_ibz");
+      utils::check(qpools == 1, "gw_t::eval_Sigma_all_perm: qpools = {} != 1", qpools);
 
       // setup t_intra_comm
       mpi3::communicator t_intra_comm = dW_tqPQ.communicator()->split(t_origin, dW_tqPQ.communicator()->rank());
       utils::check(t_intra_comm.size()==np_P*np_Q, "t_intra_comm.size() = {} != np_P*np_Q", t_intra_comm.size());
       auto t_node_comm = t_intra_comm.split_shared();
 
-      // 1. Pivot maps (aborts if the pivots are not closed) and the slot of each non-trev q in the permuted W
+      // 1. k <-> R transforms by FFT on the full k and q meshes; row of k and q in the representative arrays: its
+      //    lexicographic mesh slot
+      utils::check(nkpts != 1 and nqpts == nkpts, "gw_t::eval_Sigma_all_perm: needs more than one k-point and "
+                   "nqpts = nkpts (FFT on the full mesh)");
+      if (!_fft_k) {
+        _fft_k.emplace(MF->kpts(), MF->lattv(), MF->kp_grid());
+        _fft_q.emplace(MF->Qpts(), MF->lattv(), MF->kp_grid());
+      }
+      std::vector<long> k_row(nkpts), q_row(nqpts);
+      for (long ik = 0; ik < nkpts; ++ik) k_row[ik] = _fft_k->mesh_slot(ik);
+      for (long iq = 0; iq < nqpts; ++iq) q_row[iq] = _fft_q->mesh_slot(iq);
+
+      // 2. Pivot maps (aborts if the pivots are not closed), the rows of G and W of every k and q of the mesh and
+      //    the pair orbits of the local block (Sigma at the IBZ k)
       auto const& ps = thc.pivot_symmetry();
       auto qp_trev = MF->qp_trev();
       auto qp_to_ibz = MF->qp_to_ibz();
       auto qminus = MF->qminus();
       auto kp_trev = MF->kp_trev();
       auto kp_trev_pair = MF->kp_trev_pair();
-      auto qk_to_k2 = MF->qk_to_k2();
-      std::vector<long> q_slot(nqpts, -1);
-      std::vector<long> slot_q;
-      for (long iq = 0; iq < nqpts; ++iq)
-        if (not qp_trev(iq)) { q_slot[iq] = slot_q.size(); slot_q.push_back(iq); }
-      long nslot = slot_q.size();
-      for (long iq = 0; iq < nqpts; ++iq)
-        if (qp_trev(iq))
-          utils::check(not qp_trev(qminus(iq)), "gw_t::eval_Sigma_all_kspace_perm: -q of the trev q-point {} is "
-                       "also a trev q-point.", iq);
       auto kp_to_ibz = MF->kp_to_ibz();
       for (long ik = 0; ik < nkpts_ibz; ++ik)
         utils::check(MF->ks_to_k(0, ik) == ik and kp_to_ibz(ik) == ik and not kp_trev(ik),
-                     "gw_t::eval_Sigma_all_kspace_perm: IBZ k-point {} is not its own IBZ image", ik);
-      for (long ik = 0; ik < nkpts; ++ik)
-        utils::check(bool(kp_trev(ik)) == (ik >= nkpts_no_trev), "gw_t::eval_Sigma_all_kspace_perm: the trev "
-                     "k-points are not the last {} k-points", nkpts - nkpts_no_trev);
-      // local (P, Q) block maps (abort unless W is on the orbit-aligned layout) and the rows they fill:
-      // G of the non-trev k (row k) from the IBZ lift, W of the non-trev q (row slot) from the IBZ W
+                     "gw_t::eval_Sigma_all_perm: IBZ k-point {} is not its own IBZ image", ik);
       auto k_maps = make_local_pivot_maps(ps.k_perm, ps.k_phase, kp_trev, P_origin, NP_loc, Q_origin, NQ_loc);
       auto q_maps = make_local_pivot_maps(ps.q_perm, ps.q_phase, qp_trev, P_origin, NP_loc, Q_origin, NQ_loc);
       std::vector<pivot_row_t> G_rows, W_rows;
-      for (long ik = 0; ik < nkpts_no_trev; ++ik) G_rows.push_back({ik, long(kp_to_ibz(ik)), ik, false});
-      for (long slot = 0; slot < nslot; ++slot) W_rows.push_back({slot_q[slot], long(qp_to_ibz(slot_q[slot])), slot, false});
+      for (long ik = 0; ik < nkpts; ++ik) {
+        // G(k) = conj(G(pair)) for a trev k-point
+        long kk = kp_trev(ik) ? kp_trev_pair(ik) : ik;
+        utils::check(not kp_trev(kk), "gw_t::eval_Sigma_all_perm: the partner of trev k {} is a trev k", ik);
+        G_rows.push_back({kk, long(kp_to_ibz(kk)), k_row[ik], bool(kp_trev(ik))});
+      }
+      for (long iq = 0; iq < nqpts; ++iq) {
+        // W(q) = conj(W(-q)) for a trev q
+        long qq = qp_trev(iq) ? qminus(iq) : iq;
+        utils::check(not qp_trev(qq), "gw_t::eval_Sigma_all_perm: -q of the trev q-point {} is also a trev q-point.", iq);
+        W_rows.push_back({qq, long(qp_to_ibz(qq)), q_row[iq], bool(qp_trev(iq))});
+      }
+      auto symm_list = MF->symm_list();
+      nda::array<double, 2> k_ibz_crys(MF->kpts_crystal()(nda::range(nkpts_ibz), all));
+      auto orbits = make_pair_orbit_maps(ps, symm_list, k_ibz_crys, MF->kp_grid(), P_origin, NP_loc, Q_origin, NQ_loc);
+      long nrep = orbits.reps.size();
 
-      _Timer.start("SIGMA_ALLOC_K");
-      app_log(2, "  Self-energy from THC to primary basis (pivot permutation, {} non-trev q-points):", nslot);
-      app_log(2, "    - processor grid for Sigma: (t, q, P, Q) = ({}, {}, {}, {})\n", tpools, qpools, np_P, np_Q);
+      _Timer.start("SIGMA_ALLOC_R");
+      {
+        // number of representatives over the t pool, for the log
+        std::vector<long> nrep_all(t_intra_comm.size());
+        t_intra_comm.all_gather_n(&nrep, 1, nrep_all.data());
+        long nrep_sum = 0;
+        for (long n : nrep_all) nrep_sum += n;
+        long nrep_max = *std::max_element(nrep_all.begin(), nrep_all.end());
+        app_log(2, "  Self-energy from THC to primary basis (pivot permutation, R space on pair orbits):");
+        app_log(2, "    - processor grid for Sigma: (t, q, P, Q) = ({}, {}, {}, {})", tpools, qpools, np_P, np_Q);
+        app_log(2, "    - pair orbits: representatives per rank min/mean/max {}/{:.1f}/{}, max/mean {:.3f}\n",
+                *std::min_element(nrep_all.begin(), nrep_all.end()), double(nrep_sum) / nrep_all.size(), nrep_max,
+                double(nrep_max) * nrep_all.size() / double(nrep_sum));
+      }
 
-      // G of the IBZ k (lift) and of the non-trev k (permuted), on the (P, Q) block of W
-      auto make_G_array = [&](long nk_rows) {
-        return memory::darray_t<local_Array_4D_t, mpi3::communicator>(
-            std::addressof(t_intra_comm), {1, qpools, np_P, np_Q}, {long(ns), nk_rows, NP, NQ},
-            {long(ns), nk_rows, NP_loc, NQ_loc}, {0, 0, P_origin, Q_origin}, {1, 1, 1, 1});
-      };
-      auto dGibz_skPQ = make_G_array(nkpts_ibz);
-      auto dG_skPQ = make_G_array(nkpts_no_trev);
-      // permuted W of the local (P,Q) block at the non-trev q-points
-      nda::array<ComplexType, 3> W_perm_qPQ(nslot, NP_loc, NQ_loc);
+      // G of the IBZ k (lift) on the (P, Q) block of W
+      auto dGibz_skPQ = memory::darray_t<local_Array_4D_t, mpi3::communicator>(
+          std::addressof(t_intra_comm), {1, qpools, np_P, np_Q}, {long(ns), nkpts_ibz, NP, NQ},
+          {long(ns), nkpts_ibz, NP_loc, NQ_loc}, {0, 0, P_origin, Q_origin}, {1, 1, 1, 1});
+      // representatives of G (per spin) and of W at the mesh rows
+      nda::array<ComplexType, 3> G_rep(ns, nkpts, nrep);
+      nda::array<ComplexType, 2> W_rep(nqpts, nrep);
       // Sigma_PQ of the local block for the IBZ k-points
       nda::array<ComplexType, 4> Sigma_aux_skPQ(ns, nkpts_ibz, NP_loc, NQ_loc);
       nda::array<ComplexType,4> Sigma_skij_partial(ns, nkpts_ibz, nbnd, nbnd);
       nda::array<ComplexType,2> Ask_aQ(nbnd, NQ_loc);
       nda::array<ComplexType,2> Sigma_X_Pb(NP_loc, nbnd);
       nda::array<ComplexType,2> Oab_buffer(nbnd, nbnd);
-      _Timer.stop("SIGMA_ALLOC_K");
+      _Timer.stop("SIGMA_ALLOC_R");
 
-      // 2. Terms of each (s, k_ibz): the (G, W) rows of every q of the full BZ
-      const double factor = -1.0/nkpts;
-      const long block_size = NP_loc * NQ_loc;
+      const double factor = -1.0/(double(nkpts)*double(nkpts));
       auto W_loc = dW_tqPQ.local();
       nda::range P_rng(P_origin, P_origin + NP_loc);
       nda::range Q_rng(Q_origin, Q_origin + NQ_loc);
-      auto G_skPQ = dG_skPQ.local();
-      std::vector<math::had_sum_term_t> terms;
-      std::vector<size_t> term_begin(1, 0);
-      for (long is = 0; is < ns; ++is)
-        for (long ik = 0; ik < nkpts_ibz; ++ik) {
-          for (long iq = 0; iq < nqpts; ++iq) {
-            // W(q) = conj(W(-q)) for a trev q
-            bool conj_W = qp_trev(iq);
-            const ComplexType *W_ptr = W_perm_qPQ.data() + q_slot[conj_W ? qminus(iq) : iq] * block_size;
-            // G(k-q) = conj(G(pair)) for a trev k-point
-            long kf = qk_to_k2(iq, ik);
-            bool conj_G = kp_trev(kf);
-            const ComplexType *G_ptr = G_skPQ(is, conj_G ? kp_trev_pair(kf) : kf, nda::ellipsis{}).data();
-            if (not conj_G and not conj_W)      terms.push_back({G_ptr, W_ptr});                              // G*W
-            else if (not conj_G and conj_W)     terms.push_back({G_ptr, W_ptr, true});                        // G*conj(W)
-            else if (conj_G and not conj_W)     terms.push_back({W_ptr, G_ptr, true});                        // W*conj(G)
-            else                                terms.push_back({G_ptr, W_ptr, false, false, 1.0, true});     // conj(G*W)
-          }
-          term_begin.push_back(terms.size());
-        }
-      utils::check(G_skPQ.shape()[2] == NP_loc and G_skPQ.shape()[3] == NQ_loc and
-                   G_skPQ(0,0,nda::ellipsis{}).is_contiguous() and W_perm_qPQ.is_contiguous() and
-                   Sigma_aux_skPQ.is_contiguous(),
-                   "eval_Sigma_all_kspace_perm: G and W local blocks must be contiguous and have the same shape");
 
       sSigma_tskij.win().fence();
       for (size_t it=0; it<nt_loc; it++) {
-        // 3. W of the local block at every non-trev q, permuted from the IBZ W of this tau (rank-local)
+        // 3. W of the representatives at every q from the IBZ W of this tau (rank-local), then q -> R
         _Timer.start("SIGMA_PERM_W");
-        permute_pivot_rows(W_loc(it, nda::ellipsis{}), W_perm_qPQ, q_maps, W_rows);
+        permute_pivot_pairs(W_loc(it, nda::ellipsis{}), W_rep, q_maps, orbits, W_rows);
         _Timer.stop("SIGMA_PERM_W");
+        _Timer.start("SIGMA_FT_R");
+        _fft_q->k_to_R_mesh_ordered(W_rep, true);
+        _Timer.stop("SIGMA_FT_R");
 
         for (bool minus_t : {false, true}) {
           long it_global = (minus_t)? nt-(it+t_origin)-1 : it+t_origin;
           if (minus_t and it_global == nt_half-1) continue; // to avoid double counting at it_global == nt_half-1
                                                             // when nt is an odd number
 
-          // 4. G(t) or G(beta-t) at the IBZ k-points, then permuted to the non-trev full-BZ k-points
+          // 4. G(t) or G(beta-t) at the IBZ k-points, then its representatives at every k
           _Timer.start("SIGMA_PRIM_TO_AUX");
           thc_solver_comm::primary_to_aux(
               0, 0, (minus_t)?G_tskij(G_tskij.shape(0)-it-t_origin-1,nda::ellipsis{}) : G_tskij(it+t_origin,nda::ellipsis{}),
@@ -537,22 +536,29 @@ namespace methods {
           {
             auto Gibz_loc = dGibz_skPQ.local();
             for (long is = 0; is < long(ns); ++is)
-              permute_pivot_rows(Gibz_loc(is, nda::ellipsis{}), G_skPQ(is, nda::ellipsis{}), k_maps, G_rows);
+              permute_pivot_pairs(Gibz_loc(is, nda::ellipsis{}), G_rep(is, all, all), k_maps, orbits, G_rows);
           }
           _Timer.stop("SIGMA_PERM_G");
 
-          // 5. Sigma_PQ(s,k_ibz) = -1/nk sum_q G(k_ibz-q)_PQ W(q)_PQ, in tiles of the local (P,Q) block
-          //    (tile of 128 elements: the G tiles of the k-points and the W tiles of the q-points stay in L2)
-          _Timer.start("SIGMA_HADPROD_K");
-          constexpr long tile_size = 128;
-          ComplexType *Sigma_base = Sigma_aux_skPQ.data();
-          for (long i0=0; i0<block_size; i0+=tile_size) {
-            long i1 = std::min(i0 + tile_size, block_size);
-            for (long isk=0; isk<ns*nkpts_ibz; ++isk)
-              math::had_sum_tile(Sigma_base + isk*block_size + i0, terms.data() + term_begin[isk],
-                                 term_begin[isk+1] - term_begin[isk], i0, i1 - i0, factor, false);
+          // 5. Sigma_R = -1/nk^2 G_R W_R (written over G_R), back to k (in place), Sigma_aux(k_ibz) of every pair
+          for (long is = 0; is < long(ns); ++is) {
+            _Timer.start("SIGMA_FT_R");
+            _fft_k->k_to_R_mesh_ordered(G_rep(is, all, all), true);
+            _Timer.stop("SIGMA_FT_R");
+            _Timer.start("SIGMA_HADPROD_R");
+            for (long R = 0; R < nkpts; ++R) {
+              ComplexType* g = std::addressof(G_rep(is, R, 0));
+              const ComplexType* w = std::addressof(W_rep(R, 0));
+              for (long c = 0; c < nrep; ++c) g[c] = factor * (g[c] * w[c]);
+            }
+            _Timer.stop("SIGMA_HADPROD_R");
+            _Timer.start("SIGMA_FT_R");
+            _fft_k->R_to_k_mesh_ordered(G_rep(is, all, all), true);
+            _Timer.stop("SIGMA_FT_R");
+            _Timer.start("SIGMA_UNPACK_ORBITS");
+            unpack_pair_orbits(G_rep(is, all, all), Sigma_aux_skPQ(is, nda::ellipsis{}), orbits);
+            _Timer.stop("SIGMA_UNPACK_ORBITS");
           }
-          _Timer.stop("SIGMA_HADPROD_K");
 
           // 6. Sigma_ab(k_ibz) = sum_{PQ in local block} conj(X(P,a;k)) Sigma_PQ X(Q,b;k), one projection per k_ibz
           _Timer.start("SIGMA_A2P_K");
@@ -586,7 +592,7 @@ namespace methods {
         } // minus_t
       } // it
       sSigma_tskij.win().fence();
-      _Timer.stop("EVALUATE_SIGMA_K");
+      _Timer.stop("EVALUATE_SIGMA_R");
     }
 
     /**

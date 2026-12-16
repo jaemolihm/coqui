@@ -66,7 +66,7 @@ namespace methods {
     public:
       /**
        * @param pivot_permutation - opt-in: evaluate the IBZ THC-GW self-energy with the pivot permutation kernel
-       *                            (eval_Sigma_all_kspace_perm); requires THC pivots closed under the space group
+       *                            (eval_Sigma_all_perm); requires THC pivots closed under the space group
        */
       gw_t(const imag_axes_ft::IAFT *ft, std::string div = "gygi",
            std::string output = "coqui", bool pivot_permutation = false);
@@ -228,13 +228,15 @@ namespace methods {
                                  THC_ERI auto &thc,
                                  bool minus_t);
       /**
-       * Evaluate GW self-energy on the k space at the IBZ k-points with the sum over all full-BZ q-points, W(q)
-       * obtained from the IBZ W by the pivot permutation and phase (pivot_symmetry_t), for both tau and beta-tau
-       * of every local tau. Replaces the symmetry-group loop and the per-operation rotation of
-       * eval_Sigma_all_kspace; requires THC pivots closed under the space group.
+       * Evaluate GW self-energy at the IBZ k-points with the sum over all full-BZ q-points as an R-space
+       * convolution on one representative pivot pair per orbit of the space group, G(k) and W(q) obtained from the
+       * IBZ G and W by the pivot permutation and phase (pivot_symmetry_t) and Sigma_aux(k_ibz) of every pair unpacked
+       * from the representatives (pair_orbit_maps_t), for both tau and beta-tau of every local tau. Replaces the
+       * symmetry-group loop and the per-operation rotation of eval_Sigma_all_kspace; requires THC pivots closed
+       * under the space group.
        */
       template<nda::MemoryArray Array_5D_t, nda::MemoryArray Array_4D_t, typename communicator_t>
-      void eval_Sigma_all_kspace_perm(const nda::MemoryArrayOfRank<5> auto &G_tskij,
+      void eval_Sigma_all_perm(const nda::MemoryArrayOfRank<5> auto &G_tskij,
                                       const memory::darray_t<Array_4D_t, communicator_t> &dW_tqPQ,
                                       sArray_t<Array_5D_t> &sSigma_tskij,
                                       THC_ERI auto &thc);

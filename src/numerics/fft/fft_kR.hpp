@@ -161,6 +161,17 @@ public:
   }
 
   /**
+   * In-place R -> k on X(nk, c), the mirror of k_to_R_mesh_ordered: X(slot(k), c) = Σ_R e^{+i k·R} X(R, c) for every
+   * k-point of the mesh (row p of the result is the k-point with mesh slot p). No row permutation, no 1/nk.
+   * padded_scratch: see strided_fft.
+   */
+  void R_to_k_mesh_ordered(::nda::MemoryArrayOfRank<2> auto&& X, bool padded_scratch = false) {
+    utils::check(X.shape(0) == _nk && X.indexmap().is_contiguous(),
+                 "fft_kR_t::R_to_k_mesh_ordered: X must be contiguous with nk={} rows, got {}", _nk, X.shape(0));
+    strided_fft(X.data(), X.shape(1), /*forward=*/false, padded_scratch);
+  }
+
+  /**
    * R_to_k that overwrites `in` with its transform and copies out.shape(0) <= nk k rows to `out`:
    * out(k, c) = Σ_R e^{+i k·R} in(R, c). Same result as R_to_k, but the FFT runs in place on `in`
    * (strided, no transposes), so `in` is destroyed and must not alias `out`. padded_scratch: see strided_fft.
@@ -299,7 +310,7 @@ private:
    * nk 512, 96 ranks) the k->R FFT took 2.2-3.0x the per-column time of the other blocks for nc = 12288 (2^12 x 3)
    * and 13824 (2^9 x 27), and those ranks set the Pi time. With the scratch every block costs the same per column.
    * The FFT runs on another stride and plan, so the result may differ from the in-place one at round-off (on GaP
-   * nb118 the self-energy was bitwise equal). Used by eval_Pi_rpa_Rspace under pivot_permutation only, so that the
+   * nb118 the self-energy was bitwise equal). Used by eval_Pi_rpa_perm and eval_Sigma_all_perm (pivot_permutation) only, so that the
    * default path stays bitwise unchanged.
    */
   void strided_fft(ComplexType* X, long nc, bool forward, bool padded_scratch = false) {

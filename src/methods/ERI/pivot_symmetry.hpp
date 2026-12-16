@@ -2,6 +2,9 @@
 #define COQUI_PIVOT_SYMMETRY_HPP
 
 #include <algorithm>
+#include <array>
+#include <cmath>
+#include <unordered_map>
 #include <vector>
 
 #include "nda/nda.hpp"
@@ -36,8 +39,11 @@ namespace methods {
  * (last one ending at Np) that k_perm and q_perm map onto itself. With pivots listed orbit by orbit the blocks are
  * the orbits; with orbits interleaved they merge, down to a single block [0, Np). A (P, Q) layout cut at block starts
  * makes every permutation rank-local (pivot_block_cuts).
+ * op_perm(g, P) = index of Rinv_g r_P for every operation g of the space group (the k_perm of the point mapped by
+ * g), with pivots and mesh the pivot grid indices and FFT mesh, so that make_pair_orbit_maps can evaluate the
+ * phase exp(i y.r_P) at any crystal point y.
  * Built by make_pivot_symmetry, held by thc_reader_t::pivot_symmetry(), read by the permutation kernels
- * (gw_t::eval_Sigma_all_kspace_perm, scr_coulomb_t::eval_Pi_rpa_Rspace with pivot_permutation).
+ * (gw_t::eval_Sigma_all_perm, scr_coulomb_t::eval_Pi_rpa_perm with pivot_permutation).
  */
 struct pivot_symmetry_t {
   nda::array<long, 2>        k_perm;    // (nkpts, Np)
@@ -45,6 +51,9 @@ struct pivot_symmetry_t {
   nda::array<long, 2>        q_perm;    // (nqpts, Np)
   nda::array<ComplexType, 2> q_phase;   // (nqpts, Np)
   std::vector<long>          block_start;  // first pivot of each closed block, increasing, block_start[0] = 0
+  nda::array<long, 2>        op_perm;   // (nsym, Np)
+  nda::array<long, 1>        pivots;    // (Np) linearized FFT-grid index of each pivot
+  nda::array<long, 1>        mesh;      // (3) FFT mesh
 };
 
 namespace detail {
@@ -162,7 +171,7 @@ inline std::vector<long> closed_block_starts(nda::array<long, 2> const& k_perm, 
  *      (binary search between the largest block and Np);
  *   2. fill in order up to M, cutting early once the blocks left equal the chunks left, so that no chunk is empty.
  * Aborts if there are fewer blocks than chunks (e.g. pivots not listed orbit by orbit). Called by the orbit-aligned
- * tau-side layout of pivot_permutation (scr_coulomb_t::eval_Pi_rpa_Rspace).
+ * tau-side layout of pivot_permutation (scr_coulomb_t::eval_Pi_rpa_perm).
  */
 inline std::vector<long> pivot_block_cuts(std::vector<long> const& block_start, long Np, long n) {
   long nb = block_start.size();
@@ -201,7 +210,7 @@ inline std::vector<long> pivot_block_cuts(std::vector<long> const& block_start, 
  * Permutation and phase of a pivot map (k_perm/k_phase or q_perm/q_phase) restricted to one rank's (P, Q) block
  * [P_origin, P_origin + NP) x [Q_origin, Q_origin + NQ), as local indices: perm_P(i, iP) = perm(i, P_origin + iP) -
  * P_origin, phase_P(i, iP) = phase(i, P_origin + iP), and likewise Q with the conjugate phase. Built by
- * make_local_pivot_maps for the orbit-aligned layout of pivot_permutation; read by permute_pivot_rows.
+ * make_local_pivot_maps for the orbit-aligned layout of pivot_permutation; read by permute_pivot_rows and permute_pivot_pairs.
  */
 struct local_pivot_maps_t {
   nda::array<long, 2>        perm_P, perm_Q;          // (n, NP), (n, NQ)
@@ -211,7 +220,7 @@ struct local_pivot_maps_t {
 /**
  * local_pivot_maps_t of the rows i with not skip(i) (the other rows stay zero). Aborts if an image of a local pivot
  * leaves the local block: the (P, Q) layout is not cut at closed blocks (pivot_block_cuts). Called once per call by
- * scr_coulomb_t::eval_Pi_rpa_Rspace (k maps) and gw_t::eval_Sigma_all_kspace_perm (k and q maps).
+ * scr_coulomb_t::eval_Pi_rpa_perm (k maps) and gw_t::eval_Sigma_all_perm (k and q maps).
  */
 inline local_pivot_maps_t make_local_pivot_maps(nda::array<long, 2> const& perm,
                                                 nda::array<ComplexType, 2> const& phase,
@@ -240,7 +249,7 @@ inline local_pivot_maps_t make_local_pivot_maps(nda::array<long, 2> const& perm,
 }
 
 /**
- * One row of permute_pivot_rows: out row `out_row` is built from in row `in_row` with the maps of point i, and
+ * One row of permute_pivot_pairs: out row `out_row` is built from in row `in_row` with the maps of point i, and
  * conjugated if conj (a time-reversal image).
  */
 struct pivot_row_t {
@@ -249,33 +258,146 @@ struct pivot_row_t {
 };
 
 /**
- * Permuted rows of a matrix that carries the pivot index on both sides, on the local (P, Q) block (E2/E4):
- *   1. v = phase_P(i, iP) conj(phase_Q(i, iQ)) in(in_row, perm_P(i, iP), perm_Q(i, iQ))
- *   2. out(out_row, iP, iQ) = v, or conj(v) for a row with conj
- * for every row of `rows`. Called by eval_Pi_rpa_Rspace (G of the IBZ k -> G of all k, FFT mesh rows),
- * eval_Sigma_all_kspace_perm (G of the IBZ k -> non-trev k; W of the IBZ q -> non-trev q).
+ * Pair orbits of the local (P, Q) block [P_origin, P_origin + NP) x [Q_origin, Q_origin + NQ) under the space group,
+ * (P, Q) -> (pi_g P, pi_g Q) with pi_g = pivot_symmetry_t::op_perm(g, .), and the unpack law of a matrix M(x)_{PQ}
+ * that carries the pivot index on both sides (Pi(q_ibz), Sigma_aux(k_ibz)) from the matrix at the points y = R_g^T x:
+ *
+ *   M(x)_{PQ} = theta_{g,x}(P) conj(theta_{g,x}(Q)) M(y)_{pi_g P, pi_g Q},
+ *   theta_{g,x}(P) = exp(i x.r_P) / exp(i y.r_{pi_g P}),   y = R_g^T x  (crystal coordinates, not reduced to the BZ),
+ *
+ * where M(y) is the stored matrix at the mesh point of y. The representative of an orbit is its pair with the
+ * smallest global P*Np + Q; pair (P, Q) is the image of its representative c under g = pair_op, the smallest operation
+ * with (pi_g P, pi_g Q) = c (the identity for a representative). Built by make_pair_orbit_maps, read by
+ * permute_pivot_pairs and unpack_pair_orbits.
  */
-inline void permute_pivot_rows(nda::ArrayOfRank<3> auto const& in, nda::ArrayOfRank<3> auto&& out,
-                               local_pivot_maps_t const& m, std::vector<pivot_row_t> const& rows) {
-  long NP = out.extent(1), NQ = out.extent(2);
-  utils::check(in.extent(1) == NP and in.extent(2) == NQ and m.perm_P.extent(1) == NP and m.perm_Q.extent(1) == NQ,
-               "permute_pivot_rows: block shapes differ");
-  for (auto const& r : rows) {
-    auto pP = m.perm_P(r.i, nda::range::all);
-    auto pQ = m.perm_Q(r.i, nda::range::all);
-    auto phP = m.phase_P(r.i, nda::range::all);
-    auto phQc = m.phase_Q_conj(r.i, nda::range::all);
-    for (long iP = 0; iP < NP; ++iP) {
-      auto in_row = in(r.in_row, pP(iP), nda::range::all);
-      auto out_row = out(r.out_row, iP, nda::range::all);
-      ComplexType ph = phP(iP);
-      if (r.conj) {
-        for (long iQ = 0; iQ < NQ; ++iQ) out_row(iQ) = std::conj(ph * phQc(iQ) * in_row(pQ(iQ)));
-      } else {
-        for (long iQ = 0; iQ < NQ; ++iQ) out_row(iQ) = ph * phQc(iQ) * in_row(pQ(iQ));
+struct pair_orbit_maps_t {
+  std::vector<std::pair<long, long>> reps;   // local (iP, iQ) of each representative: the columns of the rep arrays
+  nda::array<long, 2>        pair_rep;       // (NP, NQ) column of the representative of the pair's orbit
+  nda::array<int, 2>         pair_op;        // (NP, NQ) operation g mapping the pair to its representative
+  nda::array<long, 2>        src_slot;       // (nsym, n_x) mesh slot of y = R_g^T x
+  nda::array<ComplexType, 3> theta_P;        // (nsym, n_x, NP)
+  nda::array<ComplexType, 3> theta_Q_conj;   // (nsym, n_x, NQ)
+};
+
+/**
+ * pair_orbit_maps_t of the local (P, Q) block for the points x_crys (n_x, 3) (crystal coordinates), on the full
+ * Gamma-centered mesh kp_grid. Aborts if an image of a local pivot leaves the block (the layout is not cut at closed
+ * pivot blocks) or if R_g^T x is not a mesh point. Called once per call by scr_coulomb_t::eval_Pi_rpa_perm (x = IBZ q)
+ * and gw_t::eval_Sigma_all_perm (x = IBZ k), so that only one pair per orbit goes through the k<->R FFTs.
+ */
+inline pair_orbit_maps_t make_pair_orbit_maps(pivot_symmetry_t const& ps, std::vector<utils::symm_op> const& symm_list,
+                                              nda::array<double, 2> const& x_crys,
+                                              nda::ArrayOfRank<1> auto const& kp_grid,
+                                              long P_origin, long NP, long Q_origin, long NQ) {
+  long nsym = ps.op_perm.extent(0), Np = ps.op_perm.extent(1), nx = x_crys.extent(0);
+  utils::check(nsym == long(symm_list.size()), "make_pair_orbit_maps: {} permutations for {} operations",
+               nsym, symm_list.size());
+  for (long P = 0; P < Np; ++P)
+    utils::check(ps.op_perm(0, P) == P, "make_pair_orbit_maps: operation 0 is not the identity on the pivots");
+  pair_orbit_maps_t m;
+
+  // 1. representative key (smallest global P*Np+Q of the orbit) and the smallest g reaching it, for every local pair
+  nda::array<long, 2> rep_key(NP, NQ);
+  m.pair_op = nda::array<int, 2>::zeros({NP, NQ});
+  long nout = 0;
+  for (long iP = 0; iP < NP; ++iP)
+    for (long iQ = 0; iQ < NQ; ++iQ) {
+      long P = P_origin + iP, Q = Q_origin + iQ;
+      long best = P * Np + Q;
+      int g_best = 0;
+      for (int g = 1; g < nsym; ++g) {
+        long gP = ps.op_perm(g, P), gQ = ps.op_perm(g, Q);
+        if (gP < P_origin or gP >= P_origin + NP or gQ < Q_origin or gQ >= Q_origin + NQ) { ++nout; continue; }
+        if (gP * Np + gQ < best) { best = gP * Np + gQ; g_best = g; }
       }
+      rep_key(iP, iQ) = best;
+      m.pair_op(iP, iQ) = g_best;
+    }
+  utils::check(nout == 0, "pivot_permutation: {} pair images leave the local (P, Q) block [{}, {}) x [{}, {}): the "
+               "layout is not cut at closed pivot blocks.", nout, P_origin, P_origin + NP, Q_origin, Q_origin + NQ);
+
+  // 2. columns: the pairs that are their own representative, in scan order
+  std::unordered_map<long, long> column_of_key;
+  for (long iP = 0; iP < NP; ++iP)
+    for (long iQ = 0; iQ < NQ; ++iQ)
+      if (rep_key(iP, iQ) == (P_origin + iP) * Np + Q_origin + iQ) {
+        column_of_key.emplace(rep_key(iP, iQ), long(m.reps.size()));
+        m.reps.emplace_back(iP, iQ);
+      }
+  m.pair_rep = nda::array<long, 2>(NP, NQ);
+  for (long iP = 0; iP < NP; ++iP)
+    for (long iQ = 0; iQ < NQ; ++iQ) m.pair_rep(iP, iQ) = column_of_key.at(rep_key(iP, iQ));
+
+  // 3. source slot and theta of every (g, x)
+  m.src_slot = nda::array<long, 2>(nsym, nx);
+  m.theta_P = nda::array<ComplexType, 3>(nsym, nx, NP);
+  m.theta_Q_conj = nda::array<ComplexType, 3>(nsym, nx, NQ);
+  nda::array<ComplexType, 1> ph_x(Np), ph_y(Np);
+  nda::array<double, 1> y(3);
+  for (long ix = 0; ix < nx; ++ix) {
+    utils::rspace_phase_factor(x_crys(ix, nda::range::all), ps.mesh, ps.pivots, ph_x);
+    for (long g = 0; g < nsym; ++g) {
+      // y = R_g^T x
+      for (int a = 0; a < 3; ++a)
+        y(a) = symm_list[g].R(0, a) * x_crys(ix, 0) + symm_list[g].R(1, a) * x_crys(ix, 1) + symm_list[g].R(2, a) * x_crys(ix, 2);
+      std::array<long, 3> mi;
+      for (int a = 0; a < 3; ++a) {
+        double md = y(a) * kp_grid(a);
+        mi[a] = std::llround(md);
+        utils::check(std::abs(md - double(mi[a])) < 1e-6, "make_pair_orbit_maps: R_g^T x is not a mesh point");
+        mi[a] = ((mi[a] % kp_grid(a)) + kp_grid(a)) % kp_grid(a);
+      }
+      m.src_slot(g, ix) = (mi[0] * kp_grid(1) + mi[1]) * kp_grid(2) + mi[2];
+      utils::rspace_phase_factor(y, ps.mesh, ps.pivots, ph_y);
+      for (long iP = 0; iP < NP; ++iP)
+        m.theta_P(g, ix, iP) = ph_x(P_origin + iP) / ph_y(ps.op_perm(g, P_origin + iP));
+      for (long iQ = 0; iQ < NQ; ++iQ)
+        m.theta_Q_conj(g, ix, iQ) = std::conj(ph_x(Q_origin + iQ) / ph_y(ps.op_perm(g, Q_origin + iQ)));
     }
   }
+  return m;
+}
+
+/**
+ * Matrix on the representative columns of the local block at the rows of `rows`, from a matrix on the IBZ points, by
+ * the forward law (E2/E4) at the representatives c = (P0, Q0) of m.reps (a time-reversal image conjugates):
+ *   1. v = phase_P(i, P0) conj(phase_Q(i, Q0)) in(in_row, perm_P(i, P0), perm_Q(i, Q0))
+ *   2. out(out_row, column) = v, or conj(v) for a row with conj
+ * Called by scr_coulomb_t::eval_Pi_rpa_perm (G of the IBZ k -> G(k) of every k, FFT mesh rows) and
+ * gw_t::eval_Sigma_all_perm (G of the IBZ k -> all k; W of the IBZ q -> all q), in place of a lift of every pair.
+ */
+inline void permute_pivot_pairs(nda::ArrayOfRank<3> auto const& in, nda::ArrayOfRank<2> auto&& out,
+                                local_pivot_maps_t const& maps, pair_orbit_maps_t const& orbits,
+                                std::vector<pivot_row_t> const& rows) {
+  long nrep = orbits.reps.size();
+  utils::check(out.extent(1) == nrep, "permute_pivot_pairs: {} columns for {} representatives", out.extent(1), nrep);
+  for (auto const& r : rows) {
+    for (long c = 0; c < nrep; ++c) {
+      auto [iP, iQ] = orbits.reps[c];
+      ComplexType v = maps.phase_P(r.i, iP) * maps.phase_Q_conj(r.i, iQ)
+                    * in(r.in_row, maps.perm_P(r.i, iP), maps.perm_Q(r.i, iQ));
+      out(r.out_row, c) = r.conj ? std::conj(v) : v;
+    }
+  }
+}
+
+/**
+ * Matrix of every pair of the local block at the points x from the matrix on the representative columns (E5):
+ *   out(ix, P, Q) = theta_P(g, ix, P) theta_Q_conj(g, ix, Q) rep(src_slot(g, ix), column),  (g, column) of the pair.
+ * rep holds the mesh rows (row = lexicographic mesh slot) of the representatives at all mesh points. Called by
+ * scr_coulomb_t::eval_Pi_rpa_perm (Pi at the IBZ q) and gw_t::eval_Sigma_all_perm (Sigma_aux at the IBZ k).
+ */
+inline void unpack_pair_orbits(nda::ArrayOfRank<2> auto const& rep, nda::ArrayOfRank<3> auto&& out,
+                               pair_orbit_maps_t const& m) {
+  long nx = out.extent(0), NP = out.extent(1), NQ = out.extent(2);
+  utils::check(NP == m.pair_rep.extent(0) and NQ == m.pair_rep.extent(1) and nx == m.src_slot.extent(1),
+               "unpack_pair_orbits: block shapes differ");
+  for (long ix = 0; ix < nx; ++ix)
+    for (long iP = 0; iP < NP; ++iP)
+      for (long iQ = 0; iQ < NQ; ++iQ) {
+        int g = m.pair_op(iP, iQ);
+        out(ix, iP, iQ) = m.theta_P(g, ix, iP) * m.theta_Q_conj(g, ix, iQ) * rep(m.src_slot(g, ix), m.pair_rep(iP, iQ));
+      }
 }
 
 /**
@@ -310,6 +432,32 @@ inline pivot_symmetry_t make_pivot_symmetry(mf::MF const& mf, nda::array<long, 1
   detail::fill_pivot_maps(kpts_c, kibz, kop, kskip, symm_list, pivots, mesh, sorted_pivots, ps.k_perm, ps.k_phase);
   detail::fill_pivot_maps(Qpts_c, qibz, qop, qskip, symm_list, pivots, mesh, sorted_pivots, ps.q_perm, ps.q_phase);
   ps.block_start = detail::closed_block_starts(ps.k_perm, kskip, ps.q_perm, qskip);
+  // 1. permutation of every operation (the pair orbits use all of them, not only the stored ones)
+  ps.op_perm = nda::array<long, 2>(symm_list.size(), pivots.size());
+  for (long g = 0; g < long(symm_list.size()); ++g)
+    ps.op_perm(g, nda::range::all) = detail::pivot_images(symm_list[g], pivots, mesh, sorted_pivots);
+  ps.pivots = pivots;
+  ps.mesh = mesh;
+  // 2. the stored operation of every non-trev point must map its IBZ point onto the stored coordinate without
+  //    umklapp, since k_phase and q_phase evaluate exp(i k.r_P) at the stored coordinate
+  auto count_umklapp = [&](nda::array<double, 2> const& pts, nda::array<int, 1> const& i_ibz,
+                           nda::array<int, 1> const& op, nda::array<bool, 1> const& skip) {
+    long n = 0;
+    for (long i = 0; i < pts.extent(0); ++i) {
+      if (skip(i)) continue;
+      auto const& S = symm_list[op(i)];
+      for (int a = 0; a < 3; ++a) {
+        double y = S.Rinv(0, a) * pts(i_ibz(i), 0) + S.Rinv(1, a) * pts(i_ibz(i), 1) + S.Rinv(2, a) * pts(i_ibz(i), 2);
+        if (std::abs(y - pts(i, a)) > 1e-8) { ++n; break; }
+      }
+    }
+    return n;
+  };
+  long numk = count_umklapp(kpts_c, kibz, kop, kskip), numq = count_umklapp(Qpts_c, qibz, qop, qskip);
+  utils::check(numk == 0 and numq == 0,
+               "pivot_symmetry: the stored symmetry operation maps the IBZ point onto the stored coordinate only up to "
+               "a reciprocal lattice vector for {} k-points and {} q-points; the pivot phases of pivot_permutation "
+               "assume no umklapp.", numk, numq);
   app_log(2, "  Pivot symmetry: {} pivots closed under {} operations ({} k-points, {} q-points), {} closed blocks",
           pivots.size(), symm_list.size(), nkpts, nqpts, ps.block_start.size());
   return ps;

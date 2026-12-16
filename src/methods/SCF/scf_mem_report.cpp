@@ -134,6 +134,11 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
   const long np_Q     = std::max(1L, pi_pgrid[3]);
   const long np_tpool = std::max(1L, np_P * np_Q);
 
+  // pivot_permutation (eval_Pi_rpa_perm, eval_Sigma_all_perm): the FFTs run on the representative pair of each orbit
+  // of the local (P, Q) block; the count nrep is estimated as the even split of the Np^2/nsym orbits (the real count
+  // is logged by those kernels), 1.2 for the imbalance
+  const double nrep_est = std::ceil(double(p.NP) * p.NP / (double(std::max(1L, p.nsym)) * np_tpool) * 1.2);
+
   const double bytes_per = static_cast<double>(sizeof(ComplexType));
   const double to_GB = 1.0 / (1024.0 * 1024.0 * 1024.0);
 
@@ -270,11 +275,18 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
 
     arrays.push_back({"dPi_tqPQ",  shp4a(p.nth), aux4(p.nth), DIST,
                       G_PI | G_T2W_IN | (t_side_ft ? G_T2W_FT : 0u)});
-    arrays.push_back({"dGp_sRPQ",  shp4k(p.nk),  auxk4(p.nk), TPOOL,   G_PI});
-    arrays.push_back({"dGn_sRPQ",  shp4k(p.nk),  auxk4(p.nk), TPOOL,   G_PI});
-    if (p.sigma_alg == "kperm")   // pivot_permutation: the lift is staged at the IBZ k only, then permuted
+    if (p.sigma_alg == "perm") {
+      arrays.push_back({"Gp_rep",  fmt::format("({},{},~{})", p.ns, p.nk, long(nrep_est)),
+                        double(p.ns) * p.nk * nrep_est, PERRANK, G_PI});
+      arrays.push_back({"Gn_rep",  fmt::format("({},{},~{})", p.ns, p.nk, long(nrep_est)),
+                        double(p.ns) * p.nk * nrep_est, PERRANK, G_PI});
+      // the lift is staged at the IBZ k only, then permuted
       arrays.push_back({"dbuf_skPQ (IBZ k)", shp4k(p.nki), auxk4(p.nki), TPOOL, G_PI});
-    else if (p.nk_trev != 0)   // the lift is staged only when some k are time-reversal images (eval_Pi_rpa_Rspace)
+    } else {
+      arrays.push_back({"dGp_sRPQ",  shp4k(p.nk),  auxk4(p.nk), TPOOL,   G_PI});
+      arrays.push_back({"dGn_sRPQ",  shp4k(p.nk),  auxk4(p.nk), TPOOL,   G_PI});
+    }
+    if (p.sigma_alg != "perm" and p.nk_trev != 0)   // the lift is staged only when some k are time-reversal images (eval_Pi_rpa_Rspace)
       arrays.push_back({"dbuf_skPQ", shp4k(p.nk - p.nk_trev), auxk4(p.nk - p.nk_trev),
                         TPOOL, G_PI});
     // Rank-local scratch, so its "one copy" is the largest rank's local block.
@@ -287,7 +299,7 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
       arrays.push_back({"sf_Rk", fmt::format("({},{})", p.nk, p.nk),
                         double(p.nk) * p.nk, SHARED, G_PI});
     }
-    if (p.nk != 1 && !pi_paths.q_fft)
+    if (p.nk != 1 && !pi_paths.q_fft && p.sigma_alg != "perm")
       arrays.push_back({"sf_qR", fmt::format("({},{})", p.nqi, p.nk),
                         double(p.nqi) * p.nk, SHARED, G_PI});
 
@@ -334,17 +346,16 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
       // copy that feeds primary_to_aux) is alive while dG_tskPQ already exists.
       arrays.push_back({"dG_tskPQ (= dSigma)", shp5a(p.nth), aux5(p.nth), DIST, G_SIGMA});
       arrays.push_back({"sG_ttskij",    shp5b(p.nt_f), band5(p.nt_f), SHARED, G_SIGMA});
-    } else if (p.sigma_alg == "kperm") {
-      // eval_Sigma_all_kspace_perm: Sigma_PQ of the IBZ k only, G lifted at the IBZ k and permuted to the
-      // non-trev k, and the permuted W of the non-trev q. The orbit-aligned (P, Q) blocks are up to the
-      // max/mean of the layout (logged by eval_Pi_rpa_Rspace) larger than the even split modelled here.
-      const long nslot = p.nq - p.nq_trev;
+    } else if (p.sigma_alg == "perm") {
+      // eval_Sigma_all_perm: Sigma_PQ of the IBZ k only, G lifted at the IBZ k, and the representative arrays of G
+      // and W (nrep_est: see the Pi arrays). The orbit-aligned (P, Q) blocks are up to the max/mean of the layout
+      // (logged by eval_Pi_rpa_perm) larger than the even split modelled here.
       arrays.push_back({"Sigma_aux_skPQ", shp4k(p.nki), auxk4(p.nki), TPOOL, G_SIGMA});
       arrays.push_back({"dGibz_skPQ",    shp4k(p.nki), auxk4(p.nki), TPOOL, G_SIGMA});
-      arrays.push_back({"dG_skPQ",       shp4k(p.nk - p.nk_trev),
-                        auxk4(p.nk - p.nk_trev), TPOOL, G_SIGMA});
-      arrays.push_back({"W_perm_qPQ", fmt::format("({},{},{})", nslot, p.NP, p.NP),
-                        double(nslot) * p.NP * p.NP, TPOOL, G_SIGMA});
+      arrays.push_back({"G_rep", fmt::format("({},{},~{})", p.ns, p.nk, long(nrep_est)),
+                        double(p.ns) * p.nk * nrep_est, PERRANK, G_SIGMA});
+      arrays.push_back({"W_rep", fmt::format("({},~{})", p.nq, long(nrep_est)),
+                        double(p.nq) * nrep_est, PERRANK, G_SIGMA});
       arrays.push_back({"Sigma_skij_partial", shp4b(), band4(), PERRANK, G_SIGMA});
     } else {
       // Exact: none of the three is reset inside eval_Sigma_all_kspace.

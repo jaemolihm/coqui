@@ -346,7 +346,7 @@ TEST_CASE("fft_kR_mesh_check", "[fft]")
 
 // fft_kR_t on a mesh in lexicographic order (strided path) and in reversed order (transpose path),
 // 600 columns (a full 512-column block and a 88-column tail): k_to_R, k_to_mR and R_to_k, in place and
-// out of place, k_to_R_mesh_ordered (unnormalized) and R_to_k_clobber with a prefix output, the last two also
+// out of place, k_to_R_mesh_ordered (unnormalized), R_to_k_clobber with a prefix output and R_to_k_mesh_ordered, the last three also
 // with padded_scratch (nine 64-column blocks and a 24-column tail), each vs the direct sum over the lexicographic
 // mesh index R.
 TEST_CASE("fft_kR_paths", "[fft]")
@@ -430,6 +430,13 @@ TEST_CASE("fft_kR_paths", "[fft]")
       work = in;
       fft.R_to_k_clobber(work, out_prefix, padded);
       REQUIRE(nda::frobenius_norm(out_prefix - ref_k(nda::range(nk_prefix), nda::range::all)) / nda::frobenius_norm(ref_k) < tol);
+
+      // R_to_k_mesh_ordered: in place, row slot(k) of the result is k-point k
+      mesh_work = in;
+      fft.R_to_k_mesh_ordered(mesh_work, padded);
+      Arr ref_mesh_k(nk, nc);
+      for (long r = 0; r < nk; ++r) ref_mesh_k(fft.mesh_slot(r), nda::range::all) = ref_k(r, nda::range::all);
+      REQUIRE(rel(mesh_work, ref_mesh_k) < tol);
     }
   }
 }

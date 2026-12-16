@@ -90,9 +90,10 @@ namespace solvers {
   public:
     /**
      * @param pivot_permutation - opt-in (screen_type "rpa" only): the tau-side Pi and W are laid out on (P, Q) blocks
-     *                            cut at closed pivot blocks (Pi_tau_orbit_block), and Pi lifts G at the IBZ k-points
-     *                            only and permutes it to the full BZ (pivot_symmetry_t). The layout gw_t's
-     *                            "kperm" self-energy needs; requires orbit-contiguous closed THC pivots.
+     *                            cut at closed pivot blocks (Pi_tau_orbit_block), and Pi (eval_Pi_rpa_perm) lifts G at
+     *                            the IBZ k-points only, runs the k<->R FFTs on one pair per orbit of the space group
+     *                            and unpacks the other pairs (pivot_symmetry_t, pair_orbit_maps_t). The layout gw_t's
+     *                            "perm" self-energy needs; requires orbit-contiguous closed THC pivots.
      */
     scr_coulomb_t(
         const imag_axes_ft::IAFT *ft,
@@ -166,7 +167,7 @@ namespace solvers {
 
     /**
      * Processor grid and block size for the τ-side auxiliary arrays: Π(t,q,P,Q) as
-     * allocated in eval_Pi_rpa_Rspace, and by inheritance W(τ) (same grid) and the
+     * allocated in eval_Pi_rpa_Rspace / eval_Pi_rpa_perm, and by inheritance W(τ) (same grid) and the
      * (q,t) transpose W(q,t,P,Q) (axes 0↔1 swapped). The whole τ-side family, plus
      * the t-pool sub-communicator size np_P*np_Q, comes from here, so the SCF
      * memory/distribution report predicts exactly what the allocator builds.
@@ -193,7 +194,7 @@ namespace solvers {
      * when the P and Q axes are cut at P_cuts and Q_cuts (pivot_block_cuts) instead of evenly: the orbit-aligned
      * layout of pivot_permutation, under which every pivot permutation is rank-local. Ranks are ordered as in
      * make_distributed_array for C-order arrays (Q fastest, then P, then t); the t axis is chunked as there
-     * (block size 1) and q is whole. Called by eval_Pi_rpa_Rspace.
+     * (block size 1) and q is whole. Called by eval_Pi_rpa_perm.
      */
     static auto Pi_tau_orbit_block(long rank, std::array<long, 4> t_pgrid, std::array<long, 4> gshape,
                                    std::vector<long> const& P_cuts, std::vector<long> const& Q_cuts)
@@ -319,6 +320,18 @@ namespace solvers {
      * @return - Polarization function in k space: (nts, nqpts_ibz, Np, Np)
      */
     auto eval_Pi_rpa_Rspace(const nda::MemoryArrayOfRank<5> auto &G_tskij, THC_ERI auto &thc)
+    -> memory::darray_t<memory::array<HOST_MEMORY, ComplexType, 4>, mpi3::communicator>;
+
+    /**
+     * Evaluate polarization function by computing the convolution on the R space of one representative pivot pair
+     * per orbit of the space group, then unpacking Pi(q_ibz) of every pair (pivot_permutation; see
+     * eval_Pi_rpa_perm in rpa_pi.icc)
+     * @param G_tskij - [INPUT] Green's function in a primary basis on shared memory:
+     *                   (nts, ns , nkpts_ibz, nbnd, nbnd)
+     * @param thc      - [INPUT] THC-ERI instance
+     * @return - Polarization function in k space on the orbit-aligned layout: (nts, nqpts_ibz, Np, Np)
+     */
+    auto eval_Pi_rpa_perm(const nda::MemoryArrayOfRank<5> auto &G_tskij, THC_ERI auto &thc)
     -> memory::darray_t<memory::array<HOST_MEMORY, ComplexType, 4>, mpi3::communicator>;
 
     /**

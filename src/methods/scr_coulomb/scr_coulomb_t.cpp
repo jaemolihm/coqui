@@ -134,6 +134,7 @@ namespace solvers {
       app_log(level, "      - Unpack/permute:    {0:8.3f} sec", pi("PI_UNPACK"));
       app_log(level, "      - FT (k<->R):        {0:8.3f} sec", pi("PI_FT_R"));
       app_log(level, "      - Hadamard product:  {0:8.3f} sec", pi("PI_HADPROD_R"));
+      if (_pivot_permutation) app_log(level, "      - Unpack pair orbits:{0:8.3f} sec", pi("PI_UNPACK_ORBITS"));
       app_log(level, "      - Closing barrier:   {0:8.3f} sec", pi("PI_BARRIER_R"));
     } else if (pi("EVALUATE_PI_K") > 0.0) {
       app_log(level, "    Evaluate Pi (k):       {0:8.3f} sec", pi("EVALUATE_PI_K"));
@@ -312,7 +313,7 @@ namespace solvers {
       return eval_Pi_rpa_Rspace(G_tskij, thc);
 
     // RPA polarizability
-    auto dPi_tqPQ = eval_Pi_rpa_Rspace(G_tskij, thc);
+    auto dPi_tqPQ = _pivot_permutation ? eval_Pi_rpa_perm(G_tskij, thc) : eval_Pi_rpa_Rspace(G_tskij, thc);
 
     // cRPA corrections: Pi_cRPA = Pi_RPA - Pi_active
     if (_screen_type.find("crpa") != std::string::npos) {
@@ -370,7 +371,7 @@ namespace solvers {
       return eval_Pi_rpa_kspace(G_tskij, thc);
 
     // RPA polarizability
-    auto dPi_tqPQ = eval_Pi_rpa_Rspace(G_tskij, thc);
+    auto dPi_tqPQ = _pivot_permutation ? eval_Pi_rpa_perm(G_tskij, thc) : eval_Pi_rpa_Rspace(G_tskij, thc);
     if (_screen_type.find("gw_edmft_rpa")!=std::string::npos or _screen_type=="rpa")
       return dPi_tqPQ;
 
