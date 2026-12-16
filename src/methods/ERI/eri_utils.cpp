@@ -92,6 +92,23 @@ auto make_thc(std::shared_ptr<mf::MF> mf, ptree const& pt) -> thc_reader_t {
                  save, vxc_source, vxc_file);
   }
 
+  // ecut_center is a property of the file's Coulomb matrix, so an explicit request that differs from the saved one is
+  // rejected, while an absent key takes the file's value (thc_reader_t::read logs it).
+  if (not build_eri and io::check_child_exists(pt,"ecut_center")) {
+    auto requested = io::get_value_with_default<std::string>(pt,"ecut_center","origin");
+    std::string saved = "origin";   // a file without the dataset was built with the origin-centred sphere
+    {
+      h5::file file(save, 'r');
+      h5::group grp(file);
+      if (grp.has_dataset("ecut_center")) h5::h5_read(grp, "ecut_center", saved);
+    }
+    utils::check(requested == saved,
+                 "Error in make_thc: ecut_center = '{}' was requested but the existing THC file ({}) was built "
+                 "with ecut_center = '{}'. Reusing it would silently keep the other Coulomb sphere. Delete the "
+                 "file, or pass source = \"compute\", to rebuild; or omit ecut_center to use the file's.",
+                 requested, save, saved);
+  }
+
   thc_reader_t eri = (build_eri?
                       thc_reader_t(std::move(mf), pt, false, false, init) :
                       thc_reader_t(std::move(mf), storage, save, false, init));

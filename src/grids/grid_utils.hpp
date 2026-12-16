@@ -22,6 +22,11 @@
 #ifndef GRIDS_GRID_UTILS_HPP
 #define GRIDS_GRID_UTILS_HPP
 
+#include <array>
+#include <limits>
+#include <tuple>
+#include <vector>
+
 #include "configuration.hpp"
 #include "IO/app_loggers.h"
 #include "utilities/check.hpp"
@@ -235,6 +240,162 @@ auto find_fft_mesh(utils::Communicator auto&& comm,
   }
   comm.broadcast_n(mesh.data(),3,0);
   return mesh;  
+}
+
+namespace detail
+{
+
+// Label of the FFT slot with Miller index m0 (the slot's index in the box of truncated_g_grid) that lies in the sphere
+// |G + dk|^2 <= 2 ecut: m0 itself when it does, else the first of its aliases m0 + t.mesh, t in {-1,0,1}^3, that does.
+// Returns (found, Miller label, G cart). When no alias lies in the sphere, found is false and the label is m0.
+inline auto sphere_label_of_slot(std::array<long,3> const& m0, nda::ArrayOfRank<1> auto const& mesh,
+                                 nda::ArrayOfRank<2> auto const& recv, double ecut2,
+                                 nda::ArrayOfRank<1> auto const& dk)
+{
+  // 1. |G + dk|^2 with the component order of truncated_g_grid, so that dk = 0 reproduces its sphere bit for bit
+  auto eval = [&](std::array<long,3> const& m, std::array<double,3>& g) {
+    g[0] = double(m[0])*recv(0,0)+double(m[1])*recv(1,0)+double(m[2])*recv(2,0);
+    g[1] = double(m[0])*recv(0,1)+double(m[1])*recv(1,1)+double(m[2])*recv(2,1);
+    g[2] = double(m[0])*recv(0,2)+double(m[1])*recv(1,2)+double(m[2])*recv(2,2);
+    double hx = g[0] + dk(0), hy = g[1] + dk(1), hz = g[2] + dk(2);
+    return hx*hx + hy*hy + hz*hz <= ecut2;
+  };
+  std::array<double,3> g;
+  // 2. the stored label first, then the 26 neighbouring aliases
+  bool found = eval(m0,g);
+  std::array<long,3> m = m0;
+  for(long t0=-1; t0<=1 and not found; ++t0)
+  for(long t1=-1; t1<=1 and not found; ++t1)
+  for(long t2=-1; t2<=1 and not found; ++t2) {
+    if(t0==0 and t1==0 and t2==0) continue;
+    m = {m0[0]+t0*long(mesh(0)), m0[1]+t1*long(mesh(1)), m0[2]+t2*long(mesh(2))};
+    found = eval(m,g);
+  }
+  if(not found) { m = m0; eval(m0,g); }
+  return std::make_tuple(found, m, g);
+}
+
+// Miller index of FFT slot n in the box -N/2..N/2 of truncated_g_grid
+inline std::array<long,3> slot_miller(long n, nda::ArrayOfRank<1> auto const& mesh)
+{
+  long i2 = n % long(mesh(2));
+  long i1 = (n / long(mesh(2))) % long(mesh(1));
+  long i0 = n / (long(mesh(2))*long(mesh(1)));
+  return {(i0 > long(mesh(0))/2 ? i0-long(mesh(0)) : i0),
+          (i1 > long(mesh(1))/2 ? i1-long(mesh(1)) : i1),
+          (i2 > long(mesh(2))/2 ? i2-long(mesh(2)) : i2)};
+}
+
+}
+
+/*
+ * Labels of the FFT slots `slots` in the shifted sphere |G + dk|^2 <= 2 ecut (dk is the vector passed to the
+ * Coulomb potential: v(|G + dk|), dk = -Q for a q-centred sphere).
+ * A slot of the THC mesh stands for all G = m + t.mesh (t integer vectors) because zeta(G) is the FFT of zeta(r) on
+ * the mesh; its label is the alias that lies in the sphere. The label is unique when ecut < shifted_sphere_ecut_max.
+ * Used by thc to sum V(q) over the q-centred sphere and by the xc kernel to attach G - q to a column of zeta.
+ * Returns (Miller label (n,3), G cartesian (n,3), in_sphere (n)); a slot with no alias in the sphere carries its
+ * stored label and in_sphere = false.
+ * dk = 0 and slots = rho_g.gv_to_fft() reproduce rho_g.g_vectors() bit for bit.
+ */
+auto sphere_labels(nda::ArrayOfRank<1> auto const& slots,
+                   nda::ArrayOfRank<1> auto const& mesh,
+                   nda::ArrayOfRank<2> auto const& recv,
+                   double ecut,
+                   nda::ArrayOfRank<1> auto const& dk)
+{
+  utils::check(recv.extent(0) == 3 and recv.extent(1) == 3 and mesh.extent(0) == 3 and dk.extent(0) == 3,
+               "sphere_labels: Shape mismatch.");
+  long n = slots.extent(0);
+  nda::array<long,2> miller(n,3);
+  nda::array<double,2> gcart(n,3);
+  nda::array<bool,1> in_sphere(n);
+  for(long i=0; i<n; ++i) {
+    auto [found,m,g] = detail::sphere_label_of_slot(detail::slot_miller(slots(i),mesh),mesh,recv,2.0*ecut,dk);
+    in_sphere(i) = found;
+    for(int a=0; a<3; ++a) { miller(i,a) = m[a]; gcart(i,a) = g[a]; }
+  }
+  return std::make_tuple(std::move(miller),std::move(gcart),std::move(in_sphere));
+}
+
+/*
+ * Union of the slots of the shifted spheres |G + dk_i|^2 <= 2 ecut over the rows dk_i of dk_list, ordered as
+ * `first_slots` (rho_g.gv_to_fft(): the sphere at dk = 0) followed by the remaining slots in ascending order.
+ * The G = 0 slot keeps its position in first_slots. This is the G axis of the THC interpolating vectors when the
+ * Coulomb sphere is centred on q (ecut_center = "q"); a per-q mask from sphere_labels selects S_q within it.
+ */
+auto sphere_union_slots(nda::ArrayOfRank<1> auto const& first_slots,
+                        nda::ArrayOfRank<1> auto const& mesh,
+                        nda::ArrayOfRank<2> auto const& recv,
+                        double ecut,
+                        nda::ArrayOfRank<2> auto const& dk_list)
+{
+  long nnr = long(mesh(0))*long(mesh(1))*long(mesh(2));
+  nda::array<bool,1> used(nnr);
+  used() = false;
+  for(long i=0; i<first_slots.extent(0); ++i) used(first_slots(i)) = true;
+  nda::array<long,1> all_slots(nnr);
+  for(long n=0; n<nnr; ++n) all_slots(n) = n;
+  nda::array<bool,1> in_union(nnr);
+  in_union() = false;
+  for(long iq=0; iq<dk_list.extent(0); ++iq) {
+    nda::array<double,1> dk = dk_list(iq,nda::range::all);
+    auto [miller,gcart,in_sphere] = sphere_labels(all_slots,mesh,recv,ecut,dk);
+    for(long n=0; n<nnr; ++n) if(in_sphere(n)) in_union(n) = true;
+  }
+  long nfirst = first_slots.extent(0), nextra = 0;
+  for(long n=0; n<nnr; ++n) if(in_union(n) and not used(n)) ++nextra;
+  nda::array<long,1> U(nfirst+nextra);
+  for(long i=0; i<nfirst; ++i) U(i) = first_slots(i);
+  for(long n=0, c=nfirst; n<nnr; ++n) if(in_union(n) and not used(n)) U(c++) = n;
+  return U;
+}
+
+/*
+ * Largest ecut for which every slot of the THC mesh carries at most one G of any shifted sphere |G + dk|^2 <= 2 ecut:
+ * two G of one sphere differ by less than 2 sqrt(2 ecut), so there is no collision if that is below the shortest
+ * vector of the mesh superlattice {sum_i t_i N_i b_i, t != 0}, i.e. ecut < |L_N|_min^2 / 8.
+ * The shortest vector is searched over |t_i| <= 4.
+ */
+double shifted_sphere_ecut_max(nda::ArrayOfRank<1> auto const& mesh, nda::ArrayOfRank<2> auto const& recv)
+{
+  utils::check(recv.extent(0) == 3 and recv.extent(1) == 3 and mesh.extent(0) == 3,
+               "shifted_sphere_ecut_max: Shape mismatch.");
+  double l2min = std::numeric_limits<double>::max();
+  for(long t0=-4; t0<=4; ++t0)
+  for(long t1=-4; t1<=4; ++t1)
+  for(long t2=-4; t2<=4; ++t2) {
+    if(t0==0 and t1==0 and t2==0) continue;
+    double l2 = 0.0;
+    for(int a=0; a<3; ++a) {
+      double c = double(t0)*double(mesh(0))*recv(0,a) + double(t1)*double(mesh(1))*recv(1,a)
+               + double(t2)*double(mesh(2))*recv(2,a);
+      l2 += c*c;
+    }
+    l2min = std::min(l2min,l2);
+  }
+  return l2min/8.0;
+}
+
+
+/*
+ * Enlarges the FFT mesh by 2 per axis (then made consistent with the symmetries `symm_list`) until
+ * ecut < shifted_sphere_ecut_max(mesh), i.e. until every mesh slot carries at most one G of any sphere
+ * |G + dk|^2 <= 2 ecut. Returns `mesh` itself when it already holds. Used by thc for ecut_center = "q", since
+ * find_fft_mesh only boxes the origin-centred sphere (a simple-cubic cell whose sphere radius in units of |b| has a
+ * fractional part above 1/2 gets N |b| < 2 sqrt(2 ecut)).
+ */
+nda::array<int,1> enlarge_mesh_for_shifted_sphere(nda::array<int,1> mesh,
+                                                   double ecut,
+                                                   nda::ArrayOfRank<2> auto const& recv,
+                                                   std::vector<utils::symm_op> const& symm_list)
+{
+  while( ecut >= shifted_sphere_ecut_max(mesh,recv) ) {
+    mesh += 2;
+    mesh = utils::generate_consistent_fft_mesh(mesh,symm_list,1e-4,"enlarge_mesh_for_shifted_sphere");
+    mesh = utils::generate_consistent_fft_mesh(mesh,symm_list,1e-4,"enlarge_mesh_for_shifted_sphere",true);
+  }
+  return mesh;
 }
 
 }

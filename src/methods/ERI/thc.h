@@ -94,6 +94,8 @@ class thc
   void print_metadata();
 
   auto get_ecut() const { return ecut; }
+  // "origin": V(q) sums over the sphere |G|^2 <= 2 ecut (rho_g); "q": over |G - Q|^2 <= 2 ecut
+  std::string const& get_ecut_center() const { return ecut_center; }
   auto const& get_fft_mesh() const { return rho_g.mesh(); }
   // Semilocal xc-kernel matrix Vxc(q,u,v), built during evaluate() when
   // Vxc_file is set. Same shape/distribution as the Coulomb matrix, but a
@@ -346,11 +348,20 @@ class thc
   // pw cutoff for density grid  
   double ecut = 0.0;
 
+  // centre of the plane-wave sphere summed in V(q): "origin" or "q"
+  std::string ecut_center = "origin";
+
   // truncated density grid
   grids::truncated_g_grid rho_g; 
 
   // maps from the wfc truncated grid to full fft grid of rho_g  
   math::shm::shared_array<nda::array_view<long,1>> swfc_to_rho;
+
+  // FFT slots of the G axis of the interpolating vectors Z(q,u,G): rho_g.gv_to_fft() for "origin"; for "q" the
+  // union over the IBZ q of the slots of the spheres |G - Q|^2 <= 2 ecut, rho_g.gv_to_fft() first
+  memory::unified_array<long,1> coul_slots;
+  // smallest number of G in a sphere S_q over the IBZ q ("q"), else rho_g.size(); bounds the rank of the fit
+  long npw_min = 0;
 
   // object that evaluates potential, v[G,Q]
   pots::potential_t vG;  
