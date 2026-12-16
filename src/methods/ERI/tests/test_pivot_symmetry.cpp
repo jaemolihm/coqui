@@ -109,7 +109,7 @@ TEST_CASE("fill_pivot_maps_umklapp_c4", "[pivot_symmetry]") {
     nda::array<double, 2> pts = {{0.25, 0.5, 0.0}, {umklapp ? 0.5 : -0.5, 0.25, 0.0}};
     nda::array<long, 2> perm;
     nda::array<ComplexType, 2> phase;
-    detail::fill_pivot_maps(pts, i_ibz, op, skip, symm_list, pivots, mesh, sorted_pivots, perm, phase);
+    detail::fill_pivot_maps(pts, i_ibz, op, skip, symm_list, pivots, mesh, sorted_pivots, perm, phase, "k");
     // 3. X_k(P) = phase(P) X_ibz(perm(P)) with Rinv r_P = (b, -a)/n
     for (long P = 0; P < Np; ++P) {
       long a = P / n, b = P % n;

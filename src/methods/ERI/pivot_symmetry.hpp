@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <string>
 #include <vector>
 
 #include "nda/nda.hpp"
@@ -90,8 +91,9 @@ inline nda::array<long, 1> pivot_images(utils::symm_op const& S,
  * partner and op(i) the symmetry operation that maps the IBZ point onto it; rows with skip(i) are left at the
  * identity permutation and phase 1. The phase uses the unwrapped coordinate y_i = Rinv_op^T x_ibz, which is the stored
  * coordinate pts(i) shifted by the reciprocal lattice vector G0 = round(y_i - pts(i)) when the stored operation maps
- * x_ibz onto pts(i) only up to an umklapp; G0 = 0 leaves the stored coordinate bit for bit. Called by
- * make_pivot_symmetry for the k-points and for the q-points.
+ * x_ibz onto pts(i) only up to an umklapp; G0 = 0 leaves the stored coordinate bit for bit. Aborts (naming `what`,
+ * "k" or "q", the index and the operation) if the stored operation maps x_ibz onto pts(i) only up to a non-integer vector.
+ * Called by make_pivot_symmetry for the k-points and for the q-points.
  */
 inline void fill_pivot_maps(nda::array<double, 2> const& pts,
                             nda::array<int, 1> const& i_ibz, nda::array<int, 1> const& op,
@@ -99,7 +101,7 @@ inline void fill_pivot_maps(nda::array<double, 2> const& pts,
                             std::vector<utils::symm_op> const& symm_list,
                             nda::array<long, 1> const& pivots, nda::array<long, 1> const& mesh,
                             std::vector<std::pair<long, long>> const& sorted_pivots,
-                            nda::array<long, 2> &perm, nda::array<ComplexType, 2> &phase) {
+                            nda::array<long, 2> &perm, nda::array<ComplexType, 2> &phase, std::string const& what) {
   long n = pts.extent(0), Np = pivots.size();
   perm = nda::array<long, 2>(n, Np);
   phase = nda::array<ComplexType, 2>(n, Np);
@@ -122,7 +124,11 @@ inline void fill_pivot_maps(nda::array<double, 2> const& pts,
     auto const& S = symm_list[op(i)];
     for (int a = 0; a < 3; ++a) {
       double y = S.Rinv(0, a) * pts(i_ibz(i), 0) + S.Rinv(1, a) * pts(i_ibz(i), 1) + S.Rinv(2, a) * pts(i_ibz(i), 2);
-      y_i(a) = pts(i, a) + std::round(y - pts(i, a));
+      double d = y - pts(i, a);
+      utils::check(std::abs(d - std::round(d)) <= 1e-6,
+                   "pivot_symmetry: the stored operation {} of {}-point {} does not map its IBZ point onto it up to a "
+                   "reciprocal lattice vector (component {}: residual {:.3e}).", op(i), what, i, a, std::abs(d - std::round(d)));
+      y_i(a) = pts(i, a) + std::round(d);
     }
     utils::rspace_phase_factor(y_i, mesh, pivots, ph);
     utils::rspace_phase_factor(pts(i_ibz(i), nda::range::all), mesh, pivots, ph_ibz);
@@ -467,8 +473,8 @@ inline pivot_symmetry_t make_pivot_symmetry(mf::MF const& mf, nda::array<long, 1
   nda::array<double, 2> kpts_c(mf.kpts_crystal());
   nda::array<double, 2> Qpts_c = qpts_to_crystal(mf, mf.Qpts());
   nda::array<bool, 1> kskip(mf.kp_trev()), qskip(mf.qp_trev());
-  detail::fill_pivot_maps(kpts_c, kibz, kop, kskip, symm_list, pivots, mesh, sorted_pivots, ps.k_perm, ps.k_phase);
-  detail::fill_pivot_maps(Qpts_c, qibz, qop, qskip, symm_list, pivots, mesh, sorted_pivots, ps.q_perm, ps.q_phase);
+  detail::fill_pivot_maps(kpts_c, kibz, kop, kskip, symm_list, pivots, mesh, sorted_pivots, ps.k_perm, ps.k_phase, "k");
+  detail::fill_pivot_maps(Qpts_c, qibz, qop, qskip, symm_list, pivots, mesh, sorted_pivots, ps.q_perm, ps.q_phase, "q");
   ps.block_start = detail::closed_block_starts(ps.k_perm, kskip, ps.q_perm, qskip);
   // permutation of every operation (the pair orbits use all of them, not only the stored ones)
   ps.op_perm = nda::array<long, 2>(symm_list.size(), pivots.size());
