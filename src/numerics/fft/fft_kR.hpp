@@ -21,6 +21,7 @@
 #ifndef NUMERICS_FFT_FFT_KR_HPP
 #define NUMERICS_FFT_FFT_KR_HPP
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -151,21 +152,21 @@ public:
   /**
    * In-place k -> R on X(nk, c) whose row mesh_slot(k) holds the data of k-point k, without the 1/nk
    * of k_to_R (the caller folds it into its own scale): X(R, c) = Σ_k e^{-i k·R} X(slot(k), c).
-   * No row permutation, no transposes.
+   * No row permutation, no transposes. padded_scratch: see strided_fft.
    */
-  void k_to_R_mesh_ordered(::nda::MemoryArrayOfRank<2> auto&& X) {
+  void k_to_R_mesh_ordered(::nda::MemoryArrayOfRank<2> auto&& X, bool padded_scratch = false) {
     utils::check(X.shape(0) == _nk && X.indexmap().is_contiguous(),
                  "fft_kR_t::k_to_R_mesh_ordered: X must be contiguous with nk={} rows, got {}", _nk, X.shape(0));
-    strided_fft(X.data(), X.shape(1), /*forward=*/true);
+    strided_fft(X.data(), X.shape(1), /*forward=*/true, padded_scratch);
   }
 
   /**
    * R_to_k that overwrites `in` with its transform and copies out.shape(0) <= nk k rows to `out`:
    * out(k, c) = Σ_R e^{+i k·R} in(R, c). Same result as R_to_k, but the FFT runs in place on `in`
-   * (strided, no transposes), so `in` is destroyed and must not alias `out`.
+   * (strided, no transposes), so `in` is destroyed and must not alias `out`. padded_scratch: see strided_fft.
    */
   void R_to_k_clobber(::nda::MemoryArrayOfRank<2> auto&& in,
-                      ::nda::MemoryArrayOfRank<2> auto&& out) {
+                      ::nda::MemoryArrayOfRank<2> auto&& out, bool padded_scratch = false) {
     const long nrow_out = out.shape(0);
     utils::check(in.shape(0) == _nk && in.shape(1) == out.shape(1) && nrow_out <= _nk,
                  "fft_kR_t::R_to_k_clobber: shape mismatch in=({},{}) out=({},{}) nk={}",
@@ -175,7 +176,7 @@ public:
     // (ranks without columns hold null data pointers)
     utils::check(in.size() == 0 || in.data() != out.data(), "fft_kR_t::R_to_k_clobber: in and out must not alias");
     // 1. strided in-place FFT of `in`: row p of the result is the k-point with mesh slot p
-    strided_fft(in.data(), in.shape(1), /*forward=*/false);
+    strided_fft(in.data(), in.shape(1), /*forward=*/false, padded_scratch);
     // 2. out(k, :) = in(slot(k), :)
     for (long r = 0; r < nrow_out; ++r) out(r, ::nda::range::all) = in(_mesh_of_k[r], ::nda::range::all);
   }
@@ -291,8 +292,34 @@ private:
   /**
    * In-place unnormalized batched 3D FFT of the columns of a (nk, nc) row-major array whose rows
    * are in mesh order. Columns are processed in blocks of _sblock with element stride nc.
+   *
+   * padded_scratch: each block of _pblock columns is copied to _pscratch, whose rows are _pblock + _scratch_pad
+   * long, transformed there and copied back. In place, a row stride nc*16 B with a large power-of-two factor maps
+   * the nk rows of a block onto a few cache sets: on the orbit-aligned Pi layout of pivot_permutation (GaP nb118,
+   * nk 512, 96 ranks) the k->R FFT took 2.2-3.0x the per-column time of the other blocks for nc = 12288 (2^12 x 3)
+   * and 13824 (2^9 x 27), and those ranks set the Pi time. With the scratch every block costs the same per column.
+   * The FFT runs on another stride and plan, so the result may differ from the in-place one at round-off (on GaP
+   * nb118 the self-energy was bitwise equal). Used by eval_Pi_rpa_Rspace under pivot_permutation only, so that the
+   * default path stays bitwise unchanged.
    */
-  void strided_fft(ComplexType* X, long nc, bool forward) {
+  void strided_fft(ComplexType* X, long nc, bool forward, bool padded_scratch = false) {
+    if (padded_scratch) {
+      const long ld = _pblock + _scratch_pad;
+      if (_pscratch.size() == 0) _pscratch.resize(_nk, ld);
+      ComplexType* S = _pscratch.data();
+      for (long c0 = 0; c0 < nc; c0 += _pblock) {
+        const long b = std::min(_pblock, nc - c0);
+        // 1. S(k, 0:b) = X(k, c0:c0+b)
+        for (long k = 0; k < _nk; ++k) std::copy_n(X + k * nc + c0, b, S + k * ld);
+        // 2. in-place batched FFT of the b columns of S (element stride ld)
+        auto& plan = strided_plan(b, ld, S);
+        if (forward) impl::host::fwdfft(plan, S, S);
+        else         impl::host::invfft(plan, S, S);
+        // 3. X(k, c0:c0+b) = S(k, 0:b)
+        for (long k = 0; k < _nk; ++k) std::copy_n(S + k * ld, b, X + k * nc + c0);
+      }
+      return;
+    }
     for (long c0 = 0; c0 < nc; c0 += _sblock) {
       const long b = std::min(_sblock, nc - c0);
       ComplexType* blk = X + c0;
@@ -329,6 +356,8 @@ private:
   long _block = 128;
   // Column block of the strided path; the GS Pi FFT time was the same for 64 to 1024 (gap113, 96 ranks).
   long _sblock = 512;
+  // Column block of the padded-scratch strided path (see strided_fft)
+  long _pblock = 64;
   // Padding (in elements) of the scratch row length: a power-of-two row length (nk = 512 -> 8 KiB)
   // maps the transposed writes to one cache set (transposes 1.6-2.6x slower in a micro-benchmark).
   static constexpr long _scratch_pad = 4;
@@ -336,6 +365,7 @@ private:
   long _nk = 0;                           // total k-points = n0*n1*n2
   std::vector<long> _mesh_of_k;           // _mesh_of_k[k] = lexicographic mesh slot of input k-point k
   ::nda::array<ComplexType, 2> _scratch;  // (_block, _nk + _scratch_pad) k-contiguous transpose buffer for the FFT
+  ::nda::array<ComplexType, 2> _pscratch; // (_nk, _pblock + _scratch_pad) buffer of the padded-scratch strided path
 #if defined(ENABLE_FFTW)
   // FFT plans keyed by column width; see plan_for_width.
   std::map<long, fftplan_t> _plans;

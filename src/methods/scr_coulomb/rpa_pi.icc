@@ -217,7 +217,7 @@ namespace solvers {
           auto GpR_2D = nda::reshape(Gp_sRPQ_loc(is, nda::ellipsis{}),
                                      shape_t<2>{nkpts, NP_loc * NQ_loc});
           if (paths.k_fft) {
-            _fft_k->k_to_R_mesh_ordered(GpR_2D);
+            _fft_k->k_to_R_mesh_ordered(GpR_2D, orbit_block.has_value());
           } else {
             math::detail::gemm_guarded(sf_Rk->local(), GpR_2D, X_R_PQ);
             GpR_2D = X_R_PQ;
@@ -238,7 +238,7 @@ namespace solvers {
           auto GnR_2D = nda::reshape(Gn_sRPQ_loc(is, nda::ellipsis{}),
                                      shape_t<2>{nkpts, NP_loc * NQ_loc});
           if (paths.k_fft) {
-            _fft_k->k_to_R_mesh_ordered(GnR_2D);
+            _fft_k->k_to_R_mesh_ordered(GnR_2D, orbit_block.has_value());
           } else {
             math::detail::gemm_guarded(sf_Rk->local(), GnR_2D, X_R_PQ);
             GnR_2D = X_R_PQ;
@@ -277,7 +277,7 @@ namespace solvers {
         if (paths.q_fft) {
           // Using FFT on the full q mesh, writing only the first nqpts_ibz rows (the IBZ q-points)
           // (GG_RPQ is not used after this point)
-          _fft_q->R_to_k_clobber(GGR_2D, Piq_2D);
+          _fft_q->R_to_k_clobber(GGR_2D, Piq_2D, orbit_block.has_value());
         } else {
           // Using gemm onto the IBZ q-points
           math::detail::gemm_guarded(sf_qR->local(), GGR_2D, Piq_2D);
@@ -287,7 +287,9 @@ namespace solvers {
         Pi_tqPQ_loc(it,nda::ellipsis{}) = GG_RPQ;
       }
     } // it
+    _Timer.start("PI_BARRIER_R");
     dPi_tqPQ.communicator()->barrier();
+    _Timer.stop("PI_BARRIER_R");
     _Timer.stop("EVALUATE_PI_R");
     return dPi_tqPQ;
   }

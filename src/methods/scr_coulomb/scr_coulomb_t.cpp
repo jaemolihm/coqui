@@ -134,6 +134,7 @@ namespace solvers {
       app_log(level, "      - Unpack/permute:    {0:8.3f} sec", pi("PI_UNPACK"));
       app_log(level, "      - FT (k<->R):        {0:8.3f} sec", pi("PI_FT_R"));
       app_log(level, "      - Hadamard product:  {0:8.3f} sec", pi("PI_HADPROD_R"));
+      app_log(level, "      - Closing barrier:   {0:8.3f} sec", pi("PI_BARRIER_R"));
     } else if (pi("EVALUATE_PI_K") > 0.0) {
       app_log(level, "    Evaluate Pi (k):       {0:8.3f} sec", pi("EVALUATE_PI_K"));
       app_log(level, "      - Alloc:             {0:8.3f} sec", pi("PI_ALLOC_K"));
