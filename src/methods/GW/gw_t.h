@@ -67,9 +67,11 @@ namespace methods {
       /**
        * @param pivot_permutation - opt-in: evaluate the IBZ THC-GW self-energy with the pivot permutation kernel
        *                            (eval_Sigma_all_perm); requires THC pivots closed under the space group
+       * @param w_irrep_blocks    - W comes from scr_coulomb_t(w_irrep_blocks), which is already symmetric under the magnetic little
+       *                            group of its q: eval_Sigma_all_perm does not project W(q_ibz) again (needs pivot_permutation)
        */
       gw_t(const imag_axes_ft::IAFT *ft, std::string div = "gygi",
-           std::string output = "coqui", bool pivot_permutation = false);
+           std::string output = "coqui", bool pivot_permutation = false, bool w_irrep_blocks = false);
 
       ~gw_t() {}
 
@@ -281,6 +283,9 @@ namespace methods {
 
       // evaluate the IBZ self-energy with the pivot permutation kernel (closed THC pivots)
       bool _pivot_permutation = false;
+
+      // W(q_ibz) is symmetric under the magnetic little group of q (irrep-block W Dyson step): not projected in eval_Sigma_all_perm
+      bool _w_irrep_blocks = false;
 
       // current iteration in SCF. Modified externally.
       long _iter = 0;

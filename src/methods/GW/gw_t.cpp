@@ -36,10 +36,12 @@
 namespace methods {
   namespace solvers {
 
-    gw_t::gw_t(const imag_axes_ft::IAFT *ft, std::string div, std::string output, bool pivot_permutation):
+    gw_t::gw_t(const imag_axes_ft::IAFT *ft, std::string div, std::string output, bool pivot_permutation,
+                 bool w_irrep_blocks):
        _ft(ft),
        _div_treatment(div),
        _pivot_permutation(pivot_permutation),
+       _w_irrep_blocks(w_irrep_blocks),
        _output(output),
        _Timer() {}
 

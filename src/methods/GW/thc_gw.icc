@@ -513,7 +513,8 @@ namespace methods {
       }
       // representatives of W at the mesh rows
       nda::array<ComplexType, 2> W_rep(nqpts, nrep);
-      // W of the IBZ q of one tau, projected onto the pair law of the little group of q_ibz (the pair orbits assume it)
+      // W of the IBZ q of one tau, on the pair law of the little group of q_ibz (the pair orbits assume it): projected, or already
+      // symmetric when it comes from the irrep-block Dyson step
       nda::array<ComplexType, 3> W_ibz(nqpts_ibz, NP_loc, NQ_loc);
       // Sigma_PQ of the local block for the IBZ k-points
       nda::array<ComplexType, 4> Sigma_aux_skPQ(ns, nkpts_ibz, NP_loc, NQ_loc);
@@ -533,7 +534,8 @@ namespace methods {
         // 3. W of the representatives at every q from the IBZ W of this tau (rank-local), then q -> R
         _Timer.start("SIGMA_PROJECT_W");
         W_ibz = W_loc(it, nda::ellipsis{});
-        project_little_group(W_ibz, projector_q);
+        // Projection onto the little group of q_ibz, skipped for the W of the irrep-block Dyson step (symmetric already)
+        if (not _w_irrep_blocks) project_little_group(W_ibz, projector_q);   // _w_irrep_blocks is true if the W Dyson step solved the irrep blocks
         _Timer.stop("SIGMA_PROJECT_W");
         _Timer.start("SIGMA_PERM_W");
         permute_pivot_pairs(W_ibz, W_rep, q_maps, orbits, W_rows);

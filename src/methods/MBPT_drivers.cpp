@@ -246,7 +246,8 @@ std::string restart_div_treatment(mpi_context_t& mpi, ptree const& pt, const std
  *             pair). One rank per matrix, matrices balanced over the ranks by block cost; the symmetry-adapted bases are built
  *             once per run, with the little-group average of Z in the same blocks. W then equals the dense W of the symmetrized
  *             Pi and Z, so it differs from the dense solve by their little-group asymmetry; HF exchange keeps the unsymmetrized
- *             Z. Requires nspin = 1, npol = 1 and W_ranks_per_matrix 0 or 1.
+ *             Z. The self-energy then does not project W(q_ibz) onto the little group again (it is symmetric already).
+ *             Requires nspin = 1, npol = 1 and W_ranks_per_matrix 0 or 1.
  *  - cache_G_R_reps: "false" Opt-in (needs pivot_permutation): Pi keeps G(tau) and G(beta-tau) in R space on the pair-orbit
  *             representatives (MBState::G_R_reps) and the self-energy of the same G reuses them instead of lifting,
  *             permuting and Fourier transforming G again. Same results, nt_loc*2*ns*nk*nrep complex numbers per rank
@@ -373,7 +374,7 @@ void mbpt(std::string solver_type, eri_t &eri, ptree const& pt)
                  mf->nspin(), mf->npol());
     solvers::scr_coulomb_t scr_eri(&ft, screen_type, div_treatment, pivot_permutation, cache_G_R_reps,
                                    W_ranks_per_matrix, w_irrep_blocks);
-    solvers::gw_t gw(&ft, div_treatment, output, pivot_permutation);
+    solvers::gw_t gw(&ft, div_treatment, output, pivot_permutation, w_irrep_blocks);
     if (screen_type.substr(0,8)=="gw_edmft") {
 
       auto wannier_file = io::get_value<std::string>(pt,"wannier_file",err+"wannier_file");
