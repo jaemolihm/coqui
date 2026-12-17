@@ -391,9 +391,12 @@ namespace solvers {
       auto const& b = cache->basis[iq];
       cache->z_offset[iq] = z_total;
       z_total += b.block_elements();
-      // a dense matrix costs 1; the transforms are taken to cost 0.0075 per stored entry per pivot in dense units (a rough
-      // estimate chosen by hand, not fitted to a measured transform time per entry; it only sets the balance, not the result)
-      cache->cost[iq] = b.trivial() ? 1.0 : b.cost_ratio() + 0.0075 * double(b.val.size()) / double(Np);
+      // a dense matrix costs 1; the two dense passes over the matrix (to_irrep_blocks_first_row, from_irrep_blocks) cost the same for every
+      // nontrivial basis, 0.0186 of a dense matrix: measured on GaP nk8 nb118 (np 96, Np 1133), 0.0139 s per matrix on average over the 27
+      // nontrivial q (0.0112 to 0.0221 s, no trend with the stored entries per pivot, 1 to 16.5) against 0.748 s for the dense Dyson
+      // step (the log of dyson_W_in_place_irreps at output level 3 prints both per q). It only sets the balance, not the result
+      constexpr double transform_cost = 0.0186;
+      cache->cost[iq] = b.trivial() ? 1.0 : b.cost_ratio() + transform_cost;
       cost_mean += cache->cost[iq] / double(nq);
       long n_real = std::count(b.irrep_kind.begin(), b.irrep_kind.end(), int(lg_real));
       long n_pair = std::count(b.irrep_kind.begin(), b.irrep_kind.end(), int(lg_pair_first));
@@ -459,9 +462,14 @@ namespace solvers {
     auto Pi_wqPQ = dPi_wqPQ.local();
     ComplexType const* Z_blocks = cache.sZ_blocks->local().data();
     w_irrep_workspace_t ws;
+    // time per q (transforms, block solves) and number of matrices, summed over the ranks for the log
+    long nq_ibz = thc.MF()->nqpts_ibz();
+    std::vector<double> q_stats(3 * nq_ibz, 0.0);
     auto solve = [&](long q, auto&& Pi) {
+      double t_tr0 = ws.t_transform, t_so0 = ws.t_solve;
       long info = solve_W_irrep_blocks(cache.basis[q], Z_blocks + cache.z_offset[q], Pi, ws);
       utils::check(info == 0, "dyson_W_in_place_irreps: LU info {} at q {}.", info, q);
+      q_stats[3 * q] += 1.0; q_stats[3 * q + 1] += ws.t_transform - t_tr0; q_stats[3 * q + 2] += ws.t_solve - t_so0;
     };
     double t_loop = MPI_Wtime();
     for (long id : balance.own()) solve(balance.item(id).q, Pi_wqPQ(balance.w_of(id), balance.local_q(id), nda::ellipsis{}));
@@ -473,6 +481,14 @@ namespace solvers {
     _W_irrep_t_transform += ws.t_transform;
     _W_irrep_t_solve += ws.t_solve;
 
+    comm.all_reduce_in_place_n(q_stats.data(), q_stats.size(), std::plus<>{});
+    for (long q = 0; q < nq_ibz; ++q) {
+      auto const& bq = cache.basis[q];
+      double n = std::max(q_stats[3 * q], 1.0);
+      app_log(3, "    - q {}: {:.0f} matrices, transforms {:.5f} s and block solves {:.5f} s per matrix, block cost ratio {:.4f}, "
+                 "{:.2f} stored entries per pivot", q, q_stats[3 * q], q_stats[3 * q + 1] / n, q_stats[3 * q + 2] / n,
+              bq.trivial() ? 1.0 : bq.cost_ratio(), double(bq.val.size()) / double(NP));
+    }
     {
       // Load of the ranks: matrices solved, and the time in transforms and block solves
       long n_mat = long(balance.own().size() + balance.borrowed().size());
