@@ -436,7 +436,7 @@ inline pair_orbit_maps_t make_pair_orbit_maps(pivot_symmetry_t const& ps, std::v
  * Orbit o of point ix lists its elements e as orbit_pair (flat index iP*NQ + iQ of the local block, the first one is
  * the representative c, found by scanning the block in order) and the operations h_e as orbit_op; elements of
  * orbit_pair[ix] are the NP*NQ pairs of the block, each once.
- * Magnetic little group (time reversal, nspin = 1 and npol = 1: the matrices of a time-reversal image are the complex conjugate of their
+ * Magnetic little group (time reversal, npol = 1, any nspin: the matrices of a time-reversal image are the complex conjugate of their
  * partners): the antiunitary elements a = h T with R_h^T x = -x + G0 (y_a = R_h^T x unwrapped) act as
  *   (A_a M)(x)_{PQ} = theta_{a,x}(P) conj(theta_{a,x}(Q)) conj(M(x)_{pi_a P, pi_a Q}),  theta_{a,x}(P) = exp(i x.r_P) / exp(i y_a.r_{pi_a P}),
  * the law D_a conj(M) D_a^H of little_group_rep_t. They form a coset a_0 H_x (the phases of the products cancel in D_a conj(M) D_a^H),
@@ -470,7 +470,10 @@ struct little_group_projector_t {
 /**
  * little_group_projector_t of the local block of the pivot pairs at the points x_crys (n_x, 3), from the pivot
  * permutations of all operations; with `magnetic` it also holds the antiunitary element a_0 of the magnetic little group (set for
- * nspin = 1 and npol = 1, where the stored matrices of a time-reversal image are the conjugates of their partners). Aborts if an image of a local pivot leaves the block (the layout is not cut at closed pivot
+ * npol = 1, where the stored matrices of a time-reversal image are the conjugates of their partners). The detection of H_x and a_0
+ * and their (permutation, theta) repeat little_group_rep_t of make_little_group_rep (little_group_basis.hpp), which holds global
+ * permutations of one point; here they are shifted to the local block and tabulated for every point of x_crys, so keep the two laws
+ * identical. Aborts if an image of a local pivot leaves the block (the layout is not cut at closed pivot
  * blocks). Called once per call by scr_coulomb_t::eval_Pi_rpa_perm (x = IBZ k) gw_t::eval_Sigma_all_perm (x = IBZ k and x = IBZ q) and hf_t::thc_hf_Xqindep_perm (x = IBZ k and x = IBZ q).
  */
 inline little_group_projector_t make_little_group_projector(pivot_symmetry_t const& ps,
@@ -488,10 +491,12 @@ inline little_group_projector_t make_little_group_projector(pivot_symmetry_t con
   m.theta_P = nda::array<ComplexType, 3>::zeros({nx, nsym, NP});
   m.theta_Q_conj = nda::array<ComplexType, 3>::zeros({nx, nsym, NQ});
   m.has_anti.assign(nx, 0);
-  m.anti_perm_P = nda::array<long, 2>::zeros({nx, NP});
-  m.anti_perm_Q = nda::array<long, 2>::zeros({nx, NQ});
-  m.anti_theta_P = nda::array<ComplexType, 2>::zeros({nx, NP});
-  m.anti_theta_Q_conj = nda::array<ComplexType, 2>::zeros({nx, NQ});
+  if (magnetic) {   // the antiunitary tables are left empty otherwise
+    m.anti_perm_P = nda::array<long, 2>::zeros({nx, NP});
+    m.anti_perm_Q = nda::array<long, 2>::zeros({nx, NQ});
+    m.anti_theta_P = nda::array<ComplexType, 2>::zeros({nx, NP});
+    m.anti_theta_Q_conj = nda::array<ComplexType, 2>::zeros({nx, NQ});
+  }
   nda::array<ComplexType, 1> ph_x(Np), ph_y(Np);
   nda::array<double, 1> y(3);
   utils::check(NP * NQ < long(std::numeric_limits<int>::max()), "make_little_group_projector: the local block ({}, {}) has too many pairs for an int index", NP, NQ);

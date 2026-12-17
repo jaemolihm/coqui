@@ -335,7 +335,7 @@ namespace solvers {
     long nrep = orbits.reps.size();
     _Timer.start("PI_PROJECT_SETUP");
     auto projector_k = make_little_group_projector(ps, symm_list, nda::array<double, 2>(MF->kpts_crystal_ibz()), P_origin, NP_loc, Q_origin, NQ_loc,
-                                                    MF->nspin() == 1 and MF->npol() == 1);   // magnetic little group only if the time-reversal law holds
+                                                    MF->npol() == 1);   // magnetic little group when the stored matrices of a time-reversal image are the conjugates of their partners (npol = 1, any nspin)
     _Timer.stop("PI_PROJECT_SETUP");
     app_log(2, "    - projection tables: {:.1f} MB on rank 0", projector_k.bytes() / 1e6);
     log_pair_orbit_counts(t_intra_comm, nrep);

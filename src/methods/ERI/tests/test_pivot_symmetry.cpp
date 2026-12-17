@@ -526,6 +526,66 @@ TEST_CASE("project_little_group_magnetic", "[pivot_symmetry]") {
   REQUIRE(n_anti_points >= 10);
 }
 
+// project_little_group of a projector built with `magnetic` on a sub-block (P_origin, NP, Q_origin, NQ) of the pivots, against the same
+// projection of the whole matrix (compared on the block): the pivots are relabelled orbit by orbit under the operations, and the block
+// rows and columns are cut at an orbit boundary (a union of closed orbits), so the entries of a block are mapped only into the block.
+// Checks the local permutations anti_perm_*, shifted by P_origin / Q_origin, against the global theta tables (relative L2 <= 1e-13 on
+// every block (first/second part) x (first/second part), at every point with and without an antiunitary element, C4 and C4v).
+TEST_CASE("project_little_group_magnetic_subblock", "[pivot_symmetry]") {
+  const long n = 4, Np = n * n;
+  std::vector<std::array<double, 3>> xs = {{0.0, 0.0, 0.0}, {0.5, 0.5, 0.0}, {0.5, 0.0, 0.0}, {0.25, 0.25, 0.0}, {0.25, 0.0, 0.0}, {0.1, 0.3, 0.0}};
+  long nx = xs.size();
+  nda::array<double, 2> x_crys(nx, 3);
+  for (long ix = 0; ix < nx; ++ix) for (int a = 0; a < 3; ++a) x_crys(ix, a) = xs[ix][a];
+  for (auto const& symm_list : {c4_symm_list(), c4v_symm_list()}) {
+    auto ps0 = square_mesh_pivots(n, symm_list);
+    long nsym = symm_list.size();
+    // 1. relabel the pivots orbit by orbit: order[new] = old; split = first orbit boundary at or after Np / 2
+    std::vector<long> order, new_of(Np, -1), boundaries;
+    for (long P = 0; P < Np; ++P) {
+      if (new_of[P] >= 0) continue;
+      for (long g = 0; g < nsym; ++g) {
+        long Pg = ps0.op_perm(g, P);
+        if (new_of[Pg] < 0) { new_of[Pg] = long(order.size()); order.push_back(Pg); }
+      }
+      boundaries.push_back(long(order.size()));
+    }
+    long split = 0;
+    for (long b : boundaries) if (b >= Np / 2) { split = b; break; }
+    REQUIRE((split > 0 and split < Np));
+    pivot_symmetry_t ps = ps0;
+    for (long Pn = 0; Pn < Np; ++Pn) ps.pivots(Pn) = ps0.pivots(order[Pn]);
+    for (long g = 0; g < nsym; ++g)
+      for (long Pn = 0; Pn < Np; ++Pn) ps.op_perm(g, Pn) = new_of[ps0.op_perm(g, order[Pn])];
+    // 2. projection of the whole matrix, and of each block
+    nda::array<ComplexType, 3> M0(nx, Np, Np);
+    for (long ix = 0; ix < nx; ++ix)
+      for (long P = 0; P < Np; ++P)
+        for (long Q = 0; Q < Np; ++Q)
+          M0(ix, P, Q) = ComplexType{std::sin(0.37 * P + 1.1 * Q + ix), std::cos(0.91 * P * Q + 0.3 * ix)};
+    nda::array<ComplexType, 3> Mfull(M0);
+    project_little_group(Mfull, make_little_group_projector(ps, symm_list, x_crys, 0, Np, 0, Np, true));
+    long starts[2] = {0, split}, len[2] = {split, Np - split};
+    for (int bp = 0; bp < 2; ++bp)
+      for (int bq = 0; bq < 2; ++bq) {
+        long NP = len[bp], NQ = len[bq];
+        nda::array<ComplexType, 3> Mb(nx, NP, NQ);
+        for (long ix = 0; ix < nx; ++ix)
+          for (long P = 0; P < NP; ++P) for (long Q = 0; Q < NQ; ++Q) Mb(ix, P, Q) = M0(ix, starts[bp] + P, starts[bq] + Q);
+        project_little_group(Mb, make_little_group_projector(ps, symm_list, x_crys, starts[bp], NP, starts[bq], NQ, true));
+        double d = 0, s = 0;
+        for (long ix = 0; ix < nx; ++ix)
+          for (long P = 0; P < NP; ++P)
+            for (long Q = 0; Q < NQ; ++Q) {
+              d += std::norm(Mb(ix, P, Q) - Mfull(ix, starts[bp] + P, starts[bq] + Q));
+              s += std::norm(Mfull(ix, starts[bp] + P, starts[bq] + Q));
+            }
+        REQUIRE(s > 1e-3);
+        REQUIRE(std::sqrt(d / s) <= 1e-13);
+      }
+  }
+}
+
 struct lg_case_t { std::array<double, 3> x; long nH; bool d2; };   // d2: the group of x has an irrep of dimension 2
 
 // make_little_group_basis on the 16 pivots of a 4x4x1 mesh under C4 and under C4v (which has a 2-dimensional irrep E, so the rows

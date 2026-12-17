@@ -480,7 +480,7 @@ namespace methods {
       auto orbits = make_pair_orbit_maps(ps, symm_list, k_ibz_crys, MF->kp_grid(), P_origin, NP_loc, Q_origin, NQ_loc);
       long nrep = orbits.reps.size();
       _Timer.start("SIGMA_PROJECT_SETUP");
-      bool magnetic = MF->nspin() == 1 and MF->npol() == 1;   // time-reversal law of the stored matrices holds: project onto the magnetic little group
+      bool magnetic = MF->npol() == 1;   // magnetic little group when the stored matrices of a time-reversal image are the conjugates of their partners (npol = 1, any nspin)
       auto projector_k = make_little_group_projector(ps, symm_list, k_ibz_crys, P_origin, NP_loc, Q_origin, NQ_loc, magnetic);
       auto projector_q = make_little_group_projector(ps, symm_list, q_ibz_crys, P_origin, NP_loc, Q_origin, NQ_loc, magnetic);
       _Timer.stop("SIGMA_PROJECT_SETUP");
