@@ -116,8 +116,6 @@ class wq_weighted_balance_t {
   std::vector<long> const& own() const { return _own; }
   /// matrices solved here that belong to other ranks, in the row order of the borrow buffer
   std::vector<long> const& borrowed() const { return _borrowed; }
-  /// matrices of this rank solved by others
-  std::vector<long> const& lent() const { return _lent; }
   item_t const& item(long id) const { return _items[id]; }
   long n_borrowed_max() const { return _n_borrowed_max; }
   /// the largest load over the ranks and the mean load, in units of the cost c_q

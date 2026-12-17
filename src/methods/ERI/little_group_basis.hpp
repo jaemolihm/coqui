@@ -2,6 +2,7 @@
 #define COQUI_LITTLE_GROUP_BASIS_HPP
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <complex>
 #include <limits>
@@ -42,13 +43,9 @@ struct little_group_rep_t {
   long size() const { return long(ops.size()); }
 };
 
-/**
- * little_group_rep_t of the point x_crys (crystal coordinates). With unwrapped_y = false the phase uses the stored
- * coordinate y = x instead of y = R_g^T x, which is not a representation at an umklapp element (only the test of
- * that statement sets it). Called by make_little_group_basis.
- */
+/// little_group_rep_t of the point x_crys (crystal coordinates). Called by make_little_group_basis.
 inline little_group_rep_t make_little_group_rep(pivot_symmetry_t const& ps, std::vector<utils::symm_op> const& symm_list,
-                                                nda::ArrayOfRank<1> auto const& x_crys, bool unwrapped_y = true) {
+                                                nda::ArrayOfRank<1> auto const& x_crys) {
   long nsym = ps.op_perm.extent(0), Np = ps.op_perm.extent(1);
   utils::check(nsym == long(symm_list.size()), "make_little_group_rep: {} permutations for {} operations", nsym, symm_list.size());
   little_group_rep_t rep;
@@ -66,7 +63,6 @@ inline little_group_rep_t make_little_group_rep(pivot_symmetry_t const& ps, std:
     }
     if (not in_H) continue;
     // 2. theta_{g,x}(P) = exp(i x.r_P) / exp(i y.r_{pi_g P})
-    if (not unwrapped_y) y = x;
     utils::rspace_phase_factor(y, ps.mesh, ps.pivots, ph_y);
     rep.ops.push_back(g);
     rep.perm.emplace_back(Np);
@@ -127,7 +123,7 @@ inline little_group_closure_t little_group_closure(little_group_rep_t const& rep
 struct little_group_basis_t {
   long Np = 0;
   long n_H = 0;                                 // |H_x|
-  long n_orbits = 0, max_orbit = 0;             // H_x-orbits of the pivots, the size of the largest
+  long n_orbits = 0;                            // H_x-orbits of the pivots
   std::vector<long> irrep_dim, irrep_mult;      // d_i, m_i
   std::vector<long> col0;                       // first column of (i, b = 0)
   std::vector<long> z_block_offset;             // n_irrep + 1: offset of the m_i x m_i block of irrep i in a flat store
@@ -275,7 +271,6 @@ inline std::string little_group_basis_attempt(little_group_rep_t const& rep, std
   B.Np = Np;
   B.n_H = nH;
   B.n_orbits = n_orb;
-  for (auto const& o : orbits) B.max_orbit = std::max(B.max_orbit, long(o.size()));
   long col_total = 0;
   for (long i = 0; i < n_irrep; ++i) {
     long d = long(irr_clusters[i].size()), m = cl_mult[irr_clusters[i][0]];
@@ -443,10 +438,10 @@ inline little_group_basis_t make_little_group_basis(pivot_symmetry_t const& ps, 
  * rank 0 built the bases of all IBZ q, so that every rank holds the same basis whatever its thread count.
  */
 inline void broadcast_little_group_basis(auto& comm, little_group_basis_t& B) {
-  std::array<long, 6> hdr = {B.Np, B.n_H, B.n_orbits, B.max_orbit, B.n_irrep(), long(B.row.size())};
-  comm.broadcast_n(hdr.data(), 6, 0);
-  B.Np = hdr[0]; B.n_H = hdr[1]; B.n_orbits = hdr[2]; B.max_orbit = hdr[3];
-  long ni = hdr[4], nnz = hdr[5];
+  std::array<long, 5> hdr = {B.Np, B.n_H, B.n_orbits, B.n_irrep(), long(B.row.size())};
+  comm.broadcast_n(hdr.data(), 5, 0);
+  B.Np = hdr[0]; B.n_H = hdr[1]; B.n_orbits = hdr[2];
+  long ni = hdr[3], nnz = hdr[4];
   B.irrep_dim.resize(ni); B.irrep_mult.resize(ni); B.col0.resize(ni); B.z_block_offset.resize(ni + 1);
   B.col_ptr.resize(B.Np + 1); B.row.resize(nnz); B.val.resize(nnz);
   comm.broadcast_n(B.irrep_dim.data(), ni, 0);
@@ -459,13 +454,14 @@ inline void broadcast_little_group_basis(auto& comm, little_group_basis_t& B) {
 }
 
 /**
- * B_i = F_{i,0}^H M F_{i,0} of one irrep (m_i x m_i, into the C-ordered view Bi) from the whole Np x Np matrix M.
- * T is scratch of at least Np m_i elements. Steps: 1. T = M F on the rows F touches; 2. Bi = F^H T. Called by
- * solve_W_irrep_blocks for the polarizability of every matrix (and for Z once per run).
+ * B_{i,r} = F_{i,r}^H M F_{i,r} of one irrep row r (m_i x m_i, into the C-ordered view Bi) from the whole Np x Np
+ * matrix M. For a matrix invariant under H_x every row gives the same block B_i. T is scratch of at least Np m_i
+ * elements. Steps: 1. T = M F on the rows F touches; 2. Bi = F^H T. Called by solve_W_irrep_blocks with r = 0 for the
+ * polarizability of every matrix, and by to_irrep_block_average.
  */
 inline void to_irrep_block(long i, nda::ArrayOfRank<2> auto const& M, little_group_basis_t const& b,
-                           nda::ArrayOfRank<2> auto&& Bi, std::vector<ComplexType>& T) {
-  long m = b.irrep_mult[i], c0 = b.col0[i];
+                           nda::ArrayOfRank<2> auto&& Bi, std::vector<ComplexType>& T, long r = 0) {
+  long m = b.irrep_mult[i], c0 = b.col0[i] + r * m;
   utils::check(Bi.extent(0) == m and Bi.extent(1) == m, "to_irrep_block: block of shape ({}, {}) for m = {}", Bi.extent(0), Bi.extent(1), m);
   T.resize(b.Np * m);
   std::vector<long> rows;
@@ -488,6 +484,22 @@ inline void to_irrep_block(long i, nda::ArrayOfRank<2> auto const& M, little_gro
       ComplexType const* Tp = T.data() + b.row[e] * m;
       for (long j = 0; j < m; ++j) Bi(a, j) += v * Tp[j];
     }
+  }
+}
+
+/**
+ * B_i = (1/d_i) sum_r F_{i,r}^H M F_{i,r} of one irrep: the block of the H_x-average P_H M of an M that is not exactly
+ * H_x-invariant (Schur orthogonality; P_H M = sum_{i,r} F_{i,r} B_i F_{i,r}^H). Called once per run for every Z block by
+ * scr_coulomb_t::build_w_irrep_cache, so that W is the dense W of the little-group-symmetrized Z.
+ */
+inline void to_irrep_block_average(long i, nda::ArrayOfRank<2> auto const& M, little_group_basis_t const& b,
+                                   nda::ArrayOfRank<2> auto&& Bi, std::vector<ComplexType>& T) {
+  long m = b.irrep_mult[i], d = b.irrep_dim[i];
+  nda::array<ComplexType, 2> Br(m, m);
+  Bi = ComplexType(0);
+  for (long r = 0; r < d; ++r) {
+    to_irrep_block(i, M, b, Br, T, r);
+    Bi += Br / double(d);
   }
 }
 
@@ -523,25 +535,6 @@ inline void from_irrep_block_add(long i, nda::ArrayOfRank<2> auto const& Bi, lit
         for (long f = b.col_ptr[cb + j]; f < b.col_ptr[cb + j + 1]; ++f) M(p, b.row[f]) += y * std::conj(b.val[f]);
       }
   }
-}
-
-/// B_i of every irrep (vector form of to_irrep_block)
-inline void to_irrep_blocks(nda::ArrayOfRank<2> auto const& M, little_group_basis_t const& b,
-                            std::vector<nda::array<ComplexType, 2>>& blocks) {
-  blocks.resize(b.n_irrep());
-  std::vector<ComplexType> T;
-  for (long i = 0; i < b.n_irrep(); ++i) {
-    blocks[i] = nda::array<ComplexType, 2>(b.irrep_mult[i], b.irrep_mult[i]);
-    to_irrep_block(i, M, b, blocks[i], T);
-  }
-}
-
-/// M = sum_{i,b} F_{i,b} B_i F_{i,b}^H (overwrites M; vector form of from_irrep_block_add)
-inline void from_irrep_blocks(std::vector<nda::array<ComplexType, 2>> const& blocks, little_group_basis_t const& b,
-                              nda::ArrayOfRank<2> auto&& M) {
-  M = ComplexType(0);
-  std::vector<ComplexType> Y;
-  for (long i = 0; i < b.n_irrep(); ++i) from_irrep_block_add(i, blocks[i], b, M, Y);
 }
 
 /**
@@ -581,10 +574,11 @@ struct w_irrep_workspace_t {
  * 1. B_i = F_{i,0}^H Pi F_{i,0} for every irrep; 2. W_i = Z_i (I - B_i Z_i)^{-1} - Z_i per irrep (dyson_W_serial);
  * 3. Pi = sum_{i,b} F_{i,b} W_i F_{i,b}^H. Z_i are the blocks of Z in the same basis, in a flat store with the offsets
  * b.z_block_offset (the whole Z when b.trivial(), which skips the transforms). Returns the first nonzero LAPACK info.
- * Called per (w, q) matrix by scr_coulomb_t::dyson_W_in_place_irreps. `now` returns seconds (MPI_Wtime).
+ * Called per (w, q) matrix by scr_coulomb_t::dyson_W_in_place_irreps.
  */
 inline long solve_W_irrep_blocks(little_group_basis_t const& b, ComplexType const* Z_blocks,
-                                 nda::ArrayOfRank<2> auto&& Pi, w_irrep_workspace_t& ws, auto&& now) {
+                                 nda::ArrayOfRank<2> auto&& Pi, w_irrep_workspace_t& ws) {
+  auto now = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
   long Np = b.Np, info = 0;
   using view_t = nda::array_view<ComplexType, 2>;
   auto Zv = [&](long m, ComplexType const* p) { return view_t({m, m}, const_cast<ComplexType*>(p)); };

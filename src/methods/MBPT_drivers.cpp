@@ -232,10 +232,9 @@ std::string restart_div_treatment(mpi_context_t& mpi, ptree const& pt, const std
  *             pools; another value changes W at round-off.
  *  - w_irrep_blocks: "false" Opt-in (needs pivot_permutation, THC Coulomb kernel in core): the W Dyson step of every IBZ q is
  *             solved in the irrep blocks of the little group of q (one rank per matrix, matrices balanced over the ranks by
- *             block cost; the symmetry-adapted bases are built once per run, with Z of the same blocks). W then equals the
- *             dense W of the little-group-symmetrized Z, so it differs from the dense solve by the little-group asymmetry of
- *             the THC Coulomb matrix (~1e-7 on a THC built with ecut_center = "q", up to ~1e-5 at zone-boundary q on an
- *             origin-centred sphere); HF exchange keeps the unsymmetrized Z. Requires W_ranks_per_matrix 0 or 1.
+ *             block cost; the symmetry-adapted bases are built once per run, with the little-group average of Z in the same
+ *             blocks). W then equals the dense W of the little-group-symmetrized Z, so it differs from the dense solve by the
+ *             little-group asymmetry of the THC Coulomb matrix; HF exchange keeps the unsymmetrized Z. Requires W_ranks_per_matrix 0 or 1.
  *  - cache_G_R_reps: "false" Opt-in (needs pivot_permutation): Pi keeps G(tau) and G(beta-tau) in R space on the pair-orbit
  *             representatives (MBState::G_R_reps) and the self-energy of the same G reuses them instead of lifting,
  *             permuting and Fourier transforming G again. Same results, nt_loc*2*ns*nk*nrep complex numbers per rank

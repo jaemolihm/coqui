@@ -105,8 +105,8 @@ namespace solvers {
      *                            nt_loc*2*ns*nk*nrep complex numbers per rank until the self-energy is evaluated.
      * @param w_irrep_blocks    - opt-in (needs pivot_permutation, in-core Z): the W Dyson step of dyson_W_from_Pi_tau is
      *                            solved in the irrep blocks of the little group of each IBZ q (dyson_W_in_place_irreps),
-     *                            one rank per matrix, with Z of the same blocks (the H_x copy of Z, which for a THC whose
-     *                            Z is not exactly H_x-symmetric differs from the dense solve by that asymmetry). Matrices
+     *                            one rank per matrix, with Z of the same blocks (the H_x-average of Z, so for a THC whose
+     *                            Z is not exactly H_x-symmetric W differs from the dense solve by that asymmetry). Matrices
      *                            are balanced over the ranks by their block cost. W_ranks_per_matrix must be 0 or 1.
      */
     scr_coulomb_t(
@@ -311,17 +311,13 @@ namespace solvers {
      * blocks of the little group of its IBZ q (w_irrep_blocks): W_c = Z (I - Pi Z)^{-1} - Z per block, one rank per matrix
      * (the (w, q, P, Q) grid of W_omega_balanced_proc_grid with ranks_per_matrix = 1), the matrices balanced over the ranks by
      * their block cost (wq_weighted_balance_t). On the first call it builds the bases of all IBZ q on rank 0 (broadcast) and
-     * the Z blocks of all IBZ q in a node-shared store (build_w_irrep_cache); later calls check its shape.
+     * the Z blocks of all IBZ q in a node-shared store (build_w_irrep_cache); later calls reuse them.
      * @param dPi_wqPQ - [INPUT/OUTPUT] polarizability / screened interaction: (nw, nqpts_ibz, Np, Np)
      * @param thc      - [INPUT] THC ERI object
      */
     template<nda::MemoryArray Array_4D_t, typename communicator_t>
     void dyson_W_in_place_irreps(memory::darray_t<Array_4D_t, communicator_t> &dPi_wqPQ,
                                  THC_ERI auto &thc);
-
-    /// Frees the bases and the Z blocks of w_irrep_blocks (collective). Called by a caller that keeps the object while
-    /// the THC Coulomb kernel or the pivots change; the cache is rebuilt on the next W.
-    void release_w_irrep_cache() { _w_irrep_cache.reset(); }
 
     /**
      * Evaluate q-dependent polarization function
@@ -448,7 +444,6 @@ namespace solvers {
 
     /// Bases of the little groups and the node-shared Z blocks of every IBZ q, built by build_w_irrep_cache
     struct w_irrep_cache_t {
-      long Np = 0, nq = 0;
       std::vector<little_group_basis_t> basis;             // per IBZ q
       std::vector<long> z_offset;                          // per IBZ q: offset of its blocks in sZ_blocks
       std::vector<double> cost;                            // per IBZ q: block cost in units of one dense matrix

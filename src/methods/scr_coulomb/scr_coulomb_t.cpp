@@ -33,6 +33,20 @@
 namespace methods {
 namespace solvers {
 
+  namespace {
+    /// Load of the ranks of comm after a W Dyson step: matrices solved (n), seconds in the solves (t) and in an extra part
+    /// (x), as max/mean/min over the ranks. Collective; called by dyson_W_in_place and dyson_W_in_place_irreps for the log.
+    struct rank_load_t { double n_max, n_mean, t_min, t_mean, t_max, x_max; };
+    rank_load_t rank_load(auto& comm, long n, double t, double x) {
+      // 1. one max and one sum reduction: (max n, max t, -min t, max x) and (sum n, sum t)
+      std::array<double, 4> mx = {double(n), t, -t, x};
+      std::array<double, 2> sm = {double(n), t};
+      comm.all_reduce_in_place_n(mx.data(), mx.size(), boost::mpi3::max<>{});
+      comm.all_reduce_in_place_n(sm.data(), sm.size(), std::plus<>{});
+      return {mx[0], sm[0] / comm.size(), -mx[2], sm[1] / comm.size(), mx[1], mx[3]};
+    }
+  }
+
   scr_coulomb_t::scr_coulomb_t(const imag_axes_ft::IAFT *ft,
                                std::string screen_type,
                                std::string div,
@@ -333,14 +347,10 @@ namespace solvers {
         Z_PQ = thc.Z(0, P_rng, Q_rng, qpool_id, pgrid[1], q_intra_comm);
 
     {
-      // Load of the (w, q) pools: matrices and solve time per rank, from one max and one sum reduction
-      auto& comm = thc.mpi()->comm;
-      std::array<double, 3> mx = {double(n_matrices), t_solve, -t_solve};   // max n, max t, -min t
-      std::array<double, 2> sm = {double(n_matrices), t_solve};
-      comm.all_reduce_in_place_n(mx.data(), mx.size(), boost::mpi3::max<>{});
-      comm.all_reduce_in_place_n(sm.data(), sm.size(), std::plus<>{});
+      // Load of the (w, q) pools: matrices and solve time per rank
+      auto ld = rank_load(thc.mpi()->comm, n_matrices, t_solve, 0.0);
       app_log(2, "    - matrices per rank: max {:.0f}, mean {:.1f}; solve time per rank: min {:.3f}, mean {:.3f}, max {:.3f} sec\n",
-              mx[0], sm[0] / comm.size(), -mx[2], sm[1] / comm.size(), mx[1]);
+              ld.n_max, ld.n_mean, ld.t_min, ld.t_mean, ld.t_max);
     }
 
     _Timer.stop("EVALUATE_W");
@@ -359,8 +369,6 @@ namespace solvers {
     auto q_origin = dPi_wqPQ.origin()[1];
     auto nq_loc = dPi_wqPQ.local_shape()[1];
     auto cache = std::make_shared<w_irrep_cache_t>();
-    cache->Np = Np;
-    cache->nq = nq;
 
     // 1. bases of the little group of every IBZ q: built on rank 0, broadcast
     double t0 = MPI_Wtime();
@@ -383,14 +391,16 @@ namespace solvers {
       auto const& b = cache->basis[iq];
       cache->z_offset[iq] = z_total;
       z_total += b.block_elements();
-      // a dense matrix costs 1; the transforms cost about 0.0075 per stored entry per pivot (estimate, in dense units)
+      // a dense matrix costs 1; the transforms are taken to cost 0.0075 per stored entry per pivot in dense units (a rough
+      // estimate chosen by hand, not fitted to a measured transform time per entry; it only sets the balance, not the result)
       cache->cost[iq] = b.trivial() ? 1.0 : b.cost_ratio() + 0.0075 * double(b.val.size()) / double(Np);
       cost_mean += cache->cost[iq] / double(nq);
       app_log(3, "    - q {}: |H_x| = {}, {} irreps (largest m = {}), {} orbits, block cost {:.4f}",
               iq, b.n_H, b.n_irrep(), b.max_mult(), b.n_orbits, cache->cost[iq]);
     }
 
-    // 3. Z blocks of the local q into the node-shared store (written by the rank that holds the q), then summed over the nodes
+    // 3. Z blocks of the local q (the H_x-average P_H Z, block per irrep) into the node-shared store (written by the rank that
+    //    holds the q), then summed over the nodes
     t0 = MPI_Wtime();
     auto dZ_qPQ = dZ_on_wqPQ_layout(dPi_wqPQ, thc);
     utils::check(dZ_qPQ.has_value(), "scr_coulomb_t: w_irrep_blocks needs the THC Coulomb kernel in core (thc.dZ_incore()).");
@@ -410,7 +420,7 @@ namespace solvers {
         for (long i = 0; i < b.n_irrep(); ++i) {
           long m = b.irrep_mult[i];
           nda::array_view<ComplexType, 2> Zi({m, m}, Z_blocks.data() + cache->z_offset[iq] + b.z_block_offset[i]);
-          to_irrep_block(i, Zq, b, Zi, T);
+          to_irrep_block_average(i, Zq, b, Zi, T);
         }
       }
     }
@@ -434,12 +444,9 @@ namespace solvers {
     app_log(2, "  Evaluation of the screened interaction in irrep blocks:");
     app_log(2, "    - processor grid for Pi/W: (w, q, P, Q) = ({}, {}, {}, {}), one rank per matrix\n", pgrid[0], pgrid[1], pgrid[2], pgrid[3]);
 
-    // 1. bases and Z blocks (first call), shape check (later calls)
+    // 1. bases and Z blocks (first call)
     if (!_w_irrep_cache) build_w_irrep_cache(dPi_wqPQ, thc);
     auto& cache = *_w_irrep_cache;
-    utils::check(cache.Np == NP and cache.nq == nqpts and cache.sZ_blocks.has_value(),
-                 "dyson_W_in_place_irreps: the irrep cache was built for Np = {}, nq = {}, but W has Np = {}, nq = {}. "
-                 "Call release_w_irrep_cache().", cache.Np, cache.nq, NP, nqpts);
 
     // 2. assignment of the (w, q) matrices to the ranks by block cost; whole matrices sent to their solver
     wq_weighted_balance_t balance(dPi_wqPQ, cache.cost);
@@ -451,7 +458,7 @@ namespace solvers {
     ComplexType const* Z_blocks = cache.sZ_blocks->local().data();
     w_irrep_workspace_t ws;
     auto solve = [&](long q, auto&& Pi) {
-      long info = solve_W_irrep_blocks(cache.basis[q], Z_blocks + cache.z_offset[q], Pi, ws, [] { return MPI_Wtime(); });
+      long info = solve_W_irrep_blocks(cache.basis[q], Z_blocks + cache.z_offset[q], Pi, ws);
       utils::check(info == 0, "dyson_W_in_place_irreps: LU info {} at q {}.", info, q);
     };
     double t_loop = MPI_Wtime();
@@ -465,17 +472,15 @@ namespace solvers {
     _W_irrep_t_solve += ws.t_solve;
 
     {
-      // Load of the ranks: matrices solved, and the time in transforms and block solves, from one max and one sum reduction
+      // Load of the ranks: matrices solved, and the time in transforms and block solves
       long n_mat = long(balance.own().size() + balance.borrowed().size());
-      std::array<double, 4> mx = {double(n_mat), t_loop, -t_loop, ws.t_transform};   // max n, max t, -min t, max transform
-      std::array<double, 2> sm = {double(n_mat), t_loop};
-      comm.all_reduce_in_place_n(mx.data(), mx.size(), boost::mpi3::max<>{});
-      comm.all_reduce_in_place_n(sm.data(), sm.size(), std::plus<>{});
+      auto ld = rank_load(comm, n_mat, t_loop, ws.t_transform);
       app_log(2, "    - cost per rank (dense matrices): max {:.2f}, mean {:.2f}; matrices per rank: max {:.0f}, mean {:.1f}, "
-                 "borrowed max {}\n"
+                 "borrowed max {} ({:.3f} GB per rank)\n"
                  "    - solve time per rank: min {:.3f}, mean {:.3f}, max {:.3f} sec (transforms: max {:.3f} sec)\n",
-              balance.load_max(), balance.load_mean(), mx[0], sm[0] / comm.size(), balance.n_borrowed_max(),
-              -mx[2], sm[1] / comm.size(), mx[1], mx[3]);
+              balance.load_max(), balance.load_mean(), ld.n_max, ld.n_mean, balance.n_borrowed_max(),
+              double(balance.n_borrowed_max()) * double(NP) * double(NQ) * 16.0 / 1e9,
+              ld.t_min, ld.t_mean, ld.t_max, ld.x_max);
     }
 
     _Timer.stop("EVALUATE_W");

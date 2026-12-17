@@ -330,14 +330,15 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
     // Matrices lent to the pools beyond the last q (wq_tail_balance_t): an upper bound of the borrowed Π rows and of
     // the Z blocks, one per lending segment (at most one per q pool that holds an extra q point)
     if (p.w_irrep_blocks) {
-      // w_irrep_blocks: one rank per matrix. The Z blocks of all IBZ q (node-shared, sum_i m_i^2 per q: 0.499 NP^2 on GaP nb118,
-      // an estimate), the rank-local scratch of one block solve (A and X of the largest block: at most the dense 2 NP^2), and the
-      // Pi rows borrowed from other ranks (estimate: the mean number of matrices per rank; the W log prints the actual maximum)
+      // w_irrep_blocks: one rank per matrix. The Z blocks of all IBZ q (node-shared; at most NP^2 per q, less for q with a nontrivial
+      // little group: upper bound), the rank-local scratch of one block solve (the blocks of Pi, A and X: at most 3 NP^2 together,
+      // the transform scratch NP m: at most NP^2 more; upper bound), and the Pi rows borrowed from other ranks (estimate: the mean
+      // number of matrices per rank; the W log prints the actual maximum)
       const double n_mat_mean = std::ceil(double(p.nqi) * double(p.nwh) / double(nproc));
-      arrays.push_back({"Z blocks (W irreps)", fmt::format("~{} x 0.5 x ({},{})", p.nqi, p.NP, p.NP),
-                        0.5 * double(p.nqi) * double(p.NP) * double(p.NP), SHARED, PERSIST});
-      arrays.push_back({"scratch (W irreps)", fmt::format("2 x ({},{})", p.NP, p.NP),
-                        2.0 * double(p.NP) * double(p.NP), PERRANK, w_iw_mask});
+      arrays.push_back({"Z blocks (W irreps)", fmt::format("<= {} x ({},{})", p.nqi, p.NP, p.NP),
+                        double(p.nqi) * double(p.NP) * double(p.NP), SHARED, PERSIST});
+      arrays.push_back({"scratch (W irreps)", fmt::format("<= 4 x ({},{})", p.NP, p.NP),
+                        4.0 * double(p.NP) * double(p.NP), PERRANK, w_iw_mask});
       arrays.push_back({"Pi_borrowed (W irreps)", fmt::format("~{} x ({},{})", long(n_mat_mean), p.NP, p.NP),
                         n_mat_mean * double(p.NP) * double(p.NP), PERRANK, w_iw_mask});
     } else if (wo_pgrid[0] == 1 and p.nqi % wo_pgrid[1] != 0) {
