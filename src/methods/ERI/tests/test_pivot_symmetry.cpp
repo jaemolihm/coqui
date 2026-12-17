@@ -317,30 +317,6 @@ static pivot_symmetry_t c4_pivot_symmetry(std::vector<utils::symm_op> const& sym
   return ps;
 }
 
-// C4v group of the square lattice in crystal coordinates (C4^k and C4^k times the mirror swapping the two axes), no translation.
-static std::vector<utils::symm_op> c4v_symm_list() {
-  std::vector<utils::symm_op> symm_list(8);
-  double R1[3][3] = {{0, -1, 0}, {1, 0, 0}, {0, 0, 1}}, Mx[3][3] = {{0, 1, 0}, {1, 0, 0}, {0, 0, 1}};
-  double Rk[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
-  for (long k = 0; k < 4; ++k) {
-    double RM[3][3];
-    for (int a = 0; a < 3; ++a)
-      for (int b = 0; b < 3; ++b) RM[a][b] = Rk[a][0] * Mx[0][b] + Rk[a][1] * Mx[1][b] + Rk[a][2] * Mx[2][b];
-    for (int a = 0; a < 3; ++a)
-      for (int b = 0; b < 3; ++b) {
-        symm_list[k].R(a, b) = Rk[a][b]; symm_list[k].Rinv(a, b) = Rk[b][a];
-        symm_list[4 + k].R(a, b) = RM[a][b]; symm_list[4 + k].Rinv(a, b) = RM[b][a];
-      }
-    symm_list[k].ft = 0.0; symm_list[4 + k].ft = 0.0;
-    double next[3][3];
-    for (int a = 0; a < 3; ++a)
-      for (int b = 0; b < 3; ++b) next[a][b] = R1[a][0] * Rk[0][b] + R1[a][1] * Rk[1][b] + R1[a][2] * Rk[2][b];
-    for (int a = 0; a < 3; ++a)
-      for (int b = 0; b < 3; ++b) Rk[a][b] = next[a][b];
-  }
-  return symm_list;
-}
-
 // (1/|H|) sum_g D_g M D_g^H of a matrix over the pivots: (D M D^H)_{PQ} = theta_P conj(theta_Q) M_{pi P, pi Q}.
 static nda::array<ComplexType, 2> little_group_average(little_group_rep_t const& rep, nda::array<ComplexType, 2> const& M) {
   long Np = M.extent(0);
