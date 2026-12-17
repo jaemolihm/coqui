@@ -23,6 +23,7 @@
 #include "methods/ERI/thc_reader_t.hpp"
 #include "methods/ERI/thc_dZ_layout.hpp"
 #include "methods/scr_coulomb/wq_tail_balance.hpp"
+#include "methods/scr_coulomb/wq_weighted_balance.hpp"
 #include "methods/HF/thc_solver_comm.hpp"
 #include "methods/GW/g0_div_utils.hpp"
 #include "scr_coulomb_t.h"
@@ -35,9 +36,11 @@ namespace solvers {
   scr_coulomb_t::scr_coulomb_t(const imag_axes_ft::IAFT *ft,
                                std::string screen_type,
                                std::string div,
-                               bool pivot_permutation, bool cache_G_R_reps, long W_ranks_per_matrix):
+                               bool pivot_permutation, bool cache_G_R_reps, long W_ranks_per_matrix,
+                               bool w_irrep_blocks):
     _ft(ft), _screen_type(screen_type),
     _div_treatment(div), _pivot_permutation(pivot_permutation), _cache_G_R_reps(cache_G_R_reps), _W_ranks_per_matrix(W_ranks_per_matrix),
+    _w_irrep_blocks(w_irrep_blocks),
     _Timer(), _scr_fourier(ft) {
 
     const std::unordered_set<std::string> valid_pi_scheme = {
@@ -54,6 +57,11 @@ namespace solvers {
                  "scr_coulomb_t: pivot_permutation requires screen_type = \"rpa\" (got \"{}\").", _screen_type);
     utils::check(not _cache_G_R_reps or _pivot_permutation,
                  "scr_coulomb_t: cache_G_R_reps requires pivot_permutation.");
+    utils::check(not _w_irrep_blocks or _pivot_permutation,
+                 "scr_coulomb_t: w_irrep_blocks requires pivot_permutation.");
+    utils::check(not _w_irrep_blocks or _W_ranks_per_matrix <= 1,
+                 "scr_coulomb_t: w_irrep_blocks solves one matrix per rank; W_ranks_per_matrix = {} must be 0 or 1.",
+                 _W_ranks_per_matrix);
 
     // Check if tau_mesh is symmetric w.r.t. beta/2
     auto tau_mesh = _ft->tau_mesh();
@@ -149,6 +157,11 @@ namespace solvers {
       app_log(level, "      - Hadamard product:  {0:8.3f} sec", pi("PI_HADPROD_K"));
     }
     app_log(level, "    Evaluate W (Dyson):    {0:8.3f} sec", pi("EVALUATE_W"));
+    if (_w_irrep_blocks) {
+      // this rank's own time in the irrep transforms and block solves (per-rank min/mean/max of the last call: see the W log)
+      app_log(level, "      - Irrep transforms:  {0:8.3f} sec (rank 0)", _W_irrep_t_transform);
+      app_log(level, "      - Irrep block solves:{0:8.3f} sec (rank 0)", _W_irrep_t_solve);
+    }
     app_log(level, "    Imag FT (tau->w):      {0:8.3f} sec", fw("IMAG_FT_TtoW"));
     app_log(level, "    Imag FT (w->tau):      {0:8.3f} sec", fw("IMAG_FT_WtoT"));
     app_log(level, "      - FT redistribute:   {0:8.3f} sec\n", fw("FT_REDISTRIBUTE"));
@@ -162,7 +175,11 @@ namespace solvers {
   -> memory::darray_t<local_Array_t, mpi3::communicator>
   {
     if (w_pgrid[0]*w_pgrid[1]*w_pgrid[2]*w_pgrid[3] <= 0 or w_bsize[0]*w_bsize[1]*w_bsize[2]*w_bsize[3] <= 0) {
-      if (thc.dZ_incore()) {
+      if (_w_irrep_blocks) {
+        // One rank per matrix: whole matrices on the ranks, balanced by the cost of their irrep blocks (dyson_W_in_place_irreps)
+        std::tie(w_pgrid, w_bsize) = scr_coulomb_t::W_omega_balanced_proc_grid(
+            thc.mpi()->comm.size(), thc.MF()->nqpts_ibz(), _ft->nw_b(), thc.Np(), 1);
+      } else if (thc.dZ_incore()) {
         // Balanced (w, q) matrices: Z comes from one redistribute and the tail balance lends matrices
         std::tie(w_pgrid, w_bsize) = scr_coulomb_t::W_omega_balanced_proc_grid(
             thc.mpi()->comm.size(), thc.MF()->nqpts_ibz(), _ft->nw_b(), thc.Np(), _W_ranks_per_matrix);
@@ -179,7 +196,8 @@ namespace solvers {
     auto t_bsize = dPi_tqPQ_pos.block_size();
     std::pair<std::array<long, 4>, std::array<long, 4>> t_block = {dPi_tqPQ_pos.origin(), dPi_tqPQ_pos.local_shape()};
     auto dPi_wqPQ = tau_to_w(dPi_tqPQ_pos, w_pgrid, w_bsize, reset_input);
-    dyson_W_in_place(dPi_wqPQ, thc);
+    if (_w_irrep_blocks) dyson_W_in_place_irreps(dPi_wqPQ, thc);   // W of the irrep blocks of the little group of q
+    else dyson_W_in_place(dPi_wqPQ, thc);
     if constexpr (w_out) {
       return dPi_wqPQ;
     } else {
@@ -327,6 +345,140 @@ namespace solvers {
 
     _Timer.stop("EVALUATE_W");
 
+  }
+
+
+  template<nda::MemoryArray Array_4D_t, typename communicator_t>
+  void scr_coulomb_t::build_w_irrep_cache(
+      memory::darray_t<Array_4D_t, communicator_t> &dPi_wqPQ,
+      THC_ERI auto &thc) {
+    using math::shm::make_shared_array;
+    auto& comm = thc.mpi()->comm;
+    auto MF = thc.MF();
+    long nq = MF->nqpts_ibz(), Np = thc.Np();
+    auto q_origin = dPi_wqPQ.origin()[1];
+    auto nq_loc = dPi_wqPQ.local_shape()[1];
+    auto cache = std::make_shared<w_irrep_cache_t>();
+    cache->Np = Np;
+    cache->nq = nq;
+
+    // 1. bases of the little group of every IBZ q: built on rank 0, broadcast
+    double t0 = MPI_Wtime();
+    auto const& ps = thc.pivot_symmetry();
+    auto symm_list = MF->symm_list();
+    nda::array<double, 2> q_ibz_crys = qpts_to_crystal(*MF, MF->Qpts_ibz());
+    cache->basis.resize(nq);
+    for (long iq = 0; iq < nq; ++iq) {
+      if (comm.root()) cache->basis[iq] = make_little_group_basis(ps, symm_list, q_ibz_crys(iq, nda::range::all));
+      broadcast_little_group_basis(comm, cache->basis[iq]);
+    }
+    double t_basis = MPI_Wtime() - t0;
+
+    // 2. offset of the Z blocks of every q in the flat store, and the cost of the block solve of every q
+    long z_total = 0;
+    double cost_mean = 0.0;
+    cache->z_offset.resize(nq);
+    cache->cost.resize(nq);
+    for (long iq = 0; iq < nq; ++iq) {
+      auto const& b = cache->basis[iq];
+      cache->z_offset[iq] = z_total;
+      z_total += b.block_elements();
+      // a dense matrix costs 1; the transforms cost about 0.0075 per stored entry per pivot (estimate, in dense units)
+      cache->cost[iq] = b.trivial() ? 1.0 : b.cost_ratio() + 0.0075 * double(b.val.size()) / double(Np);
+      cost_mean += cache->cost[iq] / double(nq);
+      app_log(3, "    - q {}: |H_x| = {}, {} irreps (largest m = {}), {} orbits, block cost {:.4f}",
+              iq, b.n_H, b.n_irrep(), b.max_mult(), b.n_orbits, cache->cost[iq]);
+    }
+
+    // 3. Z blocks of the local q into the node-shared store (written by the rank that holds the q), then summed over the nodes
+    t0 = MPI_Wtime();
+    auto dZ_qPQ = dZ_on_wqPQ_layout(dPi_wqPQ, thc);
+    utils::check(dZ_qPQ.has_value(), "scr_coulomb_t: w_irrep_blocks needs the THC Coulomb kernel in core (thc.dZ_incore()).");
+    cache->sZ_blocks.emplace(make_shared_array<nda::array_view<ComplexType, 1>>(*thc.mpi(), {z_total}));
+    auto Z_blocks = cache->sZ_blocks->local();
+    auto Z_loc = dZ_qPQ->local();
+    std::vector<ComplexType> T;
+    for (long iq_loc = 0; iq_loc < nq_loc; ++iq_loc) {
+      long iq = q_origin + iq_loc;
+      auto const& b = cache->basis[iq];
+      nda::array_view<ComplexType, 2> Zq = Z_loc(iq_loc, nda::ellipsis{});
+      if (b.trivial()) {
+        // dense matrix, stored whole
+        nda::array_view<ComplexType, 2> Zd({Np, Np}, Z_blocks.data() + cache->z_offset[iq]);
+        Zd = Zq;
+      } else {
+        for (long i = 0; i < b.n_irrep(); ++i) {
+          long m = b.irrep_mult[i];
+          nda::array_view<ComplexType, 2> Zi({m, m}, Z_blocks.data() + cache->z_offset[iq] + b.z_block_offset[i]);
+          to_irrep_block(i, Zq, b, Zi, T);
+        }
+      }
+    }
+    cache->sZ_blocks->all_reduce_parallel();
+    double t_z = MPI_Wtime() - t0;
+    app_log(2, "    - irrep blocks: bases {:.3f} sec, Z blocks {:.3f} sec; Z blocks of all {} IBZ q: {:.3f} GB per node; "
+               "mean block cost {:.3f} of a dense matrix per q",
+            t_basis, t_z, nq, double(z_total) * 16.0 / 1e9, cost_mean);
+    _w_irrep_cache = cache;
+  }
+
+  template<nda::MemoryArray Array_4D_t, typename communicator_t>
+  void scr_coulomb_t::dyson_W_in_place_irreps(
+      memory::darray_t<Array_4D_t, communicator_t> &dPi_wqPQ,
+      THC_ERI auto &thc) {
+
+    _Timer.start("EVALUATE_W");
+    auto& comm = thc.mpi()->comm;
+    auto [nw, nqpts, NP, NQ] = dPi_wqPQ.global_shape();
+    auto pgrid = dPi_wqPQ.grid();
+    app_log(2, "  Evaluation of the screened interaction in irrep blocks:");
+    app_log(2, "    - processor grid for Pi/W: (w, q, P, Q) = ({}, {}, {}, {}), one rank per matrix\n", pgrid[0], pgrid[1], pgrid[2], pgrid[3]);
+
+    // 1. bases and Z blocks (first call), shape check (later calls)
+    if (!_w_irrep_cache) build_w_irrep_cache(dPi_wqPQ, thc);
+    auto& cache = *_w_irrep_cache;
+    utils::check(cache.Np == NP and cache.nq == nqpts and cache.sZ_blocks.has_value(),
+                 "dyson_W_in_place_irreps: the irrep cache was built for Np = {}, nq = {}, but W has Np = {}, nq = {}. "
+                 "Call release_w_irrep_cache().", cache.Np, cache.nq, NP, nqpts);
+
+    // 2. assignment of the (w, q) matrices to the ranks by block cost; whole matrices sent to their solver
+    wq_weighted_balance_t balance(dPi_wqPQ, cache.cost);
+    nda::array<ComplexType, 3> Pi_borrowed;
+    balance.lend(dPi_wqPQ.local(), Pi_borrowed);
+
+    // 3. solve the own and the borrowed matrices in place
+    auto Pi_wqPQ = dPi_wqPQ.local();
+    ComplexType const* Z_blocks = cache.sZ_blocks->local().data();
+    w_irrep_workspace_t ws;
+    auto solve = [&](long q, auto&& Pi) {
+      long info = solve_W_irrep_blocks(cache.basis[q], Z_blocks + cache.z_offset[q], Pi, ws, [] { return MPI_Wtime(); });
+      utils::check(info == 0, "dyson_W_in_place_irreps: LU info {} at q {}.", info, q);
+    };
+    double t_loop = MPI_Wtime();
+    for (long id : balance.own()) solve(balance.item(id).q, Pi_wqPQ(balance.w_of(id), balance.local_q(id), nda::ellipsis{}));
+    for (auto [row, id] : itertools::enumerate(balance.borrowed())) solve(balance.item(id).q, Pi_borrowed(row, nda::ellipsis{}));
+    t_loop = MPI_Wtime() - t_loop;
+
+    // 4. borrowed matrices back to their owners
+    balance.give_back(Pi_borrowed, dPi_wqPQ.local());
+    _W_irrep_t_transform += ws.t_transform;
+    _W_irrep_t_solve += ws.t_solve;
+
+    {
+      // Load of the ranks: matrices solved, and the time in transforms and block solves, from one max and one sum reduction
+      long n_mat = long(balance.own().size() + balance.borrowed().size());
+      std::array<double, 4> mx = {double(n_mat), t_loop, -t_loop, ws.t_transform};   // max n, max t, -min t, max transform
+      std::array<double, 2> sm = {double(n_mat), t_loop};
+      comm.all_reduce_in_place_n(mx.data(), mx.size(), boost::mpi3::max<>{});
+      comm.all_reduce_in_place_n(sm.data(), sm.size(), std::plus<>{});
+      app_log(2, "    - cost per rank (dense matrices): max {:.2f}, mean {:.2f}; matrices per rank: max {:.0f}, mean {:.1f}, "
+                 "borrowed max {}\n"
+                 "    - solve time per rank: min {:.3f}, mean {:.3f}, max {:.3f} sec (transforms: max {:.3f} sec)\n",
+              balance.load_max(), balance.load_mean(), mx[0], sm[0] / comm.size(), balance.n_borrowed_max(),
+              -mx[2], sm[1] / comm.size(), mx[1], mx[3]);
+    }
+
+    _Timer.stop("EVALUATE_W");
   }
 
   // CNY: This will be deprecated soon.

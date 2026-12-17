@@ -248,7 +248,7 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
         solvers::scr_coulomb_fourier_t::ft_buffer_dist(nproc, t_gshape);
     // Out-of-core Z keeps the W_omega_proc_grid (dyson_W_from_Pi_tau)
     std::tie(wo_pgrid, wo_bsize) = p.eri_incore
-        ? solvers::scr_coulomb_t::W_omega_balanced_proc_grid(nproc, p.nqi, p.nw_b, p.NP, p.W_ranks_per_matrix)
+        ? solvers::scr_coulomb_t::W_omega_balanced_proc_grid(nproc, p.nqi, p.nw_b, p.NP, p.w_irrep_blocks ? 1 : p.W_ranks_per_matrix)
         : solvers::scr_coulomb_t::W_omega_proc_grid(nproc, p.nqi, p.nw_b, p.NP);
     // When the W(iw) distribution is already the FT buffer distribution, both
     // Fourier calls take their fast branch: tau_to_w transforms straight into
@@ -329,7 +329,18 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
     arrays.push_back({"W(iω) (dPi_wqPQ)", shp4a(p.nwh), max_local(w_gshape, wo_pgrid), PERRANK, w_iw_mask});
     // Matrices lent to the pools beyond the last q (wq_tail_balance_t): an upper bound of the borrowed Π rows and of
     // the Z blocks, one per lending segment (at most one per q pool that holds an extra q point)
-    if (wo_pgrid[0] == 1 and p.nqi % wo_pgrid[1] != 0) {
+    if (p.w_irrep_blocks) {
+      // w_irrep_blocks: one rank per matrix. The Z blocks of all IBZ q (node-shared, sum_i m_i^2 per q: 0.499 NP^2 on GaP nb118,
+      // an estimate), the rank-local scratch of one block solve (A and X of the largest block: at most the dense 2 NP^2), and the
+      // Pi rows borrowed from other ranks (estimate: the mean number of matrices per rank; the W log prints the actual maximum)
+      const double n_mat_mean = std::ceil(double(p.nqi) * double(p.nwh) / double(nproc));
+      arrays.push_back({"Z blocks (W irreps)", fmt::format("~{} x 0.5 x ({},{})", p.nqi, p.NP, p.NP),
+                        0.5 * double(p.nqi) * double(p.NP) * double(p.NP), SHARED, PERSIST});
+      arrays.push_back({"scratch (W irreps)", fmt::format("2 x ({},{})", p.NP, p.NP),
+                        2.0 * double(p.NP) * double(p.NP), PERRANK, w_iw_mask});
+      arrays.push_back({"Pi_borrowed (W irreps)", fmt::format("~{} x ({},{})", long(n_mat_mean), p.NP, p.NP),
+                        n_mat_mean * double(p.NP) * double(p.NP), PERRANK, w_iw_mask});
+    } else if (wo_pgrid[0] == 1 and p.nqi % wo_pgrid[1] != 0) {
       const long n_q_floor = p.nqi / wo_pgrid[1];
       const long rows_max = std::min(p.nwh, ceil_div(p.nqi * p.nwh, wo_pgrid[1]) - n_q_floor * p.nwh);
       const long segs_max = std::min(rows_max, p.nqi % wo_pgrid[1]);

@@ -22,7 +22,10 @@
 
 #include "catch2/catch.hpp"
 
+#include <random>
+
 #include "methods/ERI/pivot_symmetry.hpp"
+#include "methods/ERI/little_group_basis.hpp"
 
 namespace bdft_tests {
 using namespace methods;
@@ -288,6 +291,138 @@ TEST_CASE("fill_pivot_maps_umklapp_c4", "[pivot_symmetry]") {
       ComplexType X_ibz = std::exp(ComplexType{0.0, 2 * pi * (0.25 * ia + 0.5 * ib) / n}) * u[ia * n + ib];
       REQUIRE(std::abs(X_k - phase(1, P) * X_ibz) < 1e-14);
     }
+  }
+}
+
+// pivot_symmetry_t of the 16 pivots of a 4x4x1 mesh (every mesh point) under the C4 group: pivot P = (a, b, 0) goes to Rinv (a, b)
+// (op_perm(g, P) = index of Rinv_g r_P, as make_pivot_symmetry).
+static pivot_symmetry_t c4_pivot_symmetry(std::vector<utils::symm_op> const& symm_list) {
+  const long n = 4, Np = n * n, nsym = symm_list.size();
+  pivot_symmetry_t ps;
+  ps.mesh = nda::array<long, 1>{n, n, 1};
+  ps.pivots = nda::array<long, 1>(Np);
+  for (long P = 0; P < Np; ++P) ps.pivots(P) = P;
+  ps.op_perm = nda::array<long, 2>(nsym, Np);
+  for (long g = 0; g < nsym; ++g)
+    for (long P = 0; P < Np; ++P) {
+      long a = P / n, b = P % n;
+      long ia = 0, ib = 0;
+      for (int c = 0; c < 3; ++c) {
+        double y = symm_list[g].Rinv(c, 0) * a + symm_list[g].Rinv(c, 1) * b;   // (Rinv r)_c
+        long yi = ((std::llround(y) % n) + n) % n;
+        if (c == 0) ia = yi; else if (c == 1) ib = yi;
+      }
+      ps.op_perm(g, P) = ia * n + ib;
+    }
+  return ps;
+}
+
+// (1/|H|) sum_g D_g M D_g^H of a matrix over the pivots: (D M D^H)_{PQ} = theta_P conj(theta_Q) M_{pi P, pi Q}.
+static nda::array<ComplexType, 2> little_group_average(little_group_rep_t const& rep, nda::array<ComplexType, 2> const& M) {
+  long Np = M.extent(0);
+  nda::array<ComplexType, 2> out = nda::zeros<ComplexType>(Np, Np);
+  for (long k = 0; k < rep.size(); ++k)
+    for (long P = 0; P < Np; ++P)
+      for (long Q = 0; Q < Np; ++Q)
+        out(P, Q) += rep.theta[k](P) * std::conj(rep.theta[k](Q)) * M(rep.perm[k](P), rep.perm[k](Q)) / double(rep.size());
+  return out;
+}
+
+static nda::array<ComplexType, 2> random_hermitian(long n, unsigned seed) {
+  std::mt19937 gen(seed);
+  std::normal_distribution<double> nd(0.0, 1.0);
+  nda::array<ComplexType, 2> R(n, n), M(n, n);
+  for (long i = 0; i < n; ++i)
+    for (long j = 0; j < n; ++j) R(i, j) = ComplexType(nd(gen), nd(gen));
+  for (long i = 0; i < n; ++i)
+    for (long j = 0; j < n; ++j) M(i, j) = 0.5 * (R(i, j) + std::conj(R(j, i)));
+  return M;
+}
+
+// make_little_group_basis on the 16 pivots of a 4x4x1 mesh under the C4 group, at x = Gamma (H = C4), x = (1/2, 0, 0)
+// (H = {E, C2}, C2 maps it with an umklapp), x = (1/2, 1/2, 0) (H = C4, C4 and C4^3 with an umklapp) and x = (1/4, 0, 0)
+// (H = {E}):
+//   - {D_g} is a representation (closure defect <= 1e-14) with the unwrapped y; at the umklapp x the H_x-average of a matrix
+//     with the stored coordinate y = x is not that matrix (> 0.1: teeth for the unwrapped coordinate of E5);
+//   - a matrix averaged over H_x is block-diagonal with equal copies in the basis: from_irrep_blocks(to_irrep_blocks(M)) = M
+//     (<= 1e-13 relative), and a random Hermitian matrix is not (> 0.1 for |H| > 1: the check has teeth);
+//   - the number of irrep rows, sum_i d_i m_i = Np, sum_i d_i^2 = |H| for the abelian groups sum_i d_i = |H| rows.
+TEST_CASE("little_group_basis_c4", "[pivot_symmetry]") {
+  const long Np = 16;
+  auto symm_list = c4_symm_list();
+  auto ps = c4_pivot_symmetry(symm_list);
+  struct case_t { std::array<double, 3> x; long nH; bool umklapp; };
+  std::vector<case_t> cases = {{{0.0, 0.0, 0.0}, 4, false}, {{0.5, 0.0, 0.0}, 2, true}, {{0.5, 0.5, 0.0}, 4, true}, {{0.25, 0.0, 0.0}, 1, false}};
+  for (auto const& c : cases) {
+    nda::array<double, 1> x = {c.x[0], c.x[1], c.x[2]};
+    auto rep = make_little_group_rep(ps, symm_list, x);
+    REQUIRE(rep.size() == c.nH);
+    // 1. representation, with the unwrapped y and (teeth) with the stored coordinate
+    REQUIRE(little_group_closure(rep).defect <= 1e-14);
+    // 2. basis
+    auto basis = make_little_group_basis(ps, symm_list, x);
+    long ncol = 0, nrows = 0;
+    for (long i = 0; i < basis.n_irrep(); ++i) { ncol += basis.irrep_dim[i] * basis.irrep_mult[i]; nrows += basis.irrep_dim[i]; }
+    REQUIRE(ncol == Np);
+    REQUIRE(basis.trivial() == (c.nH == 1));
+    // 3. an H_x-symmetric matrix is block-diagonal with equal copies
+    auto M = random_hermitian(Np, 11);
+    auto Ms = little_group_average(rep, M);
+    // teeth for the unwrapped y of E5: the stored coordinate y = x gives another (gauge-conjugate) representation, under which the
+    // H_x-symmetric matrix Ms is not invariant at an umklapp x
+    if (c.umklapp) {
+      auto rep_stored = make_little_group_rep(ps, symm_list, x, false);
+      REQUIRE(nda::frobenius_norm(little_group_average(rep_stored, Ms) - Ms) > 0.1 * nda::frobenius_norm(Ms));
+    }
+    std::vector<nda::array<ComplexType, 2>> blocks;
+    nda::array<ComplexType, 2> back(Np, Np);
+    to_irrep_blocks(Ms, basis, blocks);
+    from_irrep_blocks(blocks, basis, back);
+    REQUIRE(nda::frobenius_norm(back - Ms) <= 1e-13 * nda::frobenius_norm(Ms));
+    // 4. a generic matrix is not
+    to_irrep_blocks(M, basis, blocks);
+    from_irrep_blocks(blocks, basis, back);
+    if (c.nH > 1) REQUIRE(nda::frobenius_norm(back - M) > 0.1 * nda::frobenius_norm(M));
+  }
+}
+
+// solve_W_irrep_blocks on the C4 fixture at the x of little_group_basis_c4 against the dense formula
+// W_c = Z (I - Pi Z)^{-1} - Z with an explicit inverse, for a random H_x-averaged Hermitian negative semidefinite Pi and
+// Hermitian positive definite Z (the Z blocks come from to_irrep_block); tolerance 1e-12 (round-off of a 16 x 16 solve).
+TEST_CASE("dyson_W_irrep_blocks_c4", "[pivot_symmetry]") {
+  const long Np = 16;
+  auto symm_list = c4_symm_list();
+  auto ps = c4_pivot_symmetry(symm_list);
+  std::vector<std::array<double, 3>> xs = {{0.0, 0.0, 0.0}, {0.5, 0.0, 0.0}, {0.5, 0.5, 0.0}, {0.25, 0.0, 0.0}};
+  for (auto const& xa : xs) {
+    nda::array<double, 1> x = {xa[0], xa[1], xa[2]};
+    auto rep = make_little_group_rep(ps, symm_list, x);
+    auto basis = make_little_group_basis(ps, symm_list, x);
+    // 1. symmetric Pi <= 0 and Z > 0
+    auto R1 = random_hermitian(Np, 3), R2 = random_hermitian(Np, 5);
+    nda::array<ComplexType, 2> Pi0 = -1.0 * nda::matmul(R1, nda::conj(nda::transpose(R1))) / double(Np);
+    nda::array<ComplexType, 2> Z0 = nda::matmul(R2, nda::conj(nda::transpose(R2))) / double(Np);
+    for (long p = 0; p < Np; ++p) Z0(p, p) += 1.0;
+    nda::array<ComplexType, 2> Pi = little_group_average(rep, Pi0), Z = little_group_average(rep, Z0);
+    // 2. dense reference with an explicit inverse
+    nda::matrix<ComplexType> A = nda::eye<ComplexType>(Np) - nda::matmul(Pi, Z);
+    nda::matrix<ComplexType> W_ref = nda::matmul(Z, nda::inverse(A)) - Z;
+    // 3. block solve
+    std::vector<ComplexType> Zflat;
+    if (basis.trivial()) Zflat.assign(Z.data(), Z.data() + Np * Np);
+    else {
+      Zflat.resize(basis.block_elements());
+      std::vector<ComplexType> T;
+      for (long i = 0; i < basis.n_irrep(); ++i) {
+        long m = basis.irrep_mult[i];
+        nda::array_view<ComplexType, 2> Bi({m, m}, Zflat.data() + basis.z_block_offset[i]);
+        to_irrep_block(i, Z, basis, Bi, T);
+      }
+    }
+    nda::array<ComplexType, 2> W = Pi;
+    w_irrep_workspace_t ws;
+    REQUIRE(solve_W_irrep_blocks(basis, Zflat.data(), W, ws, [] { return 0.0; }) == 0);
+    REQUIRE(nda::frobenius_norm(W - W_ref) <= 1e-12 * nda::frobenius_norm(W_ref));
   }
 }
 

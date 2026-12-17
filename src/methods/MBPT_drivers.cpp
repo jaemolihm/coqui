@@ -230,6 +230,12 @@ std::string restart_div_treatment(mpi_context_t& mpi, ptree const& pt, const std
  *  - W_ranks_per_matrix: "0" Ranks of the SLATE grid of each matrix of the W Dyson step (0: the number the grid rule
  *             picks, printed as the (P, Q) grid in the W log). The (w, q) matrices are balanced over all ranks / W_ranks_per_matrix
  *             pools; another value changes W at round-off.
+ *  - w_irrep_blocks: "false" Opt-in (needs pivot_permutation, THC Coulomb kernel in core): the W Dyson step of every IBZ q is
+ *             solved in the irrep blocks of the little group of q (one rank per matrix, matrices balanced over the ranks by
+ *             block cost; the symmetry-adapted bases are built once per run, with Z of the same blocks). W then equals the
+ *             dense W of the little-group-symmetrized Z, so it differs from the dense solve by the little-group asymmetry of
+ *             the THC Coulomb matrix (~1e-7 on a THC built with ecut_center = "q", up to ~1e-5 at zone-boundary q on an
+ *             origin-centred sphere); HF exchange keeps the unsymmetrized Z. Requires W_ranks_per_matrix 0 or 1.
  *  - cache_G_R_reps: "false" Opt-in (needs pivot_permutation): Pi keeps G(tau) and G(beta-tau) in R space on the pair-orbit
  *             representatives (MBState::G_R_reps) and the self-energy of the same G reuses them instead of lifting,
  *             permuting and Fourier transforming G again. Same results, nt_loc*2*ns*nk*nrep complex numbers per rank
@@ -349,8 +355,9 @@ void mbpt(std::string solver_type, eri_t &eri, ptree const& pt)
     auto pivot_permutation = io::get_value_with_default<bool>(pt, "pivot_permutation", false);
     auto cache_G_R_reps = io::get_value_with_default<bool>(pt, "cache_G_R_reps", false);
     auto W_ranks_per_matrix = io::get_value_with_default<long>(pt, "W_ranks_per_matrix", 0);
+    auto w_irrep_blocks = io::get_value_with_default<bool>(pt, "w_irrep_blocks", false);
     solvers::scr_coulomb_t scr_eri(&ft, screen_type, div_treatment, pivot_permutation, cache_G_R_reps,
-                                   W_ranks_per_matrix);
+                                   W_ranks_per_matrix, w_irrep_blocks);
     solvers::gw_t gw(&ft, div_treatment, output, pivot_permutation);
     if (screen_type.substr(0,8)=="gw_edmft") {
 

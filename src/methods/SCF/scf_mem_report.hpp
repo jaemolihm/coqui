@@ -81,6 +81,7 @@ struct scf_mem_params {
   std::string screen_type;
   std::string sigma_alg;       // "R", "k" or "perm"
   long W_ranks_per_matrix = 0; // ranks of the SLATE grid of one W Dyson matrix (0: W_omega_proc_grid's)
+  bool w_irrep_blocks = false; // scr_coulomb_t solves the W Dyson step in little-group irrep blocks, one rank per matrix
   bool cache_G_R_reps = false; // scr_coulomb_t keeps G in R space on the representatives from Pi to the self-energy
   std::string div_treatment;
   std::string iter_alg;        // "damping" / "DIIS" ("" when no iterative solver)
@@ -143,6 +144,7 @@ scf_mem_params make_scf_mem_params(mf_ptr_t mf, const imag_axes_ft::IAFT& FT,
     p.screen_type   = mb_solver.scr_eri->screen_type();
     p.div_treatment = mb_solver.scr_eri->div_treatment();
     p.cache_G_R_reps = mb_solver.scr_eri->cache_G_R_reps();
+    p.w_irrep_blocks = mb_solver.scr_eri->w_irrep_blocks();
     p.W_ranks_per_matrix = mb_solver.scr_eri->W_ranks_per_matrix();
   }
 

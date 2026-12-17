@@ -23,6 +23,7 @@
 #define COQUI_SCR_COULOMB_T_H
 
 #include <cstdlib>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -45,6 +46,7 @@
 #include "numerics/imag_axes_ft/iaft_utils.hpp"
 #include "methods/mb_state/mb_state.hpp"
 #include "methods/ERI/detail/concepts.hpp"
+#include "methods/ERI/little_group_basis.hpp"
 
 namespace methods {
 namespace solvers {
@@ -101,6 +103,11 @@ namespace solvers {
      *                            representatives in MBState::G_R_reps for gw_t's "perm" self-energy of the same G, which
      *                            then skips its own lift, permutation and k -> R FFT. Costs
      *                            nt_loc*2*ns*nk*nrep complex numbers per rank until the self-energy is evaluated.
+     * @param w_irrep_blocks    - opt-in (needs pivot_permutation, in-core Z): the W Dyson step of dyson_W_from_Pi_tau is
+     *                            solved in the irrep blocks of the little group of each IBZ q (dyson_W_in_place_irreps),
+     *                            one rank per matrix, with Z of the same blocks (the H_x copy of Z, which for a THC whose
+     *                            Z is not exactly H_x-symmetric differs from the dense solve by that asymmetry). Matrices
+     *                            are balanced over the ranks by their block cost. W_ranks_per_matrix must be 0 or 1.
      */
     scr_coulomb_t(
         const imag_axes_ft::IAFT *ft,
@@ -108,7 +115,8 @@ namespace solvers {
       std::string div = "gygi",
       bool pivot_permutation = false,
       bool cache_G_R_reps = false,
-      long W_ranks_per_matrix = 0);
+      long W_ranks_per_matrix = 0,
+      bool w_irrep_blocks = false);
 
     scr_coulomb_t(scr_coulomb_t const&) = default;
     scr_coulomb_t(scr_coulomb_t &&) = default;
@@ -299,6 +307,23 @@ namespace solvers {
                           THC_ERI auto &thc);
 
     /**
+     * Evaluate the screened interaction W in place from a Matsubara polarizability, with every matrix solved in the irrep
+     * blocks of the little group of its IBZ q (w_irrep_blocks): W_c = Z (I - Pi Z)^{-1} - Z per block, one rank per matrix
+     * (the (w, q, P, Q) grid of W_omega_balanced_proc_grid with ranks_per_matrix = 1), the matrices balanced over the ranks by
+     * their block cost (wq_weighted_balance_t). On the first call it builds the bases of all IBZ q on rank 0 (broadcast) and
+     * the Z blocks of all IBZ q in a node-shared store (build_w_irrep_cache); later calls check its shape.
+     * @param dPi_wqPQ - [INPUT/OUTPUT] polarizability / screened interaction: (nw, nqpts_ibz, Np, Np)
+     * @param thc      - [INPUT] THC ERI object
+     */
+    template<nda::MemoryArray Array_4D_t, typename communicator_t>
+    void dyson_W_in_place_irreps(memory::darray_t<Array_4D_t, communicator_t> &dPi_wqPQ,
+                                 THC_ERI auto &thc);
+
+    /// Frees the bases and the Z blocks of w_irrep_blocks (collective). Called by a caller that keeps the object while
+    /// the THC Coulomb kernel or the pivots change; the cache is rebuilt on the next W.
+    void release_w_irrep_cache() { _w_irrep_cache.reset(); }
+
+    /**
      * Evaluate q-dependent polarization function
      *
      * @param G_tskij         - [INPUT] Green's function in primary basis: (nts, ns, nkpts_ibz, nbnd, nbnd)
@@ -417,7 +442,21 @@ namespace solvers {
     bool _pivot_permutation = false;
     bool _cache_G_R_reps = false;
     long _W_ranks_per_matrix = 0;
+    bool _w_irrep_blocks = false;
     utils::TimerManager _Timer;
+    double _W_irrep_t_transform = 0.0, _W_irrep_t_solve = 0.0;   // seconds of this rank in the irrep transforms / block solves
+
+    /// Bases of the little groups and the node-shared Z blocks of every IBZ q, built by build_w_irrep_cache
+    struct w_irrep_cache_t {
+      long Np = 0, nq = 0;
+      std::vector<little_group_basis_t> basis;             // per IBZ q
+      std::vector<long> z_offset;                          // per IBZ q: offset of its blocks in sZ_blocks
+      std::vector<double> cost;                            // per IBZ q: block cost in units of one dense matrix
+      std::optional<sArray_t<nda::array_view<ComplexType, 1>>> sZ_blocks;   // Z_i of every q, node-shared
+    };
+    std::shared_ptr<w_irrep_cache_t> _w_irrep_cache;       // shared between copies of this object
+    template<nda::MemoryArray Array_4D_t, typename communicator_t>
+    void build_w_irrep_cache(memory::darray_t<Array_4D_t, communicator_t> &dPi_wqPQ, THC_ERI auto &thc);
 
     // Distributed bosonic τ↔ω FT engine. The public tau_to_w / w_to_tau
     // delegate to this; it owns the FT timers and the leak-check gate.
@@ -442,6 +481,7 @@ namespace solvers {
     bool pivot_permutation() const { return _pivot_permutation; }
     bool cache_G_R_reps() const { return _cache_G_R_reps; }
     long W_ranks_per_matrix() const { return _W_ranks_per_matrix; }
+    bool w_irrep_blocks() const { return _w_irrep_blocks; }
     std::string& screen_type() { return _screen_type; };
     std::string screen_type() const { return _screen_type; };
 
