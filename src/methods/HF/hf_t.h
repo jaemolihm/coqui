@@ -134,7 +134,6 @@ namespace methods {
     private:
       std::string _div_treatment;
       bool _pivot_permutation = false;
-      bool _perm_evaluated = false;   // true once thc_hf_Xqindep_perm has run (its timer rows are printed only then)
       // Built lazily on first use by thc_hf_Xqindep_perm; _fft_k transforms the kpts-indexed density matrix,
       // _fft_q the Qpts-indexed Coulomb matrix.
       std::optional<math::fft::fft_kR_t> _fft_k, _fft_q;

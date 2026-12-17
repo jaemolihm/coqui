@@ -228,6 +228,10 @@ std::string restart_div_treatment(mpi_context_t& mpi, ptree const& pt, const std
  *             rank-local. The HF exchange of the IBZ k-points is evaluated the same way, with Z in place of W and the
  *             density matrix in place of G (also for solver "hf"). Requires THC pivots closed under the space group
  *             (pivot_file) and listed orbit by orbit (relabel_thc_orbits.py for an existing THC file); aborts otherwise.
+ *             Before the pair orbits, the density matrix and Z of the IBZ points are projected onto the pair law of their
+ *             little group (project_little_group); the Hartree term uses them unprojected. The flag acts on every THC
+ *             the HF step evaluates (the correlation THC, and hf_eri / hartree_eri / exchange_eri when given, which then
+ *             must be closed too) and on solvers "rpa" and "gf2".
  *  - W_ranks_per_matrix: "0" Ranks of the SLATE grid of each matrix of the W Dyson step (0: the number the grid rule
  *             picks, printed as the (P, Q) grid in the W log). The (w, q) matrices are balanced over all ranks / W_ranks_per_matrix
  *             pools; another value changes W at round-off.
@@ -355,7 +359,6 @@ void mbpt(std::string solver_type, eri_t &eri, ptree const& pt)
     } else {
       iter_solver = nullptr;
     }
-    auto pivot_permutation = io::get_value_with_default<bool>(pt, "pivot_permutation", false);
     auto cache_G_R_reps = io::get_value_with_default<bool>(pt, "cache_G_R_reps", false);
     auto W_ranks_per_matrix = io::get_value_with_default<long>(pt, "W_ranks_per_matrix", 0);
     auto w_irrep_blocks = io::get_value_with_default<bool>(pt, "w_irrep_blocks", false);

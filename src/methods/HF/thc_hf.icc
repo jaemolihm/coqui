@@ -554,14 +554,20 @@ namespace methods {
      * The exchange is the S3 self-energy kernel (gw_t::eval_Sigma_all_perm) with W -> Z and G(tau) -> Dm. The
      * convolution runs in R space on one representative pair (P0, Q0) per orbit {(pi_g P, pi_g Q)} of the local
      * (P, Q) block (pair_orbit_maps_t), and F_aux(k_ibz) of every pair is unpacked from the representatives:
-     *   0. Dm(k_ibz) and Z(q_ibz) projected onto the pair law of their little group (project_little_group)
-     *   1. Z(q)_c of the representatives at every q from the IBZ Z, Dm(k)_c of the representatives at every k from
-     *      Dm lifted at the IBZ k (permute_pivot_pairs): X(q) = conj(X(-q)), Dm(k) = conj(Dm(pair)) for a trev q / k
-     *   2. F_R = -1/nk^2 Dm_R Z_R with X_R = sum_k e^{-ikR} X(k) (unnormalized FFTs)
-     *   3. F(k)_c = sum_R e^{ikR} F_R at every k (in-place FFT), F_aux(k_ibz)_{PQ} by unpack_pair_orbits
-     *   4. Hartree: F_aux(k_ibz)_{PP} += J_P, J_P = sum_Q Z(0)_{PQ} Dm_QQ, Dm_QQ = f/nk sum_k Dm(k)_{QQ}, from the
-     *      local block of the IBZ Z and one all_reduce of J
-     *   5. F_ab(k_ibz) = sum_{PQ} conj(X(P,a;k)) F_PQ X(Q,b;k), one projection per k_ibz (aux_to_primary)
+     *   1. Processor grid cut at closed pivot blocks; k <-> R transforms on the full k and q meshes
+     *   2-3. FFT plans, pivot maps, pair orbits of the local block
+     *   4. Dm lifted at the IBZ k (primary_to_aux)
+     *   5. Z of the IBZ q on the local block
+     *   6. Hartree: J_P = sum_Q Z(0)_{PQ} Dm_QQ, Dm_QQ = f/nk sum_k Dm(k)_{QQ}, from the unprojected Dm and Z(0) of
+     *      the local block and one all_reduce of J
+     *   7. Dm(k_ibz) and Z(q_ibz) projected onto the pair law of their little group (project_little_group)
+     *   8. Z(q)_c of the representatives at every q from the IBZ Z (permute_pivot_pairs): X(q) = conj(X(-q)) for a
+     *      trev q; q -> R
+     *   9. Dm(k)_c of the representatives at every k from Dm at the IBZ k (Dm(k) = conj(Dm(pair)) for a trev k),
+     *      F_R = -1/nk^2 Dm_R Z_R with X_R = sum_k e^{-ikR} X(k) (unnormalized FFTs), F(k)_c = sum_R e^{ikR} F_R,
+     *      F_aux(k_ibz)_{PQ} by unpack_pair_orbits
+     *   10. F_aux(k_ibz)_{PP} += J_P
+     *   11. F_ab(k_ibz) = sum_{PQ} conj(X(P,a;k)) F_PQ X(Q,b;k), one projection per k_ibz (aux_to_primary)
      * with f = 2 for one spin. thc_hf_Xqindep_wsymm instead sums the IBZ q of each symmetry group and rotates the
      * projected F with the D matrices (24 projections per k instead of one).
      * The (P, Q) layout is cut at closed pivot blocks, so that every permutation maps the local block onto itself.
@@ -649,7 +655,6 @@ namespace methods {
       long nrep = orbits.reps.size();
       log_pair_orbit_counts(mpi->comm, nrep);
       _Timer.stop("SETUP");
-      _perm_evaluated = true;
 
       // 4. Dm lifted at the IBZ k on the orbit-aligned layout
       _Timer.start("ALLOC");
@@ -668,11 +673,6 @@ namespace methods {
       auto F_aux = dF_skPQ.local();
       F_aux() = ComplexType(0.0);
       auto Dm_ibz = dDm_skPQ.local();
-      // Dm(k_ibz) projected onto the pair law of the little group of k_ibz (the pair orbits assume it)
-      _Timer.start("PROJECT_LG");
-      auto projector_k = make_little_group_projector(ps, symm_list, k_ibz_crys, P_origin, NP_loc, Q_origin, NQ_loc);
-      for (long is = 0; is < ns; ++is) project_little_group(Dm_ibz(is, nda::ellipsis{}), projector_k);
-      _Timer.stop("PROJECT_LG");
 
       // 5. Z of the IBZ q on the orbit-aligned layout (the block of this rank), used by the exchange and the Hartree term
       _Timer.start("READ_Z");
@@ -680,15 +680,8 @@ namespace methods {
                            std::make_pair(std::array<long, 3>{0, P_origin, Q_origin},
                                           std::array<long, 3>{nqpts_ibz, NP_loc, NQ_loc}));
       _Timer.stop("READ_Z");
-      // Z(q_ibz) projected onto the pair law of the little group of q_ibz
-      _Timer.start("PROJECT_LG");
-      nda::array<double, 2> q_ibz_crys = qpts_to_crystal(*MF, MF->Qpts_ibz());
-      auto projector_q = make_little_group_projector(ps, symm_list, q_ibz_crys, P_origin, NP_loc, Q_origin, NQ_loc);
-      auto Z_ibz = dZ_qPQ.local();
-      project_little_group(Z_ibz(nda::range(nqpts_ibz), nda::ellipsis{}), projector_q);
-      _Timer.stop("PROJECT_LG");
-
-      // 6. Hartree: J_P = sum_Q Z(0)_{PQ} Dm_QQ, Dm_QQ = f/nk sum_{s,k} Dm(k)_{QQ} from Dm at the IBZ k (the diagonal
+      // 6. Hartree from the unprojected Dm and Z(0) (as thc_hf_Xqindep_wsymm; the pair law is only needed by the
+      //    pair orbits): J_P = sum_Q Z(0)_{PQ} Dm_QQ, Dm_QQ = f/nk sum_{s,k} Dm(k)_{QQ} from Dm at the IBZ k (the diagonal
       //    pair (Q, Q) of the local block maps onto the local block); each rank sums its Q columns, one all_reduce
       long diag_begin = std::max(P_origin, Q_origin);
       long diag_end = std::min(P_origin + NP_loc, Q_origin + NQ_loc);
@@ -721,7 +714,17 @@ namespace methods {
       }
 
       if (compute_exchange) {
-        // 7. Z of the representatives at every q from the IBZ Z, then q -> R
+        // 7. Dm(k_ibz) and Z(q_ibz) projected onto the pair law of their little group (the pair orbits assume it)
+        _Timer.start("PROJECT_LG");
+        auto projector_k = make_little_group_projector(ps, symm_list, k_ibz_crys, P_origin, NP_loc, Q_origin, NQ_loc);
+        for (long is = 0; is < ns; ++is) project_little_group(Dm_ibz(is, nda::ellipsis{}), projector_k);
+        nda::array<double, 2> q_ibz_crys = qpts_to_crystal(*MF, MF->Qpts_ibz());
+        auto projector_q = make_little_group_projector(ps, symm_list, q_ibz_crys, P_origin, NP_loc, Q_origin, NQ_loc);
+        auto Z_ibz = dZ_qPQ.local();
+        project_little_group(Z_ibz(nda::range(nqpts_ibz), nda::ellipsis{}), projector_q);
+        _Timer.stop("PROJECT_LG");
+
+        // 8. Z of the representatives at every q from the IBZ Z, then q -> R
         nda::array<ComplexType, 2> Z_rep(nqpts, nrep);
         _Timer.start("PERM_Z");
         permute_pivot_pairs(dZ_qPQ.local(), Z_rep, q_maps, orbits, Z_rows);
@@ -730,7 +733,7 @@ namespace methods {
         _fft_q->k_to_R_mesh_ordered(Z_rep, true);
         _Timer.stop("FT_R");
 
-        // 8. Dm of the representatives at every k (per spin), F_R = -1/nk^2 Dm_R Z_R, back to k (in place), F_aux of
+        // 9. Dm of the representatives at every k (per spin), F_R = -1/nk^2 Dm_R Z_R, back to k (in place), F_aux of
         //    every pair at the IBZ k
         const double factor = -1.0/(double(nkpts)*double(nkpts));
         nda::array<ComplexType, 2> Dm_rep(nkpts, nrep);
@@ -757,7 +760,7 @@ namespace methods {
         }
       }
 
-      // 9. Hartree: F_aux(k_ibz)_{PP} += J_P (after the exchange: unpack_pair_orbits assigns F_aux)
+      // 10. Hartree: F_aux(k_ibz)_{PP} += J_P (after the exchange: unpack_pair_orbits assigns F_aux)
       if (compute_hartree) {
         _Timer.start("COULOMB");
         for (long is = 0; is < ns; ++is)
@@ -768,7 +771,7 @@ namespace methods {
       }
       dZ_qPQ.reset();
 
-      // 10. F_ab(k_ibz) = sum_{PQ} conj(X(P,a;k)) F_PQ X(Q,b;k), one projection per k_ibz
+      // 11. F_ab(k_ibz) = sum_{PQ} conj(X(P,a;k)) F_PQ X(Q,b;k), one projection per k_ibz
       _Timer.start("AUX_TO_PRIM");
       thc_solver_comm::aux_to_primary(0, 0, ComplexType(1.0), dF_skPQ, sF_skij, thc, MF->ks_to_k(0));
       _Timer.stop("AUX_TO_PRIM");

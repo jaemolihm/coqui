@@ -251,7 +251,7 @@ struct local_pivot_maps_t {
 /**
  * local_pivot_maps_t of the rows i with not skip(i) (the other rows stay zero). Aborts if an image of a local pivot
  * leaves the local block: the (P, Q) layout is not cut at closed blocks (pivot_block_cuts). Called once per call by
- * scr_coulomb_t::eval_Pi_rpa_perm (k maps) and gw_t::eval_Sigma_all_perm (k and q maps).
+ * scr_coulomb_t::eval_Pi_rpa_perm (k maps) gw_t::eval_Sigma_all_perm (k and q maps) and hf_t::thc_hf_Xqindep_perm (k and q maps).
  */
 inline local_pivot_maps_t make_local_pivot_maps(nda::array<long, 2> const& perm,
                                                 nda::array<ComplexType, 2> const& phase,
@@ -328,7 +328,7 @@ inline nda::array<double, 2> qpts_to_crystal(mf::MF const& mf, nda::ArrayOfRank<
 
 /**
  * Logs the number of pair-orbit representatives per rank (min/mean/max and max/mean) over the ranks of `comm`.
- * Collective over `comm`. Called after make_pair_orbit_maps by eval_Pi_rpa_perm and eval_Sigma_all_perm, with the
+ * Collective over `comm`. Called after make_pair_orbit_maps by eval_Pi_rpa_perm, eval_Sigma_all_perm and thc_hf_Xqindep_perm, with the
  * t-pool communicator, to show how balanced the representative columns are.
  */
 inline void log_pair_orbit_counts(auto& comm, long nrep) {
@@ -345,8 +345,8 @@ inline void log_pair_orbit_counts(auto& comm, long nrep) {
 /**
  * pair_orbit_maps_t of the local (P, Q) block for the points x_crys (n_x, 3) (crystal coordinates), on the full
  * Gamma-centered mesh kp_grid. Aborts if an image of a local pivot leaves the block (the layout is not cut at closed
- * pivot blocks) or if R_g^T x is not a mesh point. Called once per call by scr_coulomb_t::eval_Pi_rpa_perm (x = IBZ q)
- * and gw_t::eval_Sigma_all_perm (x = IBZ k), so that only one pair per orbit goes through the k<->R FFTs.
+ * pivot blocks) or if R_g^T x is not a mesh point. Called once per call by scr_coulomb_t::eval_Pi_rpa_perm (x = IBZ q),
+ * gw_t::eval_Sigma_all_perm (x = IBZ k) and hf_t::thc_hf_Xqindep_perm (x = IBZ k), so that only one pair per orbit goes through the k<->R FFTs.
  */
 inline pair_orbit_maps_t make_pair_orbit_maps(pivot_symmetry_t const& ps, std::vector<utils::symm_op> const& symm_list,
                                               nda::array<double, 2> const& x_crys,
@@ -459,7 +459,7 @@ struct little_group_projector_t {
 /**
  * little_group_projector_t of the local block of the pivot pairs at the points x_crys (n_x, 3), from the pivot
  * permutations of all operations. Aborts if an image of a local pivot leaves the block (the layout is not cut at closed pivot
- * blocks). Called once per call by scr_coulomb_t::eval_Pi_rpa_perm (x = IBZ k) and gw_t::eval_Sigma_all_perm (x = IBZ k and x = IBZ q).
+ * blocks). Called once per call by scr_coulomb_t::eval_Pi_rpa_perm (x = IBZ k) gw_t::eval_Sigma_all_perm (x = IBZ k and x = IBZ q) and hf_t::thc_hf_Xqindep_perm (x = IBZ k and x = IBZ q).
  */
 inline little_group_projector_t make_little_group_projector(pivot_symmetry_t const& ps,
                                                             std::vector<utils::symm_op> const& symm_list,
@@ -533,7 +533,7 @@ inline little_group_projector_t make_little_group_projector(pivot_symmetry_t con
  *   1. acc = S_c / |H_x| sum_e w_e M(x)_e on every orbit of the pairs (w_e = theta_{h_e}(c_P) conj(theta_{h_e}(c_Q)))
  *   2. M(x)_e = conj(w_e) acc for every element e of the orbit
  * The result is invariant under every T_h and is M itself when M obeys the law. Called by scr_coulomb_t::eval_Pi_rpa_perm on
- * G(k_ibz) and by gw_t::eval_Sigma_all_perm on G(k_ibz) and W(q_ibz), before the pair orbits: unpack_pair_orbits takes the pair (P, Q)
+ * G(k_ibz), by gw_t::eval_Sigma_all_perm on G(k_ibz) and W(q_ibz) and by hf_t::thc_hf_Xqindep_perm on Dm(k_ibz) and Z(q_ibz), before the pair orbits: unpack_pair_orbits takes the pair (P, Q)
  * from the representative of its orbit at another point, which equals the pair computed at x only if the data obey this law; the
  * THC data of an IBZ point obey it only to the symmetry accuracy of the orbitals and of the fit, and the self-energy X^H Sigma_aux X
  * is a small residual of the cancellation among the elements of Sigma_aux, which amplifies the violation.
@@ -566,7 +566,7 @@ inline void project_little_group(nda::ArrayOfRank<3> auto&& M, little_group_proj
  *   1. v = phase_P(i, P0) conj(phase_Q(i, Q0)) in(in_row, perm_P(i, P0), perm_Q(i, Q0))
  *   2. out(out_row, column) = v, or conj(v) for a row with conj
  * Called by scr_coulomb_t::eval_Pi_rpa_perm (G of the IBZ k -> G(k) of every k, FFT mesh rows) and
- * gw_t::eval_Sigma_all_perm (G of the IBZ k -> all k; W of the IBZ q -> all q), in place of a lift of every pair.
+ * gw_t::eval_Sigma_all_perm (G of the IBZ k -> all k; W of the IBZ q -> all q) and hf_t::thc_hf_Xqindep_perm (Dm, Z), in place of a lift of every pair.
  */
 inline void permute_pivot_pairs(nda::ArrayOfRank<3> auto const& in, nda::ArrayOfRank<2> auto&& out,
                                 local_pivot_maps_t const& maps, pair_orbit_maps_t const& orbits,
@@ -590,7 +590,7 @@ inline void permute_pivot_pairs(nda::ArrayOfRank<3> auto const& in, nda::ArrayOf
  * Matrix of every pair of the local block at the points x from the matrix on the representative columns (E5):
  *   out(ix, P, Q) = theta_P(g, ix, P) theta_Q_conj(g, ix, Q) rep(src_slot(g, ix), column),  (g, column) of the pair.
  * rep holds the mesh rows (row = lexicographic mesh slot) of the representatives at all mesh points. Called by
- * scr_coulomb_t::eval_Pi_rpa_perm (Pi at the IBZ q) and gw_t::eval_Sigma_all_perm (Sigma_aux at the IBZ k).
+ * scr_coulomb_t::eval_Pi_rpa_perm (Pi at the IBZ q), gw_t::eval_Sigma_all_perm (Sigma_aux at the IBZ k) and hf_t::thc_hf_Xqindep_perm (F_aux at the IBZ k).
  */
 inline void unpack_pair_orbits(nda::ArrayOfRank<2> auto const& rep, nda::ArrayOfRank<3> auto&& out,
                                pair_orbit_maps_t const& m) {

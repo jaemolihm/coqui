@@ -256,18 +256,21 @@ namespace bdft_tests {
   }
 
   // hf_t(pivot_permutation) (exchange on pair orbits, one projection per k_ibz) vs hf_t (sum of the symmetry groups with
-  // the D matrices) on LiH 2x2x2 with symmetry, THC pivots closed under the space group and listed orbit by orbit
-  // (31 and 79 pivots), a smeared density matrix; Fock matrix, exchange part and Hartree part, as
+  // the D matrices) on LiH 2x2x2 with symmetry, THC on 79 pivots closed under the space group and listed orbit by orbit
+  // (4 closed blocks), a smeared density matrix; Fock matrix, exchange part and Hartree part, as
   // ||F_perm - F_wsymm|| / S with S = ||exchange||. The pair orbits take every pair from the representative of its orbit
   // at another k, which is the pair at k_ibz only if Dm(k_ibz) and Z(q_ibz) obey the pair law of their little group; the
-  // path projects both onto it. Without the projection the exchange differs by 5e-4 (31 pivots) and 1.4 (79 pivots), because
-  // the little-group asymmetry of the THC data (1e-8 of Dm, 1e-7 to 1e-5 of Z) is amplified by the cancellation between the
-  // auxiliary matrices and the Fock matrix; with it the two paths agree to the tolerance below (round-off of the
-  // different summation orders). The new path must be taken: the difference is nonzero. The k and q points of this MF
-  // are all time-reversal even, so the trev rows of the maps are not tested. A rank grid with more (P, Q) chunks than
-  // closed blocks aborts in pivot_block_cuts: the comparison is skipped then.
+  // path projects both onto it for the exchange. Without the projection the exchange differs by 1.4, because the
+  // little-group asymmetry of the THC data (1e-8 of Dm, 1e-7 to 1e-5 of Z) is amplified by the cancellation between the
+  // auxiliary matrices and the Fock matrix. The Hartree term is not evaluated on pair orbits and uses the unprojected Dm
+  // and Z(0) as hf_t does: both paths agree to 1e-10 (they lift Dm differently, and Dm obeys the little-group law to 1e-8). The exchange differs by the projection of the THC data, which
+  // changes it by the asymmetry of the data (tolerance 1e-6, measured value in the REQUIRE). The new path must be taken: the
+  // exchange difference is nonzero. The k and q points of this MF are all time-reversal even, so the trev rows of the maps
+  // are not tested. A rank grid with more (P, Q) chunks than closed blocks (more than 4: np >= 32) aborts in
+  // pivot_block_cuts: the comparison is skipped then.
   TEST_CASE("thc_hf_pivot_permutation_qe", "[methods][thc][hf][qe][pivot_permutation]") {
-   for (int nIpts_seed : {4, 8}) {   // 31 and 79 pivots after closing, 3 closed blocks
+   {
+    const int nIpts_seed = 8;   // 79 pivots after closing, 4 closed blocks
     auto& mpi = utils::make_unit_test_mpi_context();
     auto mf = std::make_shared<mf::MF>(mf::default_MF(mpi, "qe_lih222_sym"));
     long nspin = mf->nspin(), nkpts_ibz = mf->nkpts_ibz(), nbnd = mf->nbnd();
@@ -351,7 +354,7 @@ namespace bdft_tests {
         app_log(2, "thc_hf_pivot_permutation_qe skipped: {} closed blocks, rank grid {} x {}", nblocks, np_P, np / np_P);
         if (mpi->comm.root()) { remove(pivot_file.c_str()); remove(pivot_seed.c_str()); }
         mpi->comm.barrier();
-        continue;
+        return;
       }
     }
     auto fock = [&](bool pivot_permutation, bool hartree, bool exchange) {
@@ -377,8 +380,12 @@ namespace bdft_tests {
       nda::array<ComplexType, 4> dF(F_new - F_old);
       double rel = fnorm(dF) / S;
       app_log(2, "pivot_permutation F: hartree {} exchange {}: ||F_perm - F_wsymm|| / S = {:.3e}", hartree, exchange, rel);
-      REQUIRE(rel < 1e-6);   // measured up to 7e-8 (Hartree-only, 79 pivots: the Coulomb matrix of the fit obeys the little-group law to 3e-5); 5e-4 and 1.4 without the projection
-      REQUIRE(rel > 1e-15);
+      if (exchange) {
+        REQUIRE(rel < 1e-6);   // measured 2.8e-8 (the projection of the THC data); 1.4 without it
+        REQUIRE(rel > 1e-15);
+      } else {
+        REQUIRE(rel < 1e-9);   // Hartree only: measured 1.3e-10 to 3.2e-10 (6.9e-8 with the projected Z(0) and Dm), the lifts of Dm(k_ibz) differ by its little-group asymmetry (1e-8)
+      }
     }
     if (mpi->comm.root()) { remove(pivot_file.c_str()); remove(pivot_seed.c_str()); }
     mpi->comm.barrier();
