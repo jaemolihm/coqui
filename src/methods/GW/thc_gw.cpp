@@ -91,7 +91,7 @@ namespace methods {
                      "EVALUATE_SIGMA_K", "SIGMA_ALLOC_K", "SIGMA_HADPROD_K",
                      "EVALUATE_SIGMA_R", "SIGMA_ALLOC_R", "SIGMA_TRANSPOSE_R", "SIGMA_FT_R", "SIGMA_HADPROD_R",
                      "IMAG_FT_TtoW", "IMAG_FT_WtoT", "FT_REDISTRIBUTE",
-                     "SIGMA_PERM_W", "SIGMA_PERM_G", "SIGMA_UNPACK_ORBITS", "SIGMA_A2P_K", "SIGMA_TREDUCE_K", "SIGMA_FINAL_REDUCE",
+                     "SIGMA_PROJECT_W", "SIGMA_PROJECT_G", "SIGMA_PERM_W", "SIGMA_PERM_G", "SIGMA_UNPACK_ORBITS", "SIGMA_A2P_K", "SIGMA_TREDUCE_K", "SIGMA_FINAL_REDUCE",
                      "SIGMA_DIV"} ) {
         _Timer.add(v);
       }

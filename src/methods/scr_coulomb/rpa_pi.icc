@@ -233,7 +233,8 @@ namespace solvers {
    * pivot_permutation: the k <-> R FFTs and the Hadamard product of eval_Pi_rpa_Rspace run on one representative
    * pair (P0, Q0) per orbit {(pi_g P, pi_g Q)} of the local (P, Q) block (pair_orbit_maps_t), at all k and q of the
    * mesh, and Pi(q_ibz) of every pair is unpacked from the representatives (unpack_pair_orbits).
-   *   1. G(k)_c of the representatives from G lifted at the IBZ k only (permute_pivot_pairs)
+   *   1. G(k)_c of the representatives from G lifted at the IBZ k only and projected onto the pair law of the little group
+   *      of k_ibz (project_little_group), by permute_pivot_pairs
    *   2. G_R = sum_k e^{-ikR} G(k) for tau and beta-tau (FFT), Pi_R = sp/nk^2 sum_s Gp_R conj(Gn_R)
    *   3. Pi(q)_c = sum_R e^{iqR} Pi_R at every q (in-place FFT), Pi(q_ibz)_{PQ} for every pair by unpack_pair_orbits
    * If G_R_reps is not null, the G_R of step 2 of every local tau (before the Hadamard product) is copied into it, for
@@ -329,6 +330,7 @@ namespace solvers {
 
     // 3. pair orbits of the local block (Pi at the IBZ q), and the maps of G at the IBZ k to every k
     auto symm_list = MF->symm_list();
+    nda::array<double, 2> k_ibz_crys(MF->kpts_crystal_ibz());
     nda::array<double, 2> q_ibz_crys = qpts_to_crystal(*MF, MF->Qpts_ibz());
     auto orbits = make_pair_orbit_maps(ps, symm_list, q_ibz_crys, MF->kp_grid(), P_origin, NP_loc, Q_origin, NQ_loc);
     long nrep = orbits.reps.size();
@@ -356,13 +358,18 @@ namespace solvers {
     _Timer.stop("PI_ALLOC_R");
 
     auto Pi_tqPQ_loc  = dPi_tqPQ.local();
-    // G(k) of the representatives of one tau: IBZ lift, then permuted to every k and FFT to R
+    // G(k) of the representatives of one tau: IBZ lift, projected onto the pair law of the little group of k_ibz (the
+    // pair orbits assume it), then permuted to every k and FFT to R
     auto setup_G_R = [&](auto const& G_skij, auto&& G_rep) {
       _Timer.start("PI_PRIM_TO_AUX");
       thc_solver_comm::primary_to_aux(0, 0, G_skij, dbuf_skPQ, thc, MF->kp_to_ibz(), MF->kp_trev());
       _Timer.stop("PI_PRIM_TO_AUX");
-      _Timer.start("PI_UNPACK");
+      _Timer.start("PI_PROJECT");
       auto buf_loc = dbuf_skPQ.local();
+      for (size_t is = 0; is < ns; ++is)
+        project_little_group(buf_loc(is, nda::ellipsis{}), ps, symm_list, k_ibz_crys, P_origin, Q_origin);
+      _Timer.stop("PI_PROJECT");
+      _Timer.start("PI_UNPACK");
       for (size_t is = 0; is < ns; ++is)
         permute_pivot_pairs(buf_loc(is, nda::ellipsis{}), G_rep(is, all, all), k_maps, orbits, perm_rows);
       _Timer.stop("PI_UNPACK");

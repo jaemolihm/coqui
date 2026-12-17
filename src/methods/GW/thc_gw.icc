@@ -393,8 +393,9 @@ namespace methods {
      * (beta-t) as eval_Sigma_all_kspace does). The convolution runs in R space on one representative pair (P0, Q0)
      * per orbit {(pi_g P, pi_g Q)} of the local (P, Q) block (pair_orbit_maps_t), at all k and q of the mesh, and
      * Sigma_aux(k_ibz) of every pair is unpacked from the representatives:
-     *   1. G(k)_c, W(q)_c of the representatives from G lifted at the IBZ k and from the IBZ W (permute_pivot_pairs;
-     *      pivot_symmetry_t): W(q) = conj(W(-q)) and G(k) = conj(G(pair)) for a trev q / k-point
+     *   1. G(k)_c, W(q)_c of the representatives from G lifted at the IBZ k and from the IBZ W, both projected onto the
+     *      pair law of the little group of their IBZ point (project_little_group), by permute_pivot_pairs (pivot_symmetry_t);
+     *      W(q) = conj(W(-q)) and G(k) = conj(G(pair)) for a trev q / k-point
      *   2. Sigma_R = -1/nk^2 G_R W_R with X_R = sum_k e^{-ikR} X(k) (unnormalized FFTs)
      *   3. Sigma(k)_c = sum_R e^{ikR} Sigma_R at every k (in-place FFT), Sigma_aux(k_ibz)_{PQ} by unpack_pair_orbits
      * Called by eval_Sigma_all for alg = "perm", i.e. gw_t(pivot_permutation=true) on an IBZ run with closed THC
@@ -475,6 +476,7 @@ namespace methods {
       }
       auto symm_list = MF->symm_list();
       nda::array<double, 2> k_ibz_crys(MF->kpts_crystal_ibz());
+      nda::array<double, 2> q_ibz_crys = qpts_to_crystal(*MF, MF->Qpts_ibz());
       auto orbits = make_pair_orbit_maps(ps, symm_list, k_ibz_crys, MF->kp_grid(), P_origin, NP_loc, Q_origin, NQ_loc);
       long nrep = orbits.reps.size();
       // G in R space on the representatives from Pi: used as is, if its layout is that of this block
@@ -505,6 +507,8 @@ namespace methods {
       }
       // representatives of W at the mesh rows
       nda::array<ComplexType, 2> W_rep(nqpts, nrep);
+      // W of the IBZ q of one tau, projected onto the pair law of the little group of q_ibz (the pair orbits assume it)
+      nda::array<ComplexType, 3> W_ibz(nqpts_ibz, NP_loc, NQ_loc);
       // Sigma_PQ of the local block for the IBZ k-points
       nda::array<ComplexType, 4> Sigma_aux_skPQ(ns, nkpts_ibz, NP_loc, NQ_loc);
       nda::array<ComplexType,4> Sigma_skij_partial(ns, nkpts_ibz, nbnd, nbnd);
@@ -521,8 +525,12 @@ namespace methods {
       sSigma_tskij.win().fence();
       for (size_t it=0; it<nt_loc; it++) {
         // 3. W of the representatives at every q from the IBZ W of this tau (rank-local), then q -> R
+        _Timer.start("SIGMA_PROJECT_W");
+        W_ibz = W_loc(it, nda::ellipsis{});
+        project_little_group(W_ibz, ps, symm_list, q_ibz_crys, P_origin, Q_origin);
+        _Timer.stop("SIGMA_PROJECT_W");
         _Timer.start("SIGMA_PERM_W");
-        permute_pivot_pairs(W_loc(it, nda::ellipsis{}), W_rep, q_maps, orbits, W_rows);
+        permute_pivot_pairs(W_ibz, W_rep, q_maps, orbits, W_rows);
         _Timer.stop("SIGMA_PERM_W");
         _Timer.start("SIGMA_FT_R");
         _fft_q->k_to_R_mesh_ordered(W_rep, true);
@@ -541,12 +549,14 @@ namespace methods {
                 0, 0, (minus_t)?G_tskij(G_tskij.shape(0)-it-t_origin-1,nda::ellipsis{}) : G_tskij(it+t_origin,nda::ellipsis{}),
                 *dGibz_skPQ, thc, MF->kp_to_ibz(), MF->kp_trev());
             _Timer.stop("SIGMA_PRIM_TO_AUX");
+            _Timer.start("SIGMA_PROJECT_G");
+            auto Gibz_loc = dGibz_skPQ->local();
+            for (long is = 0; is < long(ns); ++is)
+              project_little_group(Gibz_loc(is, nda::ellipsis{}), ps, symm_list, k_ibz_crys, P_origin, Q_origin);
+            _Timer.stop("SIGMA_PROJECT_G");
             _Timer.start("SIGMA_PERM_G");
-            {
-              auto Gibz_loc = dGibz_skPQ->local();
-              for (long is = 0; is < long(ns); ++is)
-                permute_pivot_pairs(Gibz_loc(is, nda::ellipsis{}), G_rep(is, all, all), k_maps, orbits, G_rows);
-            }
+            for (long is = 0; is < long(ns); ++is)
+              permute_pivot_pairs(Gibz_loc(is, nda::ellipsis{}), G_rep(is, all, all), k_maps, orbits, G_rows);
             _Timer.stop("SIGMA_PERM_G");
           }
 

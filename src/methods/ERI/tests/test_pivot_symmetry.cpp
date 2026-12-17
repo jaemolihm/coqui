@@ -86,6 +86,73 @@ TEST_CASE("pair_orbit_maps_c4", "[pivot_symmetry]") {
     }
 }
 
+// project_little_group on the 16 pivots of a 4x4x1 mesh under the C4 group at the points x = (1/2, 1/2, 0) (little group: all four
+// operations, two of them with an umklapp, R^T x = x + G0) and x = (1/4, 0, 0) (little group: the identity only). For a
+// random matrix M: (1) the projection is invariant under every T_g M = theta_P conj(theta_Q) M[pi_g P, pi_g Q] of the little
+// group (the unwrapped y = R_g^T x), (2) projecting twice changes nothing, (3) the identity matrix is unchanged, (4) at the
+// point with the trivial little group M is unchanged. Compared in the L2 norm, relative to the norm of the projected matrix.
+TEST_CASE("project_little_group_c4", "[pivot_symmetry]") {
+  const long n = 4, Np = n * n, nsym = 4;
+  auto symm_list = c4_symm_list();
+  pivot_symmetry_t ps;
+  ps.mesh = nda::array<long, 1>{n, n, 1};
+  ps.pivots = nda::array<long, 1>(Np);
+  for (long P = 0; P < Np; ++P) ps.pivots(P) = P;
+  ps.op_perm = nda::array<long, 2>(nsym, Np);
+  for (long g = 0; g < nsym; ++g)
+    for (long P = 0; P < Np; ++P) {
+      long a = P / n, b = P % n, ia = 0, ib = 0;
+      for (int c = 0; c < 3; ++c) {
+        double y = symm_list[g].Rinv(c, 0) * a + symm_list[g].Rinv(c, 1) * b;   // Rinv r_P, as pivot_images
+        long yi = ((std::llround(y) % n) + n) % n;
+        if (c == 0) ia = yi; else if (c == 1) ib = yi;
+      }
+      ps.op_perm(g, P) = ia * n + ib;
+    }
+  nda::array<double, 2> x_crys = {{0.5, 0.5, 0.0}, {0.25, 0.0, 0.0}};
+  nda::array<ComplexType, 3> M0(2, Np, Np), M(2, Np, Np);
+  for (long ix = 0; ix < 2; ++ix)
+    for (long P = 0; P < Np; ++P)
+      for (long Q = 0; Q < Np; ++Q)
+        M0(ix, P, Q) = ComplexType{std::sin(0.37 * P + 1.1 * Q + ix), std::cos(0.91 * P * Q + 0.3 * ix)};
+  auto norm = [](auto const& A) { double s2 = 0; for (long i = 0; i < A.size(); ++i) s2 += std::norm(A.data()[i]); return std::sqrt(s2); };
+  M = M0;
+  project_little_group(M, ps, symm_list, x_crys, 0, 0);
+  double S = norm(M);
+  REQUIRE(S > 1e-3);
+  // (1) invariance under g = 1 (C4) and g = 2 (C2) at x = (1/2, 1/2, 0): T_g M = M with theta from y = R_g^T x
+  const double pi = 3.14159265358979323846;
+  for (long g : {1, 2, 3}) {
+    nda::array<double, 1> y{0.0, 0.0, 0.0};
+    for (int a = 0; a < 3; ++a)
+      y(a) = symm_list[g].R(0, a) * 0.5 + symm_list[g].R(1, a) * 0.5 + symm_list[g].R(2, a) * 0.0;
+    double err = 0;
+    for (long P = 0; P < Np; ++P)
+      for (long Q = 0; Q < Np; ++Q) {
+        auto th = [&](long R) {
+          long a = R / n, b = R % n, gR = ps.op_perm(g, R), ga = gR / n, gb = gR % n;
+          return std::exp(ComplexType{0.0, 2 * pi * (0.5 * a + 0.5 * b - y(0) * ga - y(1) * gb) / n});
+        };
+        err += std::norm(M(0, P, Q) - th(P) * std::conj(th(Q)) * M(0, ps.op_perm(g, P), ps.op_perm(g, Q)));
+      }
+    REQUIRE(std::sqrt(err) / S < 1e-14);
+  }
+  // (2) idempotent
+  nda::array<ComplexType, 3> M2(M);
+  project_little_group(M2, ps, symm_list, x_crys, 0, 0);
+  REQUIRE(norm(nda::array<ComplexType, 3>(M2 - M)) / S < 1e-14);
+  // (3) identity unchanged at the point with the little group of order 4
+  nda::array<ComplexType, 3> I(2, Np, Np);
+  I() = ComplexType(0.0);
+  for (long ix = 0; ix < 2; ++ix) for (long P = 0; P < Np; ++P) I(ix, P, P) = 1.0;
+  nda::array<ComplexType, 3> I2(I);
+  project_little_group(I2, ps, symm_list, x_crys, 0, 0);
+  REQUIRE(norm(nda::array<ComplexType, 3>(I2 - I)) / norm(I) < 1e-14);
+  // (4) trivial little group: unchanged
+  nda::array<ComplexType, 2> M_1(M(1, nda::ellipsis{})), M0_1(M0(1, nda::ellipsis{}));
+  REQUIRE(norm(nda::array<ComplexType, 2>(M_1 - M0_1)) / norm(M0_1) < 1e-14);
+}
+
 // detail::fill_pivot_maps on the 16 pivots of a 4x4x1 mesh under the C4 group against the physical law, for a point whose
 // stored coordinate is the image of its IBZ point only up to a reciprocal lattice vector: x_ibz = (1/4, 1/2, 0), op = C4,
 // y = Rinv^T x_ibz = (-1/2, 1/4, 0), stored k = y + G0 = (1/2, 1/4, 0) (G0 = (1,0,0)), and the same point stored as k = y.

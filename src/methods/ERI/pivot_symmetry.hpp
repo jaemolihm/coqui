@@ -409,6 +409,66 @@ inline pair_orbit_maps_t make_pair_orbit_maps(pivot_symmetry_t const& ps, std::v
 }
 
 /**
+ * Projection of M(x)_{PQ} (local block [P_origin, P_origin + NP) x [Q_origin, Q_origin + NQ)) at the points x_crys (n_x, 3)
+ * (crystal coordinates) onto the matrices that obey the pair law under the little group of x, in place:
+ *
+ *   M(x)_{PQ} <- 1/|H_x| sum_{h in H_x} theta_{h,x}(P) conj(theta_{h,x}(Q)) M(x)_{pi_h P, pi_h Q},
+ *   H_x = {h : R_h^T x = x + G0, G0 a reciprocal lattice vector},  theta_{h,x}(P) = exp(i x.r_P) / exp(i y.r_{pi_h P}),  y = R_h^T x
+ *
+ * (the unwrapped y, as in pair_orbit_maps_t). The unwrapped phases make h -> T_h a group action, so the result is
+ * invariant under every T_h and is M itself when M obeys the law. Called by scr_coulomb_t::eval_Pi_rpa_perm on G(k_ibz) and
+ * by gw_t::eval_Sigma_all_perm on G(k_ibz) and W(q_ibz), before the pair orbits: unpack_pair_orbits takes the pair (P, Q) from the representative of its orbit at
+ * another point, which equals the pair computed at x only if the data obey this law; the THC data of an IBZ point obey
+ * it only to the symmetry accuracy of the orbitals and of the fit, and the Fock matrix is a small residual of auxiliary
+ * matrices that are 1e4-1e5 times larger, which amplifies the violation (LiH 79 pivots: Sigma differs from the IBZ path by 0.76 without the projection).
+ * Aborts if an image of a local pivot leaves the block (the layout is not cut at closed pivot blocks).
+ */
+inline void project_little_group(nda::ArrayOfRank<3> auto&& M, pivot_symmetry_t const& ps,
+                                 std::vector<utils::symm_op> const& symm_list, nda::array<double, 2> const& x_crys,
+                                 long P_origin, long Q_origin) {
+  long nx = M.extent(0), NP = M.extent(1), NQ = M.extent(2), Np = ps.op_perm.extent(1);
+  utils::check(nx == x_crys.extent(0), "project_little_group: {} matrices for {} points", nx, x_crys.extent(0));
+  nda::array<ComplexType, 1> ph_x(Np), ph_y(Np), theta_P(NP), theta_Q_conj(NQ);
+  nda::array<ComplexType, 2> acc(NP, NQ);
+  nda::array<double, 1> y(3);
+  long nout = 0;
+  for (long ix = 0; ix < nx; ++ix) {
+    utils::rspace_phase_factor(x_crys(ix, nda::range::all), ps.mesh, ps.pivots, ph_x);
+    acc() = ComplexType(0.0);
+    long nh = 0;
+    for (long g = 0; g < long(symm_list.size()); ++g) {
+      // 1. g belongs to the little group of x if y = R_g^T x differs from x by a reciprocal lattice vector
+      bool in_little_group = true;
+      for (int a = 0; a < 3; ++a) {
+        y(a) = symm_list[g].R(0, a) * x_crys(ix, 0) + symm_list[g].R(1, a) * x_crys(ix, 1) + symm_list[g].R(2, a) * x_crys(ix, 2);
+        double d = y(a) - x_crys(ix, a);
+        if (std::abs(d - std::round(d)) > 1e-6) in_little_group = false;
+      }
+      if (not in_little_group) continue;
+      // 2. acc_{PQ} += theta(P) conj(theta(Q)) M_{pi_g P, pi_g Q}
+      utils::rspace_phase_factor(y, ps.mesh, ps.pivots, ph_y);
+      for (long iP = 0; iP < NP; ++iP) theta_P(iP) = ph_x(P_origin + iP) / ph_y(ps.op_perm(g, P_origin + iP));
+      for (long iQ = 0; iQ < NQ; ++iQ) theta_Q_conj(iQ) = std::conj(ph_x(Q_origin + iQ) / ph_y(ps.op_perm(g, Q_origin + iQ)));
+      for (long iP = 0; iP < NP; ++iP) {
+        long gP = ps.op_perm(g, P_origin + iP) - P_origin;
+        if (gP < 0 or gP >= NP) { nout += NQ; continue; }
+        for (long iQ = 0; iQ < NQ; ++iQ) {
+          long gQ = ps.op_perm(g, Q_origin + iQ) - Q_origin;
+          if (gQ < 0 or gQ >= NQ) { ++nout; continue; }
+          acc(iP, iQ) += theta_P(iP) * theta_Q_conj(iQ) * M(ix, gP, gQ);
+        }
+      }
+      ++nh;
+    }
+    utils::check(nout == 0, "pivot_permutation: {} pivot images leave the local (P, Q) block [{}, {}) x [{}, {}): the "
+                 "layout is not cut at closed pivot blocks.", nout, P_origin, P_origin + NP, Q_origin, Q_origin + NQ);
+    // 3. M(x) = acc / |H_x| (the identity belongs to H_x, so nh >= 1)
+    for (long iP = 0; iP < NP; ++iP)
+      for (long iQ = 0; iQ < NQ; ++iQ) M(ix, iP, iQ) = acc(iP, iQ) / double(nh);
+  }
+}
+
+/**
  * Matrix on the representative columns of the local block at the rows of `rows`, from a matrix on the IBZ points, by
  * the forward law (F1/F2) at the representatives c = (P0, Q0) of m.reps (a time-reversal image conjugates):
  *   1. v = phase_P(i, P0) conj(phase_Q(i, Q0)) in(in_row, perm_P(i, P0), perm_Q(i, Q0))
