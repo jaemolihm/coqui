@@ -171,6 +171,23 @@ inline double little_group_antiunitary_square_defect(little_group_rep_t const& r
  */
 enum lg_kind : int { lg_complex = 0, lg_real = 1, lg_pair_first = 2, lg_pair_conj = 3 };
 
+/**
+ * Block structure of the basis U = (F_{i,b,j}) used by the dense irrep transforms (to_irrep_blocks_first_row, from_irrep_blocks): the
+ * connected components of the pivots under "two pivots in one column of U". U is block diagonal over the components ("blocks": an
+ * H_x-orbit, or an orbit pair {o, A_0 o} of a real irrep), the dense s x s block F_g of block g holding its s columns. Built by
+ * build_irrep_transform_plan from the sparse columns.
+ */
+struct irrep_transform_plan_t {
+  std::vector<long> rows_ptr, rows;         // n_blocks + 1: pivots of each block, increasing
+  std::vector<long> cols_ptr, cols;         // n_blocks + 1: columns (global index col0[i] + b m_i + j) of each block, increasing
+  std::vector<long> col_irrep, col_row, col_j;   // irrep i, row b and copy j of every column
+  std::vector<long> F_offset;               // n_blocks + 1: offset of F_g in F (row-major s x s: F(p, t) = F[F_offset[g] + p s + t], p the position in rows of the block)
+  std::vector<ComplexType> F;
+  long max_block = 0;                       // largest s
+  long max_first_row_cols = 0;              // largest number of row-0 columns of a block
+  long n_blocks() const { return rows_ptr.empty() ? 0 : long(rows_ptr.size()) - 1; }
+};
+
 struct little_group_basis_t {
   long Np = 0;
   long n_H = 0;                                 // |H_x|
@@ -184,6 +201,7 @@ struct little_group_basis_t {
   std::vector<long> col_ptr;                    // Np + 1
   std::vector<long> row;                        // pivot of each stored entry
   std::vector<ComplexType> val;                 // value of each stored entry
+  irrep_transform_plan_t plan;                  // block structure of the columns (build_irrep_transform_plan; empty when trivial())
 
   bool trivial() const { return n_H == 1 and n_anti == 0; }
   long n_irrep() const { return long(irrep_dim.size()); }
@@ -202,6 +220,63 @@ struct little_group_basis_t {
   }
   long max_mult() const { return irrep_mult.empty() ? 0 : *std::max_element(irrep_mult.begin(), irrep_mult.end()); }
 };
+
+/**
+ * Fills B.plan from the sparse columns of B: 1. components of the pivots by union-find over the rows of every column; 2. per block the
+ * pivots, the columns and the dense F_g (a block must hold as many columns as pivots, U being unitary). Called by make_little_group_basis
+ * and broadcast_little_group_basis, so that every basis carries its plan.
+ */
+inline void build_irrep_transform_plan(little_group_basis_t& B) {
+  auto& pl = B.plan;
+  pl = irrep_transform_plan_t{};
+  if (B.trivial()) return;
+  long Np = B.Np, ni = B.n_irrep();
+  // 1. components
+  std::vector<long> parent(Np);
+  std::iota(parent.begin(), parent.end(), 0L);
+  auto find = [&](long a) { while (parent[a] != a) { parent[a] = parent[parent[a]]; a = parent[a]; } return a; };
+  pl.col_irrep.resize(Np); pl.col_row.resize(Np); pl.col_j.resize(Np);
+  for (long i = 0; i < ni; ++i)
+    for (long b = 0; b < B.irrep_dim[i]; ++b)
+      for (long j = 0; j < B.irrep_mult[i]; ++j) {
+        long c = B.col0[i] + b * B.irrep_mult[i] + j;
+        pl.col_irrep[c] = i; pl.col_row[c] = b; pl.col_j[c] = j;
+      }
+  for (long c = 0; c < Np; ++c)
+    for (long e = B.col_ptr[c] + 1; e < B.col_ptr[c + 1]; ++e) {
+      long a = find(B.row[B.col_ptr[c]]), d = find(B.row[e]);
+      if (a != d) parent[std::max(a, d)] = std::min(a, d);
+    }
+  // 2. blocks in order of their smallest pivot: pivots, columns, dense F_g
+  std::vector<long> block_of_root(Np, -1), block_of_col(Np), pos(Np);
+  long nb = 0;
+  std::vector<long> size_rows, size_cols;
+  for (long P = 0; P < Np; ++P) {
+    long r = find(P);
+    if (block_of_root[r] < 0) { block_of_root[r] = nb++; size_rows.push_back(0); size_cols.push_back(0); }
+    pos[P] = size_rows[block_of_root[r]]++;
+  }
+  for (long c = 0; c < Np; ++c) { block_of_col[c] = block_of_root[find(B.row[B.col_ptr[c]])]; ++size_cols[block_of_col[c]]; }
+  pl.rows_ptr.assign(nb + 1, 0); pl.cols_ptr.assign(nb + 1, 0); pl.F_offset.assign(nb + 1, 0);
+  for (long g = 0; g < nb; ++g) {
+    utils::check(size_rows[g] == size_cols[g], "build_irrep_transform_plan: block {} has {} pivots and {} columns.", g, size_rows[g], size_cols[g]);
+    pl.rows_ptr[g + 1] = pl.rows_ptr[g] + size_rows[g];
+    pl.cols_ptr[g + 1] = pl.cols_ptr[g] + size_cols[g];
+    pl.F_offset[g + 1] = pl.F_offset[g] + size_rows[g] * size_rows[g];
+    pl.max_block = std::max(pl.max_block, size_rows[g]);
+  }
+  pl.rows.resize(Np); pl.cols.resize(Np); pl.F.assign(pl.F_offset[nb], ComplexType(0));
+  std::vector<long> nr(nb, 0), nc(nb, 0);
+  for (long P = 0; P < Np; ++P) { long g = block_of_root[find(P)]; pl.rows[pl.rows_ptr[g] + nr[g]++] = P; }
+  std::vector<long> first_row_cols(nb, 0);
+  for (long c = 0; c < Np; ++c) {
+    long g = block_of_col[c], t = nc[g]++;
+    pl.cols[pl.cols_ptr[g] + t] = c;
+    if (pl.col_row[c] == 0) ++first_row_cols[g];
+    for (long e = B.col_ptr[c]; e < B.col_ptr[c + 1]; ++e) pl.F[pl.F_offset[g] + pos[B.row[e]] * size_rows[g] + t] = B.val[e];
+  }
+  for (long g = 0; g < nb; ++g) pl.max_first_row_cols = std::max(pl.max_first_row_cols, first_row_cols[g]);
+}
 
 namespace detail {
 
@@ -730,7 +805,7 @@ inline little_group_basis_t make_little_group_basis(pivot_symmetry_t const& ps, 
   std::string why;
   for (long seed = 0; seed < 8; ++seed) {
     why = detail::little_group_basis_attempt(rep, orbits, Np, seed, B);
-    if (why.empty()) return B;
+    if (why.empty()) { build_irrep_transform_plan(B); return B; }
   }
   utils::check(false, "make_little_group_basis: x = ({:.4f}, {:.4f}, {:.4f}), |H| = {}: no symmetry-adapted basis in 8 attempts: {}",
                x_crys(0), x_crys(1), x_crys(2), nH, why);
@@ -758,13 +833,14 @@ inline void broadcast_little_group_basis(auto& comm, little_group_basis_t& B) {
   comm.broadcast_n(B.col_ptr.data(), B.Np + 1, 0);
   comm.broadcast_n(B.row.data(), nnz, 0);
   comm.broadcast_n(B.val.data(), nnz, 0);
+  build_irrep_transform_plan(B);
 }
 
 /**
  * B_{i,r} = F_{i,r}^H M F_{i,r} of one irrep row r (m_i x m_i, into the C-ordered view Bi) from the whole Np x Np
  * matrix M. For a matrix invariant under H_x every row gives the same block B_i. T is scratch of at least Np m_i
- * elements. Steps: 1. T = M F on the rows F touches; 2. Bi = F^H T. Called by solve_W_irrep_blocks with r = 0 for the
- * polarizability of every matrix, and by to_irrep_block_average.
+ * elements. Steps: 1. T = M F on the rows F touches; 2. Bi = F^H T. Called by to_irrep_block_average (the Z blocks, once per run) and
+ * as the scalar reference of to_irrep_blocks_first_row.
  */
 inline void to_irrep_block(long i, nda::ArrayOfRank<2> auto const& M, little_group_basis_t const& b,
                            nda::ArrayOfRank<2> auto&& Bi, std::vector<ComplexType>& T, long r = 0) {
@@ -842,7 +918,7 @@ inline void to_irrep_block_magnetic(long i, nda::ArrayOfRank<2> auto const& M, l
 /**
  * M += sum_b F_{i,b} B_i F_{i,b}^H of one irrep (the caller zeroes M once, then adds every irrep). Y is scratch of at
  * least Np m_i elements. Steps per row b: 1. Y = F_b B_i on the rows F_b touches; 2. M(p, r) += Y(p, j) conj(F_b(r, j)).
- * Called by solve_W_irrep_blocks for W of every matrix.
+ * The scalar reference of from_irrep_blocks (tests).
  */
 inline void from_irrep_block_add(long i, nda::ArrayOfRank<2> auto const& Bi, little_group_basis_t const& b,
                                  nda::ArrayOfRank<2> auto&& M, std::vector<ComplexType>& Y) {
@@ -870,6 +946,100 @@ inline void from_irrep_block_add(long i, nda::ArrayOfRank<2> auto const& Bi, lit
         ComplexType y = Y[p * m + j];
         for (long f = b.col_ptr[cb + j]; f < b.col_ptr[cb + j + 1]; ++f) M(p, b.row[f]) += y * std::conj(b.val[f]);
       }
+  }
+}
+
+namespace detail {
+
+/// Pointer to row p of a rank-2 array that is contiguous along its second index.
+inline auto const* lg_row_ptr(nda::ArrayOfRank<2> auto const& M, long p) { return &M(p, 0); }
+inline auto* lg_row_ptr(nda::ArrayOfRank<2> auto& M, long p) { return &M(p, 0); }
+
+} // namespace detail
+
+/**
+ * B_i = F_{i,0}^H M F_{i,0} of every irrep (row 0) from the whole Np x Np matrix M, into the flat store `blocks` (C-ordered m_i x m_i
+ * block of irrep i at b.z_block_offset[i]); the same blocks as to_irrep_block(i, M, b, ., ., 0), in one pass over M. Per block g of the
+ * plan (rows R_g, row-0 columns c, n_0 of them): 1. Mg = the s rows R_g of M (contiguous copies); 2. T = F_0^H Mg, T_c(q) = sum_{p in R_g}
+ * conj(F_c(p)) M(p, q) (one GEMM, n_0 x s by s x Np); 3. B_i(j(c), j') = sum_{f in col j' of irrep i} T_c(row_f) F_{i,0,j'}(row_f) over the
+ * copies j' of the irrep of c. T is scratch of at least (max_first_row_cols + max_block) Np elements. M must be contiguous along its
+ * second index. Called by solve_W_irrep_blocks.
+ */
+inline void to_irrep_blocks_first_row(nda::ArrayOfRank<2> auto const& M, little_group_basis_t const& b, ComplexType* blocks,
+                                      std::vector<ComplexType>& T) {
+  auto const& pl = b.plan;
+  long Np = b.Np;
+  utils::check(M.extent(0) == Np and M.extent(1) == Np and M.indexmap().strides()[1] == 1,
+               "to_irrep_blocks_first_row: matrix of shape ({}, {}) with column stride {} for Np = {}", M.extent(0), M.extent(1),
+               M.indexmap().strides()[1], Np);
+  T.resize((pl.max_first_row_cols + pl.max_block) * Np);
+  std::vector<ComplexType> F0h(pl.max_first_row_cols * pl.max_block);
+  std::vector<long> first_row_cols;
+  using view_t = nda::array_view<ComplexType, 2>;
+  for (long g = 0; g < pl.n_blocks(); ++g) {
+    long s = pl.rows_ptr[g + 1] - pl.rows_ptr[g];
+    // 1. Mg = rows R_g of M
+    ComplexType* Mg = T.data() + pl.max_first_row_cols * Np;
+    for (long a = 0; a < s; ++a) std::copy_n(detail::lg_row_ptr(M, pl.rows[pl.rows_ptr[g] + a]), Np, Mg + a * Np);
+    // 2. T = F_0^H Mg, F_0^H(k, a) = conj(F(a, t_k)) over the row-0 columns t_k of the block
+    first_row_cols.clear();
+    for (long t = 0; t < s; ++t) if (pl.col_row[pl.cols[pl.cols_ptr[g] + t]] == 0) first_row_cols.push_back(t);
+    long n0 = first_row_cols.size();
+    if (n0 == 0) continue;
+    ComplexType const* Fg = pl.F.data() + pl.F_offset[g];
+    for (long k = 0; k < n0; ++k)
+      for (long a = 0; a < s; ++a) F0h[k * s + a] = std::conj(Fg[a * s + first_row_cols[k]]);
+    view_t F0h_v({n0, s}, F0h.data()), Mg_v({s, Np}, Mg), T_v({n0, Np}, T.data());
+    nda::blas::gemm(ComplexType(1.0), F0h_v, Mg_v, ComplexType(0.0), T_v);
+    // 3. B_i(j(c), j') = sum_f T_c(row_f) val_f
+    for (long k = 0; k < n0; ++k) {
+      long c = pl.cols[pl.cols_ptr[g] + first_row_cols[k]];
+      ComplexType const* Tc = T.data() + k * Np;
+      long i = pl.col_irrep[c], m = b.irrep_mult[i];
+      ComplexType* Brow = blocks + b.z_block_offset[i] + pl.col_j[c] * m;
+      for (long j = 0; j < m; ++j) {
+        ComplexType acc = 0.0;
+        long cj = b.col0[i] + j;
+        for (long f = b.col_ptr[cj]; f < b.col_ptr[cj + 1]; ++f) acc += Tc[b.row[f]] * b.val[f];
+        Brow[j] = acc;
+      }
+    }
+  }
+}
+
+/**
+ * M = sum_{i,b} F_{i,b} B_i F_{i,b}^H over all irreps from the flat store `blocks` (as to_irrep_blocks_first_row), M overwritten (the same
+ * matrix as zeroing M and calling from_irrep_block_add for every irrep, in one pass over M). Per block g of the plan (rows R_g, columns
+ * c = (i, b, j)): 1. Rv_c(q) = sum_k B_i(j, k) conj(F_{i,b,k}(q)), row j of B_i F_{i,b}^H; 2. Mg = F_g Rv (one GEMM, s x s by s x Np),
+ * Mg(p, :) = sum_c F_c(p) Rv_c; 3. the rows of Mg are copied to the rows R_g of M. Rv is scratch of at least 2 max_block Np elements.
+ * Called by solve_W_irrep_blocks.
+ */
+inline void from_irrep_blocks(ComplexType const* blocks, little_group_basis_t const& b, nda::ArrayOfRank<2> auto&& M,
+                              std::vector<ComplexType>& Rv) {
+  auto const& pl = b.plan;
+  long Np = b.Np;
+  utils::check(M.extent(0) == Np and M.extent(1) == Np and M.indexmap().strides()[1] == 1,
+               "from_irrep_blocks: matrix of shape ({}, {}) with column stride {} for Np = {}", M.extent(0), M.extent(1),
+               M.indexmap().strides()[1], Np);
+  Rv.resize(2 * pl.max_block * Np);
+  using view_t = nda::array_view<ComplexType, 2>;
+  for (long g = 0; g < pl.n_blocks(); ++g) {
+    long s = pl.rows_ptr[g + 1] - pl.rows_ptr[g], t0 = pl.cols_ptr[g];
+    ComplexType* Mg = Rv.data() + s * Np;
+    // 1. Rv_c for the columns of the block
+    std::fill(Rv.begin(), Rv.begin() + s * Np, ComplexType(0));
+    for (long t = 0; t < s; ++t) {
+      long c = pl.cols[t0 + t], i = pl.col_irrep[c], m = b.irrep_mult[i], cb = b.col0[i] + pl.col_row[c] * m;
+      ComplexType const* Bj = blocks + b.z_block_offset[i] + pl.col_j[c] * m;
+      ComplexType* Rvt = Rv.data() + t * Np;
+      for (long k = 0; k < m; ++k)
+        for (long e = b.col_ptr[cb + k]; e < b.col_ptr[cb + k + 1]; ++e) Rvt[b.row[e]] += Bj[k] * std::conj(b.val[e]);
+    }
+    // 2. Mg = F_g Rv
+    view_t Fg_v({s, s}, const_cast<ComplexType*>(pl.F.data()) + pl.F_offset[g]), Rv_v({s, Np}, Rv.data()), Mg_v({s, Np}, Mg);
+    nda::blas::gemm(ComplexType(1.0), Fg_v, Rv_v, ComplexType(0.0), Mg_v);
+    // 3. rows of M
+    for (long a = 0; a < s; ++a) std::copy_n(Mg + a * Np, Np, detail::lg_row_ptr(M, pl.rows[pl.rows_ptr[g] + a]));
   }
 }
 
@@ -902,6 +1072,7 @@ inline long dyson_W_serial(nda::ArrayOfRank<2> auto&& Pi, nda::ArrayOfRank<2> au
 /// Scratch of solve_W_irrep_blocks, kept by the caller across matrices (grows to the largest matrix it sees).
 struct w_irrep_workspace_t {
   std::vector<ComplexType> pi_blocks;   // all irrep blocks of Pi
+  std::vector<ComplexType> pi_raw;      // raw row-0 blocks of Pi before the magnetic average
   std::vector<ComplexType> A, X;        // Dyson scratch (largest block, or the whole matrix)
   std::vector<double> Pr, Zr, Ar, Xr;  // real blocks (lg_real): Pi, Z, scratch
   std::vector<ComplexType> T;           // transform scratch
@@ -910,9 +1081,9 @@ struct w_irrep_workspace_t {
 
 /**
  * W_c = Z (I - Pi Z)^{-1} - Z of one matrix on the irrep blocks of the basis b, in place over the whole Np x Np Pi:
- * 1. B_i = F_{i,0}^H Pi F_{i,0} for every irrep (to_irrep_block_magnetic); 2. W_i = Z_i (I - B_i Z_i)^{-1} - Z_i per irrep
+ * 1. B_i = F_{i,0}^H Pi F_{i,0} for every irrep (to_irrep_blocks_first_row, then the magnetic average of to_irrep_block_magnetic); 2. W_i = Z_i (I - B_i Z_i)^{-1} - Z_i per irrep
  * (dyson_W_serial; real for lg_real, conj of the partner for lg_pair_conj);
- * 3. Pi = sum_{i,b} F_{i,b} W_i F_{i,b}^H. Z_i are the blocks of Z in the same basis, in a flat store with the offsets
+ * 3. Pi = sum_{i,b} F_{i,b} W_i F_{i,b}^H (from_irrep_blocks). Z_i are the blocks of Z in the same basis, in a flat store with the offsets
  * b.z_block_offset (the whole Z when b.trivial(), which skips the transforms). Returns the first nonzero LAPACK info.
  * Called per (w, q) matrix by scr_coulomb_t::dyson_W_in_place_irreps.
  */
@@ -934,10 +1105,19 @@ inline long solve_W_irrep_blocks(little_group_basis_t const& b, ComplexType cons
   // 1. blocks of Pi (magnetic average, first row; the conjugate partner of a pair is not computed)
   double t0 = now();
   ws.pi_blocks.resize(b.block_elements());
+  ws.pi_raw.resize(b.block_elements());
+  to_irrep_blocks_first_row(Pi, b, ws.pi_raw.data(), ws.T);
   for (long i = 0; i < b.n_irrep(); ++i) {
     long m = b.irrep_mult[i];
-    view_t Bi({m, m}, ws.pi_blocks.data() + b.z_block_offset[i]);
-    to_irrep_block_magnetic(i, Pi, b, Bi, ws.T, false);
+    ComplexType const* Br = ws.pi_raw.data() + b.z_block_offset[i];
+    ComplexType* Bo = ws.pi_blocks.data() + b.z_block_offset[i];
+    int kind = b.irrep_kind[i];
+    // lg_complex: the raw block; lg_real: its real part; lg_pair_first: (B_i + conj(B_i')) / 2; lg_pair_conj: set in step 2
+    if (kind == lg_real) for (long e = 0; e < m * m; ++e) Bo[e] = ComplexType(Br[e].real(), 0.0);
+    else if (kind == lg_pair_first) {
+      ComplexType const* Bp = ws.pi_raw.data() + b.z_block_offset[b.irrep_partner[i]];
+      for (long e = 0; e < m * m; ++e) Bo[e] = 0.5 * (Br[e] + std::conj(Bp[e]));
+    } else if (kind == lg_complex) for (long e = 0; e < m * m; ++e) Bo[e] = Br[e];
   }
   double t1 = now();
   // 2. Dyson step per irrep: complex, real (lg_real), or the conjugate of the partner (lg_pair_conj)
@@ -975,12 +1155,7 @@ inline long solve_W_irrep_blocks(little_group_basis_t const& b, ComplexType cons
   }
   double t2 = now();
   // 3. Pi = sum F_{i,b} W_i F_{i,b}^H
-  Pi = ComplexType(0);
-  for (long i = 0; i < b.n_irrep(); ++i) {
-    long m = b.irrep_mult[i];
-    view_t Bi({m, m}, ws.pi_blocks.data() + b.z_block_offset[i]);
-    from_irrep_block_add(i, Bi, b, Pi, ws.T);
-  }
+  from_irrep_blocks(ws.pi_blocks.data(), b, Pi, ws.T);
   double t3 = now();
   ws.t_transform += (t1 - t0) + (t3 - t2);
   ws.t_solve += t2 - t1;

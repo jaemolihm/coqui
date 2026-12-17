@@ -22,6 +22,8 @@
 
 #include "catch2/catch.hpp"
 
+#include <chrono>
+#include <iostream>
 #include <random>
 
 #include "methods/ERI/pivot_symmetry.hpp"
@@ -794,6 +796,107 @@ TEST_CASE("dyson_W_irrep_blocks", "[pivot_symmetry]") {
       w_irrep_workspace_t ws;
       REQUIRE(solve_W_irrep_blocks(basis, Zflat.data(), W, ws) == 0);
       REQUIRE(nda::frobenius_norm(W - W_ref) <= 1e-12 * nda::frobenius_norm(W_ref));
+    }
+}
+
+// to_irrep_blocks_first_row and from_irrep_blocks (one pass over the matrix, dense axpy per block of the plan) against the scalar sparse
+// loops they replace, to_irrep_block with r = 0 and from_irrep_block_add per irrep, on a random (not symmetric) Hermitian M and random
+// blocks, so that every entry of the transform is exercised, on 4x4 and 8x8 meshes under C4 and C4v at the points of the basis tests
+// (all kinds of irrep, complex / real / conjugate pair; |H| = 1 with an antiunitary element). <= 1e-13 relative in the L2 norm. Also the
+// plan: its blocks partition the pivots, hold as many columns as pivots, and F_g is unitary (<= 1e-13).
+TEST_CASE("irrep_transforms_dense", "[pivot_symmetry]") {
+  std::vector<std::pair<std::vector<utils::symm_op>, std::vector<std::array<double, 3>>>> groups = {
+      {c4_symm_list(), {{0.0, 0.0, 0.0}, {0.5, 0.0, 0.0}, {0.5, 0.5, 0.0}, {0.25, 0.0, 0.0}, {0.1, 0.3, 0.0}}},
+      {c4v_symm_list(), {{0.0, 0.0, 0.0}, {0.5, 0.0, 0.0}, {0.5, 0.5, 0.0}, {0.25, 0.25, 0.0}, {0.25, 0.0, 0.0}}}};
+  long n_checked = 0;
+  for (long n : {4L, 8L})
+    for (auto& [list, xs] : groups)
+      for (auto const& xa : xs) {
+        long Np = n * n;
+        auto ps = square_mesh_pivots(n, list);
+        nda::array<double, 1> x = {xa[0], xa[1], xa[2]};
+        auto basis = make_little_group_basis(ps, list, x);
+        if (basis.trivial()) continue;
+        ++n_checked;
+        auto const& pl = basis.plan;
+        // 1. plan: partition of the pivots, unitary F_g
+        REQUIRE(pl.rows_ptr.back() == Np);
+        REQUIRE(pl.cols_ptr.back() == Np);
+        std::vector<int> seen(Np, 0);
+        for (long r : pl.rows) ++seen[r];
+        for (long P = 0; P < Np; ++P) REQUIRE(seen[P] == 1);
+        for (long g = 0; g < pl.n_blocks(); ++g) {
+          long s = pl.rows_ptr[g + 1] - pl.rows_ptr[g];
+          nda::array_view<ComplexType, 2> Fg({s, s}, const_cast<ComplexType*>(pl.F.data()) + pl.F_offset[g]);   // Fg(p, t)
+          nda::array<ComplexType, 2> G = nda::matmul(nda::dagger(Fg), Fg);
+          REQUIRE(nda::frobenius_norm(G - nda::eye<ComplexType>(s)) <= 1e-13 * std::sqrt(double(s)));
+        }
+        // 2. to: the blocks of a random matrix
+        auto M = random_hermitian(Np, 17 + n);
+        std::vector<ComplexType> T, blocks_new(basis.block_elements()), blocks_old = to_irrep_blocks_flat(M, basis);
+        to_irrep_blocks_first_row(M, basis, blocks_new.data(), T);
+        double d = 0.0, nrm = 0.0;
+        for (long e = 0; e < basis.block_elements(); ++e) { d += std::norm(blocks_new[e] - blocks_old[e]); nrm += std::norm(blocks_old[e]); }
+        REQUIRE(std::sqrt(d) <= 1e-13 * std::sqrt(nrm));
+        // 3. from: random blocks
+        std::mt19937 gen(5 + n);
+        std::normal_distribution<double> nd(0.0, 1.0);
+        for (auto& v : blocks_new) v = ComplexType(nd(gen), nd(gen));
+        auto M_old = from_irrep_blocks_flat(blocks_new, basis);
+        nda::array<ComplexType, 2> M_new(Np, Np);
+        M_new = ComplexType(7.0, 7.0);   // overwritten
+        from_irrep_blocks(blocks_new.data(), basis, M_new, T);
+        REQUIRE(nda::frobenius_norm(M_new - M_old) <= 1e-13 * nda::frobenius_norm(M_old));
+      }
+  REQUIRE(n_checked >= 12);
+}
+
+// Timing of the irrep transforms (scalar sparse loops vs the dense block passes) in units of one dense Dyson step
+// (dyson_W_serial of the whole matrix), C4v and C4 on a 32 x 32 mesh (Np = 1024): prints t_old, t_new, t_dense and
+// t_new / t_dense / (val.size() / Np), the per-entry constant of the cost model of wq_weighted_balance_t. Not run by default.
+TEST_CASE("irrep_transforms_timing", "[.bench]") {
+  auto now = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+  const long n = 32, Np = n * n;
+  std::vector<std::pair<std::vector<utils::symm_op>, std::vector<std::array<double, 3>>>> groups = {
+      {c4_symm_list(), {{0.0, 0.0, 0.0}, {0.5, 0.5, 0.0}, {0.25, 0.0, 0.0}}},
+      {c4v_symm_list(), {{0.0, 0.0, 0.0}, {0.5, 0.5, 0.0}, {0.25, 0.25, 0.0}, {0.25, 0.0, 0.0}}}};
+  for (auto& [list, xs] : groups)
+    for (auto const& xa : xs) {
+      auto ps = square_mesh_pivots(n, list);
+      nda::array<double, 1> x = {xa[0], xa[1], xa[2]};
+      auto basis = make_little_group_basis(ps, list, x);
+      auto M = random_hermitian(Np, 3);
+      std::vector<ComplexType> T, blocks(basis.block_elements());
+      nda::array<ComplexType, 2> Mo(Np, Np), Z = random_hermitian(Np, 5), A(Np, Np), X(Np, Np);
+      const int nrep = 5;
+      double t_old = 1e30, t_new = 1e30, t_dense = 1e30;
+      for (int r = 0; r < nrep; ++r) {
+        double t0 = now();
+        for (long i = 0; i < basis.n_irrep(); ++i) {
+          long m = basis.irrep_mult[i];
+          nda::array_view<ComplexType, 2> Bi({m, m}, blocks.data() + basis.z_block_offset[i]);
+          to_irrep_block(i, M, basis, Bi, T, 0);
+        }
+        Mo = ComplexType(0);
+        for (long i = 0; i < basis.n_irrep(); ++i) {
+          long m = basis.irrep_mult[i];
+          nda::array_view<ComplexType, 2> Bi({m, m}, blocks.data() + basis.z_block_offset[i]);
+          from_irrep_block_add(i, Bi, basis, Mo, T);
+        }
+        t_old = std::min(t_old, now() - t0);
+        t0 = now();
+        to_irrep_blocks_first_row(M, basis, blocks.data(), T);
+        from_irrep_blocks(blocks.data(), basis, Mo, T);
+        t_new = std::min(t_new, now() - t0);
+        t0 = now();
+        nda::array<ComplexType, 2> P = 0.001 * M;
+        dyson_W_serial(P, Z, A, X);
+        t_dense = std::min(t_dense, now() - t0);
+      }
+      std::cout << fmt::format("n_H {} n_anti {}: nnz/Np {:.2f} (blocks {}): t_old {:.4f} s, t_new {:.4f} s, dense Dyson {:.4f} s, "
+                               "constant t_new / t_dense / (nnz / Np) = {:.5f}\n",
+                               basis.n_H, basis.n_anti, double(basis.val.size()) / double(Np), basis.plan.n_blocks(), t_old, t_new, t_dense,
+                               t_new / t_dense / (double(basis.val.size()) / double(Np)));
     }
 }
 
