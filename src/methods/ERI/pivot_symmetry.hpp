@@ -435,8 +435,15 @@ inline pair_orbit_maps_t make_pair_orbit_maps(pivot_symmetry_t const& ps, std::v
  * so S_c = 0 (a nontrivial phase on the stabilizer) gives (P_H M)(c) = 0, as in the full sum over H_x.
  * Orbit o of point ix lists its elements e as orbit_pair (flat index iP*NQ + iQ of the local block, the first one is
  * the representative c, found by scanning the block in order) and the operations h_e as orbit_op; elements of
- * orbit_pair[ix] are the NP*NQ pairs of the block, each once. Built once per call by make_little_group_projector, read by
- * project_little_group.
+ * orbit_pair[ix] are the NP*NQ pairs of the block, each once.
+ * Magnetic little group (time reversal, nspin = 1 and npol = 1: the matrices of a time-reversal image are the complex conjugate of their
+ * partners): the antiunitary elements a = h T with R_h^T x = -x + G0 (y_a = R_h^T x unwrapped) act as
+ *   (A_a M)(x)_{PQ} = theta_{a,x}(P) conj(theta_{a,x}(Q)) conj(M(x)_{pi_a P, pi_a Q}),  theta_{a,x}(P) = exp(i x.r_P) / exp(i y_a.r_{pi_a P}),
+ * the law D_a conj(M) D_a^H of little_group_rep_t. They form a coset a_0 H_x (the phases of the products cancel in D_a conj(M) D_a^H),
+ * so the projection onto the magnetic little group is
+ *   P_M M = 1/(2|H_x|) (sum_h T_h M + sum_a A_a M) = 1/2 (M' + A_{a_0} M'),   M' = P_H M,
+ * the average of the unitary projection and its image under one antiunitary element a_0 (a point with H_x = {identity} and one
+ * antiunitary element is projected too). Built once per call by make_little_group_projector, read by project_little_group.
  */
 struct little_group_projector_t {
   long NP = 0, NQ = 0;
@@ -446,10 +453,14 @@ struct little_group_projector_t {
   std::vector<std::vector<ComplexType>> orbit_scale;   // [ix] (n_orbits) S_c / |H_x|
   nda::array<ComplexType, 3> theta_P;              // (n_x, nsym, NP) theta_{h,x}(P), h in H_x
   nda::array<ComplexType, 3> theta_Q_conj;         // (n_x, nsym, NQ) conj(theta_{h,x}(Q))
+  std::vector<char>          has_anti;             // [ix] the magnetic little group of x has an antiunitary element a_0 (see above)
+  nda::array<long, 2>        anti_perm_P, anti_perm_Q;   // (n_x, NP), (n_x, NQ) local index of pi_{a_0} P, pi_{a_0} Q
+  nda::array<ComplexType, 2> anti_theta_P, anti_theta_Q_conj;   // (n_x, NP), (n_x, NQ) theta_{a_0,x}(P), conj(theta_{a_0,x}(Q))
   long n_x() const { return long(orbit_ptr.size()); }
   // bytes of the orbit tables, theta tables included
   double bytes() const {
-    double b = 16.0 * (theta_P.size() + theta_Q_conj.size());
+    double b = 16.0 * (theta_P.size() + theta_Q_conj.size() + anti_theta_P.size() + anti_theta_Q_conj.size())
+             + 8.0 * (anti_perm_P.size() + anti_perm_Q.size());
     for (long ix = 0; ix < n_x(); ++ix)
       b += 4.0 * orbit_ptr[ix].size() + 4.0 * orbit_pair[ix].size() + orbit_op[ix].size() + 16.0 * orbit_scale[ix].size();
     return b;
@@ -458,13 +469,15 @@ struct little_group_projector_t {
 
 /**
  * little_group_projector_t of the local block of the pivot pairs at the points x_crys (n_x, 3), from the pivot
- * permutations of all operations. Aborts if an image of a local pivot leaves the block (the layout is not cut at closed pivot
+ * permutations of all operations; with `magnetic` it also holds the antiunitary element a_0 of the magnetic little group (set for
+ * nspin = 1 and npol = 1, where the stored matrices of a time-reversal image are the conjugates of their partners). Aborts if an image of a local pivot leaves the block (the layout is not cut at closed pivot
  * blocks). Called once per call by scr_coulomb_t::eval_Pi_rpa_perm (x = IBZ k) gw_t::eval_Sigma_all_perm (x = IBZ k and x = IBZ q) and hf_t::thc_hf_Xqindep_perm (x = IBZ k and x = IBZ q).
  */
 inline little_group_projector_t make_little_group_projector(pivot_symmetry_t const& ps,
                                                             std::vector<utils::symm_op> const& symm_list,
                                                             nda::array<double, 2> const& x_crys,
-                                                            long P_origin, long NP, long Q_origin, long NQ) {
+                                                            long P_origin, long NP, long Q_origin, long NQ,
+                                                            bool magnetic = false) {
   long nsym = ps.op_perm.extent(0), Np = ps.op_perm.extent(1), nx = x_crys.extent(0);
   utils::check(nsym == long(symm_list.size()) and nsym <= 255, "make_little_group_projector: {} permutations for {} operations",
                nsym, symm_list.size());
@@ -474,6 +487,11 @@ inline little_group_projector_t make_little_group_projector(pivot_symmetry_t con
   m.orbit_ptr.resize(nx); m.orbit_pair.resize(nx); m.orbit_op.resize(nx); m.orbit_scale.resize(nx);
   m.theta_P = nda::array<ComplexType, 3>::zeros({nx, nsym, NP});
   m.theta_Q_conj = nda::array<ComplexType, 3>::zeros({nx, nsym, NQ});
+  m.has_anti.assign(nx, 0);
+  m.anti_perm_P = nda::array<long, 2>::zeros({nx, NP});
+  m.anti_perm_Q = nda::array<long, 2>::zeros({nx, NQ});
+  m.anti_theta_P = nda::array<ComplexType, 2>::zeros({nx, NP});
+  m.anti_theta_Q_conj = nda::array<ComplexType, 2>::zeros({nx, NQ});
   nda::array<ComplexType, 1> ph_x(Np), ph_y(Np);
   nda::array<double, 1> y(3);
   utils::check(NP * NQ < long(std::numeric_limits<int>::max()), "make_little_group_projector: the local block ({}, {}) has too many pairs for an int index", NP, NQ);
@@ -481,23 +499,42 @@ inline little_group_projector_t make_little_group_projector(pivot_symmetry_t con
   long nout = 0;
   for (long ix = 0; ix < nx; ++ix) {
     utils::rspace_phase_factor(x_crys(ix, nda::range::all), ps.mesh, ps.pivots, ph_x);
-    // 1. H_x = {h : R_h^T x = x + G0} and theta_{h,x} of its operations (the identity, operation 0, is first)
+    // 1. H_x = {h : R_h^T x = x + G0} and theta_{h,x} of its operations (the identity, operation 0, is first); the first antiunitary
+    //    element a_0 = g T, R_g^T x = -x + G0, and its theta
     std::vector<int> little;
     for (int g = 0; g < nsym; ++g) {
       bool in_little_group = true;
+      bool in_anti = magnetic and not m.has_anti[ix];   // a_0 is the first operation that maps x to -x (mod a reciprocal lattice vector)
       for (int a = 0; a < 3; ++a) {
         y(a) = symm_list[g].R(0, a) * x_crys(ix, 0) + symm_list[g].R(1, a) * x_crys(ix, 1) + symm_list[g].R(2, a) * x_crys(ix, 2);
-        double d = y(a) - x_crys(ix, a);
+        double d = y(a) - x_crys(ix, a), e = y(a) + x_crys(ix, a);
         if (std::abs(d - std::round(d)) > 1e-6) in_little_group = false;
+        if (std::abs(e - std::round(e)) > 1e-6) in_anti = false;
+      }
+      if (not in_little_group and not in_anti) continue;
+      utils::rspace_phase_factor(y, ps.mesh, ps.pivots, ph_y);
+      if (in_anti) {
+        m.has_anti[ix] = 1;
+        for (long iP = 0; iP < NP; ++iP) {
+          long gP = ps.op_perm(g, P_origin + iP) - P_origin;
+          if (gP < 0 or gP >= NP) { ++nout; gP = iP; }
+          m.anti_perm_P(ix, iP) = gP;
+          m.anti_theta_P(ix, iP) = ph_x(P_origin + iP) / ph_y(ps.op_perm(g, P_origin + iP));
+        }
+        for (long iQ = 0; iQ < NQ; ++iQ) {
+          long gQ = ps.op_perm(g, Q_origin + iQ) - Q_origin;
+          if (gQ < 0 or gQ >= NQ) { ++nout; gQ = iQ; }
+          m.anti_perm_Q(ix, iQ) = gQ;
+          m.anti_theta_Q_conj(ix, iQ) = std::conj(ph_x(Q_origin + iQ) / ph_y(ps.op_perm(g, Q_origin + iQ)));
+        }
       }
       if (not in_little_group) continue;
       little.push_back(g);
-      utils::rspace_phase_factor(y, ps.mesh, ps.pivots, ph_y);
       for (long iP = 0; iP < NP; ++iP) m.theta_P(ix, g, iP) = ph_x(P_origin + iP) / ph_y(ps.op_perm(g, P_origin + iP));
       for (long iQ = 0; iQ < NQ; ++iQ) m.theta_Q_conj(ix, g, iQ) = std::conj(ph_x(Q_origin + iQ) / ph_y(ps.op_perm(g, Q_origin + iQ)));
     }
     utils::check(little.size() > 0 and little[0] == 0, "make_little_group_projector: operation 0 is not the identity");
-    // Nothing to project at a point with H_x = {identity}: every pair is its own orbit and P_H M = M
+    // Nothing to project at a point with H_x = {identity}: every pair is its own orbit and P_H M = M (a_0, if any, is applied in project_little_group)
     if (little.size() == 1) continue;
     // 2. orbits of the pairs of the block under H_x: the representative is the first unseen pair in scan order, element e = pi_h c
     //    for the first h that reaches it; S_c sums the pair phases of the h that fix c
@@ -532,6 +569,7 @@ inline little_group_projector_t make_little_group_projector(pivot_symmetry_t con
  * x, in place: M(x) <- P_H M(x) = 1/|H_x| sum_{h in H_x} T_h M(x) (see little_group_projector_t), evaluated on the orbits:
  *   1. acc = S_c / |H_x| sum_e w_e M(x)_e on every orbit of the pairs (w_e = theta_{h_e}(c_P) conj(theta_{h_e}(c_Q)))
  *   2. M(x)_e = conj(w_e) acc for every element e of the orbit
+ *   3. at a point with an antiunitary element (projector built with `magnetic`): M(x) <- (M(x) + A_{a_0} M(x)) / 2 = P_M M(x)
  * The result is invariant under every T_h and is M itself when M obeys the law. Called by scr_coulomb_t::eval_Pi_rpa_perm on
  * G(k_ibz), by gw_t::eval_Sigma_all_perm on G(k_ibz) and W(q_ibz) and by hf_t::thc_hf_Xqindep_perm on Dm(k_ibz) and Z(q_ibz), before the pair orbits: unpack_pair_orbits takes the pair (P, Q)
  * from the representative of its orbit at another point, which equals the pair computed at x only if the data obey this law; the
@@ -545,6 +583,7 @@ inline void project_little_group(nda::ArrayOfRank<3> auto&& M, little_group_proj
                m.n_x(), NP, NQ);
   utils::check(M.indexmap().is_contiguous(), "project_little_group: M must be contiguous");
   ComplexType* Md = M.data();
+  std::vector<ComplexType> anti_scratch;   // copy of one matrix for step 3
   for (long ix = 0; ix < nx; ++ix) {
     ComplexType* Mx = Md + ix * NP * NQ;
     auto const& ptr = m.orbit_ptr[ix]; auto const& pair = m.orbit_pair[ix]; auto const& op = m.orbit_op[ix];
@@ -556,6 +595,14 @@ inline void project_little_group(nda::ArrayOfRank<3> auto&& M, little_group_proj
       acc *= m.orbit_scale[ix][o];
       // 2. M_e = conj(w_e) acc
       for (long j = ptr[o]; j < ptr[o + 1]; ++j) Mx[pair[j]] = std::conj(m.theta_P(ix, op[j], cP) * m.theta_Q_conj(ix, op[j], cQ)) * acc;
+    }
+    // 3. M <- (M + A_{a_0} M) / 2, (A_{a_0} M)_{PQ} = theta_P conj(theta_Q) conj(M_{pi_a P, pi_a Q})
+    if (m.has_anti[ix]) {
+      anti_scratch.assign(Mx, Mx + NP * NQ);
+      for (long iP = 0; iP < NP; ++iP)
+        for (long iQ = 0; iQ < NQ; ++iQ)
+          Mx[iP * NQ + iQ] = 0.5 * (anti_scratch[iP * NQ + iQ] + m.anti_theta_P(ix, iP) * m.anti_theta_Q_conj(ix, iQ)
+                                    * std::conj(anti_scratch[m.anti_perm_P(ix, iP) * NQ + m.anti_perm_Q(ix, iQ)]));
     }
   }
 }

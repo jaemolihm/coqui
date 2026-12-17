@@ -229,7 +229,9 @@ std::string restart_div_treatment(mpi_context_t& mpi, ptree const& pt, const std
  *             density matrix in place of G (also for solver "hf"). Requires THC pivots closed under the space group
  *             (pivot_file) and listed orbit by orbit (relabel_thc_orbits.py for an existing THC file); aborts otherwise.
  *             Before the pair orbits, the density matrix and Z of the IBZ points are projected onto the pair law of their
- *             little group (project_little_group); the Hartree term uses them unprojected. The flag acts on every THC
+ *             little group (project_little_group), as are G(k_ibz) in Pi and Sigma and W(q_ibz) in Sigma. For nspin = 1 and
+ *             npol = 1 the little group is the magnetic one (its antiunitary elements g T with R_g^T x = -x mod G, the
+ *             time-reversal law of the stored matrices); otherwise the unitary one. The Hartree term uses Dm and Z unprojected. The flag acts on every THC
  *             the HF step evaluates (the correlation THC, and hf_eri / hartree_eri / exchange_eri when given, which then
  *             must be closed too) and on solvers "rpa" and "gf2".
  *  - W_ranks_per_matrix: "0" Ranks of the SLATE grid of each matrix of the W Dyson step (0: the number the grid rule

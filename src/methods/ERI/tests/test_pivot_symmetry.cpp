@@ -429,6 +429,103 @@ static nda::array<ComplexType, 2> from_irrep_blocks_flat(std::vector<ComplexType
   return M;
 }
 
+// project_little_group of a projector built with `magnetic` (nspin = npol = 1) against the explicit magnetic-group average on a random matrix,
+// on the C4 and C4v fixtures of the 4x4x1 mesh, at points with an antiunitary element and a nontrivial or trivial H_x (x = Gamma,
+// (1/2, 1/2, 0) and (1/2, 0, 0) with umklapp elements, (1/4, 1/4, 0): mirror and C2, (1/4, 0, 0): H_x = {identity} with one antiunitary
+// element), and at x = (0.1, 0.3, 0) without any:
+//   P_M M = 1/(|H_x| + |A_x|) (sum_h T_h M + sum_a A_a M), T_h M = theta_h(P) conj(theta_h(Q)) M(pi_h P, pi_h Q),
+//   A_a M = theta_a(P) conj(theta_a(Q)) conj(M(pi_a P, pi_a Q)), a over all operations g with R_g^T x = -x mod G (unwrapped y),
+// summed over every operation, not through a coset representative. Checks (relative L2 to ||P_M M||):
+//   (1) orbit-table projector vs the explicit sum <= 1e-13; (2) idempotent; (3) the matrix of physical_symmetric_matrix(magnetic) built
+//   from the Bloch-function law is unchanged (<= 1e-13); (4) a physical matrix of the unitary group alone is moved (> 1e-3) at points with an
+//   antiunitary element, and the unitary projection of a random matrix differs from the magnetic one by > 1e-2 there (without the
+//   antiunitary step these fail).
+TEST_CASE("project_little_group_magnetic", "[pivot_symmetry]") {
+  const long n = 4, Np = n * n;
+  std::vector<std::array<double, 3>> xs = {{0.0, 0.0, 0.0}, {0.5, 0.5, 0.0}, {0.5, 0.0, 0.0}, {0.25, 0.25, 0.0}, {0.25, 0.0, 0.0}, {0.1, 0.3, 0.0}};
+  long nx = xs.size(), n_anti_points = 0;
+  nda::array<double, 2> x_crys(nx, 3);
+  for (long ix = 0; ix < nx; ++ix) for (int a = 0; a < 3; ++a) x_crys(ix, a) = xs[ix][a];
+  for (auto const& symm_list : {c4_symm_list(), c4v_symm_list()}) {
+    auto ps = square_mesh_pivots(n, symm_list);
+    nda::array<ComplexType, 3> M0(nx, Np, Np);
+    for (long ix = 0; ix < nx; ++ix)
+      for (long P = 0; P < Np; ++P)
+        for (long Q = 0; Q < Np; ++Q)
+          M0(ix, P, Q) = ComplexType{std::sin(0.37 * P + 1.1 * Q + ix), std::cos(0.91 * P * Q + 0.3 * ix)};
+    // 1. explicit sum over the unitary and the antiunitary operations
+    nda::array<ComplexType, 3> Mf(nx, Np, Np);
+    std::vector<int> has_anti(nx, 0);
+    nda::array<ComplexType, 1> ph_x(Np), ph_y(Np);
+    nda::array<double, 1> y(3);
+    for (long ix = 0; ix < nx; ++ix) {
+      utils::rspace_phase_factor(x_crys(ix, nda::range::all), ps.mesh, ps.pivots, ph_x);
+      nda::array<ComplexType, 2> acc = nda::zeros<ComplexType>(Np, Np);
+      long nterms = 0;
+      for (long g = 0; g < long(symm_list.size()); ++g) {
+        bool in_H = true, in_A = true;
+        for (int a = 0; a < 3; ++a) {
+          y(a) = symm_list[g].R(0, a) * x_crys(ix, 0) + symm_list[g].R(1, a) * x_crys(ix, 1) + symm_list[g].R(2, a) * x_crys(ix, 2);
+          double d = y(a) - x_crys(ix, a), e = y(a) + x_crys(ix, a);
+          if (std::abs(d - std::round(d)) > 1e-6) in_H = false;
+          if (std::abs(e - std::round(e)) > 1e-6) in_A = false;
+        }
+        if (not in_H and not in_A) continue;
+        utils::rspace_phase_factor(y, ps.mesh, ps.pivots, ph_y);
+        for (int kind : {0, 1}) {   // 0: unitary element g, 1: antiunitary element g T
+          if ((kind == 0 and not in_H) or (kind == 1 and not in_A)) continue;
+          if (kind == 1) has_anti[ix] = 1;
+          for (long P = 0; P < Np; ++P)
+            for (long Q = 0; Q < Np; ++Q) {
+              ComplexType v = M0(ix, ps.op_perm(g, P), ps.op_perm(g, Q));
+              ComplexType ph = ph_x(P) / ph_y(ps.op_perm(g, P)) * std::conj(ph_x(Q) / ph_y(ps.op_perm(g, Q)));
+              acc(P, Q) += ph * (kind == 1 ? std::conj(v) : v);
+            }
+          ++nterms;
+        }
+      }
+      for (long P = 0; P < Np; ++P) for (long Q = 0; Q < Np; ++Q) Mf(ix, P, Q) = acc(P, Q) / double(nterms);
+    }
+    // 2. orbit-table projectors: magnetic and unitary
+    auto proj_m = make_little_group_projector(ps, symm_list, x_crys, 0, Np, 0, Np, true);
+    auto proj_u = make_little_group_projector(ps, symm_list, x_crys, 0, Np, 0, Np);
+    nda::array<ComplexType, 3> Mo(M0), Mu(M0);
+    project_little_group(Mo, proj_m);
+    project_little_group(Mu, proj_u);
+    double S = frob(Mf);
+    REQUIRE(S > 1e-3);
+    REQUIRE(frob(nda::array<ComplexType, 3>(Mo - Mf)) / S < 1e-13);
+    // (2) idempotent
+    nda::array<ComplexType, 3> Mp(Mo);
+    project_little_group(Mp, proj_m);
+    REQUIRE(frob(nda::array<ComplexType, 3>(Mp - Mo)) / S < 1e-13);
+    // (3), (4) the physical matrix of the magnetic group, and that of the unitary group alone
+    for (long ix = 0; ix < nx; ++ix) {
+      REQUIRE(bool(proj_m.has_anti[ix]) == bool(has_anti[ix]));
+      nda::array<double, 2> x1(1, 3);
+      for (int a = 0; a < 3; ++a) x1(0, a) = xs[ix][a];
+      auto px = make_little_group_projector(ps, symm_list, x1, 0, Np, 0, Np, true);
+      for (bool magnetic : {true, false}) {
+        nda::array<ComplexType, 2> Mphys = physical_symmetric_matrix(symm_list, xs[ix], n, 3, 7 + ix, magnetic);
+        nda::array<ComplexType, 3> A(1, Np, Np);
+        A(0, nda::ellipsis{}) = Mphys;
+        project_little_group(A, px);
+        nda::array<ComplexType, 2> Ax(A(0, nda::ellipsis{}));
+        double rel = nda::frobenius_norm(Ax - Mphys) / nda::frobenius_norm(Mphys);
+        if (magnetic) REQUIRE(rel <= 1e-13);
+        else if (has_anti[ix]) REQUIRE(rel > 1e-3);   // an H_x-symmetric matrix is moved by the antiunitary average
+      }
+      if (has_anti[ix]) {
+        ++n_anti_points;
+        double d = 0, s = 0;
+        for (long P = 0; P < Np; ++P) for (long Q = 0; Q < Np; ++Q) { d += std::norm(Mo(ix, P, Q) - Mu(ix, P, Q)); s += std::norm(Mo(ix, P, Q)); }
+        REQUIRE(std::sqrt(d / s) > 1e-2);
+      }
+    }
+  }
+  REQUIRE(n_anti_points >= 10);
+}
+
 struct lg_case_t { std::array<double, 3> x; long nH; bool d2; };   // d2: the group of x has an irrep of dimension 2
 
 // make_little_group_basis on the 16 pivots of a 4x4x1 mesh under C4 and under C4v (which has a 2-dimensional irrep E, so the rows

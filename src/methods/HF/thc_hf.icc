@@ -716,10 +716,11 @@ namespace methods {
       if (compute_exchange) {
         // 7. Dm(k_ibz) and Z(q_ibz) projected onto the pair law of their little group (the pair orbits assume it)
         _Timer.start("PROJECT_LG");
-        auto projector_k = make_little_group_projector(ps, symm_list, k_ibz_crys, P_origin, NP_loc, Q_origin, NQ_loc);
+        bool magnetic = MF->nspin() == 1 and MF->npol() == 1;   // time-reversal law of the stored matrices holds: project onto the magnetic little group
+        auto projector_k = make_little_group_projector(ps, symm_list, k_ibz_crys, P_origin, NP_loc, Q_origin, NQ_loc, magnetic);
         for (long is = 0; is < ns; ++is) project_little_group(Dm_ibz(is, nda::ellipsis{}), projector_k);
         nda::array<double, 2> q_ibz_crys = qpts_to_crystal(*MF, MF->Qpts_ibz());
-        auto projector_q = make_little_group_projector(ps, symm_list, q_ibz_crys, P_origin, NP_loc, Q_origin, NQ_loc);
+        auto projector_q = make_little_group_projector(ps, symm_list, q_ibz_crys, P_origin, NP_loc, Q_origin, NQ_loc, magnetic);
         auto Z_ibz = dZ_qPQ.local();
         project_little_group(Z_ibz(nda::range(nqpts_ibz), nda::ellipsis{}), projector_q);
         _Timer.stop("PROJECT_LG");
