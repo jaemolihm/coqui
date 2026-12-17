@@ -23,6 +23,7 @@
 #define COQUI_SCR_COULOMB_T_H
 
 #include <cstdlib>
+#include <map>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -47,6 +48,7 @@
 #include "methods/mb_state/mb_state.hpp"
 #include "methods/ERI/detail/concepts.hpp"
 #include "methods/ERI/little_group_basis.hpp"
+#include "methods/scr_coulomb/wq_weighted_balance.hpp"
 #include "methods/ERI/pivot_symmetry.hpp"
 
 namespace methods {
@@ -321,6 +323,22 @@ namespace solvers {
                                  THC_ERI auto &thc);
 
     /**
+     * Evaluate W(tau) from Pi(tau) with the irrep-block Dyson step and the tau <-> omega transforms on the irrep blocks (w_irrep_blocks):
+     * every rank transforms its (P, Q) tile of Pi(t, q) to the entries of the irrep blocks it owns (the tile lies in closed pivot blocks, so
+     * the transform is rank-local), Fourier transforms only those entries, sends them to the rank that solves the matrix (w, q)
+     * (wq_weighted_balance_t), and gets the blocks of W back to expand its tile of W(t, q). Needs the tau axis whole on every rank
+     * (t_pgrid[0] == 1) and the orbit-aligned (P, Q) layout of pivot_permutation. Called by dyson_W_from_Pi_tau when those hold.
+     * @param dPi_tqPQ    - [INPUT/OUTPUT] polarizability on the orbit-aligned layout: (nt, nqpts_ibz, Np, Np); reset if reset_input
+     * @param thc         - [INPUT] THC ERI object
+     * @param reset_input - [INPUT] free Pi(tau) once its blocks are extracted
+     * @return W(tau) on the layout of Pi(tau)
+     */
+    template<nda::MemoryArray Array_4D_t, typename communicator_t>
+    auto dyson_W_tau_irreps(memory::darray_t<Array_4D_t, communicator_t> &dPi_tqPQ,
+                            THC_ERI auto &thc, bool reset_input)
+    -> memory::darray_t<Array_4D_t, mpi3::communicator>;
+
+    /**
      * Evaluate q-dependent polarization function
      *
      * @param G_tskij         - [INPUT] Green's function in primary basis: (nts, ns, nkpts_ibz, nbnd, nbnd)
@@ -450,9 +468,22 @@ namespace solvers {
       std::vector<double> cost;                            // per IBZ q: block cost in units of one dense matrix
       std::optional<sArray_t<nda::array_view<ComplexType, 1>>> sZ_blocks;   // Z_i of every q, node-shared
     };
+    /// Entries of the irrep blocks of every q split over the (P, Q) tiles of the tau layout, and the matrices this rank solves
+    /// (dyson_W_tau_irreps); valid for the tile geometry it was built for
+    struct w_tile_cache_t {
+      std::vector<std::array<long, 4>> tiles;                  // (P0, NP, Q0, NQ) of every rank
+      std::vector<std::vector<long>> len;                      // [q][tile]: entries of q of the tile
+      std::vector<long> q_off;                                 // offset of q in the entries of this rank's tile; the last is the total
+      std::vector<std::vector<int>> own_pos;                   // [q]: positions of the entries of this rank's tile
+      std::map<long, std::vector<std::vector<int>>> solved_pos;   // [q solved here][tile]: positions of its entries
+      std::shared_ptr<wq_weighted_balance_t> balance;          // who solves which (w, q)
+      std::vector<long> solved;                                // ids (q nw + w) of the matrices solved here
+      std::vector<long> slot_off;                              // offset of each solved matrix in its store; the last is the total
+    };
+    std::shared_ptr<w_tile_cache_t> _w_tile_cache;
     std::shared_ptr<w_irrep_cache_t> _w_irrep_cache;       // shared between copies of this object
-    template<nda::MemoryArray Array_4D_t, typename communicator_t>
-    void build_w_irrep_cache(memory::darray_t<Array_4D_t, communicator_t> &dPi_wqPQ, THC_ERI auto &thc);
+    /// w_pgrid, w_bsize: the (w, q, P, Q) layout of one rank per matrix, on which the Z blocks of the q are computed
+    void build_w_irrep_cache(std::array<long, 4> w_pgrid, std::array<long, 4> w_bsize, THC_ERI auto &thc);
 
     // Distributed bosonic τ↔ω FT engine. The public tau_to_w / w_to_tau
     // delegate to this; it owns the FT timers and the leak-check gate.

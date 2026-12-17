@@ -851,6 +851,110 @@ TEST_CASE("irrep_transforms_dense", "[pivot_symmetry]") {
   REQUIRE(n_checked >= 12);
 }
 
+// square_mesh_pivots with the pivots relabelled orbit by orbit of symm_list (block_start = first label of each orbit), the closed pivot
+// blocks at which the tau-side (P, Q) tiles of pivot_permutation are cut.
+static pivot_symmetry_t orbit_ordered_mesh_pivots(long n, std::vector<utils::symm_op> const& symm_list) {
+  auto ps = square_mesh_pivots(n, symm_list);
+  long Np = n * n, nsym = symm_list.size();
+  std::vector<long> order, label(Np, -1);
+  ps.block_start.clear();
+  for (long P0 = 0; P0 < Np; ++P0) {
+    if (label[P0] >= 0) continue;
+    ps.block_start.push_back(long(order.size()));
+    std::vector<long> stack = {P0};
+    label[P0] = 0;
+    while (not stack.empty()) {
+      long P = stack.back(); stack.pop_back();
+      order.push_back(P);
+      for (long g = 0; g < nsym; ++g) {
+        long Q = ps.op_perm(g, P);
+        if (label[Q] < 0) { label[Q] = 0; stack.push_back(Q); }
+      }
+    }
+  }
+  for (long L = 0; L < Np; ++L) label[order[L]] = L;
+  auto op_perm = ps.op_perm;
+  for (long L = 0; L < Np; ++L) ps.pivots(L) = order[L];
+  for (long g = 0; g < nsym; ++g)
+    for (long L = 0; L < Np; ++L) ps.op_perm(g, L) = label[op_perm(g, order[L])];
+  return ps;
+}
+
+// The tile transforms of dyson_W_tau_irreps (to_irrep_blocks_first_row_tile, from_irrep_blocks_tile, irrep_tile_entry_lists) against the
+// whole-matrix transforms of the scalar loops (to_irrep_block with r = 0, from_irrep_block_add), on a random Hermitian M and random blocks, with
+// the P and Q axes cut at closed pivot blocks (pivot_block_cuts) into 1 x 1, 2 x 3, 3 x 2 and 4 x 4 tiles, for C4 and C4v at the points of
+// the basis tests, trivial bases included (the tile is then the dense tile). The entry lists of the tiles partition the entries of the blocks
+// (each position once), the entries of the tiles equal the reference blocks, and the tiles of the expansion, made from a store that holds the
+// entries of the tile only (NaN elsewhere), equal the tiles of the reference matrix. <= 1e-13 relative in the L2 norm.
+TEST_CASE("irrep_tile_transforms", "[pivot_symmetry]") {
+  std::vector<std::pair<std::vector<utils::symm_op>, std::vector<std::array<double, 3>>>> groups = {
+      {c4_symm_list(), {{0.0, 0.0, 0.0}, {0.5, 0.0, 0.0}, {0.5, 0.5, 0.0}, {0.25, 0.0, 0.0}, {0.1, 0.3, 0.0}}},
+      {c4v_symm_list(), {{0.0, 0.0, 0.0}, {0.5, 0.0, 0.0}, {0.5, 0.5, 0.0}, {0.25, 0.25, 0.0}, {0.25, 0.0, 0.0}}}};
+  long n_checked = 0, n_tiled = 0;
+  for (long n : {4L, 8L})
+    for (auto& [list, xs] : groups)
+      for (auto const& xa : xs) {
+        long Np = n * n;
+        auto ps = orbit_ordered_mesh_pivots(n, list);
+        nda::array<double, 1> x = {xa[0], xa[1], xa[2]};
+        auto basis = make_little_group_basis(ps, list, x);
+        ++n_checked;
+        long n_entries = basis.trivial() ? Np * Np : basis.block_elements();
+        auto M = random_hermitian(Np, 31 + n);
+        std::vector<ComplexType> blocks_ref, blocks_rand;
+        nda::array<ComplexType, 2> M_ref(Np, Np);
+        if (not basis.trivial()) {
+          blocks_ref = to_irrep_blocks_flat(M, basis);
+          std::mt19937 gen(9 + n);
+          std::normal_distribution<double> nd(0.0, 1.0);
+          blocks_rand.resize(n_entries);
+          for (auto& v : blocks_rand) v = ComplexType(nd(gen), nd(gen));
+          M_ref = from_irrep_blocks_flat(blocks_rand, basis);
+        }
+        for (auto [np_P, np_Q] : std::vector<std::pair<long, long>>{{1, 1}, {2, 3}, {3, 2}, {4, 4}}) {
+          if (long(ps.block_start.size()) < std::max(np_P, np_Q)) continue;
+          ++n_tiled;
+          auto P_cuts = pivot_block_cuts(ps.block_start, Np, np_P), Q_cuts = pivot_block_cuts(ps.block_start, Np, np_Q);
+          auto chunk_of = [](std::vector<long> const& cuts, long p) { return long(std::upper_bound(cuts.begin(), cuts.end(), p) - cuts.begin()) - 1; };
+          auto lists = irrep_tile_entry_lists(basis, np_P * np_Q, [&](long P, long Q) { return chunk_of(P_cuts, P) * np_Q + chunk_of(Q_cuts, Q); });
+          // 1. the lists partition the positions
+          std::vector<int> seen(n_entries, 0);
+          for (auto const& l : lists) for (int e : l) ++seen[e];
+          for (long e = 0; e < n_entries; ++e) REQUIRE(seen[e] == 1);
+          nda::array<ComplexType, 2> M_new(Np, Np);
+          double d_to = 0.0, n_to = 0.0;
+          for (long iP = 0; iP < np_P; ++iP)
+            for (long iQ = 0; iQ < np_Q; ++iQ) {
+              long P0 = P_cuts[iP], NP = P_cuts[iP + 1] - P_cuts[iP], Q0 = Q_cuts[iQ], NQ = Q_cuts[iQ + 1] - Q_cuts[iQ];
+              auto const& pos = lists[iP * np_Q + iQ];
+              nda::array<ComplexType, 2> tile = M(nda::range(P0, P0 + NP), nda::range(Q0, Q0 + NQ));
+              std::vector<ComplexType> store(n_entries, ComplexType(std::nan(""), std::nan("")));
+              if (basis.trivial()) {
+                // 2. dense tile: the entries are the tile, row-major
+                REQUIRE(long(pos.size()) == NP * NQ);
+                for (long a = 0; a < NP; ++a) for (long c = 0; c < NQ; ++c) REQUIRE(pos[a * NQ + c] == (P0 + a) * Np + Q0 + c);
+                continue;
+              }
+              // 2. to: the entries of the tile against the reference blocks
+              std::vector<ComplexType> T, got(n_entries);
+              to_irrep_blocks_first_row_tile(tile.data(), NQ, P0, NP, Q0, NQ, basis, got.data(), T);
+              for (int e : pos) { d_to += std::norm(got[e] - blocks_ref[e]); n_to += std::norm(blocks_ref[e]); }
+              // 3. from: the tile of the expansion from the entries of the tile only
+              for (int e : pos) store[e] = blocks_rand[e];
+              nda::array<ComplexType, 2> out(NP, NQ);
+              out = ComplexType(7.0, 7.0);   // overwritten
+              std::vector<ComplexType> Rv;
+              from_irrep_blocks_tile(store.data(), basis, out.data(), NQ, P0, NP, Q0, NQ, Rv);
+              nda::array<ComplexType, 2> ref_tile = M_ref(nda::range(P0, P0 + NP), nda::range(Q0, Q0 + NQ));
+              REQUIRE(nda::frobenius_norm(out - ref_tile) <= 1e-13 * nda::frobenius_norm(M_ref));
+            }
+          if (not basis.trivial()) REQUIRE(std::sqrt(d_to) <= 1e-13 * std::sqrt(n_to));
+        }
+      }
+  REQUIRE(n_checked >= 20);
+  REQUIRE(n_tiled >= 40);
+}
+
 // Timing of the irrep transforms (scalar sparse loops vs the dense block passes) in units of one dense Dyson step
 // (dyson_W_serial of the whole matrix), C4v and C4 on a 32 x 32 mesh (Np = 1024): prints t_old, t_new, t_dense and
 // t_new / t_dense / (val.size() / Np), the per-entry constant of the cost model of wq_weighted_balance_t. Not run by default.

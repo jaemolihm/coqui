@@ -50,14 +50,39 @@ class wq_weighted_balance_t {
     utils::check(pgrid[0] == 1 and pgrid[2] * pgrid[3] == 1 and dX_wqPQ.block_size()[1] == 1,
                  "wq_weighted_balance_t: the grid must be (1, nproc, 1, 1) with q block size 1, got ({}, {}, {}, {}) and q block {}",
                  pgrid[0], pgrid[1], pgrid[2], pgrid[3], dX_wqPQ.block_size()[1]);
-    utils::check(long(cost_q.size()) == nq, "wq_weighted_balance_t: {} costs for {} q", cost_q.size(), nq);
-    _nw = nw; _nq = nq; _NP = NP; _NQ = NQ;
     long npools = pgrid[1], n = nq / npools, r = nq % npools;
     long rank = _comm->rank();
     long q_first = (rank < r) ? rank * (n + 1) : r * (n + 1) + (rank - r) * n;
     utils::check(q_origin == q_first and nq_loc == n + (rank < r ? 1 : 0) and nw_loc == nw,
                  "wq_weighted_balance_t: q layout differs from contiguous q pools");
-    _q_origin = q_origin;
+    assign(nw, nq, NP, NQ, cost_q);
+  }
+
+  /// The assignment alone, without an array: the ranks of comm are the pools, and a matrix (w, q) is owned by the pool of q as above
+  /// (owner() of the items), but only solver() is used when the matrices are sent straight to their solvers (solved()).
+  wq_weighted_balance_t(boost::mpi3::communicator& comm, long nw, long nq, long NP, long NQ, std::vector<double> const& cost_q)
+      : _comm(&comm) {
+    assign(nw, nq, NP, NQ, cost_q);
+  }
+
+  /// the matrices solved here, own and borrowed, in the order of the global item list (id = q nw + w)
+  std::vector<long> solved() const {
+    std::vector<long> ids;
+    for (long id = 0; id < long(_items.size()); ++id) if (_items[id].solver == _comm->rank()) ids.push_back(id);
+    return ids;
+  }
+  /// all items (w, q, owner, solver) of the global list
+  std::vector<item_t> const& items() const { return _items; }
+
+ private:
+  /// Fills the items, the load and the own / borrowed / lent lists from the costs (see the class comment), identically on every rank.
+  void assign(long nw, long nq, long NP, long NQ, std::vector<double> const& cost_q) {
+    utils::check(long(cost_q.size()) == nq, "wq_weighted_balance_t: {} costs for {} q", cost_q.size(), nq);
+    _nw = nw; _nq = nq; _NP = NP; _NQ = NQ;
+    long npools = _comm->size(), n = nq / npools, r = nq % npools;
+    long rank = _comm->rank();
+    long q_first = (rank < r) ? rank * (n + 1) : r * (n + 1) + (rank - r) * n;
+    _q_origin = q_first;
     utils::check(NP * NQ < INT_MAX, "wq_weighted_balance_t: a matrix of {} elements exceeds the MPI int count", NP * NQ);
 
     // 1. items and owners (pool of q: the first r pools hold n + 1 q, the others n)
@@ -112,6 +137,7 @@ class wq_weighted_balance_t {
     _n_borrowed_max = nb_max;
   }
 
+ public:
   /// own matrices solved here: ids of (q, w) = (id / nw, id % nw)
   std::vector<long> const& own() const { return _own; }
   /// matrices solved here that belong to other ranks, in the row order of the borrow buffer
