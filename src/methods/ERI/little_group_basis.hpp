@@ -44,7 +44,6 @@ struct little_group_rep_t {
   // antiunitary elements a = g T (R_g^T x = -x mod 1): their number and the first one, A_0 v = D_a conj(v) with
   // (D_a v)_P = theta_a(P) v_{pi_a P} (same law with y = R_g^T x unwrapped); a matrix M(x) obeys M = D_a conj(M) D_a^H
   long n_anti = 0;
-  long anti_op = -1;                              // index in symm_list of the first one, -1 if none
   nda::array<long, 1> anti_perm;                  // pi_a(P)
   nda::array<ComplexType, 1> anti_theta;          // theta_a(P)
 };
@@ -73,7 +72,6 @@ inline little_group_rep_t make_little_group_rep(pivot_symmetry_t const& ps, std:
     utils::rspace_phase_factor(y, ps.mesh, ps.pivots, ph_y);
     if (in_anti) {
       if (rep.n_anti == 0) {
-        rep.anti_op = g;
         rep.anti_perm = nda::array<long, 1>(Np);
         rep.anti_theta = nda::array<ComplexType, 1>(Np);
         for (long P = 0; P < Np; ++P) {
@@ -156,7 +154,8 @@ inline double little_group_antiunitary_square_defect(little_group_rep_t const& r
  *
  *   B_i = F_{i,0}^H M F_{i,0},   M = sum_{i,b} F_{i,b} B_i F_{i,b}^H.
  *
- * The columns are local to the H_x-orbits of the pivots (each orbit lies inside one closed pivot block) and are stored
+ * The columns are local to the H_x-orbits of the pivots (each orbit lies inside one closed pivot block; the columns of a real irrep
+ * span the orbit pair {o, A_0 o}) and are stored
  * sparse (CSC): columns of (i, b) are col0[i] + b m_i + [0, m_i), in the same copy order for every row b.
  * Built by make_little_group_basis (rank 0 of scr_coulomb_t, then broadcast_little_group_basis), read by to_irrep_block and
  * from_irrep_block_add. For H_x = {identity} without antiunitary elements (trivial()) U = I and the dense matrix is used as is.
@@ -190,7 +189,8 @@ struct little_group_basis_t {
   long n_irrep() const { return long(irrep_dim.size()); }
   /// sum_i m_i^2: elements of all blocks of one matrix
   long block_elements() const { return z_block_offset.empty() ? 0 : z_block_offset.back(); }
-  /// sum_i m_i^3 / Np^3: the cost of the block solve in units of one dense matrix
+  /// sum_i w_i m_i^3 / Np^3 with w_i = 1 (complex block), 1/4 (real block), 0 (conjugate partner, not solved): the cost of the block
+  /// solve in units of one dense matrix
   double cost_ratio() const {
     // a real block costs 1/4 of a complex one, the conjugate partner of a pair is not solved
     double c = 0.0;
@@ -290,7 +290,7 @@ inline bool lg_takagi_sqrt(lg_cmat const& V, long n, lg_cmat& Om) {
 }
 
 /**
- * Adapts the columns of U to the antiunitary element A_0 (rep.anti_op) and sets B.n_anti, B.irrep_kind, B.irrep_partner;
+ * Adapts the columns of U to the antiunitary element A_0 (the first antiunitary element of rep) and sets B.n_anti, B.irrep_kind, B.irrep_partner;
  * returns an empty string on success, else the reason. Called by little_group_basis_attempt on the unitary columns `scol`.
  * 1. The image A_0 f of the first column of each irrep lies in one irrep i' (the weights of its overlaps with all columns);
  * 2. i' != i: the columns of the higher irrep of the pair are replaced by A_0 F_{i,b,j} (kinds pair_first / pair_conj);
@@ -432,9 +432,7 @@ inline std::string little_group_antiunitary_structure(little_group_rep_t const& 
       }
     }
     B.irrep_kind[i] = lg_real;
-    // 5a. V of the rotated copies = one common phase times 1
-    double common_phase_re = 0.0, common_phase_im = 0.0;
-    bool have_phase = false;
+    // 5a. V of the rotated copies = 1
     for (size_t g = 0; g < Vg.size(); ++g) {
       long n = long(Jg[g].size());
       for (long b = 0; b < n; ++b) {
@@ -443,9 +441,7 @@ inline std::string little_group_antiunitary_structure(little_group_rep_t const& 
         for (long a = 0; a < n; ++a) {
           ComplexType v = lg_dot(scol[column(i, r, Jg[g][a])], dense) / nrm;
           if (a != b) { if (std::abs(v) > 1e-8) return "rotated copies of a real irrep are still coupled by A_0"; continue; }
-          if (not have_phase) { common_phase_re = v.real(); common_phase_im = v.imag(); have_phase = true; }
-          if (std::abs(v - ComplexType(common_phase_re, common_phase_im)) > 1e-8 or std::abs(std::abs(v) - 1.0) > 1e-8)
-            return "the rotated copies of a real irrep do not share one phase under A_0";
+          if (std::abs(v - 1.0) > 1e-8) return "the rotated copies of a real irrep are not mapped to themselves by A_0";
         }
         unscatter(img);
       }
@@ -697,7 +693,7 @@ inline std::string little_group_basis_attempt(little_group_rep_t const& rep, std
  * (make_little_group_rep), the closure of {D_g} (abort naming x and the pair of operations if it fails), the H_x-orbits
  * of the pivots, and the symmetry-adapted basis from a random element of the group algebra (retried with new random
  * coefficients if two irrep rows come out nearly degenerate or a check fails; aborts after 8 attempts).
- * Called once per run per IBZ q by scr_coulomb_t::dyson_W_in_place_irreps on rank 0.
+ * Called once per run per IBZ q by scr_coulomb_t::build_w_irrep_cache on rank 0.
  */
 inline little_group_basis_t make_little_group_basis(pivot_symmetry_t const& ps, std::vector<utils::symm_op> const& symm_list,
                                                     nda::ArrayOfRank<1> auto const& x_crys) {
@@ -829,7 +825,7 @@ inline void to_irrep_block_magnetic(long i, nda::ArrayOfRank<2> auto const& M, l
     if (average_rows) to_irrep_block_average(i2, M, b, out, T);
     else to_irrep_block(i2, M, b, out, T, 0);
   };
-  int kind = b.irrep_kind.empty() ? int(lg_complex) : b.irrep_kind[i];
+  int kind = b.irrep_kind[i];
   if (kind == lg_pair_conj) { Bi = ComplexType(0); return; }
   block0(i, Bi);
   if (kind == lg_real) {

@@ -390,6 +390,10 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
                         double(p.ns) * p.nk * nrep_est, PERRANK, G_SIGMA});
       arrays.push_back({"W_rep", fmt::format("({},~{})", p.nq, long(nrep_est)),
                         double(p.nq) * nrep_est, PERRANK, G_SIGMA});
+      // project_little_group tables (make_little_group_projector) at the IBZ k and q with |H_x| > 1: 25 B per pair of the local
+      // (P, Q) block (upper bound; the points with |H_x| = 1 have none), alive during the projections of Pi and Sigma
+      arrays.push_back({"projection tables", fmt::format("<= {} x ({},{})/{}", p.nki + p.nqi, p.NP, p.NP, np_tpool),
+                        1.6 * double(p.nki + p.nqi) * double(p.NP) * double(p.NP) / double(np_tpool), PERRANK, G_SIGMA});
       arrays.push_back({"Sigma_skij_partial", shp4b(), band4(), PERRANK, G_SIGMA});
     } else {
       // Exact: none of the three is reset inside eval_Sigma_all_kspace.

@@ -5,6 +5,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -426,7 +427,7 @@ inline pair_orbit_maps_t make_pair_orbit_maps(pivot_symmetry_t const& ps, std::v
  */
 struct little_group_projector_t {
   long NP = 0, NQ = 0;
-  std::vector<std::vector<long>>     orbit_ptr;    // [ix] (n_orbits + 1) start of each orbit in orbit_pair
+  std::vector<std::vector<int>>      orbit_ptr;    // [ix] (n_orbits + 1) start of each orbit in orbit_pair; empty if |H_x| = 1
   std::vector<std::vector<int>>      orbit_pair;   // [ix] (NP*NQ) flat local index of the pair, orbit by orbit
   std::vector<std::vector<uint8_t>>  orbit_op;     // [ix] (NP*NQ) operation h_e with pi_{h_e} c = e
   std::vector<std::vector<ComplexType>> orbit_scale;   // [ix] (n_orbits) S_c / |H_x|
@@ -437,7 +438,7 @@ struct little_group_projector_t {
   double bytes() const {
     double b = 16.0 * (theta_P.size() + theta_Q_conj.size());
     for (long ix = 0; ix < n_x(); ++ix)
-      b += 8.0 * orbit_ptr[ix].size() + 4.0 * orbit_pair[ix].size() + orbit_op[ix].size() + 16.0 * orbit_scale[ix].size();
+      b += 4.0 * orbit_ptr[ix].size() + 4.0 * orbit_pair[ix].size() + orbit_op[ix].size() + 16.0 * orbit_scale[ix].size();
     return b;
   }
 };
@@ -462,6 +463,7 @@ inline little_group_projector_t make_little_group_projector(pivot_symmetry_t con
   m.theta_Q_conj = nda::array<ComplexType, 3>::zeros({nx, nsym, NQ});
   nda::array<ComplexType, 1> ph_x(Np), ph_y(Np);
   nda::array<double, 1> y(3);
+  utils::check(NP * NQ < long(std::numeric_limits<int>::max()), "make_little_group_projector: the local block ({}, {}) has too many pairs for an int index", NP, NQ);
   std::vector<char> seen(NP * NQ);
   long nout = 0;
   for (long ix = 0; ix < nx; ++ix) {
@@ -482,6 +484,8 @@ inline little_group_projector_t make_little_group_projector(pivot_symmetry_t con
       for (long iQ = 0; iQ < NQ; ++iQ) m.theta_Q_conj(ix, g, iQ) = std::conj(ph_x(Q_origin + iQ) / ph_y(ps.op_perm(g, Q_origin + iQ)));
     }
     utils::check(little.size() > 0 and little[0] == 0, "make_little_group_projector: operation 0 is not the identity");
+    // Nothing to project at a point with H_x = {identity}: every pair is its own orbit and P_H M = M
+    if (little.size() == 1) continue;
     // 2. orbits of the pairs of the block under H_x: the representative is the first unseen pair in scan order, element e = pi_h c
     //    for the first h that reaches it; S_c sums the pair phases of the h that fix c
     std::fill(seen.begin(), seen.end(), 0);
@@ -490,7 +494,7 @@ inline little_group_projector_t make_little_group_projector(pivot_symmetry_t con
     for (long iP = 0; iP < NP; ++iP)
       for (long iQ = 0; iQ < NQ; ++iQ) {
         if (seen[iP * NQ + iQ]) continue;
-        ptr.push_back(long(pair.size()));
+        ptr.push_back(int(pair.size()));
         ComplexType stab_sum = 0.0;
         for (int h : little) {
           long gP = ps.op_perm(h, P_origin + iP) - P_origin, gQ = ps.op_perm(h, Q_origin + iQ) - Q_origin;
@@ -503,7 +507,7 @@ inline little_group_projector_t make_little_group_projector(pivot_symmetry_t con
         }
         scale.push_back(stab_sum / double(little.size()));
       }
-    ptr.push_back(long(pair.size()));
+    ptr.push_back(int(pair.size()));
   }
   utils::check(nout == 0, "pivot_permutation: {} pivot images leave the local (P, Q) block [{}, {}) x [{}, {}): the "
                "layout is not cut at closed pivot blocks.", nout, P_origin, P_origin + NP, Q_origin, Q_origin + NQ);
@@ -518,8 +522,8 @@ inline little_group_projector_t make_little_group_projector(pivot_symmetry_t con
  * The result is invariant under every T_h and is M itself when M obeys the law. Called by scr_coulomb_t::eval_Pi_rpa_perm on
  * G(k_ibz) and by gw_t::eval_Sigma_all_perm on G(k_ibz) and W(q_ibz), before the pair orbits: unpack_pair_orbits takes the pair (P, Q)
  * from the representative of its orbit at another point, which equals the pair computed at x only if the data obey this law; the
- * THC data of an IBZ point obey it only to the symmetry accuracy of the orbitals and of the fit, and the Fock matrix is a small
- * residual of auxiliary matrices that are 1e4-1e5 times larger, which amplifies the violation.
+ * THC data of an IBZ point obey it only to the symmetry accuracy of the orbitals and of the fit, and the self-energy X^H Sigma_aux X
+ * is a small residual of the cancellation among the elements of Sigma_aux, which amplifies the violation.
  */
 inline void project_little_group(nda::ArrayOfRank<3> auto&& M, little_group_projector_t const& m) {
   long nx = M.extent(0), NP = m.NP, NQ = m.NQ;
