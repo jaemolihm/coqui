@@ -479,6 +479,11 @@ namespace methods {
       nda::array<double, 2> q_ibz_crys = qpts_to_crystal(*MF, MF->Qpts_ibz());
       auto orbits = make_pair_orbit_maps(ps, symm_list, k_ibz_crys, MF->kp_grid(), P_origin, NP_loc, Q_origin, NQ_loc);
       long nrep = orbits.reps.size();
+      _Timer.start("SIGMA_PROJECT_SETUP");
+      auto projector_k = make_little_group_projector(ps, symm_list, k_ibz_crys, P_origin, NP_loc, Q_origin, NQ_loc);
+      auto projector_q = make_little_group_projector(ps, symm_list, q_ibz_crys, P_origin, NP_loc, Q_origin, NQ_loc);
+      _Timer.stop("SIGMA_PROJECT_SETUP");
+      app_log(2, "    - projection tables: {:.1f} MB (k) + {:.1f} MB (q) on rank 0", projector_k.bytes() / 1e6, projector_q.bytes() / 1e6);
       // G in R space on the representatives from Pi: used as is, if its layout is that of this block
       auto* G_R_cache = (G_R_reps != nullptr and G_R_reps->has_value()) ? std::addressof(G_R_reps->value()) : nullptr;
       if (G_R_cache) {
@@ -527,7 +532,7 @@ namespace methods {
         // 3. W of the representatives at every q from the IBZ W of this tau (rank-local), then q -> R
         _Timer.start("SIGMA_PROJECT_W");
         W_ibz = W_loc(it, nda::ellipsis{});
-        project_little_group(W_ibz, ps, symm_list, q_ibz_crys, P_origin, Q_origin);
+        project_little_group(W_ibz, projector_q);
         _Timer.stop("SIGMA_PROJECT_W");
         _Timer.start("SIGMA_PERM_W");
         permute_pivot_pairs(W_ibz, W_rep, q_maps, orbits, W_rows);
@@ -552,7 +557,7 @@ namespace methods {
             _Timer.start("SIGMA_PROJECT_G");
             auto Gibz_loc = dGibz_skPQ->local();
             for (long is = 0; is < long(ns); ++is)
-              project_little_group(Gibz_loc(is, nda::ellipsis{}), ps, symm_list, k_ibz_crys, P_origin, Q_origin);
+              project_little_group(Gibz_loc(is, nda::ellipsis{}), projector_k);
             _Timer.stop("SIGMA_PROJECT_G");
             _Timer.start("SIGMA_PERM_G");
             for (long is = 0; is < long(ns); ++is)

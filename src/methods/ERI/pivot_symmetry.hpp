@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -409,35 +410,65 @@ inline pair_orbit_maps_t make_pair_orbit_maps(pivot_symmetry_t const& ps, std::v
 }
 
 /**
- * Projection of M(x)_{PQ} (local block [P_origin, P_origin + NP) x [Q_origin, Q_origin + NQ)) at the points x_crys (n_x, 3)
- * (crystal coordinates) onto the matrices that obey the pair law under the little group of x, in place:
- *
- *   M(x)_{PQ} <- 1/|H_x| sum_{h in H_x} theta_{h,x}(P) conj(theta_{h,x}(Q)) M(x)_{pi_h P, pi_h Q},
- *   H_x = {h : R_h^T x = x + G0, G0 a reciprocal lattice vector},  theta_{h,x}(P) = exp(i x.r_P) / exp(i y.r_{pi_h P}),  y = R_h^T x
- *
- * (the unwrapped y, as in pair_orbit_maps_t). The unwrapped phases make h -> T_h a group action, so the result is
- * invariant under every T_h and is M itself when M obeys the law. Called by scr_coulomb_t::eval_Pi_rpa_perm on G(k_ibz) and
- * by gw_t::eval_Sigma_all_perm on G(k_ibz) and W(q_ibz), before the pair orbits: unpack_pair_orbits takes the pair (P, Q) from the representative of its orbit at
- * another point, which equals the pair computed at x only if the data obey this law; the THC data of an IBZ point obey
- * it only to the symmetry accuracy of the orbitals and of the fit, and the Fock matrix is a small residual of auxiliary
- * matrices that are 1e4-1e5 times larger, which amplifies the violation (LiH 79 pivots: Sigma differs from the IBZ path by 0.76 without the projection).
- * Aborts if an image of a local pivot leaves the block (the layout is not cut at closed pivot blocks).
+ * Orbit tables of the projection onto the pair law of the little group H_x = {h : R_h^T x = x + G0, G0 a reciprocal lattice
+ * vector} at the points x_crys (n_x, 3) (crystal coordinates), for the local block [P_origin, P_origin + NP) x
+ * [Q_origin, Q_origin + NQ) of the pivot pairs. With the unwrapped y_h = R_h^T x, theta_{h,x}(P) = exp(i x.r_P) / exp(i y_h.r_{pi_h P})
+ * and (T_h M)(x)_{PQ} = theta_{h,x}(P) conj(theta_{h,x}(Q)) M(x)_{pi_h P, pi_h Q}, h -> T_h is a group action, so the
+ * projection P_H M = 1/|H_x| sum_h T_h M obeys T_h P_H M = P_H M and is fixed by its values on one pair c of every H_x-orbit
+ * of pairs {(pi_h P, pi_h Q)}. With w_e = theta_{h_e,x}(c_P) conj(theta_{h_e,x}(c_Q)) for the element e = pi_{h_e} c of the
+ * orbit of c, and S_c = sum_{s in Stab(c)} theta_{s,x}(c_P) conj(theta_{s,x}(c_Q)) (the pair phases of the operations that fix c):
+ *   (P_H M)(c) = S_c / |H_x| sum_e w_e M(e),   (P_H M)(e) = conj(w_e) (P_H M)(c),
+ * so S_c = 0 (a nontrivial phase on the stabilizer) gives (P_H M)(c) = 0, as in the full sum over H_x.
+ * Orbit o of point ix lists its elements e as orbit_pair (flat index iP*NQ + iQ of the local block, the first one is
+ * the representative c, found by scanning the block in order) and the operations h_e as orbit_op; elements of
+ * orbit_pair[ix] are the NP*NQ pairs of the block, each once. Built once per call by make_little_group_projector, read by
+ * project_little_group.
  */
-inline void project_little_group(nda::ArrayOfRank<3> auto&& M, pivot_symmetry_t const& ps,
-                                 std::vector<utils::symm_op> const& symm_list, nda::array<double, 2> const& x_crys,
-                                 long P_origin, long Q_origin) {
-  long nx = M.extent(0), NP = M.extent(1), NQ = M.extent(2), Np = ps.op_perm.extent(1);
-  utils::check(nx == x_crys.extent(0), "project_little_group: {} matrices for {} points", nx, x_crys.extent(0));
-  nda::array<ComplexType, 1> ph_x(Np), ph_y(Np), theta_P(NP), theta_Q_conj(NQ);
-  nda::array<ComplexType, 2> acc(NP, NQ);
+struct little_group_projector_t {
+  long NP = 0, NQ = 0;
+  std::vector<std::vector<long>>     orbit_ptr;    // [ix] (n_orbits + 1) start of each orbit in orbit_pair
+  std::vector<std::vector<int>>      orbit_pair;   // [ix] (NP*NQ) flat local index of the pair, orbit by orbit
+  std::vector<std::vector<uint8_t>>  orbit_op;     // [ix] (NP*NQ) operation h_e with pi_{h_e} c = e
+  std::vector<std::vector<ComplexType>> orbit_scale;   // [ix] (n_orbits) S_c / |H_x|
+  nda::array<ComplexType, 3> theta_P;              // (n_x, nsym, NP) theta_{h,x}(P), h in H_x
+  nda::array<ComplexType, 3> theta_Q_conj;         // (n_x, nsym, NQ) conj(theta_{h,x}(Q))
+  long n_x() const { return long(orbit_ptr.size()); }
+  // bytes of the orbit tables, theta tables included
+  double bytes() const {
+    double b = 16.0 * (theta_P.size() + theta_Q_conj.size());
+    for (long ix = 0; ix < n_x(); ++ix)
+      b += 8.0 * orbit_ptr[ix].size() + 4.0 * orbit_pair[ix].size() + orbit_op[ix].size() + 16.0 * orbit_scale[ix].size();
+    return b;
+  }
+};
+
+/**
+ * little_group_projector_t of the local block of the pivot pairs at the points x_crys (n_x, 3), from the pivot
+ * permutations of all operations. Aborts if an image of a local pivot leaves the block (the layout is not cut at closed pivot
+ * blocks). Called once per call by scr_coulomb_t::eval_Pi_rpa_perm (x = IBZ k) and gw_t::eval_Sigma_all_perm (x = IBZ k and x = IBZ q).
+ */
+inline little_group_projector_t make_little_group_projector(pivot_symmetry_t const& ps,
+                                                            std::vector<utils::symm_op> const& symm_list,
+                                                            nda::array<double, 2> const& x_crys,
+                                                            long P_origin, long NP, long Q_origin, long NQ) {
+  long nsym = ps.op_perm.extent(0), Np = ps.op_perm.extent(1), nx = x_crys.extent(0);
+  utils::check(nsym == long(symm_list.size()) and nsym <= 255, "make_little_group_projector: {} permutations for {} operations",
+               nsym, symm_list.size());
+  little_group_projector_t m;
+  m.NP = NP;
+  m.NQ = NQ;
+  m.orbit_ptr.resize(nx); m.orbit_pair.resize(nx); m.orbit_op.resize(nx); m.orbit_scale.resize(nx);
+  m.theta_P = nda::array<ComplexType, 3>::zeros({nx, nsym, NP});
+  m.theta_Q_conj = nda::array<ComplexType, 3>::zeros({nx, nsym, NQ});
+  nda::array<ComplexType, 1> ph_x(Np), ph_y(Np);
   nda::array<double, 1> y(3);
+  std::vector<char> seen(NP * NQ);
   long nout = 0;
   for (long ix = 0; ix < nx; ++ix) {
     utils::rspace_phase_factor(x_crys(ix, nda::range::all), ps.mesh, ps.pivots, ph_x);
-    acc() = ComplexType(0.0);
-    long nh = 0;
-    for (long g = 0; g < long(symm_list.size()); ++g) {
-      // 1. g belongs to the little group of x if y = R_g^T x differs from x by a reciprocal lattice vector
+    // 1. H_x = {h : R_h^T x = x + G0} and theta_{h,x} of its operations (the identity, operation 0, is first)
+    std::vector<int> little;
+    for (int g = 0; g < nsym; ++g) {
       bool in_little_group = true;
       for (int a = 0; a < 3; ++a) {
         y(a) = symm_list[g].R(0, a) * x_crys(ix, 0) + symm_list[g].R(1, a) * x_crys(ix, 1) + symm_list[g].R(2, a) * x_crys(ix, 2);
@@ -445,26 +476,70 @@ inline void project_little_group(nda::ArrayOfRank<3> auto&& M, pivot_symmetry_t 
         if (std::abs(d - std::round(d)) > 1e-6) in_little_group = false;
       }
       if (not in_little_group) continue;
-      // 2. acc_{PQ} += theta(P) conj(theta(Q)) M_{pi_g P, pi_g Q}
+      little.push_back(g);
       utils::rspace_phase_factor(y, ps.mesh, ps.pivots, ph_y);
-      for (long iP = 0; iP < NP; ++iP) theta_P(iP) = ph_x(P_origin + iP) / ph_y(ps.op_perm(g, P_origin + iP));
-      for (long iQ = 0; iQ < NQ; ++iQ) theta_Q_conj(iQ) = std::conj(ph_x(Q_origin + iQ) / ph_y(ps.op_perm(g, Q_origin + iQ)));
-      for (long iP = 0; iP < NP; ++iP) {
-        long gP = ps.op_perm(g, P_origin + iP) - P_origin;
-        if (gP < 0 or gP >= NP) { nout += NQ; continue; }
-        for (long iQ = 0; iQ < NQ; ++iQ) {
-          long gQ = ps.op_perm(g, Q_origin + iQ) - Q_origin;
-          if (gQ < 0 or gQ >= NQ) { ++nout; continue; }
-          acc(iP, iQ) += theta_P(iP) * theta_Q_conj(iQ) * M(ix, gP, gQ);
-        }
-      }
-      ++nh;
+      for (long iP = 0; iP < NP; ++iP) m.theta_P(ix, g, iP) = ph_x(P_origin + iP) / ph_y(ps.op_perm(g, P_origin + iP));
+      for (long iQ = 0; iQ < NQ; ++iQ) m.theta_Q_conj(ix, g, iQ) = std::conj(ph_x(Q_origin + iQ) / ph_y(ps.op_perm(g, Q_origin + iQ)));
     }
-    utils::check(nout == 0, "pivot_permutation: {} pivot images leave the local (P, Q) block [{}, {}) x [{}, {}): the "
-                 "layout is not cut at closed pivot blocks.", nout, P_origin, P_origin + NP, Q_origin, Q_origin + NQ);
-    // 3. M(x) = acc / |H_x| (the identity belongs to H_x, so nh >= 1)
+    utils::check(little.size() > 0 and little[0] == 0, "make_little_group_projector: operation 0 is not the identity");
+    // 2. orbits of the pairs of the block under H_x: the representative is the first unseen pair in scan order, element e = pi_h c
+    //    for the first h that reaches it; S_c sums the pair phases of the h that fix c
+    std::fill(seen.begin(), seen.end(), 0);
+    auto& ptr = m.orbit_ptr[ix]; auto& pair = m.orbit_pair[ix]; auto& op = m.orbit_op[ix]; auto& scale = m.orbit_scale[ix];
+    pair.reserve(NP * NQ); op.reserve(NP * NQ);
     for (long iP = 0; iP < NP; ++iP)
-      for (long iQ = 0; iQ < NQ; ++iQ) M(ix, iP, iQ) = acc(iP, iQ) / double(nh);
+      for (long iQ = 0; iQ < NQ; ++iQ) {
+        if (seen[iP * NQ + iQ]) continue;
+        ptr.push_back(long(pair.size()));
+        ComplexType stab_sum = 0.0;
+        for (int h : little) {
+          long gP = ps.op_perm(h, P_origin + iP) - P_origin, gQ = ps.op_perm(h, Q_origin + iQ) - Q_origin;
+          if (gP < 0 or gP >= NP or gQ < 0 or gQ >= NQ) { ++nout; continue; }
+          if (gP == iP and gQ == iQ) stab_sum += m.theta_P(ix, h, iP) * m.theta_Q_conj(ix, h, iQ);
+          if (seen[gP * NQ + gQ]) continue;
+          seen[gP * NQ + gQ] = 1;
+          pair.push_back(int(gP * NQ + gQ));
+          op.push_back(uint8_t(h));
+        }
+        scale.push_back(stab_sum / double(little.size()));
+      }
+    ptr.push_back(long(pair.size()));
+  }
+  utils::check(nout == 0, "pivot_permutation: {} pivot images leave the local (P, Q) block [{}, {}) x [{}, {}): the "
+               "layout is not cut at closed pivot blocks.", nout, P_origin, P_origin + NP, Q_origin, Q_origin + NQ);
+  return m;
+}
+
+/**
+ * Projection of M(x)_{PQ} (local block of m, n_x matrices) onto the matrices that obey the pair law under the little group of
+ * x, in place: M(x) <- P_H M(x) = 1/|H_x| sum_{h in H_x} T_h M(x) (see little_group_projector_t), evaluated on the orbits:
+ *   1. acc = S_c / |H_x| sum_e w_e M(x)_e on every orbit of the pairs (w_e = theta_{h_e}(c_P) conj(theta_{h_e}(c_Q)))
+ *   2. M(x)_e = conj(w_e) acc for every element e of the orbit
+ * The result is invariant under every T_h and is M itself when M obeys the law. Called by scr_coulomb_t::eval_Pi_rpa_perm on
+ * G(k_ibz) and by gw_t::eval_Sigma_all_perm on G(k_ibz) and W(q_ibz), before the pair orbits: unpack_pair_orbits takes the pair (P, Q)
+ * from the representative of its orbit at another point, which equals the pair computed at x only if the data obey this law; the
+ * THC data of an IBZ point obey it only to the symmetry accuracy of the orbitals and of the fit, and the Fock matrix is a small
+ * residual of auxiliary matrices that are 1e4-1e5 times larger, which amplifies the violation.
+ */
+inline void project_little_group(nda::ArrayOfRank<3> auto&& M, little_group_projector_t const& m) {
+  long nx = M.extent(0), NP = m.NP, NQ = m.NQ;
+  utils::check(nx == m.n_x() and M.extent(1) == NP and M.extent(2) == NQ,
+               "project_little_group: {} matrices of shape ({}, {}) for {} points of block ({}, {})", nx, M.extent(1), M.extent(2),
+               m.n_x(), NP, NQ);
+  utils::check(M.indexmap().is_contiguous(), "project_little_group: M must be contiguous");
+  ComplexType* Md = M.data();
+  for (long ix = 0; ix < nx; ++ix) {
+    ComplexType* Mx = Md + ix * NP * NQ;
+    auto const& ptr = m.orbit_ptr[ix]; auto const& pair = m.orbit_pair[ix]; auto const& op = m.orbit_op[ix];
+    for (long o = 0; o + 1 < long(ptr.size()); ++o) {
+      long c = pair[ptr[o]], cP = c / NQ, cQ = c % NQ;
+      // 1. acc = S_c / |H_x| sum_e w_e M_e
+      ComplexType acc = 0.0;
+      for (long j = ptr[o]; j < ptr[o + 1]; ++j) acc += m.theta_P(ix, op[j], cP) * m.theta_Q_conj(ix, op[j], cQ) * Mx[pair[j]];
+      acc *= m.orbit_scale[ix][o];
+      // 2. M_e = conj(w_e) acc
+      for (long j = ptr[o]; j < ptr[o + 1]; ++j) Mx[pair[j]] = std::conj(m.theta_P(ix, op[j], cP) * m.theta_Q_conj(ix, op[j], cQ)) * acc;
+    }
   }
 }
 

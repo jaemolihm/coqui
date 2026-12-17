@@ -72,6 +72,7 @@ namespace methods {
         app_log(2, "    Evaluate Sigma (R, pair orbits): {0:.3f} sec", _Timer.elapsed("EVALUATE_SIGMA_R"));
         app_log(2, "      - Alloc:               {0:.3f} sec", _Timer.elapsed("SIGMA_ALLOC_R"));
         app_log(2, "      - Gij -> Guv:          {0:.3f} sec", _Timer.elapsed("SIGMA_PRIM_TO_AUX"));
+        app_log(2, "      - Projection tables:   {0:.3f} sec", _Timer.elapsed("SIGMA_PROJECT_SETUP"));
         app_log(2, "      - G projection:        {0:.3f} sec", _Timer.elapsed("SIGMA_PROJECT_G"));
         app_log(2, "      - W projection:        {0:.3f} sec", _Timer.elapsed("SIGMA_PROJECT_W"));
         app_log(2, "      - G permutation:       {0:.3f} sec", _Timer.elapsed("SIGMA_PERM_G"));

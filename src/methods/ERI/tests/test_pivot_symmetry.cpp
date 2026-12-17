@@ -86,14 +86,33 @@ TEST_CASE("pair_orbit_maps_c4", "[pivot_symmetry]") {
     }
 }
 
-// project_little_group on the 16 pivots of a 4x4x1 mesh under the C4 group at the points x = (1/2, 1/2, 0) (little group: all four
-// operations, two of them with an umklapp, R^T x = x + G0) and x = (1/4, 0, 0) (little group: the identity only). For a
-// random matrix M: (1) the projection is invariant under every T_g M = theta_P conj(theta_Q) M[pi_g P, pi_g Q] of the little
-// group (the unwrapped y = R_g^T x), (2) projecting twice changes nothing, (3) the identity matrix is unchanged, (4) at the
-// point with the trivial little group M is unchanged. Compared in the L2 norm, relative to the norm of the projected matrix.
-TEST_CASE("project_little_group_c4", "[pivot_symmetry]") {
-  const long n = 4, Np = n * n, nsym = 4;
-  auto symm_list = c4_symm_list();
+// C4v group of the square lattice in crystal coordinates (C4^k and C4^k times the mirror swapping the two axes), no translation.
+static std::vector<utils::symm_op> c4v_symm_list() {
+  std::vector<utils::symm_op> symm_list(8);
+  double R1[3][3] = {{0, -1, 0}, {1, 0, 0}, {0, 0, 1}}, Mx[3][3] = {{0, 1, 0}, {1, 0, 0}, {0, 0, 1}};
+  double Rk[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+  for (long k = 0; k < 4; ++k) {
+    double RM[3][3];
+    for (int a = 0; a < 3; ++a)
+      for (int b = 0; b < 3; ++b) RM[a][b] = Rk[a][0] * Mx[0][b] + Rk[a][1] * Mx[1][b] + Rk[a][2] * Mx[2][b];
+    for (int a = 0; a < 3; ++a)
+      for (int b = 0; b < 3; ++b) {
+        symm_list[k].R(a, b) = Rk[a][b]; symm_list[k].Rinv(a, b) = Rk[b][a];
+        symm_list[4 + k].R(a, b) = RM[a][b]; symm_list[4 + k].Rinv(a, b) = RM[b][a];
+      }
+    symm_list[k].ft = 0.0; symm_list[4 + k].ft = 0.0;
+    double next[3][3];
+    for (int a = 0; a < 3; ++a)
+      for (int b = 0; b < 3; ++b) next[a][b] = R1[a][0] * Rk[0][b] + R1[a][1] * Rk[1][b] + R1[a][2] * Rk[2][b];
+    for (int a = 0; a < 3; ++a)
+      for (int b = 0; b < 3; ++b) Rk[a][b] = next[a][b];
+  }
+  return symm_list;
+}
+
+// The n x n mesh of pivots (a, b, 0) with the permutation pi_g(P) = index of Rinv_g r_P of every operation of symm_list.
+static pivot_symmetry_t square_mesh_pivots(long n, std::vector<utils::symm_op> const& symm_list) {
+  long Np = n * n, nsym = symm_list.size();
   pivot_symmetry_t ps;
   ps.mesh = nda::array<long, 1>{n, n, 1};
   ps.pivots = nda::array<long, 1>(Np);
@@ -109,7 +128,56 @@ TEST_CASE("project_little_group_c4", "[pivot_symmetry]") {
       }
       ps.op_perm(g, P) = ia * n + ib;
     }
+  return ps;
+}
+
+// Reference projection onto the pair law of the little group of every point x (the sum over H_x, one pass per operation):
+//   M(x)_{PQ} <- 1/|H_x| sum_{h in H_x} theta_{h,x}(P) conj(theta_{h,x}(Q)) M(x)_{pi_h P, pi_h Q},
+//   H_x = {h : R_h^T x = x + G0}, theta_{h,x}(P) = exp(i x.r_P) / exp(i y.r_{pi_h P}), y = R_h^T x (unwrapped).
+static void project_little_group_full(nda::array<ComplexType, 3>& M, pivot_symmetry_t const& ps,
+                                      std::vector<utils::symm_op> const& symm_list, nda::array<double, 2> const& x_crys) {
+  long nx = M.extent(0), Np = M.extent(1);
+  nda::array<ComplexType, 1> ph_x(Np), ph_y(Np);
+  nda::array<ComplexType, 2> acc(Np, Np);
+  nda::array<double, 1> y(3);
+  for (long ix = 0; ix < nx; ++ix) {
+    utils::rspace_phase_factor(x_crys(ix, nda::range::all), ps.mesh, ps.pivots, ph_x);
+    acc() = ComplexType(0.0);
+    long nh = 0;
+    for (long g = 0; g < long(symm_list.size()); ++g) {
+      bool in_little_group = true;
+      for (int a = 0; a < 3; ++a) {
+        y(a) = symm_list[g].R(0, a) * x_crys(ix, 0) + symm_list[g].R(1, a) * x_crys(ix, 1) + symm_list[g].R(2, a) * x_crys(ix, 2);
+        double d = y(a) - x_crys(ix, a);
+        if (std::abs(d - std::round(d)) > 1e-6) in_little_group = false;
+      }
+      if (not in_little_group) continue;
+      utils::rspace_phase_factor(y, ps.mesh, ps.pivots, ph_y);
+      for (long P = 0; P < Np; ++P)
+        for (long Q = 0; Q < Np; ++Q)
+          acc(P, Q) += ph_x(P) / ph_y(ps.op_perm(g, P)) * std::conj(ph_x(Q) / ph_y(ps.op_perm(g, Q))) * M(ix, ps.op_perm(g, P), ps.op_perm(g, Q));
+      ++nh;
+    }
+    for (long P = 0; P < Np; ++P)
+      for (long Q = 0; Q < Np; ++Q) M(ix, P, Q) = acc(P, Q) / double(nh);
+  }
+}
+
+static double frob(nda::array<ComplexType, 3> const& A) {
+  double s2 = 0; for (long i = 0; i < A.size(); ++i) s2 += std::norm(A.data()[i]); return std::sqrt(s2);
+}
+
+// project_little_group (orbit tables) on the 16 pivots of a 4x4x1 mesh under the C4 group at the points x = (1/2, 1/2, 0) (little group:
+// all four operations, two of them with an umklapp, R^T x = x + G0) and x = (1/4, 0, 0) (little group: the identity only). For a
+// random matrix M: (1) the projection is invariant under every T_g M = theta_P conj(theta_Q) M[pi_g P, pi_g Q] of the little group
+// (the unwrapped y = R_g^T x), (2) projecting twice changes nothing, (3) the identity matrix is unchanged, (4) at the point with the
+// trivial little group M is unchanged. Compared in the L2 norm, relative to the norm of the projected matrix.
+TEST_CASE("project_little_group_c4", "[pivot_symmetry]") {
+  const long n = 4, Np = n * n;
+  auto symm_list = c4_symm_list();
+  auto ps = square_mesh_pivots(n, symm_list);
   nda::array<double, 2> x_crys = {{0.5, 0.5, 0.0}, {0.25, 0.0, 0.0}};
+  auto proj = make_little_group_projector(ps, symm_list, x_crys, 0, Np, 0, Np);
   nda::array<ComplexType, 3> M0(2, Np, Np), M(2, Np, Np);
   for (long ix = 0; ix < 2; ++ix)
     for (long P = 0; P < Np; ++P)
@@ -117,10 +185,10 @@ TEST_CASE("project_little_group_c4", "[pivot_symmetry]") {
         M0(ix, P, Q) = ComplexType{std::sin(0.37 * P + 1.1 * Q + ix), std::cos(0.91 * P * Q + 0.3 * ix)};
   auto norm = [](auto const& A) { double s2 = 0; for (long i = 0; i < A.size(); ++i) s2 += std::norm(A.data()[i]); return std::sqrt(s2); };
   M = M0;
-  project_little_group(M, ps, symm_list, x_crys, 0, 0);
+  project_little_group(M, proj);
   double S = norm(M);
   REQUIRE(S > 1e-3);
-  // (1) invariance under g = 1 (C4) and g = 2 (C2) at x = (1/2, 1/2, 0): T_g M = M with theta from y = R_g^T x
+  // (1) invariance under g = 1 (C4) and g = 2 (C2) and g = 3 at x = (1/2, 1/2, 0): T_g M = M with theta from y = R_g^T x
   const double pi = 3.14159265358979323846;
   for (long g : {1, 2, 3}) {
     nda::array<double, 1> y{0.0, 0.0, 0.0};
@@ -139,18 +207,52 @@ TEST_CASE("project_little_group_c4", "[pivot_symmetry]") {
   }
   // (2) idempotent
   nda::array<ComplexType, 3> M2(M);
-  project_little_group(M2, ps, symm_list, x_crys, 0, 0);
+  project_little_group(M2, proj);
   REQUIRE(norm(nda::array<ComplexType, 3>(M2 - M)) / S < 1e-14);
   // (3) identity unchanged at the point with the little group of order 4
   nda::array<ComplexType, 3> I(2, Np, Np);
   I() = ComplexType(0.0);
   for (long ix = 0; ix < 2; ++ix) for (long P = 0; P < Np; ++P) I(ix, P, P) = 1.0;
   nda::array<ComplexType, 3> I2(I);
-  project_little_group(I2, ps, symm_list, x_crys, 0, 0);
+  project_little_group(I2, proj);
   REQUIRE(norm(nda::array<ComplexType, 3>(I2 - I)) / norm(I) < 1e-14);
   // (4) trivial little group: unchanged
   nda::array<ComplexType, 2> M_1(M(1, nda::ellipsis{})), M0_1(M0(1, nda::ellipsis{}));
   REQUIRE(norm(nda::array<ComplexType, 2>(M_1 - M0_1)) / norm(M0_1) < 1e-14);
+}
+
+// project_little_group (orbit tables) against project_little_group_full (the sum over the little group) on a random matrix, on the
+// C4 and C4v groups of the 4x4x1 mesh at points with every kind of little group: x = Gamma, (1/2, 1/2, 0) (umklapp phases), (1/2, 0, 0),
+// (1/4, 0, 0), (1/4, 1/4, 0) (C4v: the mirror only) and (1/4, -1/2, 0) (umklapp, trivial or mirror group). Pairs with a stabilizer
+// whose pair phase is not 1 (S_c = 0) must come out zero in both; the check counts them. Relative L2 error of the difference.
+TEST_CASE("project_little_group_orbit_vs_full", "[pivot_symmetry]") {
+  const long n = 4, Np = n * n;
+  nda::array<double, 2> x_crys = {{0.0, 0.0, 0.0}, {0.5, 0.5, 0.0}, {0.5, 0.0, 0.0}, {0.25, 0.0, 0.0}, {0.25, 0.25, 0.0}, {0.25, -0.5, 0.0}};
+  long nx = x_crys.extent(0);
+  for (auto const& symm_list : {c4_symm_list(), c4v_symm_list()}) {
+    auto ps = square_mesh_pivots(n, symm_list);
+    nda::array<ComplexType, 3> M0(nx, Np, Np);
+    for (long ix = 0; ix < nx; ++ix)
+      for (long P = 0; P < Np; ++P)
+        for (long Q = 0; Q < Np; ++Q)
+          M0(ix, P, Q) = ComplexType{std::sin(0.37 * P + 1.1 * Q + ix), std::cos(0.91 * P * Q + 0.3 * ix)};
+    nda::array<ComplexType, 3> Mf(M0), Mo(M0);
+    project_little_group_full(Mf, ps, symm_list, x_crys);
+    // the whole (P, Q) block is one closed block here
+    auto proj = make_little_group_projector(ps, symm_list, x_crys, 0, Np, 0, Np);
+    project_little_group(Mo, proj);
+    double S = frob(Mf);
+    REQUIRE(S > 1e-3);
+    REQUIRE(frob(nda::array<ComplexType, 3>(Mo - Mf)) / S < 1e-13);
+    // pairs whose projection vanishes by the stabilizer phase exist (otherwise the test does not reach that branch)
+    long nzero = 0;
+    for (long i = 0; i < Mf.size(); ++i) if (std::abs(Mf.data()[i]) < 1e-14) ++nzero;
+    REQUIRE(nzero > 0);
+    // a matrix that obeys the law is unchanged
+    nda::array<ComplexType, 3> Mp(Mf);
+    project_little_group(Mp, proj);
+    REQUIRE(frob(nda::array<ComplexType, 3>(Mp - Mf)) / S < 1e-13);
+  }
 }
 
 // detail::fill_pivot_maps on the 16 pivots of a 4x4x1 mesh under the C4 group against the physical law, for a point whose

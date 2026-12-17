@@ -134,7 +134,8 @@ namespace solvers {
       app_log(level, "    Evaluate Pi (R):       {0:8.3f} sec", pi("EVALUATE_PI_R"));
       app_log(level, "      - Alloc:             {0:8.3f} sec", pi("PI_ALLOC_R"));
       app_log(level, "      - Gij -> Guv:        {0:8.3f} sec", pi("PI_PRIM_TO_AUX"));
-      if (_pivot_permutation) app_log(level, "      - Project G:          {0:8.3f} sec", pi("PI_PROJECT"));
+      if (_pivot_permutation) app_log(level, "      - Projection tables: {0:8.3f} sec", pi("PI_PROJECT_SETUP"));
+      if (_pivot_permutation) app_log(level, "      - Project G:         {0:8.3f} sec", pi("PI_PROJECT"));
       if (_pivot_permutation) app_log(level, "      - Permute pairs:     {0:8.3f} sec", pi("PI_UNPACK"));
       if (_cache_G_R_reps) app_log(level, "      - Cache G_R_reps:    {0:8.3f} sec", pi("PI_CACHE_G_R"));
       app_log(level, "      - FT (k<->R):        {0:8.3f} sec", pi("PI_FT_R"));
