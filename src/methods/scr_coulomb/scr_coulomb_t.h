@@ -104,9 +104,10 @@ namespace solvers {
      *                            then skips its own lift, permutation and k -> R FFT. Costs
      *                            nt_loc*2*ns*nk*nrep complex numbers per rank until the self-energy is evaluated.
      * @param w_irrep_blocks    - opt-in (needs pivot_permutation, in-core Z): the W Dyson step of dyson_W_from_Pi_tau is
-     *                            solved in the irrep blocks of the little group of each IBZ q (dyson_W_in_place_irreps),
-     *                            one rank per matrix, with Z of the same blocks (the H_x-average of Z, so for a THC whose
-     *                            Z is not exactly H_x-symmetric W differs from the dense solve by that asymmetry). Matrices
+     *                            solved in the irrep blocks of the magnetic little group (unitary and antiunitary
+     *                            elements) of each IBZ q (dyson_W_in_place_irreps), one rank per matrix, with Z of the same
+     *                            blocks (its little-group average, so for a THC whose Z is not exactly symmetric W differs
+     *                            from the dense solve by that asymmetry). Matrices
      *                            are balanced over the ranks by their block cost. W_ranks_per_matrix must be 0 or 1.
      */
     scr_coulomb_t(

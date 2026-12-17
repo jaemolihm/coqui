@@ -342,8 +342,10 @@ static nda::array<ComplexType, 2> random_hermitian(long n, unsigned seed) {
 // An H_x-invariant matrix from the physical law, independent of make_little_group_rep: M = sum_u sum_{g in H_x} X_{g,u} X_{g,u}^H
 // with X_{g,u}(P) = psi_u(Rinv_g r_P), psi_u(r) = exp(2 pi i x.r) u(r) a Bloch function of the point x (u random and periodic on the
 // n x n mesh), Rinv_g r_P not wrapped into the cell; H_x = {g : Rinv_g^T x = x mod 1} (an element may map x to x + G).
+// magnetic: adds the terms of the antiunitary elements gT (Rinv_g^T x = -x mod 1), X = conj(X_{g,u}), which are Bloch functions of x
+// too (the unwrapped Rinv_g r_P makes conj(X) periodic up to exp(2 pi i x.r)); M is then invariant under the magnetic little group.
 static nda::array<ComplexType, 2> physical_symmetric_matrix(std::vector<utils::symm_op> const& symm_list, std::array<double, 3> x,
-                                                           long n, long n_u, unsigned seed) {
+                                                           long n, long n_u, unsigned seed, bool magnetic = false) {
   const long Np = n * n;
   const double pi = 3.14159265358979323846;
   std::mt19937 gen(seed);
@@ -352,25 +354,56 @@ static nda::array<ComplexType, 2> physical_symmetric_matrix(std::vector<utils::s
   for (long iu = 0; iu < n_u; ++iu) {
     std::vector<ComplexType> u(Np);
     for (auto& v : u) v = ComplexType(nd(gen), nd(gen));
-    for (auto const& op : symm_list) {
-      bool in_H = true;
-      for (int c = 0; c < 3; ++c) {
-        double y = op.Rinv(0, c) * x[0] + op.Rinv(1, c) * x[1] + op.Rinv(2, c) * x[2];
-        if (std::abs(y - x[c] - std::round(y - x[c])) > 1e-9) in_H = false;
+    for (auto const& op : symm_list)
+      for (int sign : {1, -1}) {
+        if (sign < 0 and not magnetic) continue;
+        // sign = +1: g in H_x; sign = -1: gT with Rinv_g^T x = -x mod 1
+        bool in_group = true;
+        for (int c = 0; c < 3; ++c) {
+          double y = op.Rinv(0, c) * x[0] + op.Rinv(1, c) * x[1] + op.Rinv(2, c) * x[2];
+          if (std::abs(y - sign * x[c] - std::round(y - sign * x[c])) > 1e-9) in_group = false;
+        }
+        if (not in_group) continue;
+        std::vector<ComplexType> X(Np);
+        for (long P = 0; P < Np; ++P) {
+          long a = P / n, b = P % n;
+          double r0 = op.Rinv(0, 0) * a + op.Rinv(0, 1) * b, r1 = op.Rinv(1, 0) * a + op.Rinv(1, 1) * b;   // n * (Rinv r_P), unwrapped
+          long ia = ((std::llround(r0) % n) + n) % n, ib = ((std::llround(r1) % n) + n) % n;
+          X[P] = std::exp(ComplexType{0.0, 2 * pi * (x[0] * r0 + x[1] * r1) / n}) * u[ia * n + ib];
+          if (sign < 0) X[P] = std::conj(X[P]);
+        }
+        for (long P = 0; P < Np; ++P)
+          for (long Q = 0; Q < Np; ++Q) M(P, Q) += X[P] * std::conj(X[Q]);
       }
-      if (not in_H) continue;
-      std::vector<ComplexType> X(Np);
-      for (long P = 0; P < Np; ++P) {
-        long a = P / n, b = P % n;
-        double r0 = op.Rinv(0, 0) * a + op.Rinv(0, 1) * b, r1 = op.Rinv(1, 0) * a + op.Rinv(1, 1) * b;   // n * (Rinv r_P), unwrapped
-        long ia = ((std::llround(r0) % n) + n) % n, ib = ((std::llround(r1) % n) + n) % n;
-        X[P] = std::exp(ComplexType{0.0, 2 * pi * (x[0] * r0 + x[1] * r1) / n}) * u[ia * n + ib];
-      }
-      for (long P = 0; P < Np; ++P)
-        for (long Q = 0; Q < Np; ++Q) M(P, Q) += X[P] * std::conj(X[Q]);
-    }
   }
   return M;
+}
+
+// D_a conj(M) D_a^H of the first antiunitary element of the representation: (P, Q) = theta_a(P) conj(theta_a(Q)) conj(M(pi_a P, pi_a Q))
+static nda::array<ComplexType, 2> antiunitary_image(little_group_rep_t const& rep, nda::array<ComplexType, 2> const& M) {
+  long Np = M.extent(0);
+  nda::array<ComplexType, 2> out(Np, Np);
+  for (long P = 0; P < Np; ++P)
+    for (long Q = 0; Q < Np; ++Q)
+      out(P, Q) = rep.anti_theta(P) * std::conj(rep.anti_theta(Q)) * std::conj(M(rep.anti_perm(P), rep.anti_perm(Q)));
+  return out;
+}
+
+// Blocks of the magnetic-group average of M in a flat store (offsets z_block_offset): to_irrep_block_magnetic for the irreps that are
+// solved, conj of the partner for lg_pair_conj (which to_irrep_block_magnetic leaves at zero).
+static std::vector<ComplexType> magnetic_blocks_flat(nda::array<ComplexType, 2> const& M, little_group_basis_t const& basis, bool average_rows) {
+  std::vector<ComplexType> flat(basis.block_elements()), T;
+  for (long i = 0; i < basis.n_irrep(); ++i) {
+    long m = basis.irrep_mult[i];
+    nda::array_view<ComplexType, 2> Bi({m, m}, flat.data() + basis.z_block_offset[i]);
+    to_irrep_block_magnetic(i, M, basis, Bi, T, average_rows);
+  }
+  for (long i = 0; i < basis.n_irrep(); ++i)
+    if (basis.irrep_kind[i] == lg_pair_conj) {
+      long m = basis.irrep_mult[i];
+      for (long e = 0; e < m * m; ++e) flat[basis.z_block_offset[i] + e] = std::conj(flat[basis.z_block_offset[basis.irrep_partner[i]] + e]);
+    }
+  return flat;
 }
 
 // B_i of every irrep (row 0 of each irrep) as a flat store with the offsets basis.z_block_offset
@@ -432,7 +465,7 @@ TEST_CASE("little_group_basis", "[pivot_symmetry]") {
       REQUIRE(sum_d2 <= c.nH);
       if (grp.list.size() == 4) REQUIRE(sum_d2 == c.nH);
       if (c.nH == 8 and c.x[0] == 0.0) REQUIRE(sum_d2 == 7);
-      REQUIRE(basis.trivial() == (c.nH == 1));
+      REQUIRE(basis.trivial() == (c.nH == 1 and rep.n_anti == 0));
       if (c.d2) { REQUIRE(basis.max_mult() > 0); REQUIRE(*std::max_element(basis.irrep_dim.begin(), basis.irrep_dim.end()) == 2); d2_seen = true; }
       // 3. the physical H_x-invariant matrix: invariant under every D_g, block-diagonal with equal copies
       auto Ms = physical_symmetric_matrix(grp.list, c.x, n, 6, 11);
@@ -467,22 +500,131 @@ TEST_CASE("little_group_basis", "[pivot_symmetry]") {
   REQUIRE(d2_seen);
 }
 
-// solve_W_irrep_blocks on the C4 and C4v fixtures at the x of little_group_basis against the dense formula
-// W_c = Z (I - Pi Z)^{-1} - Z with an explicit inverse, for a physical H_x-invariant Pi <= 0 and Z > 0 (the Z blocks come from
-// to_irrep_block_average); tolerance 1e-12 (round-off of a 16 x 16 solve).
+// make_little_group_basis with the antiunitary elements (gT, Rinv_g^T x = -x mod 1) on the C4 and C4v fixtures, at points with an
+// antiunitary element and a trivial (C1) or nontrivial little group, one of them with an umklapp element (x = (1/2, 0, 0): y = x, not -x),
+// and one without antiunitary elements (x = (0.1, 0.3, 0)). Compared: the matrix of physical_symmetric_matrix(magnetic) built from the
+// Bloch-function law (not from make_little_group_rep) with the representation:
+//   - invariant under every D_g and under D_a conj(.) D_a^H (<= 1e-13 relative), A_0^2 an element of the little group (<= 1e-14);
+//   - block-diagonal with equal copies; the blocks of lg_real irreps are real (<= 1e-13), those of a conjugate pair are conjugate
+//     (<= 1e-13); an H_x-symmetric matrix without the antiunitary terms has complex blocks in some real irrep with m > 1
+//     (the reality has teeth);
+//   - the blocks reproduce the matrix (<= 1e-13 relative); a random Hermitian M gives the magnetic average
+//     (1/2) (P_H M + D_a conj(P_H M) D_a^H) (<= 1e-13 relative);
+//   - sum_i d_i m_i = Np, partners of a pair have equal d and m, cost_ratio <= the unitary ratio; at least one real irrep and, for the C4
+//     point group at Gamma, one conjugate pair (E+, E-) occur across the cases.
+TEST_CASE("little_group_basis_antiunitary", "[pivot_symmetry]") {
+  const long n = 4, Np = n * n;
+  struct group_t { std::vector<utils::symm_op> list; std::vector<std::array<double, 3>> xs; };
+  std::vector<group_t> groups = {{c4_symm_list(), {{0.0, 0.0, 0.0}, {0.5, 0.0, 0.0}, {0.5, 0.5, 0.0}, {0.25, 0.0, 0.0}, {0.1, 0.3, 0.0}}},
+                                 {c4v_symm_list(), {{0.0, 0.0, 0.0}, {0.5, 0.0, 0.0}, {0.5, 0.5, 0.0}, {0.25, 0.25, 0.0}, {0.25, 0.0, 0.0}}}};
+  long n_real = 0, n_pair = 0, n_anti_cases = 0, n_complex_without_A = 0;
+  for (auto& grp : groups)
+    for (auto const& xa : grp.xs) {
+      auto ps = c4_pivot_symmetry(grp.list);
+      nda::array<double, 1> x = {xa[0], xa[1], xa[2]};
+      auto rep = make_little_group_rep(ps, grp.list, x);
+      auto basis = make_little_group_basis(ps, grp.list, x);
+      REQUIRE(basis.n_anti == rep.n_anti);
+      REQUIRE(little_group_antiunitary_square_defect(rep) <= 1e-14);
+      long ncol = 0;
+      for (long i = 0; i < basis.n_irrep(); ++i) {
+        ncol += basis.irrep_dim[i] * basis.irrep_mult[i];
+        long p = basis.irrep_partner[i];
+        REQUIRE(basis.irrep_dim[p] == basis.irrep_dim[i]);
+        REQUIRE(basis.irrep_mult[p] == basis.irrep_mult[i]);
+        if (basis.irrep_kind[i] == lg_pair_first) { REQUIRE(basis.irrep_kind[p] == lg_pair_conj); REQUIRE(p > i); ++n_pair; }
+        if (basis.irrep_kind[i] == lg_real) ++n_real;
+        if (rep.n_anti == 0) REQUIRE(basis.irrep_kind[i] == lg_complex);
+      }
+      REQUIRE(ncol == Np);
+      if (rep.n_anti == 0) { REQUIRE(basis.trivial() == (rep.size() == 1)); continue; }
+      ++n_anti_cases;
+      REQUIRE(not basis.trivial());
+      REQUIRE(basis.cost_ratio() <= 1.0 + 1e-12);
+      // 1. a magnetic-group-invariant matrix is invariant under D_g and A_0
+      auto Mm = physical_symmetric_matrix(grp.list, xa, n, 6, 11, true);
+      double nM = nda::frobenius_norm(Mm);
+      REQUIRE(nda::frobenius_norm(little_group_average(rep, Mm) - Mm) <= 1e-13 * nM);
+      REQUIRE(nda::frobenius_norm(antiunitary_image(rep, Mm) - Mm) <= 1e-13 * nM);
+      // 2. blocks: equal copies, real for lg_real, conjugate for a pair, and they reproduce the matrix
+      std::vector<ComplexType> T;
+      for (long i = 0; i < basis.n_irrep(); ++i) {
+        long m = basis.irrep_mult[i];
+        nda::array<ComplexType, 2> B0(m, m), Br(m, m), Bp(m, m);
+        to_irrep_block(i, Mm, basis, B0, T, 0);
+        double nB = nda::frobenius_norm(B0);
+        for (long r = 1; r < basis.irrep_dim[i]; ++r) {
+          to_irrep_block(i, Mm, basis, Br, T, r);
+          REQUIRE(nda::frobenius_norm(Br - B0) <= 1e-13 * nB);
+        }
+        if (basis.irrep_kind[i] == lg_real) {
+          REQUIRE(nda::frobenius_norm(nda::imag(B0)) <= 1e-13 * nB);
+          // without the antiunitary terms the same block is complex
+          auto Mh = physical_symmetric_matrix(grp.list, xa, n, 6, 11, false);
+          nda::array<ComplexType, 2> Bh(m, m);
+          to_irrep_block(i, Mh, basis, Bh, T, 0);
+          if (nda::frobenius_norm(nda::imag(Bh)) > 1e-3 * nda::frobenius_norm(Bh)) ++n_complex_without_A;
+        }
+        if (basis.irrep_kind[i] == lg_pair_first) {
+          to_irrep_block(basis.irrep_partner[i], Mm, basis, Bp, T, 0);
+          REQUIRE(nda::frobenius_norm(Bp - nda::conj(B0)) <= 1e-13 * nB);
+        }
+      }
+      auto flat = magnetic_blocks_flat(Mm, basis, false);
+      REQUIRE(nda::frobenius_norm(from_irrep_blocks_flat(flat, basis) - Mm) <= 1e-13 * nM);
+      // 3. a random Hermitian M: blocks of the magnetic average (Schur average over the rows, real part / pair average)
+      auto M = random_hermitian(Np, 13);
+      auto Mh = little_group_average(rep, M);
+      nda::array<ComplexType, 2> M_mag = 0.5 * (Mh + antiunitary_image(rep, Mh));
+      auto flatM = magnetic_blocks_flat(M, basis, true);
+      REQUIRE(nda::frobenius_norm(from_irrep_blocks_flat(flatM, basis) - M_mag) <= 1e-13 * nda::frobenius_norm(M_mag));
+    }
+  REQUIRE(n_anti_cases >= 7);
+  REQUIRE(n_real > 0);
+  REQUIRE(n_pair > 0);
+  REQUIRE(n_complex_without_A > 0);   // a real irrep with m > 1 has complex blocks for an H_x-symmetric matrix without the A terms
+}
+
+// The unwrapped y of the antiunitary phase theta_a(P) = exp(i x.r_P) / exp(i y.r_{pi_a P}): at x = (1/2, 0, 0) the identity is
+// antiunitary with y = x = -x + (1, 0, 0). The law of the physical matrix holds for y = x (A_0 = K) and fails for y = -x
+// (D_a = diag(exp(i x.r_P) / exp(-i x.r_P))): the check has teeth for the unwrapped y.
+TEST_CASE("antiunitary_phase_unwrapped_y", "[pivot_symmetry]") {
+  const long n = 4, Np = n * n;
+  auto list = c4_symm_list();
+  auto ps = c4_pivot_symmetry(list);
+  std::array<double, 3> xa = {0.5, 0.0, 0.0};
+  nda::array<double, 1> x = {0.5, 0.0, 0.0};
+  auto rep = make_little_group_rep(ps, list, x);
+  REQUIRE(rep.n_anti > 0);
+  auto Mm = physical_symmetric_matrix(list, xa, n, 6, 11, true);
+  REQUIRE(nda::frobenius_norm(antiunitary_image(rep, Mm) - Mm) <= 1e-13 * nda::frobenius_norm(Mm));
+  // y = -x: theta(P) = exp(i x.r_P) / exp(-i x.r_{pi P}) with pi the permutation of the same element
+  nda::array<double, 1> mx = {-0.5, 0.0, 0.0};
+  nda::array<ComplexType, 1> ph_x(Np), ph_y(Np);
+  utils::rspace_phase_factor(x, ps.mesh, ps.pivots, ph_x);
+  utils::rspace_phase_factor(mx, ps.mesh, ps.pivots, ph_y);
+  auto rep_wrong = rep;
+  for (long P = 0; P < Np; ++P) rep_wrong.anti_theta(P) = ph_x(P) / ph_y(rep.anti_perm(P));
+  REQUIRE(nda::frobenius_norm(antiunitary_image(rep_wrong, Mm) - Mm) > 0.1 * nda::frobenius_norm(Mm));
+}
+
+// solve_W_irrep_blocks on the C4 and C4v fixtures (unitary and antiunitary elements) against the dense formula
+// W_c = Z (I - Pi Z)^{-1} - Z with an explicit inverse, for a Pi <= 0 and Z > 0 invariant under the magnetic little group, built from the
+// Bloch-function law (the Z blocks come from to_irrep_block_magnetic); tolerance 1e-12 (round-off of a 16 x 16 solve). Includes the real
+// block path (lg_real), the conjugate pair (lg_pair_conj) and the C1 point with one antiunitary element (x = (1/4, 0, 0)).
 TEST_CASE("dyson_W_irrep_blocks", "[pivot_symmetry]") {
   const long n = 4, Np = n * n;
   std::vector<std::pair<std::vector<utils::symm_op>, std::vector<std::array<double, 3>>>> groups = {
-      {c4_symm_list(), {{0.0, 0.0, 0.0}, {0.5, 0.0, 0.0}, {0.5, 0.5, 0.0}, {0.25, 0.0, 0.0}}},
-      {c4v_symm_list(), {{0.0, 0.0, 0.0}, {0.5, 0.5, 0.0}, {0.25, 0.25, 0.0}}}};
+      {c4_symm_list(), {{0.0, 0.0, 0.0}, {0.5, 0.0, 0.0}, {0.5, 0.5, 0.0}, {0.25, 0.0, 0.0}, {0.1, 0.3, 0.0}}},
+      {c4v_symm_list(), {{0.0, 0.0, 0.0}, {0.5, 0.5, 0.0}, {0.25, 0.25, 0.0}, {0.25, 0.0, 0.0}}}};
   for (auto& [list, xs] : groups)
     for (auto const& xa : xs) {
       auto ps = c4_pivot_symmetry(list);
       nda::array<double, 1> x = {xa[0], xa[1], xa[2]};
       auto basis = make_little_group_basis(ps, list, x);
-      // 1. symmetric Pi <= 0 and Z > 0
-      nda::array<ComplexType, 2> Pi = -1.0 * physical_symmetric_matrix(list, xa, n, 6, 3) / double(Np);
-      nda::array<ComplexType, 2> Z = physical_symmetric_matrix(list, xa, n, 6, 5) / double(Np);
+      // 1. magnetic-group-symmetric Pi <= 0 and Z > 0
+      nda::array<ComplexType, 2> Pi = -1.0 * physical_symmetric_matrix(list, xa, n, 6, 3, true) / double(Np);
+      nda::array<ComplexType, 2> Z = physical_symmetric_matrix(list, xa, n, 6, 5, true) / double(Np);
       for (long p = 0; p < Np; ++p) Z(p, p) += 1.0;
       // 2. dense reference with an explicit inverse
       nda::matrix<ComplexType> A = nda::eye<ComplexType>(Np) - nda::matmul(Pi, Z);
@@ -490,15 +632,7 @@ TEST_CASE("dyson_W_irrep_blocks", "[pivot_symmetry]") {
       // 3. block solve
       std::vector<ComplexType> Zflat;
       if (basis.trivial()) Zflat.assign(Z.data(), Z.data() + Np * Np);
-      else {
-        Zflat.resize(basis.block_elements());
-        std::vector<ComplexType> T;
-        for (long i = 0; i < basis.n_irrep(); ++i) {
-          long m = basis.irrep_mult[i];
-          nda::array_view<ComplexType, 2> Bi({m, m}, Zflat.data() + basis.z_block_offset[i]);
-          to_irrep_block_average(i, Z, basis, Bi, T);
-        }
-      }
+      else Zflat = magnetic_blocks_flat(Z, basis, true);
       nda::array<ComplexType, 2> W = Pi;
       w_irrep_workspace_t ws;
       REQUIRE(solve_W_irrep_blocks(basis, Zflat.data(), W, ws) == 0);

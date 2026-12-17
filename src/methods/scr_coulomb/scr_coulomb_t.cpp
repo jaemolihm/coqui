@@ -395,11 +395,13 @@ namespace solvers {
       // estimate chosen by hand, not fitted to a measured transform time per entry; it only sets the balance, not the result)
       cache->cost[iq] = b.trivial() ? 1.0 : b.cost_ratio() + 0.0075 * double(b.val.size()) / double(Np);
       cost_mean += cache->cost[iq] / double(nq);
-      app_log(3, "    - q {}: |H_x| = {}, {} irreps (largest m = {}), {} orbits, block cost {:.4f}",
-              iq, b.n_H, b.n_irrep(), b.max_mult(), b.n_orbits, cache->cost[iq]);
+      long n_real = std::count(b.irrep_kind.begin(), b.irrep_kind.end(), int(lg_real));
+      long n_pair = std::count(b.irrep_kind.begin(), b.irrep_kind.end(), int(lg_pair_first));
+      app_log(3, "    - q {}: |H_x| = {} (+ {} antiunitary), {} irreps ({} real, {} conjugate pairs; largest m = {}), {} orbits, "
+                 "block cost {:.4f}", iq, b.n_H, b.n_anti, b.n_irrep(), n_real, n_pair, b.max_mult(), b.n_orbits, cache->cost[iq]);
     }
 
-    // 3. Z blocks of the local q (the H_x-average P_H Z, block per irrep) into the node-shared store (written by the rank that
+    // 3. Z blocks of the local q (the magnetic-little-group average of Z, block per irrep) into the node-shared store (written by the rank that
     //    holds the q), then summed over the nodes
     t0 = MPI_Wtime();
     auto dZ_qPQ = dZ_on_wqPQ_layout(dPi_wqPQ, thc);
@@ -420,7 +422,7 @@ namespace solvers {
         for (long i = 0; i < b.n_irrep(); ++i) {
           long m = b.irrep_mult[i];
           nda::array_view<ComplexType, 2> Zi({m, m}, Z_blocks.data() + cache->z_offset[iq] + b.z_block_offset[i]);
-          to_irrep_block_average(i, Zq, b, Zi, T);
+          to_irrep_block_magnetic(i, Zq, b, Zi, T, true);
         }
       }
     }

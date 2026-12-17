@@ -41,6 +41,12 @@ struct little_group_rep_t {
   std::vector<nda::array<long, 1>> perm;          // pi_g(P) = pivot_symmetry_t::op_perm(g, P), per element of H_x
   std::vector<nda::array<ComplexType, 1>> theta;  // theta_{g,x}(P), per element of H_x
   long size() const { return long(ops.size()); }
+  // antiunitary elements a = g T (R_g^T x = -x mod 1): their number and the first one, A_0 v = D_a conj(v) with
+  // (D_a v)_P = theta_a(P) v_{pi_a P} (same law with y = R_g^T x unwrapped); a matrix M(x) obeys M = D_a conj(M) D_a^H
+  long n_anti = 0;
+  long anti_op = -1;                              // index in symm_list of the first one, -1 if none
+  nda::array<long, 1> anti_perm;                  // pi_a(P)
+  nda::array<ComplexType, 1> anti_theta;          // theta_a(P)
 };
 
 /// little_group_rep_t of the point x_crys (crystal coordinates). Called by make_little_group_basis.
@@ -54,16 +60,30 @@ inline little_group_rep_t make_little_group_rep(pivot_symmetry_t const& ps, std:
   for (int a = 0; a < 3; ++a) x(a) = x_crys(a);
   utils::rspace_phase_factor(x, ps.mesh, ps.pivots, ph_x);
   for (long g = 0; g < nsym; ++g) {
-    // 1. y = R_g^T x; g is in H_x if y = x mod 1
-    bool in_H = true;
+    // 1. y = R_g^T x; g is in H_x if y = x mod 1, and gT is antiunitary in the magnetic little group if y = -x mod 1
+    bool in_H = true, in_anti = true;
     for (int a = 0; a < 3; ++a) {
       y(a) = symm_list[g].R(0, a) * x(0) + symm_list[g].R(1, a) * x(1) + symm_list[g].R(2, a) * x(2);
-      double d = y(a) - x(a);
+      double d = y(a) - x(a), e = y(a) + x(a);
       if (std::abs(d - std::round(d)) > 1e-6) in_H = false;
+      if (std::abs(e - std::round(e)) > 1e-6) in_anti = false;
     }
-    if (not in_H) continue;
+    if (not in_H and not in_anti) continue;
     // 2. theta_{g,x}(P) = exp(i x.r_P) / exp(i y.r_{pi_g P})
     utils::rspace_phase_factor(y, ps.mesh, ps.pivots, ph_y);
+    if (in_anti) {
+      if (rep.n_anti == 0) {
+        rep.anti_op = g;
+        rep.anti_perm = nda::array<long, 1>(Np);
+        rep.anti_theta = nda::array<ComplexType, 1>(Np);
+        for (long P = 0; P < Np; ++P) {
+          rep.anti_perm(P) = ps.op_perm(g, P);
+          rep.anti_theta(P) = ph_x(P) / ph_y(ps.op_perm(g, P));
+        }
+      }
+      ++rep.n_anti;
+    }
+    if (not in_H) continue;
     rep.ops.push_back(g);
     rep.perm.emplace_back(Np);
     rep.theta.emplace_back(Np);
@@ -109,6 +129,27 @@ inline little_group_closure_t little_group_closure(little_group_rep_t const& rep
 }
 
 /**
+ * Defect of A_0^2 = D_a conj(D_a), (A_0^2 v)_P = theta_a(P) conj(theta_a(pi_a P)) v_{pi_a pi_a P}, being an element D_k of the
+ * little group (0 without antiunitary elements; infinity if no k has the permutation pi_a pi_a). Called by
+ * make_little_group_basis, which aborts above 1e-10.
+ */
+inline double little_group_antiunitary_square_defect(little_group_rep_t const& rep) {
+  if (rep.n_anti == 0) return 0.0;
+  long Np = rep.anti_perm.size();
+  double best = std::numeric_limits<double>::infinity();
+  for (long k = 0; k < rep.size(); ++k) {
+    double d = 0.0;
+    for (long P = 0; P < Np and d < best; ++P) {
+      long Pa = rep.anti_perm(P);
+      if (rep.perm[k](P) != rep.anti_perm(Pa)) { d = std::numeric_limits<double>::infinity(); break; }
+      d = std::max(d, std::abs(rep.anti_theta(P) * std::conj(rep.anti_theta(Pa)) - rep.theta[k](P)));
+    }
+    best = std::min(best, d);
+  }
+  return best;
+}
+
+/**
  * Symmetry-adapted basis of the pivot index for a q-point x: columns F_{i,b,j} (irrep i of dimension d_i, row b < d_i,
  * copy j < m_i) of a unitary U, with every irrep occurring in m_i equal copies, so that a matrix M = D_g M D_g^H (all g of
  * H_x) is, in this basis, d_i copies of one m_i x m_i block per irrep i:
@@ -118,8 +159,19 @@ inline little_group_closure_t little_group_closure(little_group_rep_t const& rep
  * The columns are local to the H_x-orbits of the pivots (each orbit lies inside one closed pivot block) and are stored
  * sparse (CSC): columns of (i, b) are col0[i] + b m_i + [0, m_i), in the same copy order for every row b.
  * Built by make_little_group_basis (rank 0 of scr_coulomb_t, then broadcast_little_group_basis), read by to_irrep_block and
- * from_irrep_block_add. For H_x = {identity} (trivial()) U = I and the dense matrix is used as it is.
+ * from_irrep_block_add. For H_x = {identity} without antiunitary elements (trivial()) U = I and the dense matrix is used as is.
+ *
+ * Antiunitary elements. If R_g^T x = -x mod 1 for some g, A_0 = D_a K (K: complex conjugation, D_a as above with y = R_g^T x
+ * unwrapped) commutes with every M that obeys M = D_a conj(M) D_a^H (Pi(x), Z(x) of time-reversal symmetric data). The columns
+ * are then adapted to A_0 and every irrep i has a kind:
+ *   lg_real       A_0 maps the irrep to itself with Dimmock indicator +1: the copy columns are A_0-invariant up to one common
+ *                 phase, so the block B_i is real (real LU and GEMM);
+ *   lg_pair_first A_0 maps the irrep to a different irrep i' (indicator 0): block solved as it is;
+ *   lg_pair_conj  i' = irrep_partner: its columns are A_0 F_{i,b,j}, so B_{i'} = conj(B_i) and W_{i'} = conj(W_i), nothing solved;
+ *   lg_complex    no antiunitary element, or indicator -1 (blocks complex, as without antiunitary elements).
  */
+enum lg_kind : int { lg_complex = 0, lg_real = 1, lg_pair_first = 2, lg_pair_conj = 3 };
+
 struct little_group_basis_t {
   long Np = 0;
   long n_H = 0;                                 // |H_x|
@@ -127,18 +179,25 @@ struct little_group_basis_t {
   std::vector<long> irrep_dim, irrep_mult;      // d_i, m_i
   std::vector<long> col0;                       // first column of (i, b = 0)
   std::vector<long> z_block_offset;             // n_irrep + 1: offset of the m_i x m_i block of irrep i in a flat store
+  long n_anti = 0;                              // antiunitary elements of the magnetic little group
+  std::vector<int> irrep_kind;                  // lg_complex / lg_real / lg_pair_first / lg_pair_conj per irrep
+  std::vector<long> irrep_partner;              // conjugate irrep of a pair (else the irrep itself)
   std::vector<long> col_ptr;                    // Np + 1
   std::vector<long> row;                        // pivot of each stored entry
   std::vector<ComplexType> val;                 // value of each stored entry
 
-  bool trivial() const { return n_H == 1; }
+  bool trivial() const { return n_H == 1 and n_anti == 0; }
   long n_irrep() const { return long(irrep_dim.size()); }
   /// sum_i m_i^2: elements of all blocks of one matrix
   long block_elements() const { return z_block_offset.empty() ? 0 : z_block_offset.back(); }
   /// sum_i m_i^3 / Np^3: the cost of the block solve in units of one dense matrix
   double cost_ratio() const {
+    // a real block costs 1/4 of a complex one, the conjugate partner of a pair is not solved
     double c = 0.0;
-    for (long m : irrep_mult) c += double(m) * double(m) * double(m);
+    for (long i = 0; i < n_irrep(); ++i) {
+      double m3 = double(irrep_mult[i]) * double(irrep_mult[i]) * double(irrep_mult[i]);
+      c += irrep_kind[i] == lg_real ? 0.25 * m3 : (irrep_kind[i] == lg_pair_conj ? 0.0 : m3);
+    }
     return c / (double(Np) * double(Np) * double(Np));
   }
   long max_mult() const { return irrep_mult.empty() ? 0 : *std::max_element(irrep_mult.begin(), irrep_mult.end()); }
@@ -166,6 +225,241 @@ inline lg_cmat lg_matmul(lg_cmat const& A, lg_cmat const& B, long s, bool conj_t
       for (long i = 0; i < s; ++i) C[i + j * s] += (conj_trans_A ? std::conj(A[l + i * s]) : A[i + l * s]) * b;
     }
   return C;
+}
+
+using lg_sparse_col = std::vector<std::pair<long, ComplexType>>;   // (pivot, value) of a column of U
+
+/// A_0 c = D_a conj(c) of a sparse column: (A_0 v)_Q = theta_a(Q) conj(v_{pi_a Q}), so the entry at P lands on Q = pi_a^{-1} P.
+inline lg_sparse_col lg_apply_A0(little_group_rep_t const& rep, std::vector<long> const& inv_perm, lg_sparse_col const& c) {
+  lg_sparse_col out;
+  out.reserve(c.size());
+  for (auto const& [P, v] : c) {
+    long Q = inv_perm[P];
+    out.emplace_back(Q, rep.anti_theta(Q) * std::conj(v));
+  }
+  return out;
+}
+
+/// <col, w> = sum_P conj(col_P) w_P with w held in a dense vector.
+inline ComplexType lg_dot(lg_sparse_col const& col, std::vector<ComplexType> const& w) {
+  ComplexType acc = 0.0;
+  for (auto const& [P, v] : col) acc += std::conj(v) * w[P];
+  return acc;
+}
+
+/**
+ * Omega (n x n, column-major) with Omega Omega^T = V for a symmetric unitary V = X + iY (X, Y real symmetric and commuting):
+ * 1. a real orthogonal Q diagonalizes X + t Y (t from a fixed list, retried if Q^T V Q is not diagonal); 2. Omega = Q
+ * diag(exp(i arg(d)/2)) Q^T with d the diagonal of Q^T V Q. Then Omega is symmetric unitary and Omega Omega = V. Called by
+ * little_group_antiunitary_structure for the copies of a real irrep of one orbit group. Returns false if no t works.
+ */
+inline bool lg_takagi_sqrt(lg_cmat const& V, long n, lg_cmat& Om) {
+  for (double t : {0.6180339887498949, 1.7320508075688772, 0.3141592653589793, 2.718281828459045, 0.0}) {
+    std::vector<double> Q(n * n), w(n);
+    for (long j = 0; j < n; ++j)
+      for (long i = 0; i < n; ++i) Q[i + j * n] = V[i + j * n].real() + t * V[i + j * n].imag();
+    int nn = int(n), info = 0, lwork = -1;
+    double wq = 0.0;
+    nda::lapack::f77::syev('V', 'U', nn, Q.data(), nn, w.data(), &wq, lwork, info);
+    lwork = int(wq);
+    std::vector<double> work(std::max(1, lwork));
+    nda::lapack::f77::syev('V', 'U', nn, Q.data(), nn, w.data(), work.data(), lwork, info);
+    if (info != 0) continue;
+    // Vd = Q^T V Q
+    lg_cmat T(n * n, ComplexType(0)), Vd(n * n, ComplexType(0));
+    for (long j = 0; j < n; ++j)
+      for (long l = 0; l < n; ++l)
+        for (long i = 0; i < n; ++i) T[i + j * n] += V[i + l * n] * Q[l + j * n];
+    for (long j = 0; j < n; ++j)
+      for (long l = 0; l < n; ++l)
+        for (long i = 0; i < n; ++i) Vd[i + j * n] += Q[l + i * n] * T[l + j * n];
+    double off = 0.0;
+    for (long j = 0; j < n; ++j)
+      for (long i = 0; i < n; ++i)
+        if (i != j) off = std::max(off, std::abs(Vd[i + j * n]));
+    if (off > 1e-10) continue;
+    Om.assign(n * n, ComplexType(0));
+    for (long k = 0; k < n; ++k) {
+      ComplexType ph = std::exp(ComplexType(0.0, 0.5 * std::arg(Vd[k + k * n])));
+      for (long j = 0; j < n; ++j)
+        for (long i = 0; i < n; ++i) Om[i + j * n] += Q[i + k * n] * ph * Q[j + k * n];
+    }
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Adapts the columns of U to the antiunitary element A_0 (rep.anti_op) and sets B.n_anti, B.irrep_kind, B.irrep_partner;
+ * returns an empty string on success, else the reason. Called by little_group_basis_attempt on the unitary columns `scol`.
+ * 1. The image A_0 f of the first column of each irrep lies in one irrep i' (the weights of its overlaps with all columns);
+ * 2. i' != i: the columns of the higher irrep of the pair are replaced by A_0 F_{i,b,j} (kinds pair_first / pair_conj);
+ * 3. i' = i: with T = <F_{i,r,j'}, A_0 F_{i,0,j}> = J_{r0} V_{j'j} (r: the row with the largest weight) V is a unitary on the copies,
+ *    and V conj(V) = +1 (real: Dimmock +1) or -1 (indicator -1, the irrep stays complex);
+ * 4. real: per group of orbits {o, A_0 o} the copies are rotated by Omega, Omega Omega^T = V, the same for every row b, which
+ *    makes V proportional to 1: A_0 F_{b,j} is then a combination of the F_{b',j} of the same copy;
+ * 5. checks: U^H U = 1 to 1e-11; V of the rotated copies is one common phase times 1 to 1e-8.
+ */
+inline std::string little_group_antiunitary_structure(little_group_rep_t const& rep, std::vector<std::vector<long>> const& orbits,
+                                                      long Np, little_group_basis_t& B, std::vector<lg_sparse_col>& scol) {
+  long n_irrep = B.n_irrep();
+  B.n_anti = rep.n_anti;
+  B.irrep_kind.assign(n_irrep, lg_complex);
+  B.irrep_partner.resize(n_irrep);
+  std::iota(B.irrep_partner.begin(), B.irrep_partner.end(), 0L);
+  if (rep.n_anti == 0) return "";
+
+  // 0. A_0 on the pivots and the orbits
+  long n_orb = long(orbits.size());
+  std::vector<long> inv_perm(Np), orbit_of(Np), orbit_img(n_orb);
+  for (long P = 0; P < Np; ++P) inv_perm[rep.anti_perm(P)] = P;
+  for (long o = 0; o < n_orb; ++o)
+    for (long P : orbits[o]) orbit_of[P] = o;
+  for (long o = 0; o < n_orb; ++o) orbit_img[o] = orbit_of[inv_perm[orbits[o][0]]];
+  for (long o = 0; o < n_orb; ++o)
+    if (orbit_img[orbit_img[o]] != o) return "A_0 does not map the H_x-orbits in pairs";
+  auto column = [&](long i, long b, long j) { return B.col0[i] + b * B.irrep_mult[i] + j; };
+  std::vector<ComplexType> dense(Np, ComplexType(0));
+  auto scatter = [&](lg_sparse_col const& c) { for (auto const& [P, v] : c) dense[P] = v; };
+  auto unscatter = [&](lg_sparse_col const& c) { for (auto const& [P, v] : c) dense[P] = 0.0; };
+
+  // 1. irrep and row of the image of the first column of every irrep
+  std::vector<long> partner(n_irrep), row_best(n_irrep, 0);
+  for (long i = 0; i < n_irrep; ++i) {
+    auto img = lg_apply_A0(rep, inv_perm, scol[column(i, 0, 0)]);
+    scatter(img);
+    std::vector<std::vector<double>> w(n_irrep);
+    double wtot = 0.0;
+    for (long i2 = 0; i2 < n_irrep; ++i2) {
+      w[i2].assign(B.irrep_dim[i2], 0.0);
+      for (long b2 = 0; b2 < B.irrep_dim[i2]; ++b2)
+        for (long j2 = 0; j2 < B.irrep_mult[i2]; ++j2) w[i2][b2] += std::norm(lg_dot(scol[column(i2, b2, j2)], dense));
+    }
+    unscatter(img);
+    double wbest = -1.0;
+    for (long i2 = 0; i2 < n_irrep; ++i2) {
+      double wi = std::accumulate(w[i2].begin(), w[i2].end(), 0.0);
+      wtot += wi;
+      if (wi > wbest) { wbest = wi; partner[i] = i2; }
+    }
+    if (wbest < 1.0 - 1e-6) return "A_0 maps an irrep into more than one irrep";
+    row_best[i] = long(std::max_element(w[partner[i]].begin(), w[partner[i]].end()) - w[partner[i]].begin());
+  }
+
+  std::vector<char> done(n_irrep, 0);
+  for (long i = 0; i < n_irrep; ++i) {
+    if (done[i]) continue;
+    long d = B.irrep_dim[i], m = B.irrep_mult[i], p = partner[i];
+    if (p != i) {
+      // 2. pair: the columns of irrep p are the A_0 images of those of irrep i
+      if (p < i or B.irrep_dim[p] != d or B.irrep_mult[p] != m) return "the conjugate irreps of a pair differ in dimension or multiplicity";
+      for (long b = 0; b < d; ++b)
+        for (long j = 0; j < m; ++j) scol[column(p, b, j)] = lg_apply_A0(rep, inv_perm, scol[column(i, b, j)]);
+      B.irrep_kind[i] = lg_pair_first; B.irrep_kind[p] = lg_pair_conj;
+      B.irrep_partner[i] = p; B.irrep_partner[p] = i;
+      done[i] = done[p] = 1;
+      continue;
+    }
+    done[i] = 1;
+    // 3. V on the copies, per group of orbits {o, A_0 o}
+    long r = row_best[i];
+    std::vector<long> group_of_copy(m);
+    std::map<long, std::vector<long>> groups;   // group (smaller orbit index) -> copies
+    for (long j = 0; j < m; ++j) {
+      long o = orbit_of[scol[column(i, 0, j)][0].first];
+      group_of_copy[j] = std::min(o, orbit_img[o]);
+      groups[group_of_copy[j]].push_back(j);
+    }
+    std::vector<lg_cmat> Vg;
+    std::vector<std::vector<long>> Jg;
+    for (auto const& [g, J] : groups) {
+      long n = long(J.size());
+      lg_cmat V(n * n, ComplexType(0));
+      for (long b = 0; b < n; ++b) {
+        auto img = lg_apply_A0(rep, inv_perm, scol[column(i, 0, J[b])]);
+        scatter(img);
+        for (long a = 0; a < n; ++a) V[a + b * n] = lg_dot(scol[column(i, r, J[a])], dense);
+        unscatter(img);
+      }
+      Vg.push_back(std::move(V));
+      Jg.push_back(J);
+    }
+    double nrm = 0.0;
+    for (long a = 0; a < long(Jg[0].size()); ++a) nrm += std::norm(Vg[0][a]);
+    nrm = std::sqrt(nrm);
+    if (not(nrm > 1e-6)) return "the image of an irrep has no weight on its largest row";
+    int sign = 0;
+    for (size_t g = 0; g < Vg.size(); ++g) {
+      long n = long(Jg[g].size());
+      for (auto& v : Vg[g]) v /= nrm;
+      // V unitary, V conj(V) = sign * 1
+      double unit = 0.0, sq_plus = 0.0, sq_minus = 0.0;
+      for (long a = 0; a < n; ++a)
+        for (long b = 0; b < n; ++b) {
+          ComplexType vv = 0.0, sq = 0.0;
+          for (long c = 0; c < n; ++c) { vv += std::conj(Vg[g][c + a * n]) * Vg[g][c + b * n]; sq += Vg[g][a + c * n] * std::conj(Vg[g][c + b * n]); }
+          unit = std::max(unit, std::abs(vv - (a == b ? 1.0 : 0.0)));
+          sq_plus = std::max(sq_plus, std::abs(sq - (a == b ? 1.0 : 0.0)));
+          sq_minus = std::max(sq_minus, std::abs(sq + (a == b ? 1.0 : 0.0)));
+        }
+      if (unit > 1e-8) return "the A_0 image matrix of an irrep is not unitary on the copies of an orbit group";
+      int sg = sq_plus <= 1e-8 ? 1 : (sq_minus <= 1e-8 ? -1 : 0);
+      if (sg == 0 or (sign != 0 and sg != sign)) return "V conj(V) is not +1 or -1 on the copies of an irrep";
+      sign = sg;
+    }
+    if (sign < 0) continue;   // Dimmock indicator -1: the blocks stay complex
+    // 4. real irrep: rotate the copies of every group by Omega, the same for every row
+    for (size_t g = 0; g < Vg.size(); ++g) {
+      long n = long(Jg[g].size());
+      lg_cmat Om;
+      if (not lg_takagi_sqrt(Vg[g], n, Om)) return "no Takagi factor of V of an orbit group";
+      for (long b = 0; b < d; ++b) {
+        std::vector<lg_sparse_col> old(n);
+        for (long a = 0; a < n; ++a) old[a] = scol[column(i, b, Jg[g][a])];
+        for (long c = 0; c < n; ++c) {
+          std::vector<long> touched;
+          for (long a = 0; a < n; ++a)
+            for (auto const& [P, v] : old[a]) {
+              if (dense[P] == ComplexType(0)) touched.push_back(P);
+              dense[P] += Om[a + c * n] * v;
+            }
+          lg_sparse_col nc;
+          std::sort(touched.begin(), touched.end());
+          touched.erase(std::unique(touched.begin(), touched.end()), touched.end());
+          for (long P : touched) { if (std::abs(dense[P]) > 1e-14) nc.emplace_back(P, dense[P]); dense[P] = 0.0; }
+          scol[column(i, b, Jg[g][c])] = std::move(nc);
+        }
+      }
+    }
+    B.irrep_kind[i] = lg_real;
+    // 5a. V of the rotated copies = one common phase times 1
+    double common_phase_re = 0.0, common_phase_im = 0.0;
+    bool have_phase = false;
+    for (size_t g = 0; g < Vg.size(); ++g) {
+      long n = long(Jg[g].size());
+      for (long b = 0; b < n; ++b) {
+        auto img = lg_apply_A0(rep, inv_perm, scol[column(i, 0, Jg[g][b])]);
+        scatter(img);
+        for (long a = 0; a < n; ++a) {
+          ComplexType v = lg_dot(scol[column(i, r, Jg[g][a])], dense) / nrm;
+          if (a != b) { if (std::abs(v) > 1e-8) return "rotated copies of a real irrep are still coupled by A_0"; continue; }
+          if (not have_phase) { common_phase_re = v.real(); common_phase_im = v.imag(); have_phase = true; }
+          if (std::abs(v - ComplexType(common_phase_re, common_phase_im)) > 1e-8 or std::abs(std::abs(v) - 1.0) > 1e-8)
+            return "the rotated copies of a real irrep do not share one phase under A_0";
+        }
+        unscatter(img);
+      }
+    }
+  }
+  // 5b. U^H U = 1
+  double worst = 0.0;
+  for (long c = 0; c < Np; ++c) {
+    scatter(scol[c]);
+    for (long c2 = 0; c2 < Np; ++c2) worst = std::max(worst, std::abs(lg_dot(scol[c2], dense) - (c == c2 ? 1.0 : 0.0)));
+    unscatter(scol[c]);
+  }
+  if (worst > 1e-11) return "U is not unitary after the antiunitary adaptation (off by " + std::to_string(worst) + ")";
+  return "";
 }
 
 /**
@@ -375,12 +669,22 @@ inline std::string little_group_basis_attempt(little_group_rep_t const& rep, std
   }
   if (worst > 1e-12) return "unitarity or block structure of U^H D_g U off by " + std::to_string(worst);
 
-  // CSC of U (entries below 1e-14 dropped)
-  B.col_ptr.assign(Np + 1, 0);
+  // sparse columns of U (entries below 1e-14 dropped)
+  std::vector<lg_sparse_col> scol(Np);
   for (long c = 0; c < Np; ++c) {
     auto const& cc = cols[c][0];
     for (long p = 0; p < orb[cc.o].s; ++p)
-      if (std::abs(cc.v[p]) > 1e-14) { B.row.push_back(orb[cc.o].piv[p]); B.val.push_back(cc.v[p]); }
+      if (std::abs(cc.v[p]) > 1e-14) scol[c].emplace_back(orb[cc.o].piv[p], cc.v[p]);
+  }
+
+  // 6. antiunitary elements: kinds of the irreps, columns adapted to A_0
+  std::string why = little_group_antiunitary_structure(rep, orbits, Np, B, scol);
+  if (not why.empty()) return why;
+
+  // CSC of U
+  B.col_ptr.assign(Np + 1, 0);
+  for (long c = 0; c < Np; ++c) {
+    for (auto const& [P, v] : scol[c]) { B.row.push_back(P); B.val.push_back(v); }
     B.col_ptr[c + 1] = long(B.row.size());
   }
   return "";
@@ -405,6 +709,10 @@ inline little_group_basis_t make_little_group_basis(pivot_symmetry_t const& ps, 
   auto clo = little_group_closure(rep);
   utils::check(clo.defect <= 1e-10, "make_little_group_basis: x = ({:.4f}, {:.4f}, {:.4f}): D_{} D_{} is not an element of "
                "the little group representation (defect {:.3e}).", x_crys(0), x_crys(1), x_crys(2), clo.g, clo.h, clo.defect);
+  // 1b. A_0^2 is an element of the little group
+  double sq = little_group_antiunitary_square_defect(rep);
+  utils::check(sq <= 1e-10, "make_little_group_basis: x = ({:.4f}, {:.4f}, {:.4f}): the square of the antiunitary element is not an "
+               "element of the little group representation (defect {:.3e}).", x_crys(0), x_crys(1), x_crys(2), sq);
   // 2. orbits of the pivots under H_x (smallest pivot first)
   std::vector<long> parent(Np);
   std::iota(parent.begin(), parent.end(), 0L);
@@ -438,14 +746,17 @@ inline little_group_basis_t make_little_group_basis(pivot_symmetry_t const& ps, 
  * rank 0 built the bases of all IBZ q, so that every rank holds the same basis whatever its thread count.
  */
 inline void broadcast_little_group_basis(auto& comm, little_group_basis_t& B) {
-  std::array<long, 5> hdr = {B.Np, B.n_H, B.n_orbits, B.n_irrep(), long(B.row.size())};
-  comm.broadcast_n(hdr.data(), 5, 0);
-  B.Np = hdr[0]; B.n_H = hdr[1]; B.n_orbits = hdr[2];
+  std::array<long, 6> hdr = {B.Np, B.n_H, B.n_orbits, B.n_irrep(), long(B.row.size()), B.n_anti};
+  comm.broadcast_n(hdr.data(), 6, 0);
+  B.Np = hdr[0]; B.n_H = hdr[1]; B.n_orbits = hdr[2]; B.n_anti = hdr[5];
   long ni = hdr[3], nnz = hdr[4];
+  B.irrep_kind.resize(ni); B.irrep_partner.resize(ni);
   B.irrep_dim.resize(ni); B.irrep_mult.resize(ni); B.col0.resize(ni); B.z_block_offset.resize(ni + 1);
   B.col_ptr.resize(B.Np + 1); B.row.resize(nnz); B.val.resize(nnz);
   comm.broadcast_n(B.irrep_dim.data(), ni, 0);
   comm.broadcast_n(B.irrep_mult.data(), ni, 0);
+  comm.broadcast_n(B.irrep_kind.data(), ni, 0);
+  comm.broadcast_n(B.irrep_partner.data(), ni, 0);
   comm.broadcast_n(B.col0.data(), ni, 0);
   comm.broadcast_n(B.z_block_offset.data(), ni + 1, 0);
   comm.broadcast_n(B.col_ptr.data(), B.Np + 1, 0);
@@ -504,6 +815,35 @@ inline void to_irrep_block_average(long i, nda::ArrayOfRank<2> auto const& M, li
 }
 
 /**
+ * Block B_i of irrep i of the magnetic-little-group average of M, into the complex m_i x m_i view Bi: with B_i^0 the block
+ * of the H_x-average (average_rows: (1/d_i) sum_r F_r^H M F_r, as to_irrep_block_average) or of the first row only (r = 0):
+ *   lg_complex: B_i^0;  lg_real: Re B_i^0 (A_0 maps the block to its complex conjugate);
+ *   lg_pair_first: (B_i^0 + conj(B_{i'}^0)) / 2, i' the partner (A_0 maps the block of i' to conj of that of i);
+ *   lg_pair_conj: 0 (never used: its block is conj of the partner's).
+ * Called per matrix by solve_W_irrep_blocks (Pi, first row) and once per run for the Z blocks (average) by scr_coulomb_t.
+ */
+inline void to_irrep_block_magnetic(long i, nda::ArrayOfRank<2> auto const& M, little_group_basis_t const& b,
+                                    nda::ArrayOfRank<2> auto&& Bi, std::vector<ComplexType>& T, bool average_rows) {
+  long m = b.irrep_mult[i];
+  auto block0 = [&](long i2, auto&& out) {
+    if (average_rows) to_irrep_block_average(i2, M, b, out, T);
+    else to_irrep_block(i2, M, b, out, T, 0);
+  };
+  int kind = b.irrep_kind.empty() ? int(lg_complex) : b.irrep_kind[i];
+  if (kind == lg_pair_conj) { Bi = ComplexType(0); return; }
+  block0(i, Bi);
+  if (kind == lg_real) {
+    for (long a = 0; a < m; ++a)
+      for (long c = 0; c < m; ++c) Bi(a, c) = ComplexType(Bi(a, c).real(), 0.0);
+  } else if (kind == lg_pair_first) {
+    nda::array<ComplexType, 2> Bp(m, m);
+    block0(b.irrep_partner[i], Bp);
+    for (long a = 0; a < m; ++a)
+      for (long c = 0; c < m; ++c) Bi(a, c) = 0.5 * (Bi(a, c) + std::conj(Bp(a, c)));
+  }
+}
+
+/**
  * M += sum_b F_{i,b} B_i F_{i,b}^H of one irrep (the caller zeroes M once, then adds every irrep). Y is scratch of at
  * least Np m_i elements. Steps per row b: 1. Y = F_b B_i on the rows F_b touches; 2. M(p, r) += Y(p, j) conj(F_b(r, j)).
  * Called by solve_W_irrep_blocks for W of every matrix.
@@ -540,13 +880,15 @@ inline void from_irrep_block_add(long i, nda::ArrayOfRank<2> auto const& Bi, lit
 /**
  * W_c = Z (I - Pi Z)^{-1} - Z of one matrix, in place over Pi, rank-local (the arithmetic of the Dyson step of
  * scr_coulomb_t::dyson_W_in_place on one rank): 1. A = I - Pi Z; 2. X = Z A^{-1} from the LU of A^T (the C-ordered A is
- * the Fortran-ordered A^T); 3. Pi = X - Z. A and X are scratch of the shape of Pi. Returns the LAPACK info.
+ * the Fortran-ordered A^T); 3. Pi = X - Z. A and X are scratch of the shape of Pi. Complex or real (double) arrays.
+ * Returns the LAPACK info.
  */
 inline long dyson_W_serial(nda::ArrayOfRank<2> auto&& Pi, nda::ArrayOfRank<2> auto const& Z,
                            nda::ArrayOfRank<2> auto&& A, nda::ArrayOfRank<2> auto&& X) {
+  using value_t = typename std::decay_t<decltype(Pi)>::value_type;
   long n = Pi.extent(0);
   // 1. A = I - Pi Z
-  nda::blas::gemm(ComplexType(-1.0), Pi, Z, ComplexType(0.0), A);
+  nda::blas::gemm(value_t(-1.0), Pi, Z, value_t(0.0), A);
   for (long p = 0; p < n; ++p) A(p, p) += 1.0;
   // 2. X = Z A^{-1}: A^T X^T = Z^T
   X = Z;
@@ -565,13 +907,15 @@ inline long dyson_W_serial(nda::ArrayOfRank<2> auto&& Pi, nda::ArrayOfRank<2> au
 struct w_irrep_workspace_t {
   std::vector<ComplexType> pi_blocks;   // all irrep blocks of Pi
   std::vector<ComplexType> A, X;        // Dyson scratch (largest block, or the whole matrix)
+  std::vector<double> Pr, Zr, Ar, Xr;  // real blocks (lg_real): Pi, Z, scratch
   std::vector<ComplexType> T;           // transform scratch
   double t_transform = 0.0, t_solve = 0.0;   // accumulated seconds
 };
 
 /**
  * W_c = Z (I - Pi Z)^{-1} - Z of one matrix on the irrep blocks of the basis b, in place over the whole Np x Np Pi:
- * 1. B_i = F_{i,0}^H Pi F_{i,0} for every irrep; 2. W_i = Z_i (I - B_i Z_i)^{-1} - Z_i per irrep (dyson_W_serial);
+ * 1. B_i = F_{i,0}^H Pi F_{i,0} for every irrep (to_irrep_block_magnetic); 2. W_i = Z_i (I - B_i Z_i)^{-1} - Z_i per irrep
+ * (dyson_W_serial; real for lg_real, conj of the partner for lg_pair_conj);
  * 3. Pi = sum_{i,b} F_{i,b} W_i F_{i,b}^H. Z_i are the blocks of Z in the same basis, in a flat store with the offsets
  * b.z_block_offset (the whole Z when b.trivial(), which skips the transforms). Returns the first nonzero LAPACK info.
  * Called per (w, q) matrix by scr_coulomb_t::dyson_W_in_place_irreps.
@@ -591,23 +935,47 @@ inline long solve_W_irrep_blocks(little_group_basis_t const& b, ComplexType cons
     ws.t_solve += now() - t0;
     return info;
   }
-  // 1. blocks of Pi
+  // 1. blocks of Pi (magnetic average, first row; the conjugate partner of a pair is not computed)
   double t0 = now();
   ws.pi_blocks.resize(b.block_elements());
   for (long i = 0; i < b.n_irrep(); ++i) {
     long m = b.irrep_mult[i];
     view_t Bi({m, m}, ws.pi_blocks.data() + b.z_block_offset[i]);
-    to_irrep_block(i, Pi, b, Bi, ws.T);
+    to_irrep_block_magnetic(i, Pi, b, Bi, ws.T, false);
   }
   double t1 = now();
-  // 2. Dyson step per irrep
-  long mmax = b.max_mult();
-  ws.A.resize(mmax * mmax); ws.X.resize(mmax * mmax);
+  // 2. Dyson step per irrep: complex, real (lg_real), or the conjugate of the partner (lg_pair_conj)
+  long mmax_c = 0, mmax_r = 0;   // largest complex and real block
+  for (long i = 0; i < b.n_irrep(); ++i) {
+    if (b.irrep_kind[i] == lg_real) mmax_r = std::max(mmax_r, b.irrep_mult[i]);
+    else if (b.irrep_kind[i] != lg_pair_conj) mmax_c = std::max(mmax_c, b.irrep_mult[i]);
+  }
+  ws.A.resize(mmax_c * mmax_c); ws.X.resize(mmax_c * mmax_c);
+  ws.Pr.resize(mmax_r * mmax_r); ws.Zr.resize(mmax_r * mmax_r); ws.Ar.resize(mmax_r * mmax_r); ws.Xr.resize(mmax_r * mmax_r);
   for (long i = 0; i < b.n_irrep(); ++i) {
     long m = b.irrep_mult[i];
-    view_t Bi({m, m}, ws.pi_blocks.data() + b.z_block_offset[i]), A({m, m}, ws.A.data()), X({m, m}, ws.X.data());
-    long inf = dyson_W_serial(Bi, Zv(m, Z_blocks + b.z_block_offset[i]), A, X);
+    if (b.irrep_kind[i] == lg_pair_conj) continue;
+    view_t Bi({m, m}, ws.pi_blocks.data() + b.z_block_offset[i]);
+    ComplexType const* Zi = Z_blocks + b.z_block_offset[i];
+    long inf = 0;
+    if (b.irrep_kind[i] == lg_real) {
+      // Real block: Pi_i, Z_i are real up to round-off, so W_i is solved with real LU and GEMM
+      using rview_t = nda::array_view<double, 2>;
+      rview_t Pr({m, m}, ws.Pr.data()), Zr({m, m}, ws.Zr.data()), Ar({m, m}, ws.Ar.data()), Xr({m, m}, ws.Xr.data());
+      for (long e = 0; e < m * m; ++e) { ws.Pr[e] = ws.pi_blocks[b.z_block_offset[i] + e].real(); ws.Zr[e] = Zi[e].real(); }
+      inf = dyson_W_serial(Pr, Zr, Ar, Xr);
+      for (long e = 0; e < m * m; ++e) ws.pi_blocks[b.z_block_offset[i] + e] = ComplexType(ws.Pr[e], 0.0);
+    } else {
+      view_t A({m, m}, ws.A.data()), X({m, m}, ws.X.data());
+      inf = dyson_W_serial(Bi, Zv(m, Zi), A, X);
+    }
     if (inf != 0 and info == 0) info = inf;
+  }
+  for (long i = 0; i < b.n_irrep(); ++i) {
+    if (b.irrep_kind[i] != lg_pair_conj) continue;
+    long m = b.irrep_mult[i];
+    ComplexType const* Wp = ws.pi_blocks.data() + b.z_block_offset[b.irrep_partner[i]];
+    for (long e = 0; e < m * m; ++e) ws.pi_blocks[b.z_block_offset[i] + e] = std::conj(Wp[e]);
   }
   double t2 = now();
   // 3. Pi = sum F_{i,b} W_i F_{i,b}^H
