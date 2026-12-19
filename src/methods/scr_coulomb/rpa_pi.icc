@@ -48,6 +48,10 @@ namespace solvers {
 
     auto [t_pgrid, t_bsize] = scr_coulomb_t::Pi_tau_proc_grid(
         mpi->comm.size(), nt_half, nqpts_ibz, ns, nkpts);
+    if (_pi_sink) {
+      long np = utils::find_proc_grid_min_diff(mpi->comm.size(),1,1);
+      t_pgrid = {1,1,np,mpi->comm.size()/np};
+    }
     long ntpools = t_pgrid[0];
     long np_P = t_pgrid[2];
     long np_Q = t_pgrid[3];
@@ -61,7 +65,7 @@ namespace solvers {
 
     _Timer.start("PI_ALLOC_R");
     auto dPi_tqPQ = make_distributed_array<local_Array_4D_t>(
-        mpi->comm, t_pgrid, {nt_half, nqpts_ibz, Np, Np}, t_bsize);
+        mpi->comm, t_pgrid, {_pi_sink ? 1L : long(nt_half), nqpts_ibz, Np, Np}, t_bsize);
     auto [t_origin, q_origin, P_origin, Q_origin] = dPi_tqPQ.origin();
     auto [nt_loc, nq_loc, NP_loc, NQ_loc] = dPi_tqPQ.local_shape();
 
@@ -139,7 +143,7 @@ namespace solvers {
       }
     };
 
-    for (size_t it=0; it<nt_loc; it++) {
+    for (size_t it=0; it<(_pi_sink ? nt_half : nt_loc); it++) {
       // setup Gp
       _Timer.start("PI_PRIM_TO_AUX");
       thc_solver_comm::primary_to_aux(0, 0, G_tskij(it+t_origin,nda::ellipsis{}), dlift_p, thc, MF->kp_to_ibz(), MF->kp_trev(), lift_row);
@@ -205,7 +209,7 @@ namespace solvers {
       if (nkpts != 1) {
         // FT back to q-space
         _Timer.start("PI_FT_R");
-        auto Piq_2D = nda::reshape(Pi_tqPQ_loc(it,nda::ellipsis{}),
+        auto Piq_2D = nda::reshape(Pi_tqPQ_loc(_pi_sink ? 0 : it,nda::ellipsis{}),
                                    shape_t<2>{nqpts_ibz, NP_loc*NQ_loc});
         auto GGR_2D = nda::reshape(GG_RPQ, shape_t<2>{nkpts, NP_loc*NQ_loc});
         if (paths.q_fft) {
@@ -218,8 +222,9 @@ namespace solvers {
         }
         _Timer.stop("PI_FT_R");
       } else {
-        Pi_tqPQ_loc(it,nda::ellipsis{}) = GG_RPQ;
+        Pi_tqPQ_loc(_pi_sink ? 0 : it,nda::ellipsis{}) = GG_RPQ;
       }
+      if (_pi_sink) _pi_sink(it,dPi_tqPQ);
     } // it
     _Timer.start("PI_BARRIER_R");
     dPi_tqPQ.communicator()->barrier();

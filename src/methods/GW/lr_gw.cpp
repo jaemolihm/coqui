@@ -19,12 +19,15 @@
  */
 
 
+#include <algorithm>
+#include <cstdlib>
 #include <memory>
 #include <optional>
 
 #include "mpi3/communicator.hpp"
 #include "nda/nda.hpp"
 #include "nda/blas.hpp"
+#include "nda/lapack.hpp"
 #include "numerics/gemm_guard.hpp"
 #include "numerics/hadamard_sum.hpp"
 #include "numerics/shared_array/nda.hpp"
@@ -43,13 +46,16 @@
 #include "methods/HF/lr_thc_comm.hpp"
 #include "methods/GW/gw_t.h"
 #include "methods/GW/lr_gw.hpp"
+#include "methods/GW/lr_sigma_reduce.hpp"
+#include "methods/HF/pivot_pair_mask.hpp"
 
 namespace methods {
   namespace solvers {
 
-    lr_gw::lr_gw(nda::array<double, 1> const& q_pert, std::string div)
+    lr_gw::lr_gw(nda::array<double, 1> const& q_pert, std::string div, bool tr_pairing)
       : _q_pert(q_pert),
         _div_treatment(std::move(div)),
+        _tr_pairing(tr_pairing),
         _Timer() {
 
       for (auto& v: {"EVALUATE_SIGMA_R",
@@ -57,7 +63,7 @@ namespace methods {
                       "SIGMA_PRIM_TO_AUX", "SIGMA_FT_R",
                       "SIGMA_HADPROD_R", "SIGMA_AUX_TO_PRIM",
                       "SIGMA_FT_COEFF", "SIGMA_W_COPY",
-                      "SIGMA_FINAL_REDUCE",
+                      "SIGMA_FINAL_REDUCE", "SIGMA_PAIR_RECOVER",
                       "SIGMA_DIV_CORR",
                       "SIGMA_A2P_ALLOC", "SIGMA_A2P_GEMM",
                       "SIGMA_A2P_REDUCE"}) {
@@ -85,12 +91,12 @@ namespace methods {
         const nda::array_view<ComplexType, 5>& G_tskij,
         dArr_4D_t& dDeltaW_tqPQ,
         thc_reader_t& thc,
-        const dArr_5D_t& dG_tsRPQ,
-        const dArr_5D_t& dG_mtau_tsRPQ,
+        const lr_G_R_cache& dG_tsRPQ,
+        const lr_G_R_cache& dG_mtau_tsRPQ,
         const lr_ibc_DeltaX* ibc,
         const nda::array_view<ComplexType, 4>* S_skij,
         const nda::array<ComplexType, 1>* eps_inv_head,
-        const nda::array<ComplexType, 1>* delta_eps_inv_head) {
+        const nda::array<ComplexType, 1>* delta_eps_inv_head, dArr_4D_t* lift, const lr_G_R_cache* forward) {
 
       _init_kpq_map(thc);
 
@@ -99,7 +105,7 @@ namespace methods {
 
       sDeltaSigma_tskij.set_zero();
       _eval_sigma_Rspace(sDeltaSigma_tskij, thc, &DeltaG_tskij, &dW_tRPQ, &G_tskij, &dDeltaW_tqPQ,
-                         ibc, &dG_tsRPQ, &dG_mtau_tsRPQ);
+                         ibc, &dG_tsRPQ, &dG_mtau_tsRPQ, lift, forward);
 
       // Each divergence correction belongs to the term it corrects, so it is
       // applied here rather than by the caller. Both are no-ops under "ignore_g0".
@@ -156,8 +162,8 @@ namespace methods {
         const nda::array_view<ComplexType, 5>& G_tskij,
         dArr_4D_t& dDeltaW_tqPQ,
         thc_reader_t& thc,
-        const dArr_5D_t& dG_tsRPQ,
-        const dArr_5D_t& dG_mtau_tsRPQ,
+        const lr_G_R_cache& dG_tsRPQ,
+        const lr_G_R_cache& dG_mtau_tsRPQ,
         const nda::array_view<ComplexType, 4>* S_skij,
         const nda::array<ComplexType, 1>* delta_eps_inv_head) {
 
@@ -221,7 +227,7 @@ namespace methods {
       // S(k+q)·G·S(k) reduces exactly to gw_t::Sigma_div_correction's
       // S(k)·G·S(k). Route through the node-local LR kernel to avoid the
       // ground-state version's per-call shm window + global all_reduce.
-      _sigma_div_correction(sDeltaSigma_tskij, G_tskij, S_skij, thc, delta_eps_inv_head);
+      _sigma_div_correction(sDeltaSigma_tskij, G_tskij, S_skij, thc, delta_eps_inv_head, /*is_unpert_G=*/true);
       _Timer.stop("SIGMA_DIV_CORR");
     }
 
@@ -234,7 +240,7 @@ namespace methods {
     // =========================================================================
     void lr_gw::_setup_workspace(thc_reader_t& thc, dArr_4D_t const& dW_ref,
                                   bool do_term1, bool do_term2,
-                                  long ns, long nk_ibz) {
+                                  long ns, long nk_ibz, bool borrow_lift) {
       if (_setup_done) {
         // The cached workspace is specific to the term combination it was built
         // for (term2-only buffers are conditionally allocated); reusing it under
@@ -257,6 +263,15 @@ namespace methods {
       auto grid   = dW_ref.grid();
       auto bsize  = dW_ref.block_size();
       auto lshape = dW_ref.local_shape();
+      auto origin = dW_ref.origin();
+      if (do_term1 && _stars && _stars->packed_W) {
+        auto const& tile = *_stars->packed_W;
+        grid = tile.grid;
+        bsize = tile.block;
+        origin = tile.origin;
+        lshape = tile.shape;
+        gshape[2] = gshape[3] = thc.Np();
+      }
       long NP = gshape[2], NQ = gshape[3];
       long NP_loc = lshape[2], NQ_loc = lshape[3];
       long np_P = grid[2], np_Q = grid[3];
@@ -265,21 +280,19 @@ namespace methods {
       long t_origin = dW_ref.origin()[0];
 
       // aux_to_primary flattens (s,k) of the aux and primary operands
-      // onto a common leading index, so the two k-axes must have equal extent.
-      utils::check(nk_ibz == nkpts,
+      // onto a common leading index, so the two k-axes must have equal extent
+      // (or compact field representative slots when _stars is active).
+      utils::check(nk_ibz == nkpts || (_stars && nk_ibz == long(_stars->k.representatives.size())),
                    "lr_gw::_setup_workspace: nk_ibz={} != nkpts={}", nk_ibz, nkpts);
 
       _tau_comm.emplace(mpi->comm.split(t_origin, mpi->comm.rank()));
       _tau_mpi.emplace(utils::make_mpi_context(*_tau_comm));
 
       // The ΔG aux buffer is read by term 1 only.
-      if (do_term1)
+      if (do_term1 && !borrow_lift)
         _dG_skPQ.emplace(make_distributed_array<local_Array_4D_t>(
             *_tau_comm, {1, 1, np_P, np_Q}, {ns, nkpts, NP, NQ},
             {1, 1, P_bs, Q_bs}));
-      _dSigma_skPQ.emplace(make_distributed_array<local_Array_4D_t>(
-          *_tau_comm, {1, 1, np_P, np_Q}, {ns, nkpts, NP, NQ},
-          {1, 1, P_bs, Q_bs}));
 
       // Contract: Σ is undivided along (s,k) and lives on _tau_comm, so each τ slab
       // of ΔΣ is written only by its pool, each rank of _tau_mpi->node_comm adding a
@@ -287,10 +300,12 @@ namespace methods {
       // a pool's per-node partials when the pool spans nodes.
 
       // W2 tau-slice buffer (term 2 only; term 1 uses a contiguous view)
-      if (do_term2) _W2_tau_RPQ.resize(nkpts, NP_loc, NQ_loc);
+      // Compact field ΔW transforms directly into the pair workspace.
+      if (do_term2 && !borrow_lift) _W2_tau_RPQ.resize(nkpts, NP_loc, NQ_loc);
 
-      // Aux→Primary partial: one (nbnd, nbnd) block per (s,k).
-      _A2P_buf_iab.resize(ns * nkpts, MF->nbnd(), MF->nbnd());
+      // The final contraction needs only the k representatives in field mode.
+      long nout = _stars ? long(_stars->k.representatives.size()) : nkpts;
+      _A2P_buf_iab.resize(ns * nout, MF->nbnd(), MF->nbnd());
 
       // k<->R transforms: blocked FFT by default; COQUI_DEBUG_GEMM_FT=1
       // selects the gemm path with explicit FT coefficients (kept for testing).
@@ -320,6 +335,47 @@ namespace methods {
                 use_gemm_ft ? "gemm (COQUI_DEBUG_GEMM_FT)" : "FFT");
       _Timer.stop("SIGMA_FT_COEFF");
 
+      if (_stars && _fft_k)
+        _spatial.emplace(*_stars, *MF, false, *_fft_k, origin[2], NP_loc, origin[3], NQ_loc);
+      // The field FFT gathers all ΔG inputs into independent packed columns.
+      // Its inverse can write Σ into the now unused local ΔG tile, including in X.
+      if (!_spatial || !do_term1)
+        _dSigma_skPQ.emplace(make_distributed_array<local_Array_4D_t>(
+            *_tau_comm, {1, 1, np_P, np_Q}, {ns, nkpts, NP, NQ},
+            {1, 1, P_bs, Q_bs}));
+      if (_spatial && do_term1 && utils::is_q_gamma(_q_pert) && !_tr_pairing && _stars->k.representatives.size() < size_t(nkpts)) {
+        // A τ pool may span hosts. Each host independently forms complete batches
+        // from its node-replicated ΔG, so the shared window needs no inter-host reduction.
+        auto& local_team = _tau_mpi->node_comm;
+        const long nr = _stars->k.representatives.size(), width = local_team.size();
+        const long pool = _tau_mpi->comm.size(), batches = (nr + width - 1) / width;
+        const bool compact_in = (nk_ibz == nr);
+        int eligible = (compact_in || width == pool || 2 * batches * pool <= nkpts) ? 1 : 0;
+        MPI_Allreduce(MPI_IN_PLACE, &eligible, 1, MPI_INT, MPI_MIN, mpi->comm.get());
+        if (eligible) {
+          _field_slab.emplace(std::addressof(local_team), std::array<long,3>{width,thc.Np(),thc.Np()}, false);
+          app_log(2, "field_ibz: Sigma representative lift {} / {} k, {} matrices per host in pool of {}",
+                  nr, nkpts, width, pool);
+        }
+      }
+      if (_tr_pairing) {
+        utils::check(ns == 1 && MF->npol() == 1, "lr_gw: tr_pairing requires nspin = npol = 1");
+        utils::check(nkpts == 1 || !use_gemm_ft,
+                     "lr_gw: tr_pairing needs the FFT k<->R transform (COQUI_DEBUG_GEMM_FT is set)");
+        // 1. Pieces of the pivot axis: cut at the (P,Q) tile boundaries of every rank of the τ pool, L pieces per interval
+        long P_org = origin[2], Q_org = origin[3];
+        std::array<long, 4> my_tile = {P_org, P_org + NP_loc, Q_org, Q_org + NQ_loc};
+        std::vector<long> all_tiles(4 * _tau_comm->size());
+        _tau_comm->all_gather_n(my_tile.data(), 4, all_tiles.data());
+        std::vector<long> cuts(all_tiles.begin(), all_tiles.end());
+        const int L = 4;  // pieces per tile interval; L = 4 and 8 are within noise on GaP nk4
+        // 2. This rank's active sub-blocks, and the sewing of X(-k) to X(k)
+        _pair_mask.emplace(make_pivot_pair_mask(NP, P_org, NP_loc, Q_org, NQ_loc, cuts, L));
+        _init_tr_sewing(thc);
+        app_log(3, "    tr_pairing: pair mask L = {}, {:.1f}% of the local (P,Q) tile active",
+                L, 100.0 * double(_pair_mask->n_active()) / std::max(1.0, double(NP_loc * NQ_loc)));
+      }
+
       _setup_term1 = do_term1;
       _setup_term2 = do_term2;
       _setup_done = true;
@@ -336,8 +392,8 @@ namespace methods {
         const nda::array_view<ComplexType, 5>* G_tskij,
         dArr_4D_t* dDeltaW_tqPQ,
         const lr_ibc_DeltaX* ibc,
-        const dArr_5D_t* dG_tsRPQ,
-        const dArr_5D_t* dG_mtau_tsRPQ) {
+        const lr_G_R_cache* dG_tsRPQ,
+        const lr_G_R_cache* dG_mtau_tsRPQ, dArr_4D_t* lift, const lr_G_R_cache* forward) {
       _Timer.start("EVALUATE_SIGMA_R");
 
       bool do_term1 = (DeltaG_tskij != nullptr);
@@ -362,7 +418,7 @@ namespace methods {
       auto& G_ref = do_term1 ? *DeltaG_tskij : *G_tskij;
       auto ns = G_ref.shape(1);
       auto nt = G_ref.shape(0);
-      auto nk_ibz = G_ref.shape(2);
+      auto nk_ibz = do_term1 ? DeltaG_tskij->shape(2) : sDeltaSigma_tskij.shape()[2];
 
       // Extract tau distribution and array dimensions from whichever W is available.
       // Term 1: dW_tRPQ     has (t,R,P,Q) layout, pgrid (tpools,1,np_P,np_Q).
@@ -371,7 +427,9 @@ namespace methods {
       // The PQ grid/block parameters are re-derived from dW_ref inside
       // _setup_workspace; here we only need the local PQ shape for the loop.
       dArr_4D_t const& dW_ref = do_term1 ? *dW_tRPQ : *dDeltaW_tqPQ;
-      auto dW_lshape = dW_ref.local_shape();
+      const bool packed = do_term1 && _stars && _stars->packed_W;
+      auto dW_lshape = packed ? _stars->packed_W->shape : dW_ref.local_shape();
+      auto origin = packed ? _stars->packed_W->origin : dW_ref.origin();
       auto NP_loc = dW_lshape[2], NQ_loc = dW_lshape[3];
 
       // Both layouts: axis 0 = t (distributed), axis 1 = R or q (undivided)
@@ -390,47 +448,64 @@ namespace methods {
                      "lr_gw: term1 nt_loc={} != term2 nt_loc={}", nt_loc, dDeltaW_tqPQ->local_shape()[0]);
         utils::check(dDeltaW_tqPQ->origin()[0] == t_origin,
                      "lr_gw: term1 t_origin={} != term2 t_origin={}", t_origin, dDeltaW_tqPQ->origin()[0]);
-        utils::check(dDeltaW_tqPQ->local_shape()[1] == nkpts,
-                     "lr_gw: term2 q-axis must be undivided, nq_loc={} != nkpts={}",
-                     dDeltaW_tqPQ->local_shape()[1], nkpts);
+        const long nq = dDeltaW_tqPQ->global_shape()[1];
+        const bool compact = _stars && nq >= long(_stars->q.representatives.size()) && nq < nkpts;
+        utils::check(dDeltaW_tqPQ->grid()[1] == 1 && dDeltaW_tqPQ->origin()[1] == 0 &&
+                     dDeltaW_tqPQ->local_shape()[1] == nq && (nq == nkpts || compact),
+                     "lr_gw: term2 needs an undivided q axis with full or field-representative rows "
+                     "(local {}, global {}, nkpts {})", dDeltaW_tqPQ->local_shape()[1], nq, nkpts);
         utils::check(dDeltaW_tqPQ->local_shape()[2] == NP_loc &&
                      dDeltaW_tqPQ->local_shape()[3] == NQ_loc &&
-                     dDeltaW_tqPQ->origin()[2] == dW_tRPQ->origin()[2] &&
-                     dDeltaW_tqPQ->origin()[3] == dW_tRPQ->origin()[3],
+                     dDeltaW_tqPQ->origin()[2] == origin[2] &&
+                     dDeltaW_tqPQ->origin()[3] == origin[3],
                      "lr_gw: term2 PQ tiling mismatch vs term1 "
                      "(local ({},{}) origin ({},{}) vs local ({},{}) origin ({},{}))",
                      dDeltaW_tqPQ->local_shape()[2], dDeltaW_tqPQ->local_shape()[3],
                      dDeltaW_tqPQ->origin()[2], dDeltaW_tqPQ->origin()[3],
-                     NP_loc, NQ_loc, dW_tRPQ->origin()[2], dW_tRPQ->origin()[3]);
+                     NP_loc, NQ_loc, origin[2], origin[3]);
       }
 
       app_log(3, "    nt_loc={}, nkpts={}, t_origin={}, NP_loc={}, NQ_loc={}",
               nt_loc, nkpts, t_origin, NP_loc, NQ_loc);
-
-      // The G^R cache (it,s,R,P,Q) must share this call's τ-dist (hard check).
-      if (do_term2) {
-        long P_org_W = dW_ref.origin()[2], Q_org_W = dW_ref.origin()[3];
-        std::array<long, 5> want_lshape = {nt_loc, ns, nkpts, NP_loc, NQ_loc};
-        for (auto const* c : {dG_tsRPQ, dG_mtau_tsRPQ}) {
-          utils::check(c->local_shape() == want_lshape && c->origin()[0] == t_origin &&
-                       c->origin()[3] == P_org_W && c->origin()[4] == Q_org_W,
-                       "lr_gw::_eval_sigma_Rspace: G^R cache layout mismatch vs τ-dist "
-                       "(want local_shape (t,s,R,P,Q)=({},{},{},{},{}), origin t/P/Q={}/{}/{}).",
-                       nt_loc, ns, nkpts, NP_loc, NQ_loc, t_origin, P_org_W, Q_org_W);
-        }
-      }
 
       // === Steps 0+1: tau subcommunicator, work arrays, FT coefficients ===
       // Built once and cached across SCF iterations (comm/node splits are
       // collective; shm windows and distributed buffers are expensive to
       // recreate). Kept out of the kernel for readability.
       _Timer.start("SIGMA_ALLOC");
-      _setup_workspace(thc, dW_ref, do_term1, do_term2, ns, nk_ibz);
+      _setup_workspace(thc, dW_ref, do_term1, do_term2, ns, nk_ibz, lift != nullptr);
+      if (lift) {
+        int relation = MPI_UNEQUAL;
+        MPI_Comm_compare(lift->communicator()->get(), _tau_comm->get(), &relation);
+        utils::check(_spatial && do_term1 && do_term2 && !_dG_skPQ &&
+                     (relation == MPI_IDENT || relation == MPI_CONGRUENT) &&
+                     lift->global_shape() == shape_t<4>{ns,nkpts,thc.Np(),thc.Np()} &&
+                     lift->local_shape() == shape_t<4>{ns,nkpts,NP_loc,NQ_loc} &&
+                     lift->origin() == shape_t<4>{0,0,origin[2],origin[3]},
+                     "lr_gw: incompatible Π lift workspace");
+      } else if (do_term1) {
+        utils::check(_dG_skPQ.has_value(), "lr_gw: missing ΔG workspace");
+        lift = std::addressof(*_dG_skPQ);
+      }
+      utils::check(!packed || (_spatial && long(_spatial->cols.size()) == dW_ref.local_shape()[2]),
+                   "lr_gw: inconsistent compact W cache");
+      if (do_term2)
+        for (auto const* c : {dG_tsRPQ, dG_mtau_tsRPQ})
+          c->check(t_origin, nt_loc, ns, nkpts, origin[2], NP_loc, origin[3], NQ_loc, _spatial);
+      if (_tr_pairing && DeltaG_tskij) _check_tr_even_DeltaG(*DeltaG_tskij);
 
+      if (forward) {
+        utils::check(lift && _spatial && _field_slab && !ibc && do_term1 && do_term2 && ns == 1,
+                     "forward ΔG requires fused compact field Σ");
+        forward->check(t_origin, nt_loc, ns, nkpts, origin[2], NP_loc, origin[3], NQ_loc, _spatial);
+      }
+      utils::check(!do_term2 || dDeltaW_tqPQ->global_shape()[1] != nkpts ||
+                   _W2_tau_RPQ.shape() == std::array<long,3>{nkpts,NP_loc,NQ_loc},
+                   "missing dense ΔW scratch");
       // Local aliases so the loop body below reads as before.
       // The Σ buffer is accumulated in R-space (dSigma_sRPQ) and FT'd in place
       // to k-space (aliased dSigma_skPQ) before aux_to_primary.
-      auto& dSigma_sRPQ = *_dSigma_skPQ;
+      auto& dSigma_sRPQ = (_spatial && do_term1) ? *lift : *_dSigma_skPQ;
       auto& ft_buffer = _ft_buffer;
       auto& W2_tau_RPQ = _W2_tau_RPQ;
       // gemm-path coefficients; engaged only when the FFT optionals are empty
@@ -438,6 +513,22 @@ namespace methods {
       auto& opt_sf_kR = _sf_kR;
       auto& opt_sf_qR = _sf_qR;
       _Timer.stop("SIGMA_ALLOC");
+
+      // For a split orbit (including pivot exchange under time reversal),
+      // expose a single τ slice of representative q matrices to the pool.
+      // Closed tiles still read locally without a shared copy.
+      // Persistent across iterations to avoid per-call 1.2 GiB shm alloc/fault churn.
+      const bool use_w_slab = (do_term2 && dDeltaW_tqPQ->global_shape()[1] != nkpts && !_stars->local_W(*dDeltaW_tqPQ));
+      if (use_w_slab) {
+        auto shape = dDeltaW_tqPQ->global_shape();
+        std::array<long, 3> slab_shape{shape[1], shape[2], shape[3]};
+        if (!_w_slab) {
+          _w_slab.emplace(*_tau_mpi, slab_shape, false);
+          app_log(2, "LR field response: {} representative q, shared single-tau gather", shape[1]);
+        } else {
+          utils::check(_w_slab->shape() == slab_shape, "lr_gw: compact ΔW slab shape changed");
+        }
+      }
 
       // === Step 2: Per-tau loop with inner minus_t loop ===
       for (long it_local = 0; it_local < nt_loc; ++it_local) {
@@ -449,24 +540,69 @@ namespace methods {
         // (t,q,P,Q)) is transformed q→R out of place into W2_tau_RPQ (or copied
         // there for a single k).
         if (do_term2) {
-          auto W2_in_2D = nda::reshape(dDeltaW_tqPQ->local()(it_local, nda::ellipsis{}),
-                                       shape_t<2>{nkpts, NP_loc * NQ_loc});
-          auto W2_2D = nda::reshape(W2_tau_RPQ, shape_t<2>{nkpts, NP_loc * NQ_loc});
-          if (nkpts == 1) {
-            // Single k: R = q, copy
-            _Timer.start("SIGMA_W_COPY");
-            W2_2D = W2_in_2D;
-            _Timer.stop("SIGMA_W_COPY");
-          } else if (_fft_q) {
-            // Using FFT (out of place: ΔW(q) is not overwritten, so no copy)
+          if (dDeltaW_tqPQ->global_shape()[1] != nkpts) {
             _Timer.start("SIGMA_FT_R");
-            _fft_q->k_to_R(W2_in_2D, W2_2D);
+            auto& pairs = _spatial.value();
+            auto const& piv = _stars->piv;
+            auto const& q = _stars->q;
+            const long p0 = origin[2], q0 = origin[3];
+            auto W = dDeltaW_tqPQ->local()(it_local,nda::ellipsis{});
+            auto gather = [&](auto const& src, long a0, long b0) {
+              pairs.prepare_q_lift(*_stars, p0, q0, a0, b0, src.extent(2));
+              const long nslots = long(pairs.q_members.size());
+              const long trank = _tau_mpi->node_comm.rank();
+              for (long s = 0; s < nslots; ++s) {
+                const long slot = (trank + s) % nslots;
+                auto const* matrix = src(slot, nda::ellipsis{}).data();
+                for (long i : pairs.q_members[slot]) {
+                  const double sign = _vector ? q.sign[i] : 1.0;
+                  auto const& list = pairs.q_lifts[2 * q.op(i) + (q.anti[i] ? 1 : 0)];
+                  if (list.empty()) continue;
+                  auto const* phase = piv.q_phase(i, nda::range::all).data();
+                  auto* row = pairs.second(_fft_q->mesh_slot(i), nda::range::all).data();
+                  for (auto const& e : list)
+                    row[e.column] = sign * phase[e.p] * std::conj(phase[e.q]) * matrix[e.offset];
+                }
+              }
+            };
+            if (use_w_slab) {
+              // Each (P,Q) has exactly one owner. Synchronize readers before
+              // reusing the window, and publish all writes before gathering.
+              bool split = _tau_mpi->node_comm.size() != _tau_comm->size();
+              if (split) _w_slab->set_zero();
+              else _w_slab->node_sync();
+              auto src = _w_slab->local();
+              src(nda::range::all,nda::range(p0,p0+NP_loc),nda::range(q0,q0+NQ_loc)) = W;
+              if (split) _w_slab->all_reduce_parallel();
+              else _w_slab->node_sync();
+              gather(src,0,0);
+            } else {
+              gather(W,p0,q0);
+            }
+            if (!pairs.cols.empty()) _fft_q->k_to_R_mesh_ordered(pairs.second, pairs.second.extent(1) % 256 == 0);
             _Timer.stop("SIGMA_FT_R");
           } else {
-            // Using the gemm path with explicit FT coefficients
-            _Timer.start("SIGMA_FT_R");
-            math::detail::gemm_guarded(opt_sf_qR->local(), W2_in_2D, W2_2D);
-            _Timer.stop("SIGMA_FT_R");
+            auto W2_in_2D = nda::reshape(dDeltaW_tqPQ->local()(it_local, nda::ellipsis{}),
+                                         shape_t<2>{nkpts, NP_loc * NQ_loc});
+            auto W2_2D = nda::reshape(W2_tau_RPQ, shape_t<2>{nkpts, NP_loc * NQ_loc});
+            if (nkpts == 1) {
+              // Single k: R = q, copy
+              _Timer.start("SIGMA_W_COPY");
+              W2_2D = W2_in_2D;
+              _Timer.stop("SIGMA_W_COPY");
+            } else if (_fft_q) {
+              // Using FFT (out of place: ΔW(q) is not overwritten, so no copy)
+              _Timer.start("SIGMA_FT_R");
+              if (_spatial) _spatial->transform(*_fft_q, W2_in_2D, _spatial->second);
+              else if (_pair_mask) _fft_q->k_to_R(W2_in_2D, W2_2D, _pair_mask->runs);  // active (P,Q) columns only
+              else            _fft_q->k_to_R(W2_in_2D, W2_2D);
+              _Timer.stop("SIGMA_FT_R");
+            } else {
+              // Using the gemm path with explicit FT coefficients
+              _Timer.start("SIGMA_FT_R");
+              math::detail::gemm_guarded(opt_sf_qR->local(), W2_in_2D, W2_2D);
+              _Timer.stop("SIGMA_FT_R");
+            }
           }
         }
 
@@ -481,18 +617,28 @@ namespace methods {
           long it_out = minus_t ? (nt - 1 - it_w) : it_w;
 
           // Term 1: ΔG ⊙ W_c
-          if (do_term1) {
-            auto& dG_skPQ = *_dG_skPQ;
+          const bool reuse = forward && !minus_t;
+          if (do_term1 && !reuse) {
+            auto& dG_skPQ = *lift;
             // dG_skPQ needs no zeroing: primary_to_aux closes every (s,k) block
             // with a 3-argument gemm, i.e. β = 0, over the full local P range and
             // all of Q, so the whole local block is assigned before it is read.
+            // With the pair mask only its active blocks are assigned; the others are never read
+            // (the k->R FFT, the Hadamard product and aux_to_primary run on the same runs).
             _Timer.start("SIGMA_PRIM_TO_AUX");
             auto DeltaG_slice = (*DeltaG_tskij)(it_g, nda::ellipsis{});
             // DeltaX correction: the unperturbed G(τ) view is O_unpert (no copy)
             auto G_tau = unpert_G_slice(ibc, it_g);
-            lr_thc_comm::primary_to_aux(0, 0, DeltaG_slice, dG_skPQ, thc,
+            if (_field_slab && !ibc)
+              lift_field_pairs(*_field_slab, *_stars, *_spatial, *_fft_k, thc, DeltaG_slice,
+                               _spatial->first, origin[2], origin[3], _vector, _tr_odd, false);
+            else {
+              utils::check(DeltaG_slice.shape(1) == nkpts,
+                           "lr_gw: compact DeltaG requires field representative lift");
+              lr_thc_comm::primary_to_aux(0, 0, DeltaG_slice, dG_skPQ, thc,
                                         MF->kp_to_ibz(), MF->kp_trev(), _kpq_map,
-                                        ibc, G_tau ? &*G_tau : nullptr);
+                                        ibc, G_tau ? &*G_tau : nullptr, _pair_mask ? &*_pair_mask : nullptr);
+            }
             _Timer.stop("SIGMA_PRIM_TO_AUX");
 
             if (nkpts != 1) {
@@ -500,7 +646,11 @@ namespace methods {
               auto G_3D = nda::reshape(dG_skPQ.local(), shape_t<3>{ns, nkpts, NP_loc * NQ_loc});
               for (long s = 0; s < ns; ++s) {
                 if (_fft_k) {
-                  _fft_k->k_to_R(G_3D(s, nda::ellipsis{}), G_3D(s, nda::ellipsis{}));
+                  if (_field_slab && !ibc) {
+                    if (!_spatial->cols.empty()) _fft_k->k_to_R_mesh_ordered(_spatial->first, _spatial->first.extent(1) % 256 == 0);
+                  } else if (_spatial) _spatial->transform(*_fft_k, G_3D(s,nda::ellipsis{}), _spatial->first);
+                  else if (_pair_mask) _fft_k->k_to_R(G_3D(s, nda::ellipsis{}), G_3D(s, nda::ellipsis{}), _pair_mask->runs);
+                  else            _fft_k->k_to_R(G_3D(s, nda::ellipsis{}), G_3D(s, nda::ellipsis{}));
                 } else {
                   auto f_Rk = opt_sf_Rk->local();
                   math::detail::gemm_guarded(f_Rk, G_3D(s, nda::ellipsis{}), ft_buffer);
@@ -520,14 +670,41 @@ namespace methods {
             std::array<math::had_sum_term_t, 2> terms;
             long nterms = 0;
             if (do_term1)
-              terms[nterms++] = {_dG_skPQ->local()(s, nda::ellipsis{}).data(),
+              terms[nterms++] = {lift->local()(s, nda::ellipsis{}).data(),
                                  dW_tRPQ->local()(it_local, nda::ellipsis{}).data()};
             if (do_term2) {
               auto& cache = minus_t ? *dG_mtau_tsRPQ : *dG_tsRPQ;
-              terms[nterms++] = {cache.local()(it_local, s, nda::ellipsis{}).data(), W2_tau_RPQ.data()};
+              terms[nterms++] = {cache.values(it_local, s, nda::ellipsis{}).data(), _spatial ? nullptr : W2_tau_RPQ.data()};
             }
             auto Sigma_RPQ = dSigma_sRPQ.local()(s, nda::ellipsis{});
-            math::had_sum(Sigma_RPQ.data(), terms.data(), nterms, NP_loc * NQ_loc * nkpts, -1.0);
+            if (_spatial) {
+              auto& pairs = *_spatial;
+              auto dg = reuse ? forward->values(it_local,0,nda::ellipsis{}).data() : pairs.first.data();
+              const double inv_nk = 1.0 / double(nkpts);
+              for (long r = 0; r < nkpts; ++r)
+                for (long j = 0; j < long(pairs.cols.size()); ++j) {
+                  long c = r * NP_loc * NQ_loc + pairs.cols[j];
+                  ComplexType val = 0.;
+                  if (do_term1) val -= dg[r * long(pairs.cols.size()) + j] * terms[0].y[packed ? r * long(pairs.cols.size()) + j : c];
+                  if (do_term2) val -= terms[nterms-1].x[r * long(pairs.cols.size()) + j] * pairs.second(r,j);
+                  pairs.first(r,j) = val * inv_nk;
+                }
+            } else if (_pair_mask) {
+              // Active (P,Q) runs of every R only, each with its mask weight
+              const long ncol = NP_loc * NQ_loc;
+              std::array<math::had_sum_term_t, 2> shifted = terms;
+              for (long R = 0; R < nkpts; ++R)
+                for (auto const& run : _pair_mask->runs) {
+                  const long off = R * ncol + run.c0;
+                  for (long it = 0; it < nterms; ++it) {
+                    shifted[it].x = terms[it].x + off;
+                    shifted[it].y = terms[it].y + off;
+                  }
+                  math::had_sum(Sigma_RPQ.data() + off, shifted.data(), nterms, run.len, -run.weight);
+                }
+            } else {
+              math::had_sum(Sigma_RPQ.data(), terms.data(), nterms, NP_loc * NQ_loc * nkpts, -1.0);
+            }
           }
           _Timer.stop("SIGMA_HADPROD_R");
 
@@ -537,7 +714,9 @@ namespace methods {
             auto Sigma_3D = nda::reshape(dSigma_sRPQ.local(), shape_t<3>{ns, nkpts, NP_loc * NQ_loc});
             for (long s = 0; s < ns; ++s) {
               if (_fft_k) {
-                _fft_k->R_to_k(Sigma_3D(s, nda::ellipsis{}), Sigma_3D(s, nda::ellipsis{}));
+                if (_spatial) _spatial->inverse(*_fft_k, dSigma_sRPQ.local()(s,nda::ellipsis{}), _vector);
+                else if (_pair_mask) _fft_k->R_to_k(Sigma_3D(s, nda::ellipsis{}), Sigma_3D(s, nda::ellipsis{}), _pair_mask->runs);
+                else            _fft_k->R_to_k(Sigma_3D(s, nda::ellipsis{}), Sigma_3D(s, nda::ellipsis{}));
               } else {
                 auto f_kR = opt_sf_kR->local();
                 math::detail::gemm_guarded(f_kR, Sigma_3D(s, nda::ellipsis{}), ft_buffer);
@@ -553,15 +732,27 @@ namespace methods {
           long slab = long(sDeltaSigma_tskij.size()) / sDeltaSigma_tskij.shape()[0];
           lr_thc_comm::aux_to_primary(0, 0, ComplexType(1.0), dSigma_skPQ,
                                       sDeltaSigma_tskij, it_out * slab, _tau_mpi->node_comm,
-                                      thc, MF->ks_to_k(0), _kpq_map, &_Timer, &_A2P_buf_iab);
+                                      thc, MF->ks_to_k(0), _kpq_map, &_Timer, &_A2P_buf_iab,
+                                      _pair_mask ? &*_pair_mask : nullptr, _stars ? &_stars->k.representatives : nullptr,
+                                      !_a2p_comm_verified);
+          _a2p_comm_verified = true;
           _Timer.stop("SIGMA_AUX_TO_PRIM");
         } // pass
       } // it_local
 
       // Synchronize and distribute across all nodes
       _Timer.start("SIGMA_FINAL_REDUCE");
-      sDeltaSigma_tskij.all_reduce_parallel();
+      if (_stars && !_pair_mask && !ibc)
+        reduce_field_sigma(sDeltaSigma_tskij, _stars->k.representatives, _A2P_buf_iab);
+      else sDeltaSigma_tskij.all_reduce_parallel();
       _Timer.stop("SIGMA_FINAL_REDUCE");
+
+      // tr_pairing: the node-replicated ΔΣ holds the masked projections A(k); complete it from the partners
+      if (_pair_mask) {
+        _Timer.start("SIGMA_PAIR_RECOVER");
+        _recover_pair_masked_sigma(sDeltaSigma_tskij);
+        _Timer.stop("SIGMA_PAIR_RECOVER");
+      }
 
       // Precomputed IBC correction, added once per node after the reduction: every
       // τ slab was written above, and each node holds the full ΔΣ. Striped over the
@@ -587,6 +778,151 @@ namespace methods {
 
 
     // =========================================================================
+    // _init_tr_sewing: X(-k) = conj(X(k)) T_k and the k maps of the TR pairing
+    // =========================================================================
+    void lr_gw::_init_tr_sewing(thc_reader_t& thc) {
+      using F_matrix_t = nda::matrix<ComplexType, nda::F_layout>;
+      auto MF = thc.MF();
+      const long nkpts = MF->nkpts();
+      const long nbnd = MF->nbnd();
+      const long Np = thc.Np();
+      // 1. pairs {k, -k-q_pert} and the map k -> -k
+      nda::array<double, 1> zero_q(3);
+      zero_q = 0.0;
+      _tr_pairs = utils::make_tr_pair_map(MF->kpts_crystal(), _q_pert);
+      auto minus_k = utils::make_tr_pair_map(MF->kpts_crystal(), zero_q).partner;
+      _tr_sewing_kij.resize(nkpts, nbnd, nbnd);
+      _tr_sewing_kij = ComplexType(0.0);
+      _tr_sewing_identity.assign(nkpts, 0);
+      // 2. T_k = argmin ||conj(X(k)) T - X(-k)||, T_k = 1 where X(-k) = conj(X(k)) holds to round-off;
+      //    k split over the ranks of the τ pool and summed below
+      double worst = 0.0;
+      for (long k = _tau_comm->rank(); k < nkpts; k += _tau_comm->size()) {
+        auto Xk = thc.X(0, 0, k);
+        auto Xmk = thc.X(0, 0, minus_k(k));
+        nda::array<ComplexType, 2> Xm(Xmk);
+        const double norm_Xm = nda::frobenius_norm(Xm);
+        F_matrix_t A(Np, nbnd);
+        A = nda::conj(Xk);
+        if (nda::frobenius_norm(nda::array<ComplexType, 2>(A - Xm)) <= 1e-13 * norm_Xm) {
+          _tr_sewing_identity[k] = 1;
+          for (long i = 0; i < nbnd; ++i) _tr_sewing_kij(k, i, i) = 1.0;
+          continue;
+        }
+        F_matrix_t A_fit(A), B(Np, nbnd);
+        B = Xm;
+        nda::array<double, 1> S(nbnd);
+        int rank = 0;
+        long info = nda::lapack::gelss(A_fit, B, S, -1.0, rank);
+        utils::check(info == 0, "lr_gw::_init_tr_sewing: gelss failed (info={}) at k={}", info, k);
+        nda::array<ComplexType, 2> T(B(nda::range(0, nbnd), nda::range::all));
+        nda::array<ComplexType, 2> res(Np, nbnd);
+        nda::blas::gemm(ComplexType(1.0), nda::array<ComplexType, 2>(A), T, ComplexType(0.0), res);
+        res -= Xm;
+        const double rel = nda::frobenius_norm(res) / norm_Xm;
+        worst = std::max(worst, rel);
+        utils::check(rel < 1e-8,
+                     "lr_gw::_init_tr_sewing: X(-k) = conj(X(k)) T_k fails at k={} (relative residual {:.2e} > 1e-8): the "
+                     "band window cuts a degenerate multiplet differently at k and -k, tr_pairing is not valid", k, rel);
+        // 3. the recovery formula uses T^-1 = T^†: ||T^† T - 1||_F / sqrt(nbnd) < 1e-8
+        nda::array<ComplexType, 2> TdT(nbnd, nbnd);
+        nda::blas::gemm(ComplexType(1.0), nda::dagger(T), T, ComplexType(0.0), TdT);
+        for (long i = 0; i < nbnd; ++i) TdT(i, i) -= 1.0;
+        const double unit = nda::frobenius_norm(TdT) / std::sqrt(double(nbnd));
+        utils::check(unit < 1e-8, "lr_gw::_init_tr_sewing: the sewing matrix T_k is not unitary at k={} (||T^†T - 1|| = {:.2e})",
+                     k, unit);
+        _tr_sewing_kij(k, nda::ellipsis{}) = T;
+      }
+      _tau_comm->all_reduce_in_place_n(_tr_sewing_kij.data(), _tr_sewing_kij.size(), std::plus<>{});
+      std::vector<long> identity_l(_tr_sewing_identity.begin(), _tr_sewing_identity.end());
+      _tau_comm->all_reduce_in_place_n(identity_l.data(), identity_l.size(), std::plus<>{});
+      _tau_comm->all_reduce_in_place_n(&worst, 1, mpi3::max<>{});
+      for (long k = 0; k < nkpts; ++k) _tr_sewing_identity[k] = identity_l[k] ? 1 : 0;
+      app_log(3, "    tr_pairing: sewing residual max {:.2e}, T_k != 1 at {} of {} k",
+              worst, long(nkpts - std::count(_tr_sewing_identity.begin(), _tr_sewing_identity.end(), char(1))), nkpts);
+    }
+
+
+    // =========================================================================
+    // _check_tr_even_DeltaG: ΔG(k) = conj(T_{k+q}) ΔG(-k-q)^T T_k^T
+    // =========================================================================
+    void lr_gw::_check_tr_even_DeltaG(const nda::array_view<ComplexType, 5>& DeltaG_tskij) {
+      const long nt = DeltaG_tskij.shape(0);
+      // 1. τ slices tested: first and middle; ΔG(τ) of a TR-even source satisfies the sewing relation at every τ
+      for (long it : {0L, nt / 2}) {
+        double num = 0.0, den = 0.0;
+        for (long k = 0; k < long(_tr_sewing_kij.shape(0)); ++k) {
+          const long h = _tr_pairs.partner(k), kq = _kpq_map(k);
+          // 2. ΔG(k) - conj(T_{k+q}) ΔG(h)^T T_k^T
+          nda::matrix<ComplexType> Tkq_conj = nda::conj(_tr_sewing_kij(kq, nda::ellipsis{}));
+          nda::matrix<ComplexType> Yt = nda::transpose(DeltaG_tskij(it, 0, h, nda::ellipsis{}));
+          nda::matrix<ComplexType> tmp(Yt.shape());
+          nda::matrix<ComplexType> pred(Yt.shape());
+          nda::blas::gemm(ComplexType(1.0), Tkq_conj, Yt, ComplexType(0.0), tmp);
+          nda::blas::gemm(ComplexType(1.0), tmp, nda::transpose(_tr_sewing_kij(k, nda::ellipsis{})), ComplexType(0.0), pred);
+          nda::matrix<ComplexType> Xk = DeltaG_tskij(it, 0, k, nda::ellipsis{});
+          num += std::pow(nda::frobenius_norm(nda::matrix<ComplexType>(Xk - pred)), 2);
+          den += std::pow(nda::frobenius_norm(Xk), 2);
+        }
+        const double rel = std::sqrt(num / std::max(den, 1e-300));
+        utils::check(rel < 1e-4,
+                     "lr_gw: tr_pairing needs a time-reversal-even ΔG, but ΔG(τ index {}) violates ΔG(k) = conj(T_(k+q)) "
+                     "ΔG(-k-q)^T T_k^T by {:.2e} (relative L2)", it, rel);
+      }
+    }
+
+
+    // =========================================================================
+    // _recover_pair_masked_sigma: ΔΣ(k) = A(k) + conj(T_{k+q}) A(-k-q)^T T_k^T
+    // =========================================================================
+    void lr_gw::_recover_pair_masked_sigma(sArrv_5D_t& sDeltaSigma_tskij) {
+      auto [nts, ns, nkpts, nbnd, nbnd2] = sDeltaSigma_tskij.shape();
+      auto node_comm = sDeltaSigma_tskij.node_comm();
+      const long node_rank = node_comm->rank(), node_size = node_comm->size();
+      const long npairs = long(_tr_pairs.reps.size());
+      auto Sigma = sDeltaSigma_tskij.local();
+      // F_k(X) = conj(T_{k+q}) X^T T_k^T for the partner block X of k, added to the block of k
+      auto add_partner_transposed = [&](long k, nda::matrix<ComplexType> const& X, nda::matrix<ComplexType>& out,
+                                        nda::matrix<ComplexType>& tmp) {
+        const long kq = _kpq_map(k);
+        if (_tr_sewing_identity[k] and _tr_sewing_identity[kq]) {
+          // T = 1: out += X^T
+          for (long i = 0; i < nbnd; ++i)
+            for (long j = 0; j < nbnd; ++j) out(i, j) += X(j, i);
+        } else {
+          // out += conj(T_{k+q}) X^T T_k^T
+          nda::matrix<ComplexType> Tkq_conj = nda::conj(_tr_sewing_kij(kq, nda::ellipsis{}));
+          nda::blas::gemm(ComplexType(1.0), Tkq_conj, nda::transpose(X), ComplexType(0.0), tmp);
+          nda::blas::gemm(ComplexType(1.0), tmp, nda::transpose(_tr_sewing_kij(k, nda::ellipsis{})), ComplexType(1.0), out);
+        }
+      };
+      nda::matrix<ComplexType> a(nbnd, nbnd), b(nbnd, nbnd), out_a(nbnd, nbnd), out_b(nbnd, nbnd), tmp(nbnd, nbnd);
+      sDeltaSigma_tskij.win().fence();
+      // 1. every (τ, s, pair {k, h = -k-q}) item: both blocks from the old pair, written back
+      for (long item = node_rank; item < nts * ns * npairs; item += node_size) {
+        const long it = item / (ns * npairs), is = (item / npairs) % ns, ip = item % npairs;
+        const long k = _tr_pairs.reps[ip], h = _tr_pairs.partner(k);
+        a = Sigma(it, is, k, nda::ellipsis{});
+        out_a = a;
+        if (h == k) {
+          // 2. fixed point: ΔΣ(k) = A(k) + conj(T_{k+q}) A(k)^T T_k^T
+          add_partner_transposed(k, a, out_a, tmp);
+        } else {
+          // 3. pair: ΔΣ(k) = A(k) + F_k(A(h)), ΔΣ(h) = A(h) + F_h(A(k))
+          b = Sigma(it, is, h, nda::ellipsis{});
+          out_b = b;
+          add_partner_transposed(k, b, out_a, tmp);
+          add_partner_transposed(h, a, out_b, tmp);
+          Sigma(it, is, h, nda::ellipsis{}) = out_b;
+        }
+        Sigma(it, is, k, nda::ellipsis{}) = out_a;
+      }
+      sDeltaSigma_tskij.win().fence();
+      sDeltaSigma_tskij.communicator()->barrier();
+    }
+
+
+    // =========================================================================
     // _sigma_div_correction: LR-aware divergence correction
     //   ΔΣ^div_{ij} = factor · S(k+q) · ΔG · S(k)
     //
@@ -602,7 +938,8 @@ namespace methods {
         const nda::array_view<ComplexType, 5>& DeltaG_tskij,
         const nda::array_view<ComplexType, 4>& S_skij,
         thc_reader_t& thc,
-        const nda::array<ComplexType, 1>& eps_inv_head) {
+        const nda::array<ComplexType, 1>& eps_inv_head,
+        bool is_unpert_G) {
       auto div_treatment = _div_treatment;
       app_log(3, "  LR divergence correction: {}", div_treatment);
 
@@ -631,19 +968,33 @@ namespace methods {
         nda::array<ComplexType, 2> buffer_ib(nbnd, nbnd);
         auto Sigma_loc = sDeltaSigma_tskij.local();
         sDeltaSigma_tskij.win().fence();
-        for (size_t tsk = node_rank; tsk < nts * ns * nkpts; tsk += node_size) {
-          size_t it = tsk / (ns * nkpts);
-          size_t is = (tsk / nkpts) % ns;
-          size_t ik = tsk % nkpts;
+        // Field expansion follows both head contributions and uses only these k.
+        const size_t nout = _stars ? _stars->k.representatives.size() : nkpts;
+        const bool compact_sigma = (_stars && sDeltaSigma_tskij.shape()[2] == long(nout) && long(nout) < MF->nkpts());
+        const bool use_ibz_G = (is_unpert_G && _ibz_G_map && DeltaG_tskij.shape(2) == _ibz_G_map->nk_ibz);
+        const bool compact_G = (!use_ibz_G && _stars && DeltaG_tskij.shape(2) == long(nout) && long(nout) < MF->nkpts());
+        for (size_t tsk = node_rank; tsk < nts * ns * nout; tsk += node_size) {
+          size_t it = tsk / (ns * nout);
+          size_t is = (tsk / nout) % ns;
+          size_t slot = tsk % nout;
+          size_t ik = _stars ? _stars->k.representatives[slot] : slot;
 
           size_t it_pos = (it < nt_half) ? it : nts - it - 1;
           RealType factor = -1.0 * MF->madelung() * eps_inv_head(it_pos).real();
 
-          auto DeltaG_ab = DeltaG_tskij(it, is, ik, nda::ellipsis{});
-          auto Sigma_ij = Sigma_loc(it, is, ik, nda::ellipsis{});
+          auto Sigma_ij = Sigma_loc(it, is, compact_sigma ? slot : ik, nda::ellipsis{});
           auto S_kq = S_skij(is, _kpq_map(ik), all, all);  // S at k+q
           auto S_k = S_skij(is, ik, all, all);              // S at k
-          nda::blas::gemm(S_kq, DeltaG_ab, buffer_ib);
+          if (use_ibz_G) {
+            const long ik_g = _ibz_G_map->kp_to_ibz(ik);
+            if (_ibz_G_map->kp_trev(ik))
+              nda::blas::gemm(S_kq, nda::transpose(DeltaG_tskij(it, is, ik_g, nda::ellipsis{})), buffer_ib);
+            else
+              nda::blas::gemm(S_kq, DeltaG_tskij(it, is, ik_g, nda::ellipsis{}), buffer_ib);
+          } else {
+            auto DeltaG_ab = DeltaG_tskij(it, is, compact_G ? slot : ik, nda::ellipsis{});
+            nda::blas::gemm(S_kq, DeltaG_ab, buffer_ib);
+          }
           nda::blas::gemm(ComplexType(factor), buffer_ib, S_k, ComplexType(1.0), Sigma_ij);
         }
         sDeltaSigma_tskij.win().fence();

@@ -100,6 +100,32 @@ public:
     utils::check(_cap >= 1, "lr_gcr: the basis capacity must be >= 1.");
   }
 
+  /// Restrict basis vectors to this rank's representative band-matrix runs.
+  /// Scaling by sqrt(star size) preserves the full-BZ real inner product.
+  /// When S is already compact on the representatives, pass weights_S of length nr
+  /// while weights_F has length nk (zero on non-representatives).
+  void set_star_weights(iter_scf::hist_vec_layout const& layout,
+                        std::vector<double> const& weights_F, long nb2,
+                        std::vector<double> const* weights_S = nullptr) {
+    _compressed = true;
+    _runs.clear();
+    _compact = 0;
+    auto append = [&](auto slice, long offset, std::vector<double> const& wvec) {
+      auto [first, end] = slice;
+      for (long i = first; i < end;) {
+        long len = std::min(end - i, nb2 - i % nb2);
+        double w = wvec[(i / nb2) % wvec.size()];
+        if (w != 0) {
+          _runs.push_back({offset + i - first, _compact, len, w});
+          _compact += len;
+        }
+        i += len;
+      }
+    };
+    append(layout.F_startend(), 0, weights_F);
+    append(layout.S_startend(), layout.F_len(), weights_S ? *weights_S : weights_F);
+  }
+
   /// A step with η below this redirects the next probe along the newest image.
   static constexpr double eta_kick = 0.01;
   /// ‖w⊥‖ / ‖w‖ at or below this marks the image as dependent on the stored W.
@@ -162,20 +188,33 @@ public:
     utils::check(probe_vec.F.size() == layout.F_len() and probe_vec.S.size() == layout.S_len(),
                  "lr_gcr: probe slices ({}, {}) != partition slices ({}, {})",
                  probe_vec.F.size(), probe_vec.S.size(), layout.F_len(), layout.S_len());
-    const long n = layout.F_len() + layout.S_len();
+    const long full = layout.F_len() + layout.S_len();
+    const long n = _compressed ? _compact : full;
     auto F_range = layout.F_range();
     auto S_range = layout.S_range();
     auto F_slice = layout.F_view_slice(F_inout);
 
     // _g <- g(y), _y <- y, both as [F; S]. Sized once per (layout of) solve.
     if (_g.size() != n) { _g = Vec1D(n); _y = Vec1D(n); }
-    _g(F_range) = F_slice;
-    _y(F_range) = probe_vec.F;
-    if (layout.S_size_total() > 0) {
-      _g(S_range) = layout.S_view_slice(S_inout);
-      _y(S_range) = probe_vec.S;
+    const long f_len = layout.F_len();
+    const bool has_S = layout.S_size_total() > 0;
+    if (_compressed) {
+      if (has_S) {
+        auto S_slice = layout.S_view_slice(S_inout);
+        pack_pair(F_slice, S_slice, f_len, _g);
+        pack_pair(probe_vec.F, probe_vec.S, f_len, _y);
+      } else {
+        pack_F(F_slice, _g);
+        pack_F(probe_vec.F, _y);
+      }
+    } else {
+      _g(F_range) = F_slice;
+      _y(F_range) = probe_vec.F;
+      if (has_S) {
+        _g(S_range) = layout.S_view_slice(S_inout);
+        _y(S_range) = probe_vec.S;
+      }
     }
-
     _g -= _y;                             // r(y) = g(y) − y
     const bool probe_was_kick = _kick;
     bool kick = false, extended = false;
@@ -283,18 +322,81 @@ public:
     } else if (precond) {
       // Next probe x + M⁻¹ r
       if (_z.size() != n) _z = Vec1D(n);
-      (*precond)(_r, _z);
+      if (_compressed) {
+        Vec1D fg(full), fy(full);
+        unpack(_r, fg);
+        (*precond)(fg, fy);
+        pack(fy, _z);
+      } else (*precond)(_r, _z);
       _y() = _x + _z;
     } else {
       // Next probe x + r
       _y() = _x + _r;
     }
-    F_slice = _y(F_range);
-    if (layout.S_size_total() > 0) layout.S_view_slice(S_inout) = _y(S_range);
+    if (_compressed) {
+      if (has_S) {
+        auto S_slice = layout.S_view_slice(S_inout);
+        unpack_pair(_y, f_len, F_slice, S_slice);
+      } else {
+        unpack_F(_y, F_slice);
+      }
+    } else {
+      F_slice = _y(F_range);
+      if (has_S) layout.S_view_slice(S_inout) = _y(S_range);
+    }
     return rn;
   }
 
 private:
+  struct run { long full, compact, len; double weight; };
+  std::vector<run> _runs;
+  bool _compressed = false;
+  long _compact = 0;
+  void pack(Vec1D const& full, Vec1D& compact) const {
+    for (auto r : _runs)
+      for (long j = 0; j < r.len; ++j) compact(r.compact+j) = r.weight * full(r.full+j);
+  }
+  void unpack(Vec1D const& compact, Vec1D& full) const {
+    full = 0.0; // images are reconstructed after the shared slices are gathered
+    for (auto r : _runs)
+      for (long j = 0; j < r.len; ++j) full(r.full+j) = compact(r.compact+j) / r.weight;
+  }
+  template<typename FSlice>
+  void pack_F(FSlice const& F_s, Vec1D& compact) const {
+    for (auto r : _runs)
+      for (long j = 0; j < r.len; ++j) compact(r.compact+j) = r.weight * F_s(r.full+j);
+  }
+  template<typename FSlice, typename SSlice>
+  void pack_pair(FSlice const& F_s, SSlice const& S_s, long f_len, Vec1D& compact) const {
+    for (auto r : _runs) {
+      if (r.full < f_len) {
+        for (long j = 0; j < r.len; ++j) compact(r.compact+j) = r.weight * F_s(r.full+j);
+      } else {
+        long s0 = r.full - f_len;
+        for (long j = 0; j < r.len; ++j) compact(r.compact+j) = r.weight * S_s(s0+j);
+      }
+    }
+  }
+  template<typename FSlice>
+  void unpack_F(Vec1D const& compact, FSlice&& F_s) const {
+    F_s = 0.0;
+    for (auto r : _runs)
+      for (long j = 0; j < r.len; ++j) F_s(r.full+j) = compact(r.compact+j) / r.weight;
+  }
+  template<typename FSlice, typename SSlice>
+  void unpack_pair(Vec1D const& compact, long f_len, FSlice&& F_s, SSlice&& S_s) const {
+    F_s = 0.0;
+    S_s = 0.0;
+    for (auto r : _runs) {
+      if (r.full < f_len) {
+        for (long j = 0; j < r.len; ++j) F_s(r.full+j) = compact(r.compact+j) / r.weight;
+      } else {
+        long s0 = r.full - f_len;
+        for (long j = 0; j < r.len; ++j) S_s(s0+j) = compact(r.compact+j) / r.weight;
+      }
+    }
+  }
+
   size_t _cap;
   size_t _n = 0;       // live basis pairs
   size_t _head = 0;    // ring origin

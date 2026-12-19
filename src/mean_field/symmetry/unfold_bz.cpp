@@ -428,6 +428,36 @@ namespace {
   }
 
   /**
+   * Cartesian rotation R of each symmetry operation of mf, x_cart -> R x_cart for k and r.
+   * Called by unfold_velocity_matrix (v(k') = R v(k)) and by unfold_mf for the ParentSymmetry/ group.
+   *
+   *   1. crystal row vectors transform as (k+G)' = (k+G) Rinv (utils::transform_miller_indices), and
+   *      x_cart = x_crys recv with recv(i,:) = b_i
+   *   2. M = recv^{-1} Rinv recv, R = M^T
+   */
+  std::vector<nda::array<double,2>> cartesian_rotations(MF const& mf)
+  {
+    auto symm_list = mf.symm_list();
+    nda::matrix<double> recv_inv(3,3);
+    recv_inv = mf.recv();
+    nda::inverse3_in_place(recv_inv);
+    std::vector<nda::array<double,2>> R_cart;
+    for (auto const& S : symm_list) {
+      nda::array<double,2> M(3,3), R(3,3);
+      for (int i=0; i<3; ++i)
+        for (int j=0; j<3; ++j) {
+          M(i,j) = 0.0;
+          for (int a=0; a<3; ++a)
+            for (int b=0; b<3; ++b)
+              M(i,j) += recv_inv(i,a) * S.Rinv(a,b) * mf.recv(b,j);
+          R(j,i) = M(i,j);
+        }
+      R_cart.emplace_back(R);
+    }
+    return R_cart;
+  }
+
+  /**
    * Velocity matrix v(k) = <m|-i[r_x,H0]|n> of the IBZ mean field `mf`, (nspin, nkpts, 3, nbnd, nbnd), at
    * every full-BZ k. Called by unfold_mf when mf.has_v0(), so that the unfolded file carries the v0 that
    * run_lr_efield reads. The orbital at k' = S k is the orbital at k_ibz with its plane-wave coefficients
@@ -442,27 +472,8 @@ namespace {
     nda::array<ComplexType,5> v0_ibz(ns, mf.nkpts_ibz(), 3, nb, nb);
     mf.read_v0(v0_ibz());
 
-    // 2. Cartesian rotation R = recv^T Rinv^T recv^{-T} of each symmetry:
-    //    crystal row vectors transform as (k+G)' = (k+G) Rinv (utils::transform_miller_indices), and
-    //    x_cart = x_crys recv with recv(i,:) = b_i
-    auto symm_list = mf.symm_list();
-    nda::matrix<double> recv_inv(3,3);
-    recv_inv = mf.recv();
-    nda::inverse3_in_place(recv_inv);
-    std::vector<nda::array<double,2>> R_cart;
-    for (auto const& S : symm_list) {
-      // M = recv^{-1} Rinv recv, R = M^T
-      nda::array<double,2> M(3,3), R(3,3);
-      for (int i=0; i<3; ++i)
-        for (int j=0; j<3; ++j) {
-          M(i,j) = 0.0;
-          for (int a=0; a<3; ++a)
-            for (int b=0; b<3; ++b)
-              M(i,j) += recv_inv(i,a) * S.Rinv(a,b) * mf.recv(b,j);
-          R(j,i) = M(i,j);
-        }
-      R_cart.emplace_back(R);
-    }
+    // 2. Cartesian rotation of each symmetry
+    auto R_cart = cartesian_rotations(mf);
 
     // 3. v(k') = R v(k_ibz), or -R conj(v(k_ibz)) at a time-reversal k'
     nda::array<ComplexType,5> v0_full(ns, nkpts, 3, nb, nb);
@@ -488,7 +499,70 @@ namespace {
   }
 } // anonymous
 
-  void unfold_mf(MF &mf, std::string filename) {
+  void rotate_v0_to_full_bz(MF const& parent, nda::array_view<ComplexType, 5> v0_full) {
+    long ns = parent.nspin(), nkpts = parent.nkpts(), nb = parent.nbnd();
+    utils::check(v0_full.shape() == std::array<long, 5>{ns, nkpts, 3, nb, nb},
+                 "rotate_v0_to_full_bz: shape mismatch");
+    nda::array<ComplexType, 5> v0_ibz(ns, parent.nkpts_ibz(), 3, nb, nb);
+    parent.read_v0(v0_ibz());
+    auto R_cart = cartesian_rotations(parent);
+    auto kp_to_ibz = parent.kp_to_ibz();
+    auto kp_trev = parent.kp_trev();
+    auto kp_symm = parent.kp_symm();
+    for (long is = 0; is < ns; ++is)
+      for (long ik = 0; ik < nkpts; ++ik) {
+        auto const& R = R_cart[kp_symm(ik)];
+        bool trev = kp_trev(ik);
+        for (long x = 0; x < 3; ++x)
+          for (long m = 0; m < nb; ++m)
+            for (long n = 0; n < nb; ++n) {
+              ComplexType v = 0.0;
+              for (long y = 0; y < 3; ++y) {
+                ComplexType vy = v0_ibz(is, kp_to_ibz(ik), y, m, n);
+                v += R(x, y) * (trev ? -std::conj(vy) : vy);
+              }
+              v0_full(is, ik, x, m, n) = v;
+            }
+      }
+  }
+
+  bz_symm make_identity_bz_symm(MF const& parent) {
+    auto mpi = parent.mpi();
+    nda::array<double, 2> latt(3, 3), recv(3, 3);
+    latt() = parent.lattv();
+    recv() = parent.recv();
+    nda::array<double, 1> kp_grid(3);
+    for (int i = 0; i < 3; ++i) kp_grid(i) = parent.kp_grid()(i);
+    nda::array<double, 2> kpts(parent.kpts());
+    nda::stack_array<double, 3, 3> E;
+    E() = 0.0;
+    for (int i = 0; i < 3; ++i) E(i, i) = 1.0;
+    nda::stack_array<double, 3> ft;
+    ft() = 0.0;
+    std::vector<utils::symm_op> symm_list;
+    symm_list.emplace_back(utils::symm_op{E, E, ft});
+    return bz_symm(mpi->comm, true, latt, recv, kp_grid, kpts, symm_list, false);
+  }
+
+  parent_symmetry_t parent_symmetry_from_mf(MF const& parent) {
+    auto R_list = cartesian_rotations(parent);
+    auto symm_list = parent.symm_list();
+    long nsym = symm_list.size();
+    parent_symmetry_t ps;
+    ps.R_cart.resize(nsym, 3, 3);
+    ps.ft.resize(nsym, 3);
+    for (long g = 0; g < nsym; ++g) {
+      ps.R_cart(g, nda::range::all, nda::range::all) = R_list[g];
+      for (int a = 0; a < 3; ++a) ps.ft(g, a) = symm_list[g].ft(a);
+    }
+    return ps;
+  }
+
+  std::string check_full_bz_projectors(MF const& mf) {
+    return read_full_bz_projector_type(mf);
+  }
+
+  void unfold_mf(MF &mf, std::string filename, bool store_parent_symmetry) {
     auto mpi = mf.mpi();
     auto& comm = mpi->comm;
 
@@ -573,6 +647,22 @@ namespace {
         h5::h5_write_attribute(v0_ds, "includes_nonlocal", 1);
       }
 
+      // ParentSymmetry/: the point group of mf, which the identity-only symmetry of the file has dropped
+      if (store_parent_symmetry) {
+        auto symm_list = mf.symm_list();
+        auto R_cart = cartesian_rotations(mf);
+        nda::array<double,3> R_all(long(symm_list.size()), 3, 3);
+        nda::array<double,2> ft_all(long(symm_list.size()), 3);
+        for (size_t i=0; i<symm_list.size(); ++i)
+          for (int a=0; a<3; ++a) {
+            ft_all(i,a) = symm_list[i].ft(a);
+            for (int b=0; b<3; ++b) R_all(i,a,b) = R_cart[i](a,b);
+          }
+        h5::group psgrp = grp.create_group("ParentSymmetry");
+        nda::h5_write(psgrp, "R_cart", R_all, false);
+        nda::h5_write(psgrp, "ft", ft_all, false);
+      }
+
       // Hamiltonian/: local pseudopotential from the source file, nonlocal projectors from its full-BZ group
       grp.create_group("Hamiltonian");
       hamilt::pseudopot_to_h5(mf.fft_grid_dim(), grp, mf.filename(), mf::h5_input_type, false);
@@ -582,5 +672,81 @@ namespace {
       copy_full_bz_projectors(mf, qe_pp_grp, out_grp);
     }
     comm.barrier();
+  }
+
+  parent_symmetry_t broadcast_parent_symmetry(boost::mpi3::communicator& comm, MF const& mf) {
+    if (mf.is_parent_unfold_view()) return parent_symmetry_from_mf(*mf.parent_mf());
+    mf::parent_symmetry_t ps;
+    long nsym = 0;
+    if (comm.root()) {
+      if (auto stored = mf::read_parent_symmetry(mf.filename())) {
+        ps = std::move(*stored);
+        nsym = ps.R_cart.extent(0);
+      }
+    }
+    comm.broadcast_n(&nsym, 1, 0);
+    utils::check(nsym > 0,
+                 "Parent symmetry reconstruction needs the point group of the mean field, which the file {} does not carry; "
+                 "write it with unfold_mf(store_parent_symmetry=True).", mf.filename());
+    if (!comm.root()) {
+      ps.R_cart.resize(nsym, 3, 3);
+      ps.ft.resize(nsym, 3);
+    }
+    comm.broadcast_n(ps.R_cart.data(), ps.R_cart.size(), 0);
+    comm.broadcast_n(ps.ft.data(), ps.ft.size(), 0);
+    return ps;
+  }
+
+  std::vector<utils::symm_op> parent_symmetry_ops(boost::mpi3::communicator& comm, MF const& mf) {
+    return parent_symmetry_ops(broadcast_parent_symmetry(comm, mf), mf);
+  }
+
+  std::vector<utils::symm_op> parent_symmetry_ops(parent_symmetry_t const& ps, MF const& mf) {
+    nda::matrix<double> recv_inv(3, 3);
+    recv_inv = mf.recv();
+    nda::inverse3_in_place(recv_inv);
+    // Invert cartesian_rotations: Rinv = recv C^T recv^-1, where C is orthogonal.
+    std::vector<utils::symm_op> ops(ps.R_cart.extent(0));
+    for (long g = 0; g < ps.R_cart.extent(0); ++g) {
+      auto& op = ops[g];
+      for (int i = 0; i < 3; ++i) {
+        op.ft(i) = ps.ft(g, i);
+        for (int j = 0; j < 3; ++j) {
+          double r = 0.0, inv = 0.0;
+          for (int a = 0; a < 3; ++a)
+            for (int b = 0; b < 3; ++b) {
+              const double scale = mf.recv(i, a) * recv_inv(b, j);
+              r += scale * ps.R_cart(g, a, b);
+              inv += scale * ps.R_cart(g, b, a);
+            }
+          op.R(i, j) = std::round(r);
+          op.Rinv(i, j) = std::round(inv);
+          utils::check(std::abs(r - op.R(i, j)) < 1e-8 && std::abs(inv - op.Rinv(i, j)) < 1e-8,
+                       "ParentSymmetry operation {} is not integral in crystal coordinates", g);
+        }
+      }
+      for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) {
+          double v = 0.0;
+          for (int a = 0; a < 3; ++a) v += op.R(i, a) * op.Rinv(a, j);
+          utils::check(v == (i == j), "ParentSymmetry operation {} has inconsistent inverse", g);
+        }
+    }
+    return ops;
+  }
+
+  std::optional<parent_symmetry_t> read_parent_symmetry(std::string const& filename) {
+    // 1. The file's ParentSymmetry/ group, if any
+    h5::file file(filename, 'r');
+    h5::group grp(file);
+    if (not grp.has_subgroup("ParentSymmetry")) return std::nullopt;
+    h5::group psgrp = grp.open_group("ParentSymmetry");
+    parent_symmetry_t ps;
+    nda::h5_read(psgrp, "R_cart", ps.R_cart);
+    nda::h5_read(psgrp, "ft", ps.ft);
+    utils::check(ps.R_cart.extent(1) == 3 && ps.R_cart.extent(2) == 3 &&
+                 ps.ft.extent(0) == ps.R_cart.extent(0) && ps.ft.extent(1) == 3,
+                 "Malformed ParentSymmetry in {}: expected R_cart (nsym, 3, 3) and ft (nsym, 3)", filename);
+    return ps;
   }
 } // mf

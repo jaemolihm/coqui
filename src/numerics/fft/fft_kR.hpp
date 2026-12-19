@@ -29,6 +29,7 @@
 #include <map>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <vector>
 
 #include "configuration.hpp"
@@ -149,6 +150,24 @@ public:
   /// Number of k-points of the mesh.
   long nkpts() const { return _nk; }
 
+  /**
+   * k_to_R / k_to_mR / R_to_k on the columns of `runs` only: each run r (members c0, len) is the column range
+   * [r.c0, r.c0 + r.len) of (nk, nc); the other columns of `out` are left as they are. For the pivot-pair
+   * masked LR kernels, whose active columns are runs of the flattened (P,Q) index.
+   */
+  template <typename Runs>
+  void k_to_R(::nda::MemoryArrayOfRank<2> auto const& in, ::nda::MemoryArrayOfRank<2> auto&& out, Runs const& runs) {
+    apply(in, out, /*forward=*/true, 1.0 / double(_nk), /*perm_in=*/true, /*perm_out=*/false, &runs);
+  }
+  template <typename Runs>
+  void k_to_mR(::nda::MemoryArrayOfRank<2> auto const& in, ::nda::MemoryArrayOfRank<2> auto&& out, Runs const& runs) {
+    apply(in, out, /*forward=*/false, 1.0 / double(_nk), /*perm_in=*/true, /*perm_out=*/false, &runs);
+  }
+  template <typename Runs>
+  void R_to_k(::nda::MemoryArrayOfRank<2> auto const& in, ::nda::MemoryArrayOfRank<2> auto&& out, Runs const& runs) {
+    apply(in, out, /*forward=*/false, 1.0, /*perm_in=*/false, /*perm_out=*/true, &runs);
+  }
+
   /// Lexicographic mesh slot of input k-point k.
   long mesh_slot(long k) const { return _mesh_of_k[k]; }
 
@@ -239,9 +258,11 @@ private:
     return "";
   }
 
+  // Transform of all columns (runs == nullptr) or of the column runs of *runs (members c0, len)
+  template <typename Runs = void>
   void apply(::nda::MemoryArrayOfRank<2> auto const& in,
              ::nda::MemoryArrayOfRank<2> auto&& out,
-             bool forward, double scale, bool perm_in, bool perm_out) {
+             bool forward, double scale, bool perm_in, bool perm_out, Runs const* runs = nullptr) {
 #if defined(ENABLE_FFTW)
     // perm_out (R_to_k) may write a prefix of the k rows
     const long nrow_out = out.shape(0);
@@ -255,26 +276,34 @@ private:
 
     ComplexType* s = _scratch.data();  // raw buffer for the in-place FFT
 
-    // Process columns in blocks of width <= _block: transpose a block into
+    // Process the columns [cbeg, cend) in blocks of width <= _block: transpose a block into
     // k-contiguous scratch, FFT in place, then transpose (scatter) back.
-    for (long c0 = 0; c0 < nc; c0 += _block) {
-      const long b = std::min(_block, nc - c0);
-      auto& plan = plan_for_width(b);
-      // gather: _scratch(j, p) = in(r, c0 + j), p = mesh index of row r
-      for (long r = 0; r < _nk; ++r) {
-        const long p = perm_in ? _mesh_of_k[r] : r;
-        for (long j = 0; j < b; ++j) _scratch(j, p) = in(r, c0 + j);
+    auto apply_range = [&](long cbeg, long cend) {
+      utils::check(cbeg >= 0 && cend <= nc, "fft_kR_t::apply: column range [{}, {}) outside [0, {})", cbeg, cend, nc);
+      for (long c0 = cbeg; c0 < cend; c0 += _block) {
+        const long b = std::min(_block, cend - c0);
+        auto& plan = plan_for_width(b);
+        // gather: _scratch(j, p) = in(r, c0 + j), p = mesh index of row r
+        for (long r = 0; r < _nk; ++r) {
+          const long p = perm_in ? _mesh_of_k[r] : r;
+          for (long j = 0; j < b; ++j) _scratch(j, p) = in(r, c0 + j);
+        }
+        if (forward) impl::host::fwdfft(plan, s, s);
+        else         impl::host::invfft(plan, s, s);
+        // scatter (with scale): out(r, c0 + j) = scale * _scratch(j, p)
+        for (long r = 0; r < nrow_out; ++r) {
+          const long p = perm_out ? _mesh_of_k[r] : r;
+          for (long j = 0; j < b; ++j) out(r, c0 + j) = scale * _scratch(j, p);
+        }
       }
-      if (forward) impl::host::fwdfft(plan, s, s);
-      else         impl::host::invfft(plan, s, s);
-      // scatter (with scale): out(r, c0 + j) = scale * _scratch(j, p)
-      for (long r = 0; r < nrow_out; ++r) {
-        const long p = perm_out ? _mesh_of_k[r] : r;
-        for (long j = 0; j < b; ++j) out(r, c0 + j) = scale * _scratch(j, p);
-      }
+    };
+    if constexpr (std::is_void_v<Runs>) {
+      apply_range(0, nc);
+    } else {
+      for (auto const& run : *runs) apply_range(run.c0, run.c0 + run.len);
     }
 #else
-    (void)in; (void)out; (void)forward; (void)scale; (void)perm_in; (void)perm_out;
+    (void)in; (void)out; (void)forward; (void)scale; (void)perm_in; (void)perm_out; (void)runs;
     utils::check(false, "fft_kR_t::apply: built without FFTW");
 #endif
   }

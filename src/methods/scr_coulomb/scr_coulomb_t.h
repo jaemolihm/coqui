@@ -28,6 +28,7 @@
 #include <optional>
 #include <vector>
 
+#include <functional>
 #include "configuration.hpp"
 #include "nda/nda.hpp"
 #include "nda/h5.hpp"
@@ -338,6 +339,17 @@ namespace solvers {
                             THC_ERI auto &thc, bool reset_input)
     -> memory::darray_t<Array_4D_t, mpi3::communicator>;
 
+    // Optional RPA sink. The caller consumes one distributed τ plane
+    // before it is reused. G(t) is still lifted once per physical τ.
+    using pi_plane_t = memory::darray_t<nda::array<ComplexType,4>,mpi3::communicator>;
+    using pi_sink_t = std::function<void(long,pi_plane_t const&)>;
+    void set_pi_sink(pi_sink_t sink) { _pi_sink = std::move(sink); }
+
+    // Optional W_c(iω) sink invoked once per solved (q_ibz, iw) matrix in
+    // dyson_W_tau_irreps (B3) and dyson_W_in_place_irreps (B2).
+    using w_omega_sink_t = std::function<void(long, long, nda::array_const_view<ComplexType, 2>)>;
+    void set_w_omega_sink(w_omega_sink_t sink) { _w_omega_sink = std::move(sink); }
+
     /**
      * Evaluate q-dependent polarization function
      *
@@ -395,6 +407,8 @@ namespace solvers {
                            comm_t &comm, mf::MF &mf);
 
   private:
+    pi_sink_t _pi_sink;
+    w_omega_sink_t _w_omega_sink;
     /**
      * Evaluate polarization function by computing the convolution on the R space
      * @param G_tskij - [INPUT] Green's function in a primary basis on shared memory:

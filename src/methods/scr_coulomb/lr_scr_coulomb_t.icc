@@ -20,6 +20,8 @@
 
 
 #include <algorithm>
+#include <limits>
+#include <sys/mman.h>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -181,21 +183,128 @@ void lr_scr_coulomb_t::build_W_full_qpQ(
 }
 
 // Contract in lr_scr_coulomb_t.hpp.
+inline lr_scr_coulomb_t::dArr4D_concrete_t lr_scr_coulomb_t::_select_q_rows(
+    const dArr4D_concrete_t& dW_qloc_wqPQ, std::vector<long> const& sel) {
+  using math::nda::make_distributed_array;
+  using local_t = nda::array<ComplexType, 4>;
+  auto& comm = *dW_qloc_wqPQ.communicator();
+  auto [nw, nq, NP, NQ] = dW_qloc_wqPQ.global_shape();
+  long nsel = sel.size();
+
+  // 1. rows sel of the q axis of W_full(w, q, P, Q), local copy on the q-undivided layout
+  auto qloc_pgrid = dW_qloc_wqPQ.grid();
+  auto qloc_bsize = dW_qloc_wqPQ.block_size();
+  auto W_sel = make_distributed_array<local_t>(comm, qloc_pgrid, {nw, nsel, NP, NQ}, qloc_bsize);
+  auto W_qloc_loc = dW_qloc_wqPQ.local();
+  auto W_sel_loc = W_sel.local();
+  for (long i = 0; i < nsel; ++i)
+    W_sel_loc(nda::range::all, i, nda::range::all, nda::range::all) =
+        W_qloc_loc(nda::range::all, sel[i], nda::range::all, nda::range::all);
+
+  // 2. q-dist layout of nsel q points
+  auto [q_pgrid, q_bsize] = utils::lr_W_tau_local_dist(comm.size(), nw, nsel, NP);
+  auto W_out = make_distributed_array<local_t>(comm, q_pgrid, {nw, nsel, NP, NQ}, q_bsize);
+  math::nda::redistribute(W_sel, W_out);
+  return W_out;
+}
+
+// Contract in lr_scr_coulomb_t.hpp.
 void lr_scr_coulomb_t::build_W_full_operands(
-    const dArr4D_concrete_t& dW_full_wqPQ, THC_ERI auto& thc) {
-  build_W_full_qpQ(dW_full_wqPQ, thc);
+    const dArr4D_concrete_t& dW_full_wqPQ, THC_ERI auto& thc, bool tr_pairing, bool tr_dense_trim,
+    std::shared_ptr<lr_w_irrep_cache> blocks) {
+  // Operands of the Dyson: the full W_full, or the compact W_full(rep) of the TR pairs
+  const dArr4D_concrete_t* dW_ops = &dW_full_wqPQ;
+  if (_stars && dW_full_wqPQ.global_shape()[1] == long(_stars->q.representatives.size())) {
+    utils::check(_is_q_gamma && !tr_pairing, "compact field W requires Gamma");
+    _init_kpq_map(thc);
+  } else if (tr_pairing || _stars) {
+    utils::check(!_stars || (_is_q_gamma && !tr_pairing), "field_ibz needs Gamma without TR pairing");
+    // Pairs {q, -(q+Q)}: W_full(rep) and W_full(rep+Q) on the q-dist layout of the representatives
+    using math::nda::make_distributed_array;
+    _Timer.start("LR_W_COMM_QPQ");
+    _init_kpq_map(thc);
+    if (tr_pairing) {
+      _pairs.emplace(utils::make_tr_pair_map(thc.MF()->kpts_crystal(), _q_pert, tr_dense_trim));
+      _partners = _pairs->partners;
+    }
+
+    // 1. W_full on a q-undivided layout, where every rank holds all q of its (w, P, Q) block; one redistribute
+    //    serves both row selections. The redistribute only reads its source; the const_cast is for its signature.
+    auto [nw, nq, NP, NQ] = dW_full_wqPQ.global_shape();
+    auto [qloc_pgrid, qloc_bsize] = utils::lr_W_q_local_dist(dW_full_wqPQ.communicator()->size(), nw, NP);
+    auto W_qloc = make_distributed_array<nda::array<ComplexType, 4>>(*dW_full_wqPQ.communicator(), qloc_pgrid,
+                                                                     {nw, nq, NP, NQ}, qloc_bsize);
+    math::nda::redistribute(const_cast<dArr4D_concrete_t&>(dW_full_wqPQ), W_qloc);
+
+    // 2. W_full(rep) and W_full(rep+Q)
+    // A nearly full q pool can force distributed pivot products for all rows.
+    // Duplicate a real W and ΔΠ row to keep the fused FT layout. Expansion
+    // reads only the original star slots, so no padding enters physical sums.
+    _padded_reps.clear();
+    if (_stars && _stars->time_reversal) {
+      auto const& physical = _stars->q.representatives;
+      long nr = physical.size(), ranks = dW_full_wqPQ.communicator()->size();
+      long padded = ((nr + ranks - 1) / ranks) * ranks;
+      if (padded > nr && 4 * (padded - nr) <= nr &&
+          utils::lr_W_tau_local_dist(ranks, nw, nr, NP).first[1] < ranks) {
+        _padded_reps = physical;
+        _padded_reps.resize(padded, physical.front());
+        app_log(2, "field_ibz: W layout {} physical q, {} padded slots", nr, padded);
+      }
+    }
+    _dW_rep_wqPQ.emplace(_select_q_rows(W_qloc, _reps()));
+    dW_ops = &*_dW_rep_wqPQ;
+    if (not _is_q_gamma) {
+      std::vector<long> reps_pQ;
+      for (long r : _pairs->reps) reps_pQ.push_back(_kpq_map(r));
+      _dW_full_qpQ_wqPQ.emplace(_select_q_rows(W_qloc, reps_pQ));
+    }
+    _Timer.stop("LR_W_COMM_QPQ");
+  } else {
+    build_W_full_qpQ(dW_full_wqPQ, thc);
+  }
   // LR_W_COMM_BALANCE times this setup only; the per-call ΔΠ lend and return are part of EVALUATE_LR_W
   _Timer.start("LR_W_COMM_BALANCE");
+  if (blocks && _stars && _is_q_gamma) {
+    const auto [nw,nq,n,m] = dW_ops->global_shape();
+    long ranks = dW_ops->communicator()->size();
+    if (ranks > nq && ranks <= nw*nq) {
+      // Activation is collective. The same physical representatives are used
+      // by A1 and A2, including rows whose W needs the dense fallback.
+      if (!blocks->frequency_W) {
+        auto& W = blocks->frequency_W.emplace(lr_w_irrep_cache::frequency_buffer(*dW_ops, thc, _reps()));
+        math::nda::redistribute(const_cast<dArr4D_concrete_t&>(*dW_ops), W);
+        app_log(2, "LR W frequency distribution: {} ranks, {} q", ranks, nq);
+      }
+      dW_ops = &*blocks->frequency_W;
+    }
+  }
   // q pool of this rank: the ranks sharing its (w, q) block, ordered by rank (the SLATE grid of one matrix)
-  auto origin = dW_full_wqPQ.origin();
-  _pool_comm.emplace(dW_full_wqPQ.communicator()->split(origin[0] + dW_full_wqPQ.global_shape()[0] * origin[1],
-                                                         dW_full_wqPQ.communicator()->rank()));
-  _balance.emplace(dW_full_wqPQ);
-  if (_balance->active()) {
-    _balance->lend_rows(dW_full_wqPQ.local(), _W_full_borrowed);
+  auto origin = dW_ops->origin();
+  _pool_comm.emplace(dW_ops->communicator()->split(origin[0] + dW_ops->global_shape()[0] * origin[1],
+                                                    dW_ops->communicator()->rank()));
+  _balance.emplace(*dW_ops);
+  if (_balance->active() && !(blocks && _pool_comm->size() == 1)) {
+    _balance->lend_rows(dW_ops->local(), _W_full_borrowed);
     if (not _is_q_gamma) _balance->lend_rows(_dW_full_qpQ_wqPQ->local(), _W_full_qpQ_borrowed);
   }
   _Timer.stop("LR_W_COMM_BALANCE");
+  if (blocks && _pool_comm->size() == 1) {
+    _blocks = std::move(blocks);
+    if (_blocks->bases.empty()) {
+      _Timer.start("LR_W_BLOCK_SETUP");
+      _blocks->build(thc, *dW_ops, _is_q_gamma ? nullptr : &*_dW_full_qpQ_wqPQ,
+                     _W_full_borrowed, _W_full_qpQ_borrowed, _reps(), _kpq_map, _stars != nullptr);
+      _Timer.stop("LR_W_BLOCK_SETUP");
+    } else {
+      utils::check(_is_q_gamma && _blocks->representatives == _reps(),
+                   "LR W block reuse requires identical Γ representative layouts");
+      if (_blocks->schedule) _blocks->schedule->lend(dW_ops->local(), _W_full_borrowed);
+      app_log(2, "LR W blocks: reusing cached Γ operands for this phase");
+    }
+  } else if (blocks) {
+    app_log(1, "LR W blocks: distributed pivot tiles require dense products");
+  }
 }
 
 /**
@@ -212,16 +321,15 @@ void lr_scr_coulomb_t::build_W_full_operands(
  * pool, from the borrowed ΔΠ rows and the W_full rows it received at setup
  * (W_borrowed, W_qpQ_borrowed), and returned.
  */
-template<nda::MemoryArray Array_4D_t, typename communicator_t,
-         typename dW_full_t>
+template<typename dPi_t, typename dW_full_t>
 void lr_scr_coulomb_t::lr_dyson_W_in_place(
-    memory::darray_t<Array_4D_t, communicator_t>& dDeltaPi_wqPQ,
+    dPi_t& dDeltaPi_wqPQ,
     const dW_full_t& dW_full_wqPQ,
     const dW_full_t& dW_full_qpQ_wqPQ,
     const wq_tail_balance_t& balance,
     const nda::array<ComplexType, 3>& W_borrowed,
     const nda::array<ComplexType, 3>& W_qpQ_borrowed,
-    mpi3::communicator& pool_comm) {
+    mpi3::communicator& pool_comm, ComplexType* shared) {
 
   _Timer.start("EVALUATE_LR_W");
 
@@ -266,9 +374,11 @@ void lr_scr_coulomb_t::lr_dyson_W_in_place(
   auto [nw_loc, nq_loc, NP_loc, NQ_loc] = dDeltaPi_wqPQ.local_shape();
   auto [nw_g, nq_g, NP_g, NQ_g] = dDeltaPi_wqPQ.global_shape();
   auto origin = dDeltaPi_wqPQ.origin();
-  utils::check(balance.n_borrowed() == W_b.extent(0) and balance.n_borrowed() == W_qpQ_b.extent(0),
+  auto* weighted = _blocks && _blocks->schedule ? &*_blocks->schedule : nullptr;
+  long borrowed = weighted ? long(weighted->borrowed().size()) : balance.n_borrowed();
+  utils::check(borrowed == W_b.extent(0) and borrowed == W_qpQ_b.extent(0),
                "lr_dyson_W_in_place: borrowed W_full rows ({}) do not match the balance ({} rows); "
-               "build_W_full_operands must run on this W_full", W_b.extent(0), balance.n_borrowed());
+               "build_W_full_operands must run on this W_full", W_b.extent(0), borrowed);
 
   utils::check(long(pool_comm.size()) == pgrid[2] * pgrid[3],
                "lr_dyson_W_in_place: q pool communicator of {} ranks for a ({}, {}) (P, Q) grid",
@@ -281,7 +391,21 @@ void lr_scr_coulomb_t::lr_dyson_W_in_place(
   };
   nda::array<ComplexType, 2> Tmp_PQ(NP_loc, NQ_loc);
   // ΔW = W_full(q+Q) · ΔΠ · W_full(q) of one matrix, in place in DP
+  nda::array<ComplexType,2> scratch;
+  if (_blocks) scratch.resize(NP_loc, NQ_loc);
+  size_t index = 0;
+  long nblocked = 0;
   auto lr_dyson_one = [&](auto&& Wl, auto&& DP, auto&& Wr) {
+    if (_blocks) {
+      auto& row = _blocks->rows.at(index++);
+      auto& left = _is_q_gamma ? row.right : row.left;
+      nblocked += (left.basis != nullptr) + (row.right.basis != nullptr);
+      if (left.basis) left.apply<false>(DP, Tmp_PQ, scratch, _Timer);
+      else nda::blas::gemm(ComplexType(1), Wl, DP, ComplexType(0), Tmp_PQ);
+      if (row.right.basis) row.right.apply<true>(Tmp_PQ, DP, scratch, _Timer);
+      else nda::blas::gemm(ComplexType(1), Tmp_PQ, Wr, ComplexType(0), DP);
+      return;
+    }
     auto Tmp = as_PQ(Tmp_PQ());
     auto DP_ = as_PQ(DP);
     math::nda::slate_ops::multiply(as_PQ(Wl), DP_, Tmp);
@@ -291,16 +415,60 @@ void lr_scr_coulomb_t::lr_dyson_W_in_place(
   // ΔW = W_full(q+Q) · ΔΠ · W_full(q). For Q=Γ the caller passes the same object
   // for both operands, since W_full(q+Q) = W_full(q).
   nda::array<ComplexType, 3> DeltaPi_borrowed;
-  if (balance.active()) balance.lend_rows(DeltaPi_loc, DeltaPi_borrowed);
-  for (long iq = 0; iq < nq_loc; ++iq) {
-    long nw_here = (iq == balance.tail()) ? balance.n_kept() : nw_loc;
-    for (long iw = 0; iw < nw_here; ++iw)
-      lr_dyson_one(W_full_qpQ_loc(iw, iq, nda::ellipsis{}), DeltaPi_loc(iw, iq, nda::ellipsis{}),
-                   W_full_loc(iw, iq, nda::ellipsis{}));
+  if (weighted) weighted->lend(DeltaPi_loc, DeltaPi_borrowed);
+  else if (balance.active()) balance.lend_rows(DeltaPi_loc, DeltaPi_borrowed);
+  const double t0 = _blocks ? MPI_Wtime() : 0;
+  auto solve = [&](long iw, long iq) {
+    lr_dyson_one(W_full_qpQ_loc(iw, iq, nda::ellipsis{}), DeltaPi_loc(iw, iq, nda::ellipsis{}),
+                 W_full_loc(iw, iq, nda::ellipsis{}));
+  };
+  if (_blocks && _blocks->kept>=0) {
+    utils::check(shared && nq_loc==1 && _is_q_gamma,"LR W: balanced rows require shared storage");
+    for(long iw=0;iw<_blocks->kept;++iw) solve(iw,0);
+    for(long id:_blocks->guest) {
+      nda::array_view<ComplexType,2> matrix({NP_loc,NQ_loc},shared+id*NP_loc*NQ_loc);
+      auto& leg=_blocks->rows.at(index++).right;
+      if (leg.basis) {
+        leg.apply<false>(matrix,Tmp_PQ,scratch,_Timer);
+        leg.apply<true>(Tmp_PQ,matrix,scratch,_Timer);
+        nblocked+=2;
+      } else {
+        nda::blas::gemm(ComplexType(1), leg.dense_W, matrix, ComplexType(0), Tmp_PQ);
+        nda::blas::gemm(ComplexType(1), Tmp_PQ, leg.dense_W, ComplexType(0), matrix);
+      }
+    }
+  } else if (weighted) {
+    for (long id : weighted->own()) solve(weighted->w_of(id), weighted->local_q(id));
+  } else {
+    for (long iq = 0; iq < nq_loc; ++iq) {
+      long nw_here = (iq == balance.tail()) ? balance.n_kept() : nw_loc;
+      for (long iw = 0; iw < nw_here; ++iw) solve(iw,iq);
+    }
   }
-  for (long row = 0; row < balance.n_borrowed(); ++row)
+  for (long row = 0; row < borrowed; ++row)
     lr_dyson_one(W_qpQ_b(row, nda::ellipsis{}), DeltaPi_borrowed(row, nda::ellipsis{}), W_b(row, nda::ellipsis{}));
-  if (balance.active()) balance.return_rows(DeltaPi_borrowed, DeltaPi_loc);
+  if (_blocks) {
+    // Rank zero may process an unusually cheap star. Report imbalance before
+    // the return exchange or inverse FT hides waiting time in a later timer.
+    utils::check(index == _blocks->rows.size(), "LR W block cache size changed");
+    auto& comm = *dDeltaPi_wqPQ.communicator();
+    double local[3] = {MPI_Wtime() - t0, double(nblocked), 2.0*double(index)};
+    if (shared && _blocks->kept<0) _blocks->sample=local[0];
+    std::vector<double> all(comm.root() ? 3*comm.size() : 0);
+    MPI_Gather(local,3,MPI_DOUBLE,all.data(),3,MPI_DOUBLE,0,comm.get());
+    if (comm.root()) {
+      double sum = 0;
+      long slowest = 0;
+      for (long p = 0; p < comm.size(); ++p) {
+        sum += all[3*p];
+        if (all[3*p] > all[3*slowest]) slowest = p;
+      }
+      app_log(2, "LR W products: mean {:.3f} s, max {:.3f} s on rank {} ({:.0f}/{:.0f} legs blocked)",
+              sum/comm.size(), all[3*slowest], slowest, all[3*slowest+1], all[3*slowest+2]);
+    }
+  }
+  if (weighted) weighted->give_back(DeltaPi_borrowed, DeltaPi_loc);
+  else if (balance.active()) balance.return_rows(DeltaPi_borrowed, DeltaPi_loc);
 
   _Timer.stop("EVALUATE_LR_W");
 }
@@ -313,10 +481,272 @@ void lr_scr_coulomb_t::lr_dyson_W_in_place(
  *
  * Uses precomputed W_full(iω) on the q-dist distribution
  * (utils::lr_W_tau_local_dist). The FT functions handle the redistribute internally.
+ * With tr_pairing the Dyson runs on the compact ΔΠ of the representatives and the partners are filled by transposition.
  */
 template<nda::MemoryArrayOfRank<4> local_Array_t, typename communicator_t,
          typename dW_full_t>
 void lr_scr_coulomb_t::solve_lr_dyson_W(
+    memory::darray_t<local_Array_t, communicator_t>& dDeltaPi_tqPQ,
+    const dW_full_t& dW_full_wqPQ,
+    THC_ERI auto& thc,
+    bool pi_masked, bool compact_field)
+{
+  if (compact_field && _stars && dDeltaPi_tqPQ.global_shape()[1] == n_field_slots()) {
+    // Π already wrote the representative slots. Keep this layout through
+    // the two FTs and the Dyson solve. M2 may also supply W directly.
+    utils::check(!pi_masked && _is_q_gamma, "Compact field Dyson requires unmasked Γ slots");
+    if (dW_full_wqPQ.global_shape()[1] == n_field_slots())
+      _solve_lr_dyson_W_on(dDeltaPi_tqPQ, dW_full_wqPQ, thc);
+    else {
+      utils::check(_dW_rep_wqPQ && _dW_rep_wqPQ->global_shape()[1] == n_field_slots(),
+                   "Missing field W representatives");
+      _solve_lr_dyson_W_on(dDeltaPi_tqPQ, *_dW_rep_wqPQ, thc);
+    }
+    return;
+  }
+
+  // Every q is already in physical order when each star is a singleton.
+  // build_W_full_operands then used W directly and made no selected copy.
+  if (!_pairs && (!_stars || _stars->q.covers_full_mesh())) {
+    utils::check(!pi_masked, "solve_lr_dyson_W: a masked ΔΠ needs the tr_pairing operands");
+    // Dyson on all q points
+    _solve_lr_dyson_W_on(dDeltaPi_tqPQ, dW_full_wqPQ, thc);
+    return;
+  }
+
+  // Dyson on the representatives of the TR pairs, then the partners by transposition
+  using math::nda::make_distributed_array;
+  _Timer.start("LR_W_TR_PAIR");
+  auto& comm = *dDeltaPi_tqPQ.communicator();
+  auto [nt_g, nq_g, NP_g, NQ_g] = dDeltaPi_tqPQ.global_shape();
+  long nr = _reps().size();
+  utils::check(_dW_rep_wqPQ.has_value() and dW_full_wqPQ.global_shape()[1] == nq_g,
+               "solve_lr_dyson_W: tr_pairing operands not prepared (build_W_full_operands with tr_pairing)");
+
+  utils::check_W_q_local_dist(dDeltaPi_tqPQ, "solve_lr_dyson_W (tr_pairing)");
+  auto dDeltaPi_rep = make_distributed_array<local_Array_t>(comm, dDeltaPi_tqPQ.grid(), {nt_g, nr, NP_g, NQ_g},
+                                                            dDeltaPi_tqPQ.block_size());
+  if (pi_masked) {
+    // 1. Pair-masked ΔΠ: ΔΠ_rep(τ, r) = M ⊙ ΔΠ(τ, reps[r]) + (M ⊙ ΔΠ(τ, -(reps[r]+Q)))^T (no check of the pair relation
+    //    is possible: the other half of every entry was never computed)
+    _complete_masked_pi_reps(dDeltaPi_tqPQ, dDeltaPi_rep);
+    _Timer.stop("LR_W_TR_PAIR");
+  } else {
+    // 1. ΔΠ_rep(τ, r) = ΔΠ(τ, reps[r])
+    auto Pi_loc = dDeltaPi_tqPQ.local();
+    auto Pi_rep_loc = dDeltaPi_rep.local();
+    for (long r = 0; r < nr; ++r)
+      Pi_rep_loc(nda::range::all, r, nda::range::all, nda::range::all) =
+          Pi_loc(nda::range::all, _reps()[r], nda::range::all, nda::range::all);
+    _Timer.stop("LR_W_TR_PAIR");
+
+    // 2. TR-even check of the pair relation ΔΠ(-(q+Q)) = ΔΠ(q)^T, then ΔW_rep = W_full(rep+Q) ΔΠ_rep W_full(rep)
+    _Timer.start("LR_W_TR_PAIR");
+    if (_pairs) _check_tr_pair_relation(dDeltaPi_rep, dDeltaPi_tqPQ);
+    _Timer.stop("LR_W_TR_PAIR");
+  }
+  _solve_lr_dyson_W_on(dDeltaPi_rep, *_dW_rep_wqPQ, thc);
+
+  // 3. ΔW(τ, reps[r]) = ΔW_rep(τ, r), ΔW(τ, -(q+Q)) = ΔW(τ, q)^T
+  _Timer.start("LR_W_TR_PAIR");
+  if (compact_field) dDeltaPi_tqPQ = std::move(dDeltaPi_rep);
+  else if (_stars) _expand_field_stars(dDeltaPi_rep, dDeltaPi_tqPQ);
+  else _expand_tr_pairs(dDeltaPi_rep, dDeltaPi_tqPQ);
+  _Timer.stop("LR_W_TR_PAIR");
+}
+
+// The point-group action permutes both pivot axes. With split pivot tiles, put
+// entire matrices on each time rank temporarily so even nonlocal images are exact.
+template<class DRep, class DFull>
+void lr_scr_coulomb_t::_expand_field_stars(DRep& rep, DFull& full) {
+  auto& comm = *full.communicator();
+  auto const& piv = _stars->piv;
+  auto const& star = _stars->q;
+  auto [nt,nq,np,nqaux] = full.global_shape();
+  std::vector<long> slot(nq);
+  for (long r = 0; r < long(star.representatives.size()); ++r) slot[star.representatives[r]] = r;
+  auto expand = [&](auto src, auto dst) {
+    for (long t = 0; t < src.extent(0); ++t)
+      for (long i = 0; i < nq; ++i) {
+        long r = slot[star.rep(i)];
+        if (star.rep(i) == i) {
+          dst(t,i,nda::ellipsis{}) = src(t,r,nda::ellipsis{});
+          continue;
+        }
+        for (long p = 0; p < np; ++p) {
+          auto a = (_vector ? star.sign[i] : 1.0) * piv.q_phase(i,p);
+          auto row = src(t,r,piv.q_perm(i,p),nda::range::all);
+          for (long q = 0; q < nqaux; ++q)
+            dst(t,i,p,q) = a * std::conj(piv.q_phase(i,q))
+                           * (star.anti[i] ? src(t,r,piv.q_perm(i,q),piv.q_perm(i,p)) : row(piv.q_perm(i,q)));
+        }
+      }
+  };
+  if (full.grid()[0] == comm.size()) {
+    expand(rep.local(), full.local());
+    return;
+  }
+  using math::nda::make_distributed_array;
+  std::array<long,4> grid{comm.size(),1,1,1};
+  auto src = make_distributed_array<nda::array<ComplexType,4>>(comm, grid, rep.global_shape());
+  auto dst = make_distributed_array<nda::array<ComplexType,4>>(comm, grid, full.global_shape());
+  math::nda::redistribute(rep, src);
+  expand(src.local(), dst.local());
+  math::nda::redistribute(dst, full);
+}
+
+// Contract in lr_scr_coulomb_t.hpp.
+template<typename darray_t>
+nda::array<ComplexType, 4> lr_scr_coulomb_t::_transposed_q_blocks(const darray_t& dSrc_tqPQ, const darray_t& dLayout_tqPQ,
+                                                                  std::vector<long> const& src_q) {
+  using math::nda::make_distributed_array;
+  using local_t = nda::array<ComplexType, 4>;
+  auto& comm = *dLayout_tqPQ.communicator();
+  auto [nt_g, nq_g, NP_g, NQ_g] = dLayout_tqPQ.global_shape();
+  auto grid = dLayout_tqPQ.grid();
+  auto bsize = dLayout_tqPQ.block_size();
+  auto origin = dLayout_tqPQ.origin();
+  long nn = src_q.size();
+  auto [nt_loc, nq_loc, NP_loc, NQ_loc] = dLayout_tqPQ.local_shape();
+
+  // The source and layout local (t, P, Q) blocks are indexed with the same offsets and extents (the block size is not
+  // compared: the Dyson on the rep array may leave it at the global extent, the blocks are contiguous either way)
+  auto src_lshape = dSrc_tqPQ.local_shape();
+  utils::check(dSrc_tqPQ.grid() == grid && src_lshape[0] == nt_loc && src_lshape[2] == NP_loc && src_lshape[3] == NQ_loc &&
+               dSrc_tqPQ.origin()[0] == origin[0] && dSrc_tqPQ.origin()[2] == origin[2] && dSrc_tqPQ.origin()[3] == origin[3],
+               "lr_scr_coulomb_t: the source and layout arrays are not on the same (t, P, Q) layout");
+
+  // 1. Local blocks of the source q points src_q, transposed: block j = dSrc(src_q[j])^T sits at origin
+  //    (Q_origin, P_origin) of the transposed matrix.
+  _Timer.start("LR_W_TR_TRANSPOSE");
+  auto Src_loc = const_cast<darray_t&>(dSrc_tqPQ).local();
+  local_t W_T(nt_loc, nn, NQ_loc, NP_loc);
+  for (long j = 0; j < nn; ++j)
+    for (long it = 0; it < nt_loc; ++it)
+      W_T(it, j, nda::range::all, nda::range::all) = nda::transpose(Src_loc(it, src_q[j], nda::range::all, nda::range::all));
+  _Timer.stop("LR_W_TR_TRANSPOSE");
+
+  // On a square pivot grid each transposed tile has a single destination.
+  // The row-major grid (t, 1, P, Q) maps (t, p, q) to (t, q, p).
+  // The two tiles have equal volumes even when the boundary tile is larger.
+  static_assert(local_t::layout_t::is_stride_order_C());
+  if (grid[1] == 1 && grid[2] == grid[3] && NP_g == NQ_g && bsize[2] == bsize[3]) {
+    const long n = grid[2], me = comm.rank();
+    const long row = me / n % n, col = me % n;
+    const int peer = me + (col - row) * (n - 1);
+    if (peer == me) return W_T;
+    _Timer.start("LR_W_TR_REDIST");
+    local_t result(nt_loc, nn, NP_loc, NQ_loc);
+    for (long off = 0; off < W_T.size(); ) {
+      const int count = std::min<long>(W_T.size() - off, std::numeric_limits<int>::max());
+      MPI_Sendrecv(W_T.data() + off, count, MPI_CXX_DOUBLE_COMPLEX, peer, 0,
+                   result.data() + off, count, MPI_CXX_DOUBLE_COMPLEX, peer, 0, comm.get(), MPI_STATUS_IGNORE);
+      off += count;
+    }
+    _Timer.stop("LR_W_TR_REDIST");
+    return result;
+  }
+
+  math::nda::distributed_array_view<local_t, mpi3::communicator> W_T_view(
+      std::addressof(comm), {grid[0], 1, grid[3], grid[2]}, {nt_g, nn, NQ_g, NP_g},
+      {origin[0], 0, origin[3], origin[2]}, {bsize[0], 1, bsize[3], bsize[2]}, W_T);
+
+  // 2. One redistribute moves each transposed block to the rank that owns it in the τ-dist layout
+  _Timer.start("LR_W_TR_REDIST");
+  auto W_out = make_distributed_array<local_t>(comm, grid, {nt_g, nn, NP_g, NQ_g}, bsize);
+  math::nda::redistribute(W_T_view, W_out);
+  _Timer.stop("LR_W_TR_REDIST");
+  return W_out.local();
+}
+
+// Contract in lr_scr_coulomb_t.hpp.
+template<typename darray_t>
+nda::array<ComplexType, 4> lr_scr_coulomb_t::_transposed_rep_partners(const darray_t& dRep_tqPQ, const darray_t& dFull_tqPQ) {
+  std::vector<long> src_q;
+  for (long q : _partners) src_q.push_back(_pairs->rep_index(q));
+  return _transposed_q_blocks(dRep_tqPQ, dFull_tqPQ, src_q);
+}
+
+// Contract in lr_scr_coulomb_t.hpp.
+template<typename darray_t>
+void lr_scr_coulomb_t::_complete_masked_pi_reps(const darray_t& dDeltaPi_masked_tqPQ, darray_t& dDeltaPi_rep_tqPQ) {
+  auto& pairs = *_pairs;
+  long nr = pairs.reps.size();
+  // 1. (M ⊙ ΔΠ(τ, partner(reps[r])))^T on the τ-dist layout
+  std::vector<long> src_q;
+  for (long r : pairs.reps) src_q.push_back(pairs.partner(r));
+  auto Pi_T_loc = _transposed_q_blocks(dDeltaPi_masked_tqPQ, dDeltaPi_masked_tqPQ, src_q);
+  // 2. ΔΠ_rep(τ, r) = M ⊙ ΔΠ(τ, reps[r]) + (M ⊙ ΔΠ(τ, partner(reps[r])))^T
+  auto Pi_loc = const_cast<darray_t&>(dDeltaPi_masked_tqPQ).local();
+  auto Pi_rep_loc = dDeltaPi_rep_tqPQ.local();
+  for (long r = 0; r < nr; ++r)
+    Pi_rep_loc(nda::range::all, r, nda::range::all, nda::range::all) =
+        Pi_loc(nda::range::all, pairs.reps[r], nda::range::all, nda::range::all) +
+        Pi_T_loc(nda::range::all, r, nda::range::all, nda::range::all);
+}
+
+// Contract in lr_scr_coulomb_t.hpp.
+template<typename darray_t>
+void lr_scr_coulomb_t::_expand_tr_pairs(const darray_t& dDeltaW_rep_tqPQ, darray_t& dDeltaW_tqPQ) {
+  auto& pairs = *_pairs;
+  long nr = pairs.reps.size();
+  long nn = dDeltaW_tqPQ.global_shape()[1] - nr;
+
+  auto W_rep_loc = const_cast<darray_t&>(dDeltaW_rep_tqPQ).local();
+  auto W_loc = dDeltaW_tqPQ.local();
+
+  // 1. Representatives: ΔW(τ, reps[r]) = ΔW_rep(τ, r)
+  for (long r = 0; r < nr; ++r)
+    W_loc(nda::range::all, pairs.reps[r], nda::range::all, nda::range::all) =
+        W_rep_loc(nda::range::all, r, nda::range::all, nda::range::all);
+  if (nn == 0) return;
+
+  // 2. Partners q' (not representatives): ΔW(τ, q') = ΔW_rep(τ, rep_index(q'))^T
+  auto W_partner_loc = _transposed_rep_partners(dDeltaW_rep_tqPQ, dDeltaW_tqPQ);
+  for (long j = 0; j < nn; ++j)
+    W_loc(nda::range::all, _partners[j], nda::range::all, nda::range::all) =
+        W_partner_loc(nda::range::all, j, nda::range::all, nda::range::all);
+}
+
+// Contract in lr_scr_coulomb_t.hpp.
+template<typename darray_t>
+void lr_scr_coulomb_t::_check_tr_pair_relation(const darray_t& dDeltaPi_rep_tqPQ, const darray_t& dDeltaPi_tqPQ) {
+  if (_partners.empty()) return;
+  auto& comm = *dDeltaPi_tqPQ.communicator();
+  auto Pi_loc = dDeltaPi_tqPQ.local();
+
+  // 1. ΔΠ_rep(rep_index(q'))^T at the partners q'
+  auto Pi_T_loc = _transposed_rep_partners(dDeltaPi_rep_tqPQ, dDeltaPi_tqPQ);
+
+  // 2. rel = ||ΔΠ(q') - ΔΠ_rep(rep(q'))^T|| / ||ΔΠ(q')|| over all partners, all ranks
+  std::array<double, 2> sums = {0.0, 0.0};
+  for (long j = 0; j < long(_partners.size()); ++j) {
+    auto Pi_q = Pi_loc(nda::range::all, _partners[j], nda::range::all, nda::range::all);
+    auto Pi_T = Pi_T_loc(nda::range::all, j, nda::range::all, nda::range::all);
+    for (long it = 0; it < Pi_q.shape(0); ++it)
+      for (long iP = 0; iP < Pi_q.shape(1); ++iP)
+        for (long iQ = 0; iQ < Pi_q.shape(2); ++iQ) {
+          sums[0] += std::norm(Pi_q(it, iP, iQ) - Pi_T(it, iP, iQ));
+          sums[1] += std::norm(Pi_q(it, iP, iQ));
+        }
+  }
+  comm.all_reduce_in_place_n(sums.data(), sums.size(), std::plus<>{});
+  double rel = std::sqrt(sums[0] / std::max(sums[1], 1e-300));
+  app_log(2, "  tr_pairing: ||ΔΠ(-(q+Q)) - ΔΠ(q)^T|| / ||ΔΠ|| = {:.2e}", rel);
+
+  // 3. A TR-even source gives the THC-fit level (<= 1e-8 in the Si, diamond and GaP tests); an O(1) value means the
+  //    source is not TR-even
+  utils::check(rel < 1e-3,
+               "lr_scr_coulomb_t: tr_pairing requires a time-reversal-even perturbation, but ΔΠ(-(q+Q)) differs from "
+               "ΔΠ(q)^T by {:.2e} (relative).", rel);
+}
+
+/**
+ * LR W Dyson on the given ΔΠ(τ) array and W_full operand layout (see solve_lr_dyson_W).
+ */
+template<nda::MemoryArrayOfRank<4> local_Array_t, typename communicator_t,
+         typename dW_full_t>
+void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
     memory::darray_t<local_Array_t, communicator_t>& dDeltaPi_tqPQ,
     const dW_full_t& dW_full_wqPQ,
     THC_ERI auto& thc)
@@ -341,6 +771,13 @@ void lr_scr_coulomb_t::solve_lr_dyson_W(
   // transforms below fuse away their matching redistribute.
   auto w_pgrid = dW_full_wqPQ.grid();
   auto w_bsize = dW_full_wqPQ.block_size();
+  if (_blocks && _blocks->frequency_W &&
+      std::addressof(dW_full_wqPQ)==std::addressof(*_blocks->frequency_W)) {
+    // The q-distributed equilibrium copy was released. Derive the same FT
+    // staging grid independently of the (ω,q) ownership of the solver.
+    auto shape = dW_full_wqPQ.global_shape();
+    std::tie(w_pgrid,w_bsize) = utils::lr_W_tau_local_dist(nproc,shape[0],shape[1],shape[2]);
+  }
 
   // Guard the fusion: if W_full is not on the q-dist distribution, both
   // transforms below silently pay an extra global redistribute (~24% of the
@@ -379,6 +816,104 @@ void lr_scr_coulomb_t::solve_lr_dyson_W(
                  b_bsize[0], b_bsize[1], b_bsize[2], b_bsize[3]);
   }
 
+  // On one host the FT and the frequency owners can use the same storage.
+  // The q-major order makes each owner's complete matrices contiguous.
+  // Keep the standard path for the distributed leakage diagnostics.
+  const bool requested = _stars && _stars->shared_w;
+  const double bytes = double(sizeof(ComplexType))*nt_half*dDeltaPi_tqPQ.global_shape()[1]*NP*NP;
+  const bool use_shared = requested && !chk_leak && _stars->time_reversal && _is_q_gamma &&
+      _blocks && _blocks->frequency_W && nproc == thc.mpi()->node_comm.size() &&
+      bytes <= (64L<<30) && nt_half == dW_full_wqPQ.global_shape()[0] &&
+      dDeltaPi_tqPQ.global_shape() == _blocks->frequency_W->global_shape();
+  if (requested && !use_shared) {
+    utils::check(!_blocks || !_blocks->plane, "Cannot switch LR W layouts after sharing projected blocks");
+    app_log(2,"field_ibz: shared W unavailable for this layout, size or leakage diagnostics, using distributed FT");
+  }
+  if (use_shared) {
+    auto& W = *_blocks->frequency_W;
+    const auto [nw,nq,np,n] = W.global_shape();
+    const auto [lo,q,p0,r0] = W.origin();
+    const auto [num,one,rows,cols] = W.local_shape();
+    utils::check(dDeltaPi_tqPQ.global_shape() == W.global_shape() && np==n && np==NP &&
+                 one==1 && p0==0 && r0==0 && rows==n && cols==n &&
+                 num>0 && lo>=0 && lo+num<=nw && q>=0 && q<nq &&
+                 _balance && _pool_comm && !_balance->active() && !_blocks->schedule,
+                 "Shared LR W requires whole frequency-owner matrices");
+    _Timer.start("LR_W_FT_TAU_TO_W");
+    std::array<long,4> shape{nq,nw,n,n};
+    // This allocation is never read before stage(true) covers every
+    // element. Check the regular partition, including any padded q slots.
+    long owner=W.communicator()->rank();
+    for (int a=3;a>=0;--a) {
+      long size=dDeltaPi_tqPQ.global_shape()[a], grid=dDeltaPi_tqPQ.grid()[a];
+      long block=dDeltaPi_tqPQ.block_size()[a], coord=owner%grid;
+      auto [begin,end]=itertools::chunk_range(0L,size/block,grid,coord);
+      long last=coord+1==grid ? size : end*block;
+      utils::check(dDeltaPi_tqPQ.origin()[a]==begin*block && dDeltaPi_tqPQ.local_shape()[a]==last-begin*block,
+                   "Shared LR W requires the complete regular field partition");
+      owner/=grid;
+    }
+    if (!_blocks->plane) {
+      _blocks->plane.emplace(*thc.mpi(),shape,false);
+      auto& p = *_blocks->plane;
+#ifdef MADV_HUGEPAGE
+      if (thc.mpi()->node_comm.root())
+        (void)::madvise(p.local().data(), size_t(bytes), MADV_HUGEPAGE);
+      p.node_sync();
+#endif
+      // Parallel NUMA-local first-touch: each rank faults its own contiguous
+      // frequency-owner slice (q, lo..lo+num-1, :, :), strictly disjoint across ranks.
+      p.local()(q, nda::range(lo, lo + num), nda::range::all, nda::range::all) = ComplexType(0.0);
+      p.node_sync();
+      app_log(2,"field_ibz: shared W arena {} bytes ({:.3f} GiB) retained through X",long(bytes),bytes/(1L<<30));
+    }
+    auto& plane = *_blocks->plane;
+    utils::check(plane.shape()==shape,"Shared LR W changed shape across iterations");
+    auto stage = [&](bool forward) {
+      for (long i=0; i<nq; ++i) {
+        auto tile = plane.local()(i,dDeltaPi_tqPQ.local_range(0),dDeltaPi_tqPQ.local_range(2),
+                                   dDeltaPi_tqPQ.local_range(3));
+        auto local = dDeltaPi_tqPQ.local()(nda::range::all,i,nda::ellipsis{});
+        if (forward) tile = local;
+        else local = tile;
+      }
+      plane.node_sync();
+    };
+    auto transform = [&](bool forward) {
+      constexpr long width = 1024;
+      const long slabs = (n*n+width-1)/width;
+      auto T = forward ? _ft->Twt_bb_PHsym() : _ft->Ttw_bb_PHsym();
+      utils::check(T.extent(0) == nw && T.extent(1) == nw, "Shared LR W FT matrix size mismatch");
+      nda::array<ComplexType,2> dst(nw, width);
+      for (long i=W.communicator()->rank(); i<nq*slabs; i+=nproc) {
+        const long a=i%slabs*width, count=std::min(width,n*n-a);
+        auto source = plane.local()(i/slabs,nda::ellipsis{});
+        auto flat = nda::reshape(source,std::array<long,2>{nw,n*n});
+        auto block = flat(nda::range::all,nda::range(a,a+count));
+        auto out = dst(nda::range::all,nda::range(0,count));
+        nda::blas::gemm(ComplexType(1.0), T, block, ComplexType(0.0), out);
+        block = out;
+      }
+      plane.node_sync();
+    };
+    stage(true);
+    transform(true);
+    _Timer.stop("LR_W_FT_TAU_TO_W");
+    nda::array_view<ComplexType,4> local(W.local_shape(),&plane.local()(q,lo,0,0));
+    memory::darray_view_t<nda::array<ComplexType,4>,mpi3::communicator> view(
+        W.communicator(),W.grid(),W.global_shape(),W.origin(),W.block_size(),local);
+    lr_dyson_W_in_place(view,W,W,*_balance,_W_full_borrowed,_W_full_borrowed,*_pool_comm,plane.local().data());
+    _blocks->share_blocks(thc,W);
+    _Timer.start("LR_W_FT_W_TO_TAU");
+    plane.node_sync();
+    transform(false);
+    stage(false);
+    _Timer.stop("LR_W_FT_W_TO_TAU");
+    app_log(2,"LR W shared transforms: {} q x {} frequencies, {} ranks",nq,nw,nproc);
+    _Timer.stop("SOLVE_LR_DYSON_W");
+    return;
+  }
+
   // FT ΔΠ: τ → ω, output on the q-dist distribution.
   _Timer.start("LR_W_FT_TAU_TO_W");
   auto dDeltaPi_wqPQ = _scr_fourier.tau_to_w(dDeltaPi_tqPQ, w_pgrid, w_bsize, true, chk_leak);
@@ -391,7 +926,18 @@ void lr_scr_coulomb_t::solve_lr_dyson_W(
   // for both operands.
   utils::check(_balance.has_value() and (_is_q_gamma or _dW_full_qpQ_wqPQ.has_value()),
                "solve_lr_dyson_W: W_full operands not prepared (build_W_full_operands must run before the SCF loop)");
-  if (_is_q_gamma) {
+  if (_blocks && _blocks->frequency_W) {
+    auto& W = *_blocks->frequency_W;
+    _Timer.start("LR_W_FREQ_COMM");
+    lr_w_irrep_cache::matrices local(W.communicator(), W.grid(), W.global_shape(), W.local_shape(),
+                                     W.origin(), W.block_size());
+    math::nda::redistribute(dDeltaPi_wqPQ, local);
+    _Timer.stop("LR_W_FREQ_COMM");
+    lr_dyson_W_in_place(local, W, W, *_balance, _W_full_borrowed, _W_full_borrowed, *_pool_comm);
+    _Timer.start("LR_W_FREQ_COMM");
+    math::nda::redistribute(local, dDeltaPi_wqPQ);
+    _Timer.stop("LR_W_FREQ_COMM");
+  } else if (_is_q_gamma) {
     lr_dyson_W_in_place(dDeltaPi_wqPQ, dW_full_wqPQ, dW_full_wqPQ, *_balance, _W_full_borrowed, _W_full_borrowed,
                         *_pool_comm);
   } else {

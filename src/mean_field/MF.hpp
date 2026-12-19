@@ -342,6 +342,16 @@ class MF
     { return std::holds_alternative<bdft::bdft_readonly>(var)
           && std::get<bdft::bdft_readonly>(var).get_sys().augmented; }
 
+    // True if this MF is an in-memory parent-backed full-BZ view (unfold-free Γ parent).
+    bool is_parent_unfold_view() const
+    { return std::holds_alternative<bdft::bdft_readonly>(var)
+          && std::get<bdft::bdft_readonly>(var).is_parent_unfold_view(); }
+
+    // Underlying symmetry-reduced parent MF if is_parent_unfold_view(), else nullptr.
+    std::shared_ptr<MF> parent_mf() const
+    { return std::holds_alternative<bdft::bdft_readonly>(var)
+          ? std::get<bdft::bdft_readonly>(var).parent_mf() : nullptr; }
+
     // Provenance tag of the augmentation ("momentum", "dpsi", ...); empty if not augmented.
     std::string augment_type() const
     { return is_augmented() ? std::get<bdft::bdft_readonly>(var).get_sys().augment_type : std::string(); }

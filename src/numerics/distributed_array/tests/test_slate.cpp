@@ -44,6 +44,7 @@
 #include "utilities/lr_utils.hpp"
 #include "methods/scr_coulomb/scr_coulomb_fourier_t.h"
 #include "methods/scr_coulomb/wq_tail_balance.hpp"
+#include "methods/scr_coulomb/lr_scr_coulomb_t.hpp"
 
 namespace bdft_tests
 {
@@ -1048,6 +1049,43 @@ TEST_CASE("distributed_dyson_lu_solve", "[math]")
   }
 }
 
+// Whole-frequency owner slices vs an indexed tiled reference in both directions.
+// Nonuniform sizes catch dropped frequencies, wrong q labels and duplicate rows.
+TEST_CASE("lr_w_frequency_distribution", "[math]")
+{
+  auto world = boost::mpi3::environment::get_world_instance();
+  const long ranks = world.size();
+  if (ranks < 2) return;
+  const long n = 2*ranks + 1, nq = ranks/2 + 1 - (ranks == 2), nw = 7;
+  auto tiled = make_distributed_array<nda::array<ComplexType,4>>(
+      world, {1,1,ranks,1}, {nw,nq,n,n}, {1,1,1,n});
+  auto values = [](auto& array, bool initialize) {
+    auto x = array.local();
+    auto [w0,q0,p0,r0] = array.origin();
+    double error = 0;
+    for (long w = 0; w < x.extent(0); ++w)
+      for (long q = 0; q < x.extent(1); ++q)
+        for (long p = 0; p < x.extent(2); ++p)
+          for (long r = 0; r < x.extent(3); ++r) {
+            ComplexType v(w+w0+7*(q+q0), p+p0+array.global_shape()[2]*(r+r0));
+            if (initialize) x(w,q,p,r) = v;
+            else error += std::norm(x(w,q,p,r)-v);
+          }
+    return error;
+  };
+  values(tiled, true);
+  using cache = methods::solvers::lr_w_irrep_cache;
+  auto [q,lo,hi] = cache::frequency_slice(nw, ranks, world.rank(), std::vector<double>(nq,1.));
+  cache::matrices owned(std::addressof(world), {ranks,1,1,1}, tiled.global_shape(),
+                        {hi-lo,1,n,n}, {lo,q,0,0}, {1,1,n,n});
+  math::nda::redistribute(tiled, owned);
+  auto error = values(owned, false);
+  tiled.local() = ComplexType{};
+  math::nda::redistribute(owned, tiled);
+  REQUIRE(error == 0);
+  REQUIRE(values(tiled, false) == 0);
+}
+
 TEST_CASE("wq_tail_balance", "[math]")
 {
   // wq_tail_balance_t on (w, q, P, Q) layouts with uneven q pools vs the plain layout: every lent row reaches its
@@ -1109,4 +1147,41 @@ TEST_CASE("wq_tail_balance", "[math]")
   }
 }
 
+
+// Artificially make rank 0 slow. Check that equal column gauges allow exact
+// transfers and opposite gauges leave every projected row on its old rank.
+TEST_CASE("lr_w_shared_basis", "[math]")
+{
+  auto world = boost::mpi3::environment::get_world_instance();
+  const long ranks = world.size();
+  if (ranks < 2) return;
+  auto W = make_distributed_array<nda::array<ComplexType,4>>(
+      world, {1,ranks,1,1}, {6,ranks,1,1}, {1,1,1,1});
+  for (bool mismatch : {true,false}) {
+    methods::solvers::lr_w_irrep_cache cache;
+    auto& b = cache.bases.emplace_back();
+    b.Np = 1;
+    b.n_H = 2;
+    b.irrep_dim = b.irrep_mult = {1};
+    b.col_ptr = b.z_block_offset = {0,1};
+    b.row = b.col0 = {0};
+    b.val = {mismatch && !world.root() ? -1. : 1.};
+    cache.sample = world.root() ? 60. : 1.;
+    for (long w = 0; w < 6; ++w) {
+      auto& leg = cache.rows.emplace_back().right;
+      leg.basis = &b;
+      leg.blocks = {ComplexType(w,world.rank())};
+    }
+    cache.lend_checked(W, [&](long) -> auto const& { return b; });
+    CHECK(cache.kept + long(cache.guest.size()) == long(cache.rows.size()));
+    for (long i=0; i<cache.kept; ++i)
+      CHECK(cache.rows[i].right.blocks[0] == ComplexType(i,world.rank()));
+    for (long i=0; i<long(cache.guest.size()); ++i)
+      CHECK(cache.rows[cache.kept+i].right.blocks[0] == ComplexType(cache.guest[i],0));
+    long moved=cache.guest.size();
+    MPI_Allreduce(MPI_IN_PLACE,&moved,1,MPI_LONG,MPI_SUM,world.get());
+    CHECK((moved == 0) == mismatch);
+    if (world.root()) CHECK(cache.kept + moved == 6);
+  }
+}
 } // bdft_tests

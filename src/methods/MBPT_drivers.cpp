@@ -1275,6 +1275,10 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
                "run_lr_calc: unperturbed must be 'checkpoint' or 'mf_dft', got '{}'", unperturbed);
   // One-shot G0W0: store the two ΔΣ terms (dG0·W0, G0·dW0) separately.
   auto split_sigma_terms = io::get_value_with_default<bool>(pt, "split_sigma_terms", false);
+  // ΔW on the representatives of the TR pairs {q, -(q+Q)} (TR-even static perturbations)
+  auto tr_pairing = io::get_value_with_default<bool>(pt, "tr_pairing", false);
+  // with tr_pairing: ΔW without the pairing where q or q+Q is a TRIM point
+  auto tr_pairing_dense_trim = io::get_value_with_default<bool>(pt, "tr_pairing_dense_trim", false);
   auto max_iter = io::get_value_with_default<int>(pt, "max_iter", 50);
   auto tol = io::get_value_with_default<double>(pt, "tol", 1e-8);
   utils::check(tol >= 0.0, "run_lr_calc: tol must be >= 0, got {}.", tol);
@@ -1631,6 +1635,13 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
     opt_sDeltaSigma.emplace(math::shm::make_shared_array<Array_view_5D_t>(
         *mpi, {ft.nt_f(), mf->nspin(), mf->nkpts_ibz(), mf->nbnd(), mf->nbnd()}));
   }
+  if (tr_pairing) {
+    utils::check(total_kernel.sigma_G_dW, "run_lr_calc: tr_pairing acts on the ΔW rung and requires gw_mode='full'.");
+    utils::check(mf->nspin() == 1 && mf->npol() == 1,
+                 "run_lr_calc: tr_pairing requires nspin = npol = 1 (nspin={}, npol={}).", mf->nspin(), mf->npol());
+    utils::check(!local, "run_lr_calc: tr_pairing does not support the local projection (embedding sources are not TR-even).");
+    utils::check(!has_dynamic_source, "run_lr_calc: tr_pairing does not support a dynamic source ΔH(iω).");
+  }
   // Split-term output (one-shot G0W0): array for the G0·dW0 piece; the total
   // ΔΣ (= dG0·W_c0 + G0·dW0) stays in sDeltaSigma_tskij.
   if (split_sigma_terms)
@@ -1813,6 +1824,9 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   auto* pDeltaSigma2 = opt_sDeltaSigma2 ? &(*opt_sDeltaSigma2) : nullptr;
   auto* pDeltaX_left = opt_sDeltaX_left ? &(*opt_sDeltaX_left) : nullptr;
   auto* pDeltaX_right = opt_sDeltaX_right ? &(*opt_sDeltaX_right) : nullptr;
+  utils::check(!tr_pairing || !(pDeltaX_left || pDeltaX_right),
+               "run_lr_calc: tr_pairing does not support DeltaX_left/DeltaX_right: the IBC ΔX terms are not guaranteed "
+               "to be TR-consistent.");
   // Bind a view to the DeltaV shared window (lifetime tied to opt_sDeltaV_qPQ).
   std::optional<Array_view_3D_t> dv_view;
   if (opt_sDeltaV_qPQ) dv_view.emplace(opt_sDeltaV_qPQ->local());
@@ -1873,6 +1887,12 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   p.qp_static        = pQpStatic;
   p.embedding        = opt_embedding ? &(*opt_embedding) : nullptr;
   p.split_sigma_terms = (pDeltaSigma2 != nullptr);
+  p.tr_pairing       = tr_pairing;
+  p.tr_pairing_dense_trim = tr_pairing_dense_trim;
+  if (io::get_value_with_default<bool>(pt, "w_irrep_blocks", false)) {
+    utils::check(p.kernel.sigma_G_dW, "LR W blocks require gw_mode=full");
+    p.w_irrep_blocks = std::make_shared<solvers::lr_w_irrep_cache>();
+  }
   p.keep_F_PQ        = output_aux_fock;
   p.hessian_nmodes = hessian ? nmodes : 0;
   p.nmodes_dynamic_source = count_dynamic_modes(modes);
@@ -2333,7 +2353,7 @@ nda::array<ComplexType, 5> lr_gw_sigma_DeltaG_calc(
   auto dW_tRPQ = lr_precompute_W_tRPQ(dW_tqPQ, thc);
 
   // Create lr_gw solver and compute ΔΣ
-  solvers::lr_gw lr(q_pert, div_treatment);
+  solvers::lr_gw lr(q_pert, div_treatment, io::get_value_with_default<bool>(pt, "tr_pairing", false));
 
   auto sDeltaSigma_tskij = math::shm::make_shared_array<Array_view_5D_t>(
       *mpi, {nt, ns, nkpts_ibz, nbnd, nbnd});
@@ -2714,7 +2734,10 @@ nda::array<ComplexType, 4> lr_gw_W_calc(
   solvers::lr_scr_coulomb_t lr_scr(&ft, q_pert);
   // W_c has no correlation-only consumer here, so += Z right away, in place.
   lr_precompute_W_full(dW_wqPQ, thc);
-  lr_scr.build_W_full_operands(dW_wqPQ, thc);
+  auto tr_pairing = io::get_value_with_default<bool>(pt, "tr_pairing", false);
+  utils::check(!tr_pairing || (mf->nspin() == 1 && mf->npol() == 1),
+               "lr_gw_W_calc: tr_pairing requires nspin = npol = 1.");
+  lr_scr.build_W_full_operands(dW_wqPQ, thc, tr_pairing, io::get_value_with_default<bool>(pt, "tr_pairing_dense_trim", false));
   lr_scr.solve_lr_dyson_W(dDeltaPi_tqPQ, dW_wqPQ, thc);
   // dDeltaPi_tqPQ now contains ΔW_c(τ)
   mpi->comm.barrier();
@@ -2851,7 +2874,7 @@ nda::array<ComplexType, 5> lr_gw_sigma_DeltaW_calc(
 
   // Compute ΔΣ = -G ⊙ ΔW using lr_gw::evaluate_sigma_DeltaW
   app_log(1, "\n  lr_gw_sigma_DeltaW_calc: Computing -G ⊙ ΔW...");
-  solvers::lr_gw lr(q_pert, div_treatment);
+  solvers::lr_gw lr(q_pert, div_treatment, io::get_value_with_default<bool>(pt, "tr_pairing", false));
 
   auto sDeltaSigma_tskij = math::shm::make_shared_array<Array_view_5D_t>(
       *mpi, {nt, ns, nkpts_ibz, nbnd, nbnd});

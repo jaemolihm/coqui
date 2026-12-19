@@ -219,5 +219,52 @@ def test_hf_restart_on_unfold(mpi, system):
     mpi.barrier()
 
 
+def test_unfold_mf_parent_symmetry(mpi):
+    # mean_field.unfold_mf(store_parent_symmetry=True) on qe_lih223_sym vs without the flag. With the flag the file has
+    # ParentSymmetry/R_cart (nsym, 3, 3) and ft (nsym, 3), without it no such group, and every other dataset is
+    # identical. The rotations are checked independently of the C++ formula: as many as the source file's symmetry
+    # operations, orthogonal, with the identity, closed under products and mapping the lattice onto itself
+    # (R a_i an integer combination of the a_j) and every one maps each atom to an atom of the same species modulo the
+    # lattice (R r_kappa = r_kappa' + lattice vector); ft = 0 (symmorphic fixture).
+    mf = construct_qe_mf(mpi, "qe_lih223_sym")
+    coqui.mean_field.unfold_mf(mf, {"prefix": "ps_on", "store_parent_symmetry": True})
+    coqui.mean_field.unfold_mf(mf, {"prefix": "ps_off"})
+    mpi.barrier()
+    outdir, prefix = utest_filename("qe_lih223_sym")
+    if mpi.root():
+        with h5py.File(os.path.join(outdir, prefix + ".coqui.h5"), "r") as f:
+            n_sym = int(f["System/BZ/Symmetries"].attrs["number_of_symmetries"])
+            lattice = f["System/lattice_vectors"][()]
+            atom_pos, atom_id = f["System/atomic_positions"][()], f["System/atomic_id"][()]
+        with h5py.File("ps_off.h5", "r") as off, h5py.File("ps_on.h5", "r") as on:
+            assert "ParentSymmetry" not in off and "ParentSymmetry" in on
+            R, ft = on["ParentSymmetry/R_cart"][()], on["ParentSymmetry/ft"][()]
+            assert R.shape == (n_sym, 3, 3) and ft.shape == (n_sym, 3)
+            # every other dataset is the same
+            names = []
+            off.visititems(lambda name, obj: names.append(name) if isinstance(obj, h5py.Dataset) else None)
+            on_names = []
+            on.visititems(lambda name, obj: on_names.append(name) if isinstance(obj, h5py.Dataset) else None)
+            assert sorted(on_names) == sorted(names + ["ParentSymmetry/R_cart", "ParentSymmetry/ft"])
+            for name in names:
+                np.testing.assert_array_equal(on[name][()], off[name][()], err_msg=name)
+        assert np.abs(ft).max() == 0.0
+        for Ri in R:
+            assert np.linalg.norm(Ri @ Ri.T - np.eye(3)) < 1e-10
+            coeff = np.linalg.solve(lattice.T, Ri @ lattice.T)  # R a_i = sum_j coeff[j, i] a_j
+            assert np.linalg.norm(coeff - np.round(coeff)) < 1e-8
+        for Ri in R:
+            for kappa in range(len(atom_id)):
+                f_rot = np.linalg.solve(lattice.T, (Ri @ atom_pos[kappa])[:, None] - atom_pos.T).T  # fractional (R r_kappa - r_k2)
+                assert any(atom_id[k2] == atom_id[kappa] and np.linalg.norm(f_rot[k2] - np.round(f_rot[k2])) < 1e-5
+                           for k2 in range(len(atom_id))), (kappa, Ri)
+        assert any(np.linalg.norm(Ri - np.eye(3)) < 1e-10 for Ri in R)
+        for Ri in R:
+            for Rj in R:
+                assert any(np.linalg.norm(Ri @ Rj - Rk) < 1e-8 for Rk in R)
+        _remove_outputs(["ps_on", "ps_off"])
+    mpi.barrier()
+
+
 if __name__ == "__main__":
     _run_unfold_in_process(sys.argv[1], sys.argv[2])

@@ -31,10 +31,12 @@
 #include "mean_field/MF.hpp"
 #include "numerics/imag_axes_ft/IAFT.hpp"
 #include "methods/SCF/simple_dyson.h"
+#include "methods/ERI/lr_field_stars.hpp"
 #include "utilities/lr_utils.hpp"
 #include "utilities/proc_grid_partition.hpp"
 
 namespace methods {
+struct lr_field_stars;
 
 /**
  * @brief Processor grid and block size for the ω-side band-basis LR Dyson arrays
@@ -174,6 +176,12 @@ public:
 
   ~lr_dyson() {}
 
+  void set_field_stars(lr_field_stars const* stars, bool vector, bool tr_odd) {
+    _tr_odd = tr_odd;
+    _stars = stars;
+    _vector = vector;
+  }
+
   /**
    * @brief Set the unperturbed G(iω) the LR Dyson equation linearizes about, and build what depends on it
    *
@@ -186,8 +194,16 @@ public:
    *                            simple_dyson::solve_dyson, or the analytic MO G(iω) of update_G_omega, not tau_to_w(G(τ))
    * @param with_dmu_response - [INPUT] build the Δμ response (fix_density at q = 0 only; aborts for q ≠ 0)
    */
-  void set_cached_G_omega(const sArray_t<Array_view_5D_t>* G_wskij, bool with_dmu_response) {
+  void set_cached_G_omega(const sArray_t<Array_view_5D_t>* G_wskij, bool with_dmu_response,
+                          const ibz_G_map_t* ibz_map = nullptr) {
     _cached_G_wskij = G_wskij;
+    _ibz_G_map = ibz_map;
+    if (G_wskij) {
+      const long expected_nk = _ibz_G_map ? _ibz_G_map->nk_ibz : _nkpts_ibz;
+      utils::check(G_wskij->shape()[2] == expected_nk,
+                   "lr_dyson::set_cached_G_omega: G_wskij nk={} != expected {}",
+                   G_wskij->shape()[2], expected_nk);
+    }
     // Drop the Δμ response of the previous G(iω)
     _dN_dmu_cached = false;
     _cached_dN_dmu = 0.0;
@@ -386,6 +402,9 @@ public:
   bool is_q_gamma() const { return _is_q_gamma; }
 
 private:
+  lr_field_stars const* _stars = nullptr;
+  bool _vector = false, _tr_odd = false;
+  long n_resp() const;
   /**
    * @brief Build the Δμ response of the LR solution from the cached G(iω) (q=0 only)
    *
@@ -456,6 +475,7 @@ private:
   // Cached G(iω) in shared memory — set via set_cached_G_omega().
   // Non-owning pointer; caller (run_lr_calc) owns the array.
   const sArray_t<Array_view_5D_t>* _cached_G_wskij = nullptr;
+  const ibz_G_map_t* _ibz_G_map = nullptr;
 
   // ΔG(τ) of the last solve, still distributed, awaiting a consumer.
   // Empty once materialize_DeltaG_tau() has replicated it, and reset at the top
@@ -508,7 +528,8 @@ void lr_total_one_body_perturbation_w(utils::mpi_context_t<mpi3::communicator>& 
                                       opt_const_view_4D_t DeltaH0_skij,
                                       sArray_t<Array_view_4D_t> const& sDeltaF_skij,
                                       sArray_t<Array_view_5D_t> const* sDeltaSigma_tskij,
-                                      sArray_t<Array_view_5D_t>& sH_wskij);
+                                      sArray_t<Array_view_5D_t>& sH_wskij,
+                                      lr_field_stars const* stars = nullptr);
 
 } // namespace methods
 

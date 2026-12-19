@@ -20,6 +20,8 @@
 
 
 #include "bdft_readonly.hpp"
+#include "mean_field/MF.hpp"
+#include "mean_field/symmetry/unfold_bz.h"
 
 namespace mf::bdft {
 namespace detail {
@@ -65,6 +67,36 @@ auto make_ksymms(bz_symm const &bz) -> nda::array<int, 1> {
 
 } // detail
 
+bdft_readonly::bdft_readonly(std::shared_ptr<mf::MF> parent)
+  : sys(*parent, parent->filename(), false),
+    h5file(std::nullopt),
+    ecut(sys.ecutrho),
+    fft_mesh(parent->fft_grid_dim()),
+    wfc_g(*parent->wfc_truncated_grid()),
+    ksymms(nda::array<int, 1>{0}),
+    swfc_maps(*(sys.mpi), std::array<long, 4>{1, 1, 1, 1}),
+    _parent(std::move(parent))
+{
+  sys._symm = mf::make_identity_bz_symm(*_parent);
+  sys.k_weight = nda::array<double, 1>(_parent->nkpts(), 1.0 / double(_parent->nkpts()));
+  sys.has_v0 = _parent->has_v0();
+  utils::check(sys._symm.nkpts == _parent->nkpts() && sys._symm.nkpts_ibz == _parent->nkpts(),
+               "bdft_readonly(parent): failed to build full-BZ identity bz_symm");
+}
 
+long bdft_readonly::read_v0_from_parent(nda::array_view<ComplexType, 5> v0) const {
+  mf::rotate_v0_to_full_bz(*_parent, v0);
+  return _parent->nbnd();
+}
+
+void bdft_readonly::delegate_orbital(char OT, int ispin, int ik, int m,
+                                     nda::array_view<ComplexType, 1> Orb, nda::range r) {
+  _parent->get_orbital(OT, ispin, ik, m, Orb, r);
+}
+
+void bdft_readonly::delegate_orbital_set_2d(char OT, int ispin, int k, nda::range b_rng,
+                                            nda::array_view<ComplexType, 2> Orb, nda::range r) {
+  _parent->get_orbital_set(OT, ispin, k, b_rng, Orb, r);
+}
 
 } // mf::bdft

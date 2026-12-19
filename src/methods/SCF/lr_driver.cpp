@@ -23,12 +23,14 @@
 #include <limits>
 
 #include "methods/SCF/lr_driver.hpp"
+#include "methods/ERI/lr_field_stars.hpp"
 #include "methods/embedding/local_projection.hpp"
 #include "methods/SCF/lr_precompute.hpp"
 #include "methods/SCF/scf_common.hpp"
 #include "methods/ERI/thc_reader_t.hpp"
 #include "methods/scr_coulomb/scr_coulomb_fourier_t.h"
 #include "numerics/distributed_array/nda.hpp"
+#include "numerics/fft/fft_kR.hpp"
 #include "utilities/check.hpp"
 #include "utilities/lr_utils.hpp"
 #include "utilities/proc_meminfo.hpp"
@@ -36,6 +38,74 @@
 #include "nda/nda.hpp"
 
 namespace methods {
+
+// The equilibrium factors have unit character and even time reversal. Both
+// need k -> R (never k -> -R), with the same 1/nk convention as f_Rk.
+static lr_field_G_pair::pair_t build_field_G_pair(
+    nda::array_view<ComplexType,5> const& G, thc_reader_t& thc,
+    lr_field_stars const& stars, std::optional<std::vector<long>> const& cols,
+    ibz_G_map_t const* ibz_map = nullptr) {
+  auto mpi = thc.mpi();
+  auto mf = thc.MF();
+  auto const& tile = *stars.packed_W;
+  const auto [nt,nk,np,nq] = tile.shape;
+  const auto [t0,r0,p0,q0] = tile.origin;
+  const long nr = stars.k.representatives.size();
+  if (G.extent(1) != 1 || nr >= nk || !math::fft::fft_kR_t::is_full_mp_mesh(
+          mf->kpts(), mf->lattv(), mf->kp_grid())) {
+    utils::check(!ibz_map || G.extent(2) == nk, "build_field_G_pair: compact IBZ G requires field lift");
+    return lr_precompute_G_R_pair(G, thc, cols);
+  }
+
+  // Every host in this time pool owns a replica of the band input. As in
+  // the response lift, use the dense path if replication outweighs savings.
+  auto pool = mpi->comm.split(t0, mpi->comm.rank());
+  auto ctx = utils::make_mpi_context(pool);
+  auto& team = ctx.node_comm;
+  const long width = team.size(), batches = (nr+width-1)/width;
+  int eligible = ((ibz_map && G.extent(2) == ibz_map->nk_ibz) || width == pool.size() || 2*batches*pool.size() <= nk) ? 1 : 0;
+  MPI_Allreduce(MPI_IN_PLACE, &eligible, 1, MPI_INT, MPI_MIN, mpi->comm.get());
+  if (!eligible) return lr_precompute_G_R_pair(G, thc, cols);
+
+  math::fft::fft_kR_t fft(mf->kpts(), mf->lattv(), mf->kp_grid());
+  lr_field_pairs pairs(stars, *mf, false, fft, p0, np, q0, nq);
+  utils::check(r0 == 0 && nk == mf->nkpts() && pairs.cols == *cols,
+               "equilibrium G lift: inconsistent pivot tile or k mesh");
+  const long nc = pairs.cols.size();
+  auto make = [&] {
+    return lr_G_R_cache{nda::array<ComplexType,4>(nt,1,nk,nc),t0,p0,q0,np,nq,cols};
+  };
+  auto first = make(), second = make();
+  math::shm::shared_array<nda::array_view<ComplexType,3>> slab(
+      std::addressof(team), std::array<long,3>{width,thc.Np(),thc.Np()}, false);
+  app_log(2, "field_ibz: equilibrium G compact lift {} / {} k, FFT both legs", nr, nk);
+  for (long it = 0; it < nt; ++it) {
+    auto lift = [&](long idx, lr_G_R_cache& cache) {
+      auto out = cache.values(it,0,nda::ellipsis{});
+      lift_field_pairs(slab, stars, pairs, fft, thc, G(idx,nda::ellipsis{}), out, p0,q0,
+                       /*vector=*/false, /*tr_odd=*/false, /*transposed=*/false, ibz_map);
+      if (nc) {
+        fft.k_to_R_mesh_ordered(out, nc % 256 == 0);
+        out *= (1.0 / double(nk));
+      }
+    };
+    const long idx = t0 + it, mirror = G.extent(0) - 1 - idx;
+    lift(idx, first);
+    if (idx == mirror)
+      second.values(it,nda::ellipsis{}) = first.values(it,nda::ellipsis{});
+    else lift(mirror, second);
+  }
+  mpi->comm.barrier();
+  return {std::move(first),std::move(second)};
+}
+
+// Only the private streamed Γ operand can transfer sole ownership to P5.
+// A field solve without a complete frequency cache always uses the original.
+static auto const& active_W(lr_W_operands const& ops, lr_params const& p) {
+  if (!ops.dW_full_wqPQ && p.field_stars && p.field_stars->packed_W && p.w_irrep_blocks)
+    return p.w_irrep_blocks->frequency_W;
+  return ops.dW_full_wqPQ;
+}
 
 lr_driver::lr_driver(simple_dyson& dyson, nda::array<double, 1> const& q_vec)
     : _dyson(dyson),
@@ -64,7 +134,7 @@ lr_driver::lr_driver(simple_dyson& dyson, nda::array<double, 1> const& q_vec)
                   "LR_DRIVER_SETUP_DELTAMU", "LR_DRIVER_SETUP_ALLOC", "LR_DRIVER_SETUP_IBC", "LR_RESET",
                   "LR_DYSON", "LR_HF", "LR_GW_SIGMA",
                    "LR_GW_PI", "LR_GW_W", "LR_QPGW_STATIC",
-                   "LR_ITER_ALG", "LR_PRECOND", "LR_SAVE", "LR_CONVERGENCE"}) {
+                   "LR_ITER_ALG", "LR_PRECOND", "LR_PRECOND_START", "LR_SAVE", "LR_CONVERGENCE"}) {
     _Timer.add(v);
   }
   _mpi->comm.barrier();
@@ -154,11 +224,14 @@ void lr_driver::lr_setup(
                "lr_driver::lr_setup: the GCR preconditioner kernel ({}) must be "
                "Σ-free.", p.precond_kernel.to_string());
 
-  // Unperturbed G(τ) of the kernels: the weighted fit of the exact G(iω), the same map as solve_dyson's ω -> τ step
-  _Timer.start("LR_DRIVER_SETUP_G_TAU");
-  _sG_tskij.emplace(lr_precompute_G_tau(*_mpi, sG_wskij, *_dyson.FT()));
-  _Timer.stop("LR_DRIVER_SETUP_G_TAU");
-  utils::memlog("lr_driver::lr_setup: after G(tau) fit");
+  // Unperturbed G(τ) of the kernels: the weighted fit of the exact G(iω), the same map as solve_dyson's ω -> τ step.
+  // Only needed by the ΔW rung (G^R pair, term-2 div corr) and DeltaX IBC; skipped in Phase X (GW0/HF/etc.).
+  if (K.sigma_G_dW || p.has_deltax()) {
+    _Timer.start("LR_DRIVER_SETUP_G_TAU");
+    _sG_tskij.emplace(lr_precompute_G_tau(*_mpi, sG_wskij, *_dyson.FT()));
+    _Timer.stop("LR_DRIVER_SETUP_G_TAU");
+    utils::memlog("lr_driver::lr_setup: after G(tau) fit");
+  }
 
   // Every output downstream, ΔG(τ) included, is produced by the Dyson pass after
   // the loop, so zero iterations return the start of the iteration: with a
@@ -263,15 +336,43 @@ void lr_driver::lr_setup(
     inner_hist.n_Sigma = (K.has_sigma() && !qp) ? 1 : 0;
   }
 
+  // Both field kernels read the same unitary orbit minima of each τ tile.
+  // The order is verified against the actual Π and Σ workspaces at use.
+  std::optional<std::vector<long>> G_cols;
+  long packed_G_elements = -1;
+  if (K.sigma_G_dW && p.field_stars && _nkpts > 1 && !utils::debug_gemm_ft()) {
+    utils::check(W_ops && W_ops->dW_tRPQ, "field G cache requires the W(t,R) layout");
+    auto const& W = *W_ops->dW_tRPQ;
+    auto const& stars = *p.field_stars;
+    auto [nt,nr,np,nq] = stars.packed_W ? stars.packed_W->shape : W.local_shape();
+    auto org = stars.packed_W ? stars.packed_W->origin : W.origin();
+    auto map = make_pair_orbit_maps(stars.piv, stars.operations, nda::array<double,2>(_MF->kpts_crystal()),
+                                    _MF->kp_grid(), org[2], np, org[3], nq, /*local_orbits=*/true);
+    G_cols.emplace();
+    for (auto [i,j] : map.reps) G_cols->push_back(i*nq + j);
+    long local = nt * _ns * nr * long(G_cols->size());
+    packed_G_elements = _mpi->comm.all_reduce_value(local, std::plus<>{});
+    long node = _mpi->node_comm.all_reduce_value(local, std::plus<>{});
+    long largest = _mpi->comm.all_reduce_value(node, mpi3::max<>{});
+    constexpr double pair_GiB = 2.0 * sizeof(ComplexType) / (1L << 30);
+    app_log(2, "field_ibz: compact G^R pair {:.3f} GiB global, {:.3f} GiB largest node",
+            pair_GiB * packed_G_elements, pair_GiB * largest);
+  }
+
   // Estimate the persistent large-array memory footprint for this path, then
   // summarize the MPI distribution patterns the large arrays use.
+  const long n_resp = p.field_stars ? long(p.field_stars->k.representatives.size()) : _nkpts_ibz;
+  const bool borrow_delta_G = p.field_stars && p.precond_hsex && K.has_sigma();
   print_memory_estimate(thc.Np(), K.has_sigma(), K.sigma_G_dW, n_sigma_prev,
-                        inner_hist, !p.precond_kernel.empty(),
+                        inner_hist, !p.precond_kernel.empty() && !borrow_delta_G,
                         p.fix_density && _lr_dyson.is_q_gamma(),
                         p.exchange_static_W || p.precond_hsex,
                         p.hessian_stationary ? p.hessian_nmodes : 0,
-                        p.nmodes_dynamic_source);
-  print_distribution_summary(thc.Np(), K.has_sigma(), K.sigma_G_dW);
+                        p.nmodes_dynamic_source,
+                        p.tr_pairing && K.sigma_G_dW ? utils::make_tr_pair_map(_MF->kpts_crystal(), _lr_dyson.q_vec(), p.tr_pairing_dense_trim).reps.size() : 0, packed_G_elements,
+                        G_cols && active_W(*W_ops,p) && !p.embedding && !p.split_sigma_terms && K.sigma_dG_W
+                            ? active_W(*W_ops,p)->global_shape()[1] : _nkpts, W_ops, n_resp);
+  print_distribution_summary(thc.Np(), K.has_sigma(), K.sigma_G_dW, n_resp);
 
   _Timer.start("LR_DRIVER_SETUP");
 
@@ -279,25 +380,31 @@ void lr_driver::lr_setup(
   // workspace, so they are built once here and reused by every lr_solve_one.
   if (K.has_F()) {
     _lr_hf = std::make_unique<solvers::lr_hf>(_mpi, _MF, _lr_dyson.q_vec(), p.hf_div_treatment);
+    _lr_hf->set_shared_U_cache(p.hf_U_cache);
   }
   // The preconditioner gets its own lr_hf: lr_hf caches U(R) keyed on the
   // exchange kernel it was first built with, and an HSEX preconditioner contracts
   // V + W_c(0) where the operator contracts V.
   if (p.precond_kernel.has_F()) {
     _lr_hf_pc = std::make_unique<solvers::lr_hf>(_mpi, _MF, _lr_dyson.q_vec(), p.hf_div_treatment);
+    _lr_hf_pc->set_shared_U_cache(p.hf_U_cache);
   }
   if (K.has_sigma()) {
-    _lr_gw = std::make_unique<solvers::lr_gw>(_lr_dyson.q_vec(), p.div_treatment);
+    _lr_gw = std::make_unique<solvers::lr_gw>(_lr_dyson.q_vec(), p.div_treatment, p.tr_pairing);
+    _lr_gw->set_ibz_G_map(p.ibz_G_map);
   }
   // Split-term mode (one-shot G0W0) needs a second lr_gw for term 2: each solver
   // caches a workspace keyed on its (term1,term2) usage.
   if (p.split_sigma_terms) {
-    _lr_gw2 = std::make_unique<solvers::lr_gw>(_lr_dyson.q_vec(), p.div_treatment);
+    _lr_gw2 = std::make_unique<solvers::lr_gw>(_lr_dyson.q_vec(), p.div_treatment, p.tr_pairing);
+    _lr_gw2->set_ibz_G_map(p.ibz_G_map);
   }
   if (K.sigma_G_dW) {
-    _lr_pi = std::make_unique<solvers::lr_rpa_pi>(_lr_dyson.q_vec());
+    _lr_pi = std::make_unique<solvers::lr_rpa_pi>(_lr_dyson.q_vec(), p.tr_pairing);
     _lr_scr = std::make_unique<solvers::lr_scr_coulomb_t>(_dyson.FT(), _lr_dyson.q_vec());
   }
+
+  if (p.field_stars && _lr_scr) _lr_scr->set_field_stars(*p.field_stars, p.vector_source);
 
   // The W operands this kernel reads, built by the caller
   const bool needs_hsex = p.exchange_static_W || p.precond_hsex;
@@ -312,29 +419,58 @@ void lr_driver::lr_setup(
   }
   _W_ops = W_ops;
   if (K.sigma_G_dW) {  // the kernel has the ΔW rung: it needs W_full
-    utils::check(W_ops->dW_full_wqPQ.has_value(),
+    utils::check(active_W(*W_ops,p).has_value(),
                  "lr_driver::lr_setup: the kernel has the ΔW rung but lr_W_operands has no dW_full_wqPQ.");
     // The Q≠Γ Dyson operand W_full(q+Q) (a copy of W_full(q) permuted by q → q+Q) and the borrowed W_full rows
-    _lr_scr->build_W_full_operands(*_W_ops->dW_full_wqPQ, thc);
+    _lr_scr->build_W_full_operands(*active_W(*_W_ops,p), thc, p.tr_pairing, p.tr_pairing_dense_trim, p.w_irrep_blocks);
   }
 
   // Precompute the unperturbed G^R(τ)/G^R(β−τ) pair in aux basis (constant
   // across SCF iterations and across perturbations; consumed by evaluate_lr_Pi
   // and Σ term 2).
   if (K.sigma_G_dW) {
-    _Timer.start("LR_DRIVER_SETUP_G_R");
-    utils::memlog("lr_driver::lr_setup: before G^R pair precompute");
-    auto [dG_tsRPQ, dG_mtau_tsRPQ] = lr_precompute_G_R_pair(_sG_tskij->local(), thc);
-    _opt_dG_tsRPQ.emplace(std::move(dG_tsRPQ));
-    _opt_dG_mtau_tsRPQ.emplace(std::move(dG_mtau_tsRPQ));
-    utils::memlog("lr_driver::lr_setup: after G^R pair precompute");
-    _Timer.stop("LR_DRIVER_SETUP_G_R");
+    auto* cache = G_cols && p.field_stars->packed_W ? p.field_G : nullptr;
+    _field_G_pair = nullptr;
+    if (cache && cache->data) {
+      auto const& W = *p.field_stars->packed_W;
+      auto [nt,nr,np,nq] = W.shape;
+      auto matches = [&](lr_G_R_cache const& g) {
+        return g.t0 == W.origin[0] && g.p0 == W.origin[2] && g.q0 == W.origin[3] &&
+               g.np == np && g.nq == nq && g.cols == G_cols &&
+               g.values.shape() == std::array<long,4>{nt,_ns,nr,long(G_cols->size())};
+      };
+      int same = cache->source == sG_wskij.local().data() && cache->thc == &thc &&
+                 matches(cache->data->first) && matches(cache->data->second);
+      // Precompute is collective. A mismatch anywhere requires a rebuild everywhere.
+      if (_mpi->comm.all_reduce_value(same, std::plus<>{}) == _mpi->comm.size()) {
+        _field_G_pair = &*cache->data;
+        app_log(1, "field_ibz: reusing A1 compact G^R pair in A2");
+      } else {
+        cache->data.reset();  // The A1 driver has already been destroyed.
+        cache = nullptr;
+      }
+    }
+    if (!_field_G_pair) {
+      _Timer.start("LR_DRIVER_SETUP_G_R");
+      utils::memlog("lr_driver::lr_setup: before G^R pair precompute");
+      auto pair = cache ? build_field_G_pair(_sG_tskij->local(), thc, *p.field_stars, G_cols, p.ibz_G_map)
+                        : lr_precompute_G_R_pair(_sG_tskij->local(), thc, G_cols);
+      if (cache) {
+        cache->source = sG_wskij.local().data();
+        cache->thc = &thc;
+        _field_G_pair = &cache->data.emplace(std::move(pair));
+      } else {
+        _owned_G_pair.emplace(std::move(pair));
+      }
+      utils::memlog("lr_driver::lr_setup: after G^R pair precompute");
+      _Timer.stop("LR_DRIVER_SETUP_G_R");
+    }
   }
 
   // lr_dyson linearizes about the caller's exact G(iω) (kept alive and unchanged until the last solve); the Δμ
   // response of fix_density at q = 0 is built from it in the same call
   _Timer.start("LR_DRIVER_SETUP_DELTAMU");
-  _lr_dyson.set_cached_G_omega(&sG_wskij, p.fix_density && _lr_dyson.is_q_gamma());
+  _lr_dyson.set_cached_G_omega(&sG_wskij, p.fix_density && _lr_dyson.is_q_gamma(), p.ibz_G_map);
   _Timer.stop("LR_DRIVER_SETUP_DELTAMU");
 
   _Timer.start("LR_DRIVER_SETUP_ALLOC");
@@ -347,10 +483,18 @@ void lr_driver::lr_setup(
   // ΔΣ is tracked only when the kernel carries a Σ and we are not in qp mode (qp mode
   // tracks the static ΔV_QPGW in its place).
   const long nF = _ns * _nkpts_ibz * _nbnd * _nbnd;
+  const long nS_k = _ns * n_resp * _nbnd * _nbnd;
   const auto pmap = utils::make_part_map(*_mpi);
   _hist_layout = iter_scf::hist_vec_layout(
-      pmap, nF, qp ? nF : (K.has_sigma() ? _nts * nF : 0));
+      pmap, nF, qp ? nF : (K.has_sigma() ? _nts * nS_k : 0));
   if (_pc_gcr) _hist_layout_pc = iter_scf::hist_vec_layout(pmap, nF, 0);  // read only by precond_solve
+  if (p.field_stars) {
+    std::vector<double> w_S;
+    w_S.reserve(n_resp);
+    for (long ik : p.field_stars->k.representatives) w_S.push_back(p.field_stars->k.weight[ik]);
+    if (_gcr) _gcr->set_star_weights(_hist_layout, p.field_stars->k.weight, _nbnd * _nbnd, &w_S);
+    if (_pc_gcr) _pc_gcr->set_star_weights(_hist_layout_pc, p.field_stars->k.weight, _nbnd * _nbnd);
+  }
   _prev_vec.F = nda::array<ComplexType, 1>(_hist_layout.F_len());
   _prev_vec.S = nda::array<ComplexType, 1>(_hist_layout.S_len());
   _DeltaDm_prev = nda::array<ComplexType, 1>(_hist_layout.F_len());
@@ -369,8 +513,9 @@ void lr_driver::lr_setup(
     _sDeltaF_pc_y.emplace(make_F());
     _sDeltaDm_pc.emplace(make_F());
     _sDeltaDm_pc_y.emplace(make_F());
-    _sDeltaSigma_r.emplace(math::shm::make_shared_array<Array_view_5D_t>(
-        *_mpi, {_nts, _ns, _nkpts_ibz, _nbnd, _nbnd}));
+    if (!borrow_delta_G)
+      _sDeltaSigma_r.emplace(math::shm::make_shared_array<Array_view_5D_t>(
+          *_mpi, {_nts, _ns, n_resp, _nbnd, _nbnd}));
   }
   _Timer.stop("LR_DRIVER_SETUP_ALLOC");
 
@@ -437,11 +582,28 @@ void lr_driver::apply_kernel_gw(
     return;
   }
 
+  const long field_slots = p.field_stars && !p.embedding && !p.split_sigma_terms &&
+                           p.kernel.sigma_dG_W && !utils::debug_gemm_ft() &&
+                           _lr_scr->n_field_slots() < _nkpts ? _lr_scr->n_field_slots() : 0;
+  const bool compact = field_slots > 0;
   // Step 3b: ΔP = -ΔG·G - G·ΔG
   _Timer.start("LR_GW_PI");
+  // Reuse exactly the forward leg for this fused kernel application. The
+  // reverse Π leg is a transposed, opposite-sign transform and stays separate.
+  std::optional<lr_G_R_cache> forward;
+  const long budget = p.field_stars ? p.field_stars->forward_cache_gib : 0;
+  if (budget && compact && !ibc_ptr && _ns == 1 && p.field_stars->time_reversal &&
+      _mpi->node_comm.size() == _mpi->comm.size() && is_q_gamma()) {
+    auto const& g = G_pair().first;
+    long bytes = _mpi->comm.all_reduce_value(long(g.values.size()) * long(sizeof(ComplexType)),std::plus<>{});
+    if (bytes <= (budget << 30)) {
+      forward.emplace(lr_G_R_cache{nda::array<ComplexType,4>(g.values.shape()),g.t0,g.p0,g.q0,g.np,g.nq,g.cols});
+      app_log(2,"field_ibz: forward ΔG reuse {:.3f} GiB",double(bytes)/(1L<<30));
+    } else app_log(2,"field_ibz: forward ΔG exceeds {} GiB, recomputing",budget);
+  } else if (budget) app_log(2,"field_ibz: forward ΔG unavailable on this layout, recomputing");
   auto dDeltaPi_tqPQ = _lr_pi->evaluate_lr_Pi(
       _sG_tskij->local(), sDeltaG_tskij.local(), thc,
-      *_opt_dG_tsRPQ, *_opt_dG_mtau_tsRPQ, ibc_ptr);
+      G_pair().first, G_pair().second, ibc_ptr, field_slots, forward ? &*forward : nullptr);
   // ΔΠ += upfold(δΠ_imp - δΠ_dc[δG^loc]), on ΔΠ's own blocks, before the ΔW solve
   nda::array<ComplexType, 5> dGloc_tsIab;
   if (dc) {
@@ -456,7 +618,8 @@ void lr_driver::apply_kernel_gw(
 
   // Step 3c-3d: ΔW_c(τ) via solve_lr_dyson_W (in-place, uses cached W_full)
   _Timer.start("LR_GW_W");
-  _lr_scr->solve_lr_dyson_W(dDeltaPi_tqPQ, *_W_ops->dW_full_wqPQ, thc);
+  if (p.field_stars) app_log(2, "LR field W to Sigma: {}", compact ? "compact" : "expanded");
+  _lr_scr->solve_lr_dyson_W(dDeltaPi_tqPQ, *active_W(*_W_ops,p), thc, p.tr_pairing, compact);  // ΔΠ is pair-masked when tr_pairing
   // dDeltaPi_tqPQ now contains ΔW_c(τ) in q-local distribution
   auto& dDeltaW_tqPQ = dDeltaPi_tqPQ;  // alias for clarity
 
@@ -473,7 +636,8 @@ void lr_driver::apply_kernel_gw(
   if (p.div_treatment != "ignore_g0" && is_q_gamma()) {
     auto [delta_eps_inv_q, delta_head] =
         solvers::div_utils::eps_inv_head_t(
-            dDeltaW_tqPQ, thc, *thc.MF(), _dyson.FT(), p.div_treatment, /*is_lr=*/true);
+            dDeltaW_tqPQ, thc, *thc.MF(), _dyson.FT(), p.div_treatment, /*is_lr=*/true,
+            compact ? p.field_stars : nullptr, p.vector_source);
     delta_eps_inv_head = std::move(delta_head);
   }
 
@@ -497,7 +661,7 @@ void lr_driver::apply_kernel_gw(
         &S_loc, p.eps_inv_head);
     _lr_gw2->evaluate_sigma_DeltaW(
         *sDeltaSigma_term2_tskij, _sG_tskij->local(), dDeltaW_tqPQ, thc,
-        *_opt_dG_tsRPQ, *_opt_dG_mtau_tsRPQ, &S_loc, &delta_eps_inv_head);
+        G_pair().first, G_pair().second, &S_loc, &delta_eps_inv_head);
     // Accumulate term2 into sSigma_tskij_out so it holds the total ΔΣ.
     // Both arrays are node-replicated shared memory (each solver all_reduced
     // its result), so add once per node on the node root.
@@ -513,8 +677,9 @@ void lr_driver::apply_kernel_gw(
     gw_solver.evaluate_sigma(
         sSigma_tskij_out, sDeltaG_tskij.local(), *_W_ops->dW_tRPQ,
         _sG_tskij->local(), dDeltaW_tqPQ, thc,
-        *_opt_dG_tsRPQ, *_opt_dG_mtau_tsRPQ, ibc_ptr,
-        &S_loc, p.eps_inv_head, &delta_eps_inv_head);
+        G_pair().first, G_pair().second, ibc_ptr,
+        &S_loc, p.eps_inv_head, &delta_eps_inv_head,
+        compact ? std::addressof(_lr_pi->field_lift_scratch()) : nullptr, forward ? &*forward : nullptr);
   }
   // up_Σ(δΣ_imp - δΣ_dc[δG^loc, δW^loc])
   if (dc) {
@@ -541,7 +706,7 @@ void lr_driver::apply_kernel(
     sArray_t<Array_view_4D_t>& sDeltaF_out,
     sArray_t<Array_view_5D_t>* pDeltaSigma_out,
     const sArray_t<Array_view_4D_t>& sDeltaDm_skij,
-    const sArray_t<Array_view_5D_t>& sDeltaG_tskij,
+    const sArray_t<Array_view_5D_t>* pDeltaG_tskij,
     thc_reader_t& thc,
     const lr_params& p,
     sArray_t<Array_view_5D_t>* sDeltaSigma_term2_tskij,
@@ -562,13 +727,15 @@ void lr_driver::apply_kernel(
         !precond && p.include_xc,
         hsex ? &(*hsex) : nullptr,
         p.exclude_hartree_head);
+    if (p.field_stars) p.field_stars->expand(*_mpi, sDeltaF_out, p.vector_source, p.tr_odd);
     _Timer.stop("LR_HF");
     _mpi->comm.barrier();
   }
 
   // K_pc is Σ-free.
   if (terms.has_sigma() && pDeltaSigma_out) {
-    apply_kernel_gw(*pDeltaSigma_out, sDeltaG_tskij, thc, p,
+    utils::check(pDeltaG_tskij != nullptr, "lr_driver::apply_kernel: Σ kernel requires ΔG(τ).");
+    apply_kernel_gw(*pDeltaSigma_out, *pDeltaG_tskij, thc, p,
                     sDeltaSigma_term2_tskij);
   }
 }
@@ -576,9 +743,9 @@ void lr_driver::apply_kernel(
 
 void lr_driver::precond_apply(nda::array<ComplexType, 1> const& r,
                               nda::array<ComplexType, 1>& z,
-                              thc_reader_t& thc, const lr_params& p) {
+                              thc_reader_t& thc, const lr_params& p,
+                              sArray_t<Array_view_5D_t>& r_S) {
   auto& r_F = *_sDeltaF_pc_r;
-  auto& r_S = *_sDeltaSigma_r;
   auto F_range = _hist_layout.F_range();
   auto S_range = _hist_layout.S_range();
 
@@ -588,6 +755,9 @@ void lr_driver::precond_apply(nda::array<ComplexType, 1> const& r,
   _hist_layout.F_view_slice(r_F.local()) = r(F_range);
   _hist_layout.S_view_slice(r_S.local()) = r(S_range);
   utils::complete_shared_slices(*_mpi, _hist_layout.pmap(), r_F, r_S);
+  if (p.field_stars) {
+    p.field_stars->expand(*_mpi, r_F, p.vector_source, p.tr_odd);
+  }
 
   // M⁻¹ r is linear in r, so the source ΔH(iω) of the right-hand side is not passed: it enters only the
   // start solve of lr_solve_one, precond_solve(ΔH0, nullptr, ΔH(iω))
@@ -633,8 +803,8 @@ void lr_driver::precond_solve(opt_const_view_4D_t r_F,
     _lr_dyson.solve_lr_dyson_dm_only(*_sDeltaDm_pc_y, r_F, y_F,
                                      has_dynamic_part ? &(*_sDeltaDm_pc) : nullptr, p.fix_density);
     _Timer.stop("LR_DYSON");
-    // K_pc is Σ-free and reads no ΔG; _sG_tskij only fills the slot.
-    apply_kernel(/*precond=*/true, y_F, nullptr, *_sDeltaDm_pc_y, *_sG_tskij,
+    // K_pc is Σ-free and reads no ΔG.
+    apply_kernel(/*precond=*/true, y_F, nullptr, *_sDeltaDm_pc_y, nullptr,
                  thc, p);
     // ‖r_in,0‖ = ‖K_pc[Pχ(r_F, r_Σ)]‖, the inner residual at y_F = 0.
     if (sweep == 1)
@@ -647,6 +817,7 @@ void lr_driver::precond_solve(opt_const_view_4D_t r_F,
     bool conv = false;
     rn = _pc_gcr->step(_mpi->comm, _hist_layout_pc, y_F.local(), empty_sigma, y_prev_vec, tol_s, conv);
     utils::complete_shared_slices(*_mpi, _hist_layout_pc.pmap(), y_F);
+    if (p.field_stars) p.field_stars->expand(*_mpi, y_F, p.vector_source, p.tr_odd);
     _pc_sweeps = sweep;
     if (conv) break;
   }
@@ -679,6 +850,11 @@ std::tuple<int, ComplexType> lr_driver::lr_solve_one(
     nda::array<ComplexType, 4>* DeltaF_PQ_out) {
 
   utils::check(_setup_done, "lr_driver::lr_solve_one: call lr_setup first.");
+  _lr_dyson.set_field_stars(p.field_stars, p.vector_source, p.tr_odd);
+  if (_lr_hf) _lr_hf->set_field_stars(p.field_stars, p.vector_source, p.tr_odd);
+  if (_lr_hf_pc) _lr_hf_pc->set_field_stars(p.field_stars, p.vector_source, p.tr_odd);
+  if (_lr_gw) _lr_gw->set_field_stars(p.field_stars, p.vector_source, p.tr_odd);
+  if (_lr_pi) _lr_pi->set_field_stars(p.field_stars, p.vector_source, p.tr_odd);
   _DeltaWloc_tabcd.reset();
   const lr_kernel_spec& K = p.kernel;
   const opt_const_view_5D_t& DeltaH_wskij = p.DeltaH_wskij;  // std::nullopt: no dynamic source
@@ -727,9 +903,9 @@ std::tuple<int, ComplexType> lr_driver::lr_solve_one(
   // With a preconditioner, start at its solution of ΔH0: ΔF = y_F, ΔΣ = 0 (zeroed
   // by the reset above), so that V_0 = ΔH0 + ΔF = M⁻¹ ΔH0.
   if (!p.precond_kernel.empty()) {
-    _Timer.start("LR_PRECOND");
+    _Timer.start("LR_PRECOND_START");
     precond_solve(DeltaH0_skij, /*r_S=*/nullptr, DeltaH_wskij, thc, p);
-    _Timer.stop("LR_PRECOND");
+    _Timer.stop("LR_PRECOND_START");
     copy_shm(sDeltaF_skij, *_sDeltaF_pc_y);
     app_log(1, "  initial guess: preconditioner solution of ΔH0 ({} sweeps)", _pc_sweeps);
   }
@@ -744,10 +920,18 @@ std::tuple<int, ComplexType> lr_driver::lr_solve_one(
   const bool use_gcr = (_gcr != nullptr);
   // The preconditioner map z = M⁻¹ r (GCR direction, damping step), preconditioned runs only.
   std::function<void(nda::array<ComplexType, 1> const&, nda::array<ComplexType, 1>&)> pc_fn;
+  const long n_resp = p.field_stars ? long(p.field_stars->k.representatives.size()) : _nkpts_ibz;
   if (!p.precond_kernel.empty())
     pc_fn = [&](auto const& r, auto& z) {
       _Timer.start("LR_PRECOND");
-      precond_apply(r, z, thc, p);
+      // In the field HSEX solve all ΔG readers finished in apply_kernel.
+      // This callback ends before the next Dyson pass rewrites ΔG, including
+      // the unconditional final pass and the subsequent Hessian evaluation.
+      if (!_sDeltaSigma_r)
+        utils::check(p.field_stars && p.precond_hsex && K.has_sigma() &&
+                     sDeltaG_tskij.shape() == std::array<long,5>{_nts,_ns,n_resp,_nbnd,_nbnd},
+                     "Invalid field preconditioner ΔG scratch");
+      precond_apply(r, z, thc, p, _sDeltaSigma_r ? *_sDeltaSigma_r : sDeltaG_tskij);
       _Timer.stop("LR_PRECOND");
     };
 
@@ -841,7 +1025,7 @@ std::tuple<int, ComplexType> lr_driver::lr_solve_one(
 
     // Steps 2-3: apply the kernel — the ΔF branch, then the ΔΠ -> ΔW -> ΔΣ pipeline.
     apply_kernel(/*precond=*/false, sDeltaF_skij, pDeltaSigma,
-                 sDeltaDm_skij, sDeltaG_tskij, thc, p,
+                 sDeltaDm_skij, &sDeltaG_tskij, thc, p,
                  sDeltaSigma_term2_tskij);
 
     // Step 3g (qp mode): statify the dynamic ΔΣ(iω) into the static ΔV_QPGW(k)
@@ -898,6 +1082,9 @@ std::tuple<int, ComplexType> lr_driver::lr_solve_one(
       // Σ-free kernel: ΔF alone
       step(sDeltaF_skij.local(), empty_sigma);
       utils::complete_shared_slices(*_mpi, _hist_layout.pmap(), sDeltaF_skij);
+    }
+    if (p.field_stars) {
+      p.field_stars->expand(*_mpi, sDeltaF_skij, p.vector_source, p.tr_odd);
     }
     // The mixing above writes each rank's slice of the shared ΔF/ΔΣ buffer in
     // place with no trailing collective, so each node holds valid data only for its own
@@ -1023,7 +1210,7 @@ std::tuple<int, ComplexType> lr_driver::lr_solve_one(
   // keeps ΔF/ΔΣ as the iterate the final Dyson pass was fed.
   if (p.hessian() && p.hessian_stationary) {
     apply_kernel(/*precond=*/false, sDeltaF_skij, pDeltaSigma,
-                 sDeltaDm_skij, sDeltaG_tskij, thc, p,
+                 sDeltaDm_skij, &sDeltaG_tskij, thc, p,
                  sDeltaSigma_term2_tskij);
   }
 
@@ -1065,7 +1252,7 @@ std::tuple<int, ComplexType> lr_driver::lr_solve_one(
     auto sDeltaF_scratch = math::shm::make_shared_array<Array_view_4D_t>(
         *_mpi, {_ns, _nkpts_ibz, _nbnd, _nbnd});
     apply_kernel(/*precond=*/false, sDeltaF_scratch, nullptr, sDeltaDm_skij,
-                 sDeltaG_tskij, thc, p, nullptr, DeltaF_PQ_out);
+                 &sDeltaG_tskij, thc, p, nullptr, DeltaF_PQ_out);
   }
 
   // Hierarchical timer report for this perturbation (verbosity >= 2). Per-step
@@ -1083,7 +1270,10 @@ void lr_driver::print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
                                       bool need_Delta_mu,
                                       bool exchange_static_W,
                                       long hessian_nmodes,
-                                      long nmodes_dynamic_source) {
+                                      long nmodes_dynamic_source,
+                                      long n_tr_reps, long packed_G_elements, long response_slots,
+                                      lr_W_operands const* operands,
+                                      long n_resp_k) {
   // Dimensions of the large arrays.
   const long nt   = _nts;                          // # imaginary-time points (full grid)
   const long nw   = _dyson.FT()->nw_f();           // # fermionic Matsubara frequencies (G(iω))
@@ -1091,7 +1281,8 @@ void lr_driver::print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
   const long nwbh = (nwb % 2 == 0) ? nwb / 2 : nwb / 2 + 1;      // half bosonic ω-grid (W_full)
   const long nth  = (_nts % 2 == 0) ? _nts / 2 : _nts / 2 + 1;   // half τ-grid (W/Π/G^R)
   const long ns   = _ns;
-  const long nki  = _nkpts_ibz;                    // IBZ k-points (shared band-basis arrays)
+  const long nki  = _nkpts_ibz;                    // IBZ k-points (equilibrium band-basis arrays)
+  const long nkr  = (n_resp_k > 0) ? n_resp_k : nki; // response 5D k-points (compact nr_field or nki)
   const long nq   = _nkpts;                        // full-BZ q/R points (distributed aux arrays)
   const long nb   = _nbnd;
   const int  n_nodes = std::max(1, _mpi->internode_comm.size());
@@ -1121,29 +1312,32 @@ void lr_driver::print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
   struct entry_t { std::string name; std::string shape; double nelem; bool dist; life_t life; };
   std::vector<entry_t> arrays;
 
-  auto band5 = [&](long n0) { return double(n0) * ns * nki * nb * nb; };  // (n0,ns,nk_ibz,nb,nb)
-  auto aux4  = [&](long n0) { return double(n0) * nq * NP * NP; };        // (n0,nq,NP,NP)
-  auto aux5  = [&](long n0) { return double(n0) * ns * nq * NP * NP; };   // (n0,ns,nq,NP,NP)
+  auto band5  = [&](long n0) { return double(n0) * ns * nki * nb * nb; };  // (n0,ns,nk_ibz,nb,nb)
+  auto resp5  = [&](long n0) { return double(n0) * ns * nkr * nb * nb; };  // (n0,ns,nkr,nb,nb)
+  auto aux4   = [&](long n0) { return double(n0) * nq * NP * NP; };        // (n0,nq,NP,NP)
+  auto aux5   = [&](long n0) { return double(n0) * ns * nq * NP * NP; };   // (n0,ns,nq,NP,NP)
 
   auto shp5b = [&](long n0) { return fmt::format("({},{},{},{},{})", n0, ns, nki, nb, nb); };
+  auto shp5r = [&](long n0) { return fmt::format("({},{},{},{},{})", n0, ns, nkr, nb, nb); };
   auto shp4a = [&](long n0) { return fmt::format("({},{},{},{})", n0, nq, NP, NP); };
   auto shp5a = [&](long n0) { return fmt::format("({},{},{},{},{})", n0, ns, nq, NP, NP); };
 
   // --- Persistent, shared (replicated per node), band basis ~ nk·nt·nb² ---
-  arrays.push_back({"sG_tskij",       shp5b(nt), band5(nt), false, PERSIST});
-  arrays.push_back({"sDeltaG_tskij",  shp5b(nt), band5(nt), false, PERSIST});
+  if (_sG_tskij.has_value())
+    arrays.push_back({"sG_tskij",     shp5b(nt), band5(nt), false, PERSIST});
+  arrays.push_back({"sDeltaG_tskij",  shp5r(nt), resp5(nt), false, PERSIST});
   arrays.push_back({"sG_wskij",       shp5b(nw), band5(nw), false, PERSIST});
   if (any_Sigma) {
-    arrays.push_back({"sDeltaSigma_tskij", shp5b(nt), band5(nt), false, PERSIST});
+    arrays.push_back({"sDeltaSigma_tskij", shp5r(nt), resp5(nt), false, PERSIST});
   }
   // The caller's node-shared ΔH(iω) stack, one slice per mode record that carries a dynamic source.
   if (nmodes_dynamic_source > 0) {
-    arrays.push_back({"ΔH(iω) caller stack", fmt::format("{}x{}", nmodes_dynamic_source, shp5b(nw)),
-                      double(nmodes_dynamic_source) * band5(nw), false, PERSIST});
+    arrays.push_back({"ΔH(iω) caller stack", fmt::format("{}x{}", nmodes_dynamic_source, shp5r(nw)),
+                      double(nmodes_dynamic_source) * resp5(nw), false, PERSIST});
   }
   // The preconditioner's gathered residual ΔΣ part.
   if (precond) {
-    arrays.push_back({"r_Σ (preconditioner)", shp5b(nt), band5(nt), false, PERSIST});
+    arrays.push_back({"r_Σ (preconditioner)", shp5r(nt), resp5(nt), false, PERSIST});
   }
 
   // --- Persistent, striped over the global comm (each rank keeps one element
@@ -1152,14 +1346,14 @@ void lr_driver::print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
   // ΔV_QPGW_prev are ~nb²·nk and negligible next to these; only the ΔΣ-sized
   // ones are worth a row.
   for (long i = 0; i < n_sigma_prev; ++i) {
-    arrays.push_back({"ΔΣ_prev (striped)", shp5b(nt), band5(nt), true, PERSIST});
+    arrays.push_back({"ΔΣ_prev (striped)", shp5r(nt), resp5(nt), true, PERSIST});
   }
 
   // Accelerator history (DIIS entries or lr_gcr basis), n_vec vectors counted by
   // lr_setup. It is striped over the global comm, so the whole job stores it once.
   auto push_hist = [&](lr_hist_t const& h, const char* who) {
     if (h.n_vec <= 0 || (h.n_F == 0 && h.n_Sigma == 0)) return;
-    const double nelem = h.n_vec * (h.n_F * band5(1) + h.n_Sigma * band5(nt));
+    const double nelem = h.n_vec * (h.n_F * resp5(1) + h.n_Sigma * resp5(nt));
     arrays.push_back({std::string(who),
                       fmt::format("{}x[{}xΔF + {}xΔΣ]", h.n_vec, h.n_F, h.n_Sigma),
                       nelem, true, PERSIST});
@@ -1173,19 +1367,19 @@ void lr_driver::print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
   if (hessian_nmodes > 0) {
     if (any_Sigma) {
       arrays.push_back({"hessian ω stores (ΔΣ+ΔG)",
-                        fmt::format("2x{}x{}", hessian_nmodes, shp5b(nw)),
-                        2.0 * double(hessian_nmodes) * band5(nw), true, PERSIST});
+                        fmt::format("2x{}x{}", hessian_nmodes, shp5r(nw)),
+                        2.0 * double(hessian_nmodes) * resp5(nw), true, PERSIST});
     }
     // With a source, the ΔH(iω) and ΔG(iω) stores are kept for every kernel; the ΔG store is
     // the one already listed above when the kernel has a Σ.
     if (nmodes_dynamic_source > 0) {
       arrays.push_back({"hessian ω stores (ΔH)",
-                        fmt::format("{}x{}", nmodes_dynamic_source, shp5b(nw)),
-                        double(nmodes_dynamic_source) * band5(nw), true, PERSIST});
+                        fmt::format("{}x{}", nmodes_dynamic_source, shp5r(nw)),
+                        double(nmodes_dynamic_source) * resp5(nw), true, PERSIST});
       if (!any_Sigma) {
         arrays.push_back({"hessian ω stores (ΔG)",
-                          fmt::format("{}x{}", hessian_nmodes, shp5b(nw)),
-                          double(hessian_nmodes) * band5(nw), true, PERSIST});
+                          fmt::format("{}x{}", hessian_nmodes, shp5r(nw)),
+                          double(hessian_nmodes) * resp5(nw), true, PERSIST});
       }
     }
   }
@@ -1196,7 +1390,7 @@ void lr_driver::print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
   // transient peak in practice — the next solve drops it before allocating
   // anything, and the Dyson pass replicates it (materialize_DeltaG_tau) ahead of
   // any ΔΠ/ΔW — so counting it as persistent is a deliberate over-estimate.
-  arrays.push_back({"ΔG(τ) pending (lr_dyson)", shp5b(nt), band5(nt), true, PERSIST});
+  arrays.push_back({"ΔG(τ) pending (lr_dyson)", shp5r(nt), resp5(nt), true, PERSIST});
 
   // dG/dμ(τ) = ∂ΔG(τ)/∂Δμ and the matching ΔDm response. ΔG is affine in Δμ, so
   // fix_density at q=Γ adds Δμ·dG/dμ instead of a second Dyson pass; both are
@@ -1204,7 +1398,7 @@ void lr_driver::print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
   // more ΔG(τ) — the largest single distributed array here — so it is listed even
   // though only this one path allocates it.
   if (need_Delta_mu) {
-    arrays.push_back({"dG_dmu(τ) = ∂ΔG/∂Δμ (lr_dyson)", shp5b(nt), band5(nt), true, PERSIST});
+    arrays.push_back({"dG_dmu(τ) = ∂ΔG/∂Δμ (lr_dyson)", shp5r(nt), resp5(nt), true, PERSIST});
     arrays.push_back({"∂Dm/∂μ (lr_dyson)",
                       fmt::format("({},{},{},{})", ns, nki, nb, nb),
                       band5(1), false, PERSIST});
@@ -1212,18 +1406,32 @@ void lr_driver::print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
 
   // --- Persistent, distributed (over global comm), aux basis ~ nk·nt·NP² ---
   if (any_Sigma) {
-    arrays.push_back({"dW_tRPQ",       shp4a(nth), aux4(nth), true, PERSIST});
+    if (operands && operands->dW_tRPQ && operands->dW_tRPQ->global_shape()[3] == 1) {
+      auto columns = operands->dW_tRPQ->global_shape()[2];
+      arrays.push_back({"dW_tRPQ", "(t,R,local columns)", double(nth)*nq*columns, true, PERSIST});
+    } else arrays.push_back({"dW_tRPQ", shp4a(nth), aux4(nth), true, PERSIST});
   }
   if (exchange_static_W) {
     arrays.push_back({"dWc0_qPQ (HSEX)", fmt::format("({},{},{})", nq, NP, NP),
                       aux4(1), true, PERSIST});
   }
   if (needs_dW) {
-    arrays.push_back({"dW_full_wqPQ",  shp4a(nwbh), aux4(nwbh), true, PERSIST});
-    arrays.push_back({"dG_tsRPQ",      shp5a(nth),  aux5(nth),  true, PERSIST});
-    arrays.push_back({"dG_mtau_tsRPQ", shp5a(nth),  aux5(nth),  true, PERSIST});
-    if (!is_q_gamma())
+    long slots = operands && operands->dW_full_wqPQ ? operands->dW_full_wqPQ->global_shape()[1] : (response_slots > 0 ? response_slots : nq);
+    arrays.push_back({"dW_full_wqPQ", fmt::format("({},{},{},{})",nwbh,slots,NP,NP),
+                      double(nwbh)*slots*NP*NP, true, PERSIST});
+    auto G_shape = packed_G_elements >= 0 ? "(t,s,R,local columns)" : shp5a(nth);
+    double G_size = packed_G_elements >= 0 ? double(packed_G_elements) : aux5(nth);
+    arrays.push_back({"dG_tsRPQ",      G_shape, G_size, true, PERSIST});
+    arrays.push_back({"dG_mtau_tsRPQ", G_shape, G_size, true, PERSIST});
+    if (n_tr_reps > 0) {
+      // tr_pairing: compact W_full(rep) and W_full(rep+Q) of the TR-pair representatives, next to the full W_full
+      auto aux4r = [&](long n0) { return double(n0) * n_tr_reps * NP * NP; };
+      arrays.push_back({"_dW_rep_wqPQ (W(rep))", fmt::format("({},{},{},{})", nwbh, n_tr_reps, NP, NP), aux4r(nwbh), true, PERSIST});
+      if (!is_q_gamma())
+        arrays.push_back({"_dW_full_qpQ (W(rep+Q))", fmt::format("({},{},{},{})", nwbh, n_tr_reps, NP, NP), aux4r(nwbh), true, PERSIST});
+    } else if (!is_q_gamma()) {
       arrays.push_back({"_dW_full_qpQ (W(q+Q))", shp4a(nwbh), aux4(nwbh), true, PERSIST});
+    }
   }
 
   // --- Per-iteration transients: scratch arrays (~ nk·nt·n²) allocated and
@@ -1233,14 +1441,37 @@ void lr_driver::print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
   //       ΔW/Σ  : ΔΠ/ΔW(τ) + the FT staging buffers (needs_dW only)
   //     lr_dyson runs before the Π/W/Σ steps and frees its scratch first, so the
   //     two never coexist — the peak adds only the larger of the two phases.
-  arrays.push_back({"ΔG(iω) (lr_dyson)", shp5b(nw), band5(nw), true, T_DYSON});
+  arrays.push_back({"ΔG(iω) (lr_dyson)", shp5r(nw), resp5(nw), true, T_DYSON});
   if (any_Sigma)
-    arrays.push_back({"ΔΣ(iω) (lr_dyson)", shp5b(nw), band5(nw), true, T_DYSON});
+    arrays.push_back({"ΔΣ(iω) (lr_dyson)", shp5r(nw), resp5(nw), true, T_DYSON});
   if (needs_dW) {
-    arrays.push_back({"ΔΠ/ΔW(τ)",       shp4a(nth), aux4(nth), true, T_GWSIG});
-    // FT staging buffers, allocated and released inside each tau_to_w/w_to_tau.
-    arrays.push_back({"FT buffer (τ)",   shp4a(nth),  aux4(nth),  true, T_GWSIG});
-    arrays.push_back({"ΔΠ/ΔW(iω)",       shp4a(nwbh), aux4(nwbh), true, T_GWSIG});
+    const long rows = response_slots > 0 ? response_slots : nq;
+    auto response_shape = [&](long n) { return fmt::format("({},{},{},{})", n, rows, NP, NP); };
+    auto response_size = [&](long n) { return double(n) * rows * NP * NP; };
+    arrays.push_back({"ΔΠ/ΔW(τ)", response_shape(nth), response_size(nth), true, T_GWSIG});
+    if (n_tr_reps > 0) {
+      // Full ΔΠ/ΔW and its compact representatives coexist. Completion of
+      // ΔΠ needs a transpose and its destination, plus up to one send and
+      // one receive buffer of the same size in redistribute_alltoallv.
+      // Expansion of ΔW uses at most as many partner rows as representatives.
+      // These buffers are gone before the FT, so count the larger phase.
+      const double plane = double(n_tr_reps) * NP * NP;
+      const auto shape = fmt::format("({},{},{},{})", nth, n_tr_reps, NP, NP);
+      arrays.push_back({"ΔΠ/ΔW reps (τ)", shape, nth * plane, true, T_GWSIG});
+      // Square grids exchange the transposed tiles directly with their owners.
+      auto [grid, block] = utils::lr_W_q_local_dist(_mpi->comm.size(), nth, NP);
+      const int n_buffers = grid[2] == grid[3] && block[2] == block[3] ? 2 : 4;
+      const long pair_slices = n_buffers * nth;
+      if (pair_slices >= nth + nwbh)
+        arrays.push_back({"TR transpose + buffers", fmt::format("{}x{}", n_buffers, shape),
+                          pair_slices * plane, true, T_GWSIG});
+      else
+        arrays.push_back({"FT buffers (τ, iω)", fmt::format("({}+{},{},{},{})", nth, nwbh, n_tr_reps, NP, NP),
+                          (nth + nwbh) * plane, true, T_GWSIG});
+    } else {
+      arrays.push_back({"FT buffer (τ)", response_shape(nth), response_size(nth), true, T_GWSIG});
+      arrays.push_back({"ΔΠ/ΔW(iω)", response_shape(nwbh), response_size(nwbh), true, T_GWSIG});
+    }
   }
 
   // Shared / distributed totals, per lifetime.
@@ -1292,14 +1523,14 @@ void lr_driver::print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
 
 
 
-void lr_driver::print_distribution_summary(long NP, bool any_Sigma, bool needs_dW) {
+void lr_driver::print_distribution_summary(long NP, bool any_Sigma, bool needs_dW, long n_resp_k) {
   const long nproc = _mpi->comm.size();
   const long nw   = _dyson.FT()->nw_f();
   const long nwb  = _dyson.FT()->nw_b();
   const long nwbh = (nwb % 2 == 0) ? nwb / 2 : nwb / 2 + 1;
   const long nth  = (_nts % 2 == 0) ? _nts / 2 : _nts / 2 + 1;
   const long nq   = _nkpts;
-  const long nki  = _nkpts_ibz;
+  const long nkr  = (n_resp_k > 0) ? n_resp_k : _nkpts_ibz;
 
   // Aux τ-dist (q-local) grid — the same helper the allocators use.
   auto [tau_pg, tau_bs] = utils::lr_W_q_local_dist(nproc, nth, NP);
@@ -1334,9 +1565,9 @@ void lr_driver::print_distribution_summary(long NP, bool any_Sigma, bool needs_d
   }
 
   // Band-basis Dyson grids, from the helpers solve_lr_dyson_impl allocates with.
-  auto [dyw_pg, dyw_bs] = lr_dyson_omega_pgrid(nproc, nw, nki, _nbnd);
+  auto [dyw_pg, dyw_bs] = lr_dyson_omega_pgrid(nproc, nw, nkr, _nbnd);
   (void)dyw_bs;
-  auto dyt_pg = lr_dyson_tau_pgrid(nproc, nki);
+  auto dyt_pg = lr_dyson_tau_pgrid(nproc, nkr);
   app_log(2, "    {:<22s}{:<30s}{}", "band Dyson(ω)",
           pg5(dyw_pg, "(w,s,k,i,j)"),
           any_Sigma ? "ΔG(iω), ΔΣ(iω)" : "ΔG(iω)");
@@ -1396,14 +1627,15 @@ void lr_driver::print_timers(solvers::lr_rpa_pi* pi_solver,
   if (gw_solver or gw_solver_term2)
     solvers::lr_gw::print_subclocks_all(2, sub_indent, {gw_solver, gw_solver_term2});
   app_log(2, "      - LR qpGW static (total): {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_QPGW_STATIC"), _Timer.number_of_calls("LR_QPGW_STATIC"));
-  // The GCR preconditioner runs inside the iteration algorithm's step; its Dyson
-  // passes and K_pc evaluations are already in the Dyson and HF lines above.
+  // Only the GCR or damping step is timed by LR_ITER_ALG. The preconditioner
+  // also supplies the initial guess before the loop, included only in its own total.
   app_log(2, "      - LR Iter Alg (total):    {0:8.3f} sec  {1:4d} calls",
           _Timer.elapsed("LR_ITER_ALG") - _Timer.elapsed("LR_PRECOND"),
           _Timer.number_of_calls("LR_ITER_ALG"));
   app_log(2, "      - LR Precond (total):     {0:8.3f} sec  {1:4d} calls  "
              "(its Dyson/HF counted above)",
-          _Timer.elapsed("LR_PRECOND"), _Timer.number_of_calls("LR_PRECOND"));
+          _Timer.elapsed("LR_PRECOND_START") + _Timer.elapsed("LR_PRECOND"),
+          _Timer.number_of_calls("LR_PRECOND_START") + _Timer.number_of_calls("LR_PRECOND"));
   app_log(2, "      - LR Save (prev arrays):  {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_SAVE"), _Timer.number_of_calls("LR_SAVE"));
   app_log(2, "      - LR Convergence (norms): {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_CONVERGENCE"), _Timer.number_of_calls("LR_CONVERGENCE"));
   app_log(2, "");

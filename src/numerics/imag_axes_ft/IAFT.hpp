@@ -384,6 +384,34 @@ namespace imag_axes_ft {
     decltype(auto) Twt_bb() const {
       return std::visit( [&](auto&& v) { return v.Twt_bb(); }, grid_var);
     }
+    nda::matrix<ComplexType> Twt_bb_PHsym() const {
+      size_t nt_half = (nt_b()%2==0)? nt_b()/2 : nt_b()/2 + 1;
+      size_t nw_half = (nw_b()%2==0)? nw_b()/2 : nw_b()/2 + 1;
+      auto Twt = Twt_bb();
+      nda::matrix<ComplexType> Twt_pos(nw_half, nt_half);
+      for (long n = 0; n < nw_half; ++n) {
+        long iw = nw_b()/2 + n;
+        for (long it = 0; it < nt_half; ++it) {
+          long imt = nt_b() - it - 1;
+          Twt_pos(n, it) = (it == imt)? Twt(iw, it) : Twt(iw, it) + Twt(iw, imt);
+        }
+      }
+      return Twt_pos;
+    }
+    nda::matrix<ComplexType> Ttw_bb_PHsym() const {
+      size_t nt_half = (nt_b()%2==0)? nt_b()/2 : nt_b()/2 + 1;
+      size_t nw_half = (nw_b()%2==0)? nw_b()/2 : nw_b()/2 + 1;
+      auto Ttw = Ttw_bb();
+      nda::matrix<ComplexType> Ttw_pos(nt_half, nw_half);
+      for (long it = 0; it < nt_half; ++it) {
+        for (long n = 0; n < nw_half; ++n) {
+          long iw = nw_b()/2 + n;
+          long imw = nw_b()/2 - n;
+          Ttw_pos(it, n) = (iw == imw)? Ttw(it, iw) : Ttw(it, iw) + Ttw(it, imw);
+        }
+      }
+      return Ttw_pos;
+    }
     decltype(auto) Ttt_bf() const {
       return std::visit( [&](auto&& v) { return v.Ttt_bf(); }, grid_var);
     }

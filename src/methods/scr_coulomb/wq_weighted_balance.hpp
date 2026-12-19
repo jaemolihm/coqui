@@ -154,18 +154,18 @@ class wq_weighted_balance_t {
   /// Collective over the communicator of X.
   void lend(nda::ArrayOfRank<4> auto&& X_loc, nda::array<ComplexType, 3>& B) const {
     B.resize(std::array<long, 3>{long(_borrowed.size()), _NP, _NQ});
-    exchange(X_loc, B, true);
+    exchange<true>(X_loc, B);
   }
 
   /// Solver → owner: B(row, :, :) back into X(w, q_loc, :, :) of the owner. Collective over the communicator of X.
   void give_back(nda::array<ComplexType, 3> const& B, nda::ArrayOfRank<4> auto&& X_loc) const {
-    exchange(X_loc, const_cast<nda::array<ComplexType, 3>&>(B), false);
+    exchange<false>(X_loc, B);
   }
 
  private:
   /// lend == true: lent matrices of X are sent and received into the rows of B; false: the rows of B are sent and received into X.
-  template<typename X_t>
-  void exchange(X_t&& X_loc, nda::array<ComplexType, 3>& B, bool lend) const {
+  template<bool lend, typename X_t, typename Buffer>
+  void exchange(X_t&& X_loc, Buffer& B) const {
     long m = _NP * _NQ;
     std::vector<MPI_Request> req;
     req.reserve(_lent.size() + _borrowed.size());
@@ -173,14 +173,14 @@ class wq_weighted_balance_t {
     for (size_t row = 0; row < _borrowed.size(); ++row) {
       req.emplace_back();
       int peer = _items[_borrowed[row]].owner;
-      if (lend) MPI_Irecv(B.data() + row * m, int(m), MPI_CXX_DOUBLE_COMPLEX, peer, tag, _comm->get(), &req.back());
+      if constexpr (lend) MPI_Irecv(B.data() + row * m, int(m), MPI_CXX_DOUBLE_COMPLEX, peer, tag, _comm->get(), &req.back());
       else      MPI_Isend(B.data() + row * m, int(m), MPI_CXX_DOUBLE_COMPLEX, peer, tag, _comm->get(), &req.back());
     }
     for (long id : _lent) {
       req.emplace_back();
       int peer = _items[id].solver;
-      ComplexType* p = &X_loc(w_of(id), local_q(id), 0, 0);
-      if (lend) MPI_Isend(p, int(m), MPI_CXX_DOUBLE_COMPLEX, peer, tag, _comm->get(), &req.back());
+      auto* p = &X_loc(w_of(id), local_q(id), 0, 0);
+      if constexpr (lend) MPI_Isend(p, int(m), MPI_CXX_DOUBLE_COMPLEX, peer, tag, _comm->get(), &req.back());
       else      MPI_Irecv(p, int(m), MPI_CXX_DOUBLE_COMPLEX, peer, tag, _comm->get(), &req.back());
     }
     MPI_Waitall(int(req.size()), req.data(), MPI_STATUSES_IGNORE);

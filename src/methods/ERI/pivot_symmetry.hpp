@@ -351,7 +351,8 @@ inline void log_pair_orbit_counts(auto& comm, long nrep) {
 inline pair_orbit_maps_t make_pair_orbit_maps(pivot_symmetry_t const& ps, std::vector<utils::symm_op> const& symm_list,
                                               nda::array<double, 2> const& x_crys,
                                               nda::ArrayOfRank<1> auto const& kp_grid,
-                                              long P_origin, long NP, long Q_origin, long NQ) {
+                                              long P_origin, long NP, long Q_origin, long NQ,
+                                              bool local_orbits = false) {
   long nsym = ps.op_perm.extent(0), Np = ps.op_perm.extent(1), nx = x_crys.extent(0);
   utils::check(nsym == long(symm_list.size()), "make_pair_orbit_maps: {} permutations for {} operations",
                nsym, symm_list.size());
@@ -376,7 +377,9 @@ inline pair_orbit_maps_t make_pair_orbit_maps(pivot_symmetry_t const& ps, std::v
       rep_key(iP, iQ) = best;
       m.pair_op(iP, iQ) = g_best;
     }
-  utils::check(nout == 0, "pivot_permutation: {} pair images leave the local (P, Q) block [{}, {}) x [{}, {}): the "
+  // A local orbit is the intersection of a group orbit with this tile.
+  // Its minimum is common to all local members, even for a split orbit.
+  utils::check(local_orbits || nout == 0, "pivot_permutation: {} pair images leave the local (P, Q) block [{}, {}) x [{}, {}): the "
                "layout is not cut at closed pivot blocks.", nout, P_origin, P_origin + NP, Q_origin, Q_origin + NQ);
 
   // 2. columns: the pairs that are their own representative, in scan order

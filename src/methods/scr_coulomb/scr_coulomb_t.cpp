@@ -493,6 +493,14 @@ namespace solvers {
     for (long id : balance.own()) solve(balance.item(id).q, Pi_wqPQ(balance.w_of(id), balance.local_q(id), nda::ellipsis{}));
     for (auto [row, id] : itertools::enumerate(balance.borrowed())) solve(balance.item(id).q, Pi_borrowed(row, nda::ellipsis{}));
     t_loop = MPI_Wtime() - t_loop;
+    if (_w_omega_sink) {
+      for (long id : balance.own())
+        _w_omega_sink(balance.item(id).q, balance.w_of(id),
+                      Pi_wqPQ(balance.w_of(id), balance.local_q(id), nda::ellipsis{}));
+      for (auto [row, id] : itertools::enumerate(balance.borrowed()))
+        _w_omega_sink(balance.item(id).q, balance.w_of(id),
+                      Pi_borrowed(row, nda::ellipsis{}));
+    }
 
     // 4. borrowed matrices back to their owners
     balance.give_back(Pi_borrowed, dPi_wqPQ.local());
@@ -705,6 +713,22 @@ namespace solvers {
     }
     _Timer.stop("W_SOLVE");
     double t_solve = ws.t_solve;
+    if (_w_omega_sink) {
+      nda::array<ComplexType, 2> mat(Np, Np);
+      std::vector<ComplexType> tmp;
+      for (size_t k = 0; k < tc.solved.size(); ++k) {
+        long id = tc.solved[k];
+        long q = id / nw, iw = id % nw;
+        auto const& b = cache.basis[q];
+        auto const* slot = slots.data() + tc.slot_off[k];
+        if (b.trivial()) {
+          _w_omega_sink(q, iw, nda::array_const_view<ComplexType, 2>({Np, Np}, slot));
+        } else {
+          from_irrep_blocks(slot, b, mat(), tmp);
+          _w_omega_sink(q, iw, mat());
+        }
+      }
+    }
 
     // 7. blocks of W back to the tiles
     _Timer.start("W_XCHG_BACK");

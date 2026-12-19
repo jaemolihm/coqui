@@ -27,7 +27,9 @@
 #include <random>
 
 #include "methods/ERI/pivot_symmetry.hpp"
+#include "methods/ERI/lr_field_stars.hpp"
 #include "methods/ERI/little_group_basis.hpp"
+#include "methods/ERI/lr_w_leg.hpp"
 
 namespace bdft_tests {
 using namespace methods;
@@ -134,6 +136,92 @@ static pivot_symmetry_t square_mesh_pivots(long n, std::vector<utils::symm_op> c
       ps.op_perm(g, P) = ia * n + ib;
     }
   return ps;
+}
+
+// Compare split-tile representatives with a direct enumeration of the local
+// intersection of each C4 orbit. A non-square cut crosses many orbit boundaries.
+TEST_CASE("field_pairs_split_tile", "[pivot_symmetry]") {
+  auto ops = c4_symm_list();
+  auto ps = square_mesh_pivots(4, ops);
+  nda::array<double,2> pts = {{0.25,0.,0.}, {0.5,0.25,0.}};
+  nda::array<long,1> grid{4,4,1};
+  auto m = make_pair_orbit_maps(ps, ops, pts, grid, 1, 12, 3, 9, true);
+  for (long p = 1; p < 13; ++p)
+    for (long q = 3; q < 12; ++q) {
+      long best = p * 16 + q;
+      for (long g = 0; g < 4; ++g) {
+        auto a = ps.op_perm(g,p), b = ps.op_perm(g,q);
+        if (a >= 1 && a < 13 && b >= 3 && b < 12) best = std::min(best, 16*a + b);
+      }
+      auto [i,j] = m.reps[m.pair_rep(p-1,q-3)];
+      REQUIRE((i+1)*16 + j+3 == best);
+    }
+}
+
+// Compare stars of a z-reflection with hand-enumerated fixed points and one
+// signed doublet. A fixed point counts once, including at the zone boundary.
+TEST_CASE("field_stars_reflection", "[pivot_symmetry]") {
+  auto ops = c4_symm_list();
+  ops.resize(2);
+  ops[1] = ops[0];
+  ops[1].R(2,2) = ops[1].Rinv(2,2) = -1;
+  nda::array<double,2> pts = {{0.,0.,0.},{0.,0.,0.25},{0.,0.,0.50},{0.,0.,0.75}};
+  field_stars stars(pts, ops, {1.,-1.});
+  REQUIRE(stars.representatives.size() == 3);
+  REQUIRE(stars.target.size() == 6);
+  REQUIRE(stars.target[4] == 0);
+  REQUIRE(stars.target[5] == 2);
+  REQUIRE(stars.sign[4] == -1.);
+  REQUIRE(stars.rep(3) == 1);
+  REQUIRE(stars.sign[3] == -1.);
+  REQUIRE(stars.weight[1] == std::sqrt(2.));
+  REQUIRE(stars.weight[2] == 1.);
+  REQUIRE(stars.weight[3] == 0.);
+}
+
+// Compare pure TR stars to explicit ±k pairs. Fixed points are counted once
+// but their antiunitary stabilizer is still checked, even for operation zero.
+TEST_CASE("field_stars_time_reversal", "[pivot_symmetry]") {
+  auto ops = c4_symm_list();
+  ops.resize(1);
+  nda::array<double,2> pts = {{0.,0.,0.},{0.,0.,0.25},{0.,0.,0.50},{0.,0.,0.75}};
+  field_stars spatial(pts, ops, {1.});
+  field_stars magnetic(pts, ops, {1.}, true);
+  // The all-q Dyson branch applies only to the unpadded singleton stars.
+  REQUIRE(spatial.covers_full_mesh());
+  REQUIRE_FALSE(magnetic.covers_full_mesh());
+  REQUIRE(spatial.representatives.size() == 4);
+  REQUIRE(magnetic.representatives.size() == 3);
+  REQUIRE(magnetic.rep(3) == 1);
+  REQUIRE(magnetic.anti[3]);
+  REQUIRE(magnetic.weight[1] == std::sqrt(2.));
+  REQUIRE(magnetic.target.size() == 6);
+  REQUIRE(magnetic.anti[4]);
+  REQUIRE(magnetic.target[4] == 0);
+  REQUIRE(magnetic.anti[5]);
+  REQUIRE(magnetic.target[5] == 2);
+}
+
+// Compare physical-to-compact q slots against a mesh in which the first
+// doublet precedes the final representative, for spatial and magnetic stars.
+TEST_CASE("field_stars_compact_W", "[pivot_symmetry]") {
+  auto ops = c4_symm_list();
+  ops.resize(2);
+  ops[1] = ops[0];
+  ops[1].R(2,2) = ops[1].Rinv(2,2) = -1;
+  nda::array<double,2> pts = {{0.,0.,0.},{0.,0.,0.25},{0.,0.,0.75},{0.,0.,0.50}};
+  field_stars spatial(pts, ops, {1.,-1.});
+  ops.resize(1);
+  field_stars magnetic(pts, ops, {1.}, true);
+  const std::vector<long> slots{0,1,1,2};
+  REQUIRE(spatial.slot == slots);
+  REQUIRE(magnetic.slot == slots);
+  REQUIRE(spatial.sign[2] == -1.);
+  REQUIRE(magnetic.anti[2]);
+  for (long i = 0; i < 4; ++i) {
+    REQUIRE(spatial.representatives[spatial.slot[i]] == spatial.rep(i));
+    REQUIRE(magnetic.representatives[magnetic.slot[i]] == magnetic.rep(i));
+  }
 }
 
 // Reference projection onto the pair law of the little group of every point x (the sum over H_x, one pass per operation):
@@ -657,6 +745,37 @@ TEST_CASE("little_group_basis", "[pivot_symmetry]") {
       if (c.d2) REQUIRE(nda::frobenius_norm(from_irrep_blocks_flat(flatM, basis) - M_avg) > 1e-3 * nda::frobenius_norm(M_avg));
     }
   REQUIRE(d2_seen);
+}
+
+// Two independent C4v little groups acting on an unrestricted complex response vs dense W_l ΔΠ W_r.
+TEST_CASE("lr_w_leg", "[pivot_symmetry]") {
+  auto ops = c4v_symm_list();
+  auto ps = c4_pivot_symmetry(ops);
+  nda::array<double,1> l = {0.,0.,0.}, r = {0.5,0.,0.};
+  auto left = make_little_group_basis(ps,ops,l);
+  auto right = make_little_group_basis(ps,ops,r);
+  auto L = little_group_average(make_little_group_rep(ps,ops,l),random_hermitian(16,17));
+  auto R = little_group_average(make_little_group_rep(ps,ops,r),random_hermitian(16,23));
+  nda::array<ComplexType,2> X(16,16), Y(16,16), T(16,16), ref(16,16);
+  X = random_hermitian(16,1) + ComplexType(0,1)*random_hermitian(16,2);
+  nda::blas::gemm(ComplexType(1),L,X,ComplexType(0),Y);
+  nda::blas::gemm(ComplexType(1),Y,R,ComplexType(0),ref);
+  std::vector<ComplexType> tmp;
+  solvers::lr_w_leg a,b;
+  REQUIRE(a.setup(left,L,tmp,T) < 1e-12);
+  REQUIRE(b.setup(right,R,tmp,T) < 1e-12);
+  REQUIRE(a.basis != nullptr);
+  REQUIRE(b.basis != nullptr);
+  utils::TimerManager timer;
+  timer.add("LR_W_BASIS");
+  timer.add("LR_W_BLOCK_MULT");
+  a.apply<false>(X,Y,T,timer);
+  b.apply<true>(Y,X,T,timer);
+  REQUIRE(nda::frobenius_norm(X-ref) < 1e-12*nda::frobenius_norm(ref));
+  // An arbitrary unprojected matrix violates the little-group law and must use its dense leg.
+  solvers::lr_w_leg invalid;
+  REQUIRE(invalid.setup(left,random_hermitian(16,41),tmp,T) > 1e-7);
+  REQUIRE(invalid.basis == nullptr);
 }
 
 // make_little_group_basis with the antiunitary elements (gT, Rinv_g^T x = -x mod 1) on the C4 and C4v fixtures, at points with an

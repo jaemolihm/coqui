@@ -47,6 +47,7 @@
 namespace methods {
 
 class thc_reader_t;
+struct lr_field_stars;
 
 /**
  * The kernel components K = δ(ΔF + ΔΣ)/δΔG applied by the LR SCF loop.
@@ -166,6 +167,15 @@ struct lr_W_operands {
   std::optional<nda::array<ComplexType, 5>> Wloc_gs_wabcd;
 };
 
+// One field call, with immutable equilibrium G and THC throughout A1, X and A2.
+// Only compact equilibrium arrays cross phase boundaries.
+struct lr_field_G_pair {
+  using pair_t = std::pair<lr_G_R_cache, lr_G_R_cache>;
+  ComplexType const* source = nullptr;
+  thc_reader_t const* thc = nullptr;
+  std::optional<pair_t> data;
+};
+
 /**
  * Everything an LR solve needs that does not depend on the perturbation ΔH0:
  * which terms are active, how the SCF iterates, and the optional inputs shared
@@ -180,6 +190,13 @@ struct lr_W_operands {
  * field it was computed from.
  */
 struct lr_params {
+  lr_field_G_pair* field_G = nullptr;  ///< Streamed A1 and A2 only
+  lr_field_stars const* field_stars = nullptr;  ///< Γ only; owned by the field driver
+  ibz_G_map_t const* ibz_G_map = nullptr;  ///< Optional IBZ compaction map for equilibrium sG_wskij / _sG_tskij
+  bool tr_odd = false;  ///< Only the velocity changes sign under time reversal.
+  bool vector_source = false;  ///< true for v_z and the electric response, false for S and Σ″
+  std::shared_ptr<solvers::lr_w_irrep_cache> w_irrep_blocks;
+  solvers::lr_hf_U_cache* hf_U_cache = nullptr;  ///< Optional shared U(R)/V(q) cache across phases
   using sArray_4D_t = math::shm::shared_array<nda::array_view<ComplexType, 4>>;
 
   // --- Active terms ---
@@ -271,6 +288,11 @@ struct lr_params {
   /// Store ΔΣ term 2 = -G⊙ΔW in its own array as well as in the total (one-shot
   /// G0W0).
   bool split_sigma_terms = false;
+  /// Evaluate ΔW on the representatives of the pairs {q, -(q+Q)} only and fill the partners by ΔW(-(q+Q)) = ΔW(q)^T
+  /// (lr_scr_coulomb_t::build_W_full_operands). Valid for a TR-even static perturbation; set by run_lr_calc.
+  bool tr_pairing = false;
+  /// With tr_pairing, no pairing of ΔW for the q points where q or q+Q is a TRIM point (set by run_lr_calc).
+  bool tr_pairing_dense_trim = false;
   /// Gather the unperturbed V_HF in the aux basis during the IBC build.
   bool keep_F_PQ = false;
   /// Evaluate the free-energy hessian through the variationally-stationary
@@ -467,14 +489,17 @@ public:
                              bool need_Delta_mu = false,
                              bool exchange_static_W = false,
                              long hessian_nmodes = 0,
-                             long nmodes_dynamic_source = 0);
+                             long nmodes_dynamic_source = 0,
+                             long n_tr_reps = 0, long packed_G_elements = -1, long response_slots = 0,
+                             lr_W_operands const* operands = nullptr,
+                             long n_resp_k = 0);
 
   /**
    * Report (verbosity 2) the MPI distribution (proc-grid) each family of large
    * LR arrays uses, so the estimate above can be cross-checked against the
    * actual layouts. Printed right after print_memory_estimate.
    */
-  void print_distribution_summary(long NP, bool any_Sigma, bool needs_dW);
+  void print_distribution_summary(long NP, bool any_Sigma, bool needs_dW, long n_resp_k = 0);
 
   void print_setup_timers();
 
@@ -524,7 +549,7 @@ private:
                     sArray_t<Array_view_4D_t>& sDeltaF_out,
                     sArray_t<Array_view_5D_t>* pDeltaSigma_out,
                     const sArray_t<Array_view_4D_t>& sDeltaDm_skij,
-                    const sArray_t<Array_view_5D_t>& sDeltaG_tskij,
+                    const sArray_t<Array_view_5D_t>* pDeltaG_tskij,
                     thc_reader_t& thc,
                     const lr_params& p,
                     sArray_t<Array_view_5D_t>* sDeltaSigma_term2_tskij = nullptr,
@@ -557,7 +582,7 @@ private:
    * Collective on comm.
    */
   void precond_apply(nda::array<ComplexType, 1> const& r, nda::array<ComplexType, 1>& z,
-                     thc_reader_t& thc, const lr_params& p);
+                     thc_reader_t& thc, const lr_params& p, sArray_t<Array_view_5D_t>& r_S);
 
   /**
    * The inner solve of precond_apply on shared arrays: y_F = K_pc[Pχ(r_F + y_F, r_Σ)]
@@ -618,7 +643,11 @@ private:
   // --- Cached operands (constant across perturbations and SCF iterations) ---
   std::optional<sArray_t<Array_view_5D_t>> _sG_tskij;  // unperturbed G(τ), fitted from lr_setup's G(iω)
   const lr_W_operands* _W_ops = nullptr;         // caller-owned W operands, read only (set by lr_setup)
-  std::optional<dArr_5D_t> _opt_dG_tsRPQ, _opt_dG_mtau_tsRPQ;  // G^R(τ)/G^R(β−τ)
+  std::optional<lr_field_G_pair::pair_t> _owned_G_pair;
+  lr_field_G_pair::pair_t const* _field_G_pair = nullptr;
+  lr_field_G_pair::pair_t const& G_pair() const {
+    return _field_G_pair ? *_field_G_pair : *_owned_G_pair;
+  }
   std::optional<lr_ibc_DeltaX> _opt_ibc;
 
   // --- Per-perturbation buffers: allocated once. Each is either zeroed at the top

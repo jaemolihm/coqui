@@ -112,6 +112,27 @@ public:
     _context->comm.barrier();
   }
 
+  /// Construct from caller-provided pre-unfolded H0 and S shared arrays (unfold-free Γ parent path).
+  simple_dyson(mf::MF* MF, imag_axes_ft::IAFT* FT,
+               sArray_t<Array_view_4D_t>&& sH0_skij,
+               sArray_t<Array_view_4D_t>&& sS_skij,
+               double mu_tol = 1e-9,
+               std::string mu_update_alg = "bisection"):
+      _MF(MF), _context(_MF->mpi()), _FT(FT),
+      _mu_tol(mu_tol), _mu_update_alg(mu_update_alg),
+      _nts(_FT->nt_f()), _nw(_FT->nw_f()),
+      _ns(_MF->nspin()), _nkpts(_MF->nkpts()), _nkpts_ibz(_MF->nkpts_ibz()),
+      _nbnd(_MF->nbnd()),
+      _sH0_skij(std::move(sH0_skij)),
+      _sS_skij(std::move(sS_skij)),
+      _Timer() {
+    for( auto& v: {"DYSON", "SIGMA_TAU_TO_W", "DYSON_LOOP", "REDISTRIBUTE", "DYSON_GATHER",
+                   "UPDATE_MU", "EIGENSPECTRA", "DM_TAU_TO_BETA"} ) {
+      _Timer.add(v);
+    }
+    _context->comm.barrier();
+  }
+
   simple_dyson(simple_dyson const&) = default;
   simple_dyson(simple_dyson &&) = default;
   simple_dyson & operator=(const simple_dyson &) = default;

@@ -31,9 +31,12 @@
 
 #include "utilities/mpi_context.h"
 #include "utilities/Timer.hpp"
+#include "utilities/kpoint_utils.hpp"
 
 #include "mean_field/MF.hpp"
 #include "methods/ERI/detail/concepts.hpp"
+#include "methods/HF/pivot_pair_mask.hpp"
+#include "methods/ERI/lr_field_stars.hpp"
 #include "methods/SCF/lr_ibc.hpp"
 
 namespace methods {
@@ -74,11 +77,26 @@ namespace methods {
      */
     class lr_gw {
     public:
+      void set_field_stars(lr_field_stars const* stars, bool vector, bool tr_odd = false) {
+        _stars = stars;
+        _vector = vector;
+        _tr_odd = tr_odd;
+      }
+      void set_ibz_G_map(ibz_G_map_t const* ibz_map) { _ibz_G_map = ibz_map; }
+
       template<int N>
       using shape_t = std::array<long, N>;
 
     public:
-      lr_gw(nda::array<double, 1> const& q_pert, std::string div = "gygi");
+      /**
+       * @param tr_pairing - [INPUT] compute ΔΣ on half of the pivot pairs (P,Q) (pivot_pair_mask_t, L = 4 pieces per
+       *   tile interval) and recover the rest from the time-reversal relation
+       *   ΔΣ^aux(k)^T = ΔΣ^aux(-k-q_pert) after the node reduction (_recover_pair_masked_sigma). Valid only for a
+       *   time-reversal-even perturbation of a non-magnetic nspin = npol = 1 system on a full-BZ mesh, without
+       *   DeltaX (IBC) terms. The ΔG of term 1 is checked for this symmetry; the ΔW of term 2 is not, and must be
+       *   the one computed with the same tr_pairing.
+       */
+      lr_gw(nda::array<double, 1> const& q_pert, std::string div = "gygi", bool tr_pairing = false);
 
       ~lr_gw() {}
 
@@ -109,6 +127,7 @@ namespace methods {
        * @param eps_inv_head      - [INPUT] ε⁻¹−1 head of W, for the term-1 correction
        * @param delta_eps_inv_head - [INPUT] Δ(ε⁻¹) head of ΔW, for the term-2
        *   correction. Applied only at q_pert = 0.
+       * @param lift - optional scratch from the preceding field Π, borrowed for this call only.
        */
       void evaluate_sigma(
           sArrv_5D_t& sDeltaSigma_tskij,
@@ -117,12 +136,13 @@ namespace methods {
           const nda::array_view<ComplexType, 5>& G_tskij,
           dArr_4D_t& dDeltaW_tqPQ,
           thc_reader_t& thc,
-          const dArr_5D_t& dG_tsRPQ,
-          const dArr_5D_t& dG_mtau_tsRPQ,
+          const lr_G_R_cache& dG_tsRPQ,
+          const lr_G_R_cache& dG_mtau_tsRPQ,
           const lr_ibc_DeltaX* ibc = nullptr,
           const nda::array_view<ComplexType, 4>* S_skij = nullptr,
           const nda::array<ComplexType, 1>* eps_inv_head = nullptr,
-          const nda::array<ComplexType, 1>* delta_eps_inv_head = nullptr);
+          const nda::array<ComplexType, 1>* delta_eps_inv_head = nullptr,
+          dArr_4D_t* lift = nullptr, const lr_G_R_cache* forward = nullptr);
 
       /**
        * Term 1 only: ΔΣ = -ΔG ⊙ W_c (R-space)
@@ -168,8 +188,8 @@ namespace methods {
           const nda::array_view<ComplexType, 5>& G_tskij,
           dArr_4D_t& dDeltaW_tqPQ,
           thc_reader_t& thc,
-          const dArr_5D_t& dG_tsRPQ,
-          const dArr_5D_t& dG_mtau_tsRPQ,
+          const lr_G_R_cache& dG_tsRPQ,
+          const lr_G_R_cache& dG_mtau_tsRPQ,
           const nda::array_view<ComplexType, 4>* S_skij = nullptr,
           const nda::array<ComplexType, 1>* delta_eps_inv_head = nullptr);
 
@@ -246,10 +266,15 @@ namespace methods {
       app_log(level, "{0}    - GEMM:                     {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_A2P_GEMM"), cnt("SIGMA_A2P_GEMM"));
       app_log(level, "{0}    - node reduce-scatter+add:  {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_A2P_REDUCE"), cnt("SIGMA_A2P_REDUCE"));
       app_log(level, "{0}  - Final reduce (ΔΣ):          {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_FINAL_REDUCE"), cnt("SIGMA_FINAL_REDUCE"));
+      app_log(level, "{0}  - Pair recovery (ΔΣ):        {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_PAIR_RECOVER"), cnt("SIGMA_PAIR_RECOVER"));
       app_log(level, "{0}  - Div correction:             {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_DIV_CORR"), cnt("SIGMA_DIV_CORR"));
     }
 
     private:
+      lr_field_stars const* _stars = nullptr;
+      ibz_G_map_t const* _ibz_G_map = nullptr;
+      bool _vector = false, _tr_odd = false;
+      std::optional<lr_field_pairs> _spatial;
       nda::array<double, 1> _q_pert;
       std::string _div_treatment;     // "ignore_g0" or a "gygi" variant
       bool _kpq_map_initialized = false;
@@ -272,13 +297,23 @@ namespace methods {
       using dArr_loc_4D_t = memory::darray_t<memory::array<HOST_MEMORY, ComplexType, 4>, mpi3::communicator>;
       bool _setup_done = false;
       bool _setup_term1 = false, _setup_term2 = false;
+      bool _a2p_comm_verified = false;
       std::optional<mpi3::communicator> _tau_comm;
       std::optional<utils::mpi_context_t<mpi3::communicator>> _tau_mpi;
+      std::optional<math::shm::shared_array<nda::array_view<ComplexType,3>>> _field_slab;
+      std::optional<math::shm::shared_array<nda::array_view<ComplexType,3>>> _w_slab;
       std::optional<dArr_loc_4D_t> _dG_skPQ, _dSigma_skPQ;
       std::optional<sArr_2D_t> _sf_Rk, _sf_kR, _sf_qR;
       // Blocked-FFT k<->R transforms; COQUI_DEBUG_GEMM_FT=1 leaves these
       // empty and uses the gemm path (coefficient matrices above) instead.
       std::optional<math::fft::fft_kR_t> _fft_k, _fft_q;
+      // tr_pairing: the active (P,Q) blocks of this rank's tile (built by _setup_workspace) and, per k, the
+      // sewing X(-k) = conj(X(k)) T_k and the pairs {k, -k-q_pert} (both built by _setup_workspace)
+      bool _tr_pairing = false;
+      std::optional<pivot_pair_mask_t> _pair_mask;
+      nda::array<ComplexType, 3> _tr_sewing_kij;
+      std::vector<char> _tr_sewing_identity;   // T_k = 1 to a relative 1e-13, per k
+      utils::tr_pair_map_t _tr_pairs;      // pairs {k, -k-q_pert}
       nda::matrix<ComplexType> _ft_buffer;
       nda::array<ComplexType, 3> _W2_tau_RPQ;
       // Aux→Primary partial, one (nbnd, nbnd) block per (s,k).
@@ -295,7 +330,7 @@ namespace methods {
        */
       void _setup_workspace(thc_reader_t& thc, dArr_4D_t const& dW_ref,
                             bool do_term1, bool do_term2,
-                            long ns, long nk_ibz);
+                            long ns, long nk_ibz, bool borrow_lift);
 
       /**
        * R-space convolution workhorse: ΔΣ = -ΔG⊙W - G⊙ΔW.
@@ -323,8 +358,33 @@ namespace methods {
           const nda::array_view<ComplexType, 5>* G_tskij,
           dArr_4D_t* dDeltaW_tqPQ,
           const lr_ibc_DeltaX* ibc = nullptr,
-          const dArr_5D_t* dG_tsRPQ = nullptr,
-          const dArr_5D_t* dG_mtau_tsRPQ = nullptr);
+          const lr_G_R_cache* dG_tsRPQ = nullptr,
+          const lr_G_R_cache* dG_mtau_tsRPQ = nullptr,
+          dArr_4D_t* lift = nullptr, const lr_G_R_cache* forward = nullptr);
+
+      /**
+       * Build the sewing matrices T_k of X(-k) = conj(X(k)) T_k (X the THC collocation matrix, least squares over
+       * the pivots; T_k = 1 where the equality holds exactly) and the k maps of the TR pairing. Called once by
+       * _setup_workspace when tr_pairing is set. Aborts if the fit residual exceeds 1e-8 (relative L2), i.e. if
+       * the band window cuts a degenerate multiplet differently at k and -k.
+       */
+      void _init_tr_sewing(thc_reader_t& thc);
+
+      /**
+       * Abort unless ΔG(k) = conj(T_{k+q}) ΔG(-k-q)^T T_k^T (relative L2 < 1e-4) on two τ slices: the tr_pairing
+       * recovery of ΔΣ is valid only for a time-reversal-even ΔG. Called by _eval_sigma_Rspace for term 1 when
+       * tr_pairing is set, so the component drivers, which take an arbitrary ΔG, cannot return a silently
+       * symmetrized ΔΣ.
+       */
+      void _check_tr_even_DeltaG(const nda::array_view<ComplexType, 5>& DeltaG_tskij);
+
+      /**
+       * Recover the full band-space ΔΣ from the pair-masked one, in place on the node-replicated array (after the
+       * node all_reduce): with A(k) = X(k+q)† [M ⊙ ΔΣ^aux(k)] X(k) the masked projection,
+       *   ΔΣ(k) = A(k) + conj(T_{k+q}) A(-k-q)^T T_k^T   (T_k of _init_tr_sewing; = A(k) + A(-k-q)^T for T = 1).
+       * Split over the node's ranks by (τ, s, pair {k, -k-q}); every node does all of ΔΣ.
+       */
+      void _recover_pair_masked_sigma(sArrv_5D_t& sDeltaSigma_tskij);
 
       /**
        * LR-aware divergence correction: ΔΣ^div = factor · S(k+q) · ΔG · S(k)
@@ -339,7 +399,8 @@ namespace methods {
           const nda::array_view<ComplexType, 5>& DeltaG_tskij,
           const nda::array_view<ComplexType, 4>& S_skij,
           thc_reader_t& thc,
-          const nda::array<ComplexType, 1>& eps_inv_head);
+          const nda::array<ComplexType, 1>& eps_inv_head,
+          bool is_unpert_G = false);
 
     }; // lr_gw
   } // solvers

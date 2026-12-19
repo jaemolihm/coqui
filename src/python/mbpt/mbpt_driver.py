@@ -104,6 +104,14 @@ def run_hf(params, h_int, h_int_exchange=None):
           - ``"_2d"`` — restricts the extrapolation to the xy-plane; use for 2D
             materials.
           - ``"_metal"`` — enforces ε⁻¹(q=0, ω=0) → 0; use for metallic systems.
+          - ``"_closed"`` — fits along the symmetry-closed set of directions, the orbit of
+            ±b₁, ±b₂, ±b₃ under the lattice and q-mesh point group (face-centered cubic adds
+            ±(b₁+b₂+b₃), body-centered cubic gives the 12 ⟨110⟩, hexagonal adds ±(b₁-b₂) for b₁, b₂ at 60° (QE ibrav 4); simple
+            cubic, tetragonal and orthorhombic are unchanged), instead of the three crystal
+            axes alone. The extrapolated head is then invariant under the point group, as the head
+            of a response to a symmetry-breaking perturbation (``run_lr``, ``run_lr_efield``) must
+            be. A ``run_lr`` on a ground state reads the treatment from its checkpoint, so the
+            ground state and the response use the same directions. Not the default.
 
         - ``hf_div_treatment`` *(str, optional, default ``"gygi"``)* — divergence
           treatment for the HF exchange Madelung term. Only ``"gygi"`` and
@@ -412,7 +420,8 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
            precond_tol=None, precond_max_iter=None,
            hessian="none",
            *, projector_info=None, local_polarizabilities=None, lr_impurity_response=None,
-           reuse_W=False, exclude_hartree_head=False, DeltaH_mwskij=None):
+           reuse_W=False, exclude_hartree_head=False, DeltaH_mwskij=None, tr_pairing=False,
+           tr_pairing_dense_trim=False, w_irrep_blocks=False):
     """
     Run unified linear response calculation.
 
@@ -548,6 +557,23 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
         DeltaSigma_tskij = term 1 (dG0·W_c0), DeltaSigma_term2_tskij = term 2
         (G0·dW0). Requires gw_mode="full", max_iter=1 and mixing >= 1. See
         run_lr_g0w0.
+    tr_pairing : bool, optional
+        For a time-reversal-even static perturbation on a full-BZ ground state, solve ΔW for one member
+        of each pair {q, −(q+Q)} and reconstruct its partner by transposition. Evaluate each of ΔΠ and ΔΣ on
+        half of the pivot pairs and use the same transpose relation to complete them.
+        The code checks the sewing relation for ΔG at two τ points. THC fitting errors can break this
+        symmetry, especially at time-reversal-invariant momenta (TRIM), and cause differences from
+        dense results. Requires gw_mode="full", nspin = npol = 1, no DeltaX_left/DeltaX_right,
+        no dynamic source and no local projection. Defaults to False.
+    w_irrep_blocks : bool, optional
+        In full GW, apply equilibrium W in little-group blocks. Requires closed pivots and stored parent
+        symmetry. Retains all ΔΠ blocks. Projecting W can change results if the inputs break symmetry.
+        Uses dense products for distributed pivot tiles and for individual W matrices whose relative
+        Frobenius projection error exceeds 1e-7. Default False.
+    tr_pairing_dense_trim : bool, optional
+        With tr_pairing, solve ΔW for both members when q or q+Q is a TRIM point. This avoids replacing
+        one member's W by its partner's transpose, at the cost of more Dyson solves. ΔΠ and ΔΣ still
+        use the pivot-pair reduction, so a full response can differ from a dense solve. Defaults to False.
     div_treatment : str or None, optional
         Divergence treatment for the ε⁻¹ head. Accepted only for
         unperturbed="mf_dft"; a hard error otherwise, since the LR run must reuse
@@ -813,6 +839,9 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
     # Unperturbed reference and split-term output (one-shot G0W0@DFT).
     lr_params["unperturbed"] = str(unperturbed)
     lr_params["split_sigma_terms"] = bool(split_sigma_terms)
+    lr_params["tr_pairing"] = bool(tr_pairing)
+    lr_params["tr_pairing_dense_trim"] = bool(tr_pairing_dense_trim)
+    lr_params["w_irrep_blocks"] = bool(w_irrep_blocks)
     if div_treatment is not None:
         lr_params["div_treatment"] = str(div_treatment)
     # LR output volume (read by C++ dump_lr). Defaults keep the checkpoint as-is.
@@ -1174,6 +1203,8 @@ def run_lr_gw_sigma_DeltaG(params, h_int, q_pert, DeltaG_tskij, div_corr=True):
     params : dict
         Parameters including:
         - prefix: Input checkpoint prefix (reads {prefix}.mbpt.h5)
+        - tr_pairing: bool, default False. Compute ΔΣ on half of the pivot pairs and complete it by time reversal;
+          valid only for a time-reversal-even ΔG, which is checked (the call aborts otherwise).
     h_int : ThcCoulomb
         THC ERI handler
     q_pert : array-like
@@ -1360,6 +1391,9 @@ def run_lr_gw_W(params, h_int, q_pert, DeltaPi_tqPQ):
     params : dict
         Parameters including:
         - prefix: Input checkpoint prefix (reads {prefix}.mbpt.h5)
+        - tr_pairing: bool, default False. Evaluate ΔW on the representatives of the pairs {q, -(q+Q)} only; see
+          run_lr. The ΔΠ parity check covers only pairs whose second member is reconstructed.
+        - tr_pairing_dense_trim: bool, default False. With tr_pairing, no pairing where q or q+Q is a TRIM point; see run_lr.
     h_int : ThcCoulomb
         THC ERI handler
     q_pert : array-like
@@ -1437,6 +1471,8 @@ def run_lr_gw_sigma_DeltaW(params, h_int, q_pert, G_tskij, DeltaW_qtPQ, div_corr
     params : dict
         Parameters including:
         - prefix: Input checkpoint prefix (reads {prefix}.mbpt.h5)
+        - tr_pairing: bool, default False. Compute ΔΣ on half of the pivot pairs and complete it by time reversal;
+          valid only for a ΔW that is time-reversal even (computed with tr_pairing); not checked.
     h_int : ThcCoulomb
         THC ERI handler
     q_pert : array-like
