@@ -535,6 +535,12 @@ inline void assemble_field_W_from_parent_B3(
   const long ranks = comm.size(), rank = comm.rank();
   utils::check(n <= INT_MAX / n, "field W parent B3: a matrix exceeds MPI count");
   double start = MPI_Wtime();
+  double lap_start = start;
+  auto lap = [&](char const* step) {  // wall time since the previous lap, logged at the end of each step
+    const double now = MPI_Wtime();
+    app_log(2, "field_ibz: parent B3 step {:<46s} {:9.3f} s", step, now - lap_start);
+    lap_start = now;
+  };
 
   // Precompute full-BZ star membership for each parent IBZ q_p
   std::vector<std::vector<long>> parent_q_star(nq_p);
@@ -590,6 +596,7 @@ inline void assemble_field_W_from_parent_B3(
                    i / nh, i % nh, seen[i]);
     app_log(2, "field_ibz: parent equilibrium W via B3 solved ({} q x {} w) in {:.3f} s",
             nq_p, nh, MPI_Wtime() - start);
+    lap_start = MPI_Wtime();
 
     // Step 2: Assemble packed Wc(tau, q_full, col) from distributed dW_tau
     const long nt_loc = tile.shape[0], t0_dst = tile.origin[0];
@@ -716,9 +723,11 @@ inline void assemble_field_W_from_parent_B3(
       }
     }
   } // dW_tau freed here!
+  lap("2 pack W(tau, q_full) from the Dyson solve");
 
   ops.dW_tRPQ.emplace(lr_precompute_W_tRPQ(packed, thc_for_fft));
   packed = lr_W_operands::dArr_4D_t{}; // free packed immediately
+  lap("2a q -> R transform of W");
 
   // Step 2b: W^R of the parent stars' operands on the same tile: a column subset of the field stars' W^R (the q -> R
   // transform acts on each column separately), a rank-local copy
@@ -727,6 +736,8 @@ inline void assemble_field_W_from_parent_B3(
     select_pair_columns(ops.dW_tRPQ->local(), cols, cols_parent, packed_parent.local());
     parent_ops->dW_tRPQ.emplace(std::move(packed_parent));
   }
+
+  lap("2b parent operands (column copy)");
 
   // Step 3: Physical head contractions eps(iw, q_full) directly from solved_omega (zero matrix MPI)
   auto eps = Matrix::zeros({nh, nk});
@@ -758,6 +769,8 @@ inline void assemble_field_W_from_parent_B3(
     if (parent_ops) parent_ops->hsex_head_factor = ops.hsex_head_factor;
   }
 
+  lap("3 head contractions eps(iw, q)");
+
   // Step 4: Rank-local field-subgroup symmetry check on Wc(iw) (zero MPI, zero Z calls)
   {
     std::vector<std::vector<long>> field_actions_of_qp(nq_p);
@@ -785,6 +798,8 @@ inline void assemble_field_W_from_parent_B3(
       }
     }
   }
+
+  lap("4 field-subgroup symmetry check");
 
   // Build quick lookup from (q_p, iw) to index in local solved_omega
   std::vector<long> local_idx(nq_p * nh, -1);
@@ -834,6 +849,8 @@ inline void assemble_field_W_from_parent_B3(
       roff[r_src] += blk;
     }
   }
+
+  lap("5a scatter of the static HSEX dWc0");
 
   // Step 5b: Scatter the representative dW_full_wqPQ of a star set in bounded frequency waves, for the field stars
   // and, if given, the parent stars' operands (whose representatives are the parent IBZ q, so every image is the identity)
@@ -896,6 +913,8 @@ inline void assemble_field_W_from_parent_B3(
   scatter_full_W(field_stars, ops);
   if (parent_ops) scatter_full_W(parent_stars, *parent_ops);
 
+  lap("5b scatter of dW_full_wqPQ (field + parent stars)");
+
   // Free solved_omega immediately before adding bare Z(q_rep)
   solved_omega.clear();
   solved_omega.shrink_to_fit();
@@ -918,6 +937,7 @@ inline void assemble_field_W_from_parent_B3(
   };
   add_bare_Z(field_stars, ops);
   if (parent_ops) add_bare_Z(parent_stars, *parent_ops);
+  lap("6 bare Z");
 
   app_log(2, "field_ibz: parent B3 equilibrium W complete in {:.3f} s, {} parent -> {} field reps, HSEX ε⁻¹(iν=0) = {:.9f}",
           MPI_Wtime() - start, nq_p, nr, ops.hsex_head_factor);

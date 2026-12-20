@@ -741,6 +741,14 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   using sArray_5D_t = math::shm::shared_array<Array_view_5D_t>;
   using sArray_6D_t = math::shm::shared_array<Array_view_6D_t>;
 
+  // Wall time of each stage, logged at its end (root rank): the stage laps partition the run between here and the write
+  double lap_start = MPI_Wtime();
+  auto lap = [&](char const* stage) {
+    const double now = MPI_Wtime();
+    app_log(2, "run_lr_efield_calc timer: {:<52s} {:9.3f} s", stage, now - lap_start);
+    lap_start = now;
+  };
+
   // 1. Parse the input and check it before anything is built
   std::string err = std::string("run_lr_efield_calc - Incorrect input - ");
   auto prefix = io::get_value<std::string>(pt, "prefix", err + "prefix");
@@ -885,6 +893,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   nda::array<double, 1> q_vec = {0.0, 0.0, 0.0};
   const double U_MB = double(nw) * ns * nk * nb * nb * 16.0 / 1e6;
 
+  lap("1 input, parent view and MF/THC setup");
   // 2. Unperturbed state: Dyson solver, G(iω), G(τ), Σ(τ), μ; the ground-state diagnostics
   // On parent_unfold, load directly on *orig_mf (IBZ) so full-BZ 5D G(iw)/G(tau)/Sigma(tau) are never allocated!
   auto state = load_lr_unperturbed_state(*mpi, parent_unfold ? *orig_mf : *mf, ft, h0_source, prefix,
@@ -1074,6 +1083,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
               scalar_stars->k.representatives.size(), nk, stars->k.representatives.size());
     }
   }
+  lap("2 unperturbed state, kernels, stars");
   lr_W_inputs W;
   lr_W_operands W_scalar_ops;  // W operands of the parent-group stars of the A1 and Σ'' solves (td_solves only)
   if (stream) {
@@ -1162,6 +1172,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
       });
   }
 
+  lap("W operands (field W assembly: B3 solve, packing, bare Z) and aux checks");
   // 3. v0_α into a node-shared (ns, nk, 3, nb, nb) array, read once per node; released right after Phase X step 5.1
   std::optional<sArray_5D_t> opt_sv0_skxij;
   opt_sv0_skxij.emplace(math::shm::make_shared_array<nda::array_view<ComplexType, 5>>(*mpi, {ns, nk, n_dirs, nb, nb}));
@@ -1236,6 +1247,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   std::optional<dWc0_loan_t> dWc0_loan;
   if (td_solves) dWc0_loan.emplace(*W.ops, W_scalar_ops);
 
+  lap("3 v0, response arrays, frequency cache setup");
   // 4. Phase A1 on the sc_stars: G' and B = S + ΔF + ΔΣ(iω), from the response to ΔH0 = S
   {
     lr_driver driver(gs_dyson, q_vec);
@@ -1260,6 +1272,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     mpi->comm.barrier();
   }
 
+  lap("4 phase A1 solve");
   // 4a. Phase Σ'' on the sc_stars: Σ'' = ΔF + ΔΣ(iω) of the solve with ΔH0 = 0 and the source 2 B G B, with K^X
   {
     lr_driver driver(gs_dyson, q_vec);
@@ -1282,6 +1295,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     mpi->comm.barrier();
   }
 
+  lap("4a phase Σ'' solve");
   // 4b. Hand B(iω) and Σ''(iω) to the stars of the z-subgroup, which the v_z and A2 solves run on
   // Rotate the compact array `from` of the parent-group stars into `to`, the one of the z-subgroup stars
   auto reseat = [&](std::optional<sArray_5D_t>& from, std::optional<sArray_5D_t>& to) {
@@ -1316,6 +1330,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   auto& sDeltaG_tskij = *opt_sDeltaG;
   pDeltaSigma = opt_sDeltaSigma ? &(*opt_sDeltaSigma) : nullptr;
 
+  lap("4b stars hand-over");
   // 5. Phase X: v_α (ΔH0 = v0_α) with K^X, then terms 2 and 3
   {
     lr_driver driver(gs_dyson, q_vec);
@@ -1346,6 +1361,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     mpi->comm.barrier();
   }
 
+  lap("5 phase X solve and terms 2, 3");
   // 6. V^E_α = -(i/2)(v_α G B - B G v_α), node-shared and kept through A2; then B and v are not needed any more
   sArray_6D_t sVE_xwskij = math::shm::make_shared_array<Array_view_6D_t>(*mpi, {n_field, nw, ns, nk_resp, nb, nb});
   build_efield_lr_source(*mpi, sG_wskij, *opt_sB_wskij, sv_ptrs, sVE_xwskij, stars ? &*stars : nullptr,
@@ -1353,6 +1369,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   opt_sB_wskij.reset();
   for (auto& opt_sv : opt_sv_wskij) opt_sv.reset();
 
+  lap("6 V^E");
   // 7. Phase A2: G^E_α with K_a and the source V^E_α, with the stationary hessian over the three modes
   // Bare ionic vertex g, spin 0 (born_charges needs nspin = 1): the operand of Z_el, read on the root only; the
   // complex Z^el (n_atom, 3, 3) is filled by the A2 solves
@@ -1452,6 +1469,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     res.hess.herm_M = herm_dev(res.hess.M(field, field));
   }
 
+  lap("7 phase A2 solve and stationary hessian");
   // 8. χ̄⁽²⁾ = ½(T + Tᵀ), T = term 1 + term 2 + term 3; ε∞ = δ - 4π Re χ̄⁽²⁾, from the (n_field, n_field) solved block
   auto& eps_inf = res.eps_inf;
   // 8.1 The (3, 3) tensor of a solved block: the block itself, or with field_from_z (zz only) the isotropic
@@ -1499,6 +1517,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     out.Z_el = res.Z_E.el;
   }
 
+  lap("8 tensors and Z_E");
   // 9. Diagnostics (note sec:diagnostics): one root-rank warning per failed check
   // |κ̄| 4π / |ε∞_xx - 1|; infinite for a vanishing ε∞_xx - 1 unless κ̄ = 0 too
   const double eps_xx_minus_1 = std::abs(eps_inf(0, 0) - 1.0);
@@ -1531,10 +1550,12 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     app_log(1, "  sum rule max|Σ_κ Z*| = {:.2e}, max|Im Z^el| = {:.2e}", max_abs_sum_rule(res.Z_E), res.Z_el_imag_max);
   }
 
+  lap("9 diagnostics and log");
   // 10. The root writes linear_response_efield/
   res.precond_method = precond_name;
   if (mpi->comm.root()) write_efield_results(output + ".mbpt.h5", res);
   mpi->comm.barrier();
+  lap("10 write");
   return out;
 }
 
