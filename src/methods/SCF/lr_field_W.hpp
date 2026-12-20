@@ -513,14 +513,24 @@ inline validated_parent_field_t validate_parent_thc_for_field_W(
   return validated_parent_field_t{std::move(k_to_full), std::move(q_to_full), std::move(parent_stars)};
 }
 
+/// A second star set that assemble_field_W_from_parent_B3 fills W operands for, beside the field stars: the stars of the
+/// parent group, which is a supergroup of the field group. Its W^R columns are a subset of the field stars' columns.
+struct field_W_scalar_target {
+  lr_field_stars& stars;  ///< the supergroup stars; their packed_W tile is set by the assembly
+  lr_W_operands& ops;     ///< receives dW_tRPQ, dW_full_wqPQ and the heads; dWc0_qPQ is left to the caller
+};
+
 /// Core parent-IBZ B3/B2 equilibrium W assembly, factored so both unfolded+parent_h_int
 /// and unfold-free Γ parent paths share one bounded-memory, multi-node implementation.
+/// With `scalar`, the operands of that second star set are filled from the same B3 solve (one Dyson solve, two
+/// targets); `scalar->stars` must belong to a supergroup of the field group.
 template<typename GetChi, typename GetZ>
 inline void assemble_field_W_from_parent_B3(
     auto& mpi, thc_reader_t& parent_thc, imag_axes_ft::IAFT const& ft,
     auto const& G_ibz_tau, lr_field_stars const& parent_stars,
     lr_field_stars& field_stars, mf::MF& full_mf, thc_reader_t& thc_for_fft,
-    lr_W_inputs& input, GetChi&& get_chi_q, GetZ&& get_Z_q, auto compare) {
+    lr_W_inputs& input, GetChi&& get_chi_q, GetZ&& get_Z_q, auto compare,
+    field_W_scalar_target* scalar = nullptr) {
   using math::nda::make_distributed_array;
   using Matrix = nda::array<ComplexType, 2>;
   auto& comm = mpi.comm;
@@ -716,6 +726,14 @@ inline void assemble_field_W_from_parent_B3(
   ops.dW_tRPQ.emplace(lr_precompute_W_tRPQ(packed, thc_for_fft));
   packed = lr_W_operands::dArr_4D_t{}; // free packed immediately
 
+  // Step 2b: W^R of the scalar stars on the same tile: a column subset of the field stars' W^R (the q -> R transform
+  // acts on each column separately), a rank-local copy
+  if (scalar) {
+    auto [packed_scalar, cols_scalar] = field_W_storage(mpi, scalar->stars, full_mf, nh, n);
+    select_pair_columns(ops.dW_tRPQ->local(), cols, cols_scalar, packed_scalar.local());
+    scalar->ops.dW_tRPQ.emplace(std::move(packed_scalar));
+  }
+
   // Step 3: Physical head contractions eps(iw, q_full) directly from solved_omega (zero matrix MPI)
   auto eps = Matrix::zeros({nh, nk});
   {
@@ -742,6 +760,12 @@ inline void assemble_field_W_from_parent_B3(
     auto tau = nda::reshape(ops.eps_inv_head, std::array<long, 2>{nh, 1});
     ft.w_to_tau_PHsym(freq, tau);
     ops.hsex_head_factor = 1.0 + ops.eps_inv_head_w(0).real();
+    // The heads are Γ quantities, the same for every star set
+    if (scalar) {
+      scalar->ops.eps_inv_head_w = ops.eps_inv_head_w;
+      scalar->ops.eps_inv_head = ops.eps_inv_head;
+      scalar->ops.hsex_head_factor = ops.hsex_head_factor;
+    }
   }
 
   // Step 4: Rank-local field-subgroup symmetry check on Wc(iw) (zero MPI, zero Z calls)
@@ -821,72 +845,79 @@ inline void assemble_field_W_from_parent_B3(
     }
   }
 
-  // Step 5b: Scatter field-representative dW_full_wqPQ in bounded frequency waves
-  auto [grid, bs] = utils::lr_W_tau_local_dist(ranks, nh, nr, n);
-  auto& full = ops.dW_full_wqPQ.emplace(make_distributed_array<nda::array<ComplexType, 4>>(comm, grid, {nh, nr, n, n}, bs));
-  utils::check(full.local_shape()[0] == nh, "field W parent B3: split frequency axis");
-  {
-    using namespace field_W_detail;
-    auto full_tiles = tiles(comm, full.origin()[1], full.local_shape()[1],
-                            full.origin()[2], full.local_shape()[2],
-                            full.origin()[3], full.local_shape()[3]);
-    const long iw_batch = 4;
-    const long my_s0 = full.origin()[1], my_ns = full.local_shape()[1];
-    const long blk = full.local_shape()[2] * full.local_shape()[3];
-    for (long iw0 = 0; iw0 < nh; iw0 += iw_batch) {
-      const long iw1 = std::min(nh, iw0 + iw_batch);
-      exchange msg(ranks);
-      msg.reserve(comm, [&](long r) {
-        long count = 0;
-        const long s0 = full_tiles(r, 0), s1 = s0 + full_tiles(r, 1);
-        const long rblk = full_tiles(r, 3) * full_tiles(r, 5);
+  // Step 5b: Scatter the representative dW_full_wqPQ of a star set in bounded frequency waves, for the field stars
+  // and, if given, the scalar stars (whose representatives are the parent IBZ q, so every image is the identity)
+  auto scatter_full_W = [&](lr_field_stars const& stars_t, lr_W_operands& ops_t) {
+    const long nr_t = stars_t.q.representatives.size();
+    auto [grid, bs] = utils::lr_W_tau_local_dist(ranks, nh, nr_t, n);
+    auto& full = ops_t.dW_full_wqPQ.emplace(make_distributed_array<nda::array<ComplexType, 4>>(comm, grid, {nh, nr_t, n, n}, bs));
+    utils::check(full.local_shape()[0] == nh, "field W parent B3: split frequency axis");
+    {
+      using namespace field_W_detail;
+      auto full_tiles = tiles(comm, full.origin()[1], full.local_shape()[1],
+                              full.origin()[2], full.local_shape()[2],
+                              full.origin()[3], full.local_shape()[3]);
+      const long iw_batch = 4;
+      const long my_s0 = full.origin()[1], my_ns = full.local_shape()[1];
+      const long blk = full.local_shape()[2] * full.local_shape()[3];
+      for (long iw0 = 0; iw0 < nh; iw0 += iw_batch) {
+        const long iw1 = std::min(nh, iw0 + iw_batch);
+        exchange msg(ranks);
+        msg.reserve(comm, [&](long r) {
+          long count = 0;
+          const long s0 = full_tiles(r, 0), s1 = s0 + full_tiles(r, 1);
+          const long rblk = full_tiles(r, 3) * full_tiles(r, 5);
+          for (long iw = iw0; iw < iw1; ++iw)
+            for (long slot = s0; slot < s1; ++slot) {
+              const long q_rep = stars_t.q.representatives[slot];
+              if (owner[parent_stars.q.slot[q_rep] * nh + iw] == rank) count += rblk;
+            }
+          return count;
+        });
+        for (long r = 0; r < ranks; ++r) {
+          long off = msg.sd[r];
+          const long s0 = full_tiles(r, 0), s1 = s0 + full_tiles(r, 1);
+          const long p0 = full_tiles(r, 2), np = full_tiles(r, 3);
+          const long r0 = full_tiles(r, 4), nq_l = full_tiles(r, 5);
+          for (long iw = iw0; iw < iw1; ++iw)
+            for (long slot = s0; slot < s1; ++slot) {
+              const long q_rep = stars_t.q.representatives[slot];
+              const long qp = parent_stars.q.slot[q_rep];
+              if (owner[qp * nh + iw] != rank) continue;
+              auto const& src = solved_omega[local_idx[qp * nh + iw]].Wc;
+              for (long a = 0; a < np; ++a)
+                for (long b = 0; b < nq_l; ++b)
+                  msg.send[off++] = image_parent_elem(src, q_rep, p0 + a, r0 + b);
+            }
+        }
+        msg.run(comm);
+        std::vector<long> roff(ranks);
+        for (long r = 0; r < ranks; ++r) roff[r] = msg.rd[r];
         for (long iw = iw0; iw < iw1; ++iw)
-          for (long slot = s0; slot < s1; ++slot) {
-            const long q_rep = field_stars.q.representatives[slot];
-            if (owner[parent_stars.q.slot[q_rep] * nh + iw] == rank) count += rblk;
-          }
-        return count;
-      });
-      for (long r = 0; r < ranks; ++r) {
-        long off = msg.sd[r];
-        const long s0 = full_tiles(r, 0), s1 = s0 + full_tiles(r, 1);
-        const long p0 = full_tiles(r, 2), np = full_tiles(r, 3);
-        const long r0 = full_tiles(r, 4), nq_l = full_tiles(r, 5);
-        for (long iw = iw0; iw < iw1; ++iw)
-          for (long slot = s0; slot < s1; ++slot) {
-            const long q_rep = field_stars.q.representatives[slot];
-            const long qp = parent_stars.q.slot[q_rep];
-            if (owner[qp * nh + iw] != rank) continue;
-            auto const& src = solved_omega[local_idx[qp * nh + iw]].Wc;
-            for (long a = 0; a < np; ++a)
-              for (long b = 0; b < nq_l; ++b)
-                msg.send[off++] = image_parent_elem(src, q_rep, p0 + a, r0 + b);
+          for (long j = 0; j < my_ns; ++j) {
+            const long q_rep = stars_t.q.representatives[my_s0 + j];
+            const long r_src = owner[parent_stars.q.slot[q_rep] * nh + iw];
+            std::copy_n(msg.recv.data() + roff[r_src], blk, full.local()(iw, j, nda::ellipsis{}).data());
+            roff[r_src] += blk;
           }
       }
-      msg.run(comm);
-      std::vector<long> roff(ranks);
-      for (long r = 0; r < ranks; ++r) roff[r] = msg.rd[r];
-      for (long iw = iw0; iw < iw1; ++iw)
-        for (long j = 0; j < my_ns; ++j) {
-          const long q_rep = field_stars.q.representatives[my_s0 + j];
-          const long r_src = owner[parent_stars.q.slot[q_rep] * nh + iw];
-          std::copy_n(msg.recv.data() + roff[r_src], blk, full.local()(iw, j, nda::ellipsis{}).data());
-          roff[r_src] += blk;
-        }
     }
-  }
+  };
+  scatter_full_W(field_stars, ops);
+  if (scalar) scatter_full_W(scalar->stars, scalar->ops);
 
   // Free solved_omega immediately before adding bare Z(q_rep)
   solved_omega.clear();
   solved_omega.shrink_to_fit();
 
-  // Step 6: Add bare Z(q_rep) in place (balanced collective calls)
-  {
+  // Step 6: Add bare Z(q_rep) in place (balanced collective calls), for each star set
+  auto add_bare_Z = [&](lr_field_stars const& stars_t, lr_W_operands& ops_t) {
+    auto& full = *ops_t.dW_full_wqPQ;
     long nbl = full.local_shape()[1];
     MPI_Allreduce(MPI_IN_PLACE, &nbl, 1, MPI_LONG, MPI_MAX, comm.get());
     for (long j = 0; j < nbl; ++j) {
       const bool active = j < full.local_shape()[1];
-      const long q = active ? field_stars.q.representatives[full.origin()[1] + j] : 0;
+      const long q = active ? stars_t.q.representatives[full.origin()[1] + j] : 0;
       auto Z = get_Z_q(q);
       if (!active) continue;
       for (long iw = 0; iw < nh; ++iw)
@@ -894,7 +925,9 @@ inline void assemble_field_W_from_parent_B3(
           for (long b = 0; b < full.local_shape()[3]; ++b)
             full.local()(iw, j, a, b) += Z(full.origin()[2] + a, full.origin()[3] + b);
     }
-  }
+  };
+  add_bare_Z(field_stars, ops);
+  if (scalar) add_bare_Z(scalar->stars, scalar->ops);
 
   app_log(2, "field_ibz: parent B3 equilibrium W complete in {:.3f} s, {} parent -> {} field reps, HSEX ε⁻¹(iν=0) = {:.9f}",
           MPI_Wtime() - start, nq_p, nr, ops.hsex_head_factor);

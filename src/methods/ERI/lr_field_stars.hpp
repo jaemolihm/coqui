@@ -234,6 +234,34 @@ struct lr_field_stars {
     shared.node_sync();
   }
 
+  /// Fill every representative slot of the star set `to` from the compact array `src` of this star set, where this
+  /// set is the larger group (`to`'s group is a subgroup, both on the same mesh):
+  ///   dst(l, s) = src(l, slot of i) if i is a representative of this set, else  g_i · src(l, slot of rep(i)),
+  /// with i the representative of slot s of `to` and g_i the operation that takes rep(i) to i (rotate). Leading axes
+  /// l (iω, spin, ...) are shared. src is (L, nk_this, nb, nb) and dst is (L, nk_to, nb, nb), both node-shared; the
+  /// leading extents are flattened. Called by lr_efield after the A1 and Σ'' solves on the T_d stars, to hand B(iω)
+  /// and Σ''(iω) to the v_z and A2 phases that run on the stars of the z-subgroup.
+  void expand_to(auto& mpi, field_stars const& to, auto& src, auto& dst, bool vector = false,
+                 bool tr_odd = false) const {
+    const long nb = sewing.shape()[1], nk_src = k.representatives.size(), nk_dst = to.representatives.size();
+    // 1. Flatten the leading axes: (L * nk, nb, nb)
+    auto a = nda::reshape(src.local(), std::array<long, 3>{src.local().size()/(nb*nb), nb, nb});
+    auto b = nda::reshape(dst.local(), std::array<long, 3>{dst.local().size()/(nb*nb), nb, nb});
+    utils::check(a.extent(0) % nk_src == 0 && a.extent(0) / nk_src == b.extent(0) / nk_dst && b.extent(0) % nk_dst == 0,
+                 "lr_field_stars::expand_to: source ({} slots) and destination ({} slots) differ in their leading extents",
+                 a.extent(0), b.extent(0));
+    nda::array<ComplexType, 2> tmp(nb, nb);
+    dst.node_sync();
+    // 2. Each destination slot: copy at a representative of this set, else rotate its representative's matrix
+    for (long j = mpi.node_comm.rank(); j < b.extent(0); j += mpi.node_comm.size()) {
+      const long l = j / nk_dst, i = to.representatives[j % nk_dst];
+      auto from = a(l * nk_src + k.slot[i], nda::ellipsis{});
+      if (k.rep(i) == i) b(j, nda::ellipsis{}) = from;
+      else rotate(i, vector, tr_odd, from, b(j, nda::ellipsis{}), tmp);
+    }
+    dst.node_sync();
+  }
+
   void check(auto& comm, auto const& a, bool vector, std::string const& label, bool tr_odd = false) const {
     const long nk = k.rep.size(), nb = sewing.shape()[1];
     nda::array<ComplexType, 2> tmp(nb,nb), rot(nb,nb);

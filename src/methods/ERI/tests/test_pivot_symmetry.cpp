@@ -160,6 +160,35 @@ TEST_CASE("field_pairs_split_tile", "[pivot_symmetry]") {
     }
 }
 
+// Compare select_pair_columns of the subgroup C4 -> the supergroup C4v with a direct gather on the non-square tile of
+// field_pairs_split_tile (points that are not TRIM): every C4v representative is a C4 representative (the C4v orbit
+// contains the C4 orbit, so its smallest key is the smallest key of its own C4 orbit), and the selected columns are the
+// C4 columns at the same pair, located through pair_rep of the C4 maps instead of the merge walk.
+TEST_CASE("field_pairs_subgroup_columns", "[pivot_symmetry]") {
+  auto c4 = c4_symm_list(), c4v = c4v_symm_list();
+  auto ps_c4 = square_mesh_pivots(4, c4), ps_c4v = square_mesh_pivots(4, c4v);
+  nda::array<double,2> pts = {{0.25,0.,0.}, {0.25,0.25,0.}};
+  nda::array<long,1> grid{4,4,1};
+  auto sub = make_pair_orbit_maps(ps_c4, c4, pts, grid, 1, 12, 3, 9, true);
+  auto sup = make_pair_orbit_maps(ps_c4v, c4v, pts, grid, 1, 12, 3, 9, true);
+  REQUIRE(sup.reps.size() < sub.reps.size());
+  // 1. Every C4v tile representative is a C4 tile representative
+  for (auto const& r : sup.reps) REQUIRE(sub.reps[sub.pair_rep(r.first, r.second)] == r);
+  // 2. Random packed array on the C4 columns (nt = 2, nk = 3)
+  std::mt19937 gen(7);
+  std::normal_distribution<double> dist;
+  nda::array<ComplexType,4> from(2, 3, sub.reps.size(), 1), to(2, 3, sup.reps.size(), 1);
+  for (auto& x : nda::reshape(from, std::array<long,1>{from.size()})) x = ComplexType(dist(gen), dist(gen));
+  to() = ComplexType(0.);
+  select_pair_columns(from, sub.reps, sup.reps, to);
+  // 3. Direct gather: the column of the C4 maps holding the pair of each C4v representative
+  for (long c = 0; c < long(sup.reps.size()); ++c) {
+    long col = sub.pair_rep(sup.reps[c].first, sup.reps[c].second);
+    for (long t = 0; t < 2; ++t)
+      for (long k = 0; k < 3; ++k) REQUIRE(to(t, k, c, 0) == from(t, k, col, 0));
+  }
+}
+
 // Compare stars of a z-reflection with hand-enumerated fixed points and one
 // signed doublet. A fixed point counts once, including at the zone boundary.
 TEST_CASE("field_stars_reflection", "[pivot_symmetry]") {
