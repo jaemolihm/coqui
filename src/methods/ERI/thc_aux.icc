@@ -255,7 +255,8 @@ auto thc::interpolating_basis(memory::array<MEM,long,1> const& IPts, int iq,
   // orbitals on the interpolating points for the local (k,a)/(k,b) blocks,
   // in absolute band indices
   nda::range a_load(a_range.first()+a_subrange.first(), a_range.first()+a_subrange.last());
-  nda::range b_load = single_psi ? a_load :
+  // single_psi: Xskbu is not built, so no b band is loaded (empty range)
+  nda::range b_load = single_psi ? nda::range(0) :
       nda::range(b_range.first()+b_subrange.first(), b_range.first()+b_subrange.last());
   auto [Pa,Pb] = (mf->orb_on_fft_grid()) ?
       load_basis_subset_fft_grid<MEM>(IPts,iq,k_subrange,a_load,b_load) :
