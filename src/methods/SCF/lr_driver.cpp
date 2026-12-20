@@ -1216,8 +1216,9 @@ std::tuple<int, ComplexType> lr_driver::lr_solve_one(
   // The plain hessian reads ΔH0 and ΔDm only, so it needs no such evaluation and
   // keeps ΔF/ΔΣ as the iterate the final Dyson pass was fed.
   if (p.hessian() && p.hessian_stationary) {
-    // true if GCR returned x: x + r is g(x); the qp iterate (ΔF, ΔV_QPGW) and the ΔΣ term 2 output need the kernel
-    const bool image_from_gcr = use_gcr && converged && !K.empty() && !qp && !sDeltaSigma_term2_tskij;
+    // true if GCR converged and returned x, so that x + r is g(x); a solve that stopped at max_iter (it returns the
+    // preconditioned x + M⁻¹r), a kernel-free solve and the ΔΣ term 2 output need the kernel evaluation
+    const bool image_from_gcr = use_gcr && converged && !K.empty() && !sDeltaSigma_term2_tskij;
     if (image_from_gcr) {
       // g(x) = x + r on (ΔF, ΔΣ), as the iteration algorithm writes its probe
       if (track_sigma) {

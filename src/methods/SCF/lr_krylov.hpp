@@ -347,7 +347,7 @@ public:
    */
   template<typename FView, typename SView>
   void image_of_iterate(iter_scf::hist_vec_layout const& layout, FView F_inout, SView S_inout) {
-    utils::check(_have_rhs and _x.size() == _r.size() and _x.size() > 0,
+    utils::check(_have_rhs and _x.size() == _r.size(),
                  "lr_gcr::image_of_iterate: no iterate (call after a step)");
     // 1. g(x) = x + r on this rank's slices of [F; S]
     _y() = _x + _r;
