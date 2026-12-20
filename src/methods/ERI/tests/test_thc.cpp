@@ -1232,7 +1232,8 @@ static void check_thc_isdf_pivot_symmetry(std::string const& mf_name, bool disti
     REQUIRE( 2*max_block < long(closed.size()) );
     auto model = methods::isdf_shm_model(mf.nkpts(), mf.nkpts_trev_pairs(), mf.nkpts_ibz(), mf.nqpts_ibz(),
                    mpi->internode_comm.size(), mf.nbnd(), mf.wfc_truncated_grid()->size(), mesh(0)*mesh(1)*mesh(2),
-                   true, true, distinct_ranges, mpi->node_comm.size(), long(closed.size()));
+                   true, true, distinct_ranges, mpi->node_comm.size(), long(closed.size()),
+                   mf.nspin_in_basis(), mf.npol_in_basis());
     double frac = (0.5*(max_block+long(closed.size()))*model.per_pivot + model.fixed) * sizeof(ComplexType) /
                   (double(utils::freemem())*1024.0*1024.0);
     REQUIRE( frac <= 1.0 );

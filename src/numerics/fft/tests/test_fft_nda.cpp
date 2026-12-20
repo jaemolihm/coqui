@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <random>
+#include <numeric>
 #include "catch2/catch.hpp"
 
 #include "configuration.hpp"
@@ -450,7 +451,8 @@ TEST_CASE("fft_kR_paths", "[fft]")
 // product, R_to_k of the engine on the -k list (first nq rows). Non-cubic mesh with TRIM points, scrambled k list; the
 // output is a column view that aliases the input T_a (the ISDF build writes Z(q) over the columns of T_a(k)). Both legs of
 // the ISDF build: in_b != in_a, and in_b = in_a (|T|^2, second transform skipped).
-// Tolerance 1e-13 relative: FFTs of the same data in a different order.
+// Tolerance 1e-13 relative: FFTs of the same data in a different order. The callable overload is compared bitwise with
+// the array overload (see the section at the end of the loop).
 static void check_fft_kR_pair_density(std::array<long,3> n)
 {
   using nda::range;
@@ -534,6 +536,51 @@ static void check_fft_kR_pair_density(std::array<long,3> n)
     nda::array<ComplexType,2> d2(Ta_io(range(nq), range(0,3)) - Ta_wide(range(nq), range(0,3)));
     REQUIRE(nda::frobenius_norm(d1) == 0.0);
     REQUIRE(nda::frobenius_norm(d2) == 0.0);
+
+    // callable overload (tile loader + store) vs the array overload on the same inputs, bitwise: tiles in reverse
+    // order, each a random set of columns (the tiles of the ISDF build read their columns from a transposed layout), with
+    // the widths of the array overload's blocks (a different tile composition changes no column). The loader fills the
+    // conjugate images by hand, as the array overload's gather does. With wrong_row the loader reads row 2 where it is asked
+    // for row 1 (a rotation-row error): the result must then differ.
+    nda::array<ComplexType,2> Zarr(nq,nc);
+    nda::array<ComplexType,2> A(Ta_rows);
+    if(same_leg) F.k_to_q_pair_density(A, A, k_of_row, kconj_of_row, q_slot, Zarr);
+    else         F.k_to_q_pair_density(A, Tb, k_of_row, kconj_of_row, q_slot, Zarr);
+    std::vector<long> perm(nc);
+    std::iota(perm.begin(), perm.end(), 0);
+    std::shuffle(perm.begin(), perm.end(), gen);
+    std::vector<long> tile_w = {nc-2*128, 128, 128};   // reverse order of the array overload's blocks
+    std::vector<long> tile_c0 = {0, nc-2*128, nc-128};
+    auto run_tiles = [&](bool wrong_row) {
+      nda::array<ComplexType,2> Zcall(nq,nc);
+      Zcall() = ComplexType(0.0);
+      auto fill = [&](nda::array<ComplexType,2> const& X, long t, long b, ComplexType* s, long ld,
+                      std::vector<long> const& slot, std::vector<long> const& slot_conj) {
+        for(long i=0; i<nrow; ++i) {
+          long irow = (wrong_row and i==1) ? 2 : i;
+          for(long j=0; j<b; ++j) {
+            ComplexType v = X(irow, perm[tile_c0[t]+j]);
+            s[j*ld+slot[i]] = v;
+            if(slot_conj[i] >= 0) s[j*ld+slot_conj[i]] = std::conj(v);
+          }
+        }
+      };
+      F.k_to_q_pair_density(3, [&](long t) { return tile_w[t]; }, k_of_row, kconj_of_row, q_slot, nq, same_leg,
+          [&](long t, long b, ComplexType* sa, ComplexType* sb, long ld, std::vector<long> const& slot,
+              std::vector<long> const& slot_conj) {
+            fill(A, t, b, sa, ld, slot, slot_conj);
+            if(not same_leg) fill(Tb, t, b, sb, ld, slot, slot_conj);
+          },
+          [&](long t, long b, auto const& z) {
+            for(long r=0; r<nq; ++r)
+              for(long j=0; j<b; ++j) Zcall(r, perm[tile_c0[t]+j]) = z(r,j);
+          });
+      return Zcall;
+    };
+    nda::array<ComplexType,2> Zdiff(run_tiles(false) - Zarr);
+    REQUIRE(nda::frobenius_norm(Zdiff) == 0.0);
+    nda::array<ComplexType,2> Zbad(run_tiles(true) - Zarr);
+    REQUIRE(nda::frobenius_norm(Zbad)/nda::frobenius_norm(Zarr) > 1e-3);
   }
 }
 

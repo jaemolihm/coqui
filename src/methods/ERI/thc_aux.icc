@@ -2011,7 +2011,7 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
   // per-node shared-memory model (rows of the work buffers, elements per pivot, fixed scratch), see isdf_shm_model
   const auto shm_model = isdf_shm_model(nkpts,nkpts_trev_pairs,nkpts_ibz,nqpts_ibz,nnodes,
                            std::max(a_range.size(),b_range.size()),wfc_grid->size(),rho_g.nnr(),sym,fft_on,
-                           Xb != nullptr,mpi->node_comm.size(),nIpts);
+                           Xb != nullptr,mpi->node_comm.size(),nIpts,nspins,npol);
   const long nrow_Tkur = shm_model.nrow_Tkur, nrow_TRur = shm_model.nrow_TRur, nrow_Tb = shm_model.nrow_Tb;
 
   /********************************************************************
@@ -2161,8 +2161,9 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
    *   nI_per_blk = nI_per_node * nnodes, total number of Ipts processed per iteration by all nodes
    * 
    *   # per node, in shared memory
-   *   sXkau:   {nkpts-nkpts_trev, nbnd, nI_per_blk}           
+   *   sXkau:   {nkpts-nkpts_trev, nbnd, nI_per_blk}           (sym: {nkpts_ibz, nIpts, nbnd}, once per channel and leg)
    *   Tkur:   {max(nkpts-nkpts_trev, nqpts_ibz), nI_per_node, rho_g.nnr()}
+   *   (sym: the three buffers have max(nkpts_ibz, nqpts_ibz) rows, see isdf_shm_model)
    *   TRur:   {nrow_TRur, nI_per_node, rho_g.nnr()}   (see nrow_TRur)
    *   if (Xb) ZRur:   {nkpts-nkpts_trev (fft) or nkpts (gemm), nI_per_node, rho_g.nnr()}
    *   sTkug_u:  {nkpts-ntrev, nI_per_node, wfc_g->size()}     (storage per node)
@@ -2582,7 +2583,11 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
       // if Xb.has_value, space to accumulate, if not, operate in place in TRur
       auto ZRur = memory::array_view<MEM,ComplexType,2>({(Xb!=nullptr)?nrow_Tb:nrow_TRur, nI*rho_g.nnr()},
                    ((Xb!=nullptr)?ZRur_1d.data():TRur_1d.data())); 
-      auto Zqur = memory::array_view<MEM,ComplexType,2>({nqpts_ibz, nI*rho_g.nnr()},Tkur_1d.data()); 
+      // Z(q,u,r) of the IBZ q. sym: in the buffer that holds no U^T of this leg pair (TRur, or ZRur with Xb), its r->G
+      // output (4f) in Tkur; otherwise Z overwrites the columns of Tkur that were read and the r->G output is in TRur
+      ComplexType* const Zqur_1d = sym ? ((Xb!=nullptr) ? ZRur_1d.data() : TRur_1d.data()) : Tkur_1d.data();
+      ComplexType* const Zout_1d = sym ? Tkur_1d.data() : TRur_1d.data();
+      auto Zqur = memory::array_view<MEM,ComplexType,2>({nqpts_ibz, nI*rho_g.nnr()},Zqur_1d);
 
       long kI0=0, kI1=0;
       std::tie(kI0,kI1) = itertools::chunk_range(0,nkloc*nI,mpi->node_comm.size(),mpi->node_comm.rank());
@@ -2612,80 +2617,79 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
       // Called once per leg (a, then b) of every pass. Collective on node_comm.
       auto build_Tkur = [&](ComplexType* Tk_1d) {
         auto T4d_k = arr_v({kIf_rng.size(),rho_g.mesh(0),rho_g.mesh(1),rho_g.mesh(2)}, Tk_1d + kIf0*rho_g.nnr());
-        if(sym) {
-          // Using IBZ k only: U(k_ibz,u,r) = FFT[scatter T(k_ibz,u,g)](r), without the phase, in the rows
-          // kIf_rng of TRur; then every explicit k is rotated from U
-          Timer.start("EXTRA_scatter");
-          auto T2d = nda::reshape(T4d_k,std::array<long,2>{T4d_k.extent(0),rho_g.nnr()});
-          T2d() = ComplexType(0.0);
-          for( auto [i,kI] : itertools::enumerate(kIf_rng) ) {
-            long k = kI/nI;
-            long iI = kI%nI;
-            nda::copy_select(true,wfc_to_rho(),ComplexType(1.0),sTkug_u_loc(k,iI,all),ComplexType(0.0),T2d(i,all));
-          }
-          Timer.stop("EXTRA_scatter");
-          Timer.start("FFT"); Timer.start("ZUR_FFT");
-          // G -> r
-          if( F.has_value() ) F->backward(T4d_k,T4d_out);
-          Timer.stop("ZUR_FFT"); Timer.stop("FFT");
-          mpi->node_comm.barrier();
+        // 1. scatter T(k,u,g) of every explicit k onto the FFT grid
+        Timer.start("EXTRA_scatter");
+        auto T2d = nda::reshape(T4d_k,std::array<long,2>{T4d_k.extent(0),rho_g.nnr()});
+        T2d() = ComplexType(0.0);
+        for( auto [i,kI] : itertools::enumerate(kI_rng) ) {
+          long ik = kI/nI;
+          long iI = kI%nI;
+          auto k = kp_order(ik);
+          auto Tk = sTkug_u_loc(ik,iI,all);
+          auto w_to_r = ( k < nkpts_ibz ? wfc_to_rho() : swfc_to_rho_sym.local()(k_to_s(k)-1,all) );
+          nda::copy_select(true,w_to_r,ComplexType(1.0),Tk,ComplexType(0.0),T2d(i,all));
+        }
+        Timer.stop("EXTRA_scatter");
+        // 2. G -> r
+        Timer.start("FFT"); Timer.start("ZUR_FFT");
+        if( F.has_value() ) F->backward(T4d_k,T4d_out);   // a rank without rows has no plan
+        Timer.stop("ZUR_FFT"); Timer.stop("FFT");
+        Timer.start("ZUR_copy");
+        if( F.has_value() ) T4d_k() = T4d_out();
+        Timer.stop("ZUR_copy");
+        // 3. T(k,u,r) *= phase(k,r), the missing exp(ikr)
+        Timer.start("EXTRA_phase");
+        for( auto [i,kI] : itertools::enumerate(kI_rng) ) {
+          long ik = kI/nI;
+          T2d(i,all) *= sf_phase_k.local()(ik,all);
+        }
+        Timer.stop("EXTRA_phase");
+      };
 
-          // T(k,u,r) = exp(ikr) conj(k_phase(k,u)) U(k_ibz, k_perm(k,u), M_S(r)); k_ibz itself: k_perm = identity, M = identity
-          Timer.start("ZUR_sym");
-          for( auto kI : nda::range(kI0,kI1) ) {
-            long ik = kI/nI;
-            long iI = kI%nI;
-            long k = kp_order(ik);
-            long P = u_first + iI;
-            auto ph = sf_phase_k.local()(ik,all);
-            ComplexType* Tk = Tk_1d + kI*rho_g.nnr();
-            if( k < nkpts_ibz ) {
-              ComplexType const* U = TRur_1d.data() + (k*nI+iI)*rho_g.nnr();
-              for( long r=0; r<rho_g.nnr(); ++r ) Tk[r] = ph(r)*U[r];
-            } else {
-              long iI_ibz = ps->k_perm(k,P) - u_first;   // the block is closed under k_perm
-              ComplexType const c = std::conj(ps->k_phase(k,P));
-              ComplexType const* U = TRur_1d.data() + (kp_to_ibz(k)*nI+iI_ibz)*rho_g.nnr();
-              auto M = sM_S.local()(k_to_s(k)-1,all);
-              for( long r=0; r<rho_g.nnr(); ++r ) Tk[r] = ph(r)*(c*U[M(r)]);
+      // the U^T of leg a (build_UT of the a pass, in Tkur) and of leg b (of the b pass, in TRur), read by the 4c loader
+      ComplexType const* UT_a = Tkur_1d.data();
+      ComplexType const* UT_b = TRur_1d.data();
+      // sym: U(k_ibz,u,r) = FFT_{G->r}[scatter T(k_ibz,u,g)](r) of this leg, without the phase, for the rows (k_ibz,u) of
+      // kIf_rng, from the Tkug of sTkug_u that fill_Tkug_u filled; then U^T(k_ibz,r,u) = U(k_ibz,u,r), so that the
+      // loader of the k->R tiles reads the u of a tile (the block's pivots, innermost) from one place. The three buffers
+      // are the G->r input (scattered into), the G->r output U and U^T, all of nrow rows, laid out as (row of k_ibz, u,
+      // r) resp. (k_ibz, r, u); the input is dead after the FFT, so U^T may take its place. Called once per leg (a, then
+      // b) of every pass. Collective on node_comm.
+      auto build_UT = [&](ComplexType* Tin_1d, ComplexType* U_1d, ComplexType* UT_1d) {
+        auto T4d_k = arr_v({kIf_rng.size(),rho_g.mesh(0),rho_g.mesh(1),rho_g.mesh(2)}, Tin_1d + kIf0*rho_g.nnr());
+        auto U4d = arr_v({kIf_rng.size(),rho_g.mesh(0),rho_g.mesh(1),rho_g.mesh(2)}, U_1d + kIf0*rho_g.nnr());
+        // 1. scatter the IBZ T(k_ibz,u,g) onto the FFT grid
+        Timer.start("EXTRA_scatter");
+        auto T2d = nda::reshape(T4d_k,std::array<long,2>{T4d_k.extent(0),rho_g.nnr()});
+        T2d() = ComplexType(0.0);
+        for( auto [i,kI] : itertools::enumerate(kIf_rng) ) {
+          long k = kI/nI;
+          long iI = kI%nI;
+          nda::copy_select(true,wfc_to_rho(),ComplexType(1.0),sTkug_u_loc(k,iI,all),ComplexType(0.0),T2d(i,all));
+        }
+        Timer.stop("EXTRA_scatter");
+        // 2. G -> r
+        Timer.start("FFT"); Timer.start("ZUR_FFT");
+        if( F.has_value() ) F->backward(T4d_k,U4d);   // a rank without rows has no plan
+        Timer.stop("ZUR_FFT"); Timer.stop("FFT");
+        mpi->node_comm.barrier();
+        // 3. U^T(k,r,u) = U(k,u,r): tasks of one k and 64 consecutive r, the pivots in blocks of 16
+        Timer.start("ZUR_Utr");
+        {
+          constexpr long RB = 64, UB = 16;
+          const long nrb = (rho_g.nnr()+RB-1)/RB;
+          auto [t0,t1] = itertools::chunk_range(0,nkpts_ibz*nrb,mpi->node_comm.size(),mpi->node_comm.rank());
+          for( long t=t0; t<t1; ++t ) {
+            long k = t/nrb, r0 = (t%nrb)*RB, r1 = std::min(rho_g.nnr(),r0+RB);
+            for( long u0=0; u0<nI; u0+=UB ) {
+              long u1 = std::min<long>(nI,u0+UB);
+              for( long r=r0; r<r1; ++r )
+                for( long u=u0; u<u1; ++u )
+                  UT_1d[(k*rho_g.nnr()+r)*nI+u] = U_1d[(k*nI+u)*rho_g.nnr()+r];
             }
-          }
-          Timer.stop("ZUR_sym");
-        } else {
-          // Using every explicit k: scatter, FFT and phase of each k
-          {
-            Timer.start("EXTRA_scatter");
-            auto T2d = nda::reshape(T4d_k,std::array<long,2>{T4d_k.extent(0),rho_g.nnr()});
-            T2d() = ComplexType(0.0);
-            for( auto [i,kI] : itertools::enumerate(kI_rng) ) {
-            long ik = kI/nI;
-            long iI = kI%nI;
-            auto k = kp_order(ik);
-            auto Tk = sTkug_u_loc(ik,iI,all); 
-              auto w_to_r = ( k < nkpts_ibz ? wfc_to_rho() : swfc_to_rho_sym.local()(k_to_s(k)-1,all) ); 
-              nda::copy_select(true,w_to_r,ComplexType(1.0),Tk,ComplexType(0.0),T2d(i,all));
-            }
-            Timer.stop("EXTRA_scatter");
-            Timer.start("FFT"); Timer.start("ZUR_FFT");
-            // G -> r
-            if( F.has_value() ) F->backward(T4d_k,T4d_out);   // a rank without rows has no plan
-            Timer.stop("ZUR_FFT"); Timer.stop("FFT");
-            Timer.start("ZUR_copy");
-            if( F.has_value() ) T4d_k() = T4d_out();
-            Timer.stop("ZUR_copy");
-
-            // add missing exp(ikr) phase
-            Timer.start("EXTRA_phase");
-            {
-              // T(k,u,r) *= phase(k,r)
-              for( auto [i,kI] : itertools::enumerate(kI_rng) ) {
-                long ik = kI/nI;
-                T2d(i,all) *= sf_phase_k.local()(ik,all);
-              }
-            }
-            Timer.stop("EXTRA_phase");
           }
         }
+        Timer.stop("ZUR_Utr");
       };
 
       // Without sym: X(k,P,a) of the pivots of this block in shared memory, conj(X) with the band weights and the k
@@ -2728,7 +2732,9 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
       // T(k,u,r) = fft(T(k,u,g)), careful to map input g from wfn to density fft  grid,
       if(nI > 0)
       {
-        build_Tkur(Tkur_1d.data());
+        // sym: U_a^T in Tkur (the G->r input of leg a is dead after its FFT), U_a in TRur
+        if(sym) build_UT(Tkur_1d.data(),TRur_1d.data(),Tkur_1d.data());
+        else    build_Tkur(Tkur_1d.data());
         // the ranks wait here for the slowest T(k) of this leg
         Timer.start("ZUR_wait");
         mpi->node_comm.barrier();
@@ -2790,8 +2796,10 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
         // Exit this pass if no more work!
         if(nI==0) return;
 
+        // sym: scatter into TRur (U_a is dead), U_b in ZRur, U_b^T in TRur; U_a^T stays in Tkur
         // Using FFT: T_b(k) goes to the ZRur buffer, T_a(k) stays in Tkur; gemm: T_b(k) overwrites Tkur
-        build_Tkur(fft_on ? ZRur_1d.data() : Tkur_1d.data());
+        if(sym) build_UT(TRur_1d.data(),ZRur_1d.data(),TRur_1d.data());
+        else    build_Tkur(fft_on ? ZRur_1d.data() : Tkur_1d.data());
         Timer.start("ZUR_wait");
         mpi->node_comm.barrier();
         Timer.stop("ZUR_wait");
@@ -2818,7 +2826,82 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
       } // (not Xb.has_value())
 
       // 4c. Z(q,u,r) = sum_R exp(-iqR) Z(R,u,r), into the IBZ q rows of Zqur
-      if(fft_on) {
+      if(sym) {
+        // Using FFT, pivot tiles: the tile (c, r) is the pivots of the chunk c at the grid point r. Its columns T_x(k,u,r)
+        // of every explicit k are read from U_x^T(k_ibz,M_k r,u) of the IBZ point (see build_UT), with
+        // T(k,u,r) = exp(ikr) conj(k_phase(k,u)) U(k_ibz, k_perm(k,u), M_S(r)), k_ibz itself: k_perm = identity, M = identity;
+        // k->R, |T|^2, R->q run in the fft_k scratch and Z(q,u,r) of the tiles is staged by r and stored into Zqur.
+        Timer.start("ZUR_kRq");
+        // 1. chunks of ceil(nI/w_engine) pivots of equal width (+-1) with at most w_engine = the engine's block width
+        //    (the loader reads any pivot of a closed block from the row of U^T, so chunks need not follow the blocks)
+        // The memory model (isdf_shm_model) sizes the staging with default_block columns
+        const long w_engine = fft_k->block_width();
+        utils::check(w_engine == math::fft::fft_kR_t::default_block, "thc: the FFT engine block width {} differs from "
+                     "fft_kR_t::default_block = {}, which the shared-memory model assumes.", w_engine, math::fft::fft_kR_t::default_block);
+        const long nchunks = (nI+w_engine-1)/w_engine;
+        std::vector<std::pair<long,long>> chunks;
+        for( long ic=0; ic<nchunks; ++ic ) chunks.push_back({ic*nI/nchunks,(ic+1)*nI/nchunks});
+        // 2. tiles (chunk, r), chunk-major, split over the node ranks
+        const long nnr = rho_g.nnr();
+        auto [tile0,tile1] = itertools::chunk_range(0,long(chunks.size())*nnr,mpi->node_comm.size(),mpi->node_comm.rank());
+        auto sym_phase_k = sf_phase_k.local();
+        auto sym_M_S = sM_S.local();
+        auto load = [&](long t, long w, ComplexType* sa, ComplexType* sb, long ld, std::vector<long> const& slot,
+                        std::vector<long> const& slot_conj) {
+          const long c0 = chunks[(tile0+t)/nnr].first, r = (tile0+t)%nnr;
+          for( int leg=0; leg<(Xb!=nullptr ? 2 : 1); ++leg ) {
+            ComplexType const* UT = (leg==0) ? UT_a : UT_b;
+            ComplexType* s = (leg==0) ? sa : sb;
+            for( long ik=0; ik<nkloc; ++ik ) {
+              const long k = kp_order(ik), p = slot[ik], pc = slot_conj[ik];
+              const ComplexType ph = sym_phase_k(ik,r);
+              if( k < nkpts_ibz ) {
+                ComplexType const* U = UT + (k*nnr+r)*nI + c0;
+                for( long j=0; j<w; ++j ) {
+                  const ComplexType v = ph*U[j];
+                  s[j*ld+p] = v;
+                  if( pc >= 0 ) s[j*ld+pc] = std::conj(v);
+                }
+              } else {
+                ComplexType const* Ub = UT + (kp_to_ibz(k)*nnr+sym_M_S(k_to_s(k)-1,r))*nI;
+                for( long j=0; j<w; ++j ) {
+                  long P = u_first+c0+j;
+                  long iI_ibz = ps->k_perm(k,P) - u_first;   // the block is closed under k_perm
+                  ComplexType const c = std::conj(ps->k_phase(k,P));
+                  const ComplexType v = ph*(c*Ub[iI_ibz]);
+                  s[j*ld+p] = v;
+                  if( pc >= 0 ) s[j*ld+pc] = std::conj(v);
+                }
+              }
+            }
+          }
+        };
+        // staged store: Z(q,u,r) of isdf_r_stage consecutive r of one chunk, as stage(q,j,rr), is copied into the rows
+        // of Zqur in segments of isdf_r_stage elements
+        std::vector<ComplexType> stage(size_t(nqpts_ibz)*w_engine*isdf_r_stage);
+        long n_staged = 0, stage_r0 = 0, stage_c = -1;   // staged r, first r of them, chunk of them
+        auto flush = [&]() {
+          if( n_staged == 0 ) return;
+          const long c0 = chunks[stage_c].first, w = chunks[stage_c].second-c0;
+          for( long iq=0; iq<nqpts_ibz; ++iq )
+            for( long j=0; j<w; ++j )
+              std::copy_n(&stage[(iq*w+j)*isdf_r_stage],n_staged,&Zqur(iq,(c0+j)*nnr+stage_r0));
+          n_staged = 0;
+        };
+        auto store = [&](long t, long w, auto const& z) {
+          const long ch = (tile0+t)/nnr, r = (tile0+t)%nnr;
+          if( n_staged > 0 and (ch != stage_c or n_staged == isdf_r_stage) ) flush();
+          if( n_staged == 0 ) { stage_c = ch; stage_r0 = r; }
+          for( long iq=0; iq<nqpts_ibz; ++iq )
+            for( long j=0; j<w; ++j ) stage[(iq*w+j)*isdf_r_stage+n_staged] = z(iq,j);
+          ++n_staged;
+        };
+        fft_k->k_to_q_pair_density(tile1-tile0,[&](long t) { return chunks[(tile0+t)/nnr].second-chunks[(tile0+t)/nnr].first; },
+                                   k_of_row,kconj_of_row,q_slot,nqpts_ibz,Xb==nullptr,load,store);
+        flush();
+        mpi->node_comm.barrier();
+        Timer.stop("ZUR_kRq");
+      } else if(fft_on) {
         // Using FFT: per block of columns, k->R of T_a (and T_b), Z = conj(T_a) T_b and R->q in the fft_k scratch, so no
         // array of T(R) or Z(R) exists. The ranks own disjoint columns; Zqur overwrites the columns of Tkur that were read.
         Timer.start("ZUR_kRq");
@@ -2889,7 +2972,7 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
         auto Z4d_in = nda::reshape(Z2D,
            std::array<long,4>{kI_rng.size(),rho_g.mesh(0),rho_g.mesh(1),rho_g.mesh(2)});
         auto Z4d_out = memory::array_view<MEM,ComplexType,4>({kI_rng.size(),
-           rho_g.mesh(0),rho_g.mesh(1),rho_g.mesh(2)},TRur_1d.data()+kI0*rho_g.nnr());
+           rho_g.mesh(0),rho_g.mesh(1),rho_g.mesh(2)},Zout_1d+kI0*rho_g.nnr());
 
         Timer.start("FFTPLAN");
         // (a rank with no row has no plan: blocks with fewer rows than node ranks)
@@ -2906,7 +2989,7 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
         Timer.start("ZUR_pack");
         //auto Z3D = nda::reshape(Zqur, shape_t<3>{nqpts_ibz,nI,rho_g.nnr()});
         auto Z3D = memory::array_view<MEM,ComplexType,3>({nqpts_ibz,nI,rho_g.nnr()},
-                                                         TRur_1d.data());
+                                                         Zout_1d);
         long u0 = Z_qug.local_range(1).first();
         long u1 = Z_qug.local_range(1).last();
         // Z_qug(iq, :, :) += Z2D(iq, :, coul_slots)

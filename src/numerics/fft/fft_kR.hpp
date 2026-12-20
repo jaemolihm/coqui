@@ -196,23 +196,68 @@ public:
     utils::check(out.shape(0) <= _nk && in_a.shape(1) == out.shape(1) && q_slot.shape(0) >= out.shape(0),
                  "fft_kR_t::k_to_q_pair_density: shape mismatch in=({},{}) out=({},{}) nk={} nq_slot={}",
                  in_a.shape(0), in_a.shape(1), out.shape(0), out.shape(1), _nk, q_slot.shape(0));
-    for (long r = 0; r < out.shape(0); ++r)
+    // tile t = columns [t * _block, t * _block + b) of the inputs and of out
+    const long nc = in_a.shape(1);
+    const long ntile = (nc + _block - 1) / _block;
+    k_to_q_pair_density(
+        ntile, [&](long t) { return std::min(_block, nc - t * _block); }, k_of_row, kconj_of_row, q_slot, out.shape(0),
+        same_leg,
+        [&](long t, long b, ComplexType* sa, ComplexType* sb, long, std::vector<long> const& slot,
+            std::vector<long> const& slot_conj) {
+          gather_tr(in_a, slot, slot_conj, t * _block, b, sa);
+          if (!same_leg) gather_tr(in_b, slot, slot_conj, t * _block, b, sb);
+        },
+        [&](long t, long b, auto const& z) {
+          const long c0 = t * _block;
+          for (long r = 0; r < out.shape(0); ++r)
+            for (long j = 0; j < b; ++j) out(r, c0 + j) = z(r, j);
+        });
+#else
+    (void)in_a; (void)in_b; (void)k_of_row; (void)kconj_of_row; (void)q_slot; (void)out;
+    utils::check(false, "fft_kR_t::k_to_q_pair_density: requires an FFTW build");
+#endif
+  }
+
+  /**
+   * The fused k -> R, |T|^2, R -> q of the array overload, on tiles that `load` builds and `store` consumes, so that the
+   * (nrow, nc) input and the (nq, nc) output need not exist as arrays (the ISDF build with isdf_pivot_symmetry computes
+   * the columns of a tile from the IBZ data it reads). Tile t < ntile has at most _block columns, in any order of t.
+   * Called by the array overload above and by thc::get_ZquG_Cquv_fft_shared_memory under isdf_pivot_symmetry.
+   * @param ntile        - [INPUT]  number of tiles this rank handles
+   * @param width        - [INPUT]  long(long t): number of columns b <= _block of tile t. It is asked before load(t), because
+   *                                the FFT plan of a new width is measured on the scratch
+   * @param k_of_row, kconj_of_row - [INPUT] as of the array overload: each row of the logical input is the k-list index
+   *                                 k_of_row(i), with its time-reversal image kconj_of_row(i) or -1
+   * @param q_slot       - [INPUT]  mesh slot of output row r, at least nq entries
+   * @param nq           - [INPUT]  number of output rows (<= nk)
+   * @param same_leg     - [INPUT]  true: Z = |T_a|^2, `load` fills s_a only (s_b == s_a) and the second FFT is skipped
+   * @param load         - [INPUT]  void(long t, long b, ComplexType* s_a, ComplexType* s_b, long ld, slot, slot_conj): writes
+   *                                 T_x(k, column j of tile t) to s_x[j * ld + slot[i]] and its conjugate to
+   *                                 s_x[j * ld + slot_conj[i]] (if >= 0) for every row i and column j < b
+   * @param store        - [INPUT]  void(long t, long b, z): z(r, j) = Z(q_slot(r), column j) for r < nq, j < b
+   */
+  template <class Width, class Load, class Store>
+  void k_to_q_pair_density(long ntile, Width&& width, ::nda::ArrayOfRank<1> auto const& k_of_row,
+                           ::nda::ArrayOfRank<1> auto const& kconj_of_row,
+                           ::nda::ArrayOfRank<1> auto const& q_slot, long nq, bool same_leg, Load&& load,
+                           Store&& store) {
+#if defined(ENABLE_FFTW)
+    utils::check(nq <= _nk && q_slot.shape(0) >= nq,
+                 "fft_kR_t::k_to_q_pair_density: nq={} must be <= nk={} and <= the {} entries of q_slot", nq, _nk, q_slot.shape(0));
+    for (long r = 0; r < nq; ++r)
       utils::check(q_slot(r) >= 0 && q_slot(r) < _nk, "fft_kR_t::k_to_q_pair_density: q_slot({}) = {} out of range", r, q_slot(r));
-    auto [slot_of_row, slot_conj_of_row] = tr_slots(nrow, k_of_row, kconj_of_row);
+    auto [slot_of_row, slot_conj_of_row] = tr_slots(k_of_row.shape(0), k_of_row, kconj_of_row);
     const long ld = _nk + _scratch_pad;
     const double scale = 1.0 / double(_nk);
     ComplexType* sa = _scratch.data();
     ComplexType* sb = same_leg ? sa : second_scratch();
-    for (long c0 = 0; c0 < in_a.shape(1); c0 += _block) {
-      const long b = std::min(_block, in_a.shape(1) - c0);
+    for (long t = 0; t < ntile; ++t) {
+      // 1. T_x(k, c) of the tile, k -> R: scratch(j, R) = (1/nk) Σ_k e^{-ikR} T_x(k, column j)
+      const long b = width(t);
       auto& plan = plan_for_width(b);
-      // 1. T_x(k, c) of the block, k -> R: scratch(j, R) = (1/nk) Σ_k e^{-ikR} T_x(k, c0 + j)
-      gather_tr(in_a, slot_of_row, slot_conj_of_row, c0, b, sa);
+      load(t, b, sa, sb, ld, slot_of_row, slot_conj_of_row);
       impl::host::fwdfft(plan, sa, sa);
-      if (!same_leg) {
-        gather_tr(in_b, slot_of_row, slot_conj_of_row, c0, b, sb);
-        impl::host::fwdfft(plan, sb, sb);
-      }
+      if (!same_leg) impl::host::fwdfft(plan, sb, sb);
       // 2. Z(R, c) = conj(T_a(R, c)) T_b(R, c), in place in the first scratch
       for (long j = 0; j < b; ++j)
         for (long p = 0; p < _nk; ++p) {
@@ -220,15 +265,12 @@ public:
           const ComplexType tb = same_leg ? ta : scale * sb[j * ld + p];
           sa[j * ld + p] = std::conj(ta) * tb;
         }
-      // 3. R -> q: out(q, c0 + j) = Σ_R e^{+iqR} Z(R, c0 + j)
+      // 3. R -> q: Z(q, column j) = Σ_R e^{+iqR} Z(R, column j)
       impl::host::invfft(plan, sa, sa);
-      for (long r = 0; r < out.shape(0); ++r) {
-        const long p = q_slot(r);
-        for (long j = 0; j < b; ++j) out(r, c0 + j) = sa[j * ld + p];
-      }
+      store(t, b, [&](long r, long j) { return sa[j * ld + q_slot(r)]; });
     }
 #else
-    (void)in_a; (void)in_b; (void)k_of_row; (void)kconj_of_row; (void)q_slot; (void)out;
+    (void)ntile; (void)width; (void)k_of_row; (void)kconj_of_row; (void)q_slot; (void)nq; (void)same_leg; (void)load; (void)store;
     utils::check(false, "fft_kR_t::k_to_q_pair_density: requires an FFTW build");
 #endif
   }
@@ -242,6 +284,8 @@ public:
 
   /// Number of k-points of the mesh.
   long nkpts() const { return _nk; }
+  /// Width of the column blocks of the scratch: the most columns a k_to_q_pair_density tile has.
+  long block_width() const { return _block; }
 
   /**
    * k_to_R / k_to_mR / R_to_k on the columns of `runs` only: each run r (members c0, len) is the column range

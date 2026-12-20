@@ -434,7 +434,7 @@ thc::thc(mf::MF *mf_,
                  "ip_setup_comm","ip_chol","ip_update_res",
                  "GEMM", "shmX", "shmX_check", "VXC",
                  // leaf sub-clocks inside the ZUR loop of get_ZquG_Cquv_fft_shared_memory
-                 "EXTRA_scatter","EXTRA_phase","ZUR_sym","ZUR_kR","ZUR_had","ZUR_RQ","ZUR_Cquv","ZUR_pack","ZUR_copy",
+                 "EXTRA_scatter","EXTRA_phase","ZUR_Utr","ZUR_kR","ZUR_had","ZUR_RQ","ZUR_Cquv","ZUR_pack","ZUR_copy",
                  "ZUR_kRq","ZUR_wait","ZUR_FFT",
                  // stages of the ISDF build: interpolating_basis, orbital read of the fit, dual head
                  "IntBasis","IV_orbs","ZBAR","ZBAR_gram","ZBAR_inv","ZBAR_Ivec","ZBAR_head",
@@ -822,7 +822,7 @@ void thc::print_timers()
   app_log(2,"        -> G<->r fft:      {}",Timer.elapsed("ZUR_FFT"));
   app_log(2,"        -> G->r scatter:   {}",Timer.elapsed("EXTRA_scatter"));
   app_log(2,"        -> exp(ikr) phase: {}",Timer.elapsed("EXTRA_phase"));
-  app_log(2,"        -> T(k) from IBZ rows: {}",Timer.elapsed("ZUR_sym"));
+  app_log(2,"        -> U transpose:    {}",Timer.elapsed("ZUR_Utr"));
   app_log(2,"        -> fft copy-back:  {}",Timer.elapsed("ZUR_copy"));
   app_log(2,"        -> wait for T(k):  {}",Timer.elapsed("ZUR_wait"));
   app_log(2,"        -> fused k->R, |T|^2, R->q (fft): {}",Timer.elapsed("ZUR_kRq"));
