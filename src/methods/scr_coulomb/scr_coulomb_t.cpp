@@ -166,6 +166,8 @@ namespace solvers {
       app_log(level, "    Evaluate Pi (R):       {0:8.3f} sec", pi("EVALUATE_PI_R"));
       app_log(level, "      - Alloc:             {0:8.3f} sec", pi("PI_ALLOC_R"));
       app_log(level, "      - Gij -> Guv:        {0:8.3f} sec", pi("PI_PRIM_TO_AUX"));
+      if (_unordered_pair_orbits) app_log(level, "        - stage 1 (X G):   {0:8.3f} sec", pi("PI_LIFT_STAGE1"));
+      if (_unordered_pair_orbits) app_log(level, "        - node sync:       {0:8.3f} sec", pi("PI_LIFT_SYNC"));
       if (_pivot_permutation) app_log(level, "      - Projection tables: {0:8.3f} sec", pi("PI_PROJECT_SETUP"));
       if (_pivot_permutation) app_log(level, "      - Project G:         {0:8.3f} sec", pi("PI_PROJECT"));
       if (_pivot_permutation) app_log(level, "      - Permute pairs:     {0:8.3f} sec", pi("PI_UNPACK"));

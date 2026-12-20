@@ -551,6 +551,12 @@ namespace methods {
       if (sel) Sigma_aux_skPQ = ComplexType(0.0);   // the unselected block pairs are never written nor read; zeroed so that they hold defined values
       auto diag_blocks = sel ? sel->local_diagonal_blocks(P_origin, NP_loc, Q_origin, NQ_loc) : std::vector<std::array<long, 4>>{};
       auto row_groups = sel ? sel->row_groups(P_origin, NP_loc, Q_origin, NQ_loc) : std::vector<pair_orbit_selection_t::row_group_t>{};   // closed-block rows with their selected column runs
+      // Unordered pair orbits without the G_R_reps cache: stage 1 of the lift, X O, is formed once per node (see eval_Pi_rpa_perm)
+      std::optional<thc_solver_comm::node_lift_t> node_lift;
+      if (sel and not G_R_cache) {
+        node_lift.emplace(t_node_comm, P_origin, NP_loc, long(ns), long(nkpts_ibz), long(MF->nbnd()));
+        app_log(2, "    - node-shared lift buffers: {:.3f} GB per node", node_lift->bytes() / 1e9);
+      }
       nda::array<ComplexType,4> Sigma_skij_partial(ns, nkpts_ibz, nbnd, nbnd);
       utils::check(sSigma_tskij.shape()[1] == long(ns) and sSigma_tskij.shape()[2] == long(nkpts_ibz) and
                    sSigma_tskij.shape()[3] == nbnd and sSigma_tskij.shape()[4] == nbnd,
@@ -605,8 +611,8 @@ namespace methods {
             _Timer.start("SIGMA_PRIM_TO_AUX");
             auto G_skij = (minus_t)?G_tskij(G_tskij.shape(0)-it-t_origin-1,nda::ellipsis{}) : G_tskij(it+t_origin,nda::ellipsis{});
             if (sel) {
-              // Unordered pair orbits: lift the selected block pairs only
-              thc_solver_comm::primary_to_aux_row_groups(G_skij, *dGibz_skPQ, thc, MF->kp_to_ibz(), MF->kp_trev(), row_groups);
+              // Unordered pair orbits: stage 1 once per node, then the selected block pairs only
+              node_lift->lift(G_skij, *dGibz_skPQ, thc, MF->kp_to_ibz(), MF->kp_trev(), row_groups, _Timer, "SIGMA_LIFT_STAGE1", "SIGMA_LIFT_SYNC");
             } else {
               // Every block pair
               thc_solver_comm::primary_to_aux(0, 0, G_skij, *dGibz_skPQ, thc, MF->kp_to_ibz(), MF->kp_trev());

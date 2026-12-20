@@ -81,6 +81,8 @@ namespace methods {
         app_log(2, "    Evaluate Sigma (R, pair orbits): {0:.3f} sec", _Timer.elapsed("EVALUATE_SIGMA_R"));
         app_log(2, "      - Alloc:               {0:.3f} sec", _Timer.elapsed("SIGMA_ALLOC_R"));
         app_log(2, "      - Gij -> Guv:          {0:.3f} sec", _Timer.elapsed("SIGMA_PRIM_TO_AUX"));
+        if (_Timer.elapsed("SIGMA_LIFT_STAGE1") > 0.0)   // not run when Pi cached G_R_reps
+          app_log(2, "        - stage 1 + sync:    {0:.3f} sec", _Timer.elapsed("SIGMA_LIFT_STAGE1") + _Timer.elapsed("SIGMA_LIFT_SYNC"));
         app_log(2, "      - Projection tables:   {0:.3f} sec", _Timer.elapsed("SIGMA_PROJECT_SETUP"));
         app_log(2, "      - G projection:        {0:.3f} sec", _Timer.elapsed("SIGMA_PROJECT_G"));
         app_log(2, "      - W projection:        {0:.3f} sec", _Timer.elapsed("SIGMA_PROJECT_W"));

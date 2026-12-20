@@ -21,6 +21,7 @@
 
 #undef NDEBUG
 
+#include <tuple>
 #include "catch2/catch.hpp"
 
 #include "mpi3/environment.hpp"
@@ -321,6 +322,87 @@ namespace bdft_tests {
     mpi->comm.barrier();
   }
 
+  // thc_solver_comm::lift_left_factor_node (stage 1 X O of the lift, once per node into a node-shared buffer) + primary_to_aux_row_groups reading it
+  // vs primary_to_aux_row_groups forming stage 1 per row group, on an irregular selection, random G(k_ibz, i, j), on a (np_P, np_Q) rank grid whose
+  // tiles are cut at closed-block starts (np_P = np_Q = 1 on one rank, 2 x 2 on four ranks, ...): ranks of one node share the buffer, each reads
+  // the rows of its own P chunk. Relative L2 difference over the selected entries of every rank (round-off: the gemm shapes differ).
+  // Negative control: the same lift with the rows of the first half of the node buffer zeroed after the node sync differs by O(1).
+  // Skipped when the grid has more tiles than closed blocks.
+  TEST_CASE("lift_left_factor_node_qe", "[methods][thc][gw][qe][pivot_permutation]") {
+    auto& mpi = utils::make_unit_test_mpi_context();
+    auto mf = std::make_shared<mf::MF>(mf::default_MF(mpi, "qe_lih222_sym"));
+    std::string pivot_file = "pivots_closed_node_lih222.h5", pivot_seed = "pivots_seed_node_lih222.h5";
+    write_closed_pivots(mpi, mf, 8, pivot_file, pivot_seed);
+    auto pt_thc = methods::make_thc_reader_ptree(0, "", "incore", "", "bdft", 1e-3, 0.4*mf->ecutrho());
+    pt_thc.put("pivot_file", pivot_file);
+    thc_reader_t thc(mf, pt_thc);
+
+    long NP = thc.Np(), ns = mf->nspin(), nkibz = mf->nkpts_ibz(), nbnd = mf->nbnd();
+    auto const& ps = thc.pivot_symmetry();
+    int np = mpi->comm.size();
+    int np_P = 1;
+    for (int i = 1; i * i <= np; ++i) if (np % i == 0) np_P = i;   // the divisor of np closest to sqrt(np) from below
+    int np_Q = np / np_P;
+    long nblk = ps.block_start.size();
+    if (nblk < std::max(np_P, np_Q)) {
+      app_log(2, "lift_left_factor_node_qe skipped: {} closed blocks, grid ({}, {})", nblk, np_P, np_Q);
+    } else {
+      // Tile cuts at closed-block starts
+      auto cut = [&](int n, int i) { return (i == n) ? NP : long(ps.block_start[(i * nblk) / n]); };
+      int ip = mpi->comm.rank() / np_Q, iq = mpi->comm.rank() % np_Q;   // Q fastest, as the Pi grid
+      long P0 = cut(np_P, ip), NPl = cut(np_P, ip + 1) - P0, Q0 = cut(np_Q, iq), NQl = cut(np_Q, iq + 1) - Q0;
+      auto sel = make_pair_orbit_selection(ps, {0, NP}, {0, NP});
+      long nb_sel = sel.n_blocks();
+      sel.selected = nda::array<bool, 2>(nb_sel, nb_sel);
+      for (long o = 0; o < nb_sel; ++o) for (long o2 = 0; o2 < nb_sel; ++o2) sel.selected(o, o2) = (o == o2) or ((o < o2) == ((o + o2) % 2 == 0));
+      auto groups = sel.row_groups(P0, NPl, Q0, NQl);
+
+      nda::array<ComplexType, 4> G(ns, nkibz, nbnd, nbnd);
+      for (long is = 0; is < ns; ++is) for (long ik = 0; ik < nkibz; ++ik) for (long a = 0; a < nbnd; ++a) for (long b = 0; b < nbnd; ++b)
+        G(is, ik, a, b) = ComplexType(std::sin(1.3 * a + 0.7 * b + ik + 2 * is), std::cos(0.9 * a - 1.1 * b + ik));
+      auto make_d = [&]() {
+        return memory::darray_t<nda::array<ComplexType, 4>, mpi3::communicator>(
+            std::addressof(mpi->comm), {1, 1, np_P, np_Q}, {ns, nkibz, NP, NP}, {ns, nkibz, NPl, NQl}, {0, 0, P0, Q0}, {1, 1, 1, 1});
+      };
+      auto d_ref = make_d(), d_node = make_d(), d_bad = make_d();
+      namespace sc = methods::solvers;
+      sc::thc_solver_comm::primary_to_aux_row_groups(G, d_ref, thc, mf->kp_to_ibz(), mf->kp_trev(), groups);
+
+      auto node_comm = mpi->comm.split_shared();
+      auto rows = sc::thc_solver_comm::make_node_rows(node_comm, P0, NPl);
+      math::shm::shared_array<nda::array<ComplexType, 4>> sA(std::addressof(node_comm), {ns, nkibz, rows.nrows, nbnd}, false);
+      sc::thc_solver_comm::lift_left_factor_node(G, thc, mf->kp_to_ibz(), mf->kp_trev(), rows, sA);
+      sA.node_sync();
+      sc::thc_solver_comm::primary_to_aux_row_groups(G, d_node, thc, mf->kp_to_ibz(), mf->kp_trev(), groups, sA.local(), rows.row_of(P0));
+      // negative control: the first half of the node rows lost
+      sA.node_sync();
+      if (node_comm.root()) {
+        auto A_loc = sA.local();
+        A_loc(nda::range::all, nda::range::all, nda::range(0, std::max(1L, rows.nrows / 2)), nda::range::all) = ComplexType(0.0);
+      }
+      sA.node_sync();
+      sc::thc_solver_comm::primary_to_aux_row_groups(G, d_bad, thc, mf->kp_to_ibz(), mf->kp_trev(), groups, sA.local(), rows.row_of(P0));
+
+      double sums[3] = {0.0, 0.0, 0.0};   // ||ref||^2, ||node - ref||^2, ||bad - ref||^2 over the selected entries of this rank
+      for (long is = 0; is < ns; ++is) for (long ik = 0; ik < nkibz; ++ik) for (long P = 0; P < NPl; ++P) for (long Q = 0; Q < NQl; ++Q)
+        if (sel(P0 + P, Q0 + Q)) {
+          auto ref = d_ref.local()(is, ik, P, Q);
+          sums[0] += std::norm(ref);
+          sums[1] += std::norm(d_node.local()(is, ik, P, Q) - ref);
+          sums[2] += std::norm(d_bad.local()(is, ik, P, Q) - ref);
+        }
+      mpi->comm.all_reduce_in_place_n(sums, 3, std::plus<>{});
+      double rel = std::sqrt(sums[1] / sums[0]), rel_bad = std::sqrt(sums[2] / sums[0]);
+      app_log(2, "node-shared stage 1 vs per-group stage 1 on {} x {} ranks: {:.3e}; first half of the node rows lost (negative control): {:.3e}", np_P, np_Q, rel, rel_bad);
+      REQUIRE(sums[0] > 0.0);
+      REQUIRE(rel < 1e-13);
+      REQUIRE(rel_bad > 1e-2);
+    }
+    mpi->comm.barrier();
+    if (mpi->comm.root()) { remove(pivot_file.c_str()); remove(pivot_seed.c_str()); }
+    mpi->comm.barrier();
+  }
+
   // head of the inverse dielectric function. The flag computes one of the blocks (o, o') and (o', o) of Pi, W and Sigma_aux and
   // takes the other as the conjugate transpose, so the results differ by the anti-Hermitian parts of Pi, W and Sigma_aux
   // (round-off of the THC fit and the block solve): the difference must be nonzero (the new path is taken; Catch cannot read the
@@ -335,7 +417,7 @@ namespace bdft_tests {
     std::string pivot_file = "pivots_closed_gw_lih222.h5", pivot_seed = "pivots_seed_gw_lih222.h5";
     auto cleanup = [&]() {
       mpi->comm.barrier();
-      if (mpi->comm.root()) { remove(pivot_file.c_str()); remove(pivot_seed.c_str()); remove("coqui_uo_off.mbpt.h5"); remove("coqui_uo_on.mbpt.h5"); remove("coqui_uo_real.mbpt.h5"); }
+      if (mpi->comm.root()) { remove(pivot_file.c_str()); remove(pivot_seed.c_str()); remove("coqui_uo_off.mbpt.h5"); remove("coqui_uo_on.mbpt.h5"); remove("coqui_uo_real.mbpt.h5"); remove("coqui_uo_nocache.mbpt.h5"); remove("coqui_uo_real_nocache.mbpt.h5"); }
       mpi->comm.barrier();
     };
     write_closed_pivots(mpi, mf, 8, pivot_file, pivot_seed);
@@ -354,10 +436,10 @@ namespace bdft_tests {
     }
 
     struct result_t { nda::array<ComplexType, 5> Sigma; nda::array<ComplexType, 4> F, Dm; nda::array<ComplexType, 1> head; double e_hf, e_corr; };
-    auto run = [&](bool unordered, std::string const& prefix, bool real = false) {
+    auto run = [&](bool unordered, std::string const& prefix, bool real = false, bool cache_G_R_reps = true) {
       solvers::hf_t hf("ignore_g0", true);
       solvers::gw_t gw(&ft, "ignore_g0", prefix, true, true, unordered, real);
-      solvers::scr_coulomb_t scr_eri(&ft, "rpa", "ignore_g0", true, true, 0, true, unordered, real);
+      solvers::scr_coulomb_t scr_eri(&ft, "rpa", "ignore_g0", true, cache_G_R_reps, 0, true, unordered, real);
       simple_dyson dyson(mf.get(), &ft);
       MBState mb_state(mpi, ft, prefix);
       auto eri = mb_eri_t(thc, thc);
@@ -422,6 +504,20 @@ namespace bdft_tests {
     REQUIRE(r_Dm < 1e-8);
     REQUIRE(r_head < 1e-7);
     REQUIRE(r_e < 1e-7);
+    // cache_G_R_reps = false: Sigma lifts G(tau) itself (the node-shared stage 1 of node_lift_t inside eval_Sigma_all_perm) instead of reading
+    // G_R_reps from Pi; same G and W, so Sigma, F, Dm, the head and the energies agree with the cached run to round-off (complex and real R space).
+    auto nc = run(true, "coqui_uo_nocache", false, false);
+    auto nc_real = run(true, "coqui_uo_real_nocache", true, false);
+    for (auto const& [name, a, b] : {std::tuple{"complex", &nc, &on}, std::tuple{"real", &nc_real, &real}}) {
+      double c_sigma = rel(a->Sigma, b->Sigma), c_F = rel(a->F, b->F), c_Dm = rel(a->Dm, b->Dm), c_head = rel(a->head, b->head);
+      double c_e = std::max(std::abs(a->e_hf - b->e_hf), std::abs(a->e_corr - b->e_corr));
+      app_log(2, "no G_R_reps cache vs cache ({} R space): Sigma {:.3e}, F {:.3e}, Dm {:.3e}, eps_inv_head {:.3e}, |dE| {:.3e}", name, c_sigma, c_F, c_Dm, c_head, c_e);
+      REQUIRE(c_sigma < 1e-10);
+      REQUIRE(c_F < 1e-10);
+      REQUIRE(c_Dm < 1e-10);
+      REQUIRE(c_head < 1e-10);
+      REQUIRE(c_e < 1e-10);
+    }
     cleanup();
   }
 
