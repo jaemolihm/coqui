@@ -297,11 +297,15 @@ namespace methods {
       auto dG_skPQ = make_distributed_array<local_Array_4D_t>(
           t_intra_comm, {1, qpools, np_P, np_Q}, {ns, nkpts_no_trev, NP, NQ},
           {1, bsize[1], bsize[2], bsize[3]});
-      // Ranks of t_intra_comm on one node: their partial Sigma_ij are summed onto the node root, which adds
-      // them into the node-shared sSigma_tskij. The final all_reduce of sSigma_tskij sums over nodes.
+      // Ranks of t_intra_comm on one node: the sum of their partial Sigma_ij is added into the node-shared sSigma_tskij by
+      // reduce_scatter_add (each rank adds one stripe); the final all_reduce_parallel of sSigma_tskij sums over nodes.
       auto t_node_comm = t_intra_comm.split_shared();
       // rank-local partial Sigma_ij(s,k) from the (P,Q) block of this rank, summed over isym
       nda::array<ComplexType,4> Sigma_skij_partial(ns, nkpts_ibz, nbnd, nbnd);
+      utils::check(sSigma_tskij.shape()[1] == long(ns) and sSigma_tskij.shape()[2] == long(nkpts_ibz) and
+                   sSigma_tskij.shape()[3] == nbnd and sSigma_tskij.shape()[4] == nbnd,
+                   "gw_t: sSigma_tskij shape does not match the partial Sigma_ij (ns, nkpts_ibz, nbnd, nbnd) = ({}, {}, {}, {})",
+                   ns, nkpts_ibz, nbnd, nbnd);   // reduce_scatter_add adds a slab of this layout at it_global
       nda::array<ComplexType,2> Ask_aQ(nbnd, NQ_loc);  // X(P_rng)^H Sigma_PQ of one (s,k)
       nda::array<ComplexType,2> Sigma_X_Pb(NP_loc, nbnd);  // Sigma_PQ X(Q_rng) of one (s,k)
       nda::array<ComplexType,2> Oab_buffer(nbnd, nbnd);
@@ -371,19 +375,16 @@ namespace methods {
           _Timer.stop("SIGMA_A2P_K");
         } // isym
 
-        // Sum the partial Sigma_ij of this node's ranks of the t pool onto the node root, which adds it
-        // to the node-shared sSigma_tskij. t_node_comm is inside the t pool, so ranks of different pools
-        // (possibly with different nt_loc) never meet in a collective.
+        // Sum the partial Sigma_ij of this node's ranks of the t pool and add it to the node-shared sSigma_tskij, each
+        // rank adding its stripe of the sum (reduce_scatter_add). t_node_comm is inside the t pool, so ranks of
+        // different pools (possibly with different nt_loc) never meet in a collective.
         _Timer.start("SIGMA_TREDUCE_K");
-        for (size_t shift=0; shift<Sigma_skij_partial.size(); shift+=size_t(1e9)) {
-          size_t count = std::min(size_t(1e9), Sigma_skij_partial.size()-shift);
-          t_node_comm.reduce_in_place_n(Sigma_skij_partial.data()+shift, count, std::plus<>{}, 0);
-        }
-        if (t_node_comm.root())
-          sSigma_tskij.local()(it_global,all,all,all,all) += Sigma_skij_partial;
+        math::shm::reduce_scatter_add(sSigma_tskij, t_node_comm, Sigma_skij_partial.data(),
+                                      long(it_global) * long(Sigma_skij_partial.size()), long(Sigma_skij_partial.size()),
+                                      ComplexType(1.0));
         _Timer.stop("SIGMA_TREDUCE_K");
       } // it
-      sSigma_tskij.win().fence();
+      sSigma_tskij.node_sync();
       _Timer.stop("EVALUATE_SIGMA_K");
     }
 
@@ -408,7 +409,7 @@ namespace methods {
      * (real G_R_reps cache from Pi), and Sigma(k) is read from fft_kR_t::real_to_half through real_to_half_read_rows.
      * With _unordered_pair_orbits (W from scr_coulomb_t(unordered_pair_orbits), Hermitian in (P, Q)) the pair orbits are those of the
      * selected block pairs of pair_orbit_selection_t, Sigma_aux holds the selected block pairs with the weight 1/2 on the diagonal
-     * blocks, and step 6 gives Sigma_ab = C + C^H with C = X^H Sigma_aux X (Sigma_aux = S + S^H, S the selected half).
+     * blocks, step 6 gives C = X^H Sigma_aux X of the selected half and step 8 forms Sigma_ab = C + C^H (Sigma_aux = S + S^H, S the selected half).
      */
     template<nda::MemoryArray Array_5D_t, nda::MemoryArray Array_4D_t, typename communicator_t>
     void gw_t::eval_Sigma_all_perm(const nda::MemoryArrayOfRank<5> auto &G_tskij,
@@ -551,6 +552,10 @@ namespace methods {
       auto diag_blocks = sel ? sel->local_diagonal_blocks(P_origin, NP_loc, Q_origin, NQ_loc) : std::vector<std::array<long, 4>>{};
       auto row_groups = sel ? sel->row_groups(P_origin, NP_loc, Q_origin, NQ_loc) : std::vector<pair_orbit_selection_t::row_group_t>{};   // closed-block rows with their selected column runs
       nda::array<ComplexType,4> Sigma_skij_partial(ns, nkpts_ibz, nbnd, nbnd);
+      utils::check(sSigma_tskij.shape()[1] == long(ns) and sSigma_tskij.shape()[2] == long(nkpts_ibz) and
+                   sSigma_tskij.shape()[3] == nbnd and sSigma_tskij.shape()[4] == nbnd,
+                   "gw_t: sSigma_tskij shape does not match the partial Sigma_ij (ns, nkpts_ibz, nbnd, nbnd) = ({}, {}, {}, {})",
+                   ns, nkpts_ibz, nbnd, nbnd);   // reduce_scatter_add adds a slab of this layout at it_global
       nda::array<ComplexType,2> Ask_aQ(nbnd, NQ_loc);
       nda::array<ComplexType,2> Sigma_X_Pb(NP_loc, nbnd);
       nda::array<ComplexType,2> Oab_buffer(nbnd, nbnd);
@@ -669,7 +674,7 @@ namespace methods {
               _Timer.start("SIGMA_UNPACK_ORBITS");
               unpack_pair_orbits(G_R, Sigma_aux_skPQ(is, nda::ellipsis{}), orbits);
             }
-            // Unordered pair orbits: the diagonal blocks are whole and get the weight 1/2 of the sum C + C^H of step 6
+            // Unordered pair orbits: the diagonal blocks are whole and get the weight 1/2 of the sum C + C^H of step 8
             for (auto [p0, nP, q0, nQ] : diag_blocks)
               for (long ik = 0; ik < nkpts_ibz; ++ik)
                 for (long a = 0; a < nP; ++a)
@@ -712,30 +717,37 @@ namespace methods {
           }
           _Timer.stop("SIGMA_A2P_K");
 
-          // 7. Sum the partial Sigma_ij of this node's ranks of the t pool onto the node root, which adds it to
-          //    the node-shared sSigma_tskij
+          // 7. Sum the partial Sigma_ij of this node's ranks of the t pool and add it to the node-shared sSigma_tskij, each
+          //    rank adding its stripe of the sum (reduce_scatter_add). Unordered pair orbits: the sum is C of the selected half;
+          //    C + C^H is formed once after the tau loop
           _Timer.start("SIGMA_TREDUCE_K");
-          for (size_t shift=0; shift<Sigma_skij_partial.size(); shift+=size_t(1e9)) {
-            size_t count = std::min(size_t(1e9), Sigma_skij_partial.size()-shift);
-            t_node_comm.reduce_in_place_n(Sigma_skij_partial.data()+shift, count, std::plus<>{}, 0);
-          }
-          if (t_node_comm.root()) {
-            if (sel) {
-              // Unordered pair orbits: Sigma_ij = C + C^H with C = X^H Sigma_aux X of the selected half (diagonal blocks weighted 1/2)
-              auto S = sSigma_tskij.local()(it_global,all,all,all,all);
-              for (long is = 0; is < ns; ++is)
-                for (long ik = 0; ik < nkpts_ibz; ++ik)
-                  for (long a = 0; a < nbnd; ++a)
-                    for (long c = 0; c < nbnd; ++c)
-                      S(is, ik, a, c) += Sigma_skij_partial(is, ik, a, c) + std::conj(Sigma_skij_partial(is, ik, c, a));
-            } else {
-              sSigma_tskij.local()(it_global,all,all,all,all) += Sigma_skij_partial;
-            }
-          }
+          math::shm::reduce_scatter_add(sSigma_tskij, t_node_comm, Sigma_skij_partial.data(),
+                                        long(it_global) * long(Sigma_skij_partial.size()), long(Sigma_skij_partial.size()),
+                                        ComplexType(1.0));
           _Timer.stop("SIGMA_TREDUCE_K");
         } // minus_t
       } // it
-      sSigma_tskij.win().fence();
+      if (sel) {
+        // 8. Unordered pair orbits: Sigma_ij = C + C^H of every (t, s, k) matrix of the node window (diagonal blocks weighted 1/2),
+        //    split over the node ranks, one matrix at a time: S(a,c) <- S(a,c) + conj(S(c,a)), S(c,a) <- conj(S(a,c)).
+        //    The sum over nodes follows in all_reduce_parallel, and C + C^H is linear in C.
+        sSigma_tskij.node_sync();   // all stripes of C are written; the wait is not part of the timer
+        _Timer.start("SIGMA_SYM_FINAL");
+        auto S_all = sSigma_tskij.local();
+        long nmat = S_all.shape(0) * S_all.shape(1) * S_all.shape(2);
+        auto [m0, m1] = itertools::chunk_range(0, nmat, sSigma_tskij.node_comm()->size(), sSigma_tskij.node_comm()->rank());
+        for (long m = m0; m < m1; ++m) {
+          auto S = S_all(m / (S_all.shape(1) * S_all.shape(2)), (m / S_all.shape(2)) % S_all.shape(1), m % S_all.shape(2), all, all);
+          for (long a = 0; a < nbnd; ++a)
+            for (long c = a; c < nbnd; ++c) {
+              ComplexType v = S(a, c) + std::conj(S(c, a));
+              S(a, c) = v;
+              S(c, a) = std::conj(v);
+            }
+        }
+        _Timer.stop("SIGMA_SYM_FINAL");
+      }
+      sSigma_tskij.node_sync();
       if (G_R_cache) G_R_reps->reset();
       _Timer.stop("EVALUATE_SIGMA_R");
     }

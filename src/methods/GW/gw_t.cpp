@@ -91,6 +91,7 @@ namespace methods {
         app_log(2, "      - Unpack pair orbits:  {0:.3f} sec", _Timer.elapsed("SIGMA_UNPACK_ORBITS"));
         app_log(2, "      - Sigma_uv -> Sigma_ij {0:.3f} sec", _Timer.elapsed("SIGMA_A2P_K"));
         app_log(2, "      - node reduce (t-pool):{0:.3f} sec", _Timer.elapsed("SIGMA_TREDUCE_K"));
+        app_log(2, "      - Sigma + Sigma^H:     {0:.3f} sec", _Timer.elapsed("SIGMA_SYM_FINAL"));
         app_log(2, "      - final all_reduce:    {0:.3f} sec", _Timer.elapsed("SIGMA_FINAL_REDUCE"));
       } else if (_Timer.elapsed("EVALUATE_SIGMA_R") > 0.0) {
         app_log(2, "    Evaluate Sigma (R):      {0:.3f} sec", _Timer.elapsed("EVALUATE_SIGMA_R"));
