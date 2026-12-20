@@ -263,12 +263,10 @@ auto distributed_tau_to_w(mpi3::communicator& comm,
 }
 
 /**
- * A_ij <- (A_ij + A_ij^dagger)/2 over the last two axes of A_ij, for the leading-axes-flattened matrices
- * I in [I_begin, I_end) (default: all). Called directly on a rank-owned array, and by hermitize_in_tau_node_parallel
- * on the slice of one node rank.
+ * A_ij <- (A_ij + A_ij^dagger)/2 over the last two axes of A_ij.
  */
 template<nda::MemoryArray Array_t>
-void hermitize_in_tau(Array_t &&A_ij, std::string name="", long I_begin = 0, long I_end = -1) {
+void hermitize_in_tau(Array_t &&A_ij, std::string name="") {
   constexpr int rank = ::nda::get_rank<Array_t>;
   using value_type = typename std::decay_t<Array_t>::value_type;
   if (name != "")
@@ -278,10 +276,9 @@ void hermitize_in_tau(Array_t &&A_ij, std::string name="", long I_begin = 0, lon
                name, A_ij.shape(rank-2), A_ij.shape(rank-1));
   long nbnd = A_ij.shape(rank-1);
   long dim0 = std::accumulate(A_ij.shape().begin(), A_ij.shape().end()-2, 1, std::multiplies<>{});
-  if (I_end < 0) I_end = dim0;
   auto A_Iij = nda::reshape(A_ij, std::array<long,3>{dim0,nbnd,nbnd});
   nda::array<value_type, 2> buffer(nbnd, nbnd);
-  for (long I=I_begin; I<I_end; ++I) {
+  for (long I=0; I<dim0; ++I) {
     buffer = ( A_Iij(I,nda::ellipsis{}) + nda::conj(nda::transpose(A_Iij(I,nda::ellipsis{}))) ) * 0.5;
     A_Iij(I,nda::ellipsis{}) = buffer;
   }
@@ -297,9 +294,13 @@ void hermitize_in_tau_node_parallel(mpi3::shared_communicator &node_comm, sArray
   auto shape = sA.shape();
   long dim0 = 1;
   for (size_t i = 0; i + 2 < shape.size(); ++i) dim0 *= shape[i];
+  long nbnd = shape[shape.size()-1];
+  // 1. This rank's slice [I_begin, I_end) of the leading-axes-flattened matrices
   auto [I_begin, I_end] = itertools::chunk_range(0, dim0, long(node_comm.size()), long(node_comm.rank()));
+  auto A_Iij = nda::reshape(sA.local(), std::array<long,3>{dim0, nbnd, nbnd});
   sA.win().fence();
-  hermitize_in_tau(sA.local(), name, I_begin, I_end);
+  // 2. A <- (A + A^dagger)/2 on the slice
+  hermitize_in_tau(A_Iij(nda::range(I_begin, I_end), nda::ellipsis{}), name);
   sA.win().fence();
 }
 
@@ -518,11 +519,11 @@ double update_mu(double old_mu, dyson_type& dyson, const mf::MF &mf,
  * Compute the total number of electrons as a function of mu and spectra
  * @param mu - [INPUT] chemical potential
  * @param spectra - [INPUT] eigenvalues of F + Sigma(iwn)
- * @param comm - [INPUT] if given, the Matsubara sum is striped over its ranks (collective: every rank calls with the same mu)
- * @return - Nelec
+ * @param comm - [INPUT] the Matsubara sum is striped over its ranks (collective: every rank calls with the same mu)
+ * @return - Nelec, the value of rank 0 of comm on every rank
  */
 double compute_Nelec(double mu, const nda::array<ComplexType, 4> &spectra,
-                     const mf::MF &mf, const imag_axes_ft::IAFT &FT, mpi3::communicator *comm = nullptr);
+                     const mf::MF &mf, const imag_axes_ft::IAFT &FT, mpi3::communicator &comm);
 
 /**
  * Mixing (damping or DIIS) of the effective quasiparticle Hamiltonian Heff of one qp-SCF

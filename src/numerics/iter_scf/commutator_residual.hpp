@@ -53,14 +53,13 @@ namespace iter_scf {
  *
  * C_t_out is a node-shared window (pre-zeroed by its shared_array ctor): the (s,k)
  * partition is disjoint, so every rank writes distinct blocks and no reduce over
- * the node is needed — the caller only fences the window and (for multi-node) sums
- * the per-node windows across the internode communicator. Each (t,s,k) block is
- * produced by exactly one rank.
+ * the node is needed — the caller only fences the window. Each (t,s,k) block is
+ * produced by exactly one rank of the node.
  *
  * @param comm    - [INPUT] communicator the (s,k) work is striped over
  * @param C_t_out - [OUTPUT] commutator in tau space; this rank fills its owned (s,k)
- *                  blocks (a node-shared window; the fence/internode sum is the
- *                  caller's responsibility)
+ *                  blocks (a node-shared window; the fence is the caller's
+ *                  responsibility)
  * @param FT      - [INPUT] imaginary-axis FT axes
  * @param G_t     - [INPUT] Green's function in tau space (rank 5)
  * @param Fock    - [INPUT] Fock matrix (rank 4)
