@@ -241,7 +241,7 @@ struct lr_field_stars {
   /// l (iω, spin, ...) are shared. src is (L, nk_this, nb, nb) and dst is (L, nk_to, nb, nb), both node-shared; the
   /// leading extents are flattened. Called by lr_efield after the A1 and Σ'' solves on the T_d stars, to hand B(iω)
   /// and Σ''(iω) to the v_z and A2 phases that run on the stars of the z-subgroup.
-  void expand_to(auto& mpi, field_stars const& to, auto& src, auto& dst, bool vector = false,
+  void expand_to(auto& mpi, field_stars const& to, auto const& src, auto& dst, bool vector = false,
                  bool tr_odd = false) const {
     const long nb = sewing.shape()[1], nk_src = k.representatives.size(), nk_dst = to.representatives.size();
     // 1. Flatten the leading axes: (L * nk, nb, nb)
@@ -251,7 +251,6 @@ struct lr_field_stars {
                  "lr_field_stars::expand_to: source ({} slots) and destination ({} slots) differ in their leading extents",
                  a.extent(0), b.extent(0));
     nda::array<ComplexType, 2> tmp(nb, nb);
-    dst.node_sync();
     // 2. Each destination slot: copy at a representative of this set, else rotate its representative's matrix
     for (long j = mpi.node_comm.rank(); j < b.extent(0); j += mpi.node_comm.size()) {
       const long l = j / nk_dst, i = to.representatives[j % nk_dst];

@@ -513,24 +513,18 @@ inline validated_parent_field_t validate_parent_thc_for_field_W(
   return validated_parent_field_t{std::move(k_to_full), std::move(q_to_full), std::move(parent_stars)};
 }
 
-/// A second star set that assemble_field_W_from_parent_B3 fills W operands for, beside the field stars: the stars of the
-/// parent group, which is a supergroup of the field group. Its W^R columns are a subset of the field stars' columns.
-struct field_W_scalar_target {
-  lr_field_stars& stars;  ///< the supergroup stars; their packed_W tile is set by the assembly
-  lr_W_operands& ops;     ///< receives dW_tRPQ, dW_full_wqPQ and the heads; dWc0_qPQ is left to the caller
-};
-
 /// Core parent-IBZ B3/B2 equilibrium W assembly, factored so both unfolded+parent_h_int
 /// and unfold-free Γ parent paths share one bounded-memory, multi-node implementation.
-/// With `scalar`, the operands of that second star set are filled from the same B3 solve (one Dyson solve, two
-/// targets); `scalar->stars` must belong to a supergroup of the field group.
+/// With `parent_ops`, the operands of the parent stars are filled too, from the same B3 solve (one Dyson solve, two
+/// targets); dW_tRPQ and dW_full_wqPQ are set, hsex_head_factor copied, dWc0_qPQ is left to the caller. The parent
+/// stars are a supergroup of the field group, and their packed_W tile is set here.
 template<typename GetChi, typename GetZ>
 inline void assemble_field_W_from_parent_B3(
     auto& mpi, thc_reader_t& parent_thc, imag_axes_ft::IAFT const& ft,
-    auto const& G_ibz_tau, lr_field_stars const& parent_stars,
+    auto const& G_ibz_tau, lr_field_stars& parent_stars,
     lr_field_stars& field_stars, mf::MF& full_mf, thc_reader_t& thc_for_fft,
     lr_W_inputs& input, GetChi&& get_chi_q, GetZ&& get_Z_q, auto compare,
-    field_W_scalar_target* scalar = nullptr) {
+    lr_W_operands* parent_ops = nullptr) {
   using math::nda::make_distributed_array;
   using Matrix = nda::array<ComplexType, 2>;
   auto& comm = mpi.comm;
@@ -726,12 +720,12 @@ inline void assemble_field_W_from_parent_B3(
   ops.dW_tRPQ.emplace(lr_precompute_W_tRPQ(packed, thc_for_fft));
   packed = lr_W_operands::dArr_4D_t{}; // free packed immediately
 
-  // Step 2b: W^R of the scalar stars on the same tile: a column subset of the field stars' W^R (the q -> R transform
-  // acts on each column separately), a rank-local copy
-  if (scalar) {
-    auto [packed_scalar, cols_scalar] = field_W_storage(mpi, scalar->stars, full_mf, nh, n);
-    select_pair_columns(ops.dW_tRPQ->local(), cols, cols_scalar, packed_scalar.local());
-    scalar->ops.dW_tRPQ.emplace(std::move(packed_scalar));
+  // Step 2b: W^R of the parent stars' operands on the same tile: a column subset of the field stars' W^R (the q -> R
+  // transform acts on each column separately), a rank-local copy
+  if (parent_ops) {
+    auto [packed_parent, cols_parent] = field_W_storage(mpi, parent_stars, full_mf, nh, n);
+    select_pair_columns(ops.dW_tRPQ->local(), cols, cols_parent, packed_parent.local());
+    parent_ops->dW_tRPQ.emplace(std::move(packed_parent));
   }
 
   // Step 3: Physical head contractions eps(iw, q_full) directly from solved_omega (zero matrix MPI)
@@ -760,12 +754,8 @@ inline void assemble_field_W_from_parent_B3(
     auto tau = nda::reshape(ops.eps_inv_head, std::array<long, 2>{nh, 1});
     ft.w_to_tau_PHsym(freq, tau);
     ops.hsex_head_factor = 1.0 + ops.eps_inv_head_w(0).real();
-    // The heads are Γ quantities, the same for every star set
-    if (scalar) {
-      scalar->ops.eps_inv_head_w = ops.eps_inv_head_w;
-      scalar->ops.eps_inv_head = ops.eps_inv_head;
-      scalar->ops.hsex_head_factor = ops.hsex_head_factor;
-    }
+    // lr_setup reads only hsex_head_factor from the operands; the heads reach the solves through the kernel params
+    if (parent_ops) parent_ops->hsex_head_factor = ops.hsex_head_factor;
   }
 
   // Step 4: Rank-local field-subgroup symmetry check on Wc(iw) (zero MPI, zero Z calls)
@@ -846,7 +836,7 @@ inline void assemble_field_W_from_parent_B3(
   }
 
   // Step 5b: Scatter the representative dW_full_wqPQ of a star set in bounded frequency waves, for the field stars
-  // and, if given, the scalar stars (whose representatives are the parent IBZ q, so every image is the identity)
+  // and, if given, the parent stars' operands (whose representatives are the parent IBZ q, so every image is the identity)
   auto scatter_full_W = [&](lr_field_stars const& stars_t, lr_W_operands& ops_t) {
     const long nr_t = stars_t.q.representatives.size();
     auto [grid, bs] = utils::lr_W_tau_local_dist(ranks, nh, nr_t, n);
@@ -904,7 +894,7 @@ inline void assemble_field_W_from_parent_B3(
     }
   };
   scatter_full_W(field_stars, ops);
-  if (scalar) scatter_full_W(scalar->stars, scalar->ops);
+  if (parent_ops) scatter_full_W(parent_stars, *parent_ops);
 
   // Free solved_omega immediately before adding bare Z(q_rep)
   solved_omega.clear();
@@ -927,7 +917,7 @@ inline void assemble_field_W_from_parent_B3(
     }
   };
   add_bare_Z(field_stars, ops);
-  if (scalar) add_bare_Z(scalar->stars, scalar->ops);
+  if (parent_ops) add_bare_Z(parent_stars, *parent_ops);
 
   app_log(2, "field_ibz: parent B3 equilibrium W complete in {:.3f} s, {} parent -> {} field reps, HSEX ε⁻¹(iν=0) = {:.9f}",
           MPI_Wtime() - start, nq_p, nr, ops.hsex_head_factor);
