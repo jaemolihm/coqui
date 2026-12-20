@@ -352,6 +352,8 @@ struct pair_orbit_selection_t {
     if (NP == 0 or NQ == 0) return groups;   // empty tile: nothing to lift or project
     utils::check(block_start[block_of[P0]] == P0 and block_start[block_of[P0 + NP - 1] + 1] == P0 + NP,
                  "pair_orbit_selection_t::row_groups: the tile rows [{}, {}) are not cut at closed block starts", P0, P0 + NP);
+    utils::check(block_start[block_of[Q0]] == Q0 and block_start[block_of[Q0 + NQ - 1] + 1] == Q0 + NQ,
+                 "pair_orbit_selection_t::row_groups: the tile columns [{}, {}) are not cut at closed block starts", Q0, Q0 + NQ);
     for (long o = block_of[P0]; o <= block_of[P0 + NP - 1]; ++o)
       groups.push_back({block_start[o] - P0, block_start[o + 1] - block_start[o], selected_column_runs(block_start[o], Q0, NQ)});
     return groups;

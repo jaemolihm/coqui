@@ -319,6 +319,9 @@ namespace methods {
        * not written (undefined). Called by the unordered-pair-orbit Pi and Sigma, whose consumers read the selected block pairs only.
        * For each row group (the rows of one closed pivot block) A = X(P rows) O is formed once and A conj(X(Q run)^T) once per run
        * of selected columns, which costs NP nb^2 + nb (selected area) instead of NP nb^2 + nb NP NQ.
+       * _primary_to_aux_impl is not reused: it writes whole row batches times all NQ columns, and per-group column runs would need a
+       * run list threaded through its batching. This function repeats its time-reversal transpose of O and its X O X^dagger structure.
+       * row_groups_t is a template parameter to avoid including pivot_symmetry.hpp here (it is pair_orbit_selection_t::row_group_t).
        * @param row_groups - [INPUT] groups with .row0, .nrow (local rows) and .runs (local column ranges [c0, c1)),
        *                     pair_orbit_selection_t::row_groups
        */

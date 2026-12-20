@@ -266,12 +266,8 @@ namespace bdft_tests {
 
     long NP = thc.Np(), ns = mf->nspin(), nkibz = mf->nkpts_ibz(), nbnd = mf->nbnd();
     auto const& ps = thc.pivot_symmetry();
-    pair_orbit_selection_t sel;
-    sel.block_start = ps.block_start;
-    sel.block_start.push_back(NP);
-    long nblk = sel.block_start.size() - 1;
-    sel.block_of.assign(NP, 0);
-    for (long o = 0; o < nblk; ++o) for (long p = sel.block_start[o]; p < sel.block_start[o + 1]; ++p) sel.block_of[p] = o;
+    auto sel = make_pair_orbit_selection(ps, {0, NP}, {0, NP});   // one tile; the selection is then overwritten by an irregular one
+    long nblk = sel.n_blocks();
     sel.selected = nda::array<bool, 2>(nblk, nblk);
     for (long o = 0; o < nblk; ++o) for (long o2 = 0; o2 < nblk; ++o2) sel.selected(o, o2) = (o == o2) or ((o < o2) == ((o + o2) % 2 == 0));
 
@@ -288,6 +284,21 @@ namespace bdft_tests {
     auto groups_cut = groups;
     for (auto& g : groups_cut) if (not g.runs.empty()) g.runs.pop_back();
     methods::solvers::thc_solver_comm::primary_to_aux_row_groups(G, d_cut, thc, mf->kp_to_ibz(), mf->kp_trev(), groups_cut);
+
+    // row_groups on an interior tile (blocks 1..2 by blocks 1..3) vs local_mask: every (row, run) pair is selected and the runs cover
+    // all selected local columns of the row
+    {
+      REQUIRE(nblk >= 4);
+      long P0 = sel.block_start[1], NPt = sel.block_start[3] - P0, Q0 = sel.block_start[1], NQt = sel.block_start[4] - Q0;
+      auto mask = sel.local_mask(P0, NPt, Q0, NQt);
+      long n_covered = 0, n_selected = 0;
+      for (auto const& g : sel.row_groups(P0, NPt, Q0, NQt))
+        for (long r = g.row0; r < g.row0 + g.nrow; ++r) {
+          for (auto const& run : g.runs) for (long c = run[0]; c < run[1]; ++c) { REQUIRE(mask(r, c)); ++n_covered; }
+          for (long c = 0; c < NQt; ++c) if (mask(r, c)) ++n_selected;
+        }
+      REQUIRE(n_covered == n_selected);
+    }
 
     double n_ref = 0.0, n_diff = 0.0, n_cut = 0.0, n_unsel = 0.0;
     for (long is = 0; is < ns; ++is) for (long ik = 0; ik < nkibz; ++ik) for (long P = 0; P < NP; ++P) for (long Q = 0; Q < NP; ++Q) {
