@@ -441,7 +441,9 @@ thc::thc(mf::MF *mf_,
                  // allocations after int. vectors (ZBAR, VCoul)
                  "ALLOC_post",
                  // leaf sub-clocks splitting the ALLOC total
-                 "A_outzero","A_free","A_wait","A_redist","A_darray","A_shmwin"} )
+                 "A_outzero","A_free","A_wait","A_redist","A_darray","A_shmwin",
+                 // gather at the root and HDF5 write of math::nda::h5_write (coulomb_matrix) inside IO_SAVE
+                 "H5_GATHER","H5_WRITE"} )
     Timer.add(v);
 }
 
@@ -723,7 +725,7 @@ void thc::save(h5::group& gh5, std::string format, memory::array<MEM,long,1> con
       if(ecut_center == "q") h5::h5_write(gh5, "ecut_center", ecut_center);
     }
     // V [ q, u, v ]
-    math::nda::h5_write(gh5, "coulomb_matrix", V);
+    math::nda::h5_write(gh5, "coulomb_matrix", V, std::addressof(Timer));
     // Vxc [ q, u, v ]. Separate dataset, never merged into coulomb_matrix: it is
     // only valid in the direct (Hartree) channel. Vxc_source records which kernel
     // dump produced it, so a reader can reject a file built from a different one.
@@ -797,6 +799,8 @@ void thc::print_timers()
   const double t_alloc = Timer.elapsed("ALLOC"), t_iv_orbs = Timer.elapsed("IV_orbs"), t_zur = Timer.elapsed("ZUR"),
                t_extra = Timer.elapsed("EXTRA"), t_ls = Timer.elapsed("LSSolve"), t_iv = Timer.elapsed("IntVecs");
   app_log(2,"    IO (save):             {}",Timer.elapsed("IO_SAVE"));
+  app_log(2,"      -gather at root:     {}",Timer.elapsed("H5_GATHER"));
+  app_log(2,"      -HDF5 write (root):  {}",Timer.elapsed("H5_WRITE"));
   app_log(2,"    int. points:           {}",Timer.elapsed("IntPts"));
   app_log(2,"      -orbs IO+FFT:        {}",Timer.elapsed("DistOrbs"));
   app_log(2,"      -serial:             {}",Timer.elapsed("SERIAL")+Timer.elapsed("ip_SERIAL"));

@@ -191,7 +191,7 @@ namespace methods {
       _dZ_cache.dZ.reset();
 
       for (auto &v: {"BUILD_TOTAL", "BUILD_THC", "BUILD_GATHER", "BUILD_WRITE",
-                     "READ_X", "READ_V", "GATHER_SHM_ZERO", "GATHER_SHM_ASSIGN", "GATHER_SHM_SKEW",
+                     "BUILD_WRITE_X", "BUILD_WRITE_Y", "READ_X", "READ_V", "GATHER_SHM_ZERO", "GATHER_SHM_ASSIGN", "GATHER_SHM_SKEW",
                      "GATHER_SHM_REDUCE", "GATHER_SHM_BARRIER"})
         _Timer.add(v);
 
@@ -371,6 +371,28 @@ namespace methods {
       Z_loc *= _nkpts;
 
       // save if requested
+      write_eri_file();
+      if (_storage == eri_storage_e::outcore) _dZ.reset();
+      _Timer.stop("BUILD_TOTAL");
+
+      _thc_builder_opt.value().print_timers();
+      capture_builder_state();
+      app_log(2, "  THC-READER::BUILD()");
+      app_log(2, "  -------------------");
+      app_log(2, "    Build total:                     {0:.3f} sec", _Timer.elapsed("BUILD_TOTAL"));
+      app_log(2, "      - compute thc-eri:             {0:.3f} sec", _Timer.elapsed("BUILD_THC"));
+      app_log(2, "      - gather collocation matrices: {0:.3f} sec", _Timer.elapsed("BUILD_GATHER"));
+      print_gather_timers();
+      print_write_timers();
+      app_log(2, " ");
+
+      print_thc_summary();
+    }
+
+    /// Writes the THC file (bdft format) at _eri_file: metadata, the X (and Y) collocation matrices, then the interpolating
+    /// points and V. Collective: rank 0 writes, the others take part in the gather inside save. Called at the end of
+    /// build and build_from_CD, once the matrices are gathered into _X_shm / _Y_shm. Does nothing if _eri_file is empty.
+    void write_eri_file() {
       if (_eri_file != "") {
         _Timer.start("BUILD_WRITE");
         if (_mpi->comm.root()) {
@@ -390,11 +412,15 @@ namespace methods {
             h5::h5_write(grp, "nqpts_ibz", _nqpts_ibz);
             h5::h5_write(grp, "ecut", _thc_builder_opt.value().get_ecut());
             nda::h5_write(grp, "fft_grid", _thc_builder_opt.value().get_fft_mesh(), false);
-            auto X_0 = _X_shm.local(); 
+            auto X_0 = _X_shm.local();
+            _Timer.start("BUILD_WRITE_X");
             nda::h5_write(grp, "collocation_matrix", X_0, false);
+            _Timer.stop("BUILD_WRITE_X");
             if(_Y_shm.has_value()) {
-              auto Y_0 = _Y_shm.value().local(); 
+              auto Y_0 = _Y_shm.value().local();
+              _Timer.start("BUILD_WRITE_Y");
               nda::h5_write(grp, "Y_collocation_matrix", Y_0, false);
+              _Timer.stop("BUILD_WRITE_Y");
             }
             _thc_builder_opt.value().save(grp, _format, _rp, _dZ, _Chi_head, _Chi_bar_head);
           } else {
@@ -411,22 +437,15 @@ namespace methods {
         _mpi->comm.barrier();
         _Timer.stop("BUILD_WRITE");
       }
-      if (_storage == eri_storage_e::outcore) _dZ.reset();
-      _Timer.stop("BUILD_TOTAL");
+    }
 
-      _thc_builder_opt.value().print_timers();
-      capture_builder_state();
-      app_log(2, "  THC-READER::BUILD()");
-      app_log(2, "  -------------------");
-      app_log(2, "    Build total:                     {0:.3f} sec", _Timer.elapsed("BUILD_TOTAL"));
-      app_log(2, "      - compute thc-eri:             {0:.3f} sec", _Timer.elapsed("BUILD_THC"));
-      app_log(2, "      - gather collocation matrices: {0:.3f} sec", _Timer.elapsed("BUILD_GATHER"));
-      print_gather_timers();
-      if (_Timer.elapsed("BUILD_WRITE") > 0)
-        app_log(2, "      - write eri:                   {0:.3f} sec", _Timer.elapsed("BUILD_WRITE"));
-      app_log(2, " ");
-
-      print_thc_summary();
+    /// Prints the write timers of write_eri_file (nothing if no file was written). `label` is the padded name of the
+    /// total line, "write ISDF:" for build_isdf_only.
+    void print_write_timers(std::string const& label = "write eri:") {
+      if (_Timer.elapsed("BUILD_WRITE") > 0) {
+        app_log(2, "      - {:<29}{:.3f} sec", label, _Timer.elapsed("BUILD_WRITE"));
+        app_log(2, "        - X, Y collocation matrices (rank 0): {0:.3f}, {1:.3f} sec; V: IO (save) in the THC timers", _Timer.elapsed("BUILD_WRITE_X"), _Timer.elapsed("BUILD_WRITE_Y"));
+      }
     }
 
     void build_from_CD() {
@@ -531,45 +550,7 @@ namespace methods {
       _Timer.stop("BUILD_GATHER");
 
       // save if requested
-      if (_eri_file != "") {
-        _Timer.start("BUILD_WRITE");
-        if (_mpi->comm.root()) {
-          h5::file file(_eri_file, 'w');
-          h5::group grp(file);
-          if (_format == "bdft") {
-            std::vector<int> arng = {x_range.first(),x_range.last()};
-            std::vector<int> brng = {y_range.first(),y_range.last()};
-            h5::h5_write(grp, "Np", (int)_Np);
-            h5::h5_write(grp, "number_of_bands", (int)_nbnd);
-            h5::h5_write(grp, "X_orbital_range", arng);
-            h5::h5_write(grp, "Y_orbital_range", brng);
-            nda::h5_write(grp, "kpts", _MF->kpts(), false);
-            nda::h5_write(grp, "qpts", _MF->Qpts(), false);
-            h5::h5_write(grp, "nkpts_ibz", _nkpts_ibz);
-            h5::h5_write(grp, "nqpts_ibz", _nqpts_ibz);
-            h5::h5_write(grp, "ecut", _thc_builder_opt.value().get_ecut());
-            nda::h5_write(grp, "fft_grid", _thc_builder_opt.value().get_fft_mesh(), false);
-            auto X_0 = _X_shm.local();
-            nda::h5_write(grp, "collocation_matrix", X_0, false);
-            if(_Y_shm.has_value()) {
-              auto Y_0 = _Y_shm.value().local();
-              nda::h5_write(grp, "Y_collocation_matrix", Y_0, false);
-            }
-            _thc_builder_opt.value().save(grp, _format, _rp, _dZ, _Chi_head, _Chi_bar_head);
-          } else {
-            APP_ABORT("thc: Unknown file format: {}", _format);
-          }
-        } else {
-          h5::group grp;
-          if(_format == "bdft" ) {
-            _thc_builder_opt.value().save(grp, _format, _rp, _dZ, _Chi_head, _Chi_bar_head);
-          } else {
-            APP_ABORT("thc: Unknown file format: {}", _format);
-          }
-        }
-        _mpi->comm.barrier();
-        _Timer.stop("BUILD_WRITE");
-      }
+      write_eri_file();
       if (_storage == eri_storage_e::outcore) _dZ.reset();
       _Timer.stop("BUILD_TOTAL");
       _thc_builder_opt.value().print_timers();
@@ -580,8 +561,7 @@ namespace methods {
       app_log(2, "      - compute thc-eri:             {0:.3f} sec", _Timer.elapsed("BUILD_THC"));
       app_log(2, "      - gather collocation matrices: {0:.3f} sec", _Timer.elapsed("BUILD_GATHER"));
       print_gather_timers();
-      if (_Timer.elapsed("BUILD_WRITE") > 0)
-        app_log(2, "      - write eri:                   {0:.3f} sec", _Timer.elapsed("BUILD_WRITE"));
+      print_write_timers();
       app_log(2, " ");
 
       print_thc_summary();
@@ -630,7 +610,9 @@ namespace methods {
             h5::h5_write(grp, "nqpts_ibz", _nqpts_ibz);
             h5::h5_write(grp, "ecut", _thc_builder_opt.value().get_ecut());
             nda::h5_write(grp, "fft_grid", _thc_builder_opt.value().get_fft_mesh(), false);
+            _Timer.start("BUILD_WRITE_X");
             nda::h5_write(grp, "collocation_matrix", _X_shm.local(), false);
+            _Timer.stop("BUILD_WRITE_X");
             _thc_builder_opt.value().save(grp, _format, _rp, dzeta_qur, write_zeta_on_fft_mesh);
           } else {
             APP_ABORT("thc: Unknown file format: {}", _format);
@@ -659,8 +641,7 @@ namespace methods {
       app_log(2, "      - gather collocation matrices: {0:.3f} sec", _Timer.elapsed("BUILD_GATHER"));
       print_gather_timers();
       app_log(2, "      - ISDF check:                  {0:.3f} sec", _Timer.elapsed("ISDF_CHECK"));
-      if (_Timer.elapsed("BUILD_WRITE") > 0)
-        app_log(2, "      - write ISDF:                  {0:.3f} sec", _Timer.elapsed("BUILD_WRITE"));
+      print_write_timers("write ISDF:");
       app_log(2, "***************************************************\n");
     }
 
