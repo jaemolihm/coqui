@@ -38,7 +38,7 @@
 namespace methods {
 
 double compute_Nelec(double mu, const nda::array<ComplexType, 4> &spectra,
-                     const mf::MF &mf, const imag_axes_ft::IAFT &FT) {
+                     const mf::MF &mf, const imag_axes_ft::IAFT &FT, mpi3::communicator *comm) {
   auto [_nw, _ns, nkpts, _nbnd] = spectra.shape();
   nda::array<ComplexType, 2> Xw(_nw, _ns);
   nda::array<ComplexType, 2> Xt(FT.nt_f(), _ns);
@@ -46,7 +46,11 @@ double compute_Nelec(double mu, const nda::array<ComplexType, 4> &spectra,
   auto k_weight = mf.k_weight();
   double scl = (_ns == 1 and mf.npol() == 1 ? -2.0 : -1.0); 
 
-  for (size_t n = 0; n < _nw; ++n) {
+  // 1. Xw(n, s) = sum_{k,b} w_k / (iw_n + mu - e_{nskb}); with comm the frequencies are striped over its ranks, each rank
+  //    holds zero rows elsewhere and the sum over ranks completes Xw (adding exact zeros)
+  long n_begin = 0, n_end = _nw;
+  if (comm) std::tie(n_begin, n_end) = itertools::chunk_range(0, long(_nw), long(comm->size()), long(comm->rank()));
+  for (long n = n_begin; n < n_end; ++n) {
     long wn = FT.wn_mesh()(n);
     ComplexType omega_mu = FT.omega(wn) + mu;
     for (size_t is = 0; is < _ns; ++is) {
@@ -58,6 +62,8 @@ double compute_Nelec(double mu, const nda::array<ComplexType, 4> &spectra,
     }
   }
 
+  if (comm) comm->all_reduce_in_place_n(Xw.data(), Xw.size(), std::plus<>{});
+  // 2. Xw -> Xt -> n_elec
   FT.w_to_tau_w_weighted(Xw, Xt, imag_axes_ft::fermion);
   FT.tau_to_beta(Xt, nelecs);
 
@@ -386,10 +392,10 @@ double update_mu_bisection(double old_mu, dyson_type& dyson, const mf::MF &mf,
   dyson.Timer().stop("EIGENSPECTRA");
   detail::log_augmented_spectrum(mf, FpSigma_spectra);
   auto eval_f = [&](double mu) {
-    return compute_Nelec(mu, FpSigma_spectra, mf, FT) - nel_target;
+    return compute_Nelec(mu, FpSigma_spectra, mf, FT, std::addressof(dyson.mpi()->comm)) - nel_target;
   };
 
-  double nel_old = compute_Nelec(old_mu, FpSigma_spectra, mf, FT);
+  double nel_old = compute_Nelec(old_mu, FpSigma_spectra, mf, FT, std::addressof(dyson.mpi()->comm));
   app_log(2, "Initial chemical potential (mu) = {}, nelec = {}", old_mu, nel_old);
 
   auto [mu, f_mu] = detail::update_mu_bisection_impl(old_mu, dyson.mu_tol(), delta, eval_f);
@@ -415,7 +421,7 @@ double update_mu_midpoint(double old_mu, dyson_type& dyson, const mf::MF &mf,
   detail::log_augmented_spectrum(mf, FpSigma_spectra);
 
   auto eval_f = [&](double mu) {
-    return compute_Nelec(mu, FpSigma_spectra, mf, FT) - nel_target;
+    return compute_Nelec(mu, FpSigma_spectra, mf, FT, std::addressof(dyson.mpi()->comm)) - nel_target;
   };
 
   double f_old = eval_f(old_mu);
@@ -443,7 +449,7 @@ double update_mu(double old_mu, dyson_type& dyson, const mf::MF &mf,
     nda::array<ComplexType, 4> FpSigma_spectra(FT.nw_f(), mf.nspin(), mf.nkpts_ibz(), mf.nbnd());
     dyson.compute_eigenspectra(F, Sigma, FpSigma_spectra);
     app_log(1, "Chemical potential fixed (mu) = {} a.u.", mu);
-    app_log(1, "Number of electrons per unit cell = {}", compute_Nelec(mu, FpSigma_spectra, mf, FT));
+    app_log(1, "Number of electrons per unit cell = {}", compute_Nelec(mu, FpSigma_spectra, mf, FT, std::addressof(dyson.mpi()->comm)));
     return mu;
   }
   if (dyson.mu_update_alg() == "bisection") {
