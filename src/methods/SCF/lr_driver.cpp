@@ -79,14 +79,19 @@ static lr_field_G_pair::pair_t build_field_G_pair(
   math::shm::shared_array<nda::array_view<ComplexType,3>> slab(
       std::addressof(team), std::array<long,3>{width,thc.Np(),thc.Np()}, false);
   app_log(2, "field_ibz: equilibrium G compact lift {} / {} k, FFT both legs", nr, nk);
+  // Hermiticity of the lifted G(k,τ) and reality of G^R at the first local τ (field_symmetry_diagnostics)
+  field_diag_t* diag = (stars.diag && stars.diag->active(field_diag_t::kernel_G)) ? stars.diag.get() : nullptr;
   for (long it = 0; it < nt; ++it) {
     auto lift = [&](long idx, lr_G_R_cache& cache) {
       auto out = cache.values(it,0,nda::ellipsis{});
+      const bool sample = diag && it == 0;
+      field_probe_t sample_probe{nullptr, sample ? diag : nullptr, field_diag_t::G_k};
       lift_field_pairs(slab, stars, pairs, fft, thc, G(idx,nda::ellipsis{}), out, p0,q0,
-                       /*vector=*/false, /*tr_odd=*/false, /*transposed=*/false, ibz_map);
+                       /*vector=*/false, /*tr_odd=*/false, /*transposed=*/false, ibz_map, nullptr, nullptr, &sample_probe);
       if (nc) {
         fft.k_to_R_mesh_ordered(out, nc % 256 == 0);
         out *= (1.0 / double(nk));
+        if (sample) diag->add_reality(field_diag_t::G_R, out.data(), out.size());
       }
     };
     const long idx = t0 + it, mirror = G.extent(0) - 1 - idx;
@@ -95,6 +100,7 @@ static lr_field_G_pair::pair_t build_field_G_pair(
       second.values(it,nda::ellipsis{}) = first.values(it,nda::ellipsis{});
     else lift(mirror, second);
   }
+  if (diag) diag->report(mpi->comm, field_diag_t::kernel_G, {field_diag_t::G_k, field_diag_t::G_R});
   mpi->comm.barrier();
   return {std::move(first),std::move(second)};
 }

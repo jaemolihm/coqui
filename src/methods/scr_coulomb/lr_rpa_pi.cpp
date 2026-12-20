@@ -55,6 +55,7 @@ namespace methods {
                       "PI_LR_FT_R", "PI_LR_HADPROD"}) {
         _Timer.add(v);
       }
+      for (auto v : field_subtimer_names) _Timer.add(v);
     }
 
     void lr_rpa_pi::_init_kpq_map(thc_reader_t& thc) {
@@ -278,6 +279,16 @@ namespace methods {
       auto DeltaG_skPQ_loc = dDeltaG_skPQ.local();
       auto DeltaPi_tqPQ_loc  = dDeltaPi_tqPQ.local();
       utils::check(!_tr_pairing || ibc == nullptr, "lr_rpa_pi: tr_pairing does not support the IBC ΔX terms");
+      // Sub-timers of the field kernels; the diagnostic samples this call only if armed (one pool comm per τ pool)
+      field_diag_t* diag = (_stars && _stars->diag && _stars->diag->active(field_diag_t::kernel_Pi)) ? _stars->diag.get() : nullptr;
+      field_probe_t probe{&_Timer, diag, field_diag_t::dG_k};
+      std::optional<std::remove_cvref_t<decltype(mpi->comm)>> diag_pool;
+      std::vector<long> diag_slots;
+      if (diag) {
+        diag_pool.emplace(mpi->comm.split(t_origin, mpi->comm.rank()));
+        diag_slots = packed ? std::vector<long>(_stars->q.representatives.size()) : _stars->q.representatives;
+        if (packed) std::iota(diag_slots.begin(), diag_slots.end(), 0L);
+      }
       const pivot_pair_mask_t* mask = _pair_mask ? &*_pair_mask : nullptr;
       if (mask) DeltaPi_tqPQ_loc = ComplexType(0.0);  // the entries outside the active blocks are never written
 
@@ -327,7 +338,7 @@ namespace methods {
         if (_field_slab && !ibc) {
           auto first_view = first();
           lift_field_pairs(*_field_slab, *_stars, *_spatial, *_fft_k, thc, DeltaG_tskij(it_global, nda::ellipsis{}),
-                           first_view, P_origin, Q_origin, _vector, _tr_odd, false);
+                           first_view, P_origin, Q_origin, _vector, _tr_odd, false, nullptr, nullptr, nullptr, &probe);
         } else {
           utils::check(!compact_dG, "lr_rpa_pi: compact DeltaG requires field representative lift");
           lr_thc_comm::primary_to_aux(0, 0, DeltaG_tskij(it_global, nda::ellipsis{}),
@@ -344,7 +355,14 @@ namespace methods {
           auto dg = nda::reshape(DeltaG_skPQ_loc, shape_t<2>{nkpts, NP_loc * NQ_loc});
           if (_field_slab && !ibc) {
             auto v = first();
+            probe.start("FIELD_FFT");
             if (!_spatial->cols.empty()) _fft_k->k_to_R_mesh_ordered(v, v.extent(1) % 256 == 0);
+            probe.stop("FIELD_FFT");
+            if (diag) {
+              diag->add_reality(field_diag_t::dG_R, v.data(), v.size());
+              if (it == 0) diag->add_reality(field_diag_t::G_R, dG_tsRPQ.values(it, 0, nda::ellipsis{}).data(),
+                                             dG_tsRPQ.values(it, 0, nda::ellipsis{}).size());
+            }
           } else _spatial->transform(*_fft_k, dg, _spatial->first);
           _Timer.stop("PI_LR_FT_R");
         } else if (nkpts != 1) {
@@ -399,7 +417,7 @@ namespace methods {
         auto G_beta = unpert_G_slice(ibc, it_beta_minus);
         if (_field_slab && !ibc)
           lift_field_pairs(*_field_slab, *_stars, *_spatial, *_fft_k, thc, DeltaG_tskij(it_beta_minus, nda::ellipsis{}),
-                           _spatial->second, P_origin, Q_origin, _vector, _tr_odd, true);
+                           _spatial->second, P_origin, Q_origin, _vector, _tr_odd, true, nullptr, nullptr, nullptr, &probe);
         else {
           utils::check(!compact_dG, "lr_rpa_pi: compact DeltaG requires field representative lift");
           lr_thc_comm::primary_to_aux_transposed(0, 0, DeltaG_tskij(it_beta_minus, nda::ellipsis{}),
@@ -415,7 +433,9 @@ namespace methods {
           _Timer.start("PI_LR_FT_R");
           auto dg = nda::reshape(DeltaG_skPQ_loc, shape_t<2>{nkpts, NP_loc * NQ_loc});
           if (_field_slab && !ibc) {
+            probe.start("FIELD_FFT");
             if (!_spatial->cols.empty()) _fft_k->R_to_k_mesh_ordered(_spatial->second, _spatial->second.extent(1) % 256 == 0);
+            probe.stop("FIELD_FFT");
           } else pairs.transform(*_fft_k, dg, pairs.second, true);
           _Timer.stop("PI_LR_FT_R");
           _Timer.start("PI_LR_HADPROD");
@@ -429,9 +449,13 @@ namespace methods {
               pairs.first(r,j) = pi_scale * (lhs(r,j) * std::conj(gm[c]) + gp[c] * pairs.second(r,j));
             }
           _Timer.stop("PI_LR_HADPROD");
+          if (diag) diag->add_reality(field_diag_t::dPi_R, pairs.first.data(), pairs.first.size());
           _Timer.start("PI_LR_FT_R");
-          pairs.inverse(*_fft_q, DeltaPi_tqPQ_loc(it,nda::ellipsis{}), _vector, packed);
+          pairs.inverse(*_fft_q, DeltaPi_tqPQ_loc(it,nda::ellipsis{}), _vector, packed, &probe);
           _Timer.stop("PI_LR_FT_R");
+          if (diag && it == 0)
+            add_tile_hermiticity(*diag_pool, *diag, field_diag_t::dPi_q, DeltaPi_tqPQ_loc(it, nda::ellipsis{}), diag_slots,
+                                 P_origin, Q_origin, Np);
           continue;
         }
 
@@ -501,6 +525,9 @@ namespace methods {
       } // it
 
       _Timer.stop("EVALUATE_LR_PI");
+      if (diag)
+        diag->report(mpi->comm, field_diag_t::kernel_Pi,
+                     {field_diag_t::dG_k, field_diag_t::dG_R, field_diag_t::dPi_R, field_diag_t::dPi_q, field_diag_t::G_R});
 
       app_log(3, "  LR polarization done.\n");
       print_timers(3);

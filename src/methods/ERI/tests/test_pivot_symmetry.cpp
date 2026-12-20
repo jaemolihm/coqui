@@ -28,6 +28,8 @@
 
 #include "methods/ERI/pivot_symmetry.hpp"
 #include "methods/ERI/lr_field_stars.hpp"
+#include "methods/ERI/lr_field_diagnostics.hpp"
+#include "utilities/test_common.hpp"
 #include "methods/ERI/little_group_basis.hpp"
 #include "methods/ERI/lr_w_leg.hpp"
 
@@ -1121,6 +1123,49 @@ TEST_CASE("irrep_transforms_timing", "[.bench]") {
                                basis.n_H, basis.n_anti, double(basis.val.size()) / double(Np), basis.plan.n_blocks(), t_old, t_new, t_dense,
                                t_new / t_dense / (double(basis.val.size()) / double(Np)));
     }
+}
+
+// Hermiticity and reality accumulators of the field-symmetry diagnostic against ||A - A^dag||_F^2 and ||Im X||^2 computed
+// directly, on the full matrix (add_hermiticity_dense) and on its column tiles over the ranks of the world communicator
+// (add_tile_hermiticity: tile (1, NP, NP/size) at q0 = rank NP/size, assembled by the all-reduce over the pool). A
+// Hermitian matrix gives ||A - A^dag|| = 0 (to round-off, relative to ||A||); a generic one gives the direct value.
+TEST_CASE("field_diag_hermiticity_reality", "[pivot_symmetry]") {
+  auto& mpi = utils::make_unit_test_mpi_context();
+  const long np = 6 * mpi->comm.size(), nq_loc = np / mpi->comm.size();
+  auto f = [](long p, long q) { return ComplexType(std::sin(7. * p + 3. * q + 1.), std::cos(5. * p + 11. * q)); };
+  nda::array<ComplexType, 2> A(np, np), H(np, np);
+  for (long p = 0; p < np; ++p)
+    for (long q = 0; q < np; ++q) { A(p, q) = f(p, q); H(p, q) = f(p, q) + std::conj(f(q, p)); }
+  auto direct = [&](nda::array<ComplexType, 2> const& M) {
+    auto D = nda::array<ComplexType, 2>(M - nda::dagger(M));
+    return std::pair{std::pow(nda::frobenius_norm(D), 2), std::pow(nda::frobenius_norm(M), 2)};
+  };
+  field_diag_t diag;
+  diag.add_hermiticity_dense(field_diag_t::dG_k, A.data(), np);
+  diag.add_hermiticity_dense(field_diag_t::dPi_q, H.data(), np);
+  auto [a_num, a_den] = direct(A);
+  REQUIRE(diag.acc[field_diag_t::dG_k][0] == Approx(a_num).epsilon(1e-12));
+  REQUIRE(diag.acc[field_diag_t::dG_k][1] == Approx(a_den).epsilon(1e-12));
+  REQUIRE(a_num / a_den > 0.1);                                                          // the generic matrix is far from Hermitian
+  REQUIRE(diag.acc[field_diag_t::dPi_q][0] < 1e-24 * diag.acc[field_diag_t::dPi_q][1]);  // the Hermitian one is not
+  // Tiles over the pool of all ranks: the same two numbers as the dense matrix, each slot counted once
+  const long q0 = mpi->comm.rank() * nq_loc;
+  nda::array<ComplexType, 3> tile(1, np, nq_loc);
+  for (long p = 0; p < np; ++p)
+    for (long q = 0; q < nq_loc; ++q) tile(0, p, q) = A(p, q0 + q);
+  field_diag_t tdiag;
+  add_tile_hermiticity(mpi->comm, tdiag, field_diag_t::dW_q, tile, std::vector<long>{0}, 0, q0, np);
+  std::array<double, 2> tot{tdiag.acc[field_diag_t::dW_q][0], tdiag.acc[field_diag_t::dW_q][1]};
+  mpi->comm.all_reduce_in_place_n(tot.data(), 2, std::plus<>{});
+  REQUIRE(tot[0] == Approx(a_num).epsilon(1e-12));
+  REQUIRE(tot[1] == Approx(a_den).epsilon(1e-12));
+  // Reality: x with Im parts 0.5 and Re parts 2 on n entries gives ||Im||^2 = n/4 and ||Re||^2 = 4n
+  nda::array<ComplexType, 1> x(10);
+  x = ComplexType(2.0, 0.5);
+  field_diag_t rdiag;
+  rdiag.add_reality(field_diag_t::dG_R, x.data(), x.size());
+  REQUIRE(rdiag.acc[field_diag_t::dG_R][2] == Approx(2.5));
+  REQUIRE(rdiag.acc[field_diag_t::dG_R][3] == Approx(40.0));
 }
 
 }

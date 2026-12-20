@@ -138,6 +138,11 @@ namespace methods {
       app_log(level, "{0}  - Primary->Aux:               {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("PI_LR_PRIM_TO_AUX"), _Timer.number_of_calls("PI_LR_PRIM_TO_AUX"));
       app_log(level, "{0}  - FT (k<->R):                 {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("PI_LR_FT_R"), _Timer.number_of_calls("PI_LR_FT_R"));
       app_log(level, "{0}  - Hadamard product:           {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("PI_LR_HADPROD"), _Timer.number_of_calls("PI_LR_HADPROD"));
+      app_log(level, "{0}    - P2A ZGEMM lift:           {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("P2A_GEMM"), _Timer.number_of_calls("P2A_GEMM"));
+      app_log(level, "{0}    - P2A node syncs:           {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("P2A_SYNC"), _Timer.number_of_calls("P2A_SYNC"));
+      app_log(level, "{0}    - P2A slab gather:          {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("P2A_GATHER"), _Timer.number_of_calls("P2A_GATHER"));
+      app_log(level, "{0}    - FT pure FFT (k<->R):      {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("FIELD_FFT"), _Timer.number_of_calls("FIELD_FFT"));
+      app_log(level, "{0}    - FT dense unpack (inverse):{1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("FIELD_UNPACK"), _Timer.number_of_calls("FIELD_UNPACK"));
     }
 
     private:

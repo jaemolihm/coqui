@@ -38,7 +38,7 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
                   reuse_W=False, recompute_W=False,
                   screened_interaction_file=None, born_charges=False, field_from_z=False, field_ibz=False, w_irrep_blocks=False,
                   field_time_reversal=False, field_forward_cache_gib=0, field_shared_w=False, parent_h_int=None,
-                  response_div_treatment=None):
+                  response_div_treatment=None, field_symmetry_diagnostics=False):
     r"""
     Electronic dielectric tensor eps_inf of an insulator from Q = 0 LR solves.
 
@@ -124,6 +124,12 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
         and w_irrep_blocks. Unsupported layouts retain the distributed transforms.
         The shared workspace has a separate 64 GiB limit. Default False.
 
+    field_symmetry_diagnostics : bool
+        Opt in to the Hermiticity / reality / T_d-invariance log lines ("field_sym_diag") of the field kernels, which
+        measure ||A - A^dag||/||A|| and ||Im X_R||/||X_R|| of dG, dPi, dW, dSigma, G^R, W^R once per solve and the
+        invariance of the sources under the parent point group. Requires field_ibz. Costs time; results unchanged.
+        Default False.
+
     field_ibz : bool
         Use unitary spatial stars for the z-field GCR solve. Requires field_from_z,
         a single spin channel, closed pivots and a spatially covariant checkpoint.
@@ -183,6 +189,11 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
                              "reuse_W=False, field_ibz=True, and w_irrep_blocks=True.")
 
     efield_params = dict(params)
+    if not isinstance(field_symmetry_diagnostics, (bool, np.bool_)):
+        raise TypeError("field_symmetry_diagnostics must be a boolean.")
+    if field_symmetry_diagnostics and not field_ibz:
+        raise ValueError("field_symmetry_diagnostics requires field_ibz=True.")
+    efield_params["field_symmetry_diagnostics"] = bool(field_symmetry_diagnostics)
     efield_params["field_shared_w"] = bool(field_shared_w)
     efield_params["field_forward_cache_gib"] = int(field_forward_cache_gib)
     efield_params["method"] = method

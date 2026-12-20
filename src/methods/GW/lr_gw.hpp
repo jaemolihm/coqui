@@ -261,6 +261,13 @@ namespace methods {
       app_log(level, "{0}  - Primary->Aux:               {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_PRIM_TO_AUX"), cnt("SIGMA_PRIM_TO_AUX"));
       app_log(level, "{0}  - FT (k<->R):                 {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_FT_R"), cnt("SIGMA_FT_R"));
       app_log(level, "{0}  - Hadamard product:           {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_HADPROD_R"), cnt("SIGMA_HADPROD_R"));
+      app_log(level, "{0}    - P2A ZGEMM lift:           {1:8.3f} sec  {2:4d} calls", indent, sec("P2A_GEMM"), cnt("P2A_GEMM"));
+      app_log(level, "{0}    - P2A node syncs:           {1:8.3f} sec  {2:4d} calls", indent, sec("P2A_SYNC"), cnt("P2A_SYNC"));
+      app_log(level, "{0}    - P2A slab gather:          {1:8.3f} sec  {2:4d} calls", indent, sec("P2A_GATHER"), cnt("P2A_GATHER"));
+      app_log(level, "{0}    - FT pure FFT (k<->R):      {1:8.3f} sec  {2:4d} calls", indent, sec("FIELD_FFT"), cnt("FIELD_FFT"));
+      app_log(level, "{0}    - FT dense unpack (inverse):{1:8.3f} sec  {2:4d} calls", indent, sec("FIELD_UNPACK"), cnt("FIELD_UNPACK"));
+      app_log(level, "{0}    - FT dW slab sync/copy:     {1:8.3f} sec  {2:4d} calls", indent, sec("FIELD_W_SLAB"), cnt("FIELD_W_SLAB"));
+      app_log(level, "{0}    - FT dW q->R gather:        {1:8.3f} sec  {2:4d} calls", indent, sec("FIELD_W_GATHER"), cnt("FIELD_W_GATHER"));
       app_log(level, "{0}  - Aux->Primary:               {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_AUX_TO_PRIM"), cnt("SIGMA_AUX_TO_PRIM"));
       app_log(level, "{0}    - Alloc (scratch):          {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_A2P_ALLOC"), cnt("SIGMA_A2P_ALLOC"));
       app_log(level, "{0}    - GEMM:                     {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_A2P_GEMM"), cnt("SIGMA_A2P_GEMM"));

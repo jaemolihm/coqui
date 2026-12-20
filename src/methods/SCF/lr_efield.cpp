@@ -739,6 +739,8 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   auto field_ibz = io::get_value_with_default<bool>(pt, "field_ibz", false);
   auto field_tr = io::get_value_with_default<bool>(pt, "field_time_reversal", false);
   auto shared_w = io::get_value_with_default<bool>(pt, "field_shared_w", false);
+  auto field_diagnostics = io::get_value_with_default<bool>(pt, "field_symmetry_diagnostics", false);
+  utils::check(!field_diagnostics || field_ibz, "field_symmetry_diagnostics requires field_ibz");
   auto w_blocks = io::get_value_with_default<bool>(pt, "w_irrep_blocks", false);
   utils::check(!shared_w || (field_tr && w_blocks && method == "GW"),
                "field_shared_w requires GW, field_time_reversal and w_irrep_blocks");
@@ -909,6 +911,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     stars.emplace(mpi->comm, thc, ops, characters, field_tr);
     stars->forward_cache_gib = forward_gib;
     stars->shared_w = shared_w;
+    if (field_diagnostics) stars->diag = std::make_shared<field_diag_t>();
     stars->check(mpi->comm, sS_skij.local(), false, "S");
     if (!parent_unfold) {
       stars->check(mpi->comm, state.sF_skij.local(), false, "F");
@@ -916,6 +919,44 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
       stars->check(mpi->comm, sG_wskij.local(), false, "G(iw)");
     }
   }
+  // T_d invariance of the sources (field_symmetry_diagnostics): the A1 and Σ'' solves can run on the T_d stars only if
+  // S, B and 2 B G B are invariant under the whole parent group. A star set of the parent group, seeded with the H_z
+  // representatives so that every star representative is a stored slot of the compact arrays. Parent-unfold only: there
+  // the THC view is exactly symmetric under the parent group.
+  std::optional<lr_field_stars> td_stars;
+  if (stars && stars->diag && parent_unfold) {
+    auto td_ops = mf::parent_symmetry_ops(parent_group, *mf);
+    std::vector<double> ones(td_ops.size(), 1.0);
+    field_stars plain(nda::array<double, 2>(mf->kpts_crystal()), td_ops, ones, false);
+    std::vector<long> seeds;  // first H_z representative of each T_d star
+    std::vector<bool> seen(plain.rep.size(), false);
+    for (long r : stars->k.representatives)
+      if (!seen[plain.rep(r)]) { seen[plain.rep(r)] = true; seeds.push_back(r); }
+    td_stars.emplace(mpi->comm, thc, td_ops, ones, false, seeds);
+    app_log(2, "field_sym_diag: T_d invariance check with {} operations, {} stars, {} seeded", td_ops.size(),
+            td_stars->k.representatives.size(), seeds.size());
+  }
+  // Prints ||g A - A||/||A|| of the source `a` (k slots: the H_z representatives if `compact`, else the mesh points)
+  // globally and for each operation g of the parent group.
+  auto report_td_invariance = [&](std::string const& label, auto const& a, bool compact) {
+    if (!td_stars) return;
+    auto stored = [&](long i) -> long { return compact ? (stars->k.rep(i) == i ? stars->k.slot[i] : -1L) : i; };
+    auto e = td_stars->operation_invariance(mpi->comm, a, false, stored);
+    const long nop = td_stars->operations.size();
+    double e2 = 0., n2 = 0., worst = 0.;
+    std::string per_op;
+    for (long g = 0; g < nop; ++g) {
+      e2 += e[g]; n2 += e[nop + g];
+      if (e[nop + g] > 0) {
+        const double r = std::sqrt(e[g] / e[nop + g]);
+        worst = std::max(worst, r);
+        per_op += fmt::format(" {}:{:.1e}", g, r);
+      }
+    }
+    app_log(2, "field_sym_diag [T_d invariance] {}: ||gA-A||/||A|| global {}  worst op {:.3e}  (per op{})", label,
+            n2 > 0 ? fmt::format("{:.3e}", std::sqrt(e2 / n2)) : std::string("n/a (no stored pair)"), worst, per_op);
+  };
+  report_td_invariance("S", sS_skij.local(), false);
   { auto released = std::move(state.sF_skij); }  // free F of the ground state: dead after stars->check
   // IBZ compaction of equilibrium sG_wskij (rotated orbital gauge: G(k) = G(k_ibz) or G(k_ibz)^T).
   // On parent_unfold, sG_wskij is already IBZ-sized and ibz_G_map comes directly from orig_mf.
@@ -1169,6 +1210,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   {
     lr_driver driver(gs_dyson, q_vec);
     auto p = make_params(kernel_a, /*DeltaH_wskij_source=*/std::nullopt);
+    if (stars && stars->diag) stars->diag->arm("A1");
     driver.lr_setup(sG_wskij, thc, W.ops.get(), p);
     // A1 has finished assigning W to its frequency owners. Both A1 and A2
     // use this same cache, including dense fallback legs. Never drop a
@@ -1193,6 +1235,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     const double S_norm2 = striped_norm2(*mpi, sS_skij);
     res.DeltaDm_Gp_rel = std::sqrt(striped_norm2(*mpi, sDeltaDm_skij) / S_norm2);
     res.B_minus_S_rel = B_minus_S_relative_norm(*mpi, *opt_sB_wskij, sS_skij, S_norm2, stars ? &*stars : nullptr);
+    report_td_invariance("B(iw) after A1", opt_sB_wskij->local(), true);
     mpi->comm.barrier();
   }
 
@@ -1209,6 +1252,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
       p.vector_source = true;
       p.tr_odd = true;
       if (stars) stars->check(mpi->comm, v0_a, true, "v_z", true);
+      if (stars && stars->diag) stars->diag->arm("v_z (TR-odd)");
       res.niter(1 + a) = std::get<0>(driver.lr_solve_one(sDeltaG_tskij, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma,
                                                          v0_a, thc, p));
       opt_sv_wskij[ia].emplace(math::shm::make_shared_array<Array_view_5D_t>(*mpi, {nw, ns, nk_resp, nb, nb}));
@@ -1225,6 +1269,8 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     p.tr_odd = false;
     p.vector_source = false;
     if (stars && nk_resp == nk) stars->check(mpi->comm, sSigma2_wskij.local(), false, "2 B G B");
+    report_td_invariance("2 B G B", sSigma2_wskij.local(), true);
+    if (stars && stars->diag) stars->diag->arm("Sigma''");
     res.niter(4) = std::get<0>(driver.lr_solve_one(sDeltaG_tskij, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma,
                                                    /*DeltaH0_skij=*/std::nullopt, thc, p));
     // The solve has finished reading 2 B G B. Drop the view before overwriting the source with Σ''(iω).
@@ -1299,6 +1345,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     for (long ia = 0; ia < n_field; ++ia) {
       const long a = field_dirs[ia];
       // 7.1 The source is V^E_a, ΔH0 = 0
+      if (stars && stars->diag) stars->diag->arm("A2");
       res.niter(5 + a) = solve_mode(ia);
       // 7.2 trace_GE_rel = |ΔN_a| / (spin Σ_{s,k} w_k ‖S_k‖ ‖ΔDm_a,k‖), the Cauchy-Schwarz scale of ΔN = Tr[S ΔDm]
       res.trace_GE_rel(a) = trace_GE_relative(driver.dyson().compute_lr_Nelec(sDeltaDm_skij), sDeltaDm_skij, S_norm_sk,

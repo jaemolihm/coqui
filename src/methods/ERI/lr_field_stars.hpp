@@ -1,7 +1,9 @@
 #ifndef COQUI_LR_FIELD_STARS_HPP
 #define COQUI_LR_FIELD_STARS_HPP
 
+#include <memory>
 #include <optional>
+#include "methods/ERI/lr_field_diagnostics.hpp"
 #include "methods/ERI/pivot_symmetry.hpp"
 #include "nda/blas.hpp"
 #include "numerics/shared_array/nda.hpp"
@@ -92,6 +94,7 @@ struct lr_field_stars {
   bool const time_reversal;
   long forward_cache_gib = 0;
   bool shared_w = false;
+  std::shared_ptr<field_diag_t> diag;  // set by lr_efield only with field_symmetry_diagnostics; null: no diagnostic
   math::shm::shared_array<nda::array_view<ComplexType,3>> sewing;
   pivot_symmetry_t piv;
   std::vector<utils::symm_op> operations;
@@ -255,6 +258,42 @@ struct lr_field_stars {
     utils::check(err < 1e-8, "field_ibz: {} violates {} (relative L2 {:.3e})", label,
                  time_reversal ? "spatial or time-reversal symmetry" : "spatial symmetry", err);
   }
+
+  /// Relative L2 error ‖g·A − A‖/‖A‖ of the field `a` under each operation g of this star set, as a non-aborting
+  /// diagnostic (check() aborts above 1e-8 and sums over all operations). `a` is (ns, nslot, nb, nb) or
+  /// (nw, ns, nslot, nb, nb) with the spin-0 block used; `stored(i)` is the slot of mesh point i in `a` or -1 if the
+  /// point is not stored (a compact array holds only the representatives of another star set). For every member i
+  /// of a star of this set whose representative and itself are both stored, A(i) is compared with the rotation of
+  /// A(rep(i)) by the operation of i. Returns {err2[g]} followed by {norm2[g]}, g over `operations`, reduced over
+  /// `comm`. Called by lr_efield with a T_d star set on the sources S and 2 B G B and on B(iw)
+  /// (field_symmetry_diagnostics) to test whether the A1 and Σ'' solves are T_d invariant.
+  std::vector<double> operation_invariance(auto& comm, auto const& a, bool vector, auto const& stored,
+                                           bool tr_odd = false) const {
+    const long nb = sewing.shape()[1], nop = operations.size();
+    constexpr long rk = nda::get_rank<std::decay_t<decltype(a)>>;
+    static_assert(rk == 4 || rk == 5);
+    const long nlead = (rk == 5) ? a.extent(0) : 1;
+    nda::array<ComplexType, 2> tmp(nb, nb), rot(nb, nb);
+    std::vector<double> out(2 * nop, 0.0);
+    const long ncheck = k.target.size();
+    for (long j = comm.rank(); j < nlead * ncheck; j += comm.size()) {
+      auto block = [&](long slot) {
+        if constexpr (rk == 4) return a(0, slot, nda::ellipsis{});
+        else return a(j / ncheck, 0, slot, nda::ellipsis{});
+      };
+      long idx = j % ncheck, i = k.target[idx];
+      if (k.operation[idx] == 0 && !k.anti[idx]) continue;
+      long s_i = stored(i), s_rep = stored(k.rep(i));
+      if (s_i < 0 || s_rep < 0) continue;
+      auto rhs = block(s_i);
+      rotate(idx, vector, tr_odd, block(s_rep), rot, tmp);
+      out[nop + k.operation[idx]] += std::pow(nda::frobenius_norm(rhs), 2);
+      rot -= rhs;
+      out[k.operation[idx]] += std::pow(nda::frobenius_norm(rot), 2);
+    }
+    comm.all_reduce_in_place_n(out.data(), long(out.size()), std::plus<>{});
+    return out;
+  }
 };
 
 /// S3 pivot orbits restricted to a rank's tile. A split orbit has one
@@ -365,9 +404,11 @@ struct lr_field_pairs {
 
   // Sum both terms before unpacking: each has exactly one perturbed leg,
   // so the spatial character multiplies the sum once, for both time parities.
-  void inverse(auto& fft, auto&& dst, bool vector, bool packed = false) {
+  void inverse(auto& fft, auto&& dst, bool vector, bool packed = false, field_probe_t const* probe = nullptr) {
     if (cols.empty()) return;
+    if (probe) probe->start("FIELD_FFT");
     fft.R_to_k_mesh_ordered(first, first.extent(1) % 256 == 0);
+    if (probe) { probe->stop("FIELD_FFT"); probe->start("FIELD_UNPACK"); }
     // Only the destination axis changes. Source slots, sign and phase
     // remain indexed by the physical momentum, including antiunitary stars.
     // Group by spatial op g so src_row stays L2-resident and theta_P/Q L1-resident.
@@ -389,6 +430,7 @@ struct lr_field_pairs {
     if (packed)
       for (long slot = output.size(); slot < dst.extent(0); ++slot)
         dst(slot,nda::ellipsis{}) = dst(0,nda::ellipsis{});
+    if (probe) probe->stop("FIELD_UNPACK");
   }
 };
 
@@ -397,12 +439,15 @@ struct lr_field_pairs {
 /// Writes rows in lexicographic mesh order of `fft` for k_to_R_mesh_ordered / R_to_k_mesh_ordered.
 /// Optional `diag_P` + `diag_accum` accumulates (2/nk) * sum_k factor(k) * M(op_perm(op(k), P), op_perm(op(k), P))
 /// directly from the already-lifted representative matrices (for field-path LR_HF Coulomb J).
+/// Optional `probe` times the dense ZGEMM lift (P2A_GEMM), the node syncs around it (P2A_SYNC) and the gather into the
+/// pair columns (P2A_GATHER), and adds the Hermiticity of the lifted dense matrices X ΔG X† to probe->diag.
 inline void lift_field_pairs(auto& slab, lr_field_stars const& stars, lr_field_pairs& pairs,
                              auto const& fft, auto& thc, auto const& input, auto& output,
                              long p0, long q0, bool vector, bool tr_odd, bool transposed,
                              ibz_G_map_t const* ibz_map = nullptr,
                              std::vector<long> const* diag_P = nullptr,
-                             nda::array<ComplexType, 1>* diag_accum = nullptr) {
+                             nda::array<ComplexType, 1>* diag_accum = nullptr,
+                             field_probe_t const* probe = nullptr) {
   auto& team = *slab.node_comm();
   auto tile = slab.local();
   auto const& k = stars.k;
@@ -417,7 +462,9 @@ inline void lift_field_pairs(auto& slab, lr_field_stars const& stars, lr_field_p
     const long batch_n = std::min(batch_cap, nr - start);
     const long slot = start + team.rank();
     // Finish reading the previous batch before any owner overwrites its slab.
+    if (probe) probe->start("P2A_SYNC");
     slab.node_sync();
+    if (probe) { probe->stop("P2A_SYNC"); probe->start("P2A_GEMM"); }
     if (batch_n < team.size()) {
       // Split the batch_n * np output rows across all team.size() ranks so no ranks sit idle.
       const long total_rows = batch_n * np;
@@ -460,7 +507,14 @@ inline void lift_field_pairs(auto& slab, lr_field_stars const& stars, lr_field_p
       }
       nda::blas::gemm(ComplexType(1), tmp, nda::dagger(x), ComplexType(0), matrix);
     }
+    if (probe) { probe->stop("P2A_GEMM"); probe->start("P2A_SYNC"); }
     slab.node_sync();
+    if (probe) probe->stop("P2A_SYNC");
+    // Hermiticity of the dense lifted matrices, each checked by one rank of the team
+    if (probe && probe->diag)
+      for (long s = team.rank(); s < batch_n; s += team.size())
+        probe->diag->add_hermiticity_dense(probe->key_k, tile(s, nda::ellipsis{}).data(), np);
+    if (probe) probe->start("P2A_GATHER");
     // Stagger slab reads across ranks to reduce shared-L3/DRAM bank contention.
     for (long s = 0; s < batch_n; ++s) {
       const long src = (team.rank() + s) % batch_n;
@@ -486,6 +540,7 @@ inline void lift_field_pairs(auto& slab, lr_field_stars const& stars, lr_field_p
         }
       }
     }
+    if (probe) probe->stop("P2A_GATHER");
   }
 }
 

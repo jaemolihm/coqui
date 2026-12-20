@@ -69,6 +69,7 @@ namespace methods {
                       "SIGMA_A2P_REDUCE"}) {
         _Timer.add(v);
       }
+      for (auto v : field_subtimer_names) _Timer.add(v);
     }
 
     void lr_gw::_init_kpq_map(thc_reader_t& thc) {
@@ -530,6 +531,12 @@ namespace methods {
         }
       }
 
+      // Sub-timers of the field kernels; the diagnostic samples this call only if armed (one pool comm per τ pool)
+      field_diag_t* diag = (_stars && _stars->diag && _stars->diag->active(field_diag_t::kernel_Sigma)) ? _stars->diag.get() : nullptr;
+      field_probe_t probe{&_Timer, diag, field_diag_t::dG_k};
+      std::optional<std::remove_cvref_t<decltype(mpi->comm)>> diag_pool;
+      if (diag) diag_pool.emplace(mpi->comm.split(t_origin, mpi->comm.rank()));
+
       // === Step 2: Per-tau loop with inner minus_t loop ===
       for (long it_local = 0; it_local < nt_loc; ++it_local) {
         long it_w = t_origin + it_local;  // global W tau index (first half: 0..nt_half-1)
@@ -547,7 +554,13 @@ namespace methods {
             auto const& q = _stars->q;
             const long p0 = origin[2], q0 = origin[3];
             auto W = dDeltaW_tqPQ->local()(it_local,nda::ellipsis{});
+            if (diag && it_local == 0) {
+              std::vector<long> slots(std::min<long>(W.extent(0), _stars->q.representatives.size()));
+              std::iota(slots.begin(), slots.end(), 0L);
+              add_tile_hermiticity(*diag_pool, *diag, field_diag_t::dW_q, W, slots, origin[2], origin[3], thc.Np());
+            }
             auto gather = [&](auto const& src, long a0, long b0) {
+              probe.start("FIELD_W_GATHER");
               pairs.prepare_q_lift(*_stars, p0, q0, a0, b0, src.extent(2));
               const long nslots = long(pairs.q_members.size());
               const long trank = _tau_mpi->node_comm.rank();
@@ -564,10 +577,12 @@ namespace methods {
                     row[e.column] = sign * phase[e.p] * std::conj(phase[e.q]) * matrix[e.offset];
                 }
               }
+              probe.stop("FIELD_W_GATHER");
             };
             if (use_w_slab) {
               // Each (P,Q) has exactly one owner. Synchronize readers before
               // reusing the window, and publish all writes before gathering.
+              probe.start("FIELD_W_SLAB");
               bool split = _tau_mpi->node_comm.size() != _tau_comm->size();
               if (split) _w_slab->set_zero();
               else _w_slab->node_sync();
@@ -575,12 +590,16 @@ namespace methods {
               src(nda::range::all,nda::range(p0,p0+NP_loc),nda::range(q0,q0+NQ_loc)) = W;
               if (split) _w_slab->all_reduce_parallel();
               else _w_slab->node_sync();
+              probe.stop("FIELD_W_SLAB");
               gather(src,0,0);
             } else {
               gather(W,p0,q0);
             }
+            probe.start("FIELD_FFT");
             if (!pairs.cols.empty()) _fft_q->k_to_R_mesh_ordered(pairs.second, pairs.second.extent(1) % 256 == 0);
+            probe.stop("FIELD_FFT");
             _Timer.stop("SIGMA_FT_R");
+            if (diag) diag->add_reality(field_diag_t::dW_R, pairs.second.data(), pairs.second.size());
           } else {
             auto W2_in_2D = nda::reshape(dDeltaW_tqPQ->local()(it_local, nda::ellipsis{}),
                                          shape_t<2>{nkpts, NP_loc * NQ_loc});
@@ -631,7 +650,7 @@ namespace methods {
             auto G_tau = unpert_G_slice(ibc, it_g);
             if (_field_slab && !ibc)
               lift_field_pairs(*_field_slab, *_stars, *_spatial, *_fft_k, thc, DeltaG_slice,
-                               _spatial->first, origin[2], origin[3], _vector, _tr_odd, false);
+                               _spatial->first, origin[2], origin[3], _vector, _tr_odd, false, nullptr, nullptr, nullptr, &probe);
             else {
               utils::check(DeltaG_slice.shape(1) == nkpts,
                            "lr_gw: compact DeltaG requires field representative lift");
@@ -647,7 +666,10 @@ namespace methods {
               for (long s = 0; s < ns; ++s) {
                 if (_fft_k) {
                   if (_field_slab && !ibc) {
+                    probe.start("FIELD_FFT");
                     if (!_spatial->cols.empty()) _fft_k->k_to_R_mesh_ordered(_spatial->first, _spatial->first.extent(1) % 256 == 0);
+                    probe.stop("FIELD_FFT");
+                    if (diag) diag->add_reality(field_diag_t::dG_R, _spatial->first.data(), _spatial->first.size());
                   } else if (_spatial) _spatial->transform(*_fft_k, G_3D(s,nda::ellipsis{}), _spatial->first);
                   else if (_pair_mask) _fft_k->k_to_R(G_3D(s, nda::ellipsis{}), G_3D(s, nda::ellipsis{}), _pair_mask->runs);
                   else            _fft_k->k_to_R(G_3D(s, nda::ellipsis{}), G_3D(s, nda::ellipsis{}));
@@ -662,6 +684,16 @@ namespace methods {
 
           }
 
+          if (diag && it_local == 0 && !minus_t) {
+            if (do_term1) {
+              auto w = dW_tRPQ->local()(it_local, nda::ellipsis{});
+              diag->add_reality(field_diag_t::W_R, w.data(), w.size());
+            }
+            if (do_term2) {
+              auto g = dG_tsRPQ->values(it_local, 0, nda::ellipsis{});
+              diag->add_reality(field_diag_t::G_R, g.data(), g.size());
+            }
+          }
           // ΔΣ^R(s) = -ΔG^R(s) ⊙ W_c^R - G^R(s) ⊙ ΔW^R, both terms in one tiled pass.
           // Term 2 reads the unperturbed G^R from the precomputed cache (τ for the forward pass,
           // β−τ for the backward pass), so the per-τ Primary→Aux + k→R FT are skipped.
@@ -707,6 +739,7 @@ namespace methods {
             }
           }
           _Timer.stop("SIGMA_HADPROD_R");
+          if (diag && _spatial) diag->add_reality(field_diag_t::dSigma_R, _spatial->first.data(), _spatial->first.size());
 
           // --- R→k FFT on accumulated Sigma (once); R-space → k-space alias ---
           if (nkpts != 1) {
@@ -714,7 +747,7 @@ namespace methods {
             auto Sigma_3D = nda::reshape(dSigma_sRPQ.local(), shape_t<3>{ns, nkpts, NP_loc * NQ_loc});
             for (long s = 0; s < ns; ++s) {
               if (_fft_k) {
-                if (_spatial) _spatial->inverse(*_fft_k, dSigma_sRPQ.local()(s,nda::ellipsis{}), _vector);
+                if (_spatial) _spatial->inverse(*_fft_k, dSigma_sRPQ.local()(s,nda::ellipsis{}), _vector, false, &probe);
                 else if (_pair_mask) _fft_k->R_to_k(Sigma_3D(s, nda::ellipsis{}), Sigma_3D(s, nda::ellipsis{}), _pair_mask->runs);
                 else            _fft_k->R_to_k(Sigma_3D(s, nda::ellipsis{}), Sigma_3D(s, nda::ellipsis{}));
               } else {
@@ -724,6 +757,9 @@ namespace methods {
               }
             }
             _Timer.stop("SIGMA_FT_R");
+            if (diag && _spatial && it_local == 0 && pass == 0)
+              add_tile_hermiticity(*diag_pool, *diag, field_diag_t::dSigma_k, dSigma_sRPQ.local()(0, nda::ellipsis{}),
+                                   _stars->k.representatives, origin[2], origin[3], thc.Np());
           }
           auto& dSigma_skPQ = dSigma_sRPQ;  // now in k-space after the R→k FT
 
@@ -774,6 +810,10 @@ namespace methods {
       }
 
       _Timer.stop("EVALUATE_SIGMA_R");
+      if (diag)
+        diag->report(mpi->comm, field_diag_t::kernel_Sigma,
+                     {field_diag_t::dG_k, field_diag_t::dG_R, field_diag_t::dW_q, field_diag_t::dW_R, field_diag_t::dSigma_R,
+                      field_diag_t::dSigma_k, field_diag_t::G_R, field_diag_t::W_R});
     }
 
 
