@@ -63,10 +63,10 @@ struct pivot_symmetry_t {
 namespace detail {
 
 /**
- * Index of the pivot r_{S^-1 P} for every pivot P, S = symm_list[op]. Aborts with the number of images that are
- * not pivots if the set is not closed. Called by make_pivot_symmetry once per symmetry operation.
+ * Index of the pivot r_{S^-1 P} for every pivot P, S = symm_list[op] (-1 where the image is not a pivot), and the number
+ * of images that are not pivots. Never aborts. Called by pivot_images_closed (aborting) and by pivots_are_closed.
  */
-inline nda::array<long, 1> pivot_images(utils::symm_op const& S,
+inline std::pair<nda::array<long, 1>, long> pivot_images(utils::symm_op const& S,
                                         nda::array<long, 1> const& pivots,
                                         nda::array<long, 1> const& mesh,
                                         std::vector<std::pair<long, long>> const& sorted_pivots) {
@@ -82,10 +82,22 @@ inline nda::array<long, 1> pivot_images(utils::symm_op const& S,
     if (it != sorted_pivots.end() and it->first == img(P)) img(P) = it->second;
     else { img(P) = -1; ++nmissing; }
   }
+  return {std::move(img), nmissing};
+}
+
+/**
+ * pivot_images of a set of pivots that must be closed: aborts with the number of images that are not pivots.
+ * Called by make_pivot_symmetry once per symmetry operation and by fill_pivot_maps.
+ */
+inline nda::array<long, 1> pivot_images_closed(utils::symm_op const& S,
+                                               nda::array<long, 1> const& pivots,
+                                               nda::array<long, 1> const& mesh,
+                                               std::vector<std::pair<long, long>> const& sorted_pivots) {
+  auto [img, nmissing] = pivot_images(S, pivots, mesh, sorted_pivots);
   utils::check(nmissing == 0,
                "pivot_symmetry: the THC pivots are not closed under the space group ({} of {} images are not "
-               "pivots). Use pivots selected with orbit closure (pivot_file).", nmissing, Np);
-  return img;
+               "pivots). Use pivots selected with orbit closure (pivot_file).", nmissing, pivots.size());
+  return std::move(img);
 }
 
 /**
@@ -118,7 +130,7 @@ inline void fill_pivot_maps(nda::array<double, 2> const& pts,
     }
     // 1. perm(i,P) = index of S^-1 r_P
     if (not img_built[op(i)]) {
-      img_of_op[op(i)] = pivot_images(symm_list[op(i)], pivots, mesh, sorted_pivots);
+      img_of_op[op(i)] = pivot_images_closed(symm_list[op(i)], pivots, mesh, sorted_pivots);
       img_built[op(i)] = true;
     }
     auto const& img = img_of_op[op(i)];
@@ -885,12 +897,27 @@ inline pivot_symmetry_t make_pivot_symmetry(mf::MF const& mf, nda::array<long, 1
   // permutation of every operation (the pair orbits use all of them, not only the stored ones)
   ps.op_perm = nda::array<long, 2>(symm_list.size(), pivots.size());
   for (long g = 0; g < long(symm_list.size()); ++g)
-    ps.op_perm(g, nda::range::all) = detail::pivot_images(symm_list[g], pivots, mesh, sorted_pivots);
+    ps.op_perm(g, nda::range::all) = detail::pivot_images_closed(symm_list[g], pivots, mesh, sorted_pivots);
   ps.pivots = pivots;
   ps.mesh = mesh;
   app_log(2, "  Pivot symmetry: {} pivots closed under {} operations ({} k-points, {} q-points), {} closed blocks",
           pivots.size(), symm_list.size(), nkpts, nqpts, ps.block_start.size());
   return ps;
+}
+
+/**
+ * True if every image of the pivots under every space-group operation of the MF is a pivot. Called by thc_reader_t::build
+ * to decide whether the collocation matrix is checked against the pivot permutation (make_pivot_symmetry aborts if the pivots are not closed).
+ */
+inline bool pivots_are_closed(mf::MF const& mf, nda::array<long, 1> const& pivots, nda::ArrayOfRank<1> auto const& mesh_in) {
+  nda::array<long, 1> mesh(mesh_in);
+  std::vector<std::pair<long, long>> sorted_pivots(pivots.size());
+  for (long P = 0; P < pivots.size(); ++P) sorted_pivots[P] = {pivots(P), P};
+  std::sort(sorted_pivots.begin(), sorted_pivots.end());
+  for (auto const& S : mf.symm_list()) {
+    if (detail::pivot_images(S, pivots, mesh, sorted_pivots).second != 0) return false;
+  }
+  return true;
 }
 
 } // namespace methods
