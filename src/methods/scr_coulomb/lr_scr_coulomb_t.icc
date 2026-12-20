@@ -397,11 +397,20 @@ void lr_scr_coulomb_t::lr_dyson_W_in_place(
   size_t index = 0;
   long nblocked = 0;
   auto lr_dyson_one = [&](auto&& Wl, auto&& DP, auto&& Wr) {
+  // Time and count of the matrices by leg class: 0 dense legs, 1 legs with complex blocks, 2 legs with real blocks
+  double class_time[3] = {0, 0, 0}, class_count[3] = {0, 0, 0};
+  auto leg_class = [](auto& left, auto& right) {
+    return (!left.real_blocks.empty() || !right.real_blocks.empty()) ? 2 : (left.basis || right.basis) ? 1 : 0;
+  };
     if (_blocks) {
       auto& row = _blocks->rows.at(index++);
       auto& left = _is_q_gamma ? row.right : row.left;
       nblocked += (left.basis != nullptr) + (row.right.basis != nullptr);
       if (left.basis) left.apply<false>(DP, Tmp_PQ, scratch, leg_work, _Timer);
+      const long cls = leg_class(left, row.right);
+      const double t_matrix = MPI_Wtime();
+      struct lap_t { double& t; double& n; double t0; ~lap_t() { t += MPI_Wtime() - t0; n += 1; } }
+        lap{class_time[cls], class_count[cls], t_matrix};
       else nda::blas::gemm(ComplexType(1), Wl, DP, ComplexType(0), Tmp_PQ);
       if (row.right.basis) row.right.apply<true>(Tmp_PQ, DP, scratch, leg_work, _Timer);
       else nda::blas::gemm(ComplexType(1), Tmp_PQ, Wr, ComplexType(0), DP);
@@ -430,6 +439,10 @@ void lr_scr_coulomb_t::lr_dyson_W_in_place(
       nda::array_view<ComplexType,2> matrix({NP_loc,NQ_loc},shared+id*NP_loc*NQ_loc);
       auto& leg=_blocks->rows.at(index++).right;
       if (leg.basis) {
+      const long cls = leg_class(leg, leg);
+      const double t_matrix = MPI_Wtime();
+      struct lap_t { double& t; double& n; double t0; ~lap_t() { t += MPI_Wtime() - t0; n += 1; } }
+        lap{class_time[cls], class_count[cls], t_matrix};
         leg.apply<false>(matrix,Tmp_PQ,scratch,leg_work,_Timer);
         leg.apply<true>(Tmp_PQ,matrix,scratch,leg_work,_Timer);
         nblocked+=2;
@@ -455,6 +468,10 @@ void lr_scr_coulomb_t::lr_dyson_W_in_place(
     auto& comm = *dDeltaPi_wqPQ.communicator();
     double local[3] = {MPI_Wtime() - t0, double(nblocked), 2.0*double(index)};
     if (shared && _blocks->kept<0) _blocks->sample=local[0];
+    // Total time and matrices of each leg class over the ranks, for the mean time per matrix of each class
+    double class_sum[6] = {class_time[0], class_time[1], class_time[2], class_count[0], class_count[1], class_count[2]};
+    if (comm.root()) MPI_Reduce(MPI_IN_PLACE, class_sum, 6, MPI_DOUBLE, MPI_SUM, 0, comm.get());
+    else MPI_Reduce(class_sum, nullptr, 6, MPI_DOUBLE, MPI_SUM, 0, comm.get());
     std::vector<double> all(comm.root() ? 3*comm.size() : 0);
     MPI_Gather(local,3,MPI_DOUBLE,all.data(),3,MPI_DOUBLE,0,comm.get());
     if (comm.root()) {
@@ -467,6 +484,9 @@ void lr_scr_coulomb_t::lr_dyson_W_in_place(
       app_log(2, "LR W products: mean {:.3f} s, max {:.3f} s on rank {} ({:.0f}/{:.0f} legs blocked)",
               sum/comm.size(), all[3*slowest], slowest, all[3*slowest+1], all[3*slowest+2]);
     }
+      auto mean_ms = [&](int c) { return class_sum[3+c] > 0 ? 1e3*class_sum[c]/class_sum[3+c] : 0.0; };
+      app_log(2, "LR W products per matrix (mean ms [matrices]): dense {:.2f} [{:.0f}], complex blocks {:.2f} [{:.0f}], "
+                 "real blocks {:.2f} [{:.0f}]", mean_ms(0), class_sum[3], mean_ms(1), class_sum[4], mean_ms(2), class_sum[5]);
   }
   if (weighted) weighted->give_back(DeltaPi_borrowed, DeltaPi_loc);
   else if (balance.active()) balance.return_rows(DeltaPi_borrowed, DeltaPi_loc);
