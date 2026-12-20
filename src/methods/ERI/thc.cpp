@@ -361,7 +361,7 @@ thc::thc(mf::MF *mf_,
                  // leaf sub-clocks inside the ZUR loop of get_ZquG_Cquv_fft_shared_memory
                  "ZUR_kR","ZUR_had","ZUR_RQ","ZUR_Cquv","ZUR_pack","ZUR_copy",
                  // leaf sub-clocks splitting the ALLOC total
-                 "A_outzero","A_redist","A_darray","A_shmwin"} )
+                 "A_outzero","A_free","A_wait","A_redist","A_darray","A_shmwin"} )
     Timer.add(v);
 }
 
@@ -709,6 +709,8 @@ void thc::print_timers()
   app_log(2,"    IO (orbs):             {}",Timer.elapsed("IO_ORBS"));
   app_log(2,"    allocations:           {}",Timer.elapsed("ALLOC"));
   app_log(2,"      - out-array zero:    {}",Timer.elapsed("A_outzero"));
+  app_log(2,"      - free work buffers: {}",Timer.elapsed("A_free"));
+  app_log(2,"      - wait (barrier):    {}",Timer.elapsed("A_wait"));
   app_log(2,"      - redistribute:      {}",Timer.elapsed("A_redist"));
   app_log(2,"      - darray alloc:      {}",Timer.elapsed("A_darray"));
   app_log(2,"      - shm windows:       {}",Timer.elapsed("A_shmwin"));

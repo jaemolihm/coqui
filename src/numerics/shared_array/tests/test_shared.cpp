@@ -36,7 +36,13 @@
 #include "numerics/shared_array/nda.hpp"
 #include "utilities/test_common.hpp"
 
+#include <chrono>
+#include <cstring>
+#include <memory>
 #include <filesystem>
+#include <sys/mman.h>
+#include <thread>
+#include <vector>
 #include <string>
 #include <unistd.h>
 
@@ -338,6 +344,107 @@ TEST_CASE("striped_shared_array", "[math]") {
   node_comm.barrier();
   REQUIRE(count_stripe_files() == 0);
   REQUIRE(check_all(B) == 0);
+
+  // Move assignment releases the old storage of the target (collectively) and keeps the data of the source
+  array_t C(std::addressof(node_comm), {n0, n1, n2}, false, true);
+  C = std::move(B);
+  node_comm.barrier();
+  REQUIRE(check_all(C) == 0);
+  // Copy assignment releases the old storage and reallocates
+  C = A;
+  node_comm.barrier();
+  REQUIRE(check_all(C) == 0);
+  REQUIRE(count_stripe_files() == 0);
+}
+
+// Release of a striped range (striped_shm_t destructor): (a) the pages of every stripe are freed by the
+// Release of a striped range (striped_shm_t destructor). A second mapping of every stripe (mremap with old
+// size 0) keeps the pages alive after the release unmaps the range, so mincore on it shows what was punched.
+//  - One-rank node: the release punches the only stripe.
+//  - >= 2 ranks: (a) every stripe is punched, none left resident;
+//    (b) no stripe is punched before the barrier: rank 1 enters the release 1 s after the others and must
+//        still read every rank's data intact.
+TEST_CASE("striped_shm_release", "[math]") {
+  auto world = mpi3::environment::get_world_instance();
+
+  // A node with one rank: the release barrier is trivial and the rank punches the only stripe
+  {
+    auto self = world.split(world.rank());
+    auto self_node = self.split_shared();
+    REQUIRE(self_node.size() == 1);
+    const size_t page = size_t(sysconf(_SC_PAGESIZE));
+    const size_t nbytes = 17 * page + 5;
+    auto mem = std::make_unique<striped_shm_t>(self_node, nbytes);
+    std::memset(mem->data(), 1, nbytes);
+    const size_t len = 18 * page;
+    void* d = ::mremap(mem->data(), 0, len, MREMAP_MAYMOVE);
+    REQUIRE(d != MAP_FAILED);
+    std::vector<unsigned char> vec(18);
+    REQUIRE(::mincore(d, len, vec.data()) == 0);
+    for (auto v : vec) REQUIRE((v & 1) == 1);
+    mem.reset();
+    REQUIRE(::mincore(d, len, vec.data()) == 0);
+    for (auto v : vec) REQUIRE((v & 1) == 0);
+    ::munmap(d, len);
+  }
+
+  auto node_comm = world.split_shared();
+  if (node_comm.size() < 4) {
+    WARN("striped_shm_release not run: needs >= 4 ranks on one node (got " << node_comm.size() << ")");
+    return;
+  }
+  const int np = node_comm.size(), rank = node_comm.rank();
+  const size_t page = size_t(sysconf(_SC_PAGESIZE));
+  const size_t nbytes = 5 * np * page * 7 + 123;  // last stripe short, not page aligned
+  auto mem = std::make_unique<striped_shm_t>(node_comm, nbytes);
+  const size_t stripe = mem->stripe_bytes();
+  const size_t nstripes = (nbytes + stripe - 1) / stripe;
+  char* base = static_cast<char*>(mem->data());
+  auto fill = [&](int owner) { return char(1 + owner); };
+  {
+    size_t b = std::min(nbytes, size_t(rank) * stripe), e = std::min(nbytes, b + stripe);
+    std::memset(base + b, fill(rank), e - b);
+  }
+  node_comm.barrier();
+
+  // A second mapping of every stripe (mremap with old size 0 duplicates a shared mapping) keeps the pages
+  // alive after the release unmaps the range: mincore on the duplicate then shows whether they were punched.
+  auto resident_pages = [&](char* a, size_t len) {
+    std::vector<unsigned char> vec(len / page);
+    REQUIRE(::mincore(a, len, vec.data()) == 0);
+    size_t n = 0;
+    for (auto v : vec) n += (v & 1);
+    return n;
+  };
+  std::vector<char*> dup;
+  std::vector<size_t> dup_len;
+  for (size_t i = 0; i < nstripes; ++i) {
+    size_t len = (std::min(stripe, nbytes - i * stripe) + page - 1) / page * page;
+    void* d = ::mremap(base + i * stripe, 0, len, MREMAP_MAYMOVE);
+    REQUIRE(d != MAP_FAILED);
+    dup.push_back(static_cast<char*>(d));
+    dup_len.push_back(len);
+    REQUIRE(resident_pages(dup.back(), len) == len / page);  // all pages present before the release
+  }
+
+  node_comm.barrier();  // every rank has checked its duplicates before any rank releases
+
+  // rank 1 releases late and reads everything while the others wait in the release barrier
+  long nbad = 0;
+  if (rank == 1) {
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    for (size_t i = 0; i < nbytes; ++i)
+      if (base[i] != fill(int(i / stripe))) ++nbad;
+  }
+  mem.reset();
+  node_comm.barrier();
+  REQUIRE(nbad == 0);
+
+  // every stripe has been punched, by the rank that owns it or another one
+  for (size_t i = 0; i < nstripes; ++i) {
+    REQUIRE(resident_pages(dup[i], dup_len[i]) == 0);
+    ::munmap(dup[i], dup_len[i]);
+  }
 }
 
 } // bdft_tests

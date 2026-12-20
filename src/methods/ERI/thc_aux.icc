@@ -2238,9 +2238,11 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
   // Tkug for ipts in a block, distributed over u (in shared memory)
   Timer.start("A_shmwin");
   // fully written by the fill_Tkug_u gemm (all ik, all nI_per_node rows, all g
-  // columns collectively) before the FFT scatter reads it -> skip zero-init
+  // columns collectively) before the FFT scatter reads it -> skip zero-init. Striped /dev/shm files
+  // so that its release before the final redistribute (A_free) runs in parallel (one file per rank, each rank
+  // frees its own).
   math::shm::shared_array<nda::array_view<ComplexType,3>> sTkug_u(*mpi,
-      {kp_order.size(),nI_per_node,dPsia.global_shape()[4]}, false);
+      {kp_order.size(),nI_per_node,dPsia.global_shape()[4]}, /*zero_init=*/false, /*striped=*/true);
   Timer.stop("A_shmwin");
   auto sTkug_u_loc = sTkug_u.local();
 
@@ -2683,9 +2685,18 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
   dPsia.reset();
   if (not same_orb_range) delete dPsib;
   swfc_to_rho_sym = math::shm::shared_array<nda::array_view<long,2>>(*mpi,{1,1});
+  Timer.start("ALLOC");
+  // Wait for the slower ranks and nodes to finish the loop, so that the free and A_redist below are not charged their wait
+  Timer.start("A_wait");
+  mpi->comm.barrier();
+  Timer.stop("A_wait");
+  // Release the striped work buffers together (each rank frees its own stripes), before the redistribute
+  Timer.start("A_free");
   sTkur_1d = math::shm::shared_array<nda::array_view<ComplexType,1>>(*mpi,{1});
   sTRur_1d = math::shm::shared_array<nda::array_view<ComplexType,1>>(*mpi,{1});
-  Timer.start("ALLOC");
+  sZRur_1d = math::shm::shared_array<nda::array_view<ComplexType,1>>(*mpi,{1});
+  sTkug_u = math::shm::shared_array<nda::array_view<ComplexType,3>>(*mpi,{1,1,1});
+  Timer.stop("A_free");
   Timer.start("A_redist");
   math::nda::redistribute_in_place(C_quv,pgrid,{block_size[0],block_size[1],block_size[1]});
   math::nda::redistribute_in_place(Z_qug,pgrid,block_size);

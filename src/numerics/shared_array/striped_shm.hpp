@@ -29,6 +29,8 @@
 #include <string>
 #include <vector>
 
+#include <mpi.h>
+
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/statvfs.h>
@@ -56,6 +58,15 @@ namespace math {
      * address range and maps all files into it with MAP_SHARED|MAP_FIXED. After a barrier
      * the root unlinks every file, so the mappings are the only references and nothing
      * stays in /dev/shm if a rank dies later. The pages are not touched here.
+     *
+     * Destruction is collective on a private duplicate of node_comm made at construction, like the
+     * MPI_Win_free of the non-striped shared_array: a node barrier (no rank reads the range any more), then
+     * each rank punches the pages of its own stripe (madvise MADV_REMOVE), then every rank unmaps. Without
+     * the punch, the rank that drops the last mapping of a file frees all its pages alone (~9 GB/s: 163 GB
+     * took 19 s, 333 GB 39 s while the other ranks waited); with it the node frees in parallel. The duplicate
+     * keeps the barrier from pairing with a barrier of the caller, and node_comm need not outlive the object.
+     * All node ranks must destroy (or move-assign over) their striped arrays in the same order. If MPI is
+     * already finalized, the pages are left to the plain unmap.
      */
     class striped_shm_t {
     public:
@@ -66,6 +77,8 @@ namespace math {
         size_t stripe = ((nbytes + nstripes_max - 1) / nstripes_max + page - 1) / page * page;
         size_t nstripes = (nbytes + stripe - 1) / stripe;  // < node size if the range is tiny
         _map_size = (nbytes + page - 1) / page * page;
+        _stripe = stripe;
+        MPI_Comm_dup(node_comm.get(), &_release_comm);
 
         // 1. Node root creates the files (names are unique per root pid and per construction)
         static std::atomic<long> counter{0};
@@ -124,15 +137,33 @@ namespace math {
       striped_shm_t& operator=(striped_shm_t const&) = delete;
 
       ~striped_shm_t() {
-        if (_base != nullptr) ::munmap(_base, _map_size);
+        if (_base == nullptr) return;
+        int finalized = 0;
+        MPI_Finalized(&finalized);
+        if (!finalized) {
+          // 1. No rank reads the range any more
+          MPI_Barrier(_release_comm);
+          // 2. Each rank frees the pages of its own stripe (the stripe of rank r is file r, so ranks never
+          //    share a tmpfs inode lock); a failure only means the unmap below frees the pages serially
+          int rank = 0;
+          MPI_Comm_rank(_release_comm, &rank);
+          size_t begin = size_t(rank) * _stripe;
+          if (begin < _map_size) ::madvise(_base + begin, std::min(_stripe, _map_size - begin), MADV_REMOVE);
+          MPI_Comm_free(&_release_comm);
+        }
+        // 3. Drop the mappings
+        ::munmap(_base, _map_size);
       }
 
       void* data() const { return _base; }
+      size_t stripe_bytes() const { return _stripe; }
 
     private:
       static constexpr size_t NAME_LEN = 128;
       char* _base = nullptr;
       size_t _map_size;
+      size_t _stripe;   // bytes per file (page multiple); rank r owns [r*_stripe, (r+1)*_stripe)
+      MPI_Comm _release_comm = MPI_COMM_NULL;  // duplicate of the node communicator, used only by the destructor
     };
 
   } // shm
