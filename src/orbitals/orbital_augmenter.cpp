@@ -482,6 +482,8 @@ mf::MF add_augmentation(mf::MF& mf, std::string fn,
 
   utils::check(nspin == nspin_in_basis,
                "add_augmentation: nspin_in_basis != nspin not supported yet.");
+  utils::check(not mf.has_variable_nbnd(), "add_augmentation: not supported with drop_split_multiplets "
+               "(k-dependent active band count)");
   // generate_raw carries no polarization axis, and the augment writer sizes eigval
   // as (nspin, nkpts, norb) while the reader expects npol*nbnd -- the two
   // conventions only agree at npol == 1.
@@ -701,6 +703,8 @@ mf::MF add_augmentation_dpsi(mf::MF& mf, std::string fn,
 
   utils::check(nspin == nspin_in_basis,
                "add_augmentation_dpsi: nspin_in_basis != nspin not supported yet.");
+  utils::check(not mf.has_variable_nbnd(), "add_augmentation_dpsi: not supported with drop_split_multiplets "
+               "(k-dependent active band count)");
   // The elph eigenvalues/vertex read from elph_bare.iq*.h5 have no spin axis, so
   // the buffer-band correction would use the wrong dE/g_scr for a minority spin.
   utils::check(nspin == 1,

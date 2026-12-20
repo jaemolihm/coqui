@@ -82,7 +82,7 @@ public:
   long nbnd_aux() const { return sys.nbnd_aux; }
   decltype(auto) nbnd_k() const { return sys.nbnd_k(); }
   int nbnd_k(int ik) const { return sys.nbnd_k(ik); }
-  bool has_variable_nbnd() const { return sys.variable_nbnd; }
+  bool has_variable_nbnd() const { return sys.has_variable_nbnd(); }
   int fft_grid_size() const { return fft_mesh(0)*fft_mesh(1)*fft_mesh(2); }
   int nnr() const { return fft_grid_size(); }
   decltype(auto) fft_grid_dim() const { return fft_mesh(); }
@@ -98,23 +98,7 @@ public:
   // Read the stored velocity matrix Orbitals/v0_skxij of the .coqui.h5 -- (nspin, nkpts_ibz, 3,
   // nbnd_stored, nbnd_stored) over the IBZ -- into `v0`; see mf::read_band_matrix_dataset.
   long read_v0(nda::array_view<ComplexType,5> v0) const
-  {
-    long n = mf::read_band_matrix_dataset<5>(sys.filename, "v0_skxij", v0);
-    if(sys.variable_nbnd) {
-      long nb = v0.extent(3);
-      for(long is = 0; is < v0.extent(0); ++is)
-        for(long ik = 0; ik < v0.extent(1); ++ik) {
-          long nb_k = sys.nbnd_k(ik);
-          if(nb_k < nb) {
-            for(long x = 0; x < v0.extent(2); ++x) {
-              v0(is, ik, x, nda::range(nb_k, nb), nda::range::all) = ComplexType(0.0);
-              v0(is, ik, x, nda::range::all, nda::range(nb_k, nb)) = ComplexType(0.0);
-            }
-          }
-        }
-    }
-    return n;
-  }
+  { return mf::read_band_matrix_dataset<5>(sys.filename, "v0_skxij", v0, sys.nbnd_k); }
   decltype(auto) wfc_truncated_grid() const {
     return std::addressof(wfc_g);
   }
@@ -130,12 +114,11 @@ public:
               double ecut_ = 0.0,
               long n_ = -1,
               mf_input_file_type_e fmt = xml_input_type,
-              std::string close_multiplets = "none",
-              double multiplet_tol = utils::degenerate_eigval_tol) : 
+              bool drop_split_multiplets = false) : 
 // if fmt==qe_h5_storage and the h5 file has all the necessary information (make static check function),
 // add routine to restart from h5 directly without having to reconstruct bz_symm info
-    sys( (fmt==xml_input_type) ? read_xml(std::move(mpi),outdir,prefix,n_,false,close_multiplets,multiplet_tol) :
-                                 read_h5(std::move(mpi),outdir,prefix,n_,close_multiplets,multiplet_tol) ),
+    sys( (fmt==xml_input_type) ? read_xml(std::move(mpi),outdir,prefix,n_,false,drop_split_multiplets) :
+                                 read_h5(std::move(mpi),outdir,prefix,n_,drop_split_multiplets) ),
     k2g_list(sys.bz().nkpts,std::nullopt),
     wfc_k2g_list(sys.bz().nkpts,std::nullopt),
     ecut( ecut_>0.0 ? ecut_ : sys.ecutrho ),
@@ -144,10 +127,8 @@ public:
   {
     // build symmetry rotations
     auto slist = utils::find_inverse_symmetry(sys.bz().qsymms,sys.bz().symm_list);
-    if(close_multiplets != "none" and slist.size() > 0) {
-      auto nbnd_k_ibz = utils::close_cut_top_multiplets(*this, sys.bz().symm_list, close_multiplets, multiplet_tol);
-      sys.set_nbnd_k(nbnd_k_ibz);
-    }
+    if(drop_split_multiplets and slist.size() > 0)
+      sys.set_nbnd_k(utils::drop_nonunitary_top_multiplets(*this, sys.bz().symm_list));
     if(slist.size() > 0) 
       std::tie(sk_to_n,dmat) = utils::generate_dmatrix<true>(*this,sys.bz().symm_list,slist);
 
@@ -238,15 +219,8 @@ public:
     app_log(1,"  Number of spins                = {}", sys.nspin);
     app_log(1,"  Number of polarizations        = {}", sys.npol);
     app_log(1,"  Number of bands                = {}", sys.nbnd);
-    if(sys.variable_nbnd) {
-      int nmin = *std::min_element(sys.nbnd_k.begin(), sys.nbnd_k.end());
-      int nmax = *std::max_element(sys.nbnd_k.begin(), sys.nbnd_k.end());
-      int n_ibz_adj = 0, n_fbz_adj = 0;
-      for(int ik = 0; ik < sys.bz().nkpts_ibz; ++ik) if(sys.nbnd_k(ik) < sys.nbnd) ++n_ibz_adj;
-      for(int ik = 0; ik < sys.bz().nkpts; ++ik) if(sys.nbnd_k(ik) < sys.nbnd) ++n_fbz_adj;
-      app_log(1,"  Active bands per k (padded)    = [{}, {}] ({}/{} IBZ k, {}/{} full-BZ k padded)",
-              nmin, nmax, n_ibz_adj, sys.bz().nkpts_ibz, n_fbz_adj, sys.bz().nkpts);
-    }
+    if(sys.has_variable_nbnd())
+      mf::log_active_bands(sys.nbnd_k, sys.nbnd, sys.bz().nkpts_ibz, "  Active bands per k (padded)    ");
     app_log(1,"  Monkhorst-Pack mesh            = ({},{},{})", sys.bz().kp_grid(0), sys.bz().kp_grid(1), sys.bz().kp_grid(2));
     app_log(1,"  K-points                       = {} total, {} in the IBZ", sys.bz().nkpts, sys.bz().nkpts_ibz);
     app_log(1,"  Number of electrons            = {}", sys.nelec);

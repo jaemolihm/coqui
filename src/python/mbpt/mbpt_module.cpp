@@ -294,7 +294,7 @@ namespace coqui_py {
     methods::qp_params_t qp_params{"sc", ac_alg, Nfit, eta, 1e-8, "qpscf", false, off_diag_mode};
 
     auto sDeltaVcorr_skij = methods::lr_qp_approx(
-        sDeltaSigma_tskij, sMO_skia, sE_ska, mu, kpq_int, q_is_gamma, ft, qp_params);
+        sDeltaSigma_tskij, sMO_skia, sE_ska, mu, kpq_int, q_is_gamma, ft, qp_params, *thc.MF());
 
     nda::array<ComplexType, 4> DeltaVcorr_skij(ns, nk, nb, nb);
     DeltaVcorr_skij = sDeltaVcorr_skij.local();

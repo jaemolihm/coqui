@@ -33,6 +33,7 @@
 #include "utilities/concepts.hpp"
 
 #include "mean_field/mf_source.hpp"
+#include "mean_field/active_bands.hpp"
 #include "mean_field/symmetry/bz_symmetry.hpp"
 
 namespace mf
@@ -300,37 +301,16 @@ struct qe_system
         
     nda::h5_write(ogrp, "eigval", eigval, false);
     nda::h5_write(ogrp, "occ", occ, false);
-    if(variable_nbnd) nda::h5_write(ogrp, "nbnd_k", nbnd_k, false);
+    if(has_variable_nbnd()) nda::h5_write(ogrp, "nbnd_k", nbnd_k, false);
   }
 
-  // Apply per-IBZ-k active band counts (expanded across stars via kp_to_ibz).
-  // Padded slots [nbnd_k(ik), nbnd) must be unoccupied and have their eigval/occ zeroed.
-  void set_nbnd_k(nda::array<int, 1> const& nk_ibz)
+  // True when some k-point has an active band count nbnd_k(ik) below nbnd.
+  bool has_variable_nbnd() const { return mf::has_variable_nbnd(nbnd_k, nbnd); }
+
+  // Apply per-IBZ-k active band counts: see mf::set_nbnd_k.
+  void set_nbnd_k(nda::array<int, 1> const& nbnd_k_ibz)
   {
-    int nkpts = symm.nkpts;
-    int nkpts_ibz = symm.nkpts_ibz;
-    utils::check(nk_ibz.extent(0) == nkpts_ibz,
-                 "qe_system::set_nbnd_k: size {} != nkpts_ibz {}.", nk_ibz.extent(0), nkpts_ibz);
-    if(nbnd_k.extent(0) != nkpts) nbnd_k = nda::array<int, 1>(nkpts, nbnd);
-    variable_nbnd = false;
-    for(int ik = 0; ik < nkpts; ++ik) {
-      int n_act = nk_ibz(symm.kp_to_ibz(ik));
-      utils::check(n_act >= 1 and n_act <= nbnd,
-                   "qe_system::set_nbnd_k: invalid nbnd_k({}) = {} (nbnd = {}).", ik, n_act, nbnd);
-      nbnd_k(ik) = n_act;
-      if(n_act < nbnd) {
-        variable_nbnd = true;
-        for(int is = 0; is < nspin; ++is) {
-          for(int ib = n_act; ib < nbnd; ++ib) {
-            utils::check(std::abs(occ(is, ik, ib)) < 1e-8,
-                         "qe_system::set_nbnd_k: refusing to drop occupied band ib={} at ik={} (occ={}).",
-                         ib, ik, occ(is, ik, ib));
-            eigval(is, ik, ib) = 0.0;
-            occ(is, ik, ib) = 0.0;
-          }
-        }
-      }
-    }
+    nbnd_k = mf::set_nbnd_k(nbnd_k_ibz, symm.kp_to_ibz, nbnd, eigval, occ);
   }
 
   // MPI handler for communicators
@@ -403,7 +383,6 @@ struct qe_system
   // active band count per k-point (<= nbnd, constant on each symmetry star);
   // slots [nbnd_k(ik), nbnd) are zero-padded decoupled bands.
   nda::array<int, 1> nbnd_k;
-  bool variable_nbnd = false;
 
   // eigenvalues: [spin, kpoint, band]
   nda::array<double, 3> eigval;

@@ -118,13 +118,16 @@ namespace bdft_tests {
   }
 
   // simple_dyson + update_mu + eval_hf_energy on a variable-nbnd_k mean field (qe_si333_sym nbnd=6,
-  // close_multiplets="drop") against its unfolded full-BZ view. Checks that padded entries of H0, S,
-  // F, Dm, G(tau), G(iw) are identically 0 and that IBZ and full-BZ Dyson solutions match to round-off.
+  // drop_split_multiplets=true) against its unfolded full-BZ view. Checks that padded entries of H0, S,
+  // F, Dm, G(tau), G(iw) are identically 0, that IBZ and full-BZ Dyson solutions match to round-off
+  // (1e-10 on mu and the energies, 1e-11 relative on Dm and G: the IBZ run and the unfolded full-BZ run are related
+  // by an exact symmetry, so they differ by round-off of the symmetry rotation of the inputs and of the k sums), and that sum_k w_k Tr[Dm(k) S(k)] (x2 for nspin=1) reproduces nelec: the padded E=0 states lie
+  // below mu, so a spectrum that counted them would shift mu and break this sum.
   TEST_CASE("dyson_variable_nbnd_k", "[methods_scf]") {
     auto& context = utils::make_unit_test_mpi_context();
     auto& comm = context->comm;
     auto [outdir, prefix] = utils::utest_filename("qe_si333_sym");
-    auto mf_ibz = mf::make_MF(context, mf::qe_source, outdir, prefix, mf::h5_input_type, 0.0, 6, "drop");
+    auto mf_ibz = mf::make_MF(context, mf::qe_source, outdir, prefix, mf::h5_input_type, 0.0, 6, true);
     REQUIRE(mf_ibz.has_variable_nbnd());
 
     std::string unf_prefix = "dyson_var_nbnd_si333_unf";
@@ -178,6 +181,20 @@ namespace bdft_tests {
 
       auto k_weight = mf.k_weight();
       auto [e_1e, e_hf] = eval_hf_energy(Dm, F, dyson.sH0_skij(), k_weight, false);
+
+      // Tr[Dm S] summed over the IBZ with weights: the electron number
+      double nelec = 0.0;
+      for(long is = 0; is < ns; ++is)
+        for(long ik = 0; ik < nk; ++ik) {
+          ComplexType tr = 0.0;
+          for(long i = 0; i < nb; ++i)
+            for(long j = 0; j < nb; ++j)
+              tr += Dm.local()(is, ik, i, j) * dyson.sS_skij().local()(is, ik, j, i);
+          nelec += k_weight(ik) * tr.real();
+        }
+      if(ns == 1 and mf.npol() == 1) nelec *= 2.0;
+      // 1e-8: the mu tolerance of simple_dyson (1e-10) times the compressibility, plus the IAFT accuracy of Dm
+      VALUE_EQUAL(nelec, mf.nelec(), 1e-8);
       return std::make_tuple(mu, e_1e, e_hf, nda::array<ComplexType, 4>(Dm.local()),
                              nda::array<ComplexType, 5>(G.local()));
     };
@@ -212,6 +229,138 @@ namespace bdft_tests {
 
     comm.barrier();
     if(comm.root()) std::filesystem::remove(unf_prefix + ".h5");
+    comm.barrier();
+  }
+
+
+  // update_MOs + update_mu (qp) + update_Dm on a variable-nbnd_k mean field (qe_si333_sym nbnd=6,
+  // drop_split_multiplets=true): padded MO rows/columns, E and Dm are exactly 0; the active eigenvalues equal an
+  // independent eigenvalues(F_active, S_active) per IBZ k (same LAPACK driver on the sliced blocks: 1e-10);
+  // and sum_k w_k Tr[Dm S] (x2 for nspin=1) reproduces nelec to the bisection tolerance of update_mu (1e-12 here,
+  // checked at 1e-9). A quasiparticle step is then run through solve_qp_eqn, qp_approx and lr_qp_approx (see below).
+  TEST_CASE("qp_variable_nbnd_k", "[methods_scf]") {
+    auto& context = utils::make_unit_test_mpi_context();
+    auto& comm = context->comm;
+    auto [outdir, prefix] = utils::utest_filename("qe_si333_sym");
+    auto mf = mf::make_MF(context, mf::qe_source, outdir, prefix, mf::h5_input_type, 0.0, 6, true);
+    REQUIRE(mf.has_variable_nbnd());
+
+    double beta = 100.0;
+    hamilt::pseudopot psp(mf);
+    long ns = mf.nspin(), nk = mf.nkpts_ibz(), nb = mf.nbnd();
+    auto F = math::shm::make_shared_array<Array_view_4D_t>(*context, {ns, nk, nb, nb});
+    auto S = math::shm::make_shared_array<Array_view_4D_t>(*context, {ns, nk, nb, nb});
+    auto MO = math::shm::make_shared_array<Array_view_4D_t>(*context, {ns, nk, nb, nb});
+    auto Dm = math::shm::make_shared_array<Array_view_4D_t>(*context, {ns, nk, nb, nb});
+    auto E = math::shm::make_shared_array<Array_view_3D_t>(*context, {ns, nk, nb});
+
+    hamilt::set_ovlp(mf, S);
+    hamilt::set_fock(mf, std::addressof(psp), F, false);
+    update_MOs(MO, E, F, S, mf);
+    double mu = update_mu(0.0, mf, E, beta, 1e-12);
+    update_Dm(Dm, MO, E, mu, beta);
+
+    auto k_weight = mf.k_weight();
+    double nelec = 0.0;
+    for(long is = 0; is < ns; ++is)
+      for(long ik = 0; ik < nk; ++ik) {
+        long nb_k = mf.nbnd_k(ik);
+        // padded MO rows and columns, E and Dm are exactly zero
+        for(long i = 0; i < nb; ++i)
+          for(long j = 0; j < nb; ++j)
+            if(i >= nb_k or j >= nb_k) {
+              REQUIRE(MO.local()(is, ik, i, j) == ComplexType(0.0));
+              REQUIRE(Dm.local()(is, ik, i, j) == ComplexType(0.0));
+            }
+        for(long i = nb_k; i < nb; ++i) REQUIRE(E.local()(is, ik, i) == ComplexType(0.0));
+
+        // active eigenvalues against an independent solve on the sliced blocks
+        nda::range active(nb_k);
+        nda::matrix<ComplexType> F_active(F.local()(is, ik, active, active));
+        nda::matrix<ComplexType> S_active(S.local()(is, ik, active, active));
+        auto e_ref = nda::linalg::eigenvalues(F_active, S_active);
+        for(long i = 0; i < nb_k; ++i) VALUE_EQUAL(E.local()(is, ik, i).real(), e_ref(i), 1e-10);
+
+        ComplexType tr = 0.0;
+        for(long i = 0; i < nb; ++i)
+          for(long j = 0; j < nb; ++j) tr += Dm.local()(is, ik, i, j) * S.local()(is, ik, j, i);
+        nelec += k_weight(ik) * tr.real();
+      }
+    if(ns == 1 and mf.npol() == 1) nelec *= 2.0;
+    VALUE_EQUAL(nelec, mf.nelec(), 1e-9);
+
+    // One quasiparticle step with Sigma(tau) = 0.01 G(tau) (Sigma(iw) is smooth on the imaginary axis, with poles at the
+    // starting QP energies on the real axis, so that the Pade fit of the active bands is well defined): solve_qp_eqn, qp_approx and lr_qp_approx (q = 0) must not throw, give finite results, and
+    // keep E, Vcorr and DeltaVcorr exactly 0 on the padded bands (their Pade fit is 0/0 and must not be evaluated; the MO
+    // matrix is singular there and is inverted on the active block). Then Sum_k w_k Tr[Dm S] must again equal nelec.
+    imag_axes_ft::IAFT ft(beta, 6.0, imag_axes_ft::ir_basis, "high");
+    auto G = math::shm::make_shared_array<Array_view_5D_t>(*context, {ft.nt_f(), ns, nk, nb, nb});
+    auto Sigma = math::shm::make_shared_array<Array_view_5D_t>(*context, {ft.nt_f(), ns, nk, nb, nb});
+    update_G(G, MO, E, mu, ft);
+    Sigma.win().fence();
+    if(context->node_comm.root()) Sigma.local() = 0.01 * G.local();
+    Sigma.win().fence();
+
+    qp_params_t qp_params;
+    qp_params.off_diag_mode = "qp_energy";
+    solve_qp_eqn(E, Sigma, F, MO, mu, ft, qp_params, mf);
+    auto Vcorr = qp_approx(Sigma, MO, E, mu, ft, qp_params, mf);
+    nda::array<int, 1> kpq_map(nk);
+    for(long ik = 0; ik < nk; ++ik) kpq_map(ik) = ik;
+    auto DeltaVcorr = lr_qp_approx(Sigma, MO, E, mu, kpq_map, true, ft, qp_params, mf);
+
+    // q /= 0 map k -> (k+1) % nk: DeltaVcorr(k) has rows a on k+q and columns b on k, so the padding of rows follows
+    // nbnd_k(kq) and of columns nbnd_k(k). The map must pair k points with different nbnd_k (nbnd_k = {4,5,6,6}).
+    nda::array<int, 1> kpq_shift(nk);
+    bool nbnd_k_differs = false;
+    for(long ik = 0; ik < nk; ++ik) {
+      kpq_shift(ik) = (ik + 1) % nk;
+      nbnd_k_differs = nbnd_k_differs or mf.nbnd_k(ik) != mf.nbnd_k(kpq_shift(ik));
+    }
+    REQUIRE(nbnd_k_differs);
+    auto DeltaVcorr_q = lr_qp_approx(Sigma, MO, E, mu, kpq_shift, false, ft, qp_params, mf);
+    for(long is = 0; is < ns; ++is)
+      for(long ik = 0; ik < nk; ++ik) {
+        long nb_kq = mf.nbnd_k(kpq_shift(ik)), nb_k = mf.nbnd_k(ik);
+        for(long i = 0; i < nb; ++i)
+          for(long j = 0; j < nb; ++j) {
+            auto v = DeltaVcorr_q.local()(is, ik, i, j);
+            REQUIRE(std::isfinite(v.real()));
+            REQUIRE(std::isfinite(v.imag()));
+            if(i >= nb_kq or j >= nb_k) REQUIRE(v == ComplexType(0.0));
+          }
+      }
+
+    for(long is = 0; is < ns; ++is)
+      for(long ik = 0; ik < nk; ++ik) {
+        long nb_k = mf.nbnd_k(ik);
+        for(long i = 0; i < nb; ++i) {
+          REQUIRE(std::isfinite(E.local()(is, ik, i).real()));
+          REQUIRE(std::isfinite(E.local()(is, ik, i).imag()));
+          if(i >= nb_k) REQUIRE(E.local()(is, ik, i) == ComplexType(0.0));
+          for(long j = 0; j < nb; ++j) {
+            for(auto const* V : {&Vcorr, &DeltaVcorr}) {
+              auto v = V->local()(is, ik, i, j);
+              REQUIRE(std::isfinite(v.real()));
+              REQUIRE(std::isfinite(v.imag()));
+              if(i >= nb_k or j >= nb_k) REQUIRE(v == ComplexType(0.0));
+            }
+          }
+        }
+      }
+
+    mu = update_mu(mu, mf, E, beta, 1e-12);
+    update_Dm(Dm, MO, E, mu, beta);
+    nelec = 0.0;
+    for(long is = 0; is < ns; ++is)
+      for(long ik = 0; ik < nk; ++ik) {
+        ComplexType tr = 0.0;
+        for(long i = 0; i < nb; ++i)
+          for(long j = 0; j < nb; ++j) tr += Dm.local()(is, ik, i, j) * S.local()(is, ik, j, i);
+        nelec += k_weight(ik) * tr.real();
+      }
+    if(ns == 1 and mf.npol() == 1) nelec *= 2.0;
+    VALUE_EQUAL(nelec, mf.nelec(), 1e-9);
     comm.barrier();
   }
 

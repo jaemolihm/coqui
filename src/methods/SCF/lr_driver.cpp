@@ -852,7 +852,7 @@ std::tuple<int, ComplexType> lr_driver::lr_solve_one(
       auto sVcorr = lr_qp_approx(
           *sDeltaSigma_tskij, *p.qp_static->sMO_skia, *p.qp_static->sE_ska,
           p.qp_static->mu, _lr_dyson.kpq_map(), is_q_gamma(),
-          *_dyson.FT(), p.qp_static->qp_params);
+          *_dyson.FT(), p.qp_static->qp_params, *_MF);
       copy_shm(*sDeltaVcorr_skij, sVcorr);
       _mpi->comm.barrier();
       _Timer.stop("LR_QPGW_STATIC");

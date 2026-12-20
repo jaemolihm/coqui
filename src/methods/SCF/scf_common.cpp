@@ -46,13 +46,12 @@ double compute_Nelec(double mu, const nda::array<ComplexType, 4> &spectra,
   auto k_weight = mf.k_weight();
   double scl = (_ns == 1 and mf.npol() == 1 ? -2.0 : -1.0); 
 
-  const bool var_nbnd = mf.has_variable_nbnd();
   for (size_t n = 0; n < _nw; ++n) {
     long wn = FT.wn_mesh()(n);
     ComplexType omega_mu = FT.omega(wn) + mu;
     for (size_t is = 0; is < _ns; ++is) {
       for (size_t ik = 0; ik < nkpts; ++ik) {
-        size_t nb_k = var_nbnd ? size_t(mf.nbnd_k(ik)) : _nbnd;
+        size_t nb_k = mf.nbnd_k(ik);
         for (size_t ib = 0; ib < nb_k; ++ib) {
           Xw(n, is) += k_weight(ik) / (omega_mu - spectra(n, is, ik, ib));
         }
@@ -192,8 +191,6 @@ auto eval_thermodynamic_properties(comm_t& comm, dyson_type &dyson,
   int size = comm.size();
   int rank = comm.rank();
 
-  const bool var_nbnd = MF->has_variable_nbnd();
-
   // Evaluate Tr ln(-G0) in the (F, S) eigenbasis.
   ComplexType tr_ln_G0(0.0, 0.0);
   if (rank < ns * nkpts_ibz) {
@@ -203,21 +200,17 @@ auto eval_thermodynamic_properties(comm_t& comm, dyson_type &dyson,
     for (size_t sk = rank; sk < ns * nkpts_ibz; sk += size) {
       size_t is = sk / nkpts_ibz;
       size_t ik = sk % nkpts_ibz;
-      size_t nb_k = var_nbnd ? size_t(MF->nbnd_k(ik)) : nbnd;
+      size_t nb_k = MF->nbnd_k(ik);
       if (F_has_H0) {
         F = sF_skij.local()(is, ik, all, all);
       } else {
         F = sF_skij.local()(is, ik, all, all) + dyson.sH0_skij().local()(is, ik, all, all);
       }
       S_ij = dyson.sS_skij().local()(is, ik, all, all);
-      nda::array<double, 1> eigenvalues;
-      if (nb_k == nbnd) {
-        eigenvalues = nda::linalg::eigenvalues(F, S_ij);
-      } else {
-        auto act = nda::range(nb_k);
-        nda::matrix<ComplexType> F_act(F(act, act)), S_act(S_ij(act, act));
-        eigenvalues = nda::linalg::eigenvalues(F_act, S_act);
-      }
+      // eigenvalues of the active block [0, nb_k): S is singular on the padding
+      auto active = nda::range(nb_k);
+      nda::matrix<ComplexType> F_active(F(active, active)), S_active(S_ij(active, active));
+      auto eigenvalues = nda::linalg::eigenvalues(F_active, S_active);
       ComplexType buffer(0.0, 0.0);
       for (size_t ibnd = 0; ibnd < nb_k; ++ibnd) {
         if (eigenvalues(ibnd) - mu > 0) {
@@ -278,10 +271,8 @@ auto eval_thermodynamic_properties(comm_t& comm, dyson_type &dyson,
       }
       // calculate G_0 \Sigma by solving G_0^{-1} X = \Sigma
       G0_inv = omega_mu * dyson.sS_skij().local()(is, ik, all, all) - F;
-      size_t nb_k = var_nbnd ? size_t(MF->nbnd_k(ik)) : nbnd;
-      if (nb_k < nbnd) {
-        for (size_t i = nb_k; i < nbnd; ++i) G0_inv(i, i) = ComplexType(1.0);
-      }
+      // unit diagonal on the padded block [nb_k, nbnd) keeps G0_inv non-singular
+      for (size_t i = MF->nbnd_k(ik); i < nbnd; ++i) G0_inv(i, i) = ComplexType(1.0);
       // nda tensor branch requires F_layout. 
       G0_Sigma_w_F_layout = Sigma_w_ij;
       nda::lapack::getrf(G0_inv, ipiv);

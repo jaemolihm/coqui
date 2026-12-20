@@ -54,13 +54,18 @@ auto get_mf_MOs(utils::mpi_context_t<mpi3::communicator> &context, mf::MF &mf)
                                                      {mf.nspin(), mf.nkpts_ibz(), mf.nbnd(), mf.nbnd()});
   auto sE_ski = make_shared_array<Array_view_3D_t>(context.comm, context.internode_comm, context.node_comm,
                                                    {mf.nspin(), mf.nkpts_ibz(), mf.nbnd()});
-  update_MOs(sMO_skij, sE_ski, sF_skij, sS_skij);
+  update_MOs(sMO_skij, sE_ski, sF_skij, sS_skij, mf);
 
   return std::make_tuple(std::move(sMO_skij), std::move(sE_ski));
 }
 
+// Solves F C = S C E for each (s, ibz k). At a k with padded bands (nbnd_k(ik) < nbnd), F and S vanish on the
+// padded block, so S is singular there: only the active block [0, nbnd_k(ik)) is diagonalized, and the padded
+// MO rows and columns and energies are exactly zero. update_Dm, update_G and update_G_omega then give exactly
+// zero on the padding, and compute_Nelec counts only the active bands.
 void update_MOs(sArray_t<Array_view_4D_t> &sMO_skij, sArray_t<Array_view_3D_t> &sE_ski,
-                const sArray_t<Array_view_4D_t> &sF_skij, const sArray_t<Array_view_4D_t> &sS_skij) {
+                const sArray_t<Array_view_4D_t> &sF_skij, const sArray_t<Array_view_4D_t> &sS_skij,
+                const mf::MF &mf) {
   auto [ns, nkpts, nbnd, nbnd2] = sF_skij.shape();
   sMO_skij.win().fence();
   sE_ski.win().fence();
@@ -69,10 +74,18 @@ void update_MOs(sArray_t<Array_view_4D_t> &sMO_skij, sArray_t<Array_view_3D_t> &
     long ik = sk % nkpts;
     auto F         = sF_skij.local()(is, ik, nda::ellipsis{});
     auto S         = sS_skij.local()(is, ik, nda::ellipsis{});
+    long nb_k = mf.nbnd_k(ik);
 
-    auto [mo_e, coeffs] = nda::linalg::eigenelements(F, S);
-    sMO_skij.local()(is, ik, nda::ellipsis{}) = coeffs;
-    for (long i = 0; i < sE_ski.shape()[2]; ++i) sE_ski.local()(is, ik, i) = mo_e(i);
+    // 1. Diagonalize the active block (all bands when nb_k == nbnd)
+    nda::range active(nb_k);
+    nda::matrix<ComplexType> F_active(F(active, active)), S_active(S(active, active));
+    auto [mo_e, coeffs] = nda::linalg::eigenelements(F_active, S_active);
+    // 2. Zero the padded rows and columns of MO and the padded energies
+    sMO_skij.local()(is, ik, nda::ellipsis{}) = ComplexType(0.0);
+    sE_ski.local()(is, ik, nda::ellipsis{}) = ComplexType(0.0);
+    // 3. MO(active, active) = coeffs, E(active) = mo_e
+    sMO_skij.local()(is, ik, active, active) = coeffs;
+    for (long i = 0; i < nb_k; ++i) sE_ski.local()(is, ik, i) = mo_e(i);
   }
   sMO_skij.win().fence();
   sE_ski.win().fence();
@@ -200,12 +213,26 @@ void compute_G_from_mf(h5::group iter_grp, imag_axes_ft::IAFT &ft,
   sG_tskij.communicator()->barrier();
 }
 
+// Inverse of the MO matrix C(is, ik) restricted to the active bands [0, nb_k); rows and columns
+// of the padded bands stay zero. C is singular on the padding, so the full matrix cannot be inverted.
+// Called by add_evscf_vcorr, qp_approx and lr_qp_approx to map an MO-basis operator (QP energies or V_QPGW) back to the primary basis.
+template<typename MOinv_t, typename MO_t>
+void invert_active_MO(MOinv_t &&MOinv, MO_t const &MO, long nb_k) {
+  // 1. MOinv = 0
+  MOinv = 0.0;
+  // 2. MOinv(act, act) = C(act, act)^{-1}; with nb_k == nbnd this is the inverse of the full matrix
+  nda::range act(nb_k);
+  nda::matrix<ComplexType> MO_active = MO(act, act);
+  MOinv(act, act) = nda::inverse(MO_active);
+}
+
 void solve_qp_eqn(sArray_t<Array_view_3D_t> &sE_ska,
                   const sArray_t<Array_view_5D_t> &sSigma_tskij,
                   const sArray_t<Array_view_4D_t> &sVhf_skij,
                   const sArray_t<Array_view_4D_t> &sMO_skia,
                   double mu,
-                  const imag_axes_ft::IAFT &FT, qp_params_t &qp_params) {
+                  const imag_axes_ft::IAFT &FT, qp_params_t &qp_params,
+                  const mf::MF &mf) {
   using math::shm::make_shared_array;
   using math::nda::make_distributed_array;
   using local_Array_4D_t = nda::array<ComplexType, 4>;
@@ -213,6 +240,9 @@ void solve_qp_eqn(sArray_t<Array_view_3D_t> &sE_ska,
 
   auto comm = sE_ska.communicator();
   auto [ns, nkpts, nbnd, nbnd2] = sVhf_skij.shape();
+  utils::check(nbnd == mf.nbnd() and nkpts <= mf.nkpts(),
+               "solve_qp_eqn: MO/E arrays (nk={}, nb={}) must be on the mean field's k grid and bands (nkpts={}, nbnd={}).",
+               nkpts, nbnd, mf.nkpts(), mf.nbnd());
   auto nt = FT.nt_f();
   auto nw = FT.nw_f();
 
@@ -313,10 +343,16 @@ void solve_qp_eqn(sArray_t<Array_view_3D_t> &sE_ska,
     app_log(2, "  - ac algorithm:                               {}", qp_params.ac_alg);
     app_log(2, "  - eta:                                        {}", qp_params.eta);
     app_log(2, "  - tolerance for quasi-particle equation:      {}\n", qp_params.tol);
+    // The Pade fit of a padded band's zero column is 0/0; it is never evaluated.
     AC.init(iw_mesh, Sigma_loc_2D, qp_params.Nfit);
+    auto is_padded = [&](size_t I) {
+      auto [is, ik, ia] = I_to_ska(I);
+      return long(ia) >= mf.nbnd_k(ik); // true for a padded band slot of a k point with fewer active bands
+    };
     if (qp_params.qp_type == "sc" or qp_params.qp_type == "sc_bisection") {
       double res;
       for (size_t I = 0; I < dim1; ++I) {
+        if (is_padded(I)) continue;
         std::tie(E_loc_1D(I), res) =
             qp_eqn_bisection(Vhf_loc_1D(I).real(), AC, I, mu, E_loc_1D(I).real(), qp_params.tol, qp_params.eta);
       }
@@ -324,6 +360,7 @@ void solve_qp_eqn(sArray_t<Array_view_3D_t> &sE_ska,
       bool conv;
       double res;
       for (size_t I = 0; I < dim1; ++I) {
+        if (is_padded(I)) continue;
         std::tie(E_loc_1D(I), res, conv) =
             qp_eqn_secant(Vhf_loc_1D(I).real(), AC, I, mu, E_loc_1D(I).real(), 400, qp_params.tol, qp_params.eta);
         if (!conv) {
@@ -333,11 +370,13 @@ void solve_qp_eqn(sArray_t<Array_view_3D_t> &sE_ska,
       }
     } else if (qp_params.qp_type == "linearized") {
       for (size_t I = 0; I < dim1; ++I) {
+        if (is_padded(I)) continue;
         E_loc_1D(I) = qp_eqn_linearized(Vhf_loc_1D(I).real(), AC, I, mu, E_loc_1D(I).real(), qp_params.eta);
       }
     } else if (qp_params.qp_type == "spectral") {
       bool conv;
       for (size_t I = 0; I < dim1; ++I) {
+        if (is_padded(I)) continue;
         std::tie(E_loc_1D(I), conv) = qp_eqn_spectral(Vhf_loc_1D(I).real(), AC, I, mu, E_loc_1D(I).real(), qp_params.tol, qp_params.eta);
         if (!conv) {
           auto [is, ik, ia] = I_to_ska(I);
@@ -406,7 +445,7 @@ void add_evscf_vcorr(MBState &mb_state,
   }
 
   // Solve the QP equation to get new QP energies. 
-  solve_qp_eqn(sE_ska, mb_state.sSigma_tskij.value(), sHeff_skij, sMO_skia, mu, FT, qp_params);
+  solve_qp_eqn(sE_ska, mb_state.sSigma_tskij.value(), sHeff_skij, sMO_skia, mu, FT, qp_params, *eri.MF());
   mb_state.sG_tskij.reset();
   mb_state.sSigma_tskij.reset();
 
@@ -417,8 +456,7 @@ void add_evscf_vcorr(MBState &mb_state,
   for (size_t sk = mpi->node_comm.rank(); sk < ns*nkpts; sk += mpi->node_comm.size()) {
     size_t is = sk / nkpts;
     size_t ik = sk % nkpts;
-    auto MO = make_matrix_view(sMO_skia.local()(is, ik, nda::ellipsis{}));
-    sMOinv_skai.local()(is, ik, nda::ellipsis{}) = nda::inverse(MO);
+    invert_active_MO(sMOinv_skai.local()(is, ik, nda::ellipsis{}), sMO_skia.local()(is, ik, nda::ellipsis{}), eri.MF()->nbnd_k(ik));
   }
   sMOinv_skai.win().fence();
 
@@ -443,7 +481,8 @@ void add_evscf_vcorr(MBState &mb_state,
 auto qp_approx(const sArray_t<Array_view_5D_t> &sSigma_tskij,
                const sArray_t<Array_view_4D_t> &sMO_skia,
                const sArray_t<Array_view_3D_t> &sE_ska, double mu,
-               const imag_axes_ft::IAFT &FT, qp_params_t &qp_params)
+               const imag_axes_ft::IAFT &FT, qp_params_t &qp_params,
+               const mf::MF &mf)
                -> sArray_t<Array_view_4D_t> {
   using math::shm::make_shared_array;
   using math::nda::make_distributed_array;
@@ -453,6 +492,9 @@ auto qp_approx(const sArray_t<Array_view_5D_t> &sSigma_tskij,
   auto internode_comm = sSigma_tskij.internode_comm();
   auto node_comm = sSigma_tskij.node_comm();
   auto [ns, nkpts, nbnd] = sE_ska.shape();
+  utils::check(nbnd == mf.nbnd() and nkpts <= mf.nkpts(),
+               "qp_approx: MO/E arrays (nk={}, nb={}) must be on the mean field's k grid and bands (nkpts={}, nbnd={}).",
+               nkpts, nbnd, mf.nkpts(), mf.nbnd());
   auto nt = FT.nt_f();
   auto nw = FT.nw_f();
 
@@ -532,6 +574,8 @@ auto qp_approx(const sArray_t<Array_view_5D_t> &sSigma_tskij,
   sVcorr_skij.win().fence();
   for (size_t I = 0; I < dim1; ++I) {
     auto [s, k, a, b] = I_to_skab(I);
+    // Vcorr stays zero on the padded bands
+    if (long(a) >= mf.nbnd_k(k) or long(b) >= mf.nbnd_k(k)) continue;
     if (qp_params.off_diag_mode == "qp_energy") {
       double eps_a = sE_ska.local()(s, k, a).real() - mu;
       double eps_b = sE_ska.local()(s, k, b).real() - mu;
@@ -553,8 +597,7 @@ auto qp_approx(const sArray_t<Array_view_5D_t> &sSigma_tskij,
   for (size_t sk = node_comm->rank(); sk < ns*nkpts; sk += node_comm->size()) {
     size_t is = sk / nkpts;
     size_t ik = sk % nkpts;
-    auto MO = make_matrix_view(sMO_skia.local()(is, ik, nda::ellipsis{}));
-    sMOinv_skai.local()(is, ik, nda::ellipsis{}) = nda::inverse(MO);
+    invert_active_MO(sMOinv_skai.local()(is, ik, nda::ellipsis{}), sMO_skia.local()(is, ik, nda::ellipsis{}), mf.nbnd_k(ik));
   }
   sMOinv_skai.win().fence();
 
@@ -591,7 +634,8 @@ auto lr_qp_approx(const sArray_t<Array_view_5D_t> &sDeltaSigma_tskij,
                   const sArray_t<Array_view_4D_t> &sMO_skia,
                   const sArray_t<Array_view_3D_t> &sE_ska, double mu,
                   const nda::array<int, 1> &kpq_map, bool q_is_gamma,
-                  const imag_axes_ft::IAFT &FT, const qp_params_t &qp_params)
+                  const imag_axes_ft::IAFT &FT, const qp_params_t &qp_params,
+                  const mf::MF &mf)
                   -> sArray_t<Array_view_4D_t> {
   using math::shm::make_shared_array;
   using math::nda::make_distributed_array;
@@ -601,6 +645,9 @@ auto lr_qp_approx(const sArray_t<Array_view_5D_t> &sDeltaSigma_tskij,
   auto internode_comm = sDeltaSigma_tskij.internode_comm();
   auto node_comm = sDeltaSigma_tskij.node_comm();
   auto [ns, nkpts, nbnd] = sE_ska.shape();
+  utils::check(nbnd == mf.nbnd() and nkpts <= mf.nkpts(),
+               "lr_qp_approx: MO/E arrays (nk={}, nb={}) must be on the mean field's k grid and bands (nkpts={}, nbnd={}).",
+               nkpts, nbnd, mf.nkpts(), mf.nbnd());
   auto nt = FT.nt_f();
   auto nw = FT.nw_f();
 
@@ -681,6 +728,8 @@ auto lr_qp_approx(const sArray_t<Array_view_5D_t> &sDeltaSigma_tskij,
   for (size_t I = 0; I < dim1; ++I) {
     auto [s, k, a, b] = I_to_skab(I);
     long kq = kpq_map(k);
+    // ΔVcorr stays zero on the padded bands: rows a on k+q (nbnd_k(kq)), columns b on k (nbnd_k(k))
+    if (long(a) >= mf.nbnd_k(kq) or long(b) >= mf.nbnd_k(k)) continue;
     if (qp_params.off_diag_mode == "qp_energy") {
       // left index a on k+q, right index b on k
       double eps_a = sE_ska.local()(s, kq, a).real() - mu;
@@ -703,8 +752,7 @@ auto lr_qp_approx(const sArray_t<Array_view_5D_t> &sDeltaSigma_tskij,
   for (size_t sk = node_comm->rank(); sk < ns*nkpts; sk += node_comm->size()) {
     size_t is = sk / nkpts;
     size_t ik = sk % nkpts;
-    auto MO = make_matrix_view(sMO_skia.local()(is, ik, nda::ellipsis{}));
-    sMOinv_skai.local()(is, ik, nda::ellipsis{}) = nda::inverse(MO);
+    invert_active_MO(sMOinv_skai.local()(is, ik, nda::ellipsis{}), sMO_skia.local()(is, ik, nda::ellipsis{}), mf.nbnd_k(ik));
   }
   sMOinv_skai.win().fence();
 
@@ -767,7 +815,7 @@ void add_qpscf_vcorr(MBState &mb_state,
   FT.check_leakage(mb_state.sSigma_tskij.value(), imag_axes_ft::fermion, "Self-energy");
 
   // Add the correlation contribution to the QP Hamiltonian.
-  auto sVcorr_skij = qp_approx(mb_state.sSigma_tskij.value(),  sMO_skia, sE_ska, mu, FT, qp_params);
+  auto sVcorr_skij = qp_approx(mb_state.sSigma_tskij.value(),  sMO_skia, sE_ska, mu, FT, qp_params, *eri.MF());
   if (mpi->node_comm.root()) sHeff_skij.local() += sVcorr_skij.local();
   mpi->comm.barrier();
  
@@ -788,11 +836,10 @@ double compute_Nelec(double mu, const mf::MF &mf, const sArray_t<Array_view_3D_t
   nda::array<double, 1> nel_i(nbnd);
 
   auto k_weight = mf.k_weight();
-  const bool var_nbnd = mf.has_variable_nbnd();
   double nel = 0.0;
   for (size_t s = 0; s < ns; ++s) {
     for (size_t k = 0; k < nkpts; ++k) {
-      size_t nb_k = var_nbnd ? size_t(mf.nbnd_k(k)) : nbnd;
+      size_t nb_k = mf.nbnd_k(k);
       nel_i(nda::range(nb_k)) = FD_occ(sE_ski.local()(s, k, nda::range(nb_k)));
       nel += k_weight(k) * nda::sum(nel_i(nda::range(nb_k)));
     }
@@ -932,7 +979,7 @@ void write_mf_data(mf::MF &mf, const imag_axes_ft::IAFT &ft,
   hamilt::set_fock(mf, std::addressof(psp), sHeff_skij, false);
   hamilt::set_H0(mf, std::addressof(psp), sH0_skij);
   hamilt::set_ovlp(mf, sS_skij);
-  update_MOs(sMO_skia, sE_ska, sHeff_skij, sS_skij);
+  update_MOs(sMO_skia, sE_ska, sHeff_skij, sS_skij, mf);
   mu = update_mu(mu, mf, sE_ska, ft.beta());
   update_Dm(sDm_skij, sMO_skia, sE_ska, mu, ft.beta());
 

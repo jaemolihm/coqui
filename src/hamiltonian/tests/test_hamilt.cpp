@@ -244,7 +244,7 @@ void get_density_ovlp(mpi_context_t& mpi, mf::MF &mf,
     hamilt::set_fock(mf, &psp, sHeff_skij, false);
 
     // Obtains MO coefficients and energies from the given mean-field object
-    methods::update_MOs(sMO_skia, sE_ska, sHeff_skij, sS_skij);
+    methods::update_MOs(sMO_skia, sE_ska, sHeff_skij, sS_skij, mf);
     mu = methods::update_mu(mu, mf, sE_ska, beta);
     methods::update_Dm(sDm_skij, sMO_skia, sE_ska, mu, beta);
   }

@@ -189,7 +189,7 @@ public:
   long nbnd_aux() const { return sys.nbnd_aux; }
   decltype(auto) nbnd_k() const { return sys.nbnd_k(); }
   int nbnd_k(int ik) const { return sys.nbnd_k(ik); }
-  bool has_variable_nbnd() const { return sys.variable_nbnd; }
+  bool has_variable_nbnd() const { return sys.has_variable_nbnd(); }
   int fft_grid_size() const { return fft_mesh(0)*fft_mesh(1)*fft_mesh(2); }
   int nnr() const { return fft_grid_size(); }
   decltype(auto) fft_grid_dim() const { return fft_mesh(); }
@@ -212,9 +212,8 @@ public:
   bdft_readonly(std::shared_ptr<utils::mpi_context_t<comm_t>> mpi,
                 std::string outdir, std::string prefix, 
                 double ecut_ = 0.0, long n_ = -1,
-                std::string close_multiplets = "none",
-                double multiplet_tol = utils::degenerate_eigval_tol):
-    sys(std::move(mpi), outdir, prefix, n_, close_multiplets, multiplet_tol),
+                bool drop_split_multiplets = false):
+    sys(std::move(mpi), outdir, prefix, n_, drop_split_multiplets),
     h5file(std::nullopt),
     ecut(ecut_<=0.1?sys.ecutrho:ecut_), 
     fft_mesh( ecut_>0.0 ? nda::stack_array<int, 3>{grids::find_fft_mesh(sys.mpi->comm,ecut,sys.recv,sys.bz().symm_list)} : sys.fft_mesh),
@@ -224,10 +223,8 @@ public:
   {
     // build symmetry rotations: only correct with orthogonal bases, fix!
     auto slist = utils::find_inverse_symmetry(sys.bz().qsymms,sys.bz().symm_list);
-    if(close_multiplets != "none" and not sys.augmented and slist.size() > 0) {
-      auto nbnd_k_ibz = utils::close_cut_top_multiplets(*this, sys.bz().symm_list, close_multiplets, multiplet_tol);
-      sys.set_nbnd_k(nbnd_k_ibz);
-    }
+    if(drop_split_multiplets and slist.size() > 0)
+      sys.set_nbnd_k(utils::drop_nonunitary_top_multiplets(*this, sys.bz().symm_list));
     if(slist.size() > 0) 
       std::tie(sk_to_n,dmat) = utils::generate_dmatrix<true>(*this, sys.bz().symm_list, slist, /*assume_irreducible=*/not sys.augmented);
 
@@ -256,42 +253,12 @@ public:
   // hyperslab, so opening the basis with fewer bands never materializes the full
   // stored matrix. Returns nbnd_stored, so the caller can report a truncating read.
   long read_hks_matrix(nda::array_view<ComplexType,4> H) const
-  {
-    long n = mf::read_band_matrix_dataset<4>(sys.filename, "H_KS_skij", H);
-    if(sys.variable_nbnd) {
-      long nb = H.extent(2);
-      for(long is = 0; is < H.extent(0); ++is)
-        for(long ik = 0; ik < H.extent(1); ++ik) {
-          long nb_k = sys.nbnd_k(ik);
-          if(nb_k < nb) {
-            H(is, ik, nda::range(nb_k, nb), nda::range::all) = ComplexType(0.0);
-            H(is, ik, nda::range::all, nda::range(nb_k, nb)) = ComplexType(0.0);
-          }
-        }
-    }
-    return n;
-  }
+  { return mf::read_band_matrix_dataset<4>(sys.filename, "H_KS_skij", H, sys.nbnd_k); }
 
   // Read the stored velocity matrix Orbitals/v0_skxij -- (nspin, nkpts_ibz, 3, nbnd_stored,
   // nbnd_stored) over the IBZ -- into `v0`; see mf::read_band_matrix_dataset.
   long read_v0(nda::array_view<ComplexType,5> v0) const
-  {
-    long n = mf::read_band_matrix_dataset<5>(sys.filename, "v0_skxij", v0);
-    if(sys.variable_nbnd) {
-      long nb = v0.extent(3);
-      for(long is = 0; is < v0.extent(0); ++is)
-        for(long ik = 0; ik < v0.extent(1); ++ik) {
-          long nb_k = sys.nbnd_k(ik);
-          if(nb_k < nb) {
-            for(long x = 0; x < v0.extent(2); ++x) {
-              v0(is, ik, x, nda::range(nb_k, nb), nda::range::all) = ComplexType(0.0);
-              v0(is, ik, x, nda::range::all, nda::range(nb_k, nb)) = ComplexType(0.0);
-            }
-          }
-        }
-    }
-    return n;
-  }
+  { return mf::read_band_matrix_dataset<5>(sys.filename, "v0_skxij", v0, sys.nbnd_k); }
 
   bdft_readonly(bdft_readonly const& other):
     sys(other.sys),
@@ -336,6 +303,8 @@ public:
     constexpr int i0 = (rank==3?0:1);
     decltype(nda::range::all) all;
 
+    utils::check(not mf.has_variable_nbnd(), "bdft_readonly(psi): not supported with drop_split_multiplets "
+                 "(k-dependent active band count)");
     utils::check( sys.nspin == sys.nspin_in_basis, "Error: Finish implementation of nspin_in_basis");
     // can only change orbitals, 
     // everything else must remain consistent, for now
@@ -350,7 +319,6 @@ public:
     int ngm = wfc_g.size();
     sys.nbnd = norb+b0; 
     sys.nbnd_k = nda::array<int, 1>(sys.bz().nkpts, sys.nbnd);
-    sys.variable_nbnd = false;
     sys.occ = nda::array<double,3>::zeros({sys.nspin,sys.bz().nkpts,norb+b0}); 
     sys.eigval = nda::array<double,3>::zeros({sys.nspin,sys.bz().nkpts,norb+b0}); 
     if(update_eig_occ) {
@@ -460,6 +428,8 @@ public:
     constexpr int i0 = (rank==3?0:1);
     decltype(nda::range::all) all;
 
+    utils::check(not mf.has_variable_nbnd(), "bdft_readonly(augmented): not supported with drop_split_multiplets "
+                 "(k-dependent active band count)");
     utils::check( sys.nspin == sys.nspin_in_basis, "Error: Finish implementation of nspin_in_basis");
     utils::check( wfc_g.size() == psi.global_shape()[i0+2], "Shape mismatch.");
     utils::check( sys.bz().nkpts_ibz == psi.global_shape()[i0+0], "Shape mismatch.");
@@ -479,7 +449,6 @@ public:
 
     sys.nbnd = norb;
     sys.nbnd_k = nda::array<int, 1>(sys.bz().nkpts, sys.nbnd);
-    sys.variable_nbnd = false;
     sys.augmented = true;
     sys.augment_type = std::move(augment_type_in);
     // The returned in-memory object must agree with the file it just wrote:
@@ -590,6 +559,8 @@ public:
   { 
     decltype(nda::range::all) all;
         
+    utils::check(not mf.has_variable_nbnd(), "bdft_readonly(aux): not supported with drop_split_multiplets "
+                 "(k-dependent active band count)");
     utils::check( sys.nspin == sys.nspin_in_basis, "Error: Finish implementation of nspin_in_basis");
     utils::check( mf.nbnd_aux() == 0, "Error in bdft_readonly constructor(mf, orb_list): mf.nbnd_aux>0: {}",mf.nbnd_aux());
     utils::check(orb_list.shape()[0] == sys.bz().nkpts_ibz, "Shape mismatch.");
@@ -600,7 +571,6 @@ public:
     long nbnd_0 = sys.nbnd;
     sys.nbnd = n0; 
     sys.nbnd_k = nda::array<int, 1>(sys.bz().nkpts, sys.nbnd);
-    sys.variable_nbnd = false;
     sys.nbnd_aux = naux;
     {
       auto tocc = sys.occ;
@@ -704,15 +674,8 @@ public:
     app_log(1, "  Number of spins in basis   =  {}", sys.nspin_in_basis);
     app_log(1, "  Number of polarizations    = {}", sys.npol);
     app_log(1, "  Number of bands            = {}", sys.nbnd);
-    if(sys.variable_nbnd) {
-      int nmin = *std::min_element(sys.nbnd_k.begin(), sys.nbnd_k.end());
-      int nmax = *std::max_element(sys.nbnd_k.begin(), sys.nbnd_k.end());
-      int n_ibz_adj = 0, n_fbz_adj = 0;
-      for(int ik = 0; ik < sys.bz().nkpts_ibz; ++ik) if(sys.nbnd_k(ik) < sys.nbnd) ++n_ibz_adj;
-      for(int ik = 0; ik < sys.bz().nkpts; ++ik) if(sys.nbnd_k(ik) < sys.nbnd) ++n_fbz_adj;
-      app_log(1, "  Active bands per k (padded)= [{}, {}] ({}/{} IBZ k, {}/{} full-BZ k padded)",
-              nmin, nmax, n_ibz_adj, sys.bz().nkpts_ibz, n_fbz_adj, sys.bz().nkpts);
-    }
+    if(sys.has_variable_nbnd())
+      mf::log_active_bands(sys.nbnd_k, sys.nbnd, sys.bz().nkpts_ibz, "  Active bands per k (padded)");
     app_log(1, "  Monkhorst-Pack mesh        = ({},{},{})", sys.bz().kp_grid(0), sys.bz().kp_grid(1), sys.bz().kp_grid(2));
     app_log(1, "  K-points                   = {} total, {} in the IBZ", sys.bz().nkpts, sys.bz().nkpts_ibz);
     app_log(1, "  Number of electrons        = {}", sys.nelec);

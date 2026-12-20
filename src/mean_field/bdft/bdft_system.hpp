@@ -38,6 +38,7 @@
 #include "utilities/concepts.hpp"
 
 #include "mean_field/mf_source.hpp"
+#include "mean_field/active_bands.hpp"
 #include "mean_field/symmetry/bz_symmetry.hpp"
 
 namespace mf {
@@ -50,14 +51,13 @@ namespace mf {
 
       bdft_system(std::shared_ptr<utils::mpi_context_t<mpi3::communicator>> mpi_,
                   std::string outdir_, std::string prefix_, int _nbnd,
-                  std::string close_multiplets = "none",
-                  double multiplet_tol = utils::degenerate_eigval_tol) :
+                  bool drop_split_multiplets = false) :
       mpi(std::move(mpi_)), outdir(outdir_), prefix(prefix_), filename(outdir_ + "/" + prefix_ + ".h5")
       {
         utils::check(_nbnd!=0, "Error in bdft_system: nbnd==0.");
         utils::check(std::filesystem::exists(filename),
 		     " Error in bdft_system: filename: {} does not exist.",filename);
-        initialize_from_h5(_nbnd, close_multiplets, multiplet_tol);
+        initialize_from_h5(_nbnd, drop_split_multiplets);
       }
 
       template<class MF>
@@ -140,7 +140,6 @@ namespace mf {
       // active band count per k-point (<= nbnd, constant on each symmetry star);
       // slots [nbnd_k(ik), nbnd) are zero-padded decoupled bands.
       nda::array<int, 1> nbnd_k;
-      bool variable_nbnd = false;
       // orbitals are stored on fft grid or not
       bool orb_on_fft_grid = true;
       // plane-wave cutoff for charge density
@@ -249,7 +248,7 @@ namespace mf {
         if(nbnd_aux>0) nda::h5_write(ogrp, "eigval_aux", eigval_aux, false);
         if(nbnd_aux>0) nda::h5_write(ogrp, "aux_weight", aux_weight, false);
         nda::h5_write(ogrp, "occ", occ, false);
-        if(variable_nbnd) nda::h5_write(ogrp, "nbnd_k", nbnd_k, false);
+        if(has_variable_nbnd()) nda::h5_write(ogrp, "nbnd_k", nbnd_k, false);
         if(augmented) {
           if(aug_band_weight.size() > 0) {
             nda::h5_write(ogrp, "augmented_band_weights", aug_band_weight, false);
@@ -261,39 +260,17 @@ namespace mf {
         }
       }
 
-      // Apply per-IBZ-k active band counts (expanded across stars via kp_to_ibz).
-      void set_nbnd_k(nda::array<int, 1> const& nk_ibz)
+      // True when some k-point has an active band count nbnd_k(ik) below nbnd.
+      bool has_variable_nbnd() const { return mf::has_variable_nbnd(nbnd_k, nbnd); }
+
+      // Apply per-IBZ-k active band counts: see mf::set_nbnd_k.
+      void set_nbnd_k(nda::array<int, 1> const& nbnd_k_ibz)
       {
-        int nkpts = _symm.nkpts;
-        int nkpts_ibz = _symm.nkpts_ibz;
-        utils::check(nk_ibz.extent(0) == nkpts_ibz,
-                     "bdft_system::set_nbnd_k: size {} != nkpts_ibz {}.", nk_ibz.extent(0), nkpts_ibz);
-        if(nbnd_k.extent(0) != nkpts) nbnd_k = nda::array<int, 1>(nkpts, nbnd);
-        variable_nbnd = false;
-        for(int ik = 0; ik < nkpts; ++ik) {
-          int n_act = nk_ibz(_symm.kp_to_ibz(ik));
-          utils::check(n_act >= 1 and n_act <= nbnd,
-                       "bdft_system::set_nbnd_k: invalid nbnd_k({}) = {} (nbnd = {}).", ik, n_act, nbnd);
-          nbnd_k(ik) = n_act;
-          if(n_act < nbnd) {
-            variable_nbnd = true;
-            for(int is = 0; is < nspin; ++is) {
-              for(int ib = n_act; ib < nbnd; ++ib) {
-                utils::check(std::abs(occ(is, ik, ib)) < 1e-8,
-                             "bdft_system::set_nbnd_k: refusing to drop occupied band ib={} at ik={} (occ={}).",
-                             ib, ik, occ(is, ik, ib));
-                eigval(is, ik, ib) = 0.0;
-                occ(is, ik, ib) = 0.0;
-              }
-            }
-          }
-        }
+        nbnd_k = mf::set_nbnd_k(nbnd_k_ibz, _symm.kp_to_ibz, nbnd, eigval, occ);
       }
 
       private:
-      void initialize_from_h5(int _nbnd = -1,
-                              std::string close_multiplets = "none",
-                              double multiplet_tol = utils::degenerate_eigval_tol)
+      void initialize_from_h5(int _nbnd = -1, bool drop_split_multiplets = false)
       {
         using nda::range;
         decltype(nda::range::all) all;
@@ -342,6 +319,8 @@ namespace mf {
           augmented = (augmented_flag != 0);
           if(augmented) h5::h5_read(sgrp, "augment_type", augment_type);
         }
+        utils::check(not drop_split_multiplets or (not augmented and npol == 1),
+                     "bdft_system: drop_split_multiplets is not supported for augmented or npol > 1 files.");
         species = std::vector<std::string>(nspecies);
         at_ids  = nda::array<int, 1>(natoms);
         at_pos  = nda::array<double, 2>(natoms, 3);
@@ -411,24 +390,21 @@ namespace mf {
             nbnd_k_ibz(ik) = std::min(nbnd, nk_file(ik));
         }
 
+        eigval = nda::array<double, 3>(nspin, nkpts, npol*nbnd);
+        eigval_aux = nda::array<double, 3>(nspin, nkpts, npol*nbnd_aux);
+        aux_weight = nda::array<double, 3>(nspin, nkpts, npol*nbnd_aux);
+        occ    = nda::array<double, 3>(nspin, nkpts, npol*nbnd);
         {
           nda::array<double, 3> e_;
           nda::h5_read(grp, "Orbitals/eigval", e_);
           utils::check( e_.extent(0) == nspin and
                         e_.extent(1) >= nkpts_ibz and e_.extent(2) >= nbnd,
                         "Error with eigval: Incorrect dimensions in h5.");
-          if(close_multiplets != "none") {
-            int nb_max = nbnd;
-            nda::array<int, 1> nk_cm;
-            std::tie(nb_max, nk_cm) = utils::nbnd_k_from_eigvals(e_, nkpts_ibz, nbnd, close_multiplets, multiplet_tol);
-            nbnd = nb_max;
+          if(drop_split_multiplets) {
+            auto nbnd_k_eig = mf::nbnd_k_from_eigvals(e_, nkpts_ibz, nbnd);
             for(int ik = 0; ik < nkpts_ibz; ++ik)
-              nbnd_k_ibz(ik) = has_file_nbnd_k ? std::min(nbnd_k_ibz(ik), nk_cm(ik)) : nk_cm(ik);
+              nbnd_k_ibz(ik) = has_file_nbnd_k ? std::min(nbnd_k_ibz(ik), nbnd_k_eig(ik)) : nbnd_k_eig(ik);
           }
-          eigval = nda::array<double, 3>(nspin, nkpts, npol*nbnd);
-          eigval_aux = nda::array<double, 3>(nspin, nkpts, npol*nbnd_aux);
-          aux_weight = nda::array<double, 3>(nspin, nkpts, npol*nbnd_aux);
-          occ    = nda::array<double, 3>(nspin, nkpts, npol*nbnd);
           eigval(all,range(nkpts_ibz),all) = e_(range(nspin),range(nkpts_ibz),range(nbnd)); 
           nda::h5_read(grp, "Orbitals/occ", e_);
           utils::check( e_.extent(0) == nspin and
@@ -442,8 +418,7 @@ namespace mf {
           }
         }
         nbnd_k = nda::array<int, 1>(nkpts, nbnd);
-        variable_nbnd = false;
-        if(has_file_nbnd_k or close_multiplets != "none")
+        if(has_file_nbnd_k or drop_split_multiplets)
           set_nbnd_k(nbnd_k_ibz);
 
         has_v0 = ogrp.has_dataset("v0_skxij");
@@ -519,7 +494,6 @@ namespace mf {
         aux_weight = mf.aux_weight(); 
         occ        = mf.occ();
         nbnd_k     = mf.nbnd_k();
-        variable_nbnd = mf.has_variable_nbnd();
 
       }
 
