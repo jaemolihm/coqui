@@ -781,8 +781,7 @@ namespace solvers {
             // Dense matrix: the entries of the tile are the tile, row-major
             std::copy_n(in, pos.size(), tile);
           } else {
-            // Tile of sum_{i,b} F_{i,b} W_i F_{i,b}^H (selected block pairs: the entries not in the list are zero)
-            if (sel) std::fill_n(store.data(), b.block_elements(), ComplexType(0));
+            // Tile of sum_{i,b} F_{i,b} W_i F_{i,b}^H (with sel, from_irrep_blocks_tile reads only the entries of selected block pairs)
             for (size_t k = 0; k < pos.size(); ++k) store[pos[k]] = in[k];
             from_irrep_blocks_tile(store.data(), b, tile, NQ, P0, NP, Q0, NQ, Rv, sel);
           }
