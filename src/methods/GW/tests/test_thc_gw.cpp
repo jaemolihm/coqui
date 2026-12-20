@@ -405,11 +405,13 @@ namespace bdft_tests {
     REQUIRE(d_Dm < 1e-8);
     REQUIRE(d_head < 1e-7);
     REQUIRE(d_e < 1e-7);
-    // real_pair_orbits (real half-spectrum transforms, real Hadamard products, real G_R_reps cache) vs unordered_pair_orbits alone: the same W and G
-    // up to the imaginary part of the R-space values. Measured on this fixture (COQUI_M5 debug print, not kept): Im W_R / ||W_R|| = 1.8e-13 (first
-    // W), 3e-14, 1e-14, 4e-15 and Im G_R / ||G_R|| = 3-5e-16, against 1e-16 and 1e-16 on GaP 8^3 (gate: Sigma 8.6e-15 real vs unordered). Here
-    // Sigma differs by 1.0e-7, Dm by 2.4e-10; that the LiH Sigma amplifies a 1e-13 perturbation to 1e-7 was not isolated, and the GaP gate is the
-    // accuracy test; this test checks that the real path is taken and agrees with the complex one far below the O(1) of a wrong half-spectrum map.
+    // real_pair_orbits (real half-spectrum transforms, real Hadamard products, real G_R_reps cache) vs unordered_pair_orbits alone: the same G and W
+    // up to the imaginary part of the R-space values (Im W_R / ||W_R|| = 1.8e-13 for the first W on this fixture). The first Pi of the two runs
+    // differs by ||Pi_real - Pi_unordered|| / ||Pi|| = 1.4e-16 (selected block pairs, summed over tau), so the Sigma difference below (1e-7, the
+    // size of the unordered-vs-default one above) arises after Pi, in the W step of this 79-pivot THC (consistent with round-off amplified there;
+    // the amplification itself was not isolated), not in the real Pi. On this 2x2x2 mesh every slot is its own -k (TRIM) and n2/2 + 1 = n2, so the test checks the plumbing of the real transforms
+    // (flag, real cache, shapes) only; the half-spectrum row map and the conjugated read are tested in test_pivot_symmetry.cpp
+    // (pair_orbits_real_half_spectrum) and test_fft_nda.cpp (fft_kR_real), and the accuracy by the GaP and diamond gates.
     auto real = run(true, "coqui_uo_real", true);
     double r_sigma = rel(real.Sigma, on.Sigma), r_F = rel(real.F, on.F), r_Dm = rel(real.Dm, on.Dm), r_head = rel(real.head, on.head);
     double r_e = std::max(std::abs(real.e_hf - on.e_hf), std::abs(real.e_corr - on.e_corr));

@@ -361,11 +361,10 @@ namespace solvers {
 
     // Real R space (real_pair_orbits): G(R) of the representatives is real, so G(k) is permuted to the rows of the half spectrum only and
     // the transforms are real ones; the R-space arrays are real
-    const bool real_R = _real_pair_orbits;
     std::vector<pivot_row_t> half_rows;
     std::vector<std::pair<long, bool>> half_read_rows;
     nda::array<ComplexType, 2> G_half;   // (nkpts_half, nrep): G(k) of the half spectrum before the c2r transform, Pi of the half spectrum after the r2c one
-    if (real_R) {
+    if (_real_pair_orbits) {
       half_rows = half_spectrum_rows(perm_rows, *_fft_k);
       half_read_rows = _fft_k->real_to_half_read_rows();
       G_half = nda::array<ComplexType, 2>(_fft_k->nkpts_half(), nrep);
@@ -378,17 +377,22 @@ namespace solvers {
         {long(ns), long(nkpts_ibz), NP_loc, NQ_loc}, {0, 0, P_origin, Q_origin}, {1, 1, 1, 1});
     nda::array<ComplexType, 3> Gp_rep, Gn_rep;   // complex R space (default path)
     nda::array<double, 3> Gp_real, Gn_real;      // real R space (real_pair_orbits)
-    if (real_R) {
+    if (_real_pair_orbits) {
       Gp_real = nda::array<double, 3>(ns, nkpts, nrep);
       if (not G_R_reps) Gn_real = nda::array<double, 3>(ns, nkpts, nrep);   // with the cache, G(beta-tau) is written into it
     } else {
       Gp_rep = nda::array<ComplexType, 3>(ns, nkpts, nrep);
       if (not G_R_reps) Gn_rep = nda::array<ComplexType, 3>(ns, nkpts, nrep);
     }
-    if (G_R_reps)
-      G_R_reps->emplace(MBState::G_R_reps_t{real_R ? nda::array<ComplexType, 5>() : nda::array<ComplexType, 5>(nt_loc, 2, ns, nkpts, nrep),
-                                            real_R ? nda::array<double, 5>(nt_loc, 2, ns, nkpts, nrep) : nda::array<double, 5>(),
-                                            orbits.reps});
+    if (G_R_reps) {
+      if (_real_pair_orbits) {
+        // Real cache: G is empty
+        G_R_reps->emplace(MBState::G_R_reps_t{nda::array<ComplexType, 5>(), nda::array<double, 5>(nt_loc, 2, ns, nkpts, nrep), orbits.reps});
+      } else {
+        // Complex cache: G_real is empty
+        G_R_reps->emplace(MBState::G_R_reps_t{nda::array<ComplexType, 5>(nt_loc, 2, ns, nkpts, nrep), nda::array<double, 5>(), orbits.reps});
+      }
+    }
     _Timer.stop("PI_ALLOC_R");
 
     auto Pi_tqPQ_loc  = dPi_tqPQ.local();
@@ -433,8 +437,10 @@ namespace solvers {
       }
     };
 
+    // The real and the complex R-space bodies differ in the value type of every array, in the conjugation of the Hadamard product and in the
+    // transform pair and read map, and are written side by side; the complex body is the default path.
     for (size_t it=0; it<nt_loc; it++) {
-      if (real_R) {
+      if (_real_pair_orbits) {
         // Real R space: G(tau) and G(beta-tau) real; G(beta-tau) goes straight into the cache if there is one
         setup_G_R(G_tskij(it+t_origin,nda::ellipsis{}), Gp_real);
         auto Gn_view = G_R_reps ? G_R_reps->value().G_real(it, 1, nda::ellipsis{}) : nda::array_view<double, 3>(Gn_real);

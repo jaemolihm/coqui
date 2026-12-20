@@ -29,6 +29,8 @@
 
 #include "methods/ERI/pivot_symmetry.hpp"
 #include "methods/ERI/little_group_basis.hpp"
+#include "numerics/fft/nda.hpp"
+#include "numerics/fft/fft_kR.hpp"
 
 namespace bdft_tests {
 using namespace methods;
@@ -1044,6 +1046,104 @@ TEST_CASE("pair_orbits_unordered", "[pivot_symmetry]") {
       REQUIRE(max_fold <= max_unf);
     }
   REQUIRE(n_checked >= 10);
+}
+
+// Half-spectrum path of real_pair_orbits (half_spectrum_rows, permute_pivot_pairs, fft_kR_t::half_to_real / real_to_half,
+// real_to_half_read_rows, unpack_pair_orbits with slot_row) against the complex path (all mesh rows, k_to_R_mesh_ordered /
+// R_to_k_mesh_ordered, unpack_pair_orbits), on the 8x8x3 k mesh (n2 = 3: slots with m2 = 2 are not in the half spectrum, and most
+// slots are not TRIM, so a wrong -s or a missing conj changes the result), C4, unordered orbits, identity pivot maps:
+//   (1) k -> R: G(k) with G(-k) = conj G(k) permuted to the half rows and transformed by half_to_real equals the real part of the
+//       c2c transform of the permuted full rows, whose imaginary part is round-off; the half rows of the points s instead of -s differ;
+//   (2) R -> k: for a real X(R) on the representative columns, unpack_pair_orbits of the r2c output with the read map equals the unpack
+//       of the c2c transform, on the selected pairs and the sentinel of the others; a read map without the conjugation differs.
+TEST_CASE("pair_orbits_real_half_spectrum", "[pivot_symmetry]") {
+  const long n = 8, nz = 3, Np = n * n, nk = n * n * nz;
+  const double tpi = 2.0 * M_PI;
+  auto symm_list = c4_symm_list();
+  auto ps = orbit_ordered_mesh_pivots(n, symm_list);
+  auto cuts = pivot_block_cuts(ps.block_start, Np, 1);
+  auto sel = make_pair_orbit_selection(ps, cuts, cuts);
+  nda::array<long, 1> kp_grid{n, n, nz};
+  nda::array<double, 2> x_crys = {{0.25, 0.125, 1.0 / 3.0}, {0.5, 0.5, 0.0}, {0.0, 0.0, 2.0 / 3.0}};
+  const long nx = x_crys.extent(0);
+  auto m = make_pair_orbit_maps(ps, symm_list, x_crys, kp_grid, 0, Np, 0, Np, &sel);
+  const long nrep = m.reps.size();
+
+  nda::array<double, 2> kpts(nk, 3);
+  for (long p = 0; p < nk; ++p) {
+    kpts(p, 0) = tpi * double(p / (n * nz)) / n;
+    kpts(p, 1) = tpi * double((p / nz) % n) / n;
+    kpts(p, 2) = tpi * double(p % nz) / nz;
+  }
+  math::fft::fft_kR_t fft(kpts, nda::eye<double>(3), kp_grid);
+  const long nkh = fft.nkpts_half();
+  auto rel = [](auto const& a, auto const& b) {   // ||a - b|| / ||b|| over the elements (a, b contiguous arrays of one shape)
+    double d = 0.0, nb = 0.0;
+    for (long i = 0; i < b.size(); ++i) { d += std::norm(a.data()[i] - b.data()[i]); nb += std::norm(b.data()[i]); }
+    return std::sqrt(d / nb);
+  };
+  auto norm_of = [](auto const& a) { double s = 0.0; for (long i = 0; i < a.size(); ++i) s += std::norm(a.data()[i]); return std::sqrt(s); };
+  std::mt19937 gen(17);
+  std::normal_distribution<double> nd(0.0, 1.0);
+
+  // 1. k -> R
+  {
+    // G(s) with G(-s) = conj G(s) at every pivot pair; identity maps with one map row per mesh slot
+    nda::array<ComplexType, 3> G(nk, Np, Np);
+    for (long s = 0; s < nk; ++s) {
+      long ms = fft.minus_slot(s);
+      if (ms < s) continue;
+      for (long P = 0; P < Np; ++P)
+        for (long Q = 0; Q < Np; ++Q) {
+          ComplexType v(nd(gen), s == ms ? 0.0 : nd(gen));
+          G(s, P, Q) = v;
+          G(ms, P, Q) = std::conj(v);
+        }
+    }
+    local_pivot_maps_t maps{nda::array<long, 2>(nk, Np), nda::array<long, 2>(nk, Np), nda::array<ComplexType, 2>(nk, Np),
+                            nda::array<ComplexType, 2>(nk, Np)};
+    for (long s = 0; s < nk; ++s)
+      for (long P = 0; P < Np; ++P) { maps.perm_P(s, P) = P; maps.perm_Q(s, P) = P; maps.phase_P(s, P) = 1.0; maps.phase_Q_conj(s, P) = 1.0; }
+    std::vector<pivot_row_t> rows;
+    for (long s = 0; s < nk; ++s) rows.push_back({s, s, s, false});
+    nda::array<ComplexType, 2> G_full(nk, nrep), G_half(nkh, nrep), G_half_wrong(nkh, nrep);
+    permute_pivot_pairs(G, G_full, maps, m, rows);
+    permute_pivot_pairs(G, G_half, maps, m, half_spectrum_rows(rows, fft));
+    for (auto r : rows) {   // the point s itself at its half row, not -s
+      r.out_row = fft.half_row(r.out_row);
+      if (r.out_row >= 0) permute_pivot_pairs(G, G_half_wrong, maps, m, std::vector<pivot_row_t>{r});
+    }
+    fft.k_to_R_mesh_ordered(G_full);
+    nda::array<double, 2> R_re(nk, nrep), R_wrong(nk, nrep), G_full_re(nk, nrep), G_full_im(nk, nrep);
+    fft.half_to_real(G_half, R_re);
+    fft.half_to_real(G_half_wrong, R_wrong);
+    for (long p = 0; p < nk; ++p)
+      for (long c = 0; c < nrep; ++c) { G_full_re(p, c) = G_full(p, c).real(); G_full_im(p, c) = G_full(p, c).imag(); }
+    REQUIRE(norm_of(G_full_im) <= 1e-13 * norm_of(G_full_re));   // premise: R space is real
+    REQUIRE(rel(R_re, G_full_re) < 1e-13);
+    REQUIRE(rel(R_wrong, G_full_re) > 1e-2);
+  }
+
+  // 2. R -> k
+  {
+    nda::array<double, 2> X_R(nk, nrep);
+    for (long i = 0; i < X_R.size(); ++i) X_R.data()[i] = nd(gen);
+    nda::array<ComplexType, 2> X_k(nk, nrep), H(nkh, nrep);
+    for (long p = 0; p < nk; ++p) for (long c = 0; c < nrep; ++c) X_k(p, c) = X_R(p, c);
+    fft.R_to_k_mesh_ordered(X_k);   // sum_R e^{+ik.R} X(R)
+    fft.real_to_half(X_R, H);
+    auto read_rows = fft.real_to_half_read_rows();
+    auto no_conj = read_rows;
+    for (auto& r : no_conj) r.second = false;
+    const ComplexType sentinel(77.0, -3.0);
+    nda::array<ComplexType, 3> out_c(nx, Np, Np), out_r(nx, Np, Np), out_wrong(nx, Np, Np);
+    out_c = sentinel; out_r = sentinel; out_wrong = sentinel;
+    unpack_pair_orbits(X_k, out_c, m);
+    unpack_pair_orbits(H, out_r, m, &read_rows);
+    unpack_pair_orbits(H, out_wrong, m, &no_conj);
+    REQUIRE(rel(out_r, out_c) < 1e-13);
+    REQUIRE(rel(out_wrong, out_c) > 1e-2);
+  }
 }
 
 // The unordered-orbit transforms of dyson_W_tau_irreps (irrep_tile_entry_lists with the selection, to_irrep_blocks_first_row_tile and

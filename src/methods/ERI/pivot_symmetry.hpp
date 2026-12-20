@@ -836,22 +836,27 @@ inline void unpack_pair_orbits(nda::ArrayOfRank<2> auto const& rep, nda::ArrayOf
   utils::check(NP == m.pair_rep.extent(0) and NQ == m.pair_rep.extent(1) and nx == m.src_slot.extent(1),
                "unpack_pair_orbits: block shapes differ");
   bool folded = m.selected.size() > 0;   // true if the maps hold the selected block pairs of the unordered orbits only
-  for (long ix = 0; ix < nx; ++ix)
-    for (long iP = 0; iP < NP; ++iP)
-      for (long iQ = 0; iQ < NQ; ++iQ) {
-        if (folded and not m.selected(iP, iQ)) continue;   // conjugate transpose of a selected pair, not computed
-        int g = m.pair_op(iP, iQ);
-        // rep row of the source slot: the slot itself, or (real_pair_orbits) its row and conjugation in the half spectrum
-        ComplexType v;
-        if (slot_row) {
-          auto [row, cj] = (*slot_row)[m.src_slot(g, ix)];
-          v = rep(row, m.pair_rep(iP, iQ));
-          if (cj) v = std::conj(v);
-        } else {
-          v = rep(m.src_slot(g, ix), m.pair_rep(iP, iQ));
+  // source_value(slot, column): the entry of rep for the source slot, read from the row of the slot (default) or, for real_pair_orbits,
+  // from its row and conjugation in the half spectrum
+  auto fill = [&](auto&& source_value) {
+    for (long ix = 0; ix < nx; ++ix)
+      for (long iP = 0; iP < NP; ++iP)
+        for (long iQ = 0; iQ < NQ; ++iQ) {
+          if (folded and not m.selected(iP, iQ)) continue;   // conjugate transpose of a selected pair, not computed
+          int g = m.pair_op(iP, iQ);
+          out(ix, iP, iQ) = m.theta_P(g, ix, iP) * m.theta_Q_conj(g, ix, iQ) * source_value(m.src_slot(g, ix), m.pair_rep(iP, iQ));
         }
-        out(ix, iP, iQ) = m.theta_P(g, ix, iP) * m.theta_Q_conj(g, ix, iQ) * v;
-      }
+  };
+  if (slot_row) {
+    // Half spectrum of a real R-space array
+    fill([&](long slot, long col) {
+      auto [row, cj] = (*slot_row)[slot];
+      return cj ? std::conj(rep(row, col)) : ComplexType(rep(row, col));
+    });
+  } else {
+    // Every mesh row
+    fill([&](long slot, long col) { return ComplexType(rep(slot, col)); });
+  }
 }
 
 /**
