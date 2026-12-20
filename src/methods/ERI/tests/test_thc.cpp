@@ -1232,7 +1232,7 @@ static void check_thc_isdf_pivot_symmetry(std::string const& mf_name, bool disti
     REQUIRE( 2*max_block < long(closed.size()) );
     auto model = methods::isdf_shm_model(mf.nkpts(), mf.nkpts_trev_pairs(), mf.nkpts_ibz(), mf.nqpts_ibz(),
                    mpi->internode_comm.size(), mf.nbnd(), mf.wfc_truncated_grid()->size(), mesh(0)*mesh(1)*mesh(2),
-                   true, true, distinct_ranges, mpi->node_comm.size());
+                   true, true, distinct_ranges, mpi->node_comm.size(), long(closed.size()));
     double frac = (0.5*(max_block+long(closed.size()))*model.per_pivot + model.fixed) * sizeof(ComplexType) /
                   (double(utils::freemem())*1024.0*1024.0);
     REQUIRE( frac <= 1.0 );
@@ -1263,6 +1263,26 @@ static void check_thc_isdf_pivot_symmetry(std::string const& mf_name, bool disti
     nblk_run = std::stol(text.substr(pos + key.size()));
   }
   mpi->comm.broadcast_n(&nblk_run,1,0);
+  // the build logs the number of X elements of the permutation check of each leg and channel: every element of
+  // the explicit non-IBZ k, all pivots and all bands of the legs, checked once (the owned-side check covers them all)
+  {
+    long nchk_log = 0, nlines = 0;
+    if(mpi->comm.root()) {
+      auto text = log_stream.str();
+      std::string const key = "X permutation check: ";
+      for(auto pos = text.find(key); pos != std::string::npos; pos = text.find(key,pos+1)) {
+        nchk_log += std::stol(text.substr(pos + key.size()));
+        ++nlines;
+      }
+    }
+    mpi->comm.broadcast_n(&nchk_log,1,0);
+    mpi->comm.broadcast_n(&nlines,1,0);
+    long nlegs = distinct_ranges ? 2 : 1, nchan = mf.nspin_in_basis()*mf.npol_in_basis();
+    long nb_legs = distinct_ranges ? (nbnd/2 + nbnd) : nbnd;
+    long nk_noibz = mf.nkpts() - mf.nkpts_trev_pairs() - mf.nkpts_ibz();
+    REQUIRE( nlines == nlegs*nchan );
+    REQUIRE( nchk_log == nk_noibz*long(closed.size())*nb_legs*nchan );
+  }
   if(several_blocks) {
     REQUIRE( nblk_run >= 2 );   // the memory_frac above makes the build run several blocks per node
     // pivots per node and block: fewer than all pivots (the build aborts if a closed block does not fit)

@@ -2011,7 +2011,7 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
   // per-node shared-memory model (rows of the work buffers, elements per pivot, fixed scratch), see isdf_shm_model
   const auto shm_model = isdf_shm_model(nkpts,nkpts_trev_pairs,nkpts_ibz,nqpts_ibz,nnodes,
                            std::max(a_range.size(),b_range.size()),wfc_grid->size(),rho_g.nnr(),sym,fft_on,
-                           Xb != nullptr,mpi->node_comm.size());
+                           Xb != nullptr,mpi->node_comm.size(),nIpts);
   const long nrow_Tkur = shm_model.nrow_Tkur, nrow_TRur = shm_model.nrow_TRur, nrow_Tb = shm_model.nrow_Tb;
 
   /********************************************************************
@@ -2360,8 +2360,10 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
   // dPsia): every pass and pivot block after the first. Two distinct legs alternate and always gather again.
   void const* psi_blk_leg = nullptr;
   long psi_blk_gb0 = -1;
-  auto fill_Tkug_u = [&](auto& dP, auto const& sX_loc, int ispin_, int ipol_, long b_lo=0) {
-    long off = node_id*nI_per_node;
+  // sX_loc rows [row0, row0+nrow_u) of the pivot axis are contracted into rows [0, nrow_u) of sTkug_u. sym: sX_loc is
+  // the node-shared IBZ X (row k = IBZ k, pivots in global order), the rows are the pivots [u_first, u_first+nI) of
+  // the block; otherwise sX_loc is the per-block X (row ik = position in kp_order) and the rows are this node's.
+  auto fill_Tkug_u = [&](auto& dP, auto const& sX_loc, int ispin_, int ipol_, long row0, long nrow_u, long b_lo=0) {
     long nb = dP.global_shape()[2];
     auto dPloc = dP.local();
     auto g_src = dP.local_range(4);
@@ -2393,16 +2395,17 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
       if( c1>c0 ) {
         if( sym ) {
           // Using IBZ k only
-          for( long k=0; k<nkpts_ibz; ++k )
-            nda::blas::gemm(sX_loc(ik_of_k[k],nda::range(off,off+nI_per_node),nda::range(b_lo,nb)),
-                            sPloc(ispin_,k,nda::range(b_lo,nb),ipol_,nda::range(c0,c1)),
-                            sTkug_u_loc(k,nda::range(0,nI_per_node),nda::range(gb0+c0,gb0+c1)));
+          if( nrow_u > 0 )
+            for( long k=0; k<nkpts_ibz; ++k )
+              nda::blas::gemm(sX_loc(k,nda::range(row0,row0+nrow_u),nda::range(b_lo,nb)),
+                              sPloc(ispin_,k,nda::range(b_lo,nb),ipol_,nda::range(c0,c1)),
+                              sTkug_u_loc(k,nda::range(0,nrow_u),nda::range(gb0+c0,gb0+c1)));
         } else {
           // Using every explicit k
           for( auto [ik,k] : itertools::enumerate(kp_order) )
-            nda::blas::gemm(sX_loc(ik,nda::range(off,off+nI_per_node),nda::range(b_lo,nb)),
+            nda::blas::gemm(sX_loc(ik,nda::range(row0,row0+nrow_u),nda::range(b_lo,nb)),
                             sPloc(ispin_,kp_to_ibz(k),nda::range(b_lo,nb),ipol_,nda::range(c0,c1)),
-                            sTkug_u_loc(ik,nda::range(0,nI_per_node),nda::range(gb0+c0,gb0+c1)));
+                            sTkug_u_loc(ik,nda::range(0,nrow_u),nda::range(gb0+c0,gb0+c1)));
         }
       }
       Timer.stop("GEMM");
@@ -2497,6 +2500,39 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
   }
   Timer.stop("EXTRA");
 
+  using sXkua_t = math::shm::shared_array<nda::array_view<ComplexType,3>>;
+
+  // sym, I1: X(k)_{P,a} = k_phase(k,P) X(k_ibz)_{k_perm(k,P),a} at every explicit k that is not an IBZ point, every pivot P
+  // and band a, checked where X is owned: the node-shared sXibz = conj(X) at the IBZ k (with the band weights) gives
+  // the reference, the owned elements of the distributed X (times the same weight) the value. Every element is
+  // checked by exactly one rank. Aborts above 1e-10 max|X|; logs the number of elements checked at level 2.
+  // Collective on mpi->comm; called once per channel and leg.
+  auto check_X_permutation = [&](auto const& Xd, auto const& sXibz_loc, nda::array<double,3> const* wska, int isp_,
+                                 const char* leg) {
+    auto kr = Xd.local_range(1), ar = Xd.local_range(2), ur = Xd.local_range(3);
+    auto dXloc = Xd.local();
+    std::vector<long> ks_v;
+    for( long k=std::max<long>(kr.first(),nkpts_ibz); k<kr.last(); ++k )
+      if( ik_of_k[k] >= 0 ) ks_v.push_back(k);
+    nda::array<long,1> ks(ks_v.size()), pivots(ur.size());
+    for( long i=0; i<ks.size(); ++i ) ks(i) = ks_v[i];
+    for( long i=0; i<pivots.size(); ++i ) pivots(i) = ur.first()+i;
+    auto X_kPa = [&](long k, long P, long a) -> ComplexType {
+      if( k < nkpts_ibz ) return std::conj(sXibz_loc(k,P,ar.first()+a));
+      ComplexType x = dXloc(isp_,k-kr.first(),a,P-ur.first());
+      return wska == nullptr ? x : (*wska)(isp_,k,ar.first()+a)*x;
+    };
+    auto [dmax,xmax] = pivot_symmetry_defect(*ps,ks,kp_to_ibz,pivots,ar.size(),X_kPa);
+    double dx[2] = {dmax, xmax};
+    long nchk = ks.size()*pivots.size()*ar.size();
+    mpi->comm.all_reduce_in_place_n(dx,2,mpi3::max<>{});
+    mpi->comm.all_reduce_in_place_n(&nchk,1,std::plus<>{});
+    app_log(2," - X permutation check: {} elements (leg {}, spin/pol {})",nchk,leg,isp_);
+    utils::check(dx[0] <= 1e-10*dx[1], "Error in get_ZquG_Cquv_fft_shared_memory: X(k) is not the permuted X(k_ibz) "
+                 "(max defect {:.3e}, max |X| {:.3e}). The pivots are not closed under the space group, or the "
+                 "symmetry conventions are violated.", dx[0], dx[1]);
+  };
+
   // calculate T(u,r) for all kpoints and orbital ranges 
   for( auto isp : nda::range(nspins*npol) )
   {
@@ -2507,6 +2543,25 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
     auto scl_isp = ComplexType(isp==0 ? 0.0 : 1.0);
 
     Timer.start("ZUR");
+    // sym: conj(X) with the band weights at the IBZ k of all pivots, in node shared memory, gathered once per channel
+    // (the blocks read row ranges of it); and the check of X(k) = k_phase X(k_ibz)_{k_perm} at every other explicit k
+    std::optional<sXkua_t> sXibz_a, sXibz_b;
+    if(sym) {
+      Timer.start("shmX");
+      nda::array<int,1> ibz_list(nkpts_ibz), all_pivots(nIpts);
+      for( long k=0; k<nkpts_ibz; ++k ) ibz_list(k) = k;
+      for( long u=0; u<nIpts; ++u ) all_pivots(u) = u;
+      sXibz_a.emplace(Xskau_to_sXbkua(isp,all_pivots,Xa,ibz_list,has_band_weights ? std::addressof(wska_a) : nullptr));
+      if(Xb != nullptr)
+        sXibz_b.emplace(Xskau_to_sXbkua(isp,all_pivots,*Xb,ibz_list,has_band_weights ? std::addressof(wska_b) : nullptr));
+      Timer.stop("shmX");
+      Timer.start("shmX_check");
+      check_X_permutation(Xa,sXibz_a->local(),has_band_weights ? std::addressof(wska_a) : nullptr,isp,"a");
+      if(Xb != nullptr)
+        check_X_permutation(*Xb,sXibz_b->local(),has_band_weights ? std::addressof(wska_b) : nullptr,isp,"b");
+      Timer.stop("shmX_check");
+    }
+
     for( auto ib : nda::range(nblk) ) {
 
       // Ipts in this iteration
@@ -2551,30 +2606,6 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
       if( kIf_rng.size() > 0 )
         F.emplace(T4d_in,T4d_out,math::fft::FFT_MEASURE|math::fft::FFT_DESTROY_INPUT);
       Timer.stop("FFTPLAN");
-
-      // I1: X(k)_{P,a} = k_phase(k,P) X(k_ibz)_{k_perm(k,P),a} for the pivots of this block and the explicit k that are
-      // not IBZ points, on the shared-memory sX = conj(X) (with the band weights). The k split over
-      // the node ranks, the largest defect over all ranks. Aborts above 1e-10 max|X|. Collective on mpi->comm.
-      auto check_X_permutation = [&](auto const& sX_loc) {
-        double dx[2] = {0.0, 0.0};
-        if( nI > 0 ) {
-          std::vector<long> ks_v;
-          for( long ik=mpi->node_comm.rank(); ik<nkloc; ik+=mpi->node_comm.size() )
-            if( kp_order(ik) >= nkpts_ibz ) ks_v.push_back(kp_order(ik));
-          nda::array<long,1> ks(ks_v.size()), pivots(nI);
-          for( long i=0; i<ks.size(); ++i ) ks(i) = ks_v[i];
-          for( long i=0; i<nI; ++i ) pivots(i) = u_first + i;
-          auto X_kPa = [&](long k, long P, long a) {
-            return std::conj(sX_loc(ik_of_k[k],node_id*nI_per_node+(P-u_first),a));
-          };
-          auto [dmax,xmax] = pivot_symmetry_defect(*ps,ks,kp_to_ibz,pivots,sX_loc.extent(2),X_kPa);
-          dx[0] = dmax;  dx[1] = xmax;
-        }
-        mpi->comm.all_reduce_in_place_n(dx,2,mpi3::max<>{});
-        utils::check(dx[0] <= 1e-10*dx[1], "Error in get_ZquG_Cquv_fft_shared_memory: X(k) is not the permuted X(k_ibz) "
-                     "(max defect {:.3e}, max |X| {:.3e}). The pivots are not closed under the space group, or the "
-                     "symmetry conventions are violated.", dx[0], dx[1]);
-      };
 
       // T(k,u,r) = exp(ikr) FFT_{G->r}[scatter T(k,u,g)] for every explicit k, from the Tkug of sTkug_u that
       // fill_Tkug_u filled, into the (nkloc, nI*nnr) array that starts at Tk_1d (Tkur, or the T_b buffer of the Xb leg).
@@ -2657,22 +2688,24 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
         }
       };
 
-      // X(k,P,a) of the pivots of this block in shared memory, conj(X) with the band weights and the k ordered by
-      // kp_order, and the check of the permutation relation, once per block: the passes of run_pass read the same X
-      // (they differ only in the band sub-range that fill_Tkug_u contracts). Collective on mpi->comm.
+      // Without sym: X(k,P,a) of the pivots of this block in shared memory, conj(X) with the band weights and the k
+      // ordered by kp_order, once per block: the passes of run_pass read the same X (they differ only in the band
+      // sub-range that fill_Tkug_u contracts). With sym the IBZ X of all pivots (sXibz_a/_b) was gathered once for
+      // this spin/pol channel. Collective on mpi->comm.
       Timer.start("shmX");
-      auto iu_for_sXb_1d = nda::reshape(iu_for_sXb(ib,nda::ellipsis{}), std::array<long,1>{nI_per_blk});
-      auto sXaku = Xskau_to_sXbkua(isp,iu_for_sXb_1d,Xa,kp_order,
-                                   has_band_weights ? std::addressof(wska_a) : nullptr);
-      std::optional<decltype(sXaku)> sXbku;   // second leg, only with Xb
-      if(Xb != nullptr)
-        sXbku.emplace(Xskau_to_sXbkua(isp,iu_for_sXb_1d,*Xb,kp_order,
-                                      has_band_weights ? std::addressof(wska_b) : nullptr));
-      Timer.stop("shmX");
-      if(sym) {
-        check_X_permutation(sXaku.local());
-        if(Xb != nullptr) check_X_permutation(sXbku->local());
+      std::optional<sXkua_t> sXaku, sXbku;   // sXbku: second leg, only with Xb
+      if(not sym) {
+        auto iu_for_sXb_1d = nda::reshape(iu_for_sXb(ib,nda::ellipsis{}), std::array<long,1>{nI_per_blk});
+        sXaku.emplace(Xskau_to_sXbkua(isp,iu_for_sXb_1d,Xa,kp_order,
+                                      has_band_weights ? std::addressof(wska_a) : nullptr));
+        if(Xb != nullptr)
+          sXbku.emplace(Xskau_to_sXbkua(isp,iu_for_sXb_1d,*Xb,kp_order,
+                                        has_band_weights ? std::addressof(wska_b) : nullptr));
       }
+      Timer.stop("shmX");
+      // rows of the pivot axis of the X that fill_Tkug_u reads
+      const long X_row0 = sym ? u_first : node_id*nI_per_node;
+      const long X_nrow = sym ? long(nI) : nI_per_node;
 
       // Compute one block pass over the band sub-ranges [a_lo,nb) / [b_lo,nb) and
       // extract into C_quv / Z_qug as dst = out_beta*dst + out_alpha*src. Called
@@ -2688,7 +2721,7 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
       {
         Timer.start("TUR");
         // Tkug for the current block, built directly in the u-distribution
-        fill_Tkug_u(dPsia,sXaku.local(),ispin,ipol,a_lo);
+        fill_Tkug_u(dPsia,sym ? sXibz_a->local() : sXaku->local(),ispin,ipol,X_row0,X_nrow,a_lo);
         Timer.stop("TUR");
       }
 
@@ -2749,7 +2782,7 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
         {
           Timer.start("TUR");
           // Tkug for the current block, built directly in the u-distribution
-          fill_Tkug_u(*dPsib,sXbku->local(),ispin,ipol,b_lo);
+          fill_Tkug_u(*dPsib,sym ? sXibz_b->local() : sXbku->local(),ispin,ipol,X_row0,X_nrow,b_lo);
           Timer.stop("TUR");
         }
 

@@ -430,7 +430,7 @@ thc::thc(mf::MF *mf_,
   for( auto& v: {"TOTAL","IO_SAVE","IO_ORBS","ALLOC","ip_COMM","COMM","FFT","FFTPLAN","DistOrbs","IpIter",
                  "IntPts","IntVecs","VCoul","LSSolve","ip_SERIAL","SERIAL","TUR","ZUR","EXTRA",
                  "ip_setup_comm","ip_chol","ip_update_res",
-                 "GEMM", "shmX", "VXC",
+                 "GEMM", "shmX", "shmX_check", "VXC",
                  // leaf sub-clocks inside the ZUR loop of get_ZquG_Cquv_fft_shared_memory
                  "EXTRA_scatter","EXTRA_phase","ZUR_sym","ZUR_kR","ZUR_had","ZUR_RQ","ZUR_Cquv","ZUR_pack","ZUR_copy",
                  "ZUR_kRq","ZUR_wait","ZUR_FFT",
@@ -815,6 +815,7 @@ void thc::print_timers()
   app_log(2,"      - orbs IO (+ band weights): {}",t_iv_orbs);
   app_log(2,"      - Zur:               {}",t_zur);
   app_log(2,"        -> shmX:           {}",Timer.elapsed("shmX"));
+  app_log(2,"        -> X permutation check: {}",Timer.elapsed("shmX_check"));
   app_log(2,"        -> Tur:            {}",Timer.elapsed("TUR"));
   app_log(2,"        -> G<->r fft:      {}",Timer.elapsed("ZUR_FFT"));
   app_log(2,"        -> G->r scatter:   {}",Timer.elapsed("EXTRA_scatter"));

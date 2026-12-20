@@ -80,6 +80,7 @@ inline std::string read_ecut_center(ptree const& pt)
 // per_pivot = elements per pivot of one node: sXkau (nnodes * nb_max * explicit k, one per leg: both legs are held for
 // all passes of a block), sTkug_u + sPsi_blk (~2x each, conservative) and the three buffers. fixed = scratch of the
 // fft_kR_t of every rank (default_block columns x nkpts; a second one for the Xb leg), independent of nI.
+// sym: X is held once per run at the IBZ k for all nIpts pivots (nk_ibz * nIpts * nb_max per leg), in fixed.
 // nI_per_node = floor((memory - fixed)/per_pivot).
 struct isdf_shm_model_t
 {
@@ -88,17 +89,19 @@ struct isdf_shm_model_t
 };
 inline isdf_shm_model_t isdf_shm_model(long nkpts, long nkpts_trev_pairs, long nkpts_ibz, long nqpts_ibz,
                                                     long nnodes, long nb_max, long ng, long nnr, bool sym,
-                                                    bool fft_on, bool has_Xb, long node_size)
+                                                    bool fft_on, bool has_Xb, long node_size, long nIpts)
 {
   isdf_shm_model_t m;
   const long nk_expl = nkpts-nkpts_trev_pairs;
   m.nrow_Tkur = std::max(nk_expl,nqpts_ibz);
   m.nrow_TRur = fft_on ? std::max(sym ? nkpts_ibz : nk_expl,nqpts_ibz) : nkpts;
   m.nrow_Tb = has_Xb ? (fft_on ? nk_expl : nkpts) : 0;
-  m.per_pivot = double(nk_expl)*nb_max*nnodes*(has_Xb ? 2.0 : 1.0) +
+  const double nlegs = has_Xb ? 2.0 : 1.0;
+  m.per_pivot = (sym ? 0.0 : double(nk_expl)*nb_max*nnodes*nlegs) +
                 (sym ? 2.0*nkpts_ibz + 2.0*nk_expl : 4.0*nk_expl)*ng +
                 double(m.nrow_Tkur+m.nrow_TRur+m.nrow_Tb)*nnr;
-  m.fixed = fft_on ? (has_Xb ? 2.0 : 1.0)*math::fft::fft_kR_t::default_block*nkpts*node_size : 0.0;
+  m.fixed = (fft_on ? nlegs*math::fft::fft_kR_t::default_block*nkpts*node_size : 0.0) +
+            (sym ? double(nkpts_ibz)*nIpts*nb_max*nlegs : 0.0);
   return m;
 }
 
