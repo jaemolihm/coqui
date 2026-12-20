@@ -854,7 +854,8 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
       owner/=grid;
     }
     if (!_blocks->plane) {
-      _blocks->plane.emplace(*thc.mpi(),shape,false);
+      // Striped /dev/shm backing: first-touch page allocation of the 46 GiB plane runs in parallel over files
+      _blocks->plane.emplace(*thc.mpi(),shape,false,true);
       auto& p = *_blocks->plane;
 #ifdef MADV_HUGEPAGE
       if (thc.mpi()->node_comm.root())

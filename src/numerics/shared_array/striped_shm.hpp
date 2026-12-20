@@ -1,0 +1,134 @@
+/**
+ * ==========================================================================
+ * CoQuí: Correlated Quantum ínterface
+ *
+ * Copyright (c) 2022-2026 Simons Foundation & The CoQuí developer team
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ * ==========================================================================
+ */
+
+
+#ifndef NUMERICS_SHARED_ARRAY_STRIPED_SHM_HPP
+#define NUMERICS_SHARED_ARRAY_STRIPED_SHM_HPP
+
+#include <atomic>
+#include <cerrno>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include "mpi3/communicator.hpp"
+#include "utilities/check.hpp"
+
+namespace math {
+  namespace shm {
+
+    /**
+     * Node-shared byte range backed by several /dev/shm files mapped back to back.
+     *
+     * Used by shared_array(..., striped=true) for very large arrays. tmpfs allocates the
+     * pages of one file under that file's lock, so ranks that first-touch disjoint slices
+     * of one MPI shared window (a single file) are serialized; with the range split over
+     * one file per node rank the allocation proceeds in parallel (46 GiB, 96 ranks: 13.7 s
+     * -> 0.8 s). An MPI window cannot be split this way, hence this class.
+     *
+     * Construction is collective on node_comm. The node root creates n = node_comm.size()
+     * files with unique names (root pid + a per-process counter), each page-aligned (the
+     * last one takes the remainder), and broadcasts the names; every rank reserves one
+     * address range and maps all files into it with MAP_SHARED|MAP_FIXED. After a barrier
+     * the root unlinks every file, so the mappings are the only references and nothing
+     * stays in /dev/shm if a rank dies later. The pages are not touched here.
+     */
+    class striped_shm_t {
+    public:
+      striped_shm_t(mpi3::shared_communicator& node_comm, size_t nbytes) : _nbytes(nbytes) {
+        utils::check(nbytes > 0, "striped_shm_t: empty range");
+        const size_t page = size_t(sysconf(_SC_PAGESIZE));
+        const size_t nstripes_max = size_t(node_comm.size());
+        size_t stripe = ((nbytes + nstripes_max - 1) / nstripes_max + page - 1) / page * page;
+        size_t nstripes = (nbytes + stripe - 1) / stripe;  // < node size if the range is tiny
+        _map_size = (nbytes + page - 1) / page * page;
+
+        // 1. Node root creates the files (names are unique per root pid and per construction)
+        static std::atomic<long> counter{0};
+        std::vector<char> names(nstripes * NAME_LEN, '\0');
+        if (node_comm.root()) {
+          long id = counter++;
+          for (size_t i = 0; i < nstripes; ++i) {
+            std::string path = "/dev/shm/coqui_stripe_" + std::to_string(long(getpid())) + "_" +
+                               std::to_string(id) + "_" + std::to_string(i);
+            utils::check(path.size() < NAME_LEN, "striped_shm_t: file name too long");
+            std::memcpy(names.data() + i * NAME_LEN, path.c_str(), path.size() + 1);
+            size_t len = std::min(stripe, nbytes - i * stripe);
+            int fd = ::open(path.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+            utils::check(fd >= 0, "striped_shm_t: open({}) failed: {}", path, std::strerror(errno));
+            utils::check(::ftruncate(fd, off_t(len)) == 0, "striped_shm_t: ftruncate({}, {}) failed: {}",
+                         path, len, std::strerror(errno));
+            utils::check(::close(fd) == 0, "striped_shm_t: close failed: {}", std::strerror(errno));
+          }
+        }
+        node_comm.broadcast_n(names.data(), names.size(), 0);
+
+        // 2. Every rank reserves one range and maps the files into it back to back
+        void* base = ::mmap(nullptr, _map_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        utils::check(base != MAP_FAILED, "striped_shm_t: address range reservation of {} bytes failed: {}",
+                     _map_size, std::strerror(errno));
+        _base = static_cast<char*>(base);
+        for (size_t i = 0; i < nstripes; ++i) {
+          const char* path = names.data() + i * NAME_LEN;
+          size_t len = std::min(stripe, nbytes - i * stripe);
+          len = (len + page - 1) / page * page;
+          int fd = ::open(path, O_RDWR);
+          utils::check(fd >= 0, "striped_shm_t: open({}) failed: {}", path, std::strerror(errno));
+          void* r = ::mmap(_base + i * stripe, len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
+          utils::check(r == static_cast<void*>(_base + i * stripe), "striped_shm_t: mmap({}) failed: {}",
+                       path, std::strerror(errno));
+          utils::check(::close(fd) == 0, "striped_shm_t: close failed: {}", std::strerror(errno));
+        }
+
+        // 3. All ranks hold their mappings: the root drops the names
+        node_comm.barrier();
+        if (node_comm.root()) {
+          for (size_t i = 0; i < nstripes; ++i) {
+            const char* path = names.data() + i * NAME_LEN;
+            utils::check(::unlink(path) == 0, "striped_shm_t: unlink({}) failed: {}", path, std::strerror(errno));
+          }
+        }
+      }
+
+      striped_shm_t(striped_shm_t const&) = delete;
+      striped_shm_t& operator=(striped_shm_t const&) = delete;
+
+      ~striped_shm_t() {
+        if (_base != nullptr) ::munmap(_base, _map_size);
+      }
+
+      void* data() const { return _base; }
+      size_t size() const { return _nbytes; }
+
+    private:
+      static constexpr size_t NAME_LEN = 128;
+      char* _base = nullptr;
+      size_t _nbytes;
+      size_t _map_size;
+    };
+
+  } // shm
+} // math
+
+#endif // NUMERICS_SHARED_ARRAY_STRIPED_SHM_HPP

@@ -36,6 +36,8 @@
 #include "numerics/shared_array/nda.hpp"
 #include "utilities/test_common.hpp"
 
+#include <filesystem>
+
 namespace bdft_tests
 {
 
@@ -280,6 +282,56 @@ TEST_CASE("reduce_scatter_add_synthetic_nodes", "[math]") {
   run(2, world.size() / 2 + 1, "ragged");
   run(2, world.size() - 1, "ragged, 1-rank node");
   run(world.size(), -1, "1 rank per node");
+}
+
+// Striped /dev/shm array (shared_array striped=true): every rank writes rank-tagged values into its own
+// element slice (element-granular, so slice boundaries fall inside the page-granular stripes), and after
+// node_sync every rank compares every element with the value its owner wrote. Also checks that no file of
+// the array is left in /dev/shm after construction and that a copy keeps the data.
+TEST_CASE("striped_shared_array", "[math]") {
+  auto world = mpi3::environment::get_world_instance();
+  auto node_comm = world.split_shared();
+  if (node_comm.size() < 4) {
+    WARN("striped_shared_array not run: needs >= 4 ranks on one node (got " << node_comm.size() << ")");
+    return;
+  }
+  auto count_stripe_files = [] {
+    long n = 0;
+    for (auto const& e : std::filesystem::directory_iterator("/dev/shm"))
+      if (e.path().filename().string().rfind("coqui_stripe_", 0) == 0) ++n;
+    return n;
+  };
+  auto value = [](int owner, long i) { return ComplexType(double(owner + 1) + 1000.0 * i, -double(i % 13)); };
+
+  // 100003 * 7 * 3 elements of 16 B (stripes of a few MB, prime extents)
+  const long n0 = 100003, n1 = 7, n2 = 3, size = n0 * n1 * n2;
+  using array_t = shared_array<nda::array_view<ComplexType, 3>>;
+  array_t A(std::addressof(node_comm), {n0, n1, n2}, false, true);
+  node_comm.barrier();
+  REQUIRE(count_stripe_files() == 0);
+
+  const int np = node_comm.size();
+  auto check_all = [&](array_t& X) {
+    long nbad = 0;
+    auto flat = ::nda::reshape(X.local(), std::array<long, 1>{size});
+    for (int r = 0; r < np; ++r) {
+      auto [b, e] = itertools::chunk_range(0, size, np, r);
+      for (long i = b; i < e; ++i) if (flat(i) != value(r, i)) ++nbad;
+    }
+    return nbad;
+  };
+  {
+    auto [b, e] = itertools::chunk_range(0, size, np, node_comm.rank());
+    auto flat = ::nda::reshape(A.local(), std::array<long, 1>{size});
+    for (long i = b; i < e; ++i) flat(i) = value(node_comm.rank(), i);
+  }
+  A.node_sync();
+  REQUIRE(check_all(A) == 0);
+
+  array_t B(A);
+  node_comm.barrier();
+  REQUIRE(count_stripe_files() == 0);
+  REQUIRE(check_all(B) == 0);
 }
 
 } // bdft_tests
