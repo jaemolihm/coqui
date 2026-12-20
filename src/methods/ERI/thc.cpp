@@ -433,6 +433,7 @@ thc::thc(mf::MF *mf_,
                  "GEMM", "shmX", "VXC",
                  // leaf sub-clocks inside the ZUR loop of get_ZquG_Cquv_fft_shared_memory
                  "EXTRA_scatter","EXTRA_phase","ZUR_sym","ZUR_kR","ZUR_had","ZUR_RQ","ZUR_Cquv","ZUR_pack","ZUR_copy",
+                 "ZUR_kRq","ZUR_wait","ZUR_FFT",
                  // leaf sub-clocks splitting the ALLOC total
                  "A_outzero","A_free","A_wait","A_redist","A_darray","A_shmwin"} )
     Timer.add(v);
@@ -808,19 +809,22 @@ void thc::print_timers()
   app_log(2,"        -residual:         {}",Timer.elapsed("ip_update_res"));
   app_log(2,"    int. vectors:          {}",Timer.elapsed("IntVecs"));
   app_log(2,"      - gemm:              {}",Timer.elapsed("GEMM"));
-  app_log(2,"      - shmX:              {}",Timer.elapsed("shmX"));
-  app_log(2,"      - Tur:               {}",Timer.elapsed("TUR"));
   app_log(2,"      - Zur:               {}",Timer.elapsed("ZUR"));
-  app_log(2,"        -> k->R:           {}",Timer.elapsed("ZUR_kR"));
-  app_log(2,"        -> hadamard:       {}",Timer.elapsed("ZUR_had"));
-  app_log(2,"        -> R->q:           {}",Timer.elapsed("ZUR_RQ"));
+  app_log(2,"        -> shmX:           {}",Timer.elapsed("shmX"));
+  app_log(2,"        -> Tur:            {}",Timer.elapsed("TUR"));
+  app_log(2,"        -> G<->r fft:      {}",Timer.elapsed("ZUR_FFT"));
+  app_log(2,"        -> G->r scatter:   {}",Timer.elapsed("EXTRA_scatter"));
+  app_log(2,"        -> exp(ikr) phase: {}",Timer.elapsed("EXTRA_phase"));
+  app_log(2,"        -> T(k) from IBZ rows: {}",Timer.elapsed("ZUR_sym"));
+  app_log(2,"        -> fft copy-back:  {}",Timer.elapsed("ZUR_copy"));
+  app_log(2,"        -> wait for T(k):  {}",Timer.elapsed("ZUR_wait"));
+  app_log(2,"        -> fused k->R, |T|^2, R->q (fft): {}",Timer.elapsed("ZUR_kRq"));
+  app_log(2,"        -> k->R (gemm):    {}",Timer.elapsed("ZUR_kR"));
+  app_log(2,"        -> hadamard (gemm): {}",Timer.elapsed("ZUR_had"));
+  app_log(2,"        -> R->q (gemm):    {}",Timer.elapsed("ZUR_RQ"));
   app_log(2,"        -> C(q,u,v) gather:{}",Timer.elapsed("ZUR_Cquv"));
   app_log(2,"        -> r->G pack:      {}",Timer.elapsed("ZUR_pack"));
-  app_log(2,"        -> fft copy-back:  {}",Timer.elapsed("ZUR_copy"));
   app_log(2,"      - extra (setup; on the device path also scatter and phase): {}",Timer.elapsed("EXTRA"));
-  app_log(2,"      - G->r scatter:      {}",Timer.elapsed("EXTRA_scatter"));
-  app_log(2,"      - exp(ikr) phase:    {}",Timer.elapsed("EXTRA_phase"));
-  app_log(2,"      - T(k) from IBZ rows: {}",Timer.elapsed("ZUR_sym"));
   app_log(2,"      - ls solve:          {}",Timer.elapsed("LSSolve"));
   app_log(2,"    coulomb matrix:        {}",Timer.elapsed("VCoul"));
   utils::memory_report(2);

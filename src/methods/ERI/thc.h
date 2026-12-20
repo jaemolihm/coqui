@@ -70,6 +70,37 @@ inline std::string read_ecut_center(ptree const& pt)
   return c;
 }
 
+// Per-node shared-memory model of the ISDF build get_ZquG_Cquv_fft_shared_memory, in elements of ComplexType. The
+// work buffers Tkur, TRur and (Xb) the third buffer hold nrow_* rows, each of nI*nnr elements per pivot block of nI
+// pivots per node:
+//  - Tkur: T(k) of the explicit k and, over the same columns, Z(q) of the IBZ q;
+//  - TRur: the G->r FFT output (explicit k, or sym: U(k_ibz)) and then the r->G output of the IBZ q; the gemm path
+//    (not fft_on) also stores T(R), Z(R) in it (nkpts rows);
+//  - Xb: T_b(k) of the second leg (fft_on; both legs are in k at the fused k->R, |T|^2, R->q) or Z(R) (gemm).
+// per_pivot = elements per pivot of one node: sXkau (nnodes * nb_max * explicit k), sTkug_u + sPsi_blk (~2x each,
+// conservative) and the three buffers. fixed = scratch of the fft_kR_t of every rank (default_block columns x nkpts; a
+// second one for the Xb leg), independent of nI. nI_per_node = floor((memory - fixed)/per_pivot).
+struct isdf_shm_model_t
+{
+  long nrow_Tkur, nrow_TRur, nrow_Tb;
+  double per_pivot, fixed;
+};
+inline isdf_shm_model_t isdf_shm_model(long nkpts, long nkpts_trev_pairs, long nkpts_ibz, long nqpts_ibz,
+                                                    long nnodes, long nb_max, long ng, long nnr, bool sym,
+                                                    bool fft_on, bool has_Xb, long node_size)
+{
+  isdf_shm_model_t m;
+  const long nk_expl = nkpts-nkpts_trev_pairs;
+  m.nrow_Tkur = std::max(nk_expl,nqpts_ibz);
+  m.nrow_TRur = fft_on ? std::max(sym ? nkpts_ibz : nk_expl,nqpts_ibz) : nkpts;
+  m.nrow_Tb = has_Xb ? (fft_on ? nk_expl : nkpts) : 0;
+  m.per_pivot = double(nk_expl)*nb_max*nnodes +
+                (sym ? 2.0*nkpts_ibz + 2.0*nk_expl : 4.0*nk_expl)*ng +
+                double(m.nrow_Tkur+m.nrow_TRur+m.nrow_Tb)*nnr;
+  m.fixed = fft_on ? (has_Xb ? 2.0 : 1.0)*math::fft::fft_kR_t::default_block*nkpts*node_size : 0.0;
+  return m;
+}
+
 class thc
 {
   template<int N>

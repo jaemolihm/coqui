@@ -444,37 +444,40 @@ TEST_CASE("fft_kR_paths", "[fft]")
 }
 #endif
 
-// fft_kR_t::k_to_R_tr (time-reversal-reduced rows + conjugate fill) vs (a) fft_kR_t::k_to_R on the explicitly
-// conjugate-completed full-mesh input and (b) a direct DFT (1/nk) Σ_k e^{-ik.R} F(k); and the row-prefix R_to_k vs
-// the first rows of the full R_to_k. Non-cubic mesh with TRIM points, scrambled k list, input/output as column
-// sub-ranges of wider arrays. Tolerance 1e-13 relative: FFT vs DFT round-off.
 #if defined(ENABLE_FFTW)
-static void check_fft_kR_tr(std::array<long,3> n)
+// fft_kR_t::k_to_q_pair_density (fused k->R, Z = conj(T_a) T_b, R->q per column block, time-reversal-reduced rows with
+// the conjugate fill) vs the unfused sequence: fft_kR_t::k_to_R on the explicitly conj-filled full-mesh inputs, Hadamard
+// product, R_to_k of the engine on the -k list (first nq rows). Non-cubic mesh with TRIM points, scrambled k list; the
+// output is a column view that aliases the input T_a (the ISDF build writes Z(q) over the columns of T_a(k)). Both legs of
+// the ISDF build: in_b != in_a, and in_b = in_a (|T|^2, second transform skipped).
+// Tolerance 1e-13 relative: FFTs of the same data in a different order.
+static void check_fft_kR_pair_density(std::array<long,3> n)
 {
   using nda::range;
   const long nk = n[0]*n[1]*n[2];
-  const long nc = 300;                      // three column blocks (128, 128, 44): exercises the c0 offsets and a short last block
-  const double a[3] = {2.0, 3.0, 5.0};      // orthorhombic lattice
+  const long nc = 300;                      // three column blocks (128, 128, 44)
+  const long nq = 5;
+  const double a[3] = {2.0, 3.0, 5.0};
   nda::array<double,2> lattv(3,3); lattv() = 0.0;
   for(int i=0; i<3; ++i) lattv(i,i) = a[i];
   nda::array<long,1> kp_grid = {n[0], n[1], n[2]};
 
-  // scrambled k list: kl(i) = mesh digits (m0,m1,m2) of the i-th k-point
   std::vector<std::array<long,3>> kl;
   for(long i=0; i<n[0]; ++i) for(long j=0; j<n[1]; ++j) for(long k=0; k<n[2]; ++k) kl.push_back({i,j,k});
-  std::mt19937 gen(1234);
+  std::mt19937 gen(4321);
   std::shuffle(kl.begin(), kl.end(), gen);
-  nda::array<double,2> kpts(nk,3);
+  nda::array<double,2> kpts(nk,3), mkpts(nk,3);
   for(long i=0; i<nk; ++i)
-    for(int d=0; d<3; ++d) kpts(i,d) = 2.0*M_PI*double(kl[i][d])/double(n[d])/a[d];
+    for(int d=0; d<3; ++d) {
+      kpts(i,d) = 2.0*M_PI*double(kl[i][d])/double(n[d])/a[d];
+      mkpts(i,d) = -kpts(i,d);
+    }
   auto index_of = [&](std::array<long,3> m) {
     for(long i=0; i<nk; ++i) if(kl[i]==m) return i;
     return -1L;
   };
-  // explicit rows: one of each (k,-k) pair, every TRIM k; kconj = index of -k or -1
   std::vector<long> k_rows, kc_rows;
   std::vector<char> done(nk, 0);
-  long ntrim = 0;
   for(long i=0; i<nk; ++i) {
     if(done[i]) continue;
     std::array<long,3> mm;
@@ -483,68 +486,61 @@ static void check_fft_kR_tr(std::array<long,3> n)
     done[i] = 1; done[j] = 1;
     k_rows.push_back(i);
     kc_rows.push_back(j==i ? -1 : j);
-    if(j==i) ++ntrim;
   }
-  REQUIRE(ntrim > 1);
   const long nrow = k_rows.size();
+  REQUIRE(nrow > nq);
   nda::array<long,1> k_of_row(nrow), kconj_of_row(nrow);
   for(long r=0; r<nrow; ++r) { k_of_row(r) = k_rows[r]; kconj_of_row(r) = kc_rows[r]; }
 
-  // random T at the explicit rows, embedded in a wider array (strided column view)
   std::normal_distribution<double> nd(0.0,1.0);
-  nda::array<ComplexType,2> in_wide(nrow, nc+11);
-  for(auto& v : in_wide) v = ComplexType(nd(gen), nd(gen));
-  auto in = in_wide(range::all, range(3,3+nc));
-  // full-mesh completed input
-  nda::array<ComplexType,2> full(nk,nc);
-  for(long r=0; r<nrow; ++r)
-    for(long c=0; c<nc; ++c) {
-      full(k_rows[r],c) = in(r,c);
-      if(kc_rows[r] >= 0) full(kc_rows[r],c) = std::conj(in(r,c));
-    }
+  // T_a on nrow rows of wide arrays (Z(q) lands in the first nq rows of the same columns)
+  nda::array<ComplexType,2> Ta_wide(nrow, nc+11), Tb(nrow, nc);
+  for(auto& v : Ta_wide) v = ComplexType(nd(gen), nd(gen));
+  for(auto& v : Tb) v = ComplexType(nd(gen), nd(gen));
 
   math::fft::fft_kR_t F(kpts, lattv, kp_grid);
-  nda::array<ComplexType,2> out_wide(nk, nc+7);
-  out_wide() = ComplexType(-99.0);
-  auto out = out_wide(range::all, range(2,2+nc));
-  F.k_to_R_tr(in, k_of_row, kconj_of_row, out);
+  math::fft::fft_kR_t Fq(mkpts, lattv, kp_grid);   // the output list: -k, first nq rows (reference only)
+  auto q_slot = math::fft::fft_kR_t::mesh_slots(mkpts, lattv, kp_grid);
 
-  // (a) class k_to_R on the completed input
-  nda::array<ComplexType,2> ref_a(nk,nc);
-  F.k_to_R(full, ref_a);
-  nda::array<ComplexType,2> out_c(out);
-  REQUIRE(nda::frobenius_norm(out_c-ref_a)/nda::frobenius_norm(ref_a) <= 1e-13);
-  // columns outside the view are untouched
-  REQUIRE(out_wide(0,0) == ComplexType(-99.0));
-  REQUIRE(out_wide(nk-1,nc+6) == ComplexType(-99.0));
+  for(bool same_leg : {false, true}) {
+    // unfused reference: full-mesh inputs with the conjugate images filled explicitly
+    auto fill_full = [&](nda::array<ComplexType,2> const& rows) {
+      nda::array<ComplexType,2> full(nk,nc);
+      for(long r=0; r<nrow; ++r)
+        for(long c=0; c<nc; ++c) {
+          full(k_rows[r],c) = rows(r,c);
+          if(kc_rows[r] >= 0) full(kc_rows[r],c) = std::conj(rows(r,c));
+        }
+      return full;
+    };
+    nda::array<ComplexType,2> Ta_rows(Ta_wide(range::all, range(3,3+nc)));
+    nda::array<ComplexType,2> RA(nk,nc), RB(nk,nc), Zref(nk,nc), ref(nq,nc);
+    F.k_to_R(fill_full(Ta_rows), RA);
+    if(same_leg) RB = RA;
+    else F.k_to_R(fill_full(Tb), RB);
+    for(long R=0; R<nk; ++R) for(long c=0; c<nc; ++c) Zref(R,c) = std::conj(RA(R,c))*RB(R,c);
+    Fq.R_to_k(Zref, ref);
 
-  // (b) direct DFT; R = lexicographic digits (R slot = row of the output)
-  nda::array<ComplexType,2> ref_b(nk,nc);
-  ref_b() = ComplexType(0.0);
-  for(long R=0; R<nk; ++R) {
-    long R2 = R % n[2], R1 = (R / n[2]) % n[1], R0 = R / (n[1]*n[2]);
-    for(long i=0; i<nk; ++i) {
-      double ph = -2.0*M_PI*( double(kl[i][0]*R0)/n[0] + double(kl[i][1]*R1)/n[1] + double(kl[i][2]*R2)/n[2] );
-      ComplexType f = std::exp(ComplexType(0.0,ph))/double(nk);
-      for(long c=0; c<nc; ++c) ref_b(R,c) += f*full(i,c);
-    }
+    // fused, out = rows 0..nq of the columns of T_a (aliases the input columns)
+    nda::array<ComplexType,2> Ta_io(Ta_wide);
+    auto in_a = Ta_io(range::all, range(3,3+nc));
+    auto out = Ta_io(range(nq), range(3,3+nc));
+    if(same_leg) F.k_to_q_pair_density(in_a, in_a, k_of_row, kconj_of_row, q_slot, out);
+    else         F.k_to_q_pair_density(in_a, Tb, k_of_row, kconj_of_row, q_slot, out);
+    nda::array<ComplexType,2> out_c(out);
+    REQUIRE(nda::frobenius_norm(out_c-ref)/nda::frobenius_norm(ref) <= 1e-13);
+    // the rows below nq and the columns outside the view are untouched
+    nda::array<ComplexType,2> d1(Ta_io(range(nq,nrow), range::all) - Ta_wide(range(nq,nrow), range::all));
+    nda::array<ComplexType,2> d2(Ta_io(range(nq), range(0,3)) - Ta_wide(range(nq), range(0,3)));
+    REQUIRE(nda::frobenius_norm(d1) == 0.0);
+    REQUIRE(nda::frobenius_norm(d2) == 0.0);
   }
-  REQUIRE(nda::frobenius_norm(out_c-ref_b)/nda::frobenius_norm(ref_b) <= 1e-13);
-
-  // row-prefix R_to_k: only the first nq rows of the k list
-  const long nq = 5;
-  nda::array<ComplexType,2> kfull(nk,nc), kpre(nq,nc);
-  F.R_to_k(ref_a, kfull);
-  F.R_to_k(ref_a, kpre);
-  REQUIRE(nda::frobenius_norm(kpre - kfull(range(nq),range::all))/nda::frobenius_norm(kfull) <= 1e-13);
-  // R_to_k(k_to_R(x)) = x on the completed input
-  REQUIRE(nda::frobenius_norm(kfull - nda::array<ComplexType,2>(full))/nda::frobenius_norm(full) <= 1e-13);
 }
 
-TEST_CASE("fft_kR_t k_to_R_tr", "[fft]")
+TEST_CASE("fft_kR_t k_to_q_pair_density", "[fft]")
 {
-  check_fft_kR_tr({3,4,2});
-  check_fft_kR_tr({4,4,4});
+  check_fft_kR_pair_density({3,4,2});
+  check_fft_kR_pair_density({4,4,4});
 }
 #endif
 

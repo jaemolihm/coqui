@@ -1108,7 +1108,7 @@ nda::array<double,1> dk_at_shortest_superlattice_midpoint(nda::ArrayOfRank<1> au
 //      above it one does (dk = -L/2, L the shortest mesh-superlattice vector).
 // THC V(q,u,v) of the ISDF build with use_fft_kR=true (FFT k->R and R->q) vs use_fft_kR=false (dense gemm) on the same
 // interpolating points. The fixtures have time-reversal pairs and TRIM points (si333: 1, lih223: 4; so the conjugate fill of
-// fft_kR_t::k_to_R_tr and the self-conjugate rows are both exercised) and an IBZ q list; with a_range != b_range the
+// fft_kR_t::k_to_q_pair_density and the self-conjugate rows are both exercised) and an IBZ q list; with a_range != b_range the
 // Xb branch of the build is taken. The gemm and the FFT evaluate the same sums, so the tolerance is round-off:
 // 1e-12 relative (Frobenius norm of the difference over the norm of V), about 100x the measured difference (1e-14).
 static void check_thc_use_fft_kR(std::string const& mf_name, bool distinct_ranges, long n_trim)
@@ -1223,19 +1223,18 @@ static void check_thc_isdf_pivot_symmetry(std::string const& mf_name, bool disti
   for(long b=0; b<nblocks; ++b)
     max_block = std::max(max_block, (b+1<nblocks ? ps.block_start[b+1] : long(closed.size())) - ps.block_start[b]);
   // 3. thc_on; several_blocks: memory_frac such that the build fits the mean of the largest closed block and Np pivots per node and block, from
-  //    nI_per_node = floor(freemem * memory_frac / m0) (the memory model of get_ZquG_Cquv_fft_shared_memory) minus the
-  //    fft_kR scratch, so that the pivots (Np > max_block + 1) are cut into several blocks
+  //    nI_per_node = floor((freemem * memory_frac - fixed) / per_pivot) with per_pivot and fixed of the memory model of the
+  //    build (methods::isdf_shm_model), so that the pivots (Np > max_block + 1) are cut into several blocks
   auto pt_on = pt_off;
   pt_on.put("isdf_pivot_symmetry",true);
   if(several_blocks) {
     REQUIRE( nblocks >= 2 );
     REQUIRE( 2*max_block < long(closed.size()) );
-    double nkpts = mf.nkpts(), nk_full = mf.nkpts() - mf.nkpts_trev_pairs();
-    double nnr = mesh(0)*mesh(1)*mesh(2), ng = mf.wfc_truncated_grid()->size();
-    double m0 = nk_full*mf.nbnd() + (2.0*mf.nkpts_ibz() + 2.0*nk_full)*ng + (2.0*nkpts - mf.nkpts_trev_pairs())*nnr;
-    if(distinct_ranges) m0 += nkpts*nnr;
-    double scratch = 2.0*math::fft::fft_kR_t::default_block*nkpts*mpi->node_comm.size();
-    double frac = (0.5*(max_block+long(closed.size()))*m0 + scratch) * sizeof(ComplexType) / (double(utils::freemem())*1024.0*1024.0);
+    auto model = methods::isdf_shm_model(mf.nkpts(), mf.nkpts_trev_pairs(), mf.nkpts_ibz(), mf.nqpts_ibz(),
+                   mpi->internode_comm.size(), mf.nbnd(), mf.wfc_truncated_grid()->size(), mesh(0)*mesh(1)*mesh(2),
+                   true, true, distinct_ranges, mpi->node_comm.size());
+    double frac = (0.5*(max_block+long(closed.size()))*model.per_pivot + model.fixed) * sizeof(ComplexType) /
+                  (double(utils::freemem())*1024.0*1024.0);
     REQUIRE( frac <= 1.0 );
     pt_on.put("memory_frac",frac);
   }
@@ -1264,7 +1263,20 @@ static void check_thc_isdf_pivot_symmetry(std::string const& mf_name, bool disti
     nblk_run = std::stol(text.substr(pos + key.size()));
   }
   mpi->comm.broadcast_n(&nblk_run,1,0);
-  if(several_blocks) REQUIRE( nblk_run >= 2 );   // the memory_frac above makes the build run several blocks per node
+  if(several_blocks) {
+    REQUIRE( nblk_run >= 2 );   // the memory_frac above makes the build run several blocks per node
+    // pivots per node and block: fewer than all pivots (the build aborts if a closed block does not fit)
+    long nI_run = 0;
+    if(mpi->comm.root()) {
+      auto text = log_stream.str();
+      std::string const key = "# of Ipts/iteration/node:";
+      auto pos = text.find(key);
+      REQUIRE( pos != std::string::npos );
+      nI_run = std::stol(text.substr(pos + key.size()));
+    }
+    mpi->comm.broadcast_n(&nI_run,1,0);
+    REQUIRE( nI_run < long(closed.size()) );
+  }
 
   double d_on = rel_diff(V_on,V_off);
   app_log(0,"thc_isdf_pivot_symmetry {} (distinct ranges: {}, several blocks: {}): Np = {}, {} closed blocks (largest {}), {} ISDF blocks, "

@@ -119,6 +119,24 @@ public:
     return validate_mesh(kpts_cart, lattv, kp_grid, mesh_of_k).empty();
   }
 
+  /**
+   * Lexicographic mesh slot of every k-point of a list on the full Gamma-centered MP mesh (aborts otherwise, like the
+   * constructor). Gives the output rows of k_to_q_pair_density without building an engine on that list.
+   * @param kpts_cart - [INPUT] k-points in CARTESIAN coordinates (nk, 3)
+   * @param lattv     - [INPUT] lattice vectors as rows (3, 3)
+   * @param kp_grid   - [INPUT] MP mesh dimensions (3)
+   */
+  static ::nda::array<long, 1> mesh_slots(::nda::ArrayOfRank<2> auto const& kpts_cart,
+                                          ::nda::ArrayOfRank<2> auto const& lattv,
+                                          ::nda::ArrayOfRank<1> auto const& kp_grid) {
+    std::vector<long> mesh_of_k;
+    const std::string mesh_error = validate_mesh(kpts_cart, lattv, kp_grid, mesh_of_k);
+    utils::check(mesh_error.empty(), "fft_kR_t::mesh_slots: {}", mesh_error);
+    ::nda::array<long, 1> slots(long(mesh_of_k.size()));
+    for (long k = 0; k < slots.size(); ++k) slots(k) = mesh_of_k[k];
+    return slots;
+  }
+
   fft_kR_t(const fft_kR_t&) = delete;
   fft_kR_t& operator=(const fft_kR_t&) = delete;
 
@@ -144,58 +162,74 @@ public:
   }
 
   /**
-   * out(R, c) = (1/nk) Σ_{k∈BZ} e^{-i k·R} in_full(k, c) for a time-reversal-reduced input.
-   * Row i of `in` holds T at k-list index k_of_row(i). If kconj_of_row(i) >= 0, the k-list index
-   * kconj_of_row(i) (the time-reversal image −k) holds conj(in(i, c)), so those rows are never computed.
-   * Every k-list index must be filled exactly once (checked); a self-conjugate k (TRIM) has kconj_of_row = -1.
-   * `in` and `out` may be column sub-ranges of larger arrays; `out` has nk rows.
-   * @param in           - [INPUT]  (nrow, nc)
-   * @param k_of_row     - [INPUT]  k-list index of each row of `in` (nrow)
+   * out(q, c) = Σ_R e^{+i q·R} Z(R, c) with Z(R, c) = conj(T_a(R, c)) T_b(R, c) and
+   * T_x(R, c) = (1/nk) Σ_{k∈BZ} e^{-i k·R} in_x_full(k, c), for the output k-points whose mesh slots are q_slot.
+   * Each block of columns goes through k -> R, the pointwise product and R -> q inside the scratch of this object,
+   * so the (nk, nc) array of T(R) or Z(R) is never stored. The inputs are time-reversal-reduced: row i holds T at
+   * k-list index k_of_row(i), and if kconj_of_row(i) >= 0 the k-list index kconj_of_row(i) (the time-reversal image
+   * -k) holds conj(in(i, c)); every k-list index must be filled exactly once (checked), and a self-conjugate k
+   * (TRIM) has kconj_of_row = -1. If `in_b` is the same array as `in_a` (same data pointer) then Z = |T_a|² and
+   * the second transform is skipped.
+   * Called by the ISDF build (thc::get_ZquG_Cquv_fft_shared_memory) for the pair density at the IBZ q. The existing
+   * k_to_R + R_to_k pair covers the same transform but needs the full (nk, nc) array of T(R) between the two calls
+   * (the largest buffer of the build) and the full-mesh input, i.e. the conjugate images stored. `out` may alias the
+   * columns of `in_a` or `in_b`: a block is read before it is written. The output loop is not run_blocks' scatter,
+   * because the Hadamard product and the second FFT sit between the first FFT and the scatter.
+   * @param in_a, in_b   - [INPUT]  (nrow, nc)
+   * @param k_of_row     - [INPUT]  k-list index of each row of the inputs (nrow)
    * @param kconj_of_row - [INPUT]  k-list index of the time-reversal image of each row, or -1 (nrow)
-   * @param out          - [OUTPUT] (nk, nc)
+   * @param q_slot       - [INPUT]  mesh slot of output row r (mesh_slots of the output k list), at least out.shape(0) entries
+   * @param out          - [OUTPUT] (nq <= nk, nc)
    */
-  void k_to_R_tr(::nda::MemoryArrayOfRank<2> auto const& in,
-                 ::nda::ArrayOfRank<1> auto const& k_of_row,
-                 ::nda::ArrayOfRank<1> auto const& kconj_of_row,
-                 ::nda::MemoryArrayOfRank<2> auto&& out) {
+  void k_to_q_pair_density(::nda::MemoryArrayOfRank<2> auto const& in_a,
+                           ::nda::MemoryArrayOfRank<2> auto const& in_b,
+                           ::nda::ArrayOfRank<1> auto const& k_of_row,
+                           ::nda::ArrayOfRank<1> auto const& kconj_of_row,
+                           ::nda::ArrayOfRank<1> auto const& q_slot,
+                           ::nda::MemoryArrayOfRank<2> auto&& out) {
 #if defined(ENABLE_FFTW)
-    const long nrow = in.shape(0);
-    utils::check(k_of_row.shape(0) == nrow && kconj_of_row.shape(0) == nrow,
-                 "fft_kR_t::k_to_R_tr: row maps must have nrow={} entries", nrow);
-    // 1. every slot of the mesh is filled exactly once
-    std::vector<long> slot_of_row(nrow), slot_conj_of_row(nrow, -1);
-    std::vector<int> filled(_nk, 0);
-    for (long i = 0; i < nrow; ++i) {
-      utils::check(k_of_row(i) >= 0 && k_of_row(i) < _nk, "fft_kR_t::k_to_R_tr: k_of_row({}) out of range", i);
-      slot_of_row[i] = _mesh_of_k[k_of_row(i)];
-      ++filled[slot_of_row[i]];
-      if (kconj_of_row(i) >= 0) {
-        utils::check(kconj_of_row(i) < _nk, "fft_kR_t::k_to_R_tr: kconj_of_row({}) out of range", i);
-        slot_conj_of_row[i] = _mesh_of_k[kconj_of_row(i)];
-        ++filled[slot_conj_of_row[i]];
+    const long nrow = in_a.shape(0);
+    const bool same_leg = (in_b.data() == in_a.data());
+    utils::check(in_b.shape(0) == nrow && in_b.shape(1) == in_a.shape(1),
+                 "fft_kR_t::k_to_q_pair_density: shape mismatch in_a=({},{}) in_b=({},{})",
+                 in_a.shape(0), in_a.shape(1), in_b.shape(0), in_b.shape(1));
+    utils::check(out.shape(0) <= _nk && in_a.shape(1) == out.shape(1) && q_slot.shape(0) >= out.shape(0),
+                 "fft_kR_t::k_to_q_pair_density: shape mismatch in=({},{}) out=({},{}) nk={} nq_slot={}",
+                 in_a.shape(0), in_a.shape(1), out.shape(0), out.shape(1), _nk, q_slot.shape(0));
+    for (long r = 0; r < out.shape(0); ++r)
+      utils::check(q_slot(r) >= 0 && q_slot(r) < _nk, "fft_kR_t::k_to_q_pair_density: q_slot({}) = {} out of range", r, q_slot(r));
+    auto [slot_of_row, slot_conj_of_row] = tr_slots(nrow, k_of_row, kconj_of_row);
+    const long ld = _nk + _scratch_pad;
+    const double scale = 1.0 / double(_nk);
+    ComplexType* sa = _scratch.data();
+    ComplexType* sb = same_leg ? sa : second_scratch();
+    for (long c0 = 0; c0 < in_a.shape(1); c0 += _block) {
+      const long b = std::min(_block, in_a.shape(1) - c0);
+      auto& plan = plan_for_width(b);
+      // 1. T_x(k, c) of the block, k -> R: scratch(j, R) = (1/nk) Σ_k e^{-ikR} T_x(k, c0 + j)
+      gather_tr(in_a, slot_of_row, slot_conj_of_row, c0, b, sa);
+      impl::host::fwdfft(plan, sa, sa);
+      if (!same_leg) {
+        gather_tr(in_b, slot_of_row, slot_conj_of_row, c0, b, sb);
+        impl::host::fwdfft(plan, sb, sb);
+      }
+      // 2. Z(R, c) = conj(T_a(R, c)) T_b(R, c), in place in the first scratch
+      for (long j = 0; j < b; ++j)
+        for (long p = 0; p < _nk; ++p) {
+          const ComplexType ta = scale * sa[j * ld + p];
+          const ComplexType tb = same_leg ? ta : scale * sb[j * ld + p];
+          sa[j * ld + p] = std::conj(ta) * tb;
+        }
+      // 3. R -> q: out(q, c0 + j) = Σ_R e^{+iqR} Z(R, c0 + j)
+      impl::host::invfft(plan, sa, sa);
+      for (long r = 0; r < out.shape(0); ++r) {
+        const long p = q_slot(r);
+        for (long j = 0; j < b; ++j) out(r, c0 + j) = sa[j * ld + p];
       }
     }
-    utils::check(std::all_of(filled.begin(), filled.end(), [](int f) { return f == 1; }),
-                 "fft_kR_t::k_to_R_tr: the rows and their time-reversal images must fill every k-point once");
-    utils::check(out.shape(0) == _nk && in.shape(1) == out.shape(1),
-                 "fft_kR_t::k_to_R_tr: shape mismatch in=({},{}) out=({},{}) nk={}",
-                 in.shape(0), in.shape(1), out.shape(0), out.shape(1), _nk);
-    // 2. gather into the k-contiguous scratch with the conjugate fill, FFT, scatter with 1/nk
-    run_blocks(0, in.shape(1), _nk, /*forward=*/true, 1.0 / double(_nk), /*perm_out=*/false, out,
-               [&](long c0, long b) {
-                 for (long i = 0; i < nrow; ++i) {
-                   const long p = slot_of_row[i];
-                   const long pc = slot_conj_of_row[i];
-                   for (long j = 0; j < b; ++j) {
-                     const ComplexType v = in(i, c0 + j);
-                     _scratch(j, p) = v;
-                     if (pc >= 0) _scratch(j, pc) = std::conj(v);
-                   }
-                 }
-               });
 #else
-    (void)in; (void)k_of_row; (void)kconj_of_row; (void)out;
-    utils::check(false, "fft_kR_t::k_to_R_tr: requires an FFTW build");
+    (void)in_a; (void)in_b; (void)k_of_row; (void)kconj_of_row; (void)q_slot; (void)out;
+    utils::check(false, "fft_kR_t::k_to_q_pair_density: requires an FFTW build");
 #endif
   }
 
@@ -275,7 +309,7 @@ public:
 private:
   /**
    * Map each k-point to its lexicographic MP-mesh slot and validate the grid.
-   * Called by the constructor (which aborts on an error) and by is_full_mp_mesh.
+   * Called by the constructor (which aborts on an error), by is_full_mp_mesh and by mesh_slots.
    * @param mesh_of_k - [OUTPUT] mesh_of_k[k] = mesh slot of k-point k (valid if the result is empty)
    * @return empty string if the points are the full Gamma-centered mesh, else the reason it is not
    */
@@ -355,7 +389,58 @@ private:
   }
 
 #if defined(ENABLE_FFTW)
-  // Column-blocked transpose + FFT + transpose shared by apply and k_to_R_tr, for the columns [cbeg, cend).
+  // Mesh slots of the rows of a time-reversal-reduced input and of their images (-1: none), for k_to_q_pair_density.
+  // Aborts unless every slot of the mesh is filled exactly once.
+  auto tr_slots(long nrow, ::nda::ArrayOfRank<1> auto const& k_of_row,
+                ::nda::ArrayOfRank<1> auto const& kconj_of_row) const {
+    utils::check(k_of_row.shape(0) == nrow && kconj_of_row.shape(0) == nrow,
+                 "fft_kR_t: row maps must have nrow={} entries", nrow);
+    std::vector<long> slot_of_row(nrow), slot_conj_of_row(nrow, -1);
+    std::vector<int> filled(_nk, 0);
+    for (long i = 0; i < nrow; ++i) {
+      utils::check(k_of_row(i) >= 0 && k_of_row(i) < _nk, "fft_kR_t: k_of_row({}) out of range", i);
+      slot_of_row[i] = _mesh_of_k[k_of_row(i)];
+      ++filled[slot_of_row[i]];
+      if (kconj_of_row(i) >= 0) {
+        utils::check(kconj_of_row(i) < _nk, "fft_kR_t: kconj_of_row({}) out of range", i);
+        slot_conj_of_row[i] = _mesh_of_k[kconj_of_row(i)];
+        ++filled[slot_conj_of_row[i]];
+      }
+    }
+    utils::check(std::all_of(filled.begin(), filled.end(), [](int f) { return f == 1; }),
+                 "fft_kR_t: the rows and their time-reversal images must fill every k-point once");
+    return std::make_pair(std::move(slot_of_row), std::move(slot_conj_of_row));
+  }
+
+  // s(j, slot) = in(i, c0 + j) and s(j, slot_conj) = conj(in(i, c0 + j)) for the b columns c0.. of the rows i
+  // (s has rows of _nk + _scratch_pad elements)
+  void gather_tr(::nda::MemoryArrayOfRank<2> auto const& in, std::vector<long> const& slot_of_row,
+                 std::vector<long> const& slot_conj_of_row, long c0, long b, ComplexType* s) const {
+    const long ld = _nk + _scratch_pad;
+    for (long i = 0; i < in.shape(0); ++i) {
+      const long p = slot_of_row[i];
+      const long pc = slot_conj_of_row[i];
+      for (long j = 0; j < b; ++j) {
+        const ComplexType v = in(i, c0 + j);
+        s[j * ld + p] = v;
+        if (pc >= 0) s[j * ld + pc] = std::conj(v);
+      }
+    }
+  }
+
+  // Second transpose buffer with the same size as _scratch and the same 64-byte alignment (FFTW's new-array execute
+  // with the plans made on _scratch requires the planned alignment), allocated on first use.
+  ComplexType* second_scratch() {
+    const long n = _block * (_nk + _scratch_pad);
+    if (_scratch_b.empty()) _scratch_b.resize(n + 4);
+    auto* p = _scratch_b.data();
+    while ((reinterpret_cast<std::uintptr_t>(p) - reinterpret_cast<std::uintptr_t>(_scratch.data())) % 64 != 0) ++p;
+    return p;
+  }
+#endif
+
+#if defined(ENABLE_FFTW)
+  // Column-blocked transpose + FFT + transpose used by apply, for the columns [cbeg, cend).
   // `gather(c0, b)` fills _scratch(0..b-1, 0..nk-1) with the input columns c0..c0+b-1; the first nrow_out rows are
   // written to out. `out` and the arrays the gather reads may have any strides (a column sub-range of a larger
   // array is fine).
@@ -476,6 +561,7 @@ private:
   long _nk = 0;                           // total k-points = n0*n1*n2
   std::vector<long> _mesh_of_k;           // _mesh_of_k[k] = lexicographic mesh slot of input k-point k
   ::nda::array<ComplexType, 2> _scratch;  // (_block, _nk + _scratch_pad) k-contiguous transpose buffer for the FFT
+  std::vector<ComplexType> _scratch_b;    // second transpose buffer of k_to_q_pair_density (see second_scratch)
   ::nda::array<ComplexType, 2> _pscratch; // (_nk, _pblock + _scratch_pad) buffer of the padded-scratch strided path
 #if defined(ENABLE_FFTW)
   // FFT plans keyed by column width; see plan_for_width.
