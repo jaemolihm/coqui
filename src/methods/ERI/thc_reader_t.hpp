@@ -191,7 +191,8 @@ namespace methods {
       _dZ_cache.dZ.reset();
 
       for (auto &v: {"BUILD_TOTAL", "BUILD_THC", "BUILD_GATHER", "BUILD_WRITE",
-                     "READ_X", "READ_V"})
+                     "READ_X", "READ_V", "GATHER_SHM_ZERO", "GATHER_SHM_ASSIGN", "GATHER_SHM_SKEW",
+                     "GATHER_SHM_REDUCE", "GATHER_SHM_BARRIER"})
         _Timer.add(v);
 
       if (build_eri) {
@@ -420,6 +421,7 @@ namespace methods {
       app_log(2, "    Build total:                     {0:.3f} sec", _Timer.elapsed("BUILD_TOTAL"));
       app_log(2, "      - compute thc-eri:             {0:.3f} sec", _Timer.elapsed("BUILD_THC"));
       app_log(2, "      - gather collocation matrices: {0:.3f} sec", _Timer.elapsed("BUILD_GATHER"));
+      print_gather_timers();
       if (_Timer.elapsed("BUILD_WRITE") > 0)
         app_log(2, "      - write eri:                   {0:.3f} sec", _Timer.elapsed("BUILD_WRITE"));
       app_log(2, " ");
@@ -577,6 +579,7 @@ namespace methods {
       app_log(2, "    Build total:                     {0:.3f} sec", _Timer.elapsed("BUILD_TOTAL"));
       app_log(2, "      - compute thc-eri:             {0:.3f} sec", _Timer.elapsed("BUILD_THC"));
       app_log(2, "      - gather collocation matrices: {0:.3f} sec", _Timer.elapsed("BUILD_GATHER"));
+      print_gather_timers();
       if (_Timer.elapsed("BUILD_WRITE") > 0)
         app_log(2, "      - write eri:                   {0:.3f} sec", _Timer.elapsed("BUILD_WRITE"));
       app_log(2, " ");
@@ -654,6 +657,7 @@ namespace methods {
       app_log(2, "    Build total:                     {0:.3f} sec", _Timer.elapsed("BUILD_TOTAL"));
       app_log(2, "      - compute ISDF:                {0:.3f} sec", _Timer.elapsed("BUILD_ISDF"));
       app_log(2, "      - gather collocation matrices: {0:.3f} sec", _Timer.elapsed("BUILD_GATHER"));
+      print_gather_timers();
       app_log(2, "      - ISDF check:                  {0:.3f} sec", _Timer.elapsed("ISDF_CHECK"));
       if (_Timer.elapsed("BUILD_WRITE") > 0)
         app_log(2, "      - write ISDF:                  {0:.3f} sec", _Timer.elapsed("BUILD_WRITE"));
@@ -702,30 +706,24 @@ namespace methods {
       utils::check(_rp.shape(0) == _Np,
                    "thc_reader_t::build: rp.shape() != Np. Inconsistent dimensions from the precomputed THC-ERI.");
 
-      if(_X_shm.shape() != std::array<long,4>{_ns_in_basis*_npol_in_basis, _nkpts, _Np, x_range.size()}) {
-        _X_shm = math::shm::make_shared_array<Array_view_t<HOST_MEMORY,4>>(
-            *_mpi, {_ns_in_basis*_npol_in_basis, _nkpts, _Np, x_range.size()});
-        _mpi->node_comm.barrier(); 
-      }
-      _X_shm.win().fence();
+      if(_X_shm.shape() != std::array<long,4>{_ns_in_basis*_npol_in_basis, _nkpts, _Np, x_range.size()})
+        _X_shm = make_collocation_shm(x_range.size());
+      _X_shm.node_sync();
       if (_mpi->node_comm.root()) {
         auto Xloc = _X_shm.local();
         nda::h5_read(grp, "collocation_matrix", Xloc);
       }
-      _X_shm.win().fence();
+      _X_shm.node_sync();
 
       if(x_range != y_range) {
-        if(not _Y_shm.has_value() or _Y_shm.value().shape() != std::array<long,4>{_ns_in_basis*_npol_in_basis, _nkpts, _Np, y_range.size()}) {
-          _Y_shm = math::shm::make_shared_array<Array_view_t<HOST_MEMORY,4>>(
-              *_mpi, {_ns_in_basis*_npol_in_basis, _nkpts, _Np, y_range.size()});
-          _mpi->node_comm.barrier();
-        }
-        _Y_shm.value().win().fence();
+        if(not _Y_shm.has_value() or _Y_shm.value().shape() != std::array<long,4>{_ns_in_basis*_npol_in_basis, _nkpts, _Np, y_range.size()})
+          _Y_shm = make_collocation_shm(y_range.size());
+        _Y_shm.value().node_sync();
         if (_Y_shm.value().node_comm()->root()) {
           auto Yloc = _Y_shm.value().local();
           nda::h5_read(grp, "Y_collocation_matrix", Yloc);
         }
-        _Y_shm.value().win().fence();
+        _Y_shm.value().node_sync();
       }
 
       const bool read_Z   = (_storage == eri_storage_e::incore);
@@ -1300,51 +1298,39 @@ namespace methods {
     }
 
   private:
-    void gather_X_shm(math::nda::DistributedArrayOfRank<4> auto &dXa) {
-      using nda::range;
-      int norb = x_range.size();
-      if(_X_shm.shape() != std::array<long,4>{_ns_in_basis*_npol_in_basis, _nkpts, _Np, norb} ) {
-        _X_shm = math::shm::make_shared_array<Array_view_t<HOST_MEMORY,4>>(
-            *_mpi, {_ns_in_basis*_npol_in_basis, _nkpts, _Np, norb});
-      }
-      auto sX_buffer = math::shm::make_shared_array<nda::array_view<ComplexType, 4>>(
-          *_mpi, {_ns_in_basis*_npol_in_basis, _nkpts, norb, _Np});
-      math::nda::gather_to_shm(dXa, sX_buffer);
-
-      if (_X_shm.node_comm()->root()) {
-        for (int is = 0; is < _ns_in_basis*_npol_in_basis; ++is) {
-          for (int ik = 0; ik < _nkpts; ++ik) {
-            auto Xsk_trans = sX_buffer.local()(is, ik, range::all, range::all); // (norb, Np)
-            auto Xsk = _X_shm.local()(is, ik, range::all, range::all); // (Np, norb)
-            Xsk = nda::transpose(Xsk_trans);
-          }
-        }
-      }
-      _X_shm.communicator()->barrier();
+    /// Breakdown of BUILD_GATHER (X and Y gathers together) by gather_to_shm phase; printed by the three build paths.
+    void print_gather_timers() const {
+      app_log(2, "        - zero fill:                 {0:.3f} sec", _Timer.elapsed("GATHER_SHM_ZERO"));
+      app_log(2, "        - local assign (transposed): {0:.3f} sec", _Timer.elapsed("GATHER_SHM_ASSIGN"));
+      app_log(2, "        - pre-reduce barrier (skew): {0:.3f} sec", _Timer.elapsed("GATHER_SHM_SKEW"));
+      app_log(2, "        - internode all_reduce:      {0:.3f} sec", _Timer.elapsed("GATHER_SHM_REDUCE"));
+      app_log(2, "        - trailing barrier:          {0:.3f} sec", _Timer.elapsed("GATHER_SHM_BARRIER"));
     }
 
-    void gather_Y_shm(math::nda::DistributedArrayOfRank<4> auto &dXb) {
-      using nda::range;
-      int norb = y_range.size();
-      if( not _Y_shm.has_value() or
-          _Y_shm.value().shape() != std::array<long,4>{_ns_in_basis*_npol_in_basis, _nkpts, _Np, norb} ) {
-        _Y_shm = math::shm::make_shared_array<Array_view_t<HOST_MEMORY,4>>(
-            *_mpi, {_ns_in_basis*_npol_in_basis, _nkpts, _Np, norb});
-      }
-      auto sY_buffer = math::shm::make_shared_array<Array_view_t<HOST_MEMORY,4>>(
-            *_mpi, {_ns_in_basis*_npol_in_basis, _nkpts, norb, _Np});
-      math::nda::gather_to_shm(dXb, sY_buffer);
+    /// Node-shared striped (s,k,Np,norb) array for the collocation matrix X or Y. Striped so that the zero fill and the
+    /// first touch run on all ranks of the node, not on the one rank that owns a single window file. The constructor
+    /// does not zero it (zero_init = false): gather_to_shm zero-fills it, on all ranks of the node, before the assign.
+    sArray_t<Array_view_t<HOST_MEMORY,4>> make_collocation_shm(long norb) {
+      return sArray_t<Array_view_t<HOST_MEMORY,4>>(*_mpi, {_ns_in_basis*_npol_in_basis, _nkpts, _Np, norb},
+                                                   /*zero_init=*/false, /*striped=*/true);
+    }
 
-      if (_Y_shm.value().node_comm()->root()) {
-        for (int is = 0; is < _ns_in_basis*_npol_in_basis; ++is) {
-          for (int ik = 0; ik < _nkpts; ++ik) {
-            auto Ysk_trans = sY_buffer.local()(is, ik, range::all, range::all); // (norb, Np)
-            auto Ysk = _Y_shm.value().local()(is, ik, range::all, range::all); // (Np, norb)
-            Ysk = nda::transpose(Ysk_trans);
-          }
-        }
-      }
-      _Y_shm.value().communicator()->barrier();
+    /// Replicates the distributed X(s,k,a,u) into the node-shared _X_shm(s,k,u,a), transposing while each rank
+    /// assigns its local block. Called by build/build_from_CD/build_isdf_only once per build, on all ranks.
+    void gather_X_shm(math::nda::DistributedArrayOfRank<4> auto &dXa) {
+      long norb = x_range.size();
+      if(_X_shm.shape() != std::array<long,4>{_ns_in_basis*_npol_in_basis, _nkpts, _Np, norb} )
+        _X_shm = make_collocation_shm(norb);
+      math::nda::gather_to_shm(dXa, _X_shm, &_Timer, /*transpose_last_two=*/true);
+    }
+
+    /// Same as gather_X_shm, for Y (only when y_range != x_range).
+    void gather_Y_shm(math::nda::DistributedArrayOfRank<4> auto &dXb) {
+      long norb = y_range.size();
+      if( not _Y_shm.has_value() or
+          _Y_shm.value().shape() != std::array<long,4>{_ns_in_basis*_npol_in_basis, _nkpts, _Np, norb} )
+        _Y_shm = make_collocation_shm(norb);
+      math::nda::gather_to_shm(dXb, _Y_shm.value(), &_Timer, /*transpose_last_two=*/true);
     }
 
     void isdf_check(dArray_t<HOST_MEMORY, 3> const& dzeta_qur) {

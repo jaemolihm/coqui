@@ -160,6 +160,79 @@ TEST_CASE("gather_to_shm_synthetic_nodes", "[math]") {
 }
 
 /**
+ * gather_to_shm(dA, sA, nullptr, transpose_last_two = true) vs the plain gather followed by a host transpose of
+ * the last two axes: bitwise equal, for window and striped targets, on the processor grids of the reader's dXa {1, nkpool, nx, ny} and on ragged fake nodes.
+ */
+TEST_CASE("gather_to_shm_transpose_last_two", "[math]") {
+  auto world = mpi3::environment::get_world_instance();
+  auto phys_node = world.split_shared();
+  if (phys_node.size() != world.size() or world.size() < 4) {
+    WARN("gather_to_shm_transpose_last_two not run: needs >= 4 ranks on one machine");
+    return;
+  }
+
+  using Array_t = nda::array<ComplexType, 4>;
+  using Array_view_t = nda::array_view<ComplexType, 4>;
+  shape_t<4> gshape = {2, 5, 7, 6};   // (s, k, a, u), not divisible by the rank count
+  shape_t<4> tshape = {2, 5, 6, 7};   // (s, k, u, a)
+
+  Array_t ref(gshape);
+  for (long s = 0; s < gshape[0]; ++s)
+    for (long k = 0; k < gshape[1]; ++k)
+      for (long a = 0; a < gshape[2]; ++a)
+        for (long u = 0; u < gshape[3]; ++u)
+          ref(s, k, a, u) = ComplexType(1.0 + s + 10 * k + 100 * a + 1000 * u, 0.25 - a * u);
+
+  auto run = [&](int nfake, int split_at, shape_t<4> grid, bool striped, const std::string& tag) {
+    int color = (split_at < 0) ? (world.rank() * nfake) / world.size()
+                               : ((world.rank() < split_at) ? 0 : 1);
+    auto fake_node = phys_node.split(color, world.rank());
+    auto fake_internode = world.split(fake_node.rank(), world.rank());
+
+    auto dA = make_distributed_array<Array_t>(world, grid, gshape);
+    if (dA.local().size() > 0)
+      dA.local() = ref(dA.local_range(0), dA.local_range(1), dA.local_range(2), dA.local_range(3));
+
+    // Reference: plain gather, then transpose on the node root
+    auto sA = shared_array<Array_view_t>(std::addressof(world), std::addressof(fake_internode),
+                                         std::addressof(fake_node), gshape);
+    gather_to_shm(dA, sA);
+    // Transposing gather into a window or a striped array
+    auto sT = shared_array<Array_view_t>(std::addressof(world), std::addressof(fake_internode),
+                                         std::addressof(fake_node), tshape, /*zero_init=*/false, striped);
+    gather_to_shm(dA, sT, nullptr, /*transpose_last_two=*/true);
+
+    double err = 0.0, err_ref = 0.0;
+    if (fake_node.root()) {
+      auto A = sA.local();
+      auto T = sT.local();
+      for (long s = 0; s < gshape[0]; ++s)
+        for (long k = 0; k < gshape[1]; ++k)
+          for (long a = 0; a < gshape[2]; ++a)
+            for (long u = 0; u < gshape[3]; ++u) {
+              err += (T(s, k, u, a) != A(s, k, a, u)) ? 1.0 : 0.0;
+              err_ref += (A(s, k, a, u) != ref(s, k, a, u)) ? 1.0 : 0.0;
+            }
+    }
+    err = world.all_reduce_value(err, std::plus<>{});
+    err_ref = world.all_reduce_value(err_ref, std::plus<>{});
+    app_log(2, "gather_to_shm transpose_last_two [{}]: mismatches = {}, plain gather mismatches = {}", tag, err, err_ref);
+    REQUIRE(err_ref == 0.0);
+    REQUIRE(err == 0.0);
+  };
+
+  long np = world.size();
+  for (bool striped : {false, true}) {
+    std::string st = striped ? "striped" : "window";
+    run(1, -1, {1, 1, np, 1}, striped, st + ", a over ranks, 1 node");
+    run(2, -1, {1, 1, 1, np}, striped, st + ", u over ranks, 2 nodes");
+    run(2, -1, {1, np, 1, 1}, striped, st + ", k over ranks, 2 nodes");
+    if (np % 2 == 0)
+      run(2, np / 2 + 1, {1, 1, 2, np / 2}, striped, st + ", (2, np/2) grid, ragged");
+  }
+}
+
+/**
  * reduce_scatter_add writes each node rank's stripe of the node sum into the window;
  * all_reduce_parallel then sums the nodes. Same synthetic-node carving as above.
  * Integer-valued data, so every comparison is exact.
