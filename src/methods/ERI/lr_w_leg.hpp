@@ -66,23 +66,24 @@ inline void lr_block_map(ComplexType const* M, long s, long const* sidx, Complex
 struct lr_w_leg {
   little_group_basis_t const* basis = nullptr;
   long n_H = 1, n_anti = 0;                 // |H_x| and antiunitary elements of the basis of the last setup (diagnostics)
-  std::vector<ComplexType> blocks;
-  std::vector<double> real_blocks;          // Re B_i of the lg_real irreps, stored back to back in irrep order
-  std::vector<long> real_offset;            // offset of irrep i in real_blocks (-1 if i is not lg_real)
+  std::vector<ComplexType> blocks;          // B_i of the irreps that are not lg_real, back to back in irrep order (block_offset)
+  std::vector<double> real_blocks;          // B_i of the lg_real irreps (exactly real), back to back in irrep order (real_offset)
+  std::vector<long> block_offset, real_offset;   // offset of irrep i in blocks / real_blocks (-1 if i is of the other kind)
   nda::array<ComplexType, 2> dense_W;
 
-  /// Fills real_blocks from the lg_real blocks of `blocks`. Called by setup and, for a leg whose blocks were received from
-  /// another rank, after the receive.
-  void make_real_blocks() {
-    auto const& b = *basis;
+  /// Sizes `blocks`, `real_blocks` and the offsets for the irreps of b. Called by setup and, for a leg whose blocks are
+  /// received from another rank, before the receive.
+  void allocate_blocks(little_group_basis_t const& b) {
+    block_offset.assign(b.n_irrep(), -1);
     real_offset.assign(b.n_irrep(), -1);
-    long n_real = 0;
-    for (long i = 0; i < b.n_irrep(); ++i)
-      if (b.irrep_kind[i] == lg_real) { real_offset[i] = n_real; n_real += b.irrep_mult[i] * b.irrep_mult[i]; }
+    long n_complex = 0, n_real = 0;
+    for (long i = 0; i < b.n_irrep(); ++i) {
+      long m2 = b.irrep_mult[i] * b.irrep_mult[i];
+      if (b.irrep_kind[i] == lg_real) { real_offset[i] = n_real; n_real += m2; }
+      else { block_offset[i] = n_complex; n_complex += m2; }
+    }
+    blocks.resize(n_complex);
     real_blocks.resize(n_real);
-    for (long i = 0; i < b.n_irrep(); ++i)
-      if (real_offset[i] >= 0)
-        for (long e = 0; e < b.irrep_mult[i] * b.irrep_mult[i]; ++e) real_blocks[real_offset[i] + e] = blocks[b.z_block_offset[i] + e].real();
   }
 
   double setup(little_group_basis_t const& b, auto const& W, std::vector<ComplexType>& tmp,
@@ -90,12 +91,11 @@ struct lr_w_leg {
     n_H = b.n_H;
     n_anti = b.n_anti;
     if (b.trivial()) return 0;
-    basis = &b;
-    blocks.resize(b.z_block_offset.back());
-    // 1. B_i of the magnetic average: Re B_i^0 for lg_real, (B_i^0 + conj B_{i'}^0)/2 for lg_pair_first
+    // 1. B_i of the magnetic average in a full flat store: Re B_i^0 for lg_real, (B_i^0 + conj B_{i'}^0)/2 for lg_pair_first
+    std::vector<ComplexType> full(b.z_block_offset.back());
     for (long i = 0; i < long(b.irrep_mult.size()); ++i) {
       long m = b.irrep_mult[i];
-      nda::array_view<ComplexType, 2> B({m,m}, blocks.data()+b.z_block_offset[i]);
+      nda::array_view<ComplexType, 2> B({m,m}, full.data()+b.z_block_offset[i]);
       to_irrep_block_magnetic(i, W, b, B, tmp, true);
     }
     // 2. B_{i'} = conj(B_i) for the conjugate partner of a pair
@@ -103,11 +103,11 @@ struct lr_w_leg {
       if (b.irrep_kind[i] == lg_pair_conj) {
         long m2 = b.irrep_mult[i] * b.irrep_mult[i];
         for (long e = 0; e < m2; ++e)
-          blocks[b.z_block_offset[i] + e] = std::conj(blocks[b.z_block_offset[b.irrep_partner[i]] + e]);
+          full[b.z_block_offset[i] + e] = std::conj(full[b.z_block_offset[b.irrep_partner[i]] + e]);
       }
     // Direct subtraction avoids the sqrt(epsilon) floor of subtracting two squared norms.
     // Check every matrix, including symmetry elements fixing q, before using the projected operand.
-    from_irrep_blocks(blocks.data(), b, projected, tmp);
+    from_irrep_blocks(full.data(), b, projected, tmp);
     double num = 0, den = 0;
     for (long p = 0; p < b.Np; ++p)
       for (long q = 0; q < b.Np; ++q) {
@@ -116,11 +116,17 @@ struct lr_w_leg {
       }
     utils::check(std::isfinite(num) && std::isfinite(den), "Nonfinite W in the LR irrep projection");
     double error = den == 0 ? 0 : std::sqrt(num / den);
-    if (error > 1e-7) {
-      basis = nullptr;
-      std::vector<ComplexType>().swap(blocks);
-    } else
-      make_real_blocks();
+    if (error > 1e-7) return error;
+    // 3. keep the real blocks as doubles and the others as complex
+    basis = &b;
+    allocate_blocks(b);
+    for (long i = 0; i < long(b.irrep_mult.size()); ++i) {
+      long m2 = b.irrep_mult[i] * b.irrep_mult[i];
+      for (long e = 0; e < m2; ++e) {
+        if (real_offset[i] >= 0) real_blocks[real_offset[i] + e] = full[b.z_block_offset[i] + e].real();
+        else blocks[block_offset[i] + e] = full[b.z_block_offset[i] + e];
+      }
+    }
     return error;
   }
 
@@ -163,7 +169,7 @@ struct lr_w_leg {
     for (long i = 0; i < long(b.irrep_mult.size()); ++i) {
       long m = b.irrep_mult[i];
       const bool is_real = b.irrep_kind[i] == lg_real;   // true if B_i is real: one dgemm on the rows viewed as 2n doubles
-      nda::array_view<ComplexType, 2> B({m,m}, blocks.data()+b.z_block_offset[i]);
+      nda::array_view<ComplexType, 2> B({m,m}, is_real ? nullptr : blocks.data()+block_offset[i]);
       nda::array_view<double, 2> Br({m,m}, is_real ? real_blocks.data()+real_offset[i] : nullptr);
       for (long r = 0; r < b.irrep_dim[i]; ++r) {
         long c = b.col0[i]+m*r;

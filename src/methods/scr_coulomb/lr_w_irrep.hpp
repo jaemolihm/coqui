@@ -255,18 +255,19 @@ struct lr_w_irrep_cache {
       }
       ++n_projected;
       if (me==r) {
-        auto& b=rows.back().right.blocks;
-        utils::check(b.size()<=INT_MAX,"LR W projected block exceeds MPI count");
-        MPI_Send(b.data(),int(b.size()),MPI_CXX_DOUBLE_COMPLEX,peer,0,comm.get());
+        auto& leg=rows.back().right;
+        utils::check(leg.blocks.size()<=INT_MAX && leg.real_blocks.size()<=INT_MAX,"LR W projected block exceeds MPI count");
+        MPI_Send(leg.blocks.data(),int(leg.blocks.size()),MPI_CXX_DOUBLE_COMPLEX,peer,0,comm.get());
+        MPI_Send(leg.real_blocks.data(),int(leg.real_blocks.size()),MPI_DOUBLE,peer,2,comm.get());
         rows.pop_back();
         --kept;
       } else if (me==peer) {
         auto& leg=rows.emplace_back().right;
         leg.basis=&basis(physical(slot/nw));
-        leg.blocks.resize(leg.basis->z_block_offset.back());
-        utils::check(leg.blocks.size()<=INT_MAX,"LR W projected block exceeds MPI count");
+        leg.allocate_blocks(*leg.basis);
+        utils::check(leg.blocks.size()<=INT_MAX && leg.real_blocks.size()<=INT_MAX,"LR W projected block exceeds MPI count");
         MPI_Recv(leg.blocks.data(),int(leg.blocks.size()),MPI_CXX_DOUBLE_COMPLEX,r,0,comm.get(),MPI_STATUS_IGNORE);
-        leg.make_real_blocks();
+        MPI_Recv(leg.real_blocks.data(),int(leg.real_blocks.size()),MPI_DOUBLE,r,2,comm.get(),MPI_STATUS_IGNORE);
         guest.push_back(slot);
       }
     }
@@ -339,13 +340,13 @@ struct lr_w_irrep_cache {
     long counts[4] = {0,2*long(rows.size()),0,rejected};
     for (auto const& r : rows) {
       counts[0] += (r.right.basis != nullptr) + ((Wp ? r.left : r.right).basis != nullptr);
-      counts[2] += r.left.blocks.size() + r.right.blocks.size();
+      counts[2] += sizeof(ComplexType)*(r.left.blocks.size() + r.right.blocks.size()) + sizeof(double)*(r.left.real_blocks.size() + r.right.real_blocks.size());
     }
     MPI_Allreduce(MPI_IN_PLACE,counts,4,MPI_LONG,MPI_SUM,comm.get());
     MPI_Allreduce(MPI_IN_PLACE,&worst,1,MPI_DOUBLE,MPI_MAX,comm.get());
     app_log(2, "LR W maximum projection defect {:.3e}, {} legs above 1e-7 use dense W",worst,counts[3]);
     app_log(2, "LR W blocks: {} of {} product legs, {:.3f} GB total cached blocks",
-            counts[0],counts[1],counts[2]*sizeof(ComplexType)*1e-9);
+            counts[0],counts[1],counts[2]*1e-9);
   }
 };
 } // namespace methods::solvers
