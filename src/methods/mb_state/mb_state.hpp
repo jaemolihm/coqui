@@ -129,6 +129,9 @@ public:
   std::optional<sArray_t<nda::array_view<ComplexType, 4> > > sS_skij;
   // Dynamically screened interaction w/o bare term, in (t, q, P, Q)
   std::optional<dArray_t<nda::array<ComplexType, 4> > > dW_tqPQ;
+  // dW_tqPQ holds the selected block pairs of the unordered pair orbits only (scr_coulomb_t(unordered_pair_orbits));
+  // gw_t checks that its own unordered_pair_orbits agrees
+  bool dW_unordered_pair_orbits = false;
   // G(tau) and G(beta-tau) of every local tau in R space (k -> R FFT done), on the representative pair of each pair
   // orbit of the local (P, Q) block, shape (nt_loc, 2, ns, nk, nrep) with [it, 0] = tau and [it, 1] = beta - tau.
   // Written by scr_coulomb_t::eval_Pi_rpa_perm when scr_coulomb_t(cache_G_R_reps=true) and read and released by

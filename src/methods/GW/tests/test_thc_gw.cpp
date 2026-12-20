@@ -35,6 +35,7 @@
 
 #include "methods/ERI/mb_eri_context.h"
 #include "methods/ERI/eri_utils.hpp"
+#include "methods/GW/g0_div_utils.hpp"
 #include "methods/SCF/simple_dyson.h"
 #include "methods/SCF/scf_driver.hpp"
 #include "mean_field/model_hamiltonian/model_readonly.hpp"
@@ -197,6 +198,56 @@ namespace bdft_tests {
   // gw_t / scr_coulomb_t(unordered_pair_orbits) vs the same solvers without it (both pivot_permutation, w_irrep_blocks and
   // cache_G_R_reps), one scGW iteration from G0 on LiH 2x2x2 with symmetry and the 79 closed pivots of
   // thc_hf_pivot_permutation_qe (4 closed blocks): the self-energy Sigma, the Fock matrix F, the density matrix Dm, the energies and the
+  // eps_inv head of a Hermitian W(tau, q) in the pivot basis, summed from the selected block pairs only (selection of the unordered
+  // pair orbits: block pair (o, o') with o <= o', diagonal blocks whole, the rest of the tile zero) vs the dense head of the whole W.
+  // Negative control: the selected half summed without the selection (as the default path does) is off by O(1).
+  // Runs on one rank (the closed THC pivots of qe_lih222_sym need one tile).
+  TEST_CASE("eps_inv_head_unordered_pair_orbits_qe", "[methods][thc][gw][qe][pivot_permutation]") {
+    auto& mpi = utils::make_unit_test_mpi_context();
+    if (mpi->comm.size() != 1) { app_log(2, "eps_inv_head_unordered_pair_orbits_qe skipped: one rank only"); return; }
+    auto mf = std::make_shared<mf::MF>(mf::default_MF(mpi, "qe_lih222_sym"));
+    std::string pivot_file = "pivots_closed_head_lih222.h5", pivot_seed = "pivots_seed_head_lih222.h5";
+    write_closed_pivots(mpi, mf, 8, pivot_file, pivot_seed);
+    auto pt_thc = methods::make_thc_reader_ptree(0, "", "incore", "", "bdft", 1e-3, 0.4*mf->ecutrho());
+    pt_thc.put("pivot_file", pivot_file);
+    thc_reader_t thc(mf, pt_thc);
+
+    long NP = thc.Np(), nq = mf->nqpts_ibz(), nx = 2;
+    auto const& ps = thc.pivot_symmetry();
+    pair_orbit_selection_t sel;
+    sel.block_start = ps.block_start;
+    sel.block_start.push_back(NP);
+    long nb = sel.block_start.size() - 1;
+    sel.block_of.assign(NP, 0);
+    for (long o = 0; o < nb; ++o) for (long p = sel.block_start[o]; p < sel.block_start[o + 1]; ++p) sel.block_of[p] = o;
+    sel.selected = nda::array<bool, 2>(nb, nb);
+    for (long o = 0; o < nb; ++o) for (long o2 = 0; o2 < nb; ++o2) sel.selected(o, o2) = (o <= o2);
+
+    auto dW = math::nda::make_distributed_array<nda::array<ComplexType, 4>>(mpi->comm, {1, 1, 1, 1}, {nx, nq, NP, NP}, {nx, nq, NP, NP});
+    auto dW_half = math::nda::make_distributed_array<nda::array<ComplexType, 4>>(mpi->comm, {1, 1, 1, 1}, {nx, nq, NP, NP}, {nx, nq, NP, NP});
+    nda::array<ComplexType, 2> A(NP, NP);
+    for (long ix = 0; ix < nx; ++ix) for (long iq = 0; iq < nq; ++iq) {
+      for (long i = 0; i < NP; ++i) for (long j = 0; j < NP; ++j) A(i, j) = ComplexType(std::sin(1.3 * i + 0.7 * j + ix + 2 * iq), std::cos(0.9 * i - 1.1 * j + iq));
+      for (long i = 0; i < NP; ++i) for (long j = 0; j < NP; ++j) {
+        ComplexType w = A(i, j) + std::conj(A(j, i));   // Hermitian
+        dW.local()(ix, iq, i, j) = w;
+        dW_half.local()(ix, iq, i, j) = sel(i, j) ? w : ComplexType(0.0);
+      }
+    }
+    auto dense = methods::solvers::div_utils::eval_eps_inv_q(dW, thc, *mf);
+    auto weighted = methods::solvers::div_utils::eval_eps_inv_q(dW_half, thc, *mf, &sel);
+    auto unweighted = methods::solvers::div_utils::eval_eps_inv_q(dW_half, thc, *mf);
+    double scale = nda::frobenius_norm(dense);
+    double d_weighted = nda::frobenius_norm(weighted - dense) / scale;
+    double d_unweighted = nda::frobenius_norm(unweighted - dense) / scale;
+    app_log(2, "eps_inv head, half tile vs dense: weighted {:.3e}, unweighted (negative control) {:.3e}", d_weighted, d_unweighted);
+    REQUIRE(d_weighted < 1e-12);
+    REQUIRE(d_unweighted > 1e-2);
+    mpi->comm.barrier();
+    if (mpi->comm.root()) { remove(pivot_file.c_str()); remove(pivot_seed.c_str()); }
+    mpi->comm.barrier();
+  }
+
   // head of the inverse dielectric function. The flag computes one of the blocks (o, o') and (o', o) of Pi, W and Sigma_aux and
   // takes the other as the conjugate transpose, so the results differ by the anti-Hermitian parts of Pi, W and Sigma_aux
   // (round-off of the THC fit and the block solve): the difference must be nonzero (the new path is taken; Catch cannot read the
@@ -242,6 +293,22 @@ namespace bdft_tests {
                                      1, false, 1e-9, true);
       result_t r{nda::array<ComplexType, 5>(mb_state.sSigma_tskij->local()), nda::array<ComplexType, 4>(mb_state.sF_skij->local()),
                  nda::array<ComplexType, 4>(mb_state.sDm_skij->local()), nda::array<ComplexType, 1>(*mb_state.eps_inv_head), e_hf, e_corr};
+      if (not unordered) {
+        // anti-Hermitian parts of the last W(tau, q) and of Z(q) of this THC (one rank: the local tile is the whole matrix)
+        auto Wloc = mb_state.dW_tqPQ->local();
+        double dw = 0.0, nw = 0.0, dz = 0.0, nz = 0.0;
+        for (long it = 0; it < Wloc.shape(0); ++it) for (long iq = 0; iq < Wloc.shape(1); ++iq)
+          for (long i = 0; i < Wloc.shape(2); ++i) for (long j = 0; j < Wloc.shape(3); ++j) {
+            dw += std::norm(Wloc(it, iq, i, j) - std::conj(Wloc(it, iq, j, i))); nw += std::norm(Wloc(it, iq, i, j));
+          }
+        for (long iq = 0; iq < mf->nqpts_ibz(); ++iq) {
+          auto Z = thc.Z(iq);
+          for (long i = 0; i < Z.shape(0); ++i) for (long j = 0; j < Z.shape(1); ++j) {
+            dz += std::norm(Z(i, j) - std::conj(Z(j, i))); nz += std::norm(Z(i, j));
+          }
+        }
+        app_log(2, "anti-Hermiticity, default path: ||W - W^H||/||W|| = {:.3e}, ||Z - Z^H||/||Z|| = {:.3e}", std::sqrt(dw / nw), std::sqrt(dz / nz));
+      }
       mpi->comm.barrier();
       return r;
     };
@@ -255,8 +322,10 @@ namespace bdft_tests {
     double d_sigma = rel(on.Sigma, off.Sigma), d_F = rel(on.F, off.F), d_Dm = rel(on.Dm, off.Dm), d_head = rel(on.head, off.head);
     double d_e = std::max(std::abs(on.e_hf - off.e_hf), std::abs(on.e_corr - off.e_corr));
     app_log(2, "unordered pair orbits vs default: Sigma {:.3e}, F {:.3e}, Dm {:.3e}, eps_inv_head {:.3e}, |dE| {:.3e}", d_sigma, d_F, d_Dm, d_head, d_e);
-    // measured (np = 1): Sigma 2.3e-7, F 0 (the exchange of the first iteration does not depend on W), Dm 6.9e-10, head 4.7e-9, |dE| 5.5e-9;
-    // the 79-pivot LiH THC amplifies round-off of the block solve by ~1e8 (GaP and diamond gate at 1e-10 to 1e-11, the production gate is 5e-8)
+    // measured (np = 1): Sigma 1.8e-7 to 3.0e-7, F 0 (the exchange of the first iteration does not depend on W), Dm 1.2e-10 to 6.9e-10,
+    // head 4.7e-9 to 7.5e-9, |dE| 1.7e-9 to 5.5e-9. The Sigma difference is the size of the anti-Hermitian part of the default-path W
+    // measured above (||W - W^H||/||W|| = 1.9e-7), while Z is Hermitian (||Z - Z^H|| = 0): the fold drops that part of W. Why this
+    // THC (79 pivots) gives W such an anti-Hermitian part (GaP: Sigma 9e-15) was not measured (cond(1 - Pi Z) was not).
     REQUIRE(d_sigma > 1e-16);            // the new path is taken
     REQUIRE(d_sigma < 1e-6);
     REQUIRE(d_F < 1e-9);

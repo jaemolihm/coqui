@@ -133,13 +133,14 @@ namespace solvers {
     // b) pgrid and bsize of dW_tqPQ are forced to be the same as in dPi_tqPQ
     auto dW_tqPQ = dyson_W_from_Pi_tau<false>(dPi_tqPQ, thc, true);
     // W(tau) of the unordered pair orbits holds the selected block pairs only: the head takes their weights
-    pair_orbit_selection_t const* sel = (_unordered_pair_orbits and _w_tile_cache and _w_tile_cache->selection)
-                                          ? std::addressof(*_w_tile_cache->selection) : nullptr;
+    // (dyson_W_from_Pi_tau has set the selection of the tile cache: it aborts otherwise)
+    pair_orbit_selection_t const* sel = _unordered_pair_orbits ? std::addressof(*_w_tile_cache->selection) : nullptr;
     auto [eps_inv_head_q, eps_inv_head] =
         div_utils::eps_inv_head_t(dW_tqPQ, thc, *thc.MF(), _ft, _div_treatment, false, sel);
     mb_state.eps_inv_head = eps_inv_head;
 
     mb_state.dW_tqPQ.emplace(std::move(dW_tqPQ));
+    mb_state.dW_unordered_pair_orbits = _unordered_pair_orbits;
 
     mb_state.screen_type = _screen_type;
 

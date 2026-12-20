@@ -272,9 +272,9 @@ void mbpt(std::string solver_type, eri_t &eri, ptree const& pt)
   // "mu" (fixed chemical potential) is applied by the Dyson solve of these solvers only
   if (solver_type != "hf" and solver_type != "gw" and solver_type != "rpa" and solver_type != "gf2")
     reject_fixed_mu(pt, "solver " + solver_type + " (supported: hf, gw, rpa, gf2)");
-  // GF2 (direct_type = "gw") and the other solvers read the dense W tile, which the unordered pair orbits leave half empty
+  // the option is read by solver "gw" only; the other solvers would ignore it
   utils::check(solver_type == "gw" or not io::get_value_with_default<bool>(pt, "unordered_pair_orbits", false),
-               "unordered_pair_orbits is implemented for solver = \"gw\" only (got \"{}\").", solver_type);
+               "unordered_pair_orbits has an effect with solver = \"gw\" only (got \"{}\").", solver_type);
   std::string err = std::string("mbpt - Incorrect input - ");
   auto div_treatment = io::get_value_with_default<std::string>(pt, "div_treatment", "gygi");
   auto hf_div_treatment = io::get_value_with_default<std::string>(pt, "hf_div_treatment", "gygi");
@@ -384,9 +384,8 @@ void mbpt(std::string solver_type, eri_t &eri, ptree const& pt)
                  mf->nspin(), mf->npol());
     auto unordered_pair_orbits = io::get_value_with_default<bool>(pt, "unordered_pair_orbits", false);
     // the dense W tile (dump_w_to_h5) holds only the selected block pairs of the unordered pair orbits
-    utils::check(not unordered_pair_orbits or (pivot_permutation and w_irrep_blocks and screen_type == "rpa" and
-                                              not io::get_value_with_default<bool>(pt, "dump_w_to_h5", false)),
-                 "unordered_pair_orbits needs pivot_permutation, w_irrep_blocks and screen_type = \"rpa\", and aborts with dump_w_to_h5.");
+    utils::check(not unordered_pair_orbits or (screen_type == "rpa" and not io::get_value_with_default<bool>(pt, "dump_w_to_h5", false)),
+                 "unordered_pair_orbits needs screen_type = \"rpa\" and aborts with dump_w_to_h5.");
     solvers::scr_coulomb_t scr_eri(&ft, screen_type, div_treatment, pivot_permutation, cache_G_R_reps,
                                    W_ranks_per_matrix, w_irrep_blocks, unordered_pair_orbits);
     solvers::gw_t gw(&ft, div_treatment, output, pivot_permutation, w_irrep_blocks, unordered_pair_orbits);

@@ -240,7 +240,7 @@ namespace solvers {
    * If G_R_reps is not null, the G_R of step 2 of every local tau (before the Hadamard product) is copied into it, for
    * the self-energy of the same G (gw_t::eval_Sigma_all_perm; MBState::G_R_reps).
    * With _unordered_pair_orbits only the orbits in the selected block pairs of pair_orbit_selection_t are computed, and Pi is
-   * unpacked in those block pairs only (the unselected block pairs of the tile are not written).
+   * unpacked in those block pairs only (the unselected block pairs of the tile are not written: their content is undefined and no consumer reads it).
    * Called by scr_coulomb_t::eval_Pi_qdep / eval_Pi (screen_type "rpa") instead of eval_Pi_rpa_Rspace when
    * _pivot_permutation. It needs THC pivots closed under the space group, the full Gamma-centered k mesh (FFT) and
    * more than one k-point. P and Q are cut at closed pivot blocks (orbit-aligned layout, Pi_tau_orbit_block), which

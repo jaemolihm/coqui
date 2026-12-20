@@ -99,6 +99,9 @@ namespace methods {
       _Timer.start("TOTAL");
       utils::check(mb_state.sS_skij.has_value(),
                    "gw_t::evaluate: sS_skij (overlap matrix) is not initialized in MBState.");
+      utils::check(mb_state.dW_unordered_pair_orbits == _unordered_pair_orbits,
+                   "gw_t::evaluate: W was computed with unordered_pair_orbits = {} but gw_t has unordered_pair_orbits = {}.",
+                   mb_state.dW_unordered_pair_orbits, _unordered_pair_orbits);
       thc_gw_Xqindep(mb_state.sG_tskij.value().local(), mb_state.sSigma_tskij.value(),
                      mb_state.sS_skij.value().local(),
                      thc, mb_state.dW_tqPQ.value(), mb_state.eps_inv_head.value(), std::addressof(mb_state.G_R_reps));
