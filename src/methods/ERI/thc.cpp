@@ -144,6 +144,9 @@ auto make_wfc_to_rho(utils::mpi_context_t<mpi3::communicator>& mpi,
  *          make_thc_coulomb). With "q" the overlap S, the dual head and the inverse interpolating vectors are
  *          also restricted to that sphere. Needs orbitals on an FFT grid. If the sphere does not fit the FFT mesh
  *          alias-free, the mesh is enlarged (logged).
+ *  - use_fft_kR: false. true replaces the dense k->R and R->q gemms of the ISDF build by FFTs (full-mesh c2c, the
+ *          time-reversal partners are filled by conjugation). Same result up to round-off. Aborts unless the
+ *          k-points are the unshifted full Monkhorst-Pack mesh. Host memory with orbitals on an FFT grid only (aborts otherwise).
  *  - thresh: "1e-5", Threshold in cholesky decomposition.
  *  - band_weights: "true". For an augmented mean field, weight the bands by the
  *          stored augmentation singular values in the pivot search and zeta fit.
@@ -197,6 +200,7 @@ thc::thc(mf::MF *mf_,
   ecut( io::get_value_with_default<double>(pt,"ecut",
           mf->has_wfc_grid() ? 1.4*mf->wfc_truncated_grid()->ecut() : 0.4*mf->ecutrho()) ),
   ecut_center( read_ecut_center(pt) ),
+  use_fft_kR( io::get_value_with_default<bool>(pt,"use_fft_kR",false) ),
   rho_g( detail::make_grid(mpi->comm,ecut,*mf,ecut_center) ),
   swfc_to_rho(detail::make_wfc_to_rho(*mpi,(mf->has_wfc_grid()?*(mf->wfc_truncated_grid()):rho_g),rho_g)),
   vG( io::check_child_exists(pt,"potential") ? io::find_child(pt,"potential") : ptree{}),
@@ -418,7 +422,7 @@ thc::thc(mf::MF *mf_,
                  "ip_setup_comm","ip_chol","ip_update_res",
                  "GEMM", "shmX", "VXC",
                  // leaf sub-clocks inside the ZUR loop of get_ZquG_Cquv_fft_shared_memory
-                 "ZUR_kR","ZUR_had","ZUR_RQ","ZUR_Cquv","ZUR_pack","ZUR_copy",
+                 "EXTRA_scatter","EXTRA_phase","ZUR_kR","ZUR_had","ZUR_RQ","ZUR_Cquv","ZUR_pack","ZUR_copy",
                  // leaf sub-clocks splitting the ALLOC total
                  "A_outzero","A_redist","A_darray","A_shmwin"} )
     Timer.add(v);
@@ -436,6 +440,7 @@ void thc::print_metadata()
   app_log(1,"  Energy cutoff                = {} a.u. | FFT mesh = ({},{},{}), Number of PWs = {}",
           ecut, rho_g.mesh(0),rho_g.mesh(1),rho_g.mesh(2), rho_g.size());
   app_log(1,"  Coulomb sphere centre        = {}", ecut_center);
+  app_log(1,"  k->R, R->q transforms        = {}", use_fft_kR ? "FFT" : "gemm");
   if(ecut_center == "q")
     app_log(1,"  G axis of the interpolating vectors = {} slots (union of the spheres |G - Q|^2 <= 2 ecut over "
               "the IBZ q)", coul_slots.size());
@@ -793,13 +798,15 @@ void thc::print_timers()
   app_log(2,"      - shmX:              {}",Timer.elapsed("shmX"));
   app_log(2,"      - Tur:               {}",Timer.elapsed("TUR"));
   app_log(2,"      - Zur:               {}",Timer.elapsed("ZUR"));
-  app_log(2,"        -> k->R gemm:      {}",Timer.elapsed("ZUR_kR"));
+  app_log(2,"        -> k->R:           {}",Timer.elapsed("ZUR_kR"));
   app_log(2,"        -> hadamard:       {}",Timer.elapsed("ZUR_had"));
-  app_log(2,"        -> R->q gemm:      {}",Timer.elapsed("ZUR_RQ"));
+  app_log(2,"        -> R->q:           {}",Timer.elapsed("ZUR_RQ"));
   app_log(2,"        -> C(q,u,v) gather:{}",Timer.elapsed("ZUR_Cquv"));
   app_log(2,"        -> r->G pack:      {}",Timer.elapsed("ZUR_pack"));
   app_log(2,"        -> fft copy-back:  {}",Timer.elapsed("ZUR_copy"));
-  app_log(2,"      - extra:             {}",Timer.elapsed("EXTRA"));
+  app_log(2,"      - extra (setup; on the device path also scatter and phase): {}",Timer.elapsed("EXTRA"));
+  app_log(2,"      - G->r scatter:      {}",Timer.elapsed("EXTRA_scatter"));
+  app_log(2,"      - exp(ikr) phase:    {}",Timer.elapsed("EXTRA_phase"));
   app_log(2,"      - ls solve:          {}",Timer.elapsed("LSSolve"));
   app_log(2,"    coulomb matrix:        {}",Timer.elapsed("VCoul"));
   utils::memory_report(2);

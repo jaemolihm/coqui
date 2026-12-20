@@ -42,6 +42,7 @@
 #include "itertools/itertools.hpp"
 #include "nda/nda.hpp"
 #include "numerics/fft/nda.hpp"
+#include "numerics/fft/fft_kR.hpp"
 #include "numerics/distributed_array/nda.hpp"
 #include "numerics/distributed_array/h5.hpp"
 #include "numerics/shared_array/nda.hpp"
@@ -106,6 +107,8 @@ class thc
   auto get_ecut() const { return ecut; }
   // "origin": V(q) sums over the sphere |G|^2 <= 2 ecut (rho_g); "q": over |G - Q|^2 <= 2 ecut
   std::string const& get_ecut_center() const { return ecut_center; }
+  // true: k->R and R->q of the ISDF build by FFT (math::fft::fft_kR_t); false: dense gemm
+  bool get_use_fft_kR() const { return use_fft_kR; }
   auto const& get_fft_mesh() const { return rho_g.mesh(); }
   // Semilocal xc-kernel matrix Vxc(q,u,v), built during evaluate() when
   // Vxc_file is set. Same shape/distribution as the Coulomb matrix, but a
@@ -360,6 +363,9 @@ class thc
 
   // centre of the plane-wave sphere summed in V(q): "origin" or "q"
   std::string ecut_center = "origin";
+
+  // k->R and R->q transforms of the ISDF build (get_ZquG_Cquv_fft_shared_memory) by FFT instead of gemm
+  bool use_fft_kR = false;
 
   // truncated density grid
   grids::truncated_g_grid rho_g; 
