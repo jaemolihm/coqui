@@ -867,6 +867,7 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
     auto& plane = *_blocks->plane;
     utils::check(plane.shape()==shape,"Shared LR W changed shape across iterations");
     auto stage = [&](bool forward) {
+      _Timer.start("LR_W_FT_STAGE");
       for (long i=0; i<nq; ++i) {
         auto tile = plane.local()(i,dDeltaPi_tqPQ.local_range(0),dDeltaPi_tqPQ.local_range(2),
                                    dDeltaPi_tqPQ.local_range(3));
@@ -875,8 +876,10 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
         else local = tile;
       }
       plane.node_sync();
+      _Timer.stop("LR_W_FT_STAGE");
     };
     auto transform = [&](bool forward) {
+      _Timer.start("LR_W_FT_TRANSFORM");
       constexpr long width = 1024;
       const long slabs = (n*n+width-1)/width;
       auto T = forward ? _ft->Twt_bb_PHsym() : _ft->Ttw_bb_PHsym();
@@ -892,6 +895,7 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
         block = out;
       }
       plane.node_sync();
+      _Timer.stop("LR_W_FT_TRANSFORM");
     };
     stage(true);
     transform(true);
