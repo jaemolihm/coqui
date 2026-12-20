@@ -77,9 +77,10 @@ inline std::string read_ecut_center(ptree const& pt)
 //  - TRur: the G->r FFT output (explicit k, or sym: U(k_ibz)) and then the r->G output of the IBZ q; the gemm path
 //    (not fft_on) also stores T(R), Z(R) in it (nkpts rows);
 //  - Xb: T_b(k) of the second leg (fft_on; both legs are in k at the fused k->R, |T|^2, R->q) or Z(R) (gemm).
-// per_pivot = elements per pivot of one node: sXkau (nnodes * nb_max * explicit k), sTkug_u + sPsi_blk (~2x each,
-// conservative) and the three buffers. fixed = scratch of the fft_kR_t of every rank (default_block columns x nkpts; a
-// second one for the Xb leg), independent of nI. nI_per_node = floor((memory - fixed)/per_pivot).
+// per_pivot = elements per pivot of one node: sXkau (nnodes * nb_max * explicit k, one per leg: both legs are held for
+// all passes of a block), sTkug_u + sPsi_blk (~2x each, conservative) and the three buffers. fixed = scratch of the
+// fft_kR_t of every rank (default_block columns x nkpts; a second one for the Xb leg), independent of nI.
+// nI_per_node = floor((memory - fixed)/per_pivot).
 struct isdf_shm_model_t
 {
   long nrow_Tkur, nrow_TRur, nrow_Tb;
@@ -94,7 +95,7 @@ inline isdf_shm_model_t isdf_shm_model(long nkpts, long nkpts_trev_pairs, long n
   m.nrow_Tkur = std::max(nk_expl,nqpts_ibz);
   m.nrow_TRur = fft_on ? std::max(sym ? nkpts_ibz : nk_expl,nqpts_ibz) : nkpts;
   m.nrow_Tb = has_Xb ? (fft_on ? nk_expl : nkpts) : 0;
-  m.per_pivot = double(nk_expl)*nb_max*nnodes +
+  m.per_pivot = double(nk_expl)*nb_max*nnodes*(has_Xb ? 2.0 : 1.0) +
                 (sym ? 2.0*nkpts_ibz + 2.0*nk_expl : 4.0*nk_expl)*ng +
                 double(m.nrow_Tkur+m.nrow_TRur+m.nrow_Tb)*nnr;
   m.fixed = fft_on ? (has_Xb ? 2.0 : 1.0)*math::fft::fft_kR_t::default_block*nkpts*node_size : 0.0;

@@ -2355,6 +2355,11 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
   // -> valid multi-node), then GEMM the block with its g columns split over
   // node_comm. No g->u transpose and no full-g Psi replica. Per output element
   // this is the same contraction over a as the old gemm-then-redistribute path.
+  // Leg (dPsia or dPsib) and first g column of the block that sPsi_blk holds; the gather is skipped when the next call
+  // needs the same block. That happens with a single g-block (gblk == ngw) and one leg (Xb == nullptr, or dPsib aliasing
+  // dPsia): every pass and pivot block after the first. Two distinct legs alternate and always gather again.
+  void const* psi_blk_leg = nullptr;
+  long psi_blk_gb0 = -1;
   auto fill_Tkug_u = [&](auto& dP, auto const& sX_loc, int ispin_, int ipol_, long b_lo=0) {
     long off = node_id*nI_per_node;
     long nb = dP.global_shape()[2];
@@ -2364,17 +2369,23 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
     for( long gb0=0; gb0<ngw; gb0+=gblk ) {
       long gb1 = std::min(ngw, gb0+gblk);
       long bw = gb1-gb0;
-      // gather Psi(:,:,:,:,[gb0,gb1)) into the node-shared replica
-      sPsi_blk.set_zero();
-      mpi->node_comm.barrier();
-      long o0 = std::max(gb0,g_src.first()), o1 = std::min(gb1,g_src.last());
-      if( o1>o0 )
-        sPloc(all,all,nda::range(0,nb),all,nda::range(o0-gb0,o1-gb0)) =
-              dPloc(all,all,all,all,nda::range(o0-g_src.first(),o1-g_src.first()));
-      mpi->comm.barrier();
-      if( mpi->node_comm.root() )
-        mpi->internode_comm.all_reduce_in_place_n(sPloc.data(),sPloc.size(),std::plus<>{});
-      mpi->comm.barrier();
+      // The replica already holds this block of this leg (all ranks agree: the block loop runs to nblk on every node)
+      const bool psi_blk_held = (psi_blk_leg == std::addressof(dP) and psi_blk_gb0 == gb0);
+      if( not psi_blk_held ) {
+        // gather Psi(:,:,:,:,[gb0,gb1)) into the node-shared replica
+        sPsi_blk.set_zero();
+        mpi->node_comm.barrier();
+        long o0 = std::max(gb0,g_src.first()), o1 = std::min(gb1,g_src.last());
+        if( o1>o0 )
+          sPloc(all,all,nda::range(0,nb),all,nda::range(o0-gb0,o1-gb0)) =
+                dPloc(all,all,all,all,nda::range(o0-g_src.first(),o1-g_src.first()));
+        mpi->comm.barrier();
+        if( mpi->node_comm.root() )
+          mpi->internode_comm.all_reduce_in_place_n(sPloc.data(),sPloc.size(),std::plus<>{});
+        mpi->comm.barrier();
+        psi_blk_leg = std::addressof(dP);
+        psi_blk_gb0 = gb0;
+      }
       // GEMM this block, g columns split over node_comm
       auto [c0,c1] = itertools::chunk_range(0l, bw, long(mpi->node_comm.size()),
                                             long(mpi->node_comm.rank()));
@@ -2646,6 +2657,23 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
         }
       };
 
+      // X(k,P,a) of the pivots of this block in shared memory, conj(X) with the band weights and the k ordered by
+      // kp_order, and the check of the permutation relation, once per block: the passes of run_pass read the same X
+      // (they differ only in the band sub-range that fill_Tkug_u contracts). Collective on mpi->comm.
+      Timer.start("shmX");
+      auto iu_for_sXb_1d = nda::reshape(iu_for_sXb(ib,nda::ellipsis{}), std::array<long,1>{nI_per_blk});
+      auto sXaku = Xskau_to_sXbkua(isp,iu_for_sXb_1d,Xa,kp_order,
+                                   has_band_weights ? std::addressof(wska_a) : nullptr);
+      std::optional<decltype(sXaku)> sXbku;   // second leg, only with Xb
+      if(Xb != nullptr)
+        sXbku.emplace(Xskau_to_sXbkua(isp,iu_for_sXb_1d,*Xb,kp_order,
+                                      has_band_weights ? std::addressof(wska_b) : nullptr));
+      Timer.stop("shmX");
+      if(sym) {
+        check_X_permutation(sXaku.local());
+        if(Xb != nullptr) check_X_permutation(sXbku->local());
+      }
+
       // Compute one block pass over the band sub-ranges [a_lo,nb) / [b_lo,nb) and
       // extract into C_quv / Z_qug as dst = out_beta*dst + out_alpha*src. Called
       // once over all bands (a_lo=b_lo=0, out_alpha=1, out_beta=scl_isp) and, when
@@ -2658,15 +2686,6 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
       kI_rng = nda::range(kI0,kI1);
 
       {
-        Timer.start("shmX");
-        // Xaku for ipts in block, in shared memory, with kpts ordered by kp_to_ibz
-        auto iu_for_sXb_1d = nda::reshape(iu_for_sXb(ib,nda::ellipsis{}),
-                                                std::array<long,1>{nI_per_blk});
-        auto sXaku = Xskau_to_sXbkua(isp,iu_for_sXb_1d,Xa,kp_order,
-                                     has_band_weights ? std::addressof(wska_a) : nullptr);
-        Timer.stop("shmX");
-        if(sym) check_X_permutation(sXaku.local());
-
         Timer.start("TUR");
         // Tkug for the current block, built directly in the u-distribution
         fill_Tkug_u(dPsia,sXaku.local(),ispin,ipol,a_lo);
@@ -2727,19 +2746,10 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
         }
 
         // Repeat calculation for Xb/dPsib
-        { 
-          Timer.start("shmX");
-          // Xbku for ipts in block, in shared memory, with kpts ordered by kp_to_ibz
-          auto iu_for_sXb_1d = nda::reshape(iu_for_sXb(ib,nda::ellipsis{}),
-                                                  std::array<long,1>{nI_per_blk});
-          auto sXbku = Xskau_to_sXbkua(isp,iu_for_sXb_1d,*Xb,kp_order,
-                                       has_band_weights ? std::addressof(wska_b) : nullptr);
-          Timer.stop("shmX");
-          if(sym) check_X_permutation(sXbku.local());
-        
+        {
           Timer.start("TUR");
           // Tkug for the current block, built directly in the u-distribution
-          fill_Tkug_u(*dPsib,sXbku.local(),ispin,ipol,b_lo);
+          fill_Tkug_u(*dPsib,sXbku->local(),ispin,ipol,b_lo);
           Timer.stop("TUR");
         }
 
