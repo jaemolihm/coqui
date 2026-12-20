@@ -66,6 +66,16 @@ def make_mf(mpi, params, mf_type):
         - ``filetype`` *(str, optional, default ``"h5"``)* — input file format.
           ``"h5"`` for pw2coqui HDF5 output (recommended); ``"xml"`` for the legacy
           pw2bgw XML format.
+        - ``close_multiplets`` *(str, optional, default ``"none"``)* — avoid cutting
+          degenerate multiplets at the top of the band window by assigning a
+          symmetry-closed active band count ``nbnd_k(k) <= nbnd`` per k-point and
+          zero-padding the remaining slots ``[nbnd_k(k), nbnd)`` inside rectangular
+          arrays. Options: ``"none"`` (fixed uniform ``nbnd``), ``"drop"`` (drop any
+          split top multiplet, including at the file boundary via symmetry unitarity),
+          or ``"complete"`` (extend across split multiplets using higher bands stored
+          in the file).
+        - ``multiplet_tol`` *(float, optional, default ``1e-4``, units: Hartree)* —
+          eigenvalue gap threshold used by ``close_multiplets``.
 
         **"bdft"** — reads a CoQuí BDFT HDF5 file:
 
@@ -73,6 +83,7 @@ def make_mf(mpi, params, mf_type):
           ``-1`` reads all bands.
         - ``ecut`` *(float, optional, default ``0.0``, units: Hartree)* — same
           semantics as for ``"qe"``.
+        - ``close_multiplets``, ``multiplet_tol`` — same semantics as for ``"qe"``.
 
         **"model"** — reads a model Hamiltonian HDF5 file:
 

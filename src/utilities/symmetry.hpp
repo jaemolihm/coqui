@@ -788,6 +788,182 @@ auto partition_irreducible_r_grid(utils::Communicator auto& comm,
  *   - (if Sparse==false:) shared_array<C,3>(n,a,b) with the rotation matrices
  *                         (indexed by mapping) in dense tensor format
 */
+// Given full stored eigenvalues eigval_full(nspin, >=nkpts_ibz, nbnd_file) and a target band
+// count nbnd_target <= nbnd_file, compute per-IBZ-k active band counts that do not split a
+// degenerate multiplet at the nbnd_target boundary (gap < tol across any spin).
+// Modes:
+//   "none"     : uniform nbnd_target everywhere (returns {nbnd_target, all nbnd_target})
+//   "drop"     : at any IBZ k where nbnd_target < nbnd_file splits a multiplet, back up to the
+//                highest gap < nbnd_target; returns {max_k nbnd_k, nbnd_k_ibz}
+//   "complete" : advance across the multiplet to the next gap >= nbnd_target (up to nbnd_file);
+//                returns {max_k nbnd_k, nbnd_k_ibz}
+inline std::pair<int, nda::array<int, 1>>
+nbnd_k_from_eigvals(nda::ArrayOfRank<3> auto const& eigval_full,
+                    int nkpts_ibz,
+                    int nbnd_target,
+                    std::string const& close_multiplets,
+                    double tol = degenerate_eigval_tol)
+{
+  utils::check(close_multiplets == "none" or close_multiplets == "drop" or close_multiplets == "complete",
+               "nbnd_k_from_eigvals: unknown close_multiplets='{}' (expected 'none', 'drop', or 'complete').",
+               close_multiplets);
+  int nspin = eigval_full.extent(0);
+  int nbnd_file = eigval_full.extent(2);
+  utils::check(nbnd_target >= 1 and nbnd_target <= nbnd_file,
+               "nbnd_k_from_eigvals: invalid nbnd_target={} (nbnd_file={}).", nbnd_target, nbnd_file);
+  nda::array<int, 1> nbnd_k_ibz(nkpts_ibz, nbnd_target);
+  if(close_multiplets == "none")
+    return {nbnd_target, std::move(nbnd_k_ibz)};
+
+  auto has_gap = [&](int ik, int n) -> bool {
+    if(n >= nbnd_file) return true; // boundary of stored bands; verified later by unitarity check
+    for(int is = 0; is < nspin; ++is)
+      if(std::abs(eigval_full(is, ik, n) - eigval_full(is, ik, n - 1)) < tol)
+        return false;
+    return true;
+  };
+
+  if(close_multiplets == "drop") {
+    for(int ik = 0; ik < nkpts_ibz; ++ik) {
+      int n = nbnd_target;
+      if(n < nbnd_file and not has_gap(ik, n)) {
+        while(n > 1 and not has_gap(ik, n)) --n;
+        utils::check(has_gap(ik, n),
+                     "nbnd_k_from_eigvals(drop): no multiplet gap found below nbnd={} at ik={}.",
+                     nbnd_target, ik);
+      }
+      nbnd_k_ibz(ik) = n;
+    }
+  } else { // "complete"
+    for(int ik = 0; ik < nkpts_ibz; ++ik) {
+      int n = nbnd_target;
+      while(n < nbnd_file and not has_gap(ik, n)) ++n;
+      nbnd_k_ibz(ik) = n;
+    }
+  }
+  int nb_max = *std::max_element(nbnd_k_ibz.begin(), nbnd_k_ibz.end());
+  return {nb_max, std::move(nbnd_k_ibz)};
+}
+
+// Check the top degenerate group [ib_top, nb_k) of each IBZ k-point for symmetry unitarity
+// ||D_blk D_blk^dagger - I||_max <= 1e-3 across all operations in symms. This catches multiplets
+// cut at the top of the file itself (when nbnd_target == nbnd_file and higher partners were never
+// computed in NSCF).
+//   - "drop"     : drops any non-unitary top degenerate group until the top group closes cleanly.
+//   - "complete" : aborts if any top group at the file boundary fails unitarity.
+template<typename MF_t>
+nda::array<int, 1> close_cut_top_multiplets(MF_t &mf,
+                                            std::vector<utils::symm_op> const& symms,
+                                            std::string const& close_multiplets,
+                                            double tol = degenerate_eigval_tol)
+{
+  decltype(nda::range::all) all;
+  auto mpi = mf.mpi();
+  auto comm = mpi->comm;
+  auto const& bz = mf.bz();
+  auto const& eigv = mf.get_sys().eigval();
+  int nkpts_ibz = bz.nkpts_ibz;
+  int nbnd = mf.nbnd();
+  int nstot = symms.size();
+  nda::array<int, 1> nbnd_k_ibz(nkpts_ibz);
+  for(int ik = 0; ik < nkpts_ibz; ++ik) nbnd_k_ibz(ik) = mf.nbnd_k(ik);
+  if(close_multiplets == "none" or nstot <= 1 or not mf.has_wfc_grid())
+    return nbnd_k_ibz;
+
+  auto kpts = mf.kpts_crystal();
+  auto const& kp_symm = bz.kp_symm;
+  auto wfc_g = mf.wfc_truncated_grid();
+  auto mesh = wfc_g->mesh();
+  auto gv_to_fft = wfc_g->gv_to_fft();
+  auto fft_to_gv = wfc_g->fft_to_gv();
+  nda::array<ComplexType, 1> *Xft = nullptr;
+  nda::stack_array<double, 3> kp, Gs;
+  nda::array<double, 2> RR0(3, 3);
+  memory::unified_array<long, 1> Gout(wfc_g->size());
+
+  auto comp = [&kp](nda::ArrayOfRank<1> auto&& a) {
+    double di = std::abs(a(0) - kp(0));
+    double dj = std::abs(a(1) - kp(1));
+    double dk = std::abs(a(2) - kp(2));
+    di -= std::floor(di); if(std::abs(di - 1.0) < 1e-4) di = 0.0;
+    dj -= std::floor(dj); if(std::abs(dj - 1.0) < 1e-4) dj = 0.0;
+    dk -= std::floor(dk); if(std::abs(dk - 1.0) < 1e-4) dk = 0.0;
+    return di + dj + dk < 1e-12;
+  };
+  auto find_k2 = [&kpts, &comp]() {
+    for(int ik = 0; ik < kpts.extent(0); ++ik)
+      if(comp(kpts(ik, nda::range::all))) return ik;
+    utils::check(false, "close_cut_top_multiplets: Could not find k2.");
+    return -1;
+  };
+
+  auto check_block_unitary = [&](int ik, int ib0, int nb, nda::array<ComplexType, 2>& psi0) -> double {
+    nda::array<ComplexType, 2> psi1(nb, wfc_g->size());
+    nda::array<ComplexType, 2> Dblk(nb, nb), Dh(nb, nb), DDh(nb, nb);
+    double max_err = 0.0;
+    for(int is = 1; is < nstot; ++is) {
+      nda::blas::gemv(1.0, nda::transpose(symms[is].Rinv), kpts(ik, all), 0.0, kp);
+      int k2 = find_k2();
+      if(kp_symm(k2) == is and not bz.kp_trev(k2)) continue; // trivial identity by gauge convention
+      kp = kpts(k2, all) - kp;
+      nda::blas::gemm(1.0, symms[is].Rinv, symms[kp_symm(k2)].R, 0.0, RR0);
+      nda::blas::gemv(1.0, nda::transpose(symms[kp_symm(k2)].R), kp, 0.0, Gs);
+      Gout() = gv_to_fft();
+      utils::transform_k2g(bz.kp_trev(k2), RR0, Gs, mesh, kpts(ik, all), Gout, Xft);
+      psi1() = ComplexType(0.0);
+      for(auto [i, n] : itertools::enumerate(Gout)) {
+        if(fft_to_gv(n) >= 0) {
+          if(bz.kp_trev(k2))
+            psi1(all, i) = psi0(all, fft_to_gv(n));
+          else
+            psi1(all, i) = nda::conj(psi0(all, fft_to_gv(n)));
+        }
+      }
+      nda::blas::gemm(ComplexType(1.0), psi1, nda::transpose(psi0), ComplexType(0.0), Dblk);
+      Dh = nda::conj(nda::transpose(Dblk));
+      nda::blas::gemm(ComplexType(1.0), Dblk, Dh, ComplexType(0.0), DDh);
+      for(int a = 0; a < nb; ++a)
+        for(int b = 0; b < nb; ++b)
+          max_err = std::max(max_err, std::abs(DDh(a, b) - (a == b ? ComplexType(1.0) : ComplexType(0.0))));
+      if(max_err > 1e-3) return max_err;
+    }
+    return max_err;
+  };
+
+  nda::array<int, 1> result(nkpts_ibz, nbnd);
+  int nspin_ev = eigv.extent(0);
+  for(int ik = comm.rank(); ik < nkpts_ibz; ik += comm.size()) {
+    int nb_k = nbnd_k_ibz(ik);
+    while(nb_k > 1) {
+      int ib_top = nb_k - 1;
+      auto in_top_group = [&](int ib) {
+        for(int is = 0; is < nspin_ev; ++is)
+          if(std::abs(eigv(is, ik, nb_k - 1) - eigv(is, ik, ib)) < tol) return true;
+        return false;
+      };
+      while(ib_top > 0 and in_top_group(ib_top - 1)) --ib_top;
+      int nb = nb_k - ib_top;
+      double err = 0.0;
+      nda::array<ComplexType, 2> psi0(nb, wfc_g->size());
+      for(int ispin = 0; ispin < nspin_ev; ++ispin) {
+        mf.get_orbital_set('w', ispin, ik, {ib_top, nb_k}, psi0);
+        err = std::max(err, check_block_unitary(ik, ib_top, nb, psi0));
+        if(err > 1e-3) break;
+      }
+      if(err <= 1e-3) break;
+      utils::check(close_multiplets != "complete",
+                   "close_cut_top_multiplets: top multiplet [{}, {}) at IBZ ik={} is incomplete "
+                   "(||D D^dagger - I||_max = {:.3e}) at the file band boundary. "
+                   "Rerun NSCF with more bands or use close_multiplets='drop'.",
+                   ib_top, nb_k, ik, err);
+      nb_k = ib_top;
+    }
+    result(ik) = nb_k;
+  }
+  comm.all_reduce_in_place_n(result.data(), nkpts_ibz, mpi3::min<>{});
+  return result;
+}
+
 // MAM: Need to be able to allocate sparse matrix in shared memory!
 //      If the matrix is fairly dense, then this will eat up a lot of memory!
 template<bool Sparse = true, typename MF_t>
@@ -823,9 +999,6 @@ auto generate_dmatrix(MF_t &mf,
   }
   
   auto const & eigv = mf.get_sys().eigval();
-  bool irred = (assume_irreducible and 
-                std::all_of(eigv.begin(),eigv.end(),
-                            [&](auto const& a) {return a!=0;}));
   auto const& bz = mf.bz();
   long nkpts = bz.nkpts;
   long nkpts_ibz = bz.nkpts_ibz;
@@ -834,6 +1007,15 @@ auto generate_dmatrix(MF_t &mf,
   auto const & kp_to_ibz = bz.kp_to_ibz;
   auto const & kp_symm = bz.kp_symm;
   long nbnd = mf.nbnd();
+  bool irred = assume_irreducible;
+  if(irred) {
+    for(long is = 0; is < eigv.extent(0) and irred; ++is)
+      for(long ik = 0; ik < nkpts and irred; ++ik) {
+        long nb_k = mf.nbnd_k(ik);
+        for(long ib = 0; ib < nb_k; ++ib)
+          if(eigv(is, ik, ib) == 0.0) { irred = false; break; }
+      }
+  }
   long ns = slist.extent(0);
   long nstot = symms.size();
   auto wfc_g = mf.wfc_truncated_grid();
@@ -853,12 +1035,14 @@ auto generate_dmatrix(MF_t &mf,
     // a hardcoded threshold for sorted eigenvalues.
     double thresh = 1e-6;
     for (int ik=0; ik<nkpts; ++ik) {
-      auto iter = std::adjacent_find(eigv(0,ik,all).begin(), eigv(0,ik,all).end(),
+      long nb_k = mf.nbnd_k(ik);
+      auto ev_k = eigv(0, ik, nda::range(nb_k));
+      auto iter = std::adjacent_find(ev_k.begin(), ev_k.end(),
                                      [&thresh](double a, double b) { return a-b>thresh; });
-      auto idx = std::distance(eigv(0,ik,all).begin(), iter);
+      auto idx = std::distance(ev_k.begin(), iter);
       // don't use utils::check, since it will evaluate the parameters (e.g. in debug mode) which will
       // cause a seg fault when the check is fine 
-      if( iter!=eigv(0,ik,all).end() )
+      if( iter!=ev_k.end() )
         APP_ABORT("Error in generate_dmat: assume_irreducible with unsorted eigenvalues at ik={}: \n"
                    "Error in generate_dmat: assume_irreducible with unsorted eigenvalues at ik={}: \n"
                    "eigv(i={})={}, eigv(i+1={})={}, threshold = {}.",
@@ -1047,14 +1231,15 @@ auto generate_dmatrix(MF_t &mf,
         }
       }
     }
+    int nb_k = mf.nbnd_k(ik);
     if(irred) {
       // assumes ordered eigenvalues, can be fixed otherwise
       if constexpr (Sparse) 
         sp_d.clear();
       int ib=0;
-      while(ib < nbnd) {
+      while(ib < nb_k) {
         int nb=1;
-        while( ib+nb<nbnd and std::abs(eigv(0,ik,ib)-eigv(0,ik,ib+nb)) < degenerate_eigval_tol ) nb++;
+        while( ib+nb<nb_k and std::abs(eigv(0,ik,ib)-eigv(0,ik,ib+nb)) < degenerate_eigval_tol ) nb++;
         nda::range b_rng(ib,ib+nb);
         if constexpr (Sparse) {
           nda::blas::gemm(ComplexType(1.0),psi(1,b_rng,all),
@@ -1074,18 +1259,29 @@ auto generate_dmatrix(MF_t &mf,
         }
         ib+=nb;
       };
+      // Padded decoupled bands [nb_k, nbnd) carry identity rotation so D stays unitary.
+      for(int i = nb_k; i < nbnd; ++i) {
+        if constexpr (Sparse)
+          sp_d[i][i] = ComplexType(1.0);
+        else
+          shm_dmat.local()(isk, i, i) = ComplexType(1.0);
+      }
       if constexpr (Sparse)
         dmat_s.emplace_back(math::sparse::to_compact(sp_d));
     } else {
+      nda::range act(0, nb_k);
       if constexpr (Sparse) {
-        nda::blas::gemm(ComplexType(1.0),psi(1,all,all),nda::transpose(psi(0,all,all)),
-                        ComplexType(0.0),Temp);
-        update_D_unitary_error(Temp, isk);
+        Temp() = ComplexType(0.0);
+        nda::blas::gemm(ComplexType(1.0),psi(1,act,all),nda::transpose(psi(0,act,all)),
+                        ComplexType(0.0),Temp(act,act));
+        update_D_unitary_error(Temp(act,act), isk);
+        for(int i = nb_k; i < nbnd; ++i) Temp(i, i) = ComplexType(1.0);
         dmat_s.emplace_back(math::sparse::to_csr<MEM,int,int>(Temp,1e-8));
       } else {
-        nda::blas::gemm(ComplexType(1.0),psi(1,all,all),nda::transpose(psi(0,all,all)),
-                        ComplexType(0.0),shm_dmat.local()(isk,all,all));
-        update_D_unitary_error(shm_dmat.local()(isk,all,all), isk);
+        nda::blas::gemm(ComplexType(1.0),psi(1,act,all),nda::transpose(psi(0,act,all)),
+                        ComplexType(0.0),shm_dmat.local()(isk,act,act));
+        update_D_unitary_error(shm_dmat.local()(isk,act,act), isk);
+        for(int i = nb_k; i < nbnd; ++i) shm_dmat.local()(isk, i, i) = ComplexType(1.0);
       }
     }
     

@@ -102,6 +102,7 @@ namespace {
 
     // Dyson on w-axis
     _Timer.start("DYSON_LOOP");
+    const bool var_nbnd = _MF->has_variable_nbnd();
     for (long nsk = 0; nsk < nw_loc*ns_loc*nk_loc; ++nsk) {
       long n = nsk / (ns_loc*nk_loc); // nsk = n*ns_loc*nk_loc + s*nk_loc + k
       long s = (nsk / nk_loc) % ns_loc;
@@ -111,7 +112,29 @@ namespace {
       ComplexType omega_mu = _FT->omega(wn) + mu;
       X_loc = omega_mu * S(s+s_org,k+k_org,i_rng,j_rng) - H0(s+s_org,k+k_org,i_rng,j_rng)
               - F(s+s_org,k+k_org,i_rng,j_rng) - Sigma_w_loc(n,s,k,nda::ellipsis{});
+      long nb_k = var_nbnd ? _MF->nbnd_k(k + k_org) : _nbnd;
+      if (nb_k < _nbnd) {
+        // Place I on the decoupled padding block [nb_k, _nbnd) so X is non-singular
+        // for distributed SLATE inversion, then mask G back to 0 on padding.
+        for (long i = 0; i < ni_loc; ++i) {
+          long gi = i + i_org;
+          for (long j = 0; j < nj_loc; ++j) {
+            long gj = j + j_org;
+            if (gi >= nb_k or gj >= nb_k)
+              X_loc(i, j) = (gi == gj) ? ComplexType(1.0) : ComplexType(0.0);
+          }
+        }
+      }
       math::nda::slate_ops::inverse(dX);
+      if (nb_k < _nbnd) {
+        for (long i = 0; i < ni_loc; ++i) {
+          long gi = i + i_org;
+          for (long j = 0; j < nj_loc; ++j) {
+            long gj = j + j_org;
+            if (gi >= nb_k or gj >= nb_k) X_loc(i, j) = ComplexType(0.0);
+          }
+        }
+      }
       G_w_loc(n,s,k,nda::ellipsis{}) = X_loc;
     }
     _Timer.stop("DYSON_LOOP");
@@ -189,12 +212,21 @@ namespace {
 
     int node_rank = _context->node_comm.rank();
     int node_size = _context->node_comm.size();
+    const bool var_nbnd = _MF->has_variable_nbnd();
     sS_inv.win().fence();
     for (size_t sk = node_rank; sk < _ns*_nkpts_ibz; sk+=node_size) {
       size_t is = sk / _nkpts_ibz;
       size_t ik = sk % _nkpts_ibz;
-      nda::matrix_const_view<ComplexType> S_ij = S(is, ik, nda::ellipsis{});
-      S_inv(is, ik, nda::ellipsis{}) = nda::inverse(S_ij);
+      long nb_k = var_nbnd ? _MF->nbnd_k(ik) : _nbnd;
+      if (nb_k == _nbnd) {
+        nda::matrix_const_view<ComplexType> S_ij = S(is, ik, nda::ellipsis{});
+        S_inv(is, ik, nda::ellipsis{}) = nda::inverse(S_ij);
+      } else {
+        auto act = nda::range(nb_k);
+        S_inv(is, ik, nda::ellipsis{}) = ComplexType(0.0);
+        nda::matrix_const_view<ComplexType> S_act = S(is, ik, act, act);
+        S_inv(is, ik, act, act) = nda::inverse(S_act);
+      }
     }
     sS_inv.win().fence();
 
@@ -207,16 +239,32 @@ namespace {
       for (size_t sk = _context->comm.rank(); sk < _ns*_nkpts_ibz; sk += _context->comm.size()) {
         auto is = sk / _nkpts_ibz;
         auto ik = sk % _nkpts_ibz;
+        long nb_k = var_nbnd ? _MF->nbnd_k(ik) : _nbnd;
 
-        FpSigma = H0(is, ik, nda::ellipsis{}) + F(is, ik, nda::ellipsis{});
-        math::detail::gemm_guarded(ComplexType(1.0), S_inv(is, ik, nda::ellipsis{}), FpSigma, ComplexType(0.0), SFS);
-        auto eigvals = nda::linalg::geigenvalues(SFS);
+        if (nb_k == _nbnd) {
+          FpSigma = H0(is, ik, nda::ellipsis{}) + F(is, ik, nda::ellipsis{});
+          math::detail::gemm_guarded(ComplexType(1.0), S_inv(is, ik, nda::ellipsis{}), FpSigma, ComplexType(0.0), SFS);
+          auto eigvals = nda::linalg::geigenvalues(SFS);
 
-        for (size_t n_neg = 0; n_neg < nw_half; ++n_neg) {
-          auto n_pos = _nw - n_neg - 1;
-          spectra(n_pos, is, ik, nda::range::all) = eigvals;
-          if (n_neg != n_pos)
-            spectra(n_neg, is, ik, nda::range::all) = nda::conj(eigvals);
+          for (size_t n_neg = 0; n_neg < nw_half; ++n_neg) {
+            auto n_pos = _nw - n_neg - 1;
+            spectra(n_pos, is, ik, nda::range::all) = eigvals;
+            if (n_neg != n_pos)
+              spectra(n_neg, is, ik, nda::range::all) = nda::conj(eigvals);
+          }
+        } else {
+          auto act = nda::range(nb_k);
+          nda::matrix<ComplexType> FpS_act(nb_k, nb_k), SFS_act(nb_k, nb_k);
+          FpS_act = H0(is, ik, act, act) + F(is, ik, act, act);
+          math::detail::gemm_guarded(ComplexType(1.0), S_inv(is, ik, act, act), FpS_act, ComplexType(0.0), SFS_act);
+          auto eigvals = nda::linalg::geigenvalues(SFS_act);
+
+          for (size_t n_neg = 0; n_neg < nw_half; ++n_neg) {
+            auto n_pos = _nw - n_neg - 1;
+            spectra(n_pos, is, ik, act) = eigvals;
+            if (n_neg != n_pos)
+              spectra(n_neg, is, ik, act) = nda::conj(eigvals);
+          }
         }
       }
       _context->comm.all_reduce_in_place_n(spectra.data(), spectra.size(), std::plus<>{});
@@ -233,20 +281,32 @@ namespace {
       auto n_pos = _nw - n_neg - 1;
       auto is = (nsk / _nkpts_ibz) % _ns;
       auto ik = nsk % _nkpts_ibz;
+      long nb_k = var_nbnd ? _MF->nbnd_k(ik) : _nbnd;
 
       auto Sigma_tij = nda::make_regular(Sigma_tskij(nda::range::all, is, ik, nda::ellipsis{}));
       _FT->tau_to_w(Sigma_tij, Sigmaw_ij, imag_axes_ft::fermion, n_pos);
 
-      FpSigma = H0(is, ik, nda::ellipsis{}) + F(is, ik, nda::ellipsis{}) + Sigmaw_ij;
+      if (nb_k == _nbnd) {
+        FpSigma = H0(is, ik, nda::ellipsis{}) + F(is, ik, nda::ellipsis{}) + Sigmaw_ij;
 
-      math::detail::gemm_guarded(ComplexType(1.0), S_inv(is, ik, nda::ellipsis{}), FpSigma, ComplexType(0.0), SFS);
+        math::detail::gemm_guarded(ComplexType(1.0), S_inv(is, ik, nda::ellipsis{}), FpSigma, ComplexType(0.0), SFS);
 
-      // Matsubara quantities are not Hermitian!
-      spectra(n_pos, is, ik, nda::range::all) = nda::linalg::geigenvalues(SFS);
+        // Matsubara quantities are not Hermitian!
+        spectra(n_pos, is, ik, nda::range::all) = nda::linalg::geigenvalues(SFS);
 
-      // exploit eigvals(M(-iw)) = conj(eigvals(M(iw)))
-      if (n_neg != n_pos) {
-        spectra(n_neg, is, ik, nda::range::all) = nda::conj(spectra(n_pos, is, ik, nda::range::all));
+        // exploit eigvals(M(-iw)) = conj(eigvals(M(iw)))
+        if (n_neg != n_pos) {
+          spectra(n_neg, is, ik, nda::range::all) = nda::conj(spectra(n_pos, is, ik, nda::range::all));
+        }
+      } else {
+        auto act = nda::range(nb_k);
+        nda::matrix<ComplexType> FpS_act(nb_k, nb_k), SFS_act(nb_k, nb_k);
+        FpS_act = H0(is, ik, act, act) + F(is, ik, act, act) + Sigmaw_ij(act, act);
+        math::detail::gemm_guarded(ComplexType(1.0), S_inv(is, ik, act, act), FpS_act, ComplexType(0.0), SFS_act);
+        spectra(n_pos, is, ik, act) = nda::linalg::geigenvalues(SFS_act);
+        if (n_neg != n_pos) {
+          spectra(n_neg, is, ik, act) = nda::conj(spectra(n_pos, is, ik, act));
+        }
       }
     }
     _context->comm.all_reduce_in_place_n(spectra.data(), spectra.size(), std::plus<>{});

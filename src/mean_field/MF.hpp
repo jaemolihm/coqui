@@ -299,6 +299,30 @@ class MF
     { return std::visit( [&](auto&& v) { return v.nbnd(); }, var ); }
     auto nbnd_aux() const 
     { return std::visit( [&](auto&& v) { return v.nbnd_aux(); }, var ); }
+    bool has_variable_nbnd() const
+    {
+      if(std::holds_alternative<qe::qe_readonly>(var))
+        return std::get<qe::qe_readonly>(var).has_variable_nbnd();
+      if(std::holds_alternative<bdft::bdft_readonly>(var))
+        return std::get<bdft::bdft_readonly>(var).has_variable_nbnd();
+      return false;
+    }
+    int nbnd_k(int ik) const
+    {
+      if(std::holds_alternative<qe::qe_readonly>(var))
+        return std::get<qe::qe_readonly>(var).nbnd_k(ik);
+      if(std::holds_alternative<bdft::bdft_readonly>(var))
+        return std::get<bdft::bdft_readonly>(var).nbnd_k(ik);
+      return int(nbnd());
+    }
+    nda::array<int, 1> nbnd_k() const
+    {
+      if(std::holds_alternative<qe::qe_readonly>(var))
+        return nda::array<int, 1>(std::get<qe::qe_readonly>(var).nbnd_k());
+      if(std::holds_alternative<bdft::bdft_readonly>(var))
+        return nda::array<int, 1>(std::get<bdft::bdft_readonly>(var).nbnd_k());
+      return nda::array<int, 1>(nkpts(), int(nbnd()));
+    }
     auto nspin_in_basis() const 
     { return std::visit( [&](auto&& v) { return v.get_sys().nspin_in_basis; }, var ); }
     auto npol_in_basis() const 

@@ -31,6 +31,7 @@
 #include "IO/AppAbort.hpp"
 #include "utilities/check.hpp"
 #include "utilities/concepts.hpp"
+#include "utilities/symmetry.hpp"
 
 namespace mf 
 {
@@ -50,7 +51,9 @@ namespace qe
 qe_system read_xml(std::shared_ptr<utils::mpi_context_t<mpi3::communicator>> mpi,
                    std::string outdir, std::string prefix,
                    int nbnd_overwrite = -1,
-                   bool no_q_sym = false); 
+                   bool no_q_sym = false,
+                   std::string close_multiplets = "none",
+                   double multiplet_tol = utils::degenerate_eigval_tol);
 
 /**
  * Read QE inputs from a H5 file
@@ -63,7 +66,9 @@ qe_system read_xml(std::shared_ptr<utils::mpi_context_t<mpi3::communicator>> mpi
  */
 qe_system read_h5(std::shared_ptr<utils::mpi_context_t<mpi3::communicator>> mpi,
                   std::string outdir, std::string prefix,
-                  int nbnd_overwrite = -1);
+                  int nbnd_overwrite = -1,
+                  std::string close_multiplets = "none",
+                  double multiplet_tol = utils::degenerate_eigval_tol);
 
 } // qe
 } // mf

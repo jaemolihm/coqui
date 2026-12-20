@@ -516,4 +516,119 @@ TEST_CASE("unfold_mf", "[mean_field]")
   }
 }
 
+// close_multiplets ("drop" and "complete") against the cut-window control ("none"):
+// checks per-k nbnd_k star-invariance, zero-padded orbitals/eigenvalues/occupations,
+// D-matrix unitarity (1e-6 on qe_si333_sym from the fixture's loose QE convergence;
+// 1e-12 on qe_lih222_sym), and unfold_mf round-trip persistence of Orbitals/nbnd_k.
+TEST_CASE("close_multiplets", "[mean_field]")
+{
+  auto& mpi = utils::make_unit_test_mpi_context();
+  auto& comm = mpi->comm;
+
+  auto max_dmat_unitarity_err = [](mf::MF const& m) {
+    long nqsym = m.qsymms().extent(0);
+    long nk_ibz = m.nkpts_ibz();
+    long nb = m.nbnd();
+    double max_err = 0.0;
+    for(long s = 1; s < nqsym; ++s) {
+      for(long ik = 0; ik < nk_ibz; ++ik) {
+        auto [cjg, Dp] = m.symmetry_rotation(s, ik);
+        nda::matrix<ComplexType> D(nb, nb);
+        D() = ComplexType(0.0);
+        for(long r = 0; r < nb; ++r) {
+          auto row = (*Dp)[r];
+          auto cols = row.columns();
+          auto vals = row.values();
+          for(long p = 0; p < cols.size(); ++p) D(r, cols(p)) = vals(p);
+        }
+        nda::matrix<ComplexType> DDh(nb, nb);
+        nda::blas::gemm(ComplexType(1.0), D, nda::conj(nda::transpose(D)), ComplexType(0.0), DDh);
+        for(long a = 0; a < nb; ++a)
+          for(long b = 0; b < nb; ++b)
+            max_err = std::max(max_err, std::abs(DDh(a, b) - (a == b ? ComplexType(1.0) : ComplexType(0.0))));
+      }
+    }
+    return max_err;
+  };
+
+  auto check_padding = [](mf::MF& m) {
+    long nb = m.nbnd();
+    long nk = m.nkpts();
+    long ngm = m.wfc_truncated_grid()->size();
+    nda::array<ComplexType, 2> psi(nb, ngm);
+    for(long ik = 0; ik < nk; ++ik) {
+      int nb_k = m.nbnd_k(ik);
+      REQUIRE(nb_k == m.nbnd_k(m.kp_to_ibz(ik)));
+      m.get_orbital_set('w', 0, ik, nda::range(nb), psi);
+      for(int ib = nb_k; ib < nb; ++ib) {
+        REQUIRE(m.eigval(0, ik, ib) == 0.0);
+        REQUIRE(m.occ(0, ik, ib) == 0.0);
+        REQUIRE(nda::max_element(nda::abs(psi(ib, nda::range::all))) == 0.0);
+      }
+    }
+  };
+
+  SECTION("si333_nb6_drop_and_complete") {
+    auto [outdir, prefix] = utils::utest_filename("qe_si333_sym");
+
+    // Control: nbnd=6 splits a multiplet at ik=0,1
+    auto mf_none = mf::make_MF(mpi, mf::qe_source, outdir, prefix, mf::h5_input_type, 0.0, 6, "none");
+    REQUIRE(not mf_none.has_variable_nbnd());
+    REQUIRE(mf_none.nbnd() == 6);
+    REQUIRE(max_dmat_unitarity_err(mf_none) > 1e-2);
+
+    // Drop mode: closes multiplets with nbnd_k <= 6
+    auto mf_drop = mf::make_MF(mpi, mf::qe_source, outdir, prefix, mf::h5_input_type, 0.0, 6, "drop");
+    REQUIRE(mf_drop.has_variable_nbnd());
+    REQUIRE(mf_drop.nbnd() == 6);
+    REQUIRE(mf_drop.nbnd_k(0) == 4);
+    REQUIRE(mf_drop.nbnd_k(1) == 5);
+    REQUIRE(mf_drop.nbnd_k(2) == 6);
+    REQUIRE(mf_drop.nbnd_k(3) == 6);
+    REQUIRE(max_dmat_unitarity_err(mf_drop) < 1e-6);
+    check_padding(mf_drop);
+
+    // Unfold round-trip preserves Orbitals/nbnd_k and zero-padded orbitals
+    std::string unf = "unfold_close_multiplets_si333";
+    mf::unfold_mf(mf_drop, unf + ".h5");
+    comm.barrier();
+    auto mf_unf = mf::make_MF(mpi, mf::bdft_source, "./", unf, mf::h5_input_type);
+    REQUIRE(mf_unf.has_variable_nbnd());
+    REQUIRE(mf_unf.nbnd() == mf_drop.nbnd());
+    for(int ik = 0; ik < mf_drop.nkpts(); ++ik)
+      REQUIRE(mf_unf.nbnd_k(ik) == mf_drop.nbnd_k(ik));
+    check_padding(mf_unf);
+    comm.barrier();
+    if(comm.root()) std::filesystem::remove(unf + ".h5");
+    comm.barrier();
+
+    // Complete mode: extends split multiplets to nbnd_max=7
+    auto mf_comp = mf::make_MF(mpi, mf::qe_source, outdir, prefix, mf::h5_input_type, 0.0, 6, "complete");
+    REQUIRE(mf_comp.has_variable_nbnd());
+    REQUIRE(mf_comp.nbnd() == 7);
+    REQUIRE(mf_comp.nbnd_k(0) == 7);
+    REQUIRE(mf_comp.nbnd_k(1) == 7);
+    REQUIRE(mf_comp.nbnd_k(2) == 6);
+    REQUIRE(mf_comp.nbnd_k(3) == 6);
+    REQUIRE(max_dmat_unitarity_err(mf_comp) < 1e-5);
+    check_padding(mf_comp);
+  }
+
+  SECTION("lih222_nb7_drop_and_complete") {
+    auto [outdir, prefix] = utils::utest_filename("qe_lih222_sym");
+
+    auto mf_drop = mf::make_MF(mpi, mf::qe_source, outdir, prefix, mf::h5_input_type, 0.0, 7, "drop");
+    REQUIRE(mf_drop.has_variable_nbnd());
+    REQUIRE(mf_drop.nbnd() == 7);
+    REQUIRE(max_dmat_unitarity_err(mf_drop) < 1e-12);
+    check_padding(mf_drop);
+
+    auto mf_comp = mf::make_MF(mpi, mf::qe_source, outdir, prefix, mf::h5_input_type, 0.0, 7, "complete");
+    REQUIRE(mf_comp.has_variable_nbnd());
+    REQUIRE(mf_comp.nbnd() == 9);
+    REQUIRE(max_dmat_unitarity_err(mf_comp) < 1e-12);
+    check_padding(mf_comp);
+  }
+}
+
 } // bdft_tests

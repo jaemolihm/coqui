@@ -36,6 +36,7 @@
 #include "utilities/mpi_context.h"
 #include "mean_field/MF.hpp"
 #include "mean_field/mf_utils.hpp"
+#include "mean_field/symmetry/unfold_bz.h"
 #include "methods/SCF/scf_common.hpp"
 #include "methods/SCF/simple_dyson.h"
 #include "hamiltonian/pseudo/pseudopot.h"
@@ -114,6 +115,104 @@ namespace bdft_tests {
     double e_corr = eval_corr_energy(context->comm, ft, G, Sigma, k_weight);
     VALUE_EQUAL(e_corr, 0.0, 1e-12);
     context->comm.barrier();
+  }
+
+  // simple_dyson + update_mu + eval_hf_energy on a variable-nbnd_k mean field (qe_si333_sym nbnd=6,
+  // close_multiplets="drop") against its unfolded full-BZ view. Checks that padded entries of H0, S,
+  // F, Dm, G(tau), G(iw) are identically 0 and that IBZ and full-BZ Dyson solutions match to round-off.
+  TEST_CASE("dyson_variable_nbnd_k", "[methods_scf]") {
+    auto& context = utils::make_unit_test_mpi_context();
+    auto& comm = context->comm;
+    auto [outdir, prefix] = utils::utest_filename("qe_si333_sym");
+    auto mf_ibz = mf::make_MF(context, mf::qe_source, outdir, prefix, mf::h5_input_type, 0.0, 6, "drop");
+    REQUIRE(mf_ibz.has_variable_nbnd());
+
+    std::string unf_prefix = "dyson_var_nbnd_si333_unf";
+    mf::unfold_mf(mf_ibz, unf_prefix + ".h5");
+    comm.barrier();
+    auto mf_full = mf::make_MF(context, mf::bdft_source, "./", unf_prefix, mf::h5_input_type);
+
+    imag_axes_ft::IAFT ft(100.0, 6.0, imag_axes_ft::ir_basis, "high");
+
+    auto run_dyson = [&](mf::MF& mf) {
+      hamilt::pseudopot psp(mf);
+      long ns = mf.nspin(), nk = mf.nkpts_ibz(), nb = mf.nbnd();
+      auto F = math::shm::make_shared_array<Array_view_4D_t>(*context, {ns, nk, nb, nb});
+      auto Dm = math::shm::make_shared_array<Array_view_4D_t>(*context, {ns, nk, nb, nb});
+      auto G = math::shm::make_shared_array<Array_view_5D_t>(*context, {ft.nt_f(), ns, nk, nb, nb});
+      auto Gw = math::shm::make_shared_array<Array_view_5D_t>(*context, {ft.nw_f(), ns, nk, nb, nb});
+      auto Sigma = math::shm::make_shared_array<Array_view_5D_t>(*context, {ft.nt_f(), ns, nk, nb, nb});
+
+      simple_dyson dyson(std::addressof(mf), std::addressof(ft), 1e-10, "bisection");
+      hamilt::set_fock(mf, std::addressof(psp), F, true, &dyson.sH0_skij());
+
+      double mu = update_mu(0.0, dyson, mf, ft, F, Sigma);
+      dyson.solve_dyson(Dm, G, F, Sigma, mu, &Gw);
+
+      // Exact zero padding in H0, S, F, Dm, G(tau), G(iw)
+      auto check_pad4 = [&](auto const& A) {
+        for(long is = 0; is < ns; ++is)
+          for(long ik = 0; ik < nk; ++ik) {
+            long nb_k = mf.nbnd_k(ik);
+            for(long i = 0; i < nb; ++i)
+              for(long j = 0; j < nb; ++j)
+                if(i >= nb_k or j >= nb_k) REQUIRE(A(is, ik, i, j) == ComplexType(0.0));
+          }
+      };
+      auto check_pad5 = [&](auto const& A) {
+        for(long it = 0; it < A.extent(0); ++it)
+          for(long is = 0; is < ns; ++is)
+            for(long ik = 0; ik < nk; ++ik) {
+              long nb_k = mf.nbnd_k(ik);
+              for(long i = 0; i < nb; ++i)
+                for(long j = 0; j < nb; ++j)
+                  if(i >= nb_k or j >= nb_k) REQUIRE(A(it, is, ik, i, j) == ComplexType(0.0));
+            }
+      };
+      check_pad4(dyson.sH0_skij().local());
+      check_pad4(dyson.sS_skij().local());
+      check_pad4(F.local());
+      check_pad4(Dm.local());
+      check_pad5(G.local());
+      check_pad5(Gw.local());
+
+      auto k_weight = mf.k_weight();
+      auto [e_1e, e_hf] = eval_hf_energy(Dm, F, dyson.sH0_skij(), k_weight, false);
+      return std::make_tuple(mu, e_1e, e_hf, nda::array<ComplexType, 4>(Dm.local()),
+                             nda::array<ComplexType, 5>(G.local()));
+    };
+
+    auto [mu_ibz, e1_ibz, ehf_ibz, Dm_ibz, G_ibz] = run_dyson(mf_ibz);
+    auto [mu_full, e1_full, ehf_full, Dm_full, G_full] = run_dyson(mf_full);
+
+    VALUE_EQUAL(mu_ibz, mu_full, 1e-10);
+    VALUE_EQUAL(e1_ibz, e1_full, 1e-10);
+    VALUE_EQUAL(ehf_ibz, ehf_full, 1e-10);
+
+    // Compare unfolded IBZ Dm and G against full-BZ Dm and G
+    double dm_err2 = 0.0, dm_n2 = 0.0, g_err2 = 0.0, g_n2 = 0.0;
+    for(long is = 0; is < mf_ibz.nspin(); ++is)
+      for(long ik = 0; ik < mf_ibz.nkpts(); ++ik) {
+        long iks = mf_ibz.kp_to_ibz(ik);
+        bool tr = mf_ibz.kp_trev(ik);
+        for(long i = 0; i < mf_ibz.nbnd(); ++i)
+          for(long j = 0; j < mf_ibz.nbnd(); ++j) {
+            ComplexType ref_dm = tr ? std::conj(Dm_ibz(is, iks, i, j)) : Dm_ibz(is, iks, i, j);
+            dm_err2 += std::norm(Dm_full(is, ik, i, j) - ref_dm);
+            dm_n2 += std::norm(ref_dm);
+            for(long it = 0; it < ft.nt_f(); ++it) {
+              ComplexType ref_g = tr ? std::conj(G_ibz(it, is, iks, i, j)) : G_ibz(it, is, iks, i, j);
+              g_err2 += std::norm(G_full(it, is, ik, i, j) - ref_g);
+              g_n2 += std::norm(ref_g);
+            }
+          }
+      }
+    REQUIRE(std::sqrt(dm_err2 / dm_n2) < 1e-11);
+    REQUIRE(std::sqrt(g_err2 / g_n2) < 1e-11);
+
+    comm.barrier();
+    if(comm.root()) std::filesystem::remove(unf_prefix + ".h5");
+    comm.barrier();
   }
 
 

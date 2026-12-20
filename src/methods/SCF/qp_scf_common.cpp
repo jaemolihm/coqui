@@ -788,11 +788,13 @@ double compute_Nelec(double mu, const mf::MF &mf, const sArray_t<Array_view_3D_t
   nda::array<double, 1> nel_i(nbnd);
 
   auto k_weight = mf.k_weight();
+  const bool var_nbnd = mf.has_variable_nbnd();
   double nel = 0.0;
   for (size_t s = 0; s < ns; ++s) {
     for (size_t k = 0; k < nkpts; ++k) {
-      nel_i = FD_occ(sE_ski.local()(s, k, nda::range::all));
-      nel += k_weight(k) * nda::sum(nel_i);
+      size_t nb_k = var_nbnd ? size_t(mf.nbnd_k(k)) : nbnd;
+      nel_i(nda::range(nb_k)) = FD_occ(sE_ski.local()(s, k, nda::range(nb_k)));
+      nel += k_weight(k) * nda::sum(nel_i(nda::range(nb_k)));
     }
   }
   if (ns == 1 and mf.npol()==1) nel *= 2.0;

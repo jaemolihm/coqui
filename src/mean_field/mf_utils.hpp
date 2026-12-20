@@ -49,15 +49,19 @@ template<utils::Communicator comm_t>
 inline decltype(auto) make_MF(
     const std::shared_ptr<utils::mpi_context_t<comm_t>> &mpi_context, mf_source_e mf_source,
     std::string outdir, std::string prefix, mf_input_file_type_e ftype = xml_input_type,
-    double ecut = 0.0, int nbnd = -1)
+    double ecut = 0.0, int nbnd = -1,
+    std::string close_multiplets = "none",
+    double multiplet_tol = utils::degenerate_eigval_tol)
 {
   if(mf_source == bdft_source) {
-    return MF(bdft::bdft_readonly(mpi_context, outdir, prefix, ecut, nbnd));
+    return MF(bdft::bdft_readonly(mpi_context, outdir, prefix, ecut, nbnd, close_multiplets, multiplet_tol));
   } else if(mf_source == qe_source) {
-    return MF(qe::qe_readonly(mpi_context, outdir, prefix, ecut, nbnd, ftype));
+    return MF(qe::qe_readonly(mpi_context, outdir, prefix, ecut, nbnd, ftype, close_multiplets, multiplet_tol));
   } else if(mf_source == pyscf_source){
+    utils::check(close_multiplets == "none", "make_MF: close_multiplets is only supported for qe and bdft.");
     return MF(pyscf::pyscf_readonly(mpi_context, outdir, prefix));
   } else if(mf_source == model_source){
+    utils::check(close_multiplets == "none", "make_MF: close_multiplets is only supported for qe and bdft.");
     return MF(model::model_readonly(mpi_context, outdir, prefix, nbnd));
   }
   APP_ABORT("Error in make_MF: Unknown source.");
@@ -94,15 +98,19 @@ inline decltype(auto) make_MF(const std::shared_ptr<utils::mpi_context_t<comm_t>
   auto ecut = io::get_value_with_default<double>(pt,"ecut",0.0);
   auto nbnd = io::get_value_with_default<int>(pt,"nbnd",-1);
   auto ftype = io::get_value_with_default<std::string>(pt,"filetype","h5");
+  auto close_multiplets = io::get_value_with_default<std::string>(pt,"close_multiplets","none");
+  auto multiplet_tol = io::get_value_with_default<double>(pt,"multiplet_tol",utils::degenerate_eigval_tol);
   if(mf_type == "qe") {
     utils::check(ftype == "xml" or ftype == "h5", "Error: Invalid file type: {}", ftype);
     mf_input_file_type_e mf_ftype = (ftype=="xml"?xml_input_type:h5_input_type);
-    return MF(qe::qe_readonly(mpi_context, outdir, prefix, ecut, nbnd, mf_ftype));
+    return MF(qe::qe_readonly(mpi_context, outdir, prefix, ecut, nbnd, mf_ftype, close_multiplets, multiplet_tol));
   } else if(mf_type == "bdft") {
-    return MF(bdft::bdft_readonly(mpi_context, outdir, prefix, ecut, nbnd));
+    return MF(bdft::bdft_readonly(mpi_context, outdir, prefix, ecut, nbnd, close_multiplets, multiplet_tol));
   } else if(mf_type == "pyscf") {
+    utils::check(close_multiplets == "none", "make_MF: close_multiplets is only supported for qe and bdft.");
     return MF(pyscf::pyscf_readonly(mpi_context, outdir, prefix));
   } else if(mf_type == "model") {
+    utils::check(close_multiplets == "none", "make_MF: close_multiplets is only supported for qe and bdft.");
     return MF(model::model_readonly(mpi_context, outdir, prefix, nbnd));
   }
   APP_ABORT("Error: Unknown mean_field type: {}", mf_type);
@@ -209,8 +217,22 @@ inline double wmax_from_mf(const MF& mf, double padding_factor = 1.5)
   auto ev = mf.eigval();
   utils::check(ev.size() > 0, "mf_utils::wmax_from_mf: the mean field has no eigenvalues "
                "(a model file needs the eigval dataset).");
-  auto [it_min, it_max] = std::minmax_element(ev.data(), ev.data() + ev.size());
-  double emin = *it_min, emax = *it_max;
+  double emin = std::numeric_limits<double>::infinity();
+  double emax = -std::numeric_limits<double>::infinity();
+  if(mf.has_variable_nbnd()) {
+    for(long is = 0; is < ev.extent(0); ++is)
+      for(long ik = 0; ik < ev.extent(1); ++ik) {
+        long nb_k = mf.nbnd_k(ik);
+        for(long ib = 0; ib < nb_k; ++ib) {
+          emin = std::min(emin, ev(is, ik, ib));
+          emax = std::max(emax, ev(is, ik, ib));
+        }
+      }
+  } else {
+    auto [it_min, it_max] = std::minmax_element(ev.data(), ev.data() + ev.size());
+    emin = *it_min;
+    emax = *it_max;
+  }
   double ef   = mf.efermi();
 
   double span  = emax - emin;                              // Pi, W scale

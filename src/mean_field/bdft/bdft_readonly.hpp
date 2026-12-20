@@ -187,6 +187,9 @@ public:
   auto mpi() const { return sys.mpi; }
   long nbnd() const { return sys.nbnd; }
   long nbnd_aux() const { return sys.nbnd_aux; }
+  decltype(auto) nbnd_k() const { return sys.nbnd_k(); }
+  int nbnd_k(int ik) const { return sys.nbnd_k(ik); }
+  bool has_variable_nbnd() const { return sys.variable_nbnd; }
   int fft_grid_size() const { return fft_mesh(0)*fft_mesh(1)*fft_mesh(2); }
   int nnr() const { return fft_grid_size(); }
   decltype(auto) fft_grid_dim() const { return fft_mesh(); }
@@ -208,8 +211,10 @@ public:
   template<utils::Communicator comm_t>
   bdft_readonly(std::shared_ptr<utils::mpi_context_t<comm_t>> mpi,
                 std::string outdir, std::string prefix, 
-                double ecut_ = 0.0, long n_ = -1):
-    sys(std::move(mpi), outdir, prefix, n_),
+                double ecut_ = 0.0, long n_ = -1,
+                std::string close_multiplets = "none",
+                double multiplet_tol = utils::degenerate_eigval_tol):
+    sys(std::move(mpi), outdir, prefix, n_, close_multiplets, multiplet_tol),
     h5file(std::nullopt),
     ecut(ecut_<=0.1?sys.ecutrho:ecut_), 
     fft_mesh( ecut_>0.0 ? nda::stack_array<int, 3>{grids::find_fft_mesh(sys.mpi->comm,ecut,sys.recv,sys.bz().symm_list)} : sys.fft_mesh),
@@ -219,6 +224,10 @@ public:
   {
     // build symmetry rotations: only correct with orthogonal bases, fix!
     auto slist = utils::find_inverse_symmetry(sys.bz().qsymms,sys.bz().symm_list);
+    if(close_multiplets != "none" and not sys.augmented and slist.size() > 0) {
+      auto nbnd_k_ibz = utils::close_cut_top_multiplets(*this, sys.bz().symm_list, close_multiplets, multiplet_tol);
+      sys.set_nbnd_k(nbnd_k_ibz);
+    }
     if(slist.size() > 0) 
       std::tie(sk_to_n,dmat) = utils::generate_dmatrix<true>(*this, sys.bz().symm_list, slist, /*assume_irreducible=*/not sys.augmented);
 
@@ -247,12 +256,42 @@ public:
   // hyperslab, so opening the basis with fewer bands never materializes the full
   // stored matrix. Returns nbnd_stored, so the caller can report a truncating read.
   long read_hks_matrix(nda::array_view<ComplexType,4> H) const
-  { return mf::read_band_matrix_dataset<4>(sys.filename, "H_KS_skij", H); }
+  {
+    long n = mf::read_band_matrix_dataset<4>(sys.filename, "H_KS_skij", H);
+    if(sys.variable_nbnd) {
+      long nb = H.extent(2);
+      for(long is = 0; is < H.extent(0); ++is)
+        for(long ik = 0; ik < H.extent(1); ++ik) {
+          long nb_k = sys.nbnd_k(ik);
+          if(nb_k < nb) {
+            H(is, ik, nda::range(nb_k, nb), nda::range::all) = ComplexType(0.0);
+            H(is, ik, nda::range::all, nda::range(nb_k, nb)) = ComplexType(0.0);
+          }
+        }
+    }
+    return n;
+  }
 
   // Read the stored velocity matrix Orbitals/v0_skxij -- (nspin, nkpts_ibz, 3, nbnd_stored,
   // nbnd_stored) over the IBZ -- into `v0`; see mf::read_band_matrix_dataset.
   long read_v0(nda::array_view<ComplexType,5> v0) const
-  { return mf::read_band_matrix_dataset<5>(sys.filename, "v0_skxij", v0); }
+  {
+    long n = mf::read_band_matrix_dataset<5>(sys.filename, "v0_skxij", v0);
+    if(sys.variable_nbnd) {
+      long nb = v0.extent(3);
+      for(long is = 0; is < v0.extent(0); ++is)
+        for(long ik = 0; ik < v0.extent(1); ++ik) {
+          long nb_k = sys.nbnd_k(ik);
+          if(nb_k < nb) {
+            for(long x = 0; x < v0.extent(2); ++x) {
+              v0(is, ik, x, nda::range(nb_k, nb), nda::range::all) = ComplexType(0.0);
+              v0(is, ik, x, nda::range::all, nda::range(nb_k, nb)) = ComplexType(0.0);
+            }
+          }
+        }
+    }
+    return n;
+  }
 
   bdft_readonly(bdft_readonly const& other):
     sys(other.sys),
@@ -310,6 +349,8 @@ public:
     int norb = psi.global_shape()[i0+1]; 
     int ngm = wfc_g.size();
     sys.nbnd = norb+b0; 
+    sys.nbnd_k = nda::array<int, 1>(sys.bz().nkpts, sys.nbnd);
+    sys.variable_nbnd = false;
     sys.occ = nda::array<double,3>::zeros({sys.nspin,sys.bz().nkpts,norb+b0}); 
     sys.eigval = nda::array<double,3>::zeros({sys.nspin,sys.bz().nkpts,norb+b0}); 
     if(update_eig_occ) {
@@ -437,6 +478,8 @@ public:
                   sys.nspin,nkpts_ibz,norb);
 
     sys.nbnd = norb;
+    sys.nbnd_k = nda::array<int, 1>(sys.bz().nkpts, sys.nbnd);
+    sys.variable_nbnd = false;
     sys.augmented = true;
     sys.augment_type = std::move(augment_type_in);
     // The returned in-memory object must agree with the file it just wrote:
@@ -556,6 +599,8 @@ public:
     long naux = orb_list.shape()[1]; 
     long nbnd_0 = sys.nbnd;
     sys.nbnd = n0; 
+    sys.nbnd_k = nda::array<int, 1>(sys.bz().nkpts, sys.nbnd);
+    sys.variable_nbnd = false;
     sys.nbnd_aux = naux;
     {
       auto tocc = sys.occ;
@@ -659,6 +704,15 @@ public:
     app_log(1, "  Number of spins in basis   =  {}", sys.nspin_in_basis);
     app_log(1, "  Number of polarizations    = {}", sys.npol);
     app_log(1, "  Number of bands            = {}", sys.nbnd);
+    if(sys.variable_nbnd) {
+      int nmin = *std::min_element(sys.nbnd_k.begin(), sys.nbnd_k.end());
+      int nmax = *std::max_element(sys.nbnd_k.begin(), sys.nbnd_k.end());
+      int n_ibz_adj = 0, n_fbz_adj = 0;
+      for(int ik = 0; ik < sys.bz().nkpts_ibz; ++ik) if(sys.nbnd_k(ik) < sys.nbnd) ++n_ibz_adj;
+      for(int ik = 0; ik < sys.bz().nkpts; ++ik) if(sys.nbnd_k(ik) < sys.nbnd) ++n_fbz_adj;
+      app_log(1, "  Active bands per k (padded)= [{}, {}] ({}/{} IBZ k, {}/{} full-BZ k padded)",
+              nmin, nmax, n_ibz_adj, sys.bz().nkpts_ibz, n_fbz_adj, sys.bz().nkpts);
+    }
     app_log(1, "  Monkhorst-Pack mesh        = ({},{},{})", sys.bz().kp_grid(0), sys.bz().kp_grid(1), sys.bz().kp_grid(2));
     app_log(1, "  K-points                   = {} total, {} in the IBZ", sys.bz().nkpts, sys.bz().nkpts_ibz);
     app_log(1, "  Number of electrons        = {}", sys.nelec);
@@ -897,6 +951,7 @@ public:
     static_assert(nda::is_complex_v<typename std::decay_t<A1D>::value_type>, "Type mismatch");
     utils::check(Orb.shape()[0] >= r.size(), "Dimension mismatch.");
     Orb() = ComplexType(0.0);
+    if(orb_prefix == "Orbitals/psi" and m >= sys.nbnd_k(ik)) return;
     long ngm = wfc_g.size();
     if(OT=='w' and ik < sys.bz().nkpts_ibz) {
       // read directly, no need to shuffle
@@ -936,39 +991,44 @@ public:
     utils::check(Orb.shape()[0] >= nb, "Dimension mismatch.");
     utils::check(Orb.shape()[1] >= r.size(), "Dimension mismatch.");
     Orb() = ComplexType(0.0);
+    int nb_eff = nb;
+    if(orb_prefix == "Orbitals/psi") {
+      nb_eff = std::max(0, std::min(nb, sys.nbnd_k(ik) - b0));
+      if(nb_eff <= 0) return;
+    }
     long ngm = wfc_g.size();
     if(OT=='w' and ik < sys.bz().nkpts_ibz) {
       // read directly, no need to shuffle
       utils::check(Orb.strides()[0] == Orb.shape()[1], "qe_readonly::orbital_set_from_h5: Layout mismatch.");
-      auto Ow = Orb(nda::range(nb),nda::range(r.size()));      
+      auto Ow = Orb(nda::range(nb_eff),nda::range(r.size()));      
       h5_read(*h5file, orb_prefix+"_s"+std::to_string(is)+"_k"+std::to_string(sys.bz().kp_to_ibz(ik)),
-              Ow, std::tuple{nda::range(b0,b0+nb),r});
+              Ow, std::tuple{nda::range(b0,b0+nb_eff),r});
       // MAM: fractional translations!!!
       //if(ik >= sys.bz().nkpts_ibz and ft>0) Orb(r_) *= Xft(r_);
     } else {
-      nda::array<ComplexType,2> Ow(nb,ngm);
+      nda::array<ComplexType,2> Ow(nb_eff,ngm);
       h5_read(*h5file, orb_prefix+"_s"+std::to_string(is)+"_k"+
                        std::to_string(sys.bz().kp_to_ibz(ik)), Ow, 
-                       std::tuple{nda::range(b0,b0+nb),nda::range::all});
+                       std::tuple{nda::range(b0,b0+nb_eff),nda::range::all});
       // apply symmetry rotation 
       auto it = std::find(ksymms.begin(), ksymms.end(), sys.bz().kp_symm(ik)); 
       utils::check( it != ksymms.end(), "Error in orbital_from_h5_impl: Missing symmetry in ksymms: {}",sys.bz().kp_symm(ik));
       int isym = std::distance(ksymms.begin(),it); 
       auto w2g = swfc_maps.local()((OT=='w'?0:1), isym, (sys.bz().kp_trev(ik)?1:0), nda::range::all);
       if(r.first() > 0 or r.last() < ngm) {
-        for(int b=0; b<nb; ++b)
+        for(int b=0; b<nb_eff; ++b)
           for( auto [i,n] : itertools::enumerate(w2g) )
             if( n >= r.first() and n < r.last() )
               Orb( b, n-r.first() ) = Ow( b, i );
       } else {
-        for(int b=0; b<nb; ++b)
+        for(int b=0; b<nb_eff; ++b)
           for( auto [i,n] : itertools::enumerate(w2g) )
             Orb( b, n ) = Ow( b , i );
       }
     }
     // conjugate if trev point 
     if(sys.bz().kp_trev(ik))
-      nda::tensor::scale(ComplexType(1.0),Orb,nda::tensor::op::CONJ);
+      nda::tensor::scale(ComplexType(1.0),Orb(nda::range(nb_eff),nda::range::all),nda::tensor::op::CONJ);
   }
 
 
