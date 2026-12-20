@@ -1288,7 +1288,7 @@ namespace methods {
     /**
      * Permutation and phase maps of the pivots under the space group, built on first use (aborts if the pivots
      * are not closed under the group). Called by the permutation kernels once per run; on the first call the
-     * collocation matrix is checked against it (check_pivot_symmetry_of_collocation).
+     * collocation matrix is checked against it (check_pivot_symmetry_of_collocation). Collective on thc.mpi()->comm.
      */
     pivot_symmetry_t const& pivot_symmetry() const {
       if (not _pivot_symmetry.has_value()) {

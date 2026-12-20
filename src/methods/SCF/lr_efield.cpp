@@ -1171,7 +1171,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
       });
   }
 
-  lap("W operands (field W assembly: B3 solve, packing, bare Z) and aux checks");
+  lap("2a W operands (field W assembly: B3 solve, packing, bare Z) and aux checks");
   // 3. v0_α into a node-shared (ns, nk, 3, nb, nb) array, read once per node; released right after Phase X step 5.1
   std::optional<sArray_5D_t> opt_sv0_skxij;
   opt_sv0_skxij.emplace(math::shm::make_shared_array<nda::array_view<ComplexType, 5>>(*mpi, {ns, nk, n_dirs, nb, nb}));

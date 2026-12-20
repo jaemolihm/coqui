@@ -87,7 +87,8 @@ inline std::pair<nda::array<long, 1>, long> pivot_images(utils::symm_op const& S
 
 /**
  * pivot_images of a set of pivots that must be closed: aborts with the number of images that are not pivots.
- * Called by make_pivot_symmetry once per symmetry operation and by fill_pivot_maps.
+ * Called by make_pivot_symmetry once per symmetry operation, by thc_reader_t (fill_pivot_maps and the parent-view
+ * constructor), by lr_field_stars (star pivot maps) and by lr_w_irrep_cache (irrep pivot permutations).
  */
 inline nda::array<long, 1> pivot_images_closed(utils::symm_op const& S,
                                                nda::array<long, 1> const& pivots,
