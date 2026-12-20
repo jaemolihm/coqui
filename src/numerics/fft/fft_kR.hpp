@@ -71,6 +71,9 @@ namespace fft {
  */
 class fft_kR_t {
 public:
+  // columns per transpose block (cache tile) unless the constructor is given another
+  static constexpr long default_block = 128;
+
   /**
    * @param kpts_cart - [INPUT] k-points in CARTESIAN coordinates (nk, 3)
    * @param lattv     - [INPUT] lattice vectors as rows (3, 3)
@@ -80,7 +83,7 @@ public:
   fft_kR_t(::nda::ArrayOfRank<2> auto const& kpts_cart,
            ::nda::ArrayOfRank<2> auto const& lattv,
            ::nda::ArrayOfRank<1> auto const& kp_grid,
-           long block = 128)
+           long block = default_block)
     : _block(block) {
 #if defined(ENABLE_FFTW)
     _n[0] = kp_grid(0); _n[1] = kp_grid(1); _n[2] = kp_grid(2);
@@ -138,6 +141,62 @@ public:
                ::nda::MemoryArrayOfRank<2> auto&& out) {
     apply(in, out, /*forward=*/false, 1.0 / double(_nk),
           /*perm_in=*/true, /*perm_out=*/false);
+  }
+
+  /**
+   * out(R, c) = (1/nk) Σ_{k∈BZ} e^{-i k·R} in_full(k, c) for a time-reversal-reduced input.
+   * Row i of `in` holds T at k-list index k_of_row(i). If kconj_of_row(i) >= 0, the k-list index
+   * kconj_of_row(i) (the time-reversal image −k) holds conj(in(i, c)), so those rows are never computed.
+   * Every k-list index must be filled exactly once (checked); a self-conjugate k (TRIM) has kconj_of_row = -1.
+   * `in` and `out` may be column sub-ranges of larger arrays; `out` has nk rows.
+   * @param in           - [INPUT]  (nrow, nc)
+   * @param k_of_row     - [INPUT]  k-list index of each row of `in` (nrow)
+   * @param kconj_of_row - [INPUT]  k-list index of the time-reversal image of each row, or -1 (nrow)
+   * @param out          - [OUTPUT] (nk, nc)
+   */
+  void k_to_R_tr(::nda::MemoryArrayOfRank<2> auto const& in,
+                 ::nda::ArrayOfRank<1> auto const& k_of_row,
+                 ::nda::ArrayOfRank<1> auto const& kconj_of_row,
+                 ::nda::MemoryArrayOfRank<2> auto&& out) {
+#if defined(ENABLE_FFTW)
+    const long nrow = in.shape(0);
+    utils::check(k_of_row.shape(0) == nrow && kconj_of_row.shape(0) == nrow,
+                 "fft_kR_t::k_to_R_tr: row maps must have nrow={} entries", nrow);
+    // 1. every slot of the mesh is filled exactly once
+    std::vector<long> slot_of_row(nrow), slot_conj_of_row(nrow, -1);
+    std::vector<int> filled(_nk, 0);
+    for (long i = 0; i < nrow; ++i) {
+      utils::check(k_of_row(i) >= 0 && k_of_row(i) < _nk, "fft_kR_t::k_to_R_tr: k_of_row({}) out of range", i);
+      slot_of_row[i] = _mesh_of_k[k_of_row(i)];
+      ++filled[slot_of_row[i]];
+      if (kconj_of_row(i) >= 0) {
+        utils::check(kconj_of_row(i) < _nk, "fft_kR_t::k_to_R_tr: kconj_of_row({}) out of range", i);
+        slot_conj_of_row[i] = _mesh_of_k[kconj_of_row(i)];
+        ++filled[slot_conj_of_row[i]];
+      }
+    }
+    utils::check(std::all_of(filled.begin(), filled.end(), [](int f) { return f == 1; }),
+                 "fft_kR_t::k_to_R_tr: the rows and their time-reversal images must fill every k-point once");
+    utils::check(out.shape(0) == _nk && in.shape(1) == out.shape(1),
+                 "fft_kR_t::k_to_R_tr: shape mismatch in=({},{}) out=({},{}) nk={}",
+                 in.shape(0), in.shape(1), out.shape(0), out.shape(1), _nk);
+    // 2. gather into the k-contiguous scratch with the conjugate fill, FFT, scatter with 1/nk
+    run_blocks(0, in.shape(1), _nk, /*forward=*/true, 1.0 / double(_nk), /*perm_out=*/false, out,
+               [&](long c0, long b) {
+                 for (long i = 0; i < nrow; ++i) {
+                   const long p = slot_of_row[i];
+                   const long pc = slot_conj_of_row[i];
+                   for (long j = 0; j < b; ++j) {
+                     const ComplexType v = in(i, c0 + j);
+                     _scratch(j, p) = v;
+                     if (pc >= 0) _scratch(j, pc) = std::conj(v);
+                   }
+                 }
+               });
+#else
+    (void)in; (void)k_of_row; (void)kconj_of_row; (void)out;
+    utils::check(false, "fft_kR_t::k_to_R_tr: requires an FFTW build");
+#endif
   }
 
   /// out(k, c) = Σ_R e^{+i k·R} in(R, c); out may hold only the first out.shape(0) <= nk k-points
@@ -270,32 +329,19 @@ private:
                  (nrow_out == _nk || (perm_out && nrow_out <= _nk)),
                  "fft_kR_t::apply: shape mismatch in=({},{}) out=({},{}) nk={}",
                  in.shape(0), in.shape(1), out.shape(0), out.shape(1), _nk);
-    utils::check(in.indexmap().is_contiguous() && out.indexmap().is_contiguous(),
-                 "fft_kR_t::apply: arrays must be contiguous");
     const long nc = in.shape(1);
 
-    ComplexType* s = _scratch.data();  // raw buffer for the in-place FFT
-
-    // Process the columns [cbeg, cend) in blocks of width <= _block: transpose a block into
-    // k-contiguous scratch, FFT in place, then transpose (scatter) back.
+    // Transform the columns [cbeg, cend)
     auto apply_range = [&](long cbeg, long cend) {
       utils::check(cbeg >= 0 && cend <= nc, "fft_kR_t::apply: column range [{}, {}) outside [0, {})", cbeg, cend, nc);
-      for (long c0 = cbeg; c0 < cend; c0 += _block) {
-        const long b = std::min(_block, cend - c0);
-        auto& plan = plan_for_width(b);
-        // gather: _scratch(j, p) = in(r, c0 + j), p = mesh index of row r
-        for (long r = 0; r < _nk; ++r) {
-          const long p = perm_in ? _mesh_of_k[r] : r;
-          for (long j = 0; j < b; ++j) _scratch(j, p) = in(r, c0 + j);
-        }
-        if (forward) impl::host::fwdfft(plan, s, s);
-        else         impl::host::invfft(plan, s, s);
-        // scatter (with scale): out(r, c0 + j) = scale * _scratch(j, p)
-        for (long r = 0; r < nrow_out; ++r) {
-          const long p = perm_out ? _mesh_of_k[r] : r;
-          for (long j = 0; j < b; ++j) out(r, c0 + j) = scale * _scratch(j, p);
-        }
-      }
+      run_blocks(cbeg, cend, nrow_out, forward, scale, perm_out, out,
+                 [&](long c0, long b) {
+                   // gather: _scratch(j, p) = in(r, c0 + j), p = mesh index of row r
+                   for (long r = 0; r < _nk; ++r) {
+                     const long p = perm_in ? _mesh_of_k[r] : r;
+                     for (long j = 0; j < b; ++j) _scratch(j, p) = in(r, c0 + j);
+                   }
+                 });
     };
     if constexpr (std::is_void_v<Runs>) {
       apply_range(0, nc);
@@ -307,6 +353,29 @@ private:
     utils::check(false, "fft_kR_t::apply: built without FFTW");
 #endif
   }
+
+#if defined(ENABLE_FFTW)
+  // Column-blocked transpose + FFT + transpose shared by apply and k_to_R_tr, for the columns [cbeg, cend).
+  // `gather(c0, b)` fills _scratch(0..b-1, 0..nk-1) with the input columns c0..c0+b-1; the first nrow_out rows are
+  // written to out. `out` and the arrays the gather reads may have any strides (a column sub-range of a larger
+  // array is fine).
+  void run_blocks(long cbeg, long cend, long nrow_out, bool forward, double scale, bool perm_out,
+                  ::nda::MemoryArrayOfRank<2> auto&& out, auto&& gather) {
+    ComplexType* s = _scratch.data();  // raw buffer for the in-place FFT
+    for (long c0 = cbeg; c0 < cend; c0 += _block) {
+      const long b = std::min(_block, cend - c0);
+      auto& plan = plan_for_width(b);
+      gather(c0, b);
+      if (forward) impl::host::fwdfft(plan, s, s);
+      else         impl::host::invfft(plan, s, s);
+      // scatter (with scale): out(r, c0 + j) = scale * _scratch(j, p)
+      for (long r = 0; r < nrow_out; ++r) {
+        const long p = perm_out ? _mesh_of_k[r] : r;
+        for (long j = 0; j < b; ++j) out(r, c0 + j) = scale * _scratch(j, p);
+      }
+    }
+  }
+#endif
 
 #if defined(ENABLE_FFTW)
   // Batched-FFT plan for `width` (<= _block) columns, built on first use and
@@ -395,7 +464,7 @@ private:
 
   // Cache tile for the hand-rolled transpose+FFT+transpose.
   // Columns are processed in groups of _block. Block size 128–256 was empirically optimal.
-  long _block = 128;
+  long _block = default_block;
   // Column block of the strided path; the GS Pi FFT time was the same for 64 to 1024 (gap113, 96 ranks).
   long _sblock = 512;
   // Column block of the padded-scratch strided path (see strided_fft)

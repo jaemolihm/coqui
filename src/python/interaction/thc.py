@@ -55,6 +55,32 @@ def make_thc_coulomb(mf, params):
           cutoff for evaluating Coulomb matrix elements. For backends without a
           wavefunction grid (e.g. PySCF, model), the default falls back to
           ``0.4 * mf.ecutrho()``.
+        - ``ecut_center`` *(str, optional, default ``"origin"``)* — centre of the
+          plane-wave sphere that the Coulomb matrix sums over,
+          ``V(q)_uv = 1/(Omega N_k) sum_{G in S_q} zeta_u(G) v(G - Q) conj(zeta_v(G))``.
+          ``"origin"``: ``S_q = {G : |G|^2 <= 2 ecut}`` for every q.
+          ``"q"``: ``S_q = {G : |G - Q|^2 <= 2 ecut}``, which keeps the umklapp elements
+          of the little group of Q exact (the origin-centred sphere breaks them at
+          zone-boundary q); the overlap, the head vectors and the inverse
+          interpolating vectors are restricted to ``S_q`` too. Every slot of the FFT
+          mesh stands for the alias of G that lies in ``S_q``; if ``ecut`` is not
+          below the alias-free limit of the mesh, the mesh is enlarged (logged), and
+          a ``pivot_file`` must come from the same mesh. ``"q"`` changes V at every
+          ``q != 0`` at the size of the ``ecut`` convergence at the sphere edge, is
+          recorded in ``save`` (dataset ``ecut_center``, written only for ``"q"``),
+          and is not available with ``cd_dir`` or ``run_isdf``;
+          ``lr_thc`` ``compute_delta_V`` rejects such a file. When ``save`` exists,
+          an explicit ``ecut_center`` that differs from the file's is an error, and an
+          omitted one takes the file's value. With ``Vxc_file`` and ``"q"``, the
+          kernel mesh must hold the spheres S_q (labels up to one index beyond the THC
+          box, and the enlarged mesh if any).
+        - ``use_fft_kR`` *(bool, optional, default ``False``)* — compute the k -> R
+          and R -> q Fourier transforms of the ISDF interpolating-vector build by
+          FFT (full-mesh complex FFT; the time-reversal partners of the computed
+          k-points are filled by conjugation) instead of dense matrix products.
+          The result is the same up to round-off. Requires the k-points to be the
+          unshifted full Monkhorst-Pack mesh and host memory with orbitals on an FFT
+          grid (aborts otherwise); not stored in ``save``.
         - ``storage`` *(str, optional, default ``"incore"``)* — how integrals are
           stored after construction. ``"incore"`` keeps them in memory;
           ``"outcore"`` reads them from the HDF5 file on demand.

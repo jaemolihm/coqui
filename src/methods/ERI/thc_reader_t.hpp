@@ -99,6 +99,7 @@ namespace methods {
       _dSinv_Ivec(std::nullopt),
       _Timer() {
       _ecut = _thc_builder_opt.value().get_ecut();
+      _ecut_center = _thc_builder_opt.value().get_ecut_center();
       utils::check(x_range.first() >= 0 and x_range.last() <= _nbnd, 
                    "X orbitals out of range: ({},{}), nbnd:{}",x_range.first(),x_range.last(),_nbnd);
       utils::check(y_range.first() >= 0 and y_range.last() <= _nbnd,
@@ -113,6 +114,11 @@ namespace methods {
                     "thc_reader_t: pivot_file is not supported together with cd_dir (LS-THC).");
       utils::check( _pivot_file == "" or not isdf_only,
                     "thc_reader_t: pivot_file is not supported with isdf_only.");
+      utils::check( _ecut_center == "origin" or _cd_dir == "",
+                    "thc_reader_t: ecut_center = 'q' is not supported together with cd_dir (LS-THC): the fit "
+                    "does not form the interpolating vectors in G-space.");
+      utils::check( _ecut_center == "origin" or not isdf_only,
+                    "thc_reader_t: ecut_center = 'q' is not supported with isdf_only.");
       if(_storage == eri_storage_e::outcore and _eri_file == "")
         _eri_file = "./thc.eri.h5";
 
@@ -275,7 +281,7 @@ namespace methods {
           utils::check(fft_grid.size() == 3 and fft_grid(0) == mesh(0) and
                        fft_grid(1) == mesh(1) and fft_grid(2) == mesh(2),
                        "thc_reader_t: FFT mesh mismatch between pivot_file ({},{},{}) and "
-                       "the current THC grid ({},{},{}). Use the same ecut in both calculations.",
+                       "the current THC grid ({},{},{}). Use the same ecut and ecut_center in both calculations.",
                        fft_grid(0), fft_grid(1), fft_grid(2), mesh(0), mesh(1), mesh(2));
         } else {
           app_log(1, "[WARNING] thc_reader_t: pivot_file lacks the 'fft_grid' dataset; "
@@ -664,6 +670,10 @@ namespace methods {
 
       if (grp.has_dataset("ecut") and grp.has_dataset("fft_grid")) {
         h5::h5_read(grp, "ecut", _ecut);
+        // a file without the dataset was built with the origin-centred sphere
+        _ecut_center = "origin";
+        if (grp.has_dataset("ecut_center")) h5::h5_read(grp, "ecut_center", _ecut_center);
+        if (_ecut_center != "origin") app_log(1, "  THC ecut_center = {} (from file)", _ecut_center);
         nda::array<long, 1> fft_grid;
         nda::h5_read(grp, "fft_grid", fft_grid);
         _rho_g = grids::truncated_g_grid(_ecut, fft_grid, _MF->recv());
@@ -1206,6 +1216,9 @@ namespace methods {
     // Truncated G-space grid (ecut, FFT mesh, reciprocal vectors) captured
     // from the thc builder at init time. Survives builder reset.
     grids::truncated_g_grid const& rho_g() const { return _rho_g; }
+    // Centre of the Coulomb sphere V(q) was summed over: "origin" (|G|^2 <= 2 ecut) or "q" (|G - Q|^2 <= 2 ecut).
+    // From the builder on the build path, from the THC file ("ecut_center", absent = "origin") on the read path.
+    std::string const& ecut_center() const { return _ecut_center; }
     // Potential evaluator (defines v(G+q)) captured from the thc builder at
     // init time. Survives builder reset.
     pots::potential_t& vG() {
@@ -1391,6 +1404,7 @@ namespace methods {
     // Plane-wave cutoff. Captured from the builder on the build path; read from
     // the THC checkpoint ("ecut") on the read path.
     double _ecut = 0.0;
+    std::string _ecut_center = "origin";   // centre of the Coulomb sphere of V(q): "origin" or "q"
     // rho_g and vG copied from the thc builder before it is reset at the end of
     // init(). Persisted so downstream consumers can still apply √v(G+q) after
     // the builder is gone.
