@@ -22,6 +22,7 @@
 #ifndef NUMERICS_SHARED_ARRAY_NDA_HPP
 #define NUMERICS_SHARED_ARRAY_NDA_HPP
 
+#include <atomic>
 #include <span>
 #include "configuration.hpp"
 #include "mpi3/communicator.hpp"

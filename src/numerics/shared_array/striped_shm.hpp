@@ -22,6 +22,7 @@
 #ifndef NUMERICS_SHARED_ARRAY_STRIPED_SHM_HPP
 #define NUMERICS_SHARED_ARRAY_STRIPED_SHM_HPP
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstring>
@@ -30,9 +31,11 @@
 
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #include "mpi3/communicator.hpp"
+#include "mpi3/shared_communicator.hpp"
 #include "utilities/check.hpp"
 
 namespace math {
@@ -56,7 +59,7 @@ namespace math {
      */
     class striped_shm_t {
     public:
-      striped_shm_t(mpi3::shared_communicator& node_comm, size_t nbytes) : _nbytes(nbytes) {
+      striped_shm_t(mpi3::shared_communicator& node_comm, size_t nbytes) {
         utils::check(nbytes > 0, "striped_shm_t: empty range");
         const size_t page = size_t(sysconf(_SC_PAGESIZE));
         const size_t nstripes_max = size_t(node_comm.size());
@@ -68,6 +71,12 @@ namespace math {
         static std::atomic<long> counter{0};
         std::vector<char> names(nstripes * NAME_LEN, '\0');
         if (node_comm.root()) {
+          // ftruncate of sparse files succeeds beyond the tmpfs capacity; a shortage would surface as SIGBUS at first touch
+          struct statvfs vfs;
+          utils::check(::statvfs("/dev/shm", &vfs) == 0, "striped_shm_t: statvfs(/dev/shm) failed: {}", std::strerror(errno));
+          utils::check(size_t(vfs.f_bavail) * size_t(vfs.f_frsize) >= nbytes,
+                       "striped_shm_t: /dev/shm has {} bytes available, {} needed",
+                       size_t(vfs.f_bavail) * size_t(vfs.f_frsize), nbytes);
           long id = counter++;
           for (size_t i = 0; i < nstripes; ++i) {
             std::string path = "/dev/shm/coqui_stripe_" + std::to_string(long(getpid())) + "_" +
@@ -119,12 +128,10 @@ namespace math {
       }
 
       void* data() const { return _base; }
-      size_t size() const { return _nbytes; }
 
     private:
       static constexpr size_t NAME_LEN = 128;
       char* _base = nullptr;
-      size_t _nbytes;
       size_t _map_size;
     };
 

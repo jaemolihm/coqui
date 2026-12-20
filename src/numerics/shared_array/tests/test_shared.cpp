@@ -37,6 +37,8 @@
 #include "utilities/test_common.hpp"
 
 #include <filesystem>
+#include <string>
+#include <unistd.h>
 
 namespace bdft_tests
 {
@@ -295,10 +297,14 @@ TEST_CASE("striped_shared_array", "[math]") {
     WARN("striped_shared_array not run: needs >= 4 ranks on one node (got " << node_comm.size() << ")");
     return;
   }
-  auto count_stripe_files = [] {
+  // Only files of this node's root process count, so a concurrent CoQuí job on the node cannot disturb the test
+  long root_pid = long(getpid());
+  node_comm.broadcast_n(&root_pid, 1, 0);
+  const std::string prefix = "coqui_stripe_" + std::to_string(root_pid) + "_";
+  auto count_stripe_files = [&] {
     long n = 0;
     for (auto const& e : std::filesystem::directory_iterator("/dev/shm"))
-      if (e.path().filename().string().rfind("coqui_stripe_", 0) == 0) ++n;
+      if (e.path().filename().string().rfind(prefix, 0) == 0) ++n;
     return n;
   };
   auto value = [](int owner, long i) { return ComplexType(double(owner + 1) + 1000.0 * i, -double(i % 13)); };
