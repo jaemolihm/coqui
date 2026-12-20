@@ -784,7 +784,7 @@ TEST_CASE("little_group_basis", "[pivot_symmetry]") {
 // dense before; irreps with the same dimensions in the unitary and magnetic group). <= 1e-13 relative in the L2 norm; the setup defect
 // <= 1e-12. Negative controls: (1) at a point with an antiunitary element a matrix symmetric under H_x only (no antiunitary terms) is not
 // invariant under A_0: its leg is rejected (defect > 1e-7, dense) because the blocks are the magnetic average; (2) a random matrix is
-// rejected at every point with a nontrivial group.
+// rejected at every point with a nontrivial group. Both paths of the orbit-block transforms (blocks of <= 4 and > 4 pivots) occur.
 TEST_CASE("lr_w_leg", "[pivot_symmetry]") {
   std::vector<std::pair<std::vector<utils::symm_op>, std::vector<std::array<double, 3>>>> groups = {
       {c4_symm_list(), {{0.0, 0.0, 0.0}, {0.5, 0.0, 0.0}, {0.5, 0.5, 0.0}, {0.25, 0.0, 0.0}, {0.1, 0.3, 0.0}}},
@@ -792,8 +792,8 @@ TEST_CASE("lr_w_leg", "[pivot_symmetry]") {
   utils::TimerManager timer;
   timer.add("LR_W_BASIS");
   timer.add("LR_W_BLOCK_MULT");
-  long n_real_leg = 0, n_c1_anti = 0, n_pair_leg = 0, n_rejected = 0, n_cases = 0;
-  std::vector<ComplexType> tmp;
+  long n_real_leg = 0, n_c1_anti = 0, n_pair_leg = 0, n_rejected = 0, n_cases = 0, n_small_block = 0, n_big_block = 0;
+  std::vector<ComplexType> tmp, work;
   for (long n : {4L, 8L})
     for (auto& [list, xs] : groups) {
       const long Np = n * n;
@@ -816,12 +816,13 @@ TEST_CASE("lr_w_leg", "[pivot_symmetry]") {
         REQUIRE((b.basis != nullptr) == (not right.trivial()));
         // dense W X W for a trivial basis
         Xw = X;
-        if (a.basis) a.apply<false>(Xw, Y, T, timer); else nda::blas::gemm(ComplexType(1), L, X, ComplexType(0), Y);
-        if (b.basis) b.apply<true>(Y, Z, T, timer); else nda::blas::gemm(ComplexType(1), Y, R, ComplexType(0), Z);
+        if (a.basis) a.apply<false>(Xw, Y, T, work, timer); else nda::blas::gemm(ComplexType(1), L, X, ComplexType(0), Y);
+        if (b.basis) b.apply<true>(Y, Z, T, work, timer); else nda::blas::gemm(ComplexType(1), Y, R, ComplexType(0), Z);
         REQUIRE(nda::frobenius_norm(Z - ref) < 1e-13 * nda::frobenius_norm(ref));
         ++n_cases;
         for (auto const* bs : {&left, &right}) {
           if (bs->n_H == 1 and bs->n_anti > 0) ++n_c1_anti;
+          for (long g = 0; g < bs->plan.n_blocks(); ++g) (bs->plan.rows_ptr[g + 1] - bs->plan.rows_ptr[g] <= 4 ? n_small_block : n_big_block)++;
           for (long i = 0; i < bs->n_irrep(); ++i) {
             if (bs->irrep_kind[i] == lg_real) ++n_real_leg;
             if (bs->irrep_kind[i] == lg_pair_conj) ++n_pair_leg;
@@ -847,6 +848,8 @@ TEST_CASE("lr_w_leg", "[pivot_symmetry]") {
   REQUIRE(n_pair_leg > 0);      // the conjugate-partner blocks are exercised
   REQUIRE(n_c1_anti > 0);       // |H| = 1 with an antiunitary element is a blocked leg
   REQUIRE(n_rejected > 0);
+  REQUIRE(n_small_block > 0);   // register path of lr_block_map (orbit blocks of at most 4 pivots)
+  REQUIRE(n_big_block > 0);     // gather + zgemm path (blocks of more than 4 pivots)
 }
 
 // make_little_group_basis with the antiunitary elements (gT, Rinv_g^T x = -x mod 1) on the C4 and C4v fixtures, at points with an

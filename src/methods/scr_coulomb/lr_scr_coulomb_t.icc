@@ -392,6 +392,7 @@ void lr_scr_coulomb_t::lr_dyson_W_in_place(
   nda::array<ComplexType, 2> Tmp_PQ(NP_loc, NQ_loc);
   // ΔW = W_full(q+Q) · ΔΠ · W_full(q) of one matrix, in place in DP
   nda::array<ComplexType,2> scratch;
+  std::vector<ComplexType> leg_work;   // buffers of the block transforms of lr_w_leg::apply
   if (_blocks) scratch.resize(NP_loc, NQ_loc);
   size_t index = 0;
   long nblocked = 0;
@@ -400,9 +401,9 @@ void lr_scr_coulomb_t::lr_dyson_W_in_place(
       auto& row = _blocks->rows.at(index++);
       auto& left = _is_q_gamma ? row.right : row.left;
       nblocked += (left.basis != nullptr) + (row.right.basis != nullptr);
-      if (left.basis) left.apply<false>(DP, Tmp_PQ, scratch, _Timer);
+      if (left.basis) left.apply<false>(DP, Tmp_PQ, scratch, leg_work, _Timer);
       else nda::blas::gemm(ComplexType(1), Wl, DP, ComplexType(0), Tmp_PQ);
-      if (row.right.basis) row.right.apply<true>(Tmp_PQ, DP, scratch, _Timer);
+      if (row.right.basis) row.right.apply<true>(Tmp_PQ, DP, scratch, leg_work, _Timer);
       else nda::blas::gemm(ComplexType(1), Tmp_PQ, Wr, ComplexType(0), DP);
       return;
     }
@@ -429,8 +430,8 @@ void lr_scr_coulomb_t::lr_dyson_W_in_place(
       nda::array_view<ComplexType,2> matrix({NP_loc,NQ_loc},shared+id*NP_loc*NQ_loc);
       auto& leg=_blocks->rows.at(index++).right;
       if (leg.basis) {
-        leg.apply<false>(matrix,Tmp_PQ,scratch,_Timer);
-        leg.apply<true>(Tmp_PQ,matrix,scratch,_Timer);
+        leg.apply<false>(matrix,Tmp_PQ,scratch,leg_work,_Timer);
+        leg.apply<true>(Tmp_PQ,matrix,scratch,leg_work,_Timer);
         nblocked+=2;
       } else {
         nda::blas::gemm(ComplexType(1), leg.dense_W, matrix, ComplexType(0), Tmp_PQ);

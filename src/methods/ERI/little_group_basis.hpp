@@ -183,6 +183,7 @@ struct irrep_transform_plan_t {
   std::vector<long> col_irrep, col_row, col_j;   // irrep i, row b and copy j of every column
   std::vector<long> F_offset;               // n_blocks + 1: offset of F_g in F (row-major s x s: F(p, t) = F[F_offset[g] + p s + t], p the position in rows of the block)
   std::vector<ComplexType> F;
+  std::vector<ComplexType> Fh;              // F_g^H at the offsets of F (row-major s x s: Fh(t, p) = conj(F(p, t)))
   long max_block = 0;                       // largest s
   long max_first_row_cols = 0;              // largest number of row-0 columns of a block
   long n_blocks() const { return rows_ptr.empty() ? 0 : long(rows_ptr.size()) - 1; }
@@ -276,6 +277,12 @@ inline void build_irrep_transform_plan(little_group_basis_t& B) {
     for (long e = B.col_ptr[c]; e < B.col_ptr[c + 1]; ++e) pl.F[pl.F_offset[g] + pos[B.row[e]] * size_rows[g] + t] = B.val[e];
   }
   for (long g = 0; g < nb; ++g) pl.max_first_row_cols = std::max(pl.max_first_row_cols, first_row_cols[g]);
+  pl.Fh.resize(pl.F.size());
+  for (long g = 0; g < nb; ++g) {
+    long s = size_rows[g];
+    for (long p = 0; p < s; ++p)
+      for (long t = 0; t < s; ++t) pl.Fh[pl.F_offset[g] + t * s + p] = std::conj(pl.F[pl.F_offset[g] + p * s + t]);
+  }
 }
 
 namespace detail {
