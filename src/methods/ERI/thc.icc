@@ -2108,11 +2108,11 @@ auto thc::intvec_impl(nda::MemoryArrayOfRank<1> auto const& IPts,
 
     auto Zloc = Z_quG.local();
 
-    // (c) dual head: Zbar(q,u) = sum_v S^-1(u,v) Z(q,v,G=0)
+    // (c) dual head: Zbar_qu(q,u) = sum_v conj(Cinv(q,u,v)) Z_qu(q,v), with Z_qu(q,v) = conj(Z_quG(q,v,G=0)) (the -q of
+    // the interpolating vectors relabelled as q) and Cinv = C_quv after the solve of S(q) X = 1 above. The solve returns X
+    // in the row-major layout of C_quv, so Cinv = (S^-1)^T and, S being Hermitian, conj(Cinv) = S^-1:
+    // Zbar(q,u) = sum_v S^-1(u,v) Z_qu(q,v), and <Chi^q_u | Zbar^q_v> = delta_uv.
     Timer.start("ZBAR_head");
-    // Store Chi^{q}_{u}(G=0) and \bar(Chi)^{q}_{u}(G=0)
-    // \bar(Chi)^{q}_{v} = (S^{q})^{-1}_{uv} Chi^{q}_{u}
-    // Note: <Chi^q_u | \bar(Chi)^q_v > = delta_uv
     auto gv_to_fft = rho_g.gv_to_fft();
     auto g_it = std::find(gv_to_fft.begin(), gv_to_fft.end(),0);
     auto g0_idx = std::distance(gv_to_fft.begin(), g_it);
@@ -2176,7 +2176,6 @@ auto thc::intvec_impl(nda::MemoryArrayOfRank<1> auto const& IPts,
     }
     math::nda::slate_ops::multiply(Z_quG,dagger(Z_quG),C_quv);
     nda::tensor::scale(ComplexType(1.0)/mf->volume()/mf->nkpts(), C_quv.local());
-    Timer.stop("VCoul");
     if constexpr (MEM==DEVICE_MEMORY) {
       Timer.start("ALLOC_post");
       math::nda::distributed_array<local_Array_t,mpi3::communicator> C_quv_(
@@ -2184,9 +2183,11 @@ auto thc::intvec_impl(nda::MemoryArrayOfRank<1> auto const& IPts,
           C_quv.origin(),C_quv.block_size());
       Timer.stop("ALLOC_post");
       C_quv_.local() = C_quv.local();	
+      Timer.stop("VCoul");
       return std::make_tuple(std::move(C_quv_), std::move(Z_qu), std::move(Zbar_qu), 
                              std::move(IquG));
     } else {
+      Timer.stop("VCoul");
       return std::make_tuple(std::move(C_quv), std::move(Z_qu), std::move(Zbar_qu),
                              std::move(IquG));
     }

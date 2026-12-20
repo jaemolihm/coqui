@@ -1099,9 +1099,7 @@ auto thc::get_ZquG_Cquv_rspace(nda::MemoryArrayOfRank<1> auto const& IPts,
           math::nda::redistribute(Tk,Ta_kur);
           Timer.stop("COMM");
           Timer.start("ZUR");
-          Timer.start("ZUR_alloc");
           memory::array<MEM, ComplexType, 2> T_(T2D.shape());
-          Timer.stop("ZUR_alloc");
           auto F1D = nda::reshape(F_Rur.local(), shape_t<1>{F_Rur.local().size()});
           auto T1D = nda::reshape(T_, shape_t<1>{T_.size()});
           if constexpr (MEM == HOST_MEMORY) {
@@ -1673,7 +1671,7 @@ auto thc::get_ZquG_Cquv_fft(nda::MemoryArrayOfRank<1> auto const& IPts,
       {
  
         {
-          Timer.start("ZUR_extra");
+          Timer.start("EXTRA_scatter");
           auto T3d = nda::reshape(Tkur,std::array<long,3>{nkloc, nI, rho_g.nnr()});
           T3d() = ComplexType(0.0);
           arch::set_device_synchronization(false);
@@ -1689,7 +1687,7 @@ auto thc::get_ZquG_Cquv_fft(nda::MemoryArrayOfRank<1> auto const& IPts,
             }
           }
           arch::set_device_synchronization(true);
-          Timer.stop("ZUR_extra");
+          Timer.stop("EXTRA_scatter");
  
           Timer.start("FFT");
           // G -> r
@@ -1770,7 +1768,7 @@ auto thc::get_ZquG_Cquv_fft(nda::MemoryArrayOfRank<1> auto const& IPts,
         if(nI==0) continue;
 
         {
-          Timer.start("ZUR_extra");
+          Timer.start("EXTRA_scatter");
           auto T3d = nda::reshape(Tkur,std::array<long,3>{nkloc, nI, rho_g.nnr()});
           T3d() = ComplexType(0.0);
           arch::set_device_synchronization(false);
@@ -1786,7 +1784,7 @@ auto thc::get_ZquG_Cquv_fft(nda::MemoryArrayOfRank<1> auto const& IPts,
             }
           }
           arch::set_device_synchronization(true);
-          Timer.stop("ZUR_extra");
+          Timer.stop("EXTRA_scatter");
 
           Timer.start("FFT");
           // G -> r
