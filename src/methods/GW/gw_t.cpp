@@ -37,13 +37,17 @@ namespace methods {
   namespace solvers {
 
     gw_t::gw_t(const imag_axes_ft::IAFT *ft, std::string div, std::string output, bool pivot_permutation,
-                 bool w_irrep_blocks):
+                 bool w_irrep_blocks, bool unordered_pair_orbits):
        _ft(ft),
        _div_treatment(div),
        _pivot_permutation(pivot_permutation),
        _w_irrep_blocks(w_irrep_blocks),
+       _unordered_pair_orbits(unordered_pair_orbits),
        _output(output),
-       _Timer() {}
+       _Timer() {
+      utils::check(not _unordered_pair_orbits or (_pivot_permutation and _w_irrep_blocks),
+                   "gw_t: unordered_pair_orbits requires pivot_permutation and w_irrep_blocks.");
+    }
 
     void gw_t::print_thc_gw_timers() {
       app_log(2, "\n  THC-GW timers");

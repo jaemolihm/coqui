@@ -403,6 +403,9 @@ namespace methods {
      * with the D matrices (24 projections per k instead of one).
      * W must be on the orbit-aligned layout of scr_coulomb_t(pivot_permutation=true): every permutation then maps the
      * local (P, Q) block onto itself (aborts otherwise).
+     * With _unordered_pair_orbits (W from scr_coulomb_t(unordered_pair_orbits), Hermitian in (P, Q)) the pair orbits are those of the
+     * selected block pairs of pair_orbit_selection_t, Sigma_aux holds the selected block pairs with the weight 1/2 on the diagonal
+     * blocks, and step 6 gives Sigma_ab = C + C^H with C = X^H Sigma_aux X (Sigma_aux = S + S^H, S the selected half).
      */
     template<nda::MemoryArray Array_5D_t, nda::MemoryArray Array_4D_t, typename communicator_t>
     void gw_t::eval_Sigma_all_perm(const nda::MemoryArrayOfRank<5> auto &G_tskij,
@@ -477,7 +480,13 @@ namespace methods {
       auto symm_list = MF->symm_list();
       nda::array<double, 2> k_ibz_crys(MF->kpts_crystal_ibz());
       nda::array<double, 2> q_ibz_crys = qpts_to_crystal(*MF, MF->Qpts_ibz());
-      auto orbits = make_pair_orbit_maps(ps, symm_list, k_ibz_crys, MF->kp_grid(), P_origin, NP_loc, Q_origin, NQ_loc);
+      // Unordered pair orbits: W(q, tau) holds the selected block pairs of pair_orbit_selection_t only, and so do the pair orbits
+      std::optional<pair_orbit_selection_t> selection;
+      if (_unordered_pair_orbits) {
+        selection = make_pair_orbit_selection(ps, pivot_block_cuts(ps.block_start, NP, np_P), pivot_block_cuts(ps.block_start, NQ, np_Q));
+      }
+      auto const* sel = selection ? std::addressof(*selection) : nullptr;   // null: every block pair (default path)
+      auto orbits = make_pair_orbit_maps(ps, symm_list, k_ibz_crys, MF->kp_grid(), P_origin, NP_loc, Q_origin, NQ_loc, sel);
       long nrep = orbits.reps.size();
       _Timer.start("SIGMA_PROJECT_SETUP");
       bool magnetic = MF->npol() == 1;   // magnetic little group when the stored matrices of a time-reversal image are the conjugates of their partners (npol = 1, any nspin)
@@ -518,6 +527,8 @@ namespace methods {
       nda::array<ComplexType, 3> W_ibz(nqpts_ibz, NP_loc, NQ_loc);
       // Sigma_PQ of the local block for the IBZ k-points
       nda::array<ComplexType, 4> Sigma_aux_skPQ(ns, nkpts_ibz, NP_loc, NQ_loc);
+      if (sel) Sigma_aux_skPQ = ComplexType(0.0);   // the unselected block pairs are never written
+      auto diag_blocks = sel ? sel->local_diagonal_blocks(P_origin, NP_loc, Q_origin, NQ_loc) : std::vector<std::array<long, 4>>{};
       nda::array<ComplexType,4> Sigma_skij_partial(ns, nkpts_ibz, nbnd, nbnd);
       nda::array<ComplexType,2> Ask_aQ(nbnd, NQ_loc);
       nda::array<ComplexType,2> Sigma_X_Pb(NP_loc, nbnd);
@@ -560,7 +571,7 @@ namespace methods {
             _Timer.start("SIGMA_PROJECT_G");
             auto Gibz_loc = dGibz_skPQ->local();
             for (long is = 0; is < long(ns); ++is)
-              project_little_group(Gibz_loc(is, nda::ellipsis{}), projector_k);
+              project_little_group(Gibz_loc(is, nda::ellipsis{}), projector_k, sel ? std::addressof(orbits.selected) : nullptr);
             _Timer.stop("SIGMA_PROJECT_G");
             _Timer.start("SIGMA_PERM_G");
             for (long is = 0; is < long(ns); ++is)
@@ -589,6 +600,11 @@ namespace methods {
             _Timer.stop("SIGMA_FT_R");
             _Timer.start("SIGMA_UNPACK_ORBITS");
             unpack_pair_orbits(G_R, Sigma_aux_skPQ(is, nda::ellipsis{}), orbits);
+            // Unordered pair orbits: the diagonal blocks are whole and get the weight 1/2 of the sum C + C^H of step 6
+            for (auto [p0, nP, q0, nQ] : diag_blocks)
+              for (long ik = 0; ik < nkpts_ibz; ++ik)
+                for (long a = 0; a < nP; ++a)
+                  for (long c = 0; c < nQ; ++c) Sigma_aux_skPQ(is, ik, p0 + a, q0 + c) *= 0.5;
             _Timer.stop("SIGMA_UNPACK_ORBITS");
           }
 
@@ -618,8 +634,19 @@ namespace methods {
             size_t count = std::min(size_t(1e9), Sigma_skij_partial.size()-shift);
             t_node_comm.reduce_in_place_n(Sigma_skij_partial.data()+shift, count, std::plus<>{}, 0);
           }
-          if (t_node_comm.root())
-            sSigma_tskij.local()(it_global,all,all,all,all) += Sigma_skij_partial;
+          if (t_node_comm.root()) {
+            if (sel) {
+              // Unordered pair orbits: Sigma_ij = C + C^H with C = X^H Sigma_aux X of the selected half (diagonal blocks weighted 1/2)
+              auto S = sSigma_tskij.local()(it_global,all,all,all,all);
+              for (long is = 0; is < ns; ++is)
+                for (long ik = 0; ik < nkpts_ibz; ++ik)
+                  for (long a = 0; a < nbnd; ++a)
+                    for (long c = 0; c < nbnd; ++c)
+                      S(is, ik, a, c) += Sigma_skij_partial(is, ik, a, c) + std::conj(Sigma_skij_partial(is, ik, c, a));
+            } else {
+              sSigma_tskij.local()(it_global,all,all,all,all) += Sigma_skij_partial;
+            }
+          }
           _Timer.stop("SIGMA_TREDUCE_K");
         } // minus_t
       } // it

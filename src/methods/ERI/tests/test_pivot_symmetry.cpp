@@ -25,6 +25,7 @@
 #include <chrono>
 #include <iostream>
 #include <random>
+#include <set>
 
 #include "methods/ERI/pivot_symmetry.hpp"
 #include "methods/ERI/little_group_basis.hpp"
@@ -953,6 +954,204 @@ TEST_CASE("irrep_tile_transforms", "[pivot_symmetry]") {
       }
   REQUIRE(n_checked >= 20);
   REQUIRE(n_tiled >= 40);
+}
+
+// Unordered pair orbits (pair_orbit_selection_t, make_pair_orbit_maps / unpack_pair_orbits / project_little_group with the selection)
+// on the 8x8x1 mesh with C4 and C4v, orbit-ordered pivots, tiles cut at closed blocks (2 x 2 and 3 x 2 grids):
+//   (1) every unordered pair of closed blocks is selected in exactly one orientation, the diagonal blocks stay whole; the selection is
+//       reproducible (a second call gives the same one: every rank must obtain it alone);
+//   (2) the representatives of the folded maps are the selected ones of the unfolded maps, and their number is
+//       (unfolded - diagonal-block orbits) / 2 + diagonal-block orbits summed over the tiles; no tile gets more than the unfolded maximum;
+//   (3) unpack_pair_orbits writes the selected pairs (equal to the unfolded unpack of the same representatives) and leaves the others
+//       untouched (a sentinel);
+//   (4) project_little_group with the mask equals the unmasked projection on the selected pairs and leaves the others untouched.
+TEST_CASE("pair_orbits_unordered", "[pivot_symmetry]") {
+  const long n = 8, Np = n * n;
+  std::vector<std::array<double, 3>> xs = {{0.25, 0.0, 0.0}, {0.125, 0.25, 0.0}, {0.5, 0.5, 0.0}, {0.0, 0.0, 0.0}};
+  long nx = xs.size();
+  nda::array<double, 2> x_crys(nx, 3);
+  for (long ix = 0; ix < nx; ++ix) for (int a = 0; a < 3; ++a) x_crys(ix, a) = xs[ix][a];
+  nda::array<long, 1> kp_grid{n, n, 1};
+  long n_checked = 0;
+  for (auto const& list : {c4_symm_list(), c4v_symm_list()})
+    for (auto [np_P, np_Q] : std::vector<std::pair<long, long>>{{2, 2}, {3, 2}}) {
+      auto ps = orbit_ordered_mesh_pivots(n, list);
+      REQUIRE(long(ps.block_start.size()) >= std::max(np_P, np_Q));
+      auto P_cuts = pivot_block_cuts(ps.block_start, Np, np_P), Q_cuts = pivot_block_cuts(ps.block_start, Np, np_Q);
+      auto sel = make_pair_orbit_selection(ps, P_cuts, Q_cuts);
+      auto sel2 = make_pair_orbit_selection(ps, P_cuts, Q_cuts);
+      long nb = sel.n_blocks();
+      REQUIRE(nb == long(ps.block_start.size()));
+      // 1. orientation
+      for (long o = 0; o < nb; ++o) {
+        REQUIRE(sel.selected(o, o));
+        for (long o2 = 0; o2 < nb; ++o2) {
+          REQUIRE(sel.selected(o, o2) == sel2.selected(o, o2));
+          if (o != o2) REQUIRE(sel.selected(o, o2) != sel.selected(o2, o));
+        }
+      }
+      long n_unf = 0, n_fold = 0, n_diag = 0, max_unf = 0, max_fold = 0;
+      for (long iP = 0; iP < np_P; ++iP)
+        for (long iQ = 0; iQ < np_Q; ++iQ) {
+          long P0 = P_cuts[iP], NP = P_cuts[iP + 1] - P0, Q0 = Q_cuts[iQ], NQ = Q_cuts[iQ + 1] - Q0;
+          auto mu = make_pair_orbit_maps(ps, list, x_crys, kp_grid, P0, NP, Q0, NQ);
+          auto mf = make_pair_orbit_maps(ps, list, x_crys, kp_grid, P0, NP, Q0, NQ, &sel);
+          // 2. representatives
+          std::set<std::pair<long, long>> unf_selected;
+          for (auto [a, c] : mu.reps) {
+            if (sel(P0 + a, Q0 + c)) unf_selected.insert({a, c});
+            if (sel.block_of[P0 + a] == sel.block_of[Q0 + c]) ++n_diag;
+          }
+          REQUIRE(unf_selected == std::set<std::pair<long, long>>(mf.reps.begin(), mf.reps.end()));
+          n_unf += mu.reps.size(); n_fold += mf.reps.size();
+          max_unf = std::max<long>(max_unf, mu.reps.size()); max_fold = std::max<long>(max_fold, mf.reps.size());
+          // 3. unpack: the same value for the same representative pair at the same mesh row
+          nda::array<ComplexType, 2> rep_u(n * n, mu.reps.size()), rep_f(n * n, mf.reps.size());
+          auto val = [&](long row, long a, long c) { return ComplexType(std::sin(1.0 + 3.1 * row + 0.37 * (P0 + a) + 0.011 * (Q0 + c) * (Q0 + c)), std::cos(0.7 * row + 1.3 * (P0 + a) * (Q0 + c))); };
+          for (size_t col = 0; col < mu.reps.size(); ++col) for (long row = 0; row < n * n; ++row) rep_u(row, col) = val(row, mu.reps[col].first, mu.reps[col].second);
+          for (size_t col = 0; col < mf.reps.size(); ++col) for (long row = 0; row < n * n; ++row) rep_f(row, col) = val(row, mf.reps[col].first, mf.reps[col].second);
+          nda::array<ComplexType, 3> out_u(nx, NP, NQ), out_f(nx, NP, NQ);
+          out_f = ComplexType(77.0, -3.0);   // sentinel of the pairs that are not written
+          unpack_pair_orbits(rep_u, out_u, mu);
+          unpack_pair_orbits(rep_f, out_f, mf);
+          for (long ix = 0; ix < nx; ++ix)
+            for (long a = 0; a < NP; ++a)
+              for (long c = 0; c < NQ; ++c) {
+                if (sel(P0 + a, Q0 + c)) REQUIRE(out_f(ix, a, c) == out_u(ix, a, c));
+                else REQUIRE(out_f(ix, a, c) == ComplexType(77.0, -3.0));
+              }
+          // 4. projection with the mask
+          for (bool magnetic : {false, true}) {
+            auto proj = make_little_group_projector(ps, list, x_crys, P0, NP, Q0, NQ, magnetic);
+            std::mt19937 gen(5 + iP * 7 + iQ);
+            std::normal_distribution<double> nd(0.0, 1.0);
+            nda::array<ComplexType, 3> M(nx, NP, NQ);
+            for (long i = 0; i < M.size(); ++i) M.data()[i] = ComplexType(nd(gen), nd(gen));
+            nda::array<ComplexType, 3> M_full(M), M_mask(M);
+            project_little_group(M_full, proj);
+            project_little_group(M_mask, proj, &mf.selected);
+            for (long ix = 0; ix < nx; ++ix)
+              for (long a = 0; a < NP; ++a)
+                for (long c = 0; c < NQ; ++c) {
+                  if (sel(P0 + a, Q0 + c)) REQUIRE(M_mask(ix, a, c) == M_full(ix, a, c));
+                  else REQUIRE(M_mask(ix, a, c) == M(ix, a, c));
+                }
+          }
+          ++n_checked;
+        }
+      // 2. counts: every unordered orbit once, the diagonal-block orbits whole
+      REQUIRE(2 * (n_fold - n_diag) == n_unf - n_diag);
+      REQUIRE(max_fold <= max_unf);
+    }
+  REQUIRE(n_checked >= 10);
+}
+
+// The unordered-orbit transforms of dyson_W_tau_irreps (irrep_tile_entry_lists with the selection, to_irrep_blocks_first_row_tile and
+// from_irrep_blocks_tile with the selection, fill_hermitian_irrep_blocks) on a random Hermitian M, C4 and C4v at the points of
+// irrep_tile_transforms (trivial bases, lg_real, pair and d = 2 irreps included), tiles cut at closed blocks (2 x 3, 3 x 2, 4 x 4):
+//   (1) the half lists are a subset of the full lists, equal to the entries of selected block pairs, and every unselected entry's transpose
+//       (j, k) <-> (k, j) is in the half lists (the fill is complete);
+//   (2) the entries of the half lists computed from tiles whose unselected block pairs are NaN equal the reference blocks, and the blocks of
+//       a store holding the half entries only, after fill_hermitian_irrep_blocks, equal the reference blocks (the whole dense matrix for
+//       a trivial basis) <= 1e-13 relative;
+//   (3) from_irrep_blocks_tile with the selection from a store of the half entries (the rest 0) gives the reference tile on the selected
+//       block pairs and exactly 0 on the others.
+TEST_CASE("irrep_tiles_unordered", "[pivot_symmetry]") {
+  // the mirror group {E, x -> -x} has no inversion: a generic point has a trivial basis (dense matrices), (0, 0.3, 0) a real two-block one
+  std::vector<utils::symm_op> mirror_list(2);
+  for (long g = 0; g < 2; ++g) {
+    for (int a = 0; a < 3; ++a)
+      for (int c = 0; c < 3; ++c) mirror_list[g].R(a, c) = mirror_list[g].Rinv(a, c) = (a == c ? (g == 1 and a == 0 ? -1.0 : 1.0) : 0.0);
+    mirror_list[g].ft = 0.0;
+  }
+  std::vector<std::pair<std::vector<utils::symm_op>, std::vector<std::array<double, 3>>>> groups = {
+      {c4_symm_list(), {{0.0, 0.0, 0.0}, {0.5, 0.0, 0.0}, {0.5, 0.5, 0.0}, {0.25, 0.0, 0.0}, {0.1, 0.3, 0.0}}},
+      {c4v_symm_list(), {{0.0, 0.0, 0.0}, {0.5, 0.0, 0.0}, {0.5, 0.5, 0.0}, {0.25, 0.25, 0.0}, {0.25, 0.0, 0.0}}},
+      {mirror_list, {{0.1, 0.3, 0.0}, {0.0, 0.3, 0.0}}}};
+  long n_checked = 0, n_tiled = 0, n_trivial = 0;
+  for (long n : {4L, 8L})
+    for (auto& [list, xs] : groups)
+      for (auto const& xa : xs) {
+        long Np = n * n;
+        auto ps = orbit_ordered_mesh_pivots(n, list);
+        nda::array<double, 1> x = {xa[0], xa[1], xa[2]};
+        auto basis = make_little_group_basis(ps, list, x);
+        ++n_checked;
+        long n_entries = basis.trivial() ? Np * Np : basis.block_elements();
+        auto M = random_hermitian(Np, 31 + n);
+        std::vector<ComplexType> blocks_ref, blocks_rand;
+        nda::array<ComplexType, 2> M_ref(Np, Np);
+        if (not basis.trivial()) {
+          blocks_ref = to_irrep_blocks_flat(M, basis);
+          std::mt19937 gen(9 + n);
+          std::normal_distribution<double> nd(0.0, 1.0);
+          blocks_rand.resize(n_entries);
+          for (auto& v : blocks_rand) v = ComplexType(nd(gen), nd(gen));
+          M_ref = from_irrep_blocks_flat(blocks_rand, basis);
+        } else {
+          ++n_trivial;
+        }
+        for (auto [np_P, np_Q] : std::vector<std::pair<long, long>>{{2, 3}, {3, 2}, {4, 4}}) {
+          if (long(ps.block_start.size()) < std::max(np_P, np_Q)) continue;
+          ++n_tiled;
+          auto P_cuts = pivot_block_cuts(ps.block_start, Np, np_P), Q_cuts = pivot_block_cuts(ps.block_start, Np, np_Q);
+          auto sel = make_pair_orbit_selection(ps, P_cuts, Q_cuts);
+          auto chunk_of = [](std::vector<long> const& cuts, long p) { return long(std::upper_bound(cuts.begin(), cuts.end(), p) - cuts.begin()) - 1; };
+          auto tile_of = [&](long P, long Q) { return chunk_of(P_cuts, P) * np_Q + chunk_of(Q_cuts, Q); };
+          auto lists_all = irrep_tile_entry_lists(basis, np_P * np_Q, tile_of);
+          auto lists = irrep_tile_entry_lists(basis, np_P * np_Q, tile_of, [&](long P, long Q) { return sel(P, Q); });
+          // 1. the half lists are the entries of the selected block pairs; their transposes cover the rest
+          std::vector<int> in_half(n_entries, 0);
+          for (auto const& l : lists) for (int e : l) ++in_half[e];
+          long n_half = 0, n_all = 0;
+          for (auto const& l : lists_all) n_all += l.size();
+          for (long e = 0; e < n_entries; ++e) { REQUIRE(in_half[e] <= 1); n_half += in_half[e]; }
+          REQUIRE(n_half < n_all);
+          REQUIRE(n_half >= n_all / 2);
+          // 2. blocks from tiles with NaN in the unselected block pairs, filled
+          std::vector<ComplexType> store(n_entries, ComplexType(0.0));
+          std::vector<ComplexType> T;
+          nda::array<ComplexType, 2> out_all(Np, Np);
+          out_all = ComplexType(7.0, 7.0);
+          for (long iP = 0; iP < np_P; ++iP)
+            for (long iQ = 0; iQ < np_Q; ++iQ) {
+              long P0 = P_cuts[iP], NP = P_cuts[iP + 1] - P0, Q0 = Q_cuts[iQ], NQ = Q_cuts[iQ + 1] - Q0;
+              auto const& pos = lists[iP * np_Q + iQ];
+              nda::array<ComplexType, 2> tile = M(nda::range(P0, P0 + NP), nda::range(Q0, Q0 + NQ));
+              for (long a = 0; a < NP; ++a) for (long c = 0; c < NQ; ++c) if (not sel(P0 + a, Q0 + c)) tile(a, c) = ComplexType(std::nan(""), std::nan(""));
+              if (basis.trivial()) {
+                for (int e : pos) store[e] = tile((e / Np) - P0, (e % Np) - Q0);
+                continue;
+              }
+              std::vector<ComplexType> got(n_entries, ComplexType(0.0));
+              to_irrep_blocks_first_row_tile(tile.data(), NQ, P0, NP, Q0, NQ, basis, got.data(), T, &sel);
+              for (int e : pos) store[e] = got[e];
+              // 3. expansion from the half entries of the tile
+              std::vector<ComplexType> half(n_entries, ComplexType(0.0)), Rv;
+              for (int e : pos) half[e] = blocks_rand[e];
+              nda::array<ComplexType, 2> out(NP, NQ);
+              out = ComplexType(7.0, 7.0);   // overwritten
+              from_irrep_blocks_tile(half.data(), basis, out.data(), NQ, P0, NP, Q0, NQ, Rv, &sel);
+              for (long a = 0; a < NP; ++a)
+                for (long c = 0; c < NQ; ++c) {
+                  if (sel(P0 + a, Q0 + c)) REQUIRE(std::abs(out(a, c) - M_ref(P0 + a, Q0 + c)) <= 1e-13 * nda::frobenius_norm(M_ref));
+                  else REQUIRE(out(a, c) == ComplexType(0.0));
+                }
+            }
+          // 2. (cont.) the filled blocks equal the reference
+          fill_hermitian_irrep_blocks(basis, store.data(), sel);
+          if (basis.trivial()) {
+            for (long p = 0; p < Np; ++p) for (long q = 0; q < Np; ++q) REQUIRE(std::abs(store[p * Np + q] - M(p, q)) <= 1e-13 * nda::frobenius_norm(M));
+          } else {
+            double d = 0.0, nrm = 0.0;
+            for (long e = 0; e < n_entries; ++e) { d += std::norm(store[e] - blocks_ref[e]); nrm += std::norm(blocks_ref[e]); }
+            REQUIRE(std::sqrt(d) <= 1e-13 * std::sqrt(nrm));
+          }
+        }
+      }
+  REQUIRE(n_checked >= 20);
+  REQUIRE(n_tiled >= 40);
+  REQUIRE(n_trivial >= 1);
 }
 
 // Timing of the irrep transforms (scalar sparse loops vs the dense block passes) in units of one dense Dyson step

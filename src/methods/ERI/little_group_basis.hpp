@@ -967,9 +967,13 @@ inline auto* lg_row_ptr(nda::ArrayOfRank<2> auto& M, long p) { return &M(p, 0); 
  * F_{i,0,j'}(row_f) over the copies j' of the irrep of c in the columns of the tile. T is scratch of at least (max_first_row_cols + max_block)
  * NQ elements; M has row stride ld and is contiguous along its second index. Called by to_irrep_blocks_first_row and, per (t, q) tile of
  * W's tau layout, by scr_coulomb_t::dyson_W_tau_irreps.
+ * With a selection (unordered pair orbits: M is Hermitian and only its selected block pairs hold data) only the entries (i, j, j') of
+ * selected block pairs are written, from the columns of the tile in selected block pairs with the rows of the block (the other
+ * entries of `blocks` are left as they are).
  */
 inline void to_irrep_blocks_first_row_tile(ComplexType const* M, long ld, long P0, long NP, long Q0, long NQ, little_group_basis_t const& b,
-                                           ComplexType* blocks, std::vector<ComplexType>& T) {
+                                           ComplexType* blocks, std::vector<ComplexType>& T,
+                                           pair_orbit_selection_t const* selection = nullptr) {
   auto const& pl = b.plan;
   T.resize((pl.max_first_row_cols + pl.max_block) * NQ);
   std::vector<ComplexType> F0h(pl.max_first_row_cols * pl.max_block);
@@ -980,9 +984,13 @@ inline void to_irrep_blocks_first_row_tile(ComplexType const* M, long ld, long P
     long first = pl.rows[pl.rows_ptr[g]];
     if (first < P0 or first >= P0 + NP) continue;
     utils::check(pl.rows[pl.rows_ptr[g + 1] - 1] < P0 + NP, "to_irrep_blocks_first_row_tile: block {} is cut by the rows [{}, {}) of the tile", g, P0, P0 + NP);
+    // Columns of the tile that take part: all, or the runs in selected block pairs with the closed block of the rows
+    std::vector<std::array<long, 2>> runs = {{0, NQ}};
+    if (selection) runs = selection->selected_column_runs(first, Q0, NQ);
     // 1. Mg = rows R_g of M
     ComplexType* Mg = T.data() + pl.max_first_row_cols * NQ;
-    for (long a = 0; a < s; ++a) std::copy_n(M + (pl.rows[pl.rows_ptr[g] + a] - P0) * ld, NQ, Mg + a * NQ);
+    for (long a = 0; a < s; ++a)
+      for (auto [c0, c1] : runs) std::copy_n(M + (pl.rows[pl.rows_ptr[g] + a] - P0) * ld + c0, c1 - c0, Mg + a * NQ + c0);
     // 2. T = F_0^H Mg, F_0^H(k, a) = conj(F(a, t_k)) over the row-0 columns t_k of the block
     first_row_cols.clear();
     for (long t = 0; t < s; ++t) if (pl.col_row[pl.cols[pl.cols_ptr[g] + t]] == 0) first_row_cols.push_back(t);
@@ -992,7 +1000,8 @@ inline void to_irrep_blocks_first_row_tile(ComplexType const* M, long ld, long P
     for (long k = 0; k < n0; ++k)
       for (long a = 0; a < s; ++a) F0h[k * s + a] = std::conj(Fg[a * s + first_row_cols[k]]);
     view_t F0h_v({n0, s}, F0h.data()), Mg_v({s, NQ}, Mg), T_v({n0, NQ}, T.data());
-    nda::blas::gemm(ComplexType(1.0), F0h_v, Mg_v, ComplexType(0.0), T_v);
+    for (auto [c0, c1] : runs)
+      nda::blas::gemm(ComplexType(1.0), F0h_v, Mg_v(nda::range::all, nda::range(c0, c1)), ComplexType(0.0), T_v(nda::range::all, nda::range(c0, c1)));
     // 3. B_i(j(c), j') = sum_f T_c(row_f) val_f
     for (long k = 0; k < n0; ++k) {
       long c = pl.cols[pl.cols_ptr[g] + first_row_cols[k]];
@@ -1003,6 +1012,7 @@ inline void to_irrep_blocks_first_row_tile(ComplexType const* M, long ld, long P
         long cj = b.col0[i] + j;
         long r0 = b.row[b.col_ptr[cj]];
         if (r0 < Q0 or r0 >= Q0 + NQ) continue;
+        if (selection and not (*selection)(first, r0)) continue;   // an entry of an unselected block pair: the conjugate of its transpose
         ComplexType acc = 0.0;
         for (long f = b.col_ptr[cj]; f < b.col_ptr[cj + 1]; ++f) acc += Tc[b.row[f] - Q0] * b.val[f];
         Brow[j] = acc;
@@ -1032,9 +1042,12 @@ inline void to_irrep_blocks_first_row(nda::ArrayOfRank<2> auto const& M, little_
  * in the columns of the tile, row j of B_i F_{i,b}^H; 2. Mg = F_g Rv (one GEMM, s x s by s x NQ), Mg(p, :) = sum_c F_c(p) Rv_c; 3. the rows of Mg
  * are copied to the rows R_g of M. Rv is scratch of at least 2 max_block NQ elements; M has row stride ld and is contiguous along its second
  * index. Called by from_irrep_blocks and, per (t, q) tile of W's tau layout, by scr_coulomb_t::dyson_W_tau_irreps.
+ * With a selection (unordered pair orbits) only the entries of selected block pairs are read and only the selected block pairs of
+ * the tile are computed; the rest of the tile is set to zero.
  */
 inline void from_irrep_blocks_tile(ComplexType const* blocks, little_group_basis_t const& b, ComplexType* M, long ld, long P0, long NP,
-                                   long Q0, long NQ, std::vector<ComplexType>& Rv) {
+                                   long Q0, long NQ, std::vector<ComplexType>& Rv,
+                                   pair_orbit_selection_t const* selection = nullptr) {
   auto const& pl = b.plan;
   Rv.resize(2 * pl.max_block * NQ);
   using view_t = nda::array_view<ComplexType, 2>;
@@ -1044,21 +1057,27 @@ inline void from_irrep_blocks_tile(ComplexType const* blocks, little_group_basis
     if (first < P0 or first >= P0 + NP) continue;
     utils::check(pl.rows[pl.rows_ptr[g + 1] - 1] < P0 + NP, "from_irrep_blocks_tile: block {} is cut by the rows [{}, {}) of the tile", g, P0, P0 + NP);
     ComplexType* Mg = Rv.data() + s * NQ;
+    std::vector<std::array<long, 2>> runs = {{0, NQ}};   // columns of the tile that take part: all, or those in selected block pairs
+    if (selection) runs = selection->selected_column_runs(first, Q0, NQ);
     // 1. Rv_c for the columns of the block
     std::fill(Rv.begin(), Rv.begin() + s * NQ, ComplexType(0));
     for (long t = 0; t < s; ++t) {
       long c = pl.cols[t0 + t], i = pl.col_irrep[c], m = b.irrep_mult[i], cb = b.col0[i] + pl.col_row[c] * m;
       ComplexType const* Bj = blocks + b.z_block_offset[i] + pl.col_j[c] * m;
       ComplexType* Rvt = Rv.data() + t * NQ;
+      long Pc = b.row[b.col_ptr[b.col0[i] + pl.col_j[c]]];   // pivot of the column (i, 0, j) of the entry (i, j, k)
       for (long k = 0; k < m; ++k) {
         long r0 = b.row[b.col_ptr[cb + k]];
         if (r0 < Q0 or r0 >= Q0 + NQ) continue;
+        if (selection and not (*selection)(Pc, r0)) continue;   // an entry of an unselected block pair
         for (long e = b.col_ptr[cb + k]; e < b.col_ptr[cb + k + 1]; ++e) Rvt[b.row[e] - Q0] += Bj[k] * std::conj(b.val[e]);
       }
     }
     // 2. Mg = F_g Rv
     view_t Fg_v({s, s}, const_cast<ComplexType*>(pl.F.data()) + pl.F_offset[g]), Rv_v({s, NQ}, Rv.data()), Mg_v({s, NQ}, Mg);
-    nda::blas::gemm(ComplexType(1.0), Fg_v, Rv_v, ComplexType(0.0), Mg_v);
+    if (selection) std::fill(Mg, Mg + s * NQ, ComplexType(0));   // the columns outside the runs stay zero
+    for (auto [c0, c1] : runs)
+      nda::blas::gemm(ComplexType(1.0), Fg_v, Rv_v(nda::range::all, nda::range(c0, c1)), ComplexType(0.0), Mg_v(nda::range::all, nda::range(c0, c1)));
     // 3. rows of M
     for (long a = 0; a < s; ++a) std::copy_n(Mg + a * NQ, NQ, M + (pl.rows[pl.rows_ptr[g] + a] - P0) * ld);
   }
@@ -1085,23 +1104,63 @@ inline void from_irrep_blocks(ComplexType const* blocks, little_group_basis_t co
  * columns (i, 0, j) and (i, 0, j'). tile_of(P, Q) is the index of the tile that holds the pivots (P, Q); the lists are in increasing position
  * within a tile. Called by scr_coulomb_t::dyson_W_tau_irreps once per q.
  */
-inline std::vector<std::vector<int>> irrep_tile_entry_lists(little_group_basis_t const& b, long n_tiles, auto&& tile_of) {
+inline std::vector<std::vector<int>> irrep_tile_entry_lists(little_group_basis_t const& b, long n_tiles, auto&& tile_of, auto&& entry_selected) {
   std::vector<std::vector<int>> lists(n_tiles);
   long Np = b.Np;
   utils::check(Np * Np < long(std::numeric_limits<int>::max()), "irrep_tile_entry_lists: Np = {} exceeds the int positions", Np);
   if (b.trivial()) {
     for (long p = 0; p < Np; ++p)
-      for (long q = 0; q < Np; ++q) lists[tile_of(p, q)].push_back(int(p * Np + q));
+      for (long q = 0; q < Np; ++q)
+        if (entry_selected(p, q)) lists[tile_of(p, q)].push_back(int(p * Np + q));
     return lists;
   }
   for (long i = 0; i < b.n_irrep(); ++i) {
     long m = b.irrep_mult[i];
     for (long j = 0; j < m; ++j) {
       long P = b.row[b.col_ptr[b.col0[i] + j]];
-      for (long k = 0; k < m; ++k) lists[tile_of(P, b.row[b.col_ptr[b.col0[i] + k]])].push_back(int(b.z_block_offset[i] + j * m + k));
+      for (long k = 0; k < m; ++k) {
+        long Q = b.row[b.col_ptr[b.col0[i] + k]];
+        if (entry_selected(P, Q)) lists[tile_of(P, Q)].push_back(int(b.z_block_offset[i] + j * m + k));
+      }
     }
   }
   return lists;
+}
+
+/// irrep_tile_entry_lists with every entry
+inline std::vector<std::vector<int>> irrep_tile_entry_lists(little_group_basis_t const& b, long n_tiles, auto&& tile_of) {
+  return irrep_tile_entry_lists(b, n_tiles, tile_of, [](long, long) { return true; });
+}
+
+/**
+ * The entries of the blocks of a Hermitian matrix that irrep_tile_entry_lists leaves out with the selection of the unordered pair
+ * orbits, from their transposes: blocks(i, j, k) = conj(blocks(i, k, j)) for the entries whose pivots (of the columns (i, 0, j) and
+ * (i, 0, k)) lie in an unselected block pair (B_i = F_{i,0}^H M F_{i,0} is Hermitian if M is). The unselected entries of the
+ * transposed pair are selected, so the entries read are never written. For a trivial basis `blocks` is the dense Np x Np matrix
+ * (row major) and the pairs (p, q) of the unselected block pairs are filled. The missing entries follow the checkerboard of the
+ * selection (by closed block of the pivots), not a triangle. Called before the block solve of every matrix by
+ * scr_coulomb_t::dyson_W_tau_irreps.
+ */
+inline void fill_hermitian_irrep_blocks(little_group_basis_t const& b, ComplexType* blocks, pair_orbit_selection_t const& selection) {
+  long Np = b.Np;
+  if (b.trivial()) {
+    for (long o = 0; o < selection.n_blocks(); ++o)
+      for (long o2 = 0; o2 < selection.n_blocks(); ++o2) {
+        if (selection.selected(o, o2)) continue;
+        for (long p = selection.block_start[o]; p < selection.block_start[o + 1]; ++p)
+          for (long q = selection.block_start[o2]; q < selection.block_start[o2 + 1]; ++q) blocks[p * Np + q] = std::conj(blocks[q * Np + p]);
+      }
+    return;
+  }
+  for (long i = 0; i < b.n_irrep(); ++i) {
+    long m = b.irrep_mult[i];
+    ComplexType* B = blocks + b.z_block_offset[i];
+    for (long j = 0; j < m; ++j) {
+      long P = b.row[b.col_ptr[b.col0[i] + j]];
+      for (long k = 0; k < m; ++k)
+        if (not selection(P, b.row[b.col_ptr[b.col0[i] + k]])) B[j * m + k] = std::conj(B[k * m + j]);
+    }
+  }
 }
 
 /**

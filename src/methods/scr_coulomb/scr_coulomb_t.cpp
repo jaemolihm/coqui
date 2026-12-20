@@ -53,10 +53,10 @@ namespace solvers {
                                std::string screen_type,
                                std::string div,
                                bool pivot_permutation, bool cache_G_R_reps, long W_ranks_per_matrix,
-                               bool w_irrep_blocks):
+                               bool w_irrep_blocks, bool unordered_pair_orbits):
     _ft(ft), _screen_type(screen_type),
     _div_treatment(div), _pivot_permutation(pivot_permutation), _cache_G_R_reps(cache_G_R_reps), _W_ranks_per_matrix(W_ranks_per_matrix),
-    _w_irrep_blocks(w_irrep_blocks),
+    _w_irrep_blocks(w_irrep_blocks), _unordered_pair_orbits(unordered_pair_orbits),
     _Timer(), _scr_fourier(ft) {
 
     const std::unordered_set<std::string> valid_pi_scheme = {
@@ -75,6 +75,8 @@ namespace solvers {
                  "scr_coulomb_t: cache_G_R_reps requires pivot_permutation.");
     utils::check(not _w_irrep_blocks or _pivot_permutation,
                  "scr_coulomb_t: w_irrep_blocks requires pivot_permutation.");
+    utils::check(not _unordered_pair_orbits or _w_irrep_blocks,
+                 "scr_coulomb_t: unordered_pair_orbits requires w_irrep_blocks.");
     utils::check(not _w_irrep_blocks or _W_ranks_per_matrix <= 1,
                  "scr_coulomb_t: w_irrep_blocks solves one matrix per rank; W_ranks_per_matrix = {} must be 0 or 1.",
                  _W_ranks_per_matrix);
@@ -130,8 +132,11 @@ namespace solvers {
     // a) dPi_tqPQ is reset during dyson_W_from_Pi_tau()
     // b) pgrid and bsize of dW_tqPQ are forced to be the same as in dPi_tqPQ
     auto dW_tqPQ = dyson_W_from_Pi_tau<false>(dPi_tqPQ, thc, true);
+    // W(tau) of the unordered pair orbits holds the selected block pairs only: the head takes their weights
+    pair_orbit_selection_t const* sel = (_unordered_pair_orbits and _w_tile_cache and _w_tile_cache->selection)
+                                          ? std::addressof(*_w_tile_cache->selection) : nullptr;
     auto [eps_inv_head_q, eps_inv_head] =
-        div_utils::eps_inv_head_t(dW_tqPQ, thc, *thc.MF(), _ft, _div_treatment);
+        div_utils::eps_inv_head_t(dW_tqPQ, thc, *thc.MF(), _ft, _div_treatment, false, sel);
     mb_state.eps_inv_head = eps_inv_head;
 
     mb_state.dW_tqPQ.emplace(std::move(dW_tqPQ));
@@ -204,6 +209,9 @@ namespace solvers {
     bool w_blocks_on_tau_side = _w_irrep_blocks and not w_out and dPi_tqPQ_pos.grid()[0] == 1 and   // true if the tau <-> omega transforms act on the irrep blocks
         w_pgrid[0]*w_pgrid[1]*w_pgrid[2]*w_pgrid[3] <= 0 and
         dPi_tqPQ_pos.grid()[2] * dPi_tqPQ_pos.grid()[3] == thc.mpi()->comm.size();
+    utils::check(not _unordered_pair_orbits or w_blocks_on_tau_side,
+                 "scr_coulomb_t: unordered_pair_orbits needs the tau-side irrep-block W Dyson step (W(tau) returned on the default layout, "
+                 "the tau axis whole on every rank); the dense W tile of the other paths is not folded.");
     if (w_blocks_on_tau_side) {
       // W of the irrep blocks of the little group of q, solved after the tau-side transforms
       if constexpr (not w_out) return dyson_W_tau_irreps(dPi_tqPQ_pos, thc, reset_input);
@@ -578,6 +586,12 @@ namespace solvers {
       for (long p = 0; p < Np; ++p) utils::check(row_chunk[p] >= 0 and col_chunk[p] >= 0, "dyson_W_tau_irreps: pivot {} is in no tile", p);
       for (long id : tile_id) utils::check(id >= 0, "dyson_W_tau_irreps: the (P, Q) tiles are not a grid of chunks");
       auto tile_of = [&](long P, long Q) { return tile_id[row_chunk[P] * col_start.size() + col_chunk[Q]]; };
+      if (_unordered_pair_orbits) {
+        // Orientation of the unordered pair orbits on the tile layout (the same on every rank)
+        auto with_end = [&](std::vector<long> v) { v.push_back(Np); return v; };
+        tc->selection = make_pair_orbit_selection(thc.pivot_symmetry(), with_end(row_start), with_end(col_start));
+      }
+      pair_orbit_selection_t const* sel = tc->selection ? std::addressof(*tc->selection) : nullptr;   // null: every entry of the tile
       tc->balance = std::make_shared<wq_weighted_balance_t>(comm, nw, nq, Np, Np, cache.cost);
       tc->solved = tc->balance->solved();
       std::set<long> solved_q;
@@ -586,7 +600,7 @@ namespace solvers {
       tc->own_pos.resize(nq);
       tc->q_off.assign(nq + 1, 0);
       for (long q = 0; q < nq; ++q) {
-        auto lists = irrep_tile_entry_lists(cache.basis[q], nranks, tile_of);
+        auto lists = irrep_tile_entry_lists(cache.basis[q], nranks, tile_of, [&](long P, long Q) { return sel == nullptr or (*sel)(P, Q); });
         tc->len[q].resize(nranks);
         for (long r = 0; r < nranks; ++r) tc->len[q][r] = lists[r].size();
         tc->q_off[q + 1] = tc->q_off[q] + tc->len[q][rank];
@@ -603,6 +617,7 @@ namespace solvers {
               MPI_Wtime() - t0, tc->q_off[nq], double(tc->q_off[nq]) / (double(nq) * double(NP) * double(NQ)), nq * NP * NQ);
     }
     auto& tc = *_w_tile_cache;
+    pair_orbit_selection_t const* sel = tc.selection ? std::addressof(*tc.selection) : nullptr;   // unordered pair orbits: the selected block pairs only
     long L_tot = tc.q_off[nq];
     auto const& items = tc.balance->items();
     // matrices (ids q nw + w) solved by every rank
@@ -623,12 +638,15 @@ namespace solvers {
           auto const& b = cache.basis[q];
           auto const& pos = tc.own_pos[q];
           ComplexType* out = &X_tE(t, tc.q_off[q]);
-          if (b.trivial()) {
+          if (b.trivial() and sel) {
+            // Dense matrix, selected block pairs: the entries are the selected pairs (P, Q) of the tile
+            for (size_t k = 0; k < pos.size(); ++k) out[k] = tile[(pos[k] / Np - P0) * NQ + (pos[k] % Np - Q0)];
+          } else if (b.trivial()) {
             // Dense matrix: the entries of the tile are the tile, row-major
             std::copy_n(tile, pos.size(), out);
           } else {
             // Blocks of the tile
-            to_irrep_blocks_first_row_tile(tile, NQ, P0, NP, Q0, NQ, b, store.data(), T);
+            to_irrep_blocks_first_row_tile(tile, NQ, P0, NP, Q0, NQ, b, store.data(), T, sel);
             for (size_t k = 0; k < pos.size(); ++k) out[k] = store[pos[k]];
           }
         }
@@ -700,6 +718,8 @@ namespace solvers {
     w_irrep_workspace_t ws;
     for (size_t k = 0; k < tc.solved.size(); ++k) {
       long q = tc.solved[k] / nw;
+      // Entries of the unselected block pairs: conjugate of the transposed (selected) entries
+      if (sel) fill_hermitian_irrep_blocks(cache.basis[q], slots.data() + tc.slot_off[k], *sel);
       long info = solve_W_irrep_store(cache.basis[q], Z_blocks + cache.z_offset[q], slots.data() + tc.slot_off[k], ws);
       utils::check(info == 0, "dyson_W_tau_irreps: LU info {} at q {}.", info, q);
     }
@@ -753,13 +773,18 @@ namespace solvers {
           auto const& b = cache.basis[q];
           auto const& pos = tc.own_pos[q];
           ComplexType const* in = &X_tE(t, tc.q_off[q]);
-          if (b.trivial()) {
+          if (b.trivial() and sel) {
+            // Dense matrix, selected block pairs: the selected pairs of the tile, the rest zero
+            std::fill_n(tile, NP * NQ, ComplexType(0));
+            for (size_t k = 0; k < pos.size(); ++k) tile[(pos[k] / Np - P0) * NQ + (pos[k] % Np - Q0)] = in[k];
+          } else if (b.trivial()) {
             // Dense matrix: the entries of the tile are the tile, row-major
             std::copy_n(in, pos.size(), tile);
           } else {
-            // Tile of sum_{i,b} F_{i,b} W_i F_{i,b}^H
+            // Tile of sum_{i,b} F_{i,b} W_i F_{i,b}^H (selected block pairs: the entries not in the list are zero)
+            if (sel) std::fill_n(store.data(), b.block_elements(), ComplexType(0));
             for (size_t k = 0; k < pos.size(); ++k) store[pos[k]] = in[k];
-            from_irrep_blocks_tile(store.data(), b, tile, NQ, P0, NP, Q0, NQ, Rv);
+            from_irrep_blocks_tile(store.data(), b, tile, NQ, P0, NP, Q0, NQ, Rv, sel);
           }
         }
     }

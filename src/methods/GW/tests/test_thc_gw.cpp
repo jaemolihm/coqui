@@ -29,6 +29,7 @@
 
 #include "utilities/test_common.hpp"
 #include "methods/tests/test_common.hpp"
+#include "methods/tests/closed_pivots.hpp"
 #include "utilities/mpi_context.h"
 #include "mean_field/default_MF.hpp"
 
@@ -191,6 +192,78 @@ namespace bdft_tests {
       solve_thc_gw(mf, 1.2, true);
     }
 
+  }
+
+  // gw_t / scr_coulomb_t(unordered_pair_orbits) vs the same solvers without it (both pivot_permutation, w_irrep_blocks and
+  // cache_G_R_reps), one scGW iteration from G0 on LiH 2x2x2 with symmetry and the 79 closed pivots of
+  // thc_hf_pivot_permutation_qe (4 closed blocks): the self-energy Sigma, the Fock matrix F, the density matrix Dm, the energies and the
+  // head of the inverse dielectric function. The flag computes one of the blocks (o, o') and (o', o) of Pi, W and Sigma_aux and
+  // takes the other as the conjugate transpose, so the results differ by the anti-Hermitian parts of Pi, W and Sigma_aux
+  // (round-off of the THC fit and the block solve): the difference must be nonzero (the new path is taken; Catch cannot read the
+  // log of the pair-orbit counts) and below the tolerance, set from the value measured here (in the REQUIRE). Relative L2 differences
+  // ||X_on - X_off|| / ||X_off||. The k and q points of this MF are all time-reversal even, so the trev rows of the maps are not
+  // tested (the GaP gate covers them). The comparison is skipped when the rank grid has more (P, Q) chunks than closed blocks (np >= 32),
+  // or when the tau axis of Pi is split over ranks (np >= 2 on this system: the flag needs the tau-side W Dyson step and aborts otherwise),
+  // so it runs on one rank, one tile (the load-balanced orientation over several tiles is tested by pair_orbits_unordered and the GaP gate).
+  TEST_CASE("thc_gw_unordered_pair_orbits_qe", "[methods][thc][gw][qe][pivot_permutation]") {
+    auto& mpi = utils::make_unit_test_mpi_context();
+    auto mf = std::make_shared<mf::MF>(mf::default_MF(mpi, "qe_lih222_sym"));
+    std::string pivot_file = "pivots_closed_gw_lih222.h5", pivot_seed = "pivots_seed_gw_lih222.h5";
+    auto cleanup = [&]() {
+      mpi->comm.barrier();
+      if (mpi->comm.root()) { remove(pivot_file.c_str()); remove(pivot_seed.c_str()); remove("coqui_uo_off.mbpt.h5"); remove("coqui_uo_on.mbpt.h5"); }
+      mpi->comm.barrier();
+    };
+    write_closed_pivots(mpi, mf, 8, pivot_file, pivot_seed);
+    auto pt_thc = methods::make_thc_reader_ptree(0, "", "incore", "", "bdft", 1e-3, 0.4*mf->ecutrho());
+    pt_thc.put("pivot_file", pivot_file);
+    thc_reader_t thc(mf, pt_thc);
+    imag_axes_ft::IAFT ft(1000, 1.2, imag_axes_ft::ir_basis, "high");
+    long nt_half = (ft.nt_f() % 2 == 0) ? ft.nt_f() / 2 : ft.nt_f() / 2 + 1;
+    auto [t_pgrid, t_bsize] = solvers::scr_coulomb_t::Pi_tau_proc_grid(mpi->comm.size(), nt_half, mf->nqpts_ibz(), mf->nspin(), mf->nkpts());
+    long nblocks = thc.pivot_symmetry().block_start.size();
+    if (t_pgrid[0] != 1 or nblocks < std::max(t_pgrid[2], t_pgrid[3])) {
+      app_log(2, "thc_gw_unordered_pair_orbits_qe skipped: {} closed blocks, grid (t, q, P, Q) = ({}, {}, {}, {})", nblocks,
+              t_pgrid[0], t_pgrid[1], t_pgrid[2], t_pgrid[3]);
+      cleanup();
+      return;
+    }
+
+    struct result_t { nda::array<ComplexType, 5> Sigma; nda::array<ComplexType, 4> F, Dm; nda::array<ComplexType, 1> head; double e_hf, e_corr; };
+    auto run = [&](bool unordered, std::string const& prefix) {
+      solvers::hf_t hf("ignore_g0", true);
+      solvers::gw_t gw(&ft, "ignore_g0", prefix, true, true, unordered);
+      solvers::scr_coulomb_t scr_eri(&ft, "rpa", "ignore_g0", true, true, 0, true, unordered);
+      simple_dyson dyson(mf.get(), &ft);
+      MBState mb_state(mpi, ft, prefix);
+      auto eri = mb_eri_t(thc, thc);
+      iter_scf::iter_scf_t iter_sol("damping");
+      auto [e_hf, e_corr] = scf_loop(mb_state, dyson, eri, ft, solvers::mb_solver_t(&hf, &gw, &scr_eri), &iter_sol,
+                                     1, false, 1e-9, true);
+      result_t r{nda::array<ComplexType, 5>(mb_state.sSigma_tskij->local()), nda::array<ComplexType, 4>(mb_state.sF_skij->local()),
+                 nda::array<ComplexType, 4>(mb_state.sDm_skij->local()), nda::array<ComplexType, 1>(*mb_state.eps_inv_head), e_hf, e_corr};
+      mpi->comm.barrier();
+      return r;
+    };
+    auto rel = [](auto const& A, auto const& B) {
+      double d = 0.0, n = 0.0;
+      for (long i = 0; i < A.size(); ++i) { d += std::norm(A.data()[i] - B.data()[i]); n += std::norm(B.data()[i]); }
+      return std::sqrt(d / n);
+    };
+    auto off = run(false, "coqui_uo_off");
+    auto on = run(true, "coqui_uo_on");
+    double d_sigma = rel(on.Sigma, off.Sigma), d_F = rel(on.F, off.F), d_Dm = rel(on.Dm, off.Dm), d_head = rel(on.head, off.head);
+    double d_e = std::max(std::abs(on.e_hf - off.e_hf), std::abs(on.e_corr - off.e_corr));
+    app_log(2, "unordered pair orbits vs default: Sigma {:.3e}, F {:.3e}, Dm {:.3e}, eps_inv_head {:.3e}, |dE| {:.3e}", d_sigma, d_F, d_Dm, d_head, d_e);
+    // measured (np = 1): Sigma 2.3e-7, F 0 (the exchange of the first iteration does not depend on W), Dm 6.9e-10, head 4.7e-9, |dE| 5.5e-9;
+    // the 79-pivot LiH THC amplifies round-off of the block solve by ~1e8 (GaP and diamond gate at 1e-10 to 1e-11, the production gate is 5e-8)
+    REQUIRE(d_sigma > 1e-16);            // the new path is taken
+    REQUIRE(d_sigma < 1e-6);
+    REQUIRE(d_F < 1e-9);
+    REQUIRE(d_Dm < 1e-8);
+    REQUIRE(d_head < 1e-7);
+    REQUIRE(d_e < 1e-7);
+    cleanup();
   }
 
   TEST_CASE("thc_rpa_qe", "[methods][thc][rpa][qe]") {

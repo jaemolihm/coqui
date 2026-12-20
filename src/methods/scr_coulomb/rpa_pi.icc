@@ -239,6 +239,8 @@ namespace solvers {
    *   3. Pi(q)_c = sum_R e^{iqR} Pi_R at every q (in-place FFT), Pi(q_ibz)_{PQ} for every pair by unpack_pair_orbits
    * If G_R_reps is not null, the G_R of step 2 of every local tau (before the Hadamard product) is copied into it, for
    * the self-energy of the same G (gw_t::eval_Sigma_all_perm; MBState::G_R_reps).
+   * With _unordered_pair_orbits only the orbits in the selected block pairs of pair_orbit_selection_t are computed, and Pi is
+   * unpacked in those block pairs only (the unselected block pairs of the tile are not written).
    * Called by scr_coulomb_t::eval_Pi_qdep / eval_Pi (screen_type "rpa") instead of eval_Pi_rpa_Rspace when
    * _pivot_permutation. It needs THC pivots closed under the space group, the full Gamma-centered k mesh (FFT) and
    * more than one k-point. P and Q are cut at closed pivot blocks (orbit-aligned layout, Pi_tau_orbit_block), which
@@ -331,7 +333,11 @@ namespace solvers {
     // 3. pair orbits of the local block (Pi at the IBZ q), and the maps of G at the IBZ k to every k
     auto symm_list = MF->symm_list();
     nda::array<double, 2> q_ibz_crys = qpts_to_crystal(*MF, MF->Qpts_ibz());
-    auto orbits = make_pair_orbit_maps(ps, symm_list, q_ibz_crys, MF->kp_grid(), P_origin, NP_loc, Q_origin, NQ_loc);
+    // Unordered pair orbits: Pi(q, tau) is Hermitian in (P, Q), so only one of the block pairs (o, o') and (o', o) is computed
+    std::optional<pair_orbit_selection_t> selection;
+    if (_unordered_pair_orbits) selection = make_pair_orbit_selection(ps, P_cuts, Q_cuts);
+    auto const* sel = selection ? std::addressof(*selection) : nullptr;   // null: every block pair (default path)
+    auto orbits = make_pair_orbit_maps(ps, symm_list, q_ibz_crys, MF->kp_grid(), P_origin, NP_loc, Q_origin, NQ_loc, sel);
     long nrep = orbits.reps.size();
     _Timer.start("PI_PROJECT_SETUP");
     auto projector_k = make_little_group_projector(ps, symm_list, nda::array<double, 2>(MF->kpts_crystal_ibz()), P_origin, NP_loc, Q_origin, NQ_loc,
@@ -371,7 +377,7 @@ namespace solvers {
       _Timer.start("PI_PROJECT");
       auto buf_loc = dbuf_skPQ.local();
       for (size_t is = 0; is < ns; ++is)
-        project_little_group(buf_loc(is, nda::ellipsis{}), projector_k);
+        project_little_group(buf_loc(is, nda::ellipsis{}), projector_k, sel ? std::addressof(orbits.selected) : nullptr);
       _Timer.stop("PI_PROJECT");
       _Timer.start("PI_UNPACK");
       for (size_t is = 0; is < ns; ++is)
