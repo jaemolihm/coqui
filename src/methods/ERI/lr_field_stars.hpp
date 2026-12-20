@@ -285,42 +285,6 @@ struct lr_field_stars {
     utils::check(err < 1e-8, "field_ibz: {} violates {} (relative L2 {:.3e})", label,
                  time_reversal ? "spatial or time-reversal symmetry" : "spatial symmetry", err);
   }
-
-  /// Relative L2 error ‖g·A − A‖/‖A‖ of the field `a` under each operation g of this star set, as a non-aborting
-  /// diagnostic (check() aborts above 1e-8 and sums over all operations). `a` is (ns, nslot, nb, nb) or
-  /// (nw, ns, nslot, nb, nb) with the spin-0 block used; `stored(i)` is the slot of mesh point i in `a` or -1 if the
-  /// point is not stored (a compact array holds only the representatives of another star set). For every member i
-  /// of a star of this set whose representative and itself are both stored, A(i) is compared with the rotation of
-  /// A(rep(i)) by the operation of i. Returns {err2[g]} followed by {norm2[g]}, g over `operations`, reduced over
-  /// `comm`. Called by lr_efield with a T_d star set on the sources S and 2 B G B and on B(iw)
-  /// (field_symmetry_diagnostics) to test whether the A1 and Σ'' solves are T_d invariant.
-  std::vector<double> operation_invariance(auto& comm, auto const& a, bool vector, auto const& stored,
-                                           bool tr_odd = false) const {
-    const long nb = sewing.shape()[1], nop = operations.size();
-    constexpr long rk = nda::get_rank<std::decay_t<decltype(a)>>;
-    static_assert(rk == 4 || rk == 5);
-    const long nlead = (rk == 5) ? a.extent(0) : 1;
-    nda::array<ComplexType, 2> tmp(nb, nb), rot(nb, nb);
-    std::vector<double> out(2 * nop, 0.0);
-    const long ncheck = k.target.size();
-    for (long j = comm.rank(); j < nlead * ncheck; j += comm.size()) {
-      auto block = [&](long slot) {
-        if constexpr (rk == 4) return a(0, slot, nda::ellipsis{});
-        else return a(j / ncheck, 0, slot, nda::ellipsis{});
-      };
-      long idx = j % ncheck, i = k.target[idx];
-      if (k.operation[idx] == 0 && !k.anti[idx]) continue;
-      long s_i = stored(i), s_rep = stored(k.rep(i));
-      if (s_i < 0 || s_rep < 0) continue;
-      auto rhs = block(s_i);
-      rotate(idx, vector, tr_odd, block(s_rep), rot, tmp);
-      out[nop + k.operation[idx]] += std::pow(nda::frobenius_norm(rhs), 2);
-      rot -= rhs;
-      out[k.operation[idx]] += std::pow(nda::frobenius_norm(rot), 2);
-    }
-    comm.all_reduce_in_place_n(out.data(), long(out.size()), std::plus<>{});
-    return out;
-  }
 };
 
 /// S3 pivot orbits restricted to a rank's tile. A split orbit has one

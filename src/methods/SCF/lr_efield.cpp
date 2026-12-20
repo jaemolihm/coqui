@@ -770,9 +770,6 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   utils::check(!forward_gib || (field_tr && method == "GW"), "forward ΔG caching requires GW and field_time_reversal");
   utils::check(!field_tr || field_ibz, "field_time_reversal requires field_ibz");
   utils::check(!field_ibz || field_from_z, "field_ibz requires field_from_z");
-  utils::check(orig_mf->nkpts_ibz() == orig_mf->nkpts() || field_tr,
-               "run_lr_efield_calc: the symmetry-reduced parent path solves A1 and Σ'' on the stars of the parent group "
-               "and time reversal; it requires field_time_reversal.");
   const bool with_extra = extra.has_value();  // true only if called by run_phonon_calc (efield = True)
   utils::check(tol >= 0.0, "run_lr_efield_calc: tol must be >= 0, got {}.", tol);
   utils::check(max_iter >= 1, "run_lr_efield_calc: max_iter must be >= 1, got {}.", max_iter);
@@ -943,25 +940,6 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
       stars->check(mpi->comm, sG_wskij.local(), false, "G(iw)");
     }
   }
-  // Stars of the whole parent group (T_d for GaP) and time reversal, seeded with the parent IBZ k and q, for the A1 and
-  // Σ'' solves: their sources S, B(iω) and 2 B G B are invariant under the parent group, and on the unfold-free view the
-  // kernel is covariant under it (X, Z, G and W at every k/q are images of IBZ data). The v_z and A2 solves stay on the
-  // stars of the z-subgroup, since v and V^E are z-vectors. Parent-unfold path only.
-  std::optional<lr_field_stars> scalar_stars;
-  if (parent_unfold) {
-    auto parent_ops = mf::parent_symmetry_ops(parent_group, *mf);
-    std::vector<long> seed_k(orig_mf->nkpts_ibz()), seed_q(orig_mf->nqpts_ibz());
-    std::iota(seed_k.begin(), seed_k.end(), 0L);
-    std::iota(seed_q.begin(), seed_q.end(), 0L);
-    scalar_stars.emplace(mpi->comm, thc, parent_ops, std::vector<double>(parent_ops.size(), 1.0),
-                         /*time_reversal=*/true, seed_k, seed_q);
-    scalar_stars->forward_cache_gib = forward_gib;
-    scalar_stars->shared_w = shared_w;
-    scalar_stars->diag = stars->diag;  // the field diagnostics do not depend on the star set
-    scalar_stars->check(mpi->comm, sS_skij.local(), false, "S (parent stars)");
-    app_log(2, "field_ibz: A1 and Σ'' solves on the parent-group stars ({} / {} k representatives, {} for the z-subgroup)",
-            scalar_stars->k.representatives.size(), nk, stars->k.representatives.size());
-  }
   { auto released = std::move(state.sF_skij); }  // free F of the ground state: dead after stars->check
   // IBZ compaction of equilibrium sG_wskij (rotated orbital gauge: G(k) = G(k_ibz) or G(k_ibz)^T).
   // On parent_unfold, sG_wskij is already IBZ-sized and ibz_G_map comes directly from orig_mf.
@@ -1072,11 +1050,32 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
       && mf->nkpts()>1
       && (parent_unfold || parent_thc != nullptr || 4*mpi->comm.size() > 5*long(stars->q.representatives.size()))
       && (ft.nt_b()+1)/2 == (ft.nw_b()+1)/2 && (ft.nt_f()+1)/2 == (ft.nt_b()+1)/2;
-  utils::check(!parent_unfold || stream,
-               "run_lr_efield_calc: the symmetry-reduced parent path solves A1 and Σ'' on the parent-group stars and needs "
-               "the streamed field W (a GW kernel with the HSEX preconditioner, GCR, nkpts > 1, matching IAFT grids).");
+  // The A1 and Σ'' solves run on the stars of the whole parent group (T_d for GaP) and time reversal if the unfold-free
+  // parent path streams the field W and field_time_reversal is true; otherwise on the stars of the z-subgroup
+  const bool td_solves = parent_unfold && stream && field_tr;
+  // Stars of the parent group and time reversal, seeded with the parent IBZ k and q: the parent stars of the B3 assembly
+  // of the streamed field W and, if td_solves, the stars of the A1 and Σ'' solves. Their sources S, B(iω) and 2 B G B are
+  // invariant under the parent group, and on the unfold-free view the kernel is covariant under it (X, Z, G and W at
+  // every k/q are images of IBZ data). The v_z and A2 solves stay on the stars of the z-subgroup, since v and V^E are z-vectors.
+  std::optional<lr_field_stars> scalar_stars;
+  if (parent_unfold && stream) {
+    auto parent_ops = mf::parent_symmetry_ops(parent_group, *mf);
+    std::vector<long> seed_k(orig_mf->nkpts_ibz()), seed_q(orig_mf->nqpts_ibz());
+    std::iota(seed_k.begin(), seed_k.end(), 0L);
+    std::iota(seed_q.begin(), seed_q.end(), 0L);
+    scalar_stars.emplace(mpi->comm, thc, parent_ops, std::vector<double>(parent_ops.size(), 1.0),
+                         /*time_reversal=*/true, seed_k, seed_q);
+    if (td_solves) {
+      scalar_stars->forward_cache_gib = forward_gib;
+      scalar_stars->shared_w = shared_w;
+      scalar_stars->diag = stars->diag;  // the field diagnostics do not depend on the star set
+      scalar_stars->check(mpi->comm, sS_skij.local(), false, "S (parent stars)");
+      app_log(2, "field_ibz: A1 and Σ'' solves on the parent-group stars ({} / {} k representatives, {} for the z-subgroup)",
+              scalar_stars->k.representatives.size(), nk, stars->k.representatives.size());
+    }
+  }
   lr_W_inputs W;
-  lr_W_operands W_scalar_ops;  // W operands of the parent-group stars of the A1 and Σ'' solves (parent path only)
+  lr_W_operands W_scalar_ops;  // W operands of the parent-group stars of the A1 and Σ'' solves (td_solves only)
   if (stream) {
     utils::check(!io::check_child_exists(pt,"div_treatment"),"field W must use checkpoint div_treatment");
     W.ops = std::make_shared<lr_W_operands>();
@@ -1132,7 +1131,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
               *mpi, orig_thc, ft, state.opt_sG_tskij->local(), *scalar_stars, *stars, *mf, thc, W,
               [&](long q_full) { return chi(q_full, nda::range::all); },
               [&](long q_full) { return thc.Z(q_full); },
-              compare, &W_scalar_ops);
+              compare, td_solves ? &W_scalar_ops : nullptr);
         });
       } else if (parent_thc) {
         check_aux("Wc(iw)", [&](auto compare) {
@@ -1145,6 +1144,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
         });
       }
       state.opt_sG_tskij.reset();
+      if (!td_solves) scalar_stars.reset();  // the parent stars served the B3 assembly only
       init_timer.stop("LR_INIT_LOAD_W");
     } else if (W_needs.W_full)
       check_aux("W(iw)", [&](auto compare) {
@@ -1170,9 +1170,9 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   mpi->comm.barrier();
 
   // Arrays of the phases. The 5D response arrays are compacted to the representatives of the star set of the phase: the
-  // A1 and Σ'' solves run on the stars sc_stars (the parent-group stars on the parent path, else the stars), the v_z and
+  // A1 and Σ'' solves run on the stars sc_stars (the parent-group stars if td_solves, else the stars of the z-subgroup), the v_z and
   // A2 solves on the stars of the z-subgroup. The 4D arrays stay full nk.
-  lr_field_stars* sc_stars = parent_unfold ? &*scalar_stars : stars ? &*stars : nullptr;
+  lr_field_stars* sc_stars = td_solves ? &*scalar_stars : stars ? &*stars : nullptr;
   const long nk_sc = sc_stars ? long(sc_stars->k.representatives.size()) : nk;
   auto make_5D = [&](long n_w, long n_k) { return math::shm::make_shared_array<Array_view_5D_t>(*mpi, {n_w, ns, n_k, nb, nb}); };
   auto sDeltaDm_skij = math::shm::make_shared_array<Array_view_4D_t>(*mpi, {ns, nk, nb, nb});
@@ -1187,7 +1187,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   // stay valid while p is used.
   // W.ops must outlive the lr_driver that p is given to.
   // exclude_hartree_head stays false: at Q = 0 the THC Coulomb has no G = 0 term, so V is already V̄ (lr_hf::build_Uq_PQ).
-  // A1 and A2 evaluate ΔW; Σ'' and v_z do not. On the parent path A1 and A2 each build their W frequency cache (block cache) from
+  // A1 and A2 evaluate ΔW; Σ'' and v_z do not. If td_solves, A1 and A2 each build their W frequency cache (block cache) from
   // the W operands of their star set (W_scalar_ops and blocks_sc for A1); otherwise A2 reuses A1's.
   lr_field_G_pair field_G;
   solvers::lr_hf_U_cache hf_U_cache;
@@ -1197,8 +1197,8 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     blocks = std::make_shared<solvers::lr_w_irrep_cache>();
   }
   std::shared_ptr<solvers::lr_w_irrep_cache> blocks_sc = blocks;
-  if (parent_unfold && blocks) blocks_sc = std::make_shared<solvers::lr_w_irrep_cache>();
-  lr_W_operands* W_ops_sc = parent_unfold ? &W_scalar_ops : W.ops.get();  // W operands of the A1 and Σ'' solves
+  if (td_solves && blocks) blocks_sc = std::make_shared<solvers::lr_w_irrep_cache>();
+  lr_W_operands* W_ops_sc = td_solves ? &W_scalar_ops : W.ops.get();  // W operands of the A1 and Σ'' solves
   // The q-distributed W_full(iω) of `ops` is dead once the lr_setup of the phase has assigned it to the frequency
   // owners of `cache`. Never drop a reuse_W or ordinary W operand, nor the only copy on a split layout.
   auto release_q_dist_W = [&](std::shared_ptr<solvers::lr_w_irrep_cache> const& cache, lr_W_operands& ops) {
@@ -1232,9 +1232,9 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   std::vector<std::optional<sArray_5D_t>> opt_sv_wskij(n_field);  // v of each solved field direction
   std::vector<sArray_5D_t const*> sv_ptrs;  // pointers to the v above, filled after phase X step 5.1
 
-  // The A1 and Σ'' solves read W_c(iν=0) from W_scalar_ops on the parent path
+  // The A1 and Σ'' solves read W_c(iν=0) from W_scalar_ops if td_solves
   std::optional<dWc0_loan_t> dWc0_loan;
-  if (parent_unfold) dWc0_loan.emplace(*W.ops, W_scalar_ops);
+  if (td_solves) dWc0_loan.emplace(*W.ops, W_scalar_ops);
 
   // 4. Phase A1 on the sc_stars: G' and B = S + ΔF + ΔΣ(iω), from the response to ΔH0 = S
   {
@@ -1285,7 +1285,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   // 4b. Hand B(iω) and Σ''(iω) to the stars of the z-subgroup, which the v_z and A2 solves run on
   // Rotate the compact array `from` of the parent-group stars into `to`, the one of the z-subgroup stars
   auto reseat = [&](std::optional<sArray_5D_t>& from, std::optional<sArray_5D_t>& to) {
-    if (parent_unfold) {
+    if (td_solves) {
       to.emplace(make_5D(nw, nk_resp));
       scalar_stars->expand_to(*mpi, stars->k, *from, *to);
       from.reset();
@@ -1295,7 +1295,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   };
   reseat(opt_sB_sc, opt_sB_wskij);
   reseat(opt_sSigma2_sc, opt_sSigma2_wskij);
-  if (parent_unfold) {
+  if (td_solves) {
     // Every operand of the parent-group stars is dead: W_c(iν=0) goes back to W.ops, the A2 phase builds its own
     // G^R pair, W block cache and W frequency cache on the columns of the z-subgroup stars
     dWc0_loan.reset();
@@ -1306,17 +1306,17 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     scalar_stars.reset();
   }
   // ΔG(τ) and ΔΣ(τ) of the v_z and A2 solves, on the slots of the stars of the z-subgroup
-  if (parent_unfold) {  // Parent path: the parent-star arrays are dead, freed before the z-subgroup ones are allocated
+  if (td_solves) {  // T_d solves: the parent-star arrays are dead, freed before the z-subgroup ones are allocated
     opt_sDeltaG_sc.reset();
     opt_sDeltaSigma_sc.reset();
   }
   auto sDeltaG_tskij = [&] {
-    if (parent_unfold) return make_5D(nt, nk_resp);
+    if (td_solves) return make_5D(nt, nk_resp);
     return std::move(*opt_sDeltaG_sc);
   }();
   auto opt_sDeltaSigma = [&]() -> std::optional<sArray_5D_t> {
     if (!has_sigma) return std::nullopt;
-    if (parent_unfold) return make_5D(nt, nk_resp);
+    if (td_solves) return make_5D(nt, nk_resp);
     return std::move(opt_sDeltaSigma_sc);
   }();
   opt_sDeltaG_sc.reset();
