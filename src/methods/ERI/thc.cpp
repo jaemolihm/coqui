@@ -434,6 +434,10 @@ thc::thc(mf::MF *mf_,
                  // leaf sub-clocks inside the ZUR loop of get_ZquG_Cquv_fft_shared_memory
                  "EXTRA_scatter","EXTRA_phase","ZUR_sym","ZUR_kR","ZUR_had","ZUR_RQ","ZUR_Cquv","ZUR_pack","ZUR_copy",
                  "ZUR_kRq","ZUR_wait","ZUR_FFT",
+                 // stages of the ISDF build: interpolating_basis, orbital read of the fit, dual head
+                 "IntBasis","IV_orbs","ZBAR","ZBAR_gram","ZBAR_inv","ZBAR_Ivec","ZBAR_head",
+                 // allocations after int. vectors (ZBAR, VCoul); the in-ZUR allocations and setup of the non-shared-memory paths
+                 "ALLOC_post","ZUR_alloc","ZUR_extra",
                  // leaf sub-clocks splitting the ALLOC total
                  "A_outzero","A_free","A_wait","A_redist","A_darray","A_shmwin"} )
     Timer.add(v);
@@ -787,18 +791,10 @@ void thc::print_timers()
   app_log(2,"  THC timers for the Cholesky algorithm");
   app_log(2,"  -------------------------------------");
   app_log(2,"  Total:                   {}",Timer.elapsed("TOTAL"));
+  // stage times; the lines marked * are counters that overlap the stages
+  const double t_alloc = Timer.elapsed("ALLOC"), t_iv_orbs = Timer.elapsed("IV_orbs"), t_zur = Timer.elapsed("ZUR"),
+               t_extra = Timer.elapsed("EXTRA"), t_ls = Timer.elapsed("LSSolve"), t_iv = Timer.elapsed("IntVecs");
   app_log(2,"    IO (save):             {}",Timer.elapsed("IO_SAVE"));
-  app_log(2,"    IO (orbs):             {}",Timer.elapsed("IO_ORBS"));
-  app_log(2,"    allocations:           {}",Timer.elapsed("ALLOC"));
-  app_log(2,"      - out-array zero:    {}",Timer.elapsed("A_outzero"));
-  app_log(2,"      - free work buffers: {}",Timer.elapsed("A_free"));
-  app_log(2,"      - wait (barrier):    {}",Timer.elapsed("A_wait"));
-  app_log(2,"      - redistribute:      {}",Timer.elapsed("A_redist"));
-  app_log(2,"      - darray alloc:      {}",Timer.elapsed("A_darray"));
-  app_log(2,"      - shm windows:       {}",Timer.elapsed("A_shmwin"));
-  app_log(2,"    communications:        {}",Timer.elapsed("COMM")+Timer.elapsed("ip_COMM"));
-  app_log(2,"    fft:                   {}",Timer.elapsed("FFT"));
-  app_log(2,"      - fft (planning):    {}",Timer.elapsed("FFTPLAN"));
   app_log(2,"    int. points:           {}",Timer.elapsed("IntPts"));
   app_log(2,"      -orbs IO+FFT:        {}",Timer.elapsed("DistOrbs"));
   app_log(2,"      -serial:             {}",Timer.elapsed("SERIAL")+Timer.elapsed("ip_SERIAL"));
@@ -807,9 +803,17 @@ void thc::print_timers()
   app_log(2,"        -comm:             {}",Timer.elapsed("ip_COMM"));
   app_log(2,"        -chol:             {}",Timer.elapsed("ip_chol"));
   app_log(2,"        -residual:         {}",Timer.elapsed("ip_update_res"));
-  app_log(2,"    int. vectors:          {}",Timer.elapsed("IntVecs"));
-  app_log(2,"      - gemm:              {}",Timer.elapsed("GEMM"));
-  app_log(2,"      - Zur:               {}",Timer.elapsed("ZUR"));
+  app_log(2,"    interp. basis:         {}",Timer.elapsed("IntBasis"));
+  app_log(2,"    int. vectors:          {}",t_iv);
+  app_log(2,"      - allocations:       {}",t_alloc);
+  app_log(2,"        -> out-array zero: {}",Timer.elapsed("A_outzero"));
+  app_log(2,"        -> free buffers:   {}",Timer.elapsed("A_free"));
+  app_log(2,"        -> wait (barrier): {}",Timer.elapsed("A_wait"));
+  app_log(2,"        -> redistribute:   {}",Timer.elapsed("A_redist"));
+  app_log(2,"        -> darray alloc:   {}",Timer.elapsed("A_darray"));
+  app_log(2,"        -> shm windows:    {}",Timer.elapsed("A_shmwin"));
+  app_log(2,"      - orbs IO (+ band weights): {}",t_iv_orbs);
+  app_log(2,"      - Zur:               {}",t_zur);
   app_log(2,"        -> shmX:           {}",Timer.elapsed("shmX"));
   app_log(2,"        -> Tur:            {}",Timer.elapsed("TUR"));
   app_log(2,"        -> G<->r fft:      {}",Timer.elapsed("ZUR_FFT"));
@@ -824,9 +828,27 @@ void thc::print_timers()
   app_log(2,"        -> R->q (gemm):    {}",Timer.elapsed("ZUR_RQ"));
   app_log(2,"        -> C(q,u,v) gather:{}",Timer.elapsed("ZUR_Cquv"));
   app_log(2,"        -> r->G pack:      {}",Timer.elapsed("ZUR_pack"));
-  app_log(2,"      - extra (setup; on the device path also scatter and phase): {}",Timer.elapsed("EXTRA"));
-  app_log(2,"      - ls solve:          {}",Timer.elapsed("LSSolve"));
+  app_log(2,"      - extra (setup; on the device path also scatter and phase): {}",t_extra);
+  app_log(2,"      - ls solve:          {}",t_ls);
+  app_log(2,"      - untimed:           {}",t_iv - t_alloc - t_iv_orbs - t_zur - t_extra - t_ls);
+  const double t_zbar = Timer.elapsed("ZBAR");
+  app_log(2,"    S = ZZ^H, S^-1, dual head: {}",t_zbar);
+  app_log(2,"      - S = ZZ^H:          {}",Timer.elapsed("ZBAR_gram"));
+  app_log(2,"      - S^-1:              {}",Timer.elapsed("ZBAR_inv"));
+  app_log(2,"      - S^-1 Z (I(q,u,G)): {}",Timer.elapsed("ZBAR_Ivec"));
+  app_log(2,"      - dual head (gemv):  {}",Timer.elapsed("ZBAR_head"));
+  app_log(2,"      - untimed:           {}",t_zbar - Timer.elapsed("ZBAR_gram") - Timer.elapsed("ZBAR_inv") -
+                                             Timer.elapsed("ZBAR_Ivec") - Timer.elapsed("ZBAR_head"));
   app_log(2,"    coulomb matrix:        {}",Timer.elapsed("VCoul"));
+  app_log(2,"    untimed:               {}",Timer.elapsed("TOTAL") - Timer.elapsed("IO_SAVE") - Timer.elapsed("IntPts") -
+                                           Timer.elapsed("IntBasis") - t_iv - t_zbar - Timer.elapsed("VCoul"));
+  app_log(2,"  * overlapping counters (inside the lines above):");
+  app_log(2,"    IO (orbs):             {}",Timer.elapsed("IO_ORBS"));
+  app_log(2,"    communications:        {}",Timer.elapsed("COMM")+Timer.elapsed("ip_COMM"));
+  app_log(2,"    fft:                   {}",Timer.elapsed("FFT"));
+  app_log(2,"      - fft (planning):    {}",Timer.elapsed("FFTPLAN"));
+  app_log(2,"    gemm (in Tur):         {}",Timer.elapsed("GEMM"));
+  app_log(2,"    allocations in S^-1, dual head, coulomb matrix: {}",Timer.elapsed("ALLOC_post"));
   utils::memory_report(2);
   app_log(2,"\n");
 }

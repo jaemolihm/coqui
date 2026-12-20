@@ -195,6 +195,7 @@ auto thc::interpolating_basis(memory::array<MEM,long,1> const& IPts, int iq,
 {
   decltype(nda::range::all) all;
   Timer.start("TOTAL");
+  Timer.start("IntBasis");
   app_log(2,"*******************************");
   app_log(2," ERI::thc::interpolating_basis ");
   app_log(2,"*******************************");
@@ -298,6 +299,7 @@ auto thc::interpolating_basis(memory::array<MEM,long,1> const& IPts, int iq,
     }
   }
   mpi->comm.barrier();
+  Timer.stop("IntBasis");
   Timer.stop("TOTAL");
   return std::make_tuple(std::move(Xskau), std::move(Xskbu));
 }
@@ -1097,9 +1099,9 @@ auto thc::get_ZquG_Cquv_rspace(nda::MemoryArrayOfRank<1> auto const& IPts,
           math::nda::redistribute(Tk,Ta_kur);
           Timer.stop("COMM");
           Timer.start("ZUR");
-          Timer.start("ALLOC");
+          Timer.start("ZUR_alloc");
           memory::array<MEM, ComplexType, 2> T_(T2D.shape());
-          Timer.stop("ALLOC");
+          Timer.stop("ZUR_alloc");
           auto F1D = nda::reshape(F_Rur.local(), shape_t<1>{F_Rur.local().size()});
           auto T1D = nda::reshape(T_, shape_t<1>{T_.size()});
           if constexpr (MEM == HOST_MEMORY) {
@@ -1401,7 +1403,7 @@ auto thc::get_ZquG_Cquv_fft(nda::MemoryArrayOfRank<1> auto const& IPts,
   math::shm::shared_array<nda::array_view<long,2>> swfc_to_rho_sym(*mpi,{nsym-1,wfc_grid->size()});
   Timer.stop("ALLOC");
 
-  Timer.start("DistOrbs");
+  Timer.start("IV_orbs");
   // Psi(kIBZ,a,g) distributed over g
   auto dPsia = mf::read_distributed_orbital_set<local_5Array_t>(*mf,mpi->comm,'w',
               {1,1,1,1,mpi->comm.size()},nda::range(0,nspins),nda::range(0,nkpts_ibz),a_range,{1,1,1,1,1});
@@ -1420,7 +1422,7 @@ auto thc::get_ZquG_Cquv_fft(nda::MemoryArrayOfRank<1> auto const& IPts,
   } else {
     dPsib = std::addressof(dPsia);
   }
-  Timer.stop("DistOrbs");
+  Timer.stop("IV_orbs");
 
   // per-band fit weight tables for the X (pivot) leg
   nda::array<double,3> wska_a, wska_b;
@@ -1671,7 +1673,7 @@ auto thc::get_ZquG_Cquv_fft(nda::MemoryArrayOfRank<1> auto const& IPts,
       {
  
         {
-          Timer.start("EXTRA");
+          Timer.start("ZUR_extra");
           auto T3d = nda::reshape(Tkur,std::array<long,3>{nkloc, nI, rho_g.nnr()});
           T3d() = ComplexType(0.0);
           arch::set_device_synchronization(false);
@@ -1687,7 +1689,7 @@ auto thc::get_ZquG_Cquv_fft(nda::MemoryArrayOfRank<1> auto const& IPts,
             }
           }
           arch::set_device_synchronization(true);
-          Timer.stop("EXTRA");
+          Timer.stop("ZUR_extra");
  
           Timer.start("FFT");
           // G -> r
@@ -1768,7 +1770,7 @@ auto thc::get_ZquG_Cquv_fft(nda::MemoryArrayOfRank<1> auto const& IPts,
         if(nI==0) continue;
 
         {
-          Timer.start("EXTRA");
+          Timer.start("ZUR_extra");
           auto T3d = nda::reshape(Tkur,std::array<long,3>{nkloc, nI, rho_g.nnr()});
           T3d() = ComplexType(0.0);
           arch::set_device_synchronization(false);
@@ -1784,7 +1786,7 @@ auto thc::get_ZquG_Cquv_fft(nda::MemoryArrayOfRank<1> auto const& IPts,
             }
           }
           arch::set_device_synchronization(true);
-          Timer.stop("EXTRA");
+          Timer.stop("ZUR_extra");
 
           Timer.start("FFT");
           // G -> r
@@ -2096,7 +2098,7 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
   Timer.stop("A_shmwin");
   Timer.stop("ALLOC");
 
-  Timer.start("DistOrbs");
+  Timer.start("IV_orbs");
   // Psi(kIBZ,a,g) distributed over g
   auto dPsia = mf::read_distributed_orbital_set<local_5Array_t>(*mf,mpi->comm,'w',
               {1,1,1,1,mpi->comm.size()},nda::range(0,nspins),nda::range(0,nkpts_ibz),a_range,{1,1,1,1,1});
@@ -2115,7 +2117,7 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
   } else {
     dPsib = std::addressof(dPsia);
   }
-  Timer.stop("DistOrbs");
+  Timer.stop("IV_orbs");
 
   // per-band fit weight tables for the X (pivot) leg
   nda::array<double,3> wska_a, wska_b;
