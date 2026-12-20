@@ -136,8 +136,9 @@ inline long find_q_full_index(nda::ArrayOfRank<2> auto const& qpts_crys,
 /// q-local distribution: pgrid = {tpools, 1, np_P, np_Q}
 /// q-axis is local (undivided). Distributes over τ and PQ. Rank r of the communicator has the τ-pool coordinate
 /// r / (np_P np_Q), so a τ pool is a block of consecutive ranks; with consecutive ranks on a node (block placement)
-/// a pool of size dividing the ranks per node lies inside one node.
-inline auto lr_W_q_local_dist(long nproc, long nt, long NP)
+/// a pool of size dividing the ranks per node lies inside one node. `rpn` is mpi_context_t::ranks_per_node of the
+/// communicator (0: unknown or not block placed, which keeps the idle-slot rule alone).
+inline auto lr_W_q_local_dist(long nproc, long nt, long NP, long rpn = 0)
     -> std::tuple<std::array<long,4>, std::array<long,4>>
 {
   // τ pools: among the divisors of nproc from tpools_max/2 to tpools_max, the number with the fewest idle τ slots
@@ -147,7 +148,6 @@ inline auto lr_W_q_local_dist(long nproc, long nt, long NP)
   // the ranks per node qualify, so that a τ pool is inside one node; if none does, all of them qualify.
   // E.g. nt = 41, 5 nodes of 96: 6 pools (80 ranks each, across nodes) are replaced by 5 pools (one node each).
   const long tpools_max = find_proc_grid_max_npools(nproc, nt, 0.2);
-  const long rpn = utils::world_ranks_per_node();
   auto idle_slots = [nt](long i) { return i * ((nt + i - 1) / i) - nt; };
   auto pick_tpools = [&](bool node_local_only) {
     long best = 0;
@@ -176,10 +176,10 @@ inline auto lr_W_q_local_dist(long nproc, long nt, long NP)
 
 /// lr_W_q_local_dist of the PH-symmetric half of a fermionic τ axis with `nt_f` points: the tiling of W_c(t,R,P,Q)
 /// (lr_W_operands::dW_tRPQ). The build and the cache check (build_lr_W_operands, lr_W_cache_mismatch) use this one.
-inline auto lr_W_tRPQ_dist(long nproc, long nt_f, long NP)
+inline auto lr_W_tRPQ_dist(long nproc, long nt_f, long NP, long rpn = 0)
 {
   long nt_half = (nt_f + 1) / 2;
-  return lr_W_q_local_dist(nproc, nt_half, NP);
+  return lr_W_q_local_dist(nproc, nt_half, NP, rpn);
 }
 
 /**

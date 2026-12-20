@@ -288,6 +288,13 @@ namespace methods {
 
       _tau_comm.emplace(mpi->comm.split(t_origin, mpi->comm.rank()));
       _tau_mpi.emplace(utils::make_mpi_context(*_tau_comm));
+      {
+        // 1 if every τ pool is inside one node (the node_comm of the pool is the whole pool), measured over all pools
+        long pools_in_node = _tau_mpi->node_comm.size() == _tau_comm->size();
+        mpi->comm.all_reduce_in_place_n(&pools_in_node, 1, mpi3::min<>{});
+        app_log(2, "  LR τ pools: {} pools of {} ranks: {}", grid[0], _tau_comm->size(),
+                pools_in_node ? "each pool inside one node" : "pools span nodes");
+      }
 
       // The ΔG aux buffer is read by term 1 only.
       if (do_term1 && !borrow_lift)

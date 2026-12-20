@@ -107,11 +107,13 @@ namespace solvers {
      * @param dW_full_wqPQ - [IN] W_full(iω) on the q-dist distribution (utils::lr_W_tau_local_dist), not consumed
      * @param thc          - [IN] THC-ERI handler
      * @param tr_pairing   - [IN] evaluate ΔW on the representatives of the TR pairs only
+     * @param ranks_per_node - [IN] mpi_context_t::ranks_per_node of the LR communicator, for the q-local τ layouts
      * @param tr_dense_trim - [IN] with tr_pairing, also evaluate ΔW without pairing for the pairs in which q or q+Q is a
      *                        TRIM point, where W(-q) = W(q)^T holds only to the THC-fit asymmetry of W
      */
     void build_W_full_operands(const dArr4D_concrete_t& dW_full_wqPQ, THC_ERI auto& thc, bool tr_pairing = false,
-                               bool tr_dense_trim = false, std::shared_ptr<lr_w_irrep_cache> blocks = {});
+                               bool tr_dense_trim = false, std::shared_ptr<lr_w_irrep_cache> blocks = {},
+                               long ranks_per_node = 0);
 
     /**
      * LR W Dyson: ΔΠ(τ) → ΔW_c(τ), in-place.
@@ -247,6 +249,7 @@ namespace solvers {
     // (build_W_full_operands); the W_full(q+Q) rows stay empty for Q=Γ.
     std::optional<wq_tail_balance_t> _balance;
     std::optional<mpi3::communicator> _pool_comm;
+    long _ranks_per_node = 0;          // mpi_context_t::ranks_per_node of the LR communicator (build_W_full_operands)
     nda::array<ComplexType, 3> _W_full_borrowed;
     nda::array<ComplexType, 3> _W_full_qpQ_borrowed;
 

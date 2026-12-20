@@ -244,7 +244,7 @@ namespace methods {
                    DeltaG_tskij.shape(0), DeltaG_tskij.shape(1), DeltaG_tskij.shape(2), DeltaG_tskij.shape(3), DeltaG_tskij.shape(4));
 
       // τ-dist: distribute over τ and PQ
-      auto [tau_pgrid, tau_bsize] = utils::lr_W_q_local_dist(mpi->comm.size(), nt_half, Np);
+      auto [tau_pgrid, tau_bsize] = utils::lr_W_q_local_dist(mpi->comm.size(), nt_half, Np, mpi->ranks_per_node);
 
       app_log(3, "\n  LR polarization: ΔΠ = ΔG·G + G·ΔG (R-space)");
       app_log(3, "    q_pert = ({:.6f}, {:.6f}, {:.6f})", _q_pert(0), _q_pert(1), _q_pert(2));

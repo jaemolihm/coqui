@@ -2726,7 +2726,7 @@ nda::array<ComplexType, 4> lr_gw_W_calc(
   (void)div_treatment;
 
   // Convert ΔΠ shared-memory window → distributed array (τ-dist)
-  auto [pi_pgrid, pi_bsize] = utils::lr_W_q_local_dist(mpi->comm.size(), nt_half, NP);
+  auto [pi_pgrid, pi_bsize] = utils::lr_W_q_local_dist(mpi->comm.size(), nt_half, NP, mpi->ranks_per_node);
   auto dDeltaPi_tqPQ = math::nda::make_distributed_array<local_Array_4D_t>(
       mpi->comm, pi_pgrid, {nt_half, nkpts, NP, NP}, pi_bsize);
   scatter_from_shm(*mpi, sDeltaPi_tqPQ_in.local(), dDeltaPi_tqPQ);
@@ -2738,7 +2738,8 @@ nda::array<ComplexType, 4> lr_gw_W_calc(
   auto tr_pairing = io::get_value_with_default<bool>(pt, "tr_pairing", false);
   utils::check(!tr_pairing || (mf->nspin() == 1 && mf->npol() == 1),
                "lr_gw_W_calc: tr_pairing requires nspin = npol = 1.");
-  lr_scr.build_W_full_operands(dW_wqPQ, thc, tr_pairing, io::get_value_with_default<bool>(pt, "tr_pairing_dense_trim", false));
+  lr_scr.build_W_full_operands(dW_wqPQ, thc, tr_pairing, io::get_value_with_default<bool>(pt, "tr_pairing_dense_trim", false),
+                              {}, mpi->ranks_per_node);
   lr_scr.solve_lr_dyson_W(dDeltaPi_tqPQ, dW_wqPQ, thc);
   // dDeltaPi_tqPQ now contains ΔW_c(τ)
   mpi->comm.barrier();
@@ -2856,7 +2857,7 @@ nda::array<ComplexType, 5> lr_gw_sigma_DeltaW_calc(
 
   // Scatter into a distributed array in the τ-dist (t,q,P,Q) layout the Σ
   // evaluator consumes, transposing the (q,t) input on the fly.
-  auto [tq_pgrid_dw, tq_bsize_dw] = utils::lr_W_q_local_dist(mpi->comm.size(), nt_half_dw, NP);
+  auto [tq_pgrid_dw, tq_bsize_dw] = utils::lr_W_q_local_dist(mpi->comm.size(), nt_half_dw, NP, mpi->ranks_per_node);
   using local_Array_4D_t = nda::array<ComplexType, 4>;
   auto dDeltaW_tqPQ = math::nda::make_distributed_array<local_Array_4D_t>(
       mpi->comm, tq_pgrid_dw,

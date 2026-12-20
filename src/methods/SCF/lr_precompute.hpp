@@ -310,7 +310,7 @@ auto lr_precompute_G_R_pair(const nda::array_view<ComplexType, 5>& G_tskij,
   long Np = thc.Np();
   long nt_half = (nt_f % 2 == 0) ? nt_f / 2 : nt_f / 2 + 1;
 
-  auto [tau_pgrid, tau_bsize] = utils::lr_W_q_local_dist(mpi->comm.size(), nt_half, Np);
+  auto [tau_pgrid, tau_bsize] = utils::lr_W_q_local_dist(mpi->comm.size(), nt_half, Np, mpi->ranks_per_node);
   auto [tpools, q_dummy, np_P, np_Q] = tau_pgrid;
 
   app_log(2, "lr_precompute_G_R_pair: caching G^R(τ) / G^R(β−τ) in aux basis");

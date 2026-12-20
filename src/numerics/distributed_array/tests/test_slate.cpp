@@ -1049,32 +1049,45 @@ TEST_CASE("distributed_dyson_lu_solve", "[math]")
   }
 }
 
-// Whole-frequency owner slices vs an indexed tiled reference in both directions.
-// Nonuniform sizes catch dropped frequencies, wrong q labels and duplicate rows.
 // utils::lr_W_q_local_dist: on several uniform nodes the τ pools lie inside one node (the pool size divides the ranks per
 // node); the previous rule (fewest idle τ slots, ties to more pools) otherwise
 TEST_CASE("lr_w_q_local_dist_node_pools", "[math]")
 {
-  const long saved = utils::world_ranks_per_node();
-  auto set_rpn = [](long rpn) { setenv("COQUI_WORLD_RANKS_PER_NODE", std::to_string(rpn).c_str(), 1); };
-  auto tpools = [](long nproc, long nt) { return std::get<0>(utils::lr_W_q_local_dist(nproc, nt, 1133))[0]; };
+  auto tpools = [](long nproc, long nt, long rpn) { return std::get<0>(utils::lr_W_q_local_dist(nproc, nt, 1133, rpn))[0]; };
 
   // nt = 41, 96 ranks per node, 3, 4, 5 nodes: pools of 48, 96 and 96 ranks (6, 4, 5 pools)
-  set_rpn(96);
-  CHECK(tpools(288, 41) == 6);
-  CHECK(tpools(384, 41) == 4);
-  CHECK(tpools(480, 41) == 5);
+  CHECK(tpools(288, 41, 96) == 6);
+  CHECK(tpools(384, 41, 96) == 4);
+  CHECK(tpools(480, 41, 96) == 5);
   // one node: every pool count is inside the node, so the idle-slot rule alone decides (6 pools idle 1 slot)
-  CHECK(tpools(96, 41) == 6);
-  // uneven nodes or a sub-communicator that is not a whole number of nodes: the idle-slot rule alone
-  set_rpn(0);
-  CHECK(tpools(480, 41) == 6);
-  CHECK(tpools(384, 41) == 6);
-  set_rpn(96);
-  CHECK(tpools(100, 41) == 4);
-  set_rpn(saved);
+  CHECK(tpools(96, 41, 96) == 6);
+  // uneven nodes or ranks not node-contiguous (rpn <= 0): the idle-slot rule alone
+  CHECK(tpools(480, 41, 0) == 6);
+  CHECK(tpools(384, 41, -1) == 6);
+  // a sub-communicator that is not a whole number of nodes
+  CHECK(tpools(100, 41, 96) == 4);
 }
 
+// utils::block_ranks_per_node on a communicator whose "nodes" are made by hand: consecutive blocks of 2 ranks are block
+// placed, interleaved ranks (even/odd, like --map-by node) give -1, a 3-rank block over 4 ranks gives 0 (uneven).
+// The real shared-memory split of a one-node test run is only the consecutive layout.
+TEST_CASE("block_ranks_per_node", "[math]")
+{
+  auto world = boost::mpi3::environment::get_world_instance();
+  if (world.size() != 4) return;
+  const long r = world.rank();
+  auto blocks = world.split(r / 2, r);
+  CHECK(utils::block_ranks_per_node(world, blocks) == 2);
+  auto interleaved = world.split(r % 2, r);
+  CHECK(utils::block_ranks_per_node(world, interleaved) == -1);
+  auto uneven = world.split(r / 3, r);
+  CHECK(utils::block_ranks_per_node(world, uneven) == 0);
+  auto node = world.split_shared();
+  CHECK(utils::block_ranks_per_node(world, node) == world.size());
+}
+
+// Whole-frequency owner slices vs an indexed tiled reference in both directions.
+// Nonuniform sizes catch dropped frequencies, wrong q labels and duplicate rows.
 TEST_CASE("lr_w_frequency_distribution", "[math]")
 {
   auto world = boost::mpi3::environment::get_world_instance();

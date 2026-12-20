@@ -48,6 +48,8 @@ struct mpi_context_t {
 #if defined(ENABLE_NCCL)
   nccl_comm_t dev_comm;
 #endif
+  /// block_ranks_per_node(comm, node_comm), set by make_mpi_context; 0 for a context built by hand (no node placement known)
+  long ranks_per_node = 0;
 
   mpi_context_t() = delete;
   mpi_context_t(comm_t const& c_, shm_comm_t const& s_, comm_t const& ic_
@@ -128,9 +130,10 @@ auto& get_dev_comm(mpi_context_t<comm_t,shm_comm_t>& mpi) {
 
 #endif
 
-/// Ranks per node of the world communicator if every node holds the same number of ranks, else 0. Set by the
-/// world overload of make_mpi_context (collective, kept in the environment variable COQUI_WORLD_RANKS_PER_NODE); 0 before it is called.
-long world_ranks_per_node();
+/// Ranks per node of `comm` when the nodes are block placed: every node (`node_comm`, a split of `comm`) holds the same
+/// number of consecutive ranks of `comm` and they tile `comm`. Else 0 for uneven nodes, -1 for ranks of a node that are not
+/// consecutive (e.g. --map-by node). Collective over `comm`.
+long block_ranks_per_node(boost::mpi3::communicator& comm, boost::mpi3::communicator& node_comm);
 
 mpi_context_t<mpi3::communicator> make_mpi_context(); 
 mpi_context_t<mpi3::communicator> make_mpi_context(mpi3::communicator& comm); 

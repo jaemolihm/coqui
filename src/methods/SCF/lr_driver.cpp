@@ -428,7 +428,8 @@ void lr_driver::lr_setup(
     utils::check(active_W(*W_ops,p).has_value(),
                  "lr_driver::lr_setup: the kernel has the ΔW rung but lr_W_operands has no dW_full_wqPQ.");
     // The Q≠Γ Dyson operand W_full(q+Q) (a copy of W_full(q) permuted by q → q+Q) and the borrowed W_full rows
-    _lr_scr->build_W_full_operands(*active_W(*_W_ops,p), thc, p.tr_pairing, p.tr_pairing_dense_trim, p.w_irrep_blocks);
+    _lr_scr->build_W_full_operands(*active_W(*_W_ops,p), thc, p.tr_pairing, p.tr_pairing_dense_trim, p.w_irrep_blocks,
+                                  _mpi->ranks_per_node);
   }
 
   // Precompute the unperturbed G^R(τ)/G^R(β−τ) pair in aux basis (constant
@@ -1481,7 +1482,7 @@ void lr_driver::print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
       const auto shape = fmt::format("({},{},{},{})", nth, n_tr_reps, NP, NP);
       arrays.push_back({"ΔΠ/ΔW reps (τ)", shape, nth * plane, true, T_GWSIG});
       // Square grids exchange the transposed tiles directly with their owners.
-      auto [grid, block] = utils::lr_W_q_local_dist(_mpi->comm.size(), nth, NP);
+      auto [grid, block] = utils::lr_W_q_local_dist(_mpi->comm.size(), nth, NP, _mpi->ranks_per_node);
       const int n_buffers = grid[2] == grid[3] && block[2] == block[3] ? 2 : 4;
       const long pair_slices = n_buffers * nth;
       if (pair_slices >= nth + nwbh)
@@ -1555,15 +1556,11 @@ void lr_driver::print_distribution_summary(long NP, bool any_Sigma, bool needs_d
   const long nkr  = (n_resp_k > 0) ? n_resp_k : _nkpts_ibz;
 
   // Aux τ-dist (q-local) grid — the same helper the allocators use.
-  auto [tau_pg, tau_bs] = utils::lr_W_q_local_dist(nproc, nth, NP);
+  auto [tau_pg, tau_bs] = utils::lr_W_q_local_dist(nproc, nth, NP, _mpi->ranks_per_node);
   (void)tau_bs;
-  {
-    // A pool is a block of consecutive ranks: it is inside one node (block placement) if its size divides the ranks per node
-    const long rpn = utils::world_ranks_per_node(), pool = nproc / tau_pg[0];
-    const bool node_local = rpn > 0 and rpn % pool == 0;  // false: uneven nodes or no pool count fits (the fallback split)
-    app_log(2, "  LR τ pools: {} pools of {} ranks, {} ranks per node: {}", tau_pg[0], pool, rpn,
-            node_local ? "each pool inside one node under block placement" : "pools may span nodes");
-  }
+  if (_mpi->ranks_per_node < 0)  // ranks of a node are not consecutive world ranks
+    app_log(1, "MPI ranks are not node-contiguous (e.g. --map-by node): node-local pools and lifts are disabled; "
+               "launch with the default mapping or --map-by core");
 
   auto pg4 = [](const std::array<long,4>& g, const char* ax) {
     return fmt::format("{}=({},{},{},{})", ax, g[0], g[1], g[2], g[3]); };

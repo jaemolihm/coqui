@@ -10,7 +10,7 @@ namespace methods {
 // their concatenation order, so this is a regular partition of the packed axis.
 inline auto field_W_storage(auto& mpi, lr_field_stars& stars, auto& mf, long nh, long n) {
   long nk = mf.nkpts();
-  auto [grid,block] = utils::lr_W_q_local_dist(mpi.comm.size(), nh, n);
+  auto [grid,block] = utils::lr_W_q_local_dist(mpi.comm.size(), nh, n, mpi.ranks_per_node);
   std::array<long,4> shape{nh,nk,n,n}, org{};
   long rank = mpi.comm.rank();
   for (int i = 3; i >= 0; --i) {
