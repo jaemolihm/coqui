@@ -1968,7 +1968,13 @@ auto thc::intvec_impl(nda::MemoryArrayOfRank<1> auto const& IPts,
 
   utils::memory_report(4, "thc::get_ZquG_Cquv");
   // Z_quG: quG array with appropriate distribution slate
-  auto [Z_quG, C_quv] = get_ZquG_Cquv<MEM>(IPts,Xa,Xb,a_range,b_range,pgrid3D);
+  // pivot permutation maps for isdf_pivot_symmetry (aborts if the pivots are not closed under the space group)
+  std::optional<pivot_symmetry_t> ps;
+  if(isdf_pivot_symmetry) {
+    nda::array<long,1> pivots(nda::to_host(IPts()));
+    ps = make_pivot_symmetry(*mf,pivots,rho_g.mesh());
+  }
+  auto [Z_quG, C_quv] = get_ZquG_Cquv<MEM>(IPts,Xa,Xb,a_range,b_range,pgrid3D,ps ? std::addressof(*ps) : nullptr);
 
   auto block_size = Z_quG.block_size();
   utils::check(C_quv.grid() == Z_quG.grid()  and

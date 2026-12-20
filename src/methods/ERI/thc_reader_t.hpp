@@ -1246,16 +1246,20 @@ namespace methods {
         // time-reversal image: the relation the permutation kernels rely on
         auto const& ps = _pivot_symmetry.value();
         double dmax = 0.0, xmax = 0.0;
-        for (long is = 0; is < _ns; ++is)
-          for (long k = 0; k < _nkpts - _MF->nkpts_trev_pairs(); ++k) {
-            auto Xk = X(is, 0, k);
-            auto Xi = X(is, 0, _MF->kp_to_ibz(k));
-            for (long P = 0; P < _Np; ++P)
-              for (long a = 0; a < Xk.extent(1); ++a) {
-                dmax = std::max(dmax, std::abs(Xk(P, a) - ps.k_phase(k, P) * Xi(ps.k_perm(k, P), a)));
-                xmax = std::max(xmax, std::abs(Xk(P, a)));
-              }
-          }
+        nda::array<long, 1> ks(_nkpts - _MF->nkpts_trev_pairs());
+        for (long k = 0; k < ks.size(); ++k) ks(k) = k;
+        nda::array<long, 1> k_ibz(_nkpts);
+        for (long k = 0; k < _nkpts; ++k) k_ibz(k) = _MF->kp_to_ibz(k);
+        nda::array<long, 1> pivots(_Np);
+        for (long P = 0; P < _Np; ++P) pivots(P) = P;
+        for (long is = 0; is < _ns; ++is) {
+          std::vector<decltype(X(is, 0, 0))> Xk;
+          for (long k = 0; k < _nkpts; ++k) Xk.push_back(X(is, 0, k));
+          auto X_kPa = [&](long k, long P, long a) { return Xk[k](P, a); };
+          auto [d, x] = pivot_symmetry_defect(ps, ks, k_ibz, pivots, Xk[0].extent(1), X_kPa);
+          dmax = std::max(dmax, d);
+          xmax = std::max(xmax, x);
+        }
         app_log(2, "  Pivot symmetry: max |X(k) - phase * X(k_ibz)[perm]| = {:.2e} (max |X| = {:.2e})", dmax, xmax);
         utils::check(dmax <= 1e-10 * xmax,
                      "thc_reader_t::pivot_symmetry: X(k) is not the permuted X(k_ibz) (max defect {:.3e}, max |X| "

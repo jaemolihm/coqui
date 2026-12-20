@@ -81,6 +81,15 @@ def make_thc_coulomb(mf, params):
           The result is the same up to round-off. Requires the k-points to be the
           unshifted full Monkhorst-Pack mesh and host memory with orbitals on an FFT
           grid (aborts otherwise); not stored in ``save``.
+        - ``isdf_pivot_symmetry`` *(bool, optional, default ``False``)* — in the ISDF
+          interpolating-vector build, compute the collocation-matrix transform at the
+          irreducible k-points only and obtain the other k-points by the permutation
+          of the pivots under the space group. The result is the same up to round-off.
+          Requires pivots closed under the space group (a closed ``pivot_file``,
+          listed orbit by orbit if there is more than one node or block), ``ecut_center="q"``, orbitals on an FFT grid, one
+          spinor component and host memory (aborts otherwise); aborts if the
+          collocation matrices do not obey the permutation relation. Not stored in
+          ``save``.
         - ``storage`` *(str, optional, default ``"incore"``)* — how integrals are
           stored after construction. ``"incore"`` keeps them in memory;
           ``"outcore"`` reads them from the HDF5 file on demand.
@@ -360,8 +369,8 @@ def run_isdf(mf, params):
           memory; typical range: 1–12.
         - ``matrix_block_size`` *(int, optional, default ``1024``)* — block size
           for distributed array operations.
-        - ``memory_frac`` *(float, optional, default ``0.75``)* — fraction of
-          available node memory to budget for intermediate arrays.
+        - ``memory_frac`` *(float, optional, default ``0.75``)* — fraction in
+          (0, 1] of available node memory to budget for intermediate arrays.
 
     Examples
     --------

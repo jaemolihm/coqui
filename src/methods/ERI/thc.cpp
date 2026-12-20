@@ -46,6 +46,7 @@
 #include "methods/ERI/thc_xc_kernel.hpp"
 
 #include "methods/ERI/thc.h"
+#include "methods/ERI/pivot_symmetry.hpp"
 
 namespace methods
 {
@@ -147,6 +148,10 @@ auto make_wfc_to_rho(utils::mpi_context_t<mpi3::communicator>& mpi,
  *  - use_fft_kR: false. true replaces the dense k->R and R->q gemms of the ISDF build by FFTs (full-mesh c2c, the
  *          time-reversal partners are filled by conjugation). Same result up to round-off. Aborts unless the
  *          k-points are the unshifted full Monkhorst-Pack mesh. Host memory with orbitals on an FFT grid only (aborts otherwise).
+ *  - isdf_pivot_symmetry: false. true computes T(k,u,r) of the ISDF build at the IBZ k only and rotates it into the other
+ *          k by the permutation of the pivots (needs pivots closed under the space group, e.g. a
+ *          closed pivot_file, listed orbit by orbit if there is more than one node or block; ecut_center = "q"; orbitals on an FFT grid; npol = 1; host memory). Same result as
+ *          false up to round-off. Aborts if the pivots are not closed or X(k) is not the permuted X(k_ibz).
  *  - thresh: "1e-5", Threshold in cholesky decomposition.
  *  - band_weights: "true". For an augmented mean field, weight the bands by the
  *          stored augmentation singular values in the pivot search and zeta fit.
@@ -187,7 +192,7 @@ auto make_wfc_to_rho(utils::mpi_context_t<mpi3::communicator>& mpi,
  *          Vxc. Memory scales as 8 * Vxc_block_size * nnr; the FFT count scales
  *          as nIpts^2 / Vxc_block_size, so raise it if memory allows.
  *  - distr_tol: "0.2". Controls the processor grid. Larger values lead to more processors in k/Q grid axis.
- *  - memory_frac: "0.75". fraction of available memory in a node used to estimate memory requirements/utilization. 
+ *  - memory_frac: "0.75". fraction (0, 1] of available memory in a node used to estimate memory requirements/utilization.
  */
 thc::thc(mf::MF *mf_,
          utils::mpi_context_t<mpi3::communicator>& mpi_,
@@ -201,6 +206,7 @@ thc::thc(mf::MF *mf_,
           mf->has_wfc_grid() ? 1.4*mf->wfc_truncated_grid()->ecut() : 0.4*mf->ecutrho()) ),
   ecut_center( read_ecut_center(pt) ),
   use_fft_kR( io::get_value_with_default<bool>(pt,"use_fft_kR",false) ),
+  isdf_pivot_symmetry( io::get_value_with_default<bool>(pt,"isdf_pivot_symmetry",false) ),
   rho_g( detail::make_grid(mpi->comm,ecut,*mf,ecut_center) ),
   swfc_to_rho(detail::make_wfc_to_rho(*mpi,(mf->has_wfc_grid()?*(mf->wfc_truncated_grid()):rho_g),rho_g)),
   vG( io::check_child_exists(pt,"potential") ? io::find_child(pt,"potential") : ptree{}),
@@ -224,8 +230,12 @@ thc::thc(mf::MF *mf_,
   utils::check(default_block_size>0, "Error in thc: Invalid matrix_block_size:{}",default_block_size);
   utils::check(default_cholesky_block_size>0, "Error in thc: Invalid chol_block_size:{}",default_cholesky_block_size);
   utils::check(vxc_block_size>0, "Error in thc: Invalid Vxc_block_size:{}",vxc_block_size);
+  utils::check(not isdf_pivot_symmetry or ecut_center == "q",
+               "Error in thc: isdf_pivot_symmetry requires ecut_center = 'q' (got '{}').",ecut_center);
+  utils::check(not isdf_pivot_symmetry or (mf->has_wfc_grid() and mf->npol_in_basis() == 1),
+               "Error in thc: isdf_pivot_symmetry requires orbitals on an FFT grid and npol = 1.");
 
-  memory_frac = std::min( 0.90, std::max( 0.25, memory_frac ) );
+  utils::check(memory_frac > 0.0 and memory_frac <= 1.0, "Error in thc: memory_frac = {} must be in (0, 1].", memory_frac);
 
   // Per-band fit weights for the pivot search and the zeta fit. band_weights is the
   // master switch for both sources, which are combinable band range by band range:
@@ -422,7 +432,7 @@ thc::thc(mf::MF *mf_,
                  "ip_setup_comm","ip_chol","ip_update_res",
                  "GEMM", "shmX", "VXC",
                  // leaf sub-clocks inside the ZUR loop of get_ZquG_Cquv_fft_shared_memory
-                 "EXTRA_scatter","EXTRA_phase","ZUR_kR","ZUR_had","ZUR_RQ","ZUR_Cquv","ZUR_pack","ZUR_copy",
+                 "EXTRA_scatter","EXTRA_phase","ZUR_sym","ZUR_kR","ZUR_had","ZUR_RQ","ZUR_Cquv","ZUR_pack","ZUR_copy",
                  // leaf sub-clocks splitting the ALLOC total
                  "A_outzero","A_redist","A_darray","A_shmwin"} )
     Timer.add(v);
@@ -441,6 +451,7 @@ void thc::print_metadata()
           ecut, rho_g.mesh(0),rho_g.mesh(1),rho_g.mesh(2), rho_g.size());
   app_log(1,"  Coulomb sphere centre        = {}", ecut_center);
   app_log(1,"  k->R, R->q transforms        = {}", use_fft_kR ? "FFT" : "gemm");
+  app_log(1,"  T(k) of the ISDF build       = {}", isdf_pivot_symmetry ? "IBZ k only, rotated by the pivot permutation" : "every k");
   if(ecut_center == "q")
     app_log(1,"  G axis of the interpolating vectors = {} slots (union of the spheres |G - Q|^2 <= 2 ecut over "
               "the IBZ q)", coul_slots.size());
@@ -807,6 +818,7 @@ void thc::print_timers()
   app_log(2,"      - extra (setup; on the device path also scatter and phase): {}",Timer.elapsed("EXTRA"));
   app_log(2,"      - G->r scatter:      {}",Timer.elapsed("EXTRA_scatter"));
   app_log(2,"      - exp(ikr) phase:    {}",Timer.elapsed("EXTRA_phase"));
+  app_log(2,"      - T(k) from IBZ rows: {}",Timer.elapsed("ZUR_sym"));
   app_log(2,"      - ls solve:          {}",Timer.elapsed("LSSolve"));
   app_log(2,"    coulomb matrix:        {}",Timer.elapsed("VCoul"));
   utils::memory_report(2);

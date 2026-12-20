@@ -52,6 +52,8 @@
 namespace methods
 {
 
+struct pivot_symmetry_t;
+
 /*
  * MAM: Fix problem that requires nqpool to exactly partition Qpts, this is unneccesary 
  */ 
@@ -88,7 +90,7 @@ class thc
    *  - chol_block_size: "8", Block size in cholesky decomposition.
    *  - r_blk: "1", Number of iterations used to process real space grid in real space algorithm.  
    *  - distr_tol: "0.2". Controls the processor grid. Larger values lead to more processors in k/Q grid axis.
-   *  - memory_frac: "0.75". fraction of available memory in a node used to estimate memory requirements/utilization. 
+   *  - memory_frac: "0.75". fraction (0, 1] of available memory in a node used to estimate memory requirements/utilization.
    */
   thc(mf::MF *mf_,
       mpi_context_t& mpi_,
@@ -109,6 +111,8 @@ class thc
   std::string const& get_ecut_center() const { return ecut_center; }
   // true: k->R and R->q of the ISDF build by FFT (math::fft::fft_kR_t); false: dense gemm
   bool get_use_fft_kR() const { return use_fft_kR; }
+  // true: the ISDF build computes T(k) at the IBZ k only and rotates it into the other k (needs pivots closed under the space group)
+  bool get_isdf_pivot_symmetry() const { return isdf_pivot_symmetry; }
   auto const& get_fft_mesh() const { return rho_g.mesh(); }
   // Semilocal xc-kernel matrix Vxc(q,u,v), built during evaluate() when
   // Vxc_file is set. Same shape/distribution as the Coulomb matrix, but a
@@ -366,6 +370,9 @@ class thc
 
   // k->R and R->q transforms of the ISDF build (get_ZquG_Cquv_fft_shared_memory) by FFT instead of gemm
   bool use_fft_kR = false;
+
+  // pivot-permutation symmetry of the ISDF build (get_ZquG_Cquv_fft_shared_memory): T(k) only at the IBZ k
+  bool isdf_pivot_symmetry = false;
 
   // truncated density grid
   grids::truncated_g_grid rho_g; 
@@ -656,6 +663,8 @@ class thc
    * @param a_range - [INPUT] range of orbital "a"
    * @param b_range - [INPUT] range of orbital "b"
    * @param pgrid   - [INPUT] processor grid for ZquG and Cquv
+   * @param ps      - [INPUT] pivot permutation maps (isdf_pivot_symmetry), or nullptr: T(k) at every explicit k.
+   *                          Only the host path with orbitals on an FFT grid accepts it.
    * @return A tuple containing:
    *         - Z^{q}_u(r) or Z^{q}_u(G): Distributed array with interpolating vectors.
    *           dims: (nqpts_ibz, nIpts, nG if (mf->orb_on_fft_grid()) else nr)
@@ -666,7 +675,8 @@ class thc
                      Tensor_t const& Xa,
                      Tensor2_t const* Xb,
                      nda::range a_range, nda::range b_range,
-                     std::array<long, 3> pgrid); 
+                     std::array<long, 3> pgrid,
+                     pivot_symmetry_t const* ps = nullptr); 
 
   /**
    * Compute the following quantities on a real-space grid:
@@ -695,7 +705,8 @@ class thc
                      Tensor2_t const* Xb,
                      nda::range a_range, nda::range b_range,
                      std::array<long, 3> pgrid,   
-                     std::array<long, 3> block_size);
+                     std::array<long, 3> block_size,
+                     pivot_symmetry_t const* ps = nullptr);
 
   /**
    * Compute the following quantities on the plane-wave basis using FFT:

@@ -26,6 +26,11 @@
 #include <iostream>
 #include <random>
 
+#include "utilities/test_common.hpp"
+#include "utilities/mpi_context.h"
+#include "mean_field/MF.hpp"
+#include "mean_field/default_MF.hpp"
+#include "grids/g_grids.hpp"
 #include "methods/ERI/pivot_symmetry.hpp"
 #include "methods/ERI/lr_field_stars.hpp"
 #include "methods/ERI/little_group_basis.hpp"
@@ -1122,5 +1127,78 @@ TEST_CASE("irrep_transforms_timing", "[.bench]") {
                                t_new / t_dense / (double(basis.val.size()) / double(Np)));
     }
 }
+
+
+// B-T1: fft_grid_rotation_map (I2 of the ISDF pivot symmetry) for every operation of a mean field. For random
+// coefficients f_G on the density G-grid, scatter_S f puts f_G at the G-vector rotated by transform_k2g(S) (as the ISDF
+// build does for a k-point outside the IBZ), and a direct sum f_S(r) = sum_G f_G exp(2 pi i n_S(G).r/N) must equal the
+// sum of the unrotated coefficients at M(r): max |f_S(r) - f_0(M(r))| / max|f_0| <= 1e-13 over 300 random grid points
+// (direct sums of ~1e3 terms). The map of the inverse operation (the mutation) must fail by O(1) for the operations
+// that are not their own inverse, so the test fixes which of S and S^-1 the map uses.
+static void check_fft_grid_rotation_map(std::string const& mf_name) {
+  auto& mpi = utils::make_unit_test_mpi_context();
+  auto mf = mf::default_MF(mpi, mf_name);
+  grids::truncated_g_grid grid(0.3 * mf.ecutrho(), mf.fft_grid_dim(), mf.recv());
+  auto mesh = grid.mesh();
+  long NX = mesh(0), NY = mesh(1), NZ = mesh(2), nnr = NX * NY * NZ, nG = grid.size();
+  auto signed_index = [&](long n) {
+    std::array<long, 3> m;
+    m[2] = n % NZ; if (m[2] > NZ / 2) m[2] -= NZ;
+    long n_ = n / NZ;
+    m[1] = n_ % NY; if (m[1] > NY / 2) m[1] -= NY;
+    m[0] = n_ / NY; if (m[0] > NX / 2) m[0] -= NX;
+    return m;
+  };
+  // 1. random coefficients and random grid points
+  std::mt19937 gen(7);
+  std::uniform_real_distribution<double> dis(-1.0, 1.0);
+  std::uniform_int_distribution<long> pick(0, nnr - 1);
+  nda::array<ComplexType, 1> f(nG);
+  for (long i = 0; i < nG; ++i) f(i) = ComplexType(dis(gen), dis(gen));
+  std::vector<long> pts(300);
+  for (auto& r : pts) r = pick(gen);
+  // direct sum sum_G f_G exp(2 pi i n(G).r/N) at grid point r, with the G-vector of coefficient i at linear index g(i)
+  auto dft = [&](nda::array<long, 1> const& g, long r) {
+    auto rr = signed_index(r);
+    long r0 = rr[0], r1 = rr[1], r2 = rr[2];
+    ComplexType sum = 0.0;
+    for (long i = 0; i < nG; ++i) {
+      auto n = signed_index(g(i));
+      double ph = 2.0 * M_PI * (double(n[0] * r0) / NX + double(n[1] * r1) / NY + double(n[2] * r2) / NZ);
+      sum += f(i) * ComplexType(std::cos(ph), std::sin(ph));
+    }
+    return sum;
+  };
+  nda::array<long, 1> g0(nG);
+  for (long i = 0; i < nG; ++i) g0(i) = grid.gv_to_fft(i);
+  double fmax = 0.0;
+  for (long r : pts) fmax = std::max(fmax, std::abs(dft(g0, r)));
+  // 2. every operation: scatter_S, and the grid map of S and (mutation) of S^-1
+  long n_mutation_fails = 0;
+  nda::array<double, 1> Gs = {0.0, 0.0, 0.0}, kin = {0.0, 0.0, 0.0};
+  auto symm_list = mf.symm_list();
+  for (auto const& S : symm_list) {
+    nda::array<long, 1> g_rot(g0);
+    nda::array<ComplexType, 1>* Xft = nullptr;
+    utils::transform_k2g(false, S, Gs, mesh, kin, g_rot, Xft);
+    nda::array<long, 1> M(nnr), M_inv(nnr);
+    methods::fft_grid_rotation_map(S, mesh, M);
+    utils::symm_op Sinv{S.Rinv, S.R, S.ft};
+    methods::fft_grid_rotation_map(Sinv, mesh, M_inv);
+    double err = 0.0, err_inv = 0.0;
+    for (long r : pts) {
+      ComplexType lhs = dft(g_rot, r);
+      err = std::max(err, std::abs(lhs - dft(g0, M(r))));
+      err_inv = std::max(err_inv, std::abs(lhs - dft(g0, M_inv(r))));
+    }
+    REQUIRE(err <= 1e-13 * fmax);
+    if (err_inv > 1e-3 * fmax) ++n_mutation_fails;
+  }
+  app_log(0, "fft_grid_rotation_map {}: {} operations, mutation (S^-1) fails for {}", mf_name, symm_list.size(), n_mutation_fails);
+  REQUIRE(n_mutation_fails > 0);
+}
+
+TEST_CASE("fft_grid_rotation_map_si333", "[pivot_symmetry]") { check_fft_grid_rotation_map("qe_si333_sym"); }
+TEST_CASE("fft_grid_rotation_map_lih222", "[pivot_symmetry]") { check_fft_grid_rotation_map("qe_lih222_sym"); }
 
 }

@@ -29,6 +29,7 @@
 #include <cmath>
 #include <random>
 #include <set>
+#include <sstream>
 #include <vector>
 #include "stdio.h"
 
@@ -40,6 +41,7 @@
 
 #include "IO/AppAbort.hpp"
 #include "IO/app_loggers.h"
+#include "spdlog/sinks/ostream_sink.h"
 #include "utilities/test_common.hpp"
 
 #include "h5/h5.hpp"
@@ -55,6 +57,9 @@
 #include "methods/ERI/eri_utils.hpp"
 #include "methods/ERI/thc.h"
 #include "methods/ERI/cholesky.h"
+#include "methods/tests/test_common.hpp"
+#include "utilities/freemem.h"
+#include "numerics/fft/fft_kR.hpp"
 
 namespace bdft_tests
 {
@@ -1161,6 +1166,128 @@ TEST_CASE("thc_use_fft_kR_ranges", "[methods]")
 TEST_CASE("thc_use_fft_kR_multi_trim", "[methods]")
 {
   check_thc_use_fft_kR("qe_lih223_sym",false,4);
+}
+
+// THC V(q,u,v) of the ISDF build with isdf_pivot_symmetry=true (T(k) at the IBZ k, rotated into the other k; node and
+// in-node blocks cut at closed pivot blocks) vs false (T(k) at every k), on pivots closed under the space group and listed
+// orbit by orbit (orbits of the interpolating points of the IBZ fit), ecut_center = "q", use_fft_kR = true. With
+// several_blocks a small memory_frac limits the pivots per node and block to the mean of the largest closed block and Np, so that the
+// build runs several contiguous closed blocks per node; the test asserts that the log reports >= 2 blocks. The pivot
+// count of those cases is set by max_seed (Si333: Np = 254 and 52, largest closed block 24, so memory_frac has a window of
+// 24..Np-1 pivots per node and block); more pivots amplify round-off in the fit more. Distinct ranges
+// at large Np (on vs off at np 1; the off build with use_fft_kR=false instead of true, same pivots, differs from off by the
+// same amount): LiH222 Np = 289: on-vs-off 1.1e-5, off(fft kR)-vs-off(gemm kR) 1.4e-5, off np 1 vs np 4 7.7e-6;
+// Si333 Np = 262: on-vs-off 5.3e-8, off(fft)-vs-off(gemm) 5.2e-8 (off np 1 vs np 4 is bitwise equal there). So the large-Np
+// difference is the fit amplification of round-off; the case stays at Np = 52, where on-vs-off is 2e-11.
+// The THC fit amplifies round-off: changing np from 1 to 4
+// moves V (off) by 1.6e-10 (a_range = b_range) and 3.0e-9 (distinct ranges), and on vs off differ by 2.6e-10..4.9e-10 and
+// 2.4e-9..2.7e-9; the tolerance is 1e-8, while a wrong rotation (grid map, phase or permutation) gives O(1).
+static void check_thc_isdf_pivot_symmetry(std::string const& mf_name, bool distinct_ranges, bool several_blocks, int max_seed)
+{
+  auto& mpi = utils::make_unit_test_mpi_context();
+  auto mf = mf::default_MF(mpi, mf_name);
+
+  auto gather_V = [&](auto const& dV) {
+    nda::array<ComplexType,3> V(dV.global_shape());
+    math::nda::gather(0,dV,std::addressof(V));
+    mpi->comm.broadcast_n(V.data(),V.size(),0);
+    return V;
+  };
+  auto rel_diff = [&](nda::array<ComplexType,3> const& A, nda::array<ComplexType,3> const& B) {
+    double nrm = 0.0, diff = 0.0;
+    for(long i=0; i<A.size(); ++i) { nrm += std::norm(B.data()[i]); diff += std::norm(A.data()[i]-B.data()[i]); }
+    return std::sqrt(diff/nrm);
+  };
+
+  auto pt_off = make_thc_ptree(mf.ecutrho()*0.3,1,1024,1e-4,1);
+  pt_off.put("ecut_center","q");
+  pt_off.put("use_fft_kR",true);
+  methods::thc thc_off(std::addressof(mf), *mpi, pt_off);
+
+  long nbnd = mf.nbnd();
+  nda::range a_rng = distinct_ranges ? nda::range(nbnd/2) : nda::range(-1,-1);
+  nda::range b_rng = distinct_ranges ? nda::range(nbnd) : nda::range(-1,-1);
+
+  // 1. interpolating points of the IBZ fit, closed under the space group and listed orbit by orbit
+  auto [ri_seed,dXs,dXs_b] = thc_off.interpolating_points<HOST_MEMORY>(0,max_seed,a_rng,b_rng);
+  auto mesh = thc_off.get_fft_mesh();
+  nda::array<long,1> seed(ri_seed.size());
+  for(long i=0; i<seed.size(); ++i) seed(i) = ri_seed.data()[i];
+  auto closed = methods::close_pivots_under_symmetry(mf, seed, mesh);
+  memory::array<HOST_MEMORY,long,1> ri(closed.size());
+  for(long i=0; i<closed.size(); ++i) ri(i) = closed(i);
+
+  // 2. blocks: cap on the pivots per node and block at the largest closed block
+  auto ps = methods::make_pivot_symmetry(mf, closed, mesh);
+  long nblocks = ps.block_start.size(), max_block = 0;
+  for(long b=0; b<nblocks; ++b)
+    max_block = std::max(max_block, (b+1<nblocks ? ps.block_start[b+1] : long(closed.size())) - ps.block_start[b]);
+  // 3. thc_on; several_blocks: memory_frac such that the build fits the mean of the largest closed block and Np pivots per node and block, from
+  //    nI_per_node = floor(freemem * memory_frac / m0) (the memory model of get_ZquG_Cquv_fft_shared_memory) minus the
+  //    fft_kR scratch, so that the pivots (Np > max_block + 1) are cut into several blocks
+  auto pt_on = pt_off;
+  pt_on.put("isdf_pivot_symmetry",true);
+  if(several_blocks) {
+    REQUIRE( nblocks >= 2 );
+    REQUIRE( 2*max_block < long(closed.size()) );
+    double nkpts = mf.nkpts(), nk_full = mf.nkpts() - mf.nkpts_trev_pairs();
+    double nnr = mesh(0)*mesh(1)*mesh(2), ng = mf.wfc_truncated_grid()->size();
+    double m0 = nk_full*mf.nbnd() + (2.0*mf.nkpts_ibz() + 2.0*nk_full)*ng + (2.0*nkpts - mf.nkpts_trev_pairs())*nnr;
+    if(distinct_ranges) m0 += nkpts*nnr;
+    double scratch = 2.0*math::fft::fft_kR_t::default_block*nkpts*mpi->node_comm.size();
+    double frac = (0.5*(max_block+long(closed.size()))*m0 + scratch) * sizeof(ComplexType) / (double(utils::freemem())*1024.0*1024.0);
+    REQUIRE( frac <= 1.0 );
+    pt_on.put("memory_frac",frac);
+  }
+  methods::thc thc_on(std::addressof(mf), *mpi, pt_on);
+  REQUIRE( thc_on.get_isdf_pivot_symmetry() );
+  auto [dXa,dXb] = thc_off.interpolating_basis<HOST_MEMORY>(ri,0,a_rng,b_rng);
+  REQUIRE( dXb.has_value() == distinct_ranges );
+  auto V_off = gather_V(std::get<0>(thc_off.evaluate<HOST_MEMORY>(ri,dXa,dXb,false,a_rng,b_rng)));
+  // the build logs "# of blocks used to process Ipts:N" (level 2): capture it
+  std::ostringstream log_stream;
+  auto log_sink = std::make_shared<spdlog::sinks::ostream_sink_mt>(log_stream);
+  auto logger = app_get_logger("std_console","%v");
+  logger->sinks().push_back(log_sink);
+  int verbosity_saved = __app_verbosity__;
+  set_output_level(mpi->comm.root(),2);
+  auto V_on = gather_V(std::get<0>(thc_on.evaluate<HOST_MEMORY>(ri,dXa,dXb,false,a_rng,b_rng)));
+  logger->flush();
+  logger->sinks().pop_back();
+  set_output_level(mpi->comm.root(),verbosity_saved);
+  long nblk_run = 0;
+  if(mpi->comm.root()) {
+    auto text = log_stream.str();
+    std::string const key = "# of blocks used to process Ipts:";
+    auto pos = text.find(key);
+    REQUIRE( pos != std::string::npos );
+    nblk_run = std::stol(text.substr(pos + key.size()));
+  }
+  mpi->comm.broadcast_n(&nblk_run,1,0);
+  if(several_blocks) REQUIRE( nblk_run >= 2 );   // the memory_frac above makes the build run several blocks per node
+
+  double d_on = rel_diff(V_on,V_off);
+  app_log(0,"thc_isdf_pivot_symmetry {} (distinct ranges: {}, several blocks: {}): Np = {}, {} closed blocks (largest {}), {} ISDF blocks, "
+            "|V_on-V_off|/|V| = {:.3e}",
+          mf_name,distinct_ranges,several_blocks,closed.size(),nblocks,max_block,nblk_run,d_on);
+  REQUIRE( d_on <= 1e-8 );
+}
+
+TEST_CASE("thc_isdf_pivot_symmetry", "[methods]")
+{
+  check_thc_isdf_pivot_symmetry("qe_lih222_sym",false,false,6);
+}
+
+// Si 333: operations of order 3 (not their own inverse), so a rotation by S^-1 instead of S is detected
+TEST_CASE("thc_isdf_pivot_symmetry_si333", "[methods]")
+{
+  check_thc_isdf_pivot_symmetry("qe_si333_sym",false,true,40);
+}
+
+// a_range != b_range: the Xb leg of the build
+TEST_CASE("thc_isdf_pivot_symmetry_ranges", "[methods]")
+{
+  check_thc_isdf_pivot_symmetry("qe_si333_sym",true,true,20);
 }
 
 TEST_CASE("thc_ecut_center_q_geometry", "[methods]")
