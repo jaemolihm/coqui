@@ -86,10 +86,11 @@ def make_thc_coulomb(mf, params):
           irreducible k-points only and obtain the other k-points by the permutation
           of the pivots under the space group. The result is the same up to round-off.
           Requires pivots closed under the space group (a closed ``pivot_file``,
-          listed orbit by orbit if there is more than one node or block), ``ecut_center="q"``, orbitals on an FFT grid, one
-          spinor component and host memory (aborts otherwise); aborts if the
-          collocation matrices do not obey the permutation relation. Not stored in
-          ``save``.
+          listed orbit by orbit if there is more than one node or block),
+          ``ecut_center="q"``, ``use_fft_kR=True`` with more than one k-point, orbitals
+          on an FFT grid, one spinor component and host memory (aborts otherwise);
+          aborts if the collocation matrices do not obey the permutation relation. Not
+          stored in ``save``.
         - ``storage`` *(str, optional, default ``"incore"``)* — how integrals are
           stored after construction. ``"incore"`` keeps them in memory;
           ``"outcore"`` reads them from the HDF5 file on demand.

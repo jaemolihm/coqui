@@ -150,8 +150,8 @@ auto make_wfc_to_rho(utils::mpi_context_t<mpi3::communicator>& mpi,
  *          k-points are the unshifted full Monkhorst-Pack mesh. Host memory with orbitals on an FFT grid only (aborts otherwise).
  *  - isdf_pivot_symmetry: false. true computes T(k,u,r) of the ISDF build at the IBZ k only and rotates it into the other
  *          k by the permutation of the pivots (needs pivots closed under the space group, e.g. a
- *          closed pivot_file, listed orbit by orbit if there is more than one node or block; ecut_center = "q"; orbitals on an FFT grid; npol = 1; host memory). Same result as
- *          false up to round-off. Aborts if the pivots are not closed or X(k) is not the permuted X(k_ibz).
+ *          closed pivot_file, listed orbit by orbit if there is more than one node or block; ecut_center = "q"; use_fft_kR = true with
+ *          more than one k-point; orbitals on an FFT grid; npol = 1; host memory). Same result as false up to round-off. Aborts if the pivots are not closed or X(k) is not the permuted X(k_ibz).
  *  - thresh: "1e-5", Threshold in cholesky decomposition.
  *  - band_weights: "true". For an augmented mean field, weight the bands by the
  *          stored augmentation singular values in the pivot search and zeta fit.
@@ -232,6 +232,8 @@ thc::thc(mf::MF *mf_,
   utils::check(vxc_block_size>0, "Error in thc: Invalid Vxc_block_size:{}",vxc_block_size);
   utils::check(not isdf_pivot_symmetry or ecut_center == "q",
                "Error in thc: isdf_pivot_symmetry requires ecut_center = 'q' (got '{}').",ecut_center);
+  utils::check(not isdf_pivot_symmetry or (use_fft_kR and mf->nkpts() > 1),
+               "Error in thc: isdf_pivot_symmetry requires use_fft_kR = true and more than one k-point.");
   utils::check(not isdf_pivot_symmetry or (mf->has_wfc_grid() and mf->npol_in_basis() == 1),
                "Error in thc: isdf_pivot_symmetry requires orbitals on an FFT grid and npol = 1.");
 
