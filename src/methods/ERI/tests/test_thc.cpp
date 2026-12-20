@@ -1162,6 +1162,90 @@ TEST_CASE("thc_use_fft_kR_ranges", "[methods]")
   check_thc_use_fft_kR("qe_si333_sym",true,1);
 }
 
+// ISDF build on u-whole layouts, V, the dual head Zbar and S^-1 zeta (I) from thc.evaluate vs a dense host reference
+// built from the gathered interpolating vectors zeta(q,u,G) of thc.evaluate_isdf_only (same fit): S = zeta zeta^H,
+// V = Z~ Z~^H / (Omega Nk) with Z~ = sqrt(v) zeta, Zbar = conj(S)^-1 Z_qu (Z_qu = the returned head vector) and
+// I = S^-1 zeta, with nda::inverse. Run on the default grid (one pool per q point, G split inside the pool) and on one
+// pool of all ranks (1,1,np). The reference sums the same terms in another order and solves with a dense inverse, so
+// all three agree to round-off: tolerance 1e-12 relative, about 1000x the measured difference (<= 1e-15 at np 1 and 4;
+// cond(S) is small on this fixture). V must be exactly Hermitian in (u,v): S and V are mirrored from the
+// lower triangle after the pool reduction. A pool grid with an uneven number of q points per pool is not covered
+// (the Si 333 mesh gives an even split at the tested np).
+TEST_CASE("thc_local_gram", "[methods]")
+{
+  auto& mpi = utils::make_unit_test_mpi_context();
+  auto mf = mf::default_MF(mpi, "qe_si333_sym");
+
+  auto gather_3d = [&](auto const& dA) {
+    nda::array<ComplexType,3> A(dA.global_shape());
+    math::nda::gather(0,dA,std::addressof(A));
+    mpi->comm.broadcast_n(A.data(),A.size(),0);
+    return A;
+  };
+  auto rel_diff = [](auto const& A, auto const& B) {
+    double nrm = 0.0, diff = 0.0;
+    for(long i=0; i<A.size(); ++i) {
+      nrm += std::norm(B.data()[i]);
+      diff += std::norm(A.data()[i]-B.data()[i]);
+    }
+    return std::sqrt(diff/nrm);
+  };
+
+  auto pt = make_thc_ptree(mf.ecutrho()*0.3,1,1024,1e-4,1);
+  methods::thc thc(std::addressof(mf), *mpi, pt);
+  long nbnd = mf.nbnd();
+  nda::range all_rng(-1,-1);
+  auto [ri,dXa,dXb] = thc.interpolating_points<HOST_MEMORY>(0,nbnd*4,all_rng,all_rng);
+
+  for(auto pgrid : {std::array<long,3>{0,0,0}, std::array<long,3>{1,1,long(mpi->comm.size())}}) {
+    auto zeta = gather_3d(thc.evaluate_isdf_only<HOST_MEMORY>(ri,dXa,dXb,all_rng,all_rng,pgrid));
+    auto [V,Zhead,Zbar,I] = thc.evaluate<HOST_MEMORY>(ri,dXa,dXb,true,all_rng,all_rng,pgrid);
+    REQUIRE( I.has_value() );
+    auto Vg = gather_3d(V), Ig = gather_3d(*I);
+
+    // Dense reference
+    long nq = zeta.extent(0), Np = zeta.extent(1), ng = zeta.extent(2);
+    nda::array<ComplexType,3> V_ref(nq,Np,Np), I_ref(nq,Np,ng);
+    nda::array<ComplexType,2> Zbar_ref(nq,Np);
+    nda::array<RealType,1> v_zero = {0.0,0.0,0.0};
+    auto vG = thc.get_vG();   // evaluate is not const
+    memory::unified_array<ComplexType,1> v_G(ng);   // v(|G - Q|)
+    for(long q=0; q<nq; ++q) {
+      nda::array<ComplexType,2> zq = zeta(q,nda::range::all,nda::range::all);
+      nda::array<ComplexType,2> S(Np,Np), Zt(zq), Vq(Np,Np);
+      nda::blas::gemm(ComplexType(1.0), zq, nda::dagger(zq), ComplexType(0.0), S);
+      vG.evaluate(v_G, mf.lattv(), thc.get_rho_g().g_vectors(), v_zero, mf.Qpts()(q,nda::range::all));
+      for(long u=0; u<Np; ++u)
+        for(long g=0; g<ng; ++g) Zt(u,g) *= std::sqrt(v_G(g));
+      nda::blas::gemm(ComplexType(1.0)/mf.volume()/mf.nkpts(), Zt, nda::dagger(Zt), ComplexType(0.0), Vq);
+      V_ref(q,nda::range::all,nda::range::all) = Vq;
+      nda::matrix<ComplexType> Sm(S), Scm(Np,Np), Iq(Np,ng);
+      for(long u=0; u<Np; ++u)
+        for(long v=0; v<Np; ++v) Scm(u,v) = std::conj(S(u,v));
+      nda::matrix<ComplexType> Sinv = nda::inverse(Sm), Scinv = nda::inverse(Scm);
+      nda::blas::gemm(ComplexType(1.0), Sinv, zq, ComplexType(0.0), Iq);
+      I_ref(q,nda::range::all,nda::range::all) = Iq;
+      for(long u=0; u<Np; ++u) {
+        ComplexType x = 0.0;
+        for(long v=0; v<Np; ++v) x += Scinv(u,v)*Zhead(q,v);
+        Zbar_ref(q,u) = x;
+      }
+    }
+
+    double dV = rel_diff(Vg,V_ref), dZbar = rel_diff(Zbar,Zbar_ref), dI = rel_diff(Ig,I_ref);
+    double herm = 0.0;
+    for(long q=0; q<nq; ++q)
+      for(long u=0; u<Np; ++u)
+        for(long v=0; v<Np; ++v) herm = std::max(herm, std::abs(Vg(q,u,v)-std::conj(Vg(q,v,u))));
+    app_log(0,"thc_local_gram: grid ({},{},{}): |V-V_ref|/|V_ref| = {}, |Zbar-Zbar_ref|/|Zbar_ref| = {}, "
+              "|I-I_ref|/|I_ref| = {}, max|V-V^H| = {}",pgrid[0],pgrid[1],pgrid[2],dV,dZbar,dI,herm);
+    REQUIRE( dV <= 1e-12 );
+    REQUIRE( dZbar <= 1e-12 );
+    REQUIRE( dI <= 1e-12 );
+    REQUIRE( herm == 0.0 );
+  }
+}
+
 // LiH 2x2x3 mesh: several TRIM points next to the time-reversal pairs
 TEST_CASE("thc_use_fft_kR_multi_trim", "[methods]")
 {

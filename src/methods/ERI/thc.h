@@ -249,10 +249,11 @@ class thc
    * @param return_Sinv_Ivec - [INPUT] return inverse of overlap matrix for \zeta^{q}_mu(r)
    * @param a_range - [INPUT] range of orbital "a"
    * @param b_range - [INPUT] range of orbital "b"
-   * @param pgrid3D - [INPUT] processor grid
+   * @param pgrid3D - [INPUT] processor grid (q pools, u, G); pgrid3D[1] must be 1: u is whole on every rank and G is
+   *                  split inside each q pool
    * @return A tuple containing:
    *         - V_{\mu,\nu}: Distributed array with Coulomb matrix in the basis of interpolating vectors.
-   *                        dims: (nqpts_ibz, nIpts, nIpts), distributed along nIpts rows only.
+   *                        dims: (nqpts_ibz, nIpts, nIpts), distributed along q and the columns v; u (rows) is whole.
    *         -
    */
   template<MEMORY_SPACE MEM = HOST_MEMORY, typename Tensor_t = _darray_t_<MEM,4>>
@@ -328,7 +329,7 @@ class thc
   *
   * Returns Vuv(q,u,v), where:
   *  - Vuv: Distributed array with the coulomb matrix, Vuv = sum_n I(q,u,n)*conj(I(q,v,n))
-  *    -> dims: [nqpts_ibz,nIpts, nIpts], distributed along rows only.
+  *    -> dims: [nqpts_ibz,nIpts, nIpts], distributed along q and the columns v; u (rows) is whole.
   */
  /*
   template<MEMORY_SPACE MEM = HOST_MEMORY>
@@ -357,6 +358,10 @@ class thc
               Tensor_t const& Xb,
               std::array<long, 3> pgrid3D = {0,0,0});
 
+  /**
+   * Interpolating vectors Z(q,u,G) only, without the Coulomb matrix (see intvec_impl with return_coul_matrix = false).
+   * pgrid3D (q pools, u, G): pgrid3D[1] must be 1; Z is distributed along q and G, u (rows) is whole.
+   */
   template<MEMORY_SPACE MEM = HOST_MEMORY, typename Tensor_t = _darray_t_<MEM,4>>
   auto evaluate_isdf_only(memory::array<MEM,long,1> const& ri,
                           Tensor_t const& Xa,
@@ -524,14 +529,15 @@ class thc
    * @param return_Sinv_Ivec - [INPUT] return inverse of overlap matrix for \zeta^{q}_mu(r)
    * @param a_range - [INPUT] range of orbital "a"
    * @param b_range - [INPUT] range of orbital "b"
-   * @param pgrid3D - [INPUT] processor grid
+   * @param pgrid3D - [INPUT] processor grid (q pools, u, G); pgrid3D[1] must be 1: u is whole on every rank and G is
+   *                  split inside each q pool
    * @return A tuple containing:
    *         if return_coul_matrix == False:
    *           - Z_quG: Distributed array with interpolating vectors. Depending
    *             dims: (nqpts_ibz, nIpts, nG if (mf->orb_on_fft_grid()) else nr)
    *         else:
    *           - V_{\mu,\nu}: Distributed array with Coulomb matrix in the basis of interpolating vectors.
-   *             dims: (nqpts_ibz, nIpts, nIpts), distributed along nIpts rows only.
+   *             dims: (nqpts_ibz, nIpts, nIpts), distributed along q and the columns v; u (rows) is whole.
    *           - \zeta^{q}_{\mu}(G=0):
    *           - \tilde{\zeta}^{q}_{\mu}(G=0):
    */

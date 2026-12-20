@@ -437,8 +437,8 @@ thc::thc(mf::MF *mf_,
                  "EXTRA_scatter","EXTRA_phase","ZUR_Utr","ZUR_kR","ZUR_had","ZUR_RQ","ZUR_Cquv","ZUR_pack","ZUR_copy",
                  "ZUR_kRq","ZUR_wait","ZUR_FFT",
                  // stages of the ISDF build: interpolating_basis, orbital read of the fit, dual head
-                 "IntBasis","IV_orbs","ZBAR","ZBAR_gram","ZBAR_inv","ZBAR_Ivec","ZBAR_head",
-                 // allocations after int. vectors (ZBAR, VCoul)
+                 "IntBasis","IV_orbs","ZBAR","ZBAR_gram","ZBAR_solve","ZBAR_head","LS_assemble","LS_solve",
+                 // allocations after int. vectors (dual head, VCoul)
                  "ALLOC_post",
                  // leaf sub-clocks splitting the ALLOC total
                  "A_outzero","A_free","A_wait","A_redist","A_darray","A_shmwin",
@@ -835,25 +835,29 @@ void thc::print_timers()
   app_log(2,"        -> R->q (gemm):    {}",Timer.elapsed("ZUR_RQ"));
   app_log(2,"        -> C(q,u,v) gather:{}",Timer.elapsed("ZUR_Cquv"));
   app_log(2,"        -> r->G pack:      {}",Timer.elapsed("ZUR_pack"));
-  app_log(2,"      - extra (setup; on the device path also scatter and phase): {}",t_extra);
+  app_log(2,"      - extra (setup): {}",t_extra);
   app_log(2,"      - ls solve:          {}",t_ls);
+  app_log(2,"        -> assemble C(q) (pool all_reduce): {}",Timer.elapsed("LS_assemble"));
+  app_log(2,"        -> serial solve:   {}",Timer.elapsed("LS_solve"));
   app_log(2,"      - untimed:           {}",t_iv - t_alloc - t_iv_orbs - t_zur - t_extra - t_ls);
   const double t_zbar = Timer.elapsed("ZBAR");
-  app_log(2,"    S = ZZ^H, S^-1, dual head: {}",t_zbar);
-  app_log(2,"      - S = ZZ^H:          {}",Timer.elapsed("ZBAR_gram"));
-  app_log(2,"      - S^-1:              {}",Timer.elapsed("ZBAR_inv"));
-  app_log(2,"      - S^-1 Z (I(q,u,G)): {}",Timer.elapsed("ZBAR_Ivec"));
-  app_log(2,"      - dual head (Z(G=0), gemv, reduce): {}",Timer.elapsed("ZBAR_head"));
+  app_log(2,"    S = ζζ^H, dual head, S^-1 ζ: {}",t_zbar);
+  app_log(2,"      - S = ζζ^H (herk, pool all_reduce): {}",Timer.elapsed("ZBAR_gram"));
+  app_log(2,"      - solves S [I | x] = [ζ | ζ(G=0)] (local): {}",Timer.elapsed("ZBAR_solve"));
+  app_log(2,"      - head vectors, dual head all_reduce: {}",Timer.elapsed("ZBAR_head"));
+  app_log(2,"      - other (allocations, loop): {}",t_zbar - Timer.elapsed("ZBAR_gram") - Timer.elapsed("ZBAR_solve") -
+                                             Timer.elapsed("ZBAR_head"));
+  app_log(2,"    Vxc(q,u,v):            {}",Timer.elapsed("VXC"));
   app_log(2,"    coulomb matrix:        {}",Timer.elapsed("VCoul"));
   app_log(2,"    untimed:               {}",Timer.elapsed("TOTAL") - Timer.elapsed("IO_SAVE") - Timer.elapsed("IntPts") -
-                                           Timer.elapsed("IntBasis") - t_iv - t_zbar - Timer.elapsed("VCoul"));
+                                           Timer.elapsed("IntBasis") - t_iv - Timer.elapsed("VXC") - t_zbar - Timer.elapsed("VCoul"));
   app_log(2,"  * overlapping counters (inside the lines above):");
   app_log(2,"    IO (orbs):             {}",Timer.elapsed("IO_ORBS"));
   app_log(2,"    communications:        {}",Timer.elapsed("COMM")+Timer.elapsed("ip_COMM"));
   app_log(2,"    fft:                   {}",Timer.elapsed("FFT"));
   app_log(2,"      - fft (planning):    {}",Timer.elapsed("FFTPLAN"));
   app_log(2,"    gemm (in Tur):         {}",Timer.elapsed("GEMM"));
-  app_log(2,"    allocations in ZBAR and coulomb matrix: {}",Timer.elapsed("ALLOC_post"));
+  app_log(2,"    allocations in dual head, coulomb matrix: {}",Timer.elapsed("ALLOC_post"));
   utils::memory_report(2);
   app_log(2,"\n");
 }

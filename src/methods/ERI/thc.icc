@@ -32,6 +32,9 @@
 #include "mean_field/distributed_orbital_readers.hpp"
 #include "grids/g_grids.hpp"
 #include "numerics/shared_array/nda.hpp"
+#if defined(ENABLE_SLATE)
+#include "blas.hh"
+#endif
 
 // include auxiliary routines
 #include "methods/ERI/thc_aux.icc"
@@ -1902,6 +1905,52 @@ void thc::build_Vxc_quv(DArr_t const& Z_quG,
   app_log(1, "  Vxc(q,u,v) done: {0:.3f} sec\n", Timer.elapsed("VXC"));
 }
 
+namespace thc_gram
+{
+
+/**
+ * S = A A^H summed over the ranks of a pool, exactly Hermitian, for one rank's columns A (n x m, row-major).
+ *
+ * Called by thc::intvec_impl on its owned G columns of Z(q) (u whole on every rank), once per q for S and once for V.
+ * Each rank forms the lower triangle of A A^H (herk, half of the zgemm flops), the lower triangles are summed over
+ * the pool by one all_reduce, and the upper triangle is then set to the conjugate transpose of the lower one with a
+ * real diagonal. The mirror comes after the reduce so that S is exactly Hermitian: the reduced sum has no (i,j) / (j,i)
+ * pair whose reduction orders could differ. Without SLATE (no blaspp) the local product is a full zgemm and the mirror
+ * overwrites its upper triangle. Host memory only.
+ */
+void pool_gram(nda::MemoryArrayOfRank<2> auto const& A, nda::MemoryArrayOfRank<2> auto&& S,
+               mpi3::communicator& pool_comm)
+{
+  long n = A.extent(0), m = A.extent(1);
+  utils::check(A.indexmap().strides()[1] == 1 and S.indexmap().strides()[1] == 1,
+               "thc_gram::pool_gram: the last stride of A and S must be 1.");
+
+  // 1. Local lower triangle of A A^H on the owned columns
+  S() = ComplexType(0.0);
+  if(m > 0) {
+#if defined(ENABLE_SLATE)
+    blas::herk(blas::Layout::RowMajor, blas::Uplo::Lower, blas::Op::NoTrans, n, m, 1.0,
+               A.data(), A.indexmap().strides()[0], 0.0, S.data(), S.indexmap().strides()[0]);
+#else
+    nda::blas::gemm(ComplexType(1.0), A, nda::dagger(A), ComplexType(0.0), S);
+#endif
+  }
+
+  // 2. Sum over the pool
+  pool_comm.all_reduce_in_place_n(S.data(), S.size(), std::plus<>{});
+
+  // 3. S(i,j) = conj(S(j,i)) for i < j, real diagonal
+  constexpr long tile = 64;
+  for(long ii=0; ii<n; ii+=tile)
+    for(long jj=0; jj<=ii; jj+=tile)
+      for(long i=ii; i<std::min(ii+tile,n); ++i)
+        for(long j=jj; j<std::min(jj+tile,n); ++j)
+          if(j < i) S(j,i) = std::conj(S(i,j));
+  for(long i=0; i<n; ++i) S(i,i) = ComplexType(S(i,i).real(), 0.0);
+}
+
+} // thc_gram
+
 // MAM: Given C_skai, the only modification needed, in addition to implementing the version with
 // a separate Xb, is to pass as Xa: transpose(C_skai) * Xa, which will lead to the appropriate Tkur.
 // Instead of expecting the users of the routine to do this, write a new evaluate routine that 
@@ -1914,17 +1963,21 @@ auto thc::intvec_impl(nda::MemoryArrayOfRank<1> auto const& IPts,
                       bool return_Sinv_Ivec, 
                       nda::range a_range, nda::range b_range, std::array<long, 3> pgrid3D)
 {
+  // The fit, the Gram products and the dual head below are serial host LAPACK/BLAS calls
+  if constexpr (MEM != HOST_MEMORY) {
+    utils::check(false, "thc::intvec_impl: not supported on device memory (serial host LAPACK/BLAS); use host memory.");
+    // Unreachable (utils::check aborts); a value of the host path's return type keeps the call sites compiling
+    if constexpr (return_coul_matrix)
+      return std::tuple<_darray_t_<MEM,3>, memory::array<MEM,ComplexType,2>, memory::array<MEM,ComplexType,2>,
+                        std::optional<_darray_t_<MEM,3>>>{};
+    else
+      return _darray_t_<MEM,3>{};
+  } else {
   Timer.start("IntVecs");
-  using local_Array_t = memory::array<MEM,ComplexType,3>;
-  // MAM: temporary HACK until I figure out why slate::lu_solve seg faults with device memory
-  using local_uArray_t = std::conditional_t<MEM==HOST_MEMORY, memory::host_array<ComplexType,3>,
-          						  memory::unified_array<ComplexType,3>>; 
   app_log(1,"*********************************************************************");
   app_log(1,"  ISDF - fitting interpolating vectors to pair densities ");
   app_log(1,"*********************************************************************");
   using math::nda::make_distributed_array; 
-  using math::nda::transpose;
-  using math::nda::dagger;
   decltype(nda::range::all) all;
 
   auto Q  = mf->Qpts();
@@ -1945,10 +1998,14 @@ auto thc::intvec_impl(nda::MemoryArrayOfRank<1> auto const& IPts,
   {
     pgrid3D[0] = utils::find_proc_grid_max_npools(mpi->comm.size(),nqpts_ibz,distr_tol);
     long np = mpi->comm.size() / pgrid3D[0]; 
-    // MAM: in case of irregular grids, e.g. (uxr:17x1), which axis should be larger???
-    pgrid3D[1] = utils::find_proc_grid_min_diff(np,1,1);
-    pgrid3D[2] = np/pgrid3D[1]; 
+    // u is whole on every rank and G is split inside each q pool: the fit and the Gram products below are serial
+    // LAPACK/BLAS calls on the owned G columns, summed over the pool
+    pgrid3D[1] = 1;
+    pgrid3D[2] = np;
   }
+  utils::check(pgrid3D[1] == 1, "thc::intvec_impl: the processor grid ({},{},{}) splits the interpolating points u; "
+               "the fit and the Gram products need u whole on every rank (pgrid[1] == 1).",
+               pgrid3D[0], pgrid3D[1], pgrid3D[2]);
 
   utils::check(mpi->comm.size()==(pgrid3D[0]*pgrid3D[1]*pgrid3D[2]),
                "Error: Inconsistent processor grid: ({},{},{}) with number of MPI tasks:{}",
@@ -1985,42 +2042,54 @@ auto thc::intvec_impl(nda::MemoryArrayOfRank<1> auto const& IPts,
                C_quv.block_size()[2] == block_size[1],
                "Error: Block size mismatch. Oh oh...");
 
-  // MAM: leave option for round-robin serial solves!  
   Timer.start("LSSolve");
-  // ls-solve IVecs = ls_solve( (C^H*C), (C^H*Z) )
-  // conjugate and use transposed (e.g. in column-major)
-  using lArray_t = std::conditional_t<MEM==HOST_MEMORY, memory::host_array<ComplexType,2>,
-                                      memory::unified_array<ComplexType,2>>;
-  {
-    mpi3::communicator q_intra_comm = mpi->comm.split(C_quv.origin()[0],mpi->comm.rank());   
-    for( auto [iq,q] : itertools::enumerate(Z_quG.local_range(0)) ) { 
+  // u is whole on every rank: the q pool assembles C(q) from the owned columns by one all_reduce, and each rank solves
+  // C(q) zeta = Z(q) for its owned G columns with the serial branch of lu_solve / least_squares_solve
+  using lArray_t = memory::host_array<ComplexType,2>;
+  mpi3::communicator q_intra_comm = mpi->comm.split(C_quv.origin()[0],mpi->comm.rank());
+  mpi3::communicator self_comm = mpi->comm.split(mpi->comm.rank(),0);
+  const long ng_loc = Z_quG.local_shape()[2];
+  // The pool all_reduce of gram_uv (LS_assemble, pool_gram) counts Np^2 elements as an int
+  utils::check(nIpts*nIpts < std::numeric_limits<int>::max(), "thc::intvec_impl: Np^2 = {} exceeds the int32 "
+               "count limit of the pool all_reduce.", nIpts*nIpts);
+  lArray_t gram_uv(nIpts,nIpts);   // C(q), then S(q), then V(q) of the q being processed
+  // A X = B on this rank alone (serial branch of lu_solve / least_squares_solve), B (nIpts x ncol) is overwritten by X
+  auto solve_on_rank = [&](lArray_t& A, auto& B, long ncol) {
+    memory::darray_view_t<lArray_t,mpi3::communicator> Aview(std::addressof(self_comm),
+              {1,1}, {nIpts,nIpts}, {0,0}, {nIpts,nIpts}, A);
+    memory::darray_view_t<lArray_t,mpi3::communicator> Bview(std::addressof(self_comm),
+              {1,1}, {nIpts,ncol}, {0,0}, {nIpts,ncol}, B);
+    if (use_least_squares) {
+      long info = math::nda::slate_ops::least_squares_solve<true>(Aview,Bview);
+      utils::check(info==0,"  thc::evaluate::least_squares_solve returned info={}.",info);
+    } else {
+      long info = math::nda::slate_ops::lu_solve<true>(Aview,Bview);
+      utils::check(info==0,"  thc::evaluate::lu_solve returned info={}.",info);
+    }
+  };
+  for( auto [iq,q] : itertools::enumerate(Z_quG.local_range(0)) ) {
 
-      // this should be a standalone function, for slicing distributed arrays
-      auto C2D = C_quv.local()(iq,all,all);
-      auto Z2D = Z_quG.local()(iq,all,all);
-      memory::darray_view_t<lArray_t,mpi3::communicator> Ciq(std::addressof(q_intra_comm),
-                {pgrid3D[1],pgrid3D[2]}, {nIpts,nIpts}, {C_quv.origin()[1], C_quv.origin()[2]},
-                {block_size[1],block_size[1]}, C2D);
-      memory::darray_view_t<lArray_t,mpi3::communicator> Ziq(std::addressof(q_intra_comm),
-                {pgrid3D[1],pgrid3D[2]}, {nIpts,Z_quG.global_shape()[2]}, 
-                {Z_quG.origin()[1], Z_quG.origin()[2]},
-                {block_size[1],block_size[2]}, Z2D);
+    // 1. C(q) ζ(q) = Z(q), ζ(q,u,G) on the owned G columns: C(q) on every rank of the pool (owned columns in place,
+    //    zeros elsewhere, summed over the pool)
+    Timer.start("LS_assemble");
+    gram_uv() = ComplexType(0.0);
+    gram_uv(all,C_quv.local_range(2)) = C_quv.local()(iq,all,all);
+    q_intra_comm.all_reduce_in_place_n(gram_uv.data(), gram_uv.size(), std::plus<>{});
+    Timer.stop("LS_assemble");
 
-      if (use_least_squares) {
-        long info = math::nda::slate_ops::least_squares_solve<true>(Ciq,Ziq);
-        utils::check(info==0,"  thc::evaluate::least_squares_solve returned info={}.",info);
-      } else { 
-        long info = math::nda::slate_ops::lu_solve<true>(Ciq,Ziq);
-        utils::check(info==0,"  thc::evaluate::lu_solve returned info={}.",info);
-      }
-    } 
+    // 2. Solve for ζ(q) on the owned columns, Z(q) is overwritten
+    if(ng_loc == 0) continue;
+    auto Z2D = Z_quG.local()(iq,all,all);
+    Timer.start("LS_solve");
+    solve_on_rank(gram_uv, Z2D, ng_loc);
+    Timer.stop("LS_solve");
   }
   Timer.stop("LSSolve");
   Timer.stop("IntVecs"); 
 
   if constexpr (return_coul_matrix) {
 
-    // 1. Z(q,u,g) *= [slot g in S_q] under ecut_center = "q": S = Z Z^H, the head vectors, I(q,u,G) and the Coulomb
+    // 3. ζ(q,u,g) *= [slot g in S_q] under ecut_center = "q": S = ζ ζ^H, the head vectors, I(q,u,G) and the Coulomb
     // matrix below then all sum over S_q = {G : |G - Q|^2 <= 2 ecut} (the fit itself is column by column in G).
     // The G = 0 slot is in every S_q, so the head vectors keep their meaning.
     if(ecut_center == "q") {
@@ -2033,14 +2102,9 @@ auto thc::intvec_impl(nda::MemoryArrayOfRank<1> auto const& IPts,
                                      "at iq = {}: |Q| is larger than the cutoff radius.", q);
         for( long g=0; g<coul_slots.size(); ++g ) mask(g) = (in_sphere(g) ? ComplexType(1.0) : ComplexType(0.0));
         auto Zl = Z_quG.local();
-        if constexpr (MEM==HOST_MEMORY) {
-          for( auto iu : nda::range(Z_quG.local_shape()[1]) )
-            for( auto [ig, g] : itertools::enumerate(Z_quG.local_range(2)) )
-              Zl(iq, iu, ig) *= mask(g);
-        } else {
-          nda::tensor::elementwise(ComplexType(1.0),mask(Z_quG.local_range(2)),"g",
-                                   ComplexType(1.0),Zl(iq,all,all),"ug",nda::tensor::op::MUL);
-        }
+        for( auto iu : nda::range(Z_quG.local_shape()[1]) )
+          for( auto [ig, g] : itertools::enumerate(Z_quG.local_range(2)) )
+            Zl(iq, iu, ig) *= mask(g);
       }
     }
 
@@ -2051,67 +2115,12 @@ auto thc::intvec_impl(nda::MemoryArrayOfRank<1> auto const& IPts,
     if(vxc_file != "")
       build_Vxc_quv(Z_quG, pgrid3D, block_size);
 
-    // First compute the inverse of overlap matrices
+    // The overlap matrix S(q) = ζ ζ^H, the dual head and S^-1 ζ on the owned G columns
     Timer.start("ZBAR");
-    // (a) S(q) = Z Z^H
-    Timer.start("ZBAR_gram");
-    math::nda::slate_ops::multiply(Z_quG, dagger(Z_quG), C_quv);
-    Timer.stop("ZBAR_gram");
-    // (b) S^-1 = S \ 1 for every q of the pool
-    Timer.start("ZBAR_inv");
-    {
-      std::vector<std::pair<long,long> > diag_idx;
-      for (auto [iu, u] : itertools::enumerate(C_quv.local_range(1))) {
-        for (auto [iv, v] : itertools::enumerate(C_quv.local_range(2))) {
-          if (u == v) diag_idx.push_back({iu, iv});
-        }
-      }
-      mpi3::communicator q_intra_comm = mpi->comm.split(C_quv.origin()[0], mpi->comm.rank());
-      Timer.start("ALLOC_post");
-      auto buffer = make_distributed_array<lArray_t>(q_intra_comm, {pgrid3D[1], pgrid3D[2]},
-                                                     {nIpts,nIpts},{block_size[1],block_size[1]});
-      Timer.stop("ALLOC_post");
-      auto buf_loc = buffer.local();
-      for (auto [iq, q]: itertools::enumerate(C_quv.local_range(0))) {
-        buf_loc() = ComplexType(0.0);
-        for (auto idx: diag_idx) {
-          buf_loc(idx.first, idx.second) = ComplexType(1.0);
-        }
-        auto C2D = C_quv.local()(iq, all, all);
-
-        memory::darray_view_t <lArray_t, mpi3::communicator> Ciq(std::addressof(q_intra_comm),
-                  {pgrid3D[1], pgrid3D[2]}, {nIpts, nIpts}, {C_quv.origin()[1], C_quv.origin()[2]},
-                  {block_size[1], block_size[1]}, C2D);
-
-        if(use_least_squares) {
-          long info = math::nda::slate_ops::least_squares_solve<true>(Ciq,buffer);
-          utils::check(info==0,"  thc::evaluate::least_squares_solve returned info={}.",info);
-        } else {
-          long info = math::nda::slate_ops::lu_solve<true>(Ciq,buffer);
-          utils::check(info==0,"  thc::evaluate::lu_solve returned info={}.",info);
-        }
-        C2D = buf_loc;
-      }
-    }
-    Timer.stop("ZBAR_inv");
-
-    if( return_Sinv_Ivec ) {
-      Timer.start("ZBAR_Ivec");
-      // construct IquG
-      Timer.start("ALLOC_post");
-      IquG = make_distributed_array<local_uArray_t>(mpi->comm,pgrid3D,Z_quG.global_shape(),
-                  Z_quG.block_size());  
-      Timer.stop("ALLOC_post");
-      math::nda::slate_ops::multiply(C_quv, Z_quG, *IquG);
-      Timer.stop("ZBAR_Ivec");
-    }    
-
     auto Zloc = Z_quG.local();
 
-    // (c) dual head: Zbar_qu(q,u) = sum_v conj(Cinv(q,u,v)) Z_qu(q,v), with Z_qu(q,v) = conj(Z_quG(q,v,G=0)) (the -q of
-    // the interpolating vectors relabelled as q) and Cinv = C_quv after the solve of S(q) X = 1 above. The solve returns X
-    // in the row-major layout of C_quv, so Cinv = (S^-1)^T and, S being Hermitian, conj(Cinv) = S^-1:
-    // Zbar(q,u) = sum_v S^-1(u,v) Z_qu(q,v), and <Chi^q_u | Zbar^q_v> = delta_uv.
+    // 4. Head vector chi_u(q,G=0) = conj(zeta_u(q,G=0)) of every q, on every rank (the rank owning the G = 0 column
+    // of a pool fills it)
     Timer.start("ZBAR_head");
     auto gv_to_fft = rho_g.gv_to_fft();
     auto g_it = std::find(gv_to_fft.begin(), gv_to_fft.end(),0);
@@ -2131,18 +2140,53 @@ auto thc::intvec_impl(nda::MemoryArrayOfRank<1> auto const& IPts,
       }
     }
     Z_quG.communicator()->all_reduce_in_place_n(Z_qu.data(), Z_qu.size(), std::plus<>{});
+    Timer.stop("ZBAR_head");
+
+    if( return_Sinv_Ivec ) {
+      Timer.start("ALLOC_post");
+      IquG = make_distributed_array<memory::host_array<ComplexType,3>>(mpi->comm,pgrid3D,Z_quG.global_shape(),
+                  Z_quG.block_size());  
+      Timer.stop("ALLOC_post");
+    }
 
     Timer.start("ALLOC_post");
-    memory::array<MEM,ComplexType, 2> Zbar_qu(nqpts_ibz, nIpts);
-    memory::array<MEM,ComplexType, 2> S_inv_uv(C_quv.local_shape()[1], C_quv.local_shape()[2]);
+    nda::array<ComplexType, 2> Zbar_h(nqpts_ibz, nIpts);   // host copy, summed over the world below
+    Zbar_h() = 0.0;
     Timer.stop("ALLOC_post");
+    // Per q of the pool:
+    //   5. S(q,u,v) = sum_G ζ(q,u,G) conj(ζ(q,v,G)), summed over the pool, exactly Hermitian;
+    //   6. S [I | x] = [ζ | ζ(G=0)] for the owned columns I = S^-1 ζ (only if return_Sinv_Ivec) and, on one rank of
+    //      the pool per q, the dual head Zbar = conj(x), with ζ(G=0) = conj(chi)
+    const long pool_size = q_intra_comm.size(), pool_rank = q_intra_comm.rank();
     for (auto [iq, q]: itertools::enumerate(Z_quG.local_range(0))) {
-      nda::tensor::assign(nda::conj(C_quv.local()(iq, all, all)),S_inv_uv);
-      auto Zbar_u = Zbar_qu(q, C_quv.local_range(1));
-      auto Z_v = Z_qu(q, C_quv.local_range(2));
-      nda::blas::gemv(ComplexType(1.0), S_inv_uv, Z_v, ComplexType(0.0), Zbar_u);
+      Timer.start("ZBAR_gram");
+      thc_gram::pool_gram(Zloc(iq,all,all), gram_uv, q_intra_comm);
+      Timer.stop("ZBAR_gram");
+
+      Timer.start("ZBAR_solve");
+      // Every rank of the pool holds S(q); the dual head of the iq-th local q is solved on rank iq % pool_size only
+      const bool head_owner = (iq % pool_size == pool_rank);
+      const long ncol_I = (return_Sinv_Ivec ? ng_loc : 0), ncol = ncol_I + (head_owner ? 1 : 0);
+      if (ncol > 0) {
+        lArray_t B(nIpts, ncol);
+        if (ncol_I > 0) B(all, nda::range(ncol_I)) = Zloc(iq,all,all);
+        if (head_owner) {
+          for (long iu = 0; iu < nIpts; ++iu) B(iu, ncol_I) = std::conj(ComplexType(Z_qu(q,iu)));
+        }
+        solve_on_rank(gram_uv, B, ncol);
+        if (ncol_I > 0) IquG->local()(iq,all,all) = B(all, nda::range(ncol_I));
+        if (head_owner) {
+          for (long iu = 0; iu < nIpts; ++iu) Zbar_h(q,iu) = std::conj(ComplexType(B(iu, ncol_I)));
+        }
+      }
+      Timer.stop("ZBAR_solve");
     }
-    mpi->comm.all_reduce_in_place_n(Zbar_qu.data(), Zbar_qu.size(), std::plus<>{});
+    Timer.start("ZBAR_head");
+    mpi->comm.all_reduce_in_place_n(Zbar_h.data(), Zbar_h.size(), std::plus<>{});
+    Timer.start("ALLOC_post");
+    memory::array<MEM,ComplexType, 2> Zbar_qu(nqpts_ibz, nIpts);
+    Timer.stop("ALLOC_post");
+    Zbar_qu = Zbar_h;
     Timer.stop("ZBAR_head");
     Timer.stop("ZBAR");
     Timer.start("VCoul");
@@ -2150,7 +2194,7 @@ auto thc::intvec_impl(nda::MemoryArrayOfRank<1> auto const& IPts,
     nda::array<RealType,1> v_zero = {0.0,0.0,0.0};
     memory::unified_array<ComplexType,1> sqrtVg(coul_slots.size());
     Timer.stop("ALLOC_post");
-    // 2. Z(q,u,g) *= sqrt(v(|G_q - Q|)) (G_q = G for "origin"), the Coulomb potential
+    // 7. Z̃(q,u,g) = sqrt(v(|G_q - Q|)) ζ(q,u,g) (G_q = G for "origin"), the Coulomb potential
     for( auto [iq,q] : itertools::enumerate(Z_quG.local_range(0)) ) {
       if(ecut_center == "q") {
         // Using the labels G_q of the slots in S_q: sqrtVg(g) = sqrt(v(|G_q - Q|))
@@ -2164,33 +2208,19 @@ auto thc::intvec_impl(nda::MemoryArrayOfRank<1> auto const& IPts,
         vG.evaluate(sqrtVg,mf->lattv(),rho_g.g_vectors(),v_zero,Q(q,all));
       }
       for( auto& v: sqrtVg ) v = std::sqrt(v);
-      if constexpr (MEM==HOST_MEMORY) {
-        for( auto iu : nda::range(Z_quG.local_shape()[1]) )
-          for( auto [ig, g] : itertools::enumerate(Z_quG.local_range(2)) ) {
-            Zloc(iq, iu, ig) *= sqrtVg(g);
-          }
-      } else {
-        nda::tensor::elementwise(ComplexType(1.0),sqrtVg(Z_quG.local_range(2)),"g",
-                                 ComplexType(1.0),Zloc(iq,all,all),"ug",nda::tensor::op::MUL);
-      }
+      for( auto iu : nda::range(Z_quG.local_shape()[1]) )
+        for( auto [ig, g] : itertools::enumerate(Z_quG.local_range(2)) ) {
+          Zloc(iq, iu, ig) *= sqrtVg(g);
+        }
     }
-    math::nda::slate_ops::multiply(Z_quG,dagger(Z_quG),C_quv);
+    // 8. V(q,u,v) = sum_G Z̃(q,u,G) conj(Z̃(q,v,G)) / (Omega Nk), summed over the pool, the own v columns kept
+    for( auto [iq,q] : itertools::enumerate(Z_quG.local_range(0)) ) {
+      thc_gram::pool_gram(Zloc(iq,all,all), gram_uv, q_intra_comm);
+      C_quv.local()(iq,all,all) = gram_uv(all,C_quv.local_range(2));
+    }
     nda::tensor::scale(ComplexType(1.0)/mf->volume()/mf->nkpts(), C_quv.local());
-    if constexpr (MEM==DEVICE_MEMORY) {
-      Timer.start("ALLOC_post");
-      math::nda::distributed_array<local_Array_t,mpi3::communicator> C_quv_(
-          std::addressof(mpi->comm),C_quv.grid(),C_quv.global_shape(),C_quv.local_shape(),
-          C_quv.origin(),C_quv.block_size());
-      Timer.stop("ALLOC_post");
-      C_quv_.local() = C_quv.local();	
-      Timer.stop("VCoul");
-      return std::make_tuple(std::move(C_quv_), std::move(Z_qu), std::move(Zbar_qu), 
-                             std::move(IquG));
-    } else {
-      Timer.stop("VCoul");
-      return std::make_tuple(std::move(C_quv), std::move(Z_qu), std::move(Zbar_qu),
-                             std::move(IquG));
-    }
+    Timer.stop("VCoul");
+    return std::make_tuple(std::move(C_quv), std::move(Z_qu), std::move(Zbar_qu), std::move(IquG));
 
   } else {
 
@@ -2198,6 +2228,7 @@ auto thc::intvec_impl(nda::MemoryArrayOfRank<1> auto const& IPts,
     return Z_quG;
 
   } // constexpr (return_coul_matrix) 
+  } // MEM == HOST_MEMORY
 
 }
 
