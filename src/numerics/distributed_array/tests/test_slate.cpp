@@ -1163,6 +1163,7 @@ TEST_CASE("lr_w_shared_basis", "[math]")
     b.Np = 1;
     b.n_H = 2;
     b.irrep_dim = b.irrep_mult = {1};
+    b.irrep_kind = {methods::lg_complex};
     b.col_ptr = b.z_block_offset = {0,1};
     b.row = b.col0 = {0};
     b.val = {mismatch && !world.root() ? -1. : 1.};
@@ -1182,6 +1183,70 @@ TEST_CASE("lr_w_shared_basis", "[math]")
     MPI_Allreduce(MPI_IN_PLACE,&moved,1,MPI_LONG,MPI_SUM,world.get());
     CHECK((moved == 0) == mismatch);
     if (world.root()) CHECK(cache.kept + moved == 6);
+  }
+}
+
+// lr_w_irrep_cache::lend_checked with both block stores of a projected leg (complex blocks of the lg_complex irreps, real_blocks of the lg_real
+// irreps; mixed kinds and multiplicities) and with a dense matrix, against the values the owner holds before the loan (a closed formula of
+// owner rank, frequency and element). Rank 0 is slow, so it lends its last matrix; every kept matrix is unchanged and every guest matrix
+// equals the donor's. The real_blocks receive of lend_checked is covered here: without it the guest real blocks differ.
+TEST_CASE("lr_w_lending_two_stores", "[math]")
+{
+  auto world = boost::mpi3::environment::get_world_instance();
+  const long ranks = world.size();
+  if (ranks < 2) return;
+  const long nw = 6;
+  auto complex_value = [](long q, long w, long e) { return ComplexType(w + 10 * e, q); };
+  auto real_value = [](long q, long w, long e) { return 100.0 * q + 7.0 * w + e + 0.5; };
+  auto dense_value = [](long q, long w) { return ComplexType(3.0 * q + w, -1.0 * w); };
+  for (bool dense_donor : {false, true}) {
+    auto W = make_distributed_array<nda::array<ComplexType,4>>(world, {1,ranks,1,1}, {nw,ranks,1,1}, {1,1,1,1});
+    for (long w = 0; w < nw; ++w) W.local()(w, 0, 0, 0) = dense_value(world.rank(), w);
+    methods::solvers::lr_w_irrep_cache cache;
+    // irreps: lg_real of multiplicity 2, lg_complex of multiplicity 1, lg_real of multiplicity 2 (8 real and 1 complex block entries)
+    auto& b = cache.bases.emplace_back();
+    b.Np = 1;
+    b.n_H = 2;
+    b.irrep_dim = {1, 1, 1};
+    b.irrep_mult = {2, 1, 2};
+    b.irrep_kind = {methods::lg_real, methods::lg_complex, methods::lg_real};
+    b.col_ptr = b.z_block_offset = {0, 1};
+    b.row = b.col0 = {0};
+    b.val = {1.};
+    cache.sample = world.root() ? 60. : 1.;
+    for (long w = 0; w < nw; ++w) {
+      auto& leg = cache.rows.emplace_back().right;
+      if (dense_donor && world.root()) continue;   // true: the donor holds dense matrices (basis == nullptr), lent whole
+      leg.basis = &b;
+      leg.allocate_blocks(b);
+      REQUIRE(leg.blocks.size() == 1);
+      REQUIRE(leg.real_blocks.size() == 8);
+      leg.blocks[0] = complex_value(world.rank(), w, 0);
+      for (long e = 0; e < 8; ++e) leg.real_blocks[e] = real_value(world.rank(), w, e);
+    }
+    cache.lend_checked(W, [&](long) -> auto const& { return b; });
+    long moved = cache.guest.size();
+    MPI_Allreduce(MPI_IN_PLACE, &moved, 1, MPI_LONG, MPI_SUM, world.get());
+    CHECK(moved >= 1);   // the slow rank lends
+    CHECK(cache.kept + long(cache.guest.size()) == long(cache.rows.size()));
+    for (long i = 0; i < cache.kept; ++i) {
+      auto const& leg = cache.rows[i].right;
+      if (dense_donor && world.root()) continue;
+      CHECK(leg.blocks[0] == complex_value(world.rank(), i, 0));
+      for (long e = 0; e < 8; ++e) CHECK(leg.real_blocks[e] == real_value(world.rank(), i, e));
+    }
+    for (long i = 0; i < long(cache.guest.size()); ++i) {
+      auto const& leg = cache.rows[cache.kept + i].right;
+      long q = cache.guest[i] / nw, w = cache.guest[i] % nw;
+      if (dense_donor && q == 0) {
+        REQUIRE(leg.basis == nullptr);
+        CHECK(leg.dense_W(0, 0) == dense_value(q, w));
+        continue;
+      }
+      REQUIRE(leg.basis == &b);
+      CHECK(leg.blocks[0] == complex_value(q, w, 0));
+      for (long e = 0; e < 8; ++e) CHECK(leg.real_blocks[e] == real_value(q, w, e));
+    }
   }
 }
 } // bdft_tests
