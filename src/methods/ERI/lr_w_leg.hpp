@@ -61,11 +61,10 @@ inline void lr_block_map(ComplexType const* M, long s, long const* sidx, Complex
 
 /// W = sum_{irrep i, row r} F_ir B_i F_ir^H of the magnetic-little-group average of W. Project only equilibrium W.
 /// All columns of the response (including inter-irrep transitions) remain present.
-/// Block kinds (little_group_basis.hpp): lg_real blocks are exactly real (kept also in real_blocks, one dgemm per block
+/// Block kinds (little_group_basis.hpp): lg_real blocks are exactly real (stored only in real_blocks, one dgemm per block
 /// product), lg_pair_conj blocks are conj of their partner's, lg_complex blocks are complex.
 struct lr_w_leg {
   little_group_basis_t const* basis = nullptr;
-  long n_H = 1, n_anti = 0;                 // |H_x| and antiunitary elements of the basis of the last setup (diagnostics)
   std::vector<ComplexType> blocks;          // B_i of the irreps that are not lg_real, back to back in irrep order (block_offset)
   std::vector<double> real_blocks;          // B_i of the lg_real irreps (exactly real), back to back in irrep order (real_offset)
   std::vector<long> block_offset, real_offset;   // offset of irrep i in blocks / real_blocks (-1 if i is of the other kind)
@@ -88,8 +87,6 @@ struct lr_w_leg {
 
   double setup(little_group_basis_t const& b, auto const& W, std::vector<ComplexType>& tmp,
                nda::array<ComplexType,2>& projected) {
-    n_H = b.n_H;
-    n_anti = b.n_anti;
     if (b.trivial()) return 0;
     // 1. B_i of the magnetic average in a full flat store: Re B_i^0 for lg_real, (B_i^0 + conj B_{i'}^0)/2 for lg_pair_first
     std::vector<ComplexType> full(b.z_block_offset.back());
@@ -168,23 +165,27 @@ struct lr_w_leg {
     timer.start("LR_W_BLOCK_MULT");
     for (long i = 0; i < long(b.irrep_mult.size()); ++i) {
       long m = b.irrep_mult[i];
-      const bool is_real = b.irrep_kind[i] == lg_real;   // true if B_i is real: one dgemm on the rows viewed as 2n doubles
-      nda::array_view<ComplexType, 2> B({m,m}, is_real ? nullptr : blocks.data()+block_offset[i]);
-      nda::array_view<double, 2> Br({m,m}, is_real ? real_blocks.data()+real_offset[i] : nullptr);
-      for (long r = 0; r < b.irrep_dim[i]; ++r) {
-        long c = b.col0[i]+m*r;
-        // 2. out = B t (left) or B^T t (right)
-        if (is_real) {
+      if (b.irrep_kind[i] == lg_real) {
+        // B_i is real: one dgemm on the rows viewed as 2n doubles
+        nda::array_view<double, 2> Br({m,m}, real_blocks.data()+real_offset[i]);
+        for (long r = 0; r < b.irrep_dim[i]; ++r) {
+          long c = b.col0[i]+m*r;
+          // 2. out = B t (left) or B^T t (right)
           nda::array_view<double, 2> t({m, 2*n}, reinterpret_cast<double*>(T.data() + c*n));
           nda::array_view<double, 2> out({m, 2*n}, reinterpret_cast<double*>(X.data() + c*n));
           if constexpr (right) nda::blas::gemm(1.0, nda::transpose(Br), t, 0.0, out);
           else nda::blas::gemm(1.0, Br, t, 0.0, out);
-          continue;
         }
-        auto t = T(nda::range(c,c+m), nda::range::all);
-        auto out = X(nda::range(c,c+m), nda::range::all);
-        if constexpr (right) nda::blas::gemm(ComplexType(1), nda::transpose(B), t, ComplexType(0), out);
-        else nda::blas::gemm(ComplexType(1), B, t, ComplexType(0), out);
+      } else {
+        nda::array_view<ComplexType, 2> B({m,m}, blocks.data()+block_offset[i]);
+        for (long r = 0; r < b.irrep_dim[i]; ++r) {
+          long c = b.col0[i]+m*r;
+          // 2. out = B t (left) or B^T t (right)
+          auto t = T(nda::range(c,c+m), nda::range::all);
+          auto out = X(nda::range(c,c+m), nda::range::all);
+          if constexpr (right) nda::blas::gemm(ComplexType(1), nda::transpose(B), t, ComplexType(0), out);
+          else nda::blas::gemm(ComplexType(1), B, t, ComplexType(0), out);
+        }
       }
     }
     timer.stop("LR_W_BLOCK_MULT");

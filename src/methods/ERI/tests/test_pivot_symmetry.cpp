@@ -780,8 +780,8 @@ TEST_CASE("little_group_basis", "[pivot_symmetry]") {
 
 // lr_w_leg (magnetic average of W, left and right apply) against the dense W_l X W_r on an unrestricted complex X, with W_l at x_l and W_r
 // at x_r built from the Bloch-function law with the antiunitary terms (physical_symmetric_matrix, magnetic), left != right, on the 4 x 4 and
-// 8 x 8 meshes of C4 and C4v at the points of the basis tests (all kinds of irrep; |H| = 1 with an antiunitary element, where the leg was
-// dense before; irreps with the same dimensions in the unitary and magnetic group). <= 1e-13 relative in the L2 norm; the setup defect
+// 8 x 8 meshes of C4 and C4v at the points of the basis tests (all kinds of irrep; |H| = 1 with an antiunitary element, a blocked leg with
+// real blocks only; irreps with the same dimensions in the unitary and magnetic group). <= 1e-13 relative in the L2 norm; the setup defect
 // <= 1e-12. Negative controls: (1) at a point with an antiunitary element a matrix symmetric under H_x only (no antiunitary terms) is not
 // invariant under A_0: its leg is rejected (defect > 1e-7, dense) because the blocks are the magnetic average; (2) a random matrix is
 // rejected at every point with a nontrivial group. Both paths of the orbit-block transforms (blocks of <= 4 and > 4 pivots) occur.

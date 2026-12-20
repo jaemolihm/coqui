@@ -68,18 +68,24 @@ struct lr_w_irrep_cache {
     std::vector<double> cost(nq);
     for (long j = 0; j < nq; ++j) {
       auto x = qpts(reps[j],nda::range::all);
+      // |H_x| and whether an operation maps x to -x (an antiunitary element of the magnetic little group, as in make_little_group_rep)
       long order = 0;
+      bool has_anti = false;
       for (auto const& op : parent) {
-        bool fixed = true;
+        bool fixed = true, flipped = true;
         for (int a = 0; a < 3; ++a) {
-          double d = op.R(0,a)*x(0) + op.R(1,a)*x(1) + op.R(2,a)*x(2) - x(a);
-          if (std::abs(d - std::round(d)) > 1e-6) fixed = false;
+          double y = op.R(0,a)*x(0) + op.R(1,a)*x(1) + op.R(2,a)*x(2);
+          if (std::abs(y - x(a) - std::round(y - x(a))) > 1e-6) fixed = false;
+          if (std::abs(y + x(a) - std::round(y + x(a))) > 1e-6) flipped = false;
         }
         if (fixed) ++order;
+        if (flipped) has_anti = true;
       }
       utils::check(order > 0, "LR W frequency layout: missing identity");
-      // Empirically optimal on GaP 8^3: keeps 0 dense matrices lent and lowest peak/memory.
-      cost[j] = order == 1 ? 1.0 : (order == 2 ? 0.45 : 0.30);
+      // Empirically optimal on GaP 8^3: keeps 0 dense matrices lent and lowest peak/memory. |H_x| = 1 with an antiunitary element is a
+      // real-block leg: its products are real GEMMs on the rows viewed as doubles, half the flops of a complex product (measured 3.24 s
+      // against 6.33 s of a dense matrix in the first call).
+      cost[j] = order == 1 ? (has_anti ? 0.5 : 1.0) : (order == 2 ? 0.45 : 0.30);
     }
     auto [q,lo,hi] = frequency_slice(nw,comm->size(),comm->rank(),cost);
     return matrices(comm, {long(comm->size()),1,1,1}, source.global_shape(), {hi-lo,1,n,m},
@@ -310,10 +316,11 @@ struct lr_w_irrep_cache {
         // On field stars the transform cost offsets smaller GEMMs. Keep equal work per representative.
         if (field_stars) return 1.0;
         auto const& b = basis(q);
-        if (b.n_H == 1) return 1.0;
+        if (b.trivial()) return 1.0;
+        // Block products: dim*mult^2/n^2 of the dense flops, halved for a real block (a real GEMM on the rows viewed as doubles)
         double ratio = 0;
         for (long i = 0; i < b.n_irrep(); ++i)
-          ratio += double(b.irrep_dim[i])*b.irrep_mult[i]*b.irrep_mult[i]/(n*n);
+          ratio += (b.irrep_kind[i] == lg_real ? 0.5 : 1.0)*double(b.irrep_dim[i])*b.irrep_mult[i]*b.irrep_mult[i]/(n*n);
         // Charge basis transforms a quarter of the ideal savings in the two products.
         return 0.25 + 0.75*ratio;
       };
