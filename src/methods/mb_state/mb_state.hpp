@@ -138,8 +138,10 @@ public:
   // gw_t::eval_Sigma_all_perm, which then skips its own lift, permutation and k -> R FFT of G. The caller makes sure
   // the Sigma that consumes it uses the same G as the Pi that wrote it.
   // Its tau layout is that of Pi(tau): W(tau) returns on Pi's (t_origin, nt_loc), which gw_t checks only through nt_loc.
+  // With real_pair_orbits the R-space values are real: they are held in G_real and G is empty.
   struct G_R_reps_t {
     nda::array<ComplexType, 5> G;
+    nda::array<double, 5> G_real;
     std::vector<std::pair<long, long>> reps;   // local (iP, iQ) of the representatives (pair_orbit_maps_t::reps)
   };
   std::optional<G_R_reps_t> G_R_reps;

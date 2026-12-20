@@ -239,6 +239,9 @@ namespace solvers {
    *   3. Pi(q)_c = sum_R e^{iqR} Pi_R at every q (in-place FFT), Pi(q_ibz)_{PQ} for every pair by unpack_pair_orbits
    * If G_R_reps is not null, the G_R of step 2 of every local tau (before the Hadamard product) is copied into it, for
    * the self-energy of the same G (gw_t::eval_Sigma_all_perm; MBState::G_R_reps).
+   * With _real_pair_orbits (needs _unordered_pair_orbits) the R-space values of the representatives are real: G(k) is permuted to the rows
+   * of the half spectrum (half_spectrum_rows), step 2 is the c2r transform fft_kR_t::half_to_real into real arrays (and a real G_R_reps cache),
+   * Pi_R = sp/nk^2 sum_s Gp_R Gn_R is real, and step 3 is the r2c transform fft_kR_t::real_to_half read through real_to_half_read_rows.
    * With _unordered_pair_orbits only the orbits in the selected block pairs of pair_orbit_selection_t are computed, and Pi is
    * unpacked in those block pairs only (the unselected block pairs of the tile are not written: their content is undefined and no consumer reads it).
    * Called by scr_coulomb_t::eval_Pi_qdep / eval_Pi (screen_type "rpa") instead of eval_Pi_rpa_Rspace when
@@ -356,15 +359,36 @@ namespace solvers {
       perm_rows.push_back({kk, kp_to_ibz(kk), k_row[ik], bool(kp_trev(ik))});
     }
 
+    // Real R space (real_pair_orbits): G(R) of the representatives is real, so G(k) is permuted to the rows of the half spectrum only and
+    // the transforms are real ones; the R-space arrays are real
+    const bool real_R = _real_pair_orbits;
+    std::vector<pivot_row_t> half_rows;
+    std::vector<std::pair<long, bool>> half_read_rows;
+    nda::array<ComplexType, 2> G_half;   // (nkpts_half, nrep): G(k) of the half spectrum before the c2r transform, Pi of the half spectrum after the r2c one
+    if (real_R) {
+      half_rows = half_spectrum_rows(perm_rows, *_fft_k);
+      half_read_rows = _fft_k->real_to_half_read_rows();
+      G_half = nda::array<ComplexType, 2>(_fft_k->nkpts_half(), nrep);
+    }
+
     // 4. IBZ lift of one tau (nkpts_ibz, NP, NQ) and the representative arrays (ns, nk mesh rows, nrep) of G(tau),
     //    G(beta-tau)
     auto dbuf_skPQ = memory::darray_t<local_Array_4D_t, mpi3::communicator>(
         std::addressof(t_intra_comm), {1, 1, np_P, np_Q}, {long(ns), long(nkpts_ibz), long(Np), long(Np)},
         {long(ns), long(nkpts_ibz), NP_loc, NQ_loc}, {0, 0, P_origin, Q_origin}, {1, 1, 1, 1});
-    nda::array<ComplexType, 3> Gp_rep(ns, nkpts, nrep), Gn_rep;
-    if (not G_R_reps) Gn_rep = nda::array<ComplexType, 3>(ns, nkpts, nrep);   // with the cache, G(beta-tau) is written into it
+    nda::array<ComplexType, 3> Gp_rep, Gn_rep;   // complex R space (default path)
+    nda::array<double, 3> Gp_real, Gn_real;      // real R space (real_pair_orbits)
+    if (real_R) {
+      Gp_real = nda::array<double, 3>(ns, nkpts, nrep);
+      if (not G_R_reps) Gn_real = nda::array<double, 3>(ns, nkpts, nrep);   // with the cache, G(beta-tau) is written into it
+    } else {
+      Gp_rep = nda::array<ComplexType, 3>(ns, nkpts, nrep);
+      if (not G_R_reps) Gn_rep = nda::array<ComplexType, 3>(ns, nkpts, nrep);
+    }
     if (G_R_reps)
-      G_R_reps->emplace(MBState::G_R_reps_t{nda::array<ComplexType, 5>(nt_loc, 2, ns, nkpts, nrep), orbits.reps});
+      G_R_reps->emplace(MBState::G_R_reps_t{real_R ? nda::array<ComplexType, 5>() : nda::array<ComplexType, 5>(nt_loc, 2, ns, nkpts, nrep),
+                                            real_R ? nda::array<double, 5>(nt_loc, 2, ns, nkpts, nrep) : nda::array<double, 5>(),
+                                            orbits.reps});
     _Timer.stop("PI_ALLOC_R");
 
     auto Pi_tqPQ_loc  = dPi_tqPQ.local();
@@ -386,17 +410,68 @@ namespace solvers {
       for (size_t is = 0; is < ns; ++is)
         project_little_group(buf_loc(is, nda::ellipsis{}), projector_k, sel ? std::addressof(orbits.selected) : nullptr);
       _Timer.stop("PI_PROJECT");
-      _Timer.start("PI_UNPACK");
-      for (size_t is = 0; is < ns; ++is)
-        permute_pivot_pairs(buf_loc(is, nda::ellipsis{}), G_rep(is, all, all), k_maps, orbits, perm_rows);
-      _Timer.stop("PI_UNPACK");
-      _Timer.start("PI_FT_R");
-      for (size_t is = 0; is < ns; ++is)
-        _fft_k->k_to_R_mesh_ordered(G_rep(is, all, all), true);
-      _Timer.stop("PI_FT_R");
+      if constexpr (std::is_same_v<typename std::decay_t<decltype(G_rep)>::value_type, double>) {
+        // Real R space: G(k) of the half spectrum, then the c2r transform
+        for (size_t is = 0; is < ns; ++is) {
+          _Timer.start("PI_UNPACK");
+          permute_pivot_pairs(buf_loc(is, nda::ellipsis{}), G_half, k_maps, orbits, half_rows);
+          _Timer.stop("PI_UNPACK");
+          _Timer.start("PI_FT_R");
+          _fft_k->half_to_real(G_half, G_rep(is, all, all));
+          _Timer.stop("PI_FT_R");
+        }
+      } else {
+        // Complex R space: G(k) of every k, then the c2c transform
+        _Timer.start("PI_UNPACK");
+        for (size_t is = 0; is < ns; ++is)
+          permute_pivot_pairs(buf_loc(is, nda::ellipsis{}), G_rep(is, all, all), k_maps, orbits, perm_rows);
+        _Timer.stop("PI_UNPACK");
+        _Timer.start("PI_FT_R");
+        for (size_t is = 0; is < ns; ++is)
+          _fft_k->k_to_R_mesh_ordered(G_rep(is, all, all), true);
+        _Timer.stop("PI_FT_R");
+      }
     };
 
     for (size_t it=0; it<nt_loc; it++) {
+      if (real_R) {
+        // Real R space: G(tau) and G(beta-tau) real; G(beta-tau) goes straight into the cache if there is one
+        setup_G_R(G_tskij(it+t_origin,nda::ellipsis{}), Gp_real);
+        auto Gn_view = G_R_reps ? G_R_reps->value().G_real(it, 1, nda::ellipsis{}) : nda::array_view<double, 3>(Gn_real);
+        setup_G_R(G_tskij(G_tskij.shape(0)-it-t_origin-1,nda::ellipsis{}), Gn_view);
+        if (G_R_reps) {
+          _Timer.start("PI_CACHE_G_R");
+          G_R_reps->value().G_real(it, 0, nda::ellipsis{}) = Gp_real;
+          _Timer.stop("PI_CACHE_G_R");
+        }
+
+        // Hadamard product: GG_R(k) = sp_factor/nk^2 * sum_s Gp_R(s,k) Gn_R(s,k) (real), written over Gp_R(s=0)
+        _Timer.start("PI_HADPROD_R");
+        {
+          const double scale = sp_factor / (double(nkpts) * double(nkpts));
+          const long nR_rep = nkpts * nrep;
+          double* gg = Gp_real.data();
+          const double* gn = Gn_view.data();
+          for (long i = 0; i < nR_rep; ++i) {
+            double acc = gg[i] * gn[i];
+            for (long s = 1; s < long(ns); ++s)
+              acc += gg[s * nR_rep + i] * gn[s * nR_rep + i];
+            gg[i] = acc * scale;
+          }
+        }
+        _Timer.stop("PI_HADPROD_R");
+
+        // r2c transform to the half spectrum, then Pi(q_ibz) of every pair from the representatives
+        _Timer.start("PI_FT_R");
+        _fft_k->real_to_half(Gp_real(0, all, all), G_half);
+        _Timer.stop("PI_FT_R");
+        _Timer.start("PI_UNPACK_ORBITS");
+        unpack_pair_orbits(G_half, Pi_tqPQ_loc(it, nda::ellipsis{}), orbits, &half_read_rows);
+        _Timer.stop("PI_UNPACK_ORBITS");
+        continue;
+      }
+
+      // Complex R space
       // setup Gp, Gn
       setup_G_R(G_tskij(it+t_origin,nda::ellipsis{}), Gp_rep);
       // G(beta-tau) goes straight into the cache if there is one

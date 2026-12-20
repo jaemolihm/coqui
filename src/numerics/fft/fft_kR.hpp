@@ -29,6 +29,7 @@
 #include <map>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "configuration.hpp"
@@ -122,6 +123,8 @@ public:
 #if defined(ENABLE_FFTW)
     for (auto& [w, p] : _plans) impl::host::destroy_plan(p);
     for (auto& [key, p] : _strided_plans) impl::host::destroy_plan(p);
+    for (auto& [w, p] : _c2r_plans) impl::host::destroy_plan(p);
+    for (auto& [w, p] : _r2c_plans) impl::host::destroy_plan(p);
 #endif
   }
 
@@ -148,6 +151,63 @@ public:
 
   /// Number of k-points of the mesh.
   long nkpts() const { return _nk; }
+
+  /// Number of rows of the half spectrum of the real transforms: n0 n1 (n2/2 + 1).
+  long nkpts_half() const { return _n[0] * _n[1] * (_n[2] / 2 + 1); }
+
+  /// Row of the lexicographic mesh slot p in the half spectrum (m0, m1, m2 <= n2/2), or -1 if m2 > n2/2.
+  long half_row(long p) const {
+    const long m2 = p % _n[2], m01 = p / _n[2];
+    return m2 <= _n[2] / 2 ? m01 * (_n[2] / 2 + 1) + m2 : -1;
+  }
+
+  /// Mesh slot of -k for the k-point of mesh slot p.
+  long minus_slot(long p) const {
+    const long m2 = p % _n[2], m1 = (p / _n[2]) % _n[1], m0 = p / (_n[2] * _n[1]);
+    return (((_n[0] - m0) % _n[0]) * _n[1] + (_n[1] - m1) % _n[1]) * _n[2] + (_n[2] - m2) % _n[2];
+  }
+
+  /**
+   * For a real array X(R, c): row and conjugation of every mesh slot s for reading Y(s, c) = Σ_R e^{+i s·R} X(R, c) from the
+   * output H of real_to_half: Y(s) = H(half_row(-s)) if -s is in the half spectrum, else conj(H(half_row(s))). Called by
+   * the real pair-orbit paths (real_pair_orbits) to unpack the r2c output.
+   */
+  std::vector<std::pair<long, bool>> real_to_half_read_rows() const {
+    std::vector<std::pair<long, bool>> rows(_nk);
+    for (long s = 0; s < _nk; ++s) {
+      long h = half_row(minus_slot(s));
+      rows[s] = h >= 0 ? std::pair<long, bool>{h, false} : std::pair<long, bool>{half_row(s), true};
+    }
+    return rows;
+  }
+
+  /**
+   * Complex-to-real transform of a half spectrum: R(r, c) = Σ_s e^{+i s·r} H(s, c), with H(s) of the half-spectrum slots
+   * (half_row) given and the others completed by H(-s) = conj H(s), so R is real. For the k -> R transform of a real
+   * R(r) = Σ_k e^{-i k·r} X(k) (X(-k) = conj X(k)), row half_row(s) of H holds X(-s), i.e. X of the point whose mesh slot is
+   * minus_slot(s). H(nkpts_half, nc) and R(nk, nc) are contiguous, H is not modified. Used by eval_Pi_rpa_perm and
+   * eval_Sigma_all_perm for real_pair_orbits; padded scratch as strided_fft.
+   */
+  void half_to_real(::nda::MemoryArrayOfRank<2> auto const& H, ::nda::MemoryArrayOfRank<2> auto&& R) {
+    const long nkh = nkpts_half(), nc = H.shape(1);
+    utils::check(H.shape(0) == nkh and R.shape(0) == _nk and R.shape(1) == nc and H.indexmap().is_contiguous() and R.indexmap().is_contiguous(),
+                 "fft_kR_t::half_to_real: H must be ({}, nc) and R ({}, nc), both contiguous; got H ({}, {}) R ({}, {})",
+                 nkh, _nk, H.shape(0), H.shape(1), R.shape(0), R.shape(1));
+    real_strided_fft(const_cast<ComplexType*>(H.data()), R.data(), nc, /*to_real=*/true);   // H is only read when to_real
+  }
+
+  /**
+   * Real-to-complex R -> k transform on the half spectrum: H(s, c) = Σ_R e^{-i s·R} X(R, c) for the half-spectrum slots s,
+   * for real X(nk, nc). The unnormalized k_to_R_mesh_ordered convention, so Σ_R e^{+i s·R} X(R) is read with
+   * real_to_half_read_rows. H(nkpts_half, nc) and X(nk, nc) are contiguous, X is not modified.
+   */
+  void real_to_half(::nda::MemoryArrayOfRank<2> auto const& X, ::nda::MemoryArrayOfRank<2> auto&& H) {
+    const long nkh = nkpts_half(), nc = X.shape(1);
+    utils::check(H.shape(0) == nkh and X.shape(0) == _nk and H.shape(1) == nc and H.indexmap().is_contiguous() and X.indexmap().is_contiguous(),
+                 "fft_kR_t::real_to_half: X must be ({}, nc) and H ({}, nc), both contiguous; got X ({}, {}) H ({}, {})",
+                 _nk, nkh, X.shape(0), X.shape(1), H.shape(0), H.shape(1));
+    real_strided_fft(H.data(), const_cast<double*>(X.data()), nc, /*to_real=*/false);
+  }
 
   /// Lexicographic mesh slot of input k-point k.
   long mesh_slot(long k) const { return _mesh_of_k[k]; }
@@ -342,6 +402,47 @@ private:
     }
   }
 
+  /**
+   * Batched real 3D transform of the columns of H (nkpts_half, nc) <-> R (nk, nc) through scratch arrays whose rows are
+   * _pblock + _scratch_pad long (the padded scratch of strided_fft): to_real: R = c2r(H), H is read only; else H = r2c(R), R is read only.
+   * Blocks of _pblock columns are copied to the scratch, transformed there and copied back.
+   */
+  void real_strided_fft(ComplexType* H, double* R, long nc, bool to_real) {
+    const long nkh = nkpts_half(), ld = _pblock + _scratch_pad;
+    if (_rscratch_h.size() == 0) { _rscratch_h.resize(nkh, ld); _rscratch_r.resize(_nk, ld); }
+    ComplexType* Sh = _rscratch_h.data();
+    double* Sr = _rscratch_r.data();
+    for (long c0 = 0; c0 < nc; c0 += _pblock) {
+      const long b = std::min(_pblock, nc - c0);
+      auto& plan = real_plan(b, ld, to_real);
+      if (to_real) {
+        // 1. Sh(h, 0:b) = H(h, c0:c0+b); 2. Sr = c2r(Sh); 3. R(k, c0:c0+b) = Sr(k, 0:b)
+        for (long h = 0; h < nkh; ++h) std::copy_n(H + h * nc + c0, b, Sh + h * ld);
+        impl::host::fwdfft(plan, Sh, Sr);
+        for (long k = 0; k < _nk; ++k) std::copy_n(Sr + k * ld, b, R + k * nc + c0);
+      } else {
+        // 1. Sr(k, 0:b) = R(k, c0:c0+b); 2. Sh = r2c(Sr); 3. H(h, c0:c0+b) = Sh(h, 0:b)
+        for (long k = 0; k < _nk; ++k) std::copy_n(R + k * nc + c0, b, Sr + k * ld);
+        impl::host::fwdfft(plan, Sr, Sh);
+        for (long h = 0; h < nkh; ++h) std::copy_n(Sh + h * ld, b, H + h * nc + c0);
+      }
+    }
+  }
+
+  // Plan of the real transform of `width` columns on the real scratch (_rscratch_h, _rscratch_r, both with element stride ld),
+  // c2r (to_real) or r2c, built on first use and cached. FFTW planning overwrites the scratch, which holds no live data then.
+  fftplan_t& real_plan(long width, long ld, bool to_real) {
+    auto& plans = to_real ? _c2r_plans : _r2c_plans;
+    auto it = plans.find(width);
+    if (it != plans.end()) return it->second;
+    const int n[3] = {int(_n[0]), int(_n[1]), int(_n[2])};
+    ComplexType* Sh = _rscratch_h.data();
+    double* Sr = _rscratch_r.data();
+    auto plan = to_real ? impl::host::create_plan_many<3>(n, int(width), Sh, nullptr, int(ld), 1, Sr, nullptr, int(ld), 1, FFT_MEASURE)
+                        : impl::host::create_plan_many<3>(n, int(width), Sr, nullptr, int(ld), 1, Sh, nullptr, int(ld), 1, FFT_MEASURE);
+    return plans.emplace(width, plan).first->second;
+  }
+
   // In-place strided batched-FFT plan for `width` columns of an (nk, nc) array, cached by (width, nc,
   // 64-byte alignment of the block): fftw_execute_dft requires the planned alignment. FFT_MEASURE
   // overwrites its array, so it plans on a calloc'ed dummy with the actual alignment; only the
@@ -379,11 +480,15 @@ private:
   std::vector<long> _mesh_of_k;           // _mesh_of_k[k] = lexicographic mesh slot of input k-point k
   ::nda::array<ComplexType, 2> _scratch;  // (_block, _nk + _scratch_pad) k-contiguous transpose buffer for the FFT
   ::nda::array<ComplexType, 2> _pscratch; // (_nk, _pblock + _scratch_pad) buffer of the padded-scratch strided path
+  ::nda::array<ComplexType, 2> _rscratch_h; // (nkpts_half, _pblock + _scratch_pad) half-spectrum buffer of the real transforms
+  ::nda::array<double, 2> _rscratch_r;      // (_nk, _pblock + _scratch_pad) real-space buffer of the real transforms
 #if defined(ENABLE_FFTW)
   // FFT plans keyed by column width; see plan_for_width.
   std::map<long, fftplan_t> _plans;
   // Strided FFT plans keyed by (width, nc, block alignment); see strided_plan.
   std::map<std::tuple<long, long, int>, fftplan_t> _strided_plans;
+  // Real-transform plans keyed by column width; see real_plan.
+  std::map<long, fftplan_t> _c2r_plans, _r2c_plans;
 #endif
 };
 

@@ -53,10 +53,10 @@ namespace solvers {
                                std::string screen_type,
                                std::string div,
                                bool pivot_permutation, bool cache_G_R_reps, long W_ranks_per_matrix,
-                               bool w_irrep_blocks, bool unordered_pair_orbits):
+                               bool w_irrep_blocks, bool unordered_pair_orbits, bool real_pair_orbits):
     _ft(ft), _screen_type(screen_type),
     _div_treatment(div), _pivot_permutation(pivot_permutation), _cache_G_R_reps(cache_G_R_reps), _W_ranks_per_matrix(W_ranks_per_matrix),
-    _w_irrep_blocks(w_irrep_blocks), _unordered_pair_orbits(unordered_pair_orbits),
+    _w_irrep_blocks(w_irrep_blocks), _unordered_pair_orbits(unordered_pair_orbits), _real_pair_orbits(real_pair_orbits),
     _Timer(), _scr_fourier(ft) {
 
     const std::unordered_set<std::string> valid_pi_scheme = {
@@ -77,6 +77,8 @@ namespace solvers {
                  "scr_coulomb_t: w_irrep_blocks requires pivot_permutation.");
     utils::check(not _unordered_pair_orbits or _w_irrep_blocks,
                  "scr_coulomb_t: unordered_pair_orbits requires w_irrep_blocks.");
+    utils::check(not _real_pair_orbits or _unordered_pair_orbits,
+                 "scr_coulomb_t: real_pair_orbits requires unordered_pair_orbits.");
     utils::check(not _w_irrep_blocks or _W_ranks_per_matrix <= 1,
                  "scr_coulomb_t: w_irrep_blocks solves one matrix per rank; W_ranks_per_matrix = {} must be 0 or 1.",
                  _W_ranks_per_matrix);

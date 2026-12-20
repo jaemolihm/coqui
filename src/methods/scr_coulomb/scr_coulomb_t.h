@@ -119,6 +119,10 @@ namespace solvers {
      *                            entries are filled from their conjugate transposes before the block solve, and W(tau) holds the
      *                            selected block pairs only (the rest of the tile is zero). Aborts where the dense W tile is needed.
      *                            Changes results at the anti-Hermitian part of Pi and W.
+     * @param real_pair_orbits  - opt-in (needs unordered_pair_orbits): Pi works in real R space on the representatives: G(tau), G(beta-tau)
+     *                            and Pi are real there (time reversal), so the k <-> R transforms are real transforms of the half spectrum
+     *                            (fft_kR_t::half_to_real, real_to_half), the Hadamard product is real and the G_R_reps cache is real.
+     *                            Changes results at the imaginary part of the R-space values (round-off).
      */
     scr_coulomb_t(
         const imag_axes_ft::IAFT *ft,
@@ -128,7 +132,8 @@ namespace solvers {
       bool cache_G_R_reps = false,
       long W_ranks_per_matrix = 0,
       bool w_irrep_blocks = false,
-      bool unordered_pair_orbits = false);
+      bool unordered_pair_orbits = false,
+      bool real_pair_orbits = false);
 
     scr_coulomb_t(scr_coulomb_t const&) = default;
     scr_coulomb_t(scr_coulomb_t &&) = default;
@@ -467,6 +472,7 @@ namespace solvers {
     long _W_ranks_per_matrix = 0;
     bool _w_irrep_blocks = false;
     bool _unordered_pair_orbits = false;
+    bool _real_pair_orbits = false;
     utils::TimerManager _Timer;
     double _W_irrep_t_transform = 0.0, _W_irrep_t_solve = 0.0;   // seconds of this rank in the irrep transforms / block solves
 
@@ -520,6 +526,7 @@ namespace solvers {
     long W_ranks_per_matrix() const { return _W_ranks_per_matrix; }
     bool w_irrep_blocks() const { return _w_irrep_blocks; }
     bool unordered_pair_orbits() const { return _unordered_pair_orbits; }
+    bool real_pair_orbits() const { return _real_pair_orbits; }
     std::string& screen_type() { return _screen_type; };
     std::string screen_type() const { return _screen_type; };
 

@@ -335,7 +335,7 @@ namespace bdft_tests {
     std::string pivot_file = "pivots_closed_gw_lih222.h5", pivot_seed = "pivots_seed_gw_lih222.h5";
     auto cleanup = [&]() {
       mpi->comm.barrier();
-      if (mpi->comm.root()) { remove(pivot_file.c_str()); remove(pivot_seed.c_str()); remove("coqui_uo_off.mbpt.h5"); remove("coqui_uo_on.mbpt.h5"); }
+      if (mpi->comm.root()) { remove(pivot_file.c_str()); remove(pivot_seed.c_str()); remove("coqui_uo_off.mbpt.h5"); remove("coqui_uo_on.mbpt.h5"); remove("coqui_uo_real.mbpt.h5"); }
       mpi->comm.barrier();
     };
     write_closed_pivots(mpi, mf, 8, pivot_file, pivot_seed);
@@ -354,10 +354,10 @@ namespace bdft_tests {
     }
 
     struct result_t { nda::array<ComplexType, 5> Sigma; nda::array<ComplexType, 4> F, Dm; nda::array<ComplexType, 1> head; double e_hf, e_corr; };
-    auto run = [&](bool unordered, std::string const& prefix) {
+    auto run = [&](bool unordered, std::string const& prefix, bool real = false) {
       solvers::hf_t hf("ignore_g0", true);
-      solvers::gw_t gw(&ft, "ignore_g0", prefix, true, true, unordered);
-      solvers::scr_coulomb_t scr_eri(&ft, "rpa", "ignore_g0", true, true, 0, true, unordered);
+      solvers::gw_t gw(&ft, "ignore_g0", prefix, true, true, unordered, real);
+      solvers::scr_coulomb_t scr_eri(&ft, "rpa", "ignore_g0", true, true, 0, true, unordered, real);
       simple_dyson dyson(mf.get(), &ft);
       MBState mb_state(mpi, ft, prefix);
       auto eri = mb_eri_t(thc, thc);
@@ -405,6 +405,21 @@ namespace bdft_tests {
     REQUIRE(d_Dm < 1e-8);
     REQUIRE(d_head < 1e-7);
     REQUIRE(d_e < 1e-7);
+    // real_pair_orbits (real half-spectrum transforms, real Hadamard products, real G_R_reps cache) vs unordered_pair_orbits alone: the same W and G
+    // up to the imaginary part of the R-space values. Measured on this fixture (COQUI_M5 debug print, not kept): Im W_R / ||W_R|| = 1.8e-13 (first
+    // W), 3e-14, 1e-14, 4e-15 and Im G_R / ||G_R|| = 3-5e-16, against 1e-16 and 1e-16 on GaP 8^3 (gate: Sigma 8.6e-15 real vs unordered). Here
+    // Sigma differs by 1.0e-7, Dm by 2.4e-10; that the LiH Sigma amplifies a 1e-13 perturbation to 1e-7 was not isolated, and the GaP gate is the
+    // accuracy test; this test checks that the real path is taken and agrees with the complex one far below the O(1) of a wrong half-spectrum map.
+    auto real = run(true, "coqui_uo_real", true);
+    double r_sigma = rel(real.Sigma, on.Sigma), r_F = rel(real.F, on.F), r_Dm = rel(real.Dm, on.Dm), r_head = rel(real.head, on.head);
+    double r_e = std::max(std::abs(real.e_hf - on.e_hf), std::abs(real.e_corr - on.e_corr));
+    app_log(2, "real pair orbits vs unordered: Sigma {:.3e}, F {:.3e}, Dm {:.3e}, eps_inv_head {:.3e}, |dE| {:.3e}", r_sigma, r_F, r_Dm, r_head, r_e);
+    REQUIRE(r_sigma > 1e-16);            // the real path is taken
+    REQUIRE(r_sigma < 1e-6);
+    REQUIRE(r_F < 1e-9);
+    REQUIRE(r_Dm < 1e-8);
+    REQUIRE(r_head < 1e-7);
+    REQUIRE(r_e < 1e-7);
     cleanup();
   }
 

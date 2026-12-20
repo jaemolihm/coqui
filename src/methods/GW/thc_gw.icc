@@ -403,6 +403,9 @@ namespace methods {
      * with the D matrices (24 projections per k instead of one).
      * W must be on the orbit-aligned layout of scr_coulomb_t(pivot_permutation=true): every permutation then maps the
      * local (P, Q) block onto itself (aborts otherwise).
+     * With _real_pair_orbits (needs _unordered_pair_orbits) G_R and W_R of the representatives are real: G(k) and W(q) are permuted to the
+     * rows of the half spectrum (half_spectrum_rows), the k -> R transforms are fft_kR_t::half_to_real, Sigma_R = -1/nk^2 G_R W_R is real
+     * (real G_R_reps cache from Pi), and Sigma(k) is read from fft_kR_t::real_to_half through real_to_half_read_rows.
      * With _unordered_pair_orbits (W from scr_coulomb_t(unordered_pair_orbits), Hermitian in (P, Q)) the pair orbits are those of the
      * selected block pairs of pair_orbit_selection_t, Sigma_aux holds the selected block pairs with the weight 1/2 on the diagonal
      * blocks, and step 6 gives Sigma_ab = C + C^H with C = X^H Sigma_aux X (Sigma_aux = S + S^H, S the selected half).
@@ -488,6 +491,18 @@ namespace methods {
       auto const* sel = selection ? std::addressof(*selection) : nullptr;   // null: every block pair (default path)
       auto orbits = make_pair_orbit_maps(ps, symm_list, k_ibz_crys, MF->kp_grid(), P_origin, NP_loc, Q_origin, NQ_loc, sel);
       long nrep = orbits.reps.size();
+      // Real R space (real_pair_orbits): G(R) and W(R) of the representatives are real, so G(k) and W(q) are permuted to the rows of the
+      // half spectrum only and the transforms are real ones
+      const bool real_R = _real_pair_orbits;
+      std::vector<pivot_row_t> G_half_rows, W_half_rows;
+      std::vector<std::pair<long, bool>> half_read_rows;
+      nda::array<ComplexType, 2> half_buf;   // (nkpts_half, nrep): W(q) or G(k) of the half spectrum before the c2r transform, Sigma of the half spectrum after the r2c one
+      if (real_R) {
+        G_half_rows = half_spectrum_rows(G_rows, *_fft_k);
+        W_half_rows = half_spectrum_rows(W_rows, *_fft_q);
+        half_read_rows = _fft_k->real_to_half_read_rows();
+        half_buf = nda::array<ComplexType, 2>(_fft_k->nkpts_half(), nrep);
+      }
       _Timer.start("SIGMA_PROJECT_SETUP");
       bool magnetic = MF->npol() == 1;   // magnetic little group when the stored matrices of a time-reversal image are the conjugates of their partners (npol = 1, any nspin)
       auto projector_k = make_little_group_projector(ps, symm_list, k_ibz_crys, P_origin, NP_loc, Q_origin, NQ_loc, magnetic);
@@ -497,10 +512,11 @@ namespace methods {
       // G in R space on the representatives from Pi: used as is, if its layout is that of this block
       auto* G_R_cache = (G_R_reps != nullptr and G_R_reps->has_value()) ? std::addressof(G_R_reps->value()) : nullptr;
       if (G_R_cache) {
-        utils::check(G_R_cache->G.shape() == std::array<long, 5>{nt_loc, 2, long(ns), nkpts, nrep} and
+        utils::check((real_R ? G_R_cache->G_real.shape() == std::array<long, 5>{nt_loc, 2, long(ns), nkpts, nrep}
+                             : G_R_cache->G.shape() == std::array<long, 5>{nt_loc, 2, long(ns), nkpts, nrep}) and
                      G_R_cache->reps == orbits.reps,
                      "gw_t::eval_Sigma_all_perm: G_R_reps does not match the local block of Sigma "
-                     "(written by Pi of another layout?)");
+                     "(written by Pi of another layout, or with another real_pair_orbits?)");
       }
 
       _Timer.start("SIGMA_ALLOC_R");
@@ -513,15 +529,20 @@ namespace methods {
       // G of the IBZ k (lift) on the (P, Q) block of W
       // and the representatives of G (per spin), both unused when Pi kept G in R space (G_R_reps)
       std::optional<memory::darray_t<local_Array_4D_t, mpi3::communicator>> dGibz_skPQ;
-      nda::array<ComplexType, 3> G_rep;
+      nda::array<ComplexType, 3> G_rep;   // complex R space
+      nda::array<double, 3> G_real;       // real R space (real_pair_orbits)
       if (not G_R_cache) {
         dGibz_skPQ.emplace(
             std::addressof(t_intra_comm), std::array<long, 4>{1, qpools, np_P, np_Q}, std::array<long, 4>{long(ns), nkpts_ibz, NP, NQ},
             std::array<long, 4>{long(ns), nkpts_ibz, NP_loc, NQ_loc}, std::array<long, 4>{0, 0, P_origin, Q_origin}, std::array<long, 4>{1, 1, 1, 1});
-        G_rep = nda::array<ComplexType, 3>(ns, nkpts, nrep);
+        if (real_R) G_real = nda::array<double, 3>(ns, nkpts, nrep);
+        else        G_rep = nda::array<ComplexType, 3>(ns, nkpts, nrep);
       }
       // representatives of W at the mesh rows
-      nda::array<ComplexType, 2> W_rep(nqpts, nrep);
+      nda::array<ComplexType, 2> W_rep;
+      nda::array<double, 2> W_real;
+      if (real_R) W_real = nda::array<double, 2>(nqpts, nrep);
+      else        W_rep = nda::array<ComplexType, 2>(nqpts, nrep);
       // W of the IBZ q of one tau, on the pair law of the little group of q_ibz (the pair orbits assume it): projected, or already
       // symmetric when it comes from the irrep-block Dyson step
       nda::array<ComplexType, 3> W_ibz(nqpts_ibz, NP_loc, NQ_loc);
@@ -549,12 +570,23 @@ namespace methods {
         // Projection onto the little group of q_ibz, skipped for the W of the irrep-block Dyson step (symmetric already)
         if (not _w_irrep_blocks) project_little_group(W_ibz, projector_q);   // _w_irrep_blocks is true if the W Dyson step solved the irrep blocks
         _Timer.stop("SIGMA_PROJECT_W");
-        _Timer.start("SIGMA_PERM_W");
-        permute_pivot_pairs(W_ibz, W_rep, q_maps, orbits, W_rows);
-        _Timer.stop("SIGMA_PERM_W");
-        _Timer.start("SIGMA_FT_R");
-        _fft_q->k_to_R_mesh_ordered(W_rep, true);
-        _Timer.stop("SIGMA_FT_R");
+        if (real_R) {
+          // Real R space: W(q) of the half spectrum, then the c2r transform
+          _Timer.start("SIGMA_PERM_W");
+          permute_pivot_pairs(W_ibz, half_buf, q_maps, orbits, W_half_rows);
+          _Timer.stop("SIGMA_PERM_W");
+          _Timer.start("SIGMA_FT_R");
+          _fft_q->half_to_real(half_buf, W_real);
+          _Timer.stop("SIGMA_FT_R");
+        } else {
+          // Complex R space: W(q) of every q, then the c2c transform
+          _Timer.start("SIGMA_PERM_W");
+          permute_pivot_pairs(W_ibz, W_rep, q_maps, orbits, W_rows);
+          _Timer.stop("SIGMA_PERM_W");
+          _Timer.start("SIGMA_FT_R");
+          _fft_q->k_to_R_mesh_ordered(W_rep, true);
+          _Timer.stop("SIGMA_FT_R");
+        }
 
         for (bool minus_t : {false, true}) {
           long it_global = (minus_t)? nt-(it+t_origin)-1 : it+t_origin;
@@ -579,33 +611,63 @@ namespace methods {
             for (long is = 0; is < long(ns); ++is)
               project_little_group(Gibz_loc(is, nda::ellipsis{}), projector_k, sel ? std::addressof(orbits.selected) : nullptr);
             _Timer.stop("SIGMA_PROJECT_G");
-            _Timer.start("SIGMA_PERM_G");
-            for (long is = 0; is < long(ns); ++is)
-              permute_pivot_pairs(Gibz_loc(is, nda::ellipsis{}), G_rep(is, all, all), k_maps, orbits, G_rows);
-            _Timer.stop("SIGMA_PERM_G");
+            if (real_R) {
+              // Real R space: G(k) of the half spectrum, then the c2r transform
+              for (long is = 0; is < long(ns); ++is) {
+                _Timer.start("SIGMA_PERM_G");
+                permute_pivot_pairs(Gibz_loc(is, nda::ellipsis{}), half_buf, k_maps, orbits, G_half_rows);
+                _Timer.stop("SIGMA_PERM_G");
+                _Timer.start("SIGMA_FT_R");
+                _fft_k->half_to_real(half_buf, G_real(is, all, all));
+                _Timer.stop("SIGMA_FT_R");
+              }
+            } else {
+              // Complex R space: G(k) of every k; its c2c transform follows in step 5
+              _Timer.start("SIGMA_PERM_G");
+              for (long is = 0; is < long(ns); ++is)
+                permute_pivot_pairs(Gibz_loc(is, nda::ellipsis{}), G_rep(is, all, all), k_maps, orbits, G_rows);
+              _Timer.stop("SIGMA_PERM_G");
+            }
           }
 
           // 5. Sigma_R = -1/nk^2 G_R W_R (written over G_R), back to k (in place), Sigma_aux(k_ibz) of every pair
           for (long is = 0; is < long(ns); ++is) {
-            // G_R of the representatives: the cached one (overwritten), or G_rep after its k -> R FFT
-            nda::array_view<ComplexType, 2> G_R = G_R_cache ? G_R_cache->G(it, long(minus_t), is, all, all) : G_rep(is, all, all);
-            if (not G_R_cache) {
+            if (real_R) {
+              // Real R space: G_R of the representatives is the cached one (overwritten) or G_real; Sigma_R = factor G_R W_R, r2c to the half spectrum
+              nda::array_view<double, 2> G_R = G_R_cache ? G_R_cache->G_real(it, long(minus_t), is, all, all) : G_real(is, all, all);
+              _Timer.start("SIGMA_HADPROD_R");
+              for (long R = 0; R < nkpts; ++R) {
+                double* g = std::addressof(G_R(R, 0));
+                const double* w = std::addressof(W_real(R, 0));
+                for (long c = 0; c < nrep; ++c) g[c] = factor * (g[c] * w[c]);
+              }
+              _Timer.stop("SIGMA_HADPROD_R");
               _Timer.start("SIGMA_FT_R");
-              _fft_k->k_to_R_mesh_ordered(G_R, true);
+              _fft_k->real_to_half(G_R, half_buf);
               _Timer.stop("SIGMA_FT_R");
+              _Timer.start("SIGMA_UNPACK_ORBITS");
+              unpack_pair_orbits(half_buf, Sigma_aux_skPQ(is, nda::ellipsis{}), orbits, &half_read_rows);
+            } else {
+              // Complex R space: G_R of the representatives is the cached one (overwritten), or G_rep after its k -> R FFT
+              nda::array_view<ComplexType, 2> G_R = G_R_cache ? G_R_cache->G(it, long(minus_t), is, all, all) : G_rep(is, all, all);
+              if (not G_R_cache) {
+                _Timer.start("SIGMA_FT_R");
+                _fft_k->k_to_R_mesh_ordered(G_R, true);
+                _Timer.stop("SIGMA_FT_R");
+              }
+              _Timer.start("SIGMA_HADPROD_R");
+              for (long R = 0; R < nkpts; ++R) {
+                ComplexType* g = std::addressof(G_R(R, 0));
+                const ComplexType* w = std::addressof(W_rep(R, 0));
+                for (long c = 0; c < nrep; ++c) g[c] = factor * (g[c] * w[c]);
+              }
+              _Timer.stop("SIGMA_HADPROD_R");
+              _Timer.start("SIGMA_FT_R");
+              _fft_k->R_to_k_mesh_ordered(G_R, true);
+              _Timer.stop("SIGMA_FT_R");
+              _Timer.start("SIGMA_UNPACK_ORBITS");
+              unpack_pair_orbits(G_R, Sigma_aux_skPQ(is, nda::ellipsis{}), orbits);
             }
-            _Timer.start("SIGMA_HADPROD_R");
-            for (long R = 0; R < nkpts; ++R) {
-              ComplexType* g = std::addressof(G_R(R, 0));
-              const ComplexType* w = std::addressof(W_rep(R, 0));
-              for (long c = 0; c < nrep; ++c) g[c] = factor * (g[c] * w[c]);
-            }
-            _Timer.stop("SIGMA_HADPROD_R");
-            _Timer.start("SIGMA_FT_R");
-            _fft_k->R_to_k_mesh_ordered(G_R, true);
-            _Timer.stop("SIGMA_FT_R");
-            _Timer.start("SIGMA_UNPACK_ORBITS");
-            unpack_pair_orbits(G_R, Sigma_aux_skPQ(is, nda::ellipsis{}), orbits);
             // Unordered pair orbits: the diagonal blocks are whole and get the weight 1/2 of the sum C + C^H of step 6
             for (auto [p0, nP, q0, nQ] : diag_blocks)
               for (long ik = 0; ik < nkpts_ibz; ++ik)

@@ -73,10 +73,12 @@ namespace methods {
        *                            eval_Sigma_all_perm hold the selected block pairs of pair_orbit_selection_t only, and the
        *                            unselected half of Sigma_aux is added as the conjugate transpose of the selected half in the
        *                            projection onto the primary basis (needs w_irrep_blocks)
+       * @param real_pair_orbits  - eval_Sigma_all_perm works in real R space on the representatives (real half-spectrum transforms,
+       *                            real Hadamard product, real G_R_reps cache; see scr_coulomb_t); needs unordered_pair_orbits
        */
       gw_t(const imag_axes_ft::IAFT *ft, std::string div = "gygi",
            std::string output = "coqui", bool pivot_permutation = false, bool w_irrep_blocks = false,
-           bool unordered_pair_orbits = false);
+           bool unordered_pair_orbits = false, bool real_pair_orbits = false);
 
       ~gw_t() {}
 
@@ -294,6 +296,9 @@ namespace methods {
 
       // W(tau) holds the selected block pairs of the unordered pair orbits only (scr_coulomb_t(unordered_pair_orbits))
       bool _unordered_pair_orbits = false;
+
+      // R-space values on the representatives are real: real half-spectrum transforms and Hadamard product (real_pair_orbits)
+      bool _real_pair_orbits = false;
 
       // current iteration in SCF. Modified externally.
       long _iter = 0;

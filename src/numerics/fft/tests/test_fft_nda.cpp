@@ -440,6 +440,73 @@ TEST_CASE("fft_kR_paths", "[fft]")
     }
   }
 }
+// fft_kR_t real transforms (half_to_real, real_to_half) on a lexicographic mesh with an odd (3 x 4 x 5) and an even (3 x 4 x 6) last
+// dimension, 70 columns (a 64-column block and a 6-column tail): for a real R-space array x(R, c) and its Hermitian
+// X(k) = sum_R e^{+ik.R} x(R) (c2c R_to_k_mesh_ordered), half_to_real of the half spectrum of X(-s) vs the c2c k_to_R_mesh_ordered of the
+// whole X (= nk x), real_to_half of x read with real_to_half_read_rows vs X.
+// Negative controls: the half spectrum of X(s) instead of X(-s), and the r2c output read without the conjugation, differ at O(1).
+TEST_CASE("fft_kR_real", "[fft]")
+{
+  const double tpi = 2.0 * M_PI;
+  for (std::array<long, 3> n : {std::array<long, 3>{3, 4, 5}, std::array<long, 3>{3, 4, 6}}) {
+    const long nk = n[0]*n[1]*n[2];
+    const long nc = 70;
+    nda::array<double, 2> lattv = nda::eye<double>(3);
+    nda::array<long, 1> kp_grid = {n[0], n[1], n[2]};
+    nda::array<double, 2> kpts(nk, 3);
+    for (long p = 0; p < nk; ++p) {
+      kpts(p, 0) = tpi * double(p / (n[1]*n[2])) / n[0];
+      kpts(p, 1) = tpi * double((p / n[2]) % n[1]) / n[1];
+      kpts(p, 2) = tpi * double(p % n[2]) / n[2];
+    }
+    math::fft::fft_kR_t fft(kpts, lattv, kp_grid);
+    const long nkh = fft.nkpts_half();
+    REQUIRE(nkh == n[0]*n[1]*(n[2]/2 + 1));
+
+    nda::array<double, 2> x(nk, nc);
+    utils::fillRandomArray(x, -1.0, 1.0);
+    // X(k) = sum_R e^{+ik.R} x(R): Hermitian, X(-k) = conj X(k)
+    nda::array<ComplexType, 2> X(nk, nc);
+    for (long p = 0; p < nk; ++p) for (long c = 0; c < nc; ++c) X(p, c) = x(p, c);
+    fft.R_to_k_mesh_ordered(X);
+    auto rel = [](auto const& a, auto const& b) { return nda::frobenius_norm(a - b) / nda::frobenius_norm(b); };
+
+    // 1. half_to_real: row half_row(s) holds X(-s)
+    nda::array<ComplexType, 2> H(nkh, nc), H_wrong(nkh, nc);
+    for (long s = 0; s < nk; ++s) {
+      long h = fft.half_row(s);
+      if (h < 0) continue;
+      H(h, nda::range::all) = X(fft.minus_slot(s), nda::range::all);
+      H_wrong(h, nda::range::all) = X(s, nda::range::all);
+    }
+    nda::array<ComplexType, 2> R_c2c = X;
+    fft.k_to_R_mesh_ordered(R_c2c);   // sum_k e^{-ik.R} X(k) = nk x
+    nda::array<double, 2> R_real(nk, nc), R_wrong(nk, nc);
+    fft.half_to_real(H, R_real);
+    fft.half_to_real(H_wrong, R_wrong);
+    nda::array<double, 2> nk_x(double(nk) * x);
+    nda::array<ComplexType, 2> nk_x_c(nk, nc);
+    for (long p = 0; p < nk; ++p) for (long c = 0; c < nc; ++c) nk_x_c(p, c) = nk_x(p, c);
+    REQUIRE(rel(R_c2c, nk_x_c) < 1e-13);   // X is the Hermitian transform of x
+    REQUIRE(rel(R_real, nk_x) < 1e-13);
+    REQUIRE(rel(R_wrong, nk_x) > 1e-2);
+
+    // 2. real_to_half read with real_to_half_read_rows: Y(s) = sum_R e^{+is.R} x(R) = X(s)
+    nda::array<ComplexType, 2> Hr(nkh, nc);
+    fft.real_to_half(x, Hr);
+    auto rows = fft.real_to_half_read_rows();
+    nda::array<ComplexType, 2> Y(nk, nc), Y_wrong(nk, nc);
+    for (long s = 0; s < nk; ++s)
+      for (long c = 0; c < nc; ++c) {
+        auto [row, cj] = rows[s];
+        Y(s, c) = cj ? std::conj(Hr(row, c)) : Hr(row, c);
+        Y_wrong(s, c) = Hr(row, c);
+      }
+    REQUIRE(rel(Y, X) < 1e-13);
+    REQUIRE(rel(Y_wrong, X) > 1e-2);
+  }
+}
+
 #endif
 
 } // bdft_tests
