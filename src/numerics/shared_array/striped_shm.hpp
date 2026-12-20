@@ -40,6 +40,10 @@
 #include "mpi3/shared_communicator.hpp"
 #include "utilities/check.hpp"
 
+#ifndef MADV_POPULATE_WRITE
+#define MADV_POPULATE_WRITE 23   // Linux >= 5.14
+#endif
+
 namespace math {
   namespace shm {
 
@@ -57,7 +61,8 @@ namespace math {
      * last one takes the remainder), and broadcasts the names; every rank reserves one
      * address range and maps all files into it with MAP_SHARED|MAP_FIXED. After a barrier
      * the root unlinks every file, so the mappings are the only references and nothing
-     * stays in /dev/shm if a rank dies later. The pages are not touched here.
+     * stays in /dev/shm if a rank dies later. Each rank populates the pages of its own stripe (madvise MADV_POPULATE_WRITE,
+     * see the constructor), so the pages are allocated in parallel before the first touch.
      *
      * Destruction is collective on a private duplicate of node_comm made at construction, like the
      * MPI_Win_free of the non-striped shared_array: a node barrier (no rank reads the range any more), then
@@ -123,7 +128,26 @@ namespace math {
           utils::check(::close(fd) == 0, "striped_shm_t: close failed: {}", std::strerror(errno));
         }
 
-        // 3. All ranks hold their mappings: the root drops the names
+        // 3. Each rank allocates the pages of its own stripe (file r = rank r) now, in parallel, instead of one write
+        //    fault per 4 KiB page at the first touch inside the compute loop. The pages are then allocated by the rank
+        //    that frees them in the destructor. EINVAL (kernel < 5.14, no MADV_POPULATE_WRITE) leaves the pages
+        //    unallocated: they are faulted at the first touch, as without this step, and read zero either way, so
+        //    the result is unchanged. A full /dev/shm (ENOMEM; the same shortage is a SIGBUS at a first touch, reported
+        //    here as EFAULT) aborts here with its cause.
+        {
+          const size_t begin = size_t(node_comm.rank()) * stripe;
+          if (begin < _map_size) {
+            const size_t len = std::min(stripe, _map_size - begin);
+            if (::madvise(_base + begin, len, MADV_POPULATE_WRITE) != 0) {
+              const int err = errno;
+              utils::check(err != ENOMEM && err != EFAULT,
+                           "striped_shm_t: populating the stripe {} ({} bytes) of /dev/shm failed: {} (/dev/shm full?)",
+                           node_comm.rank(), len, std::strerror(err));
+            }
+          }
+        }
+
+        // 4. All ranks hold their mappings: the root drops the names
         node_comm.barrier();
         if (node_comm.root()) {
           for (size_t i = 0; i < nstripes; ++i) {

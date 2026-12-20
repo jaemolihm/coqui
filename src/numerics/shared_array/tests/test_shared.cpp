@@ -447,4 +447,25 @@ TEST_CASE("striped_shm_release", "[math]") {
   }
 }
 
+// Pre-faulting of a striped range (striped_shm_t constructor, madvise MADV_POPULATE_WRITE, kernel >= 5.14): right after
+// construction, before any write, every page of the range is in the page cache (mincore on the shared mapping) and reads
+// zero. Any node size, last stripe short and not page aligned.
+TEST_CASE("striped_shm_prefault", "[math]") {
+  auto world = mpi3::environment::get_world_instance();
+  auto node_comm = world.split_shared();
+  const int np = node_comm.size();
+  const size_t page = size_t(sysconf(_SC_PAGESIZE));
+  const size_t nbytes = 5 * np * page * 7 + 123;
+  striped_shm_t mem(node_comm, nbytes);
+  char* base = static_cast<char*>(mem.data());
+  node_comm.barrier();   // every rank has populated its stripe
+  const size_t npages = (nbytes + page - 1) / page;
+  std::vector<unsigned char> vec(npages);
+  REQUIRE(::mincore(base, npages * page, vec.data()) == 0);
+  for (auto v : vec) REQUIRE((v & 1) == 1);
+  long nonzero = 0;
+  for (size_t i = 0; i < nbytes; ++i) nonzero += (base[i] != 0);
+  REQUIRE(nonzero == 0);
+}
+
 } // bdft_tests
