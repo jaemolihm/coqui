@@ -299,12 +299,12 @@ class MF
     { return std::visit( [&](auto&& v) { return v.nbnd(); }, var ); }
     auto nbnd_aux() const 
     { return std::visit( [&](auto&& v) { return v.nbnd_aux(); }, var ); }
-    bool has_variable_nbnd() const
+    bool has_padded_bands() const
     {
       if(std::holds_alternative<qe::qe_readonly>(var))
-        return std::get<qe::qe_readonly>(var).has_variable_nbnd();
+        return std::get<qe::qe_readonly>(var).has_padded_bands();
       if(std::holds_alternative<bdft::bdft_readonly>(var))
-        return std::get<bdft::bdft_readonly>(var).has_variable_nbnd();
+        return std::get<bdft::bdft_readonly>(var).has_padded_bands();
       return false;
     }
     int nbnd_k(int ik) const
@@ -315,6 +315,10 @@ class MF
         return std::get<bdft::bdft_readonly>(var).nbnd_k(ik);
       return int(nbnd());
     }
+    // Active band counts of the IBZ k-points, the first nkpts_ibz entries of nbnd_k(): the layout of the tensors
+    // with an IBZ k axis (H0, F, MO, E, ...).
+    nda::array<int, 1> nbnd_k_ibz() const
+    { return nda::array<int, 1>(nbnd_k()(nda::range(nkpts_ibz()))); }
     nda::array<int, 1> nbnd_k() const
     {
       if(std::holds_alternative<qe::qe_readonly>(var))

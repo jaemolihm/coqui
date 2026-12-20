@@ -189,7 +189,7 @@ public:
   long nbnd_aux() const { return sys.nbnd_aux; }
   decltype(auto) nbnd_k() const { return sys.nbnd_k(); }
   int nbnd_k(int ik) const { return sys.nbnd_k(ik); }
-  bool has_variable_nbnd() const { return sys.has_variable_nbnd(); }
+  bool has_padded_bands() const { return sys.has_padded_bands(); }
   int fft_grid_size() const { return fft_mesh(0)*fft_mesh(1)*fft_mesh(2); }
   int nnr() const { return fft_grid_size(); }
   decltype(auto) fft_grid_dim() const { return fft_mesh(); }
@@ -224,7 +224,7 @@ public:
     // build symmetry rotations: only correct with orthogonal bases, fix!
     auto slist = utils::find_inverse_symmetry(sys.bz().qsymms,sys.bz().symm_list);
     if(drop_split_multiplets and slist.size() > 0)
-      sys.set_nbnd_k(utils::drop_nonunitary_top_multiplets(*this, sys.bz().symm_list));
+      sys.set_nbnd_k(mf::drop_nonunitary_top_multiplets(*this, sys.bz().symm_list));
     if(slist.size() > 0) 
       std::tie(sk_to_n,dmat) = utils::generate_dmatrix<true>(*this, sys.bz().symm_list, slist, /*assume_irreducible=*/not sys.augmented);
 
@@ -303,7 +303,7 @@ public:
     constexpr int i0 = (rank==3?0:1);
     decltype(nda::range::all) all;
 
-    utils::check(not mf.has_variable_nbnd(), "bdft_readonly(psi): not supported with drop_split_multiplets "
+    utils::check(not mf.has_padded_bands(), "bdft_readonly(psi): not supported with drop_split_multiplets "
                  "(k-dependent active band count)");
     utils::check( sys.nspin == sys.nspin_in_basis, "Error: Finish implementation of nspin_in_basis");
     // can only change orbitals, 
@@ -428,7 +428,7 @@ public:
     constexpr int i0 = (rank==3?0:1);
     decltype(nda::range::all) all;
 
-    utils::check(not mf.has_variable_nbnd(), "bdft_readonly(augmented): not supported with drop_split_multiplets "
+    utils::check(not mf.has_padded_bands(), "bdft_readonly(augmented): not supported with drop_split_multiplets "
                  "(k-dependent active band count)");
     utils::check( sys.nspin == sys.nspin_in_basis, "Error: Finish implementation of nspin_in_basis");
     utils::check( wfc_g.size() == psi.global_shape()[i0+2], "Shape mismatch.");
@@ -559,7 +559,7 @@ public:
   { 
     decltype(nda::range::all) all;
         
-    utils::check(not mf.has_variable_nbnd(), "bdft_readonly(aux): not supported with drop_split_multiplets "
+    utils::check(not mf.has_padded_bands(), "bdft_readonly(aux): not supported with drop_split_multiplets "
                  "(k-dependent active band count)");
     utils::check( sys.nspin == sys.nspin_in_basis, "Error: Finish implementation of nspin_in_basis");
     utils::check( mf.nbnd_aux() == 0, "Error in bdft_readonly constructor(mf, orb_list): mf.nbnd_aux>0: {}",mf.nbnd_aux());
@@ -674,7 +674,7 @@ public:
     app_log(1, "  Number of spins in basis   =  {}", sys.nspin_in_basis);
     app_log(1, "  Number of polarizations    = {}", sys.npol);
     app_log(1, "  Number of bands            = {}", sys.nbnd);
-    if(sys.has_variable_nbnd())
+    if(sys.has_padded_bands())
       mf::log_active_bands(sys.nbnd_k, sys.nbnd, sys.bz().nkpts_ibz, "  Active bands per k (padded)");
     app_log(1, "  Monkhorst-Pack mesh        = ({},{},{})", sys.bz().kp_grid(0), sys.bz().kp_grid(1), sys.bz().kp_grid(2));
     app_log(1, "  K-points                   = {} total, {} in the IBZ", sys.bz().nkpts, sys.bz().nkpts_ibz);

@@ -201,15 +201,16 @@ auto eval_thermodynamic_properties(comm_t& comm, dyson_type &dyson,
       size_t is = sk / nkpts_ibz;
       size_t ik = sk % nkpts_ibz;
       size_t nb_k = MF->nbnd_k(ik);
-      if (F_has_H0) {
-        F = sF_skij.local()(is, ik, all, all);
-      } else {
-        F = sF_skij.local()(is, ik, all, all) + dyson.sH0_skij().local()(is, ik, all, all);
-      }
-      S_ij = dyson.sS_skij().local()(is, ik, all, all);
       // eigenvalues of the active block [0, nb_k): S is singular on the padding
       auto active = nda::range(nb_k);
-      nda::matrix<ComplexType> F_active(F(active, active)), S_active(S_ij(active, active));
+      auto F_active = F(active, active);
+      auto S_active = S_ij(active, active);
+      if (F_has_H0) {
+        F_active = sF_skij.local()(is, ik, active, active);
+      } else {
+        F_active = sF_skij.local()(is, ik, active, active) + dyson.sH0_skij().local()(is, ik, active, active);
+      }
+      S_active = dyson.sS_skij().local()(is, ik, active, active);
       auto eigenvalues = nda::linalg::eigenvalues(F_active, S_active);
       ComplexType buffer(0.0, 0.0);
       for (size_t ibnd = 0; ibnd < nb_k; ++ibnd) {

@@ -47,6 +47,22 @@ constexpr double degenerate_eigval_tol = 1e-4;
 // give <= 3e-7 (loose QE convergence).
 constexpr double multiplet_unitarity_tol = 1e-3;
 
+// Degenerate groups of the sorted eigenvalues ev(0..n-1) of one k-point: a group is a maximal run of bands whose
+// adjacent gaps |e_i - e_{i-1}| are all below degenerate_eigval_tol, so a chain of levels spaced below the tolerance
+// is one group even if its total spread exceeds it. Returns the group boundaries {0, b_1, ..., n}: group g is
+// the band range [bounds[g], bounds[g+1]). The one partition used by generate_dmatrix (blocks of D),
+// mf::nbnd_k_from_eigvals (cutoff at a group boundary) and mf::drop_nonunitary_top_multiplets (unitarity probe);
+// callers pass the spin-0 eigenvalues of the active bands of one IBZ k-point.
+inline std::vector<int> degenerate_group_bounds(nda::ArrayOfRank<1> auto const& ev)
+{
+  long n = ev.extent(0);
+  std::vector<int> bounds{0};
+  for(long ib = 1; ib < n; ++ib)
+    if(std::abs(ev(ib) - ev(ib - 1)) >= degenerate_eigval_tol) bounds.push_back(int(ib));
+  if(n > 0) bounds.push_back(int(n));
+  return bounds;
+}
+
 
 struct symm_op
 {
@@ -774,7 +790,7 @@ auto partition_irreducible_r_grid(utils::Communicator auto& comm,
 
 // Largest |(D D^dagger - 1)_ab| of a block D of the symmetry rotation matrix. D is unitary when the block
 // contains whole degenerate multiplets, so a value above multiplet_unitarity_tol marks a split multiplet.
-// Used by generate_dmatrix to report the unitarity error of D and by drop_nonunitary_top_multiplets.
+// Used by generate_dmatrix to report the unitarity error of D and by mf::drop_nonunitary_top_multiplets.
 inline double max_unitary_deviation(nda::ArrayOfRank<2> auto const& Dblk)
 {
   long n = Dblk.extent(0);
@@ -789,7 +805,7 @@ inline double max_unitary_deviation(nda::ArrayOfRank<2> auto const& Dblk)
 }
 
 // Index of the full-BZ k-point k2 with k2 = ik*Rinv modulo a reciprocal lattice vector (crystal coordinates),
-// for the symmetry symm. Used by generate_dmatrix and drop_nonunitary_top_multiplets to find the point
+// for the symmetry symm. Used by generate_dmatrix and mf::drop_nonunitary_top_multiplets to find the point
 // whose orbitals rotate into those of ik.
 inline int find_symmetry_image_kpoint(nda::ArrayOfRank<2> auto const& kpts, symm_op const& symm, long ik)
 {
@@ -812,8 +828,9 @@ inline int find_symmetry_image_kpoint(nda::ArrayOfRank<2> auto const& kpts, symm
 // psi1(b, G) = rotation of the orbitals psi0(b, G) of the IBZ point ik into the frame of the k-point k2
 // (k2 from find_symmetry_image_kpoint(kpts, symms[is], ik)): the plane-wave coefficients are moved by
 // G -> (-1)^{trev} * ( G * Rinv * R0 - kp * R0 ), kp = k2 - ik*Rinv, and conjugated unless k2 is a
-// time-reversal image. Used by generate_dmatrix (D = psi1 psi0^T) and drop_nonunitary_top_multiplets,
-// which build D the same way.
+// time-reversal image. Used by generate_dmatrix (D = psi1 psi0^T) and mf::drop_nonunitary_top_multiplets,
+// which build D the same way. Gout(wfc_g->size()) is a scratch array owned by the caller, so the loop over
+// (symmetry, k) allocates it once.
 template<typename Bz_t, typename Grid_t>
 void rotate_orbitals_to_symmetry_image(Bz_t const& bz,
                                        std::vector<symm_op> const& symms,
@@ -821,14 +838,14 @@ void rotate_orbitals_to_symmetry_image(Bz_t const& bz,
                                        Grid_t const* wfc_g,
                                        long ik, int is, int k2,
                                        nda::ArrayOfRank<2> auto const& psi0,
-                                       nda::ArrayOfRank<2> auto&& psi1)
+                                       nda::ArrayOfRank<2> auto&& psi1,
+                                       memory::unified_array<long,1>& Gout)
 {
   decltype(nda::range::all) all;
   auto const& kp_symm = bz.kp_symm;
   nda::array<ComplexType,1> *Xft = nullptr;
   nda::stack_array<double,3> kp, Gs;
   nda::array<double,2> RR0(3,3);
-  memory::unified_array<long,1> Gout(wfc_g->size());
   auto const& fft_to_gv = wfc_g->fft_to_gv();
 
   // 1. kp = k2 - ik*Rinv
@@ -852,81 +869,6 @@ void rotate_orbitals_to_symmetry_image(Bz_t const& bz,
     }
   }
 }
-
-// Per-IBZ-k active band count after dropping the non-unitary top multiplets: the top degenerate group
-// [ib_top, nb_k) of each IBZ k-point is dropped while max |D D^dagger - 1| of its block exceeds
-// multiplet_unitarity_tol for some operation in symms (D from rotate_orbitals_to_symmetry_image). This
-// catches a multiplet cut at the top of the file itself (nbnd_target == nbnd_file, partners never computed),
-// which mf::nbnd_k_from_eigvals cannot see. Called by the readonly mean-field constructors when
-// drop_split_multiplets is set, after nbnd_k from mf::nbnd_k_from_eigvals is already in mf.
-template<typename MF_t>
-nda::array<int, 1> drop_nonunitary_top_multiplets(MF_t &mf, std::vector<utils::symm_op> const& symms)
-{
-  auto mpi = mf.mpi();
-  auto comm = mpi->comm;
-  auto const& bz = mf.bz();
-  auto const& eigv = mf.get_sys().eigval();
-  int nkpts_ibz = bz.nkpts_ibz;
-  int nbnd = mf.nbnd();
-  int nstot = symms.size();
-  nda::array<int, 1> nbnd_k_ibz(nkpts_ibz);
-  for(int ik = 0; ik < nkpts_ibz; ++ik) nbnd_k_ibz(ik) = mf.nbnd_k(ik);
-  if(nstot <= 1 or not mf.has_wfc_grid())
-    return nbnd_k_ibz;
-
-  auto kpts = mf.kpts_crystal();
-  auto const& kp_symm = bz.kp_symm;
-  auto wfc_g = mf.wfc_truncated_grid();
-
-  // max |D D^dagger - 1| of the block of D on the orbitals psi0, over the operations in symms
-  auto max_block_unitary_deviation = [&](int ik, nda::array<ComplexType, 2> const& psi0) -> double {
-    int nb = psi0.extent(0);
-    nda::array<ComplexType, 2> psi1(nb, wfc_g->size());
-    nda::array<ComplexType, 2> Dblk(nb, nb);
-    double max_err = 0.0;
-    for(int is = 1; is < nstot; ++is) {
-      int k2 = find_symmetry_image_kpoint(kpts, symms[is], ik);
-      if(kp_symm(k2) == is and not bz.kp_trev(k2)) continue; // trivial identity by gauge convention
-      rotate_orbitals_to_symmetry_image(bz, symms, kpts, wfc_g, ik, is, k2, psi0, psi1);
-      nda::blas::gemm(ComplexType(1.0), psi1, nda::transpose(psi0), ComplexType(0.0), Dblk);
-      max_err = std::max(max_err, max_unitary_deviation(Dblk));
-      if(max_err > multiplet_unitarity_tol) return max_err;
-    }
-    return max_err;
-  };
-
-  nda::array<int, 1> result(nkpts_ibz, nbnd);
-  int nspin_ev = eigv.extent(0);
-  for(int ik = comm.rank(); ik < nkpts_ibz; ik += comm.size()) {
-    int nb_k = nbnd_k_ibz(ik);
-    while(nb_k > 1) {
-      // 1. top degenerate group [ib_top, nb_k)
-      int ib_top = nb_k - 1;
-      auto in_top_group = [&](int ib) {
-        for(int is = 0; is < nspin_ev; ++is)
-          if(std::abs(eigv(is, ik, nb_k - 1) - eigv(is, ik, ib)) < degenerate_eigval_tol) return true;
-        return false;
-      };
-      while(ib_top > 0 and in_top_group(ib_top - 1)) --ib_top;
-      int nb = nb_k - ib_top;
-      // 2. unitarity of D on that group
-      double err = 0.0;
-      nda::array<ComplexType, 2> psi0(nb, wfc_g->size());
-      for(int ispin = 0; ispin < nspin_ev; ++ispin) {
-        mf.get_orbital_set('w', ispin, ik, {ib_top, nb_k}, psi0);
-        err = std::max(err, max_block_unitary_deviation(ik, psi0));
-        if(err > multiplet_unitarity_tol) break;
-      }
-      if(err <= multiplet_unitarity_tol) break;
-      // 3. drop the group and test the next one
-      nb_k = ib_top;
-    }
-    result(ik) = nb_k;
-  }
-  comm.all_reduce_in_place_n(result.data(), nkpts_ibz, mpi3::min<>{});
-  return result;
-}
-
 
 /*
  * MAM: You only need d(R,k) for k_IBZ and for R in the little group of k_IBZ.
@@ -1006,6 +948,7 @@ auto generate_dmatrix(MF_t &mf,
   auto wfc_g = mf.wfc_truncated_grid();
   nda::array<ComplexType,3> psi(2,nbnd,wfc_g->size());
   nda::array<double,2> RR0(3,3);
+  memory::unified_array<long,1> Gout(wfc_g->size());
 
   if(irred) {
     // a hardcoded threshold for sorted eigenvalues.
@@ -1100,7 +1043,16 @@ auto generate_dmatrix(MF_t &mf,
   sp_mat sp_d({1,1},1);
   nda::array<ComplexType,2> Temp(0,0);
   if constexpr (Sparse) {
-    int nz = (irred?long(8):nbnd);
+    // nz: nonzeros per row of D, and the side of the block buffer Temp: the largest degenerate group in the
+    // irreducible case (blocks of D are group x group), nbnd otherwise
+    int nz = nbnd;
+    if(irred) {
+      nz = 1;
+      for(long ik = 0; ik < nkpts; ++ik) {
+        auto bounds = degenerate_group_bounds(eigv(0,ik,nda::range(mf.nbnd_k(ik))));
+        for(size_t ig = 0; ig+1 < bounds.size(); ++ig) nz = std::max(nz, bounds[ig+1] - bounds[ig]);
+      }
+    }
     sp_d = sp_mat({nbnd,nbnd},nz);  
     Temp = nda::array<ComplexType,2>(nz,nz);
   } else {
@@ -1154,16 +1106,16 @@ auto generate_dmatrix(MF_t &mf,
 
     // rotate psi(k2)
     int k2 = find_symmetry_image_kpoint(kpts, symms[is], ik);
-    rotate_orbitals_to_symmetry_image(bz, symms, kpts, wfc_g, ik, is, k2, psi(0,all,all), psi(1,all,all));
+    rotate_orbitals_to_symmetry_image(bz, symms, kpts, wfc_g, ik, is, k2, psi(0,all,all), psi(1,all,all), Gout);
     int nb_k = mf.nbnd_k(ik);
     if(irred) {
       // assumes ordered eigenvalues, can be fixed otherwise
       if constexpr (Sparse) 
         sp_d.clear();
-      int ib=0;
-      while(ib < nb_k) {
-        int nb=1;
-        while( ib+nb<nb_k and std::abs(eigv(0,ik,ib)-eigv(0,ik,ib+nb)) < degenerate_eigval_tol ) nb++;
+      auto group_bounds = degenerate_group_bounds(eigv(0,ik,nda::range(nb_k)));
+      for(size_t ig = 0; ig+1 < group_bounds.size(); ++ig) {
+        int ib = group_bounds[ig];
+        int nb = group_bounds[ig+1] - ib;
         nda::range b_rng(ib,ib+nb);
         if constexpr (Sparse) {
           nda::blas::gemm(ComplexType(1.0),psi(1,b_rng,all),
@@ -1181,8 +1133,7 @@ auto generate_dmatrix(MF_t &mf,
                           ComplexType(0.0),shm_dmat.local()(isk,b_rng,b_rng));
           update_D_unitary_error(shm_dmat.local()(isk,b_rng,b_rng), isk);
         }
-        ib+=nb;
-      };
+      }
       // Padded decoupled bands [nb_k, nbnd) carry identity rotation so D stays unitary.
       for(int i = nb_k; i < nbnd; ++i) {
         if constexpr (Sparse)
@@ -1229,6 +1180,12 @@ auto generate_dmatrix(MF_t &mf,
   // Report D_unitary_error and where it occurs (lowest isk among the ranks holding the maximum)
   {
     double D_unitary_error_max = comm.all_reduce_value(D_unitary_error, boost::mpi3::max<>{});
+    // A padded mean field is built to keep whole multiplets (drop_split_multiplets): a D that is not unitary
+    // on the active bands means the window still splits one.
+    utils::check(not mf.has_padded_bands() or D_unitary_error_max <= multiplet_unitarity_tol,
+                 "generate_dmatrix: max ||D D^dagger - 1||_max = {:.3e} > {:.1e} on the active bands of a mean field "
+                 "with padded bands: the active window splits a degenerate multiplet.",
+                 D_unitary_error_max, multiplet_unitarity_tol);
     long isk_max = comm.all_reduce_value(D_unitary_error == D_unitary_error_max ? isk_D_unitary_error : long(sk.size()),
                                          boost::mpi3::min<>{});
     if(D_unitary_error_max > 0.0 and isk_max >= 0 and isk_max < long(sk.size()))

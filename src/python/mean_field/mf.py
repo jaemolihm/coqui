@@ -74,7 +74,7 @@ def make_mf(mpi, params, mf_type):
           arrays as zero-padded bands. A multiplet cut at the top of the file itself is
           detected by the unitarity of the symmetry rotation matrix. It refuses to drop
           an occupied band (``occ > 1e-8``). Available for ``"qe"`` and ``"bdft"`` only,
-          and not for augmented or ``npol = 2`` files. Methods that treat every band slot
+          and not for augmented, ``npol = 2`` or ``nspin = 2`` files. Methods that treat every band slot
           as a real band abort on such a mean field: post-processing quasiparticle
           interpolation, the DCA Dyson solver, the Wannier90 interface, ``unfold_wfc``
           and the orbital augmentation / auxiliary-orbital constructors.

@@ -187,6 +187,9 @@ qe_system read_xml(std::shared_ptr<utils::mpi_context_t<mpi3::communicator>> mpi
 
   utils::check(not drop_split_multiplets or not noncolin,
                "qe_interface: drop_split_multiplets is not supported for npol > 1 files.");
+  utils::check(not drop_split_multiplets or nspin == 1,
+               "qe_interface: drop_split_multiplets is not supported for nspin = 2 files "
+               "(the degenerate groups and the symmetry rotation are built from spin 0 only).");
   // adjust nbnd_overwrite if needed
   if(nbnd_overwrite <= 0) nbnd_overwrite = nbnd;
   utils::check(nbnd_overwrite <= nbnd, "Error in qe_interface: nbnd_overwrite > nbnd: nbnd_overwrite:{}, nbnd:{}",nbnd_overwrite,nbnd);
@@ -462,6 +465,9 @@ qe_system read_h5(std::shared_ptr<utils::mpi_context_t<mpi3::communicator>> mpi,
 
   utils::check(not drop_split_multiplets or npol == 1,
                "qe_interface: drop_split_multiplets is not supported for npol > 1 files.");
+  utils::check(not drop_split_multiplets or nspin == 1,
+               "qe_interface: drop_split_multiplets is not supported for nspin = 2 files "
+               "(the degenerate groups and the symmetry rotation are built from spin 0 only).");
   // adjust nbnd_overwrite if needed
   if(nbnd_overwrite <= 0) nbnd_overwrite = nbnd;
   utils::check(nbnd_overwrite <= nbnd, "Error in qe_interface: nbnd_overwrite > nbnd: nbnd_overwrite:{}, nbnd:{}",nbnd_overwrite,nbnd);

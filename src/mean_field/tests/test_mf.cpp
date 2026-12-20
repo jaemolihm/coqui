@@ -48,6 +48,7 @@
 #include "mean_field/default_MF.hpp"
 #include "mean_field/mf_utils.hpp"
 #include "mean_field/properties.hpp"
+#include "mean_field/active_bands.hpp"
 
 #include "mean_field/symmetry/bz_symmetry.hpp"
 #include "mean_field/symmetry/unfold_bz.h"
@@ -570,12 +571,12 @@ TEST_CASE("drop_split_multiplets", "[mean_field]")
     auto [outdir, prefix] = utils::utest_filename("qe_si333_sym");
 
     auto mf_none = mf::make_MF(mpi, mf::qe_source, outdir, prefix, mf::h5_input_type, 0.0, 6, false);
-    REQUIRE(not mf_none.has_variable_nbnd());
+    REQUIRE(not mf_none.has_padded_bands());
     REQUIRE(mf_none.nbnd() == 6);
     REQUIRE(max_dmat_unitarity_err(mf_none) > 1e-2);
 
     auto mf_drop = mf::make_MF(mpi, mf::qe_source, outdir, prefix, mf::h5_input_type, 0.0, 6, true);
-    REQUIRE(mf_drop.has_variable_nbnd());
+    REQUIRE(mf_drop.has_padded_bands());
     REQUIRE(mf_drop.nbnd() == 6);
     REQUIRE(mf_drop.nbnd_k(0) == 4);
     REQUIRE(mf_drop.nbnd_k(1) == 5);
@@ -589,7 +590,7 @@ TEST_CASE("drop_split_multiplets", "[mean_field]")
     mf::unfold_mf(mf_drop, unf + ".h5");
     comm.barrier();
     auto mf_unf = mf::make_MF(mpi, mf::bdft_source, "./", unf, mf::h5_input_type);
-    REQUIRE(mf_unf.has_variable_nbnd());
+    REQUIRE(mf_unf.has_padded_bands());
     REQUIRE(mf_unf.nbnd() == mf_drop.nbnd());
     for(int ik = 0; ik < mf_drop.nkpts(); ++ik)
       REQUIRE(mf_unf.nbnd_k(ik) == mf_drop.nbnd_k(ik));
@@ -604,7 +605,7 @@ TEST_CASE("drop_split_multiplets", "[mean_field]")
     auto [outdir, prefix] = utils::utest_filename("qe_lih222_sym");
 
     auto mf_drop = mf::make_MF(mpi, mf::qe_source, outdir, prefix, mf::h5_input_type, 0.0, 7, true);
-    REQUIRE(mf_drop.has_variable_nbnd());
+    REQUIRE(mf_drop.has_padded_bands());
     REQUIRE(mf_drop.nbnd() == 7);
     REQUIRE(max_dmat_unitarity_err(mf_drop) < 1e-12);
     check_padding(mf_drop);
@@ -616,7 +617,7 @@ TEST_CASE("drop_split_multiplets", "[mean_field]")
   SECTION("si333_file_top_closed_doublet") {
     auto [outdir, prefix] = utils::utest_filename("qe_si333_sym");
     auto mf_drop = mf::make_MF(mpi, mf::qe_source, outdir, prefix, mf::h5_input_type, 0.0, -1, true);
-    REQUIRE(not mf_drop.has_variable_nbnd());
+    REQUIRE(not mf_drop.has_padded_bands());
     REQUIRE(mf_drop.nbnd() == 8);
     REQUIRE(max_dmat_unitarity_err(mf_drop) < 1e-6);
   }
@@ -635,7 +636,7 @@ TEST_CASE("drop_split_multiplets", "[mean_field]")
     auto nbnd_k_eig = mf::nbnd_k_from_eigvals(eigval, ro.nkpts_ibz(), ro.nbnd());
     for(long ik = 0; ik < ro.nkpts_ibz(); ++ik) REQUIRE(nbnd_k_eig(ik) == 6);
 
-    auto nbnd_k_unitarity = utils::drop_nonunitary_top_multiplets(ro, ro.bz().symm_list);
+    auto nbnd_k_unitarity = mf::drop_nonunitary_top_multiplets(ro, ro.bz().symm_list);
     REQUIRE(nbnd_k_unitarity(0) == 4);
     REQUIRE(nbnd_k_unitarity(1) == 5);
     REQUIRE(nbnd_k_unitarity(2) == 6);
@@ -652,7 +653,7 @@ TEST_CASE("drop_split_multiplets", "[mean_field]")
     comm.barrier();
 
     auto mf_drop = mf::make_MF(mpi, mf::bdft_source, "./", unf, mf::h5_input_type, 0.0, 6, true);
-    REQUIRE(mf_drop.has_variable_nbnd());
+    REQUIRE(mf_drop.has_padded_bands());
     REQUIRE(mf_drop.nbnd() == 6);
     REQUIRE(mf_drop.nbnd_k(0) == 4);
     REQUIRE(mf_drop.nbnd_k(1) == 5);
@@ -661,11 +662,87 @@ TEST_CASE("drop_split_multiplets", "[mean_field]")
     check_padding(mf_drop);
 
     auto mf_none = mf::make_MF(mpi, mf::bdft_source, "./", unf, mf::h5_input_type, 0.0, 6, false);
-    REQUIRE(not mf_none.has_variable_nbnd());
+    REQUIRE(not mf_none.has_padded_bands());
     comm.barrier();
     if(comm.root()) std::filesystem::remove(unf + ".h5");
     comm.barrier();
   }
 }
+
+// Pure functions of the band-layout policy on eigenvalue arrays. Each block compares a function against the
+// band count (or group list) worked out by hand.
+TEST_CASE("active_band_policy", "[mean_field]")
+{
+  double tol = utils::degenerate_eigval_tol;
+
+  // degenerate_group_bounds: three levels spaced 0.75 tol (total spread 1.5 tol) are one group, the next level
+  // 10 tol above starts another
+  SECTION("chained_levels_form_one_group") {
+    nda::array<double, 1> ev = {-1.0, 0.0, 0.75 * tol, 1.5 * tol, 10.0};
+    auto bounds = utils::degenerate_group_bounds(ev);
+    REQUIRE(bounds == std::vector<int>{0, 1, 4, 5});
+  }
+
+  // nbnd_k_from_eigvals on the chained spectrum: a target of 3 cuts the chain (bands 1..3), so it backs up to 1;
+  // a target of 4 ends the chain and is kept. Control: the dense spectrum with no chain keeps the target.
+  SECTION("cutoff_follows_chain") {
+    nda::array<double, 3> ev(1, 1, 5);
+    ev(0, 0, nda::range::all) = nda::array<double, 1>{-1.0, 0.0, 0.75 * tol, 1.5 * tol, 10.0};
+    REQUIRE(mf::nbnd_k_from_eigvals(ev, 1, 3)(0) == 1);
+    REQUIRE(mf::nbnd_k_from_eigvals(ev, 1, 4)(0) == 4);
+    REQUIRE(mf::nbnd_k_from_eigvals(ev, 1, 5)(0) == 5);
+  }
+
+  // nbnd_k_from_eigvals on a stored active spectrum [-1, 0] zero-padded to [-1, 0, 0, 0], with the stored active
+  // count 2 given: a target of 3 keeps the 2 stored bands (the padding is not a level); the same call without the
+  // stored count reads the padding as a degenerate partner of band 1 and backs up to 1 band.
+  SECTION("cutoff_capped_at_stored_active_count") {
+    nda::array<double, 3> ev(1, 1, 4);
+    ev(0, 0, nda::range::all) = nda::array<double, 1>{-1.0, 0.0, 0.0, 0.0};
+    nda::array<int, 1> n_active = {2};
+    REQUIRE(mf::nbnd_k_from_eigvals(ev, 1, 3, n_active)(0) == 2);
+    REQUIRE(mf::nbnd_k_from_eigvals(ev, 1, 3)(0) == 1);
+  }
+
+  // active_count_after_dropping_open_groups on groups {0}, {1,2,3}, {4}: the probe tests whole groups only,
+  // top first. Closed top group keeps 5 bands; an open top group falls to the chain end 4; when the chain is
+  // open too the count falls to 1; when even the lowest group is open the answer is 0 (the caller aborts).
+  SECTION("probe_tests_whole_groups_down_to_the_lowest") {
+    std::vector<int> bounds = {0, 1, 4, 5};
+    std::vector<std::pair<int, int>> tested;
+    auto closed_if = [&](std::vector<std::pair<int, int>> closed_groups) {
+      return [&tested, closed_groups](int b, int e) {
+        tested.emplace_back(b, e);
+        return std::find(closed_groups.begin(), closed_groups.end(), std::make_pair(b, e)) != closed_groups.end();
+      };
+    };
+    REQUIRE(mf::active_count_after_dropping_open_groups(bounds, closed_if({{4, 5}})) == 5);
+    REQUIRE(mf::active_count_after_dropping_open_groups(bounds, closed_if({{1, 4}})) == 4);
+    REQUIRE(mf::active_count_after_dropping_open_groups(bounds, closed_if({{0, 1}})) == 1);
+    REQUIRE(mf::active_count_after_dropping_open_groups(bounds, closed_if({})) == 0);
+    for(auto [b, e] : tested) REQUIRE(std::find(bounds.begin(), bounds.end(), b) != bounds.end());
+    // a single remaining band that is not closed
+    REQUIRE(mf::active_count_after_dropping_open_groups({0, 1}, closed_if({})) == 0);
+  }
+
+  // nbnd_k_mismatch: stored layout against the layout in use. A missing stored layout (empty array) is a
+  // legacy all-active file: it matches a dense mean field and not a padded one; a padded file does not match a
+  // dense mean field; two layouts of the same shape that differ at one k do not match.
+  SECTION("layout_compatibility") {
+    nda::array<int, 1> dense = {4, 4, 4};
+    nda::array<int, 1> padded = {4, 3, 4};
+    nda::array<int, 1> padded2 = {3, 4, 4};
+    nda::array<int, 1> missing;
+    REQUIRE(mf::nbnd_k_mismatch(missing, dense, 4).empty());
+    REQUIRE(not mf::nbnd_k_mismatch(missing, padded, 4).empty());
+    REQUIRE(not mf::nbnd_k_mismatch(padded, dense, 4).empty());
+    REQUIRE(not mf::nbnd_k_mismatch(dense, padded, 4).empty());
+    REQUIRE(mf::nbnd_k_mismatch(padded, padded, 4).empty());
+    REQUIRE(not mf::nbnd_k_mismatch(padded, padded2, 4).empty());
+    nda::array<int, 1> wrong_size = {4, 4};
+    REQUIRE(not mf::nbnd_k_mismatch(wrong_size, dense, 4).empty());
+  }
+}
+
 
 } // bdft_tests

@@ -248,7 +248,7 @@ namespace mf {
         if(nbnd_aux>0) nda::h5_write(ogrp, "eigval_aux", eigval_aux, false);
         if(nbnd_aux>0) nda::h5_write(ogrp, "aux_weight", aux_weight, false);
         nda::h5_write(ogrp, "occ", occ, false);
-        if(has_variable_nbnd()) nda::h5_write(ogrp, "nbnd_k", nbnd_k, false);
+        if(has_padded_bands()) nda::h5_write(ogrp, "nbnd_k", nbnd_k, false);
         if(augmented) {
           if(aug_band_weight.size() > 0) {
             nda::h5_write(ogrp, "augmented_band_weights", aug_band_weight, false);
@@ -261,7 +261,7 @@ namespace mf {
       }
 
       // True when some k-point has an active band count nbnd_k(ik) below nbnd.
-      bool has_variable_nbnd() const { return mf::has_variable_nbnd(nbnd_k, nbnd); }
+      bool has_padded_bands() const { return mf::has_padded_bands(nbnd_k, nbnd); }
 
       // Apply per-IBZ-k active band counts: see mf::set_nbnd_k.
       void set_nbnd_k(nda::array<int, 1> const& nbnd_k_ibz)
@@ -321,6 +321,9 @@ namespace mf {
         }
         utils::check(not drop_split_multiplets or (not augmented and npol == 1),
                      "bdft_system: drop_split_multiplets is not supported for augmented or npol > 1 files.");
+        utils::check(not drop_split_multiplets or nspin == 1,
+                     "bdft_system: drop_split_multiplets is not supported for nspin = 2 files "
+                     "(the degenerate groups and the symmetry rotation are built from spin 0 only).");
         species = std::vector<std::string>(nspecies);
         at_ids  = nda::array<int, 1>(natoms);
         at_pos  = nda::array<double, 2>(natoms, 3);
@@ -378,7 +381,10 @@ namespace mf {
         // MAM: should this be size nspin_in_basis?
         //      In any case, if nspin_in_basis!=nspin, the basis can't be MO
         //      so occ and eigval are not meaningful anyway
+        // Active band counts stored in the file (zero-padded bands carry eigenvalue 0): the multiplet scan below must
+        // not read them as levels.
         nda::array<int, 1> nbnd_k_ibz(nkpts_ibz, nbnd);
+        nda::array<int, 1> nbnd_active_file;
         bool has_file_nbnd_k = ogrp.has_dataset("nbnd_k");
         if(has_file_nbnd_k) {
           nda::array<int, 1> nk_file;
@@ -386,6 +392,7 @@ namespace mf {
           utils::check(nk_file.extent(0) == nkpts or nk_file.extent(0) == nkpts_ibz,
                        "Error with Orbitals/nbnd_k: size {} (expected {} or {}).",
                        nk_file.extent(0), nkpts, nkpts_ibz);
+          nbnd_active_file = nda::array<int, 1>(nk_file(nda::range(nkpts_ibz)));
           for(int ik = 0; ik < nkpts_ibz; ++ik)
             nbnd_k_ibz(ik) = std::min(nbnd, nk_file(ik));
         }
@@ -401,9 +408,7 @@ namespace mf {
                         e_.extent(1) >= nkpts_ibz and e_.extent(2) >= nbnd,
                         "Error with eigval: Incorrect dimensions in h5.");
           if(drop_split_multiplets) {
-            auto nbnd_k_eig = mf::nbnd_k_from_eigvals(e_, nkpts_ibz, nbnd);
-            for(int ik = 0; ik < nkpts_ibz; ++ik)
-              nbnd_k_ibz(ik) = has_file_nbnd_k ? std::min(nbnd_k_ibz(ik), nbnd_k_eig(ik)) : nbnd_k_eig(ik);
+            nbnd_k_ibz = mf::nbnd_k_from_eigvals(e_, nkpts_ibz, nbnd, nbnd_active_file);
           }
           eigval(all,range(nkpts_ibz),all) = e_(range(nspin),range(nkpts_ibz),range(nbnd)); 
           nda::h5_read(grp, "Orbitals/occ", e_);

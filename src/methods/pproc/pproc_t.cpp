@@ -706,7 +706,7 @@ namespace methods {
     long nts = FT.nt_f();
     long nw  = FT.nw_f();
 
-    utils::check(not mf.has_variable_nbnd(), "pproc_t::compute_qp_on_ibz_kmesh: not supported with "
+    utils::check(not mf.has_padded_bands(), "pproc_t::compute_qp_on_ibz_kmesh: not supported with "
                  "drop_split_multiplets (k-dependent active band count)");
     app_log(1, "Computing quasiparticle energies from dynamic self-energy");
     app_log(1, "---------------------------------------------------------");

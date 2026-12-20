@@ -301,11 +301,11 @@ struct qe_system
         
     nda::h5_write(ogrp, "eigval", eigval, false);
     nda::h5_write(ogrp, "occ", occ, false);
-    if(has_variable_nbnd()) nda::h5_write(ogrp, "nbnd_k", nbnd_k, false);
+    if(has_padded_bands()) nda::h5_write(ogrp, "nbnd_k", nbnd_k, false);
   }
 
   // True when some k-point has an active band count nbnd_k(ik) below nbnd.
-  bool has_variable_nbnd() const { return mf::has_variable_nbnd(nbnd_k, nbnd); }
+  bool has_padded_bands() const { return mf::has_padded_bands(nbnd_k, nbnd); }
 
   // Apply per-IBZ-k active band counts: see mf::set_nbnd_k.
   void set_nbnd_k(nda::array<int, 1> const& nbnd_k_ibz)

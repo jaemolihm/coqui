@@ -199,7 +199,10 @@ namespace {
     using math::shm::make_shared_array;
     
     spectra() = 0.0;
+    // Scratch for the (frequency, spin, k) loops below, allocated once; the loops use its leading nb_k x nb_k blocks
     nda::matrix<ComplexType> Sigmaw_ij(_nbnd, _nbnd);
+    nda::matrix<ComplexType> FpSigma(_nbnd, _nbnd);
+    nda::matrix<ComplexType> SFS(_nbnd, _nbnd);
     auto sS_inv = make_shared_array<Array_view_4D_t>(*_context, {_ns, _nkpts_ibz, _nbnd, _nbnd});
     auto Sigma_tskij = _Sigma_shm.local();
     auto S  = _sS_skij.local();
@@ -235,7 +238,8 @@ namespace {
 
         // Active block [0, nb_k) only (all bands when nb_k == nbnd); the padded spectra stay zero
         nda::range active(nb_k);
-        nda::matrix<ComplexType> FpSigma_active(nb_k, nb_k), SFS_active(nb_k, nb_k);
+        auto FpSigma_active = FpSigma(active, active);
+        auto SFS_active = SFS(active, active);
         FpSigma_active = H0(is, ik, active, active) + F(is, ik, active, active);
         math::detail::gemm_guarded(ComplexType(1.0), S_inv(is, ik, active, active), FpSigma_active, ComplexType(0.0), SFS_active);
         auto eigvals = nda::linalg::geigenvalues(SFS_active);
@@ -268,7 +272,8 @@ namespace {
 
       // Active block [0, nb_k) only (all bands when nb_k == nbnd); the padded spectra stay zero
       nda::range active(nb_k);
-      nda::matrix<ComplexType> FpSigma_active(nb_k, nb_k), SFS_active(nb_k, nb_k);
+      auto FpSigma_active = FpSigma(active, active);
+      auto SFS_active = SFS(active, active);
       FpSigma_active = H0(is, ik, active, active) + F(is, ik, active, active) + Sigmaw_ij(active, active);
       math::detail::gemm_guarded(ComplexType(1.0), S_inv(is, ik, active, active), FpSigma_active, ComplexType(0.0), SFS_active);
 

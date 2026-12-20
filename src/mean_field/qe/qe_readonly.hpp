@@ -82,7 +82,7 @@ public:
   long nbnd_aux() const { return sys.nbnd_aux; }
   decltype(auto) nbnd_k() const { return sys.nbnd_k(); }
   int nbnd_k(int ik) const { return sys.nbnd_k(ik); }
-  bool has_variable_nbnd() const { return sys.has_variable_nbnd(); }
+  bool has_padded_bands() const { return sys.has_padded_bands(); }
   int fft_grid_size() const { return fft_mesh(0)*fft_mesh(1)*fft_mesh(2); }
   int nnr() const { return fft_grid_size(); }
   decltype(auto) fft_grid_dim() const { return fft_mesh(); }
@@ -128,7 +128,7 @@ public:
     // build symmetry rotations
     auto slist = utils::find_inverse_symmetry(sys.bz().qsymms,sys.bz().symm_list);
     if(drop_split_multiplets and slist.size() > 0)
-      sys.set_nbnd_k(utils::drop_nonunitary_top_multiplets(*this, sys.bz().symm_list));
+      sys.set_nbnd_k(mf::drop_nonunitary_top_multiplets(*this, sys.bz().symm_list));
     if(slist.size() > 0) 
       std::tie(sk_to_n,dmat) = utils::generate_dmatrix<true>(*this,sys.bz().symm_list,slist);
 
@@ -219,7 +219,7 @@ public:
     app_log(1,"  Number of spins                = {}", sys.nspin);
     app_log(1,"  Number of polarizations        = {}", sys.npol);
     app_log(1,"  Number of bands                = {}", sys.nbnd);
-    if(sys.has_variable_nbnd())
+    if(sys.has_padded_bands())
       mf::log_active_bands(sys.nbnd_k, sys.nbnd, sys.bz().nkpts_ibz, "  Active bands per k (padded)    ");
     app_log(1,"  Monkhorst-Pack mesh            = ({},{},{})", sys.bz().kp_grid(0), sys.bz().kp_grid(1), sys.bz().kp_grid(2));
     app_log(1,"  K-points                       = {} total, {} in the IBZ", sys.bz().nkpts, sys.bz().nkpts_ibz);
