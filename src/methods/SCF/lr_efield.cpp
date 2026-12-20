@@ -1170,22 +1170,22 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   mpi->comm.barrier();
 
   // Arrays of the phases. The 5D response arrays are compacted to the representatives of the star set of the phase: the
-  // A1 and Σ'' solves run on the stars sc_stars (the parent-group stars if td_solves, else the stars of the z-subgroup), the v_z and
-  // A2 solves on the stars of the z-subgroup. The 4D arrays stay full nk.
-  lr_field_stars* sc_stars = td_solves ? &*scalar_stars : stars ? &*stars : nullptr;
+  // A1 and Σ'' solves run on the stars sc_stars (the parent-group stars if td_solves, else the stars of the z-subgroup),
+  // the v_z and A2 solves on the stars of the z-subgroup. The 4D arrays stay full nk.
+  lr_field_stars const* sc_stars = td_solves ? &*scalar_stars : stars ? &*stars : nullptr;
   const long nk_sc = sc_stars ? long(sc_stars->k.representatives.size()) : nk;
   auto make_5D = [&](long n_w, long n_k) { return math::shm::make_shared_array<Array_view_5D_t>(*mpi, {n_w, ns, n_k, nb, nb}); };
   auto sDeltaDm_skij = math::shm::make_shared_array<Array_view_4D_t>(*mpi, {ns, nk, nb, nb});
   auto sDeltaF_skij = math::shm::make_shared_array<Array_view_4D_t>(*mpi, {ns, nk, nb, nb});
   // ΔG(τ) and ΔΣ(τ) of the A1 and Σ'' solves, on the sc_stars slots
-  std::optional<sArray_5D_t> opt_sDeltaG_sc, opt_sDeltaSigma_sc;
-  opt_sDeltaG_sc.emplace(make_5D(nt, nk_sc));
-  if (has_sigma) opt_sDeltaSigma_sc.emplace(make_5D(nt, nk_sc));
-  auto* pDeltaSigma_sc = opt_sDeltaSigma_sc ? &(*opt_sDeltaSigma_sc) : nullptr;
+  std::optional<sArray_5D_t> opt_sDeltaG, opt_sDeltaSigma;
+  opt_sDeltaG.emplace(make_5D(nt, nk_sc));
+  if (has_sigma) opt_sDeltaSigma.emplace(make_5D(nt, nk_sc));
+  auto* pDeltaSigma = opt_sDeltaSigma ? &(*opt_sDeltaSigma) : nullptr;
 
   // The lr_params of one phase; `DeltaH_wskij_source` is a view of its dynamic source (std::nullopt: none), which must
   // stay valid while p is used.
-  // W.ops must outlive the lr_driver that p is given to.
+  // W.ops and W_scalar_ops must outlive the lr_driver that p is given to.
   // exclude_hartree_head stays false: at Q = 0 the THC Coulomb has no G = 0 term, so V is already V̄ (lr_hf::build_Uq_PQ).
   // A1 and A2 evaluate ΔW; Σ'' and v_z do not. If td_solves, A1 and A2 each build their W frequency cache (block cache) from
   // the W operands of their star set (W_scalar_ops and blocks_sc for A1); otherwise A2 reuses A1's.
@@ -1200,7 +1200,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   if (td_solves && blocks) blocks_sc = std::make_shared<solvers::lr_w_irrep_cache>();
   lr_W_operands* W_ops_sc = td_solves ? &W_scalar_ops : W.ops.get();  // W operands of the A1 and Σ'' solves
   // The q-distributed W_full(iω) of `ops` is dead once the lr_setup of the phase has assigned it to the frequency
-  // owners of `cache`. Never drop a reuse_W or ordinary W operand, nor the only copy on a split layout.
+  // owners of `cache`. Streamed field W only: a loaded or reuse_W operand is never dropped.
   auto release_q_dist_W = [&](std::shared_ptr<solvers::lr_w_irrep_cache> const& cache, lr_W_operands& ops) {
     if (stream && cache && cache->frequency_W && ops.dW_full_wqPQ) {
       utils::check(cache->frequency_W->global_shape() == ops.dW_full_wqPQ->global_shape(),
@@ -1246,11 +1246,11 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     // use this same cache, including dense fallback legs.
     release_q_dist_W(blocks_sc, *W_ops_sc);
     // 4.1 ΔH0 = S solve, ΔF and ΔΣ of its final Dyson pass
-    res.niter(0) = std::get<0>(driver.lr_solve_one(*opt_sDeltaG_sc, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma_sc,
+    res.niter(0) = std::get<0>(driver.lr_solve_one(*opt_sDeltaG, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma,
                                                    sS_skij.local(), thc, p));
     // 4.2 B(iω) = S + ΔF + τ->ω ΔΣ(τ)
     opt_sB_sc.emplace(make_5D(nw, nk_sc));
-    lr_total_one_body_perturbation_w(*mpi, ft, sS_skij.local(), sDeltaF_skij, pDeltaSigma_sc, *opt_sB_sc, sc_stars);
+    lr_total_one_body_perturbation_w(*mpi, ft, sS_skij.local(), sDeltaF_skij, pDeltaSigma, *opt_sB_sc, sc_stars);
     // 4.3 κ̄ = ΔN[G']/Ω = -ΔN[ΔG]/Ω (G' = -ΔG);  ‖ΔDm‖/‖S‖;  ‖B - S‖/‖S‖ over (iω, s, k).
     //     κ̄ is real: S = S† and every source obeys ΔH(-iω) = ΔH(iω)†, so ΔDm = ΔDm† and Tr[S ΔDm] is real
     res.kappa_bar = -driver.dyson().compute_lr_Nelec(sDeltaDm_skij).real() / volume;
@@ -1272,11 +1272,11 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     if (sc_stars && nk_sc == nk) sc_stars->check(mpi->comm, opt_sSigma2_sc->local(), false, "2 B G B");
     if (sc_stars && sc_stars->diag) sc_stars->diag->arm("Sigma''");
     // 4a.2 Σ'' = ΔF + ΔΣ(iω) of the solve with ΔH0 = 0
-    res.niter(4) = std::get<0>(driver.lr_solve_one(*opt_sDeltaG_sc, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma_sc,
+    res.niter(4) = std::get<0>(driver.lr_solve_one(*opt_sDeltaG, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma,
                                                    /*DeltaH0_skij=*/std::nullopt, thc, p));
     // The solve has finished reading 2 B G B. Drop the view before overwriting the source with Σ''(iω).
     p.DeltaH_wskij.reset();
-    lr_total_one_body_perturbation_w(*mpi, ft, /*DeltaH0_skij=*/std::nullopt, sDeltaF_skij, pDeltaSigma_sc,
+    lr_total_one_body_perturbation_w(*mpi, ft, /*DeltaH0_skij=*/std::nullopt, sDeltaF_skij, pDeltaSigma,
                                      *opt_sSigma2_sc, sc_stars);
     res.dkappa_dmu = driver.dyson().compute_lr_Nelec(sDeltaDm_skij).real() / volume;
     mpi->comm.barrier();
@@ -1306,22 +1306,15 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     scalar_stars.reset();
   }
   // ΔG(τ) and ΔΣ(τ) of the v_z and A2 solves, on the slots of the stars of the z-subgroup
-  if (td_solves) {  // T_d solves: the parent-star arrays are dead, freed before the z-subgroup ones are allocated
-    opt_sDeltaG_sc.reset();
-    opt_sDeltaSigma_sc.reset();
+  if (td_solves) {
+    // The parent-star arrays are dead: freed before the z-subgroup ones are allocated
+    opt_sDeltaG.reset();
+    opt_sDeltaSigma.reset();
+    opt_sDeltaG.emplace(make_5D(nt, nk_resp));
+    if (has_sigma) opt_sDeltaSigma.emplace(make_5D(nt, nk_resp));
   }
-  auto sDeltaG_tskij = [&] {
-    if (td_solves) return make_5D(nt, nk_resp);
-    return std::move(*opt_sDeltaG_sc);
-  }();
-  auto opt_sDeltaSigma = [&]() -> std::optional<sArray_5D_t> {
-    if (!has_sigma) return std::nullopt;
-    if (td_solves) return make_5D(nt, nk_resp);
-    return std::move(opt_sDeltaSigma_sc);
-  }();
-  opt_sDeltaG_sc.reset();
-  opt_sDeltaSigma_sc.reset();
-  auto* pDeltaSigma = opt_sDeltaSigma ? &(*opt_sDeltaSigma) : nullptr;
+  auto& sDeltaG_tskij = *opt_sDeltaG;
+  pDeltaSigma = opt_sDeltaSigma ? &(*opt_sDeltaSigma) : nullptr;
 
   // 5. Phase X: v_α (ΔH0 = v0_α) with K^X, then terms 2 and 3
   {

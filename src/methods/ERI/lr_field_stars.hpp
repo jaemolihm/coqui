@@ -240,9 +240,9 @@ struct lr_field_stars {
   /// with i the representative of slot s of `to` and g_i the operation that takes rep(i) to i (rotate). Leading axes
   /// l (iω, spin, ...) are shared. src is (L, nk_this, nb, nb) and dst is (L, nk_to, nb, nb), both node-shared; the
   /// leading extents are flattened. Called by lr_efield after the A1 and Σ'' solves on the T_d stars, to hand B(iω)
-  /// and Σ''(iω) to the v_z and A2 phases that run on the stars of the z-subgroup.
-  void expand_to(auto& mpi, field_stars const& to, auto const& src, auto& dst, bool vector = false,
-                 bool tr_odd = false) const {
+  /// and Σ''(iω) to the v_z and A2 phases that run on the stars of the z-subgroup. The matrices are scalar (not
+  /// z-vectors) and even under time reversal, as B and Σ'' are.
+  void expand_to(auto& mpi, field_stars const& to, auto const& src, auto& dst) const {
     const long nb = sewing.shape()[1], nk_src = k.representatives.size(), nk_dst = to.representatives.size();
     // 1. Flatten the leading axes: (L * nk, nb, nb)
     auto a = nda::reshape(src.local(), std::array<long, 3>{src.local().size()/(nb*nb), nb, nb});
@@ -256,7 +256,7 @@ struct lr_field_stars {
       const long l = j / nk_dst, i = to.representatives[j % nk_dst];
       auto from = a(l * nk_src + k.slot[i], nda::ellipsis{});
       if (k.rep(i) == i) b(j, nda::ellipsis{}) = from;
-      else rotate(i, vector, tr_odd, from, b(j, nda::ellipsis{}), tmp);
+      else rotate(i, /*vector=*/false, /*tr_odd=*/false, from, b(j, nda::ellipsis{}), tmp);
     }
     dst.node_sync();
   }
