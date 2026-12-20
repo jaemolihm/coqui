@@ -1101,6 +1101,68 @@ nda::array<double,1> dk_at_shortest_superlattice_midpoint(nda::ArrayOfRank<1> au
 //      set. The same set built on rho_g (ecut_center = "origin") breaks it for some umklapp rotation (G0 != 0);
 //  (c) shifted_sphere_ecut_max(mesh): below it no slot has two aliases in S_q for any q (checked on random dk),
 //      above it one does (dk = -L/2, L the shortest mesh-superlattice vector).
+// THC V(q,u,v) of the ISDF build with use_fft_kR=true (FFT k->R and R->q) vs use_fft_kR=false (dense gemm) on the same
+// interpolating points. The fixtures have time-reversal pairs and TRIM points (si333: 1, lih223: 4; so the conjugate fill of
+// fft_kR_t::k_to_R_tr and the self-conjugate rows are both exercised) and an IBZ q list; with a_range != b_range the
+// Xb branch of the build is taken. The gemm and the FFT evaluate the same sums, so the tolerance is round-off:
+// 1e-12 relative (Frobenius norm of the difference over the norm of V), about 100x the measured difference (1e-14).
+static void check_thc_use_fft_kR(std::string const& mf_name, bool distinct_ranges, long n_trim)
+{
+  auto& mpi = utils::make_unit_test_mpi_context();
+  auto mf = mf::default_MF(mpi, mf_name);
+  REQUIRE( mf.nkpts_trev_pairs() > 0 );
+  REQUIRE( mf.nkpts() - 2*mf.nkpts_trev_pairs() == n_trim );   // self-conjugate (TRIM) k-points
+
+  auto gather_V = [&](auto const& dV) {
+    nda::array<ComplexType,3> V(dV.global_shape());
+    math::nda::gather(0,dV,std::addressof(V));
+    mpi->comm.broadcast_n(V.data(),V.size(),0);
+    return V;
+  };
+
+  auto pt_off = make_thc_ptree(mf.ecutrho()*0.3,1,1024,1e-4,1);
+  auto pt_on = pt_off;
+  pt_on.put("use_fft_kR",true);
+  methods::thc thc_off(std::addressof(mf), *mpi, pt_off);
+  methods::thc thc_on(std::addressof(mf), *mpi, pt_on);
+  REQUIRE( not thc_off.get_use_fft_kR() );
+  REQUIRE( thc_on.get_use_fft_kR() );
+
+  long nbnd = mf.nbnd();
+  nda::range a_rng = distinct_ranges ? nda::range(nbnd/2) : nda::range(-1,-1);
+  nda::range b_rng = distinct_ranges ? nda::range(nbnd) : nda::range(-1,-1);
+  auto [ri,dXa,dXb] = thc_off.interpolating_points<HOST_MEMORY>(0,nbnd*4,a_rng,b_rng);
+  REQUIRE( dXb.has_value() == distinct_ranges );
+  auto V_off = gather_V(std::get<0>(thc_off.evaluate<HOST_MEMORY>(ri,dXa,dXb,false,a_rng,b_rng)));
+  auto V_on = gather_V(std::get<0>(thc_on.evaluate<HOST_MEMORY>(ri,dXa,dXb,false,a_rng,b_rng)));
+
+  double nrm = 0.0, diff = 0.0;
+  for(long i=0; i<V_off.size(); ++i) {
+    nrm += std::norm(V_off.data()[i]);
+    diff += std::norm(V_on.data()[i]-V_off.data()[i]);
+  }
+  app_log(0,"thc_use_fft_kR {} (distinct ranges: {}): |V_on-V_off|/|V| = {}",mf_name,distinct_ranges,std::sqrt(diff/nrm));
+  REQUIRE( std::sqrt(diff/nrm) <= 1e-12 );
+}
+
+// Si 333: 3x3x3 mesh, Gamma is the only TRIM point
+TEST_CASE("thc_use_fft_kR", "[methods]")
+{
+  check_thc_use_fft_kR("qe_si333_sym",false,1);
+}
+
+// a_range != b_range: the Xb branch of the build
+TEST_CASE("thc_use_fft_kR_ranges", "[methods]")
+{
+  check_thc_use_fft_kR("qe_si333_sym",true,1);
+}
+
+// LiH 2x2x3 mesh: several TRIM points next to the time-reversal pairs
+TEST_CASE("thc_use_fft_kR_multi_trim", "[methods]")
+{
+  check_thc_use_fft_kR("qe_lih223_sym",false,4);
+}
+
 TEST_CASE("thc_ecut_center_q_geometry", "[methods]")
 {
   auto& mpi = utils::make_unit_test_mpi_context();

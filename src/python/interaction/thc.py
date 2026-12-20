@@ -74,6 +74,13 @@ def make_thc_coulomb(mf, params):
           omitted one takes the file's value. With ``Vxc_file`` and ``"q"``, the
           kernel mesh must hold the spheres S_q (labels up to one index beyond the THC
           box, and the enlarged mesh if any).
+        - ``use_fft_kR`` *(bool, optional, default ``False``)* — compute the k -> R
+          and R -> q Fourier transforms of the ISDF interpolating-vector build by
+          FFT (full-mesh complex FFT; the time-reversal partners of the computed
+          k-points are filled by conjugation) instead of dense matrix products.
+          The result is the same up to round-off. Requires the k-points to be the
+          unshifted full Monkhorst-Pack mesh and host memory with orbitals on an FFT
+          grid (aborts otherwise); not stored in ``save``.
         - ``storage`` *(str, optional, default ``"incore"``)* — how integrals are
           stored after construction. ``"incore"`` keeps them in memory;
           ``"outcore"`` reads them from the HDF5 file on demand.
