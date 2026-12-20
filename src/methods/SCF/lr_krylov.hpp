@@ -333,21 +333,48 @@ public:
       // Next probe x + r
       _y() = _x + _r;
     }
-    if (_compressed) {
-      if (has_S) {
-        auto S_slice = layout.S_view_slice(S_inout);
-        unpack_pair(_y, f_len, F_slice, S_slice);
-      } else {
-        unpack_F(_y, F_slice);
-      }
-    } else {
-      F_slice = _y(F_range);
-      if (has_S) layout.S_view_slice(S_inout) = _y(S_range);
-    }
+    store_vec(layout, _y, F_inout, S_inout);
     return rn;
   }
 
+  /**
+   * @brief Overwrite (F_inout, S_inout) with g(x) = x + r, the image of the iterate under the LR map.
+   *
+   * The affine map gives g(x) = x + r(x), and r is the residual of x held by the last step. Called after a step that
+   * returned `converged`, whose output is x, to obtain the (ΔF, ΔΣ) that is K of the response to x without evaluating
+   * the kernel. r equals the true residual g(x) − x up to the round-off of the recursive updates. The arguments are
+   * those of step; the caller completes the shared slices and expands the star images afterwards, as after a step.
+   */
+  template<typename FView, typename SView>
+  void image_of_iterate(iter_scf::hist_vec_layout const& layout, FView F_inout, SView S_inout) {
+    utils::check(_have_rhs and _x.size() == _r.size() and _x.size() > 0,
+                 "lr_gcr::image_of_iterate: no iterate (call after a step)");
+    // 1. g(x) = x + r on this rank's slices of [F; S]
+    _y() = _x + _r;
+    // 2. Back to the F and S arrays
+    store_vec(layout, _y, F_inout, S_inout);
+  }
+
 private:
+  // This rank's slices of vec = [F; S] (compact if star weights are set) into the full arrays F_inout, S_inout.
+  template<typename FView, typename SView>
+  void store_vec(iter_scf::hist_vec_layout const& layout, Vec1D const& vec, FView F_inout, SView S_inout) const {
+    const long f_len = layout.F_len();
+    const bool has_S = layout.S_size_total() > 0;
+    auto F_slice = layout.F_view_slice(F_inout);
+    if (_compressed) {
+      if (has_S) {
+        auto S_slice = layout.S_view_slice(S_inout);
+        unpack_pair(vec, f_len, F_slice, S_slice);
+      } else {
+        unpack_F(vec, F_slice);
+      }
+    } else {
+      F_slice = vec(layout.F_range());
+      if (has_S) layout.S_view_slice(S_inout) = vec(layout.S_range());
+    }
+  }
+
   struct run { long full, compact, len; double weight; };
   std::vector<run> _runs;
   bool _compressed = false;

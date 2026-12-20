@@ -1210,14 +1210,29 @@ std::tuple<int, ComplexType> lr_driver::lr_solve_one(
 
   // Hessian: the estimator needs the returned ΔF/ΔΣ to be K of the returned
   // ΔDm/ΔG(τ), but ΔF/ΔΣ are the accelerator's iterate and ΔDm/ΔG(τ) its Dyson
-  // response. One kernel evaluation at the returned ΔDm/ΔG(τ) makes the pair exact.
+  // response. K of the response to the iterate x is g(x) = x + r (r = GCR's residual of x) once GCR has converged
+  // (the returned ΔF/ΔΣ is x); otherwise one kernel evaluation at the returned ΔDm/ΔG(τ) makes the pair exact.
   // After update_DeltaG, whose full pass may have replaced ΔDm.
   // The plain hessian reads ΔH0 and ΔDm only, so it needs no such evaluation and
   // keeps ΔF/ΔΣ as the iterate the final Dyson pass was fed.
   if (p.hessian() && p.hessian_stationary) {
-    apply_kernel(/*precond=*/false, sDeltaF_skij, pDeltaSigma,
-                 sDeltaDm_skij, &sDeltaG_tskij, thc, p,
-                 sDeltaSigma_term2_tskij);
+    // true if GCR returned x: x + r is g(x); the qp iterate (ΔF, ΔV_QPGW) and the ΔΣ term 2 output need the kernel
+    const bool image_from_gcr = use_gcr && converged && !K.empty() && !qp && !sDeltaSigma_term2_tskij;
+    if (image_from_gcr) {
+      // g(x) = x + r on (ΔF, ΔΣ), as the iteration algorithm writes its probe
+      if (track_sigma) {
+        _gcr->image_of_iterate(_hist_layout, sDeltaF_skij.local(), sDeltaSigma_tskij->local());
+        utils::complete_shared_slices(*_mpi, _hist_layout.pmap(), sDeltaF_skij, *sDeltaSigma_tskij);
+      } else {
+        _gcr->image_of_iterate(_hist_layout, sDeltaF_skij.local(), empty_sigma);
+        utils::complete_shared_slices(*_mpi, _hist_layout.pmap(), sDeltaF_skij);
+      }
+      if (p.field_stars) p.field_stars->expand(*_mpi, sDeltaF_skij, p.vector_source, p.tr_odd);
+    } else {
+      apply_kernel(/*precond=*/false, sDeltaF_skij, pDeltaSigma,
+                   sDeltaDm_skij, &sDeltaG_tskij, thc, p,
+                   sDeltaSigma_term2_tskij);
+    }
   }
 
   // Report results
