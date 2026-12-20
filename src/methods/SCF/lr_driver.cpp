@@ -1556,6 +1556,13 @@ void lr_driver::print_distribution_summary(long NP, bool any_Sigma, bool needs_d
   // Aux τ-dist (q-local) grid — the same helper the allocators use.
   auto [tau_pg, tau_bs] = utils::lr_W_q_local_dist(nproc, nth, NP);
   (void)tau_bs;
+  {
+    // A pool is a block of consecutive ranks: it is inside one node (block placement) if its size divides the ranks per node
+    const long rpn = utils::world_ranks_per_node(), pool = nproc / tau_pg[0];
+    const bool node_local = rpn > 0 and rpn % pool == 0;  // false: uneven nodes or no pool count fits (the fallback split)
+    app_log(2, "  LR τ pools: {} pools of {} ranks, {} ranks per node: {}", tau_pg[0], pool, rpn,
+            node_local ? "each pool inside one node under block placement" : "pools may span nodes");
+  }
 
   auto pg4 = [](const std::array<long,4>& g, const char* ax) {
     return fmt::format("{}=({},{},{},{})", ax, g[0], g[1], g[2], g[3]); };

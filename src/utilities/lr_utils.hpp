@@ -31,6 +31,7 @@
 #include "IO/app_loggers.h"
 #include "utilities/check.hpp"
 #include "utilities/kpoint_utils.hpp"
+#include "utilities/mpi_context.h"
 #include "utilities/proc_grid_partition.hpp"
 #include "utilities/element_partition.hpp"
 #include "numerics/distributed_array/nda.hpp"
@@ -133,18 +134,32 @@ inline long find_q_full_index(nda::ArrayOfRank<2> auto const& qpts_crys,
 }
 
 /// q-local distribution: pgrid = {tpools, 1, np_P, np_Q}
-/// q-axis is local (undivided). Distributes over τ and PQ.
+/// q-axis is local (undivided). Distributes over τ and PQ. Rank r of the communicator has the τ-pool coordinate
+/// r / (np_P np_Q), so a τ pool is a block of consecutive ranks; with consecutive ranks on a node (block placement)
+/// a pool of size dividing the ranks per node lies inside one node.
 inline auto lr_W_q_local_dist(long nproc, long nt, long NP)
     -> std::tuple<std::array<long,4>, std::array<long,4>>
 {
   // τ pools: among the divisors of nproc from tpools_max/2 to tpools_max, the number with the fewest idle τ slots
   // (the busiest pool takes ceil(nt/i) points, so i*ceil(nt/i) - nt slots idle); ties go to more pools.
   // E.g. nt = 41, nproc = 96: 8 pools idle 7 slots (6 points on the busiest), 6 pools idle 1 (7 points).
+  // On several nodes (uniform nodes, nproc a multiple of the ranks per node) only pool counts whose pool size divides
+  // the ranks per node qualify, so that a τ pool is inside one node; if none does, all of them qualify.
+  // E.g. nt = 41, 5 nodes of 96: 6 pools (80 ranks each, across nodes) are replaced by 5 pools (one node each).
   const long tpools_max = find_proc_grid_max_npools(nproc, nt, 0.2);
+  const long rpn = utils::world_ranks_per_node();
   auto idle_slots = [nt](long i) { return i * ((nt + i - 1) / i) - nt; };
-  long tpools = tpools_max;
-  for (long i = tpools_max; 2 * i >= tpools_max; --i)
-    if (nproc % i == 0 and idle_slots(i) < idle_slots(tpools)) tpools = i;
+  auto pick_tpools = [&](bool node_local_only) {
+    long best = 0;
+    for (long i = tpools_max; 2 * i >= tpools_max; --i) {
+      if (nproc % i != 0 or (node_local_only and rpn % (nproc / i) != 0)) continue;
+      if (best == 0 or idle_slots(i) < idle_slots(best)) best = i;
+    }
+    return best;
+  };
+  const bool multi_node = rpn > 0 and nproc > rpn and nproc % rpn == 0;
+  long tpools = multi_node ? pick_tpools(true) : 0;  // true if some pool count puts every pool inside one node
+  if (tpools == 0) tpools = pick_tpools(false);
   long np_PQ = nproc / tpools;
   long np_P = find_proc_grid_min_diff(np_PQ, 1, 1);
   long np_Q = np_PQ / np_P;

@@ -128,6 +128,10 @@ auto& get_dev_comm(mpi_context_t<comm_t,shm_comm_t>& mpi) {
 
 #endif
 
+/// Ranks per node of the world communicator if every node holds the same number of ranks, else 0. Set by the
+/// world overload of make_mpi_context (collective, kept in the environment variable COQUI_WORLD_RANKS_PER_NODE); 0 before it is called.
+long world_ranks_per_node();
+
 mpi_context_t<mpi3::communicator> make_mpi_context(); 
 mpi_context_t<mpi3::communicator> make_mpi_context(mpi3::communicator& comm); 
 
