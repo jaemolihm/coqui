@@ -55,6 +55,16 @@ namespace methods {
                        const sArray_t<Array_view_4D_t> &sH0_skij, const sArray_t<Array_view_4D_t> &sS_skij,
                        std::string output);
 
+  /**
+   * Abort unless the band layout (system/nbnd_k) stored in output.mbpt.h5 equals that of mf. A file without the
+   * dataset is a legacy all-active one (see mf::check_nbnd_k_compatible). Call before reading tensors from a
+   * checkpoint into arrays shaped by mf: SCF/QP restarts, checkpoint-backed LR, checkpoint H0 and overlap.
+   * @param comm   - [INPUT] MPI communicator; rank 0 reads the file and broadcasts
+   * @param mf     - [INPUT] Mean-field instance the tensors are read for
+   * @param output - [INPUT] Prefix of the checkpoint file: output.mbpt.h5.
+   */
+  void check_nbnd_k(mpi3::communicator &comm, const mf::MF &mf, std::string output);
+
   template <typename communicator_t, typename X_t, typename Xt_t>
   void dump_scf(communicator_t &comm, long iter,
                 const X_t &Dm, const Xt_t &G, const X_t &F, const Xt_t &Sigma,

@@ -101,6 +101,7 @@ public:
       _sS_skij(math::shm::make_shared_array<Array_view_4D_t>(*_context, {_ns, _nkpts_ibz, _nbnd, _nbnd})),
       _Timer() {
 
+    chkpt::check_nbnd_k(_context->comm, *_MF, H0_S_chkpt);
     chkpt::read_H0(_context->node_comm, H0_S_chkpt, _sH0_skij);
     chkpt::read_ovlp(_context->node_comm, H0_S_chkpt, _sS_skij);
     _context->comm.barrier();

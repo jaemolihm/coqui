@@ -143,6 +143,7 @@ lr_unperturbed_state load_lr_unperturbed_state(utils::mpi_context_t<mpi3::commun
   } else {
     // Read F and Sigma from checkpoint
     init_timer.start("LR_INIT_READ_SCF");
+    chkpt::check_nbnd_k(mpi.comm, mf, prefix);
     chkpt::read_scf(mpi.node_comm, sF_skij, sSigma_tskij, mu,
                     prefix, input_grp, input_iter);
     mpi.comm.barrier();

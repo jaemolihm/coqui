@@ -217,6 +217,13 @@ thc::thc(mf::MF *mf_,
     utils::check(mf->has_efermi(),
                  "thc: nbnd_protected requires a mean field carrying a Fermi energy; regenerate "
                  "the h5 with a pw2coqui that writes System/fermi_energy.");
+    {
+      auto nbnd_k = mf->nbnd_k();
+      long nbnd_k_min = *std::min_element(nbnd_k.begin(), nbnd_k.end());
+      utils::check(nbnd_protected <= nbnd_k_min,
+                   "thc: invalid nbnd_protected = {}. Requires nbnd_protected <= min_k nbnd_k = {} "
+                   "(the protected bands must be active at every k).", nbnd_protected, nbnd_k_min);
+    }
     if( augmented ) {
       // The augmented basis is [originals | augmentation]; the energy weight is
       // defined on the originals only, and their count is not recoverable from
@@ -285,7 +292,8 @@ thc::thc(mf::MF *mf_,
                        "strictly greater than the number of occupied bands (at least one "
                        "unoccupied band must be protected).",
                        nbnd_protected, is, k, nbnd_protected-1, eP);
-          for( long b=nbnd_protected; b<nbnd_energy_end; ++b ) {
+          // active bands only; the padded bands [nbnd_k(k), nbnd) keep the base weight
+          for( long b=nbnd_protected; b<std::min<long>(nbnd_energy_end, mf->nbnd_k(k)); ++b ) {
             double de = eig(is,k,b) - mu;
             utils::check(de > 0.0,
                          "thc: nbnd_protected = {}: E(s={},k={},b={}) - mu = {} is not positive. "

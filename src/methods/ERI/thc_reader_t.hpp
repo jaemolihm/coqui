@@ -45,6 +45,7 @@
 #include "methods/ERI/thc.h"
 #include "methods/ERI/chol_reader_t.hpp"
 #include "mean_field/MF.hpp"
+#include "mean_field/active_bands.hpp"
 
 namespace methods {
 
@@ -359,6 +360,8 @@ namespace methods {
             h5::h5_write(grp, "number_of_bands", (int)_nbnd);
             h5::h5_write(grp, "X_orbital_range", arng);
             h5::h5_write(grp, "Y_orbital_range", brng);
+            // band layout the collocation matrices were fitted with (absent: every band active)
+            if (_MF->has_padded_bands()) nda::h5_write(grp, "nbnd_k", _MF->nbnd_k(), false);
             nda::h5_write(grp, "kpts", _MF->kpts(), false);
             nda::h5_write(grp, "qpts", _MF->Qpts(), false);
             h5::h5_write(grp, "nkpts_ibz", _nkpts_ibz);
@@ -517,6 +520,8 @@ namespace methods {
             h5::h5_write(grp, "number_of_bands", (int)_nbnd);
             h5::h5_write(grp, "X_orbital_range", arng);
             h5::h5_write(grp, "Y_orbital_range", brng);
+            // band layout the collocation matrices were fitted with (absent: every band active)
+            if (_MF->has_padded_bands()) nda::h5_write(grp, "nbnd_k", _MF->nbnd_k(), false);
             nda::h5_write(grp, "kpts", _MF->kpts(), false);
             nda::h5_write(grp, "qpts", _MF->Qpts(), false);
             h5::h5_write(grp, "nkpts_ibz", _nkpts_ibz);
@@ -597,6 +602,8 @@ namespace methods {
           h5::group grp(file);
           if (_format == "bdft") {
             h5::h5_write(grp, "Np", (int)_Np);
+            // band layout the collocation matrices were fitted with (absent: every band active)
+            if (_MF->has_padded_bands()) nda::h5_write(grp, "nbnd_k", _MF->nbnd_k(), false);
             nda::h5_write(grp, "kpts", _MF->kpts(), false);
             nda::h5_write(grp, "qpts", _MF->Qpts(), false);
             h5::h5_write(grp, "nkpts_ibz", _nkpts_ibz);
@@ -656,6 +663,8 @@ namespace methods {
         app_log(1, "[WARNING] thc_reader_t::read: THC file lacks 'ecut'/'fft_grid' datasets "
                    "(written by older versions); rho_g()/vG() will be unavailable.");
       }
+
+      mf::check_nbnd_k_compatible(mf::read_stored_nbnd_k(grp), _MF->nbnd_k(), _nbnd, _eri_file);
 
       {
         std::vector<int> arng(2);  

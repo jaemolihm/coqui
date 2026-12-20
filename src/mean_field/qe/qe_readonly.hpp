@@ -80,6 +80,9 @@ public:
   auto mpi() const { return sys.mpi; }
   long nbnd() const { return sys.nbnd; }
   long nbnd_aux() const { return sys.nbnd_aux; }
+  decltype(auto) nbnd_k() const { return sys.nbnd_k(); }
+  int nbnd_k(int ik) const { return sys.nbnd_k(ik); }
+  bool has_padded_bands() const { return sys.has_padded_bands(); }
   int fft_grid_size() const { return fft_mesh(0)*fft_mesh(1)*fft_mesh(2); }
   int nnr() const { return fft_grid_size(); }
   decltype(auto) fft_grid_dim() const { return fft_mesh(); }
@@ -95,7 +98,7 @@ public:
   // Read the stored velocity matrix Orbitals/v0_skxij of the .coqui.h5 -- (nspin, nkpts_ibz, 3,
   // nbnd_stored, nbnd_stored) over the IBZ -- into `v0`; see mf::read_band_matrix_dataset.
   long read_v0(nda::array_view<ComplexType,5> v0) const
-  { return mf::read_band_matrix_dataset<5>(sys.filename, "v0_skxij", v0); }
+  { return mf::read_band_matrix_dataset<5>(sys.filename, "v0_skxij", v0, sys.nbnd_k); }
   decltype(auto) wfc_truncated_grid() const {
     return std::addressof(wfc_g);
   }
@@ -110,11 +113,12 @@ public:
               std::string outdir, std::string prefix,
               double ecut_ = 0.0,
               long n_ = -1,
-              mf_input_file_type_e fmt = xml_input_type) : 
+              mf_input_file_type_e fmt = xml_input_type,
+              bool drop_split_multiplets = false) : 
 // if fmt==qe_h5_storage and the h5 file has all the necessary information (make static check function),
 // add routine to restart from h5 directly without having to reconstruct bz_symm info
-    sys( (fmt==xml_input_type) ? read_xml(std::move(mpi),outdir,prefix,n_,false) :
-                                 read_h5(std::move(mpi),outdir,prefix,n_) ),
+    sys( (fmt==xml_input_type) ? read_xml(std::move(mpi),outdir,prefix,n_,false,drop_split_multiplets) :
+                                 read_h5(std::move(mpi),outdir,prefix,n_,drop_split_multiplets) ),
     k2g_list(sys.bz().nkpts,std::nullopt),
     wfc_k2g_list(sys.bz().nkpts,std::nullopt),
     ecut( ecut_>0.0 ? ecut_ : sys.ecutrho ),
@@ -123,6 +127,8 @@ public:
   {
     // build symmetry rotations
     auto slist = utils::find_inverse_symmetry(sys.bz().qsymms,sys.bz().symm_list);
+    if(drop_split_multiplets and slist.size() > 0)
+      sys.set_nbnd_k(mf::drop_nonunitary_top_multiplets(*this, sys.bz().symm_list));
     if(slist.size() > 0) 
       std::tie(sk_to_n,dmat) = utils::generate_dmatrix<true>(*this,sys.bz().symm_list,slist);
 
@@ -213,6 +219,8 @@ public:
     app_log(1,"  Number of spins                = {}", sys.nspin);
     app_log(1,"  Number of polarizations        = {}", sys.npol);
     app_log(1,"  Number of bands                = {}", sys.nbnd);
+    if(sys.has_padded_bands())
+      mf::log_active_bands(sys.nbnd_k, sys.nbnd, sys.bz().nkpts_ibz, "  Active bands per k (padded)    ");
     app_log(1,"  Monkhorst-Pack mesh            = ({},{},{})", sys.bz().kp_grid(0), sys.bz().kp_grid(1), sys.bz().kp_grid(2));
     app_log(1,"  K-points                       = {} total, {} in the IBZ", sys.bz().nkpts, sys.bz().nkpts_ibz);
     app_log(1,"  Number of electrons            = {}", sys.nelec);
@@ -566,9 +574,10 @@ private:
                  ik,sys.bz().nkpts);
     utils::check(m >= 0 and m < sys.nbnd,"m:{} out of range:(0,{})",
                  m,sys.nbnd);
+    Orb() = ComplexType(0.0);
+    if(m >= sys.nbnd_k(ik)) return;
     int index = to_h5_index(ispin,ik);
     open_if_needed(OT,index,ispin,ik);
-    Orb() = ComplexType(0.0);
     utils::check(Orb.shape()[0] >= r.size(), "Dimension mismatch.");
     { 
       nda::array<ComplexType,1> Ok(sys.npol*sys.npw[ik]);
@@ -616,14 +625,18 @@ private:
     utils::check(b_rng.first() >= 0 and b_rng.last() <= sys.nbnd, "Band range:({},{}) out of bounds:(0,{})",b_rng.first(),b_rng.last(),sys.nbnd);
     utils::check(Orb.shape()[0] >= nb, "Dimension mismatch.");
     utils::check(Orb.shape()[1] >= r.size(), "Dimension mismatch.");
+    Orb() = ComplexType(0.0);
+    int b_end = std::min<int>(b_rng.last(), sys.nbnd_k(ik));
+    int nb_eff = b_end - int(b_rng.first());
+    if(nb_eff <= 0) return;
+    nda::range b_rng_eff(b_rng.first(), b_end);
     int index = to_h5_index(ispin,ik);
     open_if_needed(OT,index,ispin,ik);
-    Orb() = ComplexType(0.0);
     int npw = sys.npw[ik];
     {
 // use fallback allocator
-      nda::array<ComplexType,2> Ok(nb,sys.npol*npw);
-      read_evc(b_rng,npw,Ok);
+      nda::array<ComplexType,2> Ok(nb_eff,sys.npol*npw);
+      read_evc(b_rng_eff,npw,Ok);
       // MAM: fractional translations!!!
       //if(ik >= sys.bz().nkpts_ibz and ft>0) Ok(all) *= Xft(all);
       if(OT=='w')
@@ -634,14 +647,14 @@ private:
       long n_ = ( (OT=='w') ? wfc_g.size() : nnr() );
       // implement enumerate???
       if(r.first() > 0 or r.last() < sys.npol*n_) {
-        for(int b=0; b<nb; ++b)
+        for(int b=0; b<nb_eff; ++b)
           for(int p=0, p0=0, p1=0; p<sys.npol; p++, p0+=n_, p1+=npw)
             for(int i=0; i<npw; i++)
               if( p0+k2g(i) >= r.first() and p0+k2g(i) < r.last() )
                 Orb( b, p0+k2g(i)-r.first() ) = Ok(b, p1+i);
       } else {
         // full list, no need to be careful
-        for(int b=0; b<nb; ++b)
+        for(int b=0; b<nb_eff; ++b)
           for(int p=0, p0=0, p1=0; p<sys.npol; p++, p0+=n_, p1+=npw)
             for(int i=0; i<npw; i++)
               Orb( b, p0+k2g(i) ) = Ok(b, p1+i);
@@ -649,7 +662,7 @@ private:
     } 
     // conjugate if trev point 
     if(sys.bz().kp_trev(ik))
-      nda::tensor::scale(ComplexType(1.0),Orb,nda::tensor::op::CONJ);
+      nda::tensor::scale(ComplexType(1.0),Orb(range(nb_eff),all),nda::tensor::op::CONJ);
   }
 
   template<nda::ArrayOfRank<3> A3D>
@@ -671,15 +684,19 @@ private:
     utils::check(Orb.shape()[0] >= b_rng.size() and
                  Orb.shape()[1] >= p_rng.size() and
                  Orb.shape()[2] >= r.size(), "Dimension mismatch.");
+    Orb() = ComplexType(0.0);
+    int b_end = std::min<int>(b_rng.last(), sys.nbnd_k(ik));
+    int nb_eff = b_end - int(b_rng.first());
+    if(nb_eff <= 0) return;
+    nda::range b_rng_eff(b_rng.first(), b_end);
     int index = to_h5_index(ispin,ik);
     open_if_needed(OT,index,ispin,ik);
-    Orb() = ComplexType(0.0);
     int npw = sys.npw[ik];
     {
 // use fallback allocator
       // reading all polarizations for efficiency, at the expense of more memory
-      nda::array<ComplexType,2> Ok(nb,sys.npol*npw);
-      read_evc(b_rng,npw,Ok);
+      nda::array<ComplexType,2> Ok(nb_eff,sys.npol*npw);
+      read_evc(b_rng_eff,npw,Ok);
       // MAM: fractional translations!!!
       //if(ik >= sys.bz().nkpts_ibz and ft>0) Ok(all) *= Xft(all);
       if(OT=='w')
@@ -690,14 +707,14 @@ private:
       long n_ = ( (OT=='w') ? wfc_g.size() : nnr() );
       // implement enumerate???
       if(r.first() > 0 or r.last() < n_) {
-        for(int b=0; b<nb; ++b)
+        for(int b=0; b<nb_eff; ++b)
           for(int p=0, p1=int(p_rng.first()*npw); p<np; p++, p1+=npw)
             for(int i=0; i<npw; i++)
               if( k2g(i) >= r.first() and k2g(i) < r.last() )
                 Orb( b, p, k2g(i)-r.first() ) = Ok(b, p1+i);
       } else {
         // full list, no need to be careful
-        for(int b=0; b<nb; ++b)
+        for(int b=0; b<nb_eff; ++b)
           for(int p=0, p1=int(p_rng.first()*npw); p<np; p++, p1+=npw)
             for(int i=0; i<npw; i++)
               Orb( b, p, k2g(i) ) = Ok(b, p1+i);
@@ -705,7 +722,7 @@ private:
     } 
     // conjugate if trev point 
     if(sys.bz().kp_trev(ik))
-      nda::tensor::scale(ComplexType(1.0),Orb,nda::tensor::op::CONJ);
+      nda::tensor::scale(ComplexType(1.0),Orb(range(nb_eff),all,all),nda::tensor::op::CONJ);
 }
 
 };
