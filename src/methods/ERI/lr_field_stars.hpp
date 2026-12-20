@@ -136,7 +136,7 @@ struct lr_field_stars {
     std::sort(sorted.begin(), sorted.end());
     piv.op_perm.resize(ops.size(), np);
     for (long g = 0; g < long(ops.size()); ++g)
-      piv.op_perm(g,nda::range::all) = detail::pivot_images(ops[g], piv.pivots, piv.mesh, sorted);
+      piv.op_perm(g,nda::range::all) = detail::pivot_images_closed(ops[g], piv.pivots, piv.mesh, sorted);
     auto maps = [&](auto const& pts, field_stars const& star, auto& perm, auto& phase, auto label) {
       const long n = star.target.size();
       nda::array<double,2> points(n,3);

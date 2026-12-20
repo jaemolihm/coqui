@@ -104,7 +104,7 @@ struct lr_w_irrep_cache {
     ps.op_perm = nda::array<long,2>(parent.size(),n);
     for (long g = 0; g < long(parent.size()); ++g) {
       utils::check(std::abs(parent[g].ft(0)) + std::abs(parent[g].ft(1)) + std::abs(parent[g].ft(2)) < 1e-9, "LR W blocks require symmorphic operations");
-      ps.op_perm(g,nda::range::all) = methods::detail::pivot_images(parent[g],ps.pivots,ps.mesh,sorted);
+      ps.op_perm(g,nda::range::all) = methods::detail::pivot_images_closed(parent[g],ps.pivots,ps.mesh,sorted);
     }
     auto qpts = qpts_to_crystal(*thc.MF(),thc.MF()->Qpts());
     // The second lookup must preserve the basis pointers in existing rows.
