@@ -128,11 +128,10 @@ struct lr_w_irrep_cache {
     auto& comm=*W.communicator();
     const long ranks=comm.size(), me=comm.rank(), nw=W.global_shape()[0];
     const long id=W.origin()[1]*nw+W.origin()[0];
-    long order=1;
     utils::check(!rows.empty() && long(rows.size())==W.local_shape()[0], "LR W owner extent changed");
-    if (std::all_of(rows.begin(),rows.end(),[](auto const& e){ return e.right.basis!=nullptr; }))
-      order=rows.front().right.basis->n_H;
-    long info[3]={id,long(rows.size()),order};
+    // 1 if every matrix of this rank has a projected right leg; a dense matrix is lent as a whole matrix
+    long projected_rank = std::all_of(rows.begin(),rows.end(),[](auto const& e){ return e.right.basis!=nullptr; }) ? 1 : 0;
+    long info[3]={id,long(rows.size()),projected_rank};
     std::vector<std::array<long,3>> all(ranks);
     MPI_Allgather(info,3,MPI_LONG,all.data(),3,MPI_LONG,comm.get());
     // One observation per rank. Ownership will be fixed for all later applications,
@@ -160,7 +159,7 @@ struct lr_w_irrep_cache {
       long r_max = -1;
       for (long r = 0; r < ranks; ++r) {
         if (received[r] || rem[r] <= 1 || initial[r] <= 0) continue;
-        if (all[r][2] <= 1 && dense_bytes + dense_mat_bytes > max_dense_bytes) continue;
+        if (!all[r][2] && dense_bytes + dense_mat_bytes > max_dense_bytes) continue;
         if (r_max < 0 || load[r] > load[r_max]) r_max = r;
       }
       if (r_max < 0) break;
@@ -191,7 +190,7 @@ struct lr_w_irrep_cache {
       --rem[r_max];
       donated[r_max] = true;
       received[peer] = true;
-      if (all[r_max][2] <= 1) dense_bytes += dense_mat_bytes;
+      if (!all[r_max][2]) dense_bytes += dense_mat_bytes;
     }
 
     // A degenerate irrep can have more than one valid column gauge. Check
@@ -200,7 +199,7 @@ struct lr_w_irrep_cache {
     int compatible=1;
     std::vector<bool> checked(ranks);
     for (auto [r,peer,slot]:moves) {
-      if (all[r][2] <= 1) continue;
+      if (!all[r][2]) continue;
       if (me!=r && me!=peer) continue;
       long other=me==r ? peer : r;
       if (checked[other]) continue;  // Each donor has exactly one q.
@@ -228,6 +227,7 @@ struct lr_w_irrep_cache {
       verify(b.irrep_mult);
       verify(b.col0);
       verify(b.z_block_offset);
+      verify(b.irrep_kind);
     }
     MPI_Allreduce(MPI_IN_PLACE,&compatible,1,MPI_INT,MPI_MIN,comm.get());
     if (!compatible) {
@@ -236,7 +236,7 @@ struct lr_w_irrep_cache {
     }
     long n_projected = 0, n_dense = 0;
     for (auto [r,peer,slot]:moves) {
-      if (all[r][2] <= 1) {
+      if (!all[r][2]) {
         ++n_dense;
         const long n2 = W.global_shape()[2] * W.global_shape()[3];
         utils::check(n2 <= INT_MAX, "LR W dense matrix exceeds MPI count");
@@ -266,6 +266,7 @@ struct lr_w_irrep_cache {
         leg.blocks.resize(leg.basis->z_block_offset.back());
         utils::check(leg.blocks.size()<=INT_MAX,"LR W projected block exceeds MPI count");
         MPI_Recv(leg.blocks.data(),int(leg.blocks.size()),MPI_CXX_DOUBLE_COMPLEX,r,0,comm.get(),MPI_STATUS_IGNORE);
+        leg.make_real_blocks();
         guest.push_back(slot);
       }
     }

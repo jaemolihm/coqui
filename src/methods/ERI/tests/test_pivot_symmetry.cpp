@@ -778,35 +778,75 @@ TEST_CASE("little_group_basis", "[pivot_symmetry]") {
   REQUIRE(d2_seen);
 }
 
-// Two independent C4v little groups acting on an unrestricted complex response vs dense W_l ΔΠ W_r.
+// lr_w_leg (magnetic average of W, left and right apply) against the dense W_l X W_r on an unrestricted complex X, with W_l at x_l and W_r
+// at x_r built from the Bloch-function law with the antiunitary terms (physical_symmetric_matrix, magnetic), left != right, on the 4 x 4 and
+// 8 x 8 meshes of C4 and C4v at the points of the basis tests (all kinds of irrep; |H| = 1 with an antiunitary element, where the leg was
+// dense before; irreps with the same dimensions in the unitary and magnetic group). <= 1e-13 relative in the L2 norm; the setup defect
+// <= 1e-12. Negative controls: (1) at a point with an antiunitary element a matrix symmetric under H_x only (no antiunitary terms) is not
+// invariant under A_0: its leg is rejected (defect > 1e-7, dense) because the blocks are the magnetic average; (2) a random matrix is
+// rejected at every point with a nontrivial group.
 TEST_CASE("lr_w_leg", "[pivot_symmetry]") {
-  auto ops = c4v_symm_list();
-  auto ps = c4_pivot_symmetry(ops);
-  nda::array<double,1> l = {0.,0.,0.}, r = {0.5,0.,0.};
-  auto left = make_little_group_basis(ps,ops,l);
-  auto right = make_little_group_basis(ps,ops,r);
-  auto L = little_group_average(make_little_group_rep(ps,ops,l),random_hermitian(16,17));
-  auto R = little_group_average(make_little_group_rep(ps,ops,r),random_hermitian(16,23));
-  nda::array<ComplexType,2> X(16,16), Y(16,16), T(16,16), ref(16,16);
-  X = random_hermitian(16,1) + ComplexType(0,1)*random_hermitian(16,2);
-  nda::blas::gemm(ComplexType(1),L,X,ComplexType(0),Y);
-  nda::blas::gemm(ComplexType(1),Y,R,ComplexType(0),ref);
-  std::vector<ComplexType> tmp;
-  solvers::lr_w_leg a,b;
-  REQUIRE(a.setup(left,L,tmp,T) < 1e-12);
-  REQUIRE(b.setup(right,R,tmp,T) < 1e-12);
-  REQUIRE(a.basis != nullptr);
-  REQUIRE(b.basis != nullptr);
+  std::vector<std::pair<std::vector<utils::symm_op>, std::vector<std::array<double, 3>>>> groups = {
+      {c4_symm_list(), {{0.0, 0.0, 0.0}, {0.5, 0.0, 0.0}, {0.5, 0.5, 0.0}, {0.25, 0.0, 0.0}, {0.1, 0.3, 0.0}}},
+      {c4v_symm_list(), {{0.0, 0.0, 0.0}, {0.5, 0.0, 0.0}, {0.5, 0.5, 0.0}, {0.25, 0.25, 0.0}, {0.25, 0.0, 0.0}}}};
   utils::TimerManager timer;
   timer.add("LR_W_BASIS");
   timer.add("LR_W_BLOCK_MULT");
-  a.apply<false>(X,Y,T,timer);
-  b.apply<true>(Y,X,T,timer);
-  REQUIRE(nda::frobenius_norm(X-ref) < 1e-12*nda::frobenius_norm(ref));
-  // An arbitrary unprojected matrix violates the little-group law and must use its dense leg.
-  solvers::lr_w_leg invalid;
-  REQUIRE(invalid.setup(left,random_hermitian(16,41),tmp,T) > 1e-7);
-  REQUIRE(invalid.basis == nullptr);
+  long n_real_leg = 0, n_c1_anti = 0, n_pair_leg = 0, n_rejected = 0, n_cases = 0;
+  std::vector<ComplexType> tmp;
+  for (long n : {4L, 8L})
+    for (auto& [list, xs] : groups) {
+      const long Np = n * n;
+      auto ps = square_mesh_pivots(n, list);
+      for (size_t ix = 0; ix < xs.size(); ++ix) {
+        auto xl = xs[ix], xr = xs[(ix + 1) % xs.size()];
+        nda::array<double, 1> l = {xl[0], xl[1], xl[2]}, r = {xr[0], xr[1], xr[2]};
+        auto left = make_little_group_basis(ps, list, l);
+        auto right = make_little_group_basis(ps, list, r);
+        nda::array<ComplexType, 2> L = physical_symmetric_matrix(list, xl, n, 6, 17, true);
+        nda::array<ComplexType, 2> R = physical_symmetric_matrix(list, xr, n, 6, 23, true);
+        nda::array<ComplexType, 2> X = random_hermitian(Np, 1) + ComplexType(0, 1) * random_hermitian(Np, 2);
+        nda::array<ComplexType, 2> T(Np, Np), Y(Np, Np), ref(Np, Np), Xw(Np, Np), Z(Np, Np);
+        nda::blas::gemm(ComplexType(1), L, X, ComplexType(0), Y);
+        nda::blas::gemm(ComplexType(1), Y, R, ComplexType(0), ref);
+        solvers::lr_w_leg a, b;
+        REQUIRE(a.setup(left, L, tmp, T) < 1e-12);
+        REQUIRE(b.setup(right, R, tmp, T) < 1e-12);
+        REQUIRE((a.basis != nullptr) == (not left.trivial()));
+        REQUIRE((b.basis != nullptr) == (not right.trivial()));
+        // dense W X W for a trivial basis
+        Xw = X;
+        if (a.basis) a.apply<false>(Xw, Y, T, timer); else nda::blas::gemm(ComplexType(1), L, X, ComplexType(0), Y);
+        if (b.basis) b.apply<true>(Y, Z, T, timer); else nda::blas::gemm(ComplexType(1), Y, R, ComplexType(0), Z);
+        REQUIRE(nda::frobenius_norm(Z - ref) < 1e-13 * nda::frobenius_norm(ref));
+        ++n_cases;
+        for (auto const* bs : {&left, &right}) {
+          if (bs->n_H == 1 and bs->n_anti > 0) ++n_c1_anti;
+          for (long i = 0; i < bs->n_irrep(); ++i) {
+            if (bs->irrep_kind[i] == lg_real) ++n_real_leg;
+            if (bs->irrep_kind[i] == lg_pair_conj) ++n_pair_leg;
+          }
+        }
+        // negative controls
+        solvers::lr_w_leg bad;
+        if (left.n_anti > 0 and not left.trivial()) {
+          nda::array<ComplexType, 2> Lh = physical_symmetric_matrix(list, xl, n, 6, 17, false);
+          REQUIRE(bad.setup(left, Lh, tmp, T) > 1e-7);
+          REQUIRE(bad.basis == nullptr);
+          ++n_rejected;
+        }
+        if (not left.trivial()) {
+          solvers::lr_w_leg invalid;
+          REQUIRE(invalid.setup(left, random_hermitian(Np, 41), tmp, T) > 1e-7);
+          REQUIRE(invalid.basis == nullptr);
+        }
+      }
+    }
+  REQUIRE(n_cases >= 20);
+  REQUIRE(n_real_leg > 0);      // the dgemm path of lg_real blocks is exercised
+  REQUIRE(n_pair_leg > 0);      // the conjugate-partner blocks are exercised
+  REQUIRE(n_c1_anti > 0);       // |H| = 1 with an antiunitary element is a blocked leg
+  REQUIRE(n_rejected > 0);
 }
 
 // make_little_group_basis with the antiunitary elements (gT, Rinv_g^T x = -x mod 1) on the C4 and C4v fixtures, at points with an
