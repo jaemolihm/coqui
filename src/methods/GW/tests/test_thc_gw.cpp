@@ -36,6 +36,7 @@
 #include "methods/ERI/mb_eri_context.h"
 #include "methods/ERI/eri_utils.hpp"
 #include "methods/GW/g0_div_utils.hpp"
+#include "methods/HF/thc_solver_comm.hpp"
 #include "methods/SCF/simple_dyson.h"
 #include "methods/SCF/scf_driver.hpp"
 #include "mean_field/model_hamiltonian/model_readonly.hpp"
@@ -243,6 +244,67 @@ namespace bdft_tests {
     app_log(2, "eps_inv head, half tile vs dense: weighted {:.3e}, unweighted (negative control) {:.3e}", d_weighted, d_unweighted);
     REQUIRE(d_weighted < 1e-12);
     REQUIRE(d_unweighted > 1e-2);
+    mpi->comm.barrier();
+    if (mpi->comm.root()) { remove(pivot_file.c_str()); remove(pivot_seed.c_str()); }
+    mpi->comm.barrier();
+  }
+
+  // thc_solver_comm::primary_to_aux_row_groups (lift on the selected sub-blocks of the tile, one gemm per run of selected columns of a
+  // closed block) vs thc_solver_comm::primary_to_aux (dense lift) on the selected block pairs of an irregular selection (o == o' or
+  // o < o' on even o + o'), random G(k_ibz, i, j). The unselected entries are not written (they keep a sentinel).
+  // Negative control: the same lift with the last run of every row group dropped differs from the dense lift by O(1) on the selection.
+  // Runs on one rank (one tile) with the closed THC pivots of qe_lih222_sym.
+  TEST_CASE("primary_to_aux_row_groups_qe", "[methods][thc][gw][qe][pivot_permutation]") {
+    auto& mpi = utils::make_unit_test_mpi_context();
+    if (mpi->comm.size() != 1) { app_log(2, "primary_to_aux_row_groups_qe skipped: one rank only"); return; }
+    auto mf = std::make_shared<mf::MF>(mf::default_MF(mpi, "qe_lih222_sym"));
+    std::string pivot_file = "pivots_closed_lift_lih222.h5", pivot_seed = "pivots_seed_lift_lih222.h5";
+    write_closed_pivots(mpi, mf, 8, pivot_file, pivot_seed);
+    auto pt_thc = methods::make_thc_reader_ptree(0, "", "incore", "", "bdft", 1e-3, 0.4*mf->ecutrho());
+    pt_thc.put("pivot_file", pivot_file);
+    thc_reader_t thc(mf, pt_thc);
+
+    long NP = thc.Np(), ns = mf->nspin(), nkibz = mf->nkpts_ibz(), nbnd = mf->nbnd();
+    auto const& ps = thc.pivot_symmetry();
+    pair_orbit_selection_t sel;
+    sel.block_start = ps.block_start;
+    sel.block_start.push_back(NP);
+    long nblk = sel.block_start.size() - 1;
+    sel.block_of.assign(NP, 0);
+    for (long o = 0; o < nblk; ++o) for (long p = sel.block_start[o]; p < sel.block_start[o + 1]; ++p) sel.block_of[p] = o;
+    sel.selected = nda::array<bool, 2>(nblk, nblk);
+    for (long o = 0; o < nblk; ++o) for (long o2 = 0; o2 < nblk; ++o2) sel.selected(o, o2) = (o == o2) or ((o < o2) == ((o + o2) % 2 == 0));
+
+    nda::array<ComplexType, 4> G(ns, nkibz, nbnd, nbnd);
+    for (long is = 0; is < ns; ++is) for (long ik = 0; ik < nkibz; ++ik) for (long a = 0; a < nbnd; ++a) for (long b = 0; b < nbnd; ++b)
+      G(is, ik, a, b) = ComplexType(std::sin(1.3 * a + 0.7 * b + ik + 2 * is), std::cos(0.9 * a - 1.1 * b + ik));
+    auto make_d = [&]() { return math::nda::make_distributed_array<nda::array<ComplexType, 4>>(mpi->comm, {1, 1, 1, 1}, {ns, nkibz, NP, NP}, {ns, nkibz, NP, NP}); };
+    auto d_dense = make_d(), d_groups = make_d(), d_cut = make_d();
+    d_groups.local() = ComplexType(7.0, 7.0);
+    d_cut.local() = ComplexType(7.0, 7.0);
+    methods::solvers::thc_solver_comm::primary_to_aux(0, 0, G, d_dense, thc, mf->kp_to_ibz(), mf->kp_trev());
+    auto groups = sel.row_groups(0, NP, 0, NP);
+    methods::solvers::thc_solver_comm::primary_to_aux_row_groups(G, d_groups, thc, mf->kp_to_ibz(), mf->kp_trev(), groups);
+    auto groups_cut = groups;
+    for (auto& g : groups_cut) if (not g.runs.empty()) g.runs.pop_back();
+    methods::solvers::thc_solver_comm::primary_to_aux_row_groups(G, d_cut, thc, mf->kp_to_ibz(), mf->kp_trev(), groups_cut);
+
+    double n_ref = 0.0, n_diff = 0.0, n_cut = 0.0, n_unsel = 0.0;
+    for (long is = 0; is < ns; ++is) for (long ik = 0; ik < nkibz; ++ik) for (long P = 0; P < NP; ++P) for (long Q = 0; Q < NP; ++Q) {
+      auto ref = d_dense.local()(is, ik, P, Q);
+      if (sel(P, Q)) {
+        n_ref += std::norm(ref);
+        n_diff += std::norm(d_groups.local()(is, ik, P, Q) - ref);
+        n_cut += std::norm(d_cut.local()(is, ik, P, Q) - ref);
+      } else {
+        n_unsel += std::norm(d_groups.local()(is, ik, P, Q) - ComplexType(7.0, 7.0));
+      }
+    }
+    double rel = std::sqrt(n_diff / n_ref), rel_cut = std::sqrt(n_cut / n_ref);
+    app_log(2, "row-group lift vs dense lift on the selected pairs: {:.3e}; last run dropped (negative control): {:.3e}; unselected entries touched: {:.3e}", rel, rel_cut, std::sqrt(n_unsel));
+    REQUIRE(rel < 1e-13);
+    REQUIRE(rel_cut > 1e-2);
+    REQUIRE(n_unsel == 0.0);
     mpi->comm.barrier();
     if (mpi->comm.root()) { remove(pivot_file.c_str()); remove(pivot_seed.c_str()); }
     mpi->comm.barrier();

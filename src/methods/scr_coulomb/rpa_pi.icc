@@ -368,11 +368,18 @@ namespace solvers {
     _Timer.stop("PI_ALLOC_R");
 
     auto Pi_tqPQ_loc  = dPi_tqPQ.local();
+    auto row_groups = sel ? sel->row_groups(P_origin, NP_loc, Q_origin, NQ_loc) : std::vector<pair_orbit_selection_t::row_group_t>{};   // closed-block rows with their selected column runs
     // G(k) of the representatives of one tau: IBZ lift, projected onto the pair law of the little group of k_ibz (the
     // pair orbits assume it), then permuted to every k and FFT to R
     auto setup_G_R = [&](auto const& G_skij, auto&& G_rep) {
       _Timer.start("PI_PRIM_TO_AUX");
-      thc_solver_comm::primary_to_aux(0, 0, G_skij, dbuf_skPQ, thc, MF->kp_to_ibz(), MF->kp_trev());
+      if (sel) {
+        // Unordered pair orbits: lift the selected block pairs only
+        thc_solver_comm::primary_to_aux_row_groups(G_skij, dbuf_skPQ, thc, MF->kp_to_ibz(), MF->kp_trev(), row_groups);
+      } else {
+        // Every block pair
+        thc_solver_comm::primary_to_aux(0, 0, G_skij, dbuf_skPQ, thc, MF->kp_to_ibz(), MF->kp_trev());
+      }
       _Timer.stop("PI_PRIM_TO_AUX");
       _Timer.start("PI_PROJECT");
       auto buf_loc = dbuf_skPQ.local();

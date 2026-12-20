@@ -529,6 +529,7 @@ namespace methods {
       nda::array<ComplexType, 4> Sigma_aux_skPQ(ns, nkpts_ibz, NP_loc, NQ_loc);
       if (sel) Sigma_aux_skPQ = ComplexType(0.0);   // the unselected block pairs are never written
       auto diag_blocks = sel ? sel->local_diagonal_blocks(P_origin, NP_loc, Q_origin, NQ_loc) : std::vector<std::array<long, 4>>{};
+      auto row_groups = sel ? sel->row_groups(P_origin, NP_loc, Q_origin, NQ_loc) : std::vector<pair_orbit_selection_t::row_group_t>{};   // closed-block rows with their selected column runs
       nda::array<ComplexType,4> Sigma_skij_partial(ns, nkpts_ibz, nbnd, nbnd);
       nda::array<ComplexType,2> Ask_aQ(nbnd, NQ_loc);
       nda::array<ComplexType,2> Sigma_X_Pb(NP_loc, nbnd);
@@ -564,9 +565,14 @@ namespace methods {
           //    them in R space (G_R_reps)
           if (not G_R_cache) {
             _Timer.start("SIGMA_PRIM_TO_AUX");
-            thc_solver_comm::primary_to_aux(
-                0, 0, (minus_t)?G_tskij(G_tskij.shape(0)-it-t_origin-1,nda::ellipsis{}) : G_tskij(it+t_origin,nda::ellipsis{}),
-                *dGibz_skPQ, thc, MF->kp_to_ibz(), MF->kp_trev());
+            auto G_skij = (minus_t)?G_tskij(G_tskij.shape(0)-it-t_origin-1,nda::ellipsis{}) : G_tskij(it+t_origin,nda::ellipsis{});
+            if (sel) {
+              // Unordered pair orbits: lift the selected block pairs only
+              thc_solver_comm::primary_to_aux_row_groups(G_skij, *dGibz_skPQ, thc, MF->kp_to_ibz(), MF->kp_trev(), row_groups);
+            } else {
+              // Every block pair
+              thc_solver_comm::primary_to_aux(0, 0, G_skij, *dGibz_skPQ, thc, MF->kp_to_ibz(), MF->kp_trev());
+            }
             _Timer.stop("SIGMA_PRIM_TO_AUX");
             _Timer.start("SIGMA_PROJECT_G");
             auto Gibz_loc = dGibz_skPQ->local();
@@ -613,7 +619,23 @@ namespace methods {
           for (long is=0; is<ns; ++is) {
             for (long ik=0; ik<nkpts_ibz; ++ik) {
               auto X_Pa = thc.X(is, 0, ik);
-              if (NP_loc <= NQ_loc) {
+              if (sel) {
+                // Unordered pair orbits: Oab = sum_o X(P rows of o)^H (sum_{runs} Sigma_PQ(o, run) X(Q run,:)) over the selected block pairs only
+                Oab_buffer = ComplexType(0.0);
+                for (auto const& g : row_groups) {
+                  if (g.runs.empty()) continue;
+                  auto SX = Sigma_X_Pb(nda::range(0, g.nrow), all);
+                  bool first_run = true;
+                  for (auto const& run : g.runs) {
+                    math::detail::gemm_guarded(ComplexType(1.0), Sigma_aux_skPQ(is, ik, nda::range(g.row0, g.row0 + g.nrow), nda::range(run[0], run[1])),
+                                               X_Pa(nda::range(Q_origin + run[0], Q_origin + run[1]), all),
+                                               ComplexType(first_run ? 0.0 : 1.0), SX);
+                    first_run = false;
+                  }
+                  math::detail::gemm_guarded(ComplexType(1.0), nda::dagger(X_Pa(nda::range(P_origin + g.row0, P_origin + g.row0 + g.nrow), all)), SX,
+                                             ComplexType(1.0), Oab_buffer);
+                }
+              } else if (NP_loc <= NQ_loc) {
                 // Sigma_PQ X(Q_rng,:) first
                 math::detail::gemm_guarded(Sigma_aux_skPQ(is, ik, all, all), X_Pa(Q_rng, all), Sigma_X_Pb);
                 math::detail::gemm_guarded(nda::dagger(X_Pa(P_rng, all)), Sigma_X_Pb, Oab_buffer);

@@ -336,6 +336,26 @@ struct pair_orbit_selection_t {
     }
     return runs;
   }
+  /// Rows [row0, row0 + nrow) of the local tile that form one closed block, with the runs of local columns they pair with in selected
+  /// block pairs
+  struct row_group_t {
+    long row0, nrow;
+    std::vector<std::array<long, 2>> runs;
+  };
+  /**
+   * The row groups of the local block [P0, P0 + NP) x [Q0, Q0 + NQ): one per closed block o of the rows, with the column runs of the
+   * selected block pairs (o, o'). Called by the sub-block lift (primary_to_aux_row_groups) and the sub-block Sigma a2p, which then
+   * touch the selected pairs only. The tile rows are cut at block starts (pivot_block_cuts), which is checked.
+   */
+  std::vector<row_group_t> row_groups(long P0, long NP, long Q0, long NQ) const {
+    std::vector<row_group_t> groups;
+    if (NP == 0 or NQ == 0) return groups;   // empty tile: nothing to lift or project
+    utils::check(block_start[block_of[P0]] == P0 and block_start[block_of[P0 + NP - 1] + 1] == P0 + NP,
+                 "pair_orbit_selection_t::row_groups: the tile rows [{}, {}) are not cut at closed block starts", P0, P0 + NP);
+    for (long o = block_of[P0]; o <= block_of[P0 + NP - 1]; ++o)
+      groups.push_back({block_start[o] - P0, block_start[o + 1] - block_start[o], selected_column_runs(block_start[o], Q0, NQ)});
+    return groups;
+  }
 };
 
 /**
