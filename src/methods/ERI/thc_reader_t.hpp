@@ -1024,6 +1024,65 @@ namespace methods {
       }
     }
 
+
+    // Z(q)[P_rng, Q_rng] for every q of q_list (rank-local list, any length), written to out(i, :, :). In a parent
+    // view, one node-shared gather of the parent Z(q_ibz) per parent IBZ q serves every rank's q_list. Without a
+    // parent view, one balanced Z(q) call per list entry. Collective on _mpi->comm.
+    template<typename Out>
+    void fill_Z_tiles(std::vector<long> const& q_list, nda::range P_rng, nda::range Q_rng, Out&& out) const {
+      _check_initialized("fill_Z_tiles");
+      if (_parent_view) {
+        fill_Z_tiles_from_parent(q_list, P_rng, Q_rng, out);
+        return;
+      }
+      long nbl = q_list.size();
+      _mpi->comm.all_reduce_in_place_n(&nbl, 1, mpi3::max<>{});
+      for (long i = 0; i < nbl; ++i) {
+        auto Zq = Z(i < long(q_list.size()) ? q_list[i] : 0);
+        if (i < long(q_list.size())) out(i, nda::ellipsis{}) = Zq(P_rng, Q_rng);
+      }
+    }
+
+    // Parent-view branch of fill_Z_tiles: Z(q)(P,Q) = a_P conj(a_Q) Zj(u_P, u_Q) (conjugated if q_sign < 0) with
+    // Zj the parent Z(q_ibz), the formula of rotate_Z.
+    template<typename Out>
+    void fill_Z_tiles_from_parent(std::vector<long> const& q_list, nda::range P_rng, nda::range Q_rng,
+                                  Out& Z_loc) const {
+      auto const& pv = *_parent_view;
+      const long nq_ibz = pv.parent->nqpts_ibz();
+      const long nP_loc = P_rng.size(), nQ_loc = Q_rng.size();
+      math::shm::shared_array<nda::array_view<ComplexType, 2>> sZj(*_mpi, {_Np, _Np});
+      std::vector<std::vector<std::pair<long, long>>> q_by_ibz(nq_ibz);
+      for (long iq_l = 0; iq_l < long(q_list.size()); ++iq_l)
+        q_by_ibz[pv.q_to_ibz(q_list[iq_l])].push_back({iq_l, q_list[iq_l]});
+      std::vector<long> uQ(nQ_loc);
+      std::vector<ComplexType> conj_aQ(nQ_loc);
+      for (long qj = 0; qj < nq_ibz; ++qj) {
+        gather_parent_Z_to_shm(qj, sZj);
+        auto Zj = sZj.local();
+        for (auto [iq_l, q] : q_by_ibz[qj]) {
+          const bool conj_z = (pv.q_sign(q) < 0);
+          for (long b = 0; b < nQ_loc; ++b) {
+            const long l = Q_rng.first() + b;
+            uQ[b] = pv.u_q(q, l);
+            conj_aQ[b] = std::conj(pv.a_q(q, l));
+          }
+          auto* dst_mat = Z_loc(iq_l, nda::ellipsis{}).data();
+          for (long a = 0; a < nP_loc; ++a) {
+            const long p = P_rng.first() + a;
+            const long up = pv.u_q(q, p);
+            const auto ap = pv.a_q(q, p);
+            auto const* zrow = Zj(up, nda::range::all).data();
+            auto* drow = dst_mat + a * nQ_loc;
+            if (conj_z)
+              for (long b = 0; b < nQ_loc; ++b) drow[b] = ap * conj_aQ[b] * std::conj(zrow[uQ[b]]);
+            else
+              for (long b = 0; b < nQ_loc; ++b) drow[b] = ap * conj_aQ[b] * zrow[uQ[b]];
+          }
+        }
+      }
+    }
+
     // With use_cache = true (incore storage only), the redistributed array is kept and later
     // calls with the same (pgrid, bsize) copy it instead of redistributing. The cache is
     // one more distributed copy of the Coulomb matrix (nqpts_ibz*Np^2 complex) and stays
@@ -1049,53 +1108,11 @@ namespace methods {
           math::nda::make_distributed_array<Array_t<HOST_MEMORY,3>>(_mpi->comm, pgrid, {_nqpts_ibz, _Np, _Np}, bsize);
       if (_parent_view) {
         if (not hit) {
-          auto const& pv = *_parent_view;
-          auto q_rng = dZ_qPQ.local_range(0);
-          auto P_rng = dZ_qPQ.local_range(1);
-          auto Q_rng = dZ_qPQ.local_range(2);
+          // Rotate the parent Z(q_ibz) to the local q range of the block
+          std::vector<long> q_list;
+          for (long q : dZ_qPQ.local_range(0)) q_list.push_back(q);
           auto Z_loc = dZ_qPQ.local();
-          const long nq_ibz = pv.parent->nqpts_ibz();
-          const long nP_loc = P_rng.size(), nQ_loc = Q_rng.size();
-          math::shm::shared_array<nda::array_view<ComplexType, 2>> sZj(*_mpi, {_Np, _Np});
-          std::vector<std::vector<std::pair<long, long>>> q_by_ibz(nq_ibz);
-          for (auto [iq_l, q] : itertools::enumerate(q_rng))
-            q_by_ibz[pv.q_to_ibz(q)].push_back({iq_l, q});
-          std::vector<long> uQ(nQ_loc);
-          std::vector<ComplexType> conj_aQ(nQ_loc);
-          for (long qj = 0; qj < nq_ibz; ++qj) {
-            gather_parent_Z_to_shm(qj, sZj);
-            auto Zj = sZj.local();
-            for (auto [iq_l, q] : q_by_ibz[qj]) {
-              const bool conj_z = (pv.q_sign(q) < 0);
-              for (long b = 0; b < nQ_loc; ++b) {
-                const long l = Q_rng.first() + b;
-                uQ[b] = pv.u_q(q, l);
-                conj_aQ[b] = std::conj(pv.a_q(q, l));
-              }
-              auto* dst_mat = Z_loc(iq_l, nda::ellipsis{}).data();
-              if (conj_z) {
-                for (long a = 0; a < nP_loc; ++a) {
-                  const long p = P_rng.first() + a;
-                  const long up = pv.u_q(q, p);
-                  const auto ap = pv.a_q(q, p);
-                  auto const* zrow = Zj(up, nda::range::all).data();
-                  auto* drow = dst_mat + a * nQ_loc;
-                  for (long b = 0; b < nQ_loc; ++b)
-                    drow[b] = ap * conj_aQ[b] * std::conj(zrow[uQ[b]]);
-                }
-              } else {
-                for (long a = 0; a < nP_loc; ++a) {
-                  const long p = P_rng.first() + a;
-                  const long up = pv.u_q(q, p);
-                  const auto ap = pv.a_q(q, p);
-                  auto const* zrow = Zj(up, nda::range::all).data();
-                  auto* drow = dst_mat + a * nQ_loc;
-                  for (long b = 0; b < nQ_loc; ++b)
-                    drow[b] = ap * conj_aQ[b] * zrow[uQ[b]];
-                }
-              }
-            }
-          }
+          fill_Z_tiles_from_parent(q_list, dZ_qPQ.local_range(1), dZ_qPQ.local_range(2), Z_loc);
           if (use_cache) {
             _dZ_cache.pgrid = pgrid;
             _dZ_cache.bsize = bsize;

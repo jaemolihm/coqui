@@ -518,12 +518,12 @@ inline validated_parent_field_t validate_parent_thc_for_field_W(
 /// With `parent_ops`, the operands of the parent stars are filled too, from the same B3 solve (one Dyson solve, two
 /// targets); dW_tRPQ and dW_full_wqPQ are set, hsex_head_factor copied, dWc0_qPQ is left to the caller. The parent
 /// stars are a supergroup of the field group, and their packed_W tile is set here.
-template<typename GetChi, typename GetZ>
+template<typename GetChi>
 inline void assemble_field_W_from_parent_B3(
     auto& mpi, thc_reader_t& parent_thc, imag_axes_ft::IAFT const& ft,
     auto const& G_ibz_tau, lr_field_stars& parent_stars,
     lr_field_stars& field_stars, mf::MF& full_mf, thc_reader_t& thc_for_fft,
-    lr_W_inputs& input, GetChi&& get_chi_q, GetZ&& get_Z_q, auto compare,
+    lr_W_inputs& input, GetChi&& get_chi_q, auto compare,
     lr_W_operands* parent_ops = nullptr) {
   using math::nda::make_distributed_array;
   using Matrix = nda::array<ComplexType, 2>;
@@ -919,21 +919,19 @@ inline void assemble_field_W_from_parent_B3(
   solved_omega.clear();
   solved_omega.shrink_to_fit();
 
-  // Step 6: Add bare Z(q_rep) in place (balanced collective calls), for each star set
+  // Step 6: Add bare Z(q_rep) in place, for each star set
   auto add_bare_Z = [&](lr_field_stars const& stars_t, lr_W_operands& ops_t) {
     auto& full = *ops_t.dW_full_wqPQ;
-    long nbl = full.local_shape()[1];
-    MPI_Allreduce(MPI_IN_PLACE, &nbl, 1, MPI_LONG, MPI_MAX, comm.get());
-    for (long j = 0; j < nbl; ++j) {
-      const bool active = j < full.local_shape()[1];
-      const long q = active ? stars_t.q.representatives[full.origin()[1] + j] : 0;
-      auto Z = get_Z_q(q);
-      if (!active) continue;
-      for (long iw = 0; iw < nh; ++iw)
-        for (long a = 0; a < full.local_shape()[2]; ++a)
-          for (long b = 0; b < full.local_shape()[3]; ++b)
-            full.local()(iw, j, a, b) += Z(full.origin()[2] + a, full.origin()[3] + b);
-    }
+    const long nq_loc = full.local_shape()[1];
+    // 1. Z(q_rep)[P tile, Q tile] of the local representatives, one collective gather per parent IBZ q
+    std::vector<long> q_list(nq_loc);
+    for (long j = 0; j < nq_loc; ++j) q_list[j] = stars_t.q.representatives[full.origin()[1] + j];
+    nda::array<ComplexType, 3> Z_tiles(nq_loc, full.local_shape()[2], full.local_shape()[3]);
+    thc_for_fft.fill_Z_tiles(q_list, full.local_range(2), full.local_range(3), Z_tiles);
+    // 2. W(iw, q, P, Q) += Z(q)(P, Q)
+    for (long iw = 0; iw < nh; ++iw)
+      for (long j = 0; j < nq_loc; ++j)
+        full.local()(iw, j, nda::ellipsis{}) += Z_tiles(j, nda::ellipsis{});
   };
   add_bare_Z(field_stars, ops);
   if (parent_ops) add_bare_Z(parent_stars, *parent_ops);
@@ -964,7 +962,6 @@ inline void stream_field_W_from_parent(
   assemble_field_W_from_parent_B3(
       mpi, parent_thc, ft, small.local(), valid.parent_stars, field_stars, full_mf, thc, input,
       [&](long q_full) { return chi(q_full, nda::range::all); },
-      [&](long q_full) { return thc.Z(q_full); },
       compare);
 }
 } // namespace methods

@@ -1140,7 +1140,6 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
           assemble_field_W_from_parent_B3(
               *mpi, orig_thc, ft, state.opt_sG_tskij->local(), *scalar_stars, *stars, *mf, thc, W,
               [&](long q_full) { return chi(q_full, nda::range::all); },
-              [&](long q_full) { return thc.Z(q_full); },
               compare, td_solves ? &W_scalar_ops : nullptr);
         });
       } else if (parent_thc) {
