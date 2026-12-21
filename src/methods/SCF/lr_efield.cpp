@@ -861,35 +861,30 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   kernel_x.sigma_G_dW = false;
   const bool has_sigma = kernel_a.has_sigma();
 
-  // The equilibrium head (ε⁻¹ of W_c, in ΔG·W_c and HSEX) always takes the div_treatment of the checkpoint, read only if the
-  // kernel has a W rung since an HF ground state stores none. The response head (Δε⁻¹ in the ΔW rung, G·ΔW) takes the
-  // override response_div_treatment if given.
-  const std::string equilibrium_div = has_sigma ? read_div_treatment(*mpi, input_file, input_grp) : std::string();
-  const std::string response_div = response_div_treatment.empty() ? equilibrium_div : response_div_treatment;
-  if (!response_div_treatment.empty()) {
-    utils::check(kernel_a.sigma_G_dW,
-                 "run_lr_efield_calc: response_div_treatment '{}' applies to the ΔW rung, which method '{}' does not have (method = 'GW' "
-                 "only).", response_div_treatment, method);
-    utils::check(response_div == "ignore_g0" || response_div.starts_with("gygi"),
-                 "run_lr_efield_calc: unknown response_div_treatment '{}' (use 'ignore_g0' or a 'gygi' variant).", response_div);
-    app_log(2, "run_lr_efield_calc: response div_treatment '{}' (equilibrium head: '{}' of the checkpoint)", response_div,
-            equilibrium_div);
-  }
-  // The metallic branch (the name contains "metal") is not supported for either head
-  for (std::string const& div : {equilibrium_div, response_div})
+  // The response head Δε⁻¹ (ΔW rung, G·ΔW) takes the override response_div_treatment if given, else the div_treatment of the checkpoint
+  // (read after the ground state is checked, see "equilibrium head" below). The checks of the override come first, before any setup.
+  // The head Δε⁻¹ enters only through the ΔW rung (sigma_G_dW, GW); the head of a z field is the rotation of that of an x field only
+  // if it is invariant under the point group, which field_ibz needs.
+  auto check_response_head = [&](std::string const& div) {
+    utils::check(div == "ignore_g0" || div.starts_with("gygi"),
+                 "run_lr_efield_calc: unknown response_div_treatment '{}' (use 'ignore_g0' or a 'gygi' variant).", div);
     utils::check(div.find("metal") == std::string::npos,
                  "run_lr_efield_calc: the div_treatment '{}' selects the metallic branch, which is not supported, ε∞ needs the "
                  "gapped treatment (note sec:largeDN).", div);
-  // The response head Δε⁻¹ enters only through the ΔW rung (sigma_G_dW, GW); the ground-state head of GW0 is one number per iω
-  // and isotropic. The head of a z field is the rotation of that of an x field only if it is invariant under the point group
-  if (field_ibz && kernel_a.sigma_G_dW) {
-    const std::string& div = response_div;
+    if (!field_ibz) return;
     const bool closed_fit = div.starts_with("gygi_") && div.find("_closed") != std::string::npos &&
                             div.find("gygi_smallest_q") == std::string::npos && div.find("gygi_extrplt") == std::string::npos;
     utils::check(div == "ignore_g0" || (div.find("2d") == std::string::npos && (closed_fit || div == "gygi_average")),
                  "run_lr_efield_calc: field_ibz needs a point-group invariant response head, but its div_treatment is '{}'; "
                  "use the '_closed' suffix (e.g. 'gygi_closed'), 'gygi_average' or 'ignore_g0'.", div);
+  };
+  if (!response_div_treatment.empty()) {
+    utils::check(kernel_a.sigma_G_dW,
+                 "run_lr_efield_calc: response_div_treatment '{}' applies to the ΔW rung, which method '{}' does not have (method = 'GW' "
+                 "only).", response_div_treatment, method);
+    check_response_head(response_div_treatment);
   }
+
 
   utils::check(!born_charges || mf->nspin() == 1,
                "run_lr_efield_calc: born_charges needs nspin = 1 (bare e-ph vertex), got {}.", mf->nspin());
@@ -1034,6 +1029,17 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
                "run_lr_efield_calc: method '{}' needs a ground state {} a self-energy, but the checkpoint {} {}.",
                method, has_sigma ? "with" : "without", input_file,
                has_sigma_gs ? "carries one (use method = 'GW0' or 'GW')" : "has Σ = 0 (use method = 'HF' or lower)");
+  // The equilibrium head (ε⁻¹ of W_c, in ΔG·W_c and HSEX) always takes the div_treatment of the checkpoint, read only if the
+  // kernel has a W rung since an HF ground state stores none; the response head is the override if given (checked at entry).
+  const std::string equilibrium_div = has_sigma ? read_div_treatment(*mpi, input_file, input_grp) : std::string();
+  const std::string response_div = response_div_treatment.empty() ? equilibrium_div : response_div_treatment;
+  if (!response_div_treatment.empty())
+    app_log(2, "run_lr_efield_calc: response div_treatment '{}' (equilibrium head: '{}' of the checkpoint)", response_div,
+            equilibrium_div);
+  if (has_sigma) utils::check(equilibrium_div.find("metal") == std::string::npos,
+                              "run_lr_efield_calc: the div_treatment '{}' selects the metallic branch, which is not supported, ε∞ needs the "
+                              "gapped treatment (note sec:largeDN).", equilibrium_div);
+  if (response_div_treatment.empty() && kernel_a.sigma_G_dW) check_response_head(equilibrium_div);
   app_log(2, "run_lr_efield_calc: method {}, K_a = {{{}}}, K^X = {{{}}}; U = {:.2f} MB, efield arrays ≈ 7U per node "
              "(W: the operands shared by the phases, also the W cache with reuse_W; "
              "lr_driver::lr_setup prints the solver's memory estimate)",
