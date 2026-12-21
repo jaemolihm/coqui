@@ -495,9 +495,9 @@ auto mix_step(utils::mpi_context_t<comm_t> &context, iter_scf::mixing_state& mix
   if (not mix_state.has_prev) read_prev_state_from_checkpoint(mix_state, h5_prefix, datasets, iteration);
   // Mix this rank's slices in place, after every rank's writes to the windows are visible
   std::array<double, 2> conv;
-  sF_skij.win().fence();
+  sF_skij.node_sync();
   if (sSigma_tskij) { // F and Sigma
-    sSigma_tskij->win().fence();
+    sSigma_tskij->node_sync();
     conv = mix_state.step(context.comm, sF_skij.local(), sSigma_tskij->local(), residual_vec);
   } else { // F only
     conv = mix_state.step(context.comm, sF_skij.local(), residual_vec);
@@ -544,14 +544,14 @@ auto compute_dyson_commutator_residual(MPI_Context_t &context, const imag_axes_f
   auto [nt, ns, nk, nao, nao2] = sSigma_tskij.shape();
   auto sC_t = math::shm::make_shared_array<Array_view_5D_t>(
       context.comm, context.internode_comm, context.node_comm, {nt, ns, nk, nao, nao2});
-  sC_t.win().fence();
+  sC_t.node_sync();
   iter_scf::dyson_commutator(
       context.comm, sC_t.local(), FT,
       sG_tskij.local(), sF_skij.local(), sSigma_tskij.local(), mu,
       sS_skij.local(), sH0_skij.local());
   // Complete the window: fence, then sum the per-node windows
   iter_scf::diis_timers::com_dist_reduce.start();
-  sC_t.win().fence();
+  sC_t.node_sync();
   sC_t.all_reduce(); // combine per-node windows across nodes (no-op on 1 node)
   iter_scf::diis_timers::com_dist_reduce.stop();
   return sC_t;
@@ -675,12 +675,12 @@ auto read_greens_function(MPI_Context_t &context, mf::MF *mf,
   auto iter_grp = h5::group(file).open_group(scf_grp+"/iter"+std::to_string(scf_iter));
   if (iter_grp.has_dataset("G_tskij")) {
     // it's a Dyson type calculation -> read Green's function
-    sG_tskij.win().fence();
+    sG_tskij.node_sync();
     if (context.node_comm.root()) {
       auto Gloc = sG_tskij.local();
       nda::h5_read(iter_grp, "G_tskij", Gloc);
     }
-    sG_tskij.win().fence();
+    sG_tskij.node_sync();
   } else if (iter_grp.has_dataset("F_skij")) {
     // Dyson checkpoint with G omitted: chkpt_slim writes G only on the final
     // iteration, so a run killed mid-loop leaves intermediate groups G-less.
@@ -697,14 +697,14 @@ auto read_greens_function(MPI_Context_t &context, mf::MF *mf,
         context.comm, context.internode_comm, context.node_comm, {ns, nkpts_ibz, nbnd});
     double mu;
 
-    sMO_skia.win().fence();
+    sMO_skia.node_sync();
     if (context.node_comm.root()) {
       auto MO_loc = sMO_skia.local();
       auto E_loc = sE_ska.local();
       nda::h5_read(iter_grp, "MO_skia", MO_loc);
       nda::h5_read(iter_grp, "E_ska", E_loc);
     }
-    sMO_skia.win().fence();
+    sMO_skia.node_sync();
     h5::h5_read(iter_grp, "mu", mu);
 
     update_G(sG_tskij, sMO_skia, sE_ska, mu, ft);

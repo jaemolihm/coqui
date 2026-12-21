@@ -313,13 +313,13 @@ void lr_hessian_t::rebuild_raw_kernel(
       for (long t = 0; t < _nt; ++t)
         flat(nda::range(t * _nF + _i0, t * _nF + _i1)) = buf_t(t, nda::range::all);
     }
-    sDeltaSigma_out->win().fence();
+    sDeltaSigma_out->node_sync();
     _mpi->node_comm.barrier();
     if (_mpi->node_comm.root())
       for (long t = 0; t < _nt; ++t)
         utils::complete_node_slices(_mpi->internode_comm, _pmap,
                                     loc.data() + t * _nF, _nF);
-    sDeltaSigma_out->win().fence();
+    sDeltaSigma_out->node_sync();
   }
 
   _mpi->comm.barrier();

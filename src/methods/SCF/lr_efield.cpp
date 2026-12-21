@@ -911,8 +911,8 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
                                          input_grp, input_iter, "checkpoint", init_timer);
   std::optional<simple_dyson> full_dyson_owner;
   if (parent_unfold) {
-    auto sH0_full = math::shm::make_shared_array<Array_view_4D_t>(*mpi, {ns, nk, nb, nb});
-    auto sS_full = math::shm::make_shared_array<Array_view_4D_t>(*mpi, {ns, nk, nb, nb});
+    auto sH0_full = math::shm::make_shared_array<Array_view_4D_t>(*mpi, {ns, nk, nb, nb}, /*striped=*/true);
+    auto sS_full = math::shm::make_shared_array<Array_view_4D_t>(*mpi, {ns, nk, nb, nb}, /*striped=*/true);
     auto kp_to_ibz = orig_mf->kp_to_ibz();
     auto kp_trev = orig_mf->kp_trev();
     auto H0_ibz = state.dyson.sH0_skij().local();
@@ -1016,7 +1016,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
       }
       const double err = std::sqrt(total_diff / std::max(total_ref, 1e-300));
       if (err < 1e-12) {
-        auto sG_compact = math::shm::make_shared_array<Array_view_5D_t>(*mpi, {nw, ns, nk_ibz_cand, nb, nb});
+        auto sG_compact = math::shm::make_shared_array<Array_view_5D_t>(*mpi, {nw, ns, nk_ibz_cand, nb, nb}, /*striped=*/true);
         for (long iw = mpi->node_comm.rank(); iw < nw; iw += mpi->node_comm.size())
           for (long is = 0; is < ns; ++is)
             for (long j = 0; j < nk_ibz_cand; ++j)
@@ -1202,7 +1202,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   lap("2a W operands (field W assembly: B3 solve, packing, bare Z) and aux checks");
   // 3. v0_α into a node-shared (ns, nk, 3, nb, nb) array, read once per node; released right after Phase X step 5.1
   std::optional<sArray_5D_t> opt_sv0_skxij;
-  opt_sv0_skxij.emplace(math::shm::make_shared_array<nda::array_view<ComplexType, 5>>(*mpi, {ns, nk, n_dirs, nb, nb}));
+  opt_sv0_skxij.emplace(math::shm::make_shared_array<nda::array_view<ComplexType, 5>>(*mpi, {ns, nk, n_dirs, nb, nb}, /*striped=*/true));
   if (mpi->node_comm.root()) mf->read_v0(opt_sv0_skxij->local());
   opt_sv0_skxij->node_sync();
   mpi->comm.barrier();
@@ -1212,9 +1212,9 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   // the v_z and A2 solves on the stars of the z-subgroup. The 4D arrays stay full nk.
   lr_field_stars const* sc_stars = td_solves ? &*scalar_stars : stars ? &*stars : nullptr;
   const long nk_sc = sc_stars ? long(sc_stars->k.representatives.size()) : nk;
-  auto make_5D = [&](long n_w, long n_k) { return math::shm::make_shared_array<Array_view_5D_t>(*mpi, {n_w, ns, n_k, nb, nb}); };
-  auto sDeltaDm_skij = math::shm::make_shared_array<Array_view_4D_t>(*mpi, {ns, nk, nb, nb});
-  auto sDeltaF_skij = math::shm::make_shared_array<Array_view_4D_t>(*mpi, {ns, nk, nb, nb});
+  auto make_5D = [&](long n_w, long n_k) { return math::shm::make_shared_array<Array_view_5D_t>(*mpi, {n_w, ns, n_k, nb, nb}, /*striped=*/true); };
+  auto sDeltaDm_skij = math::shm::make_shared_array<Array_view_4D_t>(*mpi, {ns, nk, nb, nb}, /*striped=*/true);
+  auto sDeltaF_skij = math::shm::make_shared_array<Array_view_4D_t>(*mpi, {ns, nk, nb, nb}, /*striped=*/true);
   // ΔG(τ) and ΔΣ(τ) of the A1 and Σ'' solves, on the sc_stars slots
   std::optional<sArray_5D_t> opt_sDeltaG, opt_sDeltaSigma;
   opt_sDeltaG.emplace(make_5D(nt, nk_sc));
@@ -1395,7 +1395,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
 
   lap("5 phase X solve and terms 2, 3");
   // 6. V^E_α = -(i/2)(v_α G B - B G v_α), node-shared and kept through A2; then B and v are not needed any more
-  sArray_6D_t sVE_xwskij = math::shm::make_shared_array<Array_view_6D_t>(*mpi, {n_field, nw, ns, nk_resp, nb, nb});
+  sArray_6D_t sVE_xwskij = math::shm::make_shared_array<Array_view_6D_t>(*mpi, {n_field, nw, ns, nk_resp, nb, nb}, /*striped=*/true);
   build_efield_lr_source(*mpi, sG_wskij, *opt_sB_wskij, sv_ptrs, sVE_xwskij, stars ? &*stars : nullptr,
                          ibz_G_map ? &*ibz_G_map : nullptr);
   opt_sB_wskij.reset();

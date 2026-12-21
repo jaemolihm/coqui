@@ -513,20 +513,20 @@ void lr_driver::lr_setup(
   if (!K.has_sigma()) {
     // ΔDm-only Dyson pass (Σ-free kernel)
     _sDeltaF_dyson_in.emplace(math::shm::make_shared_array<Array_view_4D_t>(
-        *_mpi, {_ns, _nkpts_ibz, _nbnd, _nbnd}));
+        *_mpi, {_ns, _nkpts_ibz, _nbnd, _nbnd}, /*striped=*/true));
   }
   if (!p.precond_kernel.empty()) {
     // Preconditioner: the gathered residual, the ΔDm of its ΔΣ part, and the
     // inner iterate with its ΔDm.
     auto make_F = [&]() { return math::shm::make_shared_array<Array_view_4D_t>(
-        *_mpi, {_ns, _nkpts_ibz, _nbnd, _nbnd}); };
+        *_mpi, {_ns, _nkpts_ibz, _nbnd, _nbnd}, /*striped=*/true); };
     _sDeltaF_pc_r.emplace(make_F());
     _sDeltaF_pc_y.emplace(make_F());
     _sDeltaDm_pc.emplace(make_F());
     _sDeltaDm_pc_y.emplace(make_F());
     if (!borrow_delta_G)
       _sDeltaSigma_r.emplace(math::shm::make_shared_array<Array_view_5D_t>(
-          *_mpi, {_nts, _ns, n_resp, _nbnd, _nbnd}));
+          *_mpi, {_nts, _ns, n_resp, _nbnd, _nbnd}, /*striped=*/true));
   }
   _Timer.stop("LR_DRIVER_SETUP_ALLOC");
 
@@ -676,11 +676,11 @@ void lr_driver::apply_kernel_gw(
     // Accumulate term2 into sSigma_tskij_out so it holds the total ΔΣ.
     // Both arrays are node-replicated shared memory (each solver all_reduced
     // its result), so add once per node on the node root.
-    sSigma_tskij_out.win().fence();
-    sDeltaSigma_term2_tskij->win().fence();
+    sSigma_tskij_out.node_sync();
+    sDeltaSigma_term2_tskij->node_sync();
     if (_mpi->node_comm.root())
       sSigma_tskij_out.local() += sDeltaSigma_term2_tskij->local();
-    sSigma_tskij_out.win().fence();
+    sSigma_tskij_out.node_sync();
     _mpi->comm.barrier();
   } else {
     // Both terms, fused: ΔΣ = -ΔG ⊙ W_c - G ⊙ ΔW in a single R-space pass.
@@ -761,8 +761,8 @@ void lr_driver::precond_apply(nda::array<ComplexType, 1> const& r,
   auto S_range = _hist_layout.S_range();
 
   // Gather r = (r_F, r_Σ) into shared memory.
-  r_F.win().fence();
-  r_S.win().fence();
+  r_F.node_sync();
+  r_S.node_sync();
   _hist_layout.F_view_slice(r_F.local()) = r(F_range);
   _hist_layout.S_view_slice(r_S.local()) = r(S_range);
   utils::complete_shared_slices(*_mpi, _hist_layout.pmap(), r_F, r_S);
@@ -903,9 +903,9 @@ std::tuple<int, ComplexType> lr_driver::lr_solve_one(
 
   // dst <- src on the node-replicated shared window.
   auto copy_shm = [&](auto& dst, auto& src) {
-    dst.win().fence();
+    dst.node_sync();
     if (_mpi->node_comm.root()) dst.local() = src.local();
-    dst.win().fence();
+    dst.node_sync();
     _mpi->node_comm.barrier();
   };
 

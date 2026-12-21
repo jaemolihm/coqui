@@ -86,7 +86,7 @@ namespace methods {
       int rank = sDelta_skij.communicator()->rank();
       int size = sDelta_skij.communicator()->size();
       nda::matrix<ComplexType> buffer(nbnd, nbnd);
-      sDelta_skij.win().fence();
+      sDelta_skij.node_sync();
       for (int i = rank; i < ns*nkpts_ibz; i += size) {
         int is = i / nkpts_ibz;
         int ik = i % nkpts_ibz;
@@ -97,7 +97,7 @@ namespace methods {
         nda::blas::gemm(ComplexType(-1.0*madelung),Ssk, Dmsk, ComplexType(0.0),buffer);
         nda::blas::gemm(ComplexType(1.0),buffer, Ssk, ComplexType(0.0),Delta_sk);
       }
-      sDelta_skij.win().fence();
+      sDelta_skij.node_sync();
       sDelta_skij.all_reduce();
 
       if (sF_skij.node_comm()->root())

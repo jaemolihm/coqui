@@ -105,22 +105,23 @@ lr_unperturbed_state load_lr_unperturbed_state(utils::mpi_context_t<mpi3::commun
 
   utils::memlog("load_lr_unperturbed_state: after simple_dyson ctor");
 
-  // 2. Shared arrays of the unperturbed state
+  // 2. Shared arrays of the unperturbed state; the large ones are striped (first touch in parallel over files, no MPI
+  //    window: synchronise with node_sync())
   auto sF_skij = math::shm::make_shared_array<Array_view_4D_t>(
       mpi, {mf.nspin(), mf.nkpts_ibz(), mf.nbnd(), mf.nbnd()});
   auto sDm_skij = math::shm::make_shared_array<Array_view_4D_t>(
       mpi, {mf.nspin(), mf.nkpts_ibz(), mf.nbnd(), mf.nbnd()});
   std::optional<math::shm::shared_array<Array_view_5D_t>> opt_sG_tskij;
   opt_sG_tskij.emplace(math::shm::make_shared_array<Array_view_5D_t>(
-      mpi, {ft.nt_f(), mf.nspin(), mf.nkpts_ibz(), mf.nbnd(), mf.nbnd()}));
+      mpi, {ft.nt_f(), mf.nspin(), mf.nkpts_ibz(), mf.nbnd(), mf.nbnd()}, /*striped=*/true));
   auto& sG_tskij = *opt_sG_tskij;
   auto sSigma_tskij = math::shm::make_shared_array<Array_view_5D_t>(
-      mpi, {ft.nt_f(), mf.nspin(), mf.nkpts_ibz(), mf.nbnd(), mf.nbnd()});
+      mpi, {ft.nt_f(), mf.nspin(), mf.nkpts_ibz(), mf.nbnd(), mf.nbnd()}, /*striped=*/true);
 
   utils::memlog("load_lr_unperturbed_state: after sF/sDm/sG/sSigma alloc");
 
   auto sG_wskij = math::shm::make_shared_array<Array_view_5D_t>(
-      mpi, {ft.nw_f(), mf.nspin(), mf.nkpts_ibz(), mf.nbnd(), mf.nbnd()});
+      mpi, {ft.nw_f(), mf.nspin(), mf.nkpts_ibz(), mf.nbnd(), mf.nbnd()}, /*striped=*/true);
   utils::memlog("load_lr_unperturbed_state: after sG_wskij alloc");
 
   // 3. G(τ), Dm, G(iω)

@@ -63,20 +63,20 @@ auto lr_precompute_G_tau(utils::mpi_context_t<mpi3::communicator>& mpi,
   using Array_view_5D_t = nda::array_view<ComplexType, 5>;
   auto [nw, ns, nk, nb, nb2] = sG_wskij.shape();
   long nt = FT.nt_f();
-  auto sG_tskij = math::shm::make_shared_array<Array_view_5D_t>(mpi, {nt, ns, nk, nb, nb});
+  auto sG_tskij = math::shm::make_shared_array<Array_view_5D_t>(mpi, {nt, ns, nk, nb, nb}, /*striped=*/true);
 
   auto G_w_loc = sG_wskij.local();
   auto G_t_loc = sG_tskij.local();
   nda::array<ComplexType, 3> G_w_buf(nw, nb, nb), G_t_buf(nt, nb, nb);
   // Each rank of a node fits its share of the (s, k) slabs into the node's shared G(τ); no inter-node communication
-  sG_tskij.win().fence();
+  sG_tskij.node_sync();
   for (long sk = mpi.node_comm.rank(); sk < ns * nk; sk += mpi.node_comm.size()) {
     long is = sk / nk, ik = sk % nk;
     G_w_buf = G_w_loc(all, is, ik, all, all);
     FT.w_to_tau_w_weighted(G_w_buf, G_t_buf, imag_axes_ft::fermion);
     G_t_loc(all, is, ik, all, all) = G_t_buf;
   }
-  sG_tskij.win().fence();
+  sG_tskij.node_sync();
   mpi.comm.barrier();
   return sG_tskij;
 }

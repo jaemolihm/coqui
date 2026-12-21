@@ -182,11 +182,11 @@ void complete_node_slices(Comm& internode_comm, part_map const& pmap,
  */
 template<typename MPI_Context_t, typename... sArr_t>
 void complete_shared_slices(MPI_Context_t& mpi, part_map const& pmap, sArr_t&... arrs) {
-  (arrs.win().fence(), ...);
+  (arrs.node_sync(), ...);
   mpi.node_comm.barrier();
   if (mpi.node_comm.root())
     (complete_node_slices(mpi.internode_comm, pmap, arrs.local().data(), arrs.local().size()), ...);
-  (arrs.win().fence(), ...);
+  (arrs.node_sync(), ...);
   mpi.comm.barrier();
 }
 

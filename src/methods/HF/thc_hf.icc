@@ -507,7 +507,7 @@ namespace methods {
         _Timer.start("AUX_TO_PRIM");
         sF_skab.set_zero();
         thc_solver_comm::aux_to_primary(0,0,ComplexType(1.0),dF_skPQ, sF_skab, thc, ks_to_k(isym,nda::range(nkpts_ibz)));
-        sF_skij.win().fence();
+        sF_skij.node_sync();
         {
           using math::sparse::T;
           using math::sparse::H;
@@ -532,7 +532,7 @@ namespace methods {
           }
           sF_skab.node_comm()->barrier();
         }
-        sF_skij.win().fence();
+        sF_skij.node_sync();
         //sF_skij.node_sync();
         _Timer.stop("AUX_TO_PRIM");
       }
