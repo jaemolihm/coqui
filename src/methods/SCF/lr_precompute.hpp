@@ -29,6 +29,7 @@
 #include "nda/blas.hpp"
 #include "numerics/gemm_guard.hpp"
 #include "numerics/distributed_array/nda.hpp"
+#include "numerics/fft/fft_kR.hpp"
 #include "numerics/imag_axes_ft/IAFT.hpp"
 #include "numerics/shared_array/nda.hpp"
 #include "utilities/kpoint_utils.hpp"
@@ -113,6 +114,19 @@ auto lr_precompute_W_tRPQ(memory::darray_t<Array_4D_t, communicator_t>& dW_tqPQ_
   app_log(2, "lr_precompute_W_tRPQ: in-place q->R transform on W");
   app_log(2, "  global: ({}, {}, {}, {}), local: ({}, {}, {}, {})",
           nt_half, nkpts, NP, NQ, nt_loc, nk_loc, NP_loc, NQ_loc);
+
+  // W(t, R, c) = (1/nk) Σ_q e^{-i q·R} W(t, q, c) for each local τ slice, c the local (P, Q) columns: an FFT on a full
+  // Γ-centred q mesh, else the gemm with f_qR of utils::k_to_R_coefficients (the same convention, fft_kR.hpp)
+  if (math::fft::fft_kR_t::is_full_mp_mesh(MF->Qpts(), MF->lattv(), MF->kp_grid())) {
+    math::fft::fft_kR_t fft(MF->Qpts(), MF->lattv(), MF->kp_grid());
+    for (long it_local = 0; it_local < nt_loc; ++it_local) {
+      auto W_2D = nda::reshape(dW_tqPQ.local()(it_local, nda::ellipsis{}), std::array<long, 2>{nkpts, NP_loc * NQ_loc});
+      fft.k_to_R(W_2D, W_2D);  // in place: k_to_R reads a whole column block before it writes it
+    }
+    mpi->comm.barrier();
+    app_log(2, "lr_precompute_W_tRPQ: done (FFT)");
+    return dW_tqPQ;
+  }
 
   // Compute f_qR Fourier coefficients
   using sArray_2D_t = math::shm::shared_array<nda::array_view<ComplexType, 2>>;
