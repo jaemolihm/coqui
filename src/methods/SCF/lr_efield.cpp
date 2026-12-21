@@ -1081,6 +1081,13 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
       && mf->nkpts()>1
       && (parent_unfold || parent_thc != nullptr || 4*mpi->comm.size() > 5*long(stars->q.representatives.size()))
       && (ft.nt_b()+1)/2 == (ft.nw_b()+1)/2 && (ft.nt_f()+1)/2 == (ft.nt_b()+1)/2;
+  // The unfold-free parent path has no full-BZ fallback: G is the compact IBZ array, which only the streamed path reads
+  if (parent_unfold)
+    utils::check(stream,
+                 "run_lr_efield_calc: the symmetry-reduced parent path needs the streamed field W, but a prerequisite fails: "
+                 "field_ibz stars {}, W_needs.Wc0 {}, COQUI_DEBUG_GEMM_FT unset {}, nkpts > 1 {}, IAFT half grids equal {} "
+                 "(true required for each).", stars.has_value(), W_needs.Wc0, !utils::debug_gemm_ft(), mf->nkpts() > 1,
+                 (ft.nt_b()+1)/2 == (ft.nw_b()+1)/2 && (ft.nt_f()+1)/2 == (ft.nt_b()+1)/2);
   // The A1 and Σ'' solves run on the stars of the whole parent group (T_d for GaP) and time reversal if the unfold-free
   // parent path streams the field W and field_time_reversal is true; otherwise on the stars of the z-subgroup
   const bool td_solves = parent_unfold && stream && field_tr;
