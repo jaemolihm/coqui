@@ -306,7 +306,7 @@ struct pivot_row_t {
  * The rows of `rows` (out_row = mesh slot of the point) that the real k -> R transform fft_kR_t::half_to_real needs, renumbered
  * to the rows of the half spectrum: the point of slot s goes to row half_row(minus_slot(s)) if that is in the half spectrum
  * (R(r) = sum_k e^{-ikr} X(k) = sum_s e^{+isr} X(-s)); the other points are the conjugates of stored ones (real R space). Called by
- * eval_Pi_rpa_perm and eval_Sigma_all_perm for real_pair_orbits, before permute_pivot_pairs into an (nkpts_half, nrep) array.
+ * eval_Pi_rpa_perm and eval_Sigma_all_perm for the real R-space path, before permute_pivot_pairs into an (nkpts_half, nrep) array.
  */
 inline std::vector<pivot_row_t> half_spectrum_rows(std::vector<pivot_row_t> const& rows, auto const& fft) {
   std::vector<pivot_row_t> half;
@@ -879,7 +879,7 @@ inline void permute_pivot_pairs(nda::ArrayOfRank<3> auto const& in, nda::ArrayOf
  * rep holds the mesh rows (row = lexicographic mesh slot) of the representatives at all mesh points. Called by
  * scr_coulomb_t::eval_Pi_rpa_perm (Pi at the IBZ q), gw_t::eval_Sigma_all_perm (Sigma_aux at the IBZ k) and hf_t::thc_hf_Xqindep_perm (F_aux at the IBZ k).
  * With m.selected set (unordered orbits) only the pairs in selected block pairs are written.
- * With slot_row (real_pair_orbits, fft_kR_t::real_to_half_read_rows) rep is the half spectrum of a real R-space array and the
+ * With slot_row (real R space, fft_kR_t::real_to_half_read_rows) rep is the half spectrum of a real R-space array and the
  * row and conjugation of every slot are read from it.
  */
 inline void unpack_pair_orbits(nda::ArrayOfRank<2> auto const& rep, nda::ArrayOfRank<3> auto&& out,
@@ -889,7 +889,7 @@ inline void unpack_pair_orbits(nda::ArrayOfRank<2> auto const& rep, nda::ArrayOf
   utils::check(NP == m.pair_rep.extent(0) and NQ == m.pair_rep.extent(1) and nx == m.src_slot.extent(1),
                "unpack_pair_orbits: block shapes differ");
   bool folded = m.selected.size() > 0;   // true if the maps hold the selected block pairs of the unordered orbits only
-  // source_value(slot, column): the entry of rep for the source slot, read from the row of the slot (default) or, for real_pair_orbits,
+  // source_value(slot, column): the entry of rep for the source slot, read from the row of the slot (default) or, for the real R-space path,
   // from its row and conjugation in the half spectrum
   auto fill = [&](auto&& source_value) {
     for (long ix = 0; ix < nx; ++ix)

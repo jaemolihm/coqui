@@ -80,11 +80,10 @@ struct scf_mem_params {
   // ---- options ----
   std::string screen_type;
   std::string sigma_alg;       // "R", "k" or "perm"
-  long W_ranks_per_matrix = 0; // ranks of the SLATE grid of one W Dyson matrix (0: W_omega_proc_grid's)
-  bool w_irrep_blocks = false; // scr_coulomb_t solves the W Dyson step in little-group irrep blocks, one rank per matrix
-  bool cache_G_R_reps = false; // scr_coulomb_t keeps G in R space on the representatives from Pi to the self-energy
-  bool unordered_pair_orbits = false; // W holds the selected block pairs only; Sigma lifts G on the node and projects over the k-points of a P row
-  bool real_pair_orbits = false; // the R-space arrays of the representatives (G, W) are real (8 B per element instead of 16 B)
+  // scr_coulomb_t fast symmetry path (pivot_permutation): W Dyson step in little-group irrep blocks, one rank per matrix; W holds the
+  // selected block pairs only; Sigma lifts G on the node and projects over the k-points of a P row; the R-space arrays of the
+  // representatives (G, W) are real (8 B per element instead of 16 B); G in R space may be kept from Pi to the self-energy
+  bool pivot_permutation = false;
   std::string div_treatment;
   std::string iter_alg;        // "damping" / "DIIS" ("" when no iterative solver)
   long max_subsp = 0;          // DIIS max subspace size
@@ -145,11 +144,7 @@ scf_mem_params make_scf_mem_params(mf_ptr_t mf, const imag_axes_ft::IAFT& FT,
   if (p.have_scr) {
     p.screen_type   = mb_solver.scr_eri->screen_type();
     p.div_treatment = mb_solver.scr_eri->div_treatment();
-    p.cache_G_R_reps = mb_solver.scr_eri->cache_G_R_reps();
-    p.unordered_pair_orbits = mb_solver.scr_eri->unordered_pair_orbits();
-    p.real_pair_orbits = mb_solver.scr_eri->real_pair_orbits();
-    p.w_irrep_blocks = mb_solver.scr_eri->w_irrep_blocks();
-    p.W_ranks_per_matrix = mb_solver.scr_eri->W_ranks_per_matrix();
+    p.pivot_permutation = mb_solver.scr_eri->pivot_permutation();
   }
 
   // ERI reader properties. Only the correlated-solver reader's shapes are probed;

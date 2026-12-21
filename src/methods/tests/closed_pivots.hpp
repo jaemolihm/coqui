@@ -17,7 +17,7 @@ namespace methods {
  * Pivots of the IBZ fit of an MF with symmetry, closed under the space group: the orbit of every pivot of the seed fit
  * (nIpts_seed points), listed orbit by orbit, written to pivot_file (pivot_permutation needs them) with the seed fit in pivot_seed.
  * Collective over mpi->comm. Used by the unit tests of the pivot-permutation paths (thc_hf_pivot_permutation_qe,
- * thc_gw_unordered_pair_orbits_qe) on qe_lih222_sym.
+ * thc_gw_pivot_permutation_qe) on qe_lih222_sym.
  */
 template<typename mpi_t>
 inline void write_closed_pivots(mpi_t& mpi, std::shared_ptr<mf::MF> const& mf, int nIpts_seed,

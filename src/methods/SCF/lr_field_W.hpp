@@ -576,9 +576,7 @@ inline void assemble_field_W_from_parent_B3(
   auto const& tile = *field_stars.packed_W;
 
   {
-    solvers::scr_coulomb_t scr(&ft, "rpa", input.div_treatment,
-                               /*pivot_permutation=*/true, /*cache_G_R_reps=*/false,
-                               /*W_ranks_per_matrix=*/0, /*w_irrep_blocks=*/true);
+    solvers::scr_coulomb_t scr(&ft, "rpa", input.div_treatment, /*pivot_permutation=*/true);
     scr.set_w_omega_sink([&](long q_p, long iw, nda::array_const_view<ComplexType, 2> mat) {
       utils::check(q_p >= 0 && q_p < nq_p && iw >= 0 && iw < nh,
                    "field W parent B3: sink index out of bounds ({}, {})", q_p, iw);

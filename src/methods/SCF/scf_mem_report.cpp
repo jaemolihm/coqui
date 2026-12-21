@@ -138,8 +138,8 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
   // of the local (P, Q) block; the count nrep is estimated as the even split of the Np^2/nsym orbits (the real count
   // is logged by those kernels), 1.2 for the imbalance
   const double nrep_est = std::ceil(double(p.NP) * p.NP / (double(std::max(1L, p.nsym)) * np_tpool) * 1.2);
-  // the entries count complex elements (16 B): the real R-space arrays of real_pair_orbits (8 B) count half
-  const double rep_elem = p.real_pair_orbits ? 0.5 : 1.0;
+  // the entries count complex elements (16 B): the real R-space arrays of the representatives (8 B) count half
+  const double rep_elem = 0.5;
 
   const double bytes_per = static_cast<double>(sizeof(ComplexType));
   const double to_GB = 1.0 / (1024.0 * 1024.0 * 1024.0);
@@ -250,7 +250,7 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
         solvers::scr_coulomb_fourier_t::ft_buffer_dist(nproc, t_gshape);
     // Out-of-core Z keeps the W_omega_proc_grid (dyson_W_from_Pi_tau)
     std::tie(wo_pgrid, wo_bsize) = p.eri_incore
-        ? solvers::scr_coulomb_t::W_omega_balanced_proc_grid(nproc, p.nqi, p.nw_b, p.NP, p.w_irrep_blocks ? 1 : p.W_ranks_per_matrix)
+        ? solvers::scr_coulomb_t::W_omega_balanced_proc_grid(nproc, p.nqi, p.nw_b, p.NP, p.pivot_permutation ? 1 : 0)
         : solvers::scr_coulomb_t::W_omega_proc_grid(nproc, p.nqi, p.nw_b, p.NP);
     // When the W(iw) distribution is already the FT buffer distribution, both
     // Fourier calls take their fast branch: tau_to_w transforms straight into
@@ -286,11 +286,14 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
                         double(p.ns) * p.nk * nrep_est * rep_elem, PERRANK, G_PI});
       arrays.push_back({"Gn_rep",  fmt::format("({},{},~{})", p.ns, p.nk, long(nrep_est)),
                         double(p.ns) * p.nk * nrep_est * rep_elem, PERRANK, G_PI});
-      // G_R_reps (MBState): G(tau) and G(beta-tau) of the local taus, alive from Pi until the self-energy has used it
-      if (p.cache_G_R_reps)
+      // G_R_reps (MBState): G(tau) and G(beta-tau) of the local taus, alive from Pi until the self-energy has used it. Pi keeps it only
+      // if it fits in the node memory (scr_coulomb_t::cache_G_R_reps_fits, logged by Pi): listed as an upper bound, together with the node
+      // lift buffers that the self-energy allocates when it is not kept
+      {
         arrays.push_back({"G_R_reps", fmt::format("({},2,{},{},~{})", ceil_div(p.nth, ntpools), p.ns, p.nk, long(nrep_est)),
                           double(ceil_div(p.nth, ntpools)) * 2.0 * p.ns * p.nk * nrep_est * rep_elem, PERRANK,
                           G_PI | G_T2W_IN | G_T2W_FT | G_T2W_OUT | G_W2T_IN | G_W2T_FT | G_W2T_OUT | G_SIGMA});
+      }
       // the lift is staged at the IBZ k only, then permuted
       arrays.push_back({"dbuf_skPQ (IBZ k)", shp4k(p.nki), auxk4(p.nki), TPOOL, G_PI});
     } else {
@@ -331,8 +334,8 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
     arrays.push_back({"W(iω) (dPi_wqPQ)", shp4a(p.nwh), max_local(w_gshape, wo_pgrid), PERRANK, w_iw_mask});
     // Matrices lent to the pools beyond the last q (wq_tail_balance_t): an upper bound of the borrowed Π rows and of
     // the Z blocks, one per lending segment (at most one per q pool that holds an extra q point)
-    if (p.w_irrep_blocks) {
-      // w_irrep_blocks: one rank per matrix. The Z blocks of all IBZ q (node-shared; at most NP^2 per q, less for q with a nontrivial
+    if (p.pivot_permutation) {
+      // pivot_permutation: one rank per matrix. The Z blocks of all IBZ q (node-shared; at most NP^2 per q, less for q with a nontrivial
       // little group: upper bound), the rank-local scratch of one block solve (the blocks of Pi, A and X: at most 3 NP^2 together,
       // the transform scratch NP m: at most NP^2 more; upper bound), and the Pi rows borrowed from other ranks (estimate: the mean
       // number of matrices per rank; the W log prints the actual maximum)
@@ -392,12 +395,12 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
                         double(p.ns) * p.nk * nrep_est * rep_elem, PERRANK, G_SIGMA});
       arrays.push_back({"W_rep", fmt::format("({},~{})", p.nq, long(nrep_est)),
                         double(p.nq) * nrep_est * rep_elem, PERRANK, G_SIGMA});
-      // project_little_group tables (make_little_group_projector) at the IBZ k and q with |H_x| > 1: 25 B per pair of the local
-      // (P, Q) block (upper bound; the points with |H_x| = 1 have none), alive during the projections of Pi and Sigma
-      arrays.push_back({"projection tables", fmt::format("<= {} x ({},{})/{}", p.nki + p.nqi, p.NP, p.NP, np_tpool),
-                        1.6 * double(p.nki + p.nqi) * double(p.NP) * double(p.NP) / double(np_tpool), PERRANK, G_SIGMA});
-      if (p.unordered_pair_orbits) {
-        // eval_Sigma_all_perm with unordered pair orbits: the projection to Sigma_ij is split over the k-points of a P row
+      // project_little_group tables (make_little_group_projector) at the IBZ k with |H_x| > 1: 25 B per pair of the local
+      // (P, Q) block (upper bound; the points with |H_x| = 1 have none), alive during the projections of G in Pi and Sigma
+      arrays.push_back({"projection tables", fmt::format("<= {} x ({},{})/{}", p.nki, p.NP, p.NP, np_tpool),
+                        1.6 * double(p.nki) * double(p.NP) * double(p.NP) / double(np_tpool), PERRANK, G_SIGMA});
+      {
+        // eval_Sigma_all_perm: the projection to Sigma_ij is split over the k-points of a P row
         // (Y_ksPb, then C_skab of the nki/np_Q k-points of the rank), and G is lifted through two node-shared buffers
         // (node_lift_t) unless G_R_reps caches the lift. The node holds the P rows of ceil(rpn/np_Q) grid rows at most.
         const long NP_loc = ceil_div(p.NP, np_P);
@@ -406,13 +409,9 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
                           double(p.nki) * p.ns * NP_loc * p.nb, PERRANK, G_SIGMA});
         arrays.push_back({"C_skab", fmt::format("({},{},{},{})", p.ns, nk_loc, p.nb, p.nb),
                           double(p.ns) * nk_loc * p.nb * p.nb, PERRANK, G_SIGMA});
-        if (!p.cache_G_R_reps) {
-          const long node_rows = std::min(p.NP, std::min(np_P, ceil_div(rpn, np_Q)) * NP_loc);
-          arrays.push_back({"node lift buffers", fmt::format("2 x ({},{},<={},{})", p.ns, p.nki, node_rows, p.nb),
-                            2.0 * p.ns * p.nki * node_rows * p.nb, SHARED, G_SIGMA});
-        }
-      } else {
-        arrays.push_back({"Sigma_skij_partial", shp4b(), band4(), PERRANK, G_SIGMA});
+        const long node_rows = std::min(p.NP, std::min(np_P, ceil_div(rpn, np_Q)) * NP_loc);
+        arrays.push_back({"node lift buffers", fmt::format("2 x ({},{},<={},{})", p.ns, p.nki, node_rows, p.nb),
+                          2.0 * p.ns * p.nki * node_rows * p.nb, SHARED, G_SIGMA});
       }
     } else {
       // Exact: none of the three is reset inside eval_Sigma_all_kspace.

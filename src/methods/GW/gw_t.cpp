@@ -36,20 +36,12 @@
 namespace methods {
   namespace solvers {
 
-    gw_t::gw_t(const imag_axes_ft::IAFT *ft, std::string div, std::string output, bool pivot_permutation,
-                 bool w_irrep_blocks, bool unordered_pair_orbits, bool real_pair_orbits):
+    gw_t::gw_t(const imag_axes_ft::IAFT *ft, std::string div, std::string output, bool pivot_permutation):
        _ft(ft),
        _div_treatment(div),
        _pivot_permutation(pivot_permutation),
-       _w_irrep_blocks(w_irrep_blocks),
-       _unordered_pair_orbits(unordered_pair_orbits),
-       _real_pair_orbits(real_pair_orbits),
        _output(output),
        _Timer() {
-      utils::check(not _unordered_pair_orbits or (_pivot_permutation and _w_irrep_blocks),
-                   "gw_t: unordered_pair_orbits requires pivot_permutation and w_irrep_blocks.");
-      utils::check(not _real_pair_orbits or _unordered_pair_orbits,
-                   "gw_t: real_pair_orbits requires unordered_pair_orbits.");
     }
 
     void gw_t::print_thc_gw_timers() {
@@ -85,23 +77,17 @@ namespace methods {
           app_log(2, "        - stage 1 + sync:    {0:.3f} sec", _Timer.elapsed("SIGMA_LIFT_STAGE1") + _Timer.elapsed("SIGMA_LIFT_SYNC"));
         app_log(2, "      - Projection tables:   {0:.3f} sec", _Timer.elapsed("SIGMA_PROJECT_SETUP"));
         app_log(2, "      - G projection:        {0:.3f} sec", _Timer.elapsed("SIGMA_PROJECT_G"));
-        app_log(2, "      - W projection:        {0:.3f} sec", _Timer.elapsed("SIGMA_PROJECT_W"));
         app_log(2, "      - G permutation:       {0:.3f} sec", _Timer.elapsed("SIGMA_PERM_G"));
         app_log(2, "      - W permutation:       {0:.3f} sec", _Timer.elapsed("SIGMA_PERM_W"));
         app_log(2, "      - FT:                  {0:.3f} sec", _Timer.elapsed("SIGMA_FT_R"));
         app_log(2, "      - Hadamard product:    {0:.3f} sec", _Timer.elapsed("SIGMA_HADPROD_R"));
         app_log(2, "      - Unpack pair orbits:  {0:.3f} sec", _Timer.elapsed("SIGMA_UNPACK_ORBITS"));
-        if (_unordered_pair_orbits) {
-          app_log(2, "      - Sigma_uv -> Sigma_ij {0:.3f} sec", _Timer.elapsed("SIGMA_A2P_STAGEA") + _Timer.elapsed("SIGMA_A2P_STAGEB"));
-          app_log(2, "        - stage A (Sigma X_Q):{0:.3f} sec", _Timer.elapsed("SIGMA_A2P_STAGEA"));
-          app_log(2, "        - stage B (X_P^H Y): {0:.3f} sec", _Timer.elapsed("SIGMA_A2P_STAGEB"));
-          app_log(2, "      - Y reduce (Q row):    {0:.3f} sec", _Timer.elapsed("SIGMA_Y_REDUCE"));
-          app_log(2, "      - C reduce (node, P):  {0:.3f} sec", _Timer.elapsed("SIGMA_C_REDUCE"));
-          app_log(2, "      - Sigma + Sigma^H:     {0:.3f} sec", _Timer.elapsed("SIGMA_SYM_FINAL"));
-        } else {
-          app_log(2, "      - Sigma_uv -> Sigma_ij {0:.3f} sec", _Timer.elapsed("SIGMA_A2P_K"));
-          app_log(2, "      - node reduce (t-pool):{0:.3f} sec", _Timer.elapsed("SIGMA_TREDUCE_K"));
-        }
+        app_log(2, "      - Sigma_uv -> Sigma_ij {0:.3f} sec", _Timer.elapsed("SIGMA_A2P_STAGEA") + _Timer.elapsed("SIGMA_A2P_STAGEB"));
+        app_log(2, "        - stage A (Sigma X_Q):{0:.3f} sec", _Timer.elapsed("SIGMA_A2P_STAGEA"));
+        app_log(2, "        - stage B (X_P^H Y): {0:.3f} sec", _Timer.elapsed("SIGMA_A2P_STAGEB"));
+        app_log(2, "      - Y reduce (Q row):    {0:.3f} sec", _Timer.elapsed("SIGMA_Y_REDUCE"));
+        app_log(2, "      - C reduce (node, P):  {0:.3f} sec", _Timer.elapsed("SIGMA_C_REDUCE"));
+        app_log(2, "      - Sigma + Sigma^H:     {0:.3f} sec", _Timer.elapsed("SIGMA_SYM_FINAL"));
         app_log(2, "      - final all_reduce:    {0:.3f} sec", _Timer.elapsed("SIGMA_FINAL_REDUCE"));
       } else if (_Timer.elapsed("EVALUATE_SIGMA_R") > 0.0) {
         app_log(2, "    Evaluate Sigma (R):      {0:.3f} sec", _Timer.elapsed("EVALUATE_SIGMA_R"));

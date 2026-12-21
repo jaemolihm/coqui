@@ -10,7 +10,7 @@ target_link_libraries(test_${TEST_ID} catch_main utils numerics meanfield eri_li
 add_mpi_unit_test(test_${TEST_ID} "${PROJECT_UNIT_TEST_DIR}/test_${TEST_ID}" ${CTEST_NPROC})
 set_tests_properties(test_${TEST_ID} PROPERTIES WORKING_DIRECTORY ${PROJECT_UNIT_TEST_DIR})
 
-# the unordered-pair-orbit cases need the tau axis of Pi whole on every rank: one rank (skipped in the multi-rank run above)
-add_mpi_unit_test(test_${TEST_ID}_unordered_pair_orbits "${PROJECT_UNIT_TEST_DIR}/test_${TEST_ID}" 1
+# the pivot_permutation cases need the tau axis of Pi whole on every rank: one rank (skipped in the multi-rank run above)
+add_mpi_unit_test(test_${TEST_ID}_pivot_permutation "${PROJECT_UNIT_TEST_DIR}/test_${TEST_ID}" 1
                   "[methods][thc][gw][qe][pivot_permutation]")
-set_tests_properties(test_${TEST_ID}_unordered_pair_orbits PROPERTIES WORKING_DIRECTORY ${PROJECT_UNIT_TEST_DIR})
+set_tests_properties(test_${TEST_ID}_pivot_permutation PROPERTIES WORKING_DIRECTORY ${PROJECT_UNIT_TEST_DIR})

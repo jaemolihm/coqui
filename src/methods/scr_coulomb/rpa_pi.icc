@@ -243,12 +243,14 @@ namespace solvers {
    *   2. G_R = sum_k e^{-ikR} G(k) for tau and beta-tau (FFT), Pi_R = sp/nk^2 sum_s Gp_R conj(Gn_R)
    *   3. Pi(q)_c = sum_R e^{iqR} Pi_R at every q (in-place FFT), Pi(q_ibz)_{PQ} for every pair by unpack_pair_orbits
    * If G_R_reps is not null, the G_R of step 2 of every local tau (before the Hadamard product) is copied into it, for
-   * the self-energy of the same G (gw_t::eval_Sigma_all_perm; MBState::G_R_reps).
-   * With _real_pair_orbits (needs _unordered_pair_orbits) the R-space values of the representatives are real: G(k) is permuted to the rows
+   * the self-energy of the same G (gw_t::eval_Sigma_all_perm; MBState::G_R_reps), when the tau axis is whole and the cache fits in the
+   * memory of every node (cache_G_R_reps_fits).
+   * With the tau axis whole on every rank (t_pgrid[0] == 1) the R-space values of the representatives are real: G(k) is permuted to the rows
    * of the half spectrum (half_spectrum_rows), step 2 is the c2r transform fft_kR_t::half_to_real into real arrays (and a real G_R_reps cache),
    * Pi_R = sp/nk^2 sum_s Gp_R Gn_R is real, and step 3 is the r2c transform fft_kR_t::real_to_half read through real_to_half_read_rows.
-   * With _unordered_pair_orbits only the orbits in the selected block pairs of pair_orbit_selection_t are computed, and Pi is
-   * unpacked in those block pairs only (the unselected block pairs of the tile are not written: their content is undefined and no consumer reads it).
+   * With the tau axis whole on every rank only the orbits in the selected block pairs of pair_orbit_selection_t (unordered pair
+   * orbits) are computed, and Pi is unpacked in those block pairs only (the unselected block pairs of the tile are not written: their
+   * content is undefined and no consumer reads it). A split tau axis has ordered pairs and complex R space (no G_R_reps cache).
    * Called by scr_coulomb_t::eval_Pi_qdep / eval_Pi (screen_type "rpa") instead of eval_Pi_rpa_Rspace when
    * _pivot_permutation. It needs THC pivots closed under the space group, the full Gamma-centered k mesh (FFT) and
    * more than one k-point. P and Q are cut at closed pivot blocks (orbit-aligned layout, Pi_tau_orbit_block), which
@@ -286,6 +288,8 @@ namespace solvers {
     long ntpools = t_pgrid[0];
     long np_P = t_pgrid[2];
     long np_Q = t_pgrid[3];
+    // true if the tau axis is whole on every rank: unordered pair orbits, real R space, tau-side irrep-block W (dyson_W_tau_irreps)
+    const bool unordered_real = ntpools == 1;
     utils::check(ntpools > 0 and ntpools <= nt_half, "scr_coulomb_t::eval_Pi_rpa_perm: ntpools <= 0 or ntpools > nt_half");
     utils::check(mpi->comm.size() % ntpools == 0,
                  "scr_coulomb_t::eval_Pi_rpa_perm: gcomm.size() % ntpools({}) != 0", ntpools);
@@ -343,7 +347,7 @@ namespace solvers {
     nda::array<double, 2> q_ibz_crys = qpts_to_crystal(*MF, MF->Qpts_ibz());
     // Unordered pair orbits: Pi(q, tau) is Hermitian in (P, Q), so only one of the block pairs (o, o') and (o', o) is computed
     std::optional<pair_orbit_selection_t> selection;
-    if (_unordered_pair_orbits) selection = make_pair_orbit_selection(ps, P_cuts, Q_cuts);
+    if (unordered_real) selection = make_pair_orbit_selection(ps, P_cuts, Q_cuts);
     auto const* sel = selection ? std::addressof(*selection) : nullptr;   // null: every block pair (default path)
     auto orbits = make_pair_orbit_maps(ps, symm_list, q_ibz_crys, MF->kp_grid(), P_origin, NP_loc, Q_origin, NQ_loc, sel);
     long nrep = orbits.reps.size();
@@ -364,12 +368,12 @@ namespace solvers {
       perm_rows.push_back({kk, kp_to_ibz(kk), k_row[ik], bool(kp_trev(ik))});
     }
 
-    // Real R space (real_pair_orbits): G(R) of the representatives is real, so G(k) is permuted to the rows of the half spectrum only and
+    // Real R space (tau axis whole): G(R) of the representatives is real, so G(k) is permuted to the rows of the half spectrum only and
     // the transforms are real ones; the R-space arrays are real
     std::vector<pivot_row_t> half_rows;
     std::vector<std::pair<long, bool>> half_read_rows;
     nda::array<ComplexType, 2> G_half;   // (nkpts_half, nrep): G(k) of the half spectrum before the c2r transform, Pi of the half spectrum after the r2c one
-    if (_real_pair_orbits) {
+    if (unordered_real) {
       half_rows = half_spectrum_rows(perm_rows, *_fft_k);
       half_read_rows = _fft_k->real_to_half_read_rows();
       G_half = nda::array<ComplexType, 2>(_fft_k->nkpts_half(), nrep);
@@ -380,24 +384,21 @@ namespace solvers {
     auto dbuf_skPQ = memory::darray_t<local_Array_4D_t, mpi3::communicator>(
         std::addressof(t_intra_comm), {1, 1, np_P, np_Q}, {long(ns), long(nkpts_ibz), long(Np), long(Np)},
         {long(ns), long(nkpts_ibz), NP_loc, NQ_loc}, {0, 0, P_origin, Q_origin}, {1, 1, 1, 1});
-    nda::array<ComplexType, 3> Gp_rep, Gn_rep;   // complex R space (default path)
-    nda::array<double, 3> Gp_real, Gn_real;      // real R space (real_pair_orbits)
-    if (_real_pair_orbits) {
+    nda::array<ComplexType, 3> Gp_rep, Gn_rep;   // complex R space (split tau axis)
+    nda::array<double, 3> Gp_real, Gn_real;      // real R space (tau axis whole)
+    // G(tau), G(beta-tau) of the representatives kept for the self-energy: only when the cache of the local taus fits in the node memory
+    if (G_R_reps and not (unordered_real and
+        scr_coulomb_t::cache_G_R_reps_fits(*mpi, double(nt_loc) * 2.0 * double(ns) * double(nkpts) * double(nrep) * sizeof(double))))
+      G_R_reps = nullptr;
+    if (unordered_real) {
       Gp_real = nda::array<double, 3>(ns, nkpts, nrep);
       if (not G_R_reps) Gn_real = nda::array<double, 3>(ns, nkpts, nrep);   // with the cache, G(beta-tau) is written into it
     } else {
       Gp_rep = nda::array<ComplexType, 3>(ns, nkpts, nrep);
-      if (not G_R_reps) Gn_rep = nda::array<ComplexType, 3>(ns, nkpts, nrep);
+      Gn_rep = nda::array<ComplexType, 3>(ns, nkpts, nrep);
     }
-    if (G_R_reps) {
-      if (_real_pair_orbits) {
-        // Real cache: G is empty
-        G_R_reps->emplace(MBState::G_R_reps_t{nda::array<ComplexType, 5>(), nda::array<double, 5>(nt_loc, 2, ns, nkpts, nrep), orbits.reps});
-      } else {
-        // Complex cache: G_real is empty
-        G_R_reps->emplace(MBState::G_R_reps_t{nda::array<ComplexType, 5>(nt_loc, 2, ns, nkpts, nrep), nda::array<double, 5>(), orbits.reps});
-      }
-    }
+    if (G_R_reps)
+      G_R_reps->emplace(MBState::G_R_reps_t{nda::array<double, 5>(nt_loc, 2, ns, nkpts, nrep), orbits.reps});
     _Timer.stop("PI_ALLOC_R");
 
     auto Pi_tqPQ_loc  = dPi_tqPQ.local();
@@ -453,7 +454,7 @@ namespace solvers {
     // The real and the complex R-space bodies differ in the value type of every array, in the conjugation of the Hadamard product and in the
     // transform pair and read map, and are written side by side; the complex body is the default path.
     for (size_t it=0; it<nt_loc; it++) {
-      if (_real_pair_orbits) {
+      if (unordered_real) {
         // Real R space: G(tau) and G(beta-tau) real; G(beta-tau) goes straight into the cache if there is one
         setup_G_R(G_tskij(it+t_origin,nda::ellipsis{}), Gp_real);
         auto Gn_view = G_R_reps ? G_R_reps->value().G_real(it, 1, nda::ellipsis{}) : nda::array_view<double, 3>(Gn_real);
@@ -493,14 +494,8 @@ namespace solvers {
       // Complex R space
       // setup Gp, Gn
       setup_G_R(G_tskij(it+t_origin,nda::ellipsis{}), Gp_rep);
-      // G(beta-tau) goes straight into the cache if there is one
-      auto Gn_view = G_R_reps ? G_R_reps->value().G(it, 1, nda::ellipsis{}) : nda::array_view<ComplexType, 3>(Gn_rep);
+      auto Gn_view = nda::array_view<ComplexType, 3>(Gn_rep);
       setup_G_R(G_tskij(G_tskij.shape(0)-it-t_origin-1,nda::ellipsis{}), Gn_view);
-      if (G_R_reps) {
-        _Timer.start("PI_CACHE_G_R");
-        G_R_reps->value().G(it, 0, nda::ellipsis{}) = Gp_rep;
-        _Timer.stop("PI_CACHE_G_R");
-      }
 
       // Hadamard product: GG_R(k) = sp_factor/nk^2 * sum_s Gp_R(s,k) conj(Gn_R(s,k)), written over Gp_R(s=0)
       // (the k->R FFTs are left unnormalized: each carries a factor nk)

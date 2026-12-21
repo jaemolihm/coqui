@@ -65,20 +65,17 @@ namespace methods {
 
     public:
       /**
-       * @param pivot_permutation - opt-in: evaluate the IBZ THC-GW self-energy with the pivot permutation kernel
-       *                            (eval_Sigma_all_perm); requires THC pivots closed under the space group
-       * @param w_irrep_blocks    - W comes from scr_coulomb_t(w_irrep_blocks), which is already symmetric under the magnetic little
-       *                            group of its q: eval_Sigma_all_perm does not project W(q_ibz) again (needs pivot_permutation)
-       * @param unordered_pair_orbits - W comes from scr_coulomb_t(unordered_pair_orbits): W(tau) and the pair orbits of
-       *                            eval_Sigma_all_perm hold the selected block pairs of pair_orbit_selection_t only, and the
-       *                            unselected half of Sigma_aux is added as the conjugate transpose of the selected half in the
-       *                            projection onto the primary basis (needs w_irrep_blocks)
-       * @param real_pair_orbits  - eval_Sigma_all_perm works in real R space on the representatives (real half-spectrum transforms,
-       *                            real Hadamard product, real G_R_reps cache; see scr_coulomb_t); needs unordered_pair_orbits
+       * @param pivot_permutation - opt-in: evaluate the IBZ THC-GW self-energy with the fast symmetry kernel (eval_Sigma_all_perm);
+       *                            requires THC pivots closed under the space group and W from scr_coulomb_t(pivot_permutation) with
+       *                            the tau axis whole (scr_coulomb_t::pivot_permutation_ineligibility): W is symmetric under the magnetic
+       *                            little group of its q (eval_Sigma_all_perm does not project W(q_ibz) again), W(tau) and the pair
+       *                            orbits hold the selected block pairs of pair_orbit_selection_t only (the unselected half of
+       *                            Sigma_aux is added as the conjugate transpose of the selected half in the projection onto the
+       *                            primary basis), and the R-space values of the representatives are real (real half-spectrum
+       *                            transforms and Hadamard product, real G_R_reps cache)
        */
       gw_t(const imag_axes_ft::IAFT *ft, std::string div = "gygi",
-           std::string output = "coqui", bool pivot_permutation = false, bool w_irrep_blocks = false,
-           bool unordered_pair_orbits = false, bool real_pair_orbits = false);
+           std::string output = "coqui", bool pivot_permutation = false);
 
       ~gw_t() {}
 
@@ -247,7 +244,7 @@ namespace methods {
        * IBZ G and W by the pivot permutation and phase (pivot_symmetry_t) and Sigma_aux(k_ibz) of every pair unpacked
        * from the representatives (pair_orbit_maps_t), for both tau and beta-tau of every local tau. Replaces the
        * symmetry-group loop and the per-operation rotation of eval_Sigma_all_kspace; requires THC pivots closed
-       * under the space group. With G_R_reps holding a value (Pi of the same G, scr_coulomb_t(cache_G_R_reps=true)),
+       * under the space group. With G_R_reps holding a value (Pi of the same G, scr_coulomb_t when Pi cached it),
        * the G of the representatives in R space is taken from it, overwritten, and G_R_reps is reset.
        */
       template<nda::MemoryArray Array_5D_t, nda::MemoryArray Array_4D_t, typename communicator_t>
@@ -290,15 +287,6 @@ namespace methods {
 
       // evaluate the IBZ self-energy with the pivot permutation kernel (closed THC pivots)
       bool _pivot_permutation = false;
-
-      // W(q_ibz) is symmetric under the magnetic little group of q (irrep-block W Dyson step): not projected in eval_Sigma_all_perm
-      bool _w_irrep_blocks = false;
-
-      // W(tau) holds the selected block pairs of the unordered pair orbits only (scr_coulomb_t(unordered_pair_orbits))
-      bool _unordered_pair_orbits = false;
-
-      // R-space values on the representatives are real: real half-spectrum transforms and Hadamard product (real_pair_orbits)
-      bool _real_pair_orbits = false;
 
       // current iteration in SCF. Modified externally.
       long _iter = 0;

@@ -228,6 +228,16 @@ std::string restart_div_treatment(mpi_context_t& mpi, ptree const& pt, const std
  *             rank-local. The HF exchange of the IBZ k-points is evaluated the same way, with Z in place of W and the
  *             density matrix in place of G (also for solver "hf"). Requires THC pivots closed under the space group
  *             (pivot_file) and listed orbit by orbit (relabel_thc_orbits.py for an existing THC file); aborts otherwise.
+ *             For solver gw (screen_type "rpa") the switch also selects the fast path of Pi, W and Sigma: the W Dyson step of every IBZ q
+ *             is solved in the irrep blocks of the magnetic little group of q (its unitary and antiunitary elements; W is then
+ *             symmetric, it differs from the dense solve by the little-group asymmetry of Pi and Z; HF exchange keeps the unsymmetrized Z),
+ *             Pi, W(tau) and Sigma are Hermitian in the pivot pair so only one of the blocks (o, o') and (o', o) of closed pivot blocks
+ *             is computed (unordered pair orbits), the k <-> R transforms of the representative pairs are real transforms of the half
+ *             spectrum (time reversal), the lift of G is formed once per node, and Pi keeps G in R space for the self-energy when that
+ *             cache takes at most half of the free memory of every node (logged with both numbers). Changes results at round-off and at
+ *             the little-group asymmetry of the THC data. The fast path needs nspin = npol = 1, no dump_w_to_h5, the THC Coulomb kernel in
+ *             core and the tau axis of Pi whole on every rank; when one of these fails the GW step runs the dense path (the reason
+ *             is logged) and only the HF exchange uses the permutation. Aborts with screen_type other than "rpa".
  *             Before the pair orbits, the density matrix and Z of the IBZ points are projected onto the pair law of their
  *             little group (project_little_group), as are G(k_ibz) in Pi and Sigma and W(q_ibz) in Sigma. For npol = 1 (any
  *             nspin: without spin-orbit coupling every spin block is real) the little group is the magnetic one (its
@@ -237,32 +247,6 @@ std::string restart_div_treatment(mpi_context_t& mpi, ptree const& pt, const std
  *             The Hartree term uses Dm and Z unprojected. The flag acts on every THC
  *             the HF step evaluates (the correlation THC, and hf_eri / hartree_eri / exchange_eri when given, which then
  *             must be closed too) and on solvers "rpa" and "gf2".
- *  - W_ranks_per_matrix: "0" Ranks of the SLATE grid of each matrix of the W Dyson step (0: the number the grid rule
- *             picks, printed as the (P, Q) grid in the W log). The (w, q) matrices are balanced over all ranks / W_ranks_per_matrix
- *             pools; another value changes W at round-off.
- *  - w_irrep_blocks: "false" Opt-in (needs pivot_permutation, THC Coulomb kernel in core): the W Dyson step of every IBZ q is
- *             solved in the irrep blocks of the magnetic little group of q: its unitary elements and the antiunitary ones
- *             (g T with R_g^T q = -q mod G; real blocks for the irreps they map to themselves, one block for a conjugate
- *             pair). One rank per matrix, matrices balanced over the ranks by block cost; the symmetry-adapted bases are built
- *             once per run, with the little-group average of Z in the same blocks. W then equals the dense W of the symmetrized
- *             Pi and Z, so it differs from the dense solve by their little-group asymmetry; HF exchange keeps the unsymmetrized
- *             Z. The self-energy then does not project W(q_ibz) onto the little group again (it is symmetric already).
- *             Requires nspin = 1, npol = 1 and W_ranks_per_matrix 0 or 1.
- *  - unordered_pair_orbits: "false" Opt-in (solver gw, needs pivot_permutation, w_irrep_blocks, screen_type "rpa"; aborts with dump_w_to_h5):
- *             Pi(tau), W(tau) and the pivot-basis self-energy are Hermitian in the pivot pair (P, Q), so only one of the blocks (o, o') and
- *             (o', o) of closed pivot blocks is computed. The orientation of every pair of blocks balances the pair-orbit
- *             representatives over the ranks (pair_orbit_selection_t); the diagonal blocks stay whole. The irrep-block entries of the unselected
- *             block pairs are filled from their conjugate transposes before the block solve, the self-energy adds the conjugate
- *             transpose of the selected half, and W(tau) holds the selected block pairs only. Changes results at the anti-Hermitian parts of
- *             Pi, W and Sigma_aux (round-off of the THC fit and of the block solve).
- *  - real_pair_orbits: "false" Opt-in (needs unordered_pair_orbits): the k <-> R transforms of Pi and of the self-energy run on the half
- *             spectrum as real transforms (G(R) and W(R) of the representative pairs are real by time reversal), the Hadamard products are real
- *             and the G_R_reps cache is real (GaP 12^3, 170 bands: Pi 7.8 % and Sigma 3.4 % faster, 51 GB/node less peak memory). Changes results
- *             at the (round-off) imaginary part of the R-space values.
- *  - cache_G_R_reps: "false" Opt-in (needs pivot_permutation): Pi keeps G(tau) and G(beta-tau) in R space on the pair-orbit
- *             representatives (MBState::G_R_reps) and the self-energy of the same G reuses them instead of lifting,
- *             permuting and Fourier transforming G again. Same results, nt_loc*2*ns*nk*nrep complex numbers per rank
- *             (listed in the memory report) are held from Pi to the self-energy.
  *  - t_prescreen_thresh: "0.0" Threshold for prescreening in time (GF2 only for now)
  */
 template<typename eri_t>
@@ -276,11 +260,6 @@ void mbpt(std::string solver_type, eri_t &eri, ptree const& pt)
   // "mu" (fixed chemical potential) is applied by the Dyson solve of these solvers only
   if (solver_type != "hf" and solver_type != "gw" and solver_type != "rpa" and solver_type != "gf2")
     reject_fixed_mu(pt, "solver " + solver_type + " (supported: hf, gw, rpa, gf2)");
-  // the option is read by solver "gw" only; the other solvers would ignore it
-  utils::check(solver_type == "gw" or not io::get_value_with_default<bool>(pt, "unordered_pair_orbits", false),
-               "unordered_pair_orbits has an effect with solver = \"gw\" only (got \"{}\").", solver_type);
-  utils::check(solver_type == "gw" or not io::get_value_with_default<bool>(pt, "real_pair_orbits", false),
-               "real_pair_orbits has an effect with solver = \"gw\" only (got \"{}\").", solver_type);
   std::string err = std::string("mbpt - Incorrect input - ");
   auto div_treatment = io::get_value_with_default<std::string>(pt, "div_treatment", "gygi");
   auto hf_div_treatment = io::get_value_with_default<std::string>(pt, "hf_div_treatment", "gygi");
@@ -381,28 +360,26 @@ void mbpt(std::string solver_type, eri_t &eri, ptree const& pt)
     } else {
       iter_solver = nullptr;
     }
-    auto cache_G_R_reps = io::get_value_with_default<bool>(pt, "cache_G_R_reps", false);
-    auto W_ranks_per_matrix = io::get_value_with_default<long>(pt, "W_ranks_per_matrix", 0);
-    auto w_irrep_blocks = io::get_value_with_default<bool>(pt, "w_irrep_blocks", false);
-    // the antiunitary (time-reversal) elements used by w_irrep_blocks assume a spin-unpolarized scalar mean field
-    utils::check(not w_irrep_blocks or (mf->nspin() == 1 and mf->npol() == 1),
-                 "w_irrep_blocks needs nspin = 1 and npol = 1 (the time-reversal law of Pi and Z is used); got nspin = {}, npol = {}.",
-                 mf->nspin(), mf->npol());
-    auto unordered_pair_orbits = io::get_value_with_default<bool>(pt, "unordered_pair_orbits", false);
-    // the dense W tile (dump_w_to_h5) holds only the selected block pairs of the unordered pair orbits
-    utils::check(not unordered_pair_orbits or (screen_type == "rpa" and not io::get_value_with_default<bool>(pt, "dump_w_to_h5", false)),
-                 "unordered_pair_orbits needs screen_type = \"rpa\" and aborts with dump_w_to_h5.");
-    auto real_pair_orbits = io::get_value_with_default<bool>(pt, "real_pair_orbits", false);
-    solvers::scr_coulomb_t scr_eri(&ft, screen_type, div_treatment, pivot_permutation, cache_G_R_reps,
-                                   W_ranks_per_matrix, w_irrep_blocks, unordered_pair_orbits, real_pair_orbits);
-    solvers::gw_t gw(&ft, div_treatment, output, pivot_permutation, w_irrep_blocks, unordered_pair_orbits, real_pair_orbits);
+    auto dump_w_to_h5 = io::get_value_with_default<bool>(pt, "dump_w_to_h5", false);
+    // pivot_permutation selects the fast path of Pi, W and Sigma where it can run, else the dense path (the HF exchange keeps the permutation)
+    bool gw_pivot_permutation = false;   // true if Pi, W and Sigma use the fast symmetry path
+    if (pivot_permutation) {
+      utils::check(screen_type == "rpa", "pivot_permutation requires screen_type = \"rpa\" (got \"{}\").", screen_type);
+      bool dZ_incore = false;   // true if the THC Coulomb kernel of the correlated THC is in core (a Cholesky ERI has none)
+      if constexpr (requires { eri.corr_eri->get().dZ_incore(); }) dZ_incore = eri.corr_eri->get().dZ_incore();
+      auto why_not = scr_coulomb_t::pivot_permutation_ineligibility(*mf, ft, mpi->comm.size(), dZ_incore, dump_w_to_h5);
+      gw_pivot_permutation = why_not.empty();
+      if (gw_pivot_permutation) app_log(1, "pivot_permutation: Pi, W and Sigma use the fast symmetry path.");
+      else app_log(1, "pivot_permutation: {}; Pi, W and Sigma use the dense path (the HF exchange keeps the permutation).", why_not);
+    }
+    solvers::scr_coulomb_t scr_eri(&ft, screen_type, div_treatment, gw_pivot_permutation);
+    solvers::gw_t gw(&ft, div_treatment, output, gw_pivot_permutation);
     if (screen_type.substr(0,8)=="gw_edmft") {
 
       auto wannier_file = io::get_value<std::string>(pt,"wannier_file",err+"wannier_file");
       auto trans_home_cell = io::get_value_with_default<bool>(pt,"translate_home_cell",false);
 
       MBState mb_state(ft, output, mf, wannier_file, trans_home_cell);
-      auto dump_w_to_h5 = io::get_value_with_default<bool>(pt,"dump_w_to_h5", false);
       scf_loop(mb_state, dyson, eri, ft, mb_solver_t(&hf, &gw, &scr_eri),
                iter_solver.get(), niter, restart, conv_thr, const_mu,
                greens_func_source, greens_func_iteration, 
@@ -415,7 +392,6 @@ void mbpt(std::string solver_type, eri_t &eri, ptree const& pt)
     } else {
 
       MBState mb_state(mpi, ft, output);
-      auto dump_w_to_h5 = io::get_value_with_default<bool>(pt,"dump_w_to_h5", false);
       scf_loop(mb_state, dyson, eri, ft, mb_solver_t(&hf, &gw, &scr_eri),
                iter_solver.get(), niter, restart, conv_thr, const_mu,
                greens_func_source, greens_func_iteration, 

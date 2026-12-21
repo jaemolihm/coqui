@@ -95,46 +95,45 @@ namespace solvers {
 
   public:
     /**
-     * @param pivot_permutation - opt-in (screen_type "rpa" only): the tau-side Pi and W are laid out on (P, Q) blocks
-     *                            cut at closed pivot blocks (Pi_tau_orbit_block), and Pi (eval_Pi_rpa_perm) lifts G at
-     *                            the IBZ k-points only, runs the k<->R FFTs on one pair per orbit of the space group
-     *                            and unpacks the other pairs (pivot_symmetry_t, pair_orbit_maps_t). The layout gw_t's
-     *                            "perm" self-energy needs; requires orbit-contiguous closed THC pivots.
-     * @param W_ranks_per_matrix - opt-in: ranks of the SLATE grid of each W Dyson matrix (W_omega_balanced_proc_grid),
-     *                            0: the number of W_omega_proc_grid. W changes at round-off; the (w, q) matrices are
-     *                            balanced over all nproc / W_ranks_per_matrix pools either way.
-     * @param cache_G_R_reps    - opt-in (needs pivot_permutation): Pi keeps G(tau) and G(beta-tau) in R space on the
-     *                            representatives in MBState::G_R_reps for gw_t's "perm" self-energy of the same G, which
-     *                            then skips its own lift, permutation and k -> R FFT. Costs
-     *                            nt_loc*2*ns*nk*nrep complex numbers per rank until the self-energy is evaluated.
-     * @param w_irrep_blocks    - opt-in (needs pivot_permutation, in-core Z): the W Dyson step of dyson_W_from_Pi_tau is
-     *                            solved in the irrep blocks of the magnetic little group (unitary and antiunitary
-     *                            elements) of each IBZ q (dyson_W_in_place_irreps), one rank per matrix, with Z of the same
-     *                            blocks (its little-group average, so for a THC whose Z is not exactly symmetric W differs
-     *                            from the dense solve by that asymmetry). Matrices
-     *                            are balanced over the ranks by their block cost. W_ranks_per_matrix must be 0 or 1.
-     * @param unordered_pair_orbits - opt-in (needs w_irrep_blocks, the tau-side branch of dyson_W_from_Pi_tau): Pi and W(tau) are
-     *                            Hermitian in the pivot basis, so only one of the blocks (o, o') and (o', o) of closed pivot blocks
-     *                            is computed (pair_orbit_selection_t): Pi on the representatives of the selected block pairs, the
-     *                            irrep-block entries of the selected block pairs are transformed and exchanged, the unselected
-     *                            entries are filled from their conjugate transposes before the block solve, and W(tau) holds the
-     *                            selected block pairs only (the rest of the tile is zero). Aborts where the dense W tile is needed.
-     *                            Changes results at the anti-Hermitian part of Pi and W.
-     * @param real_pair_orbits  - opt-in (needs unordered_pair_orbits): Pi works in real R space on the representatives: G(tau), G(beta-tau)
-     *                            and Pi are real there (time reversal), so the k <-> R transforms are real transforms of the half spectrum
-     *                            (fft_kR_t::half_to_real, real_to_half), the Hadamard product is real and the G_R_reps cache is real.
-     *                            Changes results at the imaginary part of the R-space values (round-off).
+     * @param pivot_permutation - opt-in (screen_type "rpa" only; the driver runs the dense path unless nspin = npol = 1, THC Coulomb kernel in core, closed THC pivots; the
+     *                            driver checks the eligibility with pivot_permutation_ineligibility): the fast symmetry path.
+     *                            The tau-side Pi and W are laid out on (P, Q) blocks cut at closed pivot blocks
+     *                            (Pi_tau_orbit_block) and Pi (eval_Pi_rpa_perm) lifts G at the IBZ k-points only (stage 1 of the
+     *                            lift once per node), runs the k<->R FFTs on one pair per orbit of the space group and unpacks the
+     *                            other pairs (pivot_symmetry_t, pair_orbit_maps_t). With the tau axis whole on every rank
+     *                            (t_pgrid[0] == 1) the pair orbits are unordered (Pi and W(tau) are Hermitian in the pivot basis, so only
+     *                            one of the blocks (o, o') and (o', o) of closed pivot blocks is computed: pair_orbit_selection_t), the
+     *                            R-space arrays are real (time reversal; the k <-> R transforms are real transforms of the half
+     *                            spectrum), and W is solved in the irrep blocks of the magnetic little group of each IBZ q with the tau <->
+     *                            omega transforms on the irrep-block entries (dyson_W_tau_irreps); W(tau) then holds the selected block pairs only.
+     *                            Pi keeps G(tau) and G(beta-tau) in R space for gw_t's self-energy of the same G (MBState::G_R_reps)
+     *                            when that cache fits in the memory of every node (cache_G_R_reps_fits). With the tau axis split
+     *                            (t_pgrid[0] > 1) Pi has ordered pairs and complex R space, and W is solved in the irrep blocks on the
+     *                            omega side (dyson_W_in_place_irreps); the driver does not take that case (it uses the dense path).
      */
     scr_coulomb_t(
         const imag_axes_ft::IAFT *ft,
         std::string screen_type,
-      std::string div = "gygi",
-      bool pivot_permutation = false,
-      bool cache_G_R_reps = false,
-      long W_ranks_per_matrix = 0,
-      bool w_irrep_blocks = false,
-      bool unordered_pair_orbits = false,
-      bool real_pair_orbits = false);
+        std::string div = "gygi",
+        bool pivot_permutation = false);
+
+    /**
+     * Why the fast symmetry path (pivot_permutation) cannot take this run; empty if it can. Called by the driver, which then runs
+     * the dense path (pivot_permutation off for Pi and Sigma) and logs the reason. The conditions are those of the tau-side irrep-block
+     * W Dyson step and of the unordered, real pair orbits: nspin = npol = 1, no dump_w_to_h5, THC Coulomb
+     * kernel in core, tau axis of Pi whole on every rank (Pi_tau_proc_grid).
+     * @param nproc - size of the communicator of the THC
+     */
+    static std::string pivot_permutation_ineligibility(mf::MF const& mf, imag_axes_ft::IAFT const& ft, long nproc, bool dZ_incore,
+                                                       bool dump_w_to_h5);
+
+    /**
+     * Whether the cache of G(tau), G(beta-tau) in R space (MBState::G_R_reps) fits in the memory of every node: its size per node is at
+     * most half of the free memory (MemAvailable) of the node. Collective over mpi.comm; every rank gets the same answer and the log
+     * shows both numbers. Called by eval_Pi_rpa_perm.
+     * @param cache_bytes_per_rank - bytes of the cache on this rank
+     */
+    static bool cache_G_R_reps_fits(utils::mpi_context_t<mpi3::communicator>& mpi, double cache_bytes_per_rank);
 
     scr_coulomb_t(scr_coulomb_t const&) = default;
     scr_coulomb_t(scr_coulomb_t &&) = default;
@@ -213,8 +212,7 @@ namespace solvers {
      * (wq_tail_balance_t) and takes Z(q) from one redistribute (dZ_on_wqPQ_layout), both of which need the undivided ω axis.
      * Out-of-core Z has no such redistribute: dyson_W_from_Pi_tau then keeps W_omega_proc_grid.
      * Every matrix is computed on a grid of np_P np_Q ranks with the same block size, so the result equals that of
-     * W_omega_proc_grid. With ranks_per_matrix > 0 the (P, Q) grid has that many ranks instead (opt-in: a different
-     * grid changes the summation order of each matrix, so W changes at round-off).
+     * W_omega_proc_grid. With ranks_per_matrix > 0 the (P, Q) grid has that many ranks instead (the irrep-block solves use 1).
      * @return {pgrid, bsize} over the (w, q, P, Q) axes.
      */
     static auto W_omega_balanced_proc_grid(long nproc, long nqpts_ibz, long nw_b, long Np, long ranks_per_matrix = 0)
@@ -325,7 +323,7 @@ namespace solvers {
 
     /**
      * Evaluate the screened interaction W in place from a Matsubara polarizability, with every matrix solved in the irrep
-     * blocks of the little group of its IBZ q (w_irrep_blocks): W_c = Z (I - Pi Z)^{-1} - Z per block, one rank per matrix
+     * blocks of the little group of its IBZ q (pivot_permutation, split tau axis): W_c = Z (I - Pi Z)^{-1} - Z per block, one rank per matrix
      * (the (w, q, P, Q) grid of W_omega_balanced_proc_grid with ranks_per_matrix = 1), the matrices balanced over the ranks by
      * their block cost (wq_weighted_balance_t). On the first call it builds the bases of all IBZ q on rank 0 (broadcast) and
      * the Z blocks of all IBZ q in a node-shared store (build_w_irrep_cache); later calls reuse them.
@@ -337,7 +335,7 @@ namespace solvers {
                                  THC_ERI auto &thc);
 
     /**
-     * Evaluate W(tau) from Pi(tau) with the irrep-block Dyson step and the tau <-> omega transforms on the irrep blocks (w_irrep_blocks):
+     * Evaluate W(tau) from Pi(tau) with the irrep-block Dyson step and the tau <-> omega transforms on the irrep blocks (pivot_permutation, tau axis whole):
      * every rank transforms its (P, Q) tile of Pi(t, q) to the entries of the irrep blocks it owns (the tile lies in closed pivot blocks, so
      * the transform is rank-local), Fourier transforms only those entries, sends them to the rank that solves the matrix (w, q)
      * (wq_weighted_balance_t), and gets the blocks of W back to expand its tile of W(t, q). Needs the tau axis whole on every rank
@@ -482,11 +480,6 @@ namespace solvers {
 
     std::string _div_treatment;
     bool _pivot_permutation = false;
-    bool _cache_G_R_reps = false;
-    long _W_ranks_per_matrix = 0;
-    bool _w_irrep_blocks = false;
-    bool _unordered_pair_orbits = false;
-    bool _real_pair_orbits = false;
     utils::TimerManager _Timer;
     double _W_irrep_t_transform = 0.0, _W_irrep_t_solve = 0.0;   // seconds of this rank in the irrep transforms / block solves
 
@@ -536,11 +529,6 @@ namespace solvers {
 
     std::string div_treatment() const { return _div_treatment; }
     bool pivot_permutation() const { return _pivot_permutation; }
-    bool cache_G_R_reps() const { return _cache_G_R_reps; }
-    long W_ranks_per_matrix() const { return _W_ranks_per_matrix; }
-    bool w_irrep_blocks() const { return _w_irrep_blocks; }
-    bool unordered_pair_orbits() const { return _unordered_pair_orbits; }
-    bool real_pair_orbits() const { return _real_pair_orbits; }
     std::string& screen_type() { return _screen_type; };
     std::string screen_type() const { return _screen_type; };
 

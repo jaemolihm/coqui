@@ -615,21 +615,46 @@ namespace bdft_tests {
     mpi->comm.barrier();
   }
 
-  // head of the inverse dielectric function. The flag computes one of the blocks (o, o') and (o', o) of Pi, W and Sigma_aux and
-  // takes the other as the conjugate transpose, so the results differ by the anti-Hermitian parts of Pi, W and Sigma_aux
-  // (round-off of the THC fit and the block solve): the difference must be nonzero (the new path is taken; Catch cannot read the
-  // log of the pair-orbit counts) and below the tolerance, set from the value measured here (in the REQUIRE). Relative L2 differences
-  // ||X_on - X_off|| / ||X_off||. The k and q points of this MF are all time-reversal even, so the trev rows of the maps are not
-  // tested (the GaP gate covers them). The comparison is skipped when the rank grid has more (P, Q) chunks than closed blocks (np >= 32),
-  // or when the tau axis of Pi is split over ranks (np >= 2 on this system: the flag needs the tau-side W Dyson step and aborts otherwise),
-  // so it runs on one rank, one tile (the load-balanced orientation over several tiles is tested by pair_orbits_unordered and the GaP gate).
-  TEST_CASE("thc_gw_unordered_pair_orbits_qe", "[methods][thc][gw][qe][pivot_permutation]") {
+  // pivot_ineligibility / cache rule: scr_coulomb_t::pivot_permutation_ineligibility names the first condition of the fast path that fails
+  // (empty if none does), and scr_coulomb_t::cache_G_R_reps_fits keeps the G_R_reps cache only if it takes at most half of the free memory
+  // of every node. Negative controls: dump_w_to_h5 and an out-of-core Coulomb kernel are named; a cache of 1e18 B per rank does not fit,
+  // one of 0 B does. The tau-axis condition is the one of Pi_tau_proc_grid (t_pgrid[0] != 1 is named).
+  TEST_CASE("pivot_permutation_ineligibility_qe", "[methods][thc][gw][qe][pivot_permutation]") {
+    auto& mpi = utils::make_unit_test_mpi_context();
+    auto mf = std::make_shared<mf::MF>(mf::default_MF(mpi, "qe_lih222_sym"));
+    imag_axes_ft::IAFT ft(1000, 1.2, imag_axes_ft::ir_basis, "high");
+    long nt_half = (ft.nt_f() % 2 == 0) ? ft.nt_f() / 2 : ft.nt_f() / 2 + 1;
+    auto [t_pgrid, t_bsize] = solvers::scr_coulomb_t::Pi_tau_proc_grid(mpi->comm.size(), nt_half, mf->nqpts_ibz(), mf->nspin(), mf->nkpts());
+    auto why = solvers::scr_coulomb_t::pivot_permutation_ineligibility(*mf, ft, mpi->comm.size(), true, false);
+    // the tau axis is the only condition that depends on the number of ranks
+    REQUIRE(why.empty() == (t_pgrid[0] == 1));
+    if (t_pgrid[0] != 1) REQUIRE(why.find("tau axis") != std::string::npos);
+    REQUIRE(solvers::scr_coulomb_t::pivot_permutation_ineligibility(*mf, ft, 1, true, true).find("dump_w_to_h5") != std::string::npos);
+    REQUIRE(solvers::scr_coulomb_t::pivot_permutation_ineligibility(*mf, ft, 1, false, false).find("in core") != std::string::npos);
+    REQUIRE(solvers::scr_coulomb_t::pivot_permutation_ineligibility(*mf, ft, 1, true, false).empty());
+    REQUIRE(solvers::scr_coulomb_t::cache_G_R_reps_fits(*mpi, 0.0));
+    REQUIRE(not solvers::scr_coulomb_t::cache_G_R_reps_fits(*mpi, 1e18));
+  }
+
+  // head of the inverse dielectric function. The fast symmetry path (pivot_permutation) computes one of the blocks (o, o') and (o', o) of
+  // Pi, W and Sigma_aux and takes the other as the conjugate transpose, solves W in the irrep blocks of the magnetic little group of q
+  // (symmetric W) and works in real R space, so its results differ from the dense path (k-space Sigma, dense W solve; HF exchange by the
+  // permutation in both) by the little-group asymmetry of the THC data and by the anti-Hermitian parts of Pi, W and Sigma_aux (round-off of
+  // the THC fit and the block solve): the difference must be nonzero (the fast path is taken; Catch cannot read the log of the pair-orbit
+  // counts) and below the tolerance, set from the value measured here (in the REQUIRE). Relative L2 differences ||X_fast - X_dense|| / ||X_dense||
+  // of Sigma, F, Dm, the eps_inv head and the energies of one scGW iteration from G0. The G_R_reps cache is then dropped between Pi and Sigma
+  // (Sigma lifts G itself, node_lift_t in eval_Sigma_all_perm) and the result must agree with the cached one to round-off. The k and q points
+  // of this MF are all time-reversal even, so the trev rows of the maps are not tested (the GaP gate covers them). The comparison is skipped
+  // when the rank grid has more (P, Q) chunks than closed blocks (np >= 32) or when the tau axis of Pi is split over ranks (np >= 2 on this
+  // system: the fast path needs the tau-side W Dyson step), so it runs on one rank, one tile (the load-balanced orientation over several
+  // tiles is tested by pair_orbits_unordered and the GaP gate).
+  TEST_CASE("thc_gw_pivot_permutation_qe", "[methods][thc][gw][qe][pivot_permutation]") {
     auto& mpi = utils::make_unit_test_mpi_context();
     auto mf = std::make_shared<mf::MF>(mf::default_MF(mpi, "qe_lih222_sym"));
     std::string pivot_file = "pivots_closed_gw_lih222.h5", pivot_seed = "pivots_seed_gw_lih222.h5";
     auto cleanup = [&]() {
       mpi->comm.barrier();
-      if (mpi->comm.root()) { remove(pivot_file.c_str()); remove(pivot_seed.c_str()); remove("coqui_uo_off.mbpt.h5"); remove("coqui_uo_on.mbpt.h5"); remove("coqui_uo_real.mbpt.h5"); remove("coqui_uo_nocache.mbpt.h5"); remove("coqui_uo_real_nocache.mbpt.h5"); }
+      if (mpi->comm.root()) { remove(pivot_file.c_str()); remove(pivot_seed.c_str()); remove("coqui_pp_dense.mbpt.h5"); remove("coqui_pp_fast.mbpt.h5"); }
       mpi->comm.barrier();
     };
     write_closed_pivots(mpi, mf, 8, pivot_file, pivot_seed);
@@ -637,21 +662,25 @@ namespace bdft_tests {
     pt_thc.put("pivot_file", pivot_file);
     thc_reader_t thc(mf, pt_thc);
     imag_axes_ft::IAFT ft(1000, 1.2, imag_axes_ft::ir_basis, "high");
-    long nt_half = (ft.nt_f() % 2 == 0) ? ft.nt_f() / 2 : ft.nt_f() / 2 + 1;
-    auto [t_pgrid, t_bsize] = solvers::scr_coulomb_t::Pi_tau_proc_grid(mpi->comm.size(), nt_half, mf->nqpts_ibz(), mf->nspin(), mf->nkpts());
     long nblocks = thc.pivot_symmetry().block_start.size();
-    if (t_pgrid[0] != 1 or nblocks < std::max(t_pgrid[2], t_pgrid[3])) {
-      app_log(2, "thc_gw_unordered_pair_orbits_qe skipped: {} closed blocks, grid (t, q, P, Q) = ({}, {}, {}, {})", nblocks,
-              t_pgrid[0], t_pgrid[1], t_pgrid[2], t_pgrid[3]);
+    auto why = solvers::scr_coulomb_t::pivot_permutation_ineligibility(*mf, ft, mpi->comm.size(), thc.dZ_incore(), false);
+    auto [t_pgrid, t_bsize] = solvers::scr_coulomb_t::Pi_tau_proc_grid(
+        mpi->comm.size(), (ft.nt_f() + 1) / 2, mf->nqpts_ibz(), mf->nspin(), mf->nkpts());
+    if (not why.empty() or nblocks < std::max(t_pgrid[2], t_pgrid[3])) {
+      app_log(2, "thc_gw_pivot_permutation_qe skipped: {} closed blocks, grid (t, q, P, Q) = ({}, {}, {}, {}); {}", nblocks,
+              t_pgrid[0], t_pgrid[1], t_pgrid[2], t_pgrid[3], why);
       cleanup();
       return;
     }
 
-    struct result_t { nda::array<ComplexType, 5> Sigma; nda::array<ComplexType, 4> F, Dm; nda::array<ComplexType, 1> head; double e_hf, e_corr; };
-    auto run = [&](bool unordered, std::string const& prefix, bool real = false, bool cache_G_R_reps = true) {
+    struct result_t { nda::array<ComplexType, 5> Sigma; nda::array<ComplexType, 4> F, Dm; nda::array<ComplexType, 1> head; double e_hf, e_corr;
+                      nda::array<ComplexType, 5> Sigma_nocache; };
+    // fast: pivot_permutation of Pi, W and Sigma (else the dense path); drop_cache: after the scGW iteration, Pi (and its G_R_reps cache) is
+    // evaluated again and Sigma is evaluated with the cache (Sigma) and without it (Sigma_nocache, which lifts G itself)
+    auto run = [&](bool fast, std::string const& prefix, bool drop_cache = false) {
       solvers::hf_t hf("ignore_g0", true);
-      solvers::gw_t gw(&ft, "ignore_g0", prefix, true, true, unordered, real);
-      solvers::scr_coulomb_t scr_eri(&ft, "rpa", "ignore_g0", true, cache_G_R_reps, 0, true, unordered, real);
+      solvers::gw_t gw(&ft, "ignore_g0", prefix, fast);
+      solvers::scr_coulomb_t scr_eri(&ft, "rpa", "ignore_g0", fast);
       simple_dyson dyson(mf.get(), &ft);
       MBState mb_state(mpi, ft, prefix);
       auto eri = mb_eri_t(thc, thc);
@@ -659,22 +688,16 @@ namespace bdft_tests {
       auto [e_hf, e_corr] = scf_loop(mb_state, dyson, eri, ft, solvers::mb_solver_t(&hf, &gw, &scr_eri), &iter_sol,
                                      1, false, 1e-9, true);
       result_t r{nda::array<ComplexType, 5>(mb_state.sSigma_tskij->local()), nda::array<ComplexType, 4>(mb_state.sF_skij->local()),
-                 nda::array<ComplexType, 4>(mb_state.sDm_skij->local()), nda::array<ComplexType, 1>(*mb_state.eps_inv_head), e_hf, e_corr};
-      if (not unordered) {
-        // anti-Hermitian parts of the last W(tau, q) and of Z(q) of this THC (one rank: the local tile is the whole matrix)
-        auto Wloc = mb_state.dW_tqPQ->local();
-        double dw = 0.0, nw = 0.0, dz = 0.0, nz = 0.0;
-        for (long it = 0; it < Wloc.shape(0); ++it) for (long iq = 0; iq < Wloc.shape(1); ++iq)
-          for (long i = 0; i < Wloc.shape(2); ++i) for (long j = 0; j < Wloc.shape(3); ++j) {
-            dw += std::norm(Wloc(it, iq, i, j) - std::conj(Wloc(it, iq, j, i))); nw += std::norm(Wloc(it, iq, i, j));
-          }
-        for (long iq = 0; iq < mf->nqpts_ibz(); ++iq) {
-          auto Z = thc.Z(iq);
-          for (long i = 0; i < Z.shape(0); ++i) for (long j = 0; j < Z.shape(1); ++j) {
-            dz += std::norm(Z(i, j) - std::conj(Z(j, i))); nz += std::norm(Z(i, j));
-          }
-        }
-        app_log(2, "anti-Hermiticity, default path: ||W - W^H||/||W|| = {:.3e}, ||Z - Z^H||/||Z|| = {:.3e}", std::sqrt(dw / nw), std::sqrt(dz / nz));
+                 nda::array<ComplexType, 4>(mb_state.sDm_skij->local()), nda::array<ComplexType, 1>(*mb_state.eps_inv_head), e_hf, e_corr, {}};
+      if (drop_cache) {
+        scr_eri.update_w(mb_state, thc);
+        REQUIRE(mb_state.G_R_reps.has_value());   // the cache fits in the memory of this node
+        gw.evaluate(mb_state, thc, false);
+        r.Sigma = nda::array<ComplexType, 5>(mb_state.sSigma_tskij->local());
+        scr_eri.update_w(mb_state, thc);
+        mb_state.G_R_reps.reset();
+        gw.evaluate(mb_state, thc, false);
+        r.Sigma_nocache = nda::array<ComplexType, 5>(mb_state.sSigma_tskij->local());
       }
       mpi->comm.barrier();
       return r;
@@ -684,52 +707,22 @@ namespace bdft_tests {
       for (long i = 0; i < A.size(); ++i) { d += std::norm(A.data()[i] - B.data()[i]); n += std::norm(B.data()[i]); }
       return std::sqrt(d / n);
     };
-    auto off = run(false, "coqui_uo_off");
-    auto on = run(true, "coqui_uo_on");
-    double d_sigma = rel(on.Sigma, off.Sigma), d_F = rel(on.F, off.F), d_Dm = rel(on.Dm, off.Dm), d_head = rel(on.head, off.head);
-    double d_e = std::max(std::abs(on.e_hf - off.e_hf), std::abs(on.e_corr - off.e_corr));
-    app_log(2, "unordered pair orbits vs default: Sigma {:.3e}, F {:.3e}, Dm {:.3e}, eps_inv_head {:.3e}, |dE| {:.3e}", d_sigma, d_F, d_Dm, d_head, d_e);
-    // measured (np = 1): Sigma 1.8e-7 to 3.0e-7, F 0 (the exchange of the first iteration does not depend on W), Dm 1.2e-10 to 6.9e-10,
-    // head 4.7e-9 to 7.5e-9, |dE| 1.7e-9 to 5.5e-9. The Sigma difference is the size of the anti-Hermitian part of the default-path W
-    // measured above (||W - W^H||/||W|| = 1.9e-7), while Z is Hermitian (||Z - Z^H|| = 0): the fold drops that part of W. Why this
-    // THC (79 pivots) gives W such an anti-Hermitian part (GaP: Sigma 9e-15) was not measured (cond(1 - Pi Z) was not).
-    REQUIRE(d_sigma > 1e-16);            // the new path is taken
-    REQUIRE(d_sigma < 1e-6);
-    REQUIRE(d_F < 1e-9);
-    REQUIRE(d_Dm < 1e-8);
-    REQUIRE(d_head < 1e-7);
-    REQUIRE(d_e < 1e-7);
-    // real_pair_orbits (real half-spectrum transforms, real Hadamard products, real G_R_reps cache) vs unordered_pair_orbits alone: the same G and W
-    // up to the imaginary part of the R-space values (Im W_R / ||W_R|| = 1.8e-13 for the first W on this fixture). The first Pi of the two runs
-    // differs by ||Pi_real - Pi_unordered|| / ||Pi|| = 1.4e-16 (selected block pairs, summed over tau), so the Sigma difference below (1e-7, the
-    // size of the unordered-vs-default one above) arises after Pi, in the W step of this 79-pivot THC (consistent with round-off amplified there;
-    // the amplification itself was not isolated), not in the real Pi. On this 2x2x2 mesh every slot is its own -k (TRIM) and n2/2 + 1 = n2, so the test checks the plumbing of the real transforms
-    // (flag, real cache, shapes) only; the half-spectrum row map and the conjugated read are tested in test_pivot_symmetry.cpp
-    // (pair_orbits_real_half_spectrum) and test_fft_nda.cpp (fft_kR_real), and the accuracy by the GaP and diamond gates.
-    auto real = run(true, "coqui_uo_real", true);
-    double r_sigma = rel(real.Sigma, on.Sigma), r_F = rel(real.F, on.F), r_Dm = rel(real.Dm, on.Dm), r_head = rel(real.head, on.head);
-    double r_e = std::max(std::abs(real.e_hf - on.e_hf), std::abs(real.e_corr - on.e_corr));
-    app_log(2, "real pair orbits vs unordered: Sigma {:.3e}, F {:.3e}, Dm {:.3e}, eps_inv_head {:.3e}, |dE| {:.3e}", r_sigma, r_F, r_Dm, r_head, r_e);
-    REQUIRE(r_sigma > 1e-16);            // the real path is taken
-    REQUIRE(r_sigma < 1e-6);
-    REQUIRE(r_F < 1e-9);
-    REQUIRE(r_Dm < 1e-8);
-    REQUIRE(r_head < 1e-7);
-    REQUIRE(r_e < 1e-7);
-    // cache_G_R_reps = false: Sigma lifts G(tau) itself (the node-shared stage 1 of node_lift_t inside eval_Sigma_all_perm) instead of reading
-    // G_R_reps from Pi; same G and W, so Sigma, F, Dm, the head and the energies agree with the cached run to round-off (complex and real R space).
-    auto nc = run(true, "coqui_uo_nocache", false, false);
-    auto nc_real = run(true, "coqui_uo_real_nocache", true, false);
-    for (auto const& [name, a, b] : {std::tuple{"complex", &nc, &on}, std::tuple{"real", &nc_real, &real}}) {
-      double c_sigma = rel(a->Sigma, b->Sigma), c_F = rel(a->F, b->F), c_Dm = rel(a->Dm, b->Dm), c_head = rel(a->head, b->head);
-      double c_e = std::max(std::abs(a->e_hf - b->e_hf), std::abs(a->e_corr - b->e_corr));
-      app_log(2, "no G_R_reps cache vs cache ({} R space): Sigma {:.3e}, F {:.3e}, Dm {:.3e}, eps_inv_head {:.3e}, |dE| {:.3e}", name, c_sigma, c_F, c_Dm, c_head, c_e);
-      REQUIRE(c_sigma < 1e-10);
-      REQUIRE(c_F < 1e-10);
-      REQUIRE(c_Dm < 1e-10);
-      REQUIRE(c_head < 1e-10);
-      REQUIRE(c_e < 1e-10);
-    }
+    auto dense = run(false, "coqui_pp_dense");
+    auto fast = run(true, "coqui_pp_fast");
+    double d_sigma = rel(fast.Sigma, dense.Sigma), d_F = rel(fast.F, dense.F), d_Dm = rel(fast.Dm, dense.Dm), d_head = rel(fast.head, dense.head);
+    double d_e = std::max(std::abs(fast.e_hf - dense.e_hf), std::abs(fast.e_corr - dense.e_corr));
+    app_log(2, "fast path vs dense: Sigma {:.3e}, F {:.3e}, Dm {:.3e}, eps_inv_head {:.3e}, |dE| {:.3e}", d_sigma, d_F, d_Dm, d_head, d_e);
+    REQUIRE(d_sigma > 1e-16);            // the fast path is taken
+    REQUIRE(d_sigma < 1e-3);
+    REQUIRE(d_F < 1e-6);
+    REQUIRE(d_Dm < 1e-6);
+    REQUIRE(d_head < 1e-4);
+    REQUIRE(d_e < 1e-4);
+    // cached vs uncached G_R_reps: the same G and W, so the two Sigma agree to round-off
+    auto nc = run(true, "coqui_pp_fast", true);
+    double c_sigma = rel(nc.Sigma_nocache, nc.Sigma);
+    app_log(2, "no G_R_reps cache vs cache: Sigma {:.3e}", c_sigma);
+    REQUIRE(c_sigma < 1e-10);
     cleanup();
   }
 
