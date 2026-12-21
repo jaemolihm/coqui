@@ -17,6 +17,8 @@
 #include "utilities/check.hpp"
 #include "utilities/kpoint_utils.hpp"
 #include "utilities/symmetry.hpp"
+#include <functional>
+#include "numerics/shared_array/nda.hpp"
 #include "mean_field/MF.hpp"
 
 namespace methods {
@@ -51,14 +53,23 @@ namespace methods {
  * (gw_t::eval_Sigma_all_perm, scr_coulomb_t::eval_Pi_rpa_perm with pivot_permutation).
  */
 struct pivot_symmetry_t {
-  nda::array<long, 2>        k_perm;    // (nkpts, Np)
-  nda::array<ComplexType, 2> k_phase;   // (nkpts, Np)
-  nda::array<long, 2>        q_perm;    // (nqpts, Np)
-  nda::array<ComplexType, 2> q_phase;   // (nqpts, Np)
+  nda::array_view<long, 2>        k_perm;    // (nkpts, Np)
+  nda::array_view<ComplexType, 2> k_phase;   // (nkpts, Np)
+  nda::array_view<long, 2>        q_perm;    // (nqpts, Np)
+  nda::array_view<ComplexType, 2> q_phase;   // (nqpts, Np)
+  std::vector<std::shared_ptr<void>> table_owner;   // memory behind the four tables: private arrays (adopt) or node-shared windows
   std::vector<long>          block_start;  // first pivot of each closed block, increasing, block_start[0] = 0
   nda::array<long, 2>        op_perm;   // (nsym, Np)
   nda::array<long, 1>        pivots;    // (Np) linearized FFT-grid index of each pivot
   nda::array<long, 1>        mesh;      // (3) FFT mesh
+
+  /// Makes `view` a table with the contents of `a`, owned by this object (and by its copies).
+  template <typename T>
+  void adopt(nda::array_view<T, 2>& view, nda::array<T, 2> a) {
+    auto p = std::make_shared<nda::array<T, 2>>(std::move(a));
+    view.rebind(nda::array_view<T, 2>(*p));
+    table_owner.push_back(p);
+  }
 };
 
 namespace detail {
@@ -109,7 +120,9 @@ inline nda::array<long, 1> pivot_images_closed(utils::symm_op const& S,
  * coordinate pts(i) shifted by the reciprocal lattice vector G0 = round(y_i - pts(i)) when the stored operation maps
  * x_ibz onto pts(i) only up to an umklapp; G0 = 0 leaves the stored coordinate bit for bit. Aborts (naming `what`,
  * "k" or "q", the index and the operation) if the stored operation maps x_ibz onto pts(i) only up to a non-integer vector.
- * Called by make_pivot_symmetry for the k-points and for the q-points.
+ * Only the rows row_first, row_first + row_step, ... are filled, so that the ranks of a node can fill a node-shared table together.
+ * Called by make_pivot_symmetry for the k-points and for the q-points, and by lr_field_stars for its stars.
+ * @param perm, phase - [OUTPUT] (n, Np) tables, allocated by the caller
  */
 inline void fill_pivot_maps(nda::array<double, 2> const& pts,
                             nda::array<int, 1> const& i_ibz, nda::array<int, 1> const& op,
@@ -117,15 +130,16 @@ inline void fill_pivot_maps(nda::array<double, 2> const& pts,
                             std::vector<utils::symm_op> const& symm_list,
                             nda::array<long, 1> const& pivots, nda::array<long, 1> const& mesh,
                             std::vector<std::pair<long, long>> const& sorted_pivots,
-                            nda::array<long, 2> &perm, nda::array<ComplexType, 2> &phase, std::string const& what) {
+                            nda::MemoryArrayOfRank<2> auto &&perm, nda::MemoryArrayOfRank<2> auto &&phase, std::string const& what,
+                            long row_first = 0, long row_step = 1) {
   long n = pts.extent(0), Np = pivots.size();
-  perm = nda::array<long, 2>(n, Np);
-  phase = nda::array<ComplexType, 2>(n, Np);
+  utils::check(perm.extent(0) == n and perm.extent(1) == Np and phase.extent(0) == n and phase.extent(1) == Np,
+               "fill_pivot_maps: the tables must be ({}, {})", n, Np);
   nda::array<ComplexType, 1> ph(Np), ph_ibz(Np);
   nda::array<double, 1> y_i(3);
   std::vector<nda::array<long, 1>> img_of_op(symm_list.size());
   std::vector<bool> img_built(symm_list.size(), false);
-  for (long i = 0; i < n; ++i) {
+  for (long i = row_first; i < n; i += row_step) {
     if (skip(i)) {
       for (long P = 0; P < Np; ++P) { perm(i, P) = P; phase(i, P) = 1.0; }
       continue;
@@ -261,8 +275,8 @@ struct local_pivot_maps_t {
  * leaves the local block: the (P, Q) layout is not cut at closed blocks (pivot_block_cuts). Called once per call by
  * scr_coulomb_t::eval_Pi_rpa_perm (k maps) gw_t::eval_Sigma_all_perm (k and q maps) and hf_t::thc_hf_Xqindep_perm (k and q maps).
  */
-inline local_pivot_maps_t make_local_pivot_maps(nda::array<long, 2> const& perm,
-                                                nda::array<ComplexType, 2> const& phase,
+inline local_pivot_maps_t make_local_pivot_maps(nda::ArrayOfRank<2> auto const& perm,
+                                                nda::ArrayOfRank<2> auto const& phase,
                                                 nda::ArrayOfRank<1> auto const& skip,
                                                 long P_origin, long NP, long Q_origin, long NQ) {
   long n = perm.extent(0);
@@ -910,9 +924,12 @@ inline void unpack_pair_orbits(nda::ArrayOfRank<2> auto const& rep, nda::ArrayOf
  * Permutation and phase maps of the pivots (see pivot_symmetry_t) of an IBZ MF, from the pivot grid indices and
  * the FFT mesh of the THC. Aborts with the number of pivot images missing from the set if it is not closed under the
  * space group. Called once per THC reader by thc_reader_t::pivot_symmetry() and, for the check of the collocation matrix, by thc_reader_t::build().
+ * With node_comm the four (nk, Np) and (nq, Np) tables (about 120 MB per rank at 1728 k-points and 1479 pivots) are one copy per node,
+ * filled by the ranks of the node by rows (collective over node_comm); without it every caller holds private tables.
  */
 inline pivot_symmetry_t make_pivot_symmetry(mf::MF const& mf, nda::array<long, 1> const& pivots,
-                                            nda::ArrayOfRank<1> auto const& mesh_in) {
+                                            nda::ArrayOfRank<1> auto const& mesh_in,
+                                            mpi3::shared_communicator* node_comm = nullptr) {
   long nkpts = mf.nkpts(), nqpts = mf.nqpts();
   nda::array<long, 1> mesh(mesh_in);
   auto symm_list = mf.symm_list();
@@ -926,8 +943,27 @@ inline pivot_symmetry_t make_pivot_symmetry(mf::MF const& mf, nda::array<long, 1
   nda::array<double, 2> kpts_c(mf.kpts_crystal());
   nda::array<double, 2> Qpts_c = qpts_to_crystal(mf, mf.Qpts());
   nda::array<bool, 1> kskip(mf.kp_trev()), qskip(mf.qp_trev());
-  detail::fill_pivot_maps(kpts_c, kibz, kop, kskip, symm_list, pivots, mesh, sorted_pivots, ps.k_perm, ps.k_phase, "k");
-  detail::fill_pivot_maps(Qpts_c, qibz, qop, qskip, symm_list, pivots, mesh, sorted_pivots, ps.q_perm, ps.q_phase, "q");
+  // 1. tables k_perm, k_phase, q_perm, q_phase: the rows of the node-shared copy are split over the ranks of the node
+  long Np = pivots.size();
+  std::vector<std::function<void()>> publish;   // node_sync of every shared window
+  auto make_table = [&]<typename T>(nda::array_view<T, 2>& view, long n) {
+    if (not node_comm) { ps.adopt(view, nda::array<T, 2>(n, Np)); return; }
+    using sa_t = math::shm::shared_array<nda::array_view<T, 2>>;
+    auto sa = std::make_shared<sa_t>(node_comm, std::array<long, 2>{n, Np}, /*zero_init=*/false);
+    view.rebind(sa->local());
+    ps.table_owner.push_back(sa);
+    publish.push_back([sa] { sa->node_sync(); });
+  };
+  make_table(ps.k_perm, nkpts);
+  make_table(ps.k_phase, nkpts);
+  make_table(ps.q_perm, nqpts);
+  make_table(ps.q_phase, nqpts);
+  long row_first = node_comm ? node_comm->rank() : 0, row_step = node_comm ? node_comm->size() : 1;
+  for (auto& sync : publish) sync();
+  detail::fill_pivot_maps(kpts_c, kibz, kop, kskip, symm_list, pivots, mesh, sorted_pivots, ps.k_perm, ps.k_phase, "k", row_first, row_step);
+  detail::fill_pivot_maps(Qpts_c, qibz, qop, qskip, symm_list, pivots, mesh, sorted_pivots, ps.q_perm, ps.q_phase, "q", row_first, row_step);
+  // 2. every row is written before any rank reads the tables
+  for (auto& sync : publish) sync();
   // permutation of every operation (the pair orbits use all of them, not only the stored ones)
   ps.op_perm = nda::array<long, 2>(symm_list.size(), pivots.size());
   for (long g = 0; g < long(symm_list.size()); ++g)

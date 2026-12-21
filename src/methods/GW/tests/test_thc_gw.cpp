@@ -634,6 +634,40 @@ namespace bdft_tests {
     REQUIRE(n_trev_mf > 0);   // the time-reversal branch is exercised
   }
 
+  // pivot_symmetry tables held once per node: the k and q permutation and phase tables of thc.pivot_symmetry() (node-shared, rows filled
+  // by the ranks of the node) equal those of a private build (make_pivot_symmetry without node_comm) entry by entry; a row that no rank
+  // fills stays unwritten and would differ. Runs on every rank count.
+  TEST_CASE("pivot_symmetry_node_shared_qe", "[methods][thc][gw][qe][pivot_permutation]") {
+    auto& mpi = utils::make_unit_test_mpi_context();
+    auto mf = std::make_shared<mf::MF>(mf::default_MF(mpi, "qe_lih223_sym"));
+    std::string pivot_file = "pivots_closed_shared_lih223.h5", pivot_seed = "pivots_seed_shared_lih223.h5";
+    write_closed_pivots(mpi, mf, 8, pivot_file, pivot_seed);
+    auto pt_thc = methods::make_thc_reader_ptree(0, "", "incore", "", "bdft", 1e-3, 0.4*mf->ecutrho());
+    pt_thc.put("pivot_file", pivot_file);
+    thc_reader_t thc(mf, pt_thc);
+    auto const& shared = thc.pivot_symmetry();
+    nda::array<long, 1> pivots(thc.ri().size());
+    pivots = thc.ri();
+    auto priv = make_pivot_symmetry(*mf, pivots, thc.rho_g().mesh());
+    app_log(2, "pivot_symmetry_node_shared_qe: {} k-points, {} q-points, {} pivots, {} ranks per node", mf->nkpts(), mf->nqpts(), thc.Np(),
+            mpi->node_comm.size());
+    REQUIRE(shared.k_perm.shape() == priv.k_perm.shape());
+    REQUIRE(shared.q_perm.shape() == priv.q_perm.shape());
+    for (long i = 0; i < priv.k_perm.extent(0); ++i)
+      for (long P = 0; P < priv.k_perm.extent(1); ++P) {
+        REQUIRE(shared.k_perm(i, P) == priv.k_perm(i, P));
+        REQUIRE(shared.k_phase(i, P) == priv.k_phase(i, P));
+      }
+    for (long i = 0; i < priv.q_perm.extent(0); ++i)
+      for (long P = 0; P < priv.q_perm.extent(1); ++P) {
+        REQUIRE(shared.q_perm(i, P) == priv.q_perm(i, P));
+        REQUIRE(shared.q_phase(i, P) == priv.q_phase(i, P));
+      }
+    mpi->comm.barrier();
+    if (mpi->comm.root()) { remove(pivot_file.c_str()); remove(pivot_seed.c_str()); }
+    mpi->comm.barrier();
+  }
+
   // pivot_ineligibility / cache rule: scr_coulomb_t::pivot_permutation_ineligibility names the first condition of the fast path that fails
   // (empty if none does), and scr_coulomb_t::cache_G_R_reps_fits keeps the G_R_reps cache only if it takes at most half of the free memory
   // of every node. Negative controls: dump_w_to_h5 and an out-of-core Coulomb kernel are named; a cache of 1e18 B per rank does not fit,

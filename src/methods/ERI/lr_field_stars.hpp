@@ -151,9 +151,13 @@ struct lr_field_stars {
         rep(a) = star.rep(i);
         op(a) = star.operation[a];
       }
-      detail::fill_pivot_maps(points, rep, op, skip, ops, piv.pivots, piv.mesh, sorted, perm, phase, label);
+      nda::array<long,2> perm_a(n, np);
+      nda::array<ComplexType,2> phase_a(n, np);
+      detail::fill_pivot_maps(points, rep, op, skip, ops, piv.pivots, piv.mesh, sorted, perm_a, phase_a, label);
       for (long a = 0; a < n; ++a)
-        if (star.anti[a]) for (long p = 0; p < np; ++p) phase(a,p) = std::conj(phase(a,p));
+        if (star.anti[a]) for (long p = 0; p < np; ++p) phase_a(a,p) = std::conj(phase_a(a,p));
+      piv.adopt(perm, std::move(perm_a));
+      piv.adopt(phase, std::move(phase_a));
     };
     maps(nda::array<double, 2>(thc.MF()->kpts_crystal()), k, piv.k_perm, piv.k_phase, "k");
     maps(qpts_to_crystal(*thc.MF(), thc.MF()->Qpts()), q, piv.q_perm, piv.q_phase, "q");

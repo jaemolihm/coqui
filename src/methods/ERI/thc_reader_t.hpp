@@ -1254,7 +1254,7 @@ namespace methods {
       auto mesh = _thc_builder_opt.value().get_rho_g().mesh();
       if (_nkpts_ibz >= _nkpts or not pivots_are_closed(*_MF, rp_h, mesh)) return;
       double t0 = MPI_Wtime();
-      double defect = pivot_collocation_defect(*_MF, make_pivot_symmetry(*_MF, rp_h, mesh), _X_shm.local(), _mpi->comm);
+      double defect = pivot_collocation_defect(*_MF, make_pivot_symmetry(*_MF, rp_h, mesh, &_mpi->node_comm), _X_shm.local(), _mpi->comm);
       app_log(2, "  Pivot symmetry: max |X(k) - phase * X(k_ibz)[perm]| / max |X| = {:.2e}, {:.3f} s", defect, MPI_Wtime() - t0);
       utils::check(defect <= pivot_collocation_tol,
                    "thc_reader_t: X(k) is not the permuted X(k_ibz) (relative defect {:.3e}). "
@@ -1263,13 +1263,14 @@ namespace methods {
 
     /**
      * Permutation and phase maps of the pivots under the space group, built on first use (aborts if the pivots
-     * are not closed under the group). Called by the permutation kernels once per run.
+     * are not closed under the group). The tables are one copy per node (collective over all ranks of the reader, as the kernels that
+     * call it are). Called by the permutation kernels once per run.
      */
     pivot_symmetry_t const& pivot_symmetry() const {
       if (not _pivot_symmetry.has_value()) {
         nda::array<long,1> rp(_rp.size());
         rp = _rp;
-        _pivot_symmetry = make_pivot_symmetry(*_MF, rp, _rho_g.mesh());
+        _pivot_symmetry = make_pivot_symmetry(*_MF, rp, _rho_g.mesh(), &_mpi->node_comm);
       }
       return _pivot_symmetry.value();
     }
