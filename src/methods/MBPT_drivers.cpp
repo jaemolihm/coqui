@@ -1969,7 +1969,8 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
     lr_init_timer.stop("LR_DUMP");
 
     // Local responses: δG^loc of the returned ΔG(τ) and δW^loc of the last kernel evaluation. With the embedding the
-    // stationary hessian makes a final kernel evaluation at the returned iterate (lr_driver), so both are at the returned ΔG.
+    // stationary hessian (lr_hessian="symmetric") makes a final kernel evaluation at the returned iterate (lr_driver), so both are at the
+    // returned ΔG. With the default lr_hessian, δW^loc is that of the last kernel evaluation of the solve, off the returned ΔG by about the GCR residual.
     // The projection is collective; only the root writes.
     if (opt_embedding) {
       auto const& emb = *opt_embedding;
