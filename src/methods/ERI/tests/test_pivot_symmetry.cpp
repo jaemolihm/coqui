@@ -418,6 +418,19 @@ TEST_CASE("fill_pivot_maps_umklapp_c4", "[pivot_symmetry]") {
   }
 }
 
+// detail::closed_block_starts joins the pivots over EVERY operation of op_perm, not only over the operations that a stored k or q point
+// uses (the pair orbits and the irrep tiles use all of them). Two operations on 6 pivots: g0 = (0 1)(2)(3)(4 5), g1 = (1 2)(0)(3)(4)(5)
+// (a stored k or q may use only g0): with g0 alone the blocks start at 0, 2, 3, 4; with both the pivots 0, 1, 2 form one block, so the
+// blocks start at 0, 3, 4. The test fails if block_start is built from a subset of the operations.
+TEST_CASE("closed_block_starts_all_operations", "[pivot_symmetry]") {
+  nda::array<long, 2> op_perm = {{1, 0, 2, 3, 5, 4}, {0, 2, 1, 3, 4, 5}};
+  using V = std::vector<long>;
+  REQUIRE(detail::closed_block_starts(op_perm) == V{0, 3, 4});
+  // negative control: the first operation alone gives the finer blocks
+  nda::array<long, 2> g0_only = {{1, 0, 2, 3, 5, 4}};
+  REQUIRE(detail::closed_block_starts(g0_only) == V{0, 2, 3, 4});
+}
+
 // pivot_symmetry_t of the 16 pivots of a 4x4x1 mesh (every mesh point) under the C4 group: pivot P = (a, b, 0) goes to Rinv (a, b)
 // (op_perm(g, P) = index of Rinv_g r_P, as make_pivot_symmetry).
 static pivot_symmetry_t c4_pivot_symmetry(std::vector<utils::symm_op> const& symm_list) {

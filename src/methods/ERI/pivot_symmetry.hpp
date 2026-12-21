@@ -41,7 +41,7 @@ namespace methods {
  * and likewise W(q) with q_perm, q_phase built from qp_symm, Qpts and qp_to_ibz. Rows of time-reversal images
  * (kp_trev, qp_trev) are not filled: they are the complex conjugate of their partners.
  * Closed blocks: block_start lists the first pivot of each smallest index range [block_start[b], block_start[b+1])
- * (last one ending at Np) that k_perm and q_perm map onto itself. With pivots listed orbit by orbit the blocks are
+ * (last one ending at Np) that op_perm (every operation of the space group, hence k_perm and q_perm) maps onto itself. With pivots listed orbit by orbit the blocks are
  * the orbits; with orbits interleaved they merge, down to a single block [0, Np). A (P, Q) layout cut at block starts
  * makes every permutation rank-local (pivot_block_cuts).
  * op_perm(g, P) = index of Rinv_g r_P for every operation g of the space group (the k_perm of the point mapped by
@@ -156,30 +156,24 @@ inline void fill_pivot_maps(nda::array<double, 2> const& pts,
 }
 
 /**
- * First pivot of each closed block (pivot_symmetry_t::block_start) from the permutations of the non-trev k and q.
+ * First pivot of each closed block (pivot_symmetry_t::block_start) from the permutations of every operation of the space group
+ * (op_perm), which contain those of the stored k and q operations and those of the pair orbits (make_pair_orbit_maps).
  * Called by make_pivot_symmetry.
  */
-inline std::vector<long> closed_block_starts(nda::array<long, 2> const& k_perm, nda::array<bool, 1> const& kskip,
-                                             nda::array<long, 2> const& q_perm, nda::array<bool, 1> const& qskip) {
-  long Np = k_perm.extent(1);
-  // 1. union-find over the edges P - perm(i,P)
+inline std::vector<long> closed_block_starts(nda::array<long, 2> const& op_perm) {
+  long Np = op_perm.extent(1);
+  // 1. union-find over the edges P - op_perm(g,P)
   std::vector<long> parent(Np);
   for (long P = 0; P < Np; ++P) parent[P] = P;
   auto find = [&](long P) {
     while (parent[P] != P) { parent[P] = parent[parent[P]]; P = parent[P]; }
     return P;
   };
-  auto join = [&](nda::array<long, 2> const& perm, nda::array<bool, 1> const& skip) {
-    for (long i = 0; i < perm.extent(0); ++i) {
-      if (skip(i)) continue;
-      for (long P = 0; P < Np; ++P) {
-        long a = find(P), b = find(perm(i, P));
-        if (a != b) parent[std::max(a, b)] = std::min(a, b);
-      }
+  for (long g = 0; g < op_perm.extent(0); ++g)
+    for (long P = 0; P < Np; ++P) {
+      long a = find(P), b = find(op_perm(g, P));
+      if (a != b) parent[std::max(a, b)] = std::min(a, b);
     }
-  };
-  join(k_perm, kskip);
-  join(q_perm, qskip);
   // 2. index range [min P, max P] of each component
   std::vector<long> cmax(Np, -1);
   for (long P = 0; P < Np; ++P) { long r = find(P); cmax[r] = std::max(cmax[r], P); }
@@ -934,11 +928,11 @@ inline pivot_symmetry_t make_pivot_symmetry(mf::MF const& mf, nda::array<long, 1
   nda::array<bool, 1> kskip(mf.kp_trev()), qskip(mf.qp_trev());
   detail::fill_pivot_maps(kpts_c, kibz, kop, kskip, symm_list, pivots, mesh, sorted_pivots, ps.k_perm, ps.k_phase, "k");
   detail::fill_pivot_maps(Qpts_c, qibz, qop, qskip, symm_list, pivots, mesh, sorted_pivots, ps.q_perm, ps.q_phase, "q");
-  ps.block_start = detail::closed_block_starts(ps.k_perm, kskip, ps.q_perm, qskip);
   // permutation of every operation (the pair orbits use all of them, not only the stored ones)
   ps.op_perm = nda::array<long, 2>(symm_list.size(), pivots.size());
   for (long g = 0; g < long(symm_list.size()); ++g)
     ps.op_perm(g, nda::range::all) = detail::pivot_images_closed(symm_list[g], pivots, mesh, sorted_pivots);
+  ps.block_start = detail::closed_block_starts(ps.op_perm);
   ps.pivots = pivots;
   ps.mesh = mesh;
   app_log(2, "  Pivot symmetry: {} pivots closed under {} operations ({} k-points, {} q-points), {} closed blocks",
