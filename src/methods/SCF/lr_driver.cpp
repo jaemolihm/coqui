@@ -132,7 +132,7 @@ lr_driver::lr_driver(simple_dyson& dyson, nda::array<double, 1> const& q_vec)
   for (auto& v : {"LR_SCF", "LR_DRIVER_SETUP",
                   "LR_DRIVER_PRESETUP", "LR_DRIVER_SETUP_G_TAU", "LR_DRIVER_SETUP_W", "LR_DRIVER_SETUP_G_R",
                   "LR_DRIVER_SETUP_DELTAMU", "LR_DRIVER_SETUP_ALLOC", "LR_DRIVER_SETUP_IBC", "LR_RESET",
-                  "LR_DYSON", "LR_HF", "LR_HF_EXPAND", "LR_EXPAND_PC_RHS", "LR_EXPAND_PC_SWEEP", "LR_EXPAND_ITER", "LR_EXPAND_IMAGE", "LR_GW_SIGMA",
+                  "LR_DYSON", "LR_HF", "LR_HF_EXPAND", "LR_EXPAND", "LR_GW_SIGMA",
                    "LR_GW_PI", "LR_GW_W", "LR_QPGW_STATIC",
                    "LR_ITER_ALG", "LR_PRECOND", "LR_PRECOND_START", "LR_SAVE", "LR_CONVERGENCE",
                    "LR_FINAL_KERNEL"}) {
@@ -836,7 +836,9 @@ void lr_driver::precond_apply(nda::array<ComplexType, 1> const& r,
   _hist_layout.S_view_slice(r_S.local()) = r(S_range);
   utils::complete_shared_slices(*_mpi, _hist_layout.pmap(), r_F, r_S);
   if (p.field_stars) {
-    { _Timer.start("LR_EXPAND_PC_RHS"); p.field_stars->expand(*_mpi, r_F, p.vector_source, p.tr_odd); _Timer.stop("LR_EXPAND_PC_RHS"); }
+    _Timer.start("LR_EXPAND");
+    p.field_stars->expand(*_mpi, r_F, p.vector_source, p.tr_odd);
+    _Timer.stop("LR_EXPAND");
   }
 
   // M⁻¹ r is linear in r, so the source ΔH(iω) of the right-hand side is not passed: it enters only the
@@ -897,7 +899,11 @@ void lr_driver::precond_solve(opt_const_view_4D_t r_F,
     bool conv = false;
     rn = _pc_gcr->step(_mpi->comm, _hist_layout_pc, y_F.local(), empty_sigma, y_prev_vec, tol_s, conv);
     utils::complete_shared_slices(*_mpi, _hist_layout_pc.pmap(), y_F);
-    if (p.field_stars) { _Timer.start("LR_EXPAND_PC_SWEEP"); p.field_stars->expand(*_mpi, y_F, p.vector_source, p.tr_odd); _Timer.stop("LR_EXPAND_PC_SWEEP"); }
+    if (p.field_stars) {
+      _Timer.start("LR_EXPAND");
+      p.field_stars->expand(*_mpi, y_F, p.vector_source, p.tr_odd);
+      _Timer.stop("LR_EXPAND");
+    }
     _pc_sweeps = sweep;
     if (conv) break;
   }
@@ -1164,7 +1170,9 @@ std::tuple<int, ComplexType> lr_driver::lr_solve_one(
       utils::complete_shared_slices(*_mpi, _hist_layout.pmap(), sDeltaF_skij);
     }
     if (p.field_stars) {
-      { _Timer.start("LR_EXPAND_ITER"); p.field_stars->expand(*_mpi, sDeltaF_skij, p.vector_source, p.tr_odd); _Timer.stop("LR_EXPAND_ITER"); }
+      _Timer.start("LR_EXPAND");
+      p.field_stars->expand(*_mpi, sDeltaF_skij, p.vector_source, p.tr_odd);
+      _Timer.stop("LR_EXPAND");
     }
     // The mixing above writes each rank's slice of the shared ΔF/ΔΣ buffer in
     // place with no trailing collective, so each node holds valid data only for its own
@@ -1305,7 +1313,11 @@ std::tuple<int, ComplexType> lr_driver::lr_solve_one(
         _gcr->image_of_iterate(_hist_layout, sDeltaF_skij.local(), empty_sigma);
         utils::complete_shared_slices(*_mpi, _hist_layout.pmap(), sDeltaF_skij);
       }
-      if (p.field_stars) { _Timer.start("LR_EXPAND_IMAGE"); p.field_stars->expand(*_mpi, sDeltaF_skij, p.vector_source, p.tr_odd); _Timer.stop("LR_EXPAND_IMAGE"); }
+      if (p.field_stars) {
+        _Timer.start("LR_EXPAND");
+        p.field_stars->expand(*_mpi, sDeltaF_skij, p.vector_source, p.tr_odd);
+        _Timer.stop("LR_EXPAND");
+      }
     } else {
       apply_kernel(/*precond=*/false, sDeltaF_skij, pDeltaSigma,
                    sDeltaDm_skij, &sDeltaG_tskij, thc, p,
@@ -1494,6 +1506,9 @@ void lr_driver::print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
   // Pack and unpack buffers of the ΔG(iω)/ΔΣ(iω) redistributes, each at most the local block of ΔG(iω) (redistribute_staging_t),
   // kept for the life of lr_dyson
   arrays.push_back({"redistribute staging (lr_dyson)", shp5r(nw), 2 * resp5(nw), true, PERSIST});
+  // Partial ΔDm blocks of the dm_only pass (_dm_only_parts): 2 per node rank, one copy per node
+  arrays.push_back({"dm_only partial blocks (lr_dyson)", fmt::format("({},{},{})", 2 * _mpi->node_comm.size(), nb, nb),
+                    2.0 * _mpi->node_comm.size() * nb * nb, false, PERSIST});
 
   // dG/dμ(τ) = ∂ΔG(τ)/∂Δμ and the matching ΔDm response. ΔG is affine in Δμ, so
   // fix_density at q=Γ adds Δμ·dG/dμ instead of a second Dyson pass; both are
@@ -1731,10 +1746,9 @@ void lr_driver::print_timers(solvers::lr_rpa_pi* pi_solver,
     solvers::lr_hf::print_subclocks_all(2, sub_indent, {_lr_hf.get(), _lr_hf_pc.get()});
   if (_Timer.number_of_calls("LR_HF_EXPAND") > 0)
     app_log(2, "{0}  - Field star expansion of ΔF:  {1:8.3f} sec  {2:4d} calls", sub_indent, _Timer.elapsed("LR_HF_EXPAND"), _Timer.number_of_calls("LR_HF_EXPAND"));
-  // The other expansions of ΔF (not inside LR HF), by call site
-  for (auto name : {"LR_EXPAND_PC_RHS", "LR_EXPAND_PC_SWEEP", "LR_EXPAND_ITER", "LR_EXPAND_IMAGE"})
-    if (_Timer.number_of_calls(name) > 0)
-      app_log(2, "{0}  - Field star expansion of ΔF, {1}: {2:8.3f} sec  {3:4d} calls", sub_indent, name, _Timer.elapsed(name), _Timer.number_of_calls(name));
+  // The expansions of ΔF outside LR HF (preconditioner, iteration, image)
+  if (_Timer.number_of_calls("LR_EXPAND") > 0)
+    app_log(2, "      - Star expansion of ΔF (outside LR HF): {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_EXPAND"), _Timer.number_of_calls("LR_EXPAND"));
   app_log(2, "      - LR GW Pi (total):       {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_GW_PI"), _Timer.number_of_calls("LR_GW_PI"));
   if (pi_solver) pi_solver->print_subclocks(2, sub_indent);
   app_log(2, "      - LR GW W (total):        {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_GW_W"), _Timer.number_of_calls("LR_GW_W"));

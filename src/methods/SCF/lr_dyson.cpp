@@ -364,9 +364,11 @@ void lr_dyson::solve_lr_dyson_impl(
         _Timer.stop("LR_DYSON_EXPAND");
       } else {
         math::nda::gather_to_shm(dDeltaDm_skij, sDeltaDm_skij);
-        _Timer.start("LR_DYSON_EXPAND");
-        if (_stars) _stars->expand(*_context, sDeltaDm_skij, _vector, _tr_odd);
-        _Timer.stop("LR_DYSON_EXPAND");
+        if (_stars) {
+          _Timer.start("LR_DYSON_EXPAND");
+          _stars->expand(*_context, sDeltaDm_skij, _vector, _tr_odd);
+          _Timer.stop("LR_DYSON_EXPAND");
+        }
       }
     }
     _Timer.stop("LR_DYSON_DM");
@@ -459,8 +461,9 @@ ComplexType lr_dyson::solve_lr_dyson_dm_only(sArray_t<Array_view_4D_t>& sDeltaDm
   _dDeltaG_tau_buffer.reset();
 
   // The (block, ω) pairs are dealt out to the ranks in contiguous runs, so every rank has work when there are fewer
-  // blocks than ranks. A block whose ω sum lies in one rank is accumulated straight into this node's copy of ΔDm;
-  // the (at most two) blocks cut by the run boundaries are accumulated privately and combined by the node below.
+  // blocks than ranks. Every block of the run is accumulated in the private matrix `part`; a block whose ω sum lies in
+  // one rank is then copied to this node's copy of ΔDm, and the (at most two) blocks cut by the run boundaries are
+  // handed to the node and combined below.
   // The blocks computed on other nodes stay zero until the sum over the nodes.
   sDeltaDm_skij.set_zero();
   auto G_w = _cached_G_wskij->local();
@@ -471,7 +474,7 @@ ComplexType lr_dyson::solve_lr_dyson_dm_only(sArray_t<Array_view_4D_t>& sDeltaDm
   nda::matrix<ComplexType> part(_nbnd, _nbnd);
   const long blocks = _stars ? long(_stars->k.representatives.size()) : _ns * _nkpts_ibz;
   const long node_size = _context->node_comm.size();
-  if (!_dm_only_parts or _dm_only_parts->shape()[0] != 2 * node_size)
+  if (!_dm_only_parts)
     _dm_only_parts.emplace(*_context, std::array<long, 3>{2 * node_size, _nbnd, _nbnd}, /*zero_init=*/false);
   auto parts = _dm_only_parts->local();
   // Block of each private partial of this rank (-1: none); gathered over the node afterwards

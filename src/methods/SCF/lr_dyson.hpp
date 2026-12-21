@@ -292,8 +292,9 @@ public:
    * q=Γ the Δμ closed form of solve_lr_dyson follows, shifting ΔDm alone.
    *
    * Leaves no ΔG(τ) behind: materialize_DeltaG_tau() after this throws.
-   * Each rank computes whole (s, k) blocks over all ω from the node-replicated
-   * G(iω); the nodes' blocks are combined by one internode sum. Collective on comm.
+   * The (block, ω) pairs of the (s, k) blocks are dealt out to the ranks in contiguous runs, computed from the
+   * node-replicated G(iω); the partial sums of a block cut between ranks are added in rank order, and the nodes'
+   * blocks are combined by one internode sum. Collective on comm.
    *
    * `DeltaH0_skij` (std::nullopt: ΔH0 = 0) and `DeltaH_wskij` are views of node-replicated data.
    * `DeltaH_wskij`, when given, is a dynamic source ΔH(iω): X(iω) = X + ΔH(iω) inside the ω loop
