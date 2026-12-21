@@ -865,14 +865,14 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     parent_group = parent_unfold ? mf::parent_symmetry_from_mf(*orig_mf)
                                  : mf::broadcast_parent_symmetry(mpi->comm, *mf);
     field_sym = make_field_symmetry(parent_group, *mf, born_charges);
-    // The Born-charge star sum (sum_vertex_trace_over_stars) is used when the vertex is computed here at the star representatives
-    if (field_ibz && born_charges && !bare_vertex_mkij.has_value()) {  // true when add_born_charge_direction sums over stars
-      auto moved = first_atom_moved_by_axis_ops(*field_sym, 2);
+    // Born charges use the atom map of every operation (born_charges_from_z, and the star sum when field_ibz)
+    if (born_charges) {
+      auto moved = first_atom_moved_by_op(*field_sym);
       if (moved.has_value())
         utils::check(false,
-                     "run_lr_efield_calc: the Born charges from the star representatives (field_ibz) are untested for operations "
-                     "that map an atom to a different atom, but operation {} of the parent group maps atom {} to atom {}. Run "
-                     "without born_charges (ε∞ only), or without field_ibz.", (*moved)[0], (*moved)[1], (*moved)[2]);
+                     "run_lr_efield_calc: the Born charges with field_from_z are untested for operations that map an atom to a "
+                     "different atom, but operation {} of the parent group maps atom {} to atom {}. Run with born_charges = "
+                     "false (ε∞ only), or with field_from_z = false (and field_ibz = false), which does not use the atom map.", (*moved)[0], (*moved)[1], (*moved)[2]);
     }
   }
   const lr_kernel_spec kernel_a = kernel_spec_from_method(method);

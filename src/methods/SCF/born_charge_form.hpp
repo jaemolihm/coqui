@@ -116,19 +116,17 @@ struct field_symmetry_t {
 };
 
 /**
- * The first atom that an operation of `sym` with R ẑ = ±e_axis moves to a different atom, as (index of the operation in
- * the parent group, atom κ, the atom it is mapped to), or nullopt if each of these operations maps every atom to itself.
+ * The first atom that an operation of `sym` moves to a different atom, as (index of the operation in the parent group,
+ * atom κ, the atom it is mapped to), or nullopt if every operation maps every atom to itself.
  *
- * Called by run_lr_efield_calc (axis = 2, the operations of the k stars) before any solve when the Born charges are
- * computed from the star representatives, because sum_vertex_trace_over_stars has not been tested for operations that
- * exchange atoms.
+ * Called by run_lr_efield_calc before any solve when it computes Born charges with field_from_z: both
+ * born_charges_from_z (all operations of `sym`) and sum_vertex_trace_over_stars (those with R ẑ = ±ẑ) use the atom
+ * map, and neither has been tested for operations that exchange atoms.
  */
-inline std::optional<std::array<long, 3>> first_atom_moved_by_axis_ops(field_symmetry_t const& sym, long axis) {
-  for (size_t i = 0; i < sym.R.size(); ++i) {
-    if (sym.axis[i] != axis) continue;
+inline std::optional<std::array<long, 3>> first_atom_moved_by_op(field_symmetry_t const& sym) {
+  for (size_t i = 0; i < sym.R.size(); ++i)
     for (size_t kappa = 0; kappa < sym.atom_map[i].size(); ++kappa)
       if (sym.atom_map[i][kappa] != long(kappa)) return std::array<long, 3>{sym.op[i], long(kappa), sym.atom_map[i][kappa]};
-  }
   return std::nullopt;
 }
 
