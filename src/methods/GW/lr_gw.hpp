@@ -277,6 +277,7 @@ namespace methods {
       app_log(level, "{0}    - GEMM (contract P):        {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_A2P_GEMM_P"), cnt("SIGMA_A2P_GEMM_P"));
       app_log(level, "{0}    - node reduce-scatter+add:  {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_A2P_REDUCE"), cnt("SIGMA_A2P_REDUCE"));
       app_log(level, "{0}  - Final reduce (ΔΣ):          {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_FINAL_REDUCE"), cnt("SIGMA_FINAL_REDUCE"));
+      app_log(level, "{0}    - of which wait for the slowest pool: {1:8.3f} sec", indent, sec("SIGMA_FINAL_WAIT"));
       app_log(level, "{0}  - Pair recovery (ΔΣ):        {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_PAIR_RECOVER"), cnt("SIGMA_PAIR_RECOVER"));
       app_log(level, "{0}  - Div correction:             {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_DIV_CORR"), cnt("SIGMA_DIV_CORR"));
     }

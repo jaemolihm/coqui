@@ -63,7 +63,7 @@ namespace methods {
                       "SIGMA_PRIM_TO_AUX", "SIGMA_FT_R",
                       "SIGMA_HADPROD_R", "SIGMA_AUX_TO_PRIM",
                       "SIGMA_FT_COEFF", "SIGMA_W_COPY",
-                      "SIGMA_FINAL_REDUCE", "SIGMA_PAIR_RECOVER",
+                      "SIGMA_FINAL_REDUCE", "SIGMA_FINAL_WAIT", "SIGMA_PAIR_RECOVER",
                       "SIGMA_DIV_CORR",
                       "SIGMA_A2P_GEMM", "SIGMA_A2P_YREDUCE", "SIGMA_A2P_GEMM_P",
                       "SIGMA_A2P_REDUCE"}) {
@@ -803,6 +803,9 @@ namespace methods {
 
       // Synchronize and distribute across all nodes
       _Timer.start("SIGMA_FINAL_REDUCE");
+      _Timer.start("SIGMA_FINAL_WAIT");   // the wait for the slowest tau pool, separated from the transfer
+      sDeltaSigma_tskij.communicator()->barrier();
+      _Timer.stop("SIGMA_FINAL_WAIT");
       sDeltaSigma_tskij.all_reduce_parallel();
       _Timer.stop("SIGMA_FINAL_REDUCE");
 

@@ -104,7 +104,7 @@ lr_hf::lr_hf(std::shared_ptr<mpi_context_t> mpi,
   // Every clock print_subclocks_all reads, including the Aux->Primary sub-clocks
   // that only the dense path starts: elapsed() aborts on an unregistered name.
   for (auto& v : {"LR_HF", "ALLOC", "PRIM_TO_AUX", "COULOMB", "EXCHANGE", "AUX_TO_PRIM",
-                  "FINAL_REDUCE", "Z_FETCH", "UQ_TO_UR", "MADELUNG", "MISC", "FT_R",
+                  "FINAL_REDUCE", "Z_FETCH", "UQ_TO_UR", "PAIR_ORBITS", "MADELUNG", "MISC", "FT_R",
                   "SIGMA_A2P_ALLOC", "SIGMA_A2P_GEMM", "SIGMA_A2P_REDUCE"}) {
     _Timer.add(v);
   }
@@ -570,8 +570,11 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
       U_ready = true;
     }
     auto U_RPQ_loc = U_buf();
-    if (_stars && _fft_k && !_spatial)
+    if (_stars && _fft_k && !_spatial) {
+      _Timer.start("PAIR_ORBITS");
       _spatial.emplace(*_stars, *_MF, false, *_fft_k, P_origin, NP_loc, Q_origin, NQ_loc);
+      _Timer.stop("PAIR_ORBITS");
+    }
 
     const bool use_field_lift = (_spatial && _is_q_gamma && !ibc && ns == 1 && npol == 1 &&
                                  _stars->k.representatives.size() < size_t(nkpts));

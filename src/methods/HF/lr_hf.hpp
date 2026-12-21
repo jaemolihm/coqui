@@ -218,6 +218,7 @@ public:
     app_log(level, "{0}  - Z fetch (U(q)):             {1:8.3f} sec  {2:4d} calls", indent, sec("Z_FETCH"), cnt("Z_FETCH"));
     app_log(level, "{0}  - Primary->Aux:               {1:8.3f} sec  {2:4d} calls", indent, sec("PRIM_TO_AUX"), cnt("PRIM_TO_AUX"));
     app_log(level, "{0}  - U(q)->U(R) FT:              {1:8.3f} sec  {2:4d} calls", indent, sec("UQ_TO_UR"), cnt("UQ_TO_UR"));
+    app_log(level, "{0}  - Pair orbit maps:            {1:8.3f} sec  {2:4d} calls", indent, sec("PAIR_ORBITS"), cnt("PAIR_ORBITS"));
     app_log(level, "{0}  - Coulomb (J):                {1:8.3f} sec  {2:4d} calls", indent, sec("COULOMB"), cnt("COULOMB"));
     app_log(level, "{0}  - Exchange (K):               {1:8.3f} sec  {2:4d} calls", indent, sec("EXCHANGE"), cnt("EXCHANGE"));
     app_log(level, "{0}  - k<->R FT (within the above):{1:8.3f} sec  {2:4d} calls", indent, sec("FT_R"), cnt("FT_R"));
