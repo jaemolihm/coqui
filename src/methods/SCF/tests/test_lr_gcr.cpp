@@ -337,8 +337,8 @@ TEST_CASE("lr_gcr_kick_skew", "[methods_scf]") {
 }
 
 // GCR with slot weights sqrt(m_j) on 3 slots (nb2 = 1, ΔF 3 entries, ΔΣ 2 tau x 3 slots) against GCR without weights on the
-// expanded problem where slot j is repeated m_j = {2, 1, 3} times, for the same diagonal affine map and a diagonal
-// preconditioner: the residual norm and the iterate agree at every step (the weight is the star size, the sqrt of which
+// expanded problem where slot j is repeated m_j = {2, 1, 3} times, for the same diagonal affine map and a preconditioner
+// that couples the slots (so scaling the vectors without unscaling them before the preconditioner is detected): the residual norm and the iterate agree at every step (the weight is the star size, the sqrt of which
 // scales the entries).
 TEST_CASE("lr_gcr_slot_weights", "[methods_scf]") {
   auto world = mpi3::environment::get_world_instance();
@@ -351,14 +351,32 @@ TEST_CASE("lr_gcr_slot_weights", "[methods_scf]") {
   const iter_scf::hist_vec_layout layout_c(pmap, nc, nt * nc), layout_e(pmap, ne, nt * ne);
   methods::lr_gcr weighted(8), expanded(8);
   weighted.set_star_weights(layout_c, {std::sqrt(2.), 1., std::sqrt(3.)}, 1);
-  precond_t pc_c = [&](auto const& r, auto& z) {
-    z(layout_c.F_range()) = 0.75 * r(layout_c.F_range());
-    z(layout_c.S_range()) = 1.25 * r(layout_c.S_range());
+  // The preconditioner couples the slots, so it is not invariant under the weights: z = diag r + 0.1 (sum of r over the slots, each
+  // slot once), separately for ΔF and for each tau row of ΔΣ, on the unweighted values. In the expanded problem the slot sum is
+  // sum_e r_e / m(slot of e).
+  auto make_pc = [&](iter_scf::hist_vec_layout const& layout, long n_ent, std::vector<double> const& inv_mult) {
+    return precond_t([&, n_ent](auto const& r, auto& z) {
+      auto [f0, f1] = layout.F_startend();
+      auto [s0, s1] = layout.S_startend();
+      nda::array<ComplexType, 1> rg(n_ent + nt * n_ent);
+      rg = 0.0;
+      rg(nda::range(f0, f1)) = r(layout.F_range());
+      rg(nda::range(n_ent + s0, n_ent + s1)) = r(layout.S_range());
+      world.all_reduce_in_place_n(rg.data(), rg.size(), std::plus<>{});
+      ComplexType sF = 0.0;
+      std::vector<ComplexType> sS(nt, 0.0);
+      for (long e = 0; e < n_ent; ++e) {
+        sF += inv_mult[e] * rg(e);
+        for (long t = 0; t < nt; ++t) sS[t] += inv_mult[e] * rg(n_ent + t * n_ent + e);
+      }
+      for (long i = 0; i < f1 - f0; ++i) z(layout.F_range())(i) = 0.75 * r(layout.F_range())(i) + 0.1 * sF;
+      for (long i = 0; i < s1 - s0; ++i) z(layout.S_range())(i) = 1.25 * r(layout.S_range())(i) + 0.1 * sS[(s0 + i) / n_ent];
+    });
   };
-  precond_t pc_e = [&](auto const& r, auto& z) {
-    z(layout_e.F_range()) = 0.75 * r(layout_e.F_range());
-    z(layout_e.S_range()) = 1.25 * r(layout_e.S_range());
-  };
+  std::vector<double> inv_c = {1., 1., 1.}, inv_e(ne);
+  for (long e = 0; e < ne; ++e) inv_e[e] = 1.0 / mult[slot_of[e]];
+  precond_t pc_c = make_pc(layout_c, nc, inv_c);
+  precond_t pc_e = make_pc(layout_e, ne, inv_e);
   // g_j(x) = b_j + 0.04 (j + 1) x_j on the entry (kind, tau, slot j)
   auto rhs = [](long kind, long t, long j) { return ComplexType(std::cos(1.3 * (j + 1) + t + 2 * kind), 0.2 * (j + 1) - 0.1 * t); };
   nda::array<ComplexType, 1> xc(nc + nt * nc), xe(ne + nt * ne);

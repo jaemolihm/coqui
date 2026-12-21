@@ -338,8 +338,11 @@ double striped_norm2(utils::mpi_context_t<mpi3::communicator>& mpi, sArray_type 
   auto [i0, i1] = itertools::chunk_range(0, long(sA.local().size()), long(mpi.comm.size()), long(mpi.comm.rank()));
   nda::array_const_view<ComplexType, 1> chunk(std::array<long, 1>{i1 - i0}, sA.local().data() + i0);
   const long nb2 = sA.local().extent(sA.local().rank - 2) * sA.local().extent(sA.local().rank - 1);
-  const double norm = utils::striped_norm_slots(mpi.comm, chunk, chunk, false, i0, nb2,
-                                                stars ? stars->k.slot_weight() : std::vector<double>{}).first;
+  const std::vector<double> weight = stars ? stars->k.slot_weight() : std::vector<double>{};
+  utils::check(!stars or sA.local().extent(sA.local().rank - 3) == long(weight.size()),
+               "striped_norm2: the slot axis ({}) is not the representatives of the stars ({}).",
+               sA.local().extent(sA.local().rank - 3), weight.size());
+  const double norm = utils::striped_norm_slots(mpi.comm, chunk, chunk, false, i0, nb2, weight).first;
   return norm * norm;
 }
 
@@ -864,8 +867,8 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
                                                            read_lr_iter_params(pt, /*qp_static_sigma=*/false).alg);
     utils::check(reason.empty(), "run_lr_efield_calc: field_ibz is not available for this input: {}.", reason);
     solvers::scr_coulomb_t::check_closed_blocks_fit_grid(mpi->comm.size(), orig_thc.pivot_symmetry().block_start.size());   // before any work: the parent W tiles are cut at closed blocks
-    if (born_charges && !bare_vertex_mkij.has_value())
-      mf::check_full_bz_projectors(*orig_mf);
+    utils::check(!bare_vertex_mkij.has_value(), "run_lr_efield_calc: bare_vertex_mkij (every k) is not available with field_ibz.");
+    if (born_charges) mf::check_full_bz_projectors(*orig_mf);
     full_mf_owner = std::make_shared<mf::MF>(mf::bdft::bdft_readonly(orig_mf));
     full_thc_owner.emplace(thc_reader_t::make_parent_unfold_view(full_mf_owner, orig_thc));
     app_log(2, "field_ibz: unfold-free Γ parent view active ({} IBZ -> {} full k/q, zero unfolded HDF5 files)",
@@ -1387,8 +1390,6 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   lr_efield_output out;
   out.niter_extra = nda::zeros<long>(n_extra);
   {
-    // With field_ibz the vertex covers the star representatives only (the slots of ΔDm); a caller's vertex covers every k
-    utils::check(!(stars && bare_vertex_mkij), "run_lr_efield_calc: bare_vertex_mkij (every k) cannot be combined with field_ibz.");
     field_stars const* vertex_stars = stars ? &stars->k : nullptr;
     std::optional<nda::array_const_view<ComplexType, 4>> opt_g_mkij;  // root only, (3 n_atom, k of the vertex, nb, nb)
     nda::array<ComplexType, 5> g_root_skij;                            // root only, (ns, 3 n_atom, k of the vertex, nb, nb)

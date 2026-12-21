@@ -409,8 +409,9 @@ public:
    * a Σ materializes it in every Dyson pass anyway.
    *
    * `p.DeltaH_wskij`, when set, is a dynamic one-body source ΔH(iω); it is a constant of the affine map
-   * ΔF, ΔΣ -> ΔDm, ΔG (see lr_params). `DeltaH0_skij` is a view of node-replicated ΔH0 (ns, nk, nb, nb) on every k, also with field stars;
-   * std::nullopt: ΔH0 = 0. With field stars sDeltaDm_skij and sDeltaF_skij are (ns, nr, nb, nb) on the representatives (slots of p.field_stars->k.representatives).
+   * ΔF, ΔΣ -> ΔDm, ΔG (see lr_params). ΔH0 (`DeltaH0_skij`, a view of node-replicated data;
+   * std::nullopt: ΔH0 = 0), ΔDm and ΔF are (ns, n_resp, nb, nb) on the slots of the solve: the IBZ, or with field stars the
+   * representatives p.field_stars->k.representatives (a ΔH0 computed on every k is sliced with slice_at_representatives).
    *
    * @return Tuple of (number of iterations, final Δμ)
    */

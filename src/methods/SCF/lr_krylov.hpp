@@ -104,6 +104,7 @@ public:
   /// k of its star in the full BZ (weights[j] = sqrt of the star size). Every vector of the basis holds the entries of
   /// this rank's slices scaled by weights[j], so the plain real inner product is the full-BZ one.
   void set_star_weights(iter_scf::hist_vec_layout const& layout, std::vector<double> const& weights, long nb2) {
+    for (double w : weights) utils::check(w > 0, "lr_gcr::set_star_weights: the weight {} of a slot must be positive.", w);
     _w = nda::array<double, 1>(layout.F_len() + layout.S_len());
     auto fill = [&](auto slice, long offset) {
       auto [first, end] = slice;
@@ -175,15 +176,14 @@ public:
     utils::check(probe_vec.F.size() == layout.F_len() and probe_vec.S.size() == layout.S_len(),
                  "lr_gcr: probe slices ({}, {}) != partition slices ({}, {})",
                  probe_vec.F.size(), probe_vec.S.size(), layout.F_len(), layout.S_len());
-    const long full = layout.F_len() + layout.S_len();
-    const long n = full;
+    const long n = layout.F_len() + layout.S_len();
+    utils::check(_w.size() == 0 or _w.size() == n, "lr_gcr: the star weights ({}) do not match the partition slices ({}).", _w.size(), n);
     auto F_range = layout.F_range();
     auto S_range = layout.S_range();
     auto F_slice = layout.F_view_slice(F_inout);
 
     // _g <- g(y), _y <- y, both as [F; S]. Sized once per (layout of) solve.
     if (_g.size() != n) { _g = Vec1D(n); _y = Vec1D(n); }
-    const long f_len = layout.F_len();
     const bool has_S = layout.S_size_total() > 0;
     _g(F_range) = F_slice;
     _y(F_range) = probe_vec.F;
@@ -301,10 +301,9 @@ public:
       // Next probe x + M⁻¹ r
       if (_z.size() != n) _z = Vec1D(n);
       if (_w.size() > 0) {
-        Vec1D fg = _r, fy(full);
-        unscale(fg);
-        (*precond)(fg, fy);
-        _z = fy;
+        Vec1D r_plain = _r;
+        unscale(r_plain);
+        (*precond)(r_plain, _z);
         scale(_z);
       } else (*precond)(_r, _z);
       _y() = _x + _z;

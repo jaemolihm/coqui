@@ -47,7 +47,7 @@ namespace methods {
  * be the same on every rank: evaluate gates collective traces (trace_matsubara) on it.
  */
 struct lr_mode_source {
-  opt_const_view_4D_t DeltaH0;  ///< static source (ns, nk, nb, nb)
+  opt_const_view_4D_t DeltaH0;  ///< static source (ns, n_resp, nb, nb) on the slots of the solve: the IBZ, or with field stars the representatives
   opt_const_view_5D_t DeltaH;   ///< dynamic source ΔH(iω) (nw, ns, nk, nb, nb)
 };
 
