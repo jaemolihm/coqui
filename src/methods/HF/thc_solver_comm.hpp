@@ -535,11 +535,12 @@ namespace methods {
          * @param Sigma_aux_skPQ - [INPUT] (ns, nk_aux, NP_loc, NQ_loc) tile, valid on the selected block pairs
          * @param row_groups     - [INPUT] row groups of the tile: row0, nrow and the runs [r0, r1) of local columns of each
          *                         (pair_orbit_selection_t::row_groups, or pivot_pair_mask_t::a2p_groups)
-         * @param sSigma_tskij   - [INPUT/OUTPUT] node-shared (nt, ns, nk_out, nbnd, nbnd), the slab it_global gets C added
+         * @param sSigma_tskij   - [INPUT/OUTPUT] node-shared (nt, ns, nk_out, nbnd, nbnd), the slab it_global gets C added; or (ns, nk_out, nbnd, nbnd)
+         *                         without the tau axis (the linear-response Fock matrix; it_global = 0)
          */
-        template<nda::MemoryArray Array_4D_t, THC_ERI thc_t, typename row_groups_t, nda::MemoryArray Array_5D_t, typename timer_t>
+        template<nda::MemoryArray Array_4D_t, THC_ERI thc_t, typename row_groups_t, nda::MemoryArray Array_window_t, typename timer_t>
         void project(const Array_4D_t& Sigma_aux_skPQ, thc_t& thc, row_groups_t const& row_groups,
-                     math::shm::shared_array<Array_5D_t>& sSigma_tskij, long it_global, timer_t& timer,
+                     math::shm::shared_array<Array_window_t>& sSigma_tskij, long it_global, timer_t& timer,
                      char const* name_stageA, char const* name_Yreduce, char const* name_stageB, char const* name_Creduce) {
           decltype(nda::range::all) all;
           nda::range P_rng(_P_origin, _P_origin + _NP_loc);
@@ -549,11 +550,14 @@ namespace methods {
                        (_k.k_aux.empty() or Sigma_aux_skPQ.shape(1) > *std::max_element(_k.k_aux.begin(), _k.k_aux.end())),
                        "thc_solver_comm::two_stage_a2p_t::project: the tile ({}, {}, {}, {}) does not hold ns = {}, NP_loc = {} and its k-points",
                        Sigma_aux_skPQ.shape(0), Sigma_aux_skPQ.shape(1), Sigma_aux_skPQ.shape(2), Sigma_aux_skPQ.shape(3), _ns, _NP_loc);
-          utils::check(sSigma_tskij.shape()[1] == _ns and sSigma_tskij.shape()[2] == _k.nk_out and sSigma_tskij.shape()[3] == _nbnd and
-                       sSigma_tskij.shape()[4] == _nbnd and it_global >= 0 and it_global < sSigma_tskij.shape()[0],
-                       "thc_solver_comm::two_stage_a2p_t::project: the window ({}, {}, {}, {}, {}) is not (>{}, {}, {}, {}, {})",
-                       sSigma_tskij.shape()[0], sSigma_tskij.shape()[1], sSigma_tskij.shape()[2], sSigma_tskij.shape()[3], sSigma_tskij.shape()[4],
-                       it_global, _ns, _k.nk_out, _nbnd, _nbnd);
+          constexpr int R = nda::get_rank<Array_window_t>;
+          static_assert(R == 4 or R == 5, "thc_solver_comm::two_stage_a2p_t::project: the window is (ns, nk, nb, nb) or (nt, ns, nk, nb, nb)");
+          auto const& wshape = sSigma_tskij.shape();
+          const long nt_window = (R == 5) ? wshape[0] : 1;
+          utils::check(wshape[R - 4] == _ns and wshape[R - 3] == _k.nk_out and wshape[R - 2] == _nbnd and
+                       wshape[R - 1] == _nbnd and it_global >= 0 and it_global < nt_window,
+                       "thc_solver_comm::two_stage_a2p_t::project: the window ({}, {}, {}, {}) is not (>{}, {}, {}, {}) in its last four axes",
+                       wshape[R - 4], wshape[R - 3], wshape[R - 2], wshape[R - 1], it_global, _ns, _k.nk_out, _nbnd);
           for (auto const& batch : _batches) {
             long len = batch.b1 - batch.b0;
             timer.start(name_stageA);

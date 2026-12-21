@@ -105,7 +105,8 @@ lr_hf::lr_hf(std::shared_ptr<mpi_context_t> mpi,
   // that only the dense path starts: elapsed() aborts on an unregistered name.
   for (auto& v : {"LR_HF", "ALLOC", "PRIM_TO_AUX", "COULOMB", "EXCHANGE", "AUX_TO_PRIM",
                   "FINAL_REDUCE", "Z_FETCH", "UQ_TO_UR", "PAIR_ORBITS", "MADELUNG", "MISC", "FT_R",
-                  "SIGMA_A2P_ALLOC", "SIGMA_A2P_GEMM", "SIGMA_A2P_REDUCE"}) {
+                  "SIGMA_A2P_ALLOC", "SIGMA_A2P_GEMM", "SIGMA_A2P_REDUCE",
+                  "A2P_Y_GEMM", "A2P_Y_REDUCE", "A2P_C_GEMM", "A2P_C_REDUCE"}) {
     _Timer.add(v);
   }
   _mpi->comm.barrier();
@@ -642,10 +643,33 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
             _Timer.stop("COULOMB");
           }
           _Timer.start("AUX_TO_PRIM");
-          lr_thc_comm::aux_to_primary<AF_t>(ip, iq, ComplexType(1), dDeltaF_skPQ, sDeltaF_skij,
-              *sDeltaF_skij.node_comm(), thc, _MF->ks_to_k(0), _kpq_map, &_Timer,
-              &_stars->k.representatives, !_a2p_comm_verified);
-          _a2p_comm_verified = true;
+          if (dDeltaF_compact) {
+            // Two-stage projection (as the LR Σ): Y(P,b;k) = Σ_Q ΔF_PQ(k) X(Q,b;k) summed over the Q blocks of the P row, then
+            // ΔF_ab(k+q,k) = X(P,a;k+q)^† Y(P,b;k) summed over the P blocks of the node, at the representatives only
+            auto& a2p = field.a2p;
+            if (!a2p) {
+              thc_solver_comm::a2p_k_list_t k_list;
+              for (long j = 0; j < long(_stars->k.representatives.size()); ++j) {
+                const long k = _stars->k.representatives[j];
+                k_list.k_aux.push_back(j);   // slot j of the compact tile
+                k_list.k_right.push_back(_MF->ks_to_k(0)(k));
+                k_list.k_left.push_back(_kpq_map(_MF->ks_to_k(0)(k)));
+                k_list.k_out.push_back(k);
+              }
+              k_list.nk_out = nkpts_ibz;
+              a2p.emplace(_mpi->comm, np_Q, P_origin, Q_origin, NP_loc, ns, sDeltaF_skij.shape()[2], std::move(k_list));
+            }
+            // the whole local tile is filled by lr_field_pairs::inverse: one row group with one run
+            std::vector<pivot_pair_mask_t::a2p_group_t> tile_group{{0, NP_loc, {{0, NQ_loc}}}};
+            a2p->project(dDeltaF_skPQ.local(), thc, tile_group, sDeltaF_skij, 0, _Timer,
+                         "A2P_Y_GEMM", "A2P_Y_REDUCE", "A2P_C_GEMM", "A2P_C_REDUCE");
+          } else {
+            // The caller asked for the full ΔF_PQ (DeltaF_PQ_out): the tile holds every k-point
+            lr_thc_comm::aux_to_primary<AF_t>(ip, iq, ComplexType(1), dDeltaF_skPQ, sDeltaF_skij,
+                *sDeltaF_skij.node_comm(), thc, _MF->ks_to_k(0), _kpq_map, &_Timer,
+                &_stars->k.representatives, !_a2p_comm_verified);
+            _a2p_comm_verified = true;
+          }
           _Timer.stop("AUX_TO_PRIM");
           continue;
         }

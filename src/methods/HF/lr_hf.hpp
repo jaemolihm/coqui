@@ -79,6 +79,7 @@ struct lr_hf_field_cache {
   std::optional<math::shm::shared_array<nda::array_view<ComplexType, 3>>> field_slab;
   lr_field_stars const* stars = nullptr;   // stars and tile (P_origin, NP_loc, Q_origin, NQ_loc) that `spatial` was built for
   std::array<long, 4> tile{};
+  std::optional<thc_solver_comm::two_stage_a2p_t> a2p;   // Aux->Primary of the compact ΔF_PQ tile at the representatives
 };
 
 class lr_hf {
@@ -235,6 +236,10 @@ public:
     app_log(level, "{0}  - Exchange (K):               {1:8.3f} sec  {2:4d} calls", indent, sec("EXCHANGE"), cnt("EXCHANGE"));
     app_log(level, "{0}  - k<->R FT (within the above):{1:8.3f} sec  {2:4d} calls", indent, sec("FT_R"), cnt("FT_R"));
     app_log(level, "{0}  - Aux->Primary:               {1:8.3f} sec  {2:4d} calls", indent, sec("AUX_TO_PRIM"), cnt("AUX_TO_PRIM"));
+    app_log(level, "{0}    - Y = ΔF_PQ X(Q) (two-stage): {1:8.3f} sec  {2:4d} calls", indent, sec("A2P_Y_GEMM"), cnt("A2P_Y_GEMM"));
+    app_log(level, "{0}    - Y reduce over the P row:  {1:8.3f} sec  {2:4d} calls", indent, sec("A2P_Y_REDUCE"), cnt("A2P_Y_REDUCE"));
+    app_log(level, "{0}    - C = X(P)^† Y (two-stage): {1:8.3f} sec  {2:4d} calls", indent, sec("A2P_C_GEMM"), cnt("A2P_C_GEMM"));
+    app_log(level, "{0}    - C node reduce-scatter+add:{1:8.3f} sec  {2:4d} calls", indent, sec("A2P_C_REDUCE"), cnt("A2P_C_REDUCE"));
     app_log(level, "{0}    - Alloc (scratch):          {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_A2P_ALLOC"), cnt("SIGMA_A2P_ALLOC"));
     app_log(level, "{0}    - GEMM:                     {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_A2P_GEMM"), cnt("SIGMA_A2P_GEMM"));
     app_log(level, "{0}    - node reduce-scatter+add:  {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_A2P_REDUCE"), cnt("SIGMA_A2P_REDUCE"));

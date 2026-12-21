@@ -111,8 +111,7 @@ namespace methods {
       /**
        * LR aux→primary (rank-4 distributed → shared (s,k,a,b) window):
        *   O_Iab += scl · X(k+q)† · O_PQ(k) · X(k)
-       * for every (s,k), or for the field representatives only (compact window or at their k). O_IPQ and the window may each be
-       * compact (k axis = the field representatives, in the order of field_reps) or hold every k; a compact O_IPQ is read slot by slot.
+       * for every (s,k), or for the field representatives only (compact window or at their k).
        *
        * Each rank contracts its (P,Q) tile into a full (s,k,a,b) partial; the partials
        * are summed over `node_comm` with shm::reduce_scatter_add, each of its ranks
@@ -135,7 +134,7 @@ namespace methods {
        * @param ip        - [INPUT] left polarization index
        * @param iq        - [INPUT] right polarization index
        * @param scl       - [INPUT] scaling factor for accumulation
-       * @param O_IPQ     - [INPUT] tensor in auxiliary basis (ns, nkpts_ibz, NP, NP) or (ns, |field_reps|, NP, NP),
+       * @param O_IPQ     - [INPUT] tensor in auxiliary basis (ns, nkpts_ibz, NP, NP),
        *                    (s,k) undivided
        * @param O_Iab     - [OUTPUT] window whose last two axes are (nbnd, nbnd), accumulated
        * @param node_comm - [INPUT] node split of O_IPQ's communicator
@@ -166,8 +165,7 @@ namespace methods {
 
         auto pgrid = O_IPQ.grid();
         long ns = O_IPQ.global_shape()[0];
-        long nkpts = O_IPQ.global_shape()[1];   // k extent of O_IPQ
-        const long nk_full = kpq_map.extent(0);
+        long nkpts = O_IPQ.global_shape()[1];
         auto const& org = O_IPQ.origin();
         auto wshape = O_Iab.shape();
         long nbnd = wshape[R - 1];
@@ -175,12 +173,9 @@ namespace methods {
         utils::check(pgrid[0] == 1 and pgrid[1] == 1,
                      "lr_thc_comm::aux_to_primary: expected (s,k) undivided, "
                      "got pgrid ({},{})", pgrid[0], pgrid[1]);
-        // true: O_IPQ holds the field representatives only (slot j is the k-point field_reps[j])
-        const bool compact_in = (field_reps != nullptr && nkpts == long(field_reps->size()) && nkpts < nk_full);
-        // true: the window holds the field representatives only
         const bool compact_out = (field_reps != nullptr && wshape[R - 3] == long(field_reps->size()) &&
-                                  wshape[R - 3] < (compact_in ? nk_full : nkpts));
-        utils::check(ns == wshape[R - 4] and ((compact_in ? nk_full : nkpts) == wshape[R - 3] || compact_out),
+                                  wshape[R - 3] < nkpts);
+        utils::check(ns == wshape[R - 4] and (nkpts == wshape[R - 3] || compact_out),
                      "lr_thc_comm::aux_to_primary: (s,k) extents ({},{}) differ from the "
                      "window's ({},{})", ns, nkpts, wshape[R - 4], wshape[R - 3]);
         // node_comm must partition O_IPQ's communicator, or some node's reduce-scatter
@@ -196,26 +191,22 @@ namespace methods {
 
         nda::array<ComplexType, 3> O_buf;
         if (Timer) Timer->start("SIGMA_A2P_ALLOC");
-        // sk_src: flattened (s,k) index in O_IPQ; sk_dst: in the window (k of the full BZ)
-        std::vector<long> sk_src, sk_dst;
+        std::vector<long> sk;
         if (field_reps) {
           utils::check(!field_reps->empty(), "aux_to_primary: empty field representatives");
-          const long nk_dst = compact_in ? nk_full : nkpts;
           for (long s = 0; s < ns; ++s)
-            for (long j = 0; j < long(field_reps->size()); ++j) {
-              const long k = (*field_reps)[j];
-              utils::check(k >= 0 and k < nk_dst, "aux_to_primary: invalid representative {}", k);
-              sk_src.push_back(s * nkpts + (compact_in ? j : k));
-              sk_dst.push_back(s * nk_dst + k);
+            for (long k : *field_reps) {
+              utils::check(k >= 0 and k < nkpts, "aux_to_primary: invalid representative {}", k);
+              sk.push_back(s * nkpts + k);
             }
         }
         if (Timer) Timer->stop("SIGMA_A2P_ALLOC");
 
         _aux_to_primary_gemm(ip, iq, O_IPQ.local(), nbnd, thc, kp_map, kpq_map,
-                             org[1], org[2], org[3], Timer, O_buf, sk_src, compact_in ? field_reps : nullptr);
+                             org[1], org[2], org[3], Timer, O_buf, sk);
 
         if (Timer) Timer->start("SIGMA_A2P_REDUCE");
-        std::span<const long> dst_sk = compact_out ? std::span<const long>{} : std::span<const long>{sk_dst};
+        std::span<const long> dst_sk = compact_out ? std::span<const long>{} : std::span<const long>{sk};
         math::shm::reduce_scatter_add(O_Iab, node_comm, O_buf.data(), 0,
                                       long(O_buf.size()), scl, 1L << 22, dst_sk);
         if (Timer) Timer->stop("SIGMA_A2P_REDUCE");
@@ -531,8 +522,7 @@ namespace methods {
                                        long k_offset, long P_offset, long Q_offset,
                                        utils::TimerManager* Timer,
                                        nda::array<ComplexType, 3>& O_buf,
-                                       std::span<const long> sk = {},
-                                       const std::vector<long>* k_of_slot = nullptr) {
+                                       std::span<const long> sk = {}) {
         static_assert(nda::get_rank<Array_aux_t> >= 4,
                       "lr_thc_comm::_aux_to_primary_gemm: Rank < 4");
 
@@ -579,8 +569,7 @@ namespace methods {
           size_t i = sk.empty() ? out : sk[out];
           // i = (it * ns_loc + is) * nk_loc + ik
           size_t s = (i / nk_loc) % ns_loc;
-          // k_of_slot: the k axis of O_tskPQ holds the k-points k_of_slot[slot], not the k-points 0, 1, ...
-          size_t k = (k_of_slot ? (*k_of_slot)[i % nk_loc] : i % nk_loc) + k_offset;
+          size_t k = i % nk_loc + k_offset;
 
           // === LR change: left X uses kp_map(k)+q, right X uses kp_map(k) ===
           auto Xsk_Pa_l = thc.X(s, ip, kpq_map(kp_map(k)));
