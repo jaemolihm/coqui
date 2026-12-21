@@ -1223,8 +1223,9 @@ std::tuple<int, ComplexType> lr_driver::lr_solve_one(
   // keeps ΔF/ΔΣ as the iterate the final Dyson pass was fed.
   if (p.hessian() && p.hessian_stationary) {
     // true if GCR converged and returned x, so that x + r is g(x); a solve that stopped at max_iter (it returns the
-    // preconditioned x + M⁻¹r), a kernel-free solve and the ΔΣ term 2 output need the kernel evaluation
-    const bool image_from_gcr = use_gcr && converged && !K.empty() && !sDeltaSigma_term2_tskij;
+    // preconditioned x + M⁻¹r), a kernel-free solve, the ΔΣ term 2 output and the embedding (whose ΔW^loc is a side
+    // output of the kernel evaluation) need the kernel evaluation
+    const bool image_from_gcr = use_gcr && converged && !K.empty() && !sDeltaSigma_term2_tskij && !p.embedding;
     _Timer.start("LR_FINAL_KERNEL");
     if (image_from_gcr) {
       // g(x) = x + r on (ΔF, ΔΣ), as the iteration algorithm writes its probe
