@@ -45,8 +45,7 @@ namespace math {
 
     /**
      * Sum x[0,n) in place over the ranks of `inter`: Alltoallv of n/p pieces, each rank sums its piece over the ranks in
-     * rank order, Allgatherv of the sums. Called by shared_array::all_reduce_parallel and reduce_representatives for the
-     * node-to-node step.
+     * rank order, Allgatherv of the sums. Called by shared_array::all_reduce_parallel for the node-to-node step.
      *
      * Every rank of `inter` must pass the same n. It moves 2(p-1)/p of the array per rank as MPI_Allreduce does, but in
      * one exchange each way instead of the recursive halving of Open MPI, which for 3 and 5 nodes first hands the whole
@@ -497,8 +496,6 @@ namespace math {
      * Stripes are element-granular, itertools::chunk_range over each chunk of `chunk`
      * elements. The chunking bounds the MPI accumulation temporaries and keeps every
      * count below 2^31. `partial` is clobbered.
-     * If block_ids is nonempty, partial packs equal-sized blocks in increasing
-     * destination order. Indices are relative to offset, measured in blocks.
      */
     template<::nda::MemoryArray Array_base_t>
     void reduce_scatter_add(shared_array<Array_base_t>& sA,
@@ -506,7 +503,7 @@ namespace math {
                             typename shared_array<Array_base_t>::value_type* partial,
                             long offset, long n,
                             typename shared_array<Array_base_t>::value_type scl,
-                            long chunk = 1L << 22, std::span<const long> block_ids = {}) {
+                            long chunk = 1L << 22) {
       using value_type = typename shared_array<Array_base_t>::value_type;
       static_assert(std::is_same_v<value_type, std::complex<double>> or
                     std::is_same_v<value_type, double>,
@@ -521,18 +518,6 @@ namespace math {
       utils::check(comm.size() <= sA.node_comm()->size(),
                    "reduce_scatter_add: communicator of size {} exceeds the window's node "
                    "communicator ({})", comm.size(), sA.node_comm()->size());
-
-      long block_size = 0;
-      if (!block_ids.empty()) {
-        utils::check(n > 0 and n % long(block_ids.size()) == 0, "reduce_scatter_add: uneven packed blocks");
-        block_size = n / long(block_ids.size());
-        long capacity = (long(sA.size()) - offset) / block_size;
-        long last = -1;
-        for (long id : block_ids) {
-          utils::check(last < id and id < capacity, "reduce_scatter_add: invalid block index {}", id);
-          last = id;
-        }
-      }
 
       int np = comm.size();
       int r = comm.rank();
@@ -550,19 +535,8 @@ namespace math {
                            comm.get());
         long i0 = itertools::chunk_range(0, len, np, r).first;
         const value_type* src = partial + c0;
-        if (block_ids.empty()) {
-          value_type* dst = win + offset + c0 + i0;
-          for (long i = 0; i < counts[r]; ++i) dst[i] += scl * src[i];
-        } else {
-          // Both the MPI chunk and this rank's stripe may split a block.
-          for (long i = 0; i < counts[r];) {
-            long pos = c0 + i0 + i, in_block = pos % block_size;
-            long len_here = std::min<long>(counts[r] - i, block_size - in_block);
-            auto* dst = win + offset + block_ids[pos / block_size] * block_size + in_block;
-            for (long j = 0; j < len_here; ++j) dst[j] += scl * src[i + j];
-            i += len_here;
-          }
-        }
+        value_type* dst = win + offset + c0 + i0;
+        for (long i = 0; i < counts[r]; ++i) dst[i] += scl * src[i];
       }
     }
 

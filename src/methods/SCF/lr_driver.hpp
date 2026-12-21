@@ -409,8 +409,8 @@ public:
    * a Σ materializes it in every Dyson pass anyway.
    *
    * `p.DeltaH_wskij`, when set, is a dynamic one-body source ΔH(iω); it is a constant of the affine map
-   * ΔF, ΔΣ -> ΔDm, ΔG (see lr_params). `DeltaH0_skij` is a view of node-replicated ΔH0 (ns, nk, nb, nb);
-   * std::nullopt: ΔH0 = 0.
+   * ΔF, ΔΣ -> ΔDm, ΔG (see lr_params). `DeltaH0_skij` is a view of node-replicated ΔH0 (ns, nk, nb, nb) on every k, also with field stars;
+   * std::nullopt: ΔH0 = 0. With field stars sDeltaDm_skij and sDeltaF_skij are (ns, nr, nb, nb) on the representatives (slots of p.field_stars->k.representatives).
    *
    * @return Tuple of (number of iterations, final Δμ)
    */
@@ -683,6 +683,16 @@ private:
   iter_scf::hist_vec _res_vec;
   /// The same for ΔDm, which is not mixed (dyson_pass overwrites it): read only by the convergence norm ‖ΔDm - ΔDm_prev‖.
   nda::array<ComplexType, 1> _DeltaDm_prev;
+
+  // --- Field stars: ΔF, ΔDm and ΔH0 of the solve are on the slots of the star representatives (the layout of ΔG(τ), ΔΣ(τ)).
+  /// Size of the star of each slot (empty without stars). The full-BZ norm of ΔF or ΔDm counts slot j _star_size[j] times.
+  std::vector<double> _star_size;
+  /// ΔH0 of the current solve on the slots (the caller's ΔH0 is on every k); allocated by the first solve with a ΔH0
+  std::optional<sArray_t<Array_view_4D_t>> _sDeltaH0_resp;
+  /// ‖a‖ and ‖a - b‖ (compare_diff) over the global communicator, for this rank's slices a, b of an F-sized array of `layout`; with
+  /// field stars the full-BZ norms, which weight each slot by its star size
+  std::pair<double, double> field_norm(iter_scf::hist_vec_layout const& layout, nda::array_const_view<ComplexType, 1> a,
+                                        nda::array_const_view<ComplexType, 1> b, bool compare_diff) const;
 
   // --- ΔDm-only Dyson pass (Σ-free operator kernel).
   /// The ΔF the last ΔDm-only pass was fed. The ΔG(τ) of that ΔDm is formed from

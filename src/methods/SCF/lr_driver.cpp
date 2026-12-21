@@ -132,7 +132,7 @@ lr_driver::lr_driver(simple_dyson& dyson, nda::array<double, 1> const& q_vec)
   for (auto& v : {"LR_SCF", "LR_DRIVER_SETUP",
                   "LR_DRIVER_PRESETUP", "LR_DRIVER_SETUP_G_TAU", "LR_DRIVER_SETUP_W", "LR_DRIVER_SETUP_G_R",
                   "LR_DRIVER_SETUP_DELTAMU", "LR_DRIVER_SETUP_ALLOC", "LR_DRIVER_SETUP_IBC", "LR_RESET",
-                  "LR_DYSON", "LR_HF", "LR_HF_EXPAND", "LR_EXPAND", "LR_GW_SIGMA",
+                  "LR_DYSON", "LR_HF", "LR_GW_SIGMA",
                    "LR_GW_PI", "LR_GW_W", "LR_QPGW_STATIC",
                    "LR_ITER_ALG", "LR_PRECOND", "LR_PRECOND_START", "LR_SAVE", "LR_CONVERGENCE",
                    "LR_FINAL_KERNEL"}) {
@@ -364,6 +364,8 @@ void lr_driver::lr_setup(
   // Estimate the persistent large-array memory footprint for this path, then
   // summarize the MPI distribution patterns the large arrays use.
   const long n_resp = p.field_stars ? long(p.field_stars->k.representatives.size()) : _nkpts_ibz;
+  utils::check(!(p.field_stars && p.fix_density),
+               "lr_driver::lr_setup: fix_density is not available with field stars (the Δμ response is on every k, ΔDm on the representatives).");
   const bool borrow_delta_G = p.field_stars && p.precond_hsex && K.has_sigma();
   {
     // the history is striped over the global comm: n_vec vectors of n_F ΔF (s,k,b,b) and n_Sigma ΔΣ (t,s,k,b,b) over the response k
@@ -496,18 +498,21 @@ void lr_driver::lr_setup(
   // norms ‖Δ - Δ_prev‖ read it. _DeltaDm_prev: dyson_pass overwrites ΔDm.
   // ΔΣ is tracked only when the kernel carries a Σ and we are not in qp mode (qp mode
   // tracks the static ΔV_QPGW in its place).
-  const long nF = _ns * _nkpts_ibz * _nbnd * _nbnd;
+  const long nF = _ns * n_resp * _nbnd * _nbnd;
   const long nS_k = _ns * n_resp * _nbnd * _nbnd;
   const auto pmap = utils::make_part_map(*_mpi);
   _hist_layout = iter_scf::hist_vec_layout(
       pmap, nF, qp ? nF : (K.has_sigma() ? _nts * nS_k : 0));
   if (_pc_gcr) _hist_layout_pc = iter_scf::hist_vec_layout(pmap, nF, 0);  // read only by precond_solve
   if (p.field_stars) {
+    // w_S: sqrt of the star size of each slot; the norms and GCR inner products of the compact arrays count slot j w_S[j]^2 times
     std::vector<double> w_S;
     w_S.reserve(n_resp);
     for (long ik : p.field_stars->k.representatives) w_S.push_back(p.field_stars->k.weight[ik]);
-    if (_gcr) _gcr->set_star_weights(_hist_layout, p.field_stars->k.weight, _nbnd * _nbnd, &w_S);
-    if (_pc_gcr) _pc_gcr->set_star_weights(_hist_layout_pc, p.field_stars->k.weight, _nbnd * _nbnd);
+    if (_gcr) _gcr->set_star_weights(_hist_layout, w_S, _nbnd * _nbnd);
+    if (_pc_gcr) _pc_gcr->set_star_weights(_hist_layout_pc, w_S, _nbnd * _nbnd);
+    _star_size.clear();
+    for (double w : w_S) _star_size.push_back(w * w);
   }
   _prev_vec.F = nda::array<ComplexType, 1>(_hist_layout.F_len());
   _prev_vec.S = nda::array<ComplexType, 1>(_hist_layout.S_len());
@@ -516,13 +521,13 @@ void lr_driver::lr_setup(
   if (!K.has_sigma()) {
     // ΔDm-only Dyson pass (Σ-free kernel)
     _sDeltaF_dyson_in.emplace(math::shm::make_shared_array<Array_view_4D_t>(
-        *_mpi, {_ns, _nkpts_ibz, _nbnd, _nbnd}, /*striped=*/true));
+        *_mpi, {_ns, n_resp, _nbnd, _nbnd}, /*striped=*/true));
   }
   if (!p.precond_kernel.empty()) {
     // Preconditioner: the gathered residual, the ΔDm of its ΔΣ part, and the
     // inner iterate with its ΔDm.
     auto make_F = [&]() { return math::shm::make_shared_array<Array_view_4D_t>(
-        *_mpi, {_ns, _nkpts_ibz, _nbnd, _nbnd}, /*striped=*/true); };
+        *_mpi, {_ns, n_resp, _nbnd, _nbnd}, /*striped=*/true); };
     _sDeltaF_pc_r.emplace(make_F());
     _sDeltaF_pc_y.emplace(make_F());
     _sDeltaDm_pc.emplace(make_F());
@@ -807,11 +812,6 @@ void lr_driver::apply_kernel(
         !precond && p.include_xc,
         hsex ? &(*hsex) : nullptr,
         p.exclude_hartree_head);
-    if (p.field_stars) {
-      _Timer.start("LR_HF_EXPAND");
-      p.field_stars->expand(*_mpi, sDeltaF_out, p.vector_source, p.tr_odd);
-      _Timer.stop("LR_HF_EXPAND");
-    }
     _Timer.stop("LR_HF");
     _mpi->comm.barrier();
   }
@@ -822,6 +822,23 @@ void lr_driver::apply_kernel(
     apply_kernel_gw(*pDeltaSigma_out, *pDeltaG_tskij, thc, p,
                     sDeltaSigma_term2_tskij);
   }
+}
+
+
+std::pair<double, double> lr_driver::field_norm(iter_scf::hist_vec_layout const& layout,
+                                                nda::array_const_view<ComplexType, 1> a,
+                                                nda::array_const_view<ComplexType, 1> b, bool compare_diff) const {
+  if (_star_size.empty()) return utils::striped_norm(_mpi->comm, a, b, compare_diff);
+  // Field stars: the element g = first + i of the flattened (ns, nr, nb, nb) array belongs to slot (g / nb²) % nr
+  const long nb2 = _nbnd * _nbnd, nr = _star_size.size(), first = layout.F_startend().first;
+  double acc[2] = {0.0, 0.0};
+  for (long i = 0; i < long(a.size()); ++i) {
+    const double w2 = _star_size[((first + i) / nb2) % nr];
+    acc[0] += w2 * std::norm(a(i));
+    if (compare_diff) acc[1] += w2 * std::norm(a(i) - b(i));
+  }
+  _mpi->comm.all_reduce_in_place_n(acc, 2, std::plus<>{});
+  return {std::sqrt(acc[0]), std::sqrt(acc[1])};
 }
 
 
@@ -839,11 +856,6 @@ void lr_driver::precond_apply(nda::array<ComplexType, 1> const& r,
   _hist_layout.F_view_slice(r_F.local()) = r(F_range);
   _hist_layout.S_view_slice(r_S.local()) = r(S_range);
   utils::complete_shared_slices(*_mpi, _hist_layout.pmap(), r_F, r_S);
-  if (p.field_stars) {
-    _Timer.start("LR_EXPAND");
-    p.field_stars->expand(*_mpi, r_F, p.vector_source, p.tr_odd);
-    _Timer.stop("LR_EXPAND");
-  }
 
   // M⁻¹ r is linear in r, so the source ΔH(iω) of the right-hand side is not passed: it enters only the
   // start solve of lr_solve_one, precond_solve(ΔH0, nullptr, ΔH(iω))
@@ -894,7 +906,7 @@ void lr_driver::precond_solve(opt_const_view_4D_t r_F,
                  thc, p);
     // ‖r_in,0‖ = ‖K_pc[Pχ(r_F, r_Σ)]‖, the inner residual at y_F = 0.
     if (sweep == 1)
-      tol_in = p.precond_tol * utils::striped_norm(_mpi->comm, _hist_layout_pc.F_view_slice(y_F.local()),
+      tol_in = p.precond_tol * field_norm(_hist_layout_pc, _hist_layout_pc.F_view_slice(y_F.local()),
                                                    y_prev_vec.F, false).first;
     // The last sweep takes any residual as converged, so y_F is left at the
     // inner iterate rather than at its next probe.
@@ -903,11 +915,6 @@ void lr_driver::precond_solve(opt_const_view_4D_t r_F,
     bool conv = false;
     rn = _pc_gcr->step(_mpi->comm, _hist_layout_pc, y_F.local(), empty_sigma, y_prev_vec, tol_s, conv);
     utils::complete_shared_slices(*_mpi, _hist_layout_pc.pmap(), y_F);
-    if (p.field_stars) {
-      _Timer.start("LR_EXPAND");
-      p.field_stars->expand(*_mpi, y_F, p.vector_source, p.tr_odd);
-      _Timer.stop("LR_EXPAND");
-    }
     _pc_sweeps = sweep;
     if (conv) break;
   }
@@ -930,7 +937,7 @@ std::tuple<int, ComplexType> lr_driver::lr_solve_one(
     sArray_t<Array_view_4D_t>& sDeltaDm_skij,
     sArray_t<Array_view_4D_t>& sDeltaF_skij,
     sArray_t<Array_view_5D_t>* sDeltaSigma_tskij,
-    opt_const_view_4D_t DeltaH0_skij,
+    opt_const_view_4D_t DeltaH0_all_k,
     thc_reader_t& thc,
     const lr_params& p,
     sArray_t<Array_view_5D_t>* sDeltaSigma_term2_tskij,
@@ -980,6 +987,20 @@ std::tuple<int, ComplexType> lr_driver::lr_solve_one(
   _mpi->comm.barrier();
   _Timer.stop("LR_RESET");
 
+  const long n_resp = p.field_stars ? long(p.field_stars->k.representatives.size()) : _nkpts_ibz;
+  // ΔH0 on the layout of ΔF: without field stars the caller's, else its slice at the representatives
+  opt_const_view_4D_t DeltaH0_skij = DeltaH0_all_k;
+  if (p.field_stars && DeltaH0_all_k) {
+    if (!_sDeltaH0_resp)
+      _sDeltaH0_resp.emplace(math::shm::make_shared_array<Array_view_4D_t>(*_mpi, {_ns, n_resp, _nbnd, _nbnd}, /*striped=*/true));
+    _sDeltaH0_resp->node_sync();
+    for (long i = _mpi->node_comm.rank(); i < _ns * n_resp; i += _mpi->node_comm.size())
+      _sDeltaH0_resp->local()(i / n_resp, i % n_resp, nda::ellipsis{}) =
+          (*DeltaH0_all_k)(i / n_resp, p.field_stars->k.representatives[i % n_resp], nda::ellipsis{});
+    _sDeltaH0_resp->node_sync();
+    DeltaH0_skij.emplace(_sDeltaH0_resp->local());
+  }
+
   // dst <- src on the node-replicated shared window.
   auto copy_shm = [&](auto& dst, auto& src) {
     dst.node_sync();
@@ -1010,7 +1031,6 @@ std::tuple<int, ComplexType> lr_driver::lr_solve_one(
   const bool use_gcr = (_gcr != nullptr);
   // The preconditioner map z = M⁻¹ r (GCR direction, damping step), preconditioned runs only.
   std::function<void(nda::array<ComplexType, 1> const&, nda::array<ComplexType, 1>&)> pc_fn;
-  const long n_resp = p.field_stars ? long(p.field_stars->k.representatives.size()) : _nkpts_ibz;
   if (!p.precond_kernel.empty())
     pc_fn = [&](auto const& r, auto& z) {
       _Timer.start("LR_PRECOND");
@@ -1107,8 +1127,8 @@ std::tuple<int, ComplexType> lr_driver::lr_solve_one(
 
     // Compute norms for logging, reduced over the global comm from the slices.
     _Timer.start("LR_CONVERGENCE");
-    auto norms_Dm = utils::striped_norm(
-        _mpi->comm, _hist_layout.F_view_slice(sDeltaDm_skij.local()), _DeltaDm_prev, iter > 1);
+    auto norms_Dm = field_norm(
+        _hist_layout, _hist_layout.F_view_slice(sDeltaDm_skij.local()), _DeltaDm_prev, iter > 1);
     double norm_DeltaDm = norms_Dm.first;
     double norm_DeltaDm_diff = norms_Dm.second;
     _Timer.stop("LR_CONVERGENCE");
@@ -1173,11 +1193,6 @@ std::tuple<int, ComplexType> lr_driver::lr_solve_one(
       step(sDeltaF_skij.local(), empty_sigma);
       utils::complete_shared_slices(*_mpi, _hist_layout.pmap(), sDeltaF_skij);
     }
-    if (p.field_stars) {
-      _Timer.start("LR_EXPAND");
-      p.field_stars->expand(*_mpi, sDeltaF_skij, p.vector_source, p.tr_odd);
-      _Timer.stop("LR_EXPAND");
-    }
     // The mixing above writes each rank's slice of the shared ΔF/ΔΣ buffer in
     // place with no trailing collective, so each node holds valid data only for its own
     // contiguous element run until complete_shared_slices (called in each branch above).
@@ -1188,8 +1203,8 @@ std::tuple<int, ComplexType> lr_driver::lr_solve_one(
     // stored striped, so the norms are reduced over the global comm from the
     // same slices.
     _Timer.start("LR_CONVERGENCE");
-    auto norms_F = utils::striped_norm(
-        _mpi->comm, _hist_layout.F_view_slice(sDeltaF_skij.local()), _prev_vec.F, iter > 1);
+    auto norms_F = field_norm(
+        _hist_layout, _hist_layout.F_view_slice(sDeltaF_skij.local()), _prev_vec.F, iter > 1);
     double norm_DeltaF = norms_F.first;
     double norm_DeltaF_diff = norms_F.second;
 
@@ -1317,11 +1332,6 @@ std::tuple<int, ComplexType> lr_driver::lr_solve_one(
         _gcr->image_of_iterate(_hist_layout, sDeltaF_skij.local(), empty_sigma);
         utils::complete_shared_slices(*_mpi, _hist_layout.pmap(), sDeltaF_skij);
       }
-      if (p.field_stars) {
-        _Timer.start("LR_EXPAND");
-        p.field_stars->expand(*_mpi, sDeltaF_skij, p.vector_source, p.tr_odd);
-        _Timer.stop("LR_EXPAND");
-      }
     } else {
       apply_kernel(/*precond=*/false, sDeltaF_skij, pDeltaSigma,
                    sDeltaDm_skij, &sDeltaG_tskij, thc, p,
@@ -1366,7 +1376,7 @@ std::tuple<int, ComplexType> lr_driver::lr_solve_one(
     // would replace it with a different matrix, so an output-only flag would change
     // the DeltaF_skij dataset.
     auto sDeltaF_scratch = math::shm::make_shared_array<Array_view_4D_t>(
-        *_mpi, {_ns, _nkpts_ibz, _nbnd, _nbnd});
+        *_mpi, {_ns, n_resp, _nbnd, _nbnd});
     apply_kernel(/*precond=*/false, sDeltaF_scratch, nullptr, sDeltaDm_skij,
                  &sDeltaG_tskij, thc, p, nullptr, DeltaF_PQ_out);
   }
@@ -1748,11 +1758,6 @@ void lr_driver::print_timers(solvers::lr_rpa_pi* pi_solver,
   app_log(2, "      - LR HF (total):          {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_HF"), _Timer.number_of_calls("LR_HF"));
   if (_lr_hf or _lr_hf_pc)
     solvers::lr_hf::print_subclocks_all(2, sub_indent, {_lr_hf.get(), _lr_hf_pc.get()});
-  if (_Timer.number_of_calls("LR_HF_EXPAND") > 0)
-    app_log(2, "{0}  - Field star expansion of ΔF:  {1:8.3f} sec  {2:4d} calls", sub_indent, _Timer.elapsed("LR_HF_EXPAND"), _Timer.number_of_calls("LR_HF_EXPAND"));
-  // The expansions of ΔF outside LR HF (preconditioner, iteration, image)
-  if (_Timer.number_of_calls("LR_EXPAND") > 0)
-    app_log(2, "      - Star expansion of ΔF (outside LR HF): {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_EXPAND"), _Timer.number_of_calls("LR_EXPAND"));
   app_log(2, "      - LR GW Pi (total):       {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_GW_PI"), _Timer.number_of_calls("LR_GW_PI"));
   if (pi_solver) pi_solver->print_subclocks(2, sub_indent);
   app_log(2, "      - LR GW W (total):        {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_GW_W"), _Timer.number_of_calls("LR_GW_W"));

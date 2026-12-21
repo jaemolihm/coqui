@@ -457,13 +457,12 @@ namespace methods {
 
       /**
        * k-points projected by two_stage_a2p_t, in the order of the output: for list entry j, the k index of the Sigma_PQ tile (k_aux), of the X on
-       * the left (k_left, the conjugated one) and on the right (k_right), and the k index in the window (k_out; empty: j itself, nk_out slots).
+       * the left (k_left, the conjugated one) and on the right (k_right); the window holds the list entries in order (nk_out slots).
        * The ground state projects the nk k-points of the IBZ (identity); the linear response projects its field representatives (or the whole BZ)
        * with X(k+q) on the left and X(k) on the right.
        */
       struct a2p_k_list_t {
         std::vector<long> k_aux, k_left, k_right;
-        std::vector<long> k_out;   // strictly increasing
         long nk_out = 0;           // extent of the k axis of the window
         static a2p_k_list_t identity(long nk) {
           a2p_k_list_t l;
@@ -499,8 +498,7 @@ namespace methods {
             _Q_column_node_comm(t_intra_comm.split(t_intra_comm.rank() % np_Q, t_intra_comm.rank() / np_Q).split_shared()),
             _P_origin(P_origin), _Q_origin(Q_origin), _NP_loc(NP_loc), _ns(ns), _nbnd(nbnd), _k(std::move(k_list)) {
           utils::check(np_Q > 0 and t_intra_comm.size() % np_Q == 0, "thc_solver_comm::two_stage_a2p_t: {} ranks on a grid with np_Q = {}", t_intra_comm.size(), np_Q);
-          utils::check(_k.k_left.size() == _k.k_aux.size() and _k.k_right.size() == _k.k_aux.size() and
-                       (_k.k_out.empty() or _k.k_out.size() == _k.k_aux.size()),
+          utils::check(_k.k_left.size() == _k.k_aux.size() and _k.k_right.size() == _k.k_aux.size(),
                        "thc_solver_comm::two_stage_a2p_t: the k lists differ in length");
           // 1. batches of the list, equal in size, with Y of one batch within the budget; the same batches on every rank (the ranks of a Q column
           //    share the C reduce and may differ in NP_loc): the tile with the most rows sets their number
@@ -595,14 +593,10 @@ namespace methods {
 
             timer.start(name_Creduce);
             for (long is = 0; is < _ns; ++is) {
-              // Window slab of this (tau, spin); the list positions are contiguous in it unless k_out gives their k indices
+              // Window slab of this (tau, spin); the list positions are contiguous in it
               long spin_offset = (it_global * _ns + is) * _k.nk_out * nb2;
               ComplexType* C = _C_skab.data() + is * _C_skab.shape(1) * nb2;
-              if (_k.k_out.empty())
-                math::shm::reduce_scatter_add(sSigma_tskij, _Q_column_node_comm, C, spin_offset + batch.k0 * nb2, batch.nk_loc * nb2, ComplexType(1.0));
-              else
-                math::shm::reduce_scatter_add(sSigma_tskij, _Q_column_node_comm, C, spin_offset, batch.nk_loc * nb2, ComplexType(1.0), 1L << 22,
-                                              std::span<const long>(_k.k_out.data() + batch.k0, batch.nk_loc));
+              math::shm::reduce_scatter_add(sSigma_tskij, _Q_column_node_comm, C, spin_offset + batch.k0 * nb2, batch.nk_loc * nb2, ComplexType(1.0));
             }
             timer.stop(name_Creduce);
           }

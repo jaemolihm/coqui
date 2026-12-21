@@ -27,7 +27,6 @@
 #include "nda/nda.hpp"
 #include "nda/blas.hpp"
 #include "numerics/gemm_guard.hpp"
-#include "numerics/shared_array/reduce_representatives.hpp"
 
 #include <numbers>
 
@@ -274,11 +273,13 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
   long npol = _MF->npol();
   long nkpts = _MF->nkpts();
   long nkpts_ibz = _MF->nkpts_ibz();
-  utils::check(sDeltaDm_skij.shape()[1] == nkpts_ibz, "Shape mismatch: sDeltaDm_skij");
-  utils::check(sDeltaF_skij.shape()[1] == nkpts_ibz, "Shape mismatch: sDeltaF_skij");
+  // With field stars (field_ibz) ΔDm and ΔF hold the field representatives only, in slot order of the stars
+  const long nk_resp = _stars ? long(_stars->k.representatives.size()) : nkpts_ibz;
+  utils::check(sDeltaDm_skij.shape()[1] == nk_resp, "Shape mismatch: sDeltaDm_skij");
+  utils::check(sDeltaF_skij.shape()[1] == nk_resp, "Shape mismatch: sDeltaF_skij");
 
-  // With field stars (field_ibz) ΔF is evaluated only at the field representatives, by the representative lift below (lift_field_pairs,
-  // lr_field_pairs, two_stage_a2p_t) and expanded to the other k by the caller. That path is the only one that handles the stars, so
+  // With field stars ΔF is evaluated only at the field representatives, by the representative lift below (lift_field_pairs,
+  // lr_field_pairs, two_stage_a2p_t). That path is the only one that handles the stars, so
   // refuse what it does not carry: the δV exchange and the IBC correction (dense, all k), the full ΔF_PQ output (ΔF_PQ at all k), q != Γ,
   // spin or noncollinear mean fields, the gemm k<->R transform and a Hartree-only kernel (which ignores the stars).
   const bool use_field_lift = (_stars != nullptr);   // true: the call is a field_ibz solve (lr_driver sets the stars of the phase)
@@ -658,9 +659,8 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
               k_list.k_aux.push_back(j);   // slot j of the compact tile
               k_list.k_right.push_back(_MF->ks_to_k(0)(k));
               k_list.k_left.push_back(_kpq_map(_MF->ks_to_k(0)(k)));
-              k_list.k_out.push_back(k);
             }
-            k_list.nk_out = nkpts_ibz;
+            k_list.nk_out = long(_stars->k.representatives.size());
             a2p.emplace(_mpi->comm, np_Q, P_origin, Q_origin, NP_loc, ns, sDeltaF_skij.shape()[2], std::move(k_list));
           }
           // the whole local tile is filled by lr_field_pairs::inverse: one row group with one run
@@ -778,9 +778,7 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
     // sDeltaF_skij node-locally. Reduce once here, before the symmetrization reads
     // the transposed element and before the caller sees ΔF.
     _Timer.start("FINAL_REDUCE");
-    // Field lift: only the representative k are nonzero (the projection above writes them alone; the caller expands the others)
-    if (use_field_lift) math::shm::reduce_representatives(sDeltaF_skij, _stars->k.representatives);
-    else                sDeltaF_skij.all_reduce_parallel();
+    sDeltaF_skij.all_reduce_parallel();
     _Timer.stop("FINAL_REDUCE");
 
     if (npol > 1) {
@@ -960,7 +958,7 @@ void lr_hf::LR_HF_K_correction(sArray_t<AF_t>& sDeltaF_skij,
 
   decltype(nda::range::all) all;
   long ns = DeltaDm_skij.extent(0);
-  long nkpts_ibz = DeltaDm_skij.extent(1);
+  long nk_resp = DeltaDm_skij.extent(1);
   long nbnd = DeltaDm_skij.extent(2);
 
   // Node-redundant on purpose, as lr_gw::_sigma_div_correction: every node computes
@@ -972,13 +970,13 @@ void lr_hf::LR_HF_K_correction(sArray_t<AF_t>& sDeltaF_skij,
   nda::matrix<ComplexType> buffer(nbnd, nbnd);
   auto DeltaF_loc = sDeltaF_skij.local();
   sDeltaF_skij.node_sync();
-  // The field driver expands exchange and its head together, also under HSEX.
-  const long nout = _stars ? long(_stars->k.representatives.size()) : nkpts_ibz;
-  for (long i = node_rank; i < ns * nout; i += node_size) {
-    long is = i / nout;
-    long ik = _stars ? _stars->k.representatives[i % nout] : i % nout;
+  // With field stars ΔDm and ΔF are on the slots of the representatives; the rotation to the other k carries exchange and its head together,
+  // also under HSEX.
+  for (long i = node_rank; i < ns * nk_resp; i += node_size) {
+    long is = i / nk_resp, slot = i % nk_resp;
+    long ik = _stars ? _stars->k.representatives[slot] : slot;
     // ΔDelta_ij(k) = -madelung * S(k+q)_ia * ΔDm_ab(k) * S(k)_bj
-    auto DeltaDm_sk = DeltaDm_skij(is, ik, all, all);
+    auto DeltaDm_sk = DeltaDm_skij(is, slot, all, all);
     auto S_k = S_skij(is, ik, all, all);               // S at k (right)
 
     // S at k+q (left): may need complex conjugation if reached via time-reversal
@@ -991,7 +989,7 @@ void lr_hf::LR_HF_K_correction(sArray_t<AF_t>& sDeltaF_skij,
     } else {
       nda::blas::gemm(ComplexType(-1.0 * madelung), S_kq_raw, DeltaDm_sk, ComplexType(0.0), buffer);
     }
-    auto DeltaF_sk = DeltaF_loc(is, ik, all, all);
+    auto DeltaF_sk = DeltaF_loc(is, slot, all, all);
     nda::blas::gemm(ComplexType(1.0), buffer, S_k, ComplexType(1.0), DeltaF_sk);
   }
   sDeltaF_skij.node_sync();

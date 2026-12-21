@@ -89,8 +89,7 @@ lr_hessian_t::lr_hessian_t(
     imag_axes_ft::IAFT const& FT,
     nda::array<double, 1> const& k_weight,
     double spin_factor, long nmodes, bool has_sigma,
-    long ns, long nk_ibz, long nbnd, bool plain_only, bool has_dynamic_source,
-    std::vector<long> k_reps)
+    long ns, long nk_ibz, long nbnd, bool plain_only, bool has_dynamic_source)
     : _mpi(std::move(mpi)),
       _FT(&FT),
       _spin_factor(spin_factor),
@@ -104,10 +103,7 @@ lr_hessian_t::lr_hessian_t(
       _nk(nk_ibz),
       _nbnd(nbnd),
       _nF(ns * nk_ibz * nbnd * nbnd),
-      _k_reps(std::move(k_reps)),
       _Timer() {
-  utils::check(_k_reps.empty() || long(_k_reps.size()) == _nk,
-               "lr_hessian_t: k_reps size {} != nk_ibz {}", _k_reps.size(), _nk);
 
   for (auto& v : {"LR_HESS_STORE", "LR_HESS_REBUILD", "LR_HESS_DYSON",
                   "LR_HESS_CONTRACT"})
@@ -212,22 +208,6 @@ nda::array<ComplexType, 2> lr_hessian_t::pack_omega(
 
 nda::array<ComplexType, 1> lr_hessian_t::pack_static(
     nda::array_const_view<ComplexType, 4> const& src, bool weighted) const {
-  if (!_k_reps.empty() && src.extent(1) != _nk) {
-    const long nb2 = _nbnd * _nbnd;
-    utils::check(src.extent(0) * _nk * nb2 == _nF && src.extent(2) == _nbnd && src.extent(3) == _nbnd,
-                 "lr_hessian_t: rank-4 array shape ({},{},{},{}) incompatible with compact nk={}.",
-                 src.extent(0), src.extent(1), src.extent(2), src.extent(3), _nk);
-    nda::array<ComplexType, 1> out(_nloc);
-    for (long l = 0; l < _nloc; ++l) {
-      const long e = _i0 + l;
-      const long is = e / (_nk * nb2);
-      const long slot = (e / nb2) % _nk;
-      const long ij = e % nb2;
-      out(l) = src(is, _k_reps[slot], ij / _nbnd, ij % _nbnd);
-      if (weighted) out(l) *= _wloc(l);
-    }
-    return out;
-  }
   utils::check(src.size() == _nF,
                "lr_hessian_t: rank-4 array has {} elements, expected "
                "ns*nk*nb*nb = {}.", src.size(), _nF);
@@ -273,28 +253,12 @@ void lr_hessian_t::rebuild_raw_kernel(
   // slices cover the array exactly once job-wide, so nothing has to be zeroed first.
   {
     auto loc = sDeltaF_out.local();
-    if (!_k_reps.empty() && sDeltaF_out.shape()[1] != _nk) {
-      const long nb2 = _nbnd * _nbnd;
-      utils::check(sDeltaF_out.shape()[0] * _nk * nb2 == _nF &&
-                   sDeltaF_out.shape()[2] == _nbnd && sDeltaF_out.shape()[3] == _nbnd,
-                   "lr_hessian_t::rebuild_raw_kernel: ΔF destination shape mismatch for compact k_reps.");
-      sDeltaF_out.set_zero();
-      for (long l = 0; l < _nloc; ++l) {
-        const long e = _i0 + l;
-        const long is = e / (_nk * nb2);
-        const long slot = (e / nb2) % _nk;
-        const long ij = e % nb2;
-        loc(is, _k_reps[slot], ij / _nbnd, ij % _nbnd) = _dF[p](l);
-      }
-      sDeltaF_out.all_reduce_parallel();
-    } else {
-      utils::check(loc.size() == _nF,
-                   "lr_hessian_t::rebuild_raw_kernel: ΔF destination has {} "
-                   "elements, expected {}.", loc.size(), _nF);
-      auto flat = nda::reshape(loc, std::array<long, 1>{_nF});
-      if (_nloc > 0) flat(nda::range(_i0, _i1)) = _dF[p];
-      utils::complete_shared_slices(*_mpi, _pmap, sDeltaF_out);
-    }
+    utils::check(loc.size() == _nF,
+                 "lr_hessian_t::rebuild_raw_kernel: ΔF destination has {} "
+                 "elements, expected {}.", loc.size(), _nF);
+    auto flat = nda::reshape(loc, std::array<long, 1>{_nF});
+    if (_nloc > 0) flat(nda::range(_i0, _i1)) = _dF[p];
+    utils::complete_shared_slices(*_mpi, _pmap, sDeltaF_out);
   }
 
   if (_has_sigma) {

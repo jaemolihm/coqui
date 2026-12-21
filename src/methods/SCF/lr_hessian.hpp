@@ -298,8 +298,7 @@ public:
                         nda::array<double, 1> const& k_weight,
                         double spin_factor, long nmodes, bool has_sigma,
                         long ns, long nk_ibz, long nbnd, bool plain_only = false,
-                        bool has_dynamic_source = false,
-                        std::vector<long> k_reps = {});
+                        bool has_dynamic_source = false);
 
   lr_hessian_t(lr_hessian_t const&) = delete;
   lr_hessian_t& operator=(lr_hessian_t const&) = delete;
@@ -469,7 +468,6 @@ private:
   bool _has_Gw;       ///< ΔG(iω) is stored and re-formed per mode: a Σ or a source reads it
   long _nt, _nw, _nk, _nbnd, _nF;
   long _i0 = 0, _i1 = 0, _nloc = 0;
-  std::vector<long> _k_reps;
 
   utils::part_map _pmap;
   /// iω_n → −iω_n permutation of the fermionic grid.

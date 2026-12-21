@@ -221,14 +221,12 @@ TEST_CASE("reduce_scatter_add_synthetic_nodes", "[math]") {
       return ComplexType(double(r + 1 + 3 * i + 1000 * c), double((i % 7) - r - 5 * c));
     };
 
-    struct case_t { long W, offset, n, chunk; std::vector<long> ids{}; };
+    struct case_t { long W, offset, n, chunk; };
     std::vector<case_t> cases = {
         {1300, 0, 1234, 1L << 22},   // n not divisible by any comm size here
         {12, 5, 3, 1L << 22},        // n < comm size: some stripes are empty
         {1100, 7, 1000, 64},         // several chunks, n % chunk != 0
         {10, 4, 0, 1L << 22},        // empty range
-        // Packed blocks against the same exact world sum, with split blocks and untouched gaps.
-        {82, 3, 33, 7, {0, 2, 6}},
     };
     const ComplexType scl0(2.0, -1.0), scl1(-3.0, 0.0);
 
@@ -240,7 +238,7 @@ TEST_CASE("reduce_scatter_add_synthetic_nodes", "[math]") {
       for (int c = 0; c < 2; ++c) {
         std::vector<ComplexType> buf(cs.n);
         for (long i = 0; i < cs.n; ++i) buf[i] = part(c, world.rank(), i);
-        reduce_scatter_add(sA, fake_node, buf.data(), cs.offset, cs.n, (c == 0 ? scl0 : scl1), cs.chunk, cs.ids);
+        reduce_scatter_add(sA, fake_node, buf.data(), cs.offset, cs.n, (c == 0 ? scl0 : scl1), cs.chunk);
       }
       sA.all_reduce_parallel();
 
@@ -251,11 +249,6 @@ TEST_CASE("reduce_scatter_add_synthetic_nodes", "[math]") {
       for (long j = 0; j < cs.W; ++j) {
         ComplexType ref(0.0);
         long i = j - cs.offset;
-        if (!cs.ids.empty() and i >= 0) {
-          long block = cs.n / long(cs.ids.size());
-          auto it = std::find(cs.ids.begin(), cs.ids.end(), i / block);
-          i = it == cs.ids.end() ? -1 : (it - cs.ids.begin()) * block + i % block;
-        }
         if (i >= 0 and i < cs.n) {
           for (int c = 0; c < 2; ++c) {
             ComplexType s(0.0);

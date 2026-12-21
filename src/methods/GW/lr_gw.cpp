@@ -407,14 +407,12 @@ namespace methods {
         k_list.k_right.push_back(kp_map(k));
         k_list.k_left.push_back(_kpq_map(kp_map(k)));
       }
-      // 2. k axis of the window: one slot per list entry (compact), or one per k of the BZ with the entries at their k
+      // 2. k axis of the window: one slot per list entry
       long nk_window = sDeltaSigma_tskij.shape()[2];
       long ns = MF->nspin();
-      utils::check(sDeltaSigma_tskij.shape()[1] == ns and (nk_window == nkpts or nk_window == long(reps.size())),
-                   "lr_gw::_init_a2p: the window (s,k) extents ({},{}) differ from ({},{})", sDeltaSigma_tskij.shape()[1], nk_window, ns, nkpts);
-      bool compact_out = (nk_window == long(reps.size()));   // the window holds the list entries contiguously
+      utils::check(sDeltaSigma_tskij.shape()[1] == ns and nk_window == long(reps.size()),
+                   "lr_gw::_init_a2p: the window (s,k) extents ({},{}) differ from ({},{})", sDeltaSigma_tskij.shape()[1], nk_window, ns, reps.size());
       k_list.nk_out = nk_window;
-      if (!compact_out) k_list.k_out = reps;
       // 3. row groups of the tile: the active blocks of the pair mask, or the whole tile
       if (_pair_mask) {
         utils::check(_pair_mask->NP_loc == NP_loc and _pair_mask->NQ_loc == NQ_loc and _pair_mask->P_origin == P_origin and

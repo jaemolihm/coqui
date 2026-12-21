@@ -24,7 +24,6 @@
 
 #include "methods/SCF/lr_dyson.hpp"
 #include "methods/ERI/lr_field_stars.hpp"
-#include "numerics/shared_array/reduce_representatives.hpp"
 #include "nda/nda.hpp"
 #include "nda/blas.hpp"
 #include "itertools/itertools.hpp"
@@ -71,7 +70,7 @@ lr_dyson::lr_dyson(simple_dyson& dyson, nda::array<double, 1> const& q_vec)
   for (auto& v : {"LR_DYSON", "LR_DYSON_TAU_TO_W", "LR_DYSON_LOOP", "LR_DYSON_GATHER",
                   "LR_DYSON_ALLOC", "LR_DYSON_REDIST", "LR_DYSON_G_W_TO_T",
                   "LR_DYSON_DM", "LR_DYSON_NELEC", "LR_DYSON_DELTAMU", "LR_DYSON_MISC",
-                  "LR_DYSON_DM_ONLY", "LR_DYSON_EXPAND",
+                  "LR_DYSON_DM_ONLY",
                   "GATHER_SHM_ZERO", "GATHER_SHM_ASSIGN", "GATHER_SHM_SKEW",
                   "GATHER_SHM_REDUCE", "GATHER_SHM_BARRIER"}) {
     _Timer.add(v);
@@ -242,12 +241,12 @@ void lr_dyson::solve_lr_dyson_impl(
         const bool tr_kq = _ibz_G_map && _ibz_G_map->kp_trev(ikq);
         auto G_k = G_w(iw, is, ik_g, nda::range::all, nda::range::all);
         auto G_kq = G_w(iw, is, ikq_g, nda::range::all, nda::range::all);
-        auto DeltaF_k = DeltaF_loc(is, ik, nda::range::all, nda::range::all);
+        auto DeltaF_k = DeltaF_loc(is, slot, nda::range::all, nda::range::all);
 
         // Build X = ΔH0 + ΔF [+ ΔΣ] [+ ΔV_QPGW] [+ ΔH(iω)] - Δμ·S
         auto S_k = S_loc(is, ik, nda::range::all, nda::range::all);
         if (has_DeltaH0) { // ΔH0 given
-          X_ij = (*DeltaH0_skij)(is, ik, nda::range::all, nda::range::all) + DeltaF_k - Delta_mu * S_k;
+          X_ij = (*DeltaH0_skij)(is, slot, nda::range::all, nda::range::all) + DeltaF_k - Delta_mu * S_k;
         } else { // ΔH0 = 0
           X_ij = DeltaF_k - Delta_mu * S_k;
         }
@@ -257,11 +256,10 @@ void lr_dyson::solve_lr_dyson_impl(
           X_ij += DeltaSigma_k;
         }
         if (has_Vcorr) {
-          X_ij += sDeltaVcorr_skij->local()(is, ik, nda::range::all, nda::range::all);
+          X_ij += sDeltaVcorr_skij->local()(is, slot, nda::range::all, nda::range::all);
         }
         if (has_DeltaH_w) {
-          const long k_H = (_stars && DeltaH_wskij->extent(2) == nresp) ? slot : ik;
-          X_ij += (*DeltaH_wskij)(iw, is, k_H, nda::range::all, nda::range::all);
+          X_ij += (*DeltaH_wskij)(iw, is, slot, nda::range::all, nda::range::all);
         }
 
         // ΔG = G_{k+q} @ X @ G_k
@@ -345,31 +343,7 @@ void lr_dyson::solve_lr_dyson_impl(
       _dyson.FT()->tau_to_beta(dDeltaG_tskij.local(), dDeltaDm_skij.local());
       dDeltaDm_skij.local() *= -1.0;
 
-      if (_stars && nresp < _nkpts_ibz) {
-        sDeltaDm_skij.set_zero();
-        auto dm_dst = sDeltaDm_skij.local();
-        auto dm_src = dDeltaDm_skij.local();
-        auto [ds_org, dk_org, di_org, dj_org] = dDeltaDm_skij.origin();
-        auto [ds_loc, dk_loc, di_loc, dj_loc] = dDeltaDm_skij.local_shape();
-        auto di_rng = nda::range(di_org, di_org + di_loc);
-        auto dj_rng = nda::range(dj_org, dj_org + dj_loc);
-        for (long s = 0; s < ds_loc; ++s)
-          for (long k = 0; k < dk_loc; ++k) {
-            long ik = _stars->k.representatives[k + dk_org];
-            dm_dst(s + ds_org, ik, di_rng, dj_rng) = dm_src(s, k, nda::range::all, nda::range::all);
-          }
-        math::shm::reduce_representatives(sDeltaDm_skij, _stars->k.representatives);   // only the representatives are nonzero
-        _Timer.start("LR_DYSON_EXPAND");
-        _stars->expand(*_context, sDeltaDm_skij, _vector, _tr_odd);
-        _Timer.stop("LR_DYSON_EXPAND");
-      } else {
-        math::nda::gather_to_shm(dDeltaDm_skij, sDeltaDm_skij);
-        if (_stars) {
-          _Timer.start("LR_DYSON_EXPAND");
-          _stars->expand(*_context, sDeltaDm_skij, _vector, _tr_odd);
-          _Timer.stop("LR_DYSON_EXPAND");
-        }
-      }
+      math::nda::gather_to_shm(dDeltaDm_skij, sDeltaDm_skij);
     }
     _Timer.stop("LR_DYSON_DM");
 
@@ -472,7 +446,8 @@ ComplexType lr_dyson::solve_lr_dyson_dm_only(sArray_t<Array_view_4D_t>& sDeltaDm
   nda::matrix<ComplexType> X_w(_nbnd, _nbnd);
   nda::matrix<ComplexType> XG(_nbnd, _nbnd);
   nda::matrix<ComplexType> part(_nbnd, _nbnd);
-  const long blocks = _stars ? long(_stars->k.representatives.size()) : _ns * _nkpts_ibz;
+  const long nresp = n_resp();
+  const long blocks = _ns * nresp;
   const long node_size = _context->node_comm.size();
   if (!_dm_only_parts)
     _dm_only_parts.emplace(*_context, std::array<long, 3>{2 * node_size, _nbnd, _nbnd}, /*zero_init=*/false);
@@ -483,14 +458,14 @@ ComplexType lr_dyson::solve_lr_dyson_dm_only(sArray_t<Array_view_4D_t>& sDeltaDm
   for (long b = u0 / _nw; u0 < u1 and b * _nw < u1; ++b) {
     const long iw0 = std::max(u0, b * _nw) - b * _nw, iw1 = std::min(u1, (b + 1) * _nw) - b * _nw;
     const bool whole = (iw0 == 0 and iw1 == _nw);   // this rank owns the whole ω sum of the block
-    const long s = b / _nkpts_ibz;
-    const long ik = _stars ? _stars->k.representatives[b] : b % _nkpts_ibz;
+    const long s = b / nresp, slot = b % nresp;
+    const long ik = _stars ? _stars->k.representatives[slot] : slot;
     const long ikq = _kpq_map(ik);
     // ΔDm(k) is accumulated in a private matrix; the source ΔDm enters once per block, with the run that holds ω index 0
-    if (iw0 == 0 and sDeltaDm_src) part = sDeltaDm_src->local()(s, ik, nda::range::all, nda::range::all);
+    if (iw0 == 0 and sDeltaDm_src) part = sDeltaDm_src->local()(s, slot, nda::range::all, nda::range::all);
     else part = ComplexType(0.0);
-    X = sDeltaF_skij.local()(s, ik, nda::range::all, nda::range::all);
-    if (DeltaH0_skij) X += (*DeltaH0_skij)(s, ik, nda::range::all, nda::range::all);
+    X = sDeltaF_skij.local()(s, slot, nda::range::all, nda::range::all);
+    if (DeltaH0_skij) X += (*DeltaH0_skij)(s, slot, nda::range::all, nda::range::all);
     // ΔDm(k) += c_ω · G_{k+q}(iω) · X(k) · G_k(iω)
     const long ik_g = _ibz_G_map ? _ibz_G_map->kp_to_ibz(ik) : ik;
     const bool tr_k = _ibz_G_map && _ibz_G_map->kp_trev(ik);
@@ -501,8 +476,7 @@ ComplexType lr_dyson::solve_lr_dyson_dm_only(sArray_t<Array_view_4D_t>& sDeltaDm
       auto G_kq = G_w(iw, s, ikq_g, nda::range::all, nda::range::all);
       if (DeltaH_wskij) {
         // With a dynamic source, X(iω) = X + ΔH(iω)
-        const long k_H = (_stars && DeltaH_wskij->extent(2) == long(_stars->k.representatives.size())) ? b : ik;
-        X_w = X + (*DeltaH_wskij)(iw, s, k_H, nda::range::all, nda::range::all);
+        X_w = X + (*DeltaH_wskij)(iw, s, slot, nda::range::all, nda::range::all);
         if (tr_k) nda::blas::gemm(_c_beta_w(iw), X_w, nda::transpose(G_k), ComplexType(0.0), XG);
         else      nda::blas::gemm(_c_beta_w(iw), X_w, G_k, ComplexType(0.0), XG);
       } else {
@@ -515,12 +489,12 @@ ComplexType lr_dyson::solve_lr_dyson_dm_only(sArray_t<Array_view_4D_t>& sDeltaDm
     }
     if (whole) {
       // Sole owner of the block's ω sum: ΔDm(k) is final in this node's copy
-      DeltaDm(s, ik, nda::range::all, nda::range::all) = part;
+      DeltaDm(s, slot, nda::range::all, nda::range::all) = part;
     } else {
       // Hand the private partial to the node: slot 0 is the run's first block, slot 1 its last
-      const int slot = (b == u0 / _nw) ? 0 : 1;
-      parts(2 * _context->node_comm.rank() + slot, nda::ellipsis{}) = part;
-      part_block[slot] = b;
+      const int part_slot = (b == u0 / _nw) ? 0 : 1;
+      parts(2 * _context->node_comm.rank() + part_slot, nda::ellipsis{}) = part;
+      part_block[part_slot] = b;
     }
   }
   // Add the partials of each cut block, in slot order, to this node's copy of ΔDm: the node ranks share the work by block
@@ -533,20 +507,12 @@ ComplexType lr_dyson::solve_lr_dyson_dm_only(sArray_t<Array_view_4D_t>& sDeltaDm
       const long b = node_part_block[slot];
       if (b < 0 or std::find(node_part_block.begin(), node_part_block.begin() + slot, b) != node_part_block.begin() + slot) continue;
       if (n_seen++ % node_size != _context->node_comm.rank()) continue;
-      const long s = b / _nkpts_ibz;
-      const long ik = _stars ? _stars->k.representatives[b] : b % _nkpts_ibz;
-      auto DeltaDm_k = DeltaDm(s, ik, nda::range::all, nda::range::all);
+      auto DeltaDm_k = DeltaDm(b / nresp, b % nresp, nda::range::all, nda::range::all);
       for (long t = slot; t < 2 * node_size; ++t)
         if (node_part_block[t] == b) DeltaDm_k += parts(t, nda::ellipsis{});
     }
   }
-  if (_stars) {
-    // Only the representatives are nonzero; the others are rebuilt by expand
-    math::shm::reduce_representatives(sDeltaDm_skij, _stars->k.representatives);
-    _Timer.start("LR_DYSON_EXPAND");
-    _stars->expand(*_context, sDeltaDm_skij, _vector, _tr_odd);
-    _Timer.stop("LR_DYSON_EXPAND");
-  } else sDeltaDm_skij.all_reduce_parallel();
+  sDeltaDm_skij.all_reduce_parallel();
   _Timer.stop("LR_DYSON_DM_ONLY");
 
   const ComplexType Delta_mu = apply_fix_density(sDeltaDm_skij, fix_density);
@@ -589,20 +555,31 @@ ComplexType lr_dyson::compute_lr_Nelec(const DeltaDm_t& sDeltaDm_skij) {
 
   ComplexType DeltaN(0.0);
 
+  // Field stars: ΔDm holds the representatives, and the star of slot j contributes star_factor(j) times its trace,
+  // the sum over its members of the sign with which the rotation takes the trace of the representative to theirs.
+  const long nresp = n_resp();
+  std::vector<double> star_factor(nresp, 1.0);
+  if (_stars) {
+    auto const& k = _stars->k;
+    star_factor.assign(nresp, 0.0);
+    for (long i = 0; i < k.rep.size(); ++i)
+      star_factor[k.slot[i]] += (_vector ? k.sign[i] : 1.0) * (k.anti[i] && _tr_odd ? -1.0 : 1.0);
+  }
+
   // (s, k) is distributed over the whole communicator — ΔDm and S are both shared
   // per node, so any rank can evaluate any item.
   int rank = _context->comm.rank();
   int size = _context->comm.size();
   nda::matrix<ComplexType> buffer(_nbnd, _nbnd);
-  for (int i = rank; i < _ns * _nkpts_ibz; i += size) {
-    int is = i / _nkpts_ibz;
-    int ik = i % _nkpts_ibz;
+  for (long i = rank; i < _ns * nresp; i += size) {
+    long is = i / nresp, slot = i % nresp;
+    long ik = _stars ? _stars->k.representatives[slot] : slot;
     auto S_k = S_loc(is, ik, nda::range::all, nda::range::all);
-    auto DeltaDm_k = DeltaDm_loc(is, ik, nda::range::all, nda::range::all);
+    auto DeltaDm_k = DeltaDm_loc(is, slot, nda::range::all, nda::range::all);
 
     // Tr[S · ΔDm] via matrix multiply and trace
     nda::blas::gemm(ComplexType(1.0), S_k, DeltaDm_k, ComplexType(0.0), buffer);
-    DeltaN += k_weight(ik) * nda::trace(buffer);
+    DeltaN += star_factor[slot] * k_weight(ik) * nda::trace(buffer);
   }
 
   DeltaN = _context->comm.all_reduce_value(DeltaN);
@@ -713,13 +690,12 @@ void lr_total_one_body_perturbation_w(utils::mpi_context_t<mpi3::communicator>& 
     // 1.1 Σ-free kernel: H(iω) = 0
     sH_wskij.set_zero();
   }
-  // 2. H(iω) += ΔH0 + ΔF at every iω, for the (s,k) strided over this node's ranks
-  const bool compact = (stars && nk == long(stars->k.representatives.size()) && nk < sDeltaF_skij.shape()[1]);
+  // 2. H(iω) += ΔH0 + ΔF at every iω, for the (s,k) strided over this node's ranks; ΔF is on the slots of the stars
   nda::matrix<ComplexType> one_body(nb, nb2);
   for (long sk = mpi.node_comm.rank(); sk < ns * nk; sk += mpi.node_comm.size()) {
     long is = sk / nk, slot = sk % nk;
-    long ik = compact ? stars->k.representatives[slot] : slot;
-    one_body = sDeltaF_skij.local()(is, ik, all, all);
+    long ik = stars ? stars->k.representatives[slot] : slot;
+    one_body = sDeltaF_skij.local()(is, slot, all, all);
     if (DeltaH0_skij) one_body += (*DeltaH0_skij)(is, ik, all, all);
     for (long n = 0; n < nw; ++n) sH_wskij.local()(n, is, slot, all, all) += one_body;
   }

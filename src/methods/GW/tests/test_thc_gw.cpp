@@ -36,7 +36,6 @@
 #include "mean_field/default_MF.hpp"
 
 #include "methods/ERI/mb_eri_context.h"
-#include "numerics/shared_array/reduce_representatives.hpp"
 #include "methods/ERI/eri_utils.hpp"
 #include "methods/GW/g0_div_utils.hpp"
 #include "methods/HF/thc_solver_comm.hpp"
@@ -53,47 +52,6 @@
 namespace bdft_tests {
 
   using namespace methods;
-
-  // reduce_representatives vs the full shared-array sum all_reduce_parallel on synthetic even and uneven nodes with noncontiguous
-  // representatives: the representative slots must equal the full sum, and the other k slots (nonzero data here) must be untouched.
-  TEST_CASE("lr_field_sigma_reduction", "[methods][thc][gw]") {
-    auto world = boost::mpi3::environment::get_world_instance();
-    auto host = world.split_shared();
-    if (world.size() < 4 || host.size() != world.size()) return;
-    auto run = [&](int color) {
-      auto node = host.split(color, world.rank());
-      auto inter = world.split(node.rank(), world.rank());
-      using window = math::shm::shared_array<nda::array_view<ComplexType,4>>;
-      std::array<long,4> shape{2,11,5,5};
-      std::vector<long> reps{0,2,7,10};
-      window a(std::addressof(world),std::addressof(inter),std::addressof(node),shape);
-      window b(std::addressof(world),std::addressof(inter),std::addressof(node),shape);
-      if (node.root()) {
-        for (long s=0; s<2; ++s)
-          for (long k=0; k<11; ++k)
-            for (long i=0; i<5; ++i)
-              for (long j=0; j<5; ++j)
-                a.local()(s,k,i,j) = ComplexType(100*s+10*k+i, 2*j-color);
-        b.local() = a.local();
-      }
-      nda::array<ComplexType,4> before = b.local();
-      a.all_reduce_parallel();
-      math::shm::reduce_representatives(b,reps);
-      double err_rep = 0., err_other = 0.;
-      if (node.root()) for (long s=0; s<2; ++s) for (long k=0; k<11; ++k) {
-        const bool is_rep = std::find(reps.begin(), reps.end(), k) != reps.end();
-        for (long i=0; i<5; ++i) for (long j=0; j<5; ++j) {
-          if (is_rep) err_rep += std::norm(a.local()(s,k,i,j) - b.local()(s,k,i,j));
-          else err_other += std::norm(before(s,k,i,j) - b.local()(s,k,i,j));
-        }
-      }
-      REQUIRE(world.all_reduce_value(err_rep,std::plus<>{}) == 0.);
-      REQUIRE(world.all_reduce_value(err_other,std::plus<>{}) == 0.);
-    };
-    run(0);
-    run(world.rank()%4);
-    run(world.rank() == 0 ? 0 : 1);
-  }
 
   TEST_CASE("lr_field_frequency_ownership", "[methods][thc][gw]") {
     // Compare all per-rank rectangles to exact (q,ω) coverage, the old maximum row count, and q-major owners
@@ -593,7 +551,7 @@ namespace bdft_tests {
   // the union of the pair masks of all tiles and 0 elsewhere (a sentinel on the inactive entries of the tile). Synthetic X (a stand-in for the THC reader: any
   // number of spins and pivots), the k list of 3 entries with X(k+1) on the left, ragged tiles (pivot_pair_mask_t::a2p_groups, L = 2), every (np_P, np_Q) grid
   // with np_P np_Q = np, with Np = 37, 2 and 1 pivots (np_P, np_Q > Np leaves empty tiles on several grid rows, which must not share a communicator), ns = 1 and
-  // 2, a compact window and one indexed by the k of each entry, one batch, one k per batch, and a Y budget between the tiles of
+  // 2, one batch, one k per batch, and a Y budget between the tiles of
   // different NP_loc (the number of batches must not depend on the rank). The projection is added twice. Relative L2 difference
   // over the list, round-off only; also into a window without the tau axis. Negative control: the projection with k_left = k_right differs from the reference by O(1).
   TEST_CASE("two_stage_a2p_synthetic", "[methods][thc][gw]") {
@@ -619,7 +577,7 @@ namespace bdft_tests {
     for (long NP : {37L, 2L, 1L}) for (long ns : {1L, 2L}) {
       fake_thc_t thc{NP, nbnd};
       auto Sigma_PQ = [&](long is, long ik, long P, long Q) { return ComplexType(std::sin(0.7 * P + 1.9 * Q + ik + 2 * is), std::cos(1.1 * P - 0.6 * Q + 0.5 * ik)); };
-      for (bool compact : {true, false}) for (long Y_budget : {0L, 1L, -1L}) for (bool wrong_left : {false, true}) {
+      for (long Y_budget : {0L, 1L, -1L}) for (bool wrong_left : {false, true}) {
         for (int np_P = 1; np_P <= np; ++np_P) {
           if (np % np_P != 0) continue;
           int np_Q = np / np_P;
@@ -643,11 +601,10 @@ namespace bdft_tests {
           nda::array<ComplexType, 4> Sigma_tile(ns, nkpts, NPl, NQl);
           for (long is = 0; is < ns; ++is) for (long ik = 0; ik < nkpts; ++ik) for (long P = 0; P < NPl; ++P) for (long Q = 0; Q < NQl; ++Q)
             Sigma_tile(is, ik, P, Q) = active(P0 + P, Q0 + Q) != 0.0 ? Sigma_PQ(is, ik, P0 + P, Q0 + Q) : ComplexType(5.0, 5.0);
-          long nk_out = compact ? nlist : nkpts;
+          long nk_out = nlist;
           sc::thc_solver_comm::a2p_k_list_t kl;
           for (long k : reps) { kl.k_aux.push_back(k); kl.k_right.push_back(k); kl.k_left.push_back(wrong_left ? k : (k + 1) % nkpts); }
           kl.nk_out = nk_out;
-          if (not compact) kl.k_out = reps;
           // Y budget 1 element: one k per batch; -1: the whole list fits for the smallest tile of the grid but not for the largest one
           long NPl_min = NP;
           for (int i = 0; i < np_P; ++i) NPl_min = std::min(NPl_min, cut_end(np_P, i) - cut(np_P, i));
@@ -673,8 +630,8 @@ namespace bdft_tests {
             nda::matrix<ComplexType> XL = thc.X(is, 0, (k + 1) % nkpts), XR = thc.X(is, 0, k);
             nda::matrix<ComplexType> C = 2.0 * (nda::dagger(XL) * M * XR);
             n_ref += std::pow(nda::frobenius_norm(C), 2);
-            n_diff += std::pow(nda::frobenius_norm(sS.local()(1, is, compact ? j : k, nda::ellipsis{}) - C), 2);
-            n_diff4 += std::pow(nda::frobenius_norm(2.0 * sS4.local()(is, compact ? j : k, nda::ellipsis{}) - C), 2);
+            n_diff += std::pow(nda::frobenius_norm(sS.local()(1, is, j, nda::ellipsis{}) - C), 2);
+            n_diff4 += std::pow(nda::frobenius_norm(2.0 * sS4.local()(is, j, nda::ellipsis{}) - C), 2);
           }
           for (long is = 0; is < ns; ++is) for (long k = 0; k < nk_out; ++k) n_other += std::pow(nda::frobenius_norm(sS.local()(0, is, k, nda::ellipsis{})), 2);
           double rel = std::sqrt(n_diff / n_ref);
@@ -682,16 +639,12 @@ namespace bdft_tests {
           if (wrong_left) {
             REQUIRE(rel > 1e-2);   // negative control
           } else {
-            app_log(2, "two_stage_a2p: Np {}, ns {}, grid {} x {}, {} window, Y budget {}: {:.3e}", NP, ns, np_P, np_Q, compact ? "compact" : "BZ", Y_budget, rel);
+            app_log(2, "two_stage_a2p: Np {}, ns {}, grid {} x {}, Y budget {}: {:.3e}", NP, ns, np_P, np_Q, Y_budget, rel);
             REQUIRE(rel < 1e-13);
             REQUIRE(std::sqrt(n_diff4 / n_ref) < 1e-13);   // the window without the tau axis holds half of that sum
           }
           REQUIRE(n_ref > 0.0);
           REQUIRE(n_other == 0.0);   // the other tau slab stays zero
-          if (not compact) {   // the entries of the window that are not on the list stay zero
-            for (long k = 0; k < nkpts; ++k)
-              if (std::find(reps.begin(), reps.end(), k) == reps.end()) REQUIRE(nda::frobenius_norm(sS.local()(1, 0, k, nda::ellipsis{})) == 0.0);
-          }
         }
       }
     }

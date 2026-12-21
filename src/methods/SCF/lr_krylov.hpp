@@ -100,21 +100,17 @@ public:
     utils::check(_cap >= 1, "lr_gcr: the basis capacity must be >= 1.");
   }
 
-  /// Restrict basis vectors to this rank's representative band-matrix runs.
-  /// Scaling by sqrt(star size) preserves the full-BZ real inner product.
-  /// When S is already compact on the representatives, pass weights_S of length nr
-  /// while weights_F has length nk (zero on non-representatives).
-  void set_star_weights(iter_scf::hist_vec_layout const& layout,
-                        std::vector<double> const& weights_F, long nb2,
-                        std::vector<double> const* weights_S = nullptr) {
+  /// Restrict basis vectors to this rank's representative band-matrix runs, for ΔF and ΔΣ on the slots of the stars.
+  /// weights has one entry per slot (sqrt of the star size): scaling by it preserves the full-BZ real inner product.
+  void set_star_weights(iter_scf::hist_vec_layout const& layout, std::vector<double> const& weights, long nb2) {
     _compressed = true;
     _runs.clear();
     _compact = 0;
-    auto append = [&](auto slice, long offset, std::vector<double> const& wvec) {
+    auto append = [&](auto slice, long offset) {
       auto [first, end] = slice;
       for (long i = first; i < end;) {
         long len = std::min(end - i, nb2 - i % nb2);
-        double w = wvec[(i / nb2) % wvec.size()];
+        double w = weights[(i / nb2) % weights.size()];
         if (w != 0) {
           _runs.push_back({offset + i - first, _compact, len, w});
           _compact += len;
@@ -122,8 +118,8 @@ public:
         i += len;
       }
     };
-    append(layout.F_startend(), 0, weights_F);
-    append(layout.S_startend(), layout.F_len(), weights_S ? *weights_S : weights_F);
+    append(layout.F_startend(), 0);
+    append(layout.S_startend(), layout.F_len());
   }
 
   /// A step with η below this redirects the next probe along the newest image.

@@ -328,18 +328,29 @@ double max_trace_G_half_beta(imag_axes_ft::IAFT const& FT, sArray_t<Array_view_5
 /**
  * Σ_ij |A_ij|² of a node-shared array, striped over the global communicator.
  *
- * Called by run_lr_efield_calc for ‖Σ_GS(τ)‖² (is the ground-state self-energy zero), ‖S‖² and ‖ΔDm‖². Every node holds
- * the full array, so each rank sums one contiguous chunk of the flattened array and the partial sums are reduced.
+ * Called by run_lr_efield_calc for ‖Σ_GS(τ)‖² (is the ground-state self-energy zero), ‖S‖² and ‖ΔDm‖² (with `stars`, the
+ * full-BZ norm of the ΔDm on the representatives). Every node holds the full array, so each rank sums one contiguous chunk of
+ * the flattened array and the partial sums are reduced.
  *
  * Collective on the global communicator; every rank returns the same value.
  */
 template<typename sArray_type>
-double striped_norm2(utils::mpi_context_t<mpi3::communicator>& mpi, sArray_type const& sA) {
-  // 1. This rank's contiguous chunk of the flattened array
+double striped_norm2(utils::mpi_context_t<mpi3::communicator>& mpi, sArray_type const& sA,
+                     lr_field_stars const* stars = nullptr) {
+  // 1. This rank's contiguous chunk of the flattened array; a rank-4 array on the slots of the stars (ΔDm) counts slot j
+  //    star size times (w² = weight[representative]²)
   ComplexType const* data = sA.local().data();
   auto [i0, i1] = itertools::chunk_range(0, long(sA.local().size()), long(mpi.comm.size()), long(mpi.comm.rank()));
   double norm2 = 0.0;
-  for (long i = i0; i < i1; ++i) norm2 += std::norm(data[i]);
+  for (long i = i0; i < i1; ++i) {
+    double w2 = 1.0;
+    if (stars) {
+      const long nb2 = sA.local().extent(2) * sA.local().extent(3);
+      const double w = stars->k.weight[stars->k.representatives[(i / nb2) % sA.local().extent(1)]];
+      w2 = w * w;
+    }
+    norm2 += w2 * std::norm(data[i]);
+  }
   // 2. Sum over the ranks
   return mpi.comm.all_reduce_value(norm2);
 }
@@ -384,16 +395,18 @@ double B_minus_S_relative_norm(utils::mpi_context_t<mpi3::communicator>& mpi, sA
   return std::sqrt(B_minus_S_norm2 / (double(nw) * S_norm2));
 }
 
-nda::array<double, 2> norm_S_sk(sArray_t<Array_view_4D_t> const& sS_skij) {
+nda::array<double, 2> norm_S_sk(sArray_t<Array_view_4D_t> const& sS_skij, lr_field_stars const* stars = nullptr) {
   const auto shp = sS_skij.shape();
-  const long ns = shp[0], nk = shp[1], nb = shp[2];
+  const long ns = shp[0], nb = shp[2];
+  const long nk = stars ? long(stars->k.representatives.size()) : shp[1];   // with stars: the slots of the representatives
   nda::array<double, 2> S_norm_sk(ns, nk);
   for (long is = 0; is < ns; ++is)
-    for (long ik = 0; ik < nk; ++ik) {
+    for (long slot = 0; slot < nk; ++slot) {
+      const long ik = stars ? stars->k.representatives[slot] : slot;
       double norm2 = 0.0;
       for (long i = 0; i < nb; ++i)
         for (long j = 0; j < nb; ++j) norm2 += std::norm(sS_skij.local()(is, ik, i, j));
-      S_norm_sk(is, ik) = std::sqrt(norm2);
+      S_norm_sk(is, slot) = std::sqrt(norm2);
     }
   return S_norm_sk;
 }
@@ -413,7 +426,7 @@ nda::array<double, 2> norm_S_sk(sArray_t<Array_view_4D_t> const& sS_skij) {
  *
  * @param g_mkij         - [INPUT] bare vertex (3 n_atom, nk, nb, nb) of spin 0, a view of the root's copy of g; with
  *                         `stars` its k axis is stars->representatives
- * @param sDeltaDm_skij  - [INPUT] ΔDm (ns = 1, nk, nb, nb) of the G^E_a solve, on the full BZ
+ * @param sDeltaDm_skij  - [INPUT] ΔDm (ns = 1, nk of g, nb, nb) of the G^E_a solve, on the k of g (with `stars`, its slots)
  * @param k_weight       - [INPUT] k-point weights w_k (nk)
  * @param stars          - [INPUT] k stars of a z field (a = 2), or null: g holds every k
  * @param z_sym          - [INPUT] R and atom maps of the operations of `stars`; not read without `stars`
@@ -432,7 +445,7 @@ void add_born_charge_direction(nda::array_const_view<ComplexType, 4> g_mkij,
   nda::array<ComplexType, 2> t_mk(n_modes, nk_g);
   for (long m = 0; m < n_modes; ++m)
     for (long j = 0; j < nk_g; ++j)
-      t_mk(m, j) = trace_of_product(g_mkij(m, j, all, all), dm(0, stars ? stars->representatives[j] : j, all, all));
+      t_mk(m, j) = trace_of_product(g_mkij(m, j, all, all), dm(0, j, all, all));
   // 2. Σ_k w_k t
   nda::array<ComplexType, 1> t_sum = nda::zeros<ComplexType>(n_modes);
   if (stars)
@@ -456,9 +469,9 @@ void add_born_charge_direction(nda::array_const_view<ComplexType, 4> g_mkij,
  *   3. result = |ΔN| / (spin_factor dm_scale)
  *
  * @param dN           - [INPUT] ΔN of the solve (driver.dyson().compute_lr_Nelec(ΔDm))
- * @param sDeltaDm_skij- [INPUT] ΔDm (ns, nk, nb, nb)
- * @param S_norm_sk    - [INPUT] norm_S_sk
- * @param k_weight     - [INPUT] k-point weights w_k (nk)
+ * @param sDeltaDm_skij- [INPUT] ΔDm (ns, nk_resp, nb, nb)
+ * @param S_norm_sk    - [INPUT] norm_S_sk (ns, nk_resp)
+ * @param k_weight     - [INPUT] k-point weights w_k (nk_resp); with stars the weights of the slots, star size included
  * @param spin_factor  - [INPUT] 2 for spin-unpolarized, non-spinor; 1 otherwise
  */
 double trace_GE_relative(ComplexType dN, sArray_t<Array_view_4D_t> const& sDeltaDm_skij,
@@ -778,6 +791,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   auto& orig_thc = eri.corr_eri->get();
   auto orig_mf = orig_thc.MF();
   auto& mpi = orig_thc.mpi();
+  using sArray_4D_t = math::shm::shared_array<Array_view_4D_t>;
   using sArray_5D_t = math::shm::shared_array<Array_view_5D_t>;
   using sArray_6D_t = math::shm::shared_array<Array_view_6D_t>;
 
@@ -1148,16 +1162,18 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   mpi->comm.barrier();
   lap("3.1 v0 alloc and read");
 
-  // Arrays of the phases. The 5D response arrays are compacted to the representatives of the star set of the phase: the
-  // A1 and Σ'' solves run on the stars sc_stars (the parent-group stars with field_ibz, else the stars of the z-subgroup),
-  // the v_z and A2 solves on the stars of the z-subgroup. The 4D arrays stay full nk.
+  // Arrays of the phases. The response arrays (ΔDm, ΔF, ΔG(τ), ΔΣ(τ)) are compacted to the representatives of the star set of
+  // the phase: the A1 and Σ'' solves run on the stars sc_stars (the parent-group stars with field_ibz, else the stars of the
+  // z-subgroup), the v_z and A2 solves on the stars of the z-subgroup.
   lr_field_stars const* sc_stars = field_ibz ? &*scalar_stars : stars ? &*stars : nullptr;
   const long nk_sc = sc_stars ? long(sc_stars->k.representatives.size()) : nk;
   auto make_5D = [&](long n_w, long n_k) { return math::shm::make_shared_array<Array_view_5D_t>(*mpi, {n_w, ns, n_k, nb, nb}, /*striped=*/true); };
-  auto sDeltaDm_skij = math::shm::make_shared_array<Array_view_4D_t>(*mpi, {ns, nk, nb, nb}, /*striped=*/true);
-  auto sDeltaF_skij = math::shm::make_shared_array<Array_view_4D_t>(*mpi, {ns, nk, nb, nb}, /*striped=*/true);
-  // ΔG(τ) and ΔΣ(τ) of the A1 and Σ'' solves, on the sc_stars slots
+  auto make_4D = [&](long n_k) { return math::shm::make_shared_array<Array_view_4D_t>(*mpi, {ns, n_k, nb, nb}, /*striped=*/true); };
+  // ΔDm, ΔF, ΔG(τ) and ΔΣ(τ) of the A1 and Σ'' solves, on the sc_stars slots
+  std::optional<sArray_4D_t> opt_sDeltaDm, opt_sDeltaF;
   std::optional<sArray_5D_t> opt_sDeltaG, opt_sDeltaSigma;
+  opt_sDeltaDm.emplace(make_4D(nk_sc));
+  opt_sDeltaF.emplace(make_4D(nk_sc));
   opt_sDeltaG.emplace(make_5D(nt, nk_sc));
   if (has_sigma) opt_sDeltaSigma.emplace(make_5D(nt, nk_sc));
   auto* pDeltaSigma = opt_sDeltaSigma ? &(*opt_sDeltaSigma) : nullptr;
@@ -1218,16 +1234,16 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     // A1 has finished assigning W to its frequency owners
     release_q_dist_W(blocks_sc, *W_ops_sc);
     // 4.1 ΔH0 = S solve, ΔF and ΔΣ of its final Dyson pass
-    res.niter(0) = std::get<0>(driver.lr_solve_one(*opt_sDeltaG, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma,
+    res.niter(0) = std::get<0>(driver.lr_solve_one(*opt_sDeltaG, *opt_sDeltaDm, *opt_sDeltaF, pDeltaSigma,
                                                    sS_skij.local(), thc, p));
     // 4.2 B(iω) = S + ΔF + τ->ω ΔΣ(τ)
     opt_sB_sc.emplace(make_5D(nw, nk_sc));
-    lr_total_one_body_perturbation_w(*mpi, ft, sS_skij.local(), sDeltaF_skij, pDeltaSigma, *opt_sB_sc, sc_stars);
+    lr_total_one_body_perturbation_w(*mpi, ft, sS_skij.local(), *opt_sDeltaF, pDeltaSigma, *opt_sB_sc, sc_stars);
     // 4.3 κ̄ = ΔN[G']/Ω = -ΔN[ΔG]/Ω (G' = -ΔG);  ‖ΔDm‖/‖S‖;  ‖B - S‖/‖S‖ over (iω, s, k).
     //     κ̄ is real: S = S† and every source obeys ΔH(-iω) = ΔH(iω)†, so ΔDm = ΔDm† and Tr[S ΔDm] is real
-    res.kappa_bar = -driver.dyson().compute_lr_Nelec(sDeltaDm_skij).real() / volume;
+    res.kappa_bar = -driver.dyson().compute_lr_Nelec(*opt_sDeltaDm).real() / volume;
     const double S_norm2 = striped_norm2(*mpi, sS_skij);
-    res.DeltaDm_Gp_rel = std::sqrt(striped_norm2(*mpi, sDeltaDm_skij) / S_norm2);
+    res.DeltaDm_Gp_rel = std::sqrt(striped_norm2(*mpi, *opt_sDeltaDm, sc_stars) / S_norm2);
     res.B_minus_S_rel = B_minus_S_relative_norm(*mpi, *opt_sB_sc, sS_skij, S_norm2, sc_stars);
     mpi->comm.barrier();
   }
@@ -1244,13 +1260,13 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     p.DeltaH_wskij.emplace(opt_sSigma2_sc->local());
     if (sc_stars && nk_sc == nk) sc_stars->check(mpi->comm, opt_sSigma2_sc->local(), false, "2 B G B");
     // 4a.2 Σ'' = ΔF + ΔΣ(iω) of the solve with ΔH0 = 0
-    res.niter(4) = std::get<0>(driver.lr_solve_one(*opt_sDeltaG, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma,
+    res.niter(4) = std::get<0>(driver.lr_solve_one(*opt_sDeltaG, *opt_sDeltaDm, *opt_sDeltaF, pDeltaSigma,
                                                    /*DeltaH0_skij=*/std::nullopt, thc, p));
     // The solve has finished reading 2 B G B. Drop the view before overwriting the source with Σ''(iω).
     p.DeltaH_wskij.reset();
-    lr_total_one_body_perturbation_w(*mpi, ft, /*DeltaH0_skij=*/std::nullopt, sDeltaF_skij, pDeltaSigma,
+    lr_total_one_body_perturbation_w(*mpi, ft, /*DeltaH0_skij=*/std::nullopt, *opt_sDeltaF, pDeltaSigma,
                                      *opt_sSigma2_sc, sc_stars);
-    res.dkappa_dmu = driver.dyson().compute_lr_Nelec(sDeltaDm_skij).real() / volume;
+    res.dkappa_dmu = driver.dyson().compute_lr_Nelec(*opt_sDeltaDm).real() / volume;
     mpi->comm.barrier();
   }
 
@@ -1292,11 +1308,17 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   // ΔG(τ) and ΔΣ(τ) of the v_z and A2 solves, on the slots of the stars of the z-subgroup
   if (field_ibz) {
     // The parent-star arrays are dead: freed before the z-subgroup ones are allocated
+    opt_sDeltaDm.reset();
+    opt_sDeltaF.reset();
     opt_sDeltaG.reset();
     opt_sDeltaSigma.reset();
+    opt_sDeltaDm.emplace(make_4D(nk_resp));
+    opt_sDeltaF.emplace(make_4D(nk_resp));
     opt_sDeltaG.emplace(make_5D(nt, nk_resp));
     if (has_sigma) opt_sDeltaSigma.emplace(make_5D(nt, nk_resp));
   }
+  auto& sDeltaDm_skij = *opt_sDeltaDm;
+  auto& sDeltaF_skij = *opt_sDeltaF;
   auto& sDeltaG_tskij = *opt_sDeltaG;
   pDeltaSigma = opt_sDeltaSigma ? &(*opt_sDeltaSigma) : nullptr;
 
@@ -1384,8 +1406,8 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     driver.lr_setup(sG_wskij, thc, W.ops.get(), p);
     release_q_dist_W(blocks, *W.ops);  // the W frequency cache of the z-subgroup stars is built just now
     lr_hessian_t hessian(mpi, ft, k_weight_resp, spin_factor, n_modes, has_sigma, ns, nk_resp, nb, /*plain_only=*/false,
-                         /*has_dynamic_source=*/true, stars ? stars->k.representatives : std::vector<long>{});
-    const auto S_norm_sk = norm_S_sk(sS_skij);
+                         /*has_dynamic_source=*/true);
+    const auto S_norm_sk = norm_S_sk(sS_skij, stars ? &*stars : nullptr);
     // The solve of mode m with the sources of modes[m]; returns its iteration count
     auto solve_mode = [&](long m) {
       if (modes[m].DeltaH) p.DeltaH_wskij.emplace(*modes[m].DeltaH);
@@ -1399,7 +1421,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
       res.niter(5 + a) = solve_mode(ia);
       // 7.2 trace_GE_rel = |ΔN_a| / (spin Σ_{s,k} w_k ‖S_k‖ ‖ΔDm_a,k‖), the Cauchy-Schwarz scale of ΔN = Tr[S ΔDm]
       res.trace_GE_rel(a) = trace_GE_relative(driver.dyson().compute_lr_Nelec(sDeltaDm_skij), sDeltaDm_skij, S_norm_sk,
-                                              k_weight, spin_factor);
+                                              k_weight_resp, spin_factor);
       // 7.3 Z^el for the field direction a from δρ^E_a = ΔDm
       if (born_charges && mpi->comm.root())
         add_born_charge_direction(*opt_g_mkij, sDeltaDm_skij, k_weight, vertex_stars, z_sym, spin_factor, a,

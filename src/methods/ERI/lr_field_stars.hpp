@@ -225,18 +225,6 @@ struct lr_field_stars {
     nda::blas::gemm(ComplexType(1), tmp, u, ComplexType(0), dst);
   }
 
-  void expand(auto& mpi, auto& shared, bool vector, bool tr_odd) const {
-    const long nk = k.rep.size(), nb = sewing.shape()[1];
-    auto a = nda::reshape(shared.local(), std::array<long, 3>{shared.local().size()/(nb*nb),nb,nb});
-    nda::array<ComplexType, 2> tmp(nb,nb);
-    for (long j = mpi.node_comm.rank(); j < a.extent(0); j += mpi.node_comm.size()) {
-      long i = j % nk;
-      if (k.rep(i) != i)
-        rotate(i, vector, tr_odd, a(j-i+k.rep(i), nda::ellipsis{}), a(j, nda::ellipsis{}), tmp);
-    }
-    shared.node_sync();
-  }
-
   /// Fill every representative slot of the star set `to` from the compact array `src` of this star set, where this
   /// set is the larger group (`to`'s group is a subgroup, both on the same mesh):
   ///   dst(l, s) = src(l, slot of i) if i is a representative of this set, else  g_i · src(l, slot of rep(i)),
