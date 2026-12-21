@@ -798,6 +798,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   const bool parent_unfold = (orig_mf->nkpts_ibz() < orig_mf->nkpts());
   std::shared_ptr<mf::MF> full_mf_owner;
   std::optional<thc_reader_t> full_thc_owner;
+  lap("1.1 input parse");
   if (parent_unfold) {
     utils::check(parent_thc == nullptr,
                  "run_lr_efield_calc: parent_h_int is redundant when h_int is already symmetry-reduced.");
@@ -904,7 +905,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   nda::array<double, 1> q_vec = {0.0, 0.0, 0.0};
   const double U_MB = double(nw) * ns * nk * nb * nb * 16.0 / 1e6;
 
-  lap("1 input, parent view and MF/THC setup");
+  lap("1.2 checks, parent view and MF/THC setup");
   // 2. Unperturbed state: Dyson solver, G(iω), G(τ), Σ(τ), μ; the ground-state diagnostics
   // On parent_unfold, load directly on *orig_mf (IBZ) so full-BZ 5D G(iw)/G(tau)/Sigma(tau) are never allocated!
   auto state = load_lr_unperturbed_state(*mpi, parent_unfold ? *orig_mf : *mf, ft, h0_source, prefix,
@@ -937,6 +938,8 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   auto& gs_dyson = parent_unfold ? *full_dyson_owner : state.dyson;
   auto& sG_wskij = state.sG_wskij;
   auto const& sS_skij = gs_dyson.sS_skij();
+  app_log(2, "run_lr_efield_calc: LR_INIT timers (s): Dyson {:.3f}, read SCF {:.3f}, update G {:.3f}", init_timer.elapsed("LR_INIT_DYSON"),
+          init_timer.elapsed("LR_INIT_READ_SCF"), init_timer.elapsed("LR_INIT_UPDATE_G"));
   lap("2.1 unperturbed state");
   std::optional<lr_field_stars> stars;
   field_symmetry_t z_sym;  // the operations of the stars, R ẑ = ±ẑ
@@ -1199,6 +1202,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
       });
   }
 
+  app_log(2, "run_lr_efield_calc: LR_INIT_LOAD_W {:.3f} s", init_timer.elapsed("LR_INIT_LOAD_W"));
   lap("2a W operands (field W assembly: B3 solve, packing, bare Z) and aux checks");
   // 3. v0_α into a node-shared (ns, nk, 3, nb, nb) array, read once per node; released right after Phase X step 5.1
   std::optional<sArray_5D_t> opt_sv0_skxij;
@@ -1206,6 +1210,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   if (mpi->node_comm.root()) mf->read_v0(opt_sv0_skxij->local());
   opt_sv0_skxij->node_sync();
   mpi->comm.barrier();
+  lap("3.1 v0 alloc and read");
 
   // Arrays of the phases. The 5D response arrays are compacted to the representatives of the star set of the phase: the
   // A1 and Σ'' solves run on the stars sc_stars (the parent-group stars if td_solves, else the stars of the z-subgroup),
@@ -1268,7 +1273,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   std::optional<dWc0_loan_t> dWc0_loan;
   if (td_solves) dWc0_loan.emplace(*W.ops, W_scalar_ops);
 
-  lap("3 v0, response arrays, frequency cache setup");
+  lap("3.2 response arrays, frequency cache setup");
   // 4. Phase A1 on the sc_stars: G' and B = S + ΔF + ΔΣ(iω), from the response to ΔH0 = S
   {
     lr_driver driver(gs_dyson, q_vec);

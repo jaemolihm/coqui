@@ -140,7 +140,8 @@ lr_driver::lr_driver(simple_dyson& dyson, nda::array<double, 1> const& q_vec)
                   "LR_DRIVER_SETUP_DELTAMU", "LR_DRIVER_SETUP_ALLOC", "LR_DRIVER_SETUP_IBC", "LR_RESET",
                   "LR_DYSON", "LR_HF", "LR_GW_SIGMA",
                    "LR_GW_PI", "LR_GW_W", "LR_QPGW_STATIC",
-                   "LR_ITER_ALG", "LR_PRECOND", "LR_PRECOND_START", "LR_SAVE", "LR_CONVERGENCE"}) {
+                   "LR_ITER_ALG", "LR_PRECOND", "LR_PRECOND_START", "LR_SAVE", "LR_CONVERGENCE",
+                   "LR_FINAL_KERNEL"}) {
     _Timer.add(v);
   }
   _mpi->comm.barrier();
@@ -1224,6 +1225,7 @@ std::tuple<int, ComplexType> lr_driver::lr_solve_one(
     // true if GCR converged and returned x, so that x + r is g(x); a solve that stopped at max_iter (it returns the
     // preconditioned x + M⁻¹r), a kernel-free solve and the ΔΣ term 2 output need the kernel evaluation
     const bool image_from_gcr = use_gcr && converged && !K.empty() && !sDeltaSigma_term2_tskij;
+    _Timer.start("LR_FINAL_KERNEL");
     if (image_from_gcr) {
       // g(x) = x + r on (ΔF, ΔΣ), as the iteration algorithm writes its probe
       if (track_sigma) {
@@ -1239,6 +1241,7 @@ std::tuple<int, ComplexType> lr_driver::lr_solve_one(
                    sDeltaDm_skij, &sDeltaG_tskij, thc, p,
                    sDeltaSigma_term2_tskij);
     }
+    _Timer.stop("LR_FINAL_KERNEL");
   }
 
   // Report results
@@ -1644,6 +1647,8 @@ void lr_driver::print_timers(solvers::lr_rpa_pi* pi_solver,
   // perturbations; every other clock accumulates over the perturbations solved
   // so far.
   app_log(2, "    LR Driver Setup (once):     {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_DRIVER_SETUP"), _Timer.number_of_calls("LR_DRIVER_SETUP"));
+  app_log(2, "    Final kernel call (stationary hessian, outside Total LR SCF): {0:8.3f} sec  {1:4d} calls",
+          _Timer.elapsed("LR_FINAL_KERNEL"), _Timer.number_of_calls("LR_FINAL_KERNEL"));
   app_log(2, "    LR reset (per solve):       {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_RESET"), _Timer.number_of_calls("LR_RESET"));
   app_log(2, "    Total LR SCF:               {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_SCF"), _Timer.number_of_calls("LR_SCF"));
   app_log(2, "      - LR Dyson (total):       {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_DYSON"), _Timer.number_of_calls("LR_DYSON"));
@@ -1671,6 +1676,12 @@ void lr_driver::print_timers(solvers::lr_rpa_pi* pi_solver,
           _Timer.number_of_calls("LR_PRECOND_START") + _Timer.number_of_calls("LR_PRECOND"));
   app_log(2, "      - LR Save (prev arrays):  {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_SAVE"), _Timer.number_of_calls("LR_SAVE"));
   app_log(2, "      - LR Convergence (norms): {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_CONVERGENCE"), _Timer.number_of_calls("LR_CONVERGENCE"));
+  // Total LR SCF minus the totals above (negative if some of them overlap)
+  const double listed = _Timer.elapsed("LR_DYSON") + _Timer.elapsed("LR_HF") + _Timer.elapsed("LR_GW_PI") +
+                        _Timer.elapsed("LR_GW_W") + _Timer.elapsed("LR_GW_SIGMA") + _Timer.elapsed("LR_QPGW_STATIC") +
+                        _Timer.elapsed("LR_ITER_ALG") + _Timer.elapsed("LR_PRECOND_START") + _Timer.elapsed("LR_SAVE") +
+                        _Timer.elapsed("LR_CONVERGENCE");
+  app_log(2, "      - other (Total LR SCF - above): {0:8.3f} sec", _Timer.elapsed("LR_SCF") - listed);
   app_log(2, "");
   // The hessian clocks are reported by lr_hessian_t::print_timers.
 }
