@@ -794,6 +794,33 @@ TEST_CASE("little_group_basis", "[pivot_symmetry]") {
   REQUIRE(d2_seen);
 }
 
+// broadcast_little_group_basis from a root other than 0, as scr_coulomb_t::build_w_irrep_cache does with the basis of IBZ q built on rank
+// q mod nranks: the basis built on rank (case index) mod nranks and broadcast from it equals the basis built on this rank, field by field
+// (exact), at the points of the little_group_basis test (including |H| = 1 and 2-dimensional irreps). On one rank every root is 0.
+TEST_CASE("little_group_basis_broadcast_root", "[pivot_symmetry]") {
+  auto& mpi = utils::make_unit_test_mpi_context();
+  auto& comm = mpi->comm;
+  auto ps_list = c4v_symm_list();
+  auto ps = c4_pivot_symmetry(ps_list);
+  std::vector<std::array<double, 3>> points = {{0.0, 0.0, 0.0}, {0.5, 0.0, 0.0}, {0.5, 0.5, 0.0}, {0.25, 0.25, 0.0}, {0.25, 0.0, 0.0}};
+  long n_mismatch = 0;
+  for (size_t k = 0; k < points.size(); ++k) {
+    nda::array<double, 1> x = {points[k][0], points[k][1], points[k][2]};
+    const int root = int(k % comm.size());
+    auto expected = make_little_group_basis(ps, ps_list, x);
+    little_group_basis_t B;
+    if (comm.rank() == root) B = make_little_group_basis(ps, ps_list, x);
+    broadcast_little_group_basis(comm, B, root);
+    const bool same = B.Np == expected.Np && B.n_H == expected.n_H && B.n_anti == expected.n_anti && B.n_orbits == expected.n_orbits &&
+                      B.irrep_dim == expected.irrep_dim && B.irrep_mult == expected.irrep_mult && B.irrep_kind == expected.irrep_kind &&
+                      B.irrep_partner == expected.irrep_partner && B.col0 == expected.col0 && B.z_block_offset == expected.z_block_offset &&
+                      B.col_ptr == expected.col_ptr && B.row == expected.row && B.val == expected.val;
+    if (!same) ++n_mismatch;
+  }
+  comm.all_reduce_in_place_n(&n_mismatch, 1, std::plus<>{});
+  REQUIRE(n_mismatch == 0);
+}
+
 // lr_w_leg (magnetic average of W, left and right apply) against the dense W_l X W_r on an unrestricted complex X, with W_l at x_l and W_r
 // at x_r built from the Bloch-function law with the antiunitary terms (physical_symmetric_matrix, magnetic), left != right, on the 4 x 4 and
 // 8 x 8 meshes of C4 and C4v at the points of the basis tests (all kinds of irrep; |H| = 1 with an antiunitary element, a blocked leg with

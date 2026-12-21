@@ -22,7 +22,9 @@
 #define COQUI_BORN_CHARGE_FORM_HPP
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -112,6 +114,21 @@ struct field_symmetry_t {
   std::vector<long> axis;                   ///< R ẑ = sign e_axis
   std::vector<std::vector<long>> atom_map;  ///< atom_map[i][κ] = atom at R r_κ, filled if the atoms are mapped
 };
+
+/**
+ * The first atom that an operation of `sym` moves to a different atom, as (index of the operation in the parent group,
+ * atom κ, the atom it is mapped to), or nullopt if every operation maps every atom to itself.
+ *
+ * Called by run_lr_efield_calc before any solve when it computes Born charges with field_from_z: both
+ * born_charges_from_z (all operations of `sym`) and sum_vertex_trace_over_stars (those with R ẑ = ±ẑ) use the atom
+ * map, and neither has been tested for operations that exchange atoms.
+ */
+inline std::optional<std::array<long, 3>> first_atom_moved_by_op(field_symmetry_t const& sym) {
+  for (size_t i = 0; i < sym.R.size(); ++i)
+    for (size_t kappa = 0; kappa < sym.atom_map[i].size(); ++kappa)
+      if (sym.atom_map[i][kappa] != long(kappa)) return std::array<long, 3>{sym.op[i], long(kappa), sym.atom_map[i][kappa]};
+  return std::nullopt;
+}
 
 /**
  * Σ_k w_k t_κβ(k) over the full BZ from t_κβ(k_r) = Tr[g_κβ(k_r) ΔDm(k_r)] at the star representatives k_r, for the

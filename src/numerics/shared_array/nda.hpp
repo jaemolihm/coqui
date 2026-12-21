@@ -270,6 +270,8 @@ namespace math {
       mpi3::shared_communicator* node_comm() const { return _node_comm; }
       mpi3::communicator* communicator() const { return _gcomm; }
       mpi3::communicator* internode_comm() const { return _internode_comm; }
+      /// true if the storage is striped /dev/shm files (no MPI window)
+      bool is_striped() const { return _striped; }
       mpi3::shared_window<value_type>& win() {
         utils::check(_win != nullptr, "shm::shared_array::win: a striped array has no MPI window");
         return *_win;
@@ -363,17 +365,21 @@ namespace math {
     }
 
     /**
-     * Shared memory array, one copy per node
+     * Shared memory array, one copy per node.
+     *
+     * striped = true backs the array with one /dev/shm file per node rank (striped_shm_t), so that the first touch of
+     * a large array runs in parallel. A striped array has no MPI window: synchronise it with node_sync(), not
+     * win().fence().
      */
     template<::nda::MemoryArray Array_base_t>
     auto make_shared_array(utils::mpi_context_t<mpi3::communicator,mpi3::shared_communicator> &ctxt,
-             std::array<long, ::nda::get_rank<std::decay_t<Array_base_t>>> shape) {
+             std::array<long, ::nda::get_rank<std::decay_t<Array_base_t>>> shape, bool striped = false) {
       using Array_t = shared_array<Array_base_t>;
 
       return Array_t(std::addressof(ctxt.comm),
                      std::addressof(ctxt.internode_comm),
                      std::addressof(ctxt.node_comm),
-                     shape);
+                     shape, true, striped);
     }    
 
     /**

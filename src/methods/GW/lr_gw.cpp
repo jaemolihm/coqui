@@ -52,9 +52,10 @@
 namespace methods {
   namespace solvers {
 
-    lr_gw::lr_gw(nda::array<double, 1> const& q_pert, std::string div, bool tr_pairing)
+    lr_gw::lr_gw(nda::array<double, 1> const& q_pert, std::string div, bool tr_pairing, std::string div_response)
       : _q_pert(q_pert),
         _div_treatment(std::move(div)),
+        _div_response(div_response.empty() ? _div_treatment : std::move(div_response)),
         _tr_pairing(tr_pairing),
         _Timer() {
 
@@ -809,9 +810,9 @@ namespace methods {
                                                node_comm->size(), node_comm->rank());
         ComplexType* sigma = sDeltaSigma_tskij.local().data();
         const ComplexType* sigma_ibc = ibc->sDeltaSigma_ibc_tskij->local().data();
-        sDeltaSigma_tskij.win().fence();
+        sDeltaSigma_tskij.node_sync();
         for (long i = i0; i < i1; ++i) sigma[i] += sigma_ibc[i];
-        sDeltaSigma_tskij.win().fence();
+        sDeltaSigma_tskij.node_sync();
         sDeltaSigma_tskij.communicator()->barrier();
         _Timer.stop("SIGMA_AUX_TO_PRIM");
       }
@@ -944,7 +945,7 @@ namespace methods {
         }
       };
       nda::matrix<ComplexType> a(nbnd, nbnd), b(nbnd, nbnd), out_a(nbnd, nbnd), out_b(nbnd, nbnd), tmp(nbnd, nbnd);
-      sDeltaSigma_tskij.win().fence();
+      sDeltaSigma_tskij.node_sync();
       // 1. every (τ, s, pair {k, h = -k-q}) item: both blocks from the old pair, written back
       for (long item = node_rank; item < nts * ns * npairs; item += node_size) {
         const long it = item / (ns * npairs), is = (item / npairs) % ns, ip = item % npairs;
@@ -964,7 +965,7 @@ namespace methods {
         }
         Sigma(it, is, k, nda::ellipsis{}) = out_a;
       }
-      sDeltaSigma_tskij.win().fence();
+      sDeltaSigma_tskij.node_sync();
       sDeltaSigma_tskij.communicator()->barrier();
     }
 
@@ -987,7 +988,8 @@ namespace methods {
         thc_reader_t& thc,
         const nda::array<ComplexType, 1>& eps_inv_head,
         bool is_unpert_G) {
-      auto div_treatment = _div_treatment;
+      // ΔG with the equilibrium head (term 1), G with the response head (term 2)
+      auto div_treatment = is_unpert_G ? _div_response : _div_treatment;
       app_log(3, "  LR divergence correction: {}", div_treatment);
 
       if (thc.MF()->nqpts_ibz() == 1 and div_treatment != "ignore_g0") {
@@ -1014,7 +1016,7 @@ namespace methods {
 
         nda::array<ComplexType, 2> buffer_ib(nbnd, nbnd);
         auto Sigma_loc = sDeltaSigma_tskij.local();
-        sDeltaSigma_tskij.win().fence();
+        sDeltaSigma_tskij.node_sync();
         // Field expansion follows both head contributions and uses only these k.
         const size_t nout = _stars ? _stars->k.representatives.size() : nkpts;
         const bool compact_sigma = (_stars && sDeltaSigma_tskij.shape()[2] == long(nout) && long(nout) < MF->nkpts());
@@ -1044,7 +1046,7 @@ namespace methods {
           }
           nda::blas::gemm(ComplexType(factor), buffer_ib, S_k, ComplexType(1.0), Sigma_ij);
         }
-        sDeltaSigma_tskij.win().fence();
+        sDeltaSigma_tskij.node_sync();
         sDeltaSigma_tskij.communicator()->barrier();
       } else {
         utils::check(false, "Unsupported divergence treatment: {}", div_treatment);

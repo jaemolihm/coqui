@@ -157,7 +157,7 @@ inline double little_group_antiunitary_square_defect(little_group_rep_t const& r
  * The columns are local to the H_x-orbits of the pivots (each orbit lies inside one closed pivot block; the columns of a real irrep
  * span the orbit pair {o, A_0 o}) and are stored
  * sparse (CSC): columns of (i, b) are col0[i] + b m_i + [0, m_i), in the same copy order for every row b.
- * Built by make_little_group_basis (rank 0 of scr_coulomb_t, then broadcast_little_group_basis), read by to_irrep_block and
+ * Built by make_little_group_basis (on rank q mod nranks in scr_coulomb_t, then broadcast_little_group_basis), read by to_irrep_block and
  * from_irrep_block_add. For H_x = {identity} without antiunitary elements (trivial()) U = I and the dense matrix is used as is.
  *
  * Antiunitary elements. If R_g^T x = -x mod 1 for some g, A_0 = D_a K (K: complex conjugation, D_a as above with y = R_g^T x
@@ -775,7 +775,7 @@ inline std::string little_group_basis_attempt(little_group_rep_t const& rep, std
  * (make_little_group_rep), the closure of {D_g} (abort naming x and the pair of operations if it fails), the H_x-orbits
  * of the pivots, and the symmetry-adapted basis from a random element of the group algebra (retried with new random
  * coefficients if two irrep rows come out nearly degenerate or a check fails; aborts after 8 attempts).
- * Called once per run per IBZ q by scr_coulomb_t::build_w_irrep_cache on rank 0.
+ * Called once per run per IBZ q by scr_coulomb_t::build_w_irrep_cache on rank q mod nranks.
  */
 inline little_group_basis_t make_little_group_basis(pivot_symmetry_t const& ps, std::vector<utils::symm_op> const& symm_list,
                                                     nda::ArrayOfRank<1> auto const& x_crys) {
@@ -820,26 +820,26 @@ inline little_group_basis_t make_little_group_basis(pivot_symmetry_t const& ps, 
 }
 
 /**
- * Broadcast of a little_group_basis_t built on rank 0 to the ranks of comm (collective). Called by scr_coulomb_t after
- * rank 0 built the bases of all IBZ q, so that every rank holds the same basis whatever its thread count.
+ * Broadcast of a little_group_basis_t built on rank `root` to the ranks of comm (collective). Called by scr_coulomb_t after
+ * the owner rank of each IBZ q built its basis, so that every rank holds the same basis whatever its thread count.
  */
-inline void broadcast_little_group_basis(auto& comm, little_group_basis_t& B) {
+inline void broadcast_little_group_basis(auto& comm, little_group_basis_t& B, int root = 0) {
   std::array<long, 6> hdr = {B.Np, B.n_H, B.n_orbits, B.n_irrep(), long(B.row.size()), B.n_anti};
-  comm.broadcast_n(hdr.data(), 6, 0);
+  comm.broadcast_n(hdr.data(), 6, root);
   B.Np = hdr[0]; B.n_H = hdr[1]; B.n_orbits = hdr[2]; B.n_anti = hdr[5];
   long ni = hdr[3], nnz = hdr[4];
   B.irrep_kind.resize(ni); B.irrep_partner.resize(ni);
   B.irrep_dim.resize(ni); B.irrep_mult.resize(ni); B.col0.resize(ni); B.z_block_offset.resize(ni + 1);
   B.col_ptr.resize(B.Np + 1); B.row.resize(nnz); B.val.resize(nnz);
-  comm.broadcast_n(B.irrep_dim.data(), ni, 0);
-  comm.broadcast_n(B.irrep_mult.data(), ni, 0);
-  comm.broadcast_n(B.irrep_kind.data(), ni, 0);
-  comm.broadcast_n(B.irrep_partner.data(), ni, 0);
-  comm.broadcast_n(B.col0.data(), ni, 0);
-  comm.broadcast_n(B.z_block_offset.data(), ni + 1, 0);
-  comm.broadcast_n(B.col_ptr.data(), B.Np + 1, 0);
-  comm.broadcast_n(B.row.data(), nnz, 0);
-  comm.broadcast_n(B.val.data(), nnz, 0);
+  comm.broadcast_n(B.irrep_dim.data(), ni, root);
+  comm.broadcast_n(B.irrep_mult.data(), ni, root);
+  comm.broadcast_n(B.irrep_kind.data(), ni, root);
+  comm.broadcast_n(B.irrep_partner.data(), ni, root);
+  comm.broadcast_n(B.col0.data(), ni, root);
+  comm.broadcast_n(B.z_block_offset.data(), ni + 1, root);
+  comm.broadcast_n(B.col_ptr.data(), B.Np + 1, root);
+  comm.broadcast_n(B.row.data(), nnz, root);
+  comm.broadcast_n(B.val.data(), nnz, root);
   build_irrep_transform_plan(B);
 }
 

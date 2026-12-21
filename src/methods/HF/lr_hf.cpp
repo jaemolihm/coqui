@@ -823,7 +823,7 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
     if (_mpi->node_comm.root()) {
       sDeltaF_skij.local() += ibc->DeltaF_ibc_skij;
     }
-    sDeltaF_skij.win().fence();
+    sDeltaF_skij.node_sync();
   }
 
   dDeltaDm_skPQ.reset();
@@ -896,14 +896,14 @@ void lr_hf::thc_lr_hartree_only(const sArray_t<AF_t>& sDeltaDm_skij,
   //     all_reduce_parallel is bit-identical to all_reduce.
   _Timer.start("AUX_TO_PRIM");
   auto& F_comm = *sDeltaF_skij.communicator();
-  sDeltaF_skij.win().fence();
+  sDeltaF_skij.node_sync();
   auto DeltaF_loc = sDeltaF_skij.local();
   long nsk_ibz = ns * nkpts_ibz;
   nda::range sk_ibz_rng(std::min<long>(F_comm.rank(), nsk_ibz), nsk_ibz, F_comm.size());
   for (auto ip : nda::range(npol))
     lr_thc_comm::aux_to_primary_diagonal(ip, ip, ComplexType(1.0), DeltaJ_PP, DeltaF_loc,
                                          sk_ibz_rng, thc, _MF->ks_to_k(0), _kpq_map);
-  sDeltaF_skij.win().fence();
+  sDeltaF_skij.node_sync();
   _Timer.stop("AUX_TO_PRIM");
 
   _Timer.start("FINAL_REDUCE");
@@ -964,7 +964,7 @@ void lr_hf::LR_HF_K_correction(sArray_t<AF_t>& sDeltaF_skij,
   int node_size = node_comm->size();
   nda::matrix<ComplexType> buffer(nbnd, nbnd);
   auto DeltaF_loc = sDeltaF_skij.local();
-  sDeltaF_skij.win().fence();
+  sDeltaF_skij.node_sync();
   // The field driver expands exchange and its head together, also under HSEX.
   const long nout = _stars ? long(_stars->k.representatives.size()) : nkpts_ibz;
   for (long i = node_rank; i < ns * nout; i += node_size) {
@@ -987,7 +987,7 @@ void lr_hf::LR_HF_K_correction(sArray_t<AF_t>& sDeltaF_skij,
     auto DeltaF_sk = DeltaF_loc(is, ik, all, all);
     nda::blas::gemm(ComplexType(1.0), buffer, S_k, ComplexType(1.0), DeltaF_sk);
   }
-  sDeltaF_skij.win().fence();
+  sDeltaF_skij.node_sync();
   sDeltaF_skij.communicator()->barrier();
 }
 

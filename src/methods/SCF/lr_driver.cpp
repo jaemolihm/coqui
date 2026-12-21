@@ -140,7 +140,8 @@ lr_driver::lr_driver(simple_dyson& dyson, nda::array<double, 1> const& q_vec)
                   "LR_DRIVER_SETUP_DELTAMU", "LR_DRIVER_SETUP_ALLOC", "LR_DRIVER_SETUP_IBC", "LR_RESET",
                   "LR_DYSON", "LR_HF", "LR_GW_SIGMA",
                    "LR_GW_PI", "LR_GW_W", "LR_QPGW_STATIC",
-                   "LR_ITER_ALG", "LR_PRECOND", "LR_PRECOND_START", "LR_SAVE", "LR_CONVERGENCE"}) {
+                   "LR_ITER_ALG", "LR_PRECOND", "LR_PRECOND_START", "LR_SAVE", "LR_CONVERGENCE",
+                   "LR_FINAL_KERNEL"}) {
     _Timer.add(v);
   }
   _mpi->comm.barrier();
@@ -398,13 +399,13 @@ void lr_driver::lr_setup(
     _lr_hf_pc->set_shared_U_cache(p.hf_U_cache);
   }
   if (K.has_sigma()) {
-    _lr_gw = std::make_unique<solvers::lr_gw>(_lr_dyson.q_vec(), p.div_treatment, p.tr_pairing);
+    _lr_gw = std::make_unique<solvers::lr_gw>(_lr_dyson.q_vec(), p.div_treatment, p.tr_pairing, p.response_div_treatment);
     _lr_gw->set_ibz_G_map(p.ibz_G_map);
   }
   // Split-term mode (one-shot G0W0) needs a second lr_gw for term 2: each solver
   // caches a workspace keyed on its (term1,term2) usage.
   if (p.split_sigma_terms) {
-    _lr_gw2 = std::make_unique<solvers::lr_gw>(_lr_dyson.q_vec(), p.div_treatment, p.tr_pairing);
+    _lr_gw2 = std::make_unique<solvers::lr_gw>(_lr_dyson.q_vec(), p.div_treatment, p.tr_pairing, p.response_div_treatment);
     _lr_gw2->set_ibz_G_map(p.ibz_G_map);
   }
   if (K.sigma_G_dW) {
@@ -513,20 +514,20 @@ void lr_driver::lr_setup(
   if (!K.has_sigma()) {
     // ΔDm-only Dyson pass (Σ-free kernel)
     _sDeltaF_dyson_in.emplace(math::shm::make_shared_array<Array_view_4D_t>(
-        *_mpi, {_ns, _nkpts_ibz, _nbnd, _nbnd}));
+        *_mpi, {_ns, _nkpts_ibz, _nbnd, _nbnd}, /*striped=*/true));
   }
   if (!p.precond_kernel.empty()) {
     // Preconditioner: the gathered residual, the ΔDm of its ΔΣ part, and the
     // inner iterate with its ΔDm.
     auto make_F = [&]() { return math::shm::make_shared_array<Array_view_4D_t>(
-        *_mpi, {_ns, _nkpts_ibz, _nbnd, _nbnd}); };
+        *_mpi, {_ns, _nkpts_ibz, _nbnd, _nbnd}, /*striped=*/true); };
     _sDeltaF_pc_r.emplace(make_F());
     _sDeltaF_pc_y.emplace(make_F());
     _sDeltaDm_pc.emplace(make_F());
     _sDeltaDm_pc_y.emplace(make_F());
     if (!borrow_delta_G)
       _sDeltaSigma_r.emplace(math::shm::make_shared_array<Array_view_5D_t>(
-          *_mpi, {_nts, _ns, n_resp, _nbnd, _nbnd}));
+          *_mpi, {_nts, _ns, n_resp, _nbnd, _nbnd}, /*striped=*/true));
   }
   _Timer.stop("LR_DRIVER_SETUP_ALLOC");
 
@@ -644,10 +645,11 @@ void lr_driver::apply_kernel_gw(
 
   // Extract Δeps_inv_head from ΔW for divergence correction term 2 (q_pert=0 only)
   nda::array<ComplexType, 1> delta_eps_inv_head;
-  if (p.div_treatment != "ignore_g0" && is_q_gamma()) {
+  const std::string& response_div = p.response_div_treatment.empty() ? p.div_treatment : p.response_div_treatment;
+  if (response_div != "ignore_g0" && is_q_gamma()) {
     auto [delta_eps_inv_q, delta_head] =
         solvers::div_utils::eps_inv_head_t(
-            dDeltaW_tqPQ, thc, *thc.MF(), _dyson.FT(), p.div_treatment, /*is_lr=*/true,
+            dDeltaW_tqPQ, thc, *thc.MF(), _dyson.FT(), response_div, /*is_lr=*/true,
             compact ? p.field_stars : nullptr, p.vector_source);
     delta_eps_inv_head = std::move(delta_head);
   }
@@ -676,11 +678,11 @@ void lr_driver::apply_kernel_gw(
     // Accumulate term2 into sSigma_tskij_out so it holds the total ΔΣ.
     // Both arrays are node-replicated shared memory (each solver all_reduced
     // its result), so add once per node on the node root.
-    sSigma_tskij_out.win().fence();
-    sDeltaSigma_term2_tskij->win().fence();
+    sSigma_tskij_out.node_sync();
+    sDeltaSigma_term2_tskij->node_sync();
     if (_mpi->node_comm.root())
       sSigma_tskij_out.local() += sDeltaSigma_term2_tskij->local();
-    sSigma_tskij_out.win().fence();
+    sSigma_tskij_out.node_sync();
     _mpi->comm.barrier();
   } else {
     // Both terms, fused: ΔΣ = -ΔG ⊙ W_c - G ⊙ ΔW in a single R-space pass.
@@ -761,8 +763,8 @@ void lr_driver::precond_apply(nda::array<ComplexType, 1> const& r,
   auto S_range = _hist_layout.S_range();
 
   // Gather r = (r_F, r_Σ) into shared memory.
-  r_F.win().fence();
-  r_S.win().fence();
+  r_F.node_sync();
+  r_S.node_sync();
   _hist_layout.F_view_slice(r_F.local()) = r(F_range);
   _hist_layout.S_view_slice(r_S.local()) = r(S_range);
   utils::complete_shared_slices(*_mpi, _hist_layout.pmap(), r_F, r_S);
@@ -903,9 +905,9 @@ std::tuple<int, ComplexType> lr_driver::lr_solve_one(
 
   // dst <- src on the node-replicated shared window.
   auto copy_shm = [&](auto& dst, auto& src) {
-    dst.win().fence();
+    dst.node_sync();
     if (_mpi->node_comm.root()) dst.local() = src.local();
-    dst.win().fence();
+    dst.node_sync();
     _mpi->node_comm.barrier();
   };
 
@@ -1222,8 +1224,10 @@ std::tuple<int, ComplexType> lr_driver::lr_solve_one(
   // keeps ΔF/ΔΣ as the iterate the final Dyson pass was fed.
   if (p.hessian() && p.hessian_stationary) {
     // true if GCR converged and returned x, so that x + r is g(x); a solve that stopped at max_iter (it returns the
-    // preconditioned x + M⁻¹r), a kernel-free solve and the ΔΣ term 2 output need the kernel evaluation
-    const bool image_from_gcr = use_gcr && converged && !K.empty() && !sDeltaSigma_term2_tskij;
+    // preconditioned x + M⁻¹r), a kernel-free solve, the ΔΣ term 2 output and the embedding (whose ΔW^loc is a side
+    // output of the kernel evaluation) need the kernel evaluation
+    const bool image_from_gcr = use_gcr && converged && !K.empty() && !sDeltaSigma_term2_tskij && !p.embedding;
+    _Timer.start("LR_FINAL_KERNEL");
     if (image_from_gcr) {
       // g(x) = x + r on (ΔF, ΔΣ), as the iteration algorithm writes its probe
       if (track_sigma) {
@@ -1239,6 +1243,7 @@ std::tuple<int, ComplexType> lr_driver::lr_solve_one(
                    sDeltaDm_skij, &sDeltaG_tskij, thc, p,
                    sDeltaSigma_term2_tskij);
     }
+    _Timer.stop("LR_FINAL_KERNEL");
   }
 
   // Report results
@@ -1644,6 +1649,8 @@ void lr_driver::print_timers(solvers::lr_rpa_pi* pi_solver,
   // perturbations; every other clock accumulates over the perturbations solved
   // so far.
   app_log(2, "    LR Driver Setup (once):     {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_DRIVER_SETUP"), _Timer.number_of_calls("LR_DRIVER_SETUP"));
+  app_log(2, "    Final kernel call (stationary hessian, outside Total LR SCF): {0:8.3f} sec  {1:4d} calls",
+          _Timer.elapsed("LR_FINAL_KERNEL"), _Timer.number_of_calls("LR_FINAL_KERNEL"));
   app_log(2, "    LR reset (per solve):       {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_RESET"), _Timer.number_of_calls("LR_RESET"));
   app_log(2, "    Total LR SCF:               {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_SCF"), _Timer.number_of_calls("LR_SCF"));
   app_log(2, "      - LR Dyson (total):       {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_DYSON"), _Timer.number_of_calls("LR_DYSON"));
@@ -1671,6 +1678,12 @@ void lr_driver::print_timers(solvers::lr_rpa_pi* pi_solver,
           _Timer.number_of_calls("LR_PRECOND_START") + _Timer.number_of_calls("LR_PRECOND"));
   app_log(2, "      - LR Save (prev arrays):  {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_SAVE"), _Timer.number_of_calls("LR_SAVE"));
   app_log(2, "      - LR Convergence (norms): {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_CONVERGENCE"), _Timer.number_of_calls("LR_CONVERGENCE"));
+  // Total LR SCF minus the totals above (negative if some of them overlap)
+  const double listed = _Timer.elapsed("LR_DYSON") + _Timer.elapsed("LR_HF") + _Timer.elapsed("LR_GW_PI") +
+                        _Timer.elapsed("LR_GW_W") + _Timer.elapsed("LR_GW_SIGMA") + _Timer.elapsed("LR_QPGW_STATIC") +
+                        _Timer.elapsed("LR_ITER_ALG") + _Timer.elapsed("LR_PRECOND_START") + _Timer.elapsed("LR_SAVE") +
+                        _Timer.elapsed("LR_CONVERGENCE");
+  app_log(2, "      - other (Total LR SCF - above): {0:8.3f} sec", _Timer.elapsed("LR_SCF") - listed);
   app_log(2, "");
   // The hessian clocks are reported by lr_hessian_t::print_timers.
 }

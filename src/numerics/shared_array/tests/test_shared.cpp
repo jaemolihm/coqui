@@ -340,4 +340,25 @@ TEST_CASE("striped_shared_array", "[math]") {
   REQUIRE(check_all(B) == 0);
 }
 
+// make_shared_array(ctxt, shape, striped): the flag selects the storage (no MPI window if striped), and the array keeps
+// the values every rank wrote into its element slice once node_sync has run (the call that replaces win().fence()).
+TEST_CASE("make_shared_array_striped_flag", "[math]") {
+  auto& mpi = utils::make_unit_test_mpi_context();
+  for (bool striped : {false, true}) {
+    auto A = make_shared_array<nda::array_view<ComplexType, 2>>(*mpi, {1013, 7}, striped);
+    REQUIRE(A.is_striped() == striped);
+    const long size = A.size(), np = mpi->node_comm.size();
+    auto flat = ::nda::reshape(A.local(), std::array<long, 1>{size});
+    auto [b, e] = itertools::chunk_range(0, size, np, mpi->node_comm.rank());
+    for (long i = b; i < e; ++i) flat(i) = ComplexType(double(i), -double(mpi->node_comm.rank()));
+    A.node_sync();
+    long nbad = 0;
+    for (int r = 0; r < np; ++r) {
+      auto [rb, re] = itertools::chunk_range(0, size, np, r);
+      for (long i = rb; i < re; ++i) if (flat(i) != ComplexType(double(i), -double(r))) ++nbad;
+    }
+    REQUIRE(nbad == 0);
+  }
+}
+
 } // bdft_tests

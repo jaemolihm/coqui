@@ -62,8 +62,8 @@ auto get_mf_MOs(utils::mpi_context_t<mpi3::communicator> &context, mf::MF &mf)
 void update_MOs(sArray_t<Array_view_4D_t> &sMO_skij, sArray_t<Array_view_3D_t> &sE_ski,
                 const sArray_t<Array_view_4D_t> &sF_skij, const sArray_t<Array_view_4D_t> &sS_skij) {
   auto [ns, nkpts, nbnd, nbnd2] = sF_skij.shape();
-  sMO_skij.win().fence();
-  sE_ski.win().fence();
+  sMO_skij.node_sync();
+  sE_ski.node_sync();
   for (long sk = sF_skij.node_comm()->rank(); sk < ns*nkpts; sk+=sF_skij.node_comm()->size()) {
     long is = sk / nkpts;
     long ik = sk % nkpts;
@@ -74,8 +74,8 @@ void update_MOs(sArray_t<Array_view_4D_t> &sMO_skij, sArray_t<Array_view_3D_t> &
     sMO_skij.local()(is, ik, nda::ellipsis{}) = coeffs;
     for (long i = 0; i < sE_ski.shape()[2]; ++i) sE_ski.local()(is, ik, i) = mo_e(i);
   }
-  sMO_skij.win().fence();
-  sE_ski.win().fence();
+  sMO_skij.node_sync();
+  sE_ski.node_sync();
 }
 
 void update_Dm(sArray_t<Array_view_4D_t> &sDm_skij,
@@ -87,7 +87,7 @@ void update_Dm(sArray_t<Array_view_4D_t> &sDm_skij,
   nda::array<RealType, 1> occ(nbnd);
   nda::array<ComplexType, 2> fCdag(nbnd, nbnd);
 
-  sDm_skij.win().fence();
+  sDm_skij.node_sync();
   for (size_t sk = sDm_skij.node_comm()->rank(); sk < ns*nkpts; sk += sDm_skij.node_comm()->size()) {
     size_t is = sk / nkpts;
     size_t ik = sk % nkpts;
@@ -102,7 +102,7 @@ void update_Dm(sArray_t<Array_view_4D_t> &sDm_skij,
     auto Dm = sDm_skij.local()(is, ik, nda::ellipsis{});
     nda::blas::gemm(C, fCdag, Dm);
   }
-  sDm_skij.win().fence();
+  sDm_skij.node_sync();
 }
 
 void update_G(sArray_t<Array_view_5D_t> &sG_tskij,
@@ -124,7 +124,7 @@ void update_G(sArray_t<Array_view_5D_t> &sG_tskij,
   nda::array<double, 1> tau_mesh = x_to_tau(x_mesh);
   nda::array<ComplexType, 2> GCdag_aj(nbnd, nbnd);
 
-  sG_tskij.win().fence();
+  sG_tskij.node_sync();
   for (size_t tsk = sG_tskij.node_comm()->rank(); tsk < nts*ns*nkpts; tsk += sG_tskij.node_comm()->size()) {
     size_t it = tsk / (ns*nkpts); // tsk = it*ns*nkpts + is*nkpts + ik
     size_t is = (tsk / nkpts) % ns;
@@ -139,7 +139,7 @@ void update_G(sArray_t<Array_view_5D_t> &sG_tskij,
     auto G_ij = sG_tskij.local()(it, is, ik, nda::ellipsis{});
     nda::blas::gemm(C_ia, GCdag_aj, G_ij);
   }
-  sG_tskij.win().fence();
+  sG_tskij.node_sync();
   sG_tskij.communicator()->barrier();
 }
 
@@ -149,7 +149,7 @@ void update_G_omega(sArray_t<Array_view_5D_t> &sG_wskij,
   auto [nw, ns, nkpts, nbnd, nbnd2] = sG_wskij.shape();
   nda::array<ComplexType, 2> GCdag_aj(nbnd, nbnd);
 
-  sG_wskij.win().fence();
+  sG_wskij.node_sync();
   for (size_t wsk = sG_wskij.node_comm()->rank(); wsk < nw*ns*nkpts; wsk += sG_wskij.node_comm()->size()) {
     size_t iw = wsk / (ns*nkpts); // wsk = iw*ns*nkpts + is*nkpts + ik
     size_t is = (wsk / nkpts) % ns;
@@ -166,7 +166,7 @@ void update_G_omega(sArray_t<Array_view_5D_t> &sG_wskij,
     auto G_ij = sG_wskij.local()(iw, is, ik, nda::ellipsis{});
     nda::blas::gemm(C_ia, GCdag_aj, G_ij);
   }
-  sG_wskij.win().fence();
+  sG_wskij.node_sync();
   sG_wskij.communicator()->barrier();
 }
 
@@ -186,14 +186,14 @@ void compute_G_from_mf(h5::group iter_grp, imag_axes_ft::IAFT &ft,
       {ns, nkpts_ibz, nbnd});
   double mu;
 
-  sMO_skia.win().fence();
+  sMO_skia.node_sync();
   if (sG_tskij.node_comm()->root()) {
     auto MO_loc = sMO_skia.local();
     auto E_loc = sE_ska.local();
     nda::h5_read(iter_grp, "MO_skia", MO_loc);
     nda::h5_read(iter_grp, "E_ska", E_loc);
   }
-  sMO_skia.win().fence();
+  sMO_skia.node_sync();
   h5::h5_read(iter_grp, "mu", mu);
 
   update_G(sG_tskij, sMO_skia, sE_ska, mu, ft);
@@ -354,9 +354,9 @@ void solve_qp_eqn(sArray_t<Array_view_3D_t> &sE_ska,
   sE_ska.set_zero();
   {
     auto E_ska_loc = dE_ska.local();
-    sE_ska.win().fence();
+    sE_ska.node_sync();
     sE_ska.local()(s_rng, k_rng, a_rng) = E_ska_loc;
-    sE_ska.win().fence();
+    sE_ska.node_sync();
     sE_ska.all_reduce();
   }
   dE_ska.reset();
@@ -413,16 +413,16 @@ void add_evscf_vcorr(MBState &mb_state,
   /** Update sHeff_skij with the new QP energies while keeping MO coefficients the same */
   // Basis transformation back to the primary basis.
   auto sMOinv_skai = make_shared_array<Array_view_4D_t>(*mpi, {ns, nkpts, nbnd, nbnd});
-  sMOinv_skai.win().fence();
+  sMOinv_skai.node_sync();
   for (size_t sk = mpi->node_comm.rank(); sk < ns*nkpts; sk += mpi->node_comm.size()) {
     size_t is = sk / nkpts;
     size_t ik = sk % nkpts;
     auto MO = make_matrix_view(sMO_skia.local()(is, ik, nda::ellipsis{}));
     sMOinv_skai.local()(is, ik, nda::ellipsis{}) = nda::inverse(MO);
   }
-  sMOinv_skai.win().fence();
+  sMOinv_skai.node_sync();
 
-  sHeff_skij.win().fence();
+  sHeff_skij.node_sync();
   if (mpi->node_comm.rank() < ns*nkpts) {
     nda::array<ComplexType, 2> C_aj(nbnd, nbnd);
     nda::array<ComplexType, 2> Cdag_ia(nbnd, nbnd);
@@ -437,7 +437,7 @@ void add_evscf_vcorr(MBState &mb_state,
       nda::blas::gemm(Cdag_ia, C_aj, sHeff_skij.local()(is, ik, nda::ellipsis{}));
     }
   }
-  sHeff_skij.win().fence();
+  sHeff_skij.node_sync();
 }
 
 auto qp_approx(const sArray_t<Array_view_5D_t> &sSigma_tskij,
@@ -529,7 +529,7 @@ auto qp_approx(const sArray_t<Array_view_5D_t> &sSigma_tskij,
   AC.init(iw_mesh, Sigma_loc_2D, qp_params.Nfit);
 
   auto sVcorr_skij = make_shared_array<Array_view_4D_t>(*comm, *internode_comm, *node_comm, {ns, nkpts, nbnd, nbnd});
-  sVcorr_skij.win().fence();
+  sVcorr_skij.node_sync();
   for (size_t I = 0; I < dim1; ++I) {
     auto [s, k, a, b] = I_to_skab(I);
     if (qp_params.off_diag_mode == "qp_energy") {
@@ -544,22 +544,22 @@ auto qp_approx(const sArray_t<Array_view_5D_t> &sSigma_tskij,
       utils::check(false, "qp_approx: unknown off-diagonal mode: {}", qp_params.off_diag_mode);
     }
   }
-  sVcorr_skij.win().fence();
+  sVcorr_skij.node_sync();
   sVcorr_skij.all_reduce();
 
   // prepare for inverse transformation from MO to primary basis
   auto sMOinv_skai = make_shared_array<Array_view_4D_t>(*comm, *internode_comm, *node_comm, {ns, nkpts, nbnd, nbnd});
-  sMOinv_skai.win().fence();
+  sMOinv_skai.node_sync();
   for (size_t sk = node_comm->rank(); sk < ns*nkpts; sk += node_comm->size()) {
     size_t is = sk / nkpts;
     size_t ik = sk % nkpts;
     auto MO = make_matrix_view(sMO_skia.local()(is, ik, nda::ellipsis{}));
     sMOinv_skai.local()(is, ik, nda::ellipsis{}) = nda::inverse(MO);
   }
-  sMOinv_skai.win().fence();
+  sMOinv_skai.node_sync();
 
   // Hermitize V_QPGW and then do basis transformation from MO to primary basis
-  sVcorr_skij.win().fence();
+  sVcorr_skij.node_sync();
   if (node_comm->rank() < ns*nkpts) {
     nda::array<ComplexType, 2> V_QPGW_ab(nbnd, nbnd);
     nda::array<ComplexType, 2> VC_aj(nbnd, nbnd);
@@ -577,7 +577,7 @@ auto qp_approx(const sArray_t<Array_view_5D_t> &sSigma_tskij,
       nda::blas::gemm(Cdag_ia, VC_aj, sVcorr_skij.local()(is, ik, nda::ellipsis{}));
     }
   }
-  sVcorr_skij.win().fence();
+  sVcorr_skij.node_sync();
   return sVcorr_skij;
 }
 
@@ -677,7 +677,7 @@ auto lr_qp_approx(const sArray_t<Array_view_5D_t> &sDeltaSigma_tskij,
   AC.init(iw_mesh, DeltaSigma_loc_2D, qp_params.Nfit);
 
   auto sDeltaVcorr_skij = make_shared_array<Array_view_4D_t>(*comm, *internode_comm, *node_comm, {ns, nkpts, nbnd, nbnd});
-  sDeltaVcorr_skij.win().fence();
+  sDeltaVcorr_skij.node_sync();
   for (size_t I = 0; I < dim1; ++I) {
     auto [s, k, a, b] = I_to_skab(I);
     long kq = kpq_map(k);
@@ -694,22 +694,22 @@ auto lr_qp_approx(const sArray_t<Array_view_5D_t> &sDeltaSigma_tskij,
       utils::check(false, "lr_qp_approx: unknown off-diagonal mode: {}", qp_params.off_diag_mode);
     }
   }
-  sDeltaVcorr_skij.win().fence();
+  sDeltaVcorr_skij.node_sync();
   sDeltaVcorr_skij.all_reduce();
 
   // prepare for inverse transformation from MO to primary basis (all k)
   auto sMOinv_skai = make_shared_array<Array_view_4D_t>(*comm, *internode_comm, *node_comm, {ns, nkpts, nbnd, nbnd});
-  sMOinv_skai.win().fence();
+  sMOinv_skai.node_sync();
   for (size_t sk = node_comm->rank(); sk < ns*nkpts; sk += node_comm->size()) {
     size_t is = sk / nkpts;
     size_t ik = sk % nkpts;
     auto MO = make_matrix_view(sMO_skia.local()(is, ik, nda::ellipsis{}));
     sMOinv_skai.local()(is, ik, nda::ellipsis{}) = nda::inverse(MO);
   }
-  sMOinv_skai.win().fence();
+  sMOinv_skai.node_sync();
 
   // back-transform: ΔV_QPGW,ij(k) = (C(k+q)⁻¹)† · [Herm?] ΔV_ab · C(k)⁻¹
-  sDeltaVcorr_skij.win().fence();
+  sDeltaVcorr_skij.node_sync();
   if (node_comm->rank() < ns*nkpts) {
     nda::array<ComplexType, 2> DeltaV_ab(nbnd, nbnd);
     nda::array<ComplexType, 2> DeltaVC_aj(nbnd, nbnd);
@@ -733,7 +733,7 @@ auto lr_qp_approx(const sArray_t<Array_view_5D_t> &sDeltaSigma_tskij,
       nda::blas::gemm(Cdag_ia, DeltaVC_aj, sDeltaVcorr_skij.local()(is, ik, nda::ellipsis{}));
     }
   }
-  sDeltaVcorr_skij.win().fence();
+  sDeltaVcorr_skij.node_sync();
   return sDeltaVcorr_skij;
 }
 
@@ -896,10 +896,10 @@ double solve_iterative(utils::mpi_context_t<comm_t> &context, iter_scf::iter_scf
         auto [ns, nk, nao, nao2] = sHeff_skij.shape();
         auto sC = math::shm::make_shared_array<Array_view_4D_t>(
             context.comm, context.internode_comm, context.node_comm, {ns, nk, nao, nao2});
-        sC.win().fence();
+        sC.node_sync();
         iter_scf::heff_commutator(context.node_comm, sC.local(), sHeff_skij.local(),
                                   sDm_skij.local(), sS_skij.local());
-        sC.win().fence();
+        sC.node_sync();
         residual_vec->F = mix_state.layout.F_view_slice(sC.local());
       }
     }

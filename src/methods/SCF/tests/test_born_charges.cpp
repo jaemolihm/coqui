@@ -82,9 +82,30 @@ TEST_CASE("born_charge_star_sum", "[born_charges]") {
       z_sym.axis.push_back(2);
       z_sym.atom_map.push_back({0, 1});
     }
+    // The guard of run_lr_efield_calc: atoms fixed by every operation pass; one operation that exchanges the atoms is
+    // reported with its parent-group index, the atom and its image, whatever the axis of its R ẑ
+    REQUIRE_FALSE(first_atom_moved_by_op(z_sym).has_value());
+    auto z_sym_swap = z_sym;
+    z_sym_swap.atom_map.back() = {1, 0};
+    auto moved = first_atom_moved_by_op(z_sym_swap);
+    REQUIRE(moved.has_value());
+    REQUIRE((*moved) == std::array<long, 3>{z_sym.op.back(), 0, 1});
+    z_sym_swap.axis.back() = 0;  // an operation that maps ẑ to x̂ is checked too
+    REQUIRE(first_atom_moved_by_op(z_sym_swap).has_value());
     field_stars stars(nda::array<double, 2>(mf.kpts_crystal()), ops, characters, time_reversal);
     const long nk = mf.nkpts(), nr = stars.representatives.size();
     REQUIRE(nr < nk);
+    // The guard of the symmetry-reduced parent path: the star representatives are one seed per star; adding any other
+    // member of a star as a seed puts two seeds in one star
+    nda::array<double, 2> pts(mf.kpts_crystal());
+    REQUIRE_FALSE(two_seeds_in_one_star(pts, ops, stars.representatives, time_reversal).has_value());
+    long member = 0;
+    while (stars.rep(member) == member) ++member;  // a point that is not its star's representative
+    auto seeds_two = stars.representatives;
+    seeds_two.push_back(member);
+    auto pair = two_seeds_in_one_star(pts, ops, seeds_two, time_reversal);
+    REQUIRE(pair.has_value());
+    REQUIRE(((*pair)[0] == stars.rep(member) || (*pair)[1] == stars.rep(member)));
 
     // 2. The vertex at every k and at the representatives
     nda::array<double, 1> q = {0.0, 0.0, 0.0};

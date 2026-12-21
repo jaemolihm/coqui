@@ -713,6 +713,8 @@ void write_efield_results(std::string const& out_file, efield_results const& res
  *                   store_parent_symmetry; not with the extra modes of run_phonon. The ε∞ off-diagonal elements are
  *                   exactly zero, the diagnostics herm_* are those of the 1 x 1 block, niter and trace_GE_rel are zero
  *                   for the directions not solved; the attribute field_from_z is written.
+ *   response_div_treatment  unset; the div_treatment of the head of the response Δε⁻¹ (ΔW rung and the ΔΣ term that multiplies G),
+ *                   overriding that of the checkpoint. The equilibrium head (W_c in ΔG·W_c, HSEX) always uses the checkpoint's.
  * The kernel, hessian, fix_density and preconditioner keys of run_lr are driven here and rejected if given.
  *
  * Extra static modes (`extra` set). Phase A2 also solves the n_extra modes of the stack extra->DeltaH0_mskij, in the same
@@ -798,6 +800,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   const bool parent_unfold = (orig_mf->nkpts_ibz() < orig_mf->nkpts());
   std::shared_ptr<mf::MF> full_mf_owner;
   std::optional<thc_reader_t> full_thc_owner;
+  lap("1.1 input parse");
   if (parent_unfold) {
     utils::check(parent_thc == nullptr,
                  "run_lr_efield_calc: parent_h_int is redundant when h_int is already symmetry-reduced.");
@@ -830,8 +833,11 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
                "IBZ h5 and copy Orbitals/v0_skxij into that file before unfolding.");
   std::string input_file = prefix + ".mbpt.h5";
   utils::check(std::filesystem::exists(input_file), "run_lr_efield_calc: Input checkpoint {} does not exist!", input_file);
-  utils::check(!read_hf_div_treatment(*mpi, input_file, input_grp).ends_with("_metal"),
-               "run_lr_efield_calc: a '*_metal' hf_div_treatment is not supported, ε∞ needs the gapped treatment.");
+  // "metal" anywhere in the name selects the metallic branch of the head fit (extrapolate_eps_inv_q0), e.g. gygi_closed_metal_order_4
+  const auto hf_div_saved = read_hf_div_treatment(*mpi, input_file, input_grp);
+  utils::check(hf_div_saved.find("metal") == std::string::npos,
+               "run_lr_efield_calc: the hf_div_treatment '{}' selects the metallic branch, which is not supported, ε∞ needs the "
+               "gapped treatment.", hf_div_saved);
 
   utils::check(!born_charges || mf->nspin() == 1,
                "run_lr_efield_calc: born_charges needs nspin = 1 (bare e-ph vertex), got {}.", mf->nspin());
@@ -865,26 +871,37 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     parent_group = parent_unfold ? mf::parent_symmetry_from_mf(*orig_mf)
                                  : mf::broadcast_parent_symmetry(mpi->comm, *mf);
     field_sym = make_field_symmetry(parent_group, *mf, born_charges);
+    // The parent stars of the unfold-free path use time reversal and are seeded with the IBZ k and q points
+    if (parent_unfold) {
+      utils::check(field_tr,
+                   "run_lr_efield_calc: the symmetry-reduced parent path uses time reversal in its parent stars and needs "
+                   "field_time_reversal = true.");
+      auto parent_ops = mf::parent_symmetry_ops(parent_group, *mf);
+      auto seeds = [](long n) { std::vector<long> v(n); std::iota(v.begin(), v.end(), 0L); return v; };  // IBZ points 0 .. n-1
+      auto kk = two_seeds_in_one_star(nda::array<double, 2>(mf->kpts_crystal()), parent_ops, seeds(orig_mf->nkpts_ibz()), /*time_reversal=*/true);
+      utils::check(!kk.has_value(),
+                   "run_lr_efield_calc: the symmetry-reduced parent path needs a mean field reduced with time reversal: its "
+                   "IBZ k points {} and {} lie in one star of the parent group and time reversal.", kk ? (*kk)[0] : 0, kk ? (*kk)[1] : 0);
+      auto qq = two_seeds_in_one_star(qpts_to_crystal(*mf, mf->Qpts()), parent_ops, seeds(orig_mf->nqpts_ibz()), /*time_reversal=*/true);
+      utils::check(!qq.has_value(),
+                   "run_lr_efield_calc: the symmetry-reduced parent path needs q points reduced with the parent group and time "
+                   "reversal (no no_q_sym): its IBZ q points {} and {} lie in one star.", qq ? (*qq)[0] : 0, qq ? (*qq)[1] : 0);
+    }
+    // Born charges use the atom map of every operation (born_charges_from_z, and the star sum when field_ibz)
+    if (born_charges) {
+      auto moved = first_atom_moved_by_op(*field_sym);
+      if (moved.has_value())
+        utils::check(false,
+                     "run_lr_efield_calc: the Born charges with field_from_z are untested for operations that map an atom to a "
+                     "different atom, but operation {} of the parent group maps atom {} to atom {}. Run with born_charges = "
+                     "false (ε∞ only), or with field_from_z = false (and field_ibz = false), which does not use the atom map.", (*moved)[0], (*moved)[1], (*moved)[2]);
+    }
   }
   const lr_kernel_spec kernel_a = kernel_spec_from_method(method);
   lr_kernel_spec kernel_x = kernel_a;  // K^X: the Q → 0 limit of χ̄ takes no Hartree rung and no ΔW rung (fixed W)
   kernel_x.hartree = false;
   kernel_x.sigma_G_dW = false;
   const bool has_sigma = kernel_a.has_sigma();
-  const std::string effective_div = response_div_treatment.empty()
-      ? read_div_treatment(*mpi, input_file, input_grp) : response_div_treatment;
-  if (!response_div_treatment.empty())
-    app_log(2, "run_lr_efield_calc: overriding response div_treatment to '{}'", effective_div);
-  // The response head Δε⁻¹ enters only through the ΔW rung (sigma_G_dW, GW); the ground-state head of GW0 is one number per iω
-  // and isotropic. The head of a z field is the rotation of that of an x field only if it is invariant under the point group
-  if (field_from_z && kernel_a.sigma_G_dW) {
-    const std::string& div = effective_div;
-    const bool closed_fit = div.starts_with("gygi_") && div.find("_closed") != std::string::npos &&
-                            div.find("gygi_smallest_q") == std::string::npos && div.find("gygi_extrplt") == std::string::npos;
-    utils::check(div == "ignore_g0" || (div.find("2d") == std::string::npos && (closed_fit || div == "gygi_average")),
-                 "run_lr_efield_calc: field_from_z needs a point-group invariant head, but the ground state's div_treatment is '{}'; "
-                 "use the '_closed' suffix (e.g. 'gygi_closed'), 'gygi_average' or 'ignore_g0'.", div);
-  }
 
   utils::TimerManager init_timer;
   for (auto& timer : {"LR_INIT_DYSON", "LR_INIT_READ_SCF", "LR_INIT_UPDATE_G", "LR_INIT_LOAD_W"}) init_timer.add(timer);
@@ -896,15 +913,15 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   nda::array<double, 1> q_vec = {0.0, 0.0, 0.0};
   const double U_MB = double(nw) * ns * nk * nb * nb * 16.0 / 1e6;
 
-  lap("1 input, parent view and MF/THC setup");
+  lap("1.2 checks, parent view and MF/THC setup");
   // 2. Unperturbed state: Dyson solver, G(iω), G(τ), Σ(τ), μ; the ground-state diagnostics
   // On parent_unfold, load directly on *orig_mf (IBZ) so full-BZ 5D G(iw)/G(tau)/Sigma(tau) are never allocated!
   auto state = load_lr_unperturbed_state(*mpi, parent_unfold ? *orig_mf : *mf, ft, h0_source, prefix,
                                          input_grp, input_iter, "checkpoint", init_timer);
   std::optional<simple_dyson> full_dyson_owner;
   if (parent_unfold) {
-    auto sH0_full = math::shm::make_shared_array<Array_view_4D_t>(*mpi, {ns, nk, nb, nb});
-    auto sS_full = math::shm::make_shared_array<Array_view_4D_t>(*mpi, {ns, nk, nb, nb});
+    auto sH0_full = math::shm::make_shared_array<Array_view_4D_t>(*mpi, {ns, nk, nb, nb}, /*striped=*/true);
+    auto sS_full = math::shm::make_shared_array<Array_view_4D_t>(*mpi, {ns, nk, nb, nb}, /*striped=*/true);
     auto kp_to_ibz = orig_mf->kp_to_ibz();
     auto kp_trev = orig_mf->kp_trev();
     auto H0_ibz = state.dyson.sH0_skij().local();
@@ -929,6 +946,8 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   auto& gs_dyson = parent_unfold ? *full_dyson_owner : state.dyson;
   auto& sG_wskij = state.sG_wskij;
   auto const& sS_skij = gs_dyson.sS_skij();
+  app_log(2, "run_lr_efield_calc: LR_INIT timers (s): Dyson {:.3f}, read SCF {:.3f}, update G {:.3f}", init_timer.elapsed("LR_INIT_DYSON"),
+          init_timer.elapsed("LR_INIT_READ_SCF"), init_timer.elapsed("LR_INIT_UPDATE_G"));
   lap("2.1 unperturbed state");
   std::optional<lr_field_stars> stars;
   field_symmetry_t z_sym;  // the operations of the stars, R ẑ = ±ẑ
@@ -1008,7 +1027,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
       }
       const double err = std::sqrt(total_diff / std::max(total_ref, 1e-300));
       if (err < 1e-12) {
-        auto sG_compact = math::shm::make_shared_array<Array_view_5D_t>(*mpi, {nw, ns, nk_ibz_cand, nb, nb});
+        auto sG_compact = math::shm::make_shared_array<Array_view_5D_t>(*mpi, {nw, ns, nk_ibz_cand, nb, nb}, /*striped=*/true);
         for (long iw = mpi->node_comm.rank(); iw < nw; iw += mpi->node_comm.size())
           for (long is = 0; is < ns; ++is)
             for (long j = 0; j < nk_ibz_cand; ++j)
@@ -1045,6 +1064,24 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
                "run_lr_efield_calc: method '{}' needs a ground state {} a self-energy, but the checkpoint {} {}.",
                method, has_sigma ? "with" : "without", input_file,
                has_sigma_gs ? "carries one (use method = 'GW0' or 'GW')" : "has Σ = 0 (use method = 'HF' or lower)");
+  // The equilibrium head (ε⁻¹ of W_c, in ΔG·W_c and HSEX) always takes the div_treatment of the checkpoint, read only if the
+  // kernel has a W rung since an HF ground state stores none. The response head (Δε⁻¹ in the ΔW rung, G·ΔW) takes the
+  // override response_div_treatment if given.
+  const std::string equilibrium_div = has_sigma ? read_div_treatment(*mpi, input_file, input_grp) : std::string();
+  const std::string response_div = response_div_treatment.empty() ? equilibrium_div : response_div_treatment;
+  if (!response_div_treatment.empty())
+    app_log(2, "run_lr_efield_calc: response div_treatment '{}' (equilibrium head: '{}' of the checkpoint)", response_div,
+            equilibrium_div);
+  // The response head Δε⁻¹ enters only through the ΔW rung (sigma_G_dW, GW); the ground-state head of GW0 is one number per iω
+  // and isotropic. The head of a z field is the rotation of that of an x field only if it is invariant under the point group
+  if (field_from_z && kernel_a.sigma_G_dW) {
+    const std::string& div = response_div;
+    const bool closed_fit = div.starts_with("gygi_") && div.find("_closed") != std::string::npos &&
+                            div.find("gygi_smallest_q") == std::string::npos && div.find("gygi_extrplt") == std::string::npos;
+    utils::check(div == "ignore_g0" || (div.find("2d") == std::string::npos && (closed_fit || div == "gygi_average")),
+                 "run_lr_efield_calc: field_from_z needs a point-group invariant response head, but its div_treatment is '{}'; "
+                 "use the '_closed' suffix (e.g. 'gygi_closed'), 'gygi_average' or 'ignore_g0'.", div);
+  }
   app_log(2, "run_lr_efield_calc: method {}, K_a = {{{}}}, K^X = {{{}}}; U = {:.2f} MB, efield arrays ≈ 7U per node "
              "(W: the operands shared by the phases, also the W cache with reuse_W; "
              "lr_driver::lr_setup prints the solver's memory estimate)",
@@ -1069,6 +1106,13 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
       && mf->nkpts()>1
       && (parent_unfold || parent_thc != nullptr || 4*mpi->comm.size() > 5*long(stars->q.representatives.size()))
       && (ft.nt_b()+1)/2 == (ft.nw_b()+1)/2 && (ft.nt_f()+1)/2 == (ft.nt_b()+1)/2;
+  // The unfold-free parent path has no full-BZ fallback: G is the compact IBZ array, which only the streamed path reads
+  if (parent_unfold)
+    utils::check(stream,
+                 "run_lr_efield_calc: the symmetry-reduced parent path needs the streamed field W, but a prerequisite fails: "
+                 "field_ibz stars {}, W_needs.Wc0 {}, COQUI_DEBUG_GEMM_FT unset {}, nkpts > 1 {}, IAFT half grids equal {} "
+                 "(true required for each).", stars.has_value(), W_needs.Wc0, !utils::debug_gemm_ft(), mf->nkpts() > 1,
+                 (ft.nt_b()+1)/2 == (ft.nw_b()+1)/2 && (ft.nt_f()+1)/2 == (ft.nt_b()+1)/2);
   // The A1 and Σ'' solves run on the stars of the whole parent group (T_d for GaP) and time reversal if the unfold-free
   // parent path streams the field W and field_time_reversal is true; otherwise on the stars of the z-subgroup
   const bool td_solves = parent_unfold && stream && field_tr;
@@ -1109,13 +1153,15 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   if (stream) {
     utils::check(!io::check_child_exists(pt,"div_treatment"),"field W must use checkpoint div_treatment");
     W.ops = std::make_shared<lr_W_operands>();
-    W.div_treatment = effective_div;
+    W.div_treatment = equilibrium_div;
     W.hf_div_treatment = read_hf_div_treatment(*mpi,input_file,input_grp);
   } else W = load_lr_W(*mpi, thc, ft, input_file, input_grp, pt, W_needs, recompute_W, reuse_W,
                      screened_interaction_file, "checkpoint", &*state.opt_sG_tskij, nullptr, init_timer);
-  utils::check(!W.div_treatment.ends_with("_metal"),
-               "run_lr_efield_calc: a '*_metal' div_treatment ('{}') is not supported, ε∞ needs the gapped "
-               "treatment (note sec:largeDN).", W.div_treatment);
+  W.response_div_treatment = response_div;  // the equilibrium head is W.div_treatment, that of the checkpoint
+  for (std::string const& div : {W.div_treatment, W.response_div_treatment})
+    utils::check(div.find("metal") == std::string::npos,
+                 "run_lr_efield_calc: the div_treatment '{}' selects the metallic branch, which is not supported, ε∞ needs the "
+                 "gapped treatment (note sec:largeDN).", div);
   if (!stream) state.opt_sG_tskij.reset();
   build_lr_W_operands(*mpi, thc, ft, W_needs, W);
   if (stars) {
@@ -1191,22 +1237,24 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
       });
   }
 
+  app_log(2, "run_lr_efield_calc: LR_INIT_LOAD_W {:.3f} s", init_timer.elapsed("LR_INIT_LOAD_W"));
   lap("2a W operands (field W assembly: B3 solve, packing, bare Z) and aux checks");
   // 3. v0_α into a node-shared (ns, nk, 3, nb, nb) array, read once per node; released right after Phase X step 5.1
   std::optional<sArray_5D_t> opt_sv0_skxij;
-  opt_sv0_skxij.emplace(math::shm::make_shared_array<nda::array_view<ComplexType, 5>>(*mpi, {ns, nk, n_dirs, nb, nb}));
+  opt_sv0_skxij.emplace(math::shm::make_shared_array<nda::array_view<ComplexType, 5>>(*mpi, {ns, nk, n_dirs, nb, nb}, /*striped=*/true));
   if (mpi->node_comm.root()) mf->read_v0(opt_sv0_skxij->local());
   opt_sv0_skxij->node_sync();
   mpi->comm.barrier();
+  lap("3.1 v0 alloc and read");
 
   // Arrays of the phases. The 5D response arrays are compacted to the representatives of the star set of the phase: the
   // A1 and Σ'' solves run on the stars sc_stars (the parent-group stars if td_solves, else the stars of the z-subgroup),
   // the v_z and A2 solves on the stars of the z-subgroup. The 4D arrays stay full nk.
   lr_field_stars const* sc_stars = td_solves ? &*scalar_stars : stars ? &*stars : nullptr;
   const long nk_sc = sc_stars ? long(sc_stars->k.representatives.size()) : nk;
-  auto make_5D = [&](long n_w, long n_k) { return math::shm::make_shared_array<Array_view_5D_t>(*mpi, {n_w, ns, n_k, nb, nb}); };
-  auto sDeltaDm_skij = math::shm::make_shared_array<Array_view_4D_t>(*mpi, {ns, nk, nb, nb});
-  auto sDeltaF_skij = math::shm::make_shared_array<Array_view_4D_t>(*mpi, {ns, nk, nb, nb});
+  auto make_5D = [&](long n_w, long n_k) { return math::shm::make_shared_array<Array_view_5D_t>(*mpi, {n_w, ns, n_k, nb, nb}, /*striped=*/true); };
+  auto sDeltaDm_skij = math::shm::make_shared_array<Array_view_4D_t>(*mpi, {ns, nk, nb, nb}, /*striped=*/true);
+  auto sDeltaF_skij = math::shm::make_shared_array<Array_view_4D_t>(*mpi, {ns, nk, nb, nb}, /*striped=*/true);
   // ΔG(τ) and ΔΣ(τ) of the A1 and Σ'' solves, on the sc_stars slots
   std::optional<sArray_5D_t> opt_sDeltaG, opt_sDeltaSigma;
   opt_sDeltaG.emplace(make_5D(nt, nk_sc));
@@ -1260,7 +1308,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   std::optional<dWc0_loan_t> dWc0_loan;
   if (td_solves) dWc0_loan.emplace(*W.ops, W_scalar_ops);
 
-  lap("3 v0, response arrays, frequency cache setup");
+  lap("3.2 response arrays, frequency cache setup");
   // 4. Phase A1 on the sc_stars: G' and B = S + ΔF + ΔΣ(iω), from the response to ΔH0 = S
   {
     lr_driver driver(gs_dyson, q_vec);
@@ -1387,7 +1435,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
 
   lap("5 phase X solve and terms 2, 3");
   // 6. V^E_α = -(i/2)(v_α G B - B G v_α), node-shared and kept through A2; then B and v are not needed any more
-  sArray_6D_t sVE_xwskij = math::shm::make_shared_array<Array_view_6D_t>(*mpi, {n_field, nw, ns, nk_resp, nb, nb});
+  sArray_6D_t sVE_xwskij = math::shm::make_shared_array<Array_view_6D_t>(*mpi, {n_field, nw, ns, nk_resp, nb, nb}, /*striped=*/true);
   build_efield_lr_source(*mpi, sG_wskij, *opt_sB_wskij, sv_ptrs, sVE_xwskij, stars ? &*stars : nullptr,
                          ibz_G_map ? &*ibz_G_map : nullptr);
   opt_sB_wskij.reset();

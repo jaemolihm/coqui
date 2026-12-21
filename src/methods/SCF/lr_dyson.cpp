@@ -434,10 +434,10 @@ void lr_dyson::apply_dmu_shift_G(ComplexType Delta_mu) {
 template<typename DeltaDm_t>
 void lr_dyson::apply_dmu_shift_Dm(DeltaDm_t& sDeltaDm_skij, ComplexType Delta_mu) {
   // ΔDm and dDm/dμ are both node-replicated, so the add runs once per node.
-  sDeltaDm_skij.win().fence();
+  sDeltaDm_skij.node_sync();
   if (_context->node_comm.root())
     sDeltaDm_skij.local() += Delta_mu * _sdDm_dmu_skij->local();
-  sDeltaDm_skij.win().fence();
+  sDeltaDm_skij.node_sync();
 }
 
 ComplexType lr_dyson::solve_lr_dyson_dm_only(sArray_t<Array_view_4D_t>& sDeltaDm_skij,

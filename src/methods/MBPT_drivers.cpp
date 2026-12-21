@@ -1971,8 +1971,8 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
     mpi->comm.barrier();
     lr_init_timer.stop("LR_DUMP");
 
-    // Local responses: δG^loc of the returned ΔG(τ) and δW^loc of the last kernel evaluation. After a converged GCR solve
-    // with the stationary hessian the last kernel evaluation is the last probe of the iteration, not the returned ΔG.
+    // Local responses: δG^loc of the returned ΔG(τ) and δW^loc of the last kernel evaluation. With the embedding the
+    // stationary hessian makes a final kernel evaluation at the returned iterate (lr_driver), so both are at the returned ΔG.
     // The projection is collective; only the root writes.
     if (opt_embedding) {
       auto const& emb = *opt_embedding;

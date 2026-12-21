@@ -265,7 +265,8 @@ struct lr_params {
   /// round trip smears exactly that value.
   const nda::array<ComplexType, 1>* eps_inv_head_w = nullptr;
   /// Divergence treatments the unperturbed run used, read from the checkpoint.
-  std::string div_treatment = "gygi";       ///< correlation / GW head
+  std::string div_treatment = "gygi";       ///< correlation / GW head: the equilibrium head of W_c
+  std::string response_div_treatment;       ///< head of the response Δε⁻¹ in the ΔW rung; empty: div_treatment
   std::string hf_div_treatment = "gygi";    ///< HF exchange Madelung term
 
   // --- Optional inputs ---

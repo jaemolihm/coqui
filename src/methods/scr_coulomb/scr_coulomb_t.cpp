@@ -413,16 +413,15 @@ namespace solvers {
     long nq = MF->nqpts_ibz(), Np = thc.Np();
     auto cache = std::make_shared<w_irrep_cache_t>();
 
-    // 1. bases of the little group of every IBZ q: built on rank 0, broadcast
+    // 1. bases of the little group of every IBZ q: q is built on rank q mod comm.size(), all builds first, then broadcast
     double t0 = MPI_Wtime();
     auto const& ps = thc.pivot_symmetry();
     auto symm_list = MF->symm_list();
     nda::array<double, 2> q_ibz_crys = qpts_to_crystal(*MF, MF->Qpts_ibz());
     cache->basis.resize(nq);
-    for (long iq = 0; iq < nq; ++iq) {
-      if (comm.root()) cache->basis[iq] = make_little_group_basis(ps, symm_list, q_ibz_crys(iq, nda::range::all));
-      broadcast_little_group_basis(comm, cache->basis[iq]);
-    }
+    for (long iq = comm.rank(); iq < nq; iq += comm.size())
+      cache->basis[iq] = make_little_group_basis(ps, symm_list, q_ibz_crys(iq, nda::range::all));
+    for (long iq = 0; iq < nq; ++iq) broadcast_little_group_basis(comm, cache->basis[iq], int(iq % comm.size()));
     double t_basis = MPI_Wtime() - t0;
 
     // 2. offset of the Z blocks of every q in the flat store, and the cost of the block solve of every q
