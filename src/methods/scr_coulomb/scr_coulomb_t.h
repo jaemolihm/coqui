@@ -314,7 +314,7 @@ namespace solvers {
      * Evaluate the screened interaction W in place from a Matsubara polarizability, with every matrix solved in the irrep
      * blocks of the little group of its IBZ q (w_irrep_blocks): W_c = Z (I - Pi Z)^{-1} - Z per block, one rank per matrix
      * (the (w, q, P, Q) grid of W_omega_balanced_proc_grid with ranks_per_matrix = 1), the matrices balanced over the ranks by
-     * their block cost (wq_weighted_balance_t). On the first call it builds the bases of all IBZ q on rank 0 (broadcast) and
+     * their block cost (wq_weighted_balance_t). On the first call it builds the bases of all IBZ q on rank q mod nranks (broadcast) and
      * the Z blocks of all IBZ q in a node-shared store (build_w_irrep_cache); later calls reuse them.
      * @param dPi_wqPQ - [INPUT/OUTPUT] polarizability / screened interaction: (nw, nqpts_ibz, Np, Np)
      * @param thc      - [INPUT] THC ERI object

@@ -893,6 +893,9 @@ inline void assemble_field_W_from_parent_B3(
   // The target is the frequency layout of `cache` (lr_w_irrep_cache::frequency_W, where lr_setup reads W_full) if the
   // cache is given and that layout applies, else the q-distributed dW_full_wqPQ of the operands.
   using solvers::lr_w_irrep_cache;
+  // The send and receive buffers are kept (their capacity) over all waves of both star sets, not built and page-faulted
+  // in every wave
+  field_W_detail::exchange msg(ranks);
   auto scatter_full_W = [&](lr_field_stars const& stars_t, lr_W_operands& ops_t, lr_w_irrep_cache* cache)
       -> lr_W_operands::dArr_4D_t& {
     const long nr_t = stars_t.q.representatives.size();
@@ -928,7 +931,6 @@ inline void assemble_field_W_from_parent_B3(
           if (owner[parent_stars.q.slot[stars_t.q.representatives[slot]] * nh + iw] == rank) ++sent[0];
       for (long iw0 = 0; iw0 < nh; iw0 += iw_batch) {
         const long iw1 = std::min(nh, iw0 + iw_batch);
-        exchange msg(ranks);
         msg.reserve(comm, [&](long r) {
           long count = 0;
           const long s0 = full_tiles(r, 0), s1 = s0 + full_tiles(r, 1);
