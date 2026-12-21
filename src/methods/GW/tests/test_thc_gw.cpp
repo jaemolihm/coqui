@@ -588,7 +588,8 @@ namespace bdft_tests {
   // the union of the pair masks of all tiles and 0 elsewhere (a sentinel on the inactive entries of the tile). Synthetic X (a stand-in for the THC reader: any
   // number of spins and pivots), the k list of 3 entries with X(k+1) on the left, ragged tiles (pivot_pair_mask_t::a2p_groups, L = 2), every (np_P, np_Q) grid
   // with np_P np_Q = np, with Np = 37, 2 and 1 pivots (np_P, np_Q > Np leaves empty tiles on several grid rows, which must not share a communicator), ns = 1 and
-  // 2, a compact window and one indexed by the k of each entry, one batch and one k per batch (Y budget). The projection is added twice. Relative L2 difference
+  // 2, a compact window and one indexed by the k of each entry, one batch, one k per batch, and a Y budget between the tiles of
+  // different NP_loc (the number of batches must not depend on the rank). The projection is added twice. Relative L2 difference
   // over the list, round-off only. Negative control: the projection with k_left = k_right differs from the reference by O(1).
   TEST_CASE("two_stage_a2p_synthetic", "[methods][thc][gw]") {
     auto& mpi = utils::make_unit_test_mpi_context();
@@ -613,7 +614,7 @@ namespace bdft_tests {
     for (long NP : {37L, 2L, 1L}) for (long ns : {1L, 2L}) {
       fake_thc_t thc{NP, nbnd};
       auto Sigma_PQ = [&](long is, long ik, long P, long Q) { return ComplexType(std::sin(0.7 * P + 1.9 * Q + ik + 2 * is), std::cos(1.1 * P - 0.6 * Q + 0.5 * ik)); };
-      for (bool compact : {true, false}) for (long Y_budget : {0L, 1L}) for (bool wrong_left : {false, true}) {
+      for (bool compact : {true, false}) for (long Y_budget : {0L, 1L, -1L}) for (bool wrong_left : {false, true}) {
         for (int np_P = 1; np_P <= np; ++np_P) {
           if (np % np_P != 0) continue;
           int np_Q = np / np_P;
@@ -642,10 +643,13 @@ namespace bdft_tests {
           for (long k : reps) { kl.k_aux.push_back(k); kl.k_right.push_back(k); kl.k_left.push_back(wrong_left ? k : (k + 1) % nkpts); }
           kl.nk_out = nk_out;
           if (not compact) kl.k_out = reps;
-          // Y budget 1 element: one k per batch
+          // Y budget 1 element: one k per batch; -1: the whole list fits for the smallest tile of the grid but not for the largest one
+          long NPl_min = NP;
+          for (int i = 0; i < np_P; ++i) NPl_min = std::min(NPl_min, cut_end(np_P, i) - cut(np_P, i));
+          long budget = Y_budget >= 0 ? Y_budget : std::max(1L, nlist * ns * NPl_min * nbnd);
           math::shm::shared_array<nda::array<ComplexType, 5>> sS(std::addressof(node_comm), {2, ns, nk_out, nbnd, nbnd}, false);
           sS.set_zero();
-          sc::thc_solver_comm::two_stage_a2p_t a2p(mpi->comm, np_Q, P0, Q0, NPl, ns, nbnd, kl, Y_budget);
+          sc::thc_solver_comm::two_stage_a2p_t a2p(mpi->comm, np_Q, P0, Q0, NPl, ns, nbnd, kl, budget);
           sS.win().fence();
           a2p.project(Sigma_tile, thc, groups, sS, 1, timer, "", "", "", "");
           a2p.project(Sigma_tile, thc, groups, sS, 1, timer, "", "", "", "");   // the window is added to: twice the projection

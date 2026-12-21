@@ -502,9 +502,11 @@ namespace methods {
           utils::check(_k.k_left.size() == _k.k_aux.size() and _k.k_right.size() == _k.k_aux.size() and
                        (_k.k_out.empty() or _k.k_out.size() == _k.k_aux.size()),
                        "thc_solver_comm::two_stage_a2p_t: the k lists differ in length");
-          // 1. batches of the list, equal in size, with Y of one batch within the budget
+          // 1. batches of the list, equal in size, with Y of one batch within the budget; the same batches on every rank (the ranks of a Q column
+          //    share the C reduce and may differ in NP_loc): the tile with the most rows sets their number
           long nk = long(_k.k_aux.size());
-          long nk_batch_max = (Y_budget > 0) ? std::max(1L, Y_budget / std::max(1L, ns * NP_loc * nbnd)) : std::max(nk, 1L);
+          long NP_loc_max = t_intra_comm.all_reduce_value(NP_loc, mpi3::max<>{});
+          long nk_batch_max = (Y_budget > 0) ? std::max(1L, Y_budget / std::max(1L, ns * NP_loc_max * nbnd)) : std::max(nk, 1L);
           long n_batch = (nk + nk_batch_max - 1) / nk_batch_max;
           // 2. this rank's chunk of every batch and the counts of the Y reduce
           int np_row = _P_row_comm.size();

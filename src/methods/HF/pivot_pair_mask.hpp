@@ -59,7 +59,7 @@ struct pivot_pair_mask_t {
   std::vector<row_group_t> groups;
   std::vector<run_t> runs;   // (flattened-column order: increasing row, then increasing Q0)
 
-  /// Row group of the tile in the form read by thc_solver_comm::unordered_a2p_t: rows [row0, row0 + nrow) with the runs [c0, c1) of local columns
+  /// Row group of the tile in the form read by thc_solver_comm::two_stage_a2p_t: rows [row0, row0 + nrow) with the runs [c0, c1) of local columns
   struct a2p_group_t {
     long row0, nrow;
     std::vector<std::array<long, 2>> runs;
