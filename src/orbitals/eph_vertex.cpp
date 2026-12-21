@@ -21,6 +21,7 @@
 #include <cmath>
 
 #include "configuration.hpp"
+#include "IO/app_loggers.h"
 #include "utilities/check.hpp"
 #include "utilities/lr_utils.hpp"
 #include "itertools/itertools.hpp"
@@ -79,6 +80,7 @@ auto eph_vertex_local(mf::MF& mf,
 
   nda::array<ComplexType,2> psik(nbnd,nnr), psikq(nbnd,nnr), psikq_conj(nbnd,nnr), B(nbnd,nnr);
   nda::array<ComplexType,1> phase(nnr), weight(nnr);
+  double t_start = MPI_Wtime();
 
   for(int is=0; is<nspin; ++is) {
     for(int ik=k0; ik<k1; ++ik) {
@@ -118,6 +120,7 @@ auto eph_vertex_local(mf::MF& mf,
     }
   }
 
+  double t_compute = MPI_Wtime() - t_start;
   // Gather the per-rank k-blocks onto the root. Returned full on root, empty
   // elsewhere.
   nda::array<ComplexType,5> g;
@@ -136,6 +139,8 @@ auto eph_vertex_local(mf::MF& mf,
   } else if(nk_loc > 0) {
     comm.send_n(gloc.data(), gloc.size(), 0, 0);
   }
+  app_log(2, "eph_vertex_local (rank 0): {} k of {}, compute {:.3f} s, gather to root {:.3f} s",
+          nk_loc, nk, t_compute, MPI_Wtime() - t_start - t_compute);
   return g;
 }
 
@@ -146,20 +151,33 @@ template auto eph_vertex_local<HOST_MEMORY>(
 auto bare_eph_vertex(mf::MF& mf, nda::array_const_view<double,1> q_cryst)
   -> nda::array<ComplexType,5>
 {
+  // Rank-0 wall time of each part, logged at its end
+  double t_mark = MPI_Wtime();
+  auto lap = [&](char const* part) {
+    const double now = MPI_Wtime();
+    app_log(2, "bare_eph_vertex: {:<32s} {:9.3f} s", part, now - t_mark);
+    t_mark = now;
+  };
   if (mf.is_parent_unfold_view()) {
     auto pmf = mf.parent_mf();
     hamilt::pseudopot pp(*pmf);
     auto dv = pp.build_dvloc_ion(mf, q_cryst);
+    lap("pseudopotential, dV_loc");
     auto g = eph_vertex_local<HOST_MEMORY>(mf, dv(), q_cryst);
+    lap("local part");
     g += pp.eph_vertex_nonlocal_from_fullbz(mf, q_cryst);
+    lap("nonlocal part");
     return g;
   }
   // 1. Local part from the ionic dV_loc on the FFT grid
   hamilt::pseudopot pp(mf);
   auto dv = pp.build_dvloc_ion(mf, q_cryst);                     // (nmodes, nnr), Ha
+  lap("pseudopotential, dV_loc");
   auto g = eph_vertex_local<HOST_MEMORY>(mf, dv(), q_cryst);
+  lap("local part");
   // 2. Nonlocal part (root only, as the local part)
   g += pp.eph_vertex_nonlocal(mf, q_cryst);
+  lap("nonlocal part");
   return g;
 }
 

@@ -926,6 +926,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   auto& gs_dyson = parent_unfold ? *full_dyson_owner : state.dyson;
   auto& sG_wskij = state.sG_wskij;
   auto const& sS_skij = gs_dyson.sS_skij();
+  lap("2.1 unperturbed state");
   std::optional<lr_field_stars> stars;
   if (field_ibz) {
     auto const& cart = parent_group;
@@ -942,12 +943,14 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     stars->forward_cache_gib = forward_gib;
     stars->shared_w = shared_w;
     if (field_diagnostics) stars->diag = std::make_shared<field_diag_t>();
+    lap("2.2 z-subgroup stars");
     stars->check(mpi->comm, sS_skij.local(), false, "S");
     if (!parent_unfold) {
       stars->check(mpi->comm, state.sF_skij.local(), false, "F");
       stars->check(mpi->comm, state.sSigma_tskij.local(), false, "Sigma");
       stars->check(mpi->comm, sG_wskij.local(), false, "G(iw)");
     }
+    lap("2.3 symmetry checks S, F, Sigma, G(iw)");
   }
   { auto released = std::move(state.sF_skij); }  // free F of the ground state: dead after stars->check
   // IBZ compaction of equilibrium sG_wskij (rotated orbital gauge: G(k) = G(k_ibz) or G(k_ibz)^T).
@@ -1013,6 +1016,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
       }
     }
   }
+  lap("2.4 IBZ compaction of G(iw)");
   const long nk_resp = stars ? long(stars->k.representatives.size()) : nk;
   nda::array<double, 1> k_weight_resp(nk_resp);
   if (stars) {
@@ -1067,6 +1071,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   // invariant under the parent group, and on the unfold-free view the kernel is covariant under it (X, Z, G and W at
   // every k/q are images of IBZ data). The v_z and A2 solves stay on the stars of the z-subgroup, since v and V^E are z-vectors.
   std::optional<lr_field_stars> scalar_stars;
+  lap("2.5 ground-state checks, kernels");
   if (parent_unfold && stream) {
     auto parent_ops = mf::parent_symmetry_ops(parent_group, *mf);
     std::vector<long> seed_k(orig_mf->nkpts_ibz()), seed_q(orig_mf->nqpts_ibz());
@@ -1083,7 +1088,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
               scalar_stars->k.representatives.size(), nk, stars->k.representatives.size());
     }
   }
-  lap("2 unperturbed state, kernels, stars");
+  lap("2.6 parent-group stars");
   lr_W_inputs W;
   lr_W_operands W_scalar_ops;  // W operands of the parent-group stars of the A1 and Σ'' solves (td_solves only)
   if (stream) {
@@ -1297,17 +1302,27 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   lap("4a phase Σ'' solve");
   // 4b. Hand B(iω) and Σ''(iω) to the stars of the z-subgroup, which the v_z and A2 solves run on
   // Rotate the compact array `from` of the parent-group stars into `to`, the one of the z-subgroup stars
+  // Rank-0 time of the allocation, expand_to and free of the two arrays
+  double t_reseat[3] = {0, 0, 0}, t_mark = MPI_Wtime();
+  auto reseat_phase = [&](int i) { const double now = MPI_Wtime(); t_reseat[i] += now - t_mark; t_mark = now; };
   auto reseat = [&](std::optional<sArray_5D_t>& from, std::optional<sArray_5D_t>& to) {
     if (td_solves) {
+      t_mark = MPI_Wtime();
       to.emplace(make_5D(nw, nk_resp));
+      reseat_phase(0);
       scalar_stars->expand_to(*mpi, stars->k, *from, *to);
+      reseat_phase(1);
       from.reset();
+      reseat_phase(2);
     } else {
       to = std::move(from);
     }
   };
   reseat(opt_sB_sc, opt_sB_wskij);
   reseat(opt_sSigma2_sc, opt_sSigma2_wskij);
+  app_log(2, "run_lr_efield_calc: 4b B, Sigma'' hand-over (rank 0): alloc {:.3f}, expand_to {:.3f}, free {:.3f} s",
+          t_reseat[0], t_reseat[1], t_reseat[2]);
+  lap("4b.1 B, Sigma'' hand-over");
   if (td_solves) {
     // Every operand of the parent-group stars is dead: W_c(iν=0) goes back to W.ops, the A2 phase builds its own
     // G^R pair, W block cache and W frequency cache on the columns of the z-subgroup stars
@@ -1318,6 +1333,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     field_G.data.reset();
     scalar_stars.reset();
   }
+  lap("4b.2 free parent-star operands");
   // ΔG(τ) and ΔΣ(τ) of the v_z and A2 solves, on the slots of the stars of the z-subgroup
   if (td_solves) {
     // The parent-star arrays are dead: freed before the z-subgroup ones are allocated
@@ -1329,7 +1345,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   auto& sDeltaG_tskij = *opt_sDeltaG;
   pDeltaSigma = opt_sDeltaSigma ? &(*opt_sDeltaSigma) : nullptr;
 
-  lap("4b stars hand-over");
+  lap("4b.3 response arrays of the z-subgroup stars");
   // 5. Phase X: v_α (ΔH0 = v0_α) with K^X, then terms 2 and 3
   {
     lr_driver driver(gs_dyson, q_vec);
@@ -1392,6 +1408,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
         if (mpi->comm.root()) opt_g_mkij.emplace(g_root_skij(0, nda::ellipsis{}));
       }
     }
+    lap("7.1 bare e-ph vertex");
     // One source record per mode, used by the mode's solve and by the hessian: field a has ΔH = V^E_a, extra mode m
     // ΔH0 = slice m of the stack
     std::vector<lr_mode_source> modes(n_modes);
@@ -1468,7 +1485,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     res.hess.herm_M = herm_dev(res.hess.M(field, field));
   }
 
-  lap("7 phase A2 solve and stationary hessian");
+  lap("7.2 phase A2 solve and stationary hessian");
   // 8. χ̄⁽²⁾ = ½(T + Tᵀ), T = term 1 + term 2 + term 3; ε∞ = δ - 4π Re χ̄⁽²⁾, from the (n_field, n_field) solved block
   auto& eps_inf = res.eps_inf;
   // 8.1 The (3, 3) tensor of a solved block: the block itself, or with field_from_z (zz only) the isotropic

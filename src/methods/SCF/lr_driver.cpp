@@ -136,7 +136,7 @@ lr_driver::lr_driver(simple_dyson& dyson, nda::array<double, 1> const& q_vec)
   app_log(1, "  q is Gamma point: {}\n", _lr_dyson.is_q_gamma() ? "yes" : "no");
 
   for (auto& v : {"LR_SCF", "LR_DRIVER_SETUP",
-                  "LR_DRIVER_SETUP_G_TAU", "LR_DRIVER_SETUP_G_R",
+                  "LR_DRIVER_PRESETUP", "LR_DRIVER_SETUP_G_TAU", "LR_DRIVER_SETUP_W", "LR_DRIVER_SETUP_G_R",
                   "LR_DRIVER_SETUP_DELTAMU", "LR_DRIVER_SETUP_ALLOC", "LR_DRIVER_SETUP_IBC", "LR_RESET",
                   "LR_DYSON", "LR_HF", "LR_GW_SIGMA",
                    "LR_GW_PI", "LR_GW_W", "LR_QPGW_STATIC",
@@ -238,6 +238,7 @@ void lr_driver::lr_setup(
     _Timer.stop("LR_DRIVER_SETUP_G_TAU");
     utils::memlog("lr_driver::lr_setup: after G(tau) fit");
   }
+  _Timer.start("LR_DRIVER_PRESETUP");
 
   // Every output downstream, ΔG(τ) included, is produced by the Dyson pass after
   // the loop, so zero iterations return the start of the iteration: with a
@@ -379,6 +380,7 @@ void lr_driver::lr_setup(
                         G_cols && active_W(*W_ops,p) && !p.embedding && !p.split_sigma_terms && K.sigma_dG_W
                             ? active_W(*W_ops,p)->global_shape()[1] : _nkpts, W_ops, n_resp);
   print_distribution_summary(thc.Np(), K.has_sigma(), K.sigma_G_dW, n_resp);
+  _Timer.stop("LR_DRIVER_PRESETUP");
 
   _Timer.start("LR_DRIVER_SETUP");
 
@@ -428,8 +430,10 @@ void lr_driver::lr_setup(
     utils::check(active_W(*W_ops,p).has_value(),
                  "lr_driver::lr_setup: the kernel has the ΔW rung but lr_W_operands has no dW_full_wqPQ.");
     // The Q≠Γ Dyson operand W_full(q+Q) (a copy of W_full(q) permuted by q → q+Q) and the borrowed W_full rows
+    _Timer.start("LR_DRIVER_SETUP_W");
     _lr_scr->build_W_full_operands(*active_W(*_W_ops,p), thc, p.tr_pairing, p.tr_pairing_dense_trim, p.w_irrep_blocks,
                                   _mpi->ranks_per_node);
+    _Timer.stop("LR_DRIVER_SETUP_W");
   }
 
   // Precompute the unperturbed G^R(τ)/G^R(β−τ) pair in aux basis (constant
@@ -1608,8 +1612,11 @@ void lr_driver::print_distribution_summary(long NP, bool any_Sigma, bool needs_d
 void lr_driver::print_setup_timers() {
   app_log(2, "\n  LR_DRIVER_SETUP timers");
   app_log(2, "  -----------------------");
+  // G(τ) fit and the pre-setup (pair-orbit map, memory estimate) run before the LR Driver Setup clock starts
+  app_log(2, "    G(τ) fit of G(iω):          {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_DRIVER_SETUP_G_TAU"), _Timer.number_of_calls("LR_DRIVER_SETUP_G_TAU"));
+  app_log(2, "    Pair orbits, memory est.:   {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_DRIVER_PRESETUP"), _Timer.number_of_calls("LR_DRIVER_PRESETUP"));
   app_log(2, "    LR Driver Setup:            {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_DRIVER_SETUP"), _Timer.number_of_calls("LR_DRIVER_SETUP"));
-  app_log(2, "      - G(τ) fit of G(iω):      {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_DRIVER_SETUP_G_TAU"), _Timer.number_of_calls("LR_DRIVER_SETUP_G_TAU"));
+  app_log(2, "      - W_full operands:        {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_DRIVER_SETUP_W"), _Timer.number_of_calls("LR_DRIVER_SETUP_W"));
   app_log(2, "      - G^R pair precompute:    {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_DRIVER_SETUP_G_R"), _Timer.number_of_calls("LR_DRIVER_SETUP_G_R"));
   app_log(2, "      - Δμ response precompute: {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_DRIVER_SETUP_DELTAMU"), _Timer.number_of_calls("LR_DRIVER_SETUP_DELTAMU"));
   app_log(2, "      - Alloc:                  {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_DRIVER_SETUP_ALLOC"), _Timer.number_of_calls("LR_DRIVER_SETUP_ALLOC"));

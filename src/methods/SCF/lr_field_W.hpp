@@ -586,9 +586,12 @@ inline void assemble_field_W_from_parent_B3(
     auto pi = scr.eval_Pi_qdep(G_ibz_tau, parent_thc);
     utils::check(pi.global_shape() == std::array<long, 4>{nh, nq_p, n, n},
                  "field W parent B3: unexpected Pi shape");
+    lap("1a Pi(tau)");
     auto dW_tau = scr.dyson_W_from_Pi_tau<false>(pi, parent_thc, /*reset_input=*/true);
     utils::check(dW_tau.global_shape() == std::array<long, 4>{nh, nq_p, n, n},
                  "field W parent B3: unexpected W(tau) shape");
+    lap("1b W Dyson (tau -> w, solves, w -> tau)");
+    scr.print_timers(2);  // the split of 1a and 1b (tau <-> w exchanges, transforms, block solves), rank 0
     MPI_Allreduce(MPI_IN_PLACE, seen.data(), int(seen.size()), MPI_INT, MPI_SUM, comm.get());
     MPI_Allreduce(MPI_IN_PLACE, owner.data(), int(owner.size()), MPI_INT, MPI_SUM, comm.get());
     for (long i = 0; i < nq_p * nh; ++i)
@@ -656,6 +659,10 @@ inline void assemble_field_W_from_parent_B3(
         return owner_grid[(t_chunk[t] * nP + p_chunk[P]) * nQ + q_chunk[Q]];
       };
       const long batch_q = std::max(1L, std::min(4L, nq_p));
+      // Rank-0 time of each phase summed over the batches: request build + sort, key exchange, value fill, value
+      // exchange, scatter
+      double t_phase[5] = {0, 0, 0, 0, 0}, t_mark = MPI_Wtime();
+      auto phase = [&](int i) { const double now = MPI_Wtime(); t_phase[i] += now - t_mark; t_mark = now; };
       for (long q0 = 0; q0 < nq_p; q0 += batch_q) {
         const long q1 = std::min(nq_p, q0 + batch_q);
         // Build requests: pack key = ((t * nq_p + q_p) * n + src_P) * n + src_Q
@@ -698,9 +705,11 @@ inline void assemble_field_W_from_parent_B3(
           utils::check(rc[r] <= INT_MAX - tot_r, "field W parent B3: recv request overflow");
           rd[r] = int(tot_r); tot_r += rc[r];
         }
+        phase(0);
         std::vector<int64_t> recv_req(tot_r);
         MPI_Alltoallv(send_req.data(), sc.data(), sd.data(), MPI_INT64_T,
                       recv_req.data(), rc.data(), rd.data(), MPI_INT64_T, comm.get());
+        phase(1);
         std::vector<ComplexType> send_val(tot_r);
         const long mt0 = dW_tau.origin()[0], mp0 = dW_tau.origin()[2], mq0 = dW_tau.origin()[3];
         auto dW_loc = dW_tau.local();
@@ -712,15 +721,21 @@ inline void assemble_field_W_from_parent_B3(
           long tg = long(key);
           send_val[i] = dW_loc(tg - mt0, qp, sP - mp0, sQ - mq0);
         }
+        phase(2);
         std::vector<ComplexType> recv_val(tot_s);
         MPI_Alltoallv(send_val.data(), rc.data(), rd.data(), MPI_CXX_DOUBLE_COMPLEX,
                       recv_val.data(), sc.data(), sd.data(), MPI_CXX_DOUBLE_COMPLEX, comm.get());
+        phase(3);
         for (auto const& rf : refs) {
           auto const& v = req_by_r[rf.r_src];
           long pos = std::lower_bound(v.begin(), v.end(), rf.key) - v.begin();
           packed.local()(rf.t_rel, rf.q_full, rf.c, 0) = rf.ph * recv_val[sd[rf.r_src] + pos];
         }
+        phase(4);
       }
+      app_log(2, "field_ibz: parent B3 step 2 phases (rank 0, {} batches): requests {:.3f}, key exchange {:.3f}, "
+                 "value fill {:.3f}, value exchange {:.3f}, scatter {:.3f} s",
+              (nq_p + batch_q - 1) / batch_q, t_phase[0], t_phase[1], t_phase[2], t_phase[3], t_phase[4]);
     }
   } // dW_tau freed here!
   lap("2 pack W(tau, q_full) from the Dyson solve");
@@ -867,6 +882,14 @@ inline void assemble_field_W_from_parent_B3(
       const long iw_batch = 4;
       const long my_s0 = full.origin()[1], my_ns = full.local_shape()[1];
       const long blk = full.local_shape()[2] * full.local_shape()[3];
+      // Rank-0 time of pack (sizes + images), exchange and unpack summed over the waves; per rank, the source
+      // matrices (iw, q_rep) it owns and the elements it sends
+      double t_phase[3] = {0, 0, 0}, t_mark = MPI_Wtime();
+      auto phase = [&](int i) { const double now = MPI_Wtime(); t_phase[i] += now - t_mark; t_mark = now; };
+      long sent[2] = {0, 0};
+      for (long iw = 0; iw < nh; ++iw)
+        for (long slot = 0; slot < nr_t; ++slot)
+          if (owner[parent_stars.q.slot[stars_t.q.representatives[slot]] * nh + iw] == rank) ++sent[0];
       for (long iw0 = 0; iw0 < nh; iw0 += iw_batch) {
         const long iw1 = std::min(nh, iw0 + iw_batch);
         exchange msg(ranks);
@@ -897,7 +920,10 @@ inline void assemble_field_W_from_parent_B3(
                   msg.send[off++] = image_parent_elem(src, q_rep, p0 + a, r0 + b);
             }
         }
+        sent[1] += long(msg.send.size());
+        phase(0);
         msg.run(comm);
+        phase(1);
         std::vector<long> roff(ranks);
         for (long r = 0; r < ranks; ++r) roff[r] = msg.rd[r];
         for (long iw = iw0; iw < iw1; ++iw)
@@ -907,7 +933,15 @@ inline void assemble_field_W_from_parent_B3(
             std::copy_n(msg.recv.data() + roff[r_src], blk, full.local()(iw, j, nda::ellipsis{}).data());
             roff[r_src] += blk;
           }
+        phase(2);
       }
+      long sent_max[2] = {sent[0], sent[1]};
+      comm.all_reduce_in_place_n(sent_max, 2, mpi3::max<>{});
+      comm.all_reduce_in_place_n(sent, 2, std::plus<>{});
+      app_log(2, "field_ibz: parent B3 step 5b {} reps (rank 0): pack {:.3f}, exchange {:.3f}, unpack {:.3f} s; "
+                 "source matrices per rank max {} mean {:.1f}; sent per rank max {:.3f} mean {:.3f} GiB",
+              nr_t, t_phase[0], t_phase[1], t_phase[2], sent_max[0], double(sent[0]) / ranks,
+              sent_max[1] * 16.0 / (1L << 30), sent[1] * 16.0 / ranks / (1L << 30));
     }
   };
   scatter_full_W(field_stars, ops);
