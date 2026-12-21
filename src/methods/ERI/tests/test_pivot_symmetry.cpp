@@ -162,6 +162,25 @@ TEST_CASE("field_pairs_split_tile", "[pivot_symmetry]") {
     }
 }
 
+// Compare the theta tables of make_pair_orbit_maps on a tile with the matching slice of the full build, exactly: the phases are evaluated
+// only at the pivots of the tile and their images. (make_little_group_projector: exact theta check in the blockwise little-group projection test.)
+TEST_CASE("pair_orbit_phases_tile_equals_full_slice", "[pivot_symmetry]") {
+  auto ops = c4_symm_list();
+  auto ps = square_mesh_pivots(4, ops);
+  nda::array<double,2> pts = {{0.25,0.,0.}, {0.5,0.25,0.}, {0.5,0.,0.}, {0.,0.,0.}};
+  nda::array<long,1> grid{4,4,1};
+  long P0 = 1, NP = 11, Q0 = 3, NQ = 6;
+  auto full = make_pair_orbit_maps(ps, ops, pts, grid, 0, 16, 0, 16);
+  auto tile = make_pair_orbit_maps(ps, ops, pts, grid, P0, NP, Q0, NQ, nullptr, true);
+  long nbad = 0;
+  for (long g = 0; g < 4; ++g)
+    for (long ix = 0; ix < 4; ++ix) {
+      for (long iP = 0; iP < NP; ++iP) nbad += tile.theta_P(g, ix, iP) != full.theta_P(g, ix, P0 + iP);
+      for (long iQ = 0; iQ < NQ; ++iQ) nbad += tile.theta_Q_conj(g, ix, iQ) != full.theta_Q_conj(g, ix, Q0 + iQ);
+    }
+  REQUIRE(nbad == 0);
+}
+
 // Compare select_pair_columns of the subgroup C4 -> the supergroup C4v with a direct gather on the non-square tile of
 // field_pairs_split_tile (points that are not TRIM): every C4v representative is a C4 representative (the C4v orbit
 // contains the C4 orbit, so its smallest key is the smallest key of its own C4 orbit), and the selected columns are the
@@ -708,7 +727,15 @@ TEST_CASE("project_little_group_magnetic_subblock", "[pivot_symmetry]") {
         nda::array<ComplexType, 3> Mb(nx, NP, NQ);
         for (long ix = 0; ix < nx; ++ix)
           for (long P = 0; P < NP; ++P) for (long Q = 0; Q < NQ; ++Q) Mb(ix, P, Q) = M0(ix, starts[bp] + P, starts[bq] + Q);
-        project_little_group(Mb, make_little_group_projector(ps, symm_list, x_crys, starts[bp], NP, starts[bq], NQ, true));
+        auto proj_b = make_little_group_projector(ps, symm_list, x_crys, starts[bp], NP, starts[bq], NQ, true);
+        // theta of the block equals the slice of the full tables, exactly
+        auto proj_f = make_little_group_projector(ps, symm_list, x_crys, 0, Np, 0, Np, true);
+        for (long ix = 0; ix < nx; ++ix)
+          for (long g = 0; g < nsym; ++g) {
+            for (long P = 0; P < NP; ++P) REQUIRE(proj_b.theta_P(ix, g, P) == proj_f.theta_P(ix, g, starts[bp] + P));
+            for (long Q = 0; Q < NQ; ++Q) REQUIRE(proj_b.theta_Q_conj(ix, g, Q) == proj_f.theta_Q_conj(ix, g, starts[bq] + Q));
+          }
+        project_little_group(Mb, proj_b);
         double d = 0, s = 0;
         for (long ix = 0; ix < nx; ++ix)
           for (long P = 0; P < NP; ++P)

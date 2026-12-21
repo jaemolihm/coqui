@@ -556,6 +556,19 @@ inline nda::array<double, 2> qpts_to_crystal(mf::MF const& mf, nda::ArrayOfRank<
 }
 
 /**
+ * Phases exp(i y.r_P) at the n pivots P = op_perm(g, origin + i), i in [0, n) (P = origin + i if g < 0).
+ * Called by make_pair_orbit_maps and make_little_group_projector, which need the phases only at the pivots of their local (P, Q) block
+ * and at the images of those, not at all Np pivots.
+ */
+inline nda::array<ComplexType, 1> pivot_phases(pivot_symmetry_t const& ps, nda::ArrayOfRank<1> auto const& y, int g, long origin, long n) {
+  nda::array<long, 1> pts(n);
+  for (long i = 0; i < n; ++i) pts(i) = ps.pivots(g < 0 ? origin + i : ps.op_perm(g, origin + i));
+  nda::array<ComplexType, 1> ph(n);
+  utils::rspace_phase_factor(y, ps.mesh, pts, ph);
+  return ph;
+}
+
+/**
  * Logs the number of pair-orbit representatives per rank (min/mean/max and max/mean) over the ranks of `comm`.
  * Collective over `comm`. Called after make_pair_orbit_maps by eval_Pi_rpa_perm, eval_Sigma_all_perm and thc_hf_Xqindep_perm, with the
  * t-pool communicator, to show how balanced the representative columns are.
@@ -635,10 +648,10 @@ inline pair_orbit_maps_t make_pair_orbit_maps(pivot_symmetry_t const& ps, std::v
   m.src_slot = nda::array<long, 2>(nsym, nx);
   m.theta_P = nda::array<ComplexType, 3>(nsym, nx, NP);
   m.theta_Q_conj = nda::array<ComplexType, 3>(nsym, nx, NQ);
-  nda::array<ComplexType, 1> ph_x(Np), ph_y(Np);
   nda::array<double, 1> y(3);
   for (long ix = 0; ix < nx; ++ix) {
-    utils::rspace_phase_factor(x_crys(ix, nda::range::all), ps.mesh, ps.pivots, ph_x);
+    auto ph_xP = pivot_phases(ps, x_crys(ix, nda::range::all), -1, P_origin, NP);
+    auto ph_xQ = pivot_phases(ps, x_crys(ix, nda::range::all), -1, Q_origin, NQ);
     for (long g = 0; g < nsym; ++g) {
       // y = R_g^T x
       for (int a = 0; a < 3; ++a)
@@ -651,11 +664,12 @@ inline pair_orbit_maps_t make_pair_orbit_maps(pivot_symmetry_t const& ps, std::v
         mi[a] = ((mi[a] % kp_grid(a)) + kp_grid(a)) % kp_grid(a);
       }
       m.src_slot(g, ix) = (mi[0] * kp_grid(1) + mi[1]) * kp_grid(2) + mi[2];
-      utils::rspace_phase_factor(y, ps.mesh, ps.pivots, ph_y);
+      auto ph_yP = pivot_phases(ps, y, g, P_origin, NP);
+      auto ph_yQ = pivot_phases(ps, y, g, Q_origin, NQ);
       for (long iP = 0; iP < NP; ++iP)
-        m.theta_P(g, ix, iP) = ph_x(P_origin + iP) / ph_y(ps.op_perm(g, P_origin + iP));
+        m.theta_P(g, ix, iP) = ph_xP(iP) / ph_yP(iP);
       for (long iQ = 0; iQ < NQ; ++iQ)
-        m.theta_Q_conj(g, ix, iQ) = std::conj(ph_x(Q_origin + iQ) / ph_y(ps.op_perm(g, Q_origin + iQ)));
+        m.theta_Q_conj(g, ix, iQ) = std::conj(ph_xQ(iQ) / ph_yQ(iQ));
     }
   }
   return m;
@@ -735,13 +749,13 @@ inline little_group_projector_t make_little_group_projector(pivot_symmetry_t con
     m.anti_theta_P = nda::array<ComplexType, 2>::zeros({nx, NP});
     m.anti_theta_Q_conj = nda::array<ComplexType, 2>::zeros({nx, NQ});
   }
-  nda::array<ComplexType, 1> ph_x(Np), ph_y(Np);
   nda::array<double, 1> y(3);
   utils::check(NP * NQ < long(std::numeric_limits<int>::max()), "make_little_group_projector: the local block ({}, {}) has too many pairs for an int index", NP, NQ);
   std::vector<char> seen(NP * NQ);
   long nout = 0;
   for (long ix = 0; ix < nx; ++ix) {
-    utils::rspace_phase_factor(x_crys(ix, nda::range::all), ps.mesh, ps.pivots, ph_x);
+    auto ph_xP = pivot_phases(ps, x_crys(ix, nda::range::all), -1, P_origin, NP);
+    auto ph_xQ = pivot_phases(ps, x_crys(ix, nda::range::all), -1, Q_origin, NQ);
     // 1. H_x = {h : R_h^T x = x + G0} and theta_{h,x} of its operations (the identity, operation 0, is first); the first antiunitary
     //    element a_0 = g T, R_g^T x = -x + G0, and its theta
     std::vector<int> little;
@@ -755,26 +769,27 @@ inline little_group_projector_t make_little_group_projector(pivot_symmetry_t con
         if (std::abs(e - std::round(e)) > 1e-6) in_anti = false;
       }
       if (not in_little_group and not in_anti) continue;
-      utils::rspace_phase_factor(y, ps.mesh, ps.pivots, ph_y);
+      auto ph_yP = pivot_phases(ps, y, g, P_origin, NP);
+      auto ph_yQ = pivot_phases(ps, y, g, Q_origin, NQ);
       if (in_anti) {
         m.has_anti[ix] = 1;
         for (long iP = 0; iP < NP; ++iP) {
           long gP = ps.op_perm(g, P_origin + iP) - P_origin;
           if (gP < 0 or gP >= NP) { ++nout; gP = iP; }
           m.anti_perm_P(ix, iP) = gP;
-          m.anti_theta_P(ix, iP) = ph_x(P_origin + iP) / ph_y(ps.op_perm(g, P_origin + iP));
+          m.anti_theta_P(ix, iP) = ph_xP(iP) / ph_yP(iP);
         }
         for (long iQ = 0; iQ < NQ; ++iQ) {
           long gQ = ps.op_perm(g, Q_origin + iQ) - Q_origin;
           if (gQ < 0 or gQ >= NQ) { ++nout; gQ = iQ; }
           m.anti_perm_Q(ix, iQ) = gQ;
-          m.anti_theta_Q_conj(ix, iQ) = std::conj(ph_x(Q_origin + iQ) / ph_y(ps.op_perm(g, Q_origin + iQ)));
+          m.anti_theta_Q_conj(ix, iQ) = std::conj(ph_xQ(iQ) / ph_yQ(iQ));
         }
       }
       if (not in_little_group) continue;
       little.push_back(g);
-      for (long iP = 0; iP < NP; ++iP) m.theta_P(ix, g, iP) = ph_x(P_origin + iP) / ph_y(ps.op_perm(g, P_origin + iP));
-      for (long iQ = 0; iQ < NQ; ++iQ) m.theta_Q_conj(ix, g, iQ) = std::conj(ph_x(Q_origin + iQ) / ph_y(ps.op_perm(g, Q_origin + iQ)));
+      for (long iP = 0; iP < NP; ++iP) m.theta_P(ix, g, iP) = ph_xP(iP) / ph_yP(iP);
+      for (long iQ = 0; iQ < NQ; ++iQ) m.theta_Q_conj(ix, g, iQ) = std::conj(ph_xQ(iQ) / ph_yQ(iQ));
     }
     utils::check(little.size() > 0 and little[0] == 0, "make_little_group_projector: operation 0 is not the identity");
     // Nothing to project at a point with H_x = {identity}: every pair is its own orbit and P_H M = M (a_0, if any, is applied in project_little_group)
