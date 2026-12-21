@@ -733,7 +733,7 @@ inline little_group_projector_t make_little_group_projector(pivot_symmetry_t con
                                                             nda::array<double, 2> const& x_crys,
                                                             long P_origin, long NP, long Q_origin, long NQ,
                                                             bool magnetic = false) {
-  long nsym = ps.op_perm.extent(0), Np = ps.op_perm.extent(1), nx = x_crys.extent(0);
+  long nsym = ps.op_perm.extent(0), nx = x_crys.extent(0);
   utils::check(nsym == long(symm_list.size()) and nsym <= 255, "make_little_group_projector: {} permutations for {} operations",
                nsym, symm_list.size());
   little_group_projector_t m;

@@ -46,14 +46,16 @@
 /**
  * The mixing slices the flattened (F, Sigma) arrays over the *global*
  * comm, so a node holds valid data only for its own contiguous element run and the
- * node-shared windows have to be completed by an allgatherv over the node roots.
+ * node-shared windows have to be completed by an allgatherv over the internode communicators (every node rank for nodes of equal
+ * size, the node root for unequal nodes).
  * Neither half of that can be exercised on one node.
  *
  * A test machine is one node, so carve it into synthetic "nodes" exactly as
  * gather_to_shm_synthetic_nodes does (shared memory still works within each
  * subset). The ragged splits are the interesting ones: the part_map node-offset
  * scan is what handles nodes of different sizes, and a wrong scan shows up as a
- * node writing (or reading back) the wrong element run.
+ * node writing (or reading back) the wrong element run. The interleaved layout (nodes whose global ranks alternate) checks the
+ * peer order of part_map::peer_first / peer_count, which differs from the node order for node ranks > 0.
  */
 namespace bdft_tests {
 

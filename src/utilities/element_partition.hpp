@@ -30,6 +30,7 @@
 
 #include "configuration.hpp"
 #include "utilities/check.hpp"
+#include "IO/app_loggers.h"
 
 #include "mpi3/communicator.hpp"
 #include "nda/nda.hpp"
@@ -63,8 +64,6 @@ namespace utils {
 struct part_map {
   long part_idx   = 0;  ///< this rank's part, in [0, nparts)
   long nparts     = 1;  ///< == comm.size()
-  long node_first = 0;  ///< first part owned by this rank's node
-  long node_count = 1;  ///< number of parts owned by this rank's node
   /// First part and number of parts of the node of every member of this rank's internode communicator, in its rank order (the
   /// internode communicator of node rank r holds rank r of every node, ordered by global rank, so its order can differ from
   /// the node order of the part numbering).
@@ -95,16 +94,17 @@ struct part_map {
 template<typename MPI_Context_t>
 part_map make_part_map(MPI_Context_t& mpi) {
   part_map pmap;
-  pmap.nparts     = mpi.comm.size();
-  pmap.node_count = mpi.node_comm.size();
+  pmap.nparts = mpi.comm.size();
+  long node_count = mpi.node_comm.size();   // number of parts owned by this rank's node
 
   // 1. Part numbering and node sizes, from the node roots (the order of their internode communicator)
-  long node_first = 0;
+  long node_first = 0;   // first part owned by this rank's node
+  long n_nodes = 0;
   int equal_nodes = 1;   // true if every node has the same number of ranks
   if (mpi.node_comm.root()) {
-    const long n_nodes = mpi.internode_comm.size();
+    n_nodes = mpi.internode_comm.size();
     std::vector<long> sizes(n_nodes, 0);
-    long my_size = pmap.node_count;
+    long my_size = node_count;
     mpi.internode_comm.all_gather_n(&my_size, 1, sizes.data());
     long total = 0;
     for (long j = 0; j < n_nodes; ++j) {
@@ -115,11 +115,16 @@ part_map make_part_map(MPI_Context_t& mpi) {
     check(total == pmap.nparts, "make_part_map: per-node sizes sum to {} != comm.size() {}", total, pmap.nparts);
   }
   mpi.node_comm.broadcast_n(&node_first, 1, 0);
+  mpi.node_comm.broadcast_n(&n_nodes, 1, 0);
   mpi.node_comm.broadcast_n(&equal_nodes, 1, 0);
   pmap.equal_nodes = equal_nodes;
+  // The completion of nodes of equal size relies on the internode communicator of every node rank holding one rank of every node
+  check(not equal_nodes or mpi.internode_comm.size() == n_nodes,
+        "make_part_map: internode communicator has {} ranks for {} nodes of equal size", mpi.internode_comm.size(), n_nodes);
+  if (not equal_nodes)
+    app_log(2, "make_part_map: nodes of unequal size, the node root alone completes the node-shared slices");
 
-  pmap.node_first = node_first;
-  pmap.part_idx   = node_first + mpi.node_comm.rank();
+  pmap.part_idx = node_first + mpi.node_comm.rank();
   check(pmap.part_idx >= 0 && pmap.part_idx < pmap.nparts,
         "make_part_map: part_idx {} outside [0, {})", pmap.part_idx, pmap.nparts);
 
@@ -127,13 +132,14 @@ part_map make_part_map(MPI_Context_t& mpi) {
   pmap.peer_first.resize(mpi.internode_comm.size());
   pmap.peer_count.resize(mpi.internode_comm.size());
   mpi.internode_comm.all_gather_n(&node_first, 1, pmap.peer_first.data());
-  mpi.internode_comm.all_gather_n(&pmap.node_count, 1, pmap.peer_count.data());
+  mpi.internode_comm.all_gather_n(&node_count, 1, pmap.peer_count.data());
   return pmap;
 }
 
 /**
  * @brief Complete the node-replicated array data[0, n) after every rank wrote only its own part_map slice.
- *        Called by every rank of the node, between the node syncs of complete_shared_slices; collective on the internode communicators.
+ *        Called by every rank of the node, between the node syncs of complete_shared_slices and, directly, by
+ *        lr_hessian_t::rebuild_raw_kernel; collective on the internode communicators.
  *
  * Nodes of equal size: rank r of the node does an in-place allgatherv of its own slices over its internode communicator, which holds
  * rank r of every node, so all node ranks move data between the nodes at once. Nodes of unequal size: the internode communicator of
