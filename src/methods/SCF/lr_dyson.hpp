@@ -487,6 +487,10 @@ private:
   // Pack/unpack buffers of the ΔΣ(τ)->ΔΣ(iω) and ΔG(iω) redistributes, kept between solves (see redistribute_staging_t).
   math::nda::redistribute_staging_t<ComplexType> _redistribute_staging;
 
+  // Private partial ΔDm blocks of the node's ranks in solve_lr_dyson_dm_only, 2 slots per node rank (the blocks cut by the
+  // boundary of the rank's run of (block, ω) pairs)
+  std::optional<math::shm::shared_array<nda::array_view<ComplexType, 3>>> _dm_only_parts;
+
   // Δμ response of the LR solution. Δμ enters the RHS only through the −Δμ·S
   // term, so ΔG is affine in it:
   //     ΔG(iω; Δμ) = ΔG(iω; 0) + Δμ·dG/dμ(iω),   dG/dμ = −G_{k+q}·S·G_k,

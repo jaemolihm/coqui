@@ -458,23 +458,34 @@ ComplexType lr_dyson::solve_lr_dyson_dm_only(sArray_t<Array_view_4D_t>& sDeltaDm
   // A ΔG(τ) left by an earlier full pass belongs to a different ΔDm.
   _dDeltaG_tau_buffer.reset();
 
-  // Each rank computes whole (s, k) blocks of ΔDm, summed over all ω, into its
-  // node's copy; the blocks computed on other nodes stay zero until the sum below.
+  // The (block, ω) pairs are dealt out to the ranks in contiguous runs, so every rank has work when there are fewer
+  // blocks than ranks. A block whose ω sum lies in one rank is accumulated straight into this node's copy of ΔDm;
+  // the (at most two) blocks cut by the run boundaries are accumulated privately and combined by the node below.
+  // The blocks computed on other nodes stay zero until the sum over the nodes.
   sDeltaDm_skij.set_zero();
   auto G_w = _cached_G_wskij->local();
   auto DeltaDm = sDeltaDm_skij.local();
   nda::matrix<ComplexType> X(_nbnd, _nbnd);
   nda::matrix<ComplexType> X_w(_nbnd, _nbnd);
   nda::matrix<ComplexType> XG(_nbnd, _nbnd);
+  nda::matrix<ComplexType> part(_nbnd, _nbnd);
   const long blocks = _stars ? long(_stars->k.representatives.size()) : _ns * _nkpts_ibz;
-  auto [b0, b1] = itertools::chunk_range(0, blocks, long(_context->comm.size()),
-                                         long(_context->comm.rank()));
-  for (long b = b0; b < b1; ++b) {
+  const long node_size = _context->node_comm.size();
+  if (!_dm_only_parts or _dm_only_parts->shape()[0] != 2 * node_size)
+    _dm_only_parts.emplace(*_context, std::array<long, 3>{2 * node_size, _nbnd, _nbnd}, /*zero_init=*/false);
+  auto parts = _dm_only_parts->local();
+  // Block of each private partial of this rank (-1: none); gathered over the node afterwards
+  std::array<long, 2> part_block = {-1, -1};
+  auto [u0, u1] = itertools::chunk_range(0, blocks * _nw, long(_context->comm.size()), long(_context->comm.rank()));
+  for (long b = u0 / _nw; u0 < u1 and b * _nw < u1; ++b) {
+    const long iw0 = std::max(u0, b * _nw) - b * _nw, iw1 = std::min(u1, (b + 1) * _nw) - b * _nw;
+    const bool whole = (iw0 == 0 and iw1 == _nw);   // this rank owns the whole ω sum of the block
     const long s = b / _nkpts_ibz;
     const long ik = _stars ? _stars->k.representatives[b] : b % _nkpts_ibz;
     const long ikq = _kpq_map(ik);
-    auto DeltaDm_k = DeltaDm(s, ik, nda::range::all, nda::range::all);
-    if (sDeltaDm_src) DeltaDm_k = sDeltaDm_src->local()(s, ik, nda::range::all, nda::range::all);
+    // ΔDm(k) is accumulated in a private matrix; the source ΔDm enters once per block, with the run that holds ω index 0
+    if (iw0 == 0 and sDeltaDm_src) part = sDeltaDm_src->local()(s, ik, nda::range::all, nda::range::all);
+    else part = ComplexType(0.0);
     X = sDeltaF_skij.local()(s, ik, nda::range::all, nda::range::all);
     if (DeltaH0_skij) X += (*DeltaH0_skij)(s, ik, nda::range::all, nda::range::all);
     // ΔDm(k) += c_ω · G_{k+q}(iω) · X(k) · G_k(iω)
@@ -482,7 +493,7 @@ ComplexType lr_dyson::solve_lr_dyson_dm_only(sArray_t<Array_view_4D_t>& sDeltaDm
     const bool tr_k = _ibz_G_map && _ibz_G_map->kp_trev(ik);
     const long ikq_g = _ibz_G_map ? _ibz_G_map->kp_to_ibz(ikq) : ikq;
     const bool tr_kq = _ibz_G_map && _ibz_G_map->kp_trev(ikq);
-    for (long iw = 0; iw < _nw; ++iw) {
+    for (long iw = iw0; iw < iw1; ++iw) {
       auto G_k = G_w(iw, s, ik_g, nda::range::all, nda::range::all);
       auto G_kq = G_w(iw, s, ikq_g, nda::range::all, nda::range::all);
       if (DeltaH_wskij) {
@@ -496,8 +507,34 @@ ComplexType lr_dyson::solve_lr_dyson_dm_only(sArray_t<Array_view_4D_t>& sDeltaDm
         if (tr_k) nda::blas::gemm(_c_beta_w(iw), X, nda::transpose(G_k), ComplexType(0.0), XG);
         else      nda::blas::gemm(_c_beta_w(iw), X, G_k, ComplexType(0.0), XG);
       }
-      if (tr_kq) nda::blas::gemm(ComplexType(1.0), nda::transpose(G_kq), XG, ComplexType(1.0), DeltaDm_k);
-      else       nda::blas::gemm(ComplexType(1.0), G_kq, XG, ComplexType(1.0), DeltaDm_k);
+      if (tr_kq) nda::blas::gemm(ComplexType(1.0), nda::transpose(G_kq), XG, ComplexType(1.0), part);
+      else       nda::blas::gemm(ComplexType(1.0), G_kq, XG, ComplexType(1.0), part);
+    }
+    if (whole) {
+      // Sole owner of the block's ω sum: ΔDm(k) is final in this node's copy
+      DeltaDm(s, ik, nda::range::all, nda::range::all) = part;
+    } else {
+      // Hand the private partial to the node: slot 0 is the run's first block, slot 1 its last
+      const int slot = (b == u0 / _nw) ? 0 : 1;
+      parts(2 * _context->node_comm.rank() + slot, nda::ellipsis{}) = part;
+      part_block[slot] = b;
+    }
+  }
+  // Add the partials of each cut block, in slot order, to this node's copy of ΔDm: the node ranks share the work by block
+  _dm_only_parts->node_sync();
+  std::vector<long> node_part_block(2 * node_size);
+  _context->node_comm.all_gather_n(part_block.data(), 2, node_part_block.data());
+  {
+    long n_seen = 0;
+    for (long slot = 0; slot < 2 * node_size; ++slot) {
+      const long b = node_part_block[slot];
+      if (b < 0 or std::find(node_part_block.begin(), node_part_block.begin() + slot, b) != node_part_block.begin() + slot) continue;
+      if (n_seen++ % node_size != _context->node_comm.rank()) continue;
+      const long s = b / _nkpts_ibz;
+      const long ik = _stars ? _stars->k.representatives[b] : b % _nkpts_ibz;
+      auto DeltaDm_k = DeltaDm(s, ik, nda::range::all, nda::range::all);
+      for (long t = slot; t < 2 * node_size; ++t)
+        if (node_part_block[t] == b) DeltaDm_k += parts(t, nda::ellipsis{});
     }
   }
   if (_stars) {
