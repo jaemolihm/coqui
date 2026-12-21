@@ -357,6 +357,8 @@ public:
     app_log(level, "{0}      - trailing barrier:       {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("GATHER_SHM_BARRIER"), _Timer.number_of_calls("GATHER_SHM_BARRIER"));
     print_gather_bandwidth(level, indent);
     app_log(level, "{0}  - Compute ΔDm (incl. gather): {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("LR_DYSON_DM"), _Timer.number_of_calls("LR_DYSON_DM"));
+    if (_Timer.number_of_calls("LR_DYSON_EXPAND") > 0)
+      app_log(level, "{0}  - Star expansion of ΔDm:       {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("LR_DYSON_EXPAND"), _Timer.number_of_calls("LR_DYSON_EXPAND"));
     app_log(level, "{0}  - ΔDm-only pass:              {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("LR_DYSON_DM_ONLY"), _Timer.number_of_calls("LR_DYSON_DM_ONLY"));
     app_log(level, "{0}  - Δμ shift (ΔG += Δμ·dG/dμ):   {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("LR_DYSON_DELTAMU"), _Timer.number_of_calls("LR_DYSON_DELTAMU"));
     app_log(level, "{0}  - Compute ΔN:                 {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("LR_DYSON_NELEC"), _Timer.number_of_calls("LR_DYSON_NELEC"));

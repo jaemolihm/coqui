@@ -71,7 +71,7 @@ lr_dyson::lr_dyson(simple_dyson& dyson, nda::array<double, 1> const& q_vec)
   for (auto& v : {"LR_DYSON", "LR_DYSON_TAU_TO_W", "LR_DYSON_LOOP", "LR_DYSON_GATHER",
                   "LR_DYSON_ALLOC", "LR_DYSON_REDIST", "LR_DYSON_G_W_TO_T",
                   "LR_DYSON_DM", "LR_DYSON_NELEC", "LR_DYSON_DELTAMU", "LR_DYSON_MISC",
-                  "LR_DYSON_DM_ONLY",
+                  "LR_DYSON_DM_ONLY", "LR_DYSON_EXPAND",
                   "GATHER_SHM_ZERO", "GATHER_SHM_ASSIGN", "GATHER_SHM_SKEW",
                   "GATHER_SHM_REDUCE", "GATHER_SHM_BARRIER"}) {
     _Timer.add(v);
@@ -359,10 +359,14 @@ void lr_dyson::solve_lr_dyson_impl(
             dm_dst(s + ds_org, ik, di_rng, dj_rng) = dm_src(s, k, nda::range::all, nda::range::all);
           }
         math::shm::reduce_representatives(sDeltaDm_skij, _stars->k.representatives);   // only the representatives are nonzero
+        _Timer.start("LR_DYSON_EXPAND");
         _stars->expand(*_context, sDeltaDm_skij, _vector, _tr_odd);
+        _Timer.stop("LR_DYSON_EXPAND");
       } else {
         math::nda::gather_to_shm(dDeltaDm_skij, sDeltaDm_skij);
+        _Timer.start("LR_DYSON_EXPAND");
         if (_stars) _stars->expand(*_context, sDeltaDm_skij, _vector, _tr_odd);
+        _Timer.stop("LR_DYSON_EXPAND");
       }
     }
     _Timer.stop("LR_DYSON_DM");
@@ -499,7 +503,9 @@ ComplexType lr_dyson::solve_lr_dyson_dm_only(sArray_t<Array_view_4D_t>& sDeltaDm
   if (_stars) {
     // Only the representatives are nonzero; the others are rebuilt by expand
     math::shm::reduce_representatives(sDeltaDm_skij, _stars->k.representatives);
+    _Timer.start("LR_DYSON_EXPAND");
     _stars->expand(*_context, sDeltaDm_skij, _vector, _tr_odd);
+    _Timer.stop("LR_DYSON_EXPAND");
   } else sDeltaDm_skij.all_reduce_parallel();
   _Timer.stop("LR_DYSON_DM_ONLY");
 
