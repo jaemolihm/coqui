@@ -369,9 +369,9 @@ namespace solvers {
         {long(ns), long(nkpts_ibz), NP_loc, NQ_loc}, {0, 0, P_origin, Q_origin}, {1, 1, 1, 1});
     nda::array<double, 3> Gp_real(ns, nkpts, nrep), Gn_real;
     // G(tau), G(beta-tau) of the representatives kept for the self-energy: only when the cache of the local taus fits in the node memory
-    // The other arrays alive with the cache: 3 tiles of Pi (Pi, then the W tiles and the block stores of dyson_W_tau_irreps) and 2 IBZ lift
-    // buffers
-    const double other_bytes = double(sizeof(ComplexType)) * (3.0 * double(dPi_tqPQ.local().size()) + 2.0 * double(dbuf_skPQ.local().size()));
+    // The other arrays alive with the cache: Pi, W and the two entry stores and two exchange buffers of dyson_W_tau_irreps, each at most
+    // about half a tile (one orientation of every block pair), 4 tiles in all, and 2 IBZ lift buffers
+    const double other_bytes = double(sizeof(ComplexType)) * (4.0 * double(dPi_tqPQ.local().size()) + 2.0 * double(dbuf_skPQ.local().size()));
     if (G_R_reps and not scr_coulomb_t::cache_G_R_reps_fits(
           *mpi, double(nt_loc) * 2.0 * double(ns) * double(nkpts) * double(nrep) * sizeof(double), other_bytes))
       G_R_reps = nullptr;
