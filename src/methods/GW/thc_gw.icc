@@ -536,7 +536,8 @@ namespace methods {
         app_log(2, "    - node-shared lift buffers: {:.3f} GB per node", node_lift->bytes() / 1e9);
       }
       // The projection to Sigma_ij is split over the k-points between the ranks of a P row (see step 6)
-      thc_solver_comm::unordered_a2p_t a2p_unordered(comm, P_origin, Q_origin, NP_loc, long(ns), long(nkpts_ibz), long(nbnd));
+      thc_solver_comm::two_stage_a2p_t a2p_unordered(comm, np_Q, P_origin, Q_origin, NP_loc, long(ns), long(nbnd),
+                                                    thc_solver_comm::a2p_k_list_t::identity(nkpts_ibz));
       _Timer.stop("SIGMA_ALLOC_R");
 
       const double factor = -1.0/(double(nkpts)*double(nkpts));

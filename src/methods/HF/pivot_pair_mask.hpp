@@ -22,6 +22,7 @@
 #define COQUI_PIVOT_PAIR_MASK_HPP
 
 #include <algorithm>
+#include <array>
 #include <vector>
 
 #include "utilities/check.hpp"
@@ -57,6 +58,22 @@ struct pivot_pair_mask_t {
   long P_origin = 0, Q_origin = 0;  // global index of its first row and column
   std::vector<row_group_t> groups;
   std::vector<run_t> runs;   // (flattened-column order: increasing row, then increasing Q0)
+
+  /// Row group of the tile in the form read by thc_solver_comm::unordered_a2p_t: rows [row0, row0 + nrow) with the runs [c0, c1) of local columns
+  struct a2p_group_t {
+    long row0, nrow;
+    std::vector<std::array<long, 2>> runs;
+  };
+  /// The groups of the tile as a2p_group_t (the weights are not carried: they are applied where the aux tile is filled)
+  std::vector<a2p_group_t> a2p_groups() const {
+    std::vector<a2p_group_t> out;
+    for (auto const& g : groups) {
+      a2p_group_t a{g.P0, g.P1 - g.P0, {}};
+      for (auto const& b : g.blocks) a.runs.push_back({b.Q0, b.Q1});
+      out.push_back(std::move(a));
+    }
+    return out;
+  }
 
   /// Number of entries of the tile that are computed (weight counted as 1)
   long n_active() const {

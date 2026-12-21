@@ -604,7 +604,7 @@ namespace bdft_tests {
 
   // lr_thc_comm::aux_to_primary on a one-orbital (Np = 1) aux array whose (P,Q) grid exceeds the extent,
   // so most ranks hold NP_loc = 0 or NQ_loc = 0. The contraction over the empty axis must give an
-  // all-zero partial even though the caller's scratch buffer holds garbage (k = 0 gemm).
+  // all-zero partial (k = 0 gemm).
   TEST_CASE("lr_aux_to_primary_empty_block", "[methods][thc][hf][model][lr]") {
     auto& mpi = utils::make_unit_test_mpi_context();
     using local_Array_4D_t = memory::array<HOST_MEMORY, ComplexType, 4>;
@@ -640,10 +640,8 @@ namespace bdft_tests {
 
       auto sO = make_shared_array<array_view_4d_t>(*mpi, {1, nk, 1, 1});
       sO.set_zero();
-      nda::array<ComplexType,3> buf(nk, 1, 1);
-      buf() = ComplexType(1e3, -1e3);  // garbage: must be overwritten, also on ranks with an empty block
-      solvers::lr_thc_comm::aux_to_primary<array_view_4d_t>(0, 0, ComplexType(1.0), dO, sO, 0,
-                                                            *sO.node_comm(), thc, kmap, kmap, nullptr, &buf);
+      solvers::lr_thc_comm::aux_to_primary<array_view_4d_t>(0, 0, ComplexType(1.0), dO, sO,
+                                                            *sO.node_comm(), thc, kmap, kmap);
       sO.all_reduce_parallel();
 
       double err = 0.0;

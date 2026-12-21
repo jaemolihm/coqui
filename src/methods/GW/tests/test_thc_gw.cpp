@@ -40,6 +40,7 @@
 #include "methods/ERI/eri_utils.hpp"
 #include "methods/GW/g0_div_utils.hpp"
 #include "methods/HF/thc_solver_comm.hpp"
+#include "methods/HF/pivot_pair_mask.hpp"
 #include "methods/SCF/simple_dyson.h"
 #include "methods/SCF/scf_driver.hpp"
 #include "methods/scr_coulomb/lr_w_irrep.hpp"
@@ -501,7 +502,7 @@ namespace bdft_tests {
     mpi->comm.barrier();
   }
 
-  // thc_solver_comm::unordered_a2p_t (Sigma_uv -> Sigma_ij of the unordered pair orbits, k-points of a P row split over its ranks: Y reduce
+  // thc_solver_comm::two_stage_a2p_t (Sigma_uv -> Sigma_ij of the unordered pair orbits, k-points of a P row split over its ranks: Y reduce
   // over the P row, C reduce over the node ranks of the Q column) vs the dense C(s,k) = X(s,k)^H M(s,k) X(s,k), M = Sigma_PQ on the selected
   // entries and 0 elsewhere (an irregular selection, deterministic Sigma_PQ of the global indices, a sentinel on the unselected entries of
   // the tile), on every (np_P, np_Q) grid with np_P np_Q = np and no more tiles per axis than closed blocks. Relative L2 difference over all
@@ -554,7 +555,7 @@ namespace bdft_tests {
       math::shm::shared_array<nda::array<ComplexType, 5>> sS(std::addressof(node_comm), {2, ns, nkibz, nbnd, nbnd}, false);
       sS.set_zero();
       namespace sc = methods::solvers;
-      sc::thc_solver_comm::unordered_a2p_t a2p(mpi->comm, P0, Q0, NPl, ns, nkibz, nbnd);
+      sc::thc_solver_comm::two_stage_a2p_t a2p(mpi->comm, np_Q, P0, Q0, NPl, ns, nbnd, sc::thc_solver_comm::a2p_k_list_t::identity(nkibz));
       sS.win().fence();
       a2p.project(Sigma_tile, thc, groups, sS, 1, timer, "", "", "", "");   // the slab it_global = 1 of 2
       sS.node_sync();
@@ -577,9 +578,107 @@ namespace bdft_tests {
       REQUIRE(std::sqrt(n_bad / n_ref) > 1e-2);
     }
     app_log(2, "unordered_a2p_qe: {} rank grids tested on {} ranks", n_grids, np);
+
     mpi->comm.barrier();
     if (mpi->comm.root()) { remove(pivot_file.c_str()); remove(pivot_seed.c_str()); }
     mpi->comm.barrier();
+  }
+
+  // thc_solver_comm::two_stage_a2p_t in its linear-response form against the dense C(j) = X(k_left)^H M X(k_right), M = Sigma_PQ(k_aux) on the active entries of
+  // the union of the pair masks of all tiles and 0 elsewhere (a sentinel on the inactive entries of the tile). Synthetic X (a stand-in for the THC reader: any
+  // number of spins and pivots), the k list of 3 entries with X(k+1) on the left, ragged tiles (pivot_pair_mask_t::a2p_groups, L = 2), every (np_P, np_Q) grid
+  // with np_P np_Q = np, with Np = 37, 2 and 1 pivots (np_P, np_Q > Np leaves empty tiles on several grid rows, which must not share a communicator), ns = 1 and
+  // 2, a compact window and one indexed by the k of each entry, one batch and one k per batch (Y budget). The projection is added twice. Relative L2 difference
+  // over the list, round-off only. Negative control: the projection with k_left = k_right differs from the reference by O(1).
+  TEST_CASE("two_stage_a2p_synthetic", "[methods][thc][gw]") {
+    auto& mpi = utils::make_unit_test_mpi_context();
+    namespace sc = methods::solvers;
+    // stand-in of the THC reader: X(is, ip, k) of Np x nbnd
+    struct fake_thc_t {
+      long Np_, nbnd_;
+      void thc_X_type() const {}
+      nda::matrix<ComplexType> X(long is, long ip, long k) const {
+        nda::matrix<ComplexType> x(Np_, nbnd_);
+        for (long P = 0; P < Np_; ++P) for (long b = 0; b < nbnd_; ++b) x(P, b) = ComplexType(std::sin(0.3 * P + 0.9 * b + 1.7 * k + is + ip), std::cos(0.8 * P - 0.4 * b + 0.6 * k));
+        return x;
+      }
+    };
+    struct null_timer_t { void start(char const*) {} void stop(char const*) {} } timer;
+    const long nbnd = 5, nkpts = 6;
+    int np = mpi->comm.size();
+    auto node_comm = mpi->comm.split_shared();
+    std::vector<long> reps = {0, nkpts / 2, nkpts - 1};
+    long nlist = long(reps.size());
+    int n_cases = 0;
+    for (long NP : {37L, 2L, 1L}) for (long ns : {1L, 2L}) {
+      fake_thc_t thc{NP, nbnd};
+      auto Sigma_PQ = [&](long is, long ik, long P, long Q) { return ComplexType(std::sin(0.7 * P + 1.9 * Q + ik + 2 * is), std::cos(1.1 * P - 0.6 * Q + 0.5 * ik)); };
+      for (bool compact : {true, false}) for (long Y_budget : {0L, 1L}) for (bool wrong_left : {false, true}) {
+        for (int np_P = 1; np_P <= np; ++np_P) {
+          if (np % np_P != 0) continue;
+          int np_Q = np / np_P;
+          auto cut = [&](int n, int i) { return itertools::chunk_range(0, NP, long(n), long(i)).first; };   // chunk_range of an empty chunk: first = NP
+          auto cut_end = [&](int n, int i) { return itertools::chunk_range(0, NP, long(n), long(i)).second; };
+          std::vector<long> cuts;
+          for (int i = 0; i < np_P; ++i) cuts.push_back(cut(np_P, i));
+          for (int i = 0; i < np_Q; ++i) cuts.push_back(cut(np_Q, i));
+          nda::array<double, 2> active(NP, NP);
+          active = 0.0;
+          for (int ip2 = 0; ip2 < np_P; ++ip2) for (int iq2 = 0; iq2 < np_Q; ++iq2) {
+            long p0 = cut(np_P, ip2), q0 = cut(np_Q, iq2);
+            auto m = sc::make_pivot_pair_mask(NP, p0, cut_end(np_P, ip2) - p0, q0, cut_end(np_Q, iq2) - q0, cuts, 2);
+            for (auto const& g : m.groups) for (auto const& b : g.blocks)
+              for (long P = g.P0; P < g.P1; ++P) for (long Q = b.Q0; Q < b.Q1; ++Q) active(p0 + P, q0 + Q) = 1.0;
+          }
+          int ip = mpi->comm.rank() / np_Q, iq = mpi->comm.rank() % np_Q;
+          long P0 = cut(np_P, ip), NPl = cut_end(np_P, ip) - P0, Q0 = cut(np_Q, iq), NQl = cut_end(np_Q, iq) - Q0;
+          auto mask = sc::make_pivot_pair_mask(NP, P0, NPl, Q0, NQl, cuts, 2);
+          auto groups = mask.a2p_groups();
+          nda::array<ComplexType, 4> Sigma_tile(ns, nkpts, NPl, NQl);
+          for (long is = 0; is < ns; ++is) for (long ik = 0; ik < nkpts; ++ik) for (long P = 0; P < NPl; ++P) for (long Q = 0; Q < NQl; ++Q)
+            Sigma_tile(is, ik, P, Q) = active(P0 + P, Q0 + Q) != 0.0 ? Sigma_PQ(is, ik, P0 + P, Q0 + Q) : ComplexType(5.0, 5.0);
+          long nk_out = compact ? nlist : nkpts;
+          sc::thc_solver_comm::a2p_k_list_t kl;
+          for (long k : reps) { kl.k_aux.push_back(k); kl.k_right.push_back(k); kl.k_left.push_back(wrong_left ? k : (k + 1) % nkpts); }
+          kl.nk_out = nk_out;
+          if (not compact) kl.k_out = reps;
+          // Y budget 1 element: one k per batch
+          math::shm::shared_array<nda::array<ComplexType, 5>> sS(std::addressof(node_comm), {2, ns, nk_out, nbnd, nbnd}, false);
+          sS.set_zero();
+          sc::thc_solver_comm::two_stage_a2p_t a2p(mpi->comm, np_Q, P0, Q0, NPl, ns, nbnd, kl, Y_budget);
+          sS.win().fence();
+          a2p.project(Sigma_tile, thc, groups, sS, 1, timer, "", "", "", "");
+          a2p.project(Sigma_tile, thc, groups, sS, 1, timer, "", "", "", "");   // the window is added to: twice the projection
+          sS.node_sync();
+          double n_ref = 0.0, n_diff = 0.0, n_other = 0.0;
+          for (long j = 0; j < nlist; ++j) for (long is = 0; is < ns; ++is) {
+            long k = reps[j];
+            nda::matrix<ComplexType> M(NP, NP);
+            for (long P = 0; P < NP; ++P) for (long Q = 0; Q < NP; ++Q) M(P, Q) = active(P, Q) != 0.0 ? Sigma_PQ(is, k, P, Q) : ComplexType(0.0);
+            nda::matrix<ComplexType> XL = thc.X(is, 0, (k + 1) % nkpts), XR = thc.X(is, 0, k);
+            nda::matrix<ComplexType> C = 2.0 * (nda::dagger(XL) * M * XR);
+            n_ref += std::pow(nda::frobenius_norm(C), 2);
+            n_diff += std::pow(nda::frobenius_norm(sS.local()(1, is, compact ? j : k, nda::ellipsis{}) - C), 2);
+          }
+          for (long is = 0; is < ns; ++is) for (long k = 0; k < nk_out; ++k) n_other += std::pow(nda::frobenius_norm(sS.local()(0, is, k, nda::ellipsis{})), 2);
+          double rel = std::sqrt(n_diff / n_ref);
+          ++n_cases;
+          if (wrong_left) {
+            REQUIRE(rel > 1e-2);   // negative control
+          } else {
+            app_log(2, "two_stage_a2p: Np {}, ns {}, grid {} x {}, {} window, Y budget {}: {:.3e}", NP, ns, np_P, np_Q, compact ? "compact" : "BZ", Y_budget, rel);
+            REQUIRE(rel < 1e-13);
+          }
+          REQUIRE(n_ref > 0.0);
+          REQUIRE(n_other == 0.0);   // the other tau slab stays zero
+          if (not compact) {   // the entries of the window that are not on the list stay zero
+            for (long k = 0; k < nkpts; ++k)
+              if (std::find(reps.begin(), reps.end(), k) == reps.end()) REQUIRE(nda::frobenius_norm(sS.local()(1, 0, k, nda::ellipsis{})) == 0.0);
+          }
+        }
+      }
+    }
+    app_log(2, "two_stage_a2p_synthetic: {} cases on {} ranks", n_cases, np);
   }
 
   // pivot_collocation_defect (the predicate of the build-time check of thc_reader_t: X(k) = phase X(k_ibz)[perm]) on the collocation matrix

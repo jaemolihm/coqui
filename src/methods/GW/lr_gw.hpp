@@ -36,6 +36,7 @@
 #include "mean_field/MF.hpp"
 #include "methods/ERI/detail/concepts.hpp"
 #include "methods/HF/pivot_pair_mask.hpp"
+#include "methods/HF/thc_solver_comm.hpp"
 #include "methods/ERI/lr_field_stars.hpp"
 #include "methods/SCF/lr_ibc.hpp"
 
@@ -270,8 +271,9 @@ namespace methods {
       app_log(level, "{0}    - FT dW slab sync/copy:     {1:8.3f} sec  {2:4d} calls", indent, sec("FIELD_W_SLAB"), cnt("FIELD_W_SLAB"));
       app_log(level, "{0}    - FT dW q->R gather:        {1:8.3f} sec  {2:4d} calls", indent, sec("FIELD_W_GATHER"), cnt("FIELD_W_GATHER"));
       app_log(level, "{0}  - Aux->Primary:               {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_AUX_TO_PRIM"), cnt("SIGMA_AUX_TO_PRIM"));
-      app_log(level, "{0}    - Alloc (scratch):          {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_A2P_ALLOC"), cnt("SIGMA_A2P_ALLOC"));
-      app_log(level, "{0}    - GEMM:                     {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_A2P_GEMM"), cnt("SIGMA_A2P_GEMM"));
+      app_log(level, "{0}    - GEMM (contract Q):        {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_A2P_GEMM"), cnt("SIGMA_A2P_GEMM"));
+      app_log(level, "{0}    - reduce-scatter over P row:{1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_A2P_YREDUCE"), cnt("SIGMA_A2P_YREDUCE"));
+      app_log(level, "{0}    - GEMM (contract P):        {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_A2P_GEMM_P"), cnt("SIGMA_A2P_GEMM_P"));
       app_log(level, "{0}    - node reduce-scatter+add:  {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_A2P_REDUCE"), cnt("SIGMA_A2P_REDUCE"));
       app_log(level, "{0}  - Final reduce (ΔΣ):          {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_FINAL_REDUCE"), cnt("SIGMA_FINAL_REDUCE"));
       app_log(level, "{0}  - Pair recovery (ΔΣ):        {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_PAIR_RECOVER"), cnt("SIGMA_PAIR_RECOVER"));
@@ -306,7 +308,6 @@ namespace methods {
       using dArr_loc_4D_t = memory::darray_t<memory::array<HOST_MEMORY, ComplexType, 4>, mpi3::communicator>;
       bool _setup_done = false;
       bool _setup_term1 = false, _setup_term2 = false;
-      bool _a2p_comm_verified = false;
       std::optional<mpi3::communicator> _tau_comm;
       std::optional<utils::mpi_context_t<mpi3::communicator>> _tau_mpi;
       std::optional<math::shm::shared_array<nda::array_view<ComplexType,3>>> _field_slab;
@@ -325,8 +326,15 @@ namespace methods {
       utils::tr_pair_map_t _tr_pairs;      // pairs {k, -k-q_pert}
       nda::matrix<ComplexType> _ft_buffer;
       nda::array<ComplexType, 3> _W2_tau_RPQ;
-      // Aux→Primary partial, one (nbnd, nbnd) block per (s,k).
-      nda::array<ComplexType, 3> _A2P_buf_iab;
+      // Workspace of the internode reduction of the field representatives of ΔΣ, one (nbnd, nbnd) block per representative (s,k)
+      nda::array<ComplexType, 3> _field_reduce_work;
+      // Aux→Primary projection of the (P,Q) tile (built at the first τ), and the row groups of the tile it contracts
+      std::optional<solvers::thc_solver_comm::two_stage_a2p_t> _a2p;
+      std::vector<pivot_pair_mask_t::a2p_group_t> _a2p_groups;
+
+      /// Build _a2p and _a2p_groups at the first τ of _eval_sigma_Rspace (collective on _tau_comm; see the definition).
+      void _init_a2p(thc_reader_t& thc, long np_Q, long P_origin, long Q_origin, long NP_loc, long NQ_loc, long nkpts,
+                     sArrv_5D_t const& sDeltaSigma_tskij);
 
       /// Initialize _kpq_map from THC's mean-field k-points (lazy, once)
       void _init_kpq_map(thc_reader_t& thc);

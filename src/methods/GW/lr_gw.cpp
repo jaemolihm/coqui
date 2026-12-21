@@ -66,7 +66,7 @@ namespace methods {
                       "SIGMA_FT_COEFF", "SIGMA_W_COPY",
                       "SIGMA_FINAL_REDUCE", "SIGMA_PAIR_RECOVER",
                       "SIGMA_DIV_CORR",
-                      "SIGMA_A2P_ALLOC", "SIGMA_A2P_GEMM",
+                      "SIGMA_A2P_GEMM", "SIGMA_A2P_YREDUCE", "SIGMA_A2P_GEMM_P",
                       "SIGMA_A2P_REDUCE"}) {
         _Timer.add(v);
       }
@@ -281,9 +281,7 @@ namespace methods {
       long nkpts   = gshape[1];
       long t_origin = dW_ref.origin()[0];
 
-      // aux_to_primary flattens (s,k) of the aux and primary operands
-      // onto a common leading index, so the two k-axes must have equal extent
-      // (or compact field representative slots when _stars is active).
+      // The k axis of ΔΣ is the whole BZ, or the compact field representatives when _stars is active.
       utils::check(nk_ibz == nkpts || (_stars && nk_ibz == long(_stars->k.representatives.size())),
                    "lr_gw::_setup_workspace: nk_ibz={} != nkpts={}", nk_ibz, nkpts);
 
@@ -303,18 +301,13 @@ namespace methods {
             *_tau_comm, {1, 1, np_P, np_Q}, {ns, nkpts, NP, NQ},
             {1, 1, P_bs, Q_bs}));
 
-      // Contract: Σ is undivided along (s,k) and lives on _tau_comm, so each τ slab
-      // of ΔΣ is written only by its pool, each rank of _tau_mpi->node_comm adding a
-      // disjoint stripe. The all_reduce_parallel that closes _eval_sigma_Rspace sums
-      // a pool's per-node partials when the pool spans nodes.
+      // Σ is undivided along (s,k) and lives on _tau_comm, so each τ slab of ΔΣ is written only by its pool: the
+      // Aux→Primary projection adds its k chunks to the node-shared ΔΣ (_a2p), and the all_reduce_parallel that closes
+      // _eval_sigma_Rspace sums a pool's per-node partials when the pool spans nodes.
 
       // W2 tau-slice buffer (term 2 only; term 1 uses a contiguous view)
       // Compact field ΔW transforms directly into the pair workspace.
       if (do_term2 && !borrow_lift) _W2_tau_RPQ.resize(nkpts, NP_loc, NQ_loc);
-
-      // The final contraction needs only the k representatives in field mode.
-      long nout = _stars ? long(_stars->k.representatives.size()) : nkpts;
-      _A2P_buf_iab.resize(ns * nout, MF->nbnd(), MF->nbnd());
 
       // k<->R transforms: blocked FFT by default; COQUI_DEBUG_GEMM_FT=1
       // selects the gemm path with explicit FT coefficients (kept for testing).
@@ -388,6 +381,50 @@ namespace methods {
       _setup_term1 = do_term1;
       _setup_term2 = do_term2;
       _setup_done = true;
+    }
+
+    // =========================================================================
+    // _init_a2p: the two-stage Aux→Primary projection of the (P,Q) tile
+    // =========================================================================
+    /**
+     * Builds the projection of the tile (np_Q tiles per grid row) and its row groups. Called once, at the first τ of _eval_sigma_Rspace, because
+     * the window and the tile are known there; collective on _tau_comm (it splits the P row and the Q column of the pool).
+     * The k list is the field representatives, or the whole BZ: X(k+q) = thc.X(kpq_map(kp_map(k))) on the left, X(kp_map(k)) on the right,
+     * the aux tile read at k; the window holds the list contiguously (compact) or at the k of each entry.
+     */
+    void lr_gw::_init_a2p(thc_reader_t& thc, long np_Q, long P_origin, long Q_origin, long NP_loc, long NQ_loc, long nkpts,
+                          sArrv_5D_t const& sDeltaSigma_tskij) {
+      // 1. k list of the projection
+      auto MF = thc.MF();
+      auto const& kp_map = MF->ks_to_k(0);
+      std::vector<long> reps;
+      if (_stars) reps = _stars->k.representatives;
+      else for (long k = 0; k < nkpts; ++k) reps.push_back(k);
+      solvers::thc_solver_comm::a2p_k_list_t k_list;
+      for (long k : reps) {
+        utils::check(k >= 0 and k < nkpts, "lr_gw::_init_a2p: invalid representative {}", k);
+        k_list.k_aux.push_back(k);
+        k_list.k_right.push_back(kp_map(k));
+        k_list.k_left.push_back(_kpq_map(kp_map(k)));
+      }
+      // 2. k axis of the window: one slot per list entry (compact), or one per k of the BZ with the entries at their k
+      long nk_window = sDeltaSigma_tskij.shape()[2];
+      long ns = MF->nspin();
+      utils::check(sDeltaSigma_tskij.shape()[1] == ns and (nk_window == nkpts or nk_window == long(reps.size())),
+                   "lr_gw::_init_a2p: the window (s,k) extents ({},{}) differ from ({},{})", sDeltaSigma_tskij.shape()[1], nk_window, ns, nkpts);
+      bool compact_out = (nk_window == long(reps.size()));   // the window holds the list entries contiguously
+      k_list.nk_out = nk_window;
+      if (!compact_out) k_list.k_out = reps;
+      // 3. row groups of the tile: the active blocks of the pair mask, or the whole tile
+      if (_pair_mask) {
+        utils::check(_pair_mask->NP_loc == NP_loc and _pair_mask->NQ_loc == NQ_loc and _pair_mask->P_origin == P_origin and
+                     _pair_mask->Q_origin == Q_origin, "lr_gw::_init_a2p: the pivot-pair mask does not match the local tile (extent and global origin)");
+        _a2p_groups = _pair_mask->a2p_groups();
+      } else {
+        _a2p_groups = {{0, NP_loc, {{0, NQ_loc}}}};
+      }
+      // 4. Y of a batch of k-points holds at most the (s,k,a,b) partial of the whole list
+      _a2p.emplace(*_tau_comm, np_Q, P_origin, Q_origin, NP_loc, ns, MF->nbnd(), std::move(k_list), ns * long(reps.size()) * MF->nbnd() * MF->nbnd());
     }
 
     // =========================================================================
@@ -749,22 +786,20 @@ namespace methods {
 
           // --- aux_to_primary on accumulated Sigma (once), into τ slab it_out ---
           _Timer.start("SIGMA_AUX_TO_PRIM");
-          long slab = long(sDeltaSigma_tskij.size()) / sDeltaSigma_tskij.shape()[0];
-          lr_thc_comm::aux_to_primary(0, 0, ComplexType(1.0), dSigma_skPQ,
-                                      sDeltaSigma_tskij, it_out * slab, _tau_mpi->node_comm,
-                                      thc, MF->ks_to_k(0), _kpq_map, &_Timer, &_A2P_buf_iab,
-                                      _pair_mask ? &*_pair_mask : nullptr, _stars ? &_stars->k.representatives : nullptr,
-                                      !_a2p_comm_verified);
-          _a2p_comm_verified = true;
+          if (!_a2p) _init_a2p(thc, dSigma_skPQ.grid()[3], dSigma_skPQ.origin()[2], dSigma_skPQ.origin()[3], NP_loc, NQ_loc, nkpts, sDeltaSigma_tskij);
+          _a2p->project(dSigma_skPQ.local(), thc, _a2p_groups, sDeltaSigma_tskij, it_out, _Timer,
+                        "SIGMA_A2P_GEMM", "SIGMA_A2P_YREDUCE", "SIGMA_A2P_GEMM_P", "SIGMA_A2P_REDUCE");
           _Timer.stop("SIGMA_AUX_TO_PRIM");
         } // pass
       } // it_local
 
       // Synchronize and distribute across all nodes
       _Timer.start("SIGMA_FINAL_REDUCE");
-      if (_stars && !_pair_mask && !ibc)
-        reduce_field_sigma(sDeltaSigma_tskij, _stars->k.representatives, _A2P_buf_iab);
-      else sDeltaSigma_tskij.all_reduce_parallel();
+      if (_stars && !_pair_mask && !ibc) {
+        // one (nbnd, nbnd) block per representative (s,k) as the workspace of the internode reduction
+        _field_reduce_work.resize(ns * long(_stars->k.representatives.size()), MF->nbnd(), MF->nbnd());
+        reduce_field_sigma(sDeltaSigma_tskij, _stars->k.representatives, _field_reduce_work);
+      } else sDeltaSigma_tskij.all_reduce_parallel();
       _Timer.stop("SIGMA_FINAL_REDUCE");
 
       // tr_pairing: the node-replicated ΔΣ holds the masked projections A(k); complete it from the partners
