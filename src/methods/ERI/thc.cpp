@@ -188,19 +188,12 @@ auto make_wfc_to_rho(utils::mpi_context_t<mpi3::communicator>& mpi,
  *          (the largest ratio is logged at level 2).
  *  - isdf_pivot_symmetry: false. true computes T(k,u,r) of the ISDF build at the IBZ k only and rotates it into the other
  *          k by the permutation of the pivots (needs pivots closed under the space group, e.g. a
- *          closed pivot_file, listed orbit by orbit if there is more than one node or block; ecut_center = "q"; use_fft_kR = true with
+ *          closed pivot_file or pivot_selection = "orbit_closed", listed orbit by orbit if there is more than one node or block; ecut_center = "q"; use_fft_kR = true with
  *          more than one k-point; orbitals on an FFT grid; npol = 1; host memory). Same result as false up to round-off. Aborts if the pivots are not closed or X(k) is not the permuted X(k_ibz).
- *  - pivot_selection: "cholesky". "orbit_closed" selects the pivots in whole orbits of the space group: each step takes
- *          the orbit of the point with the largest residual, evaluates the metric rows of that orbit only and averages the
- *          metric over the group, so the list is closed under the group and isdf_pivot_symmetry applies. The members of an
- *          orbit are visited in increasing grid index; a member whose residual is not above thresh stays a pivot without a
- *          Cholesky vector, and the selection stops when the largest residual is not above thresh. The list is ordered
- *          orbit by orbit (orbits by their smallest grid index, members increasing), as make_thc_pivots writes it to
- *          pivot_file. It gives the pivots of the closed lists made from the dense metric (same list, same order), with
- *          more points than "cholesky" at the same thresh. Aborts for: nIpts > 0 (whole orbits cannot reach a given
- *          number), pivot_file, a mean field with only the identity, npol = 2, q != 0 or a_range != b_range, device
- *          memory, rotated orbitals. The log (level 1) gives the number of points, orbits, vectors and members without a
- *          vector, the final largest residual, the time split and an estimate of the memory per node.
+ *  - pivot_selection: "cholesky". "orbit_closed" takes whole orbits of the space group in each step of the pivot search,
+ *          so the list is closed under the group and listed orbit by orbit, as isdf_pivot_symmetry needs. A member of an
+ *          orbit whose residual is not above thresh stays a pivot without a Cholesky vector. Aborts with nIpts, pivot_file,
+ *          a mean field with only the identity, npol = 2, q != 0 or distinct ranges, device memory and rotated orbitals.
  *  - thresh: "1e-5", Threshold in cholesky decomposition.
  *  - band_weights: "true". For an augmented mean field, weight the bands by the
  *          stored augmentation singular values in the pivot search and zeta fit.
@@ -884,8 +877,6 @@ void thc::print_timers()
   app_log(2,"      -orbs IO+FFT:        {}",Timer.elapsed("DistOrbs"));
   app_log(2,"      -serial:             {}",Timer.elapsed("SERIAL")+Timer.elapsed("ip_SERIAL"));
   app_log(2,"      -iters:              {}",Timer.elapsed("IpIter"));
-  app_log(2,"        -orbit-closed: comm {}, rows {}, average {}, chol {}",Timer.elapsed("oc_COMM"),
-          Timer.elapsed("oc_rows"),Timer.elapsed("oc_avg"),Timer.elapsed("oc_chol"));
   app_log(2,"        -setup_comm:       {}",Timer.elapsed("ip_setup_comm"));
   app_log(2,"        -comm:             {}",Timer.elapsed("ip_COMM"));
   app_log(2,"        -chol:             {}",Timer.elapsed("ip_chol"));

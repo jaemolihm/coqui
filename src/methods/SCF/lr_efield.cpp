@@ -1143,7 +1143,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   std::shared_ptr<solvers::lr_w_irrep_cache> blocks;
   if (w_blocks) {
     utils::check(kernel_a.sigma_G_dW || parent_unfold || parent_thc != nullptr,
-                 "LR W blocks require method=GW");
+                 "LR W blocks require method=GW, or the parent path (parent_unfold or a parent THC), which also accepts GW0.");
     if (kernel_a.sigma_G_dW) blocks = std::make_shared<solvers::lr_w_irrep_cache>();
   }
   auto make_params = [&](lr_kernel_spec const& kernel, opt_const_view_5D_t DeltaH_wskij_source) {
