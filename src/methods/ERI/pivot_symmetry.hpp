@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "nda/nda.hpp"
+#include "mpi3/communicator.hpp"
 
 #include "configuration.hpp"
 #include "IO/app_loggers.h"
@@ -874,7 +875,7 @@ inline void unpack_pair_orbits(nda::ArrayOfRank<2> auto const& rep, nda::ArrayOf
 /**
  * Permutation and phase maps of the pivots (see pivot_symmetry_t) of an IBZ MF, from the pivot grid indices and
  * the FFT mesh of the THC. Aborts with the number of pivot images missing from the set if it is not closed under the
- * space group. Called once per THC reader by thc_reader_t::pivot_symmetry().
+ * space group. Called once per THC reader by thc_reader_t::pivot_symmetry() and, for the check of the collocation matrix, by thc_reader_t::build().
  */
 inline pivot_symmetry_t make_pivot_symmetry(mf::MF const& mf, nda::array<long, 1> const& pivots,
                                             nda::ArrayOfRank<1> auto const& mesh_in) {
@@ -918,6 +919,35 @@ inline bool pivots_are_closed(mf::MF const& mf, nda::array<long, 1> const& pivot
     if (detail::pivot_images(S, pivots, mesh, sorted_pivots).second != 0) return false;
   }
   return true;
+}
+
+/// Relative defect of X(k) = phase X(k_ibz)[perm] above which the collocation matrix violates the pivot symmetry
+inline constexpr double pivot_collocation_tol = 1e-10;
+
+/**
+ * Relative defect max |X(k)_P - k_phase(k,P) X(k_ibz)_{k_perm(k,P)}| / max |X| of the collocation matrix over every k that is not a
+ * time-reversal image, the relation the permutation kernels rely on. The k-points are striped over the ranks of comm (collective).
+ * Called by thc_reader_t::build() once per THC file, before the file is written; the relation holds when the defect is at most
+ * pivot_collocation_tol.
+ * @param X_all - [INPUT] (nsp, nkpts, Np, nb) collocation matrix of all k-points
+ */
+inline double pivot_collocation_defect(mf::MF const& mf, pivot_symmetry_t const& ps,
+                                       nda::ArrayOfRank<4> auto const& X_all, mpi3::communicator& comm) {
+  double dmax = 0.0, xmax = 0.0;   // squared defect and squared magnitude, as std::norm
+  long nk_nontrev = mf.nkpts() - mf.nkpts_trev_pairs();
+  for (long id = 0; id < X_all.extent(0); ++id)
+    for (long k = comm.rank(); k < nk_nontrev; k += comm.size()) {
+      auto Xk = X_all(id, k, nda::ellipsis{});
+      auto Xi = X_all(id, mf.kp_to_ibz(k), nda::ellipsis{});
+      for (long P = 0; P < Xk.extent(0); ++P)
+        for (long a = 0; a < Xk.extent(1); ++a) {
+          dmax = std::max(dmax, std::norm(Xk(P, a) - ps.k_phase(k, P) * Xi(ps.k_perm(k, P), a)));
+          xmax = std::max(xmax, std::norm(Xk(P, a)));
+        }
+    }
+  comm.all_reduce_in_place_n(&dmax, 1, boost::mpi3::max<>{});
+  comm.all_reduce_in_place_n(&xmax, 1, boost::mpi3::max<>{});
+  return std::sqrt(dmax / xmax);
 }
 
 } // namespace methods

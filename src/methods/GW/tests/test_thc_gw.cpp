@@ -491,6 +491,37 @@ namespace bdft_tests {
     mpi->comm.barrier();
   }
 
+  // pivot_collocation_defect (the predicate of the build-time check of thc_reader_t: X(k) = phase X(k_ibz)[perm]) on the collocation matrix
+  // of the closed THC pivots of qe_lih222_sym: the defect is below pivot_collocation_tol; after scaling one row of X(k) at a k-point that is
+  // not its IBZ representative by 1.01 the defect is above it (relative defect 1e-2 / |X| scale, about 1e-2).
+  TEST_CASE("pivot_collocation_defect_qe", "[methods][thc][gw][qe][pivot_permutation]") {
+    auto& mpi = utils::make_unit_test_mpi_context();
+    auto mf = std::make_shared<mf::MF>(mf::default_MF(mpi, "qe_lih222_sym"));
+    std::string pivot_file = "pivots_closed_defect_lih222.h5", pivot_seed = "pivots_seed_defect_lih222.h5";
+    write_closed_pivots(mpi, mf, 8, pivot_file, pivot_seed);
+    auto pt_thc = methods::make_thc_reader_ptree(0, "", "incore", "", "bdft", 1e-3, 0.4*mf->ecutrho());
+    pt_thc.put("pivot_file", pivot_file);
+    thc_reader_t thc(mf, pt_thc);
+
+    long NP = thc.Np(), ns = mf->nspin(), nk = mf->nkpts(), nbnd = mf->nbnd();
+    auto const& ps = thc.pivot_symmetry();
+    nda::array<ComplexType, 4> X_all(ns, nk, NP, nbnd);
+    for (long is = 0; is < ns; ++is) for (long k = 0; k < nk; ++k) X_all(is, k, nda::ellipsis{}) = thc.X(is, 0, k);
+    double defect = pivot_collocation_defect(*mf, ps, X_all, mpi->comm);
+    // a k-point that is neither a time-reversal image nor its IBZ representative
+    long k_bad = -1;
+    for (long k = 0; k < nk - mf->nkpts_trev_pairs() and k_bad < 0; ++k) if (mf->kp_to_ibz(k) != k) k_bad = k;
+    REQUIRE(k_bad >= 0);
+    X_all(0, k_bad, 0, nda::range::all) *= 1.01;
+    double defect_bad = pivot_collocation_defect(*mf, ps, X_all, mpi->comm);
+    app_log(2, "pivot collocation defect: {:.3e} (tolerance {:.1e}); one row of X(k = {}) scaled by 1.01: {:.3e}", defect, pivot_collocation_tol, k_bad, defect_bad);
+    REQUIRE(defect <= pivot_collocation_tol);
+    REQUIRE(defect_bad > pivot_collocation_tol);
+    mpi->comm.barrier();
+    if (mpi->comm.root()) { remove(pivot_file.c_str()); remove(pivot_seed.c_str()); }
+    mpi->comm.barrier();
+  }
+
   // head of the inverse dielectric function. The flag computes one of the blocks (o, o') and (o', o) of Pi, W and Sigma_aux and
   // takes the other as the conjugate transpose, so the results differ by the anti-Hermitian parts of Pi, W and Sigma_aux
   // (round-off of the THC fit and the block solve): the difference must be nonzero (the new path is taken; Catch cannot read the
