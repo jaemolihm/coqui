@@ -864,6 +864,15 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     parent_group = parent_unfold ? mf::parent_symmetry_from_mf(*orig_mf)
                                  : mf::broadcast_parent_symmetry(mpi->comm, *mf);
     field_sym = make_field_symmetry(parent_group, *mf, born_charges);
+    // The Born-charge star sum (sum_vertex_trace_over_stars) is used when the vertex is computed here at the star representatives
+    if (field_ibz && born_charges && !bare_vertex_mkij.has_value()) {  // true when add_born_charge_direction sums over stars
+      auto moved = first_atom_moved_by_axis_ops(*field_sym, 2);
+      if (moved.has_value())
+        utils::check(false,
+                     "run_lr_efield_calc: the Born charges from the star representatives (field_ibz) are untested for operations "
+                     "that map an atom to a different atom, but operation {} of the parent group maps atom {} to atom {}. Run "
+                     "without born_charges (ε∞ only), or without field_ibz.", (*moved)[0], (*moved)[1], (*moved)[2]);
+    }
   }
   const lr_kernel_spec kernel_a = kernel_spec_from_method(method);
   lr_kernel_spec kernel_x = kernel_a;  // K^X: the Q → 0 limit of χ̄ takes no Hartree rung and no ΔW rung (fixed W)
