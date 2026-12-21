@@ -24,7 +24,7 @@ struct lr_w_irrep_cache {
   using matrices = memory::darray_t<nda::array<ComplexType,4>, mpi3::communicator>;
   std::optional<matrices> frequency_W;
   std::optional<math::shm::shared_array<nda::array_view<ComplexType,4>>> plane;
-  std::optional<bool> shared_plane_fits;  ///< memory decision of the shared W arena, taken once per cache (build_W_full_operands)
+  std::optional<bool> shared_plane_fits;  ///< memory decision of the shared W arena, taken once per cache (lr_scr_coulomb_t::_solve_lr_dyson_W_on)
 
   /// The frequency rectangle {q, lo, hi} of `rank`: one contiguous ω range of one physical q.
   ///

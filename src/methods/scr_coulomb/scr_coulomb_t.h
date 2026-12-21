@@ -95,7 +95,7 @@ namespace solvers {
 
   public:
     /**
-     * @param pivot_permutation - opt-in (screen_type "rpa" only; the driver runs the dense path unless the pivot_permutation eligibility check of the driver is empty): the
+     * @param pivot_permutation - opt-in (screen_type "rpa" only; the driver runs the dense path unless pivot_permutation_ineligibility is empty): the
      *                            fast symmetry path. The tau axis of Pi and W is whole on every rank (Pi_tau_perm_proc_grid), and their (P, Q)
      *                            tiles are cut at closed pivot blocks (Pi_tau_orbit_block). Pi (eval_Pi_rpa_perm) lifts G at the IBZ k-points
      *                            only (stage 1 of the lift once per node), runs the k<->R FFTs on one pair per orbit of the space group and

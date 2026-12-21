@@ -125,7 +125,7 @@ namespace mf {
    * With store_parent_symmetry the file also carries the point-group operations of mf (group ParentSymmetry/:
    * Cartesian rotations R_cart (nsym, 3, 3), acting on cartesian k and r as x -> R x, and the fractional
    * translations ft (nsym, 3) in crystal coordinates), which the identity-only symmetry of the unfolded mean field
-   * has dropped; read_parent_symmetry returns them. The other datasets are the same as without it.
+   * has dropped; read_parent_symmetry returns them (the little-group W blocks of run_lr / run_phonon with w_irrep_blocks read them). The other datasets are the same as without it.
    *
    * @param mf       - [INPUT] mean-field instance with nkpts_ibz < nkpts
    * @param filename - [INPUT] name of the output h5 file; load it with make_mf(..., "bdft")
@@ -142,7 +142,7 @@ namespace mf {
 
   /**
    * Read the ParentSymmetry/ group of the unfolded mean-field file `filename` (written by unfold_mf with
-   * store_parent_symmetry). Called by run_lr_efield_calc with field_ibz, on the root rank only; returns std::nullopt if the
+   * store_parent_symmetry). Called by broadcast_parent_symmetry (w_irrep_blocks), on the root rank only; returns std::nullopt if the
    * file has no such group.
    */
   std::optional<parent_symmetry_t> read_parent_symmetry(std::string const& filename);

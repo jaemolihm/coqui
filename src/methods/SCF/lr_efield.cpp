@@ -483,8 +483,8 @@ double trace_GE_relative(ComplexType dN, sArray_t<Array_view_4D_t> const& sDelta
 /**
  * Point-group data of the mean field for field_ibz: the used operations and, if with_atoms, their atom maps.
  *
- * Called by run_lr_efield_calc before any solve, from the ParentSymmetry/ group of the unfolded mean-field file (unfold_mf
- * with store_parent_symmetry). Aborts unless the operations (fractional translation 0)
+ * Called by run_lr_efield_calc before any solve, with the point group of the symmetry-reduced mean field
+ * (mf::parent_symmetry_from_mf). Aborts unless the operations (fractional translation 0)
  *   1. map ẑ to each of ±x̂, ±ŷ, ±ẑ at least once, and
  *   2. act irreducibly on vectors, so that the only rank-2 tensor invariant under the group is proportional to the
  *      identity (the group average of a test matrix T equals tr(T)/3 times the identity): ε∞ is then isotropic, and
@@ -493,7 +493,7 @@ double trace_GE_relative(ComplexType dN, sArray_t<Array_view_4D_t> const& sDelta
  */
 field_symmetry_t make_field_symmetry(mf::parent_symmetry_t const& ps, mf::MF const& mf, bool with_atoms) {
   const double tol = 1e-8;
-  // 1. The ParentSymmetry/ group of the file, read on the root and broadcast; the operations without fractional translation
+  // 1. The operations of the point group without fractional translation
   long nsym = ps.R_cart.extent(0);
   std::vector<nda::array<double, 2>> ops;
   std::vector<long> op_index;  // of each entry of ops in the parent group
@@ -557,7 +557,8 @@ field_symmetry_t make_field_symmetry(mf::parent_symmetry_t const& ps, mf::MF con
           }
           if (miss < 1e-5) map[kappa] = k2;
         }
-        utils::check(map[kappa] >= 0, "run_lr_efield_calc: field_ibz: an operation of the point group does not map atom {} to an atom.", kappa);
+        utils::check(map[kappa] >= 0,
+                     "run_lr_efield_calc: field_ibz: an operation of the point group does not map atom {} to an atom.", kappa);
       }
       sym.atom_map.push_back(map);
     }
@@ -607,8 +608,10 @@ struct efield_results {
   double eps_inf_imag_max = 0.0, trace_G_half_beta = 0.0, kappa_bar = 0.0, DeltaDm_Gp_rel = 0.0, B_minus_S_rel = 0.0,
          dkappa_dmu = 0.0;
   nda::array<double, 1> trace_GE_rel = nda::zeros<double>(n_dirs);
-  nda::array<long, 1> niter = nda::zeros<long>(8);  ///< [A1, v_x, v_y, v_z, Σ'', G^E_x, G^E_y, G^E_z]; 0 for a direction not solved (field_ibz)
-  bool field_from_z = false;  ///< only the z field was solved (field_ibz); written as attribute "field_from_z"; the other directions follow by the point group
+  /// [A1, v_x, v_y, v_z, Σ'', G^E_x, G^E_y, G^E_z]; 0 for a direction not solved (field_ibz)
+  nda::array<long, 1> niter = nda::zeros<long>(8);
+  /// only the z field was solved (field_ibz), the other directions follow by the point group; the h5 attribute is "field_from_z"
+  bool field_from_z = false;
   // Born charges, written only if born_charges is set
   born_charge_form Z_E;    ///< Z_el, Z_star, Z_sum_rule: Z^el = -Re H_plain[(κβ), a], field solves contracted with g
   double Z_el_imag_max = 0.0;  ///< max |Im Z^el| of the complex trace of Z_E
@@ -676,7 +679,8 @@ inline std::string field_ibz_ineligible_reason(mf::MF const& mf, thc_reader_t& t
   if (with_extra) return "run_phonon (efield = True) adds extra modes, which the z-field stars do not carry";
   if (method != "GW0" && method != "GW")
     return fmt::format("method '{}' has no screened interaction; field_ibz needs method GW0 or GW", method);
-  if (!recompute_W || reuse_W) return "the field W is solved from G(tau) on the parent IBZ q points; it needs recompute_W = true and reuse_W = false";
+  if (!recompute_W || reuse_W)
+    return "the field W is solved from G(tau) on the parent IBZ q points; it needs recompute_W = true and reuse_W = false";
   if (iter_alg != "GCR") return fmt::format("iter_alg '{}': field_ibz needs the GCR accelerator", iter_alg);
   // 2. the mean field and the THC
   if (mf.nspin() != 1 || mf.npol() != 1) return "spin-polarized or noncollinear mean field; field_ibz needs nspin = npol = 1";
@@ -689,7 +693,7 @@ inline std::string field_ibz_ineligible_reason(mf::MF const& mf, thc_reader_t& t
 }
 
 /**
- * Electronic dielectric tensor ε∞ from eight Q = 0 LR solves on one ground state (note efield_lr.tex, eq:chi2work):
+ * Electronic dielectric tensor ε∞ from eight Q = 0 LR solves (four with field_ibz) on one ground state (note efield_lr.tex, eq:chi2work):
  *
  *   ε∞_ab = δ_ab - 4π Re χ̄⁽²⁾_ab,
  *   χ̄⁽²⁾_ab = <G^E_a, V^E_b> + 1/4 Tr[v_a G' v_b G'] + 1/4 Tr[Σ'' G v_a G v_b G]   (symmetrized in ab),
@@ -730,7 +734,7 @@ inline std::string field_ibz_ineligible_reason(mf::MF const& mf, thc_reader_t& t
  *                   (n_atom, 3, 3), Z_sum_rule (3, 3) = Σ_κ Z*, Z_el_imag_max. Needs nspin = 1 and the
  *                   vloc_radial/z_valence data of the mean-field h5 (those of Python compute_bare_eph_vertex).
  *   field_ibz       false; the one symmetry switch. If true, h_int and the mean field are the symmetry-reduced (IBZ) ones, built
- *                   with closed pivots and store_parent_symmetry, and the run is chosen to use their symmetry: only the field
+ *                   with closed pivots (the point group is that of the mean field), and the run is chosen to use their symmetry: only the field
  *                   along ẑ is solved (four solves instead of eight: A1, v_z, Σ'', G^E_z) and the x and y directions follow
  *                   from the point group of the mean field (ε∞ and every field tensor is the isotropic t_zz δ_ab, the Born
  *                   charge of the field e_axis is that of ẑ rotated by the operations with R ẑ = ±e_axis, atoms mapped);
@@ -815,6 +819,11 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     utils::check(!io::check_child_exists(pt, key),
                  "run_lr_efield_calc: '{}' is set by the driver (method fixes the kernel, fix_density is off, "
                  "the hessian is always evaluated); remove it.", key);
+  // Options of earlier versions, which field_ibz now chooses itself
+  for (auto key : {"field_from_z", "field_time_reversal", "w_irrep_blocks", "field_shared_w", "field_forward_cache_gib",
+                   "field_symmetry_diagnostics", "parent_h_int"})
+    utils::check(!io::check_child_exists(pt, key),
+                 "run_lr_efield_calc: '{}' was removed; field_ibz=True selects the symmetry-reduced path and chooses its settings.", key);
   utils::check(io::get_value_with_default<std::string>(pt, "unperturbed", "checkpoint") == "checkpoint",
                "run_lr_efield_calc: unperturbed must be 'checkpoint'.");
 
@@ -913,8 +922,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   std::optional<field_symmetry_t> field_sym;
   mf::parent_symmetry_t parent_group;
   if (field_ibz) {
-    parent_group = field_ibz ? mf::parent_symmetry_from_mf(*orig_mf)
-                                 : mf::broadcast_parent_symmetry(mpi->comm, *mf);
+    parent_group = mf::parent_symmetry_from_mf(*orig_mf);
     field_sym = make_field_symmetry(parent_group, *mf, born_charges);
     // Born charges use the atom map of every operation (born_charges_from_z and the star sum)
     if (born_charges) {
@@ -923,8 +931,8 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
         utils::check(false,
                      "run_lr_efield_calc: the Born charges with field_ibz are untested for operations that map an atom to a "
                      "different atom, but operation {} of the parent group maps atom {} to atom {}. Run with born_charges = "
-                     "false (ε∞ only), without field_ibz (it does not use the atom map), or with the origin of the cell shifted (e.g. diamond with "
-                     "the origin at a bond centre is rejected, with the origin on an atom it passes).", (*moved)[0], (*moved)[1], (*moved)[2]);
+                     "false (ε∞ only), without field_ibz (it does not use the atom map), or with the origin of the cell shifted "
+                     "(e.g. diamond with the origin at a bond centre is rejected, with the origin on an atom it passes).", (*moved)[0], (*moved)[1], (*moved)[2]);
     }
   }
 
@@ -1052,20 +1060,18 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   const std::string precond_name = has_sigma && use_precond ? "HSEX" : "none";  // precond_method of the A1/X/A2 solves
   if (has_sigma && !use_precond)
     app_log(2, "  - iter_alg DIIS takes no preconditioner: the HSEX preconditioner is dropped");
-  const lr_W_needs W_needs{.W_tRPQ = has_sigma, .W_full = kernel_a.sigma_G_dW || (field_ibz && has_sigma), .Wc0 = has_sigma && use_precond};
+  const lr_W_needs W_needs{.W_tRPQ = has_sigma, .W_full = kernel_a.sigma_G_dW, .Wc0 = has_sigma && use_precond};
   // field_ibz builds the field W from the parent-IBZ B3 solve; its prerequisites are checked before any work
   if (field_ibz)
     utils::check(W_needs.Wc0 && !utils::debug_gemm_ft() && mf->nkpts() > 1 &&
                      (ft.nt_b()+1)/2 == (ft.nw_b()+1)/2 && (ft.nt_f()+1)/2 == (ft.nt_b()+1)/2,
-                 "run_lr_efield_calc: field_ibz needs the streamed field W, but a prerequisite fails: "
+                 "run_lr_efield_calc: field_ibz needs the parent B3 field W, but a prerequisite fails: "
                  "W_needs.Wc0 {}, COQUI_DEBUG_GEMM_FT unset {}, nkpts > 1 {}, IAFT half grids equal {} "
                  "(true required for each).", W_needs.Wc0, !utils::debug_gemm_ft(), mf->nkpts() > 1,
                  (ft.nt_b()+1)/2 == (ft.nw_b()+1)/2 && (ft.nt_f()+1)/2 == (ft.nt_b()+1)/2);
-  // The A1 and Σ'' solves run on the stars of the whole parent group (T_d for GaP) and time reversal; v_z and A2 on those of the z-subgroup
-  // Stars of the parent group and time reversal, seeded with the parent IBZ k and q: the parent stars of the B3 assembly
-  // of the streamed field W and, with field_ibz, the stars of the A1 and Σ'' solves. Their sources S, B(iω) and 2 B G B are
-  // invariant under the parent group, and on the unfold-free view the kernel is covariant under it (X, Z, G and W at
-  // every k/q are images of IBZ data). The v_z and A2 solves stay on the stars of the z-subgroup, since v and V^E are z-vectors.
+  // Stars of the parent group (T_d for GaP) and time reversal, seeded with the parent IBZ k and q: the stars of the parent B3 assembly
+  // and of the A1 and Σ'' solves, whose sources S, B(iω) and 2 B G B are invariant under the parent group. The v_z and A2 solves run
+  // on the stars of the z-subgroup, since v and V^E are z-vectors.
   std::optional<lr_field_stars> scalar_stars;
   lap("2.5 ground-state checks, kernels");
   if (field_ibz) {
@@ -1075,22 +1081,18 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     std::iota(seed_q.begin(), seed_q.end(), 0L);
     scalar_stars.emplace(mpi->comm, thc, parent_ops, std::vector<double>(parent_ops.size(), 1.0),
                          /*time_reversal=*/true, seed_k, seed_q);
-    if (field_ibz) {
-      scalar_stars->check(mpi->comm, sS_skij.local(), false, "S (parent stars)");
-      app_log(2, "field_ibz: A1 and Σ'' solves on the parent-group stars ({} / {} k representatives, {} for the z-subgroup)",
-              scalar_stars->k.representatives.size(), nk, stars->k.representatives.size());
-    }
+    scalar_stars->check(mpi->comm, sS_skij.local(), false, "S (parent stars)");
+    app_log(2, "field_ibz: A1 and Σ'' solves on the parent-group stars ({} / {} k representatives, {} for the z-subgroup)",
+            scalar_stars->k.representatives.size(), nk, stars->k.representatives.size());
   }
   lap("2.6 parent-group stars");
-  // W block caches of the A2 (and v_z) solves and of the A1 and Σ'' solves: one shared cache unless field_ibz. The
-  // parent B3 assembly writes W_full(iω) into their frequency layout.
-  std::shared_ptr<solvers::lr_w_irrep_cache> blocks;
+  // W block caches of the A2 (and v_z) solves (blocks) and of the A1 and Σ'' solves (blocks_sc), for GW. The parent B3 assembly
+  // writes W_full(iω) into their frequency layout.
+  std::shared_ptr<solvers::lr_w_irrep_cache> blocks, blocks_sc;
   if (w_blocks) {
-    utils::check(kernel_a.sigma_G_dW, "LR W blocks require method=GW");
     blocks = std::make_shared<solvers::lr_w_irrep_cache>();
+    blocks_sc = std::make_shared<solvers::lr_w_irrep_cache>();
   }
-  std::shared_ptr<solvers::lr_w_irrep_cache> blocks_sc = blocks;
-  if (field_ibz && blocks) blocks_sc = std::make_shared<solvers::lr_w_irrep_cache>();
   lr_W_inputs W;
   lr_W_operands W_scalar_ops;  // W operands of the parent-group stars of the A1 and Σ'' solves (field_ibz)
   if (field_ibz) {
@@ -1131,7 +1133,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
       assemble_field_W_from_parent_B3(
           *mpi, orig_thc, ft, state.opt_sG_tskij->local(), *scalar_stars, *stars, *mf, thc, W,
           [&](long q_full) { return chi(q_full, nda::range::all); },
-          compare, field_ibz ? &W_scalar_ops : nullptr, blocks.get(), blocks_sc.get());
+          compare, field_ibz ? &W_scalar_ops : nullptr, blocks.get(), blocks_sc.get(), W_needs.W_full);
     });
     state.opt_sG_tskij.reset();
     init_timer.stop("LR_INIT_LOAD_W");
@@ -1166,7 +1168,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   // W.ops and W_scalar_ops must outlive the lr_driver that p is given to.
   // exclude_hartree_head stays false: at Q = 0 the THC Coulomb has no G = 0 term, so V is already V̄ (lr_hf::build_Uq_PQ).
   // A1 and A2 evaluate ΔW; Σ'' and v_z do not. With field_ibz, A1 and A2 each build their W frequency cache (block cache) from
-  // the W operands of their star set (W_scalar_ops and blocks_sc for A1); otherwise A2 reuses A1's.
+  // the W operands of their star set (W_scalar_ops and blocks_sc for A1, W.ops and blocks for A2); the dense run shares one.
   lr_field_G_pair field_G;
   solvers::lr_hf_U_cache hf_U_cache;
   lr_W_operands* W_ops_sc = field_ibz ? &W_scalar_ops : W.ops.get();  // W operands of the A1 and Σ'' solves
@@ -1214,8 +1216,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     lr_driver driver(gs_dyson, q_vec);
     auto p = make_params(kernel_a, /*DeltaH_wskij_source=*/std::nullopt, sc_stars, blocks_sc);
     driver.lr_setup(sG_wskij, thc, W_ops_sc, p);
-    // A1 has finished assigning W to its frequency owners. On the stars of the z-subgroup A1 and A2
-    // use this same cache, including dense fallback legs.
+    // A1 has finished assigning W to its frequency owners
     release_q_dist_W(blocks_sc, *W_ops_sc);
     // 4.1 ΔH0 = S solve, ΔF and ΔΣ of its final Dyson pass
     res.niter(0) = std::get<0>(driver.lr_solve_one(*opt_sDeltaG, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma,

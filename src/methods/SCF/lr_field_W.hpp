@@ -116,7 +116,8 @@ inline void scatter(nda::array<long,2> const& g, std::vector<long> const& indice
 /// targets); dW_tRPQ and W_full are set, hsex_head_factor copied, dWc0_qPQ is left to the caller. The parent
 /// stars are a supergroup of the field group, and their packed_W tile is set here. W_full(iω) of the field (parent)
 /// stars goes to frequency_W of `field_cache` (`parent_cache`), the W frequency cache their lr_setup reads, when the
-/// cache is given and lr_w_irrep_cache::frequency_layout holds; otherwise to dW_full_wqPQ of the operands.
+/// cache is given and lr_w_irrep_cache::frequency_layout holds; otherwise to dW_full_wqPQ of the operands. W_full(iω) is built only
+/// with `with_W_full` (the ΔW rung, method GW, reads it).
 template<typename GetChi>
 inline void assemble_field_W_from_parent_B3(
     auto& mpi, thc_reader_t& parent_thc, imag_axes_ft::IAFT const& ft,
@@ -124,7 +125,7 @@ inline void assemble_field_W_from_parent_B3(
     lr_field_stars& field_stars, mf::MF& full_mf, thc_reader_t& thc_for_fft,
     lr_W_inputs& input, GetChi&& get_chi_q, auto compare,
     lr_W_operands* parent_ops = nullptr, solvers::lr_w_irrep_cache* field_cache = nullptr,
-    solvers::lr_w_irrep_cache* parent_cache = nullptr) {
+    solvers::lr_w_irrep_cache* parent_cache = nullptr, bool with_W_full = true) {
   using math::nda::make_distributed_array;
   using Matrix = nda::array<ComplexType, 2>;
   auto& comm = mpi.comm;
@@ -588,9 +589,12 @@ inline void assemble_field_W_from_parent_B3(
     }
     return full;
   };
-  auto& field_full = scatter_full_W(field_stars, ops, field_cache);
-  auto* parent_full = parent_ops ? &scatter_full_W(parent_stars, *parent_ops, parent_cache) : nullptr;
-
+  lr_W_operands::dArr_4D_t* field_full = nullptr;
+  lr_W_operands::dArr_4D_t* parent_full = nullptr;
+  if (with_W_full) {
+    field_full = &scatter_full_W(field_stars, ops, field_cache);
+    parent_full = parent_ops ? &scatter_full_W(parent_stars, *parent_ops, parent_cache) : nullptr;
+  }
   lap("5b scatter of W_full (field + parent stars)");
 
   // Free solved_omega immediately before adding bare Z(q_rep)
@@ -610,7 +614,7 @@ inline void assemble_field_W_from_parent_B3(
       for (long j = 0; j < nq_loc; ++j)
         full.local()(iw, j, nda::ellipsis{}) += Z_tiles(j, nda::ellipsis{});
   };
-  add_bare_Z(field_stars, field_full);
+  if (field_full) add_bare_Z(field_stars, *field_full);
   if (parent_full) add_bare_Z(parent_stars, *parent_full);
   lap("6 bare Z");
 

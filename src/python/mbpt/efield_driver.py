@@ -19,7 +19,7 @@ limitations under the License.
 
 Electronic dielectric tensor from linear response at Q = 0.
 
-Thin wrapper of methods::run_lr_efield_calc: eight Q = 0 LR solves on one self-consistent ground state give
+Thin wrapper of methods::run_lr_efield_calc: eight Q = 0 LR solves (four with field_ibz) on one self-consistent ground state give
 chi2 = chi_bar^(2) and eps_inf = delta - 4 pi Re chi2 (see the C++ docstring for the three phases and the equations).
 """
 
@@ -102,7 +102,7 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
 
     field_ibz : bool
         The one symmetry switch (default False). With it, ``h_int`` and the mean field are the symmetry-reduced (IBZ)
-        ones, made with closed pivots and ``store_parent_symmetry`` (``mean_field.unfold_mf``), and the run uses their
+        ones, made with closed pivots (the point group is that of the mean field), and the run uses their
         symmetry; the full-BZ input without ``field_ibz`` is the dense reference (eight solves). What it selects:
 
         * only the field along z is solved (four solves instead of eight): ``eps_inf`` and the other (3, 3) tensors are

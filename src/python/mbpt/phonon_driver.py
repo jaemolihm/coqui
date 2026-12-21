@@ -106,6 +106,9 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
         raise ValueError(f"run_phonon: hessian must be one of 'none', 'plain', 'symmetric', got {hessian!r}.")
     if recompute_W and screened_interaction_file is not None:
         raise ValueError("run_phonon: screened_interaction_file and recompute_W are mutually exclusive.")
+    if w_irrep_blocks and efield:
+        raise ValueError("run_phonon: w_irrep_blocks is not available with efield=True (the efield phases do not forward it; "
+                         "run_lr_efield with field_ibz=True applies W blocks itself).")
     if tr_pairing and efield:
         raise ValueError("run_phonon: tr_pairing is not available with efield=True (the efield phases do not forward it).")
     from coqui._lib.mbpt_module import run_phonon as run_phonon_cpp
