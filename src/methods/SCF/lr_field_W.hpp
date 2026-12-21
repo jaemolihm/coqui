@@ -634,34 +634,38 @@ inline void assemble_field_W_from_parent_B3(
       qslab.node_sync();
     } else {
       // General multi-node bounded exchange via chunk-grid owner lookup
+      // Every source rank holds all τ and all q_p of its (P, Q) tile: W(τ) lies on the grid (1, 1, np_P, np_Q)
+      utils::check(dW_tau.grid()[0] == 1 && dW_tau.grid()[1] == 1,
+                   "field W parent B3 step 2: W(tau) must not be split over tau or q (grid {} {})", dW_tau.grid()[0],
+                   dW_tau.grid()[1]);
       auto t_tiles = field_W_detail::tiles(comm, dW_tau.origin()[0], dW_tau.local_shape()[0],
                                            dW_tau.origin()[2], dW_tau.local_shape()[2],
                                            dW_tau.origin()[3], dW_tau.local_shape()[3]);
-      std::vector<long> t_starts, p_starts, q_starts;
+      std::vector<long> p_starts, q_starts;
       for (long r = 0; r < ranks; ++r) {
-        t_starts.push_back(t_tiles(r, 0));
         p_starts.push_back(t_tiles(r, 2));
         q_starts.push_back(t_tiles(r, 4));
       }
-      for (auto* v : {&t_starts, &p_starts, &q_starts}) {
+      for (auto* v : {&p_starts, &q_starts}) {
         std::sort(v->begin(), v->end());
         v->erase(std::unique(v->begin(), v->end()), v->end());
       }
-      const long nT = t_starts.size(), nP = p_starts.size(), nQ = q_starts.size();
-      std::vector<long> t_chunk(nh, -1), p_chunk(n, -1), q_chunk(n, -1);
-      std::vector<long> owner_grid(nT * nP * nQ, -1);
+      const long nP = p_starts.size(), nQ = q_starts.size();
+      std::vector<long> p_chunk(n, -1), q_chunk(n, -1);
+      std::vector<long> owner_grid(nP * nQ, -1);
       for (long r = 0; r < ranks; ++r) {
-        long ic = std::lower_bound(t_starts.begin(), t_starts.end(), t_tiles(r, 0)) - t_starts.begin();
+        utils::check(t_tiles(r, 3) == 0 || t_tiles(r, 5) == 0 || t_tiles(r, 1) == nh,
+                     "field W parent B3 step 2: rank {} holds {} of {} tau", r, t_tiles(r, 1), nh);
         long pc = std::lower_bound(p_starts.begin(), p_starts.end(), t_tiles(r, 2)) - p_starts.begin();
         long qc = std::lower_bound(q_starts.begin(), q_starts.end(), t_tiles(r, 4)) - q_starts.begin();
-        for (long t = t_tiles(r, 0); t < t_tiles(r, 0) + t_tiles(r, 1); ++t) t_chunk[t] = ic;
         for (long p = t_tiles(r, 2); p < t_tiles(r, 2) + t_tiles(r, 3); ++p) p_chunk[p] = pc;
         for (long q = t_tiles(r, 4); q < t_tiles(r, 4) + t_tiles(r, 5); ++q) q_chunk[q] = qc;
-        owner_grid[(ic * nP + pc) * nQ + qc] = r;
+        owner_grid[pc * nQ + qc] = r;
       }
-      auto owner_of = [&](long t, long P, long Q) {
-        return owner_grid[(t_chunk[t] * nP + p_chunk[P]) * nQ + q_chunk[Q]];
-      };
+      auto owner_of = [&](long P, long Q) { return owner_grid[p_chunk[P] * nQ + q_chunk[Q]]; };
+      // The τ range [t0, t0 + nt) of the packed tile of every rank: a source replies to each request with the nt values
+      // of the requester's range
+      auto t_ranges = field_W_detail::tiles(comm, t0_dst, nt_loc, 0, 0, 0, 0);
       const long batch_q = std::max(1L, std::min(4L, nq_p));
       // Rank-0 time of each phase summed over the batches: request build + sort, key exchange, value fill, value
       // exchange, scatter
@@ -669,9 +673,10 @@ inline void assemble_field_W_from_parent_B3(
       auto phase = [&](int i) { const double now = MPI_Wtime(); t_phase[i] += now - t_mark; t_mark = now; };
       for (long q0 = 0; q0 < nq_p; q0 += batch_q) {
         const long q1 = std::min(nq_p, q0 + batch_q);
-        // Build requests: pack key = ((t * nq_p + q_p) * n + src_P) * n + src_Q, each with the index of its ref
+        // Build requests: one key = (q_p * n + src_P) * n + src_Q per matrix element block (all τ of the requester
+        // are in the reply), each with the index of its ref
         std::vector<std::vector<std::pair<int64_t, long>>> req_by_r(ranks);
-        struct ref_t { long t_rel, q_full, c; ComplexType ph; long pos; };
+        struct ref_t { long q_full, c; ComplexType ph; long pos; };
         std::vector<ref_t> refs;
         for (long q_p = q0; q_p < q1; ++q_p) {
           for (long q_full : parent_q_star[q_p]) {
@@ -681,18 +686,15 @@ inline void assemble_field_W_from_parent_B3(
               const long u = pp.q_perm(q_full, a), v = pp.q_perm(q_full, b);
               const long sP = anti ? v : u, sQ = anti ? u : v;
               const auto ph = pp.q_phase(q_full, a) * std::conj(pp.q_phase(q_full, b));
-              for (long t = 0; t < nt_loc; ++t) {
-                const long tg = t0_dst + t;
-                const long r_src = owner_of(tg, sP, sQ);
-                const int64_t key = ((int64_t(tg) * nq_p + q_p) * n + sP) * n + sQ;
-                req_by_r[r_src].push_back({key, long(refs.size())});
-                refs.push_back({t, q_full, c, ph, -1});
-              }
+              const long r_src = owner_of(sP, sQ);
+              const int64_t key = (int64_t(q_p) * n + sP) * n + sQ;
+              req_by_r[r_src].push_back({key, long(refs.size())});
+              refs.push_back({q_full, c, ph, -1});
             }
           }
         }
-        // Each source's distinct keys in increasing order, sent once; a ref reads its value at position pos of the
-        // reply, the slot of its key
+        // Each source's distinct keys in increasing order, sent once; a ref reads its values at position pos of the
+        // reply, the slot of its key (nt_loc values per slot)
         std::vector<int> sc(ranks, 0), sd(ranks, 0), rc(ranks, 0), rd(ranks, 0);
         std::vector<int64_t> send_req;
         for (long r = 0; r < ranks; ++r) {
@@ -707,7 +709,6 @@ inline void assemble_field_W_from_parent_B3(
           sc[r] = int(send_req.size()) - sd[r];
           std::vector<std::pair<int64_t, long>>().swap(v);
         }
-        const long tot_s = send_req.size();
         MPI_Alltoall(sc.data(), 1, MPI_INT, rc.data(), 1, MPI_INT, comm.get());
         long tot_r = 0;
         for (long r = 0; r < ranks; ++r) {
@@ -719,24 +720,38 @@ inline void assemble_field_W_from_parent_B3(
         MPI_Alltoallv(send_req.data(), sc.data(), sd.data(), MPI_INT64_T,
                       recv_req.data(), rc.data(), rd.data(), MPI_INT64_T, comm.get());
         phase(1);
-        std::vector<ComplexType> send_val(tot_r);
-        const long mt0 = dW_tau.origin()[0], mp0 = dW_tau.origin()[2], mq0 = dW_tau.origin()[3];
+        // Values of the requests received from rank r: nt of r values each, so the counts (MPI int) are bounded here
+        std::vector<int> rc_val(ranks), rd_val(ranks), sc_val(ranks), sd_val(ranks);
+        long tot_r_val = 0, tot_s_val = 0;
+        for (long r = 0; r < ranks; ++r) {
+          const long nt_r = t_ranges(r, 1);
+          utils::check(long(rc[r]) * nt_r <= INT_MAX - tot_r_val && long(sc[r]) * nt_loc <= INT_MAX - tot_s_val,
+                       "field W parent B3: value exchange exceeds the MPI count");
+          rc_val[r] = int(rc[r] * nt_r); rd_val[r] = int(tot_r_val); tot_r_val += rc_val[r];
+          sc_val[r] = int(sc[r] * nt_loc); sd_val[r] = int(tot_s_val); tot_s_val += sc_val[r];
+        }
+        std::vector<ComplexType> send_val(tot_r_val);
+        const long mp0 = dW_tau.origin()[2], mq0 = dW_tau.origin()[3];
         auto dW_loc = dW_tau.local();
-        for (long i = 0; i < tot_r; ++i) {
-          int64_t key = recv_req[i];
-          long sQ = long(key % n); key /= n;
-          long sP = long(key % n); key /= n;
-          long qp = long(key % nq_p); key /= nq_p;
-          long tg = long(key);
-          send_val[i] = dW_loc(tg - mt0, qp, sP - mp0, sQ - mq0);
+        for (long r = 0; r < ranks; ++r) {
+          const long t0_r = t_ranges(r, 0), nt_r = t_ranges(r, 1);
+          for (long i = rd[r]; i < rd[r] + rc[r]; ++i) {
+            int64_t key = recv_req[i];
+            long sQ = long(key % n); key /= n;
+            long sP = long(key % n); key /= n;
+            long qp = long(key);
+            ComplexType* out = send_val.data() + rd_val[r] + (i - rd[r]) * nt_r;
+            for (long t = 0; t < nt_r; ++t) out[t] = dW_loc(t0_r + t, qp, sP - mp0, sQ - mq0);
+          }
         }
         phase(2);
-        std::vector<ComplexType> recv_val(tot_s);
-        MPI_Alltoallv(send_val.data(), rc.data(), rd.data(), MPI_CXX_DOUBLE_COMPLEX,
-                      recv_val.data(), sc.data(), sd.data(), MPI_CXX_DOUBLE_COMPLEX, comm.get());
+        std::vector<ComplexType> recv_val(tot_s_val);
+        MPI_Alltoallv(send_val.data(), rc_val.data(), rd_val.data(), MPI_CXX_DOUBLE_COMPLEX,
+                      recv_val.data(), sc_val.data(), sd_val.data(), MPI_CXX_DOUBLE_COMPLEX, comm.get());
         phase(3);
         for (auto const& rf : refs)
-          packed.local()(rf.t_rel, rf.q_full, rf.c, 0) = rf.ph * recv_val[rf.pos];
+          for (long t = 0; t < nt_loc; ++t)
+            packed.local()(t, rf.q_full, rf.c, 0) = rf.ph * recv_val[rf.pos * nt_loc + t];
         phase(4);
       }
       app_log(2, "field_ibz: parent B3 step 2 phases (rank 0, {} batches): requests {:.3f}, key exchange {:.3f}, "
