@@ -34,6 +34,7 @@
 #include "utilities/mpi_context.h"
 #include "utilities/Timer.hpp"
 #include "utilities/lr_utils.hpp"
+#include "methods/scr_coulomb/scr_coulomb_t.h"
 #include "IO/app_loggers.h"
 
 #include "numerics/imag_axes_ft/IAFT.hpp"
@@ -108,11 +109,9 @@ namespace solvers {
      * @param thc          - [IN] THC-ERI handler
      * @param tr_pairing   - [IN] evaluate ΔW on the representatives of the TR pairs only
      * @param ranks_per_node - [IN] mpi_context_t::ranks_per_node of the LR communicator, for the q-local τ layouts
-     * @param tr_dense_trim - [IN] with tr_pairing, also evaluate ΔW without pairing for the pairs in which q or q+Q is a
-     *                        TRIM point, where W(-q) = W(q)^T holds only to the THC-fit asymmetry of W
      */
     void build_W_full_operands(const dArr4D_concrete_t& dW_full_wqPQ, THC_ERI auto& thc, bool tr_pairing = false,
-                               bool tr_dense_trim = false, std::shared_ptr<lr_w_irrep_cache> blocks = {},
+                               std::shared_ptr<lr_w_irrep_cache> blocks = {},
                                long ranks_per_node = 0);
 
     /**

@@ -102,7 +102,7 @@ inline double max_abs_sum_rule(born_charge_form const& form) {
 }
 
 /**
- * The point-group operations that let run_lr_efield_calc solve the field along z only (field_from_z).
+ * The point-group operations that let run_lr_efield_calc solve the field along z only (field_ibz).
  *
  * An operation g with the Cartesian rotation R maps the response to a field along ẑ to the response to R ẑ. The
  * operations used are those that map ẑ to ±x̂, ±ŷ or ±ẑ (R ẑ = sign e_axis); the Born charge of the field e_axis
@@ -119,7 +119,7 @@ struct field_symmetry_t {
  * The first atom that an operation of `sym` moves to a different atom, as (index of the operation in the parent group,
  * atom κ, the atom it is mapped to), or nullopt if every operation maps every atom to itself.
  *
- * Called by run_lr_efield_calc before any solve when it computes Born charges with field_from_z: both
+ * Called by run_lr_efield_calc before any solve when it computes Born charges with field_ibz: both
  * born_charges_from_z (all operations of `sym`) and sum_vertex_trace_over_stars (those with R ẑ = ±ẑ) use the atom
  * map, and neither has been tested for operations that exchange atoms.
  */

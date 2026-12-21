@@ -154,29 +154,5 @@ TEST_CASE("make_tr_pair_map", "[utilities][kpoint]") {
     REQUIRE(long(pairs.reps.size()) == nfixed + (nk - nfixed) / 2);
     REQUIRE(std::is_sorted(pairs.reps.begin(), pairs.reps.end()));
     REQUIRE(long(pairs.partners.size()) == nk - long(pairs.reps.size()));
-
-    // dense_trim: both members of every pair with q or q+Q at a TRIM point (2q = 0 mod 1) are representatives, the other
-    // pairs are unchanged
-    auto dense = utils::make_tr_pair_map(k, q_vec, true);
-    auto is_trim = [&](long iq, double shift) {
-      bool t = true;
-      for (int d = 0; d < 3; ++d) {
-        double c = 2 * (k(iq, d) + shift * Q[d]);
-        t = t and std::abs(c - std::round(c)) < 1e-6;
-      }
-      return t;
-    };
-    long nrep_expected = 0;
-    for (long iq = 0; iq < nk; ++iq) {
-      long p = pairs.partner(iq);
-      bool trim_pair = is_trim(iq, 0.0) or is_trim(iq, 1.0);
-      bool is_rep = (iq <= p) or trim_pair;
-      nrep_expected += is_rep;
-      REQUIRE((dense.reps[dense.rep_index(iq)] == iq) == is_rep);
-      if (!is_rep) REQUIRE(dense.reps[dense.rep_index(iq)] == p);
-    }
-    REQUIRE(long(dense.reps.size()) == nrep_expected);
-    REQUIRE(long(dense.partners.size()) == nk - nrep_expected);
-    REQUIRE(std::is_sorted(dense.reps.begin(), dense.reps.end()));
   }
 }

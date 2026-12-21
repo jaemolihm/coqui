@@ -198,7 +198,7 @@ def unfold_mf(mf, params):
         - ``outdir`` *(str, optional, default ``"./"``)* — directory of the new mean-field file.
         - ``store_parent_symmetry`` *(bool, optional, default ``False``)* — also write the point-group
           operations of ``mf`` (group ``ParentSymmetry/``: Cartesian rotations and fractional translations), which
-          the identity-only symmetry of the unfolded file drops. ``run_lr_efield`` with ``field_from_z`` reads them.
+          the identity-only symmetry of the unfolded file drops. ``run_lr_efield`` with ``field_ibz`` reads them.
           All other datasets are the same as without it.
     """
     mf.unfold_mf(params.get("outdir", "./") + "/" + params["prefix"] + ".h5",

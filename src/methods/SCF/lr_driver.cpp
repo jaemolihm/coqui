@@ -79,19 +79,14 @@ static lr_field_G_pair::pair_t build_field_G_pair(
   math::shm::shared_array<nda::array_view<ComplexType,3>> slab(
       std::addressof(team), std::array<long,3>{width,thc.Np(),thc.Np()}, false);
   app_log(2, "field_ibz: equilibrium G compact lift {} / {} k, FFT both legs", nr, nk);
-  // Hermiticity of the lifted G(k,τ) and reality of G^R at the first local τ (field_symmetry_diagnostics)
-  field_diag_t* diag = (stars.diag && stars.diag->active(field_diag_t::kernel_G)) ? stars.diag.get() : nullptr;
   for (long it = 0; it < nt; ++it) {
     auto lift = [&](long idx, lr_G_R_cache& cache) {
       auto out = cache.values(it,0,nda::ellipsis{});
-      const bool sample = diag && it == 0;
-      field_probe_t sample_probe{nullptr, sample ? diag : nullptr, field_diag_t::G_k};
       lift_field_pairs(slab, stars, pairs, fft, thc, G(idx,nda::ellipsis{}), out, p0,q0,
-                       /*vector=*/false, /*tr_odd=*/false, /*transposed=*/false, ibz_map, nullptr, nullptr, &sample_probe);
+                       /*vector=*/false, /*tr_odd=*/false, /*transposed=*/false, ibz_map);
       if (nc) {
         fft.k_to_R_mesh_ordered(out, nc % 256 == 0);
         out *= (1.0 / double(nk));
-        if (sample) diag->add_reality(field_diag_t::G_R, out.data(), out.size());
       }
     };
     const long idx = t0 + it, mirror = G.extent(0) - 1 - idx;
@@ -100,7 +95,6 @@ static lr_field_G_pair::pair_t build_field_G_pair(
       second.values(it,nda::ellipsis{}) = first.values(it,nda::ellipsis{});
     else lift(mirror, second);
   }
-  if (diag) diag->report(mpi->comm, field_diag_t::kernel_G, {field_diag_t::G_k, field_diag_t::G_R});
   mpi->comm.barrier();
   return {std::move(first),std::move(second)};
 }
@@ -377,7 +371,7 @@ void lr_driver::lr_setup(
                         p.exchange_static_W || p.precond_hsex,
                         p.hessian_stationary ? p.hessian_nmodes : 0,
                         p.nmodes_dynamic_source,
-                        p.tr_pairing && K.sigma_G_dW ? utils::make_tr_pair_map(_MF->kpts_crystal(), _lr_dyson.q_vec(), p.tr_pairing_dense_trim).reps.size() : 0, packed_G_elements,
+                        p.tr_pairing && K.sigma_G_dW ? utils::make_tr_pair_map(_MF->kpts_crystal(), _lr_dyson.q_vec()).reps.size() : 0, packed_G_elements,
                         G_cols && active_W(*W_ops,p) && !p.embedding && !p.split_sigma_terms && K.sigma_dG_W
                             ? active_W(*W_ops,p)->global_shape()[1] : _nkpts, W_ops, n_resp);
   print_distribution_summary(thc.Np(), K.has_sigma(), K.sigma_G_dW, n_resp);
@@ -432,7 +426,7 @@ void lr_driver::lr_setup(
                  "lr_driver::lr_setup: the kernel has the ΔW rung but lr_W_operands has no dW_full_wqPQ.");
     // The Q≠Γ Dyson operand W_full(q+Q) (a copy of W_full(q) permuted by q → q+Q) and the borrowed W_full rows
     _Timer.start("LR_DRIVER_SETUP_W");
-    _lr_scr->build_W_full_operands(*active_W(*_W_ops,p), thc, p.tr_pairing, p.tr_pairing_dense_trim, p.w_irrep_blocks,
+    _lr_scr->build_W_full_operands(*active_W(*_W_ops,p), thc, p.tr_pairing, p.w_irrep_blocks,
                                   _mpi->ranks_per_node);
     _Timer.stop("LR_DRIVER_SETUP_W");
   }
@@ -603,16 +597,18 @@ void lr_driver::apply_kernel_gw(
   // Reuse exactly the forward leg for this fused kernel application. The
   // reverse Π leg is a transposed, opposite-sign transform and stays separate.
   std::optional<lr_G_R_cache> forward;
-  const long budget = p.field_stars ? p.field_stars->forward_cache_gib : 0;
-  if (budget && compact && !ibc_ptr && _ns == 1 && p.field_stars->time_reversal &&
-      _mpi->node_comm.size() == _mpi->comm.size() && is_q_gamma()) {
+  // The forward leg is reused by Σ for the compact field layout of full GW on one host (the cache is rank-local, so Π and Σ must
+  // share the layout) if the cache and an equal amount of other arrays fit in the free memory of the node; else Σ recomputes it
+  const bool forward_layout = p.field_stars && p.kernel.sigma_G_dW && compact && !ibc_ptr && _ns == 1 &&
+      p.field_stars->time_reversal && _mpi->node_comm.size() == _mpi->comm.size() && is_q_gamma();  // true on every rank or none
+  if (forward_layout) {
     auto const& g = G_pair().first;
-    long bytes = _mpi->comm.all_reduce_value(long(g.values.size()) * long(sizeof(ComplexType)),std::plus<>{});
-    if (bytes <= (budget << 30)) {
+    const double bytes_per_rank = double(g.values.size()) * double(sizeof(ComplexType));
+    if (solvers::scr_coulomb_t::cache_G_R_reps_fits(*_mpi, bytes_per_rank, bytes_per_rank, "field_ibz: forward dG^R cache",
+                                                    "Sigma recomputes the forward leg"))
       forward.emplace(lr_G_R_cache{nda::array<ComplexType,4>(g.values.shape()),g.t0,g.p0,g.q0,g.np,g.nq,g.cols});
-      app_log(2,"field_ibz: forward ΔG reuse {:.3f} GiB",double(bytes)/(1L<<30));
-    } else app_log(2,"field_ibz: forward ΔG exceeds {} GiB, recomputing",budget);
-  } else if (budget) app_log(2,"field_ibz: forward ΔG unavailable on this layout, recomputing");
+  } else if (p.field_stars && p.kernel.sigma_G_dW)
+    app_log(2, "field_ibz: forward dG^R cache unavailable on this layout, Sigma recomputes the forward leg");
   auto dDeltaPi_tqPQ = _lr_pi->evaluate_lr_Pi(
       _sG_tskij->local(), sDeltaG_tskij.local(), thc,
       G_pair().first, G_pair().second, ibc_ptr, field_slots, forward ? &*forward : nullptr);

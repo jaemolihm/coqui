@@ -1286,8 +1286,6 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   auto split_sigma_terms = io::get_value_with_default<bool>(pt, "split_sigma_terms", false);
   // ΔW on the representatives of the TR pairs {q, -(q+Q)} (TR-even static perturbations)
   auto tr_pairing = io::get_value_with_default<bool>(pt, "tr_pairing", false);
-  // with tr_pairing: ΔW without the pairing where q or q+Q is a TRIM point
-  auto tr_pairing_dense_trim = io::get_value_with_default<bool>(pt, "tr_pairing_dense_trim", false);
   auto max_iter = io::get_value_with_default<int>(pt, "max_iter", 50);
   auto tol = io::get_value_with_default<double>(pt, "tol", 1e-8);
   utils::check(tol >= 0.0, "run_lr_calc: tol must be >= 0, got {}.", tol);
@@ -1897,7 +1895,6 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   p.embedding        = opt_embedding ? &(*opt_embedding) : nullptr;
   p.split_sigma_terms = (pDeltaSigma2 != nullptr);
   p.tr_pairing       = tr_pairing;
-  p.tr_pairing_dense_trim = tr_pairing_dense_trim;
   if (io::get_value_with_default<bool>(pt, "w_irrep_blocks", false)) {
     utils::check(p.kernel.sigma_G_dW, "LR W blocks require gw_mode=full");
     p.w_irrep_blocks = std::make_shared<solvers::lr_w_irrep_cache>();
@@ -2747,8 +2744,7 @@ nda::array<ComplexType, 4> lr_gw_W_calc(
   auto tr_pairing = io::get_value_with_default<bool>(pt, "tr_pairing", false);
   utils::check(!tr_pairing || (mf->nspin() == 1 && mf->npol() == 1),
                "lr_gw_W_calc: tr_pairing requires nspin = npol = 1.");
-  lr_scr.build_W_full_operands(dW_wqPQ, thc, tr_pairing, io::get_value_with_default<bool>(pt, "tr_pairing_dense_trim", false),
-                              {}, mpi->ranks_per_node);
+  lr_scr.build_W_full_operands(dW_wqPQ, thc, tr_pairing, {}, mpi->ranks_per_node);
   lr_scr.solve_lr_dyson_W(dDeltaPi_tqPQ, dW_wqPQ, thc);
   // dDeltaPi_tqPQ now contains ΔW_c(τ)
   mpi->comm.barrier();

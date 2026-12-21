@@ -481,7 +481,7 @@ double trace_GE_relative(ComplexType dN, sArray_t<Array_view_4D_t> const& sDelta
 }
 
 /**
- * Point-group data of the mean field for field_from_z: the used operations and, if with_atoms, their atom maps.
+ * Point-group data of the mean field for field_ibz: the used operations and, if with_atoms, their atom maps.
  *
  * Called by run_lr_efield_calc before any solve, from the ParentSymmetry/ group of the unfolded mean-field file (unfold_mf
  * with store_parent_symmetry). Aborts unless the operations (fractional translation 0)
@@ -515,7 +515,7 @@ field_symmetry_t make_field_symmetry(mf::parent_symmetry_t const& ps, mf::MF con
   for (int a = 0; a < 3; ++a)
     for (int b = 0; b < 3; ++b) dev = std::max(dev, std::abs(T_avg(a, b) - (a == b ? trace_third : 0.0)));
   utils::check(dev < 1e-6,
-               "run_lr_efield_calc: field_from_z needs a point group that acts irreducibly on vectors (cubic), so that ε∞ is "
+               "run_lr_efield_calc: field_ibz needs a point group that acts irreducibly on vectors (cubic), so that ε∞ is "
                "isotropic; the group average of a test tensor deviates from the isotropic one by {:.2e}.", dev);
   // 3. The operations with R ẑ = ± e_axis
   field_symmetry_t sym;
@@ -532,7 +532,7 @@ field_symmetry_t make_field_symmetry(mf::parent_symmetry_t const& ps, mf::MF con
     axis_found[axis] = true;
   }
   utils::check(axis_found[0] && axis_found[1] && axis_found[2],
-               "run_lr_efield_calc: field_from_z needs operations that map ẑ to ±x̂, ±ŷ and ±ẑ; the point group of the mean "
+               "run_lr_efield_calc: field_ibz needs operations that map ẑ to ±x̂, ±ŷ and ±ẑ; the point group of the mean "
                "field has none for at least one axis.");
   // 4. Atom maps: the atom at R r_κ, found modulo the lattice
   if (with_atoms) {
@@ -557,7 +557,7 @@ field_symmetry_t make_field_symmetry(mf::parent_symmetry_t const& ps, mf::MF con
           }
           if (miss < 1e-5) map[kappa] = k2;
         }
-        utils::check(map[kappa] >= 0, "run_lr_efield_calc: field_from_z: an operation of the point group does not map atom {} to an atom.", kappa);
+        utils::check(map[kappa] >= 0, "run_lr_efield_calc: field_ibz: an operation of the point group does not map atom {} to an atom.", kappa);
       }
       sym.atom_map.push_back(map);
     }
@@ -569,7 +569,7 @@ field_symmetry_t make_field_symmetry(mf::parent_symmetry_t const& ps, mf::MF con
  * Born charges of the three field directions from the one of ẑ, with the operations of make_field_symmetry:
  *   Z(g κ, e_axis, β') = sign Σ_β R(β', β) Z(κ, ẑ, β),  averaged over the operations with the same axis.
  *
- * Called by run_lr_efield_calc with field_from_z, on the root, after the ẑ solve; the row (κ, 2, :) of Z_el_kab is
+ * Called by run_lr_efield_calc with field_ibz, on the root, after the ẑ solve; the row (κ, 2, :) of Z_el_kab is
  * the input and the whole of it is overwritten.
  */
 void born_charges_from_z(field_symmetry_t const& sym, nda::array<ComplexType, 3>& Z_el_kab) {
@@ -607,8 +607,8 @@ struct efield_results {
   double eps_inf_imag_max = 0.0, trace_G_half_beta = 0.0, kappa_bar = 0.0, DeltaDm_Gp_rel = 0.0, B_minus_S_rel = 0.0,
          dkappa_dmu = 0.0;
   nda::array<double, 1> trace_GE_rel = nda::zeros<double>(n_dirs);
-  nda::array<long, 1> niter = nda::zeros<long>(8);  ///< [A1, v_x, v_y, v_z, Σ'', G^E_x, G^E_y, G^E_z]; 0 for a direction not solved (field_from_z)
-  bool field_from_z = false;  ///< only the z field was solved; the other directions follow by the point group
+  nda::array<long, 1> niter = nda::zeros<long>(8);  ///< [A1, v_x, v_y, v_z, Σ'', G^E_x, G^E_y, G^E_z]; 0 for a direction not solved (field_ibz)
+  bool field_from_z = false;  ///< only the z field was solved (field_ibz); written as attribute "field_from_z"; the other directions follow by the point group
   // Born charges, written only if born_charges is set
   born_charge_form Z_E;    ///< Z_el, Z_star, Z_sum_rule: Z^el = -Re H_plain[(κβ), a], field solves contracted with g
   double Z_el_imag_max = 0.0;  ///< max |Im Z^el| of the complex trace of Z_E
@@ -662,6 +662,33 @@ void write_efield_results(std::string const& out_file, efield_results const& res
 } // namespace
 
 /**
+ * Why the input cannot take the field_ibz path, or "" if it can.
+ *
+ * Called by run_lr_efield_calc at entry with field_ibz, before any work, so that an input outside the path aborts with one
+ * reason instead of falling back to a dense path or failing inside a kernel. Covers the conditions of the call and of the
+ * mean-field/THC data that can be read without building anything; the cubic point group, time-reversal reduction,
+ * atom-permuting operations (Born charges), metallic head and star-covariance conditions are checked at their points of use
+ * in run_lr_efield_calc, also before any solve.
+ */
+inline std::string field_ibz_ineligible_reason(mf::MF const& mf, thc_reader_t& thc, std::string const& method, bool recompute_W,
+                                               bool reuse_W, bool with_extra, std::string const& iter_alg) {
+  // 1. the call: extra phonon modes, method, the W of the field solves, accelerator
+  if (with_extra) return "run_phonon (efield = True) adds extra modes, which the z-field stars do not carry";
+  if (method != "GW0" && method != "GW")
+    return fmt::format("method '{}' has no screened interaction; field_ibz needs method GW0 or GW", method);
+  if (!recompute_W || reuse_W) return "the field W is solved from G(tau) on the parent IBZ q points; it needs recompute_W = true and reuse_W = false";
+  if (iter_alg != "GCR") return fmt::format("iter_alg '{}': field_ibz needs the GCR accelerator", iter_alg);
+  // 2. the mean field and the THC
+  if (mf.nspin() != 1 || mf.npol() != 1) return "spin-polarized or noncollinear mean field; field_ibz needs nspin = npol = 1";
+  if (mf.is_augmented()) return "augmented basis";
+  if (!thc.dZ_incore()) return "the THC Coulomb kernel is not in core (storage = incore)";
+  for (auto const& op : mf.symm_list())
+    if (std::abs(op.ft(0)) + std::abs(op.ft(1)) + std::abs(op.ft(2)) >= 1e-12)
+      return "the symmetry operations of the mean field have fractional translations (symmorphic operations only)";
+  return "";
+}
+
+/**
  * Electronic dielectric tensor ε∞ from eight Q = 0 LR solves on one ground state (note efield_lr.tex, eq:chi2work):
  *
  *   ε∞_ab = δ_ab - 4π Re χ̄⁽²⁾_ab,
@@ -702,17 +729,23 @@ void write_efield_results(std::string const& out_file, efield_results const& res
  *                   bare ionic vertex g contracted with ΔDm after each G^E_α solve. Writes Z_el, Z_star
  *                   (n_atom, 3, 3), Z_sum_rule (3, 3) = Σ_κ Z*, Z_el_imag_max. Needs nspin = 1 and the
  *                   vloc_radial/z_valence data of the mean-field h5 (those of Python compute_bare_eph_vertex).
- *   field_from_z    false; if true, only the field along z is solved (four solves instead of eight: A1, v_z, Σ'', G^E_z)
- *                   and the x and y directions follow from the point group of the mean field: ε∞ and every
- *                   field tensor is the isotropic t_zz δ_ab, and the Born charge of the field e_axis is that of ẑ rotated
- *                   by the operations with R ẑ = ±e_axis (averaged over them, atoms mapped). Valid for a point group that acts
- *                   irreducibly on vectors (cubic) and for a head that is invariant under it (div_treatment with the
- *                   "_closed" suffix, or "gygi_average" or "ignore_g0", else the ẑ solve differs from the x and y ones by the head
- *                   asymmetry; checked for method GW, the only one that reads the response head). The error against the eight-solve run is the asymmetry of
- *                   the LR operator under the point group (THC fit). Needs the mean-field file written by unfold_mf with
- *                   store_parent_symmetry; not with the extra modes of run_phonon. The ε∞ off-diagonal elements are
- *                   exactly zero, the diagnostics herm_* are those of the 1 x 1 block, niter and trace_GE_rel are zero
- *                   for the directions not solved; the attribute field_from_z is written.
+ *   field_ibz       false; the one symmetry switch. If true, h_int and the mean field are the symmetry-reduced (IBZ) ones, built
+ *                   with closed pivots and store_parent_symmetry, and the run is chosen to use their symmetry: only the field
+ *                   along ẑ is solved (four solves instead of eight: A1, v_z, Σ'', G^E_z) and the x and y directions follow
+ *                   from the point group of the mean field (ε∞ and every field tensor is the isotropic t_zz δ_ab, the Born
+ *                   charge of the field e_axis is that of ẑ rotated by the operations with R ẑ = ±e_axis, atoms mapped);
+ *                   the solves run on the stars of the spatial subgroup (A1 and Σ'': of the parent group) extended by time
+ *                   reversal; the equilibrium W is solved on the parent IBZ q points and, for GW, kept in little-group
+ *                   irrep blocks; the forward ΔG of the Π leg is reused by Σ and the W transforms share one node window
+ *                   if the layout allows and the memory of the node holds them (lr_driver, lr_scr_coulomb_t). Valid for a
+ *                   point group that acts irreducibly on vectors (cubic) and for a response head that is invariant under it
+ *                   (div_treatment with the "_closed" suffix, or "gygi_average" or "ignore_g0"; checked for GW, the only method that
+ *                   reads the response head). The error against the dense (full-BZ, eight-solve) run is the asymmetry of the LR
+ *                   operator under the point group (THC fit). Needs method GW0 or GW, recompute_W = true, reuse_W = false, GCR, a
+ *                   mean field reduced with time reversal and symmorphic operations, nspin = npol = 1, a non-augmented basis, an
+ *                   in-core THC and no extra phonon modes; an input that fails one of them aborts with the reason before any solve.
+ *                   The ε∞ off-diagonal elements are exactly zero, the diagnostics herm_* are those of the 1 x 1 block, niter
+ *                   and trace_GE_rel are zero for the directions not solved; the attribute field_from_z (only z solved) is written.
  *   response_div_treatment  unset; the div_treatment of the head of the response Δε⁻¹ (ΔW rung and the ΔΣ term that multiplies G),
  *                   overriding that of the checkpoint. The equilibrium head (W_c in ΔG·W_c, HSEX) always uses the checkpoint's.
  * The kernel, hessian, fix_density and preconditioner keys of run_lr are driven here and rejected if given.
@@ -767,20 +800,10 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   auto screened_interaction_file = io::get_value_with_default<std::string>(pt, "screened_interaction_file", "");
   auto response_div_treatment = io::get_value_with_default<std::string>(pt, "response_div_treatment", "");
   auto born_charges = io::get_value_with_default<bool>(pt, "born_charges", false);
-  auto field_from_z = io::get_value_with_default<bool>(pt, "field_from_z", false);
-  auto field_ibz = io::get_value_with_default<bool>(pt, "field_ibz", false);
-  auto field_tr = io::get_value_with_default<bool>(pt, "field_time_reversal", false);
-  auto shared_w = io::get_value_with_default<bool>(pt, "field_shared_w", false);
-  auto field_diagnostics = io::get_value_with_default<bool>(pt, "field_symmetry_diagnostics", false);
-  utils::check(!field_diagnostics || field_ibz, "field_symmetry_diagnostics requires field_ibz");
-  auto w_blocks = io::get_value_with_default<bool>(pt, "w_irrep_blocks", false);
-  utils::check(!shared_w || (field_tr && w_blocks && method == "GW"),
-               "field_shared_w requires GW, field_time_reversal and w_irrep_blocks");
-  auto forward_gib = io::get_value_with_default<long>(pt, "field_forward_cache_gib", 0);
-  utils::check(forward_gib >= 0 && forward_gib <= 64, "field_forward_cache_gib must be in [0,64]");
-  utils::check(!forward_gib || (field_tr && method == "GW"), "forward ΔG caching requires GW and field_time_reversal");
-  utils::check(!field_tr || field_ibz, "field_time_reversal requires field_ibz");
-  utils::check(!field_ibz || field_from_z, "field_ibz requires field_from_z");
+  auto field_ibz = io::get_value_with_default<bool>(pt, "field_ibz", false);  // the one symmetry switch; see the keys above
+  // field_ibz fixes the rest of its path: the field along ẑ only, stars extended by time reversal, and for GW the
+  // equilibrium W in little-group irrep blocks (w_blocks)
+  const bool w_blocks = field_ibz && method == "GW";  // true: irrep-block W cache, whose ΔW rung only GW has
   const bool with_extra = extra.has_value();  // true only if called by run_phonon_calc (efield = True)
   utils::check(tol >= 0.0, "run_lr_efield_calc: tol must be >= 0, got {}.", tol);
   utils::check(max_iter >= 1, "run_lr_efield_calc: max_iter must be >= 1, got {}.", max_iter);
@@ -804,16 +827,10 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   std::optional<thc_reader_t> full_thc_owner;
   lap("1.1 input parse");
   if (field_ibz) {
-    utils::check(field_from_z && w_blocks && recompute_W && !reuse_W && !with_extra &&
-                 orig_mf->nspin() == 1 && orig_mf->npol() == 1 && !orig_mf->is_augmented() && orig_thc.dZ_incore(),
-                 "run_lr_efield_calc: symmetry-reduced parent path requires field_from_z, field_ibz, "
-                 "w_irrep_blocks, recompute_W=True, reuse_W=False, nspin=1, npol=1, non-augmented MF, "
-                 "incore THC, and no extra phonon modes (nkpts_ibz={} < nkpts={}).",
-                 orig_mf->nkpts_ibz(), orig_mf->nkpts());
+    const std::string reason = field_ibz_ineligible_reason(*orig_mf, orig_thc, method, recompute_W, reuse_W, with_extra,
+                                                           read_lr_iter_params(pt, /*qp_static_sigma=*/false).alg);
+    utils::check(reason.empty(), "run_lr_efield_calc: field_ibz is not available for this input: {}.", reason);
     solvers::scr_coulomb_t::check_closed_blocks_fit_grid(mpi->comm.size(), orig_thc.pivot_symmetry().block_start.size());   // before any work: the parent W tiles are cut at closed blocks
-    for (auto const& op : orig_mf->symm_list())
-      utils::check(std::abs(op.ft(0)) + std::abs(op.ft(1)) + std::abs(op.ft(2)) < 1e-12,
-                   "run_lr_efield_calc: symmetry-reduced parent path requires symmorphic operations (ft = 0).");
     if (born_charges && !bare_vertex_mkij.has_value())
       mf::check_full_bz_projectors(*orig_mf);
     full_mf_owner = std::make_shared<mf::MF>(mf::bdft::bdft_readonly(orig_mf));
@@ -859,42 +876,37 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
                  mf->nspin(), mf->nkpts_ibz(), mf->nbnd(), mf->nbnd());
   }
 
-  utils::check(!field_from_z || !with_extra,
-               "run_lr_efield_calc: field_from_z is not supported with the extra modes of run_phonon (efield = True).");
-  // Field directions that are solved: x, y, z, or z only (field_from_z: the others follow from the point group)
-  const std::vector<long> field_dirs = field_from_z ? std::vector<long>{2} : std::vector<long>{0, 1, 2};
+  // Field directions that are solved: x, y, z, or z only (field_ibz: the others follow from the point group)
+  const std::vector<long> field_dirs = field_ibz ? std::vector<long>{2} : std::vector<long>{0, 1, 2};
   const long n_field = field_dirs.size();
-  // Point-group operations of field_from_z, checked before any solve
+  // Point-group operations of field_ibz, checked before any solve
   std::optional<field_symmetry_t> field_sym;
   mf::parent_symmetry_t parent_group;
-  if (field_from_z) {
+  if (field_ibz) {
     parent_group = field_ibz ? mf::parent_symmetry_from_mf(*orig_mf)
                                  : mf::broadcast_parent_symmetry(mpi->comm, *mf);
     field_sym = make_field_symmetry(parent_group, *mf, born_charges);
-    // The parent stars of the unfold-free path use time reversal and are seeded with the IBZ k and q points
-    if (field_ibz) {
-      utils::check(field_tr,
-                   "run_lr_efield_calc: the symmetry-reduced parent path uses time reversal in its parent stars and needs "
-                   "field_time_reversal = true.");
+    // The parent stars use time reversal and are seeded with the IBZ k and q points
+    {
       auto parent_ops = mf::parent_symmetry_ops(parent_group, *mf);
       auto seeds = [](long n) { std::vector<long> v(n); std::iota(v.begin(), v.end(), 0L); return v; };  // IBZ points 0 .. n-1
       auto kk = two_seeds_in_one_star(nda::array<double, 2>(mf->kpts_crystal()), parent_ops, seeds(orig_mf->nkpts_ibz()), /*time_reversal=*/true);
       utils::check(!kk.has_value(),
-                   "run_lr_efield_calc: the symmetry-reduced parent path needs a mean field reduced with time reversal: its "
+                   "run_lr_efield_calc: field_ibz needs a mean field reduced with time reversal: its "
                    "IBZ k points {} and {} lie in one star of the parent group and time reversal.", kk ? (*kk)[0] : 0, kk ? (*kk)[1] : 0);
       auto qq = two_seeds_in_one_star(qpts_to_crystal(*mf, mf->Qpts()), parent_ops, seeds(orig_mf->nqpts_ibz()), /*time_reversal=*/true);
       utils::check(!qq.has_value(),
-                   "run_lr_efield_calc: the symmetry-reduced parent path needs q points reduced with the parent group and time "
+                   "run_lr_efield_calc: field_ibz needs q points reduced with the parent group and time "
                    "reversal (no no_q_sym): its IBZ q points {} and {} lie in one star.", qq ? (*qq)[0] : 0, qq ? (*qq)[1] : 0);
     }
-    // Born charges use the atom map of every operation (born_charges_from_z, and the star sum when field_ibz)
+    // Born charges use the atom map of every operation (born_charges_from_z and the star sum)
     if (born_charges) {
       auto moved = first_atom_moved_by_op(*field_sym);
       if (moved.has_value())
         utils::check(false,
-                     "run_lr_efield_calc: the Born charges with field_from_z are untested for operations that map an atom to a "
+                     "run_lr_efield_calc: the Born charges with field_ibz are untested for operations that map an atom to a "
                      "different atom, but operation {} of the parent group maps atom {} to atom {}. Run with born_charges = "
-                     "false (ε∞ only), or with field_from_z = false (and field_ibz = false), which does not use the atom map.", (*moved)[0], (*moved)[1], (*moved)[2]);
+                     "false (ε∞ only), or without field_ibz, which does not use the atom map.", (*moved)[0], (*moved)[1], (*moved)[2]);
     }
   }
   const lr_kernel_spec kernel_a = kernel_spec_from_method(method);
@@ -964,18 +976,10 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
       z_sym.axis.push_back(2);
       if (born_charges) z_sym.atom_map.push_back(field_sym->atom_map[i]);
     }
-    stars.emplace(mpi->comm, thc, ops, characters, field_tr);
-    stars->forward_cache_gib = forward_gib;
-    stars->shared_w = shared_w;
-    if (field_diagnostics) stars->diag = std::make_shared<field_diag_t>();
+    stars.emplace(mpi->comm, thc, ops, characters, /*time_reversal=*/true);
     lap("2.2 z-subgroup stars");
     stars->check(mpi->comm, sS_skij.local(), false, "S");
-    if (!field_ibz) {
-      stars->check(mpi->comm, state.sF_skij.local(), false, "F");
-      stars->check(mpi->comm, state.sSigma_tskij.local(), false, "Sigma");
-      stars->check(mpi->comm, sG_wskij.local(), false, "G(iw)");
-    }
-    lap("2.3 symmetry checks S, F, Sigma, G(iw)");
+    lap("2.3 symmetry check S");
   }
   { auto released = std::move(state.sF_skij); }  // free F of the ground state: dead after stars->check
   // IBZ compaction of equilibrium sG_wskij (rotated orbital gauge: G(k) = G(k_ibz) or G(k_ibz)^T).
@@ -988,60 +992,8 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     m.kp_trev = nda::array<bool, 1>(orig_mf->kp_trev());
     ibz_G_map = std::move(m);
     app_log(2, "field_ibz: using direct parent IBZ G(iw) ({} k, zero full-BZ allocation)", ibz_G_map->nk_ibz);
-  } else if (field_from_z && ns == 1 && nk > 1) {
-    auto parent_ops = mf::parent_symmetry_ops(parent_group, *mf);
-    field_stars pk(nda::array<double, 2>(mf->kpts_crystal()), parent_ops,
-                   std::vector<double>(parent_ops.size(), 1.0), /*time_reversal=*/true);
-    const long nk_ibz_cand = long(pk.representatives.size());
-    if (nk_ibz_cand < nk) {
-      std::vector<double> err_k(3 * nk, 0.0);  // [3*ik + 0]: diff_no_tr, [+1]: diff_tr, [+2]: ref_norm2
-      auto G_loc = sG_wskij.local();
-      auto [lo_k, hi_k] = itertools::chunk_range(0L, nw * ns * nk, long(mpi->comm.size()), long(mpi->comm.rank()));
-      for (long idx = lo_k; idx < hi_k; ++idx) {
-        const long iw = idx / (ns * nk), is = (idx / nk) % ns, ik = idx % nk;
-        const long irep = pk.representatives[pk.slot[ik]];
-        double d0 = 0.0, d1 = 0.0, ref2 = 0.0;
-        for (long a = 0; a < nb; ++a)
-          for (long b = 0; b < nb; ++b) {
-            auto g = G_loc(iw, is, ik, a, b);
-            d0 += std::norm(g - G_loc(iw, is, irep, a, b));
-            d1 += std::norm(g - G_loc(iw, is, irep, b, a));
-            ref2 += std::norm(g);
-          }
-        err_k[3 * ik + 0] += d0;
-        err_k[3 * ik + 1] += d1;
-        err_k[3 * ik + 2] += ref2;
-      }
-      mpi->comm.all_reduce_in_place_n(err_k.data(), err_k.size(), std::plus<>{});
-      double total_diff = 0.0, total_ref = 0.0;
-      ibz_G_map_t m;
-      m.nk_ibz = nk_ibz_cand;
-      m.kp_to_ibz.resize(nk);
-      m.kp_trev.resize(nk);
-      for (long ik = 0; ik < nk; ++ik) {
-        m.kp_to_ibz(ik) = int(pk.slot[ik]);
-        const bool use_tr = (err_k[3 * ik + 1] < err_k[3 * ik + 0]);
-        m.kp_trev(ik) = use_tr;
-        total_diff += use_tr ? err_k[3 * ik + 1] : err_k[3 * ik + 0];
-        total_ref += err_k[3 * ik + 2];
-      }
-      const double err = std::sqrt(total_diff / std::max(total_ref, 1e-300));
-      if (err < 1e-12) {
-        auto sG_compact = math::shm::make_shared_array<Array_view_5D_t>(*mpi, {nw, ns, nk_ibz_cand, nb, nb}, /*striped=*/true);
-        for (long iw = mpi->node_comm.rank(); iw < nw; iw += mpi->node_comm.size())
-          for (long is = 0; is < ns; ++is)
-            for (long j = 0; j < nk_ibz_cand; ++j)
-              sG_compact.local()(iw, is, j, nda::ellipsis{}) = G_loc(iw, is, pk.representatives[j], nda::ellipsis{});
-        sG_compact.node_sync();
-        state.sG_wskij = std::move(sG_compact);
-        ibz_G_map = std::move(m);
-        app_log(2, "field_ibz: compacted equilibrium G(iw) {} -> {} k (rel L2 {:.3e})", nk, nk_ibz_cand, err);
-      } else {
-        app_log(2, "field_ibz: keeping full equilibrium G(iw) ({} k; rotated-gauge rel L2 {:.3e} >= 1e-12)", nk, err);
-      }
-    }
   }
-  lap("2.4 IBZ compaction of G(iw)");
+  lap("2.4 IBZ map of G(iw)");
   const long nk_resp = stars ? long(stars->k.representatives.size()) : nk;
   nda::array<double, 1> k_weight_resp(nk_resp);
   if (stars) {
@@ -1054,7 +1006,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     k_weight_resp = k_weight;
   }
   efield_results res;
-  res.field_from_z = field_from_z;
+  res.field_from_z = field_ibz;
   res.method = method;
   res.tol = tol;
   res.trace_G_half_beta = max_trace_G_half_beta(ft, *state.opt_sG_tskij);
@@ -1074,12 +1026,12 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
             equilibrium_div);
   // The response head Δε⁻¹ enters only through the ΔW rung (sigma_G_dW, GW); the ground-state head of GW0 is one number per iω
   // and isotropic. The head of a z field is the rotation of that of an x field only if it is invariant under the point group
-  if (field_from_z && kernel_a.sigma_G_dW) {
+  if (field_ibz && kernel_a.sigma_G_dW) {
     const std::string& div = response_div;
     const bool closed_fit = div.starts_with("gygi_") && div.find("_closed") != std::string::npos &&
                             div.find("gygi_smallest_q") == std::string::npos && div.find("gygi_extrplt") == std::string::npos;
     utils::check(div == "ignore_g0" || (div.find("2d") == std::string::npos && (closed_fit || div == "gygi_average")),
-                 "run_lr_efield_calc: field_from_z needs a point-group invariant response head, but its div_treatment is '{}'; "
+                 "run_lr_efield_calc: field_ibz needs a point-group invariant response head, but its div_treatment is '{}'; "
                  "use the '_closed' suffix (e.g. 'gygi_closed'), 'gygi_average' or 'ignore_g0'.", div);
   }
   app_log(2, "run_lr_efield_calc: method {}, K_a = {{{}}}, K^X = {{{}}}; U = {:.2f} MB, efield arrays ≈ 7U per node "
@@ -1090,7 +1042,6 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   // W operands shared by the three phases, loaded as in run_lr_calc: W_c(t,R) for any Σ, W_full(iω) for the ΔW rung of
   // K_a, W_c(iν=0) for the HSEX preconditioner of the phases that have a Σ; G(τ) is read only by a W recompute
   const lr_iter_params iter_params = read_lr_iter_params(pt, /*qp_static_sigma=*/false);
-  utils::check(!field_ibz || iter_params.alg == "GCR", "field_ibz requires GCR");
   const bool use_precond = iter_params.alg == "GCR" || iter_params.alg == "damping";  // true unless DIIS, which takes no preconditioner
   const std::string precond_name = has_sigma && use_precond ? "HSEX" : "none";  // precond_method of the A1/X/A2 solves
   if (has_sigma && !use_precond)
@@ -1106,7 +1057,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
                  (ft.nt_b()+1)/2 == (ft.nw_b()+1)/2 && (ft.nt_f()+1)/2 == (ft.nt_b()+1)/2);
   // The A1 and Σ'' solves run on the stars of the whole parent group (T_d for GaP) and time reversal if the unfold-free
   // parent path streams the field W and field_time_reversal is true; otherwise on the stars of the z-subgroup
-  const bool td_solves = field_ibz && field_tr;
+  const bool td_solves = field_ibz;  // true: the A1 and Σ'' solves run on the parent-group stars
   // Stars of the parent group and time reversal, seeded with the parent IBZ k and q: the parent stars of the B3 assembly
   // of the streamed field W and, if td_solves, the stars of the A1 and Σ'' solves. Their sources S, B(iω) and 2 B G B are
   // invariant under the parent group, and on the unfold-free view the kernel is covariant under it (X, Z, G and W at
@@ -1121,9 +1072,6 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     scalar_stars.emplace(mpi->comm, thc, parent_ops, std::vector<double>(parent_ops.size(), 1.0),
                          /*time_reversal=*/true, seed_k, seed_q);
     if (td_solves) {
-      scalar_stars->forward_cache_gib = forward_gib;
-      scalar_stars->shared_w = shared_w;
-      scalar_stars->diag = stars->diag;  // the field diagnostics do not depend on the star set
       scalar_stars->check(mpi->comm, sS_skij.local(), false, "S (parent stars)");
       app_log(2, "field_ibz: A1 and Σ'' solves on the parent-group stars ({} / {} k representatives, {} for the z-subgroup)",
               scalar_stars->k.representatives.size(), nk, stars->k.representatives.size());
@@ -1175,7 +1123,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
       double err = std::sqrt(norms[0] / std::max(norms[1], 1e-300));
       app_log(2, "field_ibz: {} relative L2 {:.3e}", name, err);
       utils::check(err < 1e-7, "field_ibz: {} violates {} (relative L2 {:.3e})", name,
-                   field_tr ? "spatial or time-reversal symmetry" : "spatial symmetry", err);
+                   "spatial or time-reversal symmetry", err);
     };
     init_timer.start("LR_INIT_LOAD_W");
     auto chi = thc.basis_bar_head();
@@ -1266,7 +1214,6 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   {
     lr_driver driver(gs_dyson, q_vec);
     auto p = make_params(kernel_a, /*DeltaH_wskij_source=*/std::nullopt, sc_stars, blocks_sc);
-    if (sc_stars && sc_stars->diag) sc_stars->diag->arm("A1");
     driver.lr_setup(sG_wskij, thc, W_ops_sc, p);
     // A1 has finished assigning W to its frequency owners. On the stars of the z-subgroup A1 and A2
     // use this same cache, including dense fallback legs.
@@ -1297,7 +1244,6 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     build_sigma2_lr_source(*mpi, sG_wskij, *opt_sB_sc, *opt_sSigma2_sc, sc_stars, ibz_G_map ? &*ibz_G_map : nullptr);
     p.DeltaH_wskij.emplace(opt_sSigma2_sc->local());
     if (sc_stars && nk_sc == nk) sc_stars->check(mpi->comm, opt_sSigma2_sc->local(), false, "2 B G B");
-    if (sc_stars && sc_stars->diag) sc_stars->diag->arm("Sigma''");
     // 4a.2 Σ'' = ΔF + ΔΣ(iω) of the solve with ΔH0 = 0
     res.niter(4) = std::get<0>(driver.lr_solve_one(*opt_sDeltaG, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma,
                                                    /*DeltaH0_skij=*/std::nullopt, thc, p));
@@ -1369,7 +1315,6 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
       p.vector_source = true;
       p.tr_odd = true;
       if (stars) stars->check(mpi->comm, v0_a, true, "v_z", true);
-      if (stars && stars->diag) stars->diag->arm("v_z (TR-odd)");
       res.niter(1 + a) = std::get<0>(driver.lr_solve_one(sDeltaG_tskij, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma,
                                                          v0_a, thc, p));
       opt_sv_wskij[ia].emplace(make_5D(nw, nk_resp));
@@ -1452,7 +1397,6 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     for (long ia = 0; ia < n_field; ++ia) {
       const long a = field_dirs[ia];
       // 7.1 The source is V^E_a, ΔH0 = 0
-      if (stars && stars->diag) stars->diag->arm("A2");
       res.niter(5 + a) = solve_mode(ia);
       // 7.2 trace_GE_rel = |ΔN_a| / (spin Σ_{s,k} w_k ‖S_k‖ ‖ΔDm_a,k‖), the Cauchy-Schwarz scale of ΔN = Tr[S ΔDm]
       res.trace_GE_rel(a) = trace_GE_relative(driver.dyson().compute_lr_Nelec(sDeltaDm_skij), sDeltaDm_skij, S_norm_sk,
@@ -1501,12 +1445,12 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   lap("7.2 phase A2 solve and stationary hessian");
   // 8. χ̄⁽²⁾ = ½(T + Tᵀ), T = term 1 + term 2 + term 3; ε∞ = δ - 4π Re χ̄⁽²⁾, from the (n_field, n_field) solved block
   auto& eps_inf = res.eps_inf;
-  // 8.1 The (3, 3) tensor of a solved block: the block itself, or with field_from_z (zz only) the isotropic
+  // 8.1 The (3, 3) tensor of a solved block: the block itself, or with field_ibz (zz only) the isotropic
   //     t_zz δ_ab (make_field_symmetry)
   auto expand = [&](nda::array<ComplexType, 2> const& block) {
     nda::array<ComplexType, 2> tensor = nda::zeros<ComplexType>(n_dirs, n_dirs);
     for (long a = 0; a < n_dirs; ++a)
-      for (long b = 0; b < n_dirs; ++b) tensor(a, b) = field_from_z ? (a == b ? block(0, 0) : ComplexType(0.0)) : block(a, b);
+      for (long b = 0; b < n_dirs; ++b) tensor(a, b) = field_ibz ? (a == b ? block(0, 0) : ComplexType(0.0)) : block(a, b);
     return tensor;
   };
   // 8.2 Term 1 = <G^E_a, V^E_b> = H[b, a] / Ω, and T
@@ -1532,8 +1476,8 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
 
   // 8b. Z_E: Z^el(κ, α, β) = Re Z_el_kab(κ, α, β); the sum rule Σ_κ Z*_κ = 0 is a diagnostic
   if (born_charges) {
-    // With field_from_z only the ẑ row of Z_el_kab was solved (root): the x and y rows follow by the point group
-    if (field_from_z && mpi->comm.root()) born_charges_from_z(*field_sym, Z_el_kab);
+    // With field_ibz only the ẑ row of Z_el_kab was solved (root): the x and y rows follow by the point group
+    if (field_ibz && mpi->comm.root()) born_charges_from_z(*field_sym, Z_el_kab);
     nda::array<double, 3> Z_el = nda::zeros<double>(Z_ion.size(), n_dirs, n_dirs);
     for (long kappa = 0; kappa < Z_ion.size(); ++kappa)
       for (long a = 0; a < n_dirs; ++a)

@@ -129,13 +129,17 @@ namespace solvers {
     static void check_closed_blocks_fit_grid(long nproc, long n_closed_blocks);
 
     /**
-     * Whether the cache of G(tau), G(beta-tau) in R space (MBState::G_R_reps) fits in the memory of every node: the cache plus the
-     * other arrays alive with it (Pi, the W tiles and block stores, the lift buffers) take at most the free memory (MemAvailable) of the
-     * node. Collective over mpi.comm; every rank gets the same answer and the log shows both numbers. Called by eval_Pi_rpa_perm.
+     * Whether a cache (by default the cache of G(tau), G(beta-tau) in R space, MBState::G_R_reps) fits in the memory of every node: the
+     * cache plus the other arrays alive with it (Pi, the W tiles and block stores, the lift buffers) take at most the free memory
+     * (MemAvailable) of the node. Collective over mpi.comm; every rank gets the same answer and the log shows both numbers. Called by
+     * eval_Pi_rpa_perm for G_R_reps, and by the LR field kernels for the forward dG^R leg of Pi and the shared W arena.
      * @param cache_bytes_per_rank - bytes of the cache on this rank
      * @param other_bytes_per_rank - bytes of those other arrays on this rank
+     * @param what - name of the cache in the log line
+     * @param otherwise - what happens if it does not fit, in the log line
      */
-    static bool cache_G_R_reps_fits(utils::mpi_context_t<mpi3::communicator>& mpi, double cache_bytes_per_rank, double other_bytes_per_rank);
+    static bool cache_G_R_reps_fits(utils::mpi_context_t<mpi3::communicator>& mpi, double cache_bytes_per_rank, double other_bytes_per_rank,
+                                    std::string const& what = "G_R_reps cache", std::string const& otherwise = "the self-energy lifts G again");
 
     scr_coulomb_t(scr_coulomb_t const&) = default;
     scr_coulomb_t(scr_coulomb_t &&) = default;

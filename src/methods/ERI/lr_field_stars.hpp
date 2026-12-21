@@ -5,7 +5,7 @@
 #include <array>
 #include <memory>
 #include <optional>
-#include "methods/ERI/lr_field_diagnostics.hpp"
+#include "methods/ERI/lr_field_probe.hpp"
 #include "methods/ERI/pivot_symmetry.hpp"
 #include "nda/blas.hpp"
 #include "numerics/shared_array/nda.hpp"
@@ -118,9 +118,6 @@ struct lr_field_stars {
   std::optional<W_tile> packed_W;
   field_stars k, q;
   bool const time_reversal;
-  long forward_cache_gib = 0;
-  bool shared_w = false;
-  std::shared_ptr<field_diag_t> diag;  // set by lr_efield only with field_symmetry_diagnostics; null: no diagnostic
   math::shm::shared_array<nda::array_view<ComplexType,3>> sewing;
   pivot_symmetry_t piv;
   std::vector<utils::symm_op> operations;
@@ -461,7 +458,7 @@ struct lr_field_pairs {
 /// Optional `diag_P` + `diag_accum` accumulates (2/nk) * sum_k factor(k) * M(op_perm(op(k), P), op_perm(op(k), P))
 /// directly from the already-lifted representative matrices (for field-path LR_HF Coulomb J).
 /// Optional `probe` times the dense ZGEMM lift (P2A_GEMM), the node syncs around it (P2A_SYNC) and the gather into the
-/// pair columns (P2A_GATHER), and adds the Hermiticity of the lifted dense matrices X ΔG X† to probe->diag.
+/// pair columns (P2A_GATHER).
 inline void lift_field_pairs(auto& slab, lr_field_stars const& stars, lr_field_pairs& pairs,
                              auto const& fft, auto& thc, auto const& input, auto& output,
                              long p0, long q0, bool vector, bool tr_odd, bool transposed,
@@ -531,10 +528,6 @@ inline void lift_field_pairs(auto& slab, lr_field_stars const& stars, lr_field_p
     if (probe) { probe->stop("P2A_GEMM"); probe->start("P2A_SYNC"); }
     slab.node_sync();
     if (probe) probe->stop("P2A_SYNC");
-    // Hermiticity of the dense lifted matrices, each checked by one rank of the team
-    if (probe && probe->diag)
-      for (long s = team.rank(); s < batch_n; s += team.size())
-        probe->diag->add_hermiticity_dense(probe->key_k, tile(s, nda::ellipsis{}).data(), np);
     if (probe) probe->start("P2A_GATHER");
     // Stagger slab reads across ranks to reduce shared-L3/DRAM bank contention.
     for (long s = 0; s < batch_n; ++s) {

@@ -70,7 +70,7 @@ namespace solvers {
   }
 
   bool scr_coulomb_t::cache_G_R_reps_fits(utils::mpi_context_t<mpi3::communicator>& mpi, double cache_bytes_per_rank,
-                                          double other_bytes_per_rank) {
+                                          double other_bytes_per_rank, std::string const& what, std::string const& otherwise) {
     // 1. bytes of the cache and of the other arrays per node, and the free memory of the node, as seen by the node root
     std::array<double, 2> bytes_node = {cache_bytes_per_rank, other_bytes_per_rank};
     double avail_node = 0.0;
@@ -80,8 +80,8 @@ namespace solvers {
     // 2. the cache fits if it and the other arrays alive with it fit in the free memory of every node; all ranks take the same decision
     int fits = bytes_node[0] + bytes_node[1] <= avail_node ? 1 : 0;   // true if this node has room for the cache and the other arrays
     mpi.comm.all_reduce_in_place_n(&fits, 1, boost::mpi3::min<>{});
-    app_log(2, "    - G_R_reps cache: {:.1f} GB on this node, {:.1f} GB for the other arrays alive with it, {:.1f} GB free (rank 0's node): {}",
-            bytes_node[0] / 1e9, bytes_node[1] / 1e9, avail_node / 1e9, fits ? "cached" : "not cached (the self-energy lifts G again)");
+    app_log(2, "    - {}: {:.1f} GB on this node, {:.1f} GB for the other arrays alive with it, {:.1f} GB free (rank 0's node): {}",
+            what, bytes_node[0] / 1e9, bytes_node[1] / 1e9, avail_node / 1e9, fits ? "cached" : fmt::format("not cached ({})", otherwise));
     return fits == 1;
   }
 

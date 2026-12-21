@@ -292,8 +292,6 @@ struct lr_params {
   /// Evaluate ΔW on the representatives of the pairs {q, -(q+Q)} only and fill the partners by ΔW(-(q+Q)) = ΔW(q)^T
   /// (lr_scr_coulomb_t::build_W_full_operands). Valid for a TR-even static perturbation; set by run_lr_calc.
   bool tr_pairing = false;
-  /// With tr_pairing, no pairing of ΔW for the q points where q or q+Q is a TRIM point (set by run_lr_calc).
-  bool tr_pairing_dense_trim = false;
   /// Gather the unperturbed V_HF in the aux basis during the IBC build.
   bool keep_F_PQ = false;
   /// Evaluate the free-energy hessian through the variationally-stationary

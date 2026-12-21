@@ -442,7 +442,7 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
            hessian="none",
            *, projector_info=None, local_polarizabilities=None, lr_impurity_response=None,
            reuse_W=False, exclude_hartree_head=False, DeltaH_mwskij=None, tr_pairing=False,
-           tr_pairing_dense_trim=False, w_irrep_blocks=False):
+           w_irrep_blocks=False):
     """
     Run unified linear response calculation.
 
@@ -591,10 +591,6 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
         symmetry. Retains all ΔΠ blocks. Projecting W can change results if the inputs break symmetry.
         Uses dense products for distributed pivot tiles and for individual W matrices whose relative
         Frobenius projection error exceeds 1e-7. Default False.
-    tr_pairing_dense_trim : bool, optional
-        With tr_pairing, solve ΔW for both members when q or q+Q is a TRIM point. This avoids replacing
-        one member's W by its partner's transpose, at the cost of more Dyson solves. ΔΠ and ΔΣ still
-        use the pivot-pair reduction, so a full response can differ from a dense solve. Defaults to False.
     div_treatment : str or None, optional
         Divergence treatment for the ε⁻¹ head. Accepted only for
         unperturbed="mf_dft"; a hard error otherwise, since the LR run must reuse
@@ -861,7 +857,6 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
     lr_params["unperturbed"] = str(unperturbed)
     lr_params["split_sigma_terms"] = bool(split_sigma_terms)
     lr_params["tr_pairing"] = bool(tr_pairing)
-    lr_params["tr_pairing_dense_trim"] = bool(tr_pairing_dense_trim)
     lr_params["w_irrep_blocks"] = bool(w_irrep_blocks)
     if div_treatment is not None:
         lr_params["div_treatment"] = str(div_treatment)
@@ -1414,7 +1409,6 @@ def run_lr_gw_W(params, h_int, q_pert, DeltaPi_tqPQ):
         - prefix: Input checkpoint prefix (reads {prefix}.mbpt.h5)
         - tr_pairing: bool, default False. Evaluate ΔW on the representatives of the pairs {q, -(q+Q)} only; see
           run_lr. The ΔΠ parity check covers only pairs whose second member is reconstructed.
-        - tr_pairing_dense_trim: bool, default False. With tr_pairing, no pairing where q or q+Q is a TRIM point; see run_lr.
     h_int : ThcCoulomb
         THC ERI handler
     q_pert : array-like
