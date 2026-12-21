@@ -595,7 +595,7 @@ namespace bdft_tests {
   // with np_P np_Q = np, with Np = 37, 2 and 1 pivots (np_P, np_Q > Np leaves empty tiles on several grid rows, which must not share a communicator), ns = 1 and
   // 2, a compact window and one indexed by the k of each entry, one batch, one k per batch, and a Y budget between the tiles of
   // different NP_loc (the number of batches must not depend on the rank). The projection is added twice. Relative L2 difference
-  // over the list, round-off only. Negative control: the projection with k_left = k_right differs from the reference by O(1).
+  // over the list, round-off only; also into a window without the tau axis. Negative control: the projection with k_left = k_right differs from the reference by O(1).
   TEST_CASE("two_stage_a2p_synthetic", "[methods][thc][gw]") {
     auto& mpi = utils::make_unit_test_mpi_context();
     namespace sc = methods::solvers;
@@ -659,7 +659,13 @@ namespace bdft_tests {
           a2p.project(Sigma_tile, thc, groups, sS, 1, timer, "", "", "", "");
           a2p.project(Sigma_tile, thc, groups, sS, 1, timer, "", "", "", "");   // the window is added to: twice the projection
           sS.node_sync();
-          double n_ref = 0.0, n_diff = 0.0, n_other = 0.0;
+          // window without the tau axis (ns, nk_out, nbnd, nbnd), projected once
+          math::shm::shared_array<nda::array<ComplexType, 4>> sS4(std::addressof(node_comm), {ns, nk_out, nbnd, nbnd}, false);
+          sS4.set_zero();
+          sS4.win().fence();
+          a2p.project(Sigma_tile, thc, groups, sS4, 0, timer, "", "", "", "");
+          sS4.node_sync();
+          double n_ref = 0.0, n_diff = 0.0, n_diff4 = 0.0, n_other = 0.0;
           for (long j = 0; j < nlist; ++j) for (long is = 0; is < ns; ++is) {
             long k = reps[j];
             nda::matrix<ComplexType> M(NP, NP);
@@ -668,6 +674,7 @@ namespace bdft_tests {
             nda::matrix<ComplexType> C = 2.0 * (nda::dagger(XL) * M * XR);
             n_ref += std::pow(nda::frobenius_norm(C), 2);
             n_diff += std::pow(nda::frobenius_norm(sS.local()(1, is, compact ? j : k, nda::ellipsis{}) - C), 2);
+            n_diff4 += std::pow(nda::frobenius_norm(2.0 * sS4.local()(is, compact ? j : k, nda::ellipsis{}) - C), 2);
           }
           for (long is = 0; is < ns; ++is) for (long k = 0; k < nk_out; ++k) n_other += std::pow(nda::frobenius_norm(sS.local()(0, is, k, nda::ellipsis{})), 2);
           double rel = std::sqrt(n_diff / n_ref);
@@ -677,6 +684,7 @@ namespace bdft_tests {
           } else {
             app_log(2, "two_stage_a2p: Np {}, ns {}, grid {} x {}, {} window, Y budget {}: {:.3e}", NP, ns, np_P, np_Q, compact ? "compact" : "BZ", Y_budget, rel);
             REQUIRE(rel < 1e-13);
+            REQUIRE(std::sqrt(n_diff4 / n_ref) < 1e-13);   // the window without the tau axis holds half of that sum
           }
           REQUIRE(n_ref > 0.0);
           REQUIRE(n_other == 0.0);   // the other tau slab stays zero
