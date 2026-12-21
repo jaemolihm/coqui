@@ -60,7 +60,7 @@ namespace methods {
     int size = O_buffer.communicator()->size();
     for (long imp = 0; imp < _nImps; ++imp) {
       O_buffer.set_zero();
-      O_buffer.win().fence();
+      O_buffer.node_sync();
       for (long sk = rank; sk < ns * nkpts_ibz; sk += size) {
         long is = sk / nkpts_ibz;
         long ik = sk % nkpts_ibz;
@@ -72,7 +72,7 @@ namespace methods {
                         buffer_ib);
         nda::blas::gemm(buffer_ib, _C_skIai(is,ik,imp,nda::ellipsis{}), O_buf_loc(is,ik,nda::ellipsis{}));
       }
-      O_buffer.win().fence();
+      O_buffer.node_sync();
       O_buffer.all_reduce();
       if (O_skij.node_comm()->root()) {
         O_skij.local()(nda::range::all, nda::range::all, _W_rng[imp], _W_rng[imp]) += O_buf_loc;
@@ -124,7 +124,7 @@ namespace methods {
     int size = O_buffer.communicator()->size();
     for (long imp = 0; imp < _nImps; ++imp) {
       O_buffer.set_zero();
-      O_buffer.win().fence();
+      O_buffer.node_sync();
       for (long tsk = rank; tsk < nts * ns * nkpts; tsk += size) {
         long it = tsk / (ns * nkpts); // tsk = it * ns*nkpts + is * nkpts + ik
         long is = (tsk / nkpts) % ns;
@@ -136,14 +136,14 @@ namespace methods {
 
         nda::blas::gemm(buffer_ib, _C_skIai(is,ik,imp,nda::ellipsis{}), O_buf(it,is,ik,nda::ellipsis{}));
       }
-      O_buffer.win().fence();
+      O_buffer.node_sync();
       O_buffer.all_reduce();
 
-      O_tskij.win().fence();
+      O_tskij.node_sync();
       if (O_tskij.node_comm()->root()) {
         O_tskij.local()(nda::range::all, nda::range::all, nda::range::all, _W_rng[imp], _W_rng[imp]) += O_buf;
       }
-      O_tskij.win().fence();
+      O_tskij.node_sync();
     }
   }
 
