@@ -64,7 +64,7 @@ TEST_CASE("interpolation", "[utilities]")
 TEST_CASE("chol_no_diagonal_above_cut", "[utilities]")
 {
   // utils::chol<false> on a block whose diagonals are all below the cut: it keeps the largest one (index 1)
-  // and returns L with L L^dagger = A(piv,piv), i.e. L = sqrt(0.09) = 0.3 (the old code returned 0.09).
+  // and returns L with L L^dagger = A(piv,piv), i.e. L = sqrt(0.09) = 0.3.
   nda::array<ComplexType,2> A = {{0.04, 0.0, 0.0}, {0.01, 0.09, 0.0}, {0.0, 0.02, 0.01}};
   nda::array<int,1> piv(4);
   auto L = utils::chol<false>(A, piv, 1.0);
