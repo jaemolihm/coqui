@@ -1112,7 +1112,8 @@ nda::array<double,1> dk_at_shortest_superlattice_midpoint(nda::ArrayOfRank<1> au
 // fft_kR_t::k_to_q_pair_density and the self-conjugate rows are both exercised) and an IBZ q list; with a_range != b_range the
 // Xb branch of the build is taken. The gemm and the FFT evaluate the same sums, so the tolerance is round-off:
 // 1e-12 relative (Frobenius norm of the difference over the norm of V), about 100x the measured difference (1e-14).
-static void check_thc_use_fft_kR(std::string const& mf_name, bool distinct_ranges, long n_trim)
+static void check_thc_use_fft_kR(std::string const& mf_name, bool distinct_ranges, long n_trim,
+                                 long na_window = 0, long nb_window = 0, double tol = 1e-12)
 {
   auto& mpi = utils::make_unit_test_mpi_context();
   auto mf = mf::default_MF(mpi, mf_name);
@@ -1136,6 +1137,8 @@ static void check_thc_use_fft_kR(std::string const& mf_name, bool distinct_range
   long nbnd = mf.nbnd();
   nda::range a_rng = distinct_ranges ? nda::range(nbnd/2) : nda::range(-1,-1);
   nda::range b_rng = distinct_ranges ? nda::range(nbnd) : nda::range(-1,-1);
+  // the windows [0,na_window), [0,nb_window) of the bands, when given
+  if(na_window > 0) { a_rng = nda::range(na_window); b_rng = nda::range(nb_window); }
   auto [ri,dXa,dXb] = thc_off.interpolating_points<HOST_MEMORY>(0,nbnd*4,a_rng,b_rng);
   REQUIRE( dXb.has_value() == distinct_ranges );
   auto V_off = gather_V(std::get<0>(thc_off.evaluate<HOST_MEMORY>(ri,dXa,dXb,false,a_rng,b_rng)));
@@ -1147,13 +1150,27 @@ static void check_thc_use_fft_kR(std::string const& mf_name, bool distinct_range
     diff += std::norm(V_on.data()[i]-V_off.data()[i]);
   }
   app_log(0,"thc_use_fft_kR {} (distinct ranges: {}): |V_on-V_off|/|V| = {}",mf_name,distinct_ranges,std::sqrt(diff/nrm));
-  REQUIRE( std::sqrt(diff/nrm) <= 1e-12 );
+  REQUIRE( std::sqrt(diff/nrm) <= tol );
 }
 
 // Si 333: 3x3x3 mesh, Gamma is the only TRIM point
 TEST_CASE("thc_use_fft_kR", "[methods]")
 {
   check_thc_use_fft_kR("qe_si333_sym",false,1);
+}
+
+// A mean field without time-reversal pairs whose 8 k-points are all time-reversal invariant (GaAs 2x2x2, noinv): every k-point is a
+// self-conjugate row of the FFT path. V of use_fft_kR on vs off on the band windows [0,5) x [0,9) (distinct ranges) and [0,9) x [0,9),
+// which close the degenerate sets at every k. The FFT path takes T as real at these k, so V_on - V_off is set by the time-reversal
+// defect of the band projector (max over the k-points of ||P - P^T-image|| / ||P||, check_tr.py of the fixture): 3.8e-11 and 1.5e-10 for
+// the windows [0,5) and [0,9) of this fixture (the fixture is converged with diago_full_acc and conv_thr = 1e-12). With distinct
+// ranges V_on - V_off is linear in it (measured 7.9e-10 = 21 times the defect of [0,5); the previous fixture, converged to
+// 1e-8, had a defect of 2.6e-8 and 4.7e-7 = 18 times it); with equal ranges |T|^2 enters and the difference is 5.5e-11 (7e-11 before).
+// The bound 1e-8 is 13 times the measured distinct-range difference and 47 times below the previous fixture's.
+TEST_CASE("thc_use_fft_kR_all_trim", "[methods]")
+{
+  check_thc_use_fft_kR("qe_GaAs222_hf",true,8,5,9,1e-8);
+  check_thc_use_fft_kR("qe_GaAs222_hf",false,8,9,9,1e-8);
 }
 
 // a_range != b_range: the Xb branch of the build
