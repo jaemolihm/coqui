@@ -174,14 +174,12 @@ namespace methods {
                      "window's ({},{})", ns, nkpts, wshape[R - 4], wshape[R - 3]);
         // node_comm must partition O_IPQ's communicator, or some node's reduce-scatter
         // misses ranks (hang) or partials: its roots' sizes add up to that size.
-        {
-          auto& gcomm = *O_IPQ.communicator();
-          long covered = gcomm.all_reduce_value(long(node_comm.root() ? node_comm.size() : 0),
-                                                std::plus<>{});
-          utils::check(covered == long(gcomm.size()),
-                       "lr_thc_comm::aux_to_primary: node_comm does not partition the aux "
-                       "array's communicator ({} of {} ranks)", covered, gcomm.size());
-        }
+        auto& gcomm = *O_IPQ.communicator();
+        long covered = gcomm.all_reduce_value(long(node_comm.root() ? node_comm.size() : 0),
+                                              std::plus<>{});
+        utils::check(covered == long(gcomm.size()),
+                     "lr_thc_comm::aux_to_primary: node_comm does not partition the aux "
+                     "array's communicator ({} of {} ranks)", covered, gcomm.size());
 
         nda::array<ComplexType, 3> O_buf;
         _aux_to_primary_gemm(ip, iq, O_IPQ.local(), nbnd, thc, kp_map, kpq_map,
