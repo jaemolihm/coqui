@@ -337,12 +337,21 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
   app_log(3, "  LR-HF J/K evaluation:");
   app_log(3, "    - processor grid for ΔDm:  (s, k, P, Q) = ({}, {}, {}, {})\n", 1, 1, np_P, np_Q);
 
+  // The field-lift exchange path (ΔF at the field representatives only, via lift_field_pairs and lr_field_pairs::inverse) holds
+  // ΔF_PQ at the representatives and needs no dense ΔDm. It is taken if the exchange channel is on (the Hartree-only branch below is
+  // dense) at Γ, without IBC, for one spin and one polarization, with symmetry stars that have fewer representatives than k-points.
+  // ΔF_PQ is then compact unless the caller asks for the full array (DeltaF_PQ_out).
+  const bool field_lift_possible = (compute_exchange and _stars and _fft_k and _is_q_gamma and !ibc and ns == 1 and npol == 1 and
+                                    _stars->k.representatives.size() < size_t(nkpts));
+  const bool dDeltaF_compact = field_lift_possible and !DeltaF_PQ_out;   // true: dDeltaF_skPQ holds the representatives only
+  const long nk_dDeltaF = dDeltaF_compact ? long(_stars->k.representatives.size()) : nkpts_ibz;
+
   _Timer.start("ALLOC");
-  // ΔDm_skPQ is needed at all k-points in 1st-BZ
+  // ΔDm_skPQ is needed at all k-points in 1st-BZ; the field-lift path only uses its (P,Q) tiling, so it gets one k-point
   auto dDeltaDm_skPQ = make_distributed_array<local_Array_4D_t>(_mpi->comm, {1, 1, np_P, np_Q},
-                                                                 {ns, nkpts, NP, NP});
+                                                                 {ns, field_lift_possible ? 1 : nkpts, NP, NP});
   auto dDeltaF_skPQ = make_distributed_array<local_Array_4D_t>(_mpi->comm, {1, 1, np_P, np_Q},
-                                                                {ns, nkpts_ibz, NP, NP});
+                                                                {ns, nk_dDeltaF, NP, NP});
   auto NP_loc = dDeltaDm_skPQ.local_shape()[2];
   auto NQ_loc = dDeltaDm_skPQ.local_shape()[3];
   auto P_origin = dDeltaDm_skPQ.origin()[2];
@@ -474,7 +483,7 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
 
     auto DeltaF_skPQ = dDeltaF_skPQ.local();
     for (long is = 0; is < ns; ++is) {
-      for (long ik = 0; ik < nkpts_ibz; ++ik) {
+      for (long ik = 0; ik < DeltaF_skPQ.extent(1); ++ik) {
         for (auto idx : diag_idx) {
           DeltaF_skPQ(is, ik, idx.first, idx.second) += DeltaJ_PP(idx.first + P_origin);
         }
@@ -576,8 +585,7 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
       _Timer.stop("PAIR_ORBITS");
     }
 
-    const bool use_field_lift = (_spatial && _is_q_gamma && !ibc && ns == 1 && npol == 1 &&
-                                 _stars->k.representatives.size() < size_t(nkpts));
+    const bool use_field_lift = field_lift_possible;   // true: the call is eligible for the representative lift (_spatial is built above)
     if (use_field_lift && !_field_slab) {
       const long nr = _stars->k.representatives.size();
       const long width = std::min(nr, long(_mpi->node_comm.size()));
@@ -615,7 +623,8 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
             for (long j = 0; j < long(pairs.cols.size()); ++j)
               pairs.first(r,j) = scale * pairs.first(r,j) * U_RPQ_loc.data()[r*NP_loc*NQ_loc + pairs.cols[j]];
           _Timer.start("FT_R");
-          pairs.inverse(*_fft_k, dDeltaF_skPQ.local()(0,nda::ellipsis{}), _vector);
+          // packed: ΔF_PQ at the representatives, in slot order, if compact; at their k-points otherwise
+          pairs.inverse(*_fft_k, dDeltaF_skPQ.local()(0,nda::ellipsis{}), _vector, /*packed=*/dDeltaF_compact);
           _Timer.stop("FT_R");
           _Timer.stop("EXCHANGE");
           if (compute_hartree) {
