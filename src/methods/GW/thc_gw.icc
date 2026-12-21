@@ -566,30 +566,9 @@ namespace methods {
       nda::array<ComplexType,2> Sigma_X_Pb;
       nda::array<ComplexType,2> Oab_buffer;
       // Unordered pair orbits: the projection to Sigma_ij is split over the k-points between the ranks of a P row (see step 6)
-      std::optional<mpi3::communicator> P_row_comm;                  // ranks of t_intra_comm sharing P_origin: their Sigma_PQ X(Q) are summed
-      std::optional<mpi3::shared_communicator> Q_column_node_comm;   // node ranks of t_intra_comm sharing Q_origin: their C_P are summed
-      nda::array<ComplexType,4> Y_ksPb;                              // (k_ibz, s, P_loc, b): sum_{runs} Sigma_PQ X(Q run,:) before / after the Q-row sum
-      nda::array<ComplexType,4> C_skab;                              // (s, k of this rank, a, b): X(P)^H Y of this rank's k-points
-      std::vector<int> Y_counts;                                     // elements of the k chunk of every rank of P_row_comm in the Y reduce
-      long k0 = 0, nk_loc = 0;                                       // k_ibz range [k0, k0 + nk_loc) of this rank
+      std::optional<thc_solver_comm::unordered_a2p_t> a2p_unordered;
       if (sel) {
-        // The rank in P_row_comm (key Q_origin) is the index iQ of the Q block of this rank,
-        // so the k chunk it receives from the Y reduce is the one it projects
-        P_row_comm.emplace(t_intra_comm.split(P_origin, Q_origin));
-        Q_column_node_comm.emplace(t_intra_comm.split(Q_origin, P_origin).split_shared());
-        long iQ = P_row_comm->rank();
-        auto [k_begin, k_end] = itertools::chunk_range(0, nkpts_ibz, long(P_row_comm->size()), iQ);
-        k0 = k_begin;
-        nk_loc = k_end - k_begin;
-        Y_ksPb = nda::array<ComplexType,4>(nkpts_ibz, ns, NP_loc, nbnd);
-        utils::check(Y_ksPb.size() <= long(std::numeric_limits<int>::max()),
-                     "gw_t::eval_Sigma_all_perm: Y has {} elements, more than the 2^31-1 of an MPI count", Y_ksPb.size());
-        Y_counts.resize(P_row_comm->size());
-        for (int p = 0; p < P_row_comm->size(); ++p) {
-          auto [kb, ke] = itertools::chunk_range(0, nkpts_ibz, long(P_row_comm->size()), p);
-          Y_counts[p] = int((ke - kb) * long(ns) * NP_loc * nbnd);
-        }
-        C_skab = nda::array<ComplexType,4>(ns, nk_loc, nbnd, nbnd);
+        a2p_unordered.emplace(t_intra_comm, P_origin, Q_origin, NP_loc, long(ns), long(nkpts_ibz), long(nbnd));
       } else {
         Sigma_skij_partial = nda::array<ComplexType,4>(ns, nkpts_ibz, nbnd, nbnd);
         Ask_aQ = nda::array<ComplexType,2>(nbnd, NQ_loc);
@@ -721,50 +700,10 @@ namespace methods {
 
           // 6. Sigma_ab(k_ibz) = sum_{PQ in local block} conj(X(P,a;k)) Sigma_PQ X(Q,b;k), one projection per k_ibz
           if (sel) {
-            // Unordered pair orbits: the selected block pairs only, with the k-points of the P row split between its ranks:
-            //   6a. Y(P,b;k) = sum_{runs} Sigma_PQ(k) X(Q run,b;k) of the rows of every row group, at all k_ibz
-            //   6b. Y(P,b;k) summed over the ranks of the P row (Q blocks), each rank keeping its k-points [k0, k0 + nk_loc)
-            //   6c. C(a,b;k) = X(P,a;k)^H Y(P,b;k) at the k-points of this rank only
-            //   6d. C(a,b;k) summed over the node ranks of the Q column (P blocks) and added to sSigma_tskij
-            _Timer.start("SIGMA_A2P_STAGEA");
-            Y_ksPb = ComplexType(0.0);   // rows whose block pairs with no selected column block of this tile stay zero
-            for (long ik=0; ik<nkpts_ibz; ++ik) {
-              for (long is=0; is<ns; ++is) {
-                auto X_Pa = thc.X(is, 0, ik);
-                for (auto const& g : row_groups) {
-                  bool first_run = true;
-                  for (auto const& run : g.runs) {
-                    math::detail::gemm_guarded(ComplexType(1.0), Sigma_aux_skPQ(is, ik, nda::range(g.row0, g.row0 + g.nrow), nda::range(run[0], run[1])),
-                                               X_Pa(nda::range(Q_origin + run[0], Q_origin + run[1]), all),
-                                               ComplexType(first_run ? 0.0 : 1.0), Y_ksPb(ik, is, nda::range(g.row0, g.row0 + g.nrow), all));
-                    first_run = false;
-                  }
-                }
-              }
-            }
-            _Timer.stop("SIGMA_A2P_STAGEA");
-
-            _Timer.start("SIGMA_Y_REDUCE");
-            // In place: the k chunk of this rank lands at the start of Y_ksPb
-            MPI_Reduce_scatter(MPI_IN_PLACE, Y_ksPb.data(), Y_counts.data(), MPI_CXX_DOUBLE_COMPLEX, MPI_SUM, P_row_comm->get());
-            _Timer.stop("SIGMA_Y_REDUCE");
-
-            _Timer.start("SIGMA_A2P_STAGEB");
-            for (long ik=0; ik<nk_loc; ++ik) {
-              for (long is=0; is<ns; ++is) {
-                auto X_Pa = thc.X(is, 0, k0 + ik);
-                math::detail::gemm_guarded(nda::dagger(X_Pa(P_rng, all)), Y_ksPb(ik, is, all, all), C_skab(is, ik, all, all));
-              }
-            }
-            _Timer.stop("SIGMA_A2P_STAGEB");
-
-            // Unordered pair orbits: the sum is C of the selected half; C + C^H is formed once after the tau loop
-            _Timer.start("SIGMA_C_REDUCE");
-            for (long is=0; is<ns; ++is)
-              math::shm::reduce_scatter_add(sSigma_tskij, *Q_column_node_comm, C_skab.data() + is * nk_loc * nbnd * nbnd,
-                                            (long(it_global) * long(ns) + is) * long(nkpts_ibz) * nbnd * nbnd + k0 * nbnd * nbnd,
-                                            nk_loc * nbnd * nbnd, ComplexType(1.0));
-            _Timer.stop("SIGMA_C_REDUCE");
+            // Unordered pair orbits: the selected block pairs only, with the k-points of the P row split between its ranks (the sum is the
+            // C of the selected half; C + C^H is formed once after the tau loop, step 8)
+            a2p_unordered->project(Sigma_aux_skPQ, thc, row_groups, sSigma_tskij, long(it_global), _Timer,
+                                   "SIGMA_A2P_STAGEA", "SIGMA_Y_REDUCE", "SIGMA_A2P_STAGEB", "SIGMA_C_REDUCE");
           } else {
             _Timer.start("SIGMA_A2P_K");
             for (long is=0; is<ns; ++is) {
