@@ -65,7 +65,7 @@ void reduce_representatives(shared_t& a, std::vector<long> const& reps) {
       const long first = std::min<long>(lo + start, hi), count = std::min<long>(capacity, hi - first);
       for (long j = 0; j < count; ++j)
         std::copy_n(row(first+j), block, work.data()+j*block);
-      if (count > 0) inter.all_reduce_in_place_n(work.data(), count*block, std::plus<>{});   // count is the same on every host of this inter group
+      if (count > 0) internode_sum_in_place(inter, work.data(), count*block);   // count is the same on every host of this inter group
       for (long j = 0; j < count; ++j)
         std::copy_n(work.data()+j*block, block, row(first+j));
     }

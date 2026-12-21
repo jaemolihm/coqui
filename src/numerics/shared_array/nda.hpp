@@ -22,8 +22,12 @@
 #ifndef NUMERICS_SHARED_ARRAY_NDA_HPP
 #define NUMERICS_SHARED_ARRAY_NDA_HPP
 
+#include <algorithm>
 #include <atomic>
 #include <span>
+#include <type_traits>
+#include <utility>
+#include <vector>
 #include "configuration.hpp"
 #include "mpi3/communicator.hpp"
 #include "mpi3/shared_window.hpp"
@@ -38,6 +42,53 @@ namespace math {
   namespace shm {
 
     namespace mpi3 = boost::mpi3;
+
+    /**
+     * Sum x[0,n) in place over the ranks of `inter`: Alltoallv of n/p pieces, each rank sums its piece over the ranks in
+     * rank order, Allgatherv of the sums. Called by shared_array::all_reduce_parallel and reduce_representatives for the
+     * node-to-node step.
+     *
+     * Every rank of `inter` must pass the same n. It moves 2(p-1)/p of the array per rank as MPI_Allreduce does, but in
+     * one exchange each way instead of the recursive halving of Open MPI, which for 3 and 5 nodes first hands the whole
+     * array of some nodes to another one. The sum is done by one rank per element and distributed, so all ranks hold the
+     * same bits. For p = 1 nothing is done, for p = 2 it is a + b, as in MPI_Allreduce; for p >= 3 the order of the
+     * additions is the rank order, which may differ from MPI_Allreduce in the last digit.
+     * The array is cut into windows of `window` elements (a count below 2^31 bytes, and a scratch of one window).
+     */
+    template<typename T>
+    void internode_sum_in_place(mpi3::communicator& inter, T* x, long n, long window = 1L << 21) {
+      static_assert(std::is_trivially_copyable_v<T>, "internode_sum_in_place: T must be trivially copyable");
+      const long p = inter.size(), me = inter.rank();
+      if (p == 1 or n == 0) return;
+      std::vector<T> scratch;
+      std::vector<int> send_bytes(p), send_displ(p), recv_bytes(p), recv_displ(p);
+      for (long w0 = 0; w0 < n; w0 += window) {
+        const long len = std::min(window, n - w0);
+        T* xw = x + w0;
+        // 1. Piece j of this window is [lo_j, hi_j), the last pieces may be empty if len < p
+        const long m = (len + p - 1) / p;
+        auto piece = [&](long j) { return std::pair<long, long>{std::min(j * m, len), std::min((j + 1) * m, len)}; };
+        auto [my_lo, my_hi] = piece(me);
+        const long my_len = my_hi - my_lo;
+        for (long j = 0; j < p; ++j) {
+          auto [lo, hi] = piece(j);
+          send_bytes[j] = int((hi - lo) * sizeof(T));
+          send_displ[j] = int(lo * sizeof(T));
+          recv_bytes[j] = int(my_len * sizeof(T));
+          recv_displ[j] = int(j * my_len * sizeof(T));
+        }
+        // 2. Rank j gets piece j of every rank; own piece is summed in rank order, 3. then sent to all
+        scratch.resize(p * my_len);
+        MPI_Alltoallv(xw, send_bytes.data(), send_displ.data(), MPI_BYTE, scratch.data(), recv_bytes.data(), recv_displ.data(),
+                      MPI_BYTE, inter.get());
+        for (long e = 0; e < my_len; ++e) {
+          T s = scratch[e];
+          for (long j = 1; j < p; ++j) s += scratch[j * my_len + e];
+          xw[my_lo + e] = s;
+        }
+        MPI_Allgatherv(MPI_IN_PLACE, 0, MPI_BYTE, xw, send_bytes.data(), send_displ.data(), MPI_BYTE, inter.get());
+      }
+    }
 
     // TODO
     //   - merge this with distributed array
@@ -228,13 +279,7 @@ namespace math {
         if (_node_comm->rank() < nchunks) {
           auto [origin_i, end_i] =
               itertools::chunk_range(0, _size, nchunks, _node_comm->rank());
-          // split into <1e9-element messages to avoid mpi count overflow
-          for (size_t shift = size_t(origin_i); shift < size_t(end_i); shift += size_t(1e9)) {
-            value_type *start = _data + shift;
-            size_t count = (shift + size_t(1e9) < size_t(end_i)) ? size_t(1e9)
-                                                                 : size_t(end_i) - shift;
-            _internode_comm->all_reduce_in_place_n(start, count, std::plus<>{});
-          }
+          internode_sum_in_place(*_internode_comm, _data + origin_i, end_i - origin_i);
         }
         node_sync();
       }

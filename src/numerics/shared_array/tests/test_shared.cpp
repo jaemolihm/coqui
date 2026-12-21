@@ -154,6 +154,47 @@ TEST_CASE("gather_to_shm_synthetic_nodes", "[math]") {
 }
 
 /**
+ * internode_sum_in_place vs MPI_Allreduce over the same inter-node groups, on synthetic nodes of 1 to 5 groups
+ * (even and ragged: the inter group of a node rank missing on a smaller node has fewer members).
+ * Differences from MPI_Allreduce are round-off for 3 or more nodes and exactly zero for 1 and 2 nodes (a + b);
+ * all members of a group must hold the same bits.
+ */
+TEST_CASE("internode_sum_in_place_synthetic_nodes", "[math]") {
+  auto world = mpi3::environment::get_world_instance();
+  auto phys_node = world.split_shared();
+  if (phys_node.size() != world.size()) return;  // needs all ranks on one machine
+
+  struct case_t { long n, window; };
+  // n < group size, n = 0, a window that does not divide n, n spanning several windows, and the default window
+  std::vector<case_t> cases = {{0, 5}, {1, 5}, {2, 5}, {7, 5}, {1000, 5}, {1003, 64}, {5000, 1L << 21}};
+  for (int nnodes = 1; nnodes <= std::min<int>(5, world.size()); ++nnodes) {
+    auto fake_node = phys_node.split((world.rank() * nnodes) / world.size(), world.rank());
+    auto inter = world.split(fake_node.rank(), world.rank());
+    const long p = inter.size();
+    for (auto const& cs : cases) {
+      std::vector<ComplexType> x(cs.n), ref;
+      for (long e = 0; e < cs.n; ++e)
+        x[e] = ComplexType(std::sin(0.37 * e + 1.1 * world.rank()), std::cos(0.91 * e - 0.7 * world.rank()));
+      ref = x;
+      inter.all_reduce_in_place_n(ref.data(), cs.n, std::plus<>{});
+      internode_sum_in_place(inter, x.data(), cs.n, cs.window);
+      double err = 0.0, nrm = 0.0;
+      for (long e = 0; e < cs.n; ++e) { err += std::norm(x[e] - ref[e]); nrm += std::norm(ref[e]); }
+      err = std::sqrt(err / std::max(nrm, 1e-300));
+      // Every member of the group holds the bits of group rank 0
+      std::vector<ComplexType> first = x;
+      inter.broadcast_n(first.data(), cs.n, 0);
+      bool same = std::equal(x.begin(), x.end(), first.begin());
+      app_log(2, "internode_sum_in_place: {} nodes, group of {}, n = {}, window = {}: rel err = {:.2e}, same bits = {}",
+              nnodes, p, cs.n, cs.window, err, same);
+      REQUIRE(same);
+      if (p <= 2) REQUIRE(err == 0.0);
+      else REQUIRE(err < 1e-14);
+    }
+  }
+}
+
+/**
  * reduce_scatter_add writes each node rank's stripe of the node sum into the window;
  * all_reduce_parallel then sums the nodes. Same synthetic-node carving as above.
  * Integer-valued data, so every comparison is exact.
