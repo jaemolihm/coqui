@@ -1541,7 +1541,8 @@ TEST_CASE("thc_orbit_closed_pivots_lih222", "[methods]")
 // Si 333 with nbnd_protected = 5 (Fermi energy at midgap, nocc = 4): band weights w = (E_4 - mu)/(E_b - mu) on bands 5..7
 // (n_eff != nb) and the unprotected tail [5,8) subtracted from the metric (exclude_unprotected_pairs, on by default). Np = 272 in
 // 27 orbits (reference: 202 vectors; margins 1.3e-2 orbit choice, 1.9e-3 thresh). Without the weights or without the tail the
-// list is another one (the next case: tail off, 249 points; unweighted: 339 points), so this golden list fails if either is dropped.
+// list is another one (only the weights dropped: 304 points, only the tail dropped: 249 points, neither: 339 points), so this golden
+// list fails if either is dropped.
 TEST_CASE("thc_orbit_closed_pivots_si333_weights_tail", "[methods]")
 {
   auto mf = make_mf_with_midgap_efermi("qe_si333_sym","./si333_efermi",4);

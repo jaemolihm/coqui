@@ -188,8 +188,9 @@ auto make_wfc_to_rho(utils::mpi_context_t<mpi3::communicator>& mpi,
  *          (the largest ratio is logged at level 2).
  *  - isdf_pivot_symmetry: false. true computes T(k,u,r) of the ISDF build at the IBZ k only and rotates it into the other
  *          k by the permutation of the pivots (needs pivots closed under the space group, e.g. a
- *          closed pivot_file or pivot_selection = "orbit_closed", listed orbit by orbit if there is more than one node or block; ecut_center = "q"; use_fft_kR = true with
- *          more than one k-point; orbitals on an FFT grid; npol = 1; host memory). Same result as false up to round-off. Aborts if the pivots are not closed or X(k) is not the permuted X(k_ibz).
+ *          closed pivot_file or pivot_selection = "orbit_closed", listed orbit by orbit if there is more than one node or
+ *          block; ecut_center = "q"; use_fft_kR = true with more than one k-point; orbitals on an FFT grid; npol = 1; host memory).
+ *          Same result as false up to round-off. Aborts if the pivots are not closed or X(k) is not the permuted X(k_ibz).
  *  - pivot_selection: "cholesky". "orbit_closed" takes whole orbits of the space group in each step of the pivot search,
  *          so the list is closed under the group and listed orbit by orbit, as isdf_pivot_symmetry needs. A member of an
  *          orbit whose residual is not above thresh stays a pivot without a Cholesky vector. Aborts with nIpts, pivot_file,
