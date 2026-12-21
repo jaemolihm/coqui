@@ -268,7 +268,7 @@ void lr_hessian_t::rebuild_raw_kernel(
     sArray_t<Array_view_5D_t>* sDeltaSigma_out) {
   _Timer.start("LR_HESS_REBUILD");
   // Every rank writes its own disjoint element slice of the node-replicated
-  // window, then one allgatherv among the node roots completes every replica —
+  // window, then an allgatherv between the nodes completes every replica —
   // the same complete_shared_slices the SCF loop's mixing epilogue uses. The
   // slices cover the array exactly once job-wide, so nothing has to be zeroed first.
   {
@@ -315,10 +315,8 @@ void lr_hessian_t::rebuild_raw_kernel(
     }
     sDeltaSigma_out->node_sync();
     _mpi->node_comm.barrier();
-    if (_mpi->node_comm.root())
-      for (long t = 0; t < _nt; ++t)
-        utils::complete_node_slices(_mpi->internode_comm, _pmap,
-                                    loc.data() + t * _nF, _nF);
+    for (long t = 0; t < _nt; ++t)
+      utils::complete_node_slices(*_mpi, _pmap, loc.data() + t * _nF, _nF);
     sDeltaSigma_out->node_sync();
   }
 

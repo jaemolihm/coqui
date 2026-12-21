@@ -398,7 +398,7 @@ private:
    * the partition runs over the (s,k,i,j) elements only.
    *
    * COST NOTE. That is `nt` internode allgathervs per stationary column (~100 at production),
-   * serialized on the node root, where a single ΔΣ-wide completion was budgeted.
+   * each rank moving its own slices, where a single ΔΣ-wide completion was budgeted.
    * The total bytes are the same and it is a no-op on one node
    * (`complete_node_slices` returns immediately for n_nodes <= 1), so nothing below
    * np ~ 100 on a single node measures it at all: read `LR_HESS_REBUILD` from a

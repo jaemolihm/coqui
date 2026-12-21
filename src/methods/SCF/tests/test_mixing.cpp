@@ -102,8 +102,11 @@ bool for_each_synthetic_layout(std::string const& test, F&& f) {
     WARN(test << " skipped: " << world.size() << " rank(s), needs >= 4 (build with -DCTEST_NPROC=8)");
     return false;
   }
-  auto run = [&](int nfake, int split_at, const std::string& tag) {
-    const int color = (split_at < 0) ? int((world.rank() * nfake) / world.size())
+  // split_at < 0: nfake even nodes of consecutive ranks. interleaved: the nodes {rank % 4 in (0, 3)} and {rank % 4 in (1, 2)}; the
+  // internode communicator of node rank 1 (global ranks 2, 3, ...) orders the two nodes the other way round than that of node rank 0
+  auto run = [&](int nfake, int split_at, const std::string& tag, bool interleaved = false) {
+    const int color = interleaved ? int(world.rank() % 4 == 0 or world.rank() % 4 == 3 ? 0 : 1)
+                    : (split_at < 0) ? int((world.rank() * nfake) / world.size())
                                      : ((world.rank() < split_at) ? 0 : 1);
     auto fake_node = phys_node.split(color, world.rank());
     auto fake_internode = world.split(fake_node.rank(), world.rank());
@@ -116,6 +119,7 @@ bool for_each_synthetic_layout(std::string const& test, F&& f) {
   if (world.size() >= 8) run(4, -1, "even, 4 nodes");
   run(2, world.size() / 2 + 1, "ragged");
   run(2, world.size() - 1, "ragged, 1-rank node");
+  run(2, -1, "interleaved nodes", true);
   run(1, -1, "single node");
   return true;
 }
