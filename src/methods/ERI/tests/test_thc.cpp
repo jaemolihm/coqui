@@ -1424,6 +1424,108 @@ TEST_CASE("thc_isdf_pivot_symmetry_ranges", "[methods]")
   check_thc_isdf_pivot_symmetry("qe_si333_sym",true,true,20);
 }
 
+// pivot_selection = "orbit_closed": the list (including the order) equals the golden list of the dense numpy reference
+// (docs/plan_thc_closed_pivots_cxx_proto/orbit_closed_reference.py: M0 from the IBZ orbitals with star weights, group average, orbit
+// by orbit Cholesky with the members in increasing grid index, orbits ordered by their smallest index) on the same fixture, mesh and thresh;
+// make_pivot_symmetry accepts the list and cuts it into one closed block per orbit. The golden lists are rank-count independent
+// (the test runs at np 1, 2, 4, 5).
+static void check_orbit_closed_pivots(std::string const& mf_name, double ecut_frac, double thresh,
+                                      std::vector<long> const& golden, long n_orbits)
+{
+  auto& mpi = utils::make_unit_test_mpi_context();
+  auto mf = mf::default_MF(mpi, mf_name);
+  auto pt = make_thc_ptree(mf.ecutrho()*ecut_frac,1,1024,thresh,1);
+  pt.put("pivot_selection","orbit_closed");
+  methods::thc thc(std::addressof(mf), *mpi, pt);
+  nda::range all_rng(-1,-1);
+  auto [ri,dXa,dXb] = thc.interpolating_points<HOST_MEMORY>(0,0,all_rng,all_rng);
+  auto mesh = thc.get_fft_mesh();
+  std::string list;
+  for(long i=0; i<ri.size(); ++i) list += (i ? "," : "") + std::to_string(ri.data()[i]);
+  app_log(0,"orbit_closed_pivots {}: mesh {} {} {}, Np = {}: {}", mf_name, mesh(0), mesh(1), mesh(2), ri.size(), list);
+  REQUIRE( ri.size() == long(golden.size()) );
+  for(long i=0; i<ri.size(); ++i) REQUIRE( ri.data()[i] == golden[i] );
+  nda::array<long,1> closed(ri.size());
+  for(long i=0; i<ri.size(); ++i) closed(i) = ri.data()[i];
+  auto ps = methods::make_pivot_symmetry(mf, closed, mesh);
+  REQUIRE( long(ps.block_start.size()) == n_orbits );
+}
+
+// Si 333 (operations of order 3), 13^3 mesh, thresh 1e-4: Np = 339 in 30 orbits (271 vectors, 68 members without one); smallest
+// relative gap between the largest residual of the chosen orbit and of the best other orbit 8.0e-3, smallest |D(u)/thresh - 1|
+// over the visited members 1.6e-3 (reference output), both far above the round-off of D (~1e-12 relative)
+TEST_CASE("thc_orbit_closed_pivots_si333", "[methods]")
+{
+  check_orbit_closed_pivots("qe_si333_sym",0.3,1e-4,{
+    0, 3, 10, 39, 49, 130, 133, 507, 517, 637, 1690, 1693, 1729, 5, 8, 65, 73, 104, 109, 845, 853, 949, 1352, 1357,
+    1417, 38, 158, 168, 350, 494, 506, 2030, 2040, 2054, 2066, 2184, 2186, 87, 89, 123, 128, 149, 152, 1023, 1025,
+    1131, 1142, 1157, 1166, 1527, 1532, 1599, 1610, 1664, 1670, 1865, 1868, 1937, 1946, 1976, 1982, 113, 125, 126,
+    1361, 1469, 1478, 1529, 1530, 1625, 1634, 1638, 1646, 183, 192, 300, 1704, 187, 188, 235, 240, 248, 252, 859, 864,
+    924, 1028, 1032, 1080, 197, 203, 275, 353, 359, 365, 372, 443, 444, 1367, 1379, 1380, 211, 214, 250, 523, 526,
+    547, 552, 586, 588, 1030, 1054, 1056, 219, 315, 323, 531, 651, 661, 1875, 1883, 1899, 1909, 2003, 2005, 230, 233,
+    290, 298, 329, 334, 698, 701, 794, 805, 833, 841, 1538, 1546, 1574, 1585, 1678, 1681, 2045, 2050, 2081, 2089,
+    2146, 2149, 244, 304, 309, 868, 976, 985, 1708, 1713, 1756, 1765, 1821, 1825, 267, 271, 319, 1203, 1207, 1275,
+    1285, 1327, 1333, 1879, 1951, 1957, 374, 376, 470, 480, 496, 504, 1718, 1728, 1848, 2056, 2064, 2160, 375, 483,
+    492, 1887, 1896, 2004, 424, 426, 448, 452, 474, 476, 1048, 1050, 1120, 1128, 1146, 1152, 1384, 1388, 1432, 1440,
+    1484, 1488, 1722, 1724, 1770, 1776, 1796, 1800, 450, 1386, 1458, 1464, 549, 550, 562, 718, 554, 558, 614, 623,
+    666, 671, 1394, 1403, 1511, 2070, 2075, 2135, 556, 640, 647, 1732, 1739, 1823, 592, 595, 604, 608, 643, 644, 1060,
+    1063, 1108, 1115, 1147, 1151, 1228, 1232, 1264, 1271, 1316, 1319, 1735, 1736, 1771, 1775, 1784, 1787, 831, 843,
+    844, 1923, 2019, 2027, 2091, 2092, 2175, 2183, 2188, 2195, 915, 921, 993, 1929, 1099, 1111, 1112, 1267, 1268,
+    1280, 1168, 1948, 2008, 2013, 1299, 1347, 1351, 1455, 1515, 1520, 2127, 2131, 2139, 2144, 2191, 2192, 1323, 1325,
+    1349, 1791, 1793, 1827, 1832, 1853, 1856, 2129, 2165, 2168, 1467, 1468, 1503, 1507, 1516, 1519, 1971, 1975, 2023,
+    2140, 2143, 2179, 1492, 1493, 1505, 1804, 1805, 1828, 1831, 1841, 1843, 1973, 1997, 1999
+  },30);
+}
+
+// LiH 222 (48 operations), 19^3 mesh, thresh 1e-4: Np = 303 in 18 orbits (212 vectors); margins 1.8e-2 (orbit choice) and 9.4e-3 (thresh)
+TEST_CASE("thc_orbit_closed_pivots_lih222", "[methods]")
+{
+  check_orbit_closed_pivots("qe_lih222_sym",0.3,1e-4,{
+    0, 2, 17, 38, 55, 323, 325, 722, 739, 1045, 6137, 6139, 6175, 8, 11, 152, 163, 209, 217, 2888, 2899, 3097, 3971,
+    3979, 4123, 41, 52, 59, 71, 111, 112, 268, 269, 309, 321, 328, 339, 725, 736, 779, 793, 988, 991, 1085, 1097,
+    1121, 1135, 1349, 1351, 1821, 1822, 2109, 2126, 2128, 2144, 5056, 5057, 5092, 5095, 5111, 5113, 5781, 5793, 5871,
+    5888, 6099, 6104, 6142, 6153, 6232, 6248, 6441, 6446, 120, 121, 139, 241, 259, 260, 2172, 2173, 2280, 2287, 2299,
+    2305, 2533, 2641, 2647, 4345, 4579, 4592, 4705, 4706, 4921, 4934, 4940, 4952, 382, 395, 400, 414, 647, 648, 742,
+    756, 1008, 1785, 1803, 1804, 5435, 5436, 5454, 6231, 6483, 6497, 6591, 6592, 6825, 6839, 6844, 6857, 398, 704,
+    721, 6518, 6535, 6841, 407, 515, 521, 749, 875, 882, 2909, 2915, 2927, 2934, 3041, 3042, 4197, 4198, 4305, 4312,
+    4324, 4330, 6357, 6364, 6490, 6718, 6724, 6832, 777, 1047, 1062, 6177, 6192, 6462, 782, 790, 934, 1124, 1132,
+    1142, 1151, 1294, 1295, 3208, 3209, 3227, 4012, 4030, 4031, 5944, 5945, 6088, 6097, 6107, 6115, 6305, 6449, 6457,
+    831, 834, 993, 1005, 1050, 1059, 1857, 1860, 2073, 2088, 2130, 2142, 5097, 5109, 5151, 5166, 5379, 5382, 6180,
+    6189, 6234, 6246, 6405, 6408, 1156, 1390, 1403, 5836, 5849, 6083, 1246, 1251, 1300, 1308, 1395, 1398, 2956, 2961,
+    3100, 3113, 3195, 3203, 4036, 4044, 4126, 4139, 4278, 4283, 5841, 5844, 5931, 5939, 5988, 5993, 1304, 1322, 1323,
+    2668, 2676, 2686, 2695, 2838, 2839, 3028, 3037, 3199, 4040, 4202, 4211, 4400, 4401, 4544, 4553, 4563, 4571, 5916,
+    5917, 5935, 1544, 1886, 1904, 1905, 5334, 5335, 5353, 5695, 1914, 2076, 2085, 5154, 5163, 5325, 2367, 2385, 2386,
+    3049, 3053, 3067, 3072, 3143, 3144, 3409, 3414, 3504, 3735, 3825, 3830, 4095, 4096, 4167, 4172, 4186, 4190, 4853,
+    4854, 4872, 3430, 3448, 3449, 3790, 3791, 3809
+  },18);
+}
+
+// pivot_selection = "orbit_closed" takes whole orbits, so it cannot reach a requested number of points: nIpts > 0 aborts
+// (MPI_Abort, hidden case registered as test_methods_eri_orbit_closed_nIpts_abort, CMakeLists.txt).
+TEST_CASE("thc_orbit_closed_nIpts_abort", "[.orbit_closed_nIpts_abort]")
+{
+  auto& mpi = utils::make_unit_test_mpi_context();
+  auto mf = mf::default_MF(mpi, "qe_si333_sym");
+  auto pt = make_thc_ptree(mf.ecutrho()*0.3,1,1024,1e-4,1);
+  pt.put("pivot_selection","orbit_closed");
+  methods::thc thc(std::addressof(mf), *mpi, pt);
+  nda::range all_rng(-1,-1);
+  auto [ri,dXa,dXb] = thc.interpolating_points<HOST_MEMORY>(0,100,all_rng,all_rng);
+  FAIL("orbit_closed with nIpts = 100 did not abort");
+}
+
+// pivot_selection = "orbit_closed" on a mean field whose only symmetry is the identity (qe_lih222: no orbits to close) aborts at
+// the construction (registered as test_methods_eri_orbit_closed_nosym_abort).
+TEST_CASE("thc_orbit_closed_nosym_abort", "[.orbit_closed_nosym_abort]")
+{
+  auto& mpi = utils::make_unit_test_mpi_context();
+  auto mf = mf::default_MF(mpi, "qe_lih222");
+  auto pt = make_thc_ptree(mf.ecutrho()*0.3,1,1024,1e-4,1);
+  pt.put("pivot_selection","orbit_closed");
+  methods::thc thc(std::addressof(mf), *mpi, pt);
+  FAIL("orbit_closed on a mean field without symmetry did not abort");
+}
+
 // use_fft_kR abort when a band window cuts a degenerate set at a time-reversal invariant k: si333 a_range [0,2) cuts the
 // triplet of bands [1,3] at Gamma, so max|Im T|/max|T| = 3.2e-2 there (measured, per leg over the TRIM rows), far above the 1e-6 tolerance. The
 // abort is MPI_Abort, so the case is hidden from the normal run and registered as the ctest test
