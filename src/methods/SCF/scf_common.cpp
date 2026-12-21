@@ -603,10 +603,13 @@ auto solve_iterative(utils::mpi_context_t<comm_t> &context, iter_scf::iter_scf_t
                                    [](auto a, auto b) { return std::abs(a) < std::abs(b); });
       conv_F =  std::abs((*Fmax_iter));
     }
-    context.node_comm.broadcast_n(&conv_F, 1, 0);
     auto Sigma_max_iter = max_element(sSigma_tskij.local().data(), sSigma_tskij.local().data()+sSigma_tskij.local().size(),
                                       [](auto a, auto b) { return std::abs(a) < std::abs(b); });
     conv_Sigma =  std::abs((*Sigma_max_iter));
+    // The convergence decisions of the caller (loop exit, final checkpoint) must agree on every rank: take the maximum over
+    // all ranks, as the mixing of later iterations does (conv_F is nonzero on the node roots only)
+    context.comm.all_reduce_in_place_n(&conv_F, 1, boost::mpi3::max<>{});
+    context.comm.all_reduce_in_place_n(&conv_Sigma, 1, boost::mpi3::max<>{});
     // Every rank captures its slices of the iteration-1 state. No mixing is applied
     // at iteration 1, so this state is also the accepted previous state of the
     // first mixing.
