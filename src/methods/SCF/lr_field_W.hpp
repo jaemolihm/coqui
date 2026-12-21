@@ -2,6 +2,7 @@
 #include "methods/SCF/lr_run_inputs.hpp"
 #include "methods/SCF/lr_precompute.hpp"
 #include "methods/ERI/lr_field_stars.hpp"
+#include "methods/scr_coulomb/lr_w_irrep.hpp"
 #include "numerics/distributed_array/slate_ops.hpp"
 
 namespace methods {
@@ -516,15 +517,18 @@ inline validated_parent_field_t validate_parent_thc_for_field_W(
 /// Core parent-IBZ B3/B2 equilibrium W assembly, factored so both unfolded+parent_h_int
 /// and unfold-free Γ parent paths share one bounded-memory, multi-node implementation.
 /// With `parent_ops`, the operands of the parent stars are filled too, from the same B3 solve (one Dyson solve, two
-/// targets); dW_tRPQ and dW_full_wqPQ are set, hsex_head_factor copied, dWc0_qPQ is left to the caller. The parent
-/// stars are a supergroup of the field group, and their packed_W tile is set here.
+/// targets); dW_tRPQ and W_full are set, hsex_head_factor copied, dWc0_qPQ is left to the caller. The parent
+/// stars are a supergroup of the field group, and their packed_W tile is set here. W_full(iω) of the field (parent)
+/// stars goes to frequency_W of `field_cache` (`parent_cache`), the W frequency cache their lr_setup reads, when the
+/// cache is given and lr_w_irrep_cache::frequency_layout holds; otherwise to dW_full_wqPQ of the operands.
 template<typename GetChi>
 inline void assemble_field_W_from_parent_B3(
     auto& mpi, thc_reader_t& parent_thc, imag_axes_ft::IAFT const& ft,
     auto const& G_ibz_tau, lr_field_stars& parent_stars,
     lr_field_stars& field_stars, mf::MF& full_mf, thc_reader_t& thc_for_fft,
     lr_W_inputs& input, GetChi&& get_chi_q, auto compare,
-    lr_W_operands* parent_ops = nullptr) {
+    lr_W_operands* parent_ops = nullptr, solvers::lr_w_irrep_cache* field_cache = nullptr,
+    solvers::lr_w_irrep_cache* parent_cache = nullptr) {
   using math::nda::make_distributed_array;
   using Matrix = nda::array<ComplexType, 2>;
   auto& comm = mpi.comm;
@@ -869,19 +873,34 @@ inline void assemble_field_W_from_parent_B3(
 
   lap("5a scatter of the static HSEX dWc0");
 
-  // Step 5b: Scatter the representative dW_full_wqPQ of a star set in bounded frequency waves, for the field stars
-  // and, if given, the parent stars' operands (whose representatives are the parent IBZ q, so every image is the identity)
-  auto scatter_full_W = [&](lr_field_stars const& stars_t, lr_W_operands& ops_t) {
+  // Step 5b: Scatter the representative W(iω) of a star set in bounded frequency waves, for the field stars and, if
+  // given, the parent stars' operands (whose representatives are the parent IBZ q, so every image is the identity).
+  // The target is the frequency layout of `cache` (lr_w_irrep_cache::frequency_W, where lr_setup reads W_full) if the
+  // cache is given and that layout applies, else the q-distributed dW_full_wqPQ of the operands.
+  using solvers::lr_w_irrep_cache;
+  auto scatter_full_W = [&](lr_field_stars const& stars_t, lr_W_operands& ops_t, lr_w_irrep_cache* cache)
+      -> lr_W_operands::dArr_4D_t& {
     const long nr_t = stars_t.q.representatives.size();
-    auto [grid, bs] = utils::lr_W_tau_local_dist(ranks, nh, nr_t, n);
-    auto& full = ops_t.dW_full_wqPQ.emplace(make_distributed_array<nda::array<ComplexType, 4>>(comm, grid, {nh, nr_t, n, n}, bs));
-    utils::check(full.local_shape()[0] == nh, "field W parent B3: split frequency axis");
+    const bool frequency = cache && lr_w_irrep_cache::frequency_layout(ranks, nh, nr_t);
+    auto make_q_dist = [&]() -> lr_W_operands::dArr_4D_t& {
+      auto [grid, bs] = utils::lr_W_tau_local_dist(ranks, nh, nr_t, n);
+      auto& W = ops_t.dW_full_wqPQ.emplace(make_distributed_array<nda::array<ComplexType, 4>>(comm, grid, {nh, nr_t, n, n}, bs));
+      utils::check(W.local_shape()[0] == nh, "field W parent B3: split frequency axis");
+      return W;
+    };
+    auto& full = frequency
+        ? cache->frequency_W.emplace(lr_w_irrep_cache::frequency_buffer(std::addressof(comm), {nh, nr_t, n, n}, thc_for_fft,
+                                                                        stars_t.q.representatives))
+        : make_q_dist();
     {
       using namespace field_W_detail;
+      // (first, rows) of the frequency range and the (q, P, Q) tile of every rank
+      auto w_tiles = tiles(comm, full.origin()[0], full.local_shape()[0], 0, 0, 0, 0);
       auto full_tiles = tiles(comm, full.origin()[1], full.local_shape()[1],
                               full.origin()[2], full.local_shape()[2],
                               full.origin()[3], full.local_shape()[3]);
       const long iw_batch = 4;
+      const long my_w0 = full.origin()[0], my_w1 = my_w0 + full.local_shape()[0];
       const long my_s0 = full.origin()[1], my_ns = full.local_shape()[1];
       const long blk = full.local_shape()[2] * full.local_shape()[3];
       // Rank-0 time of pack (sizes + images), exchange and unpack summed over the waves; per rank, the source
@@ -899,7 +918,8 @@ inline void assemble_field_W_from_parent_B3(
           long count = 0;
           const long s0 = full_tiles(r, 0), s1 = s0 + full_tiles(r, 1);
           const long rblk = full_tiles(r, 3) * full_tiles(r, 5);
-          for (long iw = iw0; iw < iw1; ++iw)
+          const long w0 = std::max(iw0, w_tiles(r, 0)), w1 = std::min(iw1, w_tiles(r, 0) + w_tiles(r, 1));
+          for (long iw = w0; iw < w1; ++iw)
             for (long slot = s0; slot < s1; ++slot) {
               const long q_rep = stars_t.q.representatives[slot];
               if (owner[parent_stars.q.slot[q_rep] * nh + iw] == rank) count += rblk;
@@ -911,7 +931,8 @@ inline void assemble_field_W_from_parent_B3(
           const long s0 = full_tiles(r, 0), s1 = s0 + full_tiles(r, 1);
           const long p0 = full_tiles(r, 2), np = full_tiles(r, 3);
           const long r0 = full_tiles(r, 4), nq_l = full_tiles(r, 5);
-          for (long iw = iw0; iw < iw1; ++iw)
+          const long w0 = std::max(iw0, w_tiles(r, 0)), w1 = std::min(iw1, w_tiles(r, 0) + w_tiles(r, 1));
+          for (long iw = w0; iw < w1; ++iw)
             for (long slot = s0; slot < s1; ++slot) {
               const long q_rep = stars_t.q.representatives[slot];
               const long qp = parent_stars.q.slot[q_rep];
@@ -928,11 +949,11 @@ inline void assemble_field_W_from_parent_B3(
         phase(1);
         std::vector<long> roff(ranks);
         for (long r = 0; r < ranks; ++r) roff[r] = msg.rd[r];
-        for (long iw = iw0; iw < iw1; ++iw)
+        for (long iw = std::max(iw0, my_w0); iw < std::min(iw1, my_w1); ++iw)
           for (long j = 0; j < my_ns; ++j) {
             const long q_rep = stars_t.q.representatives[my_s0 + j];
             const long r_src = owner[parent_stars.q.slot[q_rep] * nh + iw];
-            std::copy_n(msg.recv.data() + roff[r_src], blk, full.local()(iw, j, nda::ellipsis{}).data());
+            std::copy_n(msg.recv.data() + roff[r_src], blk, full.local()(iw - my_w0, j, nda::ellipsis{}).data());
             roff[r_src] += blk;
           }
         phase(2);
@@ -944,33 +965,34 @@ inline void assemble_field_W_from_parent_B3(
                  "source matrices per rank max {} mean {:.1f}; sent per rank max {:.3f} mean {:.3f} GiB",
               nr_t, t_phase[0], t_phase[1], t_phase[2], sent_max[0], double(sent[0]) / ranks,
               sent_max[1] * 16.0 / (1L << 30), sent[1] * 16.0 / ranks / (1L << 30));
+      app_log(2, "field_ibz: W_full of {} reps on the {} layout", nr_t, frequency ? "frequency" : "q-distributed");
     }
+    return full;
   };
-  scatter_full_W(field_stars, ops);
-  if (parent_ops) scatter_full_W(parent_stars, *parent_ops);
+  auto& field_full = scatter_full_W(field_stars, ops, field_cache);
+  auto* parent_full = parent_ops ? &scatter_full_W(parent_stars, *parent_ops, parent_cache) : nullptr;
 
-  lap("5b scatter of dW_full_wqPQ (field + parent stars)");
+  lap("5b scatter of W_full (field + parent stars)");
 
   // Free solved_omega immediately before adding bare Z(q_rep)
   solved_omega.clear();
   solved_omega.shrink_to_fit();
 
   // Step 6: Add bare Z(q_rep) in place, for each star set
-  auto add_bare_Z = [&](lr_field_stars const& stars_t, lr_W_operands& ops_t) {
-    auto& full = *ops_t.dW_full_wqPQ;
-    const long nq_loc = full.local_shape()[1];
+  auto add_bare_Z = [&](lr_field_stars const& stars_t, lr_W_operands::dArr_4D_t& full) {
+    const long nw_loc = full.local_shape()[0], nq_loc = full.local_shape()[1];
     // 1. Z(q_rep)[P tile, Q tile] of the local representatives, one collective gather per parent IBZ q
     std::vector<long> q_list(nq_loc);
     for (long j = 0; j < nq_loc; ++j) q_list[j] = stars_t.q.representatives[full.origin()[1] + j];
     nda::array<ComplexType, 3> Z_tiles(nq_loc, full.local_shape()[2], full.local_shape()[3]);
     thc_for_fft.fill_Z_tiles(q_list, full.local_range(2), full.local_range(3), Z_tiles);
     // 2. W(iw, q, P, Q) += Z(q)(P, Q)
-    for (long iw = 0; iw < nh; ++iw)
+    for (long iw = 0; iw < nw_loc; ++iw)
       for (long j = 0; j < nq_loc; ++j)
         full.local()(iw, j, nda::ellipsis{}) += Z_tiles(j, nda::ellipsis{});
   };
-  add_bare_Z(field_stars, ops);
-  if (parent_ops) add_bare_Z(parent_stars, *parent_ops);
+  add_bare_Z(field_stars, field_full);
+  if (parent_full) add_bare_Z(parent_stars, *parent_full);
   lap("6 bare Z");
 
   app_log(2, "field_ibz: parent B3 equilibrium W complete in {:.3f} s, {} parent -> {} field reps, HSEX ε⁻¹(iν=0) = {:.9f}",

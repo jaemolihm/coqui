@@ -59,9 +59,13 @@ struct lr_w_irrep_cache {
     return {q,lo,hi};
   }
 
-  static matrices frequency_buffer(matrices const& source, auto& thc, std::vector<long> const& reps) {
-    auto* comm = source.communicator();
-    auto [nw,nq,n,m] = source.global_shape();
+  // The frequency layout serves nq representatives when every rank can own a (q, frequency range) rectangle
+  static bool frequency_layout(long ranks, long nw, long nq) { return ranks > nq && ranks <= nw*nq; }
+
+  // Empty W_full(iω) of shape (nw, nq, n, m) on the frequency layout of the representatives reps, on comm
+  static matrices frequency_buffer(mpi3::communicator* comm, std::array<long,4> const& shape, auto& thc,
+                                   std::vector<long> const& reps) {
+    auto [nw,nq,n,m] = shape;
     utils::check(nq == long(reps.size()), "LR W frequency layout: mismatched representatives");
     auto parent = mf::parent_symmetry_ops(*comm, *thc.MF());
     auto qpts = qpts_to_crystal(*thc.MF(),thc.MF()->Qpts());
@@ -88,7 +92,7 @@ struct lr_w_irrep_cache {
       cost[j] = order == 1 ? (has_anti ? 0.5 : 1.0) : (order == 2 ? 0.45 : 0.30);
     }
     auto [q,lo,hi] = frequency_slice(nw,comm->size(),comm->rank(),cost);
-    return matrices(comm, {long(comm->size()),1,1,1}, source.global_shape(), {hi-lo,1,n,m},
+    return matrices(comm, {long(comm->size()),1,1,1}, shape, {hi-lo,1,n,m},
                     {lo,q,0,0}, {1,1,n,m});
   }
 

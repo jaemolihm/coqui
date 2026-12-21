@@ -269,11 +269,12 @@ void lr_scr_coulomb_t::build_W_full_operands(
   if (blocks && _stars && _is_q_gamma) {
     const auto [nw,nq,n,m] = dW_ops->global_shape();
     long ranks = dW_ops->communicator()->size();
-    if (ranks > nq && ranks <= nw*nq) {
+    if (lr_w_irrep_cache::frequency_layout(ranks, nw, nq)) {
       // Activation is collective. The same physical representatives are used
       // by A1 and A2, including rows whose W needs the dense fallback.
       if (!blocks->frequency_W) {
-        auto& W = blocks->frequency_W.emplace(lr_w_irrep_cache::frequency_buffer(*dW_ops, thc, _reps()));
+        auto& W = blocks->frequency_W.emplace(
+            lr_w_irrep_cache::frequency_buffer(dW_ops->communicator(), dW_ops->global_shape(), thc, _reps()));
         math::nda::redistribute(const_cast<dArr4D_concrete_t&>(*dW_ops), W);
         app_log(2, "LR W frequency distribution: {} ranks, {} q", ranks, nq);
       }

@@ -1089,6 +1089,15 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     }
   }
   lap("2.6 parent-group stars");
+  // W block caches of the A2 (and v_z) solves and of the A1 and Σ'' solves: one shared cache unless td_solves. The
+  // parent B3 assembly writes W_full(iω) into their frequency layout.
+  std::shared_ptr<solvers::lr_w_irrep_cache> blocks;
+  if (w_blocks) {
+    utils::check(kernel_a.sigma_G_dW, "LR W blocks require method=GW");
+    blocks = std::make_shared<solvers::lr_w_irrep_cache>();
+  }
+  std::shared_ptr<solvers::lr_w_irrep_cache> blocks_sc = blocks;
+  if (td_solves && blocks) blocks_sc = std::make_shared<solvers::lr_w_irrep_cache>();
   lr_W_inputs W;
   lr_W_operands W_scalar_ops;  // W operands of the parent-group stars of the A1 and Σ'' solves (td_solves only)
   if (stream) {
@@ -1145,7 +1154,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
           assemble_field_W_from_parent_B3(
               *mpi, orig_thc, ft, state.opt_sG_tskij->local(), *scalar_stars, *stars, *mf, thc, W,
               [&](long q_full) { return chi(q_full, nda::range::all); },
-              compare, td_solves ? &W_scalar_ops : nullptr);
+              compare, td_solves ? &W_scalar_ops : nullptr, blocks.get(), blocks_sc.get());
         });
       } else if (parent_thc) {
         check_aux("Wc(iw)", [&](auto compare) {
@@ -1206,16 +1215,10 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   // the W operands of their star set (W_scalar_ops and blocks_sc for A1); otherwise A2 reuses A1's.
   lr_field_G_pair field_G;
   solvers::lr_hf_U_cache hf_U_cache;
-  std::shared_ptr<solvers::lr_w_irrep_cache> blocks;
-  if (w_blocks) {
-    utils::check(kernel_a.sigma_G_dW, "LR W blocks require method=GW");
-    blocks = std::make_shared<solvers::lr_w_irrep_cache>();
-  }
-  std::shared_ptr<solvers::lr_w_irrep_cache> blocks_sc = blocks;
-  if (td_solves && blocks) blocks_sc = std::make_shared<solvers::lr_w_irrep_cache>();
   lr_W_operands* W_ops_sc = td_solves ? &W_scalar_ops : W.ops.get();  // W operands of the A1 and Σ'' solves
   // The q-distributed W_full(iω) of `ops` is dead once the lr_setup of the phase has assigned it to the frequency
-  // owners of `cache`. Streamed field W only: a loaded or reuse_W operand is never dropped.
+  // owners of `cache`. Streamed field W only (the parent B3 assembly writes the cache directly when its layout applies,
+  // and leaves no q-distributed copy): a loaded or reuse_W operand is never dropped.
   auto release_q_dist_W = [&](std::shared_ptr<solvers::lr_w_irrep_cache> const& cache, lr_W_operands& ops) {
     if (stream && cache && cache->frequency_W && ops.dW_full_wqPQ) {
       utils::check(cache->frequency_W->global_shape() == ops.dW_full_wqPQ->global_shape(),
