@@ -59,10 +59,13 @@ namespace math {
      * Construction is collective on node_comm. The node root creates n = node_comm.size()
      * files with unique names (root pid + a per-process counter), each page-aligned (the
      * last one takes the remainder), and broadcasts the names; every rank reserves one
-     * address range and maps all files into it with MAP_SHARED|MAP_FIXED. After a barrier
-     * the root unlinks every file, so the mappings are the only references and nothing
-     * stays in /dev/shm if a rank dies later. Each rank populates the pages of its own stripe (madvise MADV_POPULATE_WRITE,
-     * see the constructor), so the pages are allocated in parallel before the first touch.
+     * address range and maps all files into it with MAP_SHARED|MAP_FIXED. Once every rank has
+     * mapped (or one has failed), the root unlinks every file, so the mappings are the only
+     * references and nothing stays in /dev/shm if a rank dies or aborts later, also when
+     * the pre-faulting below fails. If the root fails while creating the files it removes
+     * the ones it created before it aborts. Then each rank populates the pages of its own
+     * stripe (madvise MADV_POPULATE_WRITE, see the constructor), so the pages are allocated in
+     * parallel before the first touch.
      *
      * Destruction is collective on a private duplicate of node_comm made at construction, like the
      * MPI_Win_free of the non-striped shared_array: a node barrier (no rank reads the range any more), then
@@ -85,10 +88,15 @@ namespace math {
         _stripe = stripe;
         MPI_Comm_dup(node_comm.get(), &_release_comm);
 
-        // 1. Node root creates the files (names are unique per root pid and per construction)
+        // 1. Node root creates the files (names are unique per root pid and per construction); on a failure it removes
+        //    the files already created, then aborts
         static std::atomic<long> counter{0};
         std::vector<char> names(nstripes * NAME_LEN, '\0');
         if (node_comm.root()) {
+          size_t ncreated = 0;
+          auto remove_created = [&]() {
+            for (size_t i = 0; i < ncreated; ++i) ::unlink(names.data() + i * NAME_LEN);
+          };
           // ftruncate of sparse files succeeds beyond the tmpfs capacity; a shortage would surface as SIGBUS at first touch
           struct statvfs vfs;
           utils::check(::statvfs("/dev/shm", &vfs) == 0, "striped_shm_t: statvfs(/dev/shm) failed: {}", std::strerror(errno));
@@ -103,37 +111,54 @@ namespace math {
             std::memcpy(names.data() + i * NAME_LEN, path.c_str(), path.size() + 1);
             size_t len = std::min(stripe, nbytes - i * stripe);
             int fd = ::open(path.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
-            utils::check(fd >= 0, "striped_shm_t: open({}) failed: {}", path, std::strerror(errno));
-            utils::check(::ftruncate(fd, off_t(len)) == 0, "striped_shm_t: ftruncate({}, {}) failed: {}",
-                         path, len, std::strerror(errno));
-            utils::check(::close(fd) == 0, "striped_shm_t: close failed: {}", std::strerror(errno));
+            int err = errno;
+            if (fd < 0) remove_created();
+            utils::check(fd >= 0, "striped_shm_t: open({}) failed: {}", path, std::strerror(err));
+            ++ncreated;
+            const bool truncated = ::ftruncate(fd, off_t(len)) == 0;
+            err = errno;
+            ::close(fd);
+            if (!truncated) remove_created();
+            utils::check(truncated, "striped_shm_t: ftruncate({}, {}) failed: {}", path, len, std::strerror(err));
           }
         }
         node_comm.broadcast_n(names.data(), names.size(), 0);
 
-        // 2. Every rank reserves one range and maps the files into it back to back
+        // 2. Every rank reserves one range and maps the files into it back to back; a failure is reported only after
+        //    step 3, so that the root can still remove the files
+        std::string map_error;
         void* base = ::mmap(nullptr, _map_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-        utils::check(base != MAP_FAILED, "striped_shm_t: address range reservation of {} bytes failed: {}",
-                     _map_size, std::strerror(errno));
-        _base = static_cast<char*>(base);
-        for (size_t i = 0; i < nstripes; ++i) {
-          const char* path = names.data() + i * NAME_LEN;
-          size_t len = std::min(stripe, nbytes - i * stripe);
-          len = (len + page - 1) / page * page;
-          int fd = ::open(path, O_RDWR);
-          utils::check(fd >= 0, "striped_shm_t: open({}) failed: {}", path, std::strerror(errno));
-          void* r = ::mmap(_base + i * stripe, len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
-          utils::check(r == static_cast<void*>(_base + i * stripe), "striped_shm_t: mmap({}) failed: {}",
-                       path, std::strerror(errno));
-          utils::check(::close(fd) == 0, "striped_shm_t: close failed: {}", std::strerror(errno));
+        if (base == MAP_FAILED) {
+          map_error = "address range reservation of " + std::to_string(_map_size) + " bytes failed: " + std::strerror(errno);
+        } else {
+          _base = static_cast<char*>(base);
+          for (size_t i = 0; i < nstripes and map_error.empty(); ++i) {
+            const char* path = names.data() + i * NAME_LEN;
+            size_t len = std::min(stripe, nbytes - i * stripe);
+            len = (len + page - 1) / page * page;
+            int fd = ::open(path, O_RDWR);
+            if (fd < 0) { map_error = std::string("open(") + path + ") failed: " + std::strerror(errno); break; }
+            void* r = ::mmap(_base + i * stripe, len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
+            if (r != static_cast<void*>(_base + i * stripe))
+              map_error = std::string("mmap(") + path + ") failed: " + std::strerror(errno);
+            ::close(fd);
+          }
         }
 
-        // 3. Each rank allocates the pages of its own stripe (file r = rank r) now, in parallel, instead of one write
+        // 3. All ranks hold their mappings (or one failed): the root drops the names; a failed rank aborts only now
+        node_comm.barrier();
+        if (node_comm.root()) {
+          for (size_t i = 0; i < nstripes; ++i) ::unlink(names.data() + i * NAME_LEN);
+        }
+        utils::check(map_error.empty(), "striped_shm_t: {}", map_error);
+
+        // 4. Each rank allocates the pages of its own stripe (file r = rank r) now, in parallel, instead of one write
         //    fault per 4 KiB page at the first touch inside the compute loop. The pages are then allocated by the rank
         //    that frees them in the destructor. EINVAL (kernel < 5.14, no MADV_POPULATE_WRITE) leaves the pages
         //    unallocated: they are faulted at the first touch, as without this step, and read zero either way, so
         //    the result is unchanged. A full /dev/shm (ENOMEM; the same shortage is a SIGBUS at a first touch, reported
-        //    here as EFAULT) aborts here with its cause.
+        //    here as EFAULT) aborts here with its cause; the names are already gone, so the pages are freed with the
+        //    mappings.
         {
           const size_t begin = size_t(node_comm.rank()) * stripe;
           if (begin < _map_size) {
@@ -144,15 +169,6 @@ namespace math {
                            "striped_shm_t: populating the stripe {} ({} bytes) of /dev/shm failed: {} (/dev/shm full?)",
                            node_comm.rank(), len, std::strerror(err));
             }
-          }
-        }
-
-        // 4. All ranks hold their mappings: the root drops the names
-        node_comm.barrier();
-        if (node_comm.root()) {
-          for (size_t i = 0; i < nstripes; ++i) {
-            const char* path = names.data() + i * NAME_LEN;
-            utils::check(::unlink(path) == 0, "striped_shm_t: unlink({}) failed: {}", path, std::strerror(errno));
           }
         }
       }
