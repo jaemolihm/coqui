@@ -29,6 +29,7 @@
 #include "methods/HF/thc_solver_comm.hpp"
 #include "methods/GW/g0_div_utils.hpp"
 #include "utilities/proc_meminfo.hpp"
+#include <sys/statvfs.h>
 #include "scr_coulomb_t.h"
 #include "rpa_pi.icc"
 #include "edmft_pi.icc"
@@ -70,18 +71,26 @@ namespace solvers {
   }
 
   bool scr_coulomb_t::cache_G_R_reps_fits(utils::mpi_context_t<mpi3::communicator>& mpi, double cache_bytes_per_rank,
-                                          double other_bytes_per_rank, std::string const& what, std::string const& otherwise) {
-    // 1. bytes of the cache and of the other arrays per node, and the free memory of the node, as seen by the node root
-    std::array<double, 2> bytes_node = {cache_bytes_per_rank, other_bytes_per_rank};
-    double avail_node = 0.0;
-    mpi.node_comm.all_reduce_in_place_n(bytes_node.data(), 2, std::plus<>{});
-    if (mpi.node_comm.root()) avail_node = double(utils::read_proc_mem().mem_available_kb) * 1024.0;
-    mpi.node_comm.broadcast_n(&avail_node, 1, 0);
-    // 2. the cache fits if it and the other arrays alive with it fit in the free memory of every node; all ranks take the same decision
-    int fits = bytes_node[0] + bytes_node[1] <= avail_node ? 1 : 0;   // true if this node has room for the cache and the other arrays
+                                          double other_bytes_per_rank, std::string const& what, std::string const& otherwise,
+                                          double shm_bytes_per_rank) {
+    // 1. bytes of the cache, of the other arrays and of the /dev/shm part per node; free memory and free /dev/shm of the node root
+    std::array<double, 3> bytes_node = {cache_bytes_per_rank, other_bytes_per_rank, shm_bytes_per_rank};
+    std::array<double, 2> free_node = {0.0, 0.0};
+    mpi.node_comm.all_reduce_in_place_n(bytes_node.data(), 3, std::plus<>{});
+    if (mpi.node_comm.root()) {
+      free_node[0] = double(utils::read_proc_mem().mem_available_kb) * 1024.0;
+      struct statvfs vfs;
+      free_node[1] = ::statvfs("/dev/shm", &vfs) == 0 ? double(vfs.f_bavail) * double(vfs.f_frsize) : 0.0;
+    }
+    mpi.node_comm.broadcast_n(free_node.data(), 2, 0);
+    const double avail_node = free_node[0];
+    // 2. the cache fits if it and the other arrays alive with it fit in the free memory, and its /dev/shm part in the free /dev/shm,
+    //    of every node; all ranks take the same decision
+    int fits = (bytes_node[0] + bytes_node[1] <= free_node[0] && bytes_node[2] <= free_node[1]) ? 1 : 0;   // true if every node has room
     mpi.comm.all_reduce_in_place_n(&fits, 1, boost::mpi3::min<>{});
-    app_log(2, "    - {}: {:.1f} GB on this node, {:.1f} GB for the other arrays alive with it, {:.1f} GB free (rank 0's node): {}",
-            what, bytes_node[0] / 1e9, bytes_node[1] / 1e9, avail_node / 1e9, fits ? "cached" : fmt::format("not cached ({})", otherwise));
+    app_log(2, "    - {}: {:.1f} GB on this node ({:.1f} GB in /dev/shm, {:.1f} GB free there), {:.1f} GB for the other arrays alive with it, "
+               "{:.1f} GB free memory (rank 0's node): {}",
+            what, bytes_node[0] / 1e9, bytes_node[2] / 1e9, free_node[1] / 1e9, bytes_node[1] / 1e9, avail_node / 1e9, fits ? "cached" : fmt::format("not cached ({})", otherwise));
     return fits == 1;
   }
 

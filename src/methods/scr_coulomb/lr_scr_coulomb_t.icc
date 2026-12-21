@@ -842,7 +842,8 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
   // On one host the FT and the frequency owners can use the same storage.
   // The q-major order makes each owner's complete matrices contiguous.
   // Keep the standard path for the distributed leakage diagnostics.
-  // The shared arena is used for the field layout of full GW on one host if it fits in the free memory of the node
+  // The shared arena is used for the field layout of full GW on one host if it fits in the free memory and the free /dev/shm of every
+  // node; another arena of memory is reserved for the arrays alive with it (W products, Σ workspace, GCR history), not itemized
   const bool requested = _stars && _blocks;  // true: field kernels with irrep-block W (full GW)
   const double bytes = double(sizeof(ComplexType))*nt_half*dDeltaPi_tqPQ.global_shape()[1]*NP*NP;
   const bool shared_layout = requested && !chk_leak && _stars->time_reversal && _is_q_gamma &&
@@ -850,8 +851,8 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
       nt_half == dW_full_wqPQ.global_shape()[0] &&
       dDeltaPi_tqPQ.global_shape() == _blocks->frequency_W->global_shape();  // true on every rank or none
   if (shared_layout && !_blocks->shared_plane_fits)  // the decision is taken once, since the arena itself lowers the free memory
-    _blocks->shared_plane_fits = scr_coulomb_t::cache_G_R_reps_fits(*thc.mpi(), bytes / double(nproc), 0.0,
-                                                                    "field_ibz: shared W arena", "distributed FT");
+    _blocks->shared_plane_fits = scr_coulomb_t::cache_G_R_reps_fits(*thc.mpi(), bytes / double(nproc), bytes / double(nproc),
+                                                                    "field_ibz: shared W arena", "distributed FT", bytes / double(nproc));
   const bool use_shared = shared_layout && *_blocks->shared_plane_fits;  // the arena fits in the free memory of the node
   if (requested && !use_shared) {
     utils::check(!_blocks || !_blocks->plane, "Cannot switch LR W layouts after sharing projected blocks");

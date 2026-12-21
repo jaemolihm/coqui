@@ -137,9 +137,12 @@ namespace solvers {
      * @param other_bytes_per_rank - bytes of those other arrays on this rank
      * @param what - name of the cache in the log line
      * @param otherwise - what happens if it does not fit, in the log line
+     * @param shm_bytes_per_rank - bytes of the cache that live in /dev/shm (shared arrays); the node must also have this much free
+     *                             tmpfs space (statvfs), since a shortage there aborts in striped_shm_t instead of falling back
      */
     static bool cache_G_R_reps_fits(utils::mpi_context_t<mpi3::communicator>& mpi, double cache_bytes_per_rank, double other_bytes_per_rank,
-                                    std::string const& what = "G_R_reps cache", std::string const& otherwise = "the self-energy lifts G again");
+                                    std::string const& what = "G_R_reps cache", std::string const& otherwise = "the self-energy lifts G again",
+                                    double shm_bytes_per_rank = 0.0);
 
     scr_coulomb_t(scr_coulomb_t const&) = default;
     scr_coulomb_t(scr_coulomb_t &&) = default;
