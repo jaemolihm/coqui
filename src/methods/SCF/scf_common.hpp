@@ -219,13 +219,14 @@ inline auto dyson_tau_proc_grid(long nproc, long nkpts_ibz)
   return std::array<long, 5>{1, 1, nkpools, np_i, np_j};
 }
 
-// check_leakage gates the IAFT leakage diagnostic (small but non-negligible cost).
+// check_leakage gates the IAFT leakage diagnostic (small but non-negligible cost). staging: see redistribute_staging_t.
 template<math::shm::SharedArray sArr_t>
 auto distributed_tau_to_w(mpi3::communicator& comm,
                           const sArr_t& X_tau_shm,
                           const imag_axes_ft::IAFT& FT,
                           std::array<long, 5> w_grid, std::array<long, 5> w_bsize={0},
-                          bool check_leakage = true)
+                          bool check_leakage = true,
+                          math::nda::redistribute_staging_t<ComplexType>* staging = nullptr)
   requires( ::nda::get_rank<std::decay_t<sArr_t>> == 5 ) {
   decltype(nda::range::all) all;
   using math::nda::make_distributed_array;
@@ -258,7 +259,7 @@ auto distributed_tau_to_w(mpi3::communicator& comm,
 
   auto dX_wskij_out = make_distributed_array<Array_5D_t>(
       comm, w_grid, {nw, ns, nkpts, nbnd, nbnd}, w_bsize);
-  math::nda::redistribute(dX_wskij, dX_wskij_out);
+  math::nda::redistribute(dX_wskij, dX_wskij_out, ComplexType(1.0), ComplexType(0.0), staging);
   return dX_wskij_out;
 }
 

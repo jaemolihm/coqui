@@ -482,6 +482,9 @@ private:
   // of every solve so a solve never inherits the previous one's array.
   std::optional<dArray_5D_t> _dDeltaG_tau_buffer;
 
+  // Pack/unpack buffers of the ΔΣ(τ)->ΔΣ(iω) and ΔG(iω) redistributes, kept between solves (see redistribute_staging_t).
+  math::nda::redistribute_staging_t<ComplexType> _redistribute_staging;
+
   // Δμ response of the LR solution. Δμ enters the RHS only through the −Δμ·S
   // term, so ΔG is affine in it:
   //     ΔG(iω; Δμ) = ΔG(iω; 0) + Δμ·dG/dμ(iω),   dG/dμ = −G_{k+q}·S·G_k,

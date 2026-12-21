@@ -1491,6 +1491,9 @@ void lr_driver::print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
   // anything, and the Dyson pass replicates it (materialize_DeltaG_tau) ahead of
   // any ΔΠ/ΔW — so counting it as persistent is a deliberate over-estimate.
   arrays.push_back({"ΔG(τ) pending (lr_dyson)", shp5r(nt), resp5(nt), true, PERSIST});
+  // Pack and unpack buffers of the ΔG(iω)/ΔΣ(iω) redistributes, each at most the local block of ΔG(iω) (redistribute_staging_t),
+  // kept for the life of lr_dyson
+  arrays.push_back({"redistribute staging (lr_dyson)", shp5r(nw), 2 * resp5(nw), true, PERSIST});
 
   // dG/dμ(τ) = ∂ΔG(τ)/∂Δμ and the matching ΔDm response. ΔG is affine in Δμ, so
   // fix_density at q=Γ adds Δμ·dG/dμ instead of a second Dyson pass; both are

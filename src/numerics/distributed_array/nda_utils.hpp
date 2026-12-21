@@ -757,13 +757,32 @@ struct redistribute_schedule {
 };
 
 /**
+ * Pack and unpack buffers of redistribute_alltoallv, kept by a caller that redistributes repeatedly (lr_dyson: 30 calls
+ * per run). A buffer allocated afresh for every call costs 0.1-0.2 s per call at 96-192 ranks inside MPI_Alltoallv
+ * (first touch of its pages and their registration with the network layer, measured: 9.3 s of the exchange in 49 calls
+ * against 1.3 s with kept buffers), and the cost does not depend on the data moved. The buffers only grow; the owner
+ * frees them with its own destruction.
+ */
+template<typename value_t>
+struct redistribute_staging_t {
+  ::nda::array<value_t, 1> send, recv;
+  /// Makes the buffers at least n_send / n_recv elements long (contents are not kept when they grow)
+  void reserve(size_t n_send, size_t n_recv) {
+    if (size_t(send.size()) < n_send) send = ::nda::array<value_t, 1>(n_send);
+    if (size_t(recv.size()) < n_recv) recv = ::nda::array<value_t, 1>(n_recv);
+  }
+};
+
+/**
  * @param chunk_cap_bytes - staging-buffer budget per rank; 0 selects
  *        redistribute_chunk_cap_bytes. Only the blocking of the exchange
  *        depends on it, never the result.
+ * @param staging - buffers kept by the caller between calls; nullptr allocates them for this call only.
  */
 template<DistributedArray Arr1_t, DistributedArray Arr2_t>
 void redistribute_alltoallv(Arr1_t& A, Arr2_t& B, get_value_t<Arr1_t> a = 1, get_value_t<Arr2_t> b = 0,
-                            size_t chunk_cap_bytes = 0) {
+                            size_t chunk_cap_bytes = 0,
+                            redistribute_staging_t<get_value_t<Arr2_t>>* staging = nullptr) {
   using value_t = typename std::decay_t<Arr2_t>::Array_t::value_type;
   using local_Arr1_t = typename std::decay_t<Arr1_t>::Array_t::regular_type;
   using local_Arr2_t = typename std::decay_t<Arr2_t>::Array_t::regular_type;
@@ -942,8 +961,11 @@ void redistribute_alltoallv(Arr1_t& A, Arr2_t& B, get_value_t<Arr1_t> a = 1, get
   // Staging buffers as nda arrays: nda leaves real arrays uninitialized and takes complex ones from calloc, whose fresh
   // pages come zeroed from the kernel, so no write pass over the buffers precedes the exchange (every element is
   // written by the pack or the all_to_all_v before it is read)
-  ::nda::array<value_t, 1> buffer_A(max_A);
-  ::nda::array<value_t, 1> buffer_B(max_B);
+  redistribute_staging_t<value_t> staging_this_call;   // used when the caller keeps no buffers
+  auto& stage = staging ? *staging : staging_this_call;
+  stage.reserve(max_A, max_B);
+  auto& buffer_A = stage.send;
+  auto& buffer_B = stage.recv;
   std::vector<int> A_cnt(mpi_size, 0), A_disp(mpi_size, 0);
   std::vector<int> B_cnt(mpi_size, 0), B_disp(mpi_size, 0);
 
@@ -1005,7 +1027,8 @@ void redistribute_alltoallv(Arr1_t& A, Arr2_t& B, get_value_t<Arr1_t> a = 1, get
 }
 
 template<DistributedArray Arr1_t, DistributedArray Arr2_t, int Alg = 3> 
-void redistribute(Arr1_t& A, Arr2_t& B, get_value_t<Arr1_t> a = 1, get_value_t<Arr2_t> b = 0) {
+void redistribute(Arr1_t& A, Arr2_t& B, get_value_t<Arr1_t> a = 1, get_value_t<Arr2_t> b = 0,
+                  redistribute_staging_t<get_value_t<Arr2_t>>* staging = nullptr) {
 
   switch(Alg) {
     case 1:
@@ -1015,7 +1038,7 @@ void redistribute(Arr1_t& A, Arr2_t& B, get_value_t<Arr1_t> a = 1, get_value_t<A
       redistribute_no_order(A, B, a, b);
       break;
     case 3:
-      redistribute_alltoallv(A, B, a, b);
+      redistribute_alltoallv(A, B, a, b, 0, staging);
       break;
   }
 }

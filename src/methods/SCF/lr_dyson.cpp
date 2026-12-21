@@ -118,7 +118,7 @@ ComplexType lr_dyson::solve_lr_dyson(
     // ΔΣ leakage diagnostics gated at verbosity >= 3.
     opt_dDeltaSigma_wskij.emplace(
         distributed_tau_to_w(_context->comm, *sDeltaSigma_tskij, *_dyson.FT(), w_pgrid, w_bsize,
-                             __app_verbosity__ >= 3));
+                             __app_verbosity__ >= 3, &_redistribute_staging));
     _Timer.stop("LR_DYSON_TAU_TO_W");
   }
   const dArray_5D_t* dDeltaSigma_wskij =
@@ -291,7 +291,7 @@ void lr_dyson::solve_lr_dyson_impl(
     _Timer.stop("LR_DYSON_ALLOC");
 
     _Timer.start("LR_DYSON_REDIST");
-    math::nda::redistribute(dDeltaG_wskij, dDeltaG_wskij_tmp);
+    math::nda::redistribute(dDeltaG_wskij, dDeltaG_wskij_tmp, ComplexType(1.0), ComplexType(0.0), &_redistribute_staging);
     _Timer.stop("LR_DYSON_REDIST");
 
     _Timer.start("LR_DYSON_MISC");

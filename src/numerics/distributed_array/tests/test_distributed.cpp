@@ -596,6 +596,50 @@ TEST_CASE("redistribute_chunked_equivalence", "[math]")
 }
 
 /**
+ * redistribute_alltoallv with staging buffers kept by the caller (redistribute_staging_t) vs without: the same
+ * staging object is reused for a small, a large and again a small transfer (growth, then reuse of a longer buffer
+ * than the call needs), each result bit-identical to the call that allocates its own buffers.
+ */
+TEST_CASE("redistribute_kept_staging", "[math]")
+{
+  auto world = boost::mpi3::environment::get_world_instance();
+  const long size = world.size();
+  if (size < 2) {
+    WARN("redistribute_kept_staging skipped: needs >= 2 ranks, got " << size);
+    return;
+  }
+  using larray = nda::array<ComplexType, 3>;
+  redistribute_staging_t<ComplexType> staging;
+  for (long scale : {1L, 4L, 1L}) {
+    shape_t<3> gshape = {2*scale*size + 1, 3, size + 2*scale};
+    auto A = make_distributed_array<larray>(world, {size,1,1}, gshape);
+    {
+      auto Aloc = A.local();
+      auto o = A.origin();
+      for (long i = 0; i < Aloc.shape(0); ++i)
+        for (long j = 0; j < Aloc.shape(1); ++j)
+          for (long k = 0; k < Aloc.shape(2); ++k) {
+            double v = double((o[0]+i)*gshape[1]*gshape[2] + (o[1]+j)*gshape[2] + (o[2]+k));
+            Aloc(i,j,k) = ComplexType(v * 0.3141592653589793, -v * 0.2718281828459045);
+          }
+    }
+    auto B_ref = make_distributed_array<larray>(world, {1,1,size}, gshape);
+    auto B = make_distributed_array<larray>(world, {1,1,size}, gshape);
+    redistribute(A, B_ref);
+    redistribute(A, B, ComplexType(1.0), ComplexType(0.0), &staging);
+    double err = 0.0;
+    auto Bloc = B.local();
+    auto Rloc = B_ref.local();
+    for (long i = 0; i < Bloc.shape(0); ++i)
+      for (long j = 0; j < Bloc.shape(1); ++j)
+        for (long k = 0; k < Bloc.shape(2); ++k)
+          err = std::max(err, std::abs(Bloc(i,j,k) - Rloc(i,j,k)));
+    err = world.all_reduce_value(err, boost::mpi3::max<>{});
+    REQUIRE(err == 0.0);
+  }
+}
+
+/**
  * The chunked exchange must be a legal MPI_Alltoallv in every round: whatever
  * rank i sends to j in a round, j must post a matching receive from i in that
  * same round (MPI requires sendcount_i[j] == recvcount_j[i]).
