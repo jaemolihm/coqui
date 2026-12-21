@@ -25,35 +25,42 @@ struct lr_w_irrep_cache {
   std::optional<matrices> frequency_W;
   std::optional<math::shm::shared_array<nda::array_view<ComplexType,4>>> plane;
 
-  // Every owner has one contiguous range for one physical q. Keep the
-  // round-robin upper bound on matrices per rank and never create empty ranges.
+  /// The frequency rectangle {q, lo, hi} of `rank`: one contiguous ω range of one physical q.
+  ///
+  /// Called by frequency_buffer (and the unit tests). The number of owners of each q is chosen by cost (the
+  /// round-robin upper bound on matrices per rank is kept, no range is empty); the owners of one q are then
+  /// consecutive ranks, q-major. The q-dist buffer that feeds this layout (`ft_buffer_dist`) gives consecutive
+  /// q to consecutive ranks, so with block rank placement the exchange between the two stays mostly inside a
+  /// node; a round-robin owner map (q = rank mod nq) spreads it over a few node pairs.
   static std::array<long,3> frequency_slice(long nw, long ranks, long rank, std::vector<double> const& cost) {
     long nq = cost.size();
-    utils::check(nq > 0 && ranks > nq && ranks <= nw*nq, "Invalid LR W frequency layout");
+    utils::check(nq > 0 && ranks > nq && ranks <= nw*nq && rank >= 0 && rank < ranks, "Invalid LR W frequency layout");
     auto rows = [nw](long owners) { return (nw + owners - 1) / owners; };
     long cap = rows(ranks/nq), minimum = rows(cap);
+    // 1. owners[q] = minimum, then each further rank splits the most expensive remaining rectangle
+    //    max_q cost[q]·⌈nw/owners[q]⌉, ties to the lowest q.
     std::vector<long> owners(nq, minimum);
-    long q = rank % nq, part = rank / nq;
-    // Split the most expensive remaining rectangle, breaking ties by q index.
     for (long r = nq * minimum; r < ranks; ++r) {
       long best = -1;
       for (long j = 0; j < nq; ++j)
         if (owners[j] < nw && (best < 0 || cost[j]*rows(owners[j]) > cost[best]*rows(owners[best])))
           best = j;
-      if (r == rank) { q = best; part = owners[best]; }
       ++owners[best];
     }
+    // 2. peak = max_q cost[q]·⌈nw/owners[q]⌉; keep the round-robin counts owners[q] = ⌊(ranks−1−q)/nq⌋ + 1
+    //    unless step 1 lowers the peak.
     double old_peak = 0., peak = 0.;
     for (long j = 0; j < nq; ++j) {
       old_peak = std::max(old_peak, cost[j]*rows((ranks-1-j)/nq + 1));
       peak = std::max(peak, cost[j]*rows(owners[j]));
     }
-    if (peak >= old_peak) {
-      q = rank % nq;
-      part = rank / nq;
-      owners[q] = (ranks-1-q)/nq + 1;
-    } else if (rank == 0)
+    if (peak >= old_peak)
+      for (long j = 0; j < nq; ++j) owners[j] = (ranks-1-j)/nq + 1;
+    else if (rank == 0)
       app_log(2, "LR W frequency balance: estimated peak {:.2f} -> {:.2f}, at most {} matrices/rank", old_peak, peak, cap);
+    // 3. q-major ranks: q owns ranks [Σ_{j<q} owners[j], Σ_{j≤q} owners[j]), part = rank − Σ_{j<q} owners[j].
+    long q = 0, part = rank;
+    while (part >= owners[q]) part -= owners[q++];
     auto [lo,hi] = itertools::chunk_range(0L,nw,owners[q],part);
     utils::check(hi > lo && hi-lo <= cap, "Invalid bounded W frequency range");
     return {q,lo,hi};
