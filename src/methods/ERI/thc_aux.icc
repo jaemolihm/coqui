@@ -2430,7 +2430,7 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
   auto ZRur_1d = sZRur_1d.local();
   Timer.stop("ALLOC");
 
-  // FFT engine (use_fft_kR): one per rank, scratch of default_block columns (two with Xb); unused with the gemm path. It runs
+  // FFT engine (use_fft_kR): one per rank, scratch of default_block columns, plus a second of half that size (packed rows) with Xb; unused with the gemm path. It runs
   // the fused k->R, |T|^2, R->q; q_slot is the mesh slot of every output row (-Q over the full mesh, IBZ q first)
   std::optional<math::fft::fft_kR_t> fft_k;
   nda::array<long,1> q_slot;
@@ -2828,9 +2828,7 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
             TRur(0,all) = Tkur(0,all);
           }
           mpi->node_comm.barrier();
-          Timer.stop("ZUR_kRq");
 
-          Timer.start("ZUR_kRq");
           auto [n0,n1] = itertools::chunk_range(0,TRur.size(),mpi->node_comm.size(),mpi->node_comm.rank());
           auto p = TRur_1d.data()+n0;
           auto pz = ZRur_1d.data()+n0;

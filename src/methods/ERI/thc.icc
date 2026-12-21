@@ -2027,7 +2027,7 @@ auto thc::intvec_impl(nda::MemoryArrayOfRank<1> auto const& IPts,
     app_log(1, " - Estimated memory of the solve stage (Np x Np matrix and right-hand sides of every rank), per node: {:.1f} GB",
             solve_gb);
     const double free_gb = double(utils::freemem()) / 1024.0;
-    if( solve_gb > memory_frac*free_gb )
+    if( mpi->comm.root() and solve_gb > memory_frac*free_gb )
       app_warning("  The solve stage needs about {:.1f} GB per node, more than {}% of the {:.1f} GB available now.",
                   solve_gb, memory_frac*100, free_gb);
   }

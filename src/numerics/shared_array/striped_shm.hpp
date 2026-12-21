@@ -150,6 +150,7 @@ namespace math {
         if (node_comm.root()) {
           for (size_t i = 0; i < nstripes; ++i) ::unlink(names.data() + i * NAME_LEN);
         }
+        node_comm.barrier();
         utils::check(map_error.empty(), "striped_shm_t: {}", map_error);
 
         // 4. Each rank allocates the pages of its own stripe (file r = rank r) now, in parallel, instead of one write

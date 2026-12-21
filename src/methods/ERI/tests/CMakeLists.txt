@@ -42,6 +42,17 @@ add_test(NAME test_${TEST_ID}_fft_kR_no_trev_abort
          WORKING_DIRECTORY ${PROJECT_UNIT_TEST_DIR})
 set_tests_properties(test_${TEST_ID}_fft_kR_no_trev_abort PROPERTIES
                      PASS_REGULAR_EXPRESSION "has none and is not a time-reversal invariant momentum")
+# the bound of ecut_center = "q" on the number of interpolating points: pivot search and pivot_file (aborts via MPI_Abort, as above)
+add_test(NAME test_${TEST_ID}_npts_search_abort
+         COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${PROJECT_UNIT_TEST_DIR}/test_${TEST_ID} "[.npts_search_abort]"
+         WORKING_DIRECTORY ${PROJECT_UNIT_TEST_DIR})
+set_tests_properties(test_${TEST_ID}_npts_search_abort PROPERTIES
+                     PASS_REGULAR_EXPRESSION "number of interpolating points \\(300\\) exceeds the number of plane waves")
+add_test(NAME test_${TEST_ID}_npts_pivot_file_abort
+         COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${PROJECT_UNIT_TEST_DIR}/test_${TEST_ID} "[.npts_pivot_file_abort]"
+         WORKING_DIRECTORY ${PROJECT_UNIT_TEST_DIR})
+set_tests_properties(test_${TEST_ID}_npts_pivot_file_abort PROPERTIES
+                     PASS_REGULAR_EXPRESSION "number of interpolating points \\(300\\) exceeds the number of plane waves")
 add_test(NAME test_${TEST_ID}_fft_kR_npol2_abort
          COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${PROJECT_UNIT_TEST_DIR}/test_${TEST_ID} "[.npol2_abort]"
          WORKING_DIRECTORY ${PROJECT_UNIT_TEST_DIR})

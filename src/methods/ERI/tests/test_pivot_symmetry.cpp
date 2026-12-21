@@ -1202,8 +1202,8 @@ static void check_fft_grid_rotation_map(std::string const& mf_name) {
 // pivot_symmetry_defect, the check of X(k)_{P,a} = k_phase(k,P) X(k_ibz)_{k_perm(k,P),a} that the ISDF build with
 // isdf_pivot_symmetry aborts on (relative tolerance 1e-10 of max|X|). Si 333, pivots closed under the space group. X is random at
 // the IBZ k-points and rotated into the other explicit k by the maps of make_pivot_symmetry: the defect is round-off (<= 1e-14
-// of max|X|). Adding 0.5 to one element X(k,P,a) of a non-IBZ k gives a defect of 0.5, and so does a wrong permutation (the
-// element of another pivot written in its place); both exceed the tolerance by 8 orders of magnitude.
+// of max|X|). Adding 0.5 to one element X(k,P,a) of a non-IBZ k gives a defect of 0.5; a wrong permutation (the element of
+// another pivot written in its place) gives 3.2 (measured); both exceed the tolerance by 8 orders of magnitude.
 TEST_CASE("pivot_symmetry_defect_rejects_corruption", "[pivot_symmetry]") {
   auto& mpi = utils::make_unit_test_mpi_context();
   auto mf = mf::default_MF(mpi, "qe_si333_sym");
@@ -1255,6 +1255,7 @@ TEST_CASE("pivot_symmetry_defect_rejects_corruption", "[pivot_symmetry]") {
   X(ks(0), 2, 0) = ps.k_phase(ks(0), 2) * X(mf.kp_to_ibz(ks(0)), Pw, 0);
   auto [d2, x2] = defect();
   app_log(0, "pivot_symmetry_defect: wrong permutation: defect {:.2e}, max|X| {:.2e}", d2, x2);
+  REQUIRE(d2 > 1.0);
   REQUIRE(d2 > 1e-10 * x2);
 }
 

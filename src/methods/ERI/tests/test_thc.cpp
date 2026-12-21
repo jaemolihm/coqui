@@ -1112,11 +1112,10 @@ nda::array<double,1> dk_at_shortest_superlattice_midpoint(nda::ArrayOfRank<1> au
 // fft_kR_t::k_to_q_pair_density and the self-conjugate rows are both exercised) and an IBZ q list; with a_range != b_range the
 // Xb branch of the build is taken. The gemm and the FFT evaluate the same sums, so the tolerance is round-off:
 // 1e-12 relative (Frobenius norm of the difference over the norm of V), about 100x the measured difference (1e-14).
-static void check_thc_use_fft_kR(std::string const& mf_name, bool distinct_ranges, long n_trim, bool with_pairs = true)
+static void check_thc_use_fft_kR(std::string const& mf_name, bool distinct_ranges, long n_trim)
 {
   auto& mpi = utils::make_unit_test_mpi_context();
   auto mf = mf::default_MF(mpi, mf_name);
-  REQUIRE( (mf.nkpts_trev_pairs() > 0) == with_pairs );
   REQUIRE( mf.nkpts() - 2*mf.nkpts_trev_pairs() == n_trim );   // self-conjugate (TRIM) k-points
 
   auto gather_V = [&](auto const& dV) {
@@ -1171,7 +1170,7 @@ TEST_CASE("thc_use_fft_kR_ranges", "[methods]")
 // all three agree to round-off: tolerance 1e-12 relative, about 1000x the measured difference (<= 1e-15 at np 1 and 4;
 // cond(S) is small on this fixture). V must be exactly Hermitian in (u,v): S and V are mirrored from the
 // lower triangle after the pool reduction. The whole comparison is repeated with use_least_squares = true (serial gelss with
-// a rank cutoff instead of the LU), whose zeta must agree with the LU zeta (1e-9: cond(C) times round-off). The reference
+// a rank cutoff instead of the LU), whose zeta must agree with the LU zeta to 1e-12 (measured 5.4e-15). The reference
 // shares zeta with the build: an independent C, Z would need the pair densities rebuilt from the orbitals, which is not done.
 // A pool grid with an uneven number of q points per pool is not covered
 // (the Si 333 mesh gives an even split at the tested np).
@@ -1212,10 +1211,10 @@ TEST_CASE("thc_local_gram", "[methods]")
     auto zeta = gather_3d(thc_run.evaluate_isdf_only<HOST_MEMORY>(ri,dXa,dXb,all_rng,all_rng,pgrid));
     if(not least_squares) zeta_lu[pgrid] = zeta;
     else {
-      // the two solvers of C zeta = Z agree up to cond(C) times round-off
+      // the two solvers of C zeta = Z agree to round-off
       double d_ls = rel_diff(zeta,zeta_lu[pgrid]);
       app_log(0,"thc_local_gram: grid ({},{},{}): |zeta_ls-zeta_lu|/|zeta_lu| = {}",pgrid[0],pgrid[1],pgrid[2],d_ls);
-      REQUIRE( d_ls <= 1e-9 );
+      REQUIRE( d_ls <= 1e-12 );
     }
     auto [V,Zhead,Zbar,I] = thc_run.evaluate<HOST_MEMORY>(ri,dXa,dXb,true,all_rng,all_rng,pgrid);
     REQUIRE( I.has_value() );
@@ -1407,7 +1406,7 @@ TEST_CASE("thc_isdf_pivot_symmetry_ranges", "[methods]")
 }
 
 // use_fft_kR abort when a band window cuts a degenerate set at a time-reversal invariant k: si333 a_range [0,2) cuts the
-// triplet of bands [1,3] at Gamma, so max|Im T|/max|T| = 2.8e-2 there (measured), far above the 1e-6 tolerance. The
+// triplet of bands [1,3] at Gamma, so max|Im T|/max|T| = 3.2e-2 there (measured, per leg over the TRIM rows), far above the 1e-6 tolerance. The
 // abort is MPI_Abort, so the case is hidden from the normal run and registered as the ctest test
 // test_methods_eri_fft_kR_trim_abort, which passes when the run prints the abort message (CMakeLists.txt).
 TEST_CASE("thc_use_fft_kR_trim_abort", "[.trim_abort]")
@@ -1422,6 +1421,42 @@ TEST_CASE("thc_use_fft_kR_trim_abort", "[.trim_abort]")
   auto [ri,dXa,dXb] = thc.interpolating_points<HOST_MEMORY>(0,nbnd*4,a_rng,b_rng);
   thc.evaluate<HOST_MEMORY>(ri,dXa,dXb,false,a_rng,b_rng);
   FAIL("the build with a window cutting a degenerate set at a TRIM point did not abort");
+}
+
+// ecut_center = "q": more interpolating points than plane waves of the smallest Coulomb sphere (min_q |S_q| = 59 at ecut = 5 a.u. on
+// LiH 2x2x2) make S singular, so the pivot search itself refuses to return them (this is all make_thc_pivots calls). The abort is
+// MPI_Abort, so the case is hidden from the normal run and registered as the ctest test test_methods_eri_npts_search_abort,
+// which passes when the run prints the message (CMakeLists.txt).
+TEST_CASE("thc_npts_vs_pw_search_abort", "[.npts_search_abort]")
+{
+  auto& mpi = utils::make_unit_test_mpi_context();
+  auto mf = mf::default_MF(mpi, "qe_lih222");
+  auto pt = make_thc_ptree(5.0,1,1024,1e-12,1);
+  pt.put("ecut_center","q");
+  methods::thc thc(std::addressof(mf), *mpi, pt);
+  nda::range all_rng(-1,-1);
+  auto [ri,dXa,dXb] = thc.interpolating_points<HOST_MEMORY>(0,300,all_rng,all_rng);
+  FAIL("the pivot search returned more interpolating points than plane waves without aborting");
+}
+
+// The same bound for pivots that do not come from the search (pivot_file): 300 grid points as pivots, collocation matrices from
+// interpolating_basis, and the fit (thc::evaluate -> intvec_impl) must refuse them. Registered as
+// test_methods_eri_npts_pivot_file_abort (CMakeLists.txt).
+TEST_CASE("thc_npts_vs_pw_pivot_file_abort", "[.npts_pivot_file_abort]")
+{
+  auto& mpi = utils::make_unit_test_mpi_context();
+  auto mf = mf::default_MF(mpi, "qe_lih222");
+  auto pt = make_thc_ptree(5.0,1,1024,1e-12,1);
+  pt.put("ecut_center","q");
+  methods::thc thc(std::addressof(mf), *mpi, pt);
+  long nnr = thc.get_rho_g().nnr();
+  REQUIRE( nnr > 300 );
+  nda::array<long,1> ri(300);
+  for(long i=0; i<300; ++i) ri(i) = i*(nnr/300);
+  nda::range all_rng(-1,-1);
+  auto [dXa,dXb] = thc.interpolating_basis<HOST_MEMORY>(ri,0,all_rng,all_rng);
+  thc.evaluate<HOST_MEMORY>(ri,dXa,dXb,false,all_rng,all_rng);
+  FAIL("the fit of more pivots than plane waves from a pivot list did not abort");
 }
 
 // use_fft_kR abort at the construction for a mean field without time-reversal pairs (noinv): the 2x2x3 LiH mesh has k-points

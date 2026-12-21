@@ -854,8 +854,7 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
       owner/=grid;
     }
     if (!_blocks->plane) {
-      // Striped /dev/shm backing: the pages are allocated in parallel over files at the construction (where MADV_POPULATE_WRITE exists), and
-      // stage(true) below writes every element before any read
+      // Striped /dev/shm backing: the pages are allocated in parallel over files at the construction (where MADV_POPULATE_WRITE exists)
       _blocks->plane.emplace(*thc.mpi(),shape,false,true);
       app_log(2,"field_ibz: shared W arena {} bytes ({:.3f} GiB) retained through X",long(bytes),bytes/(1L<<30));
     }
