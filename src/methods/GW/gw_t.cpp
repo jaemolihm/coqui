@@ -91,17 +91,17 @@ namespace methods {
         app_log(2, "      - FT:                  {0:.3f} sec", _Timer.elapsed("SIGMA_FT_R"));
         app_log(2, "      - Hadamard product:    {0:.3f} sec", _Timer.elapsed("SIGMA_HADPROD_R"));
         app_log(2, "      - Unpack pair orbits:  {0:.3f} sec", _Timer.elapsed("SIGMA_UNPACK_ORBITS"));
-        if (_Timer.elapsed("SIGMA_A2P_STAGEA") > 0.0) {   // unordered_pair_orbits
+        if (_unordered_pair_orbits) {
           app_log(2, "      - Sigma_uv -> Sigma_ij {0:.3f} sec", _Timer.elapsed("SIGMA_A2P_STAGEA") + _Timer.elapsed("SIGMA_A2P_STAGEB"));
           app_log(2, "        - stage A (Sigma X_Q):{0:.3f} sec", _Timer.elapsed("SIGMA_A2P_STAGEA"));
           app_log(2, "        - stage B (X_P^H Y): {0:.3f} sec", _Timer.elapsed("SIGMA_A2P_STAGEB"));
           app_log(2, "      - Y reduce (Q row):    {0:.3f} sec", _Timer.elapsed("SIGMA_Y_REDUCE"));
           app_log(2, "      - C reduce (node, P):  {0:.3f} sec", _Timer.elapsed("SIGMA_C_REDUCE"));
+          app_log(2, "      - Sigma + Sigma^H:     {0:.3f} sec", _Timer.elapsed("SIGMA_SYM_FINAL"));
         } else {
           app_log(2, "      - Sigma_uv -> Sigma_ij {0:.3f} sec", _Timer.elapsed("SIGMA_A2P_K"));
           app_log(2, "      - node reduce (t-pool):{0:.3f} sec", _Timer.elapsed("SIGMA_TREDUCE_K"));
         }
-        app_log(2, "      - Sigma + Sigma^H:     {0:.3f} sec", _Timer.elapsed("SIGMA_SYM_FINAL"));
         app_log(2, "      - final all_reduce:    {0:.3f} sec", _Timer.elapsed("SIGMA_FINAL_REDUCE"));
       } else if (_Timer.elapsed("EVALUATE_SIGMA_R") > 0.0) {
         app_log(2, "    Evaluate Sigma (R):      {0:.3f} sec", _Timer.elapsed("EVALUATE_SIGMA_R"));

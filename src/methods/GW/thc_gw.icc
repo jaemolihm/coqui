@@ -302,10 +302,6 @@ namespace methods {
       auto t_node_comm = t_intra_comm.split_shared();
       // rank-local partial Sigma_ij(s,k) from the (P,Q) block of this rank, summed over isym
       nda::array<ComplexType,4> Sigma_skij_partial(ns, nkpts_ibz, nbnd, nbnd);
-      utils::check(sSigma_tskij.shape()[1] == long(ns) and sSigma_tskij.shape()[2] == long(nkpts_ibz) and
-                   sSigma_tskij.shape()[3] == nbnd and sSigma_tskij.shape()[4] == nbnd,
-                   "gw_t: sSigma_tskij shape does not match the partial Sigma_ij (ns, nkpts_ibz, nbnd, nbnd) = ({}, {}, {}, {})",
-                   ns, nkpts_ibz, nbnd, nbnd);   // reduce_scatter_add adds a slab of this layout at it_global
       nda::array<ComplexType,2> Ask_aQ(nbnd, NQ_loc);  // X(P_rng)^H Sigma_PQ of one (s,k)
       nda::array<ComplexType,2> Sigma_X_Pb(NP_loc, nbnd);  // Sigma_PQ X(Q_rng) of one (s,k)
       nda::array<ComplexType,2> Oab_buffer(nbnd, nbnd);
@@ -557,10 +553,6 @@ namespace methods {
         node_lift.emplace(t_node_comm, P_origin, NP_loc, long(ns), long(nkpts_ibz), long(MF->nbnd()));
         app_log(2, "    - node-shared lift buffers: {:.3f} GB per node", node_lift->bytes() / 1e9);
       }
-      utils::check(sSigma_tskij.shape()[1] == long(ns) and sSigma_tskij.shape()[2] == long(nkpts_ibz) and
-                   sSigma_tskij.shape()[3] == nbnd and sSigma_tskij.shape()[4] == nbnd,
-                   "gw_t: sSigma_tskij shape does not match the partial Sigma_ij (ns, nkpts_ibz, nbnd, nbnd) = ({}, {}, {}, {})",
-                   ns, nkpts_ibz, nbnd, nbnd);   // reduce_scatter_add adds a slab of this layout at it_global
       nda::array<ComplexType,4> Sigma_skij_partial;
       nda::array<ComplexType,2> Ask_aQ;
       nda::array<ComplexType,2> Sigma_X_Pb;
