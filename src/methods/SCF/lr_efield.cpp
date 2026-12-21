@@ -880,20 +880,6 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   kernel_x.hartree = false;
   kernel_x.sigma_G_dW = false;
   const bool has_sigma = kernel_a.has_sigma();
-  const std::string effective_div = response_div_treatment.empty()
-      ? read_div_treatment(*mpi, input_file, input_grp) : response_div_treatment;
-  if (!response_div_treatment.empty())
-    app_log(2, "run_lr_efield_calc: overriding response div_treatment to '{}'", effective_div);
-  // The response head Δε⁻¹ enters only through the ΔW rung (sigma_G_dW, GW); the ground-state head of GW0 is one number per iω
-  // and isotropic. The head of a z field is the rotation of that of an x field only if it is invariant under the point group
-  if (field_from_z && kernel_a.sigma_G_dW) {
-    const std::string& div = effective_div;
-    const bool closed_fit = div.starts_with("gygi_") && div.find("_closed") != std::string::npos &&
-                            div.find("gygi_smallest_q") == std::string::npos && div.find("gygi_extrplt") == std::string::npos;
-    utils::check(div == "ignore_g0" || (div.find("2d") == std::string::npos && (closed_fit || div == "gygi_average")),
-                 "run_lr_efield_calc: field_from_z needs a point-group invariant head, but the ground state's div_treatment is '{}'; "
-                 "use the '_closed' suffix (e.g. 'gygi_closed'), 'gygi_average' or 'ignore_g0'.", div);
-  }
 
   utils::TimerManager init_timer;
   for (auto& timer : {"LR_INIT_DYSON", "LR_INIT_READ_SCF", "LR_INIT_UPDATE_G", "LR_INIT_LOAD_W"}) init_timer.add(timer);
@@ -1056,6 +1042,21 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
                "run_lr_efield_calc: method '{}' needs a ground state {} a self-energy, but the checkpoint {} {}.",
                method, has_sigma ? "with" : "without", input_file,
                has_sigma_gs ? "carries one (use method = 'GW0' or 'GW')" : "has Σ = 0 (use method = 'HF' or lower)");
+  // div_treatment of W: read only if the kernel has a W rung, since an HF ground state stores none
+  const std::string effective_div = has_sigma and response_div_treatment.empty()
+      ? read_div_treatment(*mpi, input_file, input_grp) : response_div_treatment;
+  if (!response_div_treatment.empty())
+    app_log(2, "run_lr_efield_calc: overriding response div_treatment to '{}'", effective_div);
+  // The response head Δε⁻¹ enters only through the ΔW rung (sigma_G_dW, GW); the ground-state head of GW0 is one number per iω
+  // and isotropic. The head of a z field is the rotation of that of an x field only if it is invariant under the point group
+  if (field_from_z && kernel_a.sigma_G_dW) {
+    const std::string& div = effective_div;
+    const bool closed_fit = div.starts_with("gygi_") && div.find("_closed") != std::string::npos &&
+                            div.find("gygi_smallest_q") == std::string::npos && div.find("gygi_extrplt") == std::string::npos;
+    utils::check(div == "ignore_g0" || (div.find("2d") == std::string::npos && (closed_fit || div == "gygi_average")),
+                 "run_lr_efield_calc: field_from_z needs a point-group invariant head, but the ground state's div_treatment is '{}'; "
+                 "use the '_closed' suffix (e.g. 'gygi_closed'), 'gygi_average' or 'ignore_g0'.", div);
+  }
   app_log(2, "run_lr_efield_calc: method {}, K_a = {{{}}}, K^X = {{{}}}; U = {:.2f} MB, efield arrays ≈ 7U per node "
              "(W: the operands shared by the phases, also the W cache with reuse_W; "
              "lr_driver::lr_setup prints the solver's memory estimate)",
