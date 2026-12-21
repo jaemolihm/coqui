@@ -665,9 +665,9 @@ inline void assemble_field_W_from_parent_B3(
       auto phase = [&](int i) { const double now = MPI_Wtime(); t_phase[i] += now - t_mark; t_mark = now; };
       for (long q0 = 0; q0 < nq_p; q0 += batch_q) {
         const long q1 = std::min(nq_p, q0 + batch_q);
-        // Build requests: pack key = ((t * nq_p + q_p) * n + src_P) * n + src_Q
-        std::vector<std::vector<int64_t>> req_by_r(ranks);
-        struct ref_t { long t_rel, q_full, c; long r_src; int64_t key; ComplexType ph; };
+        // Build requests: pack key = ((t * nq_p + q_p) * n + src_P) * n + src_Q, each with the index of its ref
+        std::vector<std::vector<std::pair<int64_t, long>>> req_by_r(ranks);
+        struct ref_t { long t_rel, q_full, c; ComplexType ph; long pos; };
         std::vector<ref_t> refs;
         for (long q_p = q0; q_p < q1; ++q_p) {
           for (long q_full : parent_q_star[q_p]) {
@@ -681,24 +681,29 @@ inline void assemble_field_W_from_parent_B3(
                 const long tg = t0_dst + t;
                 const long r_src = owner_of(tg, sP, sQ);
                 const int64_t key = ((int64_t(tg) * nq_p + q_p) * n + sP) * n + sQ;
-                req_by_r[r_src].push_back(key);
-                refs.push_back({t, q_full, c, r_src, key, ph});
+                req_by_r[r_src].push_back({key, long(refs.size())});
+                refs.push_back({t, q_full, c, ph, -1});
               }
             }
           }
         }
+        // Each source's distinct keys in increasing order, sent once; a ref reads its value at position pos of the
+        // reply, the slot of its key
         std::vector<int> sc(ranks, 0), sd(ranks, 0), rc(ranks, 0), rd(ranks, 0);
-        long tot_s = 0;
+        std::vector<int64_t> send_req;
         for (long r = 0; r < ranks; ++r) {
           auto& v = req_by_r[r];
           std::sort(v.begin(), v.end());
-          v.erase(std::unique(v.begin(), v.end()), v.end());
-          utils::check(long(v.size()) <= INT_MAX - tot_s, "field W parent B3: request overflow");
-          sd[r] = int(tot_s); sc[r] = int(v.size()); tot_s += sc[r];
+          sd[r] = int(send_req.size());
+          for (auto const& [key, i] : v) {
+            if (long(send_req.size()) == sd[r] || send_req.back() != key) send_req.push_back(key);
+            refs[i].pos = long(send_req.size()) - 1;
+          }
+          utils::check(long(send_req.size()) <= INT_MAX, "field W parent B3: request overflow");
+          sc[r] = int(send_req.size()) - sd[r];
+          std::vector<std::pair<int64_t, long>>().swap(v);
         }
-        std::vector<int64_t> send_req(tot_s);
-        for (long r = 0; r < ranks; ++r)
-          std::copy(req_by_r[r].begin(), req_by_r[r].end(), send_req.begin() + sd[r]);
+        const long tot_s = send_req.size();
         MPI_Alltoall(sc.data(), 1, MPI_INT, rc.data(), 1, MPI_INT, comm.get());
         long tot_r = 0;
         for (long r = 0; r < ranks; ++r) {
@@ -726,11 +731,8 @@ inline void assemble_field_W_from_parent_B3(
         MPI_Alltoallv(send_val.data(), rc.data(), rd.data(), MPI_CXX_DOUBLE_COMPLEX,
                       recv_val.data(), sc.data(), sd.data(), MPI_CXX_DOUBLE_COMPLEX, comm.get());
         phase(3);
-        for (auto const& rf : refs) {
-          auto const& v = req_by_r[rf.r_src];
-          long pos = std::lower_bound(v.begin(), v.end(), rf.key) - v.begin();
-          packed.local()(rf.t_rel, rf.q_full, rf.c, 0) = rf.ph * recv_val[sd[rf.r_src] + pos];
-        }
+        for (auto const& rf : refs)
+          packed.local()(rf.t_rel, rf.q_full, rf.c, 0) = rf.ph * recv_val[rf.pos];
         phase(4);
       }
       app_log(2, "field_ibz: parent B3 step 2 phases (rank 0, {} batches): requests {:.3f}, key exchange {:.3f}, "
