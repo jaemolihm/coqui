@@ -36,6 +36,18 @@ add_test(NAME test_${TEST_ID}_fft_kR_trim_abort
 set_tests_properties(test_${TEST_ID}_fft_kR_trim_abort PROPERTIES
                      PASS_REGULAR_EXPRESSION "max\\|Im T\\|/max\\|T\\| = ")
 
+# use_fft_kR must abort at the construction for k-points without a time-reversal partner that are not time-reversal invariant, and for npol = 2
+add_test(NAME test_${TEST_ID}_fft_kR_no_trev_abort
+         COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${PROJECT_UNIT_TEST_DIR}/test_${TEST_ID} "[.no_trev_abort]"
+         WORKING_DIRECTORY ${PROJECT_UNIT_TEST_DIR})
+set_tests_properties(test_${TEST_ID}_fft_kR_no_trev_abort PROPERTIES
+                     PASS_REGULAR_EXPRESSION "has none and is not a time-reversal invariant momentum")
+add_test(NAME test_${TEST_ID}_fft_kR_npol2_abort
+         COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${PROJECT_UNIT_TEST_DIR}/test_${TEST_ID} "[.npol2_abort]"
+         WORKING_DIRECTORY ${PROJECT_UNIT_TEST_DIR})
+set_tests_properties(test_${TEST_ID}_fft_kR_npol2_abort PROPERTIES
+                     PASS_REGULAR_EXPRESSION "implemented for npol = 1 only")
+
 
 #set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR}/bin)
 

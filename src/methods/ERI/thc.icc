@@ -1885,7 +1885,9 @@ void thc::build_Vxc_quv(DArr_t const& Z_quG,
     for( auto [iu,u] : itertools::enumerate(u_rng) )
       for( auto [ig,g] : itertools::enumerate(g_rng) )
         zeta_uG(u,g) = Zq(iu,ig);
-    q_comm.all_reduce_in_place_n(zeta_uG.data(), zeta_uG.size(), std::plus<>{});
+    // in messages below the MPI int count limit (nIpts*nG can exceed it)
+    for( long shift=0; shift<zeta_uG.size(); shift+=1000000000L )
+      q_comm.all_reduce_in_place_n(zeta_uG.data()+shift, std::min(1000000000L,zeta_uG.size()-shift), std::plus<>{});
 
     nda::stack_array<double,3> q_cart;
     for( int a=0; a<3; ++a ) q_cart(a) = Q(q,a);
@@ -1985,6 +1987,7 @@ auto thc::intvec_impl(nda::MemoryArrayOfRank<1> auto const& IPts,
   long nIpts = IPts.shape()[0];
   long nqpts_ibz = mf->nqpts_ibz(); 
   long nnr = rho_g.nnr(); 
+  detail::check_npts_vs_pw(nIpts, npw_min, ecut, mf->has_wfc_grid());
 
   {
     auto IPts_h = nda::to_host(IPts());
@@ -2014,6 +2017,20 @@ auto thc::intvec_impl(nda::MemoryArrayOfRank<1> auto const& IPts,
   app_log(1, " - Number of interpolating points: {}", nIpts);
   app_log(1, " - Number of q-points in IBZ: {}",nqpts_ibz);
   app_log(2, " - Processor grid: ({},{},{})",pgrid3D[0],pgrid3D[1],pgrid3D[2]);
+  {
+    // Solve stage, replicated on every rank on top of the distributed Z, C and I: the Np x Np matrix gram_uv and, for the
+    // owned G columns, the right-hand side B and its column-major copy of the serial lu_solve (the head column is one
+    // more column of B)
+    const long ng_loc_max = (coul_slots.size() + pgrid3D[2] - 1) / pgrid3D[2];
+    const double solve_gb = (double(nIpts)*double(nIpts) + 2.0*double(nIpts)*double(ng_loc_max+1)) *
+                            double(mpi->node_comm.size()) * sizeof(ComplexType) / (1024.0*1024.0*1024.0);
+    app_log(1, " - Estimated memory of the solve stage (Np x Np matrix and right-hand sides of every rank), per node: {:.1f} GB",
+            solve_gb);
+    const double free_gb = double(utils::freemem()) / 1024.0;
+    if( solve_gb > memory_frac*free_gb )
+      app_warning("  The solve stage needs about {:.1f} GB per node, more than {}% of the {:.1f} GB available now.",
+                  solve_gb, memory_frac*100, free_gb);
+  }
 
   /* 
    * std::optional<_darray_t_<MEM,3>> I(q,u,G) = (S)^{-1}(q,u,v) * IVec(q,v,G), "inverse" interpolating vector 
@@ -2251,6 +2268,7 @@ auto thc::intvec_impl(int iq, nda::MemoryArrayOfRank<1> auto const& IPts,
 
   auto Q  = mf->Qpts()(iq,all);
   long nIpts = IPts.shape()[0];
+  detail::check_npts_vs_pw(nIpts, npw_min, ecut, mf->has_wfc_grid());
   long nspins = mf->nspin_in_basis();
   long npol = mf->npol_in_basis();
   long nkpts = mf->nkpts();

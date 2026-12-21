@@ -86,7 +86,8 @@ inline constexpr long isdf_r_stage = 32;
 // with Xb, else Z(q); Xb: U_b, then Z(q)), see get_ZquG_Cquv_fft_shared_memory.
 // per_pivot = elements per pivot of one node: sXkau (nnodes * nb_max * explicit k, one per leg: both legs are held for
 // all passes of a block; sym: none), sTkug_u + sPsi_blk (~2x each, conservative; sym: sTkug_u only) and the three
-// buffers. fixed = scratch of the fft_kR_t of every rank (default_block columns x nkpts; a second one for the Xb leg),
+// buffers. fixed = scratch of the fft_kR_t of every rank (default_block rows of nkpts, and for the Xb leg a second one of
+// ceil(default_block/2) rows: the packed rows of a tile),
 // independent of nI; sym: also the IBZ X of all pivots (nk_ibz * nIpts * nb_max per leg), the Psi g-block replica at its
 // largest (nspins * nk_ibz * nb_max * npol * ng) and the staging of Z of every rank (nq_ibz * default_block *
 // isdf_r_stage).
@@ -111,7 +112,7 @@ inline isdf_shm_model_t isdf_shm_model(long nkpts, long nkpts_trev_pairs, long n
   m.per_pivot = (sym ? 0.0 : double(nk_expl)*nb_max*nnodes*nlegs) +
                 (sym ? 2.0*nkpts_ibz : 4.0*nk_expl)*ng +
                 double(m.nrow_Tkur+m.nrow_TRur+m.nrow_Tb)*nnr;
-  m.fixed = (fft_on ? nlegs*math::fft::fft_kR_t::default_block*nkpts*node_size : 0.0) +
+  m.fixed = (fft_on ? (math::fft::fft_kR_t::default_block + (has_Xb ? (math::fft::fft_kR_t::default_block+1)/2 : 0))*nkpts*node_size : 0.0) +
             (sym ? double(nkpts_ibz)*nIpts*nb_max*nlegs + double(nspins)*nkpts_ibz*nb_max*npol*ng +
                    double(nqpts_ibz)*math::fft::fft_kR_t::default_block*isdf_r_stage*node_size : 0.0);
   return m;

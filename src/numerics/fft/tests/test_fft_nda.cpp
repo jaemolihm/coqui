@@ -564,18 +564,18 @@ static void check_fft_kR_pair_density(std::array<long,3> n)
     auto run_tiles = [&](bool wrong_row) {
       nda::array<ComplexType,2> Zcall(nq,nc);
       Zcall() = ComplexType(0.0);
-      auto fill = [&](nda::array<ComplexType,2> const& X, long t, long b, ComplexType* s, long ld,
+      auto fill = [&](nda::array<ComplexType,2> const& X, int leg, long t, long b, ComplexType* s, long ld,
                       std::vector<long> const& slot, std::vector<long> const& slot_conj) {
         for(long i=0; i<nrow; ++i) {
           long irow = (wrong_row and i==1) ? 2 : i;
-          for(long j=0; j<b; ++j) F.store_packed(s, ld, j, slot[i], slot_conj[i], X(irow, perm[tile_c0[t]+j]));
+          for(long j=0; j<b; ++j) F.store_packed(s, ld, j, slot[i], slot_conj[i], X(irow, perm[tile_c0[t]+j]), leg);
         }
       };
       F.k_to_q_pair_density(3, [&](long t) { return tile_w[t]; }, k_of_row, kconj_of_row, q_slot, nq, same_leg,
           [&](long t, long b, ComplexType* sa, ComplexType* sb, long ld, std::vector<long> const& slot,
               std::vector<long> const& slot_conj) {
-            fill(A, t, b, sa, ld, slot, slot_conj);
-            if(not same_leg) fill(Tb, t, b, sb, ld, slot, slot_conj);
+            fill(A, 0, t, b, sa, ld, slot, slot_conj);
+            if(not same_leg) fill(Tb, 1, t, b, sb, ld, slot, slot_conj);
           },
           [&](long t, long b, auto const& z) {
             for(long r=0; r<nq; ++r)
@@ -588,16 +588,39 @@ static void check_fft_kR_pair_density(std::array<long,3> n)
     nda::array<ComplexType,2> Zbad(run_tiles(true) - Zarr);
     REQUIRE(nda::frobenius_norm(Zbad)/nda::frobenius_norm(Zarr) > 1e-3);
 
-    // the defect of the self-conjugate rows: 0 for the real rows above, O(1) for the complex ones
+    // the defect of the self-conjugate rows, per leg: 0 for the real rows above, O(1) for the complex ones. Leg b has
+    // complex TRIM rows of size 1e-3 and non-TRIM rows 1e6 times larger: the ratio is Im/|v| over the TRIM rows of that leg
+    // (5e-4 up to the sample), neither diluted by the non-TRIM rows nor by leg a
     {
-      auto [d0,s0] = F.take_trim_defect();
-      REQUIRE(s0 > 0.0);
-      REQUIRE(d0 == 0.0);
+      auto d0 = F.take_trim_defect();
+      REQUIRE(d0[1] > 0.0);
+      REQUIRE(d0[0] == 0.0);
+      REQUIRE(d0[2] == 0.0);
       nda::array<ComplexType,2> Ac(Ta_wide_complex(range::all, range(3,3+nc)));
       nda::array<ComplexType,2> Zc(nq,nc);
       F.k_to_q_pair_density(Ac, Ac, k_of_row, kconj_of_row, q_slot, Zc);
-      auto [d1_,s1_] = F.take_trim_defect();
-      REQUIRE(d1_/s1_ > 0.1);
+      auto d1 = F.take_trim_defect();
+      REQUIRE(d1[0]/d1[1] > 0.1);
+      REQUIRE(d1[2] == 0.0);
+      REQUIRE(d1[3] == 0.0);
+
+      nda::array<ComplexType,2> Bc(Tb);
+      double im_ref = 0.0, abs_ref = 0.0;
+      for(long r=0; r<nrow; ++r)
+        for(long c=0; c<nc; ++c) {
+          if(kc_rows[r] < 0) {
+            Bc(r,c) = ComplexType(1e-3*Bc(r,c).real(), 1e-3*nd(gen));
+            im_ref = std::max(im_ref, std::abs(Bc(r,c).imag()));
+            abs_ref = std::max(abs_ref, std::abs(Bc(r,c)));
+          } else Bc(r,c) *= 1e6;
+        }
+      nda::array<ComplexType,2> A_real(Ta_wide(range::all, range(3,3+nc)));
+      F.k_to_q_pair_density(A_real, Bc, k_of_row, kconj_of_row, q_slot, Zc);
+      auto d2 = F.take_trim_defect();
+      REQUIRE(d2[0] == 0.0);
+      REQUIRE(d2[1] > 0.0);
+      REQUIRE(d2[2] == Approx(im_ref).epsilon(1e-12));
+      REQUIRE(d2[3] == Approx(abs_ref).epsilon(1e-12));
     }
 
     // a tile of odd width (127 columns, the last packed row holds one column) vs the array overload
@@ -609,8 +632,8 @@ static void check_fft_kR_pair_density(std::array<long,3> n)
               std::vector<long> const& slot_conj) {
             for(long i=0; i<nrow; ++i)
               for(long j=0; j<b; ++j) {
-                F.store_packed(sa, ld, j, slot[i], slot_conj[i], A(i,j));
-                if(not same_leg) F.store_packed(sb, ld, j, slot[i], slot_conj[i], Tb(i,j));
+                F.store_packed(sa, ld, j, slot[i], slot_conj[i], A(i,j), 0);
+                if(not same_leg) F.store_packed(sb, ld, j, slot[i], slot_conj[i], Tb(i,j), 1);
               }
           },
           [&](long, long b, auto const& z) {

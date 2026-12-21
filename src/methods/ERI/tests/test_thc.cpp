@@ -42,6 +42,7 @@
 #include "IO/AppAbort.hpp"
 #include "IO/app_loggers.h"
 #include "spdlog/sinks/ostream_sink.h"
+#include <map>
 #include "utilities/test_common.hpp"
 
 #include "h5/h5.hpp"
@@ -1111,11 +1112,11 @@ nda::array<double,1> dk_at_shortest_superlattice_midpoint(nda::ArrayOfRank<1> au
 // fft_kR_t::k_to_q_pair_density and the self-conjugate rows are both exercised) and an IBZ q list; with a_range != b_range the
 // Xb branch of the build is taken. The gemm and the FFT evaluate the same sums, so the tolerance is round-off:
 // 1e-12 relative (Frobenius norm of the difference over the norm of V), about 100x the measured difference (1e-14).
-static void check_thc_use_fft_kR(std::string const& mf_name, bool distinct_ranges, long n_trim)
+static void check_thc_use_fft_kR(std::string const& mf_name, bool distinct_ranges, long n_trim, bool with_pairs = true)
 {
   auto& mpi = utils::make_unit_test_mpi_context();
   auto mf = mf::default_MF(mpi, mf_name);
-  REQUIRE( mf.nkpts_trev_pairs() > 0 );
+  REQUIRE( (mf.nkpts_trev_pairs() > 0) == with_pairs );
   REQUIRE( mf.nkpts() - 2*mf.nkpts_trev_pairs() == n_trim );   // self-conjugate (TRIM) k-points
 
   auto gather_V = [&](auto const& dV) {
@@ -1169,7 +1170,10 @@ TEST_CASE("thc_use_fft_kR_ranges", "[methods]")
 // pool of all ranks (1,1,np). The reference sums the same terms in another order and solves with a dense inverse, so
 // all three agree to round-off: tolerance 1e-12 relative, about 1000x the measured difference (<= 1e-15 at np 1 and 4;
 // cond(S) is small on this fixture). V must be exactly Hermitian in (u,v): S and V are mirrored from the
-// lower triangle after the pool reduction. A pool grid with an uneven number of q points per pool is not covered
+// lower triangle after the pool reduction. The whole comparison is repeated with use_least_squares = true (serial gelss with
+// a rank cutoff instead of the LU), whose zeta must agree with the LU zeta (1e-9: cond(C) times round-off). The reference
+// shares zeta with the build: an independent C, Z would need the pair densities rebuilt from the orbitals, which is not done.
+// A pool grid with an uneven number of q points per pool is not covered
 // (the Si 333 mesh gives an even split at the tested np).
 TEST_CASE("thc_local_gram", "[methods]")
 {
@@ -1193,13 +1197,27 @@ TEST_CASE("thc_local_gram", "[methods]")
 
   auto pt = make_thc_ptree(mf.ecutrho()*0.3,1,1024,1e-4,1);
   methods::thc thc(std::addressof(mf), *mpi, pt);
+  auto pt_ls = pt;
+  pt_ls.put("use_least_squares",true);
+  methods::thc thc_ls(std::addressof(mf), *mpi, pt_ls);
   long nbnd = mf.nbnd();
   nda::range all_rng(-1,-1);
   auto [ri,dXa,dXb] = thc.interpolating_points<HOST_MEMORY>(0,nbnd*4,all_rng,all_rng);
 
+  // zeta of the LU solve on each grid, to compare with the least-squares solve (use_least_squares = true, serial gelss)
+  std::map<std::array<long,3>,nda::array<ComplexType,3>> zeta_lu;
+  for(bool least_squares : {false,true})
   for(auto pgrid : {std::array<long,3>{0,0,0}, std::array<long,3>{1,1,long(mpi->comm.size())}}) {
-    auto zeta = gather_3d(thc.evaluate_isdf_only<HOST_MEMORY>(ri,dXa,dXb,all_rng,all_rng,pgrid));
-    auto [V,Zhead,Zbar,I] = thc.evaluate<HOST_MEMORY>(ri,dXa,dXb,true,all_rng,all_rng,pgrid);
+    auto& thc_run = least_squares ? thc_ls : thc;
+    auto zeta = gather_3d(thc_run.evaluate_isdf_only<HOST_MEMORY>(ri,dXa,dXb,all_rng,all_rng,pgrid));
+    if(not least_squares) zeta_lu[pgrid] = zeta;
+    else {
+      // the two solvers of C zeta = Z agree up to cond(C) times round-off
+      double d_ls = rel_diff(zeta,zeta_lu[pgrid]);
+      app_log(0,"thc_local_gram: grid ({},{},{}): |zeta_ls-zeta_lu|/|zeta_lu| = {}",pgrid[0],pgrid[1],pgrid[2],d_ls);
+      REQUIRE( d_ls <= 1e-9 );
+    }
+    auto [V,Zhead,Zbar,I] = thc_run.evaluate<HOST_MEMORY>(ri,dXa,dXb,true,all_rng,all_rng,pgrid);
     REQUIRE( I.has_value() );
     auto Vg = gather_3d(V), Ig = gather_3d(*I);
 
@@ -1208,13 +1226,13 @@ TEST_CASE("thc_local_gram", "[methods]")
     nda::array<ComplexType,3> V_ref(nq,Np,Np), I_ref(nq,Np,ng);
     nda::array<ComplexType,2> Zbar_ref(nq,Np);
     nda::array<RealType,1> v_zero = {0.0,0.0,0.0};
-    auto vG = thc.get_vG();   // evaluate is not const
+    auto vG = thc_run.get_vG();   // evaluate is not const
     memory::unified_array<ComplexType,1> v_G(ng);   // v(|G - Q|)
     for(long q=0; q<nq; ++q) {
       nda::array<ComplexType,2> zq = zeta(q,nda::range::all,nda::range::all);
       nda::array<ComplexType,2> S(Np,Np), Zt(zq), Vq(Np,Np);
       nda::blas::gemm(ComplexType(1.0), zq, nda::dagger(zq), ComplexType(0.0), S);
-      vG.evaluate(v_G, mf.lattv(), thc.get_rho_g().g_vectors(), v_zero, mf.Qpts()(q,nda::range::all));
+      vG.evaluate(v_G, mf.lattv(), thc_run.get_rho_g().g_vectors(), v_zero, mf.Qpts()(q,nda::range::all));
       for(long u=0; u<Np; ++u)
         for(long g=0; g<ng; ++g) Zt(u,g) *= std::sqrt(v_G(g));
       nda::blas::gemm(ComplexType(1.0)/mf.volume()/mf.nkpts(), Zt, nda::dagger(Zt), ComplexType(0.0), Vq);
@@ -1237,8 +1255,8 @@ TEST_CASE("thc_local_gram", "[methods]")
     for(long q=0; q<nq; ++q)
       for(long u=0; u<Np; ++u)
         for(long v=0; v<Np; ++v) herm = std::max(herm, std::abs(Vg(q,u,v)-std::conj(Vg(q,v,u))));
-    app_log(0,"thc_local_gram: grid ({},{},{}): |V-V_ref|/|V_ref| = {}, |Zbar-Zbar_ref|/|Zbar_ref| = {}, "
-              "|I-I_ref|/|I_ref| = {}, max|V-V^H| = {}",pgrid[0],pgrid[1],pgrid[2],dV,dZbar,dI,herm);
+    app_log(0,"thc_local_gram (least squares: {}): grid ({},{},{}): |V-V_ref|/|V_ref| = {}, |Zbar-Zbar_ref|/|Zbar_ref| = {}, "
+              "|I-I_ref|/|I_ref| = {}, max|V-V^H| = {}",least_squares,pgrid[0],pgrid[1],pgrid[2],dV,dZbar,dI,herm);
     REQUIRE( dV <= 1e-12 );
     REQUIRE( dZbar <= 1e-12 );
     REQUIRE( dI <= 1e-12 );
@@ -1339,47 +1357,28 @@ static void check_thc_isdf_pivot_symmetry(std::string const& mf_name, bool disti
   logger->flush();
   logger->sinks().pop_back();
   set_output_level(mpi->comm.root(),verbosity_saved);
-  long nblk_run = 0;
+  // parse the log on the root, broadcast the result (-1: not found), then assert on every rank
+  long nblk_run = -1;
   if(mpi->comm.root()) {
     auto text = log_stream.str();
     std::string const key = "# of blocks used to process Ipts:";
     auto pos = text.find(key);
-    REQUIRE( pos != std::string::npos );
-    nblk_run = std::stol(text.substr(pos + key.size()));
+    if(pos != std::string::npos) nblk_run = std::stol(text.substr(pos + key.size()));
   }
   mpi->comm.broadcast_n(&nblk_run,1,0);
-  // the build logs the number of X elements of the permutation check of each leg and channel: every element of
-  // the explicit non-IBZ k, all pivots and all bands of the legs, checked once (the owned-side check covers them all)
-  {
-    long nchk_log = 0, nlines = 0;
-    if(mpi->comm.root()) {
-      auto text = log_stream.str();
-      std::string const key = "X permutation check: ";
-      for(auto pos = text.find(key); pos != std::string::npos; pos = text.find(key,pos+1)) {
-        nchk_log += std::stol(text.substr(pos + key.size()));
-        ++nlines;
-      }
-    }
-    mpi->comm.broadcast_n(&nchk_log,1,0);
-    mpi->comm.broadcast_n(&nlines,1,0);
-    long nlegs = distinct_ranges ? 2 : 1, nchan = mf.nspin_in_basis()*mf.npol_in_basis();
-    long nb_legs = distinct_ranges ? (nbnd/2 + nbnd) : nbnd;
-    long nk_noibz = mf.nkpts() - mf.nkpts_trev_pairs() - mf.nkpts_ibz();
-    REQUIRE( nlines == nlegs*nchan );
-    REQUIRE( nchk_log == nk_noibz*long(closed.size())*nb_legs*nchan );
-  }
+  REQUIRE( nblk_run >= 1 );
   if(several_blocks) {
     REQUIRE( nblk_run >= 2 );   // the memory_frac above makes the build run several blocks per node
     // pivots per node and block: fewer than all pivots (the build aborts if a closed block does not fit)
-    long nI_run = 0;
+    long nI_run = -1;
     if(mpi->comm.root()) {
       auto text = log_stream.str();
       std::string const key = "# of Ipts/iteration/node:";
       auto pos = text.find(key);
-      REQUIRE( pos != std::string::npos );
-      nI_run = std::stol(text.substr(pos + key.size()));
+      if(pos != std::string::npos) nI_run = std::stol(text.substr(pos + key.size()));
     }
     mpi->comm.broadcast_n(&nI_run,1,0);
+    REQUIRE( nI_run >= 1 );
     REQUIRE( nI_run < long(closed.size()) );
   }
 
@@ -1408,7 +1407,7 @@ TEST_CASE("thc_isdf_pivot_symmetry_ranges", "[methods]")
 }
 
 // use_fft_kR abort when a band window cuts a degenerate set at a time-reversal invariant k: si333 a_range [0,2) cuts the
-// triplet of bands [1,3] at Gamma, so max|Im T|/max|T| = O(0.1..1) there (L0: 0.37), far above the 1e-6 tolerance. The
+// triplet of bands [1,3] at Gamma, so max|Im T|/max|T| = 2.8e-2 there (measured), far above the 1e-6 tolerance. The
 // abort is MPI_Abort, so the case is hidden from the normal run and registered as the ctest test
 // test_methods_eri_fft_kR_trim_abort, which passes when the run prints the abort message (CMakeLists.txt).
 TEST_CASE("thc_use_fft_kR_trim_abort", "[.trim_abort]")
@@ -1423,6 +1422,34 @@ TEST_CASE("thc_use_fft_kR_trim_abort", "[.trim_abort]")
   auto [ri,dXa,dXb] = thc.interpolating_points<HOST_MEMORY>(0,nbnd*4,a_rng,b_rng);
   thc.evaluate<HOST_MEMORY>(ri,dXa,dXb,false,a_rng,b_rng);
   FAIL("the build with a window cutting a degenerate set at a TRIM point did not abort");
+}
+
+// use_fft_kR abort at the construction for a mean field without time-reversal pairs (noinv): the 2x2x3 LiH mesh has k-points
+// with a reduced coordinate 1/3 that have no partner and are not time-reversal invariant. The abort is MPI_Abort, so the
+// case is hidden from the normal run and registered as the ctest test test_methods_eri_fft_kR_no_trev_abort, which
+// passes when the run prints the message (CMakeLists.txt).
+TEST_CASE("thc_use_fft_kR_no_trev_abort", "[.no_trev_abort]")
+{
+  auto& mpi = utils::make_unit_test_mpi_context();
+  auto mf = mf::default_MF(mpi, "qe_lih223");
+  REQUIRE( mf.nkpts_trev_pairs() == 0 );
+  auto pt = make_thc_ptree(mf.ecutrho()*0.3,1,1024,1e-4,1);
+  pt.put("use_fft_kR",true);
+  methods::thc thc(std::addressof(mf), *mpi, pt);
+  FAIL("use_fft_kR with k-points without a time-reversal partner did not abort");
+}
+
+// use_fft_kR abort at the construction for npol = 2 (GaAs with spin-orbit): T per spinor component is not real at the
+// time-reversal invariant k-points. Registered as test_methods_eri_fft_kR_npol2_abort (CMakeLists.txt), as above.
+TEST_CASE("thc_use_fft_kR_npol2_abort", "[.npol2_abort]")
+{
+  auto& mpi = utils::make_unit_test_mpi_context();
+  auto mf = mf::default_MF(mpi, "qe_GaAs222_so");
+  REQUIRE( mf.npol_in_basis() == 2 );
+  auto pt = make_thc_ptree(mf.ecutrho()*0.3,1,1024,1e-4,1);
+  pt.put("use_fft_kR",true);
+  methods::thc thc(std::addressof(mf), *mpi, pt);
+  FAIL("use_fft_kR with npol = 2 did not abort");
 }
 
 TEST_CASE("thc_ecut_center_q_geometry", "[methods]")

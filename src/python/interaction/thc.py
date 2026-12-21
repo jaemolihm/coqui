@@ -81,12 +81,17 @@ def make_thc_coulomb(mf, params):
           dense matrix products. The result is the same up to round-off. Requires
           the k-points to be the unshifted full Monkhorst-Pack mesh and host memory
           with orbitals on an FFT grid (aborts otherwise); not stored in ``save``.
-          The transforms treat the pair density as real at the time-reversal
-          invariant k-points, so the band windows (``a_range``, ``b_range``,
-          ``nbnd_protected`` and its tail) must close every degenerate set there and
-          the bands must be converged: the build aborts if max|Im T|/max|T| exceeds
-          1e-6 at those k-points (logged at verbosity 2). ``use_fft_kR=False`` has no
-          such condition.
+          The transforms treat the pair density as Hermitian over the k mesh, which
+          needs three conditions, checked by the build (``use_fft_kR=False`` has none):
+          (1) every k-point without a time-reversal partner in the mean field is a
+          time-reversal invariant momentum (reduced coordinates 0 or 1/2), so a mean
+          field without time-reversal pairs (``noinv = true``, unfolded or read-only)
+          works only on an all-invariant mesh such as 2x2x2; (2) ``npol = 1``;
+          (3) the pair density is real at those k-points: the band windows
+          (``a_range``, ``b_range``, ``nbnd_protected`` and its tail) must close every
+          degenerate set there and the bands must be converged. The build aborts if
+          max|Im T|/max|T| over those k-points, taken for each of the two legs of the
+          pair density, exceeds 1e-6 (the largest ratio is logged at verbosity 2).
         - ``isdf_pivot_symmetry`` *(bool, optional, default ``False``)* — in the ISDF
           interpolating-vector build, compute the collocation-matrix transform at the
           irreducible k-points only and obtain the other k-points by the permutation

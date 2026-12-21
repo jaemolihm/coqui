@@ -35,6 +35,7 @@
 #include "methods/ERI/lr_field_stars.hpp"
 #include "methods/ERI/little_group_basis.hpp"
 #include "methods/ERI/lr_w_leg.hpp"
+#include "methods/tests/test_common.hpp"
 
 namespace bdft_tests {
 using namespace methods;
@@ -1196,6 +1197,65 @@ static void check_fft_grid_rotation_map(std::string const& mf_name) {
   }
   app_log(0, "fft_grid_rotation_map {}: {} operations, mutation (S^-1) fails for {}", mf_name, symm_list.size(), n_mutation_fails);
   REQUIRE(n_mutation_fails > 0);
+}
+
+// pivot_symmetry_defect, the check of X(k)_{P,a} = k_phase(k,P) X(k_ibz)_{k_perm(k,P),a} that the ISDF build with
+// isdf_pivot_symmetry aborts on (relative tolerance 1e-10 of max|X|). Si 333, pivots closed under the space group. X is random at
+// the IBZ k-points and rotated into the other explicit k by the maps of make_pivot_symmetry: the defect is round-off (<= 1e-14
+// of max|X|). Adding 0.5 to one element X(k,P,a) of a non-IBZ k gives a defect of 0.5, and so does a wrong permutation (the
+// element of another pivot written in its place); both exceed the tolerance by 8 orders of magnitude.
+TEST_CASE("pivot_symmetry_defect_rejects_corruption", "[pivot_symmetry]") {
+  auto& mpi = utils::make_unit_test_mpi_context();
+  auto mf = mf::default_MF(mpi, "qe_si333_sym");
+  grids::truncated_g_grid grid(0.3 * mf.ecutrho(), mf.fft_grid_dim(), mf.recv());
+  nda::array<long, 1> mesh(3);
+  for (int a = 0; a < 3; ++a) mesh(a) = grid.mesh(a);
+  long nnr = mesh(0) * mesh(1) * mesh(2);
+  // 1. closed pivots from a few random grid points, and their maps
+  std::mt19937 gen(11);
+  std::uniform_int_distribution<long> pick(0, nnr - 1);
+  nda::array<long, 1> seed(6);
+  for (auto& r : seed) r = pick(gen);
+  auto pivots = methods::close_pivots_under_symmetry(mf, seed, mesh);
+  auto ps = methods::make_pivot_symmetry(mf, pivots, mesh);
+  long Np = pivots.size(), nk = mf.nkpts(), nibz = mf.nkpts_ibz(), nexpl = nk - mf.nkpts_trev_pairs(), na = 3;
+  // 2. X obeying the relation
+  std::normal_distribution<double> nd(0.0, 1.0);
+  nda::array<ComplexType, 3> X(nk, Np, na);
+  X() = ComplexType(0.0);
+  for (long k = 0; k < nibz; ++k)
+    for (long P = 0; P < Np; ++P)
+      for (long a = 0; a < na; ++a) X(k, P, a) = ComplexType(nd(gen), nd(gen));
+  nda::array<long, 1> ks(nexpl - nibz), k_ibz(nk), P_list(Np);
+  for (long k = nibz; k < nexpl; ++k) {
+    ks(k - nibz) = k;
+    for (long P = 0; P < Np; ++P)
+      for (long a = 0; a < na; ++a)
+        X(k, P, a) = ps.k_phase(k, P) * X(mf.kp_to_ibz(k), ps.k_perm(k, P), a);
+  }
+  for (long k = 0; k < nk; ++k) k_ibz(k) = mf.kp_to_ibz(k);
+  for (long P = 0; P < Np; ++P) P_list(P) = P;
+  REQUIRE(ks.size() > 0);
+  auto defect = [&]() {
+    return methods::pivot_symmetry_defect(ps, ks, k_ibz, P_list, na, [&](long k, long P, long a) { return X(k, P, a); });
+  };
+  auto [d0, x0] = defect();
+  app_log(0, "pivot_symmetry_defect: Np = {}, clean: defect {:.2e}, max|X| {:.2e}", Np, d0, x0);
+  REQUIRE(x0 > 0.1);
+  REQUIRE(d0 <= 1e-14 * x0);
+  // 3. one corrupted element
+  X(ks(ks.size() - 1), 2, 1) += ComplexType(0.5, 0.0);
+  auto [d1, x1] = defect();
+  app_log(0, "pivot_symmetry_defect: corrupted element: defect {:.2e}, max|X| {:.2e}", d1, x1);
+  REQUIRE(d1 > 0.4);
+  REQUIRE(d1 > 1e-10 * x1);
+  X(ks(ks.size() - 1), 2, 1) -= ComplexType(0.5, 0.0);
+  // 4. a wrong permutation: the element of another pivot in the place of P = 2
+  long Pw = (ps.k_perm(ks(0), 2) + 1) % Np;
+  X(ks(0), 2, 0) = ps.k_phase(ks(0), 2) * X(mf.kp_to_ibz(ks(0)), Pw, 0);
+  auto [d2, x2] = defect();
+  app_log(0, "pivot_symmetry_defect: wrong permutation: defect {:.2e}, max|X| {:.2e}", d2, x2);
+  REQUIRE(d2 > 1e-10 * x2);
 }
 
 TEST_CASE("fft_grid_rotation_map_si333", "[pivot_symmetry]") { check_fft_grid_rotation_map("qe_si333_sym"); }

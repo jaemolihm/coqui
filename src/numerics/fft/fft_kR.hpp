@@ -215,8 +215,8 @@ public:
         same_leg,
         [&](long t, long b, ComplexType* sa, ComplexType* sb, long ld, std::vector<long> const& slot,
             std::vector<long> const& slot_conj) {
-          gather_tr(in_a, slot, slot_conj, t * _block, b, sa, ld);
-          if (!same_leg) gather_tr(in_b, slot, slot_conj, t * _block, b, sb, ld);
+          gather_tr(in_a, slot, slot_conj, t * _block, b, sa, ld, 0);
+          if (!same_leg) gather_tr(in_b, slot, slot_conj, t * _block, b, sb, ld, 1);
         },
         [&](long t, long b, auto const& z) {
           const long c0 = t * _block;
@@ -313,20 +313,21 @@ public:
    * row m, which holds T_{2m} + i T_{2m+1}; the time-reversal image slot_conj >= 0 gets the conjugate of each field. The
    * even column assigns and the odd column adds, so a loader writes j ascending for each row of T, and every slot of the
    * mesh is assigned by the even column (slot and slot_conj of the rows cover the mesh once). A self-conjugate row
-   * (slot_conj < 0, T(k) must be real there) keeps only Re v. The largest |Im v| of such rows and the largest |v| of
-   * all values written are recorded for take_trim_defect.
+   * (slot_conj < 0, T(k) must be real there) keeps only Re v. For each leg, the largest |Im v| and the largest |v| over the
+   * self-conjugate rows are recorded for take_trim_defect.
    * Called by the load callables of k_to_q_pair_density (thc::get_ZquG_Cquv_fft_shared_memory and the array overload).
    * @param s          - [OUTPUT] tile scratch with rows of ld elements
    * @param j          - [INPUT]  column of the tile (0 <= j < b)
    * @param slot       - [INPUT]  mesh slot of the k-point of v
    * @param slot_conj  - [INPUT]  mesh slot of its time-reversal image, or -1 (self-conjugate)
    * @param v          - [INPUT]  T(k) of the column j
+   * @param leg        - [INPUT]  0: first leg (a), 1: second leg (b) of the pair density; selects the record of the defect
    */
-  void store_packed(ComplexType* s, long ld, long j, long slot, long slot_conj, ComplexType v) {
-    // 1. record the defect of the real-field assumption and the scale of the data
-    _trim_abs2 = std::max(_trim_abs2, std::norm(v));
+  void store_packed(ComplexType* s, long ld, long j, long slot, long slot_conj, ComplexType v, int leg) {
+    // 1. self-conjugate row: record the defect of the real-field assumption and the scale of this leg there
     if (slot_conj < 0) {
-      _trim_im2 = std::max(_trim_im2, v.imag() * v.imag());
+      _trim_im2[leg]  = std::max(_trim_im2[leg], v.imag() * v.imag());
+      _trim_abs2[leg] = std::max(_trim_abs2[leg], std::norm(v));
       v = ComplexType(v.real(), 0.0);
     }
     // 2. field j % 2 of the row j / 2, and its conjugate image
@@ -341,15 +342,15 @@ public:
   }
 
   /**
-   * {d, s} = {max |Im T|, max |T|} of the values written by store_packed since the last call (d over the self-conjugate
-   * rows, s over all rows), then resets. The caller all-reduces both over its ranks and compares d/s with its tolerance:
-   * the packed transform is exact only if T(k) is real at the self-conjugate k.
+   * {max|Im T|, max|T|} of leg a, then of leg b, over the self-conjugate rows of the values written by store_packed since the
+   * last call, then resets. The caller all-reduces the four numbers over its ranks and compares max|Im T| / max|T| of each leg
+   * (0 where max|T| = 0) with its tolerance: the packed transform is exact only if T(k) is real at the self-conjugate k.
    */
-  std::pair<double, double> take_trim_defect() {
-    std::pair<double, double> ds{std::sqrt(_trim_im2), std::sqrt(_trim_abs2)};
-    _trim_im2 = 0.0;
-    _trim_abs2 = 0.0;
-    return ds;
+  std::array<double, 4> take_trim_defect() {
+    std::array<double, 4> d{std::sqrt(_trim_im2[0]), std::sqrt(_trim_abs2[0]), std::sqrt(_trim_im2[1]), std::sqrt(_trim_abs2[1])};
+    _trim_im2 = {0.0, 0.0};
+    _trim_abs2 = {0.0, 0.0};
+    return d;
   }
 
   /**
@@ -530,15 +531,16 @@ private:
   // Packed rows of the tile scratch: s(j / 2, slot_of_row[i]) holds T_{2m}(k) + i T_{2m+1}(k), and the conjugate image the
   // conjugate of each field, for the b columns c0.. of the rows i (s has rows of ld = _nk + _scratch_pad elements)
   void gather_tr(::nda::MemoryArrayOfRank<2> auto const& in, std::vector<long> const& slot_of_row,
-                 std::vector<long> const& slot_conj_of_row, long c0, long b, ComplexType* s, long ld) {
+                 std::vector<long> const& slot_conj_of_row, long c0, long b, ComplexType* s, long ld, int leg) {
     for (long i = 0; i < in.shape(0); ++i)
-      for (long j = 0; j < b; ++j) store_packed(s, ld, j, slot_of_row[i], slot_conj_of_row[i], in(i, c0 + j));
+      for (long j = 0; j < b; ++j) store_packed(s, ld, j, slot_of_row[i], slot_conj_of_row[i], in(i, c0 + j), leg);
   }
 
-  // Second transpose buffer with the same size as _scratch and the same 64-byte alignment (FFTW's new-array execute
-  // with the plans made on _scratch requires the planned alignment), allocated on first use.
+  // Second buffer of k_to_q_pair_density for the packed rows of the second leg (ceil(_block / 2) rows of the layout of
+  // _scratch), with the same 64-byte alignment as _scratch (FFTW's new-array execute with the plans made on _scratch
+  // requires the planned alignment), allocated on first use.
   ComplexType* second_scratch() {
-    const long n = _block * (_nk + _scratch_pad);
+    const long n = ((_block + 1) / 2) * (_nk + _scratch_pad);
     if (_scratch_b.empty()) _scratch_b.resize(n + 4);
     auto* p = _scratch_b.data();
     while ((reinterpret_cast<std::uintptr_t>(p) - reinterpret_cast<std::uintptr_t>(_scratch.data())) % 64 != 0) ++p;
@@ -668,7 +670,8 @@ private:
   long _nk = 0;                           // total k-points = n0*n1*n2
   std::vector<long> _mesh_of_k;           // _mesh_of_k[k] = lexicographic mesh slot of input k-point k
   ::nda::array<ComplexType, 2> _scratch;  // (_block, _nk + _scratch_pad) k-contiguous transpose buffer for the FFT
-  double _trim_im2 = 0.0, _trim_abs2 = 0.0;  // squares of the largest |Im v| (self-conjugate rows) and |v| of store_packed
+  // squares of the largest |Im v| and |v| over the self-conjugate rows written by store_packed, per leg
+  std::array<double, 2> _trim_im2 = {0.0, 0.0}, _trim_abs2 = {0.0, 0.0};
   std::vector<ComplexType> _scratch_b;    // second transpose buffer of k_to_q_pair_density (see second_scratch)
   ::nda::array<ComplexType, 2> _pscratch; // (_nk, _pblock + _scratch_pad) buffer of the padded-scratch strided path
 #if defined(ENABLE_FFTW)

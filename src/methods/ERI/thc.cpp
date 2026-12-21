@@ -100,7 +100,8 @@ auto make_grid(utils::Communicator auto&& comm, double ecut, mf::MF& mf, std::st
 }
 
 // The interpolating vectors are truncated to the Coulomb sphere S_q (rho_g for "origin") before the ISDF fit, so at
-// most npw = min_q |S_q| of them can be linearly independent. Beyond that the THC overlap
+// most npw = min_q |S_q| of them can be linearly independent. Called at the start of both fits (thc::intvec_impl), which
+// every route of the pivots passes through: the pivot search, a pivot_file and rotated orbitals. Beyond that the THC overlap
 // matrix S = Z*dagger(Z) is exactly singular; its LU inverse in thc::evaluate() still
 // returns info==0 on roundoff-sized pivots, so the integrals come out silently wrong
 // rather than failing. Refuse to build in that regime.
@@ -114,6 +115,34 @@ void check_npts_vs_pw(long nIpts, long npw, double ecut, bool has_pw_basis)
                 "  The THC integrals would be rank deficient. Increase 'ecut', or raise "
                 "'thresh' / lower 'nIpts' to keep the point count at or below {}.",
                 nIpts, npw, ecut, npw);
+}
+
+// use_fft_kR packs two real columns per FFT and fills the time-reversal partner of every explicit k by conjugation, so it
+// is exact only for T(k,u,r) real at the k-points without a partner. A k-point without a partner is real only if it is its
+// own time-reversal image (-k = k modulo a reciprocal lattice vector, every reduced coordinate 0 or 1/2), and T per spinor
+// component is not real there for npol = 2. Called by the constructor, before any pivot search or fit, so that every ISDF
+// build with the FFT path (more than one k-point) is covered; the run-time check of max|Im T| stays in
+// get_ZquG_Cquv_fft_shared_memory.
+void check_fft_kR_time_reversal(mf::MF const& mf)
+{
+  utils::check(mf.npol_in_basis() == 1,
+               "thc: use_fft_kR = true is implemented for npol = 1 only (T(k,u,r) per spinor component is not real at the "
+               "time-reversal invariant k-points). Use use_fft_kR = false.");
+  auto kc = mf.kpts_crystal();
+  auto kp_trev_pair = mf.kp_trev_pair();
+  constexpr double trim_tol = 1e-6;
+  for(long k=0; k<mf.nkpts(); ++k) {
+    if(kp_trev_pair(k) >= 0) continue;
+    bool trim = true;
+    for(int a=0; a<3; ++a) {
+      const double c2 = 2.0*kc(k,a);
+      trim = trim and std::abs(c2 - std::round(c2)) < trim_tol;
+    }
+    utils::check(trim, "thc: use_fft_kR = true needs the time-reversal partner of every k-point, but k-point {} (crystal "
+                 "coordinates {:.6f} {:.6f} {:.6f}) has none and is not a time-reversal invariant momentum (reduced "
+                 "coordinates 0 or 1/2). The mean field has no time-reversal pairs (noinv = true, an unfolded or "
+                 "read-only mean field). Use use_fft_kR = false.", k, kc(k,0), kc(k,1), kc(k,2));
+  }
 }
 
 auto make_wfc_to_rho(utils::mpi_context_t<mpi3::communicator>& mpi,
@@ -148,10 +177,14 @@ auto make_wfc_to_rho(utils::mpi_context_t<mpi3::communicator>& mpi,
  *  - use_fft_kR: false. true replaces the dense k->R and R->q gemms of the ISDF build by FFTs (full-mesh c2c, the
  *          time-reversal partners are filled by conjugation; two real columns per FFT). Same result up to round-off. Aborts unless the
  *          k-points are the unshifted full Monkhorst-Pack mesh. Host memory with orbitals on an FFT grid only (aborts otherwise).
- *          The transforms treat T(k,u,r) as Hermitian over the mesh, so it must be real at the time-reversal invariant
- *          k-points: the band windows (a_range, b_range, nbnd_protected and the tail of the exclusion) must close every
- *          degenerate set there, and the bands must be converged. The build aborts if max|Im T|/max|T| > 1e-6
- *          there (logged at level 2); use_fft_kR = false has no such condition.
+ *          The transforms treat T(k,u,r) as Hermitian over the mesh, which needs three conditions (use_fft_kR = false has none):
+ *          (1) every k-point without a time-reversal partner in the mean field is a time-reversal invariant momentum (reduced
+ *          coordinates 0 or 1/2), so a mean field without time-reversal pairs (noinv = true, unfolded, read-only) works only
+ *          on an all-invariant mesh such as 2x2x2 (checked at construction); (2) npol = 1 (checked at construction);
+ *          (3) T(k,u,r) is real at those k-points: the band windows (a_range, b_range, nbnd_protected and the tail of the
+ *          exclusion) must close every degenerate set there, and the bands must be converged. The build aborts if
+ *          max|Im T|/max|T| over those k-points, taken for each of the two legs of the pair density, exceeds 1e-6
+ *          (the largest ratio is logged at level 2).
  *  - isdf_pivot_symmetry: false. true computes T(k,u,r) of the ISDF build at the IBZ k only and rotates it into the other
  *          k by the permutation of the pivots (needs pivots closed under the space group, e.g. a
  *          closed pivot_file, listed orbit by orbit if there is more than one node or block; ecut_center = "q"; use_fft_kR = true with
@@ -242,6 +275,7 @@ thc::thc(mf::MF *mf_,
                "Error in thc: isdf_pivot_symmetry requires orbitals on an FFT grid and npol = 1.");
 
   utils::check(memory_frac > 0.0 and memory_frac <= 1.0, "Error in thc: memory_frac = {} must be in (0, 1].", memory_frac);
+  if(use_fft_kR and mf->nkpts() > 1) detail::check_fft_kR_time_reversal(*mf);
 
   // Per-band fit weights for the pivot search and the zeta fit. band_weights is the
   // master switch for both sources, which are combinable band range by band range:
@@ -438,7 +472,7 @@ thc::thc(mf::MF *mf_,
                  "ip_setup_comm","ip_chol","ip_update_res",
                  "GEMM", "shmX", "shmX_check", "VXC",
                  // leaf sub-clocks inside the ZUR loop of get_ZquG_Cquv_fft_shared_memory
-                 "EXTRA_scatter","EXTRA_phase","ZUR_Utr","ZUR_kR","ZUR_had","ZUR_RQ","ZUR_Cquv","ZUR_pack","ZUR_copy",
+                 "EXTRA_scatter","EXTRA_phase","ZUR_Utr","ZUR_Cquv","ZUR_pack","ZUR_copy",
                  "ZUR_kRq","ZUR_wait","ZUR_FFT",
                  // stages of the ISDF build: interpolating_basis, orbital read of the fit, dual head
                  "IntBasis","IV_orbs","ZBAR","ZBAR_gram","ZBAR_solve","ZBAR_head","LS_assemble","LS_solve",
@@ -503,12 +537,10 @@ auto thc::interpolating_points(int iq, int max, nda::range a_range, nda::range b
   bool gamma = (Q(0)*Q(0)+Q(1)*Q(1)+Q(2)*Q(2) < 1e-8);
   if((a_range==b_range) and gamma and (mf->nkpts()!=mf->nkpts_ibz()) ) {
       auto return_v = chol_metric_impl_ibz<MEM,true,true>(iq,max,a_range,b_range,default_cholesky_block_size);
-      detail::check_npts_vs_pw(std::get<0>(return_v).size(), npw_min, ecut, mf->has_wfc_grid());
       Timer.stop("TOTAL");
       return return_v;
   } else {
       auto return_v = chol_metric_impl<MEM,true,true>(iq,max,a_range,b_range,default_cholesky_block_size, C_skai);
-      detail::check_npts_vs_pw(std::get<0>(return_v).size(), npw_min, ecut, mf->has_wfc_grid());
       Timer.stop("TOTAL");
       return return_v;
   }
@@ -540,7 +572,6 @@ auto thc::interpolating_points(nda::MemoryArrayOfRank<4> auto const& C_skai, int
   nda::range a_range(C_skai.extent(2));
   nda::range b_range(mf->nbnd());
   auto return_v = chol_metric_impl<MEM,true,true>(iq,max,a_range,b_range,default_cholesky_block_size,std::addressof(C_skai));
-  detail::check_npts_vs_pw(std::get<0>(return_v).size(), npw_min, ecut, mf->has_wfc_grid());
   Timer.stop("TOTAL");
   return return_v;
 }
@@ -833,10 +864,7 @@ void thc::print_timers()
   app_log(2,"        -> U transpose:    {}",Timer.elapsed("ZUR_Utr"));
   app_log(2,"        -> fft copy-back:  {}",Timer.elapsed("ZUR_copy"));
   app_log(2,"        -> wait for T(k):  {}",Timer.elapsed("ZUR_wait"));
-  app_log(2,"        -> fused k->R, |T|^2, R->q (fft): {}",Timer.elapsed("ZUR_kRq"));
-  app_log(2,"        -> k->R (gemm):    {}",Timer.elapsed("ZUR_kR"));
-  app_log(2,"        -> hadamard (gemm): {}",Timer.elapsed("ZUR_had"));
-  app_log(2,"        -> R->q (gemm):    {}",Timer.elapsed("ZUR_RQ"));
+  app_log(2,"        -> k->R, T_a T_b, R->q (fft or gemm): {}",Timer.elapsed("ZUR_kRq"));
   app_log(2,"        -> C(q,u,v) gather:{}",Timer.elapsed("ZUR_Cquv"));
   app_log(2,"        -> r->G pack:      {}",Timer.elapsed("ZUR_pack"));
   app_log(2,"      - extra (setup): {}",t_extra);

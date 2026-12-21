@@ -807,10 +807,8 @@ auto thc::Xskau_to_sXbkua(int ispin, nda::ArrayOfRank<1> auto const& iu_for_sXb,
 
     }
     mpi->comm.barrier();
-    // linearize and let all tasks reduce?
-    if(mpi->node_comm.root()) {
-      mpi->internode_comm.all_reduce_in_place_n(sXloc.data(),sXloc.size(),std::plus<>{});
-    }
+    // sum over the nodes, in messages below the MPI int count limit
+    sXkua.all_reduce();
     mpi->comm.barrier();
 
     return sXkua;
@@ -2381,8 +2379,8 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
           sPloc(all,all,nda::range(0,nb),all,nda::range(o0-gb0,o1-gb0)) =
                 dPloc(all,all,all,all,nda::range(o0-g_src.first(),o1-g_src.first()));
         mpi->comm.barrier();
-        if( mpi->node_comm.root() )
-          mpi->internode_comm.all_reduce_in_place_n(sPloc.data(),sPloc.size(),std::plus<>{});
+        // sum over the nodes, in messages below the MPI int count limit
+        sPsi_blk.all_reduce();
         mpi->comm.barrier();
         psi_blk_leg = std::addressof(dP);
         psi_blk_gb0 = gb0;
@@ -2440,22 +2438,24 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
 
   // Real-field condition of the FFT path (fft_kR_t packs two real columns per FFT): T(k,u,r) must be real at the self-conjugate
   // k (TRIM), i.e. the band window (and its sub-windows) must close every degenerate set there. The caller (after each
-  // run_pass, on every rank, so the collective is called equally often) all-reduces max|Im T| / max|T| over the TRIM rows;
-  // the largest ratio of the run is logged at level 2.
+  // run_pass, on every rank, so the collective is called equally often) all-reduces, for each leg, max|Im T| and max|T| over
+  // the TRIM rows; the largest ratio of the two legs and passes of the run is logged at level 2.
   constexpr double trim_im_tol = 1e-6;
   double trim_im_ratio_max = 0.0;
   auto check_trim_real = [&]() {
-    auto [d,s] = fft_k->take_trim_defect();
-    std::array<double,2> ds = {d,s};
-    mpi->comm.all_reduce_in_place_n(ds.data(),2,mpi3::max<>{});
-    const double ratio = ds[1] > 0.0 ? ds[0]/ds[1] : 0.0;
-    trim_im_ratio_max = std::max(trim_im_ratio_max,ratio);
-    utils::check(ratio <= trim_im_tol, "thc: with use_fft_kR the pair density T(k,u,r) is taken as real at the self-conjugate "
-                 "k-points (time-reversal invariant momenta), but max|Im T|/max|T| = {:.3e} there (tolerance {:.0e}). Likely "
-                 "causes: the band window cuts a degenerate set of bands at a self-conjugate k-point (a_range, b_range, "
-                 "nbnd_protected or the end of the band range between degenerate bands), or the wavefunctions there are not "
-                 "converged (e.g. a QE scf run with diago_full_acc = .false. and empty bands). Use a window that closes the "
-                 "degenerate sets, regenerate the mean field with converged bands, or use_fft_kR = false.",ratio,trim_im_tol);
+    auto ds = fft_k->take_trim_defect();   // {max|Im T|, max|T|} of leg a, of leg b
+    mpi->comm.all_reduce_in_place_n(ds.data(),4,mpi3::max<>{});
+    for( int leg=0; leg<2; ++leg ) {
+      const double ratio = ds[2*leg+1] > 0.0 ? ds[2*leg]/ds[2*leg+1] : 0.0;
+      trim_im_ratio_max = std::max(trim_im_ratio_max,ratio);
+      utils::check(ratio <= trim_im_tol, "thc: with use_fft_kR the pair density T(k,u,r) is taken as real at the "
+                   "self-conjugate k-points (time-reversal invariant momenta), but max|Im T|/max|T| = {:.3e} there for leg {} "
+                   "(tolerance {:.0e}). Likely causes: the band window cuts a degenerate set of bands at a self-conjugate "
+                   "k-point (a_range, b_range, nbnd_protected or the end of the band range between degenerate bands), or the "
+                   "wavefunctions there are not converged (e.g. a QE scf run with diago_full_acc = .false. and empty "
+                   "bands). Use a window that closes the degenerate sets, regenerate the mean field with converged bands, "
+                   "or use_fft_kR = false.",ratio,leg==0?"a":"b",trim_im_tol);
+    }
   };
 
   // k->R by dense gemm (not fft_on): TRur(R,c) = sum_{k in BZ} exp(-ikR)/nk T(k,c), with T(trev(k)) = conj T(k)
@@ -2524,7 +2524,7 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
   // sym, I1: X(k)_{P,a} = k_phase(k,P) X(k_ibz)_{k_perm(k,P),a} at every explicit k that is not an IBZ point, every pivot P
   // and band a, checked where X is owned: the node-shared sXibz = conj(X) at the IBZ k (with the band weights) gives
   // the reference, the owned elements of the distributed X (times the same weight) the value. Every element is
-  // checked by exactly one rank. Aborts above 1e-10 max|X|; logs the number of elements checked at level 2.
+  // checked by exactly one rank. Aborts above 1e-10 max|X|.
   // Collective on mpi->comm; called once per channel and leg.
   auto check_X_permutation = [&](auto const& Xd, auto const& sXibz_loc, nda::array<double,3> const* wska, int isp_,
                                  const char* leg) {
@@ -2543,13 +2543,10 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
     };
     auto [dmax,xmax] = pivot_symmetry_defect(*ps,ks,kp_to_ibz,pivots,ar.size(),X_kPa);
     double dx[2] = {dmax, xmax};
-    long nchk = ks.size()*pivots.size()*ar.size();
     mpi->comm.all_reduce_in_place_n(dx,2,mpi3::max<>{});
-    mpi->comm.all_reduce_in_place_n(&nchk,1,std::plus<>{});
-    app_log(2," - X permutation check: {} elements (leg {}, spin/pol {})",nchk,leg,isp_);
     utils::check(dx[0] <= 1e-10*dx[1], "Error in get_ZquG_Cquv_fft_shared_memory: X(k) is not the permuted X(k_ibz) "
-                 "(max defect {:.3e}, max |X| {:.3e}). The pivots are not closed under the space group, or the "
-                 "symmetry conventions are violated.", dx[0], dx[1]);
+                 "(leg {}, spin/pol {}, max defect {:.3e}, max |X| {:.3e}). The pivots are not closed under the space "
+                 "group, or the symmetry conventions are violated.", leg, isp_, dx[0], dx[1]);
   };
 
   // calculate T(u,r) for all kpoints and orbital ranges 
@@ -2630,33 +2627,41 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
         F.emplace(T4d_in,T4d_out,math::fft::FFT_MEASURE|math::fft::FFT_DESTROY_INPUT);
       Timer.stop("FFTPLAN");
 
+      // G -> r of the rows kIf_rng of the Tkug of sTkug_u: scatters the T(row,u,g) that scatter_row(kI, T2d(i,all)) writes
+      // for the row kI onto the FFT grid in T4d_in, and transforms it into T4d_dst. Called by build_Tkur and build_UT,
+      // which differ in the rows, the g -> r map and what they do with the result. A rank without rows has no plan.
+      auto scatter_and_fft = [&](auto& T4d_in, auto& T4d_dst, auto&& scatter_row) {
+        // 1. scatter T(row,u,g) onto the FFT grid
+        Timer.start("EXTRA_scatter");
+        auto T2d = nda::reshape(T4d_in,std::array<long,2>{T4d_in.extent(0),rho_g.nnr()});
+        T2d() = ComplexType(0.0);
+        for( auto [i,kI] : itertools::enumerate(kIf_rng) ) scatter_row(kI,T2d(i,all));
+        Timer.stop("EXTRA_scatter");
+        // 2. G -> r
+        Timer.start("FFT"); Timer.start("ZUR_FFT");
+        if( F.has_value() ) F->backward(T4d_in,T4d_dst);
+        Timer.stop("ZUR_FFT"); Timer.stop("FFT");
+      };
+
       // T(k,u,r) = exp(ikr) FFT_{G->r}[scatter T(k,u,g)] for every explicit k, from the Tkug of sTkug_u that
       // fill_Tkug_u filled, into the (nkloc, nI*nnr) array that starts at Tk_1d (Tkur, or the T_b buffer of the Xb leg).
       // Called once per leg (a, then b) of every pass. Collective on node_comm.
       auto build_Tkur = [&](ComplexType* Tk_1d) {
         auto T4d_k = arr_v({kIf_rng.size(),rho_g.mesh(0),rho_g.mesh(1),rho_g.mesh(2)}, Tk_1d + kIf0*rho_g.nnr());
-        // 1. scatter T(k,u,g) of every explicit k onto the FFT grid
-        Timer.start("EXTRA_scatter");
-        auto T2d = nda::reshape(T4d_k,std::array<long,2>{T4d_k.extent(0),rho_g.nnr()});
-        T2d() = ComplexType(0.0);
-        for( auto [i,kI] : itertools::enumerate(kI_rng) ) {
+        // 1. scatter T(k,u,g) of every explicit k, G -> r
+        scatter_and_fft(T4d_k,T4d_out,[&](long kI, auto&& row) {
           long ik = kI/nI;
           long iI = kI%nI;
           auto k = kp_order(ik);
-          auto Tk = sTkug_u_loc(ik,iI,all);
           auto w_to_r = ( k < nkpts_ibz ? wfc_to_rho() : swfc_to_rho_sym.local()(k_to_s(k)-1,all) );
-          nda::copy_select(true,w_to_r,ComplexType(1.0),Tk,ComplexType(0.0),T2d(i,all));
-        }
-        Timer.stop("EXTRA_scatter");
-        // 2. G -> r
-        Timer.start("FFT"); Timer.start("ZUR_FFT");
-        if( F.has_value() ) F->backward(T4d_k,T4d_out);   // a rank without rows has no plan
-        Timer.stop("ZUR_FFT"); Timer.stop("FFT");
+          nda::copy_select(true,w_to_r,ComplexType(1.0),sTkug_u_loc(ik,iI,all),ComplexType(0.0),row);
+        });
         Timer.start("ZUR_copy");
         if( F.has_value() ) T4d_k() = T4d_out();
         Timer.stop("ZUR_copy");
-        // 3. T(k,u,r) *= phase(k,r), the missing exp(ikr)
+        // 2. T(k,u,r) *= phase(k,r), the missing exp(ikr)
         Timer.start("EXTRA_phase");
+        auto T2d = nda::reshape(T4d_k,std::array<long,2>{T4d_k.extent(0),rho_g.nnr()});
         for( auto [i,kI] : itertools::enumerate(kI_rng) ) {
           long ik = kI/nI;
           T2d(i,all) *= sf_phase_k.local()(ik,all);
@@ -2676,22 +2681,14 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
       auto build_UT = [&](ComplexType* Tin_1d, ComplexType* U_1d, ComplexType* UT_1d) {
         auto T4d_k = arr_v({kIf_rng.size(),rho_g.mesh(0),rho_g.mesh(1),rho_g.mesh(2)}, Tin_1d + kIf0*rho_g.nnr());
         auto U4d = arr_v({kIf_rng.size(),rho_g.mesh(0),rho_g.mesh(1),rho_g.mesh(2)}, U_1d + kIf0*rho_g.nnr());
-        // 1. scatter the IBZ T(k_ibz,u,g) onto the FFT grid
-        Timer.start("EXTRA_scatter");
-        auto T2d = nda::reshape(T4d_k,std::array<long,2>{T4d_k.extent(0),rho_g.nnr()});
-        T2d() = ComplexType(0.0);
-        for( auto [i,kI] : itertools::enumerate(kIf_rng) ) {
+        // 1. scatter the IBZ T(k_ibz,u,g) onto the FFT grid, G -> r
+        scatter_and_fft(T4d_k,U4d,[&](long kI, auto&& row) {
           long k = kI/nI;
           long iI = kI%nI;
-          nda::copy_select(true,wfc_to_rho(),ComplexType(1.0),sTkug_u_loc(k,iI,all),ComplexType(0.0),T2d(i,all));
-        }
-        Timer.stop("EXTRA_scatter");
-        // 2. G -> r
-        Timer.start("FFT"); Timer.start("ZUR_FFT");
-        if( F.has_value() ) F->backward(T4d_k,U4d);   // a rank without rows has no plan
-        Timer.stop("ZUR_FFT"); Timer.stop("FFT");
+          nda::copy_select(true,wfc_to_rho(),ComplexType(1.0),sTkug_u_loc(k,iI,all),ComplexType(0.0),row);
+        });
         mpi->node_comm.barrier();
-        // 3. U^T(k,r,u) = U(k,u,r): tasks of one k and 64 consecutive r, the pivots in blocks of 16
+        // 2. U^T(k,r,u) = U(k,u,r): tasks of one k and 64 consecutive r, the pivots in blocks of 16
         Timer.start("ZUR_Utr");
         {
           constexpr long RB = 64, UB = 16;
@@ -2760,14 +2757,14 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
 
         if(not fft_on) {
           // Using dense gemm: T(R,u,r) = sum_k exp(-ikR)/nk T(k,u,r)
-          Timer.start("ZUR_kR");
+          Timer.start("ZUR_kRq");
           if(nkpts>1) {
             k_to_R_all(Tkur,TRur);
           } else {
             TRur(0,all) = Tkur(0,all);
           }
           mpi->node_comm.barrier();
-          Timer.stop("ZUR_kR");
+          Timer.stop("ZUR_kRq");
         }
       }
 
@@ -2780,7 +2777,7 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
 
         if(not fft_on) {
           // Using dense gemm: in place in TRur
-          Timer.start("ZUR_had");
+          Timer.start("ZUR_kRq");
           {
             auto [n0,n1] = itertools::chunk_range(0,TRur.size(),mpi->node_comm.size(),mpi->node_comm.rank());
             // remember that in this case, we reuse TRur (multiply in place)
@@ -2788,7 +2785,7 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
             for( long n=0; n<(n1-n0); ++n, ++p ) *p = std::conj(*p)*(*p);
           }
           mpi->node_comm.barrier();
-          Timer.stop("ZUR_had");
+          Timer.stop("ZUR_kRq");
         }
 
       } else {
@@ -2824,22 +2821,22 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
 
         if(not fft_on) {
           // Using dense gemm: T(R,u,r) = sum_k exp(-ikR)/nk T(k,u,r), then ZRur = conj(T_a(R)) * T_b(R)
-          Timer.start("ZUR_kR");
+          Timer.start("ZUR_kRq");
           if(nkpts>1) {
             k_to_R_all(Tkur,TRur);
           } else {
             TRur(0,all) = Tkur(0,all);
           }
           mpi->node_comm.barrier();
-          Timer.stop("ZUR_kR");
+          Timer.stop("ZUR_kRq");
 
-          Timer.start("ZUR_had");
+          Timer.start("ZUR_kRq");
           auto [n0,n1] = itertools::chunk_range(0,TRur.size(),mpi->node_comm.size(),mpi->node_comm.rank());
           auto p = TRur_1d.data()+n0;
           auto pz = ZRur_1d.data()+n0;
           for( long n=0; n<(n1-n0); ++n, ++p, ++pz ) (*pz) *= (*p);
           mpi->node_comm.barrier();
-          Timer.stop("ZUR_had");
+          Timer.stop("ZUR_kRq");
         }
       } // (not Xb.has_value())
 
@@ -2875,14 +2872,14 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
               const ComplexType ph = sym_phase_k(ik,r);
               if( k < nkpts_ibz ) {
                 ComplexType const* U = UT + (k*nnr+r)*nI + c0;
-                for( long j=0; j<w; ++j ) fft_k->store_packed(s,ld,j,p,pc,ph*U[j]);
+                for( long j=0; j<w; ++j ) fft_k->store_packed(s,ld,j,p,pc,ph*U[j],leg);
               } else {
                 ComplexType const* Ub = UT + (kp_to_ibz(k)*nnr+sym_M_S(k_to_s(k)-1,r))*nI;
                 for( long j=0; j<w; ++j ) {
                   long P = u_first+c0+j;
                   long iI_ibz = ps->k_perm(k,P) - u_first;   // the block is closed under k_perm
                   ComplexType const c = std::conj(ps->k_phase(k,P));
-                  fft_k->store_packed(s,ld,j,p,pc,ph*(c*Ub[iI_ibz]));
+                  fft_k->store_packed(s,ld,j,p,pc,ph*(c*Ub[iI_ibz]),leg);
                 }
               }
             }
@@ -2928,7 +2925,7 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
         Timer.stop("ZUR_kRq");
       } else {
         // Using dense gemm
-        Timer.start("ZUR_RQ");
+        Timer.start("ZUR_kRq");
         if(nkpts>1) {
           auto f_RQ = sf_RQ.local();
           math::shm::blas::detail::gemm(mpi->node_comm,ComplexType(1.0),f_RQ,ZRur,ComplexType(0.0),Zqur);
@@ -2936,7 +2933,7 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
           Zqur(0,all) = ZRur(0,all);
         }
         mpi->node_comm.barrier();
-        Timer.stop("ZUR_RQ");
+        Timer.stop("ZUR_kRq");
       }
 
       // update kI to new range: {0,nqpts_ibz*nI}
