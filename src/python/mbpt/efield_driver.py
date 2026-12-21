@@ -125,6 +125,13 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
         and w_irrep_blocks. Unsupported layouts retain the distributed transforms.
         The shared workspace has a separate 64 GiB limit. Default False.
 
+    response_div_treatment : str or None
+        Divergence treatment of the response head only (Δε⁻¹ in the ΔW rung of GW, and the head term of ΔΣ that
+        multiplies G). The equilibrium head (ε⁻¹ of W_c, in ΔG W_c and the HSEX preconditioner) always uses the
+        ``div_treatment`` of the checkpoint. With ``field_from_z`` the response value must be point-group invariant
+        (see ``field_from_z``); a ``metal`` treatment is rejected for either head. None (default): the response head
+        uses the checkpoint value, and the result is that of a run without the option.
+
     field_symmetry_diagnostics : bool
         Opt in to the Hermiticity / reality / T_d-invariance log lines ("field_sym_diag") of the field kernels, which
         measure ||A - A^dag||/||A|| and ||Im X_R||/||X_R|| of dG, dPi, dW, dSigma, G^R, W^R once per solve and the

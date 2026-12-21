@@ -320,6 +320,7 @@ void fill_lr_kernel_params(lr_params& p, lr_kernel_spec const& kernel, lr_W_inpu
   p.eps_inv_head     = W.ops ? &W.ops->eps_inv_head : nullptr;
   p.eps_inv_head_w   = W.ops ? &W.ops->eps_inv_head_w : nullptr;
   p.div_treatment    = W.div_treatment;
+  p.response_div_treatment = W.response_div_treatment;
   p.hf_div_treatment = W.hf_div_treatment;
 }
 

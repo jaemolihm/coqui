@@ -713,6 +713,8 @@ void write_efield_results(std::string const& out_file, efield_results const& res
  *                   store_parent_symmetry; not with the extra modes of run_phonon. The ε∞ off-diagonal elements are
  *                   exactly zero, the diagnostics herm_* are those of the 1 x 1 block, niter and trace_GE_rel are zero
  *                   for the directions not solved; the attribute field_from_z is written.
+ *   response_div_treatment  unset; the div_treatment of the head of the response Δε⁻¹ (ΔW rung and the ΔΣ term that multiplies G),
+ *                   overriding that of the checkpoint. The equilibrium head (W_c in ΔG·W_c, HSEX) always uses the checkpoint's.
  * The kernel, hessian, fix_density and preconditioner keys of run_lr are driven here and rejected if given.
  *
  * Extra static modes (`extra` set). Phase A2 also solves the n_extra modes of the stack extra->DeltaH0_mskij, in the same
@@ -1061,19 +1063,22 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
                "run_lr_efield_calc: method '{}' needs a ground state {} a self-energy, but the checkpoint {} {}.",
                method, has_sigma ? "with" : "without", input_file,
                has_sigma_gs ? "carries one (use method = 'GW0' or 'GW')" : "has Σ = 0 (use method = 'HF' or lower)");
-  // div_treatment of W: read only if the kernel has a W rung, since an HF ground state stores none
-  const std::string effective_div = has_sigma and response_div_treatment.empty()
-      ? read_div_treatment(*mpi, input_file, input_grp) : response_div_treatment;
+  // The equilibrium head (ε⁻¹ of W_c, in ΔG·W_c and HSEX) always takes the div_treatment of the checkpoint, read only if the
+  // kernel has a W rung since an HF ground state stores none. The response head (Δε⁻¹ in the ΔW rung, G·ΔW) takes the
+  // override response_div_treatment if given.
+  const std::string equilibrium_div = has_sigma ? read_div_treatment(*mpi, input_file, input_grp) : std::string();
+  const std::string response_div = response_div_treatment.empty() ? equilibrium_div : response_div_treatment;
   if (!response_div_treatment.empty())
-    app_log(2, "run_lr_efield_calc: overriding response div_treatment to '{}'", effective_div);
+    app_log(2, "run_lr_efield_calc: response div_treatment '{}' (equilibrium head: '{}' of the checkpoint)", response_div,
+            equilibrium_div);
   // The response head Δε⁻¹ enters only through the ΔW rung (sigma_G_dW, GW); the ground-state head of GW0 is one number per iω
   // and isotropic. The head of a z field is the rotation of that of an x field only if it is invariant under the point group
   if (field_from_z && kernel_a.sigma_G_dW) {
-    const std::string& div = effective_div;
+    const std::string& div = response_div;
     const bool closed_fit = div.starts_with("gygi_") && div.find("_closed") != std::string::npos &&
                             div.find("gygi_smallest_q") == std::string::npos && div.find("gygi_extrplt") == std::string::npos;
     utils::check(div == "ignore_g0" || (div.find("2d") == std::string::npos && (closed_fit || div == "gygi_average")),
-                 "run_lr_efield_calc: field_from_z needs a point-group invariant head, but the ground state's div_treatment is '{}'; "
+                 "run_lr_efield_calc: field_from_z needs a point-group invariant response head, but its div_treatment is '{}'; "
                  "use the '_closed' suffix (e.g. 'gygi_closed'), 'gygi_average' or 'ignore_g0'.", div);
   }
   app_log(2, "run_lr_efield_calc: method {}, K_a = {{{}}}, K^X = {{{}}}; U = {:.2f} MB, efield arrays ≈ 7U per node "
@@ -1147,13 +1152,15 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   if (stream) {
     utils::check(!io::check_child_exists(pt,"div_treatment"),"field W must use checkpoint div_treatment");
     W.ops = std::make_shared<lr_W_operands>();
-    W.div_treatment = effective_div;
+    W.div_treatment = equilibrium_div;
     W.hf_div_treatment = read_hf_div_treatment(*mpi,input_file,input_grp);
   } else W = load_lr_W(*mpi, thc, ft, input_file, input_grp, pt, W_needs, recompute_W, reuse_W,
                      screened_interaction_file, "checkpoint", &*state.opt_sG_tskij, nullptr, init_timer);
-  utils::check(W.div_treatment.find("metal") == std::string::npos,
-               "run_lr_efield_calc: the div_treatment '{}' selects the metallic branch, which is not supported, ε∞ needs the "
-               "gapped treatment (note sec:largeDN).", W.div_treatment);
+  W.response_div_treatment = response_div;  // the equilibrium head is W.div_treatment, that of the checkpoint
+  for (std::string const& div : {W.div_treatment, W.response_div_treatment})
+    utils::check(div.find("metal") == std::string::npos,
+                 "run_lr_efield_calc: the div_treatment '{}' selects the metallic branch, which is not supported, ε∞ needs the "
+                 "gapped treatment (note sec:largeDN).", div);
   if (!stream) state.opt_sG_tskij.reset();
   build_lr_W_operands(*mpi, thc, ft, W_needs, W);
   if (stars) {

@@ -96,7 +96,8 @@ namespace methods {
        *   DeltaX (IBC) terms. The ΔG of term 1 is checked for this symmetry; the ΔW of term 2 is not, and must be
        *   the one computed with the same tr_pairing.
        */
-      lr_gw(nda::array<double, 1> const& q_pert, std::string div = "gygi", bool tr_pairing = false);
+      lr_gw(nda::array<double, 1> const& q_pert, std::string div = "gygi", bool tr_pairing = false,
+            std::string div_response = "");
 
       ~lr_gw() {}
 
@@ -283,7 +284,8 @@ namespace methods {
       bool _vector = false, _tr_odd = false;
       std::optional<lr_field_pairs> _spatial;
       nda::array<double, 1> _q_pert;
-      std::string _div_treatment;     // "ignore_g0" or a "gygi" variant
+      std::string _div_treatment;     // "ignore_g0" or a "gygi" variant; the equilibrium head of ΔΣ term 1 (ΔG with W_c)
+      std::string _div_response;      // the response head Δε⁻¹ of ΔΣ term 2 (G with ΔW)
       bool _kpq_map_initialized = false;
       nda::array<int, 1> _kpq_map;   // k → k+q_pert mapping (full BZ); identity for q_pert=0
       utils::TimerManager _Timer;

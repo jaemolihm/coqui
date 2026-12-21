@@ -475,7 +475,8 @@ struct lr_W_inputs {
   /// The raw W_c(iω) that load_lr_W read or recomputed and build_lr_W_operands consumes; empty when `ops` came from
   /// the cache.
   std::optional<lr_W_operands::dArr_4D_t> opt_dWc_wqPQ;
-  std::string div_treatment = "gygi";
+  std::string div_treatment = "gygi";  ///< the equilibrium head (of W_c), always that of the checkpoint
+  std::string response_div_treatment;  ///< head of the response Δε⁻¹; empty: div_treatment
   std::string hf_div_treatment;
 };
 

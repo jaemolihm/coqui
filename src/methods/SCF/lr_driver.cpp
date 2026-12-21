@@ -399,13 +399,13 @@ void lr_driver::lr_setup(
     _lr_hf_pc->set_shared_U_cache(p.hf_U_cache);
   }
   if (K.has_sigma()) {
-    _lr_gw = std::make_unique<solvers::lr_gw>(_lr_dyson.q_vec(), p.div_treatment, p.tr_pairing);
+    _lr_gw = std::make_unique<solvers::lr_gw>(_lr_dyson.q_vec(), p.div_treatment, p.tr_pairing, p.response_div_treatment);
     _lr_gw->set_ibz_G_map(p.ibz_G_map);
   }
   // Split-term mode (one-shot G0W0) needs a second lr_gw for term 2: each solver
   // caches a workspace keyed on its (term1,term2) usage.
   if (p.split_sigma_terms) {
-    _lr_gw2 = std::make_unique<solvers::lr_gw>(_lr_dyson.q_vec(), p.div_treatment, p.tr_pairing);
+    _lr_gw2 = std::make_unique<solvers::lr_gw>(_lr_dyson.q_vec(), p.div_treatment, p.tr_pairing, p.response_div_treatment);
     _lr_gw2->set_ibz_G_map(p.ibz_G_map);
   }
   if (K.sigma_G_dW) {
@@ -645,10 +645,11 @@ void lr_driver::apply_kernel_gw(
 
   // Extract Δeps_inv_head from ΔW for divergence correction term 2 (q_pert=0 only)
   nda::array<ComplexType, 1> delta_eps_inv_head;
-  if (p.div_treatment != "ignore_g0" && is_q_gamma()) {
+  const std::string& response_div = p.response_div_treatment.empty() ? p.div_treatment : p.response_div_treatment;
+  if (response_div != "ignore_g0" && is_q_gamma()) {
     auto [delta_eps_inv_q, delta_head] =
         solvers::div_utils::eps_inv_head_t(
-            dDeltaW_tqPQ, thc, *thc.MF(), _dyson.FT(), p.div_treatment, /*is_lr=*/true,
+            dDeltaW_tqPQ, thc, *thc.MF(), _dyson.FT(), response_div, /*is_lr=*/true,
             compact ? p.field_stars : nullptr, p.vector_source);
     delta_eps_inv_head = std::move(delta_head);
   }

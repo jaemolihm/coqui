@@ -52,9 +52,10 @@
 namespace methods {
   namespace solvers {
 
-    lr_gw::lr_gw(nda::array<double, 1> const& q_pert, std::string div, bool tr_pairing)
+    lr_gw::lr_gw(nda::array<double, 1> const& q_pert, std::string div, bool tr_pairing, std::string div_response)
       : _q_pert(q_pert),
         _div_treatment(std::move(div)),
+        _div_response(div_response.empty() ? _div_treatment : std::move(div_response)),
         _tr_pairing(tr_pairing),
         _Timer() {
 
@@ -987,7 +988,8 @@ namespace methods {
         thc_reader_t& thc,
         const nda::array<ComplexType, 1>& eps_inv_head,
         bool is_unpert_G) {
-      auto div_treatment = _div_treatment;
+      // ΔG with the equilibrium head (term 1), G with the response head (term 2)
+      auto div_treatment = is_unpert_G ? _div_response : _div_treatment;
       app_log(3, "  LR divergence correction: {}", div_treatment);
 
       if (thc.MF()->nqpts_ibz() == 1 and div_treatment != "ignore_g0") {
