@@ -1108,10 +1108,11 @@ nda::array<double,1> dk_at_shortest_superlattice_midpoint(nda::ArrayOfRank<1> au
 //  (c) shifted_sphere_ecut_max(mesh): below it no slot has two aliases in S_q for any q (checked on random dk),
 //      above it one does (dk = -L/2, L the shortest mesh-superlattice vector).
 // THC V(q,u,v) of the ISDF build with use_fft_kR=true (FFT k->R and R->q) vs use_fft_kR=false (dense gemm) on the same
-// interpolating points. The fixtures have time-reversal pairs and TRIM points (si333: 1, lih223: 4; so the conjugate fill of
-// fft_kR_t::k_to_q_pair_density and the self-conjugate rows are both exercised) and an IBZ q list; with a_range != b_range the
-// Xb branch of the build is taken. The gemm and the FFT evaluate the same sums, so the tolerance is round-off:
-// 1e-12 relative (Frobenius norm of the difference over the norm of V), about 100x the measured difference (1e-14).
+// interpolating points. si333 (1 TRIM point) and lih223 (4) have time-reversal pairs, so the conjugate fill of
+// fft_kR_t::k_to_q_pair_density and the self-conjugate rows are both exercised; GaAs222_hf has only TRIM points and no pairs.
+// With a_range != b_range the Xb branch of the build is taken. The gemm and the FFT evaluate the same sums, so the default
+// tolerance is round-off: 1e-12 relative (Frobenius norm of the difference over the norm of V), about 100x the measured
+// difference (1e-14); see thc_use_fft_kR_all_trim for its larger one.
 static void check_thc_use_fft_kR(std::string const& mf_name, bool distinct_ranges, long n_trim,
                                  long na_window = 0, long nb_window = 0, double tol = 1e-12)
 {
@@ -1161,12 +1162,13 @@ TEST_CASE("thc_use_fft_kR", "[methods]")
 
 // A mean field without time-reversal pairs whose 8 k-points are all time-reversal invariant (GaAs 2x2x2, noinv): every k-point is a
 // self-conjugate row of the FFT path. V of use_fft_kR on vs off on the band windows [0,5) x [0,9) (distinct ranges) and [0,9) x [0,9),
-// which close the degenerate sets at every k. The FFT path takes T as real at these k, so V_on - V_off is set by the time-reversal
-// defect of the band projector (max over the k-points of ||P - P^T-image|| / ||P||, check_tr.py of the fixture): 3.8e-11 and 1.5e-10 for
-// the windows [0,5) and [0,9) of this fixture (the fixture is converged with diago_full_acc and conv_thr = 1e-12). With distinct
-// ranges V_on - V_off is linear in it (measured 7.9e-10 = 21 times the defect of [0,5); the previous fixture, converged to
-// 1e-8, had a defect of 2.6e-8 and 4.7e-7 = 18 times it); with equal ranges |T|^2 enters and the difference is 5.5e-11 (7e-11 before).
-// The bound 1e-8 is 13 times the measured distinct-range difference and 47 times below the previous fixture's.
+// which close the degenerate sets at every k. The FFT path drops Im T at these k, which is the time-reversal defect of the
+// band projectors: 3.8e-11 and 1.5e-10 (relative, max over k) for the windows [0,5) and [0,9), with the fixture converged to
+// diago_full_acc and conv_thr = 1e-12.
+//  - distinct ranges: Im(Ta^* Tb) is of first order in the defects of both legs. V_on - V_off is 7.9e-10; it is 4.7e-7 for
+//    wavefunctions of the same system with a 400 to 700 times larger defect.
+//  - equal ranges: |T|^2 has the defect at second order only. V_on - V_off = 5.5e-11 does not depend on the defect.
+// The bound 1e-8 is 13 times the measured distinct-range difference and 47 times below that of the larger defect.
 TEST_CASE("thc_use_fft_kR_all_trim", "[methods]")
 {
   check_thc_use_fft_kR("qe_GaAs222_hf",true,8,5,9,1e-8);
