@@ -952,8 +952,10 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
   if (_blocks && _blocks->frequency_W) {
     auto& W = *_blocks->frequency_W;
     _Timer.start("LR_W_FREQ_COMM");
+    _Timer.start("LR_W_FREQ_ALLOC");
     lr_w_irrep_cache::matrices local(W.communicator(), W.grid(), W.global_shape(), W.local_shape(),
                                      W.origin(), W.block_size());
+    _Timer.stop("LR_W_FREQ_ALLOC");
     math::nda::redistribute(dDeltaPi_wqPQ, local);
     _Timer.stop("LR_W_FREQ_COMM");
     lr_dyson_W_in_place(local, W, W, *_balance, _W_full_borrowed, _W_full_borrowed, *_pool_comm);

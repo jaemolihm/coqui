@@ -199,7 +199,9 @@ namespace solvers {
     auto& ftT = _scr_fourier.timer();
     if (_blocks) {
       if (_blocks->frequency_W)
-        app_log(level, "{}  - LR W frequency exchanges: {:.3f} sec", indent, _Timer.elapsed("LR_W_FREQ_COMM"));
+        app_log(level, "{}  - LR W frequency exchanges: {:.3f} sec (buffer allocation: {:.3f} sec, redistribute: {:.3f} sec)",
+                indent, _Timer.elapsed("LR_W_FREQ_COMM"), _Timer.elapsed("LR_W_FREQ_ALLOC"),
+                _Timer.elapsed("LR_W_FREQ_COMM") - _Timer.elapsed("LR_W_FREQ_ALLOC"));
       app_log(level, "{}  - LR W block setup: {:.3f} sec", indent, _Timer.elapsed("LR_W_BLOCK_SETUP"));
       app_log(level, "{}  - LR W basis: {:.3f} sec, block products: {:.3f} sec", indent,
               _Timer.elapsed("LR_W_BASIS"), _Timer.elapsed("LR_W_BLOCK_MULT"));

@@ -85,17 +85,22 @@ namespace bdft_tests {
   }
 
   TEST_CASE("lr_field_frequency_ownership", "[methods][thc][gw]") {
-    // Compare all per-rank rectangles to exact (q,ω) coverage and the old maximum row count.
+    // Compare all per-rank rectangles to exact (q,ω) coverage, the old maximum row count, and q-major owners
+    // (the owners of each q are consecutive ranks and q never decreases with the rank).
     auto check = [](long nw, long nq, long ranks) {
       long cap = (nw + ranks/nq - 1) / (ranks/nq);
       std::vector<double> cost(nq);
       for (long j = 0; j < nq; ++j) cost[j] = (j % 3 == 0) ? 0.4 : (j % 3 == 1 ? 0.625 : 1.);
       std::vector<int> seen(nw*nq);
+      long previous_q = 0;
       for (long r = 0; r < ranks; ++r) {
         auto [q,lo,hi] = solvers::lr_w_irrep_cache::frequency_slice(nw, ranks, r, cost);
         REQUIRE((q >= 0 && q < nq && lo >= 0 && hi <= nw && hi > lo && hi-lo <= cap));
+        REQUIRE((q == previous_q || q == previous_q + 1));
+        previous_q = q;
         for (long w = lo; w < hi; ++w) ++seen[q*nw+w];
       }
+      REQUIRE(previous_q == nq-1);
       REQUIRE(std::all_of(seen.begin(), seen.end(), [](int count) { return count == 1; }));
     };
     for (long nq = 1; nq <= 7; ++nq)
