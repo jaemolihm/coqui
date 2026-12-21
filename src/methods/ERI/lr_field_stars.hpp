@@ -78,7 +78,9 @@ struct field_stars {
     };
     for (long s : seed_reps) {
       utils::check(s >= 0 && s < rep.size(), "field_ibz: seed representative {} out of range [0, {})", s, rep.size());
-      utils::check(rep(s) < 0, "field_ibz: seed representative {} lies in an already seeded star", s);
+      utils::check(rep(s) < 0,
+                   "field_ibz needs a mean field and q points reduced with the parent group and time reversal: the IBZ points {} and {} "
+                   "lie in one star (a mean field made without time reversal, or with no_q_sym).", rep(s), s);
       add_star(int(s));
     }
     for (int i = 0; i < rep.size(); ++i) {
@@ -87,30 +89,6 @@ struct field_stars {
     }
   }
 };
-
-/**
- * The first pair of the seed points `seeds` (indices into `pts`, crystal coordinates) that lie in one star of the operations `ops`
- * (extended by time reversal if `time_reversal`: k -> ±R^{-T} k), as (i, j), or nullopt if every seed is the only seed of its star.
- *
- * Called by run_lr_efield_calc for the k and q seeds of a symmetry-reduced parent: the parent stars of the B3 assembly
- * (scalar_stars) are seeded with the IBZ points and use time reversal, so an IBZ made without time reversal, or without
- * symmetry for q (no_q_sym), puts two seeds in one star.
- */
-inline std::optional<std::array<long, 2>> two_seeds_in_one_star(nda::array<double, 2> const& pts,
-                                                         std::vector<utils::symm_op> const& ops,
-                                                                std::vector<long> const& seeds, bool time_reversal) {
-  for (long i : seeds)
-    for (int member = 0; member < (time_reversal ? 2 : 1) * int(ops.size()); ++member) {
-      const int g = member % int(ops.size());
-      double y[3]{};
-      for (int a = 0; a < 3; ++a)
-        for (int b = 0; b < 3; ++b) y[a] += pts(i, b) * ops[g].Rinv(b, a);
-      if (member >= int(ops.size())) for (double& x : y) x = -x;  // time reversal
-      const auto j = utils::find_kpoint(pts, y[0], y[1], y[2], 1e-8);
-      if (j >= 0 && j != i && std::find(seeds.begin(), seeds.end(), j) != seeds.end()) return std::array<long, 2>{i, long(j)};
-    }
-  return std::nullopt;
-}
 
 struct lr_field_stars {
   // Physical pivot tile behind the packed equilibrium W(t,R,column) cache.

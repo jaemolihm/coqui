@@ -327,9 +327,9 @@ void mbpt(std::string solver_type, eri_t &eri, ptree const& pt)
   auto pivot_permutation = io::get_value_with_default<bool>(pt, "pivot_permutation", false);
   if (pivot_permutation) {
     // The HF exchange and the GW fast path cut the (P, Q) grid at closed pivot blocks (no dense fallback for this)
-    long n_closed_blocks = 0;   // closed pivot blocks of the correlated THC
-    if constexpr (requires { eri.corr_eri->get().pivot_symmetry(); }) n_closed_blocks = eri.corr_eri->get().pivot_symmetry().block_start.size();
-    scr_coulomb_t::check_closed_blocks_fit_grid(mpi->comm.size(), n_closed_blocks);
+    if constexpr (requires { eri.corr_eri->get().pivot_symmetry(); })
+      scr_coulomb_t::check_closed_blocks_fit_grid(mpi->comm.size(), eri.corr_eri->get().pivot_symmetry().block_start.size());
+    else utils::check(false, "pivot_permutation needs a THC ERI (closed pivot blocks).");
   }
   hf_t hf(hf_div_treatment, pivot_permutation);
   if(solver_type == "rpa") {
