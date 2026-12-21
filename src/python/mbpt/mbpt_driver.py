@@ -245,6 +245,15 @@ def run_gw(params, h_int,
             correlated subspace.
         - ``dump_w_to_h5`` *(bool, optional, default ``False``)* — if ``True``,
           saves the screened interaction W to the checkpoint file.
+        - ``pivot_permutation`` *(bool, optional, default ``False``)* — opt-in fast symmetry
+          path of Pi, W and the self-energy (``screen_type="rpa"``, THC pivots closed under the space group
+          and listed orbit by orbit). Pi and Sigma lift G at the IBZ k-points only, W is solved in the irrep
+          blocks of the little group of each IBZ q, and only one of the pivot blocks (o, o') and (o', o) is
+          computed. It replaces the former ``w_irrep_blocks``, ``unordered_pair_orbits``,
+          ``real_pair_orbits``, ``cache_G_R_reps`` and ``W_ranks_per_matrix`` options, which now abort.
+          When the run is not eligible (nspin or npol is not 1, ``dump_w_to_h5``, the THC Coulomb kernel not
+          in core, fewer closed pivot blocks than ranks along an axis of the (P, Q) grid) the GW step runs
+          the dense path and the reason is logged.
 
     h_int : ThcCoulomb or CholCoulomb
         Primary Coulomb interaction object, used for both the polarizability and

@@ -32,6 +32,7 @@
 #include "methods/tests/test_common.hpp"
 #include "methods/tests/closed_pivots.hpp"
 #include "utilities/mpi_context.h"
+#include "utilities/proc_meminfo.hpp"
 #include "mean_field/default_MF.hpp"
 
 #include "methods/ERI/mb_eri_context.h"
@@ -290,12 +291,9 @@ namespace bdft_tests {
 
   }
 
-  // gw_t / scr_coulomb_t(unordered_pair_orbits) vs the same solvers without it (both pivot_permutation, w_irrep_blocks and
-  // cache_G_R_reps), one scGW iteration from G0 on LiH 2x2x2 with symmetry and the 79 closed pivots of
-  // thc_hf_pivot_permutation_qe (4 closed blocks): the self-energy Sigma, the Fock matrix F, the density matrix Dm, the energies and the
   // eps_inv head of a Hermitian W(tau, q) in the pivot basis, summed from the selected block pairs only (selection of the unordered
   // pair orbits: block pair (o, o') with o <= o', diagonal blocks whole, the rest of the tile zero) vs the dense head of the whole W.
-  // Negative control: the selected half summed without the selection (as the default path does) is off by O(1).
+  // Negative control: the selected half summed without the selection (as the dense path does) is off by O(1).
   // Runs on one rank (the closed THC pivots of qe_lih222_sym need one tile).
   TEST_CASE("eps_inv_head_unordered_pair_orbits_qe", "[methods][thc][gw][qe][pivot_permutation]") {
     auto& mpi = utils::make_unit_test_mpi_context();
@@ -668,25 +666,33 @@ namespace bdft_tests {
     mpi->comm.barrier();
   }
 
-  // pivot_ineligibility / cache rule: scr_coulomb_t::pivot_permutation_ineligibility names the first condition of the fast path that fails
-  // (empty if none does), and scr_coulomb_t::cache_G_R_reps_fits keeps the G_R_reps cache only if it takes at most half of the free memory
-  // of every node. Negative controls: dump_w_to_h5 and an out-of-core Coulomb kernel are named; a cache of 1e18 B per rank does not fit,
-  // one of 0 B does. The tau-axis condition is the one of Pi_tau_proc_grid (t_pgrid[0] != 1 is named).
+  // pivot_permutation_ineligibility names the first condition of the fast path that fails (empty if none does): dump_w_to_h5, an out-of-core
+  // Coulomb kernel and fewer closed pivot blocks than ranks along an axis of the (P, Q) grid of Pi_tau_perm_proc_grid (one block fewer than
+  // the larger axis is named, the larger axis is eligible).
   TEST_CASE("pivot_permutation_ineligibility_qe", "[methods][thc][gw][qe][pivot_permutation]") {
     auto& mpi = utils::make_unit_test_mpi_context();
     auto mf = std::make_shared<mf::MF>(mf::default_MF(mpi, "qe_lih222_sym"));
-    imag_axes_ft::IAFT ft(1000, 1.2, imag_axes_ft::ir_basis, "high");
-    long nt_half = (ft.nt_f() % 2 == 0) ? ft.nt_f() / 2 : ft.nt_f() / 2 + 1;
-    auto [t_pgrid, t_bsize] = solvers::scr_coulomb_t::Pi_tau_proc_grid(mpi->comm.size(), nt_half, mf->nqpts_ibz(), mf->nspin(), mf->nkpts());
-    auto why = solvers::scr_coulomb_t::pivot_permutation_ineligibility(*mf, ft, mpi->comm.size(), true, false);
-    // the tau axis is the only condition that depends on the number of ranks
-    REQUIRE(why.empty() == (t_pgrid[0] == 1));
-    if (t_pgrid[0] != 1) REQUIRE(why.find("tau axis") != std::string::npos);
-    REQUIRE(solvers::scr_coulomb_t::pivot_permutation_ineligibility(*mf, ft, 1, true, true).find("dump_w_to_h5") != std::string::npos);
-    REQUIRE(solvers::scr_coulomb_t::pivot_permutation_ineligibility(*mf, ft, 1, false, false).find("in core") != std::string::npos);
-    REQUIRE(solvers::scr_coulomb_t::pivot_permutation_ineligibility(*mf, ft, 1, true, false).empty());
-    REQUIRE(solvers::scr_coulomb_t::cache_G_R_reps_fits(*mpi, 0.0));
-    REQUIRE(not solvers::scr_coulomb_t::cache_G_R_reps_fits(*mpi, 1e18));
+    long nproc = mpi->comm.size();
+    auto [pgrid, bsize] = solvers::scr_coulomb_t::Pi_tau_perm_proc_grid(nproc);
+    long n_axis = std::max(pgrid[2], pgrid[3]);
+    REQUIRE(pgrid[0] == 1);
+    REQUIRE(pgrid[2] * pgrid[3] == nproc);
+    REQUIRE(solvers::scr_coulomb_t::pivot_permutation_ineligibility(*mf, nproc, n_axis, true, false).empty());
+    REQUIRE(solvers::scr_coulomb_t::pivot_permutation_ineligibility(*mf, nproc, n_axis - 1, true, false).find("closed pivot blocks") != std::string::npos);
+    REQUIRE(solvers::scr_coulomb_t::pivot_permutation_ineligibility(*mf, nproc, n_axis, true, true).find("dump_w_to_h5") != std::string::npos);
+    REQUIRE(solvers::scr_coulomb_t::pivot_permutation_ineligibility(*mf, nproc, n_axis, false, false).find("in core") != std::string::npos);
+  }
+
+  // cache_G_R_reps_fits at the boundary: with 0.6 of the free memory of the node the cache fits alone, and does not fit together with
+  // other arrays of 0.6 of the free memory (the margin of 0.4 covers the change of the free memory between the reads).
+  TEST_CASE("cache_G_R_reps_fits_boundary", "[methods][thc][gw][pivot_permutation]") {
+    auto& mpi = utils::make_unit_test_mpi_context();
+    double avail_node = 0.0;   // free memory of this node, as read by the node root
+    if (mpi->node_comm.root()) avail_node = double(utils::read_proc_mem().mem_available_kb) * 1024.0;
+    mpi->node_comm.broadcast_n(&avail_node, 1, 0);
+    double cache_per_rank = 0.6 * avail_node / double(mpi->node_comm.size());
+    REQUIRE(solvers::scr_coulomb_t::cache_G_R_reps_fits(*mpi, cache_per_rank, 0.0));
+    REQUIRE(not solvers::scr_coulomb_t::cache_G_R_reps_fits(*mpi, cache_per_rank, 0.6 * avail_node));
   }
 
   // head of the inverse dielectric function. The fast symmetry path (pivot_permutation) computes one of the blocks (o, o') and (o', o) of
@@ -698,9 +704,8 @@ namespace bdft_tests {
   // of Sigma, F, Dm, the eps_inv head and the energies of one scGW iteration from G0. The G_R_reps cache is then dropped between Pi and Sigma
   // (Sigma lifts G itself, node_lift_t in eval_Sigma_all_perm) and the result must agree with the cached one to round-off. The k and q points
   // of this MF are all time-reversal even, so the trev rows of the maps are not tested (the GaP gate covers them). The comparison is skipped
-  // when the rank grid has more (P, Q) chunks than closed blocks (np >= 32) or when the tau axis of Pi is split over ranks (np >= 2 on this
-  // system: the fast path needs the tau-side W Dyson step), so it runs on one rank, one tile (the load-balanced orientation over several
-  // tiles is tested by pair_orbits_unordered and the GaP gate).
+  // when the rank grid has more (P, Q) chunks than closed blocks (np >= 32). A stale cache: Pi cached G, G is changed and Pi is evaluated
+  // again without room for the cache: Pi must have released the old cache, and Sigma equals that of a run that never had one.
   TEST_CASE("thc_gw_pivot_permutation_qe", "[methods][thc][gw][qe][pivot_permutation]") {
     auto& mpi = utils::make_unit_test_mpi_context();
     auto mf = std::make_shared<mf::MF>(mf::default_MF(mpi, "qe_lih222_sym"));
@@ -716,18 +721,15 @@ namespace bdft_tests {
     thc_reader_t thc(mf, pt_thc);
     imag_axes_ft::IAFT ft(1000, 1.2, imag_axes_ft::ir_basis, "high");
     long nblocks = thc.pivot_symmetry().block_start.size();
-    auto why = solvers::scr_coulomb_t::pivot_permutation_ineligibility(*mf, ft, mpi->comm.size(), thc.dZ_incore(), false);
-    auto [t_pgrid, t_bsize] = solvers::scr_coulomb_t::Pi_tau_proc_grid(
-        mpi->comm.size(), (ft.nt_f() + 1) / 2, mf->nqpts_ibz(), mf->nspin(), mf->nkpts());
-    if (not why.empty() or nblocks < std::max(t_pgrid[2], t_pgrid[3])) {
-      app_log(2, "thc_gw_pivot_permutation_qe skipped: {} closed blocks, grid (t, q, P, Q) = ({}, {}, {}, {}); {}", nblocks,
-              t_pgrid[0], t_pgrid[1], t_pgrid[2], t_pgrid[3], why);
+    auto why = solvers::scr_coulomb_t::pivot_permutation_ineligibility(*mf, mpi->comm.size(), nblocks, thc.dZ_incore(), false);
+    if (not why.empty()) {
+      app_log(2, "thc_gw_pivot_permutation_qe skipped: {}", why);
       cleanup();
       return;
     }
 
     struct result_t { nda::array<ComplexType, 5> Sigma; nda::array<ComplexType, 4> F, Dm; nda::array<ComplexType, 1> head; double e_hf, e_corr;
-                      nda::array<ComplexType, 5> Sigma_nocache; };
+                      nda::array<ComplexType, 5> Sigma_nocache, Sigma_stale, Sigma_nevercached; };
     // fast: pivot_permutation of Pi, W and Sigma (else the dense path); drop_cache: after the scGW iteration, Pi (and its G_R_reps cache) is
     // evaluated again and Sigma is evaluated with the cache (Sigma) and without it (Sigma_nocache, which lifts G itself)
     auto run = [&](bool fast, std::string const& prefix, bool drop_cache = false) {
@@ -741,7 +743,7 @@ namespace bdft_tests {
       auto [e_hf, e_corr] = scf_loop(mb_state, dyson, eri, ft, solvers::mb_solver_t(&hf, &gw, &scr_eri), &iter_sol,
                                      1, false, 1e-9, true);
       result_t r{nda::array<ComplexType, 5>(mb_state.sSigma_tskij->local()), nda::array<ComplexType, 4>(mb_state.sF_skij->local()),
-                 nda::array<ComplexType, 4>(mb_state.sDm_skij->local()), nda::array<ComplexType, 1>(*mb_state.eps_inv_head), e_hf, e_corr, {}};
+                 nda::array<ComplexType, 4>(mb_state.sDm_skij->local()), nda::array<ComplexType, 1>(*mb_state.eps_inv_head), e_hf, e_corr, {}, {}, {}};
       if (drop_cache) {
         scr_eri.update_w(mb_state, thc);
         REQUIRE(mb_state.G_R_reps.has_value());   // the cache fits in the memory of this node
@@ -751,6 +753,25 @@ namespace bdft_tests {
         mb_state.G_R_reps.reset();
         gw.evaluate(mb_state, thc, false);
         r.Sigma_nocache = nda::array<ComplexType, 5>(mb_state.sSigma_tskij->local());
+        // Stale cache: Pi caches G, then G is changed and Pi is evaluated with no room for the cache; Sigma must not read the old one
+        scr_eri.update_w(mb_state, thc);
+        REQUIRE(mb_state.G_R_reps.has_value());
+        {
+          auto& sG = *mb_state.sG_tskij;
+          sG.node_sync();
+          auto [i0, i1] = itertools::chunk_range(0, sG.local().size(), mpi->node_comm.size(), mpi->node_comm.rank());
+          for (long i = i0; i < i1; ++i) sG.local().data()[i] *= 1.05;
+          sG.node_sync();
+        }
+        mb_state.G_R_reps_other_bytes_per_node = 1e18;   // the cache of the new G does not fit
+        scr_eri.update_w(mb_state, thc);
+        REQUIRE(not mb_state.G_R_reps.has_value());
+        gw.evaluate(mb_state, thc, false);
+        r.Sigma_stale = nda::array<ComplexType, 5>(mb_state.sSigma_tskij->local());
+        // the same G in a run that never had a cache
+        scr_eri.update_w(mb_state, thc);
+        gw.evaluate(mb_state, thc, false);
+        r.Sigma_nevercached = nda::array<ComplexType, 5>(mb_state.sSigma_tskij->local());
       }
       mpi->comm.barrier();
       return r;
@@ -766,16 +787,19 @@ namespace bdft_tests {
     double d_e = std::max(std::abs(fast.e_hf - dense.e_hf), std::abs(fast.e_corr - dense.e_corr));
     app_log(2, "fast path vs dense: Sigma {:.3e}, F {:.3e}, Dm {:.3e}, eps_inv_head {:.3e}, |dE| {:.3e}", d_sigma, d_F, d_Dm, d_head, d_e);
     REQUIRE(d_sigma > 1e-16);            // the fast path is taken
-    REQUIRE(d_sigma < 1e-3);
-    REQUIRE(d_F < 1e-6);
-    REQUIRE(d_Dm < 1e-6);
-    REQUIRE(d_head < 1e-4);
-    REQUIRE(d_e < 1e-4);
+    REQUIRE(d_sigma < 1e-6);
+    REQUIRE(d_F < 1e-9);
+    REQUIRE(d_Dm < 1e-8);
+    REQUIRE(d_head < 1e-7);
+    REQUIRE(d_e < 1e-7);
     // cached vs uncached G_R_reps: the same G and W, so the two Sigma agree to round-off
     auto nc = run(true, "coqui_pp_fast", true);
     double c_sigma = rel(nc.Sigma_nocache, nc.Sigma);
     app_log(2, "no G_R_reps cache vs cache: Sigma {:.3e}", c_sigma);
     REQUIRE(c_sigma < 1e-10);
+    double s_sigma = rel(nc.Sigma_stale, nc.Sigma_nevercached);
+    app_log(2, "stale G_R_reps cache vs never cached: Sigma {:.3e}", s_sigma);
+    REQUIRE(s_sigma < 1e-12);
     cleanup();
   }
 

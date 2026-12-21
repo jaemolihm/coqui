@@ -119,7 +119,7 @@ std::string pad(std::string const& s, size_t w) {
 } // anonymous namespace
 
 double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>& mpi,
-                               const scf_mem_params& p) {
+                               const scf_mem_params& p, double* G_R_reps_other_bytes_per_node) {
   const long nproc   = std::max(1, mpi.comm.size());
   const long rpn     = std::max(1, mpi.node_comm.size());
   const long n_nodes = std::max(1, mpi.internode_comm.size());
@@ -127,8 +127,9 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
   // The single t-pool sub-communicator size of the run: Pi splits comm on t_origin
   // into np_P*np_Q, and the k-space Sigma splits dW_tqPQ's comm the same way
   // (asserted equal in eval_Sigma_all_kspace), so one divisor serves every t-pool row.
-  auto [pi_pgrid, pi_bsize] =
-      solvers::scr_coulomb_t::Pi_tau_proc_grid(nproc, p.nth, p.nqi, p.ns, p.nk);
+  auto [pi_pgrid, pi_bsize] = p.pivot_permutation
+      ? solvers::scr_coulomb_t::Pi_tau_perm_proc_grid(nproc)
+      : solvers::scr_coulomb_t::Pi_tau_proc_grid(nproc, p.nth, p.nqi, p.ns, p.nk);
   const long ntpools  = std::max(1L, pi_pgrid[0]);
   const long np_P     = std::max(1L, pi_pgrid[2]);
   const long np_Q     = std::max(1L, pi_pgrid[3]);
@@ -178,6 +179,7 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
   auto shp4k = [&](long nk) { return fmt::format("({},{},{},{})", p.ns, nk, p.NP, p.NP); };
 
   std::vector<entry_t> arrays;
+  long i_cache_row = -1;   // index of the G_R_reps row in arrays, -1 if the run has none
 
   // ---------------- persistent ----------------
   arrays.push_back({"sG_tskij",         shp5b(p.nt_f), band5(p.nt_f), SHARED, PERSIST});
@@ -290,6 +292,7 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
       // if it fits in the node memory (scr_coulomb_t::cache_G_R_reps_fits, logged by Pi): listed as an upper bound, together with the node
       // lift buffers that the self-energy allocates when it is not kept
       {
+        i_cache_row = arrays.size();
         arrays.push_back({"G_R_reps", fmt::format("({},2,{},{},~{})", ceil_div(p.nth, ntpools), p.ns, p.nk, long(nrep_est)),
                           double(ceil_div(p.nth, ntpools)) * 2.0 * p.ns * p.nk * nrep_est * rep_elem, PERRANK,
                           G_PI | G_T2W_IN | G_T2W_FT | G_T2W_OUT | G_W2T_IN | G_W2T_FT | G_W2T_OUT | G_SIGMA});
@@ -459,6 +462,16 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
   for (int i = 1; i < N_GROUPS; ++i)
     if (grp_pn[i] > grp_pn[peak_grp]) peak_grp = i;
   const double peak_pn = persist_pn + grp_pn[peak_grp];
+  // Bytes per node of the other arrays alive while G_R_reps is: the largest transient group that holds it, without its own row. The persistent
+  // arrays are resident before Pi decides about the cache (scr_coulomb_t::cache_G_R_reps_fits compares with the free memory then)
+  if (G_R_reps_other_bytes_per_node and i_cache_row >= 0) {
+    const auto& c = arrays[i_cache_row];
+    const double cache_pn = gb(c.nelem) * double(rpn) / double(spread(c.loc));
+    double other_pn = 0.0;
+    for (int i = 0; i < N_GROUPS; ++i)
+      if (c.mask & (1u << i)) other_pn = std::max(other_pn, grp_pn[i] - cache_pn);
+    *G_R_reps_other_bytes_per_node = other_pn * 1024.0 * 1024.0 * 1024.0;
+  }
 
   // ---------------- print ----------------
   app_log(2, "\n  SCF memory estimate (arrays ~ nk·nt·n², n ∈ {{nbnd={}, NP={}}})", p.nb, p.NP);

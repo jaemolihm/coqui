@@ -945,25 +945,32 @@ inline pivot_symmetry_t make_pivot_symmetry(mf::MF const& mf, nda::array<long, 1
   nda::array<bool, 1> kskip(mf.kp_trev()), qskip(mf.qp_trev());
   // 1. tables k_perm, k_phase, q_perm, q_phase: the rows of the node-shared copy are split over the ranks of the node
   long Np = pivots.size();
-  std::vector<std::function<void()>> publish;   // node_sync of every shared window
+  // The table is private (adopted) without node_comm; with it, the node-shared window is returned for the node_sync calls below
   auto make_table = [&]<typename T>(nda::array_view<T, 2>& view, long n) {
-    if (not node_comm) { ps.adopt(view, nda::array<T, 2>(n, Np)); return; }
     using sa_t = math::shm::shared_array<nda::array_view<T, 2>>;
+    if (not node_comm) { ps.adopt(view, nda::array<T, 2>(n, Np)); return std::shared_ptr<sa_t>(); }
     auto sa = std::make_shared<sa_t>(node_comm, std::array<long, 2>{n, Np}, /*zero_init=*/false);
     view.rebind(sa->local());
     ps.table_owner.push_back(sa);
-    publish.push_back([sa] { sa->node_sync(); });
+    return sa;
   };
-  make_table(ps.k_perm, nkpts);
-  make_table(ps.k_phase, nkpts);
-  make_table(ps.q_perm, nqpts);
-  make_table(ps.q_phase, nqpts);
+  auto k_perm_sa = make_table(ps.k_perm, nkpts);
+  auto k_phase_sa = make_table(ps.k_phase, nkpts);
+  auto q_perm_sa = make_table(ps.q_perm, nqpts);
+  auto q_phase_sa = make_table(ps.q_phase, nqpts);
+  auto node_sync = [&] {
+    if (not node_comm) return;
+    k_perm_sa->node_sync();
+    k_phase_sa->node_sync();
+    q_perm_sa->node_sync();
+    q_phase_sa->node_sync();
+  };
   long row_first = node_comm ? node_comm->rank() : 0, row_step = node_comm ? node_comm->size() : 1;
-  for (auto& sync : publish) sync();
+  node_sync();
   detail::fill_pivot_maps(kpts_c, kibz, kop, kskip, symm_list, pivots, mesh, sorted_pivots, ps.k_perm, ps.k_phase, "k", row_first, row_step);
   detail::fill_pivot_maps(Qpts_c, qibz, qop, qskip, symm_list, pivots, mesh, sorted_pivots, ps.q_perm, ps.q_phase, "q", row_first, row_step);
   // 2. every row is written before any rank reads the tables
-  for (auto& sync : publish) sync();
+  node_sync();
   // permutation of every operation (the pair orbits use all of them, not only the stored ones)
   ps.op_perm = nda::array<long, 2>(symm_list.size(), pivots.size());
   for (long g = 0; g < long(symm_list.size()); ++g)

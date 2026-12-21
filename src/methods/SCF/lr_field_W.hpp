@@ -514,7 +514,7 @@ inline validated_parent_field_t validate_parent_thc_for_field_W(
   return validated_parent_field_t{std::move(k_to_full), std::move(q_to_full), std::move(parent_stars)};
 }
 
-/// Core parent-IBZ B3/B2 equilibrium W assembly, factored so both unfolded+parent_h_int
+/// Core parent-IBZ B3 equilibrium W assembly, factored so both unfolded+parent_h_int
 /// and unfold-free Γ parent paths share one bounded-memory, multi-node implementation.
 /// With `parent_ops`, the operands of the parent stars are filled too, from the same B3 solve (one Dyson solve, two
 /// targets); dW_tRPQ and W_full are set, hsex_head_factor copied, dWc0_qPQ is left to the caller. The parent
@@ -567,7 +567,7 @@ inline void assemble_field_W_from_parent_B3(
     }
   };
 
-  // Step 1: Parent RPA + B3/B2 Dyson with distributed solved_omega capture
+  // Step 1: Parent RPA + B3 Dyson with distributed solved_omega capture
   struct solved_mat_t { long q_p, iw; Matrix Wc; };
   std::vector<solved_mat_t> solved_omega;
   std::vector<int> seen(nq_p * nh, 0);
@@ -594,8 +594,8 @@ inline void assemble_field_W_from_parent_B3(
                  "field W parent B3: unexpected W(tau) shape");
     lap("1b W Dyson (tau -> w, solves, w -> tau)");
     // W(tau, q_p) from the tau-side Dyson step holds the pairs (P, Q) of the selected block pairs only; the others are conj(W_{QP}), since
-    // W(tau, q) is Hermitian. sel is null if every pair is held (frequency-side Dyson step, split tau axis)
-    auto const* sel = scr.w_tau_pair_selection();
+    // W(tau, q) is Hermitian
+    auto const& sel = *scr.w_tau_pair_selection();
     scr.print_timers(2);  // the split of 1a and 1b (tau <-> w exchanges, transforms, block solves), rank 0
     MPI_Allreduce(MPI_IN_PLACE, seen.data(), int(seen.size()), MPI_INT, MPI_SUM, comm.get());
     MPI_Allreduce(MPI_IN_PLACE, owner.data(), int(owner.size()), MPI_INT, MPI_SUM, comm.get());
@@ -627,7 +627,7 @@ inline void assemble_field_W_from_parent_B3(
             const long u = pp.q_perm(q_full, a), v = pp.q_perm(q_full, b);
             const auto ph = pp.q_phase(q_full, a) * std::conj(pp.q_phase(q_full, b));
             const long r_idx = anti ? v : u, c_idx = anti ? u : v;
-            const bool flip = sel and not (*sel)(r_idx, c_idx);   // true if (r_idx, c_idx) is not computed: conj of the transposed pair
+            const bool flip = not sel(r_idx, c_idx);   // true if (r_idx, c_idx) is not computed: conj of the transposed pair
             for (long t = 0; t < nt_loc; ++t)
               pk(t, q_full, c, 0) = ph * (flip ? std::conj(qsl(t0_dst + t, c_idx, r_idx)) : qsl(t0_dst + t, r_idx, c_idx));
           }
@@ -682,7 +682,7 @@ inline void assemble_field_W_from_parent_B3(
               const long a = p0_dst + cols[c].first, b = q0_dst + cols[c].second;
               const long u = pp.q_perm(q_full, a), v = pp.q_perm(q_full, b);
               const long sP0 = anti ? v : u, sQ0 = anti ? u : v;
-              const bool flip = sel and not (*sel)(sP0, sQ0);   // true if (sP0, sQ0) is not computed: conj of the transposed pair
+              const bool flip = not sel(sP0, sQ0);   // true if (sP0, sQ0) is not computed: conj of the transposed pair
               const long sP = flip ? sQ0 : sP0, sQ = flip ? sP0 : sQ0;
               const auto ph = pp.q_phase(q_full, a) * std::conj(pp.q_phase(q_full, b));
               for (long t = 0; t < nt_loc; ++t) {

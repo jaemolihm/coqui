@@ -899,7 +899,7 @@ inline void to_irrep_block_average(long i, nda::ArrayOfRank<2> auto const& M, li
  *   lg_complex: B_i^0;  lg_real: Re B_i^0 (A_0 maps the block to its complex conjugate);
  *   lg_pair_first: (B_i^0 + conj(B_{i'}^0)) / 2, i' the partner (A_0 maps the block of i' to conj of that of i);
  *   lg_pair_conj: 0 (never used: its block is conj of the partner's).
- * Called per matrix by solve_W_irrep_blocks (Pi, first row) and once per run for the Z blocks (average) by scr_coulomb_t.
+ * Called per matrix by the tau-side tile transforms (Pi, first row) and once per run for the Z blocks (average) by scr_coulomb_t.
  */
 inline void to_irrep_block_magnetic(long i, nda::ArrayOfRank<2> auto const& M, little_group_basis_t const& b,
                                     nda::ArrayOfRank<2> auto&& Bi, std::vector<ComplexType>& T, bool average_rows) {
@@ -1031,7 +1031,7 @@ inline void to_irrep_blocks_first_row_tile(ComplexType const* M, long ld, long P
 /**
  * B_i = F_{i,0}^H M F_{i,0} of every irrep (row 0) from the whole Np x Np matrix M, into the flat store `blocks` (the same blocks as
  * to_irrep_block(i, M, b, ., ., 0), in one pass over M, to_irrep_blocks_first_row_tile on the whole matrix). M must be contiguous along its
- * second index. Called by solve_W_irrep_blocks.
+ * second index.
  */
 inline void to_irrep_blocks_first_row(nda::ArrayOfRank<2> auto const& M, little_group_basis_t const& b, ComplexType* blocks,
                                       std::vector<ComplexType>& T) {
@@ -1093,7 +1093,7 @@ inline void from_irrep_blocks_tile(ComplexType const* blocks, little_group_basis
 /**
  * M = sum_{i,b} F_{i,b} B_i F_{i,b}^H over all irreps from the flat store `blocks` (as to_irrep_blocks_first_row), M overwritten (the same
  * matrix as zeroing M and calling from_irrep_block_add for every irrep, in one pass over M, from_irrep_blocks_tile on the whole matrix).
- * Called by solve_W_irrep_blocks.
+ * Called by the LR W legs and dyson_W_tau_irreps.
  */
 inline void from_irrep_blocks(ComplexType const* blocks, little_group_basis_t const& b, nda::ArrayOfRank<2> auto&& M,
                               std::vector<ComplexType>& Rv) {
@@ -1196,14 +1196,14 @@ inline long dyson_W_serial(nda::ArrayOfRank<2> auto&& Pi, nda::ArrayOfRank<2> au
   return info;
 }
 
-/// Scratch of solve_W_irrep_blocks, kept by the caller across matrices (grows to the largest matrix it sees).
+/// Scratch of solve_W_irrep_store, kept by the caller across matrices (grows to the largest matrix it sees).
 struct w_irrep_workspace_t {
   std::vector<ComplexType> pi_blocks;   // all irrep blocks of Pi
   std::vector<ComplexType> pi_raw;      // raw row-0 blocks of Pi before the magnetic average
   std::vector<ComplexType> A, X;        // Dyson scratch (largest block, or the whole matrix)
   std::vector<double> Pr, Zr, Ar, Xr;  // real blocks (lg_real): Pi, Z, scratch
   std::vector<ComplexType> T;           // transform scratch
-  double t_transform = 0.0, t_solve = 0.0;   // accumulated seconds
+  double t_solve = 0.0;   // accumulated seconds
 };
 
 /**
@@ -1211,7 +1211,7 @@ struct w_irrep_workspace_t {
  * to_irrep_blocks_first_row) to the blocks of W in ws.pi_blocks: 1. B_i = the magnetic average of the raw blocks (lg_complex: B_i; lg_real:
  * Re B_i; lg_pair_first: (B_i + conj(B_i')) / 2); 2. W_i = Z_i (I - B_i Z_i)^{-1} - Z_i per irrep (dyson_W_serial; real for lg_real, conj of
  * the partner for lg_pair_conj). Z_i are the blocks of Z in the same basis (flat store with the offsets b.z_block_offset). Returns the first
- * nonzero LAPACK info. Called by solve_W_irrep_blocks and solve_W_irrep_store.
+ * nonzero LAPACK info. Called by solve_W_irrep_store.
  */
 inline long solve_W_irrep_blocks_core(little_group_basis_t const& b, ComplexType const* Z_blocks, w_irrep_workspace_t& ws) {
   long info = 0;
@@ -1268,46 +1268,9 @@ inline long solve_W_irrep_blocks_core(little_group_basis_t const& b, ComplexType
 }
 
 /**
- * W_c = Z (I - Pi Z)^{-1} - Z of one matrix on the irrep blocks of the basis b, in place over the whole Np x Np Pi:
- * 1. B_i = F_{i,0}^H Pi F_{i,0} for every irrep (to_irrep_blocks_first_row); 2. W_i of every irrep (solve_W_irrep_blocks_core: magnetic
- * average, Dyson step); 3. Pi = sum_{i,b} F_{i,b} W_i F_{i,b}^H (from_irrep_blocks). Z_i are the blocks of Z in the same basis, in a flat store
- * with the offsets b.z_block_offset (the whole Z when b.trivial(), which skips the transforms). Returns the first nonzero LAPACK info.
- * Called per (w, q) matrix by scr_coulomb_t::dyson_W_in_place_irreps.
- */
-inline long solve_W_irrep_blocks(little_group_basis_t const& b, ComplexType const* Z_blocks,
-                                 nda::ArrayOfRank<2> auto&& Pi, w_irrep_workspace_t& ws) {
-  auto now = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
-  long Np = b.Np, info = 0;
-  using view_t = nda::array_view<ComplexType, 2>;
-  if (b.trivial()) {
-    // Dense matrix: no transforms
-    double t0 = now();
-    ws.A.resize(Np * Np); ws.X.resize(Np * Np);
-    view_t A({Np, Np}, ws.A.data()), X({Np, Np}, ws.X.data());
-    info = dyson_W_serial(Pi, view_t({Np, Np}, const_cast<ComplexType*>(Z_blocks)), A, X);
-    ws.t_solve += now() - t0;
-    return info;
-  }
-  // 1. raw blocks of Pi (first row)
-  double t0 = now();
-  ws.pi_raw.resize(b.block_elements());
-  to_irrep_blocks_first_row(Pi, b, ws.pi_raw.data(), ws.T);
-  double t1 = now();
-  // 2. blocks of W
-  info = solve_W_irrep_blocks_core(b, Z_blocks, ws);
-  double t2 = now();
-  // 3. Pi = sum F_{i,b} W_i F_{i,b}^H
-  from_irrep_blocks(ws.pi_blocks.data(), b, Pi, ws.T);
-  double t3 = now();
-  ws.t_transform += (t1 - t0) + (t3 - t2);
-  ws.t_solve += t2 - t1;
-  return info;
-}
-
-/**
  * W_c = Z (I - Pi Z)^{-1} - Z of one matrix given by its irrep blocks (the matrices of the tau-side transforms of dyson_W_tau_irreps), in
  * place over the flat store `store` (raw row-0 blocks of Pi in, blocks of W out, b.block_elements() entries; the whole Np x Np matrix, row
- * major, when b.trivial()). Z_blocks as in solve_W_irrep_blocks. Returns the first nonzero LAPACK info. Called per (w, q) matrix by
+ * major, when b.trivial()). Z_blocks as in solve_W_irrep_blocks_core. Returns the first nonzero LAPACK info. Called per (w, q) matrix by
  * scr_coulomb_t::dyson_W_tau_irreps.
  */
 inline long solve_W_irrep_store(little_group_basis_t const& b, ComplexType const* Z_blocks, ComplexType* store, w_irrep_workspace_t& ws) {

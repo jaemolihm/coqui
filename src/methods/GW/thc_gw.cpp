@@ -101,7 +101,7 @@ namespace methods {
                    "gw_t::evaluate: sS_skij (overlap matrix) is not initialized in MBState.");
       utils::check(mb_state.dW_unordered_pair_orbits == _pivot_permutation,
                    "gw_t::evaluate: W has unordered pair orbits = {} but gw_t has pivot_permutation = {} (both come from "
-                   "scr_coulomb_t/gw_t(pivot_permutation) with the same value; the W of a split tau axis is dense).",
+                   "scr_coulomb_t/gw_t(pivot_permutation) with the same value).",
                    mb_state.dW_unordered_pair_orbits, _pivot_permutation);
       thc_gw_Xqindep(mb_state.sG_tskij.value().local(), mb_state.sSigma_tskij.value(),
                      mb_state.sS_skij.value().local(),

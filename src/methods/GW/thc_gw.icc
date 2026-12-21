@@ -432,10 +432,9 @@ namespace methods {
       utils::check(G_tskij.shape(2) == nkpts_ibz, "gw_t::eval_Sigma_all_perm: G_tskij.shape(2) != nkpts_ibz");
       utils::check(qpools == 1, "gw_t::eval_Sigma_all_perm: qpools = {} != 1", qpools);
 
-      // setup t_intra_comm
-      mpi3::communicator t_intra_comm = dW_tqPQ.communicator()->split(t_origin, dW_tqPQ.communicator()->rank());
-      utils::check(t_intra_comm.size()==np_P*np_Q, "t_intra_comm.size() = {} != np_P*np_Q", t_intra_comm.size());
-      auto t_node_comm = t_intra_comm.split_shared();
+      utils::check(tpools == 1 and np_P * np_Q == dW_tqPQ.communicator()->size(),
+                   "gw_t::eval_Sigma_all_perm: the tau axis of W must be whole on every rank (grid {} x {} x {} x {})", tpools, qpools, np_P, np_Q);
+      auto& comm = *dW_tqPQ.communicator();
 
       // 1. k <-> R transforms by FFT on the full k and q meshes; row of k and q in the representative arrays: its
       //    lexicographic mesh slot
@@ -510,7 +509,7 @@ namespace methods {
       {
         app_log(2, "  Self-energy from THC to primary basis (pivot permutation, R space on pair orbits):");
         app_log(2, "    - processor grid for Sigma: (t, q, P, Q) = ({}, {}, {}, {})", tpools, qpools, np_P, np_Q);
-        log_pair_orbit_counts(t_intra_comm, nrep);
+        log_pair_orbit_counts(comm, nrep);
       }
 
       // G of the IBZ k (lift) on the (P, Q) block of W
@@ -519,15 +518,12 @@ namespace methods {
       nda::array<double, 3> G_real;   // real R space
       if (not G_R_cache) {
         dGibz_skPQ.emplace(
-            std::addressof(t_intra_comm), std::array<long, 4>{1, qpools, np_P, np_Q}, std::array<long, 4>{long(ns), nkpts_ibz, NP, NQ},
+            std::addressof(comm), std::array<long, 4>{1, qpools, np_P, np_Q}, std::array<long, 4>{long(ns), nkpts_ibz, NP, NQ},
             std::array<long, 4>{long(ns), nkpts_ibz, NP_loc, NQ_loc}, std::array<long, 4>{0, 0, P_origin, Q_origin}, std::array<long, 4>{1, 1, 1, 1});
         G_real = nda::array<double, 3>(ns, nkpts, nrep);
       }
       // representatives of W at the mesh rows (real R space)
       nda::array<double, 2> W_real(nqpts, nrep);
-      // W of the IBZ q of one tau, on the pair law of the little group of q_ibz (the pair orbits assume it): already symmetric, it
-      // comes from the irrep-block Dyson step
-      nda::array<ComplexType, 3> W_ibz(nqpts_ibz, NP_loc, NQ_loc);
       // Sigma_PQ of the local block for the IBZ k-points
       nda::array<ComplexType, 4> Sigma_aux_skPQ(ns, nkpts_ibz, NP_loc, NQ_loc);
       Sigma_aux_skPQ = ComplexType(0.0);   // the unselected block pairs are never written nor read; zeroed so that they hold defined values
@@ -536,11 +532,11 @@ namespace methods {
       // Without the G_R_reps cache: stage 1 of the lift, X O, is formed once per node (see eval_Pi_rpa_perm)
       std::optional<thc_solver_comm::node_lift_t> node_lift;
       if (not G_R_cache) {
-        node_lift.emplace(t_node_comm, P_origin, NP_loc, long(ns), long(nkpts_ibz), long(MF->nbnd()));
+        node_lift.emplace(thc.mpi()->node_comm, P_origin, NP_loc, long(ns), long(nkpts_ibz), long(MF->nbnd()));
         app_log(2, "    - node-shared lift buffers: {:.3f} GB per node", node_lift->bytes() / 1e9);
       }
       // The projection to Sigma_ij is split over the k-points between the ranks of a P row (see step 6)
-      thc_solver_comm::unordered_a2p_t a2p_unordered(t_intra_comm, P_origin, Q_origin, NP_loc, long(ns), long(nkpts_ibz), long(nbnd));
+      thc_solver_comm::unordered_a2p_t a2p_unordered(comm, P_origin, Q_origin, NP_loc, long(ns), long(nkpts_ibz), long(nbnd));
       _Timer.stop("SIGMA_ALLOC_R");
 
       const double factor = -1.0/(double(nkpts)*double(nkpts));
@@ -550,9 +546,10 @@ namespace methods {
       for (size_t it=0; it<nt_loc; it++) {
         // 3. W of the representatives at every q from the IBZ W of this tau (rank-local), then q -> R: W(q) of the half spectrum, then
         //    the c2r transform
-        W_ibz = W_loc(it, nda::ellipsis{});
+        // W of the IBZ q of this tau is on the pair law of the little group of q_ibz (the pair orbits assume it): already symmetric, it comes from
+        // the irrep-block Dyson step
         _Timer.start("SIGMA_PERM_W");
-        permute_pivot_pairs(W_ibz, half_buf, q_maps, orbits, W_half_rows);
+        permute_pivot_pairs(W_loc(it, nda::ellipsis{}), half_buf, q_maps, orbits, W_half_rows);
         _Timer.stop("SIGMA_PERM_W");
         _Timer.start("SIGMA_FT_R");
         _fft_q->half_to_real(half_buf, W_real);

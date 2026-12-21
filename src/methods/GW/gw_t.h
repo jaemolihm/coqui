@@ -66,8 +66,8 @@ namespace methods {
     public:
       /**
        * @param pivot_permutation - opt-in: evaluate the IBZ THC-GW self-energy with the fast symmetry kernel (eval_Sigma_all_perm);
-       *                            requires THC pivots closed under the space group and W from scr_coulomb_t(pivot_permutation) with
-       *                            the tau axis whole (scr_coulomb_t::pivot_permutation_ineligibility): W is symmetric under the magnetic
+       *                            requires THC pivots closed under the space group and W from scr_coulomb_t(pivot_permutation)
+       *                            (scr_coulomb_t::pivot_permutation_ineligibility): W is symmetric under the magnetic
        *                            little group of its q (eval_Sigma_all_perm does not project W(q_ibz) again), W(tau) and the pair
        *                            orbits hold the selected block pairs of pair_orbit_selection_t only (the unselected half of
        *                            Sigma_aux is added as the conjugate transpose of the selected half in the projection onto the

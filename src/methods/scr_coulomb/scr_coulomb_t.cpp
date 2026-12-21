@@ -37,48 +37,49 @@ namespace methods {
 namespace solvers {
 
   namespace {
-    /// Load of the ranks of comm after a W Dyson step: matrices solved (n), seconds in the solves (t) and in an extra part
-    /// (x), as max/mean/min over the ranks. Collective; called by dyson_W_in_place and dyson_W_in_place_irreps for the log.
-    struct rank_load_t { double n_max, n_mean, t_min, t_mean, t_max, x_max; };
-    rank_load_t rank_load(auto& comm, long n, double t, double x) {
-      // 1. one max and one sum reduction: (max n, max t, -min t, max x) and (sum n, sum t)
-      std::array<double, 4> mx = {double(n), t, -t, x};
+    /// Load of the ranks of comm after a W Dyson step: matrices solved (n) and seconds in the solves (t), as max/mean/min over the
+    /// ranks. Collective; called by dyson_W_in_place and dyson_W_tau_irreps for the log.
+    struct rank_load_t { double n_max, n_mean, t_min, t_mean, t_max; };
+    rank_load_t rank_load(auto& comm, long n, double t) {
+      // 1. one max and one sum reduction: (max n, max t, -min t) and (sum n, sum t)
+      std::array<double, 3> mx = {double(n), t, -t};
       std::array<double, 2> sm = {double(n), t};
       comm.all_reduce_in_place_n(mx.data(), mx.size(), boost::mpi3::max<>{});
       comm.all_reduce_in_place_n(sm.data(), sm.size(), std::plus<>{});
-      return {mx[0], sm[0] / comm.size(), -mx[2], sm[1] / comm.size(), mx[1], mx[3]};
+      return {mx[0], sm[0] / comm.size(), -mx[2], sm[1] / comm.size(), mx[1]};
     }
   }
 
   std::string scr_coulomb_t::pivot_permutation_ineligibility(
-      mf::MF const& mf, imag_axes_ft::IAFT const& ft, long nproc, bool dZ_incore, bool dump_w_to_h5) {
+      mf::MF const& mf, long nproc, long n_closed_blocks, bool dZ_incore, bool dump_w_to_h5) {
     // 1. the fast symmetry path is written for a spin-unpolarized scalar mean field (the time-reversal law of Pi, Z and W is used), and it
     //    keeps W(tau) as the selected block pairs of the unordered pair orbits only
     if (mf.nspin() != 1 or mf.npol() != 1) return fmt::format("nspin = {}, npol = {} (only nspin = npol = 1)", mf.nspin(), mf.npol());
     if (dump_w_to_h5) return "dump_w_to_h5 (the dense W tile is not stored)";
     // 2. the irrep-block W Dyson step needs Z of all q in core
     if (not dZ_incore) return "the THC Coulomb kernel is not in core";
-    // 3. tau axis whole on every rank: the tau-side irrep-block W needs one (P, Q) tile of all tau per rank
-    long nt_f = ft.nt_f();
-    long nt_half = (nt_f % 2 == 0) ? nt_f / 2 : nt_f / 2 + 1;
-    auto [t_pgrid, t_bsize] = Pi_tau_proc_grid(nproc, nt_half, mf.nqpts_ibz(), mf.nspin(), mf.nkpts());
-    if (t_pgrid[0] != 1) return fmt::format("the tau axis of Pi is split over {} pools (needs the whole axis on every rank)", t_pgrid[0]);
+    // 3. the P and Q axes of the (P, Q) grid are cut at closed pivot blocks, so each axis needs at least as many blocks as ranks
+    auto [t_pgrid, t_bsize] = Pi_tau_perm_proc_grid(nproc);
+    long n_axis = std::max(t_pgrid[2], t_pgrid[3]);
+    if (n_closed_blocks < n_axis)
+      return fmt::format("{} closed pivot blocks cannot be cut into the {} chunks of the (P, Q) grid {} x {}", n_closed_blocks, n_axis,
+                         t_pgrid[2], t_pgrid[3]);
     return "";
   }
 
-  bool scr_coulomb_t::cache_G_R_reps_fits(utils::mpi_context_t<mpi3::communicator>& mpi, double cache_bytes_per_rank) {
+  bool scr_coulomb_t::cache_G_R_reps_fits(utils::mpi_context_t<mpi3::communicator>& mpi, double cache_bytes_per_rank,
+                                          double other_bytes_per_node) {
     // 1. bytes of the cache per node, and the free memory of the node, as seen by the node root
     double bytes_node = cache_bytes_per_rank, avail_node = 0.0;
     mpi.node_comm.all_reduce_in_place_n(&bytes_node, 1, std::plus<>{});
     if (mpi.node_comm.root()) avail_node = double(utils::read_proc_mem().mem_available_kb) * 1024.0;
     mpi.node_comm.broadcast_n(&avail_node, 1, 0);
-    // 2. the cache fits if it takes at most half of the free memory (the rest holds Pi, the lift buffers and the self-energy
-    //    arrays that are allocated after the decision), on every node; all ranks take the same decision
-    int fits_local = bytes_node <= 0.5 * avail_node ? 1 : 0;   // true if this node has room for the cache
-    int fits = fits_local;
+    // 2. the cache fits if it and the arrays allocated or first touched while it is alive fit in the free memory of every node;
+    //    all ranks take the same decision
+    int fits = bytes_node + other_bytes_per_node <= avail_node ? 1 : 0;   // true if this node has room for the cache and the other arrays
     mpi.comm.all_reduce_in_place_n(&fits, 1, boost::mpi3::min<>{});
-    app_log(2, "    - G_R_reps cache: {:.1f} GB on this node, {:.1f} GB free (rank 0's node): {}",
-            bytes_node / 1e9, avail_node / 1e9, fits ? "cached" : "not cached (the self-energy lifts G again)");
+    app_log(2, "    - G_R_reps cache: {:.1f} GB on this node, {:.1f} GB for the other arrays alive with it, {:.1f} GB free (rank 0's node): {}",
+            bytes_node / 1e9, other_bytes_per_node / 1e9, avail_node / 1e9, fits ? "cached" : "not cached (the self-energy lifts G again)");
     return fits == 1;
   }
 
@@ -156,7 +157,7 @@ namespace solvers {
     auto dW_tqPQ = dyson_W_from_Pi_tau<false>(dPi_tqPQ, thc, true);
     // W(tau) of the tau-side irrep-block Dyson step holds the selected block pairs of the unordered pair orbits only: the head
     // takes their weights (dyson_W_tau_irreps has set the selection of the tile cache)
-    pair_orbit_selection_t const* sel = (_w_tile_cache and _w_tile_cache->selection) ? std::addressof(*_w_tile_cache->selection) : nullptr;
+    pair_orbit_selection_t const* sel = w_tau_pair_selection();
     auto [eps_inv_head_q, eps_inv_head] =
         div_utils::eps_inv_head_t(dW_tqPQ, thc, *thc.MF(), _ft, _div_treatment, false, nullptr, false, sel);
     mb_state.eps_inv_head = eps_inv_head;
@@ -204,8 +205,7 @@ namespace solvers {
     }
     app_log(level, "    Evaluate W (Dyson):    {0:8.3f} sec", pi("EVALUATE_W"));
     if (_pivot_permutation) {
-      // this rank's own time in the irrep transforms and block solves (per-rank min/mean/max of the last call: see the W log)
-      app_log(level, "      - Irrep transforms:  {0:8.3f} sec (rank 0)", _W_irrep_t_transform);
+      // this rank's own time in the irrep block solves (per-rank min/mean/max of the last call: see the W log)
       app_log(level, "      - Irrep block solves:{0:8.3f} sec (rank 0)", _W_irrep_t_solve);
     }
     if (pi("W_TILE_TO") > 0.0) {
@@ -230,24 +230,15 @@ namespace solvers {
       std::array<long, 4> w_pgrid, std::array<long, 4> w_bsize)
   -> memory::darray_t<local_Array_t, mpi3::communicator>
   {
-    // Irrep blocks on the tau side: the default W layout, W(tau) returned, the tau axis whole on every rank, one tile per rank
-    bool tau_axis_whole = dPi_tqPQ_pos.grid()[0] == 1;   // true if Pi(tau) has the layout of the unordered pair orbits (eval_Pi_rpa_perm)
-    bool w_blocks_on_tau_side = _pivot_permutation and not w_out and tau_axis_whole and   // true if the tau <-> omega transforms act on the irrep blocks
-        w_pgrid[0]*w_pgrid[1]*w_pgrid[2]*w_pgrid[3] <= 0 and
-        dPi_tqPQ_pos.grid()[2] * dPi_tqPQ_pos.grid()[3] == thc.mpi()->comm.size();
-    utils::check(not _pivot_permutation or not tau_axis_whole or w_blocks_on_tau_side,
-                 "scr_coulomb_t: pivot_permutation with the tau axis whole needs the tau-side irrep-block W Dyson step (W(tau) returned on the "
-                 "default layout); the dense W tile of the other paths is not folded.");
-    if (w_blocks_on_tau_side) {
-      // W of the irrep blocks of the little group of q, solved after the tau-side transforms
+    if (_pivot_permutation) {
+      // Irrep blocks on the tau side (the tau axis is whole on every rank, one tile per rank): W(tau) returned on the layout of Pi(tau)
+      utils::check(not w_out and dPi_tqPQ_pos.grid()[0] == 1 and w_pgrid[0]*w_pgrid[1]*w_pgrid[2]*w_pgrid[3] <= 0 and
+                   dPi_tqPQ_pos.grid()[2] * dPi_tqPQ_pos.grid()[3] == thc.mpi()->comm.size(),
+                   "scr_coulomb_t: pivot_permutation needs W(tau) on the default layout of Pi (tau axis whole, one tile per rank).");
       if constexpr (not w_out) return dyson_W_tau_irreps(dPi_tqPQ_pos, thc, reset_input);
     }
     if (w_pgrid[0]*w_pgrid[1]*w_pgrid[2]*w_pgrid[3] <= 0 or w_bsize[0]*w_bsize[1]*w_bsize[2]*w_bsize[3] <= 0) {
-      if (_pivot_permutation) {
-        // Split tau axis: one rank per matrix, whole matrices on the ranks, balanced by the cost of their irrep blocks (dyson_W_in_place_irreps)
-        std::tie(w_pgrid, w_bsize) = scr_coulomb_t::W_omega_balanced_proc_grid(
-            thc.mpi()->comm.size(), thc.MF()->nqpts_ibz(), _ft->nw_b(), thc.Np(), 1);
-      } else if (thc.dZ_incore()) {
+      if (thc.dZ_incore()) {
         // Balanced (w, q) matrices: Z comes from one redistribute and the tail balance lends matrices
         std::tie(w_pgrid, w_bsize) = scr_coulomb_t::W_omega_balanced_proc_grid(
             thc.mpi()->comm.size(), thc.MF()->nqpts_ibz(), _ft->nw_b(), thc.Np());
@@ -264,8 +255,7 @@ namespace solvers {
     auto t_bsize = dPi_tqPQ_pos.block_size();
     std::pair<std::array<long, 4>, std::array<long, 4>> t_block = {dPi_tqPQ_pos.origin(), dPi_tqPQ_pos.local_shape()};
     auto dPi_wqPQ = tau_to_w(dPi_tqPQ_pos, w_pgrid, w_bsize, reset_input);
-    if (_pivot_permutation) dyson_W_in_place_irreps(dPi_wqPQ, thc);   // W of the irrep blocks of the little group of q
-    else dyson_W_in_place(dPi_wqPQ, thc);
+    dyson_W_in_place(dPi_wqPQ, thc);
     if constexpr (w_out) {
       return dPi_wqPQ;
     } else {
@@ -402,7 +392,7 @@ namespace solvers {
 
     {
       // Load of the (w, q) pools: matrices and solve time per rank
-      auto ld = rank_load(thc.mpi()->comm, n_matrices, t_solve, 0.0);
+      auto ld = rank_load(thc.mpi()->comm, n_matrices, t_solve);
       app_log(2, "    - matrices per rank: max {:.0f}, mean {:.1f}; solve time per rank: min {:.3f}, mean {:.3f}, max {:.3f} sec\n",
               ld.n_max, ld.n_mean, ld.t_min, ld.t_mean, ld.t_max);
     }
@@ -445,7 +435,7 @@ namespace solvers {
       // a dense matrix costs 1; the two dense passes over the matrix (to_irrep_blocks_first_row, from_irrep_blocks) cost the same for every
       // nontrivial basis, 0.0186 of a dense matrix: measured on GaP nk8 nb118 (np 96, Np 1133), 0.0139 s per matrix on average over the 27
       // nontrivial q (0.0112 to 0.0221 s, no trend with the stored entries per pivot, 1 to 16.5) against 0.748 s for the dense Dyson
-      // step (the log of dyson_W_in_place_irreps at output level 3 prints both per q). It only sets the balance, not the result
+      // step (the transforms of the block solve against the dense Dyson step). It only sets the balance, not the result
       constexpr double transform_cost = 0.0186;
       cache->cost[iq] = b.trivial() ? 1.0 : b.cost_ratio() + transform_cost;
       cost_mean += cache->cost[iq] / double(nq);
@@ -487,81 +477,6 @@ namespace solvers {
                "mean block cost {:.3f} of a dense matrix per q",
             t_basis, t_z, nq, double(z_total) * 16.0 / 1e9, cost_mean);
     _w_irrep_cache = cache;
-  }
-
-  template<nda::MemoryArray Array_4D_t, typename communicator_t>
-  void scr_coulomb_t::dyson_W_in_place_irreps(
-      memory::darray_t<Array_4D_t, communicator_t> &dPi_wqPQ,
-      THC_ERI auto &thc) {
-
-    _Timer.start("EVALUATE_W");
-    auto& comm = thc.mpi()->comm;
-    auto [nw, nqpts, NP, NQ] = dPi_wqPQ.global_shape();
-    auto pgrid = dPi_wqPQ.grid();
-    app_log(2, "  Evaluation of the screened interaction in irrep blocks:");
-    app_log(2, "    - processor grid for Pi/W: (w, q, P, Q) = ({}, {}, {}, {}), one rank per matrix\n", pgrid[0], pgrid[1], pgrid[2], pgrid[3]);
-
-    // 1. bases and Z blocks (first call)
-    if (!_w_irrep_cache) build_w_irrep_cache(dPi_wqPQ.grid(), dPi_wqPQ.block_size(), thc);
-    auto& cache = *_w_irrep_cache;
-
-    // 2. assignment of the (w, q) matrices to the ranks by block cost; whole matrices sent to their solver
-    wq_weighted_balance_t balance(dPi_wqPQ, cache.cost);
-    nda::array<ComplexType, 3> Pi_borrowed;
-    balance.lend(dPi_wqPQ.local(), Pi_borrowed);
-
-    // 3. solve the own and the borrowed matrices in place
-    auto Pi_wqPQ = dPi_wqPQ.local();
-    ComplexType const* Z_blocks = cache.sZ_blocks->local().data();
-    w_irrep_workspace_t ws;
-    // time per q (transforms, block solves) and number of matrices, summed over the ranks for the log
-    long nq_ibz = thc.MF()->nqpts_ibz();
-    std::vector<double> q_stats(3 * nq_ibz, 0.0);
-    auto solve = [&](long q, auto&& Pi) {
-      double t_tr0 = ws.t_transform, t_so0 = ws.t_solve;
-      long info = solve_W_irrep_blocks(cache.basis[q], Z_blocks + cache.z_offset[q], Pi, ws);
-      utils::check(info == 0, "dyson_W_in_place_irreps: LU info {} at q {}.", info, q);
-      q_stats[3 * q] += 1.0; q_stats[3 * q + 1] += ws.t_transform - t_tr0; q_stats[3 * q + 2] += ws.t_solve - t_so0;
-    };
-    double t_loop = MPI_Wtime();
-    for (long id : balance.own()) solve(balance.item(id).q, Pi_wqPQ(balance.w_of(id), balance.local_q(id), nda::ellipsis{}));
-    for (auto [row, id] : itertools::enumerate(balance.borrowed())) solve(balance.item(id).q, Pi_borrowed(row, nda::ellipsis{}));
-    t_loop = MPI_Wtime() - t_loop;
-    if (_w_omega_sink) {
-      for (long id : balance.own())
-        _w_omega_sink(balance.item(id).q, balance.w_of(id),
-                      Pi_wqPQ(balance.w_of(id), balance.local_q(id), nda::ellipsis{}));
-      for (auto [row, id] : itertools::enumerate(balance.borrowed()))
-        _w_omega_sink(balance.item(id).q, balance.w_of(id),
-                      Pi_borrowed(row, nda::ellipsis{}));
-    }
-
-    // 4. borrowed matrices back to their owners
-    balance.give_back(Pi_borrowed, dPi_wqPQ.local());
-    _W_irrep_t_transform += ws.t_transform;
-    _W_irrep_t_solve += ws.t_solve;
-
-    comm.all_reduce_in_place_n(q_stats.data(), q_stats.size(), std::plus<>{});
-    for (long q = 0; q < nq_ibz; ++q) {
-      auto const& bq = cache.basis[q];
-      double n = std::max(q_stats[3 * q], 1.0);
-      app_log(3, "    - q {}: {:.0f} matrices, transforms {:.5f} s and block solves {:.5f} s per matrix, block cost ratio {:.4f}, "
-                 "{:.2f} stored entries per pivot", q, q_stats[3 * q], q_stats[3 * q + 1] / n, q_stats[3 * q + 2] / n,
-              bq.trivial() ? 1.0 : bq.cost_ratio(), double(bq.val.size()) / double(NP));
-    }
-    {
-      // Load of the ranks: matrices solved, and the time in transforms and block solves
-      long n_mat = long(balance.own().size() + balance.borrowed().size());
-      auto ld = rank_load(comm, n_mat, t_loop, ws.t_transform);
-      app_log(2, "    - cost per rank (dense matrices): max {:.2f}, mean {:.2f}; matrices per rank: max {:.0f}, mean {:.1f}, "
-                 "borrowed max {} ({:.3f} GB per rank)\n"
-                 "    - solve time per rank: min {:.3f}, mean {:.3f}, max {:.3f} sec (transforms: max {:.3f} sec)\n",
-              balance.load_max(), balance.load_mean(), ld.n_max, ld.n_mean, balance.n_borrowed_max(),
-              double(balance.n_borrowed_max()) * double(NP) * double(NQ) * 16.0 / 1e9,
-              ld.t_min, ld.t_mean, ld.t_max, ld.x_max);
-    }
-
-    _Timer.stop("EVALUATE_W");
   }
 
   template<nda::MemoryArray Array_4D_t, typename communicator_t>
@@ -833,7 +748,7 @@ namespace solvers {
 
     {
       // Load of the ranks: matrices solved and the time in their solves
-      auto ld = rank_load(comm, long(tc.solved.size()), t_solve, 0.0);
+      auto ld = rank_load(comm, long(tc.solved.size()), t_solve);
       app_log(2, "    - cost per rank (dense matrices): max {:.2f}, mean {:.2f}; matrices per rank: max {:.0f}, mean {:.1f}\n"
                  "    - solve time per rank: min {:.3f}, mean {:.3f}, max {:.3f} sec\n",
               tc.balance->load_max(), tc.balance->load_mean(), ld.n_max, ld.n_mean, ld.t_min, ld.t_mean, ld.t_max);
@@ -920,7 +835,7 @@ namespace solvers {
       return eval_Pi_rpa_kspace(G_tskij, thc);
 
     // RPA polarizability
-    auto dPi_tqPQ = _pivot_permutation ? eval_Pi_rpa_perm(G_tskij, thc, &mb_state.G_R_reps)
+    auto dPi_tqPQ = _pivot_permutation ? eval_Pi_rpa_perm(G_tskij, thc, &mb_state.G_R_reps, mb_state.G_R_reps_other_bytes_per_node)
                                        : eval_Pi_rpa_Rspace(G_tskij, thc);
     if (_screen_type.find("gw_edmft_rpa")!=std::string::npos or _screen_type=="rpa")
       return dPi_tqPQ;

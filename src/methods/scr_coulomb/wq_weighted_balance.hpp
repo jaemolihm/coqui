@@ -28,7 +28,7 @@ namespace solvers {
  *
  * Why not wq_tail_balance_t: that class lends equal-cost matrices of the tail q to the pools beyond the last q, with the
  * target count of matrices per pool; the irrep block solves of the q have costs that differ by up to 700x between q.
- * Callers: scr_coulomb_t::dyson_W_in_place_irreps.
+ * Callers: scr_coulomb_t::dyson_W_tau_irreps and the LR irrep-block W (lr_w_irrep.hpp).
  */
 class wq_weighted_balance_t {
  public:

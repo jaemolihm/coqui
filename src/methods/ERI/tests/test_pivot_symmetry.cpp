@@ -976,7 +976,7 @@ TEST_CASE("antiunitary_phase_unwrapped_y", "[pivot_symmetry]") {
   REQUIRE(nda::frobenius_norm(antiunitary_image(rep_wrong, Mm) - Mm) > 0.1 * nda::frobenius_norm(Mm));
 }
 
-// solve_W_irrep_blocks on the C4 and C4v fixtures (unitary and antiunitary elements) against the dense formula
+// to_irrep_blocks_first_row, solve_W_irrep_store and from_irrep_blocks on the C4 and C4v fixtures (unitary and antiunitary elements) against the dense formula
 // W_c = Z (I - Pi Z)^{-1} - Z with an explicit inverse, for a Pi <= 0 and Z > 0 invariant under the magnetic little group, built from the
 // Bloch-function law (the Z blocks come from to_irrep_block_magnetic); tolerance 1e-12 (round-off of a 16 x 16 solve). Includes the real
 // block path (lg_real), the conjugate pair (lg_pair_conj) and the C1 point with one antiunitary element (x = (1/4, 0, 0)).
@@ -1003,7 +1003,12 @@ TEST_CASE("dyson_W_irrep_blocks", "[pivot_symmetry]") {
       else Zflat = magnetic_blocks_flat(Z, basis, true);
       nda::array<ComplexType, 2> W = Pi;
       w_irrep_workspace_t ws;
-      REQUIRE(solve_W_irrep_blocks(basis, Zflat.data(), W, ws) == 0);
+      std::vector<ComplexType> store, T;
+      if (basis.trivial()) store.assign(Pi.data(), Pi.data() + Np * Np);
+      else { store.resize(basis.block_elements()); to_irrep_blocks_first_row(Pi, basis, store.data(), T); }
+      REQUIRE(solve_W_irrep_store(basis, Zflat.data(), store.data(), ws) == 0);
+      if (basis.trivial()) std::copy(store.begin(), store.end(), W.data());
+      else from_irrep_blocks(store.data(), basis, W, T);
       REQUIRE(nda::frobenius_norm(W - W_ref) <= 1e-12 * nda::frobenius_norm(W_ref));
     }
 }
@@ -1254,7 +1259,7 @@ TEST_CASE("pair_orbits_unordered", "[pivot_symmetry]") {
   REQUIRE(n_checked >= 10);
 }
 
-// Half-spectrum path of real_pair_orbits (half_spectrum_rows, permute_pivot_pairs, fft_kR_t::half_to_real / real_to_half,
+// Half-spectrum path of the real pair orbits (half_spectrum_rows, permute_pivot_pairs, fft_kR_t::half_to_real / real_to_half,
 // real_to_half_read_rows, unpack_pair_orbits with slot_row) against the complex path (all mesh rows, k_to_R_mesh_ordered /
 // R_to_k_mesh_ordered, unpack_pair_orbits), on the 8x8x3 k mesh (n2 = 3: slots with m2 = 2 are not in the half spectrum, and most
 // slots are not TRIM, so a wrong -s or a missing conj changes the result), C4, unordered orbits, identity pivot maps:

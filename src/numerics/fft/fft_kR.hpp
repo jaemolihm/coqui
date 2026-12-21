@@ -189,7 +189,7 @@ public:
   /**
    * For a real array X(R, c): row and conjugation of every mesh slot s for reading Y(s, c) = Σ_R e^{+i s·R} X(R, c) from the
    * output H of real_to_half: Y(s) = H(half_row(-s)) if -s is in the half spectrum, else conj(H(half_row(s))). Called by
-   * the real pair-orbit paths (real_pair_orbits) to unpack the r2c output.
+   * eval_Pi_rpa_perm and eval_Sigma_all_perm to unpack the r2c output.
    */
   std::vector<std::pair<long, bool>> real_to_half_read_rows() const {
     std::vector<std::pair<long, bool>> rows(_nk);
@@ -205,7 +205,7 @@ public:
    * (half_row) given and the others completed by H(-s) = conj H(s), so R is real. For the k -> R transform of a real
    * R(r) = Σ_k e^{-i k·r} X(k) (X(-k) = conj X(k)), row half_row(s) of H holds X(-s), i.e. X of the point whose mesh slot is
    * minus_slot(s). H(nkpts_half, nc) and R(nk, nc) are contiguous, H is not modified. Used by eval_Pi_rpa_perm and
-   * eval_Sigma_all_perm for real_pair_orbits; padded scratch as strided_fft.
+   * eval_Sigma_all_perm; padded scratch as strided_fft.
    */
   void half_to_real(::nda::MemoryArrayOfRank<2> auto const& H, ::nda::MemoryArrayOfRank<2> auto&& R) {
     const long nkh = nkpts_half(), nc = H.shape(1);

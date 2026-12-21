@@ -143,6 +143,9 @@ public:
     std::vector<std::pair<long, long>> reps;   // local (iP, iQ) of the representatives (pair_orbit_maps_t::reps)
   };
   std::optional<G_R_reps_t> G_R_reps;
+  // Bytes per node of the arrays that are allocated or first touched while G_R_reps is alive (scf_mem_report), for scr_coulomb_t::cache_G_R_reps_fits;
+  // set by scf_loop, 0 if unknown
+  double G_R_reps_other_bytes_per_node = 0.0;
   // Flag to determine screening recipe to calculate the dynamically screened interaction. 
   std::string screen_type = "";
   // Head (G=G'=0) of the inverse dielectric function in the long wavelength limit (q->0 and w->0)
