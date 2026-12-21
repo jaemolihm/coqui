@@ -347,7 +347,7 @@ public:
   lr_driver(simple_dyson& dyson, nda::array<double, 1> const& q_vec);
 
   lr_driver(lr_driver const&) = delete;
-  lr_driver(lr_driver &&) = default;
+  lr_driver(lr_driver &&) = delete;   // the lr_hf objects point to the member _hf_field
   lr_driver & operator=(const lr_driver &) = delete;
   lr_driver & operator=(lr_driver &&) = delete;
 

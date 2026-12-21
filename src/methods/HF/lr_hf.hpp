@@ -35,6 +35,7 @@
 #include "numerics/fft/fft_kR.hpp"
 #include "methods/ERI/detail/concepts.hpp"
 #include "methods/ERI/lr_field_stars.hpp"
+#include "methods/HF/thc_solver_comm.hpp"
 #include "methods/SCF/lr_ibc.hpp"
 #include "utilities/lr_utils.hpp"
 
@@ -236,13 +237,17 @@ public:
     app_log(level, "{0}  - Exchange (K):               {1:8.3f} sec  {2:4d} calls", indent, sec("EXCHANGE"), cnt("EXCHANGE"));
     app_log(level, "{0}  - k<->R FT (within the above):{1:8.3f} sec  {2:4d} calls", indent, sec("FT_R"), cnt("FT_R"));
     app_log(level, "{0}  - Aux->Primary:               {1:8.3f} sec  {2:4d} calls", indent, sec("AUX_TO_PRIM"), cnt("AUX_TO_PRIM"));
-    app_log(level, "{0}    - Y = ΔF_PQ X(Q) (two-stage): {1:8.3f} sec  {2:4d} calls", indent, sec("A2P_Y_GEMM"), cnt("A2P_Y_GEMM"));
-    app_log(level, "{0}    - Y reduce over the P row:  {1:8.3f} sec  {2:4d} calls", indent, sec("A2P_Y_REDUCE"), cnt("A2P_Y_REDUCE"));
-    app_log(level, "{0}    - C = X(P)^† Y (two-stage): {1:8.3f} sec  {2:4d} calls", indent, sec("A2P_C_GEMM"), cnt("A2P_C_GEMM"));
-    app_log(level, "{0}    - C node reduce-scatter+add:{1:8.3f} sec  {2:4d} calls", indent, sec("A2P_C_REDUCE"), cnt("A2P_C_REDUCE"));
-    app_log(level, "{0}    - Alloc (scratch):          {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_A2P_ALLOC"), cnt("SIGMA_A2P_ALLOC"));
-    app_log(level, "{0}    - GEMM:                     {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_A2P_GEMM"), cnt("SIGMA_A2P_GEMM"));
-    app_log(level, "{0}    - node reduce-scatter+add:  {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_A2P_REDUCE"), cnt("SIGMA_A2P_REDUCE"));
+    // The Aux->Primary sub-clocks of the field lift (A2P_*) and of the dense path (SIGMA_A2P_*): a group is printed if its path ran
+    if (cnt("A2P_Y_GEMM") > 0) {
+      app_log(level, "{0}    - Y = ΔF_PQ X(Q):           {1:8.3f} sec  {2:4d} calls", indent, sec("A2P_Y_GEMM"), cnt("A2P_Y_GEMM"));
+      app_log(level, "{0}    - Y reduce over the P row:  {1:8.3f} sec  {2:4d} calls", indent, sec("A2P_Y_REDUCE"), cnt("A2P_Y_REDUCE"));
+      app_log(level, "{0}    - C = X(P)^† Y:             {1:8.3f} sec  {2:4d} calls", indent, sec("A2P_C_GEMM"), cnt("A2P_C_GEMM"));
+      app_log(level, "{0}    - C node reduce-scatter+add:{1:8.3f} sec  {2:4d} calls", indent, sec("A2P_C_REDUCE"), cnt("A2P_C_REDUCE"));
+    }
+    if (cnt("SIGMA_A2P_GEMM") > 0) {
+      app_log(level, "{0}    - GEMM:                     {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_A2P_GEMM"), cnt("SIGMA_A2P_GEMM"));
+      app_log(level, "{0}    - node reduce-scatter+add:  {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_A2P_REDUCE"), cnt("SIGMA_A2P_REDUCE"));
+    }
     app_log(level, "{0}  - Final reduce (ΔF):          {1:8.3f} sec  {2:4d} calls", indent, sec("FINAL_REDUCE"), cnt("FINAL_REDUCE"));
     app_log(level, "{0}  - Madelung correction:        {1:8.3f} sec  {2:4d} calls", indent, sec("MADELUNG"), cnt("MADELUNG"));
   }
@@ -251,9 +256,7 @@ private:
   lr_field_stars const* _stars = nullptr;
   bool _vector = false;
   bool _tr_odd = false;
-  bool _a2p_comm_verified = false;
-  lr_hf_field_cache _own_field;                  // used if no shared cache is set
-  lr_hf_field_cache* _shared_field = nullptr;   // non-owning
+  lr_hf_field_cache* _shared_field = nullptr;   // field-lift workspace shared with the other lr_hf of the driver, required with field stars; non-owning
   std::shared_ptr<mpi_context_t> _mpi;
   const mf::MF* _MF;
 

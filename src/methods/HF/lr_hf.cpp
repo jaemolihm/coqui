@@ -101,11 +101,11 @@ lr_hf::lr_hf(std::shared_ptr<mpi_context_t> mpi,
   if (_nkpts != 1)
     app_log(2, "  - k<->R transform: {}", _use_fft ? "FFT" : "gemm (COQUI_DEBUG_GEMM_FT)");
 
-  // Every clock print_subclocks_all reads, including the Aux->Primary sub-clocks
-  // that only the dense path starts: elapsed() aborts on an unregistered name.
+  // Every clock print_subclocks_all reads, including the Aux->Primary sub-clocks of the dense path (SIGMA_A2P_*) and of
+  // the field lift (A2P_*), each started by one path only: elapsed() aborts on an unregistered name.
   for (auto& v : {"LR_HF", "ALLOC", "PRIM_TO_AUX", "COULOMB", "EXCHANGE", "AUX_TO_PRIM",
                   "FINAL_REDUCE", "Z_FETCH", "UQ_TO_UR", "PAIR_ORBITS", "MADELUNG", "MISC", "FT_R",
-                  "SIGMA_A2P_ALLOC", "SIGMA_A2P_GEMM", "SIGMA_A2P_REDUCE",
+                  "SIGMA_A2P_GEMM", "SIGMA_A2P_REDUCE",
                   "A2P_Y_GEMM", "A2P_Y_REDUCE", "A2P_C_GEMM", "A2P_C_REDUCE"}) {
     _Timer.add(v);
   }
@@ -277,6 +277,20 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
   utils::check(sDeltaDm_skij.shape()[1] == nkpts_ibz, "Shape mismatch: sDeltaDm_skij");
   utils::check(sDeltaF_skij.shape()[1] == nkpts_ibz, "Shape mismatch: sDeltaF_skij");
 
+  // With field stars (field_ibz) ΔF is evaluated only at the field representatives, by the representative lift below (lift_field_pairs,
+  // lr_field_pairs, two_stage_a2p_t) and expanded to the other k by the caller. That path is the only one that handles the stars, so
+  // refuse what it does not carry: the δV exchange and the IBC correction (dense, all k), the full ΔF_PQ output (ΔF_PQ at all k), q != Γ,
+  // spin or noncollinear mean fields, the gemm k<->R transform and a Hartree-only kernel (which ignores the stars).
+  const bool use_field_lift = (_stars != nullptr);   // true: the call is a field_ibz solve (lr_driver sets the stars of the phase)
+  if (use_field_lift) {
+    utils::check(compute_exchange and _is_q_gamma and ns == 1 and npol == 1 and _fft_k.has_value(),
+                 "lr_hf: the field-symmetry path needs the exchange channel, q = Gamma, one spin, one polarization and the FFT k<->R transform "
+                 "(exchange {}, q = Gamma {}, ns {}, npol {}, FFT {})", compute_exchange, _is_q_gamma, ns, npol, _fft_k.has_value());
+    utils::check(!ibc and !DeltaV_qPQ and !DeltaF_PQ_out,
+                 "lr_hf: the field-symmetry path evaluates ΔF_PQ at the representatives only: no IBC, δV exchange or ΔF_PQ output");
+    utils::check(_shared_field != nullptr, "lr_hf: the field-symmetry path needs the shared field cache (set_shared_field_cache)");
+  }
+
   _Timer.start("MISC");
   sDeltaF_skij.set_zero();
   _Timer.stop("MISC");
@@ -338,21 +352,13 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
   app_log(3, "  LR-HF J/K evaluation:");
   app_log(3, "    - processor grid for ΔDm:  (s, k, P, Q) = ({}, {}, {}, {})\n", 1, 1, np_P, np_Q);
 
-  // The field-lift exchange path (ΔF at the field representatives only, via lift_field_pairs and lr_field_pairs::inverse) holds
-  // ΔF_PQ at the representatives and needs no dense ΔDm. It is taken if the exchange channel is on (the Hartree-only branch below is
-  // dense) at Γ, without IBC, for one spin and one polarization, with symmetry stars that have fewer representatives than k-points.
-  // ΔF_PQ is then compact unless the caller asks for the full array (DeltaF_PQ_out).
-  const bool field_lift_possible = (compute_exchange and _stars and _fft_k and _is_q_gamma and !ibc and ns == 1 and npol == 1 and
-                                    _stars->k.representatives.size() < size_t(nkpts));
-  const bool dDeltaF_compact = field_lift_possible and !DeltaF_PQ_out;   // true: dDeltaF_skPQ holds the representatives only
-  const long nk_dDeltaF = dDeltaF_compact ? long(_stars->k.representatives.size()) : nkpts_ibz;
-
   _Timer.start("ALLOC");
-  // ΔDm_skPQ is needed at all k-points in 1st-BZ; the field-lift path only uses its (P,Q) tiling, so it gets one k-point
+  // ΔDm_skPQ is needed at all k-points in 1st-BZ; the field lift only uses its (P,Q) tiling, so it gets one k-point.
+  // ΔF_PQ has one k-point per field representative with the lift (slot order of the stars), else one per IBZ k-point.
   auto dDeltaDm_skPQ = make_distributed_array<local_Array_4D_t>(_mpi->comm, {1, 1, np_P, np_Q},
-                                                                 {ns, field_lift_possible ? 1 : nkpts, NP, NP});
+                                                                 {ns, use_field_lift ? 1 : nkpts, NP, NP});
   auto dDeltaF_skPQ = make_distributed_array<local_Array_4D_t>(_mpi->comm, {1, 1, np_P, np_Q},
-                                                                {ns, nk_dDeltaF, NP, NP});
+                                                                {ns, use_field_lift ? long(_stars->k.representatives.size()) : nkpts_ibz, NP, NP});
   auto NP_loc = dDeltaDm_skPQ.local_shape()[2];
   auto NQ_loc = dDeltaDm_skPQ.local_shape()[3];
   auto P_origin = dDeltaDm_skPQ.origin()[2];
@@ -580,27 +586,24 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
       U_ready = true;
     }
     auto U_RPQ_loc = U_buf();
-    auto& field = _shared_field ? *_shared_field : _own_field;
-    auto& spatial = field.spatial;
-    auto& field_slab = field.field_slab;
-    if (_stars && _fft_k) {
+    // The field-lift workspace (pair maps, lift slab, projection) is shared with the other lr_hf of the driver
+    lr_hf_field_cache* field = use_field_lift ? _shared_field : nullptr;
+    if (use_field_lift) {
       const std::array<long, 4> tile{P_origin, NP_loc, Q_origin, NQ_loc};
-      if (!spatial) {
+      if (!field->spatial) {
         _Timer.start("PAIR_ORBITS");
-        spatial.emplace(*_stars, *_MF, false, *_fft_k, P_origin, NP_loc, Q_origin, NQ_loc);
-        field.stars = _stars;
-        field.tile = tile;
+        field->spatial.emplace(*_stars, *_MF, false, *_fft_k, P_origin, NP_loc, Q_origin, NQ_loc);
+        field->stars = _stars;
+        field->tile = tile;
         _Timer.stop("PAIR_ORBITS");
       }
-      utils::check(field.stars == _stars and field.tile == tile, "lr_hf: the shared field-lift workspace was built for other stars or another (P,Q) tile");
-    }
-
-    const bool use_field_lift = field_lift_possible;   // true: the call is eligible for the representative lift (spatial is built above)
-    if (use_field_lift && !field_slab) {
-      const long nr = _stars->k.representatives.size();
-      const long width = std::min(nr, long(_mpi->node_comm.size()));
-      field_slab.emplace(std::addressof(_mpi->node_comm), std::array<long, 3>{width, thc.Np(), thc.Np()}, false, true);
-      app_log(2, "field_ibz: HF representative lift {} / {} k, {} matrices per host", nr, nkpts, width);
+      utils::check(field->stars == _stars and field->tile == tile, "lr_hf: the shared field-lift workspace was built for other stars or another (P,Q) tile");
+      if (!field->field_slab) {
+        const long nr = _stars->k.representatives.size();
+        const long width = std::min(nr, long(_mpi->node_comm.size()));
+        field->field_slab.emplace(std::addressof(_mpi->node_comm), std::array<long, 3>{width, thc.Np(), thc.Np()}, false, true);
+        app_log(2, "field_ibz: HF representative lift {} / {} k, {} matrices per host", nr, nkpts, width);
+      }
     }
     std::vector<long> diag_P;
     if (use_field_lift && compute_hartree) {
@@ -617,9 +620,9 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
         dDeltaF_skPQ.local() = ComplexType(0.0);
 
         if (use_field_lift) {
-          auto& pairs = *spatial;
+          auto& pairs = *field->spatial;
           _Timer.start("PRIM_TO_AUX");
-          lift_field_pairs(*field_slab, *_stars, pairs, *_fft_k, thc, sDeltaDm_skij.local(),
+          lift_field_pairs(*field->field_slab, *_stars, pairs, *_fft_k, thc, sDeltaDm_skij.local(),
                            pairs.first, P_origin, Q_origin, _vector, _tr_odd, /*transposed=*/false,
                            /*ibz_map=*/nullptr, compute_hartree ? &diag_P : nullptr,
                            compute_hartree ? &DeltaDm_QQ : nullptr);
@@ -633,8 +636,8 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
             for (long j = 0; j < long(pairs.cols.size()); ++j)
               pairs.first(r,j) = scale * pairs.first(r,j) * U_RPQ_loc.data()[r*NP_loc*NQ_loc + pairs.cols[j]];
           _Timer.start("FT_R");
-          // packed: ΔF_PQ at the representatives, in slot order, if compact; at their k-points otherwise
-          pairs.inverse(*_fft_k, dDeltaF_skPQ.local()(0,nda::ellipsis{}), _vector, /*packed=*/dDeltaF_compact);
+          // packed: ΔF_PQ at the representatives, in slot order
+          pairs.inverse(*_fft_k, dDeltaF_skPQ.local()(0,nda::ellipsis{}), _vector, /*packed=*/true);
           _Timer.stop("FT_R");
           _Timer.stop("EXCHANGE");
           if (compute_hartree) {
@@ -643,33 +646,27 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
             _Timer.stop("COULOMB");
           }
           _Timer.start("AUX_TO_PRIM");
-          if (dDeltaF_compact) {
-            // Two-stage projection (as the LR Σ): Y(P,b;k) = Σ_Q ΔF_PQ(k) X(Q,b;k) summed over the Q blocks of the P row, then
-            // ΔF_ab(k+q,k) = X(P,a;k+q)^† Y(P,b;k) summed over the P blocks of the node, at the representatives only
-            auto& a2p = field.a2p;
-            if (!a2p) {
-              thc_solver_comm::a2p_k_list_t k_list;
-              for (long j = 0; j < long(_stars->k.representatives.size()); ++j) {
-                const long k = _stars->k.representatives[j];
-                k_list.k_aux.push_back(j);   // slot j of the compact tile
-                k_list.k_right.push_back(_MF->ks_to_k(0)(k));
-                k_list.k_left.push_back(_kpq_map(_MF->ks_to_k(0)(k)));
-                k_list.k_out.push_back(k);
-              }
-              k_list.nk_out = nkpts_ibz;
-              a2p.emplace(_mpi->comm, np_Q, P_origin, Q_origin, NP_loc, ns, sDeltaF_skij.shape()[2], std::move(k_list));
+          // Two-stage projection (as the LR Σ): Y(P,b;k) = Σ_Q ΔF_PQ(k) X(Q,b;k) summed over the Q blocks of the P row, then
+          // ΔF_ab(k+q,k) = X(P,a;k+q)^† Y(P,b;k) summed over the P blocks of the node, at the representatives only.
+          // One batch of k-points (no Y budget): Y holds |reps| NP_loc nbnd elements per rank, 55 MB at 163 representatives,
+          // 1479 pivots on 96 ranks (tile 124 x 185) and 170 bands, and is built once and reused by every call.
+          auto& a2p = field->a2p;
+          if (!a2p) {
+            thc_solver_comm::a2p_k_list_t k_list;
+            for (long j = 0; j < long(_stars->k.representatives.size()); ++j) {
+              const long k = _stars->k.representatives[j];
+              k_list.k_aux.push_back(j);   // slot j of the compact tile
+              k_list.k_right.push_back(_MF->ks_to_k(0)(k));
+              k_list.k_left.push_back(_kpq_map(_MF->ks_to_k(0)(k)));
+              k_list.k_out.push_back(k);
             }
-            // the whole local tile is filled by lr_field_pairs::inverse: one row group with one run
-            std::vector<pivot_pair_mask_t::a2p_group_t> tile_group{{0, NP_loc, {{0, NQ_loc}}}};
-            a2p->project(dDeltaF_skPQ.local(), thc, tile_group, sDeltaF_skij, 0, _Timer,
-                         "A2P_Y_GEMM", "A2P_Y_REDUCE", "A2P_C_GEMM", "A2P_C_REDUCE");
-          } else {
-            // The caller asked for the full ΔF_PQ (DeltaF_PQ_out): the tile holds every k-point
-            lr_thc_comm::aux_to_primary<AF_t>(ip, iq, ComplexType(1), dDeltaF_skPQ, sDeltaF_skij,
-                *sDeltaF_skij.node_comm(), thc, _MF->ks_to_k(0), _kpq_map, &_Timer,
-                &_stars->k.representatives, !_a2p_comm_verified);
-            _a2p_comm_verified = true;
+            k_list.nk_out = nkpts_ibz;
+            a2p.emplace(_mpi->comm, np_Q, P_origin, Q_origin, NP_loc, ns, sDeltaF_skij.shape()[2], std::move(k_list));
           }
+          // the whole local tile is filled by lr_field_pairs::inverse: one row group with one run
+          std::vector<pivot_pair_mask_t::a2p_group_t> tile_group{{0, NP_loc, {{0, NQ_loc}}}};
+          a2p->project(dDeltaF_skPQ.local(), thc, tile_group, sDeltaF_skij, 0, _Timer,
+                       "A2P_Y_GEMM", "A2P_Y_REDUCE", "A2P_C_GEMM", "A2P_C_REDUCE");
           _Timer.stop("AUX_TO_PRIM");
           continue;
         }
@@ -679,44 +676,6 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
                                                 _MF->kp_to_ibz(), _MF->kp_trev(), _kpq_map,
                                                 ibc, Dm_unpert);
         _Timer.stop("PRIM_TO_AUX");
-
-        if (spatial) {
-          // Γ exchange and HSEX carry the signed character of ΔDm. Only
-          // representative k blocks are needed by the backprojection.
-          auto& pairs = *spatial;
-          auto dm = nda::reshape(dDeltaDm_skPQ.local(), shape_t<2>{nkpts, NP_loc * NQ_loc});
-          _Timer.start("EXCHANGE");
-          _Timer.start("FT_R");
-          pairs.transform(*_fft_k, dm, pairs.first);
-          _Timer.stop("FT_R");
-          const double scale = -1.0 / double(nkpts);
-          for (long r = 0; r < nkpts; ++r)
-            for (long j = 0; j < long(pairs.cols.size()); ++j)
-              pairs.first(r,j) = scale * pairs.first(r,j) * U_RPQ_loc.data()[r*NP_loc*NQ_loc + pairs.cols[j]];
-          _Timer.start("FT_R");
-          pairs.inverse(*_fft_k, dDeltaF_skPQ.local()(0,nda::ellipsis{}), _vector);
-          _Timer.stop("FT_R");
-          _Timer.stop("EXCHANGE");
-          if (compute_hartree) {
-            // The compact FFT omits some diagonals. Evaluate the R=0
-            // coefficient from the full signed k images once per diagonal.
-            _Timer.start("COULOMB");
-            for (auto [p,q] : diag_idx) {
-              ComplexType sum = 0;
-              for (long k = 0; k < nkpts; ++k) sum += dm(k, p*NQ_loc + q);
-              DeltaDm_QQ(p + P_origin) += (2.0 / nkpts) * sum;
-            }
-            add_DeltaJ();
-            _Timer.stop("COULOMB");
-          }
-          _Timer.start("AUX_TO_PRIM");
-          lr_thc_comm::aux_to_primary<AF_t>(ip, iq, ComplexType(1), dDeltaF_skPQ, sDeltaF_skij,
-              *sDeltaF_skij.node_comm(), thc, _MF->ks_to_k(0), _kpq_map, &_Timer,
-              &_stars->k.representatives, !_a2p_comm_verified);
-          _a2p_comm_verified = true;
-          _Timer.stop("AUX_TO_PRIM");
-          continue;
-        }
 
         // FT ΔDm from k-space to R-space
         _Timer.start("EXCHANGE");
@@ -791,7 +750,7 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
         // After this, we will symmetrize ΔF_ij and ΔF_ji to enforce Hermiticity.
         lr_thc_comm::aux_to_primary<AF_t>(ip, iq, (ip == iq ? ComplexType(1.0) : ComplexType(2.0)),
                                                 dDeltaF_skPQ, sDeltaF_skij, *sDeltaF_skij.node_comm(), thc,
-                                                _MF->ks_to_k(0), _kpq_map, &_Timer, _stars ? &_stars->k.representatives : nullptr);
+                                                _MF->ks_to_k(0), _kpq_map, &_Timer);
         _Timer.stop("AUX_TO_PRIM");
       } // iq
     } // ip
@@ -819,10 +778,9 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
     // sDeltaF_skij node-locally. Reduce once here, before the symmetrization reads
     // the transposed element and before the caller sees ΔF.
     _Timer.start("FINAL_REDUCE");
-    // Only the representative k are nonzero (A2P above writes them alone; the caller expands the others), unless npol > 1
-    // where the Hartree block above fills every k
-    if (_stars && npol == 1) math::shm::reduce_representatives(sDeltaF_skij, _stars->k.representatives);
-    else                     sDeltaF_skij.all_reduce_parallel();
+    // Field lift: only the representative k are nonzero (the projection above writes them alone; the caller expands the others)
+    if (use_field_lift) math::shm::reduce_representatives(sDeltaF_skij, _stars->k.representatives);
+    else                sDeltaF_skij.all_reduce_parallel();
     _Timer.stop("FINAL_REDUCE");
 
     if (npol > 1) {

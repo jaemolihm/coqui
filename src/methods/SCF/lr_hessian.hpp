@@ -397,7 +397,7 @@ private:
    * one completion collective per τ point; the τ axis is never split, which is why
    * the partition runs over the (s,k,i,j) elements only.
    *
-   * COST NOTE. That is `nt` internode allgathervs per stationary column (~100 at production),
+   * COST NOTE. That is `nt` internode allgathervs per stationary column (~100 at production)
    * (each node rank moving its own slices for nodes of equal size, the node root the node's run for unequal nodes),
    * where a single ΔΣ-wide completion was budgeted.
    * The total bytes are the same and it is a no-op on one node

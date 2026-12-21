@@ -478,7 +478,7 @@ namespace methods {
 
       /**
        * Sigma_uv -> Sigma_ij of the (P,Q) tile, with the k-points of a P row split between its ranks. Used by eval_Sigma_all_perm (ground state: unordered
-       * pair orbits; one object per evaluation) and by lr_gw (pair mask; one object per run). Every rank of t_intra_comm must construct it and call
+       * pair orbits; one object per evaluation), by lr_gw (pair mask; one object per run) and by lr_hf (field lift: the whole tile, one object per phase). Every rank of t_intra_comm must construct it and call
        * project() the same number of times. One projection of the local tile at one tau and one spin loop, for each batch of k-points of the list:
        *   (a) Y(P,b;k) = sum_{runs} Sigma_PQ(k) X_right(Q run,b;k) of the rows of every row group
        *   (b) Y summed over the ranks of the P row (Q blocks, MPI_Reduce_scatter), each rank keeping its chunk [k0, k0 + nk_loc) of the batch
