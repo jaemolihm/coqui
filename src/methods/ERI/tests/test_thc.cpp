@@ -24,6 +24,7 @@
 
 #include "catch2/catch.hpp"
 #include <complex>
+#include <filesystem>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -1425,24 +1426,24 @@ TEST_CASE("thc_isdf_pivot_symmetry_ranges", "[methods]")
 }
 
 // pivot_selection = "orbit_closed": the list (including the order) equals the golden list of the dense numpy reference
-// (docs/plan_thc_closed_pivots_cxx_proto/orbit_closed_reference.py: M0 from the IBZ orbitals with star weights, group average, orbit
-// by orbit Cholesky with the members in increasing grid index, orbits ordered by their smallest index) on the same fixture, mesh and thresh;
-// make_pivot_symmetry accepts the list and cuts it into one closed block per orbit. The golden lists are rank-count independent
-// (the test runs at np 1, 2, 4, 5).
-static void check_orbit_closed_pivots(std::string const& mf_name, double ecut_frac, double thresh,
+// (reference/orbit_closed_reference.py next to this file: weighted pair densities of the IBZ orbitals with star weights,
+// group average, orbit by orbit Cholesky with the members in increasing grid index, orbits ordered by their smallest index)
+// on the same fixture, mesh and thresh; make_pivot_symmetry accepts the list and cuts it into one closed block per orbit.
+// The golden lists are rank-count independent (the test runs at np 1, 2, 4, 5). pt_extra adds options to the thc ptree.
+static void check_orbit_closed_pivots(mf::MF& mf, double ecut_frac, double thresh, std::map<std::string,std::string> const& pt_extra,
                                       std::vector<long> const& golden, long n_orbits)
 {
   auto& mpi = utils::make_unit_test_mpi_context();
-  auto mf = mf::default_MF(mpi, mf_name);
   auto pt = make_thc_ptree(mf.ecutrho()*ecut_frac,1,1024,thresh,1);
   pt.put("pivot_selection","orbit_closed");
+  for(auto const& [key,val] : pt_extra) pt.put(key,val);
   methods::thc thc(std::addressof(mf), *mpi, pt);
   nda::range all_rng(-1,-1);
   auto [ri,dXa,dXb] = thc.interpolating_points<HOST_MEMORY>(0,0,all_rng,all_rng);
   auto mesh = thc.get_fft_mesh();
   std::string list;
   for(long i=0; i<ri.size(); ++i) list += (i ? "," : "") + std::to_string(ri.data()[i]);
-  app_log(0,"orbit_closed_pivots {}: mesh {} {} {}, Np = {}: {}", mf_name, mesh(0), mesh(1), mesh(2), ri.size(), list);
+  app_log(0,"orbit_closed_pivots: mesh {} {} {}, Np = {}: {}", mesh(0), mesh(1), mesh(2), ri.size(), list);
   REQUIRE( ri.size() == long(golden.size()) );
   for(long i=0; i<ri.size(); ++i) REQUIRE( ri.data()[i] == golden[i] );
   nda::array<long,1> closed(ri.size());
@@ -1451,9 +1452,46 @@ static void check_orbit_closed_pivots(std::string const& mf_name, double ecut_fr
   REQUIRE( long(ps.block_start.size()) == n_orbits );
 }
 
+static void check_orbit_closed_pivots(std::string const& mf_name, double ecut_frac, double thresh,
+                                      std::vector<long> const& golden, long n_orbits)
+{
+  auto& mpi = utils::make_unit_test_mpi_context();
+  auto mf = mf::default_MF(mpi, mf_name);
+  check_orbit_closed_pivots(mf, ecut_frac, thresh, {}, golden, n_orbits);
+}
+
+// Directory ./dir/ holding the QE fixture `fixture` with a Fermi energy at the middle of the gap between band nocc-1 and
+// nocc over the IBZ k (System/fermi_energy; nbnd_protected needs one and the fixtures lack it); the other fixture files are
+// symlinks. The copy is written on the root. Returns the MF read from it.
+static mf::MF make_mf_with_midgap_efermi(std::string const& fixture, std::string const& dir, long nocc)
+{
+  auto& mpi = utils::make_unit_test_mpi_context();
+  auto mf0 = mf::default_MF(mpi, fixture);
+  double vbm = -1e10, cbm = 1e10;
+  for(long k=0; k<mf0.nkpts_ibz(); ++k) {
+    vbm = std::max(vbm, double(mf0.eigval()(0,k,nocc-1)));
+    cbm = std::min(cbm, double(mf0.eigval()(0,k,nocc)));
+  }
+  auto [outdir, pf] = utils::utest_filename(fixture);
+  std::string fn = dir + "/" + pf + ".coqui.h5";
+  if (mpi->comm.root()) {
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    for (auto const& e : std::filesystem::directory_iterator(outdir))
+      if (e.path().filename() != pf + ".coqui.h5")
+        std::filesystem::create_symlink(std::filesystem::absolute(e.path()), dir + "/" + e.path().filename().string());
+    std::filesystem::copy_file(outdir + pf + ".coqui.h5", fn);
+    h5::file f(fn, 'a');
+    h5::group sgrp = h5::group(f).open_group("System");
+    h5::h5_write_attribute(sgrp, "fermi_energy", 0.5*(vbm+cbm));
+  }
+  mpi->comm.barrier();
+  return mf::make_MF(mpi, mf::qe_source, dir + "/", pf, mf::h5_input_type);
+}
+
 // Si 333 (operations of order 3), 13^3 mesh, thresh 1e-4: Np = 339 in 30 orbits (271 vectors, 68 members without one); smallest
 // relative gap between the largest residual of the chosen orbit and of the best other orbit 8.0e-3, smallest |D(u)/thresh - 1|
-// over the visited members 1.6e-3 (reference output), both far above the round-off of D (~1e-12 relative)
+// over the visited members 1.6e-3 (reference output, rerun), both far above the round-off of D (~1e-12 relative)
 TEST_CASE("thc_orbit_closed_pivots_si333", "[methods]")
 {
   check_orbit_closed_pivots("qe_si333_sym",0.3,1e-4,{
@@ -1498,6 +1536,50 @@ TEST_CASE("thc_orbit_closed_pivots_lih222", "[methods]")
     3049, 3053, 3067, 3072, 3143, 3144, 3409, 3414, 3504, 3735, 3825, 3830, 4095, 4096, 4167, 4172, 4186, 4190, 4853,
     4854, 4872, 3430, 3448, 3449, 3790, 3791, 3809
   },18);
+}
+
+// Si 333 with nbnd_protected = 5 (Fermi energy at midgap, nocc = 4): band weights w = (E_4 - mu)/(E_b - mu) on bands 5..7
+// (n_eff != nb) and the unprotected tail [5,8) subtracted from the metric (exclude_unprotected_pairs, on by default). Np = 272 in
+// 27 orbits (reference: 202 vectors; margins 1.3e-2 orbit choice, 1.9e-3 thresh). Without the weights or without the tail the
+// list is another one (the next case: tail off, 249 points; unweighted: 339 points), so this golden list fails if either is dropped.
+TEST_CASE("thc_orbit_closed_pivots_si333_weights_tail", "[methods]")
+{
+  auto mf = make_mf_with_midgap_efermi("qe_si333_sym","./si333_efermi",4);
+  check_orbit_closed_pivots(mf,0.3,1e-4,{{"nbnd_protected","5"}},{
+    3, 10, 39, 49, 130, 133, 507, 517, 637, 1690, 1693, 1729, 5, 8, 65, 73, 104, 109, 845, 853, 949, 1352, 1357, 1417, 38,
+    158, 168, 350, 494, 506, 2030, 2040, 2054, 2066, 2184, 2186, 63, 147, 154, 687, 819, 830, 1863, 1870, 1911, 1922,
+    2002, 2006, 113, 125, 126, 1361, 1469, 1478, 1529, 1530, 1625, 1634, 1638, 1646, 183, 192, 300, 1704, 185, 190, 209,
+    216, 274, 276, 521, 528, 612, 1366, 1368, 1392, 194, 326, 337, 2042, 2053, 2185, 197, 203, 275, 353, 359, 365, 372,
+    443, 444, 1367, 1379, 1380, 225, 693, 729, 732, 244, 304, 309, 868, 976, 985, 1708, 1713, 1756, 1765, 1821, 1825, 267,
+    271, 319, 1203, 1207, 1275, 1285, 1327, 1333, 1879, 1951, 1957, 374, 376, 470, 480, 496, 504, 1718, 1728, 1848, 2056,
+    2064, 2160, 375, 483, 492, 1887, 1896, 2004, 411, 414, 447, 453, 486, 489, 879, 882, 951, 960, 990, 996, 1383, 1389,
+    1419, 1428, 1497, 1500, 1890, 1893, 1926, 1932, 1965, 1968, 450, 1386, 1458, 1464, 554, 558, 614, 623, 666, 671, 1394,
+    1403, 1511, 2070, 2075, 2135, 675, 2079, 2187, 2196, 737, 797, 802, 1577, 1582, 1642, 916, 920, 928, 933, 980, 981,
+    1084, 1089, 1149, 1760, 1761, 1773, 987, 1011, 1013, 1767, 1851, 1858, 2103, 2105, 2163, 2170, 2189, 2194, 1099, 1111,
+    1112, 1267, 1268, 1280, 1168, 1948, 2008, 2013, 1299, 1347, 1351, 1455, 1515, 1520, 2127, 2131, 2139, 2144, 2191,
+    2192, 1323, 1325, 1349, 1791, 1793, 1827, 1832, 1853, 1856, 2129, 2165, 2168, 1480, 1504, 1506, 1636, 1672, 1675,
+    1972, 1974, 1984, 1987, 2010, 2011, 1648, 1649, 1660, 1662, 1673, 1674, 1816, 1818, 1842, 1985, 1986, 1998
+  },27);
+}
+
+// Same with exclude_unprotected_pairs = false: weights only. Np = 249 in 25 orbits (reference: 205 vectors; margins 4.2e-3, 1.4e-3)
+TEST_CASE("thc_orbit_closed_pivots_si333_weights_only", "[methods]")
+{
+  auto mf = make_mf_with_midgap_efermi("qe_si333_sym","./si333_efermi_notail",4);
+  check_orbit_closed_pivots(mf,0.3,1e-4,{{"nbnd_protected","5"},{"exclude_unprotected_pairs","false"}},{
+    0, 3, 10, 39, 49, 130, 133, 507, 517, 637, 1690, 1693, 1729, 5, 8, 65, 73, 104, 109, 845, 853, 949, 1352, 1357, 1417,
+    38, 158, 168, 350, 494, 506, 2030, 2040, 2054, 2066, 2184, 2186, 63, 147, 154, 687, 819, 830, 1863, 1870, 1911, 1922,
+    2002, 2006, 98, 103, 163, 1190, 1195, 1274, 1286, 1339, 1346, 2035, 2119, 2126, 113, 125, 126, 1361, 1469, 1478, 1529,
+    1530, 1625, 1634, 1638, 1646, 183, 192, 300, 1704, 194, 326, 337, 2042, 2053, 2185, 197, 203, 275, 353, 359, 365, 372,
+    443, 444, 1367, 1379, 1380, 244, 304, 309, 868, 976, 985, 1708, 1713, 1756, 1765, 1821, 1825, 267, 271, 319, 1203,
+    1207, 1275, 1285, 1327, 1333, 1879, 1951, 1957, 375, 483, 492, 1887, 1896, 2004, 386, 389, 458, 467, 497, 503, 542,
+    545, 626, 636, 665, 672, 1550, 1559, 1562, 1572, 1679, 1680, 2057, 2063, 2069, 2076, 2147, 2148, 398, 402, 446, 454,
+    498, 502, 710, 714, 782, 792, 834, 840, 1382, 1390, 1406, 1416, 1510, 1512, 2058, 2062, 2082, 2088, 2134, 2136, 450,
+    1386, 1458, 1464, 549, 550, 562, 718, 556, 640, 647, 1732, 1739, 1823, 675, 2079, 2187, 2196, 736, 738, 784, 790, 810,
+    814, 1408, 1414, 1486, 1746, 1750, 1798, 1099, 1111, 1112, 1267, 1268, 1280, 1143, 1179, 1182, 1611, 1683, 1689, 2115,
+    2118, 2151, 2157, 2190, 2193, 1168, 1948, 2008, 2013, 1467, 1468, 1503, 1507, 1516, 1519, 1971, 1975, 2023, 2140,
+    2143, 2179, 1492, 1493, 1505, 1804, 1805, 1828, 1831, 1841, 1843, 1973, 1997, 1999
+  },25);
 }
 
 // pivot_selection = "orbit_closed" takes whole orbits, so it cannot reach a requested number of points: nIpts > 0 aborts

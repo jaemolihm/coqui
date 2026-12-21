@@ -192,19 +192,26 @@ def test_thc_orbit_closed_one_call(mpi):
     assert eri_one.Np() == eri_two.Np() == 140
     mpi.barrier()
 
+    # compare on the root, broadcast the results so that every rank asserts
+    result = None
     if mpi.root():
         with h5py.File(one_file, "r") as f1, h5py.File(two_file, "r") as f2, h5py.File(pivot_file, "r") as fp:
             rp_one = f1["interpolating_points"][()]
-            assert np.array_equal(rp_one, f2["interpolating_points"][()])
-            assert np.array_equal(rp_one, fp["interpolating_points"][()])
+            same_pivots = (np.array_equal(rp_one, f2["interpolating_points"][()])
+                           and np.array_equal(rp_one, fp["interpolating_points"][()]))
             X1 = f1["collocation_matrix"][()]
             X2 = f2["collocation_matrix"][()]
             V1 = f1["coulomb_matrix"][()]
             V2 = f2["coulomb_matrix"][()]
-        assert np.linalg.norm(X1 - X2) / np.linalg.norm(X2) < 1e-10
-        assert np.linalg.norm(V1 - V2) / np.linalg.norm(V2) < 1e-8
+            result = (same_pivots,
+                      np.linalg.norm(X1 - X2) / np.linalg.norm(X2),
+                      np.linalg.norm(V1 - V2) / np.linalg.norm(V2))
         for f in (one_file, two_file, pivot_file):
             os.remove(f)
+    same_pivots, X_err, V_err = MPI.COMM_WORLD.bcast(result, root=0)
+    assert same_pivots
+    assert X_err < 1e-10
+    assert V_err < 1e-8
     mpi.barrier()
 
 
