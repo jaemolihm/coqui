@@ -600,7 +600,7 @@ void lr_driver::apply_kernel_gw(
   // The forward leg is reused by Σ for the compact field layout of full GW on one host (the cache is rank-local, so Π and Σ must
   // share the layout) if the cache and an equal amount of other arrays fit in the free memory of the node; else Σ recomputes it
   const bool forward_layout = p.field_stars && p.kernel.sigma_G_dW && compact && !ibc_ptr && _ns == 1 &&
-      p.field_stars->time_reversal && _mpi->node_comm.size() == _mpi->comm.size() && is_q_gamma();  // true on every rank or none
+      _mpi->node_comm.size() == _mpi->comm.size() && is_q_gamma();  // true on every rank or none
   if (forward_layout) {
     auto const& g = G_pair().first;
     const double bytes_per_rank = double(g.values.size()) * double(sizeof(ComplexType));

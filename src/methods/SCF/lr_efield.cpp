@@ -997,7 +997,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
       z_sym.axis.push_back(2);
       if (born_charges) z_sym.atom_map.push_back(field_sym->atom_map[i]);
     }
-    stars.emplace(mpi->comm, thc, ops, characters, /*time_reversal=*/true);
+    stars.emplace(mpi->comm, thc, ops, characters);
     lap("2.2 z-subgroup stars");
     stars->check(mpi->comm, sS_skij.local(), false, "S");
     lap("2.3 symmetry check S");
@@ -1079,8 +1079,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     std::vector<long> seed_k(orig_mf->nkpts_ibz()), seed_q(orig_mf->nqpts_ibz());
     std::iota(seed_k.begin(), seed_k.end(), 0L);
     std::iota(seed_q.begin(), seed_q.end(), 0L);
-    scalar_stars.emplace(mpi->comm, thc, parent_ops, std::vector<double>(parent_ops.size(), 1.0),
-                         /*time_reversal=*/true, seed_k, seed_q);
+    scalar_stars.emplace(mpi->comm, thc, parent_ops, std::vector<double>(parent_ops.size(), 1.0), seed_k, seed_q);
     scalar_stars->check(mpi->comm, sS_skij.local(), false, "S (parent stars)");
     app_log(2, "field_ibz: A1 and Σ'' solves on the parent-group stars ({} / {} k representatives, {} for the z-subgroup)",
             scalar_stars->k.representatives.size(), nk, stars->k.representatives.size());

@@ -90,23 +90,22 @@ struct field_stars {
   }
 };
 
+/// Stars of the k and q meshes under the spatial operations and time reversal.
 struct lr_field_stars {
   // Physical pivot tile behind the packed equilibrium W(t,R,column) cache.
   struct W_tile { std::array<long,4> grid, block, origin, shape; };
   std::optional<W_tile> packed_W;
   field_stars k, q;
-  bool const time_reversal;
   math::shm::shared_array<nda::array_view<ComplexType,3>> sewing;
   pivot_symmetry_t piv;
   std::vector<utils::symm_op> operations;
   std::vector<double> characters;
 
   lr_field_stars(auto& comm, auto& thc, std::vector<utils::symm_op> const& ops,
-                 std::vector<double> const& characters, bool time_reversal,
+                 std::vector<double> const& characters,
                  std::vector<long> const& seed_k_reps = {}, std::vector<long> const& seed_q_reps = {})
-      : k(nda::array<double, 2>(thc.MF()->kpts_crystal()), ops, characters, time_reversal, seed_k_reps),
-        q(qpts_to_crystal(*thc.MF(), thc.MF()->Qpts()), ops, characters, time_reversal, seed_q_reps),
-        time_reversal(time_reversal),
+      : k(nda::array<double, 2>(thc.MF()->kpts_crystal()), ops, characters, /*time_reversal=*/true, seed_k_reps),
+        q(qpts_to_crystal(*thc.MF(), thc.MF()->Qpts()), ops, characters, /*time_reversal=*/true, seed_q_reps),
         sewing(*thc.mpi(), {long(k.target.size()),long(thc.MF()->nbnd()),long(thc.MF()->nbnd())}) {
     operations = ops;
     this->characters = characters;
@@ -127,7 +126,6 @@ struct lr_field_stars {
       }
     const long nk = k.rep.size(), nb = thc.MF()->nbnd(), np = thc.Np();
     utils::check(thc.MF()->nspin() == 1 && np >= nb, "field_ibz requires one spin channel and Np >= nbnd");
-    app_log(2, "field_ibz: time reversal {}", time_reversal);
     app_log(2, "field_ibz: {} unitary operations, {} / {} k and {} / {} q representatives",
             ops.size(), k.representatives.size(), nk, q.representatives.size(), q.rep.size());
     piv.pivots = nda::array<long, 1>(thc.ri());
@@ -287,8 +285,7 @@ struct lr_field_stars {
     comm.all_reduce_in_place_n(norms, 2, std::plus<>{});
     double err = std::sqrt(norms[0] / std::max(norms[1], 1e-300));
     app_log(2, "field_ibz: {} relative L2 {:.3e}", label, err);
-    utils::check(err < 1e-8, "field_ibz: {} violates {} (relative L2 {:.3e})", label,
-                 time_reversal ? "spatial or time-reversal symmetry" : "spatial symmetry", err);
+    utils::check(err < 1e-8, "field_ibz: {} violates spatial or time-reversal symmetry (relative L2 {:.3e})", label, err);
   }
 };
 

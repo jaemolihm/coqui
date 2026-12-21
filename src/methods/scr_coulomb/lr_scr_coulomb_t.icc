@@ -242,7 +242,7 @@ void lr_scr_coulomb_t::build_W_full_operands(
     // Duplicate a real W and ΔΠ row to keep the fused FT layout. Expansion
     // reads only the original star slots, so no padding enters physical sums.
     _padded_reps.clear();
-    if (_stars && _stars->time_reversal) {
+    if (_stars) {
       auto const& physical = _stars->q.representatives;
       long nr = physical.size(), ranks = dW_full_wqPQ.communicator()->size();
       long padded = ((nr + ranks - 1) / ranks) * ranks;
@@ -846,7 +846,7 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
   // node; another arena of memory is reserved for the arrays alive with it (W products, Σ workspace, GCR history), not itemized
   const bool requested = _stars && _blocks;  // true: field kernels with irrep-block W (full GW)
   const double bytes = double(sizeof(ComplexType))*nt_half*dDeltaPi_tqPQ.global_shape()[1]*NP*NP;
-  const bool shared_layout = requested && !chk_leak && _stars->time_reversal && _is_q_gamma &&
+  const bool shared_layout = requested && !chk_leak && _is_q_gamma &&
       _blocks && _blocks->frequency_W && nproc == thc.mpi()->node_comm.size() &&
       nt_half == dW_full_wqPQ.global_shape()[0] &&
       dDeltaPi_tqPQ.global_shape() == _blocks->frequency_W->global_shape();  // true on every rank or none

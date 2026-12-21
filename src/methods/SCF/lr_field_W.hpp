@@ -35,31 +35,6 @@ inline auto field_W_storage(auto& mpi, lr_field_stars& stars, auto& mf, long nh,
 }
 
 namespace field_W_detail {
-// Wave entries are physical q's. Each star stays in one wave, so each rank
-// needs a single matrix from its representative at a time, even for a TR star.
-inline auto waves(field_stars const& q, long ranks) {
-  std::vector<std::vector<long>> groups(q.representatives.size());
-  for (long i=0; i<q.rep.size(); ++i) groups[q.slot[i]].push_back(i);
-  std::vector<std::vector<long>> result(1);
-  for (auto const& g : groups) {
-    utils::check(long(g.size()) <= ranks, "field W: star larger than communicator");
-    if (long(result.back().size()+g.size()) > ranks) result.emplace_back();
-    result.back().insert(result.back().end(),g.begin(),g.end());
-  }
-  // Continue the round-robin assignment across partial waves. Interleave
-  // the rank halves to spread the extra q rows even on block-packed hosts.
-  long next=0, stride=ranks%4==0 ? ranks/2+1 : 1;
-  for (auto& v : result) {
-    std::vector<long> slots(ranks,-1);
-    for (long i : v) {
-      slots[next]=i;
-      next = (next+stride)%ranks;
-    }
-    v.swap(slots);
-  }
-  return result;
-}
-
 // Contiguous, typed messages with an explicit signed-int bound on both sides.
 // The exchange is bounded by a single τ plane or one wave, never the full Π.
 struct exchange {
@@ -93,19 +68,6 @@ inline auto tiles(mpi3::communicator& comm, long first, long rows, long p0, long
   nda::array<long,2> all(comm.size(),6);
   comm.all_gather_n(tile.data(),6,all.data(),6);
   return all;
-}
-
-// Scatter a single matrix from each q owner to its physical q or star slot.
-inline void scatter(nda::array<long,2> const& g, std::vector<long> const& indices,
-                    auto const& matrix, auto out, mpi3::communicator& comm, exchange& msg) {
-  long rank = comm.rank(), row = indices[rank];
-  msg.reserve(comm,[&](long r) { return row>=g(r,0) && row<g(r,0)+g(r,1) ? g(r,3)*g(r,5) : 0L; });
-  for (long r=0; r<comm.size(); ++r) if (msg.sc[r])
-    for (long i=0; i<g(r,3); ++i)
-      std::copy_n(&matrix(g(r,2)+i,g(r,4)),g(r,5),msg.send.data()+msg.sd[r]+i*g(r,5));
-  msg.run(comm);
-  for (long r=0; r<comm.size(); ++r) if (msg.rc[r])
-    std::copy_n(msg.recv.data()+msg.rd[r],msg.rc[r],out(indices[r]-g(rank,0),nda::ellipsis{}).data());
 }
 
 } // namespace field_W_detail
