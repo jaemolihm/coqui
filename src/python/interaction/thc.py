@@ -96,12 +96,32 @@ def make_thc_coulomb(mf, params):
           interpolating-vector build, compute the collocation-matrix transform at the
           irreducible k-points only and obtain the other k-points by the permutation
           of the pivots under the space group. The result is the same up to round-off.
-          Requires pivots closed under the space group (a closed ``pivot_file``,
-          listed orbit by orbit if there is more than one node or block),
+          Requires pivots closed under the space group (``pivot_selection="orbit_closed"``
+          or a closed ``pivot_file``, listed orbit by orbit if there is more than one
+          node or block),
           ``ecut_center="q"``, ``use_fft_kR=True`` with more than one k-point, orbitals
           on an FFT grid, one spinor component and host memory (aborts otherwise);
           aborts if the collocation matrices do not obey the permutation relation. Not
           stored in ``save``.
+        - ``pivot_selection`` *(str, optional, default ``"cholesky"``)* — how the
+          ISDF pivots are chosen. ``"cholesky"``: greedy pivoted Cholesky of the
+          pair-density metric, 8 points per step, points below ``thresh`` dropped.
+          ``"orbit_closed"``: each step takes the whole orbit of the space group of
+          the point with the largest residual, evaluates only the metric rows of
+          that orbit and averages the metric over the group, so the pivots are closed
+          under the group and listed orbit by orbit (orbits by their smallest grid
+          index, members increasing), as ``isdf_pivot_symmetry`` needs; one call
+          selects the pivots and builds with ``isdf_pivot_symmetry``. Orbit members
+          are visited in increasing grid index; a member whose residual is not above
+          ``thresh`` stays a pivot without a Cholesky vector; the selection stops
+          when the largest residual is not above ``thresh``. It gives more points
+          than ``"cholesky"`` at the same ``thresh``, and the pivots of a closed
+          list made from the dense metric (same list, same order). Aborts with
+          ``nIpts``, ``pivot_file``, a mean field with only the identity as
+          symmetry, ``npol = 2``, a rotated-orbital build or device memory. The
+          log (verbosity 1) gives the numbers of points, orbits, vectors and
+          members without a vector, the final largest residual, the time split and
+          an estimate of the memory per node.
         - ``storage`` *(str, optional, default ``"incore"``)* — how integrals are
           stored after construction. ``"incore"`` keeps them in memory;
           ``"outcore"`` reads them from the HDF5 file on demand.
@@ -248,6 +268,10 @@ def make_thc_pivots(mf, params):
           Use the same value in the subsequent ``make_thc_coulomb`` call.
         - ``save`` *(str, optional, default ``"thc_pivots.h5"``)* — output HDF5
           file (``Np``, ``interpolating_points``, ``ecut``, ``fft_grid``).
+        - ``pivot_selection`` *(str, optional, default ``"cholesky"``)* — as in
+          ``make_thc_coulomb``. With ``"orbit_closed"`` the file lists the pivots
+          closed under the space group, orbit by orbit, so it can be used as
+          ``pivot_file`` with ``isdf_pivot_symmetry``; ``nIpts`` must not be set.
         - ``X_orbital_range`` / ``Y_orbital_range`` *(optional)* — orbital
           ranges of the pair densities used in the pivot search.
         - ``band_weights`` *(bool, optional, default ``True``)* — as in

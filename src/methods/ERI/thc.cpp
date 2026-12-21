@@ -190,6 +190,17 @@ auto make_wfc_to_rho(utils::mpi_context_t<mpi3::communicator>& mpi,
  *          k by the permutation of the pivots (needs pivots closed under the space group, e.g. a
  *          closed pivot_file, listed orbit by orbit if there is more than one node or block; ecut_center = "q"; use_fft_kR = true with
  *          more than one k-point; orbitals on an FFT grid; npol = 1; host memory). Same result as false up to round-off. Aborts if the pivots are not closed or X(k) is not the permuted X(k_ibz).
+ *  - pivot_selection: "cholesky". "orbit_closed" selects the pivots in whole orbits of the space group: each step takes
+ *          the orbit of the point with the largest residual, evaluates the metric rows of that orbit only and averages the
+ *          metric over the group, so the list is closed under the group and isdf_pivot_symmetry applies. The members of an
+ *          orbit are visited in increasing grid index; a member whose residual is not above thresh stays a pivot without a
+ *          Cholesky vector, and the selection stops when the largest residual is not above thresh. The list is ordered
+ *          orbit by orbit (orbits by their smallest grid index, members increasing), as make_thc_pivots writes it to
+ *          pivot_file. It gives the pivots of the closed lists made from the dense metric (same list, same order), with
+ *          more points than "cholesky" at the same thresh. Aborts for: nIpts > 0 (whole orbits cannot reach a given
+ *          number), pivot_file, a mean field with only the identity, npol = 2, q != 0 or a_range != b_range, device
+ *          memory, rotated orbitals. The log (level 1) gives the number of points, orbits, vectors and members without a
+ *          vector, the final largest residual, the time split and an estimate of the memory per node.
  *  - thresh: "1e-5", Threshold in cholesky decomposition.
  *  - band_weights: "true". For an augmented mean field, weight the bands by the
  *          stored augmentation singular values in the pivot search and zeta fit.
@@ -245,6 +256,7 @@ thc::thc(mf::MF *mf_,
   ecut_center( read_ecut_center(pt) ),
   use_fft_kR( io::get_value_with_default<bool>(pt,"use_fft_kR",false) ),
   isdf_pivot_symmetry( io::get_value_with_default<bool>(pt,"isdf_pivot_symmetry",false) ),
+  pivot_selection( io::get_value_with_default<std::string>(pt,"pivot_selection","cholesky") ),
   rho_g( detail::make_grid(mpi->comm,ecut,*mf,ecut_center) ),
   swfc_to_rho(detail::make_wfc_to_rho(*mpi,(mf->has_wfc_grid()?*(mf->wfc_truncated_grid()):rho_g),rho_g)),
   vG( io::check_child_exists(pt,"potential") ? io::find_child(pt,"potential") : ptree{}),
@@ -268,6 +280,13 @@ thc::thc(mf::MF *mf_,
   utils::check(default_block_size>0, "Error in thc: Invalid matrix_block_size:{}",default_block_size);
   utils::check(default_cholesky_block_size>0, "Error in thc: Invalid chol_block_size:{}",default_cholesky_block_size);
   utils::check(vxc_block_size>0, "Error in thc: Invalid Vxc_block_size:{}",vxc_block_size);
+  utils::check(pivot_selection == "cholesky" or pivot_selection == "orbit_closed",
+               "Error in thc: unknown pivot_selection '{}'. Use 'cholesky' or 'orbit_closed'.", pivot_selection);
+  utils::check(pivot_selection != "orbit_closed" or mf->symm_list().size() > 1,
+               "Error in thc: pivot_selection = 'orbit_closed' needs a mean field with space-group symmetry (only the "
+               "identity is present, so there are no orbits to close). Use pivot_selection = 'cholesky'.");
+  utils::check(pivot_selection != "orbit_closed" or mf->npol_in_basis() == 1,
+               "Error in thc: pivot_selection = 'orbit_closed' is implemented for npol = 1 only.");
   utils::check(not isdf_pivot_symmetry or ecut_center == "q",
                "Error in thc: isdf_pivot_symmetry requires ecut_center = 'q' (got '{}').",ecut_center);
   utils::check(not isdf_pivot_symmetry or (use_fft_kR and mf->nkpts() > 1),
@@ -471,6 +490,8 @@ thc::thc(mf::MF *mf_,
   for( auto& v: {"TOTAL","IO_SAVE","IO_ORBS","ALLOC","ip_COMM","COMM","FFT","FFTPLAN","DistOrbs","IpIter",
                  "IntPts","IntVecs","VCoul","LSSolve","ip_SERIAL","SERIAL","TUR","ZUR","EXTRA",
                  "ip_setup_comm","ip_chol","ip_update_res",
+                 // orbit-closed pivot search (orbit_closed_pivots)
+                 "oc_COMM","oc_rows","oc_avg","oc_chol",
                  "GEMM", "shmX", "shmX_check", "VXC",
                  // leaf sub-clocks inside the ZUR loop of get_ZquG_Cquv_fft_shared_memory
                  "EXTRA_scatter","EXTRA_phase","ZUR_Utr","ZUR_Cquv","ZUR_pack","ZUR_copy",
@@ -499,6 +520,8 @@ void thc::print_metadata()
           ecut, rho_g.mesh(0),rho_g.mesh(1),rho_g.mesh(2), rho_g.size());
   app_log(1,"  Coulomb sphere centre        = {}", ecut_center);
   app_log(1,"  k->R, R->q transforms        = {}", use_fft_kR ? "FFT" : "gemm");
+  app_log(1,"  Pivot selection              = {}", pivot_selection == "orbit_closed" ?
+          "orbit_closed (whole orbits of the space group)" : "cholesky");
   app_log(1,"  T(k) of the ISDF build       = {}", isdf_pivot_symmetry ? "IBZ k only, rotated by the pivot permutation" : "every k");
   if(ecut_center == "q")
     app_log(1,"  G axis of the interpolating vectors = {} slots (union of the spheres |G - Q|^2 <= 2 ecut over "
@@ -536,7 +559,22 @@ auto thc::interpolating_points(int iq, int max, nda::range a_range, nda::range b
 
   auto Q  = mf->Qpts()(iq,nda::range::all);
   bool gamma = (Q(0)*Q(0)+Q(1)*Q(1)+Q(2)*Q(2) < 1e-8);
-  if((a_range==b_range) and gamma and (mf->nkpts()!=mf->nkpts_ibz()) ) {
+  if(pivot_selection == "orbit_closed") {
+    // Orbit-closed pivots, then the collocation matrices on them (the call of the pivot_file path)
+    utils::check(max <= 0, "thc::interpolating_points: pivot_selection = 'orbit_closed' takes whole orbits and cannot "
+                 "reach nIpts = {}. Set thresh instead and leave nIpts = 0.", max);
+    utils::check(a_range == b_range and gamma, "thc::interpolating_points: pivot_selection = 'orbit_closed' needs "
+                 "q = Gamma and the same orbital range on both legs.");
+    utils::check(MEM == HOST_MEMORY, "thc::interpolating_points: pivot_selection = 'orbit_closed' is implemented for "
+                 "host memory only.");
+    auto ri_h = orbit_closed_pivots(a_range);
+    detail::check_npts_vs_pw(ri_h.size(), npw_min, ecut, mf->has_wfc_grid());
+    Timer.stop("TOTAL");
+    memory::array<MEM,long,1> ri(ri_h.size());
+    ri = ri_h;
+    auto [dXa,dXb] = interpolating_basis<MEM>(ri, iq, a_range, b_range);
+    return {std::move(ri), std::move(dXa), std::move(dXb)};
+  } else if((a_range==b_range) and gamma and (mf->nkpts()!=mf->nkpts_ibz()) ) {
       auto return_v = chol_metric_impl_ibz<MEM,true,true>(iq,max,a_range,b_range,default_cholesky_block_size);
       detail::check_npts_vs_pw(std::get<0>(return_v).size(), npw_min, ecut, mf->has_wfc_grid());
       Timer.stop("TOTAL");
@@ -566,6 +604,8 @@ auto thc::interpolating_points(nda::MemoryArrayOfRank<4> auto const& C_skai, int
                 "thc::interpolating_points: Not yet implemented with symmetries when C_skai is provided."); 
   utils::check( max <= rho_g.nnr(),
                 "thc::interpolating_points: nmax > nnr - {}, {}",max,mf->nnr());
+  utils::check( pivot_selection == "cholesky",
+                "thc::interpolating_points: pivot_selection = 'orbit_closed' is not implemented for rotated orbitals.");
   utils::check( C_skai.extent(0) == mf->nspin() and
                 C_skai.extent(1) == mf->nkpts() and
                 C_skai.extent(3) == mf->nbnd(), 
@@ -844,6 +884,8 @@ void thc::print_timers()
   app_log(2,"      -orbs IO+FFT:        {}",Timer.elapsed("DistOrbs"));
   app_log(2,"      -serial:             {}",Timer.elapsed("SERIAL")+Timer.elapsed("ip_SERIAL"));
   app_log(2,"      -iters:              {}",Timer.elapsed("IpIter"));
+  app_log(2,"        -orbit-closed: comm {}, rows {}, average {}, chol {}",Timer.elapsed("oc_COMM"),
+          Timer.elapsed("oc_rows"),Timer.elapsed("oc_avg"),Timer.elapsed("oc_chol"));
   app_log(2,"        -setup_comm:       {}",Timer.elapsed("ip_setup_comm"));
   app_log(2,"        -comm:             {}",Timer.elapsed("ip_COMM"));
   app_log(2,"        -chol:             {}",Timer.elapsed("ip_chol"));

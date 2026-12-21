@@ -427,6 +427,10 @@ class thc
   // pivot-permutation symmetry of the ISDF build (get_ZquG_Cquv_fft_shared_memory): T(k) only at the IBZ k
   bool isdf_pivot_symmetry = false;
 
+  // pivot search: "cholesky" (chol_metric_impl_ibz: greedy, 8 points per step) or "orbit_closed" (orbit_closed_pivots:
+  // whole orbits of the space group, closed pivot list, needed by isdf_pivot_symmetry)
+  std::string pivot_selection = "cholesky";
+
   // truncated density grid
   grids::truncated_g_grid rho_g; 
 
@@ -819,6 +823,14 @@ class thc
    *             - distributed array for phi^{k}_a on interpolating points: (ns, nkpts, nbnd_a, Np)
    *             - distributed array for phi^{k-q}_b on interpolating points: (ns, nkpts, nbnd_b, Np)
    */
+  // Pivots closed under the space group, listed orbit by orbit (pivot_selection = "orbit_closed"); host memory.
+  nda::array<long,1> orbit_closed_pivots(nda::range a_range);
+
+  // IBZ orbitals weighted by Znorm and the band weights on the r partition ir_r_set (whole orbits per rank).
+  template<MEMORY_SPACE MEM>
+  auto weighted_orbitals_on_r_partition(std::vector<nda::array<long,1>> const& ir_r_set,
+                                        nda::range a_range, ComplexType Znorm);
+
   template<MEMORY_SPACE MEM = HOST_MEMORY, bool Ipts_only, bool return_Ruv>
   auto chol_metric_impl_ibz(int iq, int nmax, nda::range a_range, nda::range b_range, int block_size);
   //auto chol_metric_impl(int iq, int nmax, nda::range a_range, nda::range b_range, int block_size);

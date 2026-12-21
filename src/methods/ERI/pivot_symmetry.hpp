@@ -85,7 +85,7 @@ inline nda::array<long, 1> pivot_images(utils::symm_op const& S,
   }
   utils::check(nmissing == 0,
                "pivot_symmetry: the THC pivots are not closed under the space group ({} of {} images are not "
-               "pivots). Use pivots selected with orbit closure (pivot_file).", nmissing, Np);
+               "pivots). Select the pivots with pivot_selection = 'orbit_closed' (or use a pivot_file made with it).", nmissing, Np);
   return img;
 }
 
@@ -198,7 +198,7 @@ inline std::vector<long> pivot_block_cuts(std::vector<long> const& block_start, 
   utils::check(nb >= n,
                "pivot_permutation or isdf_pivot_symmetry: {} closed pivot blocks cannot be cut into {} non-empty chunks: either "
                "there are too many ranks along one axis of the (P, Q) grid (or nodes in the ISDF build) for this number of blocks, or the pivots are not listed "
-               "orbit by orbit (relabel the THC file with relabel_thc_orbits.py).", nb, n);
+               "orbit by orbit (pivot_selection = 'orbit_closed' lists them so).", nb, n);
   std::vector<long> size(nb);
   for (long b = 0; b < nb; ++b) size[b] = (b + 1 < nb ? block_start[b + 1] : Np) - block_start[b];
   auto nchunks = [&](long M) {

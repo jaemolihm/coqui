@@ -42,6 +42,361 @@
 namespace methods
 {
 
+/*
+ * Orbitals of the IBZ k-points on the real-space partition ir_r_set (partition_irreducible_r_grid: whole orbits of the
+ * space group per rank), scaled by Znorm and by the per-band fit weights: (nspins*nkpts_ibz*a_range.size(), nnr)
+ * distributed over r, rank p owning the points ir_r_set[p]. Called by the pivot searches that work on the r partition
+ * (chol_metric_impl_ibz, orbit_closed_pivots); it holds the orbital read, the FFT to the mesh and the redistribution
+ * that both need. The weights are divided back out of the returned collocation matrix by the caller.
+ */
+template<MEMORY_SPACE MEM>
+auto thc::weighted_orbitals_on_r_partition(std::vector<nda::array<long,1>> const& ir_r_set,
+                                           nda::range a_range, ComplexType Znorm)
+{
+  using local_CArray_t = memory::array<MEM,ComplexType,2>;
+  decltype(nda::range::all) all;
+  long nspins = mf->nspin_in_basis();
+  long nkpts_ibz = mf->nkpts_ibz();
+  auto& ir_rgrid = ir_r_set[mpi->comm.rank()];
+  app_log(2, "  - reading & distributing orbitals to FFT grid...");
+  Timer.start("DistOrbs");
+  long r0 = std::accumulate(ir_r_set.begin(), ir_r_set.begin()+mpi->comm.rank(), long(0),
+          [&] (auto const& a, auto const& b) { return a + b.size(); });
+  auto distPsia = memory::darray_t<local_CArray_t,mpi3::communicator>(std::addressof(mpi->comm),{1,mpi->comm.size()},
+       {nspins*nkpts_ibz*a_range.size(),rho_g.nnr()},{nspins*nkpts_ibz*a_range.size(),ir_rgrid.size()},
+       {0,r0},{1,1});  
+
+  if( not mf->has_wfc_grid() or mf->fft_grid_dim() == rho_g.mesh() )
+  {  
+    auto dPsia = mf::read_distributed_orbital_set<local_CArray_t>(*mf,mpi->comm,'r',{mpi->comm.size(),1},
+				       nda::range(0,nspins),nda::range(0,nkpts_ibz),a_range,{1,1}); 
+    auto dPloc = dPsia.local();
+    nda::tensor::scale(Znorm, dPloc);
+    local_CArray_t T = dPloc;
+    long ir = 0;
+    for( auto& v : ir_r_set )
+      for( auto i : v )
+        dPloc(all,ir++) = T(all,i); 
+    math::nda::redistribute(dPsia,distPsia);  
+  } else {
+    auto wfc_to_rho = swfc_to_rho.local();
+    auto dPsia = mf::read_distributed_orbital_set<local_CArray_t>(*mf,mpi->comm,'w',{mpi->comm.size(),1},
+                                     nda::range(0,nspins),nda::range(0,nkpts_ibz),a_range,{1,1});
+    auto dPsir = memory::darray_t<local_CArray_t,boost::mpi3::communicator>(
+             std::addressof(mpi->comm),{mpi->comm.size(),1},{dPsia.global_shape()[0],rho_g.nnr()},{dPsia.local_shape()[0],rho_g.nnr()},
+             dPsia.origin(),{1,1});
+    auto psir = dPsir.local();
+    auto P4d = nda::reshape(psir,
+          std::array<long,4>{psir.extent(0),rho_g.mesh(0),rho_g.mesh(1),rho_g.mesh(2)});
+    math::nda::fft<true> F(P4d,math::fft::FFT_MEASURE);
+    psir() = ComplexType(0.0);
+    if constexpr (MEM==HOST_MEMORY) {
+      nda::copy_select(true,1,wfc_to_rho,ComplexType(1.0),dPsia.local(),ComplexType(0.0),psir);
+    } else { 
+      auto wfc_to_rho_dev = memory::to_memory_space<MEM>(wfc_to_rho);
+      nda::copy_select(true,1,wfc_to_rho_dev,ComplexType(1.0),dPsia.local(),ComplexType(0.0),psir);
+    }
+    F.backward(P4d);
+    nda::tensor::scale(Znorm, psir);
+    local_CArray_t T = psir;
+    long ir = 0;
+    for( auto& v : ir_r_set )
+      for( auto i : v )
+        psir(all,ir++) = T(all,i);
+    math::nda::redistribute(dPsir,distPsia);
+  }
+  Timer.stop("DistOrbs");
+
+  nda::range r_range = distPsia.local_range(1);
+  auto Psia = nda::reshape(distPsia.local(),shape_t<4>{nspins,nkpts_ibz,a_range.size(),r_range.size()});
+  if(has_band_weights) {
+    // fold the per-band fit weights into the orbitals: the pivoted Cholesky then
+    // acts on the weighted pair-density metric. The weights are divided back out
+    // of the returned collocation matrix by the caller. A band weight is symmetry
+    // invariant (eigval is symmetry-expanded at read time), so weighting the IBZ
+    // orbitals once here is equivalent to weighting every star member, and the
+    // IBZ k index addresses the full-BZ table directly (the IBZ is the leading
+    // block of the k list).
+    for( auto is : itertools::range(nspins) )
+      for( auto k : itertools::range(nkpts_ibz) )
+        for( auto a : itertools::range(a_range.size()) ) {
+          double w = band_weight(is,k,a_range.first()+a);
+          if(w != 1.0)
+            nda::tensor::scale(ComplexType(w), Psia(is,k,a,nda::range::all));
+        }
+  }
+  return distPsia;
+}
+
+/*
+ * Pivots closed under the space group, selected orbit by orbit ("pivot_selection" = "orbit_closed"). Called by
+ * thc::interpolating_points (build, build_from_CD, build_isdf_only, make_thc_pivots), which then builds the collocation
+ * matrices on the returned list with interpolating_basis. The default pivot search (chol_metric_impl_ibz) adds the 8
+ * largest residuals per step and drops points below thresh, so its list is not closed; here every step adds the whole
+ * orbit O of the point with the largest residual D. Orbits are rank-local in the r partition, so only the |O| rows
+ * of the metric that belong to the orbit are evaluated, and the partner rows are permutations of them.
+ * Returns the points orbit by orbit (orbits ordered by their smallest grid index, members increasing).
+ *
+ * With Psi_ka(r) the weighted orbitals of the IBZ k (spin s, normalization Znorm included), W_k the number of k of the
+ * full BZ in the star of k (time reversal included), P(p,r) = sum_{a<N_P} conj(Psi_ka(p)) Psi_ka(r) + P_tail(p,r), the
+ * tail being the bands a >= a_tail:
+ *   A(p,r)  = sum_{s,k} W_k [ |P(p,r)|^2 - |P_tail(p,r)|^2 ]          (rows p in O)
+ *   M(r0,r) = 1/|G| sum_h A(h r0, h r),  M(g r0, g r) = M(r0, r)      (r0 = first member of O)
+ *   D(r)    = M(r,r) - sum_v R_v(r)^2,  S(p,r) = M(p,r) - sum_v R_v(p) R_v(r)
+ * Members are visited in increasing grid index; the member u gets the Cholesky vector R(u,r) = [S(u,r) -
+ * sum_{v in O, v<u, kept} R_v(u) R_v(r)] / sqrt(D(u)) if D(u) > thresh, else it is a pivot without a vector. The loop
+ * stops when max D <= thresh. M is the average over the whole group, not the sum over a star member of each k as in
+ * chol_metric_impl_ibz: the two agree if the band window closes every degenerate set, and only the average is
+ * invariant otherwise. Host memory, npol = 1, q = 0, a_range = b_range.
+ */
+nda::array<long,1> thc::orbit_closed_pivots(nda::range a_range)
+{
+  decltype(nda::range::all) all;
+  utils::check(thresh > 1e-14, "Error in thc::orbit_closed_pivots: pivot_selection = orbit_closed needs thresh > 1e-14 "
+               "(got {}).", thresh);
+  utils::check(mf->npol_in_basis() == 1, "Error in thc::orbit_closed_pivots: npol>1 not implemented.");
+  utils::check(not has_band_weights or a_range.last() <= band_weight.extent(2),
+               "Error in thc::orbit_closed_pivots: orbital range exceeds the band-weight table.");
+  Timer.start("IntPts");
+
+  long nspins = mf->nspin_in_basis();
+  long nkpts = mf->nkpts();
+  long nkpts_ibz = mf->nkpts_ibz();
+  long ntrev_pairs = mf->nkpts_trev_pairs();
+  long na = a_range.size();
+  auto symm_list = mf->symm_list();
+  long nG = symm_list.size();
+  auto trev_pair = mf->kp_trev_pair();
+  RealType n_eff = effective_band_count(a_range);
+  ComplexType Znorm = ComplexType(1.0)/std::sqrt(std::sqrt(RealType(n_eff*n_eff*nspins*nkpts)));
+
+  // bands >= a_tail form the tail subtracted from the metric (exclude_unprotected_pairs); empty otherwise
+  long a_tail = na;
+  if(exclude_unprotected_pairs) {
+    utils::check(a_range.first() <= unprot_band_start and unprot_band_start < a_range.last(),
+                 "Error in thc::orbit_closed_pivots: exclude_unprotected_pairs requires an orbital range [{}, {}) "
+                 "containing the unprotected tail start ({}).", a_range.first(), a_range.last(), unprot_band_start);
+    a_tail = unprot_band_start - a_range.first();
+  }
+
+  // 1. W_k = number of full-BZ k-points in the star of the IBZ k, time-reversal partners included
+  auto kp_symm = mf->kp_symm();
+  auto kp_to_ibz = mf->kp_to_ibz();
+  auto [ksymms,k_to_s,ns_per_kibz,Ks,Skibz] = utils::generate_kp_maps(nkpts-ntrev_pairs,nkpts_ibz,kp_symm,kp_to_ibz);
+  nda::array<RealType,1> Wk(nkpts_ibz);
+  RealType Wsum = 0.0;
+  for(long k=0; k<nkpts_ibz; ++k) {
+    Wk(k) = (trev_pair(k) >= 0 ? 2.0 : 1.0);
+    for(auto ik : Ks(k,nda::range(ns_per_kibz(k)-1))) Wk(k) += (trev_pair(ik) >= 0 ? 2.0 : 1.0);
+    Wsum += Wk(k);
+  }
+  utils::check(long(Wsum) == nkpts, "Error in thc::orbit_closed_pivots: the stars of the IBZ k-points hold {} of the {} "
+               "k-points.", Wsum, nkpts);
+
+  // 2. r partition in whole orbits and the image of every local point under every operation, as a local index
+  auto ir_r_set = utils::partition_irreducible_r_grid(mpi->comm,rho_g.mesh(),symm_list,nda::array<long,1>());
+  auto& ir_rgrid = ir_r_set[mpi->comm.rank()];
+  long nr = ir_rgrid.size();
+  long nr_max = 0;
+  for(auto& v : ir_r_set) nr_max = std::max<long>(nr_max,v.size());
+  nda::array<long,2> img(nG,nr);
+  for(long h=0; h<nG; ++h) {
+    img(h,all) = ir_rgrid();
+    utils::transform_r(symm_list[h],nda::array<long,1>::zeros({3}),rho_g.mesh(),img(h,all));
+    for(auto& v : img(h,all)) {
+      auto it = std::lower_bound(ir_rgrid.begin(),ir_rgrid.end(),v);
+      utils::check(it != ir_rgrid.end() and *it == v,"Error: Problems with IR partition.");
+      v = std::distance(ir_rgrid.begin(),it);
+    }
+  }
+
+  // memory of this routine per node: orbitals, Cholesky vectors (the capacity grows), broadcast buffers of one orbit
+  {
+    const double gb = 1.0/(1024.0*1024.0*1024.0);
+    const double psi_gb = double(nspins*nkpts_ibz*na)*double(nr_max)*sizeof(ComplexType)*mpi->node_comm.size()*gb;
+    const double buf_gb = double(nspins*nkpts_ibz*na)*double(nG)*sizeof(ComplexType)*mpi->node_comm.size()*gb;
+    const double R_gb = double(2*na)*double(nr_max)*sizeof(RealType)*mpi->node_comm.size()*gb;
+    app_log(1," - Estimated memory of the orbit-closed pivot search, per node: {:.1f} GB (orbitals {:.1f}, one-orbit "
+              "buffers {:.1f}, 2*{} Cholesky vectors {:.1f})", psi_gb+buf_gb+R_gb, psi_gb, buf_gb, 2*na, R_gb);
+    const double free_gb = double(utils::freemem()) / 1024.0;
+    if( mpi->comm.root() and psi_gb+buf_gb+R_gb > memory_frac*free_gb )
+      app_warning("  The orbit-closed pivot search needs about {:.1f} GB per node, more than {}% of the {:.1f} GB "
+                  "available now.", psi_gb+buf_gb+R_gb, memory_frac*100, free_gb);
+  }
+
+  auto distPsia = weighted_orbitals_on_r_partition<HOST_MEMORY>(ir_r_set,a_range,Znorm);
+  auto Psia = nda::reshape(distPsia.local(),shape_t<4>{nspins,nkpts_ibz,na,nr});
+
+  // 3. D(r) = M(r,r) = 1/|G| sum_h A0(h r),  A0(r) = sum_{s,k} W_k [ (sum_a |Psi(r)|^2)^2 - (sum_{a>=a_tail} |Psi(r)|^2)^2 ]
+  nda::array<RealType,1> D(nr,0.0);
+  {
+    nda::array<RealType,1> A0(nr,0.0);
+    for(long is=0; is<nspins; ++is)
+      for(long k=0; k<nkpts_ibz; ++k)
+        for(long r=0; r<nr; ++r) {
+          RealType pt = 0.0, pp = 0.0;
+          for(long a=0; a<na; ++a) {
+            RealType n2 = std::norm(Psia(is,k,a,r));
+            (a < a_tail ? pp : pt) += n2;
+          }
+          A0(r) += Wk(k)*(pp*pp + 2.0*pp*pt);
+        }
+    for(long h=0; h<nG; ++h)
+      for(long r=0; r<nr; ++r) D(r) += A0(img(h,r))/RealType(nG);
+  }
+
+  /**************************************************************************/
+  /* one orbit per step                                                      */
+  /**************************************************************************/
+  long nmax = 6*na;     // capacity of R, doubled when full
+  nda::array<RealType,2> R(nmax,nr);
+  long nchol = 0, ndeficient = 0;
+  std::vector<std::vector<long>> orbits;
+  nda::array<std::pair<RealType,int>,1> gmax(1);
+  nda::array<RealType,1> lmax(1);
+  RealType max_D = 0.0;
+  app_log(2, "  - selecting orbit-closed interpolating points (thresh={:.2e})", thresh);
+  Timer.start("IpIter");
+  while(true) {
+
+    // 1. largest residual over the ranks, and the rank that owns it
+    Timer.start("oc_COMM");
+    long l_arg = std::distance(D.begin(),std::max_element(D.begin(),D.end()));
+    lmax(0) = D(l_arg);
+    utils::find_distributed_maximum(mpi->comm,lmax,gmax);
+    Timer.stop("oc_COMM");
+    max_D = gmax(0).first;
+    utils::check(std::isfinite(max_D), "Error in thc::orbit_closed_pivots: invalid residual {}.", max_D);
+    if(max_D <= thresh) break;
+    int owner = gmax(0).second;
+
+    // 2. the owner broadcasts the orbit O of that point: header = (m, position in O of h r0 for every operation h,
+    //    members), conj(Psi) on O and the vectors R on O. r0 is the first member.
+    Timer.start("oc_COMM");
+    nda::array<long,1> header(1+nG+nG,0);
+    std::vector<long> O_loc;
+    if(mpi->comm.rank() == owner) {
+      for(long h=0; h<nG; ++h) O_loc.push_back(img(h,l_arg));
+      std::sort(O_loc.begin(),O_loc.end());
+      O_loc.erase(std::unique(O_loc.begin(),O_loc.end()),O_loc.end());
+      header(0) = O_loc.size();
+      for(long h=0; h<nG; ++h)
+        header(1+h) = std::distance(O_loc.begin(),std::lower_bound(O_loc.begin(),O_loc.end(),img(h,O_loc[0])));
+      for(long i=0; i<long(O_loc.size()); ++i) header(1+nG+i) = ir_rgrid(O_loc[i]);
+    }
+    mpi->comm.broadcast_n(header.data(),header.size(),owner);
+    long m = header(0);
+    nda::array<ComplexType,4> Pc(nspins,nkpts_ibz,na,m);
+    nda::array<RealType,2> RO(nchol,m);
+    if(mpi->comm.rank() == owner) {
+      for(long i=0; i<m; ++i) {
+        Pc(all,all,all,i) = nda::conj(Psia(all,all,all,O_loc[i]));
+        for(long c=0; c<nchol; ++c) RO(c,i) = R(c,O_loc[i]);
+      }
+    }
+    mpi->comm.broadcast_n(Pc.data(),Pc.size(),owner);
+    mpi->comm.broadcast_n(RO.data(),RO.size(),owner);
+    Timer.stop("oc_COMM");
+
+    // 3. rows A(p,r) of the metric on the orbit, p in O, r local
+    Timer.start("oc_rows");
+    auto A = nda::array<RealType,2>::zeros({m,nr});
+    {
+      nda::array<ComplexType,2> Pp(m,nr), Pt(m,nr);
+      for(long is=0; is<nspins; ++is)
+        for(long k=0; k<nkpts_ibz; ++k) {
+          Pp() = ComplexType(0.0);
+          Pt() = ComplexType(0.0);
+          if(a_tail > 0)
+            nda::blas::gemm(nda::transpose(Pc(is,k,nda::range(0,a_tail),all)),Psia(is,k,nda::range(0,a_tail),all),Pp);
+          if(a_tail < na)
+            nda::blas::gemm(nda::transpose(Pc(is,k,nda::range(a_tail,na),all)),Psia(is,k,nda::range(a_tail,na),all),Pt);
+          for(long i=0; i<m; ++i)
+            for(long r=0; r<nr; ++r)
+              A(i,r) += Wk(k)*(std::norm(Pp(i,r)) + 2.0*std::real(std::conj(Pp(i,r))*Pt(i,r)));
+        }
+    }
+    Timer.stop("oc_rows");
+
+    // 4. M(r0,r) = 1/|G| sum_h A(h r0, h r) and M(g r0, g r) = M(r0,r) for the members g r0
+    Timer.start("oc_avg");
+    nda::array<RealType,1> col(nr,0.0);
+    for(long h=0; h<nG; ++h)
+      for(long r=0; r<nr; ++r) col(r) += A(header(1+h),img(h,r))/RealType(nG);
+    nda::array<RealType,2> S(m,nr);
+    {
+      std::vector<bool> done(m,false);
+      for(long h=0; h<nG; ++h) {
+        long i = header(1+h);
+        if(done[i]) continue;
+        done[i] = true;
+        for(long r=0; r<nr; ++r) S(i,img(h,r)) = col(r);
+      }
+    }
+    Timer.stop("oc_avg");
+
+    // 5. S(p,r) = M(p,r) - sum_v R_v(p) R_v(r), then the owner factorizes S(p,u) over the members in order
+    Timer.start("oc_chol");
+    if(nchol > 0)
+      nda::blas::gemm(RealType(-1.0),nda::transpose(RO),R(nda::range(0,nchol),all),RealType(1.0),S);
+    nda::array<int,1> piv(m+1,0);
+    auto Lmat = nda::array<RealType,2>::zeros({m,m});
+    if(mpi->comm.rank() == owner) {
+      nda::matrix<ComplexType,nda::C_layout> Smm(m,m);
+      for(long i=0; i<m; ++i)
+        for(long j=0; j<m; ++j) Smm(i,j) = S(i,O_loc[j]);
+      auto W = utils::chol<false,nda::matrix<ComplexType,nda::C_layout>>(Smm,piv,thresh);
+      for(long i=0; i<piv(m); ++i)
+        for(long j=0; j<piv(m); ++j) Lmat(i,j) = std::real(W(i,j));
+    }
+    mpi->comm.broadcast_n(piv.data(),m+1,owner);
+    mpi->comm.broadcast_n(Lmat.data(),Lmat.size(),owner);
+    long nc = piv(m);
+    utils::check(nc > 0, "Error in thc::orbit_closed_pivots: no Cholesky vector in the orbit of residual {}.", max_D);
+
+    // 6. R_c(r) = [S(kept_c,r) - sum_{c'<c} L(c,c') R_c'(r)] / L(c,c), D -= R_c^2; the other members are pivots only
+    if(nchol+nc > nmax) {
+      nmax = std::max(nchol+nc,2*nmax);
+      nda::array<RealType,2> R_(nmax,nr);
+      R_(nda::range(0,nchol),all) = R(nda::range(0,nchol),all);
+      R = std::move(R_);
+    }
+    for(long c=0; c<nc; ++c) {
+      utils::check(std::isfinite(Lmat(c,c)) and Lmat(c,c) > 0.0, "Error in thc::orbit_closed_pivots: invalid pivot {}.", Lmat(c,c));
+      for(long r=0; r<nr; ++r) {
+        RealType v = S(piv(c),r);
+        for(long cc=0; cc<c; ++cc) v -= Lmat(c,cc)*R(nchol+cc,r);
+        R(nchol+c,r) = v/Lmat(c,c);
+        D(r) -= R(nchol+c,r)*R(nchol+c,r);
+      }
+    }
+    nchol += nc;
+    ndeficient += m-nc;
+    Timer.stop("oc_chol");
+
+    orbits.emplace_back(header.begin()+1+nG,header.begin()+1+nG+m);
+    app_log(3,"  orbit {}: {} members, {} vectors, max|D| before = {:.3e}", orbits.size(), m, nc, max_D);
+  }
+  Timer.stop("IpIter");
+
+  // 7. orbits ordered by their smallest grid index
+  std::sort(orbits.begin(),orbits.end(),[](auto const& a, auto const& b) { return a.front() < b.front(); });
+  long Np = 0;
+  for(auto& o : orbits) Np += o.size();
+  nda::array<long,1> pivots(Np);
+  {
+    long n = 0;
+    for(auto& o : orbits) for(auto p : o) pivots(n++) = p;
+  }
+  Timer.stop("IntPts");
+  app_log(1,"  - orbit-closed pivots: {} points in {} orbits ({} Cholesky vectors, {} members without a vector), final "
+            "max D = {:.3e}, thresh = {:.2e}", Np, orbits.size(), nchol, ndeficient, max_D, thresh);
+  app_log(1,"    times: orbitals {:.2f} s, loop {:.2f} s (communication {:.2f}, rows {:.2f}, average {:.2f}, Cholesky {:.2f})",
+          Timer.elapsed("DistOrbs"), Timer.elapsed("IpIter"), Timer.elapsed("oc_COMM"), Timer.elapsed("oc_rows"),
+          Timer.elapsed("oc_avg"), Timer.elapsed("oc_chol"));
+  return pivots;
+}
+
 template<MEMORY_SPACE MEM, bool Ipts_only, bool return_Ruv>
 auto thc::chol_metric_impl_ibz(int iq, int nIpts, nda::range a_range, nda::range b_range, int block_size)
 {
@@ -181,54 +536,7 @@ auto thc::chol_metric_impl_ibz(int iq, int nIpts, nda::range a_range, nda::range
   auto Sr_to_r = memory::to_memory_space<MEM>(Sr_to_r_h());
   
 
-  app_log(2, "  - reading & distributing orbitals to FFT grid...");
-  Timer.start("DistOrbs");
-  long r0 = std::accumulate(ir_r_set.begin(), ir_r_set.begin()+mpi->comm.rank(), long(0),
-          [&] (auto const& a, auto const& b) { return a + b.size(); });
-  auto distPsia = memory::darray_t<local_CArray_t,mpi3::communicator>(std::addressof(mpi->comm),{1,mpi->comm.size()},
-       {nspins*nkpts_ibz*a_range.size(),rho_g.nnr()},{nspins*nkpts_ibz*a_range.size(),ir_rgrid.size()},
-       {0,r0},{1,1});  
-
-  if( not mf->has_wfc_grid() or mf->fft_grid_dim() == rho_g.mesh() )
-  {  
-    auto dPsia = mf::read_distributed_orbital_set<local_CArray_t>(*mf,mpi->comm,'r',{mpi->comm.size(),1},
-				       nda::range(0,nspins),nda::range(0,nkpts_ibz),a_range,{1,1}); 
-    auto dPloc = dPsia.local();
-    nda::tensor::scale(Znorm, dPloc);
-    local_CArray_t T = dPloc;
-    long ir = 0;
-    for( auto& v : ir_r_set )
-      for( auto i : v )
-        dPloc(all,ir++) = T(all,i); 
-    math::nda::redistribute(dPsia,distPsia);  
-  } else {
-    auto wfc_to_rho = swfc_to_rho.local();
-    auto dPsia = mf::read_distributed_orbital_set<local_CArray_t>(*mf,mpi->comm,'w',{mpi->comm.size(),1},
-                                     nda::range(0,nspins),nda::range(0,nkpts_ibz),a_range,{1,1});
-    auto dPsir = memory::darray_t<local_CArray_t,boost::mpi3::communicator>(
-             std::addressof(mpi->comm),{mpi->comm.size(),1},{dPsia.global_shape()[0],rho_g.nnr()},{dPsia.local_shape()[0],rho_g.nnr()},
-             dPsia.origin(),{1,1});
-    auto psir = dPsir.local();
-    auto P4d = nda::reshape(psir,
-          std::array<long,4>{psir.extent(0),rho_g.mesh(0),rho_g.mesh(1),rho_g.mesh(2)});
-    math::nda::fft<true> F(P4d,math::fft::FFT_MEASURE);
-    psir() = ComplexType(0.0);
-    if constexpr (MEM==HOST_MEMORY) {
-      nda::copy_select(true,1,wfc_to_rho,ComplexType(1.0),dPsia.local(),ComplexType(0.0),psir);
-    } else { 
-      auto wfc_to_rho_dev = memory::to_memory_space<MEM>(wfc_to_rho);
-      nda::copy_select(true,1,wfc_to_rho_dev,ComplexType(1.0),dPsia.local(),ComplexType(0.0),psir);
-    }
-    F.backward(P4d);
-    nda::tensor::scale(Znorm, psir);
-    local_CArray_t T = psir;
-    long ir = 0;
-    for( auto& v : ir_r_set )
-      for( auto i : v )
-        psir(all,ir++) = T(all,i);
-    math::nda::redistribute(dPsir,distPsia);
-  }
-  Timer.stop("DistOrbs");
+  auto distPsia = weighted_orbitals_on_r_partition<MEM>(ir_r_set,a_range,Znorm);
 
   // when thresh = 0.0, set block_size to 1 until a more robust algorithm is found.
   if(thresh == 0.0 and block_size>1) {
@@ -246,22 +554,6 @@ auto thc::chol_metric_impl_ibz(int iq, int nIpts, nda::range a_range, nda::range
   // 4D views into local sector of Psi
   auto Psia = nda::reshape(distPsia.local(),shape_t<4>{nspins,nkpts_ibz,a_range.size(),r_range.size()});
 
-  if(has_band_weights) {
-    // fold the per-band fit weights into the orbitals: the pivoted Cholesky then
-    // acts on the weighted pair-density metric. The weights are divided back out
-    // of the returned collocation matrix below. A band weight is symmetry
-    // invariant (eigval is symmetry-expanded at read time), so weighting the IBZ
-    // orbitals once here is equivalent to weighting every star member, and the
-    // IBZ k index addresses the full-BZ table directly (the IBZ is the leading
-    // block of the k list).
-    for( auto is : itertools::range(nspins) )
-      for( auto k : itertools::range(nkpts_ibz) )
-        for( auto a : itertools::range(a_range.size()) ) {
-          double w = band_weight(is,k,a_range.first()+a);
-          if(w != 1.0)
-            nda::tensor::scale(ComplexType(w), Psia(is,k,a,nda::range::all));
-        }
-  }
 
   /*********************************************
                  Diagonal/Residual 

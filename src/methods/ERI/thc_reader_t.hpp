@@ -112,6 +112,8 @@ namespace methods {
       utils::check( _Np>0 or thresh>0.0, "Error in thc_reader_t: Must set nIpts and/or thresh");
       utils::check( _pivot_file == "" or _cd_dir == "",
                     "thc_reader_t: pivot_file is not supported together with cd_dir (LS-THC).");
+      utils::check( _pivot_file == "" or io::get_value_with_default<std::string>(pt,"pivot_selection","cholesky") == "cholesky",
+                    "thc_reader_t: pivot_selection = 'orbit_closed' selects the pivots itself and cannot be combined with pivot_file.");
       utils::check( _pivot_file == "" or not isdf_only,
                     "thc_reader_t: pivot_file is not supported with isdf_only.");
       utils::check( _ecut_center == "origin" or _cd_dir == "",
