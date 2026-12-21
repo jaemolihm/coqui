@@ -1210,7 +1210,7 @@ TEST_CASE("lr_w_shared_basis", "[math]")
       leg.basis = &b;
       leg.blocks = {ComplexType(w,world.rank())};
     }
-    cache.lend_checked(W, [&](long) -> auto const& { return b; });
+    cache.lend_checked(W, [&](long) -> auto const& { return b; }, false);
     CHECK(cache.kept + long(cache.guest.size()) == long(cache.rows.size()));
     for (long i=0; i<cache.kept; ++i)
       CHECK(cache.rows[i].right.blocks[0] == ComplexType(i,world.rank()));
@@ -1261,7 +1261,7 @@ TEST_CASE("lr_w_lending_two_stores", "[math]")
       leg.blocks[0] = complex_value(world.rank(), w, 0);
       for (long e = 0; e < 8; ++e) leg.real_blocks[e] = real_value(world.rank(), w, e);
     }
-    cache.lend_checked(W, [&](long) -> auto const& { return b; });
+    cache.lend_checked(W, [&](long) -> auto const& { return b; }, false);
     long moved = cache.guest.size();
     MPI_Allreduce(MPI_IN_PLACE, &moved, 1, MPI_LONG, MPI_SUM, world.get());
     CHECK(moved >= 1);   // the slow rank lends
@@ -1285,5 +1285,87 @@ TEST_CASE("lr_w_lending_two_stores", "[math]")
       for (long e = 0; e < 8; ++e) CHECK(leg.real_blocks[e] == real_value(q, w, e));
     }
   }
+}
+
+// lr_w_irrep_cache::lend_checked + solve_lent (guest ΔΠ rows sent to the guest rank and the results returned) against the products of the
+// owners without lending: ΔW = M ΔΠ M of every (rank, frequency) row, M a dense 3x3 leg of the row or (projected) the scalar block of its leg.
+// The slow ranks are forced (rank 0 at 60, rank 1 at 30, the others at 1) and the node map is varied (one node, two ranks per node, one rank
+// per node), so lending happens inside a node and across nodes. A guest result that is dropped or returned to another row changes a row.
+TEST_CASE("lr_w_lending_products", "[math]")
+{
+  auto world = boost::mpi3::environment::get_world_instance();
+  const long ranks = world.size();
+  if (ranks < 2) return;
+  const long nw = 6, n = 3;
+  auto dense = [&](long q, long w) {
+    nda::array<ComplexType,2> M(n, n);
+    for (long i = 0; i < n; ++i) for (long j = 0; j < n; ++j) M(i,j) = ComplexType(0.1*(q+1) + 0.01*i*w, 0.02*j - 0.03*w + 0.01*q*i);
+    return M;
+  };
+  auto scalar = [](long q, long w) { return ComplexType(0.5 + 0.1*q, 0.2*w - 0.05*q); };
+  auto dpi = [&](long q, long w) {
+    nda::array<ComplexType,2> D(n, n);
+    for (long i = 0; i < n; ++i) for (long j = 0; j < n; ++j) D(i,j) = ComplexType(q + 0.1*w + i, w - 0.2*j + 0.3*q*i);
+    return D;
+  };
+  for (bool projected : {false, true})
+    for (long ranks_per_node : {ranks, 2L, 1L}) {
+      INFO("projected " << projected << ", ranks per node " << ranks_per_node);
+      const long dim = projected ? 1 : n;
+      auto W = make_distributed_array<nda::array<ComplexType,4>>(world, {1,ranks,1,1}, {nw,ranks,dim,dim}, {1,1,1,1});
+      methods::solvers::lr_w_irrep_cache cache;
+      auto& b = cache.bases.emplace_back();
+      b.Np = 1; b.n_H = 2;
+      b.irrep_dim = b.irrep_mult = {1};
+      b.irrep_kind = {methods::lg_complex};
+      b.col_ptr = b.z_block_offset = {0,1};
+      b.row = b.col0 = {0};
+      b.val = {1.};
+      cache.sample = world.rank() == 0 ? 60. : world.rank() == 1 ? 30. : 1.;
+      for (long w = 0; w < nw; ++w) {
+        auto& leg = cache.rows.emplace_back().right;
+        if (projected) { leg.basis = &b; leg.allocate_blocks(b); leg.blocks[0] = scalar(world.rank(), w); }
+        else W.local()(w, 0, nda::ellipsis{}) = dense(world.rank(), w);
+      }
+      std::vector<long> node_of(ranks);
+      for (long r = 0; r < ranks; ++r) node_of[r] = r / ranks_per_node;
+      cache.lend_checked(W, [&](long) -> auto const& { return b; }, false, node_of);
+      long guests = cache.guest.size();
+      MPI_Allreduce(MPI_IN_PLACE, &guests, 1, MPI_LONG, MPI_SUM, world.get());
+      CHECK(guests >= 1);
+      long across = 0;
+      for (auto const& l : cache.loans) across += node_of[l.donor] != node_of[l.receiver];
+      if (ranks_per_node == 1) CHECK(across == long(cache.loans.size()));
+      nda::array<ComplexType,4> DP(nw, 1, n, n);
+      nda::array<ComplexType,3> expected(nw, n, n);
+      for (long w = 0; w < nw; ++w) {
+        DP(w, 0, nda::ellipsis{}) = dpi(world.rank(), w);
+        if (projected) expected(w, nda::ellipsis{}) = scalar(world.rank(), w) * scalar(world.rank(), w) * dpi(world.rank(), w);
+        else { auto M = dense(world.rank(), w); expected(w, nda::ellipsis{}) = nda::matmul(nda::matmul(M, dpi(world.rank(), w)), M); }
+      }
+      auto product = [&](nda::array_view<ComplexType,2> X, auto const& leg_M, ComplexType c) {
+        if (projected) X *= c * c;
+        else {
+          nda::array<ComplexType,2> T = nda::matmul(leg_M, X);
+          X = nda::matmul(T, leg_M);
+        }
+      };
+      nda::array<ComplexType,2> none(1,1);
+      for (int call = 0; call < 2; ++call) {   // the second call starts from a result of the first, as in an iteration
+        if (call == 1) for (long w = 0; w < nw; ++w) { DP(w, 0, nda::ellipsis{}) = dpi(world.rank(), w); }
+        cache.solve_lent(world, DP.data(), world.rank() * nw, nullptr, n, n,
+            [&](long iw) {
+              auto X = DP(iw, 0, nda::ellipsis{});
+              if (projected) product(X, none, cache.rows[iw].right.blocks[0]);
+              else product(X, W.local()(iw, 0, nda::ellipsis{}), 0);
+            },
+            [&](long i, nda::array_view<ComplexType,2> X) {
+              auto const& leg = cache.rows[cache.kept + i].right;
+              if (projected) product(X, none, leg.blocks[0]);
+              else product(X, leg.dense_W, 0);
+            });
+        for (long w = 0; w < nw; ++w) CHECK(nda::frobenius_norm(DP(w, 0, nda::ellipsis{}) - expected(w, nda::ellipsis{})) < 1e-12 * nda::frobenius_norm(expected(w, nda::ellipsis{})));
+      }
+    }
 }
 } // bdft_tests

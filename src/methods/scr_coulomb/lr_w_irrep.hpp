@@ -2,6 +2,8 @@
 #define COQUI_LR_W_IRREP_HPP
 
 #include <climits>
+#include <map>
+#include <numeric>
 #include "numerics/shared_array/nda.hpp"
 #include "methods/ERI/lr_w_leg.hpp"
 #include "mean_field/symmetry/unfold_bz.h"
@@ -129,19 +131,34 @@ struct lr_w_irrep_cache {
   }
 
   // A whole-q assignment can leave one rank with twice as many products as
-  // its neighbour. Lend only the projected tail, once, after the W checks.
+  // its neighbour. Lend the projected tail, once, after the W checks.
   // IDs refer to the q-major shared response, not the physical q labels.
-  std::vector<long> guest;
+  std::vector<long> guest;                ///< id of each guest matrix of this rank, in the order of its rows after `kept`
   long kept = -1;
 
-  double sample = 0;
+  /// One lent matrix of the global list: the donor keeps the data of row `id - origin of the donor` and gets the result back
+  struct loan { long donor, receiver, id; };
+  std::vector<loan> loans;                ///< every lent matrix of all ranks, in the same order on every rank
+  std::vector<long> guest_loan;           ///< index in `loans` of each guest of this rank
 
-  void share_blocks(auto& thc, auto const& W) {
+  double sample = 0;
+  long max_node_bytes = 8L << 30;         ///< per node: lent legs and, separately, guest ΔΠ buffers
+  double internode_margin = 0.3;          ///< s: another node receives a matrix only if its lightest rank is this much lighter than the lightest rank of the donor's node
+
+  void share_blocks(auto& thc, auto const& W, bool shared_plane) {
     if (kept>=0) return;
-    lend_checked(W,basis_lookup(thc,*W.communicator()));
+    lend_checked(W,basis_lookup(thc,*W.communicator()),shared_plane);
   }
 
-  void lend_checked(auto const& W, auto&& basis) {
+  /// Chooses, from the measured time `sample` of every rank, which matrices (the last rows of the heaviest ranks) other ranks solve,
+  /// and sends the legs of those matrices to their guest ranks. Collective; called once, after the first product of the W legs.
+  ///
+  /// The heaviest donor gives one matrix to the lightest rank of its own node; another node receives it only if its lightest
+  /// rank is lighter by `internode_margin`. A node receives at most `max_node_bytes` of legs and of guest ΔΠ buffers.
+  /// The assignment is computed from the allgathered samples, so every rank finds the same loans.
+  /// `shared_plane`: the ΔΠ rows are in one shared array of the node (guests read and write them in place), otherwise
+  /// `solve_lent` sends them to the guest ranks. `node_of`: node id of every rank, empty to take it from the shared-memory split of the communicator.
+  void lend_checked(auto const& W, auto&& basis, bool shared_plane, std::vector<long> node_of = {}) {
     auto physical = [&](long j) { return representatives.empty() ? j : representatives[j]; };
     auto& comm=*W.communicator();
     const long ranks=comm.size(), me=comm.rank(), nw=W.global_shape()[0];
@@ -149,56 +166,60 @@ struct lr_w_irrep_cache {
     utils::check(!rows.empty() && long(rows.size())==W.local_shape()[0], "LR W owner extent changed");
     // 1 if every matrix of this rank has a projected right leg; a dense matrix is lent as a whole matrix
     long projected_rank = std::all_of(rows.begin(),rows.end(),[](auto const& e){ return e.right.basis!=nullptr; }) ? 1 : 0;
-    long info[3]={id,long(rows.size()),projected_rank};
-    std::vector<std::array<long,3>> all(ranks);
-    MPI_Allgather(info,3,MPI_LONG,all.data(),3,MPI_LONG,comm.get());
+    const long dense_mat_bytes = W.global_shape()[2] * W.global_shape()[3] * long(sizeof(ComplexType));
+    // bytes of the leg of one matrix of this rank (all its matrices belong to one q)
+    auto const& leg0 = rows.front().right;
+    long leg_bytes = projected_rank ? long(sizeof(ComplexType)*leg0.blocks.size() + sizeof(double)*leg0.real_blocks.size()) : dense_mat_bytes;
+    long info[4]={id,long(rows.size()),projected_rank,leg_bytes};
+    std::vector<std::array<long,4>> all(ranks);
+    MPI_Allgather(info,4,MPI_LONG,all.data(),4,MPI_LONG,comm.get());
+    if (node_of.empty()) {
+      // node id of a rank = the lowest rank of its node
+      MPI_Comm node_comm;
+      MPI_Comm_split_type(comm.get(),MPI_COMM_TYPE_SHARED,int(me),MPI_INFO_NULL,&node_comm);
+      long first = me;
+      MPI_Allreduce(MPI_IN_PLACE,&first,1,MPI_LONG,MPI_MIN,node_comm);
+      MPI_Comm_free(&node_comm);
+      node_of.resize(ranks);
+      MPI_Allgather(&first,1,MPI_LONG,node_of.data(),1,MPI_LONG,comm.get());
+    }
+    utils::check(long(node_of.size())==ranks,"LR W lending: node id of every rank needed");
     // One observation per rank. Ownership will be fixed for all later applications,
     // including the second electric-field driver using this same cache.
     std::vector<double> load(ranks);
     MPI_Allgather(&sample,1,MPI_DOUBLE,load.data(),1,MPI_DOUBLE,comm.get());
     const auto initial = load;
-    double before=*std::max_element(load.begin(),load.end());
+    const double before=*std::max_element(load.begin(),load.end()), mean=std::accumulate(load.begin(),load.end(),0.)/ranks;
     kept=long(rows.size());
-    struct loan { long sender, receiver, id; };
     std::vector<loan> moves;
-    // True min-max makespan balancer: every rank runs the same deterministic loop
-    // over allgather'd (all, load), picking the heaviest eligible donor and the
-    // lightest receiver (preferring same socket within 0.10 s of global min).
-    // Disallow any rank from being both donor and receiver so rows[0..kept-1]
-    // remain strictly original and rows[kept..] strictly guests.
-    constexpr long max_dense_bytes = 8L << 30;
-    const long dense_mat_bytes = W.global_shape()[2] * W.global_shape()[3] * long(sizeof(ComplexType));
-    long dense_bytes = 0;
+    // Every rank runs the same deterministic loop over the allgathered (all, load): the heaviest eligible donor gives
+    // its last matrix to a receiver chosen as described above. A rank is never both donor and receiver, so
+    // rows[0..kept-1] remain strictly original and rows[kept..] strictly guests.
+    std::map<long,long> leg_node_bytes, dP_node_bytes;   // received per node
     std::vector<long> rem(ranks);
     for (long r = 0; r < ranks; ++r) rem[r] = all[r][1];
     std::vector<bool> donated(ranks, false), received(ranks, false);
-    const long half = ranks / 2;
+    long internode = 0;
     while (true) {
       long r_max = -1;
       for (long r = 0; r < ranks; ++r) {
         if (received[r] || rem[r] <= 1 || initial[r] <= 0) continue;
-        if (!all[r][2] && dense_bytes + dense_mat_bytes > max_dense_bytes) continue;
         if (r_max < 0 || load[r] > load[r_max]) r_max = r;
       }
       if (r_max < 0) break;
       const double unit = initial[r_max] / all[r_max][1];
-      long peer = -1;
+      // lightest eligible rank of the donor's node (near) and of all nodes (far)
+      long near = -1, far = -1;
       for (long p = 0; p < ranks; ++p) {
         if (p == r_max || donated[p]) continue;
-        if (peer < 0 || load[p] < load[peer]) peer = p;
+        if (leg_node_bytes[node_of[p]] + all[r_max][3] > max_node_bytes ||
+            (!shared_plane && dP_node_bytes[node_of[p]] + dense_mat_bytes > max_node_bytes)) continue;
+        if (far < 0 || load[p] < load[far]) far = p;
+        if (node_of[p] == node_of[r_max] && (near < 0 || load[p] < load[near])) near = p;
       }
+      // Another node only if it is clearly less loaded
+      const long peer = (near >= 0 && load[near] <= load[far] + internode_margin) ? near : far;
       if (peer < 0) break;
-      const double min_load = load[peer];
-      if ((peer < half) != (r_max < half)) {
-        long local_peer = -1;
-        for (long p = 0; p < ranks; ++p) {
-          if (p == r_max || donated[p]) continue;
-          if ((p < half) == (r_max < half) && load[p] <= min_load + 0.10 &&
-              (local_peer < 0 || load[p] < load[local_peer]))
-            local_peer = p;
-        }
-        if (local_peer >= 0) peer = local_peer;
-      }
       const double new_peak = std::max(load[r_max] - unit, load[peer] + unit);
       if (new_peak >= load[r_max] - 1e-3) break;
       const long slot = all[r_max][0] + (rem[r_max] - 1);
@@ -208,7 +229,9 @@ struct lr_w_irrep_cache {
       --rem[r_max];
       donated[r_max] = true;
       received[peer] = true;
-      if (!all[r_max][2]) dense_bytes += dense_mat_bytes;
+      leg_node_bytes[node_of[peer]] += all[r_max][3];
+      dP_node_bytes[node_of[peer]] += dense_mat_bytes;
+      internode += node_of[peer] != node_of[r_max];
     }
 
     // A degenerate irrep can have more than one valid column gauge. Check
@@ -253,7 +276,9 @@ struct lr_w_irrep_cache {
       return;
     }
     long n_projected = 0, n_dense = 0;
-    for (auto [r,peer,slot]:moves) {
+    loans = moves;
+    for (long k = 0; k < long(moves.size()); ++k) {
+      auto [r,peer,slot] = moves[k];
       if (!all[r][2]) {
         ++n_dense;
         const long n2 = W.global_shape()[2] * W.global_shape()[3];
@@ -268,6 +293,7 @@ struct lr_w_irrep_cache {
           leg.dense_W.resize(W.global_shape()[2], W.global_shape()[3]);
           MPI_Recv(leg.dense_W.data(), int(n2), MPI_CXX_DOUBLE_COMPLEX, r, 1, comm.get(), MPI_STATUS_IGNORE);
           guest.push_back(slot);
+          guest_loan.push_back(k);
         }
         continue;
       }
@@ -287,10 +313,61 @@ struct lr_w_irrep_cache {
         MPI_Recv(leg.blocks.data(),int(leg.blocks.size()),MPI_CXX_DOUBLE_COMPLEX,r,0,comm.get(),MPI_STATUS_IGNORE);
         MPI_Recv(leg.real_blocks.data(),int(leg.real_blocks.size()),MPI_DOUBLE,r,2,comm.get(),MPI_STATUS_IGNORE);
         guest.push_back(slot);
+        guest_loan.push_back(k);
       }
     }
-    app_log(2,"LR W shared balance: {} projected + {} dense matrices, measured then predicted peak {:.2f} -> {:.2f}",
-            n_projected, n_dense, before, *std::max_element(load.begin(),load.end()));
+    auto gib = [](auto bytes) { return double(bytes)/(1L<<30); };
+    long legs_total = 0, dP_total = 0, legs_node_max = 0, dP_node_max = 0;
+    for (auto const& [node,bytes] : leg_node_bytes) { legs_total += bytes; legs_node_max = std::max(legs_node_max,bytes); }
+    for (auto const& [node,bytes] : dP_node_bytes) { dP_total += bytes; dP_node_max = std::max(dP_node_max,bytes); }
+    app_log(2,"LR W lending: {} projected + {} dense matrices lent, {} of them to another node; legs {:.2f} GiB (at most {:.2f} per node), "
+              "guest ΔΠ {:.2f} GiB per call ({}, at most {:.2f} per node); max/mean over the ranks measured {:.3f} -> predicted {:.3f}",
+            n_projected, n_dense, internode, gib(legs_total), gib(legs_node_max), gib(dP_total),
+            shared_plane ? "in the shared plane, no transfer" : "sent and returned every call", gib(dP_node_max),
+            before/mean, *std::max_element(load.begin(),load.end())/mean);
+  }
+
+  /// Solves the matrices of this rank with the lent matrices of the loans: `own(iw)` for each kept row iw (the lent rows of a
+  /// donor are not visited), `guest(i, matrix)` for each guest i with its ΔΠ matrix (NP x NQ) updated in place.
+  /// With `shared_plane` (`shared` points to the ΔΠ matrices of the node, ordered by id) guests work in place there. Otherwise
+  /// `DP` is the first of the ΔΠ rows of this rank (contiguous, NP x NQ each, first row = id `id_first`): the rows of lent matrices
+  /// go to the guest rank at the start, overlap the kept products, and the guest results come back into the same rows.
+  /// Called by lr_dyson_W_in_place for every product after share_blocks.
+  template<typename Own, typename Guest>
+  void solve_lent(mpi3::communicator& comm, ComplexType* DP, long id_first, ComplexType* shared, long NP, long NQ, Own&& own, Guest&& solve_guest) {
+    const long me = comm.rank(), n2 = NP*NQ;
+    std::vector<ComplexType> buffer(shared ? 0 : guest.size()*n2);   // guest ΔΠ matrices, guest order
+    std::vector<MPI_Request> sends, receives;
+    // 1. Guests receive their matrices, donors send theirs (every loan has its own tag)
+    if (!shared) {
+      utils::check(n2 <= INT_MAX && loans.size() < 30000,"LR W lending: message count");
+      for (long i = 0; i < long(guest.size()); ++i)
+        MPI_Irecv(buffer.data()+i*n2,int(n2),MPI_CXX_DOUBLE_COMPLEX,int(loans[guest_loan[i]].donor),int(guest_loan[i]),comm.get(),&receives.emplace_back());
+      for (long k = 0; k < long(loans.size()); ++k)
+        if (loans[k].donor == me)
+          MPI_Isend(DP+(loans[k].id-id_first)*n2,int(n2),MPI_CXX_DOUBLE_COMPLEX,int(loans[k].receiver),int(k),comm.get(),&sends.emplace_back());
+    }
+    // 2. Kept rows
+    for (long iw = 0; iw < kept; ++iw) own(iw);
+    // 3. Guests, each returned as soon as it is solved
+    MPI_Waitall(int(receives.size()),receives.data(),MPI_STATUSES_IGNORE);
+    std::vector<MPI_Request> returns;
+    for (long i = 0; i < long(guest.size()); ++i) {
+      ComplexType* data = shared ? shared+guest[i]*n2 : buffer.data()+i*n2;
+      solve_guest(i, nda::array_view<ComplexType,2>({NP,NQ},data));
+      if (!shared)
+        MPI_Isend(data,int(n2),MPI_CXX_DOUBLE_COMPLEX,int(loans[guest_loan[i]].donor),int(guest_loan[i]),comm.get(),&returns.emplace_back());
+    }
+    // 4. Donors take their results back into the rows they sent
+    if (!shared) {
+      MPI_Waitall(int(sends.size()),sends.data(),MPI_STATUSES_IGNORE);
+      receives.clear();
+      for (long k = 0; k < long(loans.size()); ++k)
+        if (loans[k].donor == me)
+          MPI_Irecv(DP+(loans[k].id-id_first)*n2,int(n2),MPI_CXX_DOUBLE_COMPLEX,int(loans[k].receiver),int(k),comm.get(),&receives.emplace_back());
+      MPI_Waitall(int(receives.size()),receives.data(),MPI_STATUSES_IGNORE);
+      MPI_Waitall(int(returns.size()),returns.data(),MPI_STATUSES_IGNORE);
+    }
   }
 
   void build(auto& thc, auto const& W, auto const* Wp, auto& Wb, auto& Wpb,
