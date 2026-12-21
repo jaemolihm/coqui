@@ -440,6 +440,37 @@ TEST_CASE("fft_kR_paths", "[fft]")
     }
   }
 }
+// Sign of the R transform on one tile, behind the reuse of Pi's transposed backward leg by Sigma in LR-GW: for a Hermitian dG,
+// the transposed lift of dG(beta-tau) is the complex conjugate of its plain lift, so the Pi leg R_to_k_mesh_ordered(conj(x)) must
+// equal conj(k_to_R_mesh_ordered(x)) (R_to_k carries e^{+ik.R}, k_to_R e^{-ik.R}); the same sign for both (k_to_R_mesh_ordered(conj(x))) is
+// the wrong convention and differs by O(1).
+TEST_CASE("fft_kR_conjugate_backward_leg", "[fft]")
+{
+  const std::array<long, 3> n = {2, 3, 4};
+  const long nk = n[0]*n[1]*n[2], nc = 70;
+  const double tpi = 2.0 * M_PI;
+  nda::array<double, 2> lattv = nda::eye<double>(3);
+  nda::array<long, 1> kp_grid = {n[0], n[1], n[2]};
+  nda::array<double, 2> kpts(nk, 3);
+  for (long p = 0; p < nk; ++p) {
+    kpts(p, 0) = tpi * double(p / (n[1]*n[2])) / n[0];
+    kpts(p, 1) = tpi * double((p / n[2]) % n[1]) / n[1];
+    kpts(p, 2) = tpi * double(p % n[2]) / n[2];
+  }
+  math::fft::fft_kR_t fft(kpts, lattv, kp_grid);
+  using Arr = nda::array<ComplexType, 2>;
+  Arr x(nk, nc);
+  utils::fillRandomArray(x);
+  Arr plain = x;
+  fft.k_to_R_mesh_ordered(plain);
+  Arr minus = nda::conj(x), wrong = nda::conj(x);
+  fft.R_to_k_mesh_ordered(minus);
+  fft.k_to_R_mesh_ordered(wrong);
+  const double scale = nda::frobenius_norm(plain);
+  REQUIRE(nda::frobenius_norm(minus - nda::conj(plain)) / scale < 1e-12);
+  REQUIRE(nda::frobenius_norm(wrong - nda::conj(plain)) / scale > 0.1);
+}
+
 // fft_kR_t real transforms (half_to_real, real_to_half) on a lexicographic mesh with an odd (3 x 4 x 5) and an even (3 x 4 x 6) last
 // dimension, 70 columns (a 64-column block and a 6-column tail): for a real R-space array x(R, c) and its Hermitian
 // X(k) = sum_R e^{+ik.R} x(R) (c2c R_to_k_mesh_ordered), half_to_real of the half spectrum of X(-s) vs the c2c k_to_R_mesh_ordered of the

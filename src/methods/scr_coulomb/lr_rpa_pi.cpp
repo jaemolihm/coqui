@@ -210,7 +210,7 @@ namespace methods {
         thc_reader_t& thc,
         const lr_G_R_cache& dG_tsRPQ,
         const lr_G_R_cache& dG_mtau_tsRPQ,
-        const lr_ibc_DeltaX* ibc, long field_slots, lr_G_R_cache* forward)
+        const lr_ibc_DeltaX* ibc, long field_slots, lr_G_R_cache* forward, lr_G_R_cache* backward)
     {
       using local_Array_4D_t = nda::array<ComplexType, 4>;
       using math::nda::make_distributed_array;
@@ -307,6 +307,10 @@ namespace methods {
       if (forward) {
         utils::check(packed && _field_slab && !ibc && ns == 1, "forward ΔG requires packed field Π");
         forward->check(t_origin, nt_loc, ns, nkpts, P_origin, NP_loc, Q_origin, NQ_loc, _spatial);
+      }
+      if (backward) {
+        utils::check(packed && _field_slab && !ibc && ns == 1, "backward ΔG requires packed field Π");
+        backward->check(t_origin, nt_loc, ns, nkpts, P_origin, NP_loc, Q_origin, NQ_loc, _spatial);
       }
       // ============================================
       // Main loop over τ
@@ -423,6 +427,8 @@ namespace methods {
             probe.start("FIELD_FFT");
             if (!_spatial->cols.empty()) _fft_k->R_to_k_mesh_ordered(_spatial->second, _spatial->second.extent(1) % 256 == 0);
             probe.stop("FIELD_FFT");
+            // For a Hermitian ΔG, Σ's ΔG^R(β-τ) is the complex conjugate of this array (lr_gw reads it back)
+            if (backward) backward->values(it,0,nda::ellipsis{}) = _spatial->second;
           } else pairs.transform(*_fft_k, dg, pairs.second, true);
           _Timer.stop("PI_LR_FT_R");
           _Timer.start("PI_LR_HADPROD");

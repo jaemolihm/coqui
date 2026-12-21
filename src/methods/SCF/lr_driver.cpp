@@ -609,26 +609,51 @@ void lr_driver::apply_kernel_gw(
     utils::check(g.t0 == w_origin[0] && g.p0 == w_origin[2] && g.q0 == w_origin[3] && g.np == w_shape[2] && g.nq == w_shape[3],
                  "field_ibz: the forward dG^R cache tile (t0 {}, P0 {}, Q0 {}, {} x {}) is not the tile of W_c (t0 {}, P0 {}, Q0 {}, {} x {})",
                  g.t0, g.p0, g.q0, g.np, g.nq, w_origin[0], w_origin[2], w_origin[3], w_shape[2], w_shape[3]);
-    // Per rank: the cache, and what is allocated after it while it lives: ΔΠ (nt_loc x field_slots x tile), then the shared W arena of the
-    // first W solve (one host, not yet allocated), or else the two distributed FT copies of ΔΠ
-    const double bytes_per_rank = double(g.values.size()) * double(sizeof(ComplexType));
+    // Per rank: the caches, and what is allocated after them while they live: ΔΠ (nt_loc x field_slots x tile), then the shared W arena of
+    // the first W solve (one host, not yet allocated), or else the two distributed FT copies of ΔΠ
+    const double bytes_leg = double(g.values.size()) * double(sizeof(ComplexType));
     const double bytes_dPi = double(g.values.shape()[0]) * double(field_slots) * double(g.np) * double(g.nq) * double(sizeof(ComplexType));
     auto const& blocks = p.w_irrep_blocks;
     const bool one_host = _mpi->node_comm.size() == _mpi->comm.size();
     const bool shared_arena = one_host && blocks && !(blocks->shared_plane_fits && !*blocks->shared_plane_fits);  // true: the W solve will share the arena
     const double bytes_W = shared_arena ? (blocks->plane ? 0.0 : bytes_dPi) : 2.0 * bytes_dPi;
-    if (solvers::scr_coulomb_t::fits_in_node_memory(*_mpi, bytes_per_rank, bytes_dPi + bytes_W, "field_ibz: forward dG^R cache",
-                                                    "Sigma recomputes the forward leg"))
-      _forward_dG_R.emplace(lr_G_R_cache{nda::array<ComplexType,4>(g.values.shape()),g.t0,g.p0,g.q0,g.np,g.nq,g.cols});
+    auto new_cache = [&] { return lr_G_R_cache{nda::array<ComplexType,4>(g.values.shape()),g.t0,g.p0,g.q0,g.np,g.nq,g.cols}; };
+    // Both legs if they fit, else the forward leg alone, else none
+    const bool both = solvers::scr_coulomb_t::fits_in_node_memory(*_mpi, 2.0 * bytes_leg, bytes_dPi + bytes_W,
+        "field_ibz: forward and backward dG^R caches", "forward leg alone");
+    if (both || solvers::scr_coulomb_t::fits_in_node_memory(*_mpi, bytes_leg, bytes_dPi + bytes_W, "field_ibz: forward dG^R cache",
+                                                          "Sigma recomputes the forward leg"))
+      _forward_dG_R.emplace(new_cache());
+    if (both) _backward_dG_R.emplace(new_cache());
     _forward_dG_R_decided = true;
   } else if (!forward_layout && !_forward_dG_R_decided && p.field_stars && p.kernel.sigma_G_dW) {   // true in the first call; logged once
     app_log(2, "field_ibz: forward dG^R cache unavailable on this layout, Sigma recomputes the forward leg");
     _forward_dG_R_decided = true;
   }
   auto* forward = (forward_layout && _forward_dG_R) ? &*_forward_dG_R : nullptr;   // cached in this phase and valid for this call's layout
+  // Σ's backward leg ΔG^R(β-τ) is the conjugate of Π's transposed leg when ΔG is Hermitian, ΔG(τ)† = ΔG(τ) at the same τ (a Hermitian
+  // source at Q = 0, is_q_gamma, forward_layout). Measured in every call on the middle τ slice, striped over k, with one all_reduce
+  lr_G_R_cache* backward = nullptr;   // set only if the leg is cached and ΔG of this call is Hermitian: Π stores it, Σ reads it
+  if (forward_layout && _backward_dG_R) {
+    auto const& dG = sDeltaG_tskij.local();
+    double defect[2] = {0.0, 0.0};   // ||ΔG - ΔG†||², ||ΔG||² over this rank's stripe of k
+    for (long k = _mpi->comm.rank(); k < dG.extent(2); k += _mpi->comm.size()) {
+      nda::matrix<ComplexType> a = dG(dG.extent(0) / 2, 0, k, nda::range::all, nda::range::all);
+      nda::matrix<ComplexType> d = a - nda::dagger(a);
+      defect[0] += std::pow(nda::frobenius_norm(d), 2);
+      defect[1] += std::pow(nda::frobenius_norm(a), 2);
+    }
+    _mpi->comm.all_reduce_in_place_n(defect, 2, std::plus<>{});
+    const double rel_defect = defect[1] > 0.0 ? std::sqrt(defect[0] / defect[1]) : 0.0;
+    _backward_dG_R_max_defect = std::max(_backward_dG_R_max_defect, rel_defect);
+    if (defect[1] > 0.0 && rel_defect < 1e-8) {   // true: Π also caches the backward leg and Σ reads its conjugate
+      backward = &*_backward_dG_R;
+      ++_backward_dG_R_calls_used;
+    }
+  }
   auto dDeltaPi_tqPQ = _lr_pi->evaluate_lr_Pi(
       _sG_tskij->local(), sDeltaG_tskij.local(), thc,
-      G_pair().first, G_pair().second, ibc_ptr, field_slots, forward);
+      G_pair().first, G_pair().second, ibc_ptr, field_slots, forward, backward);
   // ΔΠ += upfold(δΠ_imp - δΠ_dc[δG^loc]), on ΔΠ's own blocks, before the ΔW solve
   nda::array<ComplexType, 5> dGloc_tsIab;
   if (dc) {
@@ -705,7 +730,7 @@ void lr_driver::apply_kernel_gw(
         _sG_tskij->local(), dDeltaW_tqPQ, thc,
         G_pair().first, G_pair().second, ibc_ptr,
         &S_loc, p.eps_inv_head, &delta_eps_inv_head,
-        compact ? std::addressof(_lr_pi->field_lift_scratch()) : nullptr, forward);
+        compact ? std::addressof(_lr_pi->field_lift_scratch()) : nullptr, forward, backward);
   }
   // up_Σ(δΣ_imp - δΣ_dc[δG^loc, δW^loc])
   if (dc) {
@@ -1705,6 +1730,9 @@ void lr_driver::print_timers(solvers::lr_rpa_pi* pi_solver,
                         _Timer.elapsed("LR_CONVERGENCE");
   app_log(2, "      - other (Total LR SCF - above): {0:8.3f} sec", _Timer.elapsed("LR_SCF") - listed);
   app_log(2, "");
+  if (_backward_dG_R)
+    app_log(2, "field_ibz: backward dG^R from Pi used in {} kernel calls; largest ||dG - dG^dagger|| / ||dG|| = {:.3e}",
+            _backward_dG_R_calls_used, _backward_dG_R_max_defect);
   // The hessian clocks are reported by lr_hessian_t::print_timers.
 }
 

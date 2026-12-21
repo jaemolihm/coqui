@@ -98,7 +98,8 @@ namespace methods {
         const lr_ibc_DeltaX* ibc,
         const nda::array_view<ComplexType, 4>* S_skij,
         const nda::array<ComplexType, 1>* eps_inv_head,
-        const nda::array<ComplexType, 1>* delta_eps_inv_head, dArr_4D_t* lift, const lr_G_R_cache* forward) {
+        const nda::array<ComplexType, 1>* delta_eps_inv_head, dArr_4D_t* lift, const lr_G_R_cache* forward,
+        const lr_G_R_cache* backward) {
 
       _init_kpq_map(thc);
 
@@ -107,7 +108,7 @@ namespace methods {
 
       sDeltaSigma_tskij.set_zero();
       _eval_sigma_Rspace(sDeltaSigma_tskij, thc, &DeltaG_tskij, &dW_tRPQ, &G_tskij, &dDeltaW_tqPQ,
-                         ibc, &dG_tsRPQ, &dG_mtau_tsRPQ, lift, forward);
+                         ibc, &dG_tsRPQ, &dG_mtau_tsRPQ, lift, forward, backward);
 
       // Each divergence correction belongs to the term it corrects, so it is
       // applied here rather than by the caller. Both are no-ops under "ignore_g0".
@@ -439,7 +440,8 @@ namespace methods {
         dArr_4D_t* dDeltaW_tqPQ,
         const lr_ibc_DeltaX* ibc,
         const lr_G_R_cache* dG_tsRPQ,
-        const lr_G_R_cache* dG_mtau_tsRPQ, dArr_4D_t* lift, const lr_G_R_cache* forward) {
+        const lr_G_R_cache* dG_mtau_tsRPQ, dArr_4D_t* lift, const lr_G_R_cache* forward,
+        const lr_G_R_cache* backward) {
       _Timer.start("EVALUATE_SIGMA_R");
 
       bool do_term1 = (DeltaG_tskij != nullptr);
@@ -544,6 +546,11 @@ namespace methods {
         utils::check(lift && _spatial && _field_slab && !ibc && do_term1 && do_term2 && ns == 1,
                      "forward ΔG requires fused compact field Σ");
         forward->check(t_origin, nt_loc, ns, nkpts, origin[2], NP_loc, origin[3], NQ_loc, _spatial);
+      }
+      if (backward) {
+        utils::check(lift && _spatial && _field_slab && !ibc && do_term1 && do_term2 && ns == 1,
+                     "backward ΔG requires fused compact field Σ");
+        backward->check(t_origin, nt_loc, ns, nkpts, origin[2], NP_loc, origin[3], NQ_loc, _spatial);
       }
       utils::check(!do_term2 || dDeltaW_tqPQ->global_shape()[1] != nkpts ||
                    _W2_tau_RPQ.shape() == std::array<long,3>{nkpts,NP_loc,NQ_loc},
@@ -672,7 +679,9 @@ namespace methods {
           long it_out = minus_t ? (nt - 1 - it_w) : it_w;
 
           // Term 1: ΔG ⊙ W_c
-          const bool reuse = forward && !minus_t;
+          // Π cached the forward leg (forward) and, for a Hermitian ΔG, the conjugate of the backward leg (backward)
+          const lr_G_R_cache* cached = minus_t ? backward : forward;
+          const bool reuse = cached != nullptr;
           if (do_term1 && !reuse) {
             auto& dG_skPQ = *lift;
             // dG_skPQ needs no zeroing: primary_to_aux closes every (s,k) block
@@ -736,13 +745,14 @@ namespace methods {
             auto Sigma_RPQ = dSigma_sRPQ.local()(s, nda::ellipsis{});
             if (_spatial) {
               auto& pairs = *_spatial;
-              auto dg = reuse ? forward->values(it_local,0,nda::ellipsis{}).data() : pairs.first.data();
+              auto dg = reuse ? cached->values(it_local,0,nda::ellipsis{}).data() : pairs.first.data();
+              const bool conj_dg = reuse && minus_t;   // Π stored the conjugate of ΔG^R(β-τ)
               const double inv_nk = 1.0 / double(nkpts);
               for (long r = 0; r < nkpts; ++r)
                 for (long j = 0; j < long(pairs.cols.size()); ++j) {
                   long c = r * NP_loc * NQ_loc + pairs.cols[j];
                   ComplexType val = 0.;
-                  if (do_term1) val -= dg[r * long(pairs.cols.size()) + j] * terms[0].y[packed ? r * long(pairs.cols.size()) + j : c];
+                  if (do_term1) val -= (conj_dg ? std::conj(dg[r * long(pairs.cols.size()) + j]) : dg[r * long(pairs.cols.size()) + j]) * terms[0].y[packed ? r * long(pairs.cols.size()) + j : c];
                   if (do_term2) val -= terms[nterms-1].x[r * long(pairs.cols.size()) + j] * pairs.second(r,j);
                   pairs.first(r,j) = val * inv_nk;
                 }

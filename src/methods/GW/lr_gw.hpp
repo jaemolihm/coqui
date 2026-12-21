@@ -144,7 +144,8 @@ namespace methods {
           const nda::array_view<ComplexType, 4>* S_skij = nullptr,
           const nda::array<ComplexType, 1>* eps_inv_head = nullptr,
           const nda::array<ComplexType, 1>* delta_eps_inv_head = nullptr,
-          dArr_4D_t* lift = nullptr, const lr_G_R_cache* forward = nullptr);
+          dArr_4D_t* lift = nullptr, const lr_G_R_cache* forward = nullptr,
+          const lr_G_R_cache* backward = nullptr);
 
       /**
        * Term 1 only: ΔΣ = -ΔG ⊙ W_c (R-space)
@@ -377,7 +378,8 @@ namespace methods {
           const lr_ibc_DeltaX* ibc = nullptr,
           const lr_G_R_cache* dG_tsRPQ = nullptr,
           const lr_G_R_cache* dG_mtau_tsRPQ = nullptr,
-          dArr_4D_t* lift = nullptr, const lr_G_R_cache* forward = nullptr);
+          dArr_4D_t* lift = nullptr, const lr_G_R_cache* forward = nullptr,
+          const lr_G_R_cache* backward = nullptr);
 
       /**
        * Build the sewing matrices T_k of X(-k) = conj(X(k)) T_k (X the THC collocation matrix, least squares over

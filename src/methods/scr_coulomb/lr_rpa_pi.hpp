@@ -120,7 +120,8 @@ namespace methods {
           thc_reader_t& thc,
           const lr_G_R_cache& dG_tsRPQ,
           const lr_G_R_cache& dG_mtau_tsRPQ,
-          const lr_ibc_DeltaX* ibc = nullptr, long field_slots = 0, lr_G_R_cache* forward = nullptr);
+          const lr_ibc_DeltaX* ibc = nullptr, long field_slots = 0, lr_G_R_cache* forward = nullptr,
+          lr_G_R_cache* backward = nullptr);
 
     /// Print the LR Pi timer block (header + total + subclocks) at log level `level`.
     inline void print_timers(int level = 2) {
