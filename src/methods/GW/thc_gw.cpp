@@ -121,6 +121,14 @@ namespace methods {
                         std::string alg,
                         std::optional<MBState::G_R_reps_t> *G_R_reps) {
       sSigma_tskij.set_zero();
+      if (alg != "R") {
+        // reduce_scatter_add adds a slab of the layout (ns, nkpts_ibz, nbnd, nbnd) at every tau of sSigma_tskij
+        auto MF = thc.MF();
+        utils::check(sSigma_tskij.shape()[1] == long(G_tskij.shape(1)) and sSigma_tskij.shape()[2] == long(MF->nkpts_ibz()) and
+                     sSigma_tskij.shape()[3] == long(MF->nbnd()) and sSigma_tskij.shape()[4] == long(MF->nbnd()),
+                     "gw_t: sSigma_tskij shape does not match the partial Sigma_ij (ns, nkpts_ibz, nbnd, nbnd) = ({}, {}, {}, {})",
+                     G_tskij.shape(1), MF->nkpts_ibz(), MF->nbnd(), MF->nbnd());
+      }
       if (alg == "R") {
         auto [tpools, qpools, np_P, np_Q] = dW_tqPQ.grid();
         app_log(2, "  Evaluation of GW self-energy:");

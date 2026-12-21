@@ -1241,62 +1241,35 @@ namespace methods {
     auto const& ri() const { return _rp; }
 
     /**
-     * Checks X(k)_P = k_phase(k,P) X(k_ibz)_{k_perm(k,P)} on the collocation matrix of every k that is not a time-reversal
-     * image, the relation the permutation kernels rely on (aborts if it fails). The k-points are striped over the ranks.
-     * Called by build() before the THC file is written (with the maps built from the mesh of the builder, since _rho_g
-     * is set after build) and by pivot_symmetry() on its first call, which covers a THC file read from disk. Reads
-     * _X_shm directly, since X() needs _initialized.
-     */
-    void check_pivot_symmetry_of_collocation(pivot_symmetry_t const& ps) const {
-      double t0 = MPI_Wtime();
-      auto X_all = _X_shm.local();
-      double dmax = 0.0, xmax = 0.0;   // squared defect and squared magnitude, as std::norm
-      long nk_nontrev = _nkpts - _MF->nkpts_trev_pairs();
-      for (long id = 0; id < X_all.extent(0); ++id)
-        for (long k = _mpi->comm.rank(); k < nk_nontrev; k += _mpi->comm.size()) {
-          auto Xk = X_all(id, k, nda::ellipsis{});
-          auto Xi = X_all(id, _MF->kp_to_ibz(k), nda::ellipsis{});
-          for (long P = 0; P < _Np; ++P)
-            for (long a = 0; a < Xk.extent(1); ++a) {
-              dmax = std::max(dmax, std::norm(Xk(P, a) - ps.k_phase(k, P) * Xi(ps.k_perm(k, P), a)));
-              xmax = std::max(xmax, std::norm(Xk(P, a)));
-            }
-        }
-      _mpi->comm.all_reduce_in_place_n(&dmax, 1, boost::mpi3::max<>{});
-      _mpi->comm.all_reduce_in_place_n(&xmax, 1, boost::mpi3::max<>{});
-      dmax = std::sqrt(dmax);
-      xmax = std::sqrt(xmax);
-      app_log(2, "  Pivot symmetry: max |X(k) - phase * X(k_ibz)[perm]| = {:.2e} (max |X| = {:.2e}), {:.3f} s", dmax, xmax, MPI_Wtime() - t0);
-      utils::check(dmax <= 1e-10 * xmax,
-                   "thc_reader_t: X(k) is not the permuted X(k_ibz) (max defect {:.3e}, max |X| "
-                   "{:.3e}). Pivot closure or the symmetry conventions are violated.", dmax, xmax);
-    }
-
-    /**
-     * Called by build() after the collocation matrix is gathered and before the THC file is written, so a THC file written
-     * by this version always passed the check: if the pivots are closed under the space group of an IBZ mean field, builds
-     * the pivot maps from the mesh of the builder and checks the collocation matrix against them.
+     * Called by build() after the collocation matrix is gathered and before the THC file is written, so that a failed check leaves
+     * no file: if the pivots are closed under the space group of an IBZ mean field, builds the pivot maps from the mesh of the
+     * builder and aborts if X(k) differs from the permuted X(k_ibz) (pivot_collocation_defect). Other pivots are not checked.
+     * Only build() runs it: build_from_CD and build_isdf_only do not accept pivot_file, and a THC file read from disk is
+     * not checked (consistency of the file with the mean field is a separate matter, independent of closed pivots).
+     * Reads _X_shm directly, since X() needs _initialized.
      */
     void check_pivot_symmetry_at_build() {
       nda::array<long,1> rp_h(_rp.size());
       rp_h = _rp;
       auto mesh = _thc_builder_opt.value().get_rho_g().mesh();
       if (_nkpts_ibz >= _nkpts or not pivots_are_closed(*_MF, rp_h, mesh)) return;
-      check_pivot_symmetry_of_collocation(make_pivot_symmetry(*_MF, rp_h, mesh));
+      double t0 = MPI_Wtime();
+      double defect = pivot_collocation_defect(*_MF, make_pivot_symmetry(*_MF, rp_h, mesh), _X_shm.local(), _mpi->comm);
+      app_log(2, "  Pivot symmetry: max |X(k) - phase * X(k_ibz)[perm]| / max |X| = {:.2e}, {:.3f} s", defect, MPI_Wtime() - t0);
+      utils::check(defect <= pivot_collocation_tol,
+                   "thc_reader_t: X(k) is not the permuted X(k_ibz) (relative defect {:.3e}). "
+                   "Pivot closure or the symmetry conventions are violated.", defect);
     }
 
     /**
      * Permutation and phase maps of the pivots under the space group, built on first use (aborts if the pivots
-     * are not closed under the group). Called by the permutation kernels once per run; on the first call the
-     * collocation matrix is checked against it (check_pivot_symmetry_of_collocation). Collective on thc.mpi()->comm.
+     * are not closed under the group). Called by the permutation kernels once per run.
      */
     pivot_symmetry_t const& pivot_symmetry() const {
       if (not _pivot_symmetry.has_value()) {
         nda::array<long,1> rp(_rp.size());
         rp = _rp;
         _pivot_symmetry = make_pivot_symmetry(*_MF, rp, _rho_g.mesh());
-        // 1. X(k) = phase X(k_ibz)[perm] on the collocation matrix of this run
-        check_pivot_symmetry_of_collocation(_pivot_symmetry.value());
       }
       return _pivot_symmetry.value();
     }

@@ -343,8 +343,8 @@ namespace bdft_tests {
     mpi->comm.barrier();
   }
 
-  // thc_solver_comm::primary_to_aux_row_groups (lift on the selected sub-blocks of the tile, one gemm per run of selected columns of a
-  // closed block) vs thc_solver_comm::primary_to_aux (dense lift) on the selected block pairs of an irregular selection (o == o' or
+  // thc_solver_comm::lift_left_factor_node + primary_to_aux_row_groups (stage 2 on the selected sub-blocks of the tile, one gemm per run of
+  // selected columns of a closed block) vs thc_solver_comm::primary_to_aux (dense lift) on the selected block pairs of an irregular selection (o == o' or
   // o < o' on even o + o'), random G(k_ibz, i, j). The unselected entries are not written (they keep a sentinel).
   // Negative control: the same lift with the last run of every row group dropped differs from the dense lift by O(1) on the selection.
   // Runs on one rank (one tile) with the closed THC pivots of qe_lih222_sym.
@@ -374,10 +374,17 @@ namespace bdft_tests {
     d_cut.local() = ComplexType(7.0, 7.0);
     methods::solvers::thc_solver_comm::primary_to_aux(0, 0, G, d_dense, thc, mf->kp_to_ibz(), mf->kp_trev());
     auto groups = sel.row_groups(0, NP, 0, NP);
-    methods::solvers::thc_solver_comm::primary_to_aux_row_groups(G, d_groups, thc, mf->kp_to_ibz(), mf->kp_trev(), groups);
+    // Stage 1 of the node (one tile: all NP rows) into a node-shared buffer, then stage 2 on the row groups
+    namespace sc = methods::solvers;
+    auto node_comm = mpi->comm.split_shared();
+    auto rows = sc::thc_solver_comm::make_node_rows(node_comm, 0, NP);
+    math::shm::shared_array<nda::array<ComplexType, 4>> sA(std::addressof(node_comm), {ns, nkibz, rows.nrows, nbnd}, false);
+    sc::thc_solver_comm::lift_left_factor_node(G, thc, mf->kp_to_ibz(), mf->kp_trev(), rows, sA);
+    sA.node_sync();
+    sc::thc_solver_comm::primary_to_aux_row_groups(d_groups, thc, groups, sA.local(), rows.row_of(0));
     auto groups_cut = groups;
     for (auto& g : groups_cut) if (not g.runs.empty()) g.runs.pop_back();
-    methods::solvers::thc_solver_comm::primary_to_aux_row_groups(G, d_cut, thc, mf->kp_to_ibz(), mf->kp_trev(), groups_cut);
+    sc::thc_solver_comm::primary_to_aux_row_groups(d_cut, thc, groups_cut, sA.local(), rows.row_of(0));
 
     // row_groups on an interior tile (blocks 1..2 by blocks 1..3) vs local_mask: every (row, run) pair is selected and the runs cover
     // all selected local columns of the row
@@ -416,7 +423,7 @@ namespace bdft_tests {
   }
 
   // thc_solver_comm::lift_left_factor_node (stage 1 X O of the lift, once per node into a node-shared buffer) + primary_to_aux_row_groups reading it
-  // vs primary_to_aux_row_groups forming stage 1 per row group, on an irregular selection, random G(k_ibz, i, j), on a (np_P, np_Q) rank grid whose
+  // vs the dense thc_solver_comm::primary_to_aux of the same tile, on an irregular selection, random G(k_ibz, i, j), on a (np_P, np_Q) rank grid whose
   // tiles are cut at closed-block starts (np_P = np_Q = 1 on one rank, 2 x 2 on four ranks, ...): ranks of one node share the buffer, each reads
   // the rows of its own P chunk. Relative L2 difference over the selected entries of every rank (round-off: the gemm shapes differ).
   // Negative control: the same lift with the rows of the first half of the node buffer zeroed after the node sync differs by O(1).
@@ -459,14 +466,14 @@ namespace bdft_tests {
       };
       auto d_ref = make_d(), d_node = make_d(), d_bad = make_d();
       namespace sc = methods::solvers;
-      sc::thc_solver_comm::primary_to_aux_row_groups(G, d_ref, thc, mf->kp_to_ibz(), mf->kp_trev(), groups);
+      sc::thc_solver_comm::primary_to_aux(0, 0, G, d_ref, thc, mf->kp_to_ibz(), mf->kp_trev());
 
       auto node_comm = mpi->comm.split_shared();
       auto rows = sc::thc_solver_comm::make_node_rows(node_comm, P0, NPl);
       math::shm::shared_array<nda::array<ComplexType, 4>> sA(std::addressof(node_comm), {ns, nkibz, rows.nrows, nbnd}, false);
       sc::thc_solver_comm::lift_left_factor_node(G, thc, mf->kp_to_ibz(), mf->kp_trev(), rows, sA);
       sA.node_sync();
-      sc::thc_solver_comm::primary_to_aux_row_groups(G, d_node, thc, mf->kp_to_ibz(), mf->kp_trev(), groups, sA.local(), rows.row_of(P0));
+      sc::thc_solver_comm::primary_to_aux_row_groups(d_node, thc, groups, sA.local(), rows.row_of(P0));
       // negative control: the first half of the node rows lost
       sA.node_sync();
       if (node_comm.root()) {
@@ -474,7 +481,7 @@ namespace bdft_tests {
         A_loc(nda::range::all, nda::range::all, nda::range(0, std::max(1L, rows.nrows / 2)), nda::range::all) = ComplexType(0.0);
       }
       sA.node_sync();
-      sc::thc_solver_comm::primary_to_aux_row_groups(G, d_bad, thc, mf->kp_to_ibz(), mf->kp_trev(), groups, sA.local(), rows.row_of(P0));
+      sc::thc_solver_comm::primary_to_aux_row_groups(d_bad, thc, groups, sA.local(), rows.row_of(P0));
 
       double sums[3] = {0.0, 0.0, 0.0};   // ||ref||^2, ||node - ref||^2, ||bad - ref||^2 over the selected entries of this rank
       for (long is = 0; is < ns; ++is) for (long ik = 0; ik < nkibz; ++ik) for (long P = 0; P < NPl; ++P) for (long Q = 0; Q < NQl; ++Q)
@@ -486,11 +493,123 @@ namespace bdft_tests {
         }
       mpi->comm.all_reduce_in_place_n(sums, 3, std::plus<>{});
       double rel = std::sqrt(sums[1] / sums[0]), rel_bad = std::sqrt(sums[2] / sums[0]);
-      app_log(2, "node-shared stage 1 vs per-group stage 1 on {} x {} ranks: {:.3e}; first half of the node rows lost (negative control): {:.3e}", np_P, np_Q, rel, rel_bad);
+      app_log(2, "node-shared stage 1 + row-group stage 2 vs dense lift on {} x {} ranks: {:.3e}; first half of the node rows lost (negative control): {:.3e}", np_P, np_Q, rel, rel_bad);
       REQUIRE(sums[0] > 0.0);
       REQUIRE(rel < 1e-13);
       REQUIRE(rel_bad > 1e-2);
     }
+    mpi->comm.barrier();
+    if (mpi->comm.root()) { remove(pivot_file.c_str()); remove(pivot_seed.c_str()); }
+    mpi->comm.barrier();
+  }
+
+  // thc_solver_comm::unordered_a2p_t (Sigma_uv -> Sigma_ij of the unordered pair orbits, k-points of a P row split over its ranks: Y reduce
+  // over the P row, C reduce over the node ranks of the Q column) vs the dense C(s,k) = X(s,k)^H M(s,k) X(s,k), M = Sigma_PQ on the selected
+  // entries and 0 elsewhere (an irregular selection, deterministic Sigma_PQ of the global indices, a sentinel on the unselected entries of
+  // the tile), on every (np_P, np_Q) grid with np_P np_Q = np and no more tiles per axis than closed blocks. Relative L2 difference over all
+  // (s, k) of the node window; round-off only (the gemm shapes and the sum order differ). Both reduces do nothing on one rank, so the test
+  // runs on np >= 2; it covers np_Q > nk_ibz when the grid allows it. One node.
+  // Negative control: the same projection with the window slab of one k-point zeroed afterwards differs by O(1).
+  TEST_CASE("unordered_a2p_qe", "[methods][thc][gw][qe][pivot_permutation]") {
+    auto& mpi = utils::make_unit_test_mpi_context();
+    auto mf = std::make_shared<mf::MF>(mf::default_MF(mpi, "qe_lih222_sym"));
+    std::string pivot_file = "pivots_closed_a2p_lih222.h5", pivot_seed = "pivots_seed_a2p_lih222.h5";
+    write_closed_pivots(mpi, mf, 8, pivot_file, pivot_seed);
+    auto pt_thc = methods::make_thc_reader_ptree(0, "", "incore", "", "bdft", 1e-3, 0.4*mf->ecutrho());
+    pt_thc.put("pivot_file", pivot_file);
+    thc_reader_t thc(mf, pt_thc);
+
+    long NP = thc.Np(), ns = mf->nspin(), nkibz = mf->nkpts_ibz(), nbnd = mf->nbnd();
+    auto const& ps = thc.pivot_symmetry();
+    int np = mpi->comm.size();
+    long nblk = ps.block_start.size();
+    auto sel = make_pair_orbit_selection(ps, {0, NP}, {0, NP});
+    long nb_sel = sel.n_blocks();
+    sel.selected = nda::array<bool, 2>(nb_sel, nb_sel);
+    for (long o = 0; o < nb_sel; ++o) for (long o2 = 0; o2 < nb_sel; ++o2) sel.selected(o, o2) = (o == o2) or ((o < o2) == ((o + o2) % 2 == 0));
+    auto Sigma_PQ = [&](long is, long ik, long P, long Q) {
+      return ComplexType(std::sin(0.7 * P + 1.9 * Q + ik + 2 * is), std::cos(1.1 * P - 0.6 * Q + 0.5 * ik));
+    };
+    // Dense reference, the same on every rank
+    nda::array<ComplexType, 4> C_ref(ns, nkibz, nbnd, nbnd);
+    for (long is = 0; is < ns; ++is) for (long ik = 0; ik < nkibz; ++ik) {
+      nda::matrix<ComplexType> M(NP, NP);
+      for (long P = 0; P < NP; ++P) for (long Q = 0; Q < NP; ++Q) M(P, Q) = sel(P, Q) ? Sigma_PQ(is, ik, P, Q) : ComplexType(0.0);
+      nda::matrix<ComplexType> X = thc.X(is, 0, ik);
+      C_ref(is, ik, nda::ellipsis{}) = nda::dagger(X) * M * X;
+    }
+    struct null_timer_t { void start(char const*) {} void stop(char const*) {} } timer;
+    auto node_comm = mpi->comm.split_shared();
+    int n_grids = 0;
+    for (int np_P = 1; np_P <= np; ++np_P) {
+      if (np % np_P != 0) continue;
+      int np_Q = np / np_P;
+      if (nblk < std::max(np_P, np_Q)) continue;
+      ++n_grids;
+      auto cut = [&](int n, int i) { return (i == n) ? NP : long(ps.block_start[(i * nblk) / n]); };
+      int ip = mpi->comm.rank() / np_Q, iq = mpi->comm.rank() % np_Q;   // Q fastest, as the Pi grid
+      long P0 = cut(np_P, ip), NPl = cut(np_P, ip + 1) - P0, Q0 = cut(np_Q, iq), NQl = cut(np_Q, iq + 1) - Q0;
+      auto groups = sel.row_groups(P0, NPl, Q0, NQl);
+      nda::array<ComplexType, 4> Sigma_tile(ns, nkibz, NPl, NQl);
+      for (long is = 0; is < ns; ++is) for (long ik = 0; ik < nkibz; ++ik) for (long P = 0; P < NPl; ++P) for (long Q = 0; Q < NQl; ++Q)
+        Sigma_tile(is, ik, P, Q) = sel(P0 + P, Q0 + Q) ? Sigma_PQ(is, ik, P0 + P, Q0 + Q) : ComplexType(5.0, 5.0);
+      math::shm::shared_array<nda::array<ComplexType, 5>> sS(std::addressof(node_comm), {2, ns, nkibz, nbnd, nbnd}, false);
+      sS.set_zero();
+      namespace sc = methods::solvers;
+      sc::thc_solver_comm::unordered_a2p_t a2p(mpi->comm, P0, Q0, NPl, ns, nkibz, nbnd);
+      sS.win().fence();
+      a2p.project(Sigma_tile, thc, groups, sS, 1, timer, "", "", "", "");   // the slab it_global = 1 of 2
+      sS.node_sync();
+      double n_ref = 0.0, n_diff = 0.0, n_other = 0.0;
+      for (long is = 0; is < ns; ++is) for (long ik = 0; ik < nkibz; ++ik) {
+        n_ref += std::pow(nda::frobenius_norm(C_ref(is, ik, nda::ellipsis{})), 2);
+        n_diff += std::pow(nda::frobenius_norm(sS.local()(1, is, ik, nda::ellipsis{}) - C_ref(is, ik, nda::ellipsis{})), 2);
+        n_other += std::pow(nda::frobenius_norm(sS.local()(0, is, ik, nda::ellipsis{})), 2);   // the other slab stays zero
+      }
+      double rel = std::sqrt(n_diff / n_ref);
+      app_log(2, "Sigma_uv -> Sigma_ij on a {} x {} grid (nk_ibz = {}): {:.3e}; the other tau slab touched: {:.3e}", np_P, np_Q, nkibz, rel, std::sqrt(n_other));
+      REQUIRE(n_ref > 0.0);
+      REQUIRE(rel < 1e-13);
+      REQUIRE(n_other == 0.0);
+      // negative control: one k-point of the slab lost
+      sS.node_sync();
+      if (node_comm.root()) sS.local()(1, 0, nkibz - 1, nda::ellipsis{}) = ComplexType(0.0);
+      sS.node_sync();
+      double n_bad = std::pow(nda::frobenius_norm(sS.local()(1, 0, nkibz - 1, nda::ellipsis{}) - C_ref(0, nkibz - 1, nda::ellipsis{})), 2);
+      REQUIRE(std::sqrt(n_bad / n_ref) > 1e-2);
+    }
+    app_log(2, "unordered_a2p_qe: {} rank grids tested on {} ranks", n_grids, np);
+    mpi->comm.barrier();
+    if (mpi->comm.root()) { remove(pivot_file.c_str()); remove(pivot_seed.c_str()); }
+    mpi->comm.barrier();
+  }
+
+  // pivot_collocation_defect (the predicate of the build-time check of thc_reader_t: X(k) = phase X(k_ibz)[perm]) on the collocation matrix
+  // of the closed THC pivots of qe_lih222_sym: the defect is below pivot_collocation_tol; after scaling one row of X(k) at a k-point that is
+  // not its IBZ representative by 1.01 the defect is above it (relative defect 1e-2 / |X| scale, about 1e-2).
+  TEST_CASE("pivot_collocation_defect_qe", "[methods][thc][gw][qe][pivot_permutation]") {
+    auto& mpi = utils::make_unit_test_mpi_context();
+    auto mf = std::make_shared<mf::MF>(mf::default_MF(mpi, "qe_lih222_sym"));
+    std::string pivot_file = "pivots_closed_defect_lih222.h5", pivot_seed = "pivots_seed_defect_lih222.h5";
+    write_closed_pivots(mpi, mf, 8, pivot_file, pivot_seed);
+    auto pt_thc = methods::make_thc_reader_ptree(0, "", "incore", "", "bdft", 1e-3, 0.4*mf->ecutrho());
+    pt_thc.put("pivot_file", pivot_file);
+    thc_reader_t thc(mf, pt_thc);
+
+    long NP = thc.Np(), ns = mf->nspin(), nk = mf->nkpts(), nbnd = mf->nbnd();
+    auto const& ps = thc.pivot_symmetry();
+    nda::array<ComplexType, 4> X_all(ns, nk, NP, nbnd);
+    for (long is = 0; is < ns; ++is) for (long k = 0; k < nk; ++k) X_all(is, k, nda::ellipsis{}) = thc.X(is, 0, k);
+    double defect = pivot_collocation_defect(*mf, ps, X_all, mpi->comm);
+    // a k-point that is neither a time-reversal image nor its IBZ representative
+    long k_bad = -1;
+    for (long k = 0; k < nk - mf->nkpts_trev_pairs() and k_bad < 0; ++k) if (mf->kp_to_ibz(k) != k) k_bad = k;
+    REQUIRE(k_bad >= 0);
+    X_all(0, k_bad, 0, nda::range::all) *= 1.01;
+    double defect_bad = pivot_collocation_defect(*mf, ps, X_all, mpi->comm);
+    app_log(2, "pivot collocation defect: {:.3e} (tolerance {:.1e}); one row of X(k = {}) scaled by 1.01: {:.3e}", defect, pivot_collocation_tol, k_bad, defect_bad);
+    REQUIRE(defect <= pivot_collocation_tol);
+    REQUIRE(defect_bad > pivot_collocation_tol);
     mpi->comm.barrier();
     if (mpi->comm.root()) { remove(pivot_file.c_str()); remove(pivot_seed.c_str()); }
     mpi->comm.barrier();

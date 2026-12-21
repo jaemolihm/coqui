@@ -253,6 +253,10 @@ auto scf_loop(MBState &mb_state, dyson_type &dyson, eri_t &mb_eri, const imag_ax
     auto k_weight = mf->k_weight();
     auto [e_1e, e_hf] = eval_hf_energy(sDm_skij, sF_skij, dyson.sH0_skij(), k_weight, false);
     double e_corr = (mb_solver.corr != nullptr)? eval_corr_energy(mpi->comm, FT, sG_tskij, sSigma_tskij, k_weight) : 0.0;
+    // Every rank takes the energies of rank 0, so that converged() and is_last agree on all ranks
+    std::array<double, 3> e_all = {e_1e, e_hf, e_corr};
+    mpi->comm.broadcast_n(e_all.data(), e_all.size(), 0);
+    e_1e = e_all[0]; e_hf = e_all[1]; e_corr = e_all[2];
     energies_diff = {e_1e - energies[0], e_hf - energies[1], e_corr - energies[2]};
     energies = {e_1e, e_hf, e_corr, e_1e+e_hf+e_corr};
     Timer.stop("ENERGY");

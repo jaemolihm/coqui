@@ -286,8 +286,8 @@ void hermitize_in_tau(Array_t &&A_ij, std::string name="") {
 
 /**
  * hermitize_in_tau of a node-shared array, with the matrices split between the ranks of node_comm (every rank of the
- * node calls it). Called by scf_loop for F, K, Sigma, Dm and G, which the node root used to hermitize alone; the
- * matrices are independent, so the result is bitwise that of the serial call.
+ * node calls it). Called by scf_loop for F, K, Sigma, Dm and G; the matrices are independent, so the result is
+ * bitwise that of the serial call.
  */
 template<typename sArray>
 void hermitize_in_tau_node_parallel(mpi3::shared_communicator &node_comm, sArray &sA, std::string name="") {
