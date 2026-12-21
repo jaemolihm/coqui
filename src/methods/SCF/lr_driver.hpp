@@ -647,6 +647,10 @@ private:
   lr_field_G_pair::pair_t const& G_pair() const {
     return _field_G_pair ? *_field_G_pair : *_owned_G_pair;
   }
+  /// Forward ΔG^R(τ) written by Π and read by Σ in the same kernel call (field_ibz GW); allocated in the first call of the driver
+  /// (one phase) if it fits in the node memory, empty otherwise (Σ recomputes it)
+  std::optional<lr_G_R_cache> _forward_dG_R;
+  bool _forward_dG_R_decided = false;
   std::optional<lr_ibc_DeltaX> _opt_ibc;
 
   // --- Per-perturbation buffers: allocated once. Each is either zeroed at the top

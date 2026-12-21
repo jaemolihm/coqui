@@ -596,22 +596,39 @@ void lr_driver::apply_kernel_gw(
   _Timer.start("LR_GW_PI");
   // Reuse exactly the forward leg for this fused kernel application. The
   // reverse Π leg is a transposed, opposite-sign transform and stays separate.
-  std::optional<lr_G_R_cache> forward;
-  // The forward leg is reused by Σ for the compact field layout of full GW on one host (the cache is rank-local, so Π and Σ must
-  // share the layout) if the cache and an equal amount of other arrays fit in the free memory of the node; else Σ recomputes it
+  // The forward leg is reused by Σ for the compact field layout of full GW, on any node count: the cache is rank-local, and Π, Σ and the
+  // G^R pair all cut (τ, R, P, Q) with utils::lr_W_q_local_dist(comm.size(), ...), so a rank holds the same tile in both kernels
   const bool forward_layout = p.field_stars && p.kernel.sigma_G_dW && compact && !ibc_ptr && _ns == 1 &&
-      _mpi->node_comm.size() == _mpi->comm.size() && is_q_gamma();  // true on every rank or none
-  if (forward_layout) {
+      is_q_gamma();  // true on every rank or none
+  if (forward_layout && !_forward_dG_R_decided) {   // true in the first call of the driver (one phase); the cache is then kept for the phase
     auto const& g = G_pair().first;
+    // Σ's tile of W_c (packed field cache or dW_tRPQ) is the tile of the G^R pair
+    auto const& packed = p.field_stars->packed_W;
+    const auto w_origin = packed ? packed->origin : _W_ops->dW_tRPQ->origin();
+    const auto w_shape = packed ? packed->shape : _W_ops->dW_tRPQ->local_shape();
+    utils::check(g.t0 == w_origin[0] && g.p0 == w_origin[2] && g.q0 == w_origin[3] && g.np == w_shape[2] && g.nq == w_shape[3],
+                 "field_ibz: the forward dG^R cache tile (t0 {}, P0 {}, Q0 {}, {} x {}) is not the tile of W_c (t0 {}, P0 {}, Q0 {}, {} x {})",
+                 g.t0, g.p0, g.q0, g.np, g.nq, w_origin[0], w_origin[2], w_origin[3], w_shape[2], w_shape[3]);
+    // Per rank: the cache, and what is allocated after it while it lives: ΔΠ (nt_loc x field_slots x tile), then the shared W arena of the
+    // first W solve (one host, not yet allocated), or else the two distributed FT copies of ΔΠ
     const double bytes_per_rank = double(g.values.size()) * double(sizeof(ComplexType));
-    if (solvers::scr_coulomb_t::fits_in_node_memory(*_mpi, bytes_per_rank, bytes_per_rank, "field_ibz: forward dG^R cache",
+    const double bytes_dPi = double(g.values.shape()[0]) * double(field_slots) * double(g.np) * double(g.nq) * double(sizeof(ComplexType));
+    auto const& blocks = p.w_irrep_blocks;
+    const bool one_host = _mpi->node_comm.size() == _mpi->comm.size();
+    const bool shared_arena = one_host && blocks && !(blocks->shared_plane_fits && !*blocks->shared_plane_fits);  // true: the W solve will share the arena
+    const double bytes_W = shared_arena ? (blocks->plane ? 0.0 : bytes_dPi) : 2.0 * bytes_dPi;
+    if (solvers::scr_coulomb_t::fits_in_node_memory(*_mpi, bytes_per_rank, bytes_dPi + bytes_W, "field_ibz: forward dG^R cache",
                                                     "Sigma recomputes the forward leg"))
-      forward.emplace(lr_G_R_cache{nda::array<ComplexType,4>(g.values.shape()),g.t0,g.p0,g.q0,g.np,g.nq,g.cols});
-  } else if (p.field_stars && p.kernel.sigma_G_dW)
+      _forward_dG_R.emplace(lr_G_R_cache{nda::array<ComplexType,4>(g.values.shape()),g.t0,g.p0,g.q0,g.np,g.nq,g.cols});
+    _forward_dG_R_decided = true;
+  } else if (!forward_layout && !_forward_dG_R_decided && p.field_stars && p.kernel.sigma_G_dW) {   // true in the first call; logged once
     app_log(2, "field_ibz: forward dG^R cache unavailable on this layout, Sigma recomputes the forward leg");
+    _forward_dG_R_decided = true;
+  }
+  auto* forward = (forward_layout && _forward_dG_R) ? &*_forward_dG_R : nullptr;   // cached in this phase and valid for this call's layout
   auto dDeltaPi_tqPQ = _lr_pi->evaluate_lr_Pi(
       _sG_tskij->local(), sDeltaG_tskij.local(), thc,
-      G_pair().first, G_pair().second, ibc_ptr, field_slots, forward ? &*forward : nullptr);
+      G_pair().first, G_pair().second, ibc_ptr, field_slots, forward);
   // ΔΠ += upfold(δΠ_imp - δΠ_dc[δG^loc]), on ΔΠ's own blocks, before the ΔW solve
   nda::array<ComplexType, 5> dGloc_tsIab;
   if (dc) {
@@ -688,7 +705,7 @@ void lr_driver::apply_kernel_gw(
         _sG_tskij->local(), dDeltaW_tqPQ, thc,
         G_pair().first, G_pair().second, ibc_ptr,
         &S_loc, p.eps_inv_head, &delta_eps_inv_head,
-        compact ? std::addressof(_lr_pi->field_lift_scratch()) : nullptr, forward ? &*forward : nullptr);
+        compact ? std::addressof(_lr_pi->field_lift_scratch()) : nullptr, forward);
   }
   // up_Σ(δΣ_imp - δΣ_dc[δG^loc, δW^loc])
   if (dc) {
