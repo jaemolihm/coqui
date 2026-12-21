@@ -396,7 +396,24 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
       // (P, Q) block (upper bound; the points with |H_x| = 1 have none), alive during the projections of Pi and Sigma
       arrays.push_back({"projection tables", fmt::format("<= {} x ({},{})/{}", p.nki + p.nqi, p.NP, p.NP, np_tpool),
                         1.6 * double(p.nki + p.nqi) * double(p.NP) * double(p.NP) / double(np_tpool), PERRANK, G_SIGMA});
-      arrays.push_back({"Sigma_skij_partial", shp4b(), band4(), PERRANK, G_SIGMA});
+      if (p.unordered_pair_orbits) {
+        // eval_Sigma_all_perm with unordered pair orbits: the projection to Sigma_ij is split over the k-points of a P row
+        // (Y_ksPb, then C_skab of the nki/np_Q k-points of the rank), and G is lifted through two node-shared buffers
+        // (node_lift_t) unless G_R_reps caches the lift. The node holds the P rows of ceil(rpn/np_Q) grid rows at most.
+        const long NP_loc = ceil_div(p.NP, np_P);
+        const long nk_loc = ceil_div(p.nki, np_Q);
+        arrays.push_back({"Y_ksPb", fmt::format("({},{},{},{})", p.nki, p.ns, NP_loc, p.nb),
+                          double(p.nki) * p.ns * NP_loc * p.nb, PERRANK, G_SIGMA});
+        arrays.push_back({"C_skab", fmt::format("({},{},{},{})", p.ns, nk_loc, p.nb, p.nb),
+                          double(p.ns) * nk_loc * p.nb * p.nb, PERRANK, G_SIGMA});
+        if (!p.cache_G_R_reps) {
+          const long node_rows = std::min(p.NP, std::min(np_P, ceil_div(rpn, np_Q)) * NP_loc);
+          arrays.push_back({"node lift buffers", fmt::format("2 x ({},{},<={},{})", p.ns, p.nki, node_rows, p.nb),
+                            2.0 * p.ns * p.nki * node_rows * p.nb, SHARED, G_SIGMA});
+        }
+      } else {
+        arrays.push_back({"Sigma_skij_partial", shp4b(), band4(), PERRANK, G_SIGMA});
+      }
     } else {
       // Exact: none of the three is reset inside eval_Sigma_all_kspace.
       arrays.push_back({"Sigma_aux_isskPQ", fmt::format("({},{},{},{},{})", p.nsym_q, p.ns, p.nki, p.NP, p.NP),
