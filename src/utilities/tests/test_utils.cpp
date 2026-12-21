@@ -33,6 +33,7 @@
 #include "utilities/test_common.hpp"
 #include "utilities/Timer.hpp"
 #include "utilities/interpolation_utils.hpp"
+#include "utilities/functions.hpp"
 
 namespace bdft_tests
 {
@@ -60,6 +61,19 @@ TEST_CASE("interpolation", "[utilities]")
   }
 }
 
+TEST_CASE("chol_no_diagonal_above_cut", "[utilities]")
+{
+  // utils::chol<false> on a block whose diagonals are all below the cut: it keeps the largest one (index 1)
+  // and returns L with L L^dagger = A(piv,piv), i.e. L = sqrt(0.09) = 0.3 (the old code returned 0.09).
+  nda::array<ComplexType,2> A = {{0.04, 0.0, 0.0}, {0.01, 0.09, 0.0}, {0.0, 0.02, 0.01}};
+  nda::array<int,1> piv(4);
+  auto L = utils::chol<false>(A, piv, 1.0);
+
+  REQUIRE(piv(3) == 1);
+  REQUIRE(piv(0) == 1);
+  REQUIRE(L.shape(0) == 1);
+  REQUIRE(std::abs(L(0,0) * std::conj(L(0,0)) - 0.09) < 1e-14);
+}
 
 }
 
