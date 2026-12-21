@@ -830,8 +830,11 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
                "IBZ h5 and copy Orbitals/v0_skxij into that file before unfolding.");
   std::string input_file = prefix + ".mbpt.h5";
   utils::check(std::filesystem::exists(input_file), "run_lr_efield_calc: Input checkpoint {} does not exist!", input_file);
-  utils::check(!read_hf_div_treatment(*mpi, input_file, input_grp).ends_with("_metal"),
-               "run_lr_efield_calc: a '*_metal' hf_div_treatment is not supported, ε∞ needs the gapped treatment.");
+  // "metal" anywhere in the name selects the metallic branch of the head fit (extrapolate_eps_inv_q0), e.g. gygi_closed_metal_order_4
+  const auto hf_div_saved = read_hf_div_treatment(*mpi, input_file, input_grp);
+  utils::check(hf_div_saved.find("metal") == std::string::npos,
+               "run_lr_efield_calc: the hf_div_treatment '{}' selects the metallic branch, which is not supported, ε∞ needs the "
+               "gapped treatment.", hf_div_saved);
 
   utils::check(!born_charges || mf->nspin() == 1,
                "run_lr_efield_calc: born_charges needs nspin = 1 (bare e-ph vertex), got {}.", mf->nspin());
@@ -1148,9 +1151,9 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     W.hf_div_treatment = read_hf_div_treatment(*mpi,input_file,input_grp);
   } else W = load_lr_W(*mpi, thc, ft, input_file, input_grp, pt, W_needs, recompute_W, reuse_W,
                      screened_interaction_file, "checkpoint", &*state.opt_sG_tskij, nullptr, init_timer);
-  utils::check(!W.div_treatment.ends_with("_metal"),
-               "run_lr_efield_calc: a '*_metal' div_treatment ('{}') is not supported, ε∞ needs the gapped "
-               "treatment (note sec:largeDN).", W.div_treatment);
+  utils::check(W.div_treatment.find("metal") == std::string::npos,
+               "run_lr_efield_calc: the div_treatment '{}' selects the metallic branch, which is not supported, ε∞ needs the "
+               "gapped treatment (note sec:largeDN).", W.div_treatment);
   if (!stream) state.opt_sG_tskij.reset();
   build_lr_W_operands(*mpi, thc, ft, W_needs, W);
   if (stars) {
