@@ -235,9 +235,10 @@ std::string restart_div_treatment(mpi_context_t& mpi, ptree const& pt, const std
  *             is computed (unordered pair orbits), the k <-> R transforms of the representative pairs are real transforms of the half
  *             spectrum (time reversal), the lift of G is formed once per node, and Pi keeps G in R space for the self-energy when that
  *             cache and the other arrays alive with it fit in the free memory of every node (logged with the numbers). Changes results at round-off and at
- *             the little-group asymmetry of the THC data. The fast path needs nspin = npol = 1, no dump_w_to_h5, the THC Coulomb kernel in
- *             core and at least as many closed pivot blocks as ranks along each axis of the (P, Q) grid of Pi; when one of these fails the GW step runs the dense path (the reason
- *             is logged) and only the HF exchange uses the permutation. Aborts with screen_type other than "rpa".
+ *             the little-group asymmetry of the THC data. The fast path needs nspin = npol = 1, no dump_w_to_h5 and the THC Coulomb kernel in
+ *             core; when one of these fails the GW step runs the dense path (the reason is logged) and only the HF exchange uses the
+ *             permutation. Aborts with screen_type other than "rpa", and if the THC has fewer closed pivot blocks than ranks along an
+ *             axis of the (P, Q) grid (use a rank count whose most-square grid has at most that many ranks per axis).
  *             Before the pair orbits, the density matrix and Z of the IBZ points are projected onto the pair law of their
  *             little group (project_little_group), as are G(k_ibz) in Pi and Sigma and W(q_ibz) in Sigma. For npol = 1 (any
  *             nspin: without spin-orbit coupling every spin block is real) the little group is the magnetic one (its
@@ -324,6 +325,12 @@ void mbpt(std::string solver_type, eri_t &eri, ptree const& pt)
 
   using namespace solvers;
   auto pivot_permutation = io::get_value_with_default<bool>(pt, "pivot_permutation", false);
+  if (pivot_permutation) {
+    // The HF exchange and the GW fast path cut the (P, Q) grid at closed pivot blocks (no dense fallback for this)
+    long n_closed_blocks = 0;   // closed pivot blocks of the correlated THC
+    if constexpr (requires { eri.corr_eri->get().pivot_symmetry(); }) n_closed_blocks = eri.corr_eri->get().pivot_symmetry().block_start.size();
+    scr_coulomb_t::check_closed_blocks_fit_grid(mpi->comm.size(), n_closed_blocks);
+  }
   hf_t hf(hf_div_treatment, pivot_permutation);
   if(solver_type == "rpa") {
 
@@ -372,9 +379,7 @@ void mbpt(std::string solver_type, eri_t &eri, ptree const& pt)
       utils::check(screen_type == "rpa", "pivot_permutation requires screen_type = \"rpa\" (got \"{}\").", screen_type);
       bool dZ_incore = false;   // true if the THC Coulomb kernel of the correlated THC is in core (a Cholesky ERI has none)
       if constexpr (requires { eri.corr_eri->get().dZ_incore(); }) dZ_incore = eri.corr_eri->get().dZ_incore();
-      long n_closed_blocks = 0;   // closed pivot blocks of the correlated THC
-      if constexpr (requires { eri.corr_eri->get().pivot_symmetry(); }) n_closed_blocks = eri.corr_eri->get().pivot_symmetry().block_start.size();
-      auto why_not = scr_coulomb_t::pivot_permutation_ineligibility(*mf, mpi->comm.size(), n_closed_blocks, dZ_incore, dump_w_to_h5);
+      auto why_not = scr_coulomb_t::pivot_permutation_ineligibility(*mf, dZ_incore, dump_w_to_h5);
       gw_pivot_permutation = why_not.empty();
       if (gw_pivot_permutation) app_log(1, "pivot_permutation: Pi, W and Sigma use the fast symmetry path.");
       else app_log(1, "pivot_permutation: {}; Pi, W and Sigma use the dense path (the HF exchange keeps the permutation).", why_not);

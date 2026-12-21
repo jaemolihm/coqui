@@ -538,6 +538,7 @@ inline void assemble_field_W_from_parent_B3(
   const long nr = field_stars.q.representatives.size();
   const long ranks = comm.size(), rank = comm.rank();
   utils::check(n <= INT_MAX / n, "field W parent B3: a matrix exceeds MPI count");
+  solvers::scr_coulomb_t::check_closed_blocks_fit_grid(ranks, parent_thc.pivot_symmetry().block_start.size());   // the parent Pi and W tiles are cut at closed blocks
   double start = MPI_Wtime();
   double lap_start = start;
   auto lap = [&](char const* step) {  // wall time since the previous lap, logged at the end of each step

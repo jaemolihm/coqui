@@ -976,6 +976,20 @@ TEST_CASE("antiunitary_phase_unwrapped_y", "[pivot_symmetry]") {
   REQUIRE(nda::frobenius_norm(antiunitary_image(rep_wrong, Mm) - Mm) > 0.1 * nda::frobenius_norm(Mm));
 }
 
+/**
+ * B_i = F_{i,0}^H M F_{i,0} of every irrep (row 0) from the whole Np x Np matrix M, into the flat store `blocks` (the same blocks as
+ * to_irrep_block(i, M, b, ., ., 0), in one pass over M, to_irrep_blocks_first_row_tile on the whole matrix). M must be contiguous along its
+ * second index.
+ */
+static void to_irrep_blocks_first_row(nda::ArrayOfRank<2> auto const& M, little_group_basis_t const& b, ComplexType* blocks,
+                                      std::vector<ComplexType>& T) {
+  long Np = b.Np;
+  utils::check(M.extent(0) == Np and M.extent(1) == Np and M.indexmap().strides()[1] == 1,
+               "to_irrep_blocks_first_row: matrix of shape ({}, {}) with column stride {} for Np = {}", M.extent(0), M.extent(1),
+               M.indexmap().strides()[1], Np);
+  to_irrep_blocks_first_row_tile(&M(0, 0), M.indexmap().strides()[0], 0, Np, 0, Np, b, blocks, T);
+}
+
 // to_irrep_blocks_first_row, solve_W_irrep_store and from_irrep_blocks on the C4 and C4v fixtures (unitary and antiunitary elements) against the dense formula
 // W_c = Z (I - Pi Z)^{-1} - Z with an explicit inverse, for a Pi <= 0 and Z > 0 invariant under the magnetic little group, built from the
 // Bloch-function law (the Z blocks come from to_irrep_block_magnetic); tolerance 1e-12 (round-off of a 16 x 16 solve). Includes the real

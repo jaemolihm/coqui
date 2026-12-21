@@ -807,6 +807,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
                  "w_irrep_blocks, recompute_W=True, reuse_W=False, nspin=1, npol=1, non-augmented MF, "
                  "incore THC, and no extra phonon modes (nkpts_ibz={} < nkpts={}).",
                  orig_mf->nkpts_ibz(), orig_mf->nkpts());
+    solvers::scr_coulomb_t::check_closed_blocks_fit_grid(mpi->comm.size(), orig_thc.pivot_symmetry().block_start.size());   // before any work: the parent W tiles are cut at closed blocks
     for (auto const& op : orig_mf->symm_list())
       utils::check(std::abs(op.ft(0)) + std::abs(op.ft(1)) + std::abs(op.ft(2)) < 1e-12,
                    "run_lr_efield_calc: symmetry-reduced parent path requires symmorphic operations (ft = 0).");

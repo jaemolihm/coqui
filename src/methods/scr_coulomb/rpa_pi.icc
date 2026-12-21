@@ -248,8 +248,8 @@ namespace solvers {
    * pairs of pair_orbit_selection_t (unordered pair orbits) are computed, and Pi is unpacked in those block pairs only (the unselected block
    * pairs of the tile are not written: their content is undefined and no consumer reads it).
    * If G_R_reps is not null, it is reset first, and the real G_R of step 2 of every local tau (before the Hadamard product) is copied into it, for
-   * the self-energy of the same G (gw_t::eval_Sigma_all_perm; MBState::G_R_reps), when the cache and G_R_reps_other_bytes_per_node of
-   * other arrays fit in the free memory of every node (cache_G_R_reps_fits).
+   * the self-energy of the same G (gw_t::eval_Sigma_all_perm; MBState::G_R_reps), when the cache and the other arrays alive with it fit in the
+   * free memory of every node (cache_G_R_reps_fits).
    * Called by scr_coulomb_t::eval_Pi_qdep / eval_Pi (screen_type "rpa") instead of eval_Pi_rpa_Rspace when
    * _pivot_permutation. It needs THC pivots closed under the space group, the full Gamma-centered k mesh (FFT) and
    * more than one k-point. P and Q are cut at closed pivot blocks (orbit-aligned layout, Pi_tau_orbit_block), which
@@ -258,8 +258,7 @@ namespace solvers {
   auto scr_coulomb_t::eval_Pi_rpa_perm(
       const nda::MemoryArrayOfRank<5> auto &G_tskij,
       THC_ERI auto &thc,
-      std::optional<MBState::G_R_reps_t> *G_R_reps,
-      double G_R_reps_other_bytes_per_node)
+      std::optional<MBState::G_R_reps_t> *G_R_reps)
   -> memory::darray_t<memory::array<HOST_MEMORY, ComplexType, 4>, mpi3::communicator>
   {
     using local_Array_4D_t = nda::array<ComplexType, 4>;
@@ -370,8 +369,11 @@ namespace solvers {
         {long(ns), long(nkpts_ibz), NP_loc, NQ_loc}, {0, 0, P_origin, Q_origin}, {1, 1, 1, 1});
     nda::array<double, 3> Gp_real(ns, nkpts, nrep), Gn_real;
     // G(tau), G(beta-tau) of the representatives kept for the self-energy: only when the cache of the local taus fits in the node memory
+    // The other arrays alive with the cache: 3 tiles of Pi (Pi, then the W tiles and the block stores of dyson_W_tau_irreps) and 2 IBZ lift
+    // buffers
+    const double other_bytes = double(sizeof(ComplexType)) * (3.0 * double(dPi_tqPQ.local().size()) + 2.0 * double(dbuf_skPQ.local().size()));
     if (G_R_reps and not scr_coulomb_t::cache_G_R_reps_fits(
-          *mpi, double(nt_loc) * 2.0 * double(ns) * double(nkpts) * double(nrep) * sizeof(double), G_R_reps_other_bytes_per_node))
+          *mpi, double(nt_loc) * 2.0 * double(ns) * double(nkpts) * double(nrep) * sizeof(double), other_bytes))
       G_R_reps = nullptr;
     if (not G_R_reps) Gn_real = nda::array<double, 3>(ns, nkpts, nrep);   // with the cache, G(beta-tau) is written into it
     if (G_R_reps)

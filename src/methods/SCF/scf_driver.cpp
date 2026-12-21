@@ -74,7 +74,7 @@ auto scf_loop(MBState &mb_state, dyson_type &dyson, eri_t &mb_eri, const imag_ax
   // Predicted footprint and layout of the large arrays, before anything is allocated.
   auto mem_params = make_scf_mem_params(mf, FT, mb_eri, mb_solver, iter_solver,
                                         keep_w, dump_exchange, eval_thermodynamics);
-  const double predicted_peak_pn = print_scf_memory_estimate(*mpi, mem_params, &mb_state.G_R_reps_other_bytes_per_node);
+  const double predicted_peak_pn = print_scf_memory_estimate(*mpi, mem_params);
   utils::memlog("scf_loop: before state alloc");
 
   Timer.start("SCF_TOTAL");

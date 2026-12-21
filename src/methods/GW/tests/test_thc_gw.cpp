@@ -666,25 +666,18 @@ namespace bdft_tests {
     mpi->comm.barrier();
   }
 
-  // pivot_permutation_ineligibility names the first condition of the fast path that fails (empty if none does): dump_w_to_h5, an out-of-core
-  // Coulomb kernel and fewer closed pivot blocks than ranks along an axis of the (P, Q) grid of Pi_tau_perm_proc_grid (one block fewer than
-  // the larger axis is named, the larger axis is eligible).
+  // pivot_permutation_ineligibility names the first condition of the fast path that fails (empty if none does): dump_w_to_h5 and an
+  // out-of-core Coulomb kernel.
   TEST_CASE("pivot_permutation_ineligibility_qe", "[methods][thc][gw][qe][pivot_permutation]") {
     auto& mpi = utils::make_unit_test_mpi_context();
     auto mf = std::make_shared<mf::MF>(mf::default_MF(mpi, "qe_lih222_sym"));
-    long nproc = mpi->comm.size();
-    auto [pgrid, bsize] = solvers::scr_coulomb_t::Pi_tau_perm_proc_grid(nproc);
-    long n_axis = std::max(pgrid[2], pgrid[3]);
-    REQUIRE(pgrid[0] == 1);
-    REQUIRE(pgrid[2] * pgrid[3] == nproc);
-    REQUIRE(solvers::scr_coulomb_t::pivot_permutation_ineligibility(*mf, nproc, n_axis, true, false).empty());
-    REQUIRE(solvers::scr_coulomb_t::pivot_permutation_ineligibility(*mf, nproc, n_axis - 1, true, false).find("closed pivot blocks") != std::string::npos);
-    REQUIRE(solvers::scr_coulomb_t::pivot_permutation_ineligibility(*mf, nproc, n_axis, true, true).find("dump_w_to_h5") != std::string::npos);
-    REQUIRE(solvers::scr_coulomb_t::pivot_permutation_ineligibility(*mf, nproc, n_axis, false, false).find("in core") != std::string::npos);
+    REQUIRE(solvers::scr_coulomb_t::pivot_permutation_ineligibility(*mf, true, false).empty());
+    REQUIRE(solvers::scr_coulomb_t::pivot_permutation_ineligibility(*mf, true, true).find("dump_w_to_h5") != std::string::npos);
+    REQUIRE(solvers::scr_coulomb_t::pivot_permutation_ineligibility(*mf, false, false).find("in core") != std::string::npos);
   }
 
   // cache_G_R_reps_fits at the boundary: with 0.6 of the free memory of the node the cache fits alone, and does not fit together with
-  // other arrays of 0.6 of the free memory (the margin of 0.4 covers the change of the free memory between the reads).
+  // other arrays of the same size (the margin of 0.4 covers the change of the free memory between the reads).
   TEST_CASE("cache_G_R_reps_fits_boundary", "[methods][thc][gw][pivot_permutation]") {
     auto& mpi = utils::make_unit_test_mpi_context();
     double avail_node = 0.0;   // free memory of this node, as read by the node root
@@ -692,7 +685,7 @@ namespace bdft_tests {
     mpi->node_comm.broadcast_n(&avail_node, 1, 0);
     double cache_per_rank = 0.6 * avail_node / double(mpi->node_comm.size());
     REQUIRE(solvers::scr_coulomb_t::cache_G_R_reps_fits(*mpi, cache_per_rank, 0.0));
-    REQUIRE(not solvers::scr_coulomb_t::cache_G_R_reps_fits(*mpi, cache_per_rank, 0.6 * avail_node));
+    REQUIRE(not solvers::scr_coulomb_t::cache_G_R_reps_fits(*mpi, cache_per_rank, cache_per_rank));
   }
 
   // head of the inverse dielectric function. The fast symmetry path (pivot_permutation) computes one of the blocks (o, o') and (o', o) of
@@ -704,8 +697,10 @@ namespace bdft_tests {
   // of Sigma, F, Dm, the eps_inv head and the energies of one scGW iteration from G0. The G_R_reps cache is then dropped between Pi and Sigma
   // (Sigma lifts G itself, node_lift_t in eval_Sigma_all_perm) and the result must agree with the cached one to round-off. The k and q points
   // of this MF are all time-reversal even, so the trev rows of the maps are not tested (the GaP gate covers them). The comparison is skipped
-  // when the rank grid has more (P, Q) chunks than closed blocks (np >= 32). A stale cache: Pi cached G, G is changed and Pi is evaluated
-  // again without room for the cache: Pi must have released the old cache, and Sigma equals that of a run that never had one.
+  // when the (P, Q) grid of Pi_tau_perm_proc_grid has an axis with more ranks than closed blocks (4 blocks here: np 5, 7, 10, 11, 13-15 and
+  // >= 17; the driver aborts there). Cache after a change of G: Pi cached G, G is scaled and Pi is evaluated again: Sigma with the new cache
+  // equals Sigma of the same G without a cache. (The reset of an old cache when the new one does not fit has no test: the fit cannot be
+  // forced without a test-only switch.)
   TEST_CASE("thc_gw_pivot_permutation_qe", "[methods][thc][gw][qe][pivot_permutation]") {
     auto& mpi = utils::make_unit_test_mpi_context();
     auto mf = std::make_shared<mf::MF>(mf::default_MF(mpi, "qe_lih222_sym"));
@@ -721,9 +716,10 @@ namespace bdft_tests {
     thc_reader_t thc(mf, pt_thc);
     imag_axes_ft::IAFT ft(1000, 1.2, imag_axes_ft::ir_basis, "high");
     long nblocks = thc.pivot_symmetry().block_start.size();
-    auto why = solvers::scr_coulomb_t::pivot_permutation_ineligibility(*mf, mpi->comm.size(), nblocks, thc.dZ_incore(), false);
-    if (not why.empty()) {
-      app_log(2, "thc_gw_pivot_permutation_qe skipped: {}", why);
+    auto [pgrid, bsize] = solvers::scr_coulomb_t::Pi_tau_perm_proc_grid(mpi->comm.size());
+    auto why = solvers::scr_coulomb_t::pivot_permutation_ineligibility(*mf, thc.dZ_incore(), false);
+    if (not why.empty() or nblocks < std::max(pgrid[2], pgrid[3])) {
+      app_log(2, "thc_gw_pivot_permutation_qe skipped: {} closed blocks, grid {} x {}; {}", nblocks, pgrid[2], pgrid[3], why);
       cleanup();
       return;
     }
@@ -753,7 +749,7 @@ namespace bdft_tests {
         mb_state.G_R_reps.reset();
         gw.evaluate(mb_state, thc, false);
         r.Sigma_nocache = nda::array<ComplexType, 5>(mb_state.sSigma_tskij->local());
-        // Stale cache: Pi caches G, then G is changed and Pi is evaluated with no room for the cache; Sigma must not read the old one
+        // Cache after a change of G: Pi caches G, then G is changed and Pi caches the new G
         scr_eri.update_w(mb_state, thc);
         REQUIRE(mb_state.G_R_reps.has_value());
         {
@@ -763,13 +759,13 @@ namespace bdft_tests {
           for (long i = i0; i < i1; ++i) sG.local().data()[i] *= 1.05;
           sG.node_sync();
         }
-        mb_state.G_R_reps_other_bytes_per_node = 1e18;   // the cache of the new G does not fit
         scr_eri.update_w(mb_state, thc);
-        REQUIRE(not mb_state.G_R_reps.has_value());
+        REQUIRE(mb_state.G_R_reps.has_value());
         gw.evaluate(mb_state, thc, false);
         r.Sigma_stale = nda::array<ComplexType, 5>(mb_state.sSigma_tskij->local());
-        // the same G in a run that never had a cache
+        // the same G without a cache
         scr_eri.update_w(mb_state, thc);
+        mb_state.G_R_reps.reset();
         gw.evaluate(mb_state, thc, false);
         r.Sigma_nevercached = nda::array<ComplexType, 5>(mb_state.sSigma_tskij->local());
       }
@@ -798,7 +794,7 @@ namespace bdft_tests {
     app_log(2, "no G_R_reps cache vs cache: Sigma {:.3e}", c_sigma);
     REQUIRE(c_sigma < 1e-10);
     double s_sigma = rel(nc.Sigma_stale, nc.Sigma_nevercached);
-    app_log(2, "stale G_R_reps cache vs never cached: Sigma {:.3e}", s_sigma);
+    app_log(2, "new cache after a change of G vs no cache: Sigma {:.3e}", s_sigma);
     REQUIRE(s_sigma < 1e-12);
     cleanup();
   }

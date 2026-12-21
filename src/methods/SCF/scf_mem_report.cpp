@@ -119,7 +119,7 @@ std::string pad(std::string const& s, size_t w) {
 } // anonymous namespace
 
 double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>& mpi,
-                               const scf_mem_params& p, double* G_R_reps_other_bytes_per_node) {
+                               const scf_mem_params& p) {
   const long nproc   = std::max(1, mpi.comm.size());
   const long rpn     = std::max(1, mpi.node_comm.size());
   const long n_nodes = std::max(1, mpi.internode_comm.size());
@@ -179,7 +179,6 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
   auto shp4k = [&](long nk) { return fmt::format("({},{},{},{})", p.ns, nk, p.NP, p.NP); };
 
   std::vector<entry_t> arrays;
-  long i_cache_row = -1;   // index of the G_R_reps row in arrays, -1 if the run has none
 
   // ---------------- persistent ----------------
   arrays.push_back({"sG_tskij",         shp5b(p.nt_f), band5(p.nt_f), SHARED, PERSIST});
@@ -292,7 +291,6 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
       // if it fits in the node memory (scr_coulomb_t::cache_G_R_reps_fits, logged by Pi): listed as an upper bound, together with the node
       // lift buffers that the self-energy allocates when it is not kept
       {
-        i_cache_row = arrays.size();
         arrays.push_back({"G_R_reps", fmt::format("({},2,{},{},~{})", ceil_div(p.nth, ntpools), p.ns, p.nk, long(nrep_est)),
                           double(ceil_div(p.nth, ntpools)) * 2.0 * p.ns * p.nk * nrep_est * rep_elem, PERRANK,
                           G_PI | G_T2W_IN | G_T2W_FT | G_T2W_OUT | G_W2T_IN | G_W2T_FT | G_W2T_OUT | G_SIGMA});
@@ -325,16 +323,20 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
     // redistribute (τ -> ω) and redistribute -> FT (ω -> τ); a staging buffer pair
     // lives only inside a redistribute, and the τ- and ω-side arrays only overlap
     // during the FT itself, so every array carries the moments it is alive in.
-    if (!t_side_ft)
+    // pivot_permutation (dyson_W_tau_irreps): no FT buffers, no W(iω) and no redistributes; the tile entries of the selected block pairs
+    // are transformed, exchanged and solved per matrix
+    const uint32_t w_step_mask = G_T2W_IN | G_T2W_FT | G_T2W_OUT | G_W2T_IN | G_W2T_FT | G_W2T_OUT;   // the groups of the W step
+    if (!t_side_ft and not p.pivot_permutation)
       arrays.push_back({"buffer_ti (FT τ)", shp4a(p.nth), aux4(p.nth), DIST,
                         G_T2W_IN | G_T2W_FT | G_W2T_FT | G_W2T_OUT});
-    if (!w_ft_fast)
+    if (!w_ft_fast and not p.pivot_permutation)
       arrays.push_back({t_side_ft ? "buffer_wi (on Π layout)" : "buffer_wi (FT ω)", shp4a(p.nwh), aux4(p.nwh), DIST,
                         G_T2W_FT | G_T2W_OUT | G_W2T_IN | G_W2T_FT});
     // W(iω) has the undivided ω axis and nproc / (np_P np_Q) q pools of ceil(nq / pools) q points, so the busiest
     // rank holds max_local(...), more than the global size / nproc when the pools outnumber the q points
     const uint32_t w_iw_mask = w_ft_fast ? (G_T2W_FT | G_W2T_FT) : (G_T2W_OUT | G_W2T_IN);
-    arrays.push_back({"W(iω) (dPi_wqPQ)", shp4a(p.nwh), max_local(w_gshape, wo_pgrid), PERRANK, w_iw_mask});
+    if (not p.pivot_permutation)
+      arrays.push_back({"W(iω) (dPi_wqPQ)", shp4a(p.nwh), max_local(w_gshape, wo_pgrid), PERRANK, w_iw_mask});
     // Matrices lent to the pools beyond the last q (wq_tail_balance_t): an upper bound of the borrowed Π rows and of
     // the Z blocks, one per lending segment (at most one per q pool that holds an extra q point)
     if (p.pivot_permutation) {
@@ -343,12 +345,17 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
       // the transform scratch NP m: at most NP^2 more; upper bound), and the Pi rows borrowed from other ranks (estimate: the mean
       // number of matrices per rank; the W log prints the actual maximum)
       const double n_mat_mean = std::ceil(double(p.nqi) * double(p.nwh) / double(nproc));
+      // the tile entries of the selected block pairs in tau and omega (X_tE, Y_wE: at most the tile of every q)
+      arrays.push_back({"entries tau (W irreps)", fmt::format("<= ({},{},{},{})", p.nth, p.nqi, NP_loc, NQ_loc),
+                        double(p.nth) * p.nqi * NP_loc * NQ_loc, PERRANK, w_step_mask});
+      arrays.push_back({"entries omega (W irreps)", fmt::format("<= ({},{},{},{})", p.nwh, p.nqi, NP_loc, NQ_loc),
+                        double(p.nwh) * p.nqi * NP_loc * NQ_loc, PERRANK, w_step_mask});
       arrays.push_back({"Z blocks (W irreps)", fmt::format("<= {} x ({},{})", p.nqi, p.NP, p.NP),
                         double(p.nqi) * double(p.NP) * double(p.NP), SHARED, PERSIST});
       arrays.push_back({"scratch (W irreps)", fmt::format("<= 4 x ({},{})", p.NP, p.NP),
-                        4.0 * double(p.NP) * double(p.NP), PERRANK, w_iw_mask});
-      arrays.push_back({"Pi_borrowed (W irreps)", fmt::format("~{} x ({},{})", long(n_mat_mean), p.NP, p.NP),
-                        n_mat_mean * double(p.NP) * double(p.NP), PERRANK, w_iw_mask});
+                        4.0 * double(p.NP) * double(p.NP), PERRANK, w_step_mask});
+      arrays.push_back({"stores (W irreps)", fmt::format("~{} x ({},{})", long(n_mat_mean), p.NP, p.NP),
+                        n_mat_mean * double(p.NP) * double(p.NP), PERRANK, w_step_mask});
     } else if (wo_pgrid[0] == 1 and p.nqi % wo_pgrid[1] != 0) {
       const long n_q_floor = p.nqi / wo_pgrid[1];
       const long rows_max = std::min(p.nwh, ceil_div(p.nqi * p.nwh, wo_pgrid[1]) - n_q_floor * p.nwh);
@@ -362,12 +369,12 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
     // contiguous buffers, chunked to a per-rank byte budget. Both endpoints of
     // the τ-side redistributes are aux τ grids and of the ω-side ones aux ω
     // grids, so each pair is 2 x that grid / nchunk.
-    if (!t_side_ft)
+    if (!t_side_ft and not p.pivot_permutation)
       arrays.push_back({"redistribute bufs (τ)",
                         fmt::format("2 x {} / {}", shp4a(p.nth), nchunk_t),
                         2.0 * aux4(p.nth) / double(nchunk_t), DIST,
                         G_T2W_IN | G_W2T_OUT});
-    if (!w_ft_fast)
+    if (!w_ft_fast and not p.pivot_permutation)
       arrays.push_back({"redistribute bufs (ω)",
                         fmt::format("2 x {} / {}", shp4a(p.nwh), nchunk_w),
                         2.0 * aux4(p.nwh) / double(nchunk_w), DIST,
@@ -462,16 +469,6 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
   for (int i = 1; i < N_GROUPS; ++i)
     if (grp_pn[i] > grp_pn[peak_grp]) peak_grp = i;
   const double peak_pn = persist_pn + grp_pn[peak_grp];
-  // Bytes per node of the other arrays alive while G_R_reps is: the largest transient group that holds it, without its own row. The persistent
-  // arrays are resident before Pi decides about the cache (scr_coulomb_t::cache_G_R_reps_fits compares with the free memory then)
-  if (G_R_reps_other_bytes_per_node and i_cache_row >= 0) {
-    const auto& c = arrays[i_cache_row];
-    const double cache_pn = gb(c.nelem) * double(rpn) / double(spread(c.loc));
-    double other_pn = 0.0;
-    for (int i = 0; i < N_GROUPS; ++i)
-      if (c.mask & (1u << i)) other_pn = std::max(other_pn, grp_pn[i] - cache_pn);
-    *G_R_reps_other_bytes_per_node = other_pn * 1024.0 * 1024.0 * 1024.0;
-  }
 
   // ---------------- print ----------------
   app_log(2, "\n  SCF memory estimate (arrays ~ nk·nt·n², n ∈ {{nbnd={}, NP={}}})", p.nb, p.NP);

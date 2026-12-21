@@ -252,8 +252,9 @@ def run_gw(params, h_int,
           computed. It replaces the former ``w_irrep_blocks``, ``unordered_pair_orbits``,
           ``real_pair_orbits``, ``cache_G_R_reps`` and ``W_ranks_per_matrix`` options, which now abort.
           When the run is not eligible (nspin or npol is not 1, ``dump_w_to_h5``, the THC Coulomb kernel not
-          in core, fewer closed pivot blocks than ranks along an axis of the (P, Q) grid) the GW step runs
-          the dense path and the reason is logged.
+          in core) the GW step runs the dense path and the reason is logged. The run aborts if the THC has
+          fewer closed pivot blocks than ranks along an axis of the (P, Q) grid (the HF exchange also needs them):
+          use a rank count whose most-square grid has at most that many ranks per axis.
 
     h_int : ThcCoulomb or CholCoulomb
         Primary Coulomb interaction object, used for both the polarizability and

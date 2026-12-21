@@ -208,12 +208,10 @@ scf_mem_params make_scf_mem_params(mf_ptr_t mf, const imag_axes_ft::IAFT& FT,
  * same helper the allocator itself calls.
  *
  * Returns the predicted peak, in GB/node, so the caller can compare it with what
- * the run actually used (see the [MEM] report at the end of scf_loop). If G_R_reps_other_bytes_per_node is not null, it
- * receives the bytes per node of the transient arrays alive together with the G_R_reps cache, without the cache itself
- * (MBState::G_R_reps_other_bytes_per_node).
+ * the run actually used (see the [MEM] report at the end of scf_loop).
  */
 double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>& mpi,
-                               const scf_mem_params& p, double* G_R_reps_other_bytes_per_node = nullptr);
+                               const scf_mem_params& p);
 
 } // methods
 

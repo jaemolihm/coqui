@@ -116,23 +116,26 @@ namespace solvers {
     /**
      * Why the fast symmetry path (pivot_permutation) cannot take this run; empty if it can. Called by the driver, which then runs
      * the dense path (pivot_permutation off for Pi and Sigma) and logs the reason. The conditions are those of the tau-side irrep-block
-     * W Dyson step and of the unordered, real pair orbits: nspin = npol = 1, no dump_w_to_h5, THC Coulomb kernel in core, and at least
-     * as many closed pivot blocks as ranks along each axis of the (P, Q) grid (Pi_tau_perm_proc_grid; pivot_block_cuts).
-     * @param nproc          - size of the communicator of the THC
+     * W Dyson step and of the unordered, real pair orbits: nspin = npol = 1, no dump_w_to_h5, THC Coulomb kernel in core.
+     */
+    static std::string pivot_permutation_ineligibility(mf::MF const& mf, bool dZ_incore, bool dump_w_to_h5);
+
+    /**
+     * Aborts if the closed pivot blocks cannot be cut into the chunks of the (P, Q) grid of nproc ranks (Pi_tau_perm_proc_grid): each axis needs at
+     * least as many blocks as ranks along it (pivot_block_cuts). Called before any work by the GW driver and by the LR parent W when
+     * pivot_permutation is on: the HF exchange and the LR parent W have no dense fallback.
      * @param n_closed_blocks - number of closed pivot blocks (pivot_symmetry_t::block_start.size())
      */
-    static std::string pivot_permutation_ineligibility(mf::MF const& mf, long nproc, long n_closed_blocks, bool dZ_incore,
-                                                       bool dump_w_to_h5);
+    static void check_closed_blocks_fit_grid(long nproc, long n_closed_blocks);
 
     /**
      * Whether the cache of G(tau), G(beta-tau) in R space (MBState::G_R_reps) fits in the memory of every node: the cache plus the
-     * bytes that are allocated or first touched while it is alive (the other arrays of Pi, the W tiles and the Sigma arrays) take at most
-     * the free memory (MemAvailable) of the node. Collective over mpi.comm; every rank gets the same answer and the log shows both
-     * numbers. Called by eval_Pi_rpa_perm.
+     * other arrays alive with it (Pi, the W tiles and block stores, the lift buffers) take at most the free memory (MemAvailable) of the
+     * node. Collective over mpi.comm; every rank gets the same answer and the log shows both numbers. Called by eval_Pi_rpa_perm.
      * @param cache_bytes_per_rank - bytes of the cache on this rank
-     * @param other_bytes_per_node - bytes per node of those other arrays (scf_mem_report)
+     * @param other_bytes_per_rank - bytes of those other arrays on this rank
      */
-    static bool cache_G_R_reps_fits(utils::mpi_context_t<mpi3::communicator>& mpi, double cache_bytes_per_rank, double other_bytes_per_node);
+    static bool cache_G_R_reps_fits(utils::mpi_context_t<mpi3::communicator>& mpi, double cache_bytes_per_rank, double other_bytes_per_rank);
 
     scr_coulomb_t(scr_coulomb_t const&) = default;
     scr_coulomb_t(scr_coulomb_t &&) = default;
@@ -444,11 +447,10 @@ namespace solvers {
      * @param thc      - [INPUT] THC-ERI instance
      * @param G_R_reps - [OUTPUT] if not null: reset, then G(tau) and G(beta-tau) of the representatives in R space (MBState::G_R_reps)
      *                   if cache_G_R_reps_fits
-     * @param G_R_reps_other_bytes_per_node - [INPUT] bytes per node of the other arrays alive while the cache is (cache_G_R_reps_fits)
      * @return - Polarization function in k space on the orbit-aligned layout: (nts, nqpts_ibz, Np, Np)
      */
     auto eval_Pi_rpa_perm(const nda::MemoryArrayOfRank<5> auto &G_tskij, THC_ERI auto &thc,
-                          std::optional<MBState::G_R_reps_t> *G_R_reps = nullptr, double G_R_reps_other_bytes_per_node = 0.0)
+                          std::optional<MBState::G_R_reps_t> *G_R_reps = nullptr)
     -> memory::darray_t<memory::array<HOST_MEMORY, ComplexType, 4>, mpi3::communicator>;
 
     /**
@@ -487,7 +489,7 @@ namespace solvers {
     std::string _div_treatment;
     bool _pivot_permutation = false;
     utils::TimerManager _Timer;
-    double _W_irrep_t_solve = 0.0;   // seconds of this rank in the irrep block solvess
+    double _W_irrep_t_solve = 0.0;   // seconds of this rank in the irrep block solves
 
     /// Bases of the little groups and the node-shared Z blocks of every IBZ q, built by build_w_irrep_cache
     struct w_irrep_cache_t {

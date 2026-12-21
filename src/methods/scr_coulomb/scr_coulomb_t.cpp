@@ -50,36 +50,38 @@ namespace solvers {
     }
   }
 
-  std::string scr_coulomb_t::pivot_permutation_ineligibility(
-      mf::MF const& mf, long nproc, long n_closed_blocks, bool dZ_incore, bool dump_w_to_h5) {
+  std::string scr_coulomb_t::pivot_permutation_ineligibility(mf::MF const& mf, bool dZ_incore, bool dump_w_to_h5) {
     // 1. the fast symmetry path is written for a spin-unpolarized scalar mean field (the time-reversal law of Pi, Z and W is used), and it
     //    keeps W(tau) as the selected block pairs of the unordered pair orbits only
     if (mf.nspin() != 1 or mf.npol() != 1) return fmt::format("nspin = {}, npol = {} (only nspin = npol = 1)", mf.nspin(), mf.npol());
     if (dump_w_to_h5) return "dump_w_to_h5 (the dense W tile is not stored)";
     // 2. the irrep-block W Dyson step needs Z of all q in core
     if (not dZ_incore) return "the THC Coulomb kernel is not in core";
-    // 3. the P and Q axes of the (P, Q) grid are cut at closed pivot blocks, so each axis needs at least as many blocks as ranks
-    auto [t_pgrid, t_bsize] = Pi_tau_perm_proc_grid(nproc);
-    long n_axis = std::max(t_pgrid[2], t_pgrid[3]);
-    if (n_closed_blocks < n_axis)
-      return fmt::format("{} closed pivot blocks cannot be cut into the {} chunks of the (P, Q) grid {} x {}", n_closed_blocks, n_axis,
-                         t_pgrid[2], t_pgrid[3]);
     return "";
   }
 
+  void scr_coulomb_t::check_closed_blocks_fit_grid(long nproc, long n_closed_blocks) {
+    auto [pgrid, bsize] = Pi_tau_perm_proc_grid(nproc);
+    long n_axis = std::max(pgrid[2], pgrid[3]);
+    utils::check(n_closed_blocks >= n_axis,
+                 "pivot_permutation: the THC has {} closed pivot blocks, but the (P, Q) grid of {} ranks is {} x {} and needs at least {} blocks per axis. "
+                 "Use a rank count whose most-square grid has at most {} ranks per axis.",
+                 n_closed_blocks, nproc, pgrid[2], pgrid[3], n_axis, n_closed_blocks);
+  }
+
   bool scr_coulomb_t::cache_G_R_reps_fits(utils::mpi_context_t<mpi3::communicator>& mpi, double cache_bytes_per_rank,
-                                          double other_bytes_per_node) {
-    // 1. bytes of the cache per node, and the free memory of the node, as seen by the node root
-    double bytes_node = cache_bytes_per_rank, avail_node = 0.0;
-    mpi.node_comm.all_reduce_in_place_n(&bytes_node, 1, std::plus<>{});
+                                          double other_bytes_per_rank) {
+    // 1. bytes of the cache and of the other arrays per node, and the free memory of the node, as seen by the node root
+    std::array<double, 2> bytes_node = {cache_bytes_per_rank, other_bytes_per_rank};
+    double avail_node = 0.0;
+    mpi.node_comm.all_reduce_in_place_n(bytes_node.data(), 2, std::plus<>{});
     if (mpi.node_comm.root()) avail_node = double(utils::read_proc_mem().mem_available_kb) * 1024.0;
     mpi.node_comm.broadcast_n(&avail_node, 1, 0);
-    // 2. the cache fits if it and the arrays allocated or first touched while it is alive fit in the free memory of every node;
-    //    all ranks take the same decision
-    int fits = bytes_node + other_bytes_per_node <= avail_node ? 1 : 0;   // true if this node has room for the cache and the other arrays
+    // 2. the cache fits if it and the other arrays alive with it fit in the free memory of every node; all ranks take the same decision
+    int fits = bytes_node[0] + bytes_node[1] <= avail_node ? 1 : 0;   // true if this node has room for the cache and the other arrays
     mpi.comm.all_reduce_in_place_n(&fits, 1, boost::mpi3::min<>{});
     app_log(2, "    - G_R_reps cache: {:.1f} GB on this node, {:.1f} GB for the other arrays alive with it, {:.1f} GB free (rank 0's node): {}",
-            bytes_node / 1e9, other_bytes_per_node / 1e9, avail_node / 1e9, fits ? "cached" : "not cached (the self-energy lifts G again)");
+            bytes_node[0] / 1e9, bytes_node[1] / 1e9, avail_node / 1e9, fits ? "cached" : "not cached (the self-energy lifts G again)");
     return fits == 1;
   }
 
@@ -432,7 +434,7 @@ namespace solvers {
       auto const& b = cache->basis[iq];
       cache->z_offset[iq] = z_total;
       z_total += b.block_elements();
-      // a dense matrix costs 1; the two dense passes over the matrix (to_irrep_blocks_first_row, from_irrep_blocks) cost the same for every
+      // a dense matrix costs 1; the two dense passes over the matrix (to_irrep_blocks_first_row_tile, from_irrep_blocks) cost the same for every
       // nontrivial basis, 0.0186 of a dense matrix: measured on GaP nk8 nb118 (np 96, Np 1133), 0.0139 s per matrix on average over the 27
       // nontrivial q (0.0112 to 0.0221 s, no trend with the stored entries per pivot, 1 to 16.5) against 0.748 s for the dense Dyson
       // step (the transforms of the block solve against the dense Dyson step). It only sets the balance, not the result
@@ -835,7 +837,7 @@ namespace solvers {
       return eval_Pi_rpa_kspace(G_tskij, thc);
 
     // RPA polarizability
-    auto dPi_tqPQ = _pivot_permutation ? eval_Pi_rpa_perm(G_tskij, thc, &mb_state.G_R_reps, mb_state.G_R_reps_other_bytes_per_node)
+    auto dPi_tqPQ = _pivot_permutation ? eval_Pi_rpa_perm(G_tskij, thc, &mb_state.G_R_reps)
                                        : eval_Pi_rpa_Rspace(G_tskij, thc);
     if (_screen_type.find("gw_edmft_rpa")!=std::string::npos or _screen_type=="rpa")
       return dPi_tqPQ;

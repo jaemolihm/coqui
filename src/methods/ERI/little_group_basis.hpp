@@ -172,7 +172,7 @@ inline double little_group_antiunitary_square_defect(little_group_rep_t const& r
 enum lg_kind : int { lg_complex = 0, lg_real = 1, lg_pair_first = 2, lg_pair_conj = 3 };
 
 /**
- * Block structure of the basis U = (F_{i,b,j}) used by the dense irrep transforms (to_irrep_blocks_first_row, from_irrep_blocks): the
+ * Block structure of the basis U = (F_{i,b,j}) used by the dense irrep transforms (to_irrep_blocks_first_row_tile, from_irrep_blocks): the
  * connected components of the pivots under "two pivots in one column of U". U is block diagonal over the components ("blocks": an
  * H_x-orbit, or an orbit pair {o, A_0 o} of a real irrep), the dense s x s block F_g of block g holding its s columns. Built by
  * build_irrep_transform_plan from the sparse columns.
@@ -847,7 +847,7 @@ inline void broadcast_little_group_basis(auto& comm, little_group_basis_t& B) {
  * B_{i,r} = F_{i,r}^H M F_{i,r} of one irrep row r (m_i x m_i, into the C-ordered view Bi) from the whole Np x Np
  * matrix M. For a matrix invariant under H_x every row gives the same block B_i. T is scratch of at least Np m_i
  * elements. Steps: 1. T = M F on the rows F touches; 2. Bi = F^H T. Called by to_irrep_block_average (the Z blocks, once per run) and
- * as the scalar reference of to_irrep_blocks_first_row.
+ * as the scalar reference of to_irrep_blocks_first_row_tile.
  */
 inline void to_irrep_block(long i, nda::ArrayOfRank<2> auto const& M, little_group_basis_t const& b,
                            nda::ArrayOfRank<2> auto&& Bi, std::vector<ComplexType>& T, long r = 0) {
@@ -972,7 +972,7 @@ inline auto* lg_row_ptr(nda::ArrayOfRank<2> auto& M, long p) { return &M(p, 0); 
  * the plan in the rows of the tile (rows R_g, row-0 columns c, n_0 of them): 1. Mg = the s rows R_g of M (contiguous copies); 2. T = F_0^H Mg,
  * T_c(q) = sum_{p in R_g} conj(F_c(p)) M(p, q) (one GEMM, n_0 x s by s x NQ); 3. B_i(j(c), j') = sum_{f in col j' of irrep i} T_c(row_f - Q0)
  * F_{i,0,j'}(row_f) over the copies j' of the irrep of c in the columns of the tile. T is scratch of at least (max_first_row_cols + max_block)
- * NQ elements; M has row stride ld and is contiguous along its second index. Called by to_irrep_blocks_first_row and, per (t, q) tile of
+ * NQ elements; M has row stride ld and is contiguous along its second index. Called per (t, q) tile of
  * W's tau layout, by scr_coulomb_t::dyson_W_tau_irreps.
  * With a selection (unordered pair orbits: M is Hermitian and only its selected block pairs hold data) only the entries (i, j, j') of
  * selected block pairs are written, from the columns of the tile in selected block pairs with the rows of the block (the other
@@ -1029,20 +1029,6 @@ inline void to_irrep_blocks_first_row_tile(ComplexType const* M, long ld, long P
 }
 
 /**
- * B_i = F_{i,0}^H M F_{i,0} of every irrep (row 0) from the whole Np x Np matrix M, into the flat store `blocks` (the same blocks as
- * to_irrep_block(i, M, b, ., ., 0), in one pass over M, to_irrep_blocks_first_row_tile on the whole matrix). M must be contiguous along its
- * second index.
- */
-inline void to_irrep_blocks_first_row(nda::ArrayOfRank<2> auto const& M, little_group_basis_t const& b, ComplexType* blocks,
-                                      std::vector<ComplexType>& T) {
-  long Np = b.Np;
-  utils::check(M.extent(0) == Np and M.extent(1) == Np and M.indexmap().strides()[1] == 1,
-               "to_irrep_blocks_first_row: matrix of shape ({}, {}) with column stride {} for Np = {}", M.extent(0), M.extent(1),
-               M.indexmap().strides()[1], Np);
-  to_irrep_blocks_first_row_tile(&M(0, 0), M.indexmap().strides()[0], 0, Np, 0, Np, b, blocks, T);
-}
-
-/**
  * The tile M = W(P0 : P0 + NP, Q0 : Q0 + NQ) of sum_{i,b} F_{i,b} B_i F_{i,b}^H over all irreps from the flat store `blocks` (as
  * to_irrep_blocks_first_row_tile; the entries (i, j, j') of the tile only are read), the tile overwritten. Per block g of the plan in the rows
  * of the tile (rows R_g, columns c = (i, b, j)): 1. Rv_c(q) = sum_k B_i(j, k) conj(F_{i,b,k}(q)) over the columns k of irrep i whose pivots lie
@@ -1091,7 +1077,7 @@ inline void from_irrep_blocks_tile(ComplexType const* blocks, little_group_basis
 }
 
 /**
- * M = sum_{i,b} F_{i,b} B_i F_{i,b}^H over all irreps from the flat store `blocks` (as to_irrep_blocks_first_row), M overwritten (the same
+ * M = sum_{i,b} F_{i,b} B_i F_{i,b}^H over all irreps from the flat store `blocks` (as to_irrep_blocks_first_row_tile), M overwritten (the same
  * matrix as zeroing M and calling from_irrep_block_add for every irrep, in one pass over M, from_irrep_blocks_tile on the whole matrix).
  * Called by the LR W legs and dyson_W_tau_irreps.
  */
@@ -1208,7 +1194,7 @@ struct w_irrep_workspace_t {
 
 /**
  * W_c = Z (I - Pi Z)^{-1} - Z on the irrep blocks of a nontrivial basis b, from the raw row-0 blocks of Pi in ws.pi_raw (flat store of
- * to_irrep_blocks_first_row) to the blocks of W in ws.pi_blocks: 1. B_i = the magnetic average of the raw blocks (lg_complex: B_i; lg_real:
+ * to_irrep_blocks_first_row_tile) to the blocks of W in ws.pi_blocks: 1. B_i = the magnetic average of the raw blocks (lg_complex: B_i; lg_real:
  * Re B_i; lg_pair_first: (B_i + conj(B_i')) / 2); 2. W_i = Z_i (I - B_i Z_i)^{-1} - Z_i per irrep (dyson_W_serial; real for lg_real, conj of
  * the partner for lg_pair_conj). Z_i are the blocks of Z in the same basis (flat store with the offsets b.z_block_offset). Returns the first
  * nonzero LAPACK info. Called by solve_W_irrep_store.
