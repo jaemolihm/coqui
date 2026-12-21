@@ -21,6 +21,8 @@
 #ifndef ORBITALS_EPH_VERTEX_H
 #define ORBITALS_EPH_VERTEX_H
 
+#include <vector>
+
 #include "configuration.hpp"
 #include "nda/nda.hpp"
 #include "mean_field/MF.hpp"
@@ -41,19 +43,22 @@ namespace orbitals
  * index = (ix*NY+iy)*NZ+iz). Works for any MF; the augmented orbitals are
  * treated as ordinary bands.
  *
- * The k-loop is split across ranks and the blocks are gathered to the root, so
- * g_loc is returned full on the MPI root and empty on every other rank (only the
- * root consumes it downstream).
+ * Only the k points of k_list are computed; the k axis of the result follows the
+ * order of k_list. The k-loop is split across ranks and the blocks are gathered to
+ * the root, so g_loc is returned full on the MPI root and empty on every other rank
+ * (only the root consumes it downstream).
  *
  * @param mf      mean field providing the orbitals
  * @param dV      (nmodes, nnr) cell-periodic perturbation on the FFT grid
  * @param q_cryst (3) phonon wavevector in crystal (fractional) coordinates
- * @return g_loc  (nspin, nmodes, nkpts, nbnd, nbnd) on root; empty elsewhere
+ * @param k_list  indices of the k points to compute; empty: all k points
+ * @return g_loc  (nspin, nmodes, size of k_list, nbnd, nbnd) on root; empty elsewhere
  */
 template<MEMORY_SPACE MEM = HOST_MEMORY>
 auto eph_vertex_local(mf::MF& mf,
                       nda::array_const_view<ComplexType,2> dV,
-                      nda::array_const_view<double,1> q_cryst)
+                      nda::array_const_view<double,1> q_cryst,
+                      std::vector<long> const& k_list = {})
   -> nda::array<ComplexType,5>;
 
 /**
@@ -68,9 +73,11 @@ auto eph_vertex_local(mf::MF& mf,
  * field's communicator. On the root the peak is about twice the size of g
  * (the local part and the nonlocal part it is added to); the returned g is the size that stays held.
  *
- * @return g (nspin, 3·nat, nkpts, nbnd, nbnd) on the MPI root; empty elsewhere
+ * @param k_list  indices of the k points to compute, the order of the k axis of g; empty: all k points.
+ *                run_lr_efield_calc passes the star representatives, since the Born charges need no other k.
+ * @return g (nspin, 3·nat, number of computed k, nbnd, nbnd) on the MPI root; empty elsewhere
  */
-auto bare_eph_vertex(mf::MF& mf, nda::array_const_view<double,1> q_cryst)
+auto bare_eph_vertex(mf::MF& mf, nda::array_const_view<double,1> q_cryst, std::vector<long> const& k_list = {})
   -> nda::array<ComplexType,5>;
 
 } // namespace orbitals

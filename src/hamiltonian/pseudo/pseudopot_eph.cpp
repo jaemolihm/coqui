@@ -222,7 +222,7 @@ void pseudopot::eph_projector_overlaps(MF_t &mf, nda::array<ComplexType,5>& P,
 }
 
 template<typename MF_t>
-auto pseudopot::eph_vertex_nonlocal(MF_t &mf, nda::array_const_view<double,1> q_cryst)
+auto pseudopot::eph_vertex_nonlocal(MF_t &mf, nda::array_const_view<double,1> q_cryst, std::vector<long> const& k_list)
   -> nda::array<ComplexType,5>
 {
   using nda::range;
@@ -295,13 +295,14 @@ auto pseudopot::eph_vertex_nonlocal(MF_t &mf, nda::array_const_view<double,1> q_
   // gathered to the root (Bmat, built from the replicated projector overlaps, is
   // small and kept whole so kq outside the local block is still available).
   // Returned full on the root and empty on every other rank.
+  const long nk_g = k_list.empty() ? nk : k_list.size();  // k points of g: k_list, or all
   int rank = mpi->comm.rank(), np = mpi->comm.size();
-  auto [k0, k1] = itertools::chunk_range(0L, nk, long(np), long(rank));
+  auto [k0, k1] = itertools::chunk_range(0L, nk_g, long(np), long(rank));
   long nk_loc = k1 - k0;
   nda::array<ComplexType,5> gloc(nspin, nmodes, nk_loc, nb, nb); gloc() = ComplexType(0.0);
   nda::array<ComplexType,2> W(nb, M);
-  for(long k=k0; k<k1; ++k) {
-    long kl = k - k0;
+  for(long kl=0; kl<nk_loc; ++kl) {
+    long k = k_list.empty() ? k0 + kl : k_list[k0 + kl];
     long kq = kpq_map(k);
     for(long imode=0; imode<nmodes; ++imode) {
       for(long m=0; m<nb; ++m)
@@ -315,10 +316,10 @@ auto pseudopot::eph_vertex_nonlocal(MF_t &mf, nda::array_const_view<double,1> q_
 
   nda::array<ComplexType,5> g;
   if(mpi->comm.root()) {
-    g = nda::array<ComplexType,5>(nspin, nmodes, nk, nb, nb); g() = ComplexType(0.0);
+    g = nda::array<ComplexType,5>(nspin, nmodes, nk_g, nb, nb); g() = ComplexType(0.0);
     if(nk_loc > 0) g(all,all,range(k0,k1),all,all) = gloc;
     for(int p=1; p<np; ++p) {
-      auto [pk0, pk1] = itertools::chunk_range(0L, nk, long(np), long(p));
+      auto [pk0, pk1] = itertools::chunk_range(0L, nk_g, long(np), long(p));
       long pnk = pk1 - pk0;
       if(pnk == 0) continue;
       nda::array<ComplexType,5> tmp(nspin, nmodes, pnk, nb, nb);
@@ -332,7 +333,7 @@ auto pseudopot::eph_vertex_nonlocal(MF_t &mf, nda::array_const_view<double,1> q_
 }
 
 template<typename MF_t>
-auto pseudopot::eph_vertex_nonlocal_from_fullbz(MF_t &mf, nda::array_const_view<double,1> q_cryst)
+auto pseudopot::eph_vertex_nonlocal_from_fullbz(MF_t &mf, nda::array_const_view<double,1> q_cryst, std::vector<long> const& k_list)
   -> nda::array<ComplexType,5>
 {
   using nda::range;
@@ -347,7 +348,7 @@ auto pseudopot::eph_vertex_nonlocal_from_fullbz(MF_t &mf, nda::array_const_view<
   utils::check(mf.nkpts() == mf.nkpts_ibz(),
                "eph_vertex_nonlocal_from_fullbz: requires a full-BZ MF view.");
 
-  long nk     = mf.nkpts();
+  long nk     = k_list.empty() ? mf.nkpts() : long(k_list.size());  // k points of g: k_list, or all
   long nb     = mf.nbnd();
   long nproj  = n_proj();
   long nat    = ityp.size();
@@ -417,8 +418,8 @@ auto pseudopot::eph_vertex_nonlocal_from_fullbz(MF_t &mf, nda::array_const_view<
   nda::array<int, 2> mill_qe;
   nda::array<long, 1> k2g_k(npwx);
 
-  for (long k = k0; k < k1; ++k) {
-    long kl = k - k0;
+  for (long kl = 0; kl < nk_loc; ++kl) {
+    long k = k_list.empty() ? k0 + kl : k_list[k0 + kl];
     long ik_qe = utils::find_kpoint(k_qe, kpts_crys(k, 0), kpts_crys(k, 1), kpts_crys(k, 2));
     utils::check(ik_qe >= 0, "eph_vertex_nonlocal_from_fullbz: k={} not found in fullbz kpoints.", k);
     std::array<int, 3> G0;
@@ -871,9 +872,9 @@ auto pseudopot::build_d2vloc_ion(MF_t &mf)
 // explicit template instantiations
 template void pseudopot::eph_projector_overlaps(mf::MF &, nda::array<ComplexType,5>&,
                                                 nda::array<ComplexType,5>*);
-template auto pseudopot::eph_vertex_nonlocal(mf::MF &, nda::array_const_view<double,1>)
+template auto pseudopot::eph_vertex_nonlocal(mf::MF &, nda::array_const_view<double,1>, std::vector<long> const&)
     -> nda::array<ComplexType,5>;
-template auto pseudopot::eph_vertex_nonlocal_from_fullbz(mf::MF &, nda::array_const_view<double,1>)
+template auto pseudopot::eph_vertex_nonlocal_from_fullbz(mf::MF &, nda::array_const_view<double,1>, std::vector<long> const&)
     -> nda::array<ComplexType,5>;
 template auto pseudopot::eph_vertex_nonlocal_d2(mf::MF &)
     -> nda::array<ComplexType,7>;

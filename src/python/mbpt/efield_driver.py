@@ -85,7 +85,8 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
         the bare e-ph vertex at q = 0 (that of ``coqui.compute_bare_eph_vertex``, local + nonlocal), in Hartree/bohr.
         The layout is (n_atom, a, b), the force on atom kappa along b per unit field along a. Needs nspin = 1 and the
         ``vloc_radial`` and ``z_valence`` data of the mean-field h5 (both checked before the solves). The bare vertex
-        (3 n_atom, nk, nb, nb) is held on rank 0 only (it is read by the contraction there); building it peaks at about
+        (3 n_atom, nk, nb, nb) is held on rank 0 only (it is read by the contraction there), with ``field_ibz`` at the
+        star representatives only (the other k follow by symmetry); building it peaks at about
         twice that size. This is the cheap path: no phonon solves (``run_phonon(efield=True)`` is the route to the
         phonon modes, Z_ph and Z_sym).
 

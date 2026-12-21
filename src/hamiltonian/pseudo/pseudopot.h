@@ -213,15 +213,17 @@ class pseudopot
    * Spin-independent (replicated over spin). The k-loop is split across ranks
    * and gathered to the root: returned full on the root and empty on every other
    * rank. Requires npol=1 and a full-BZ k-grid (nkpts == nkpts_ibz).
+   * k_list holds the k points of the k axis of g_nl; empty: all k points.
    */
   template<typename MF_t>
-  auto eph_vertex_nonlocal(MF_t& mf, nda::array_const_view<double,1> q_cryst)
+  auto eph_vertex_nonlocal(MF_t& mf, nda::array_const_view<double,1> q_cryst, std::vector<long> const& k_list = {})
     -> nda::array<ComplexType,5>;
 
   /// Nonlocal q=0 bare e-ph vertex reading full-BZ projectors directly from
-  /// Hamiltonian/<pp_type>/fullbz of a symmetry-reduced parent h5 file (for parent_unfold_view).
+  /// Hamiltonian/<pp_type>/fullbz of a symmetry-reduced parent h5 file (for parent_unfold_view), at the k points of
+  /// k_list (the k axis of the result; empty: all k points).
   template<typename MF_t>
-  auto eph_vertex_nonlocal_from_fullbz(MF_t& mf, nda::array_const_view<double,1> q_cryst)
+  auto eph_vertex_nonlocal_from_fullbz(MF_t& mf, nda::array_const_view<double,1> q_cryst, std::vector<long> const& k_list = {})
     -> nda::array<ComplexType,5>;
 
   /**

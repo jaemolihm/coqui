@@ -407,32 +407,42 @@ nda::array<double, 2> norm_S_sk(sArray_t<Array_view_4D_t> const& sS_skij) {
  * so the contraction is a root-only loop over (mode, k) with no communication.
  * g^k[m, n] = <φ_m|∂V/∂u|φ_n> and ΔDm^k[n, m] pair as Σ_mn g_mn ΔDm_nm.
  *
- *   1. For each mode = 3κ + β: t = Σ_k w_k Σ_mn g(mode,k,m,n) ΔDm(0,k,n,m)
- *   2. Z^el(κ, a, β) = -spin_factor t
+ *   1. For each mode m = 3κ + β and each k of g: t(m, k) = Σ_ij g(m,k,i,j) ΔDm(0,k,j,i)
+ *   2. Σ_k w_k t over the full BZ: directly, or from the star representatives (sum_vertex_trace_over_stars)
+ *   3. Z^el(κ, a, β) = -spin_factor Σ_k w_k t
  *
- * @param g_mkij         - [INPUT] bare vertex (3 n_atom, nk, nb, nb) of spin 0, a view of the root's copy of g
- * @param sDeltaDm_skij  - [INPUT] ΔDm (ns = 1, nk, nb, nb) of the G^E_a solve
+ * @param g_mkij         - [INPUT] bare vertex (3 n_atom, nk, nb, nb) of spin 0, a view of the root's copy of g; with
+ *                         `stars` its k axis is stars->representatives
+ * @param sDeltaDm_skij  - [INPUT] ΔDm (ns = 1, nk, nb, nb) of the G^E_a solve, on the full BZ
  * @param k_weight       - [INPUT] k-point weights w_k (nk)
+ * @param stars          - [INPUT] k stars of a z field (a = 2), or null: g holds every k
+ * @param z_sym          - [INPUT] R and atom maps of the operations of `stars`; not read without `stars`
  * @param spin_factor    - [INPUT] 2 for spin-unpolarized, non-spinor; 1 otherwise
  * @param a              - [INPUT] field direction of the solve
  * @param Z_el_kab       - [OUTPUT] (n_atom, 3, 3) complex, index (κ, a, β); direction a is set on the root
  */
 void add_born_charge_direction(nda::array_const_view<ComplexType, 4> g_mkij,
                                sArray_t<Array_view_4D_t> const& sDeltaDm_skij, nda::array<double, 1> const& k_weight,
-                               double spin_factor, long a, nda::array<ComplexType, 3>& Z_el_kab) {
-  const long nk = g_mkij.extent(1);
-  const long n_atom = Z_el_kab.extent(0);
+                               field_stars const* stars, field_symmetry_t const& z_sym, double spin_factor, long a,
+                               nda::array<ComplexType, 3>& Z_el_kab) {
+  const long n_modes = g_mkij.extent(0), nk_g = g_mkij.extent(1);
   auto dm = sDeltaDm_skij.local();
   decltype(nda::range::all) all;
-  for (long kappa = 0; kappa < n_atom; ++kappa)
-    for (long b = 0; b < 3; ++b) {
-      // 1. t = Σ_k w_k Σ_mn g_mn ΔDm_nm
-      ComplexType t = 0.0;
-      for (long ik = 0; ik < nk; ++ik)
-        t += k_weight(ik) * trace_of_product(g_mkij(3 * kappa + b, ik, all, all), dm(0, ik, all, all));
-      // 2. Z^el = -spin t
-      Z_el_kab(kappa, a, b) = -spin_factor * t;
-    }
+  // 1. t = Σ_ij g_ij ΔDm_ji at each k of g
+  nda::array<ComplexType, 2> t_mk(n_modes, nk_g);
+  for (long m = 0; m < n_modes; ++m)
+    for (long j = 0; j < nk_g; ++j)
+      t_mk(m, j) = trace_of_product(g_mkij(m, j, all, all), dm(0, stars ? stars->representatives[j] : j, all, all));
+  // 2. Σ_k w_k t
+  nda::array<ComplexType, 1> t_sum = nda::zeros<ComplexType>(n_modes);
+  if (stars)
+    t_sum = sum_vertex_trace_over_stars(t_mk, *stars, z_sym, k_weight);
+  else
+    for (long m = 0; m < n_modes; ++m)
+      for (long ik = 0; ik < nk_g; ++ik) t_sum(m) += k_weight(ik) * t_mk(m, ik);
+  // 3. Z^el = -spin Σ_k w_k t
+  for (long kappa = 0; kappa < Z_el_kab.extent(0); ++kappa)
+    for (long b = 0; b < 3; ++b) Z_el_kab(kappa, a, b) = -spin_factor * t_sum(3 * kappa + b);
 }
 
 /**
@@ -471,19 +481,6 @@ double trace_GE_relative(ComplexType dN, sArray_t<Array_view_4D_t> const& sDelta
 }
 
 /**
- * The point-group operations that let run_lr_efield_calc solve the field along z only (field_from_z).
- *
- * An operation g with the Cartesian rotation R maps the response to a field along ẑ to the response to R ẑ. The
- * operations used are those that map ẑ to ±x̂, ±ŷ or ±ẑ (R ẑ = sign e_axis); the Born charge of the field e_axis
- * follows from that of ẑ by Z_{g(κ)}(e_axis, β') = sign Σ_β R(β', β) Z_κ(ẑ, β).
- */
-struct field_symmetry_t {
-  std::vector<nda::array<double, 2>> R;     ///< R of each used operation, (3, 3)
-  std::vector<long> axis;                   ///< R ẑ = sign e_axis
-  std::vector<std::vector<long>> atom_map;  ///< atom_map[i][κ] = atom at R r_κ, filled if the atoms are mapped
-};
-
-/**
  * Point-group data of the mean field for field_from_z: the used operations and, if with_atoms, their atom maps.
  *
  * Called by run_lr_efield_calc before any solve, from the ParentSymmetry/ group of the unfolded mean-field file (unfold_mf
@@ -499,9 +496,12 @@ field_symmetry_t make_field_symmetry(mf::parent_symmetry_t const& ps, mf::MF con
   // 1. The ParentSymmetry/ group of the file, read on the root and broadcast; the operations without fractional translation
   long nsym = ps.R_cart.extent(0);
   std::vector<nda::array<double, 2>> ops;
+  std::vector<long> op_index;  // of each entry of ops in the parent group
   for (long i = 0; i < nsym; ++i)
-    if (std::abs(ps.ft(i, 0)) + std::abs(ps.ft(i, 1)) + std::abs(ps.ft(i, 2)) < tol)
+    if (std::abs(ps.ft(i, 0)) + std::abs(ps.ft(i, 1)) + std::abs(ps.ft(i, 2)) < tol) {
       ops.emplace_back(ps.R_cart(i, nda::ellipsis{}));
+      op_index.push_back(i);
+    }
   // 2. Irreducibility: (1/|G|) Σ_g R T R^T = tr(T)/3 on a test matrix T
   nda::array<double, 2> T = {{1.0, 0.3, -0.7}, {0.2, 2.0, 0.5}, {-0.4, 0.9, 3.0}};
   nda::array<double, 2> T_avg = nda::zeros<double>(3, 3);
@@ -520,11 +520,13 @@ field_symmetry_t make_field_symmetry(mf::parent_symmetry_t const& ps, mf::MF con
   // 3. The operations with R ẑ = ± e_axis
   field_symmetry_t sym;
   std::array<bool, 3> axis_found = {false, false, false};
-  for (auto const& R : ops) {
+  for (size_t i = 0; i < ops.size(); ++i) {
+    auto const& R = ops[i];
     int axis = 0;
     for (int a = 1; a < 3; ++a)
       if (std::abs(R(a, 2)) > std::abs(R(axis, 2))) axis = a;
     if (std::abs(std::abs(R(axis, 2)) - 1.0) > tol) continue;
+    sym.op.push_back(op_index[i]);
     sym.R.push_back(R);
     sym.axis.push_back(axis);
     axis_found[axis] = true;
@@ -928,16 +930,19 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   auto const& sS_skij = gs_dyson.sS_skij();
   lap("2.1 unperturbed state");
   std::optional<lr_field_stars> stars;
+  field_symmetry_t z_sym;  // the operations of the stars, R ẑ = ±ẑ
   if (field_ibz) {
-    auto const& cart = parent_group;
-    auto parent = mf::parent_symmetry_ops(cart, *mf);
+    auto parent = mf::parent_symmetry_ops(parent_group, *mf);
     std::vector<utils::symm_op> ops;
     std::vector<double> characters;
-    for (long g = 0; g < long(parent.size()); ++g) {
-      if (std::abs(cart.R_cart(g,0,2)) + std::abs(cart.R_cart(g,1,2)) > 1e-8) continue;
-      if (std::abs(cart.ft(g,0)) + std::abs(cart.ft(g,1)) + std::abs(cart.ft(g,2)) > 1e-8) continue;
-      ops.push_back(parent[g]);
-      characters.push_back(std::copysign(1.0, cart.R_cart(g,2,2)));
+    for (size_t i = 0; i < field_sym->R.size(); ++i) {
+      if (field_sym->axis[i] != 2) continue;
+      ops.push_back(parent[field_sym->op[i]]);
+      characters.push_back(std::copysign(1.0, field_sym->R[i](2, 2)));
+      z_sym.op.push_back(field_sym->op[i]);
+      z_sym.R.push_back(field_sym->R[i]);
+      z_sym.axis.push_back(2);
+      if (born_charges) z_sym.atom_map.push_back(field_sym->atom_map[i]);
     }
     stars.emplace(mpi->comm, thc, ops, characters, field_tr);
     stars->forward_cache_gib = forward_gib;
@@ -1399,15 +1404,17 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   lr_efield_output out;
   out.niter_extra = nda::zeros<long>(n_extra);
   {
-    std::optional<nda::array_const_view<ComplexType, 4>> opt_g_mkij;  // root only, (3 n_atom, nk, nb, nb)
-    nda::array<ComplexType, 5> g_root_skij;                            // root only, (ns, 3 n_atom, nk, nb, nb)
+    // With field_ibz the vertex computed here covers the star representatives only; the caller's vertex covers every k
+    field_stars const* vertex_stars = (stars && !bare_vertex_mkij) ? &stars->k : nullptr;
+    std::optional<nda::array_const_view<ComplexType, 4>> opt_g_mkij;  // root only, (3 n_atom, k of the vertex, nb, nb)
+    nda::array<ComplexType, 5> g_root_skij;                            // root only, (ns, 3 n_atom, k of the vertex, nb, nb)
     if (born_charges) {
       if (bare_vertex_mkij) {
         // Using the caller's vertex
         if (mpi->comm.root()) opt_g_mkij.emplace(*bare_vertex_mkij);
       } else {
         // Computing the vertex
-        g_root_skij = orbitals::bare_eph_vertex(*mf, q_vec);
+        g_root_skij = orbitals::bare_eph_vertex(*mf, q_vec, vertex_stars ? vertex_stars->representatives : std::vector<long>{});
         if (mpi->comm.root()) opt_g_mkij.emplace(g_root_skij(0, nda::ellipsis{}));
       }
     }
@@ -1450,7 +1457,8 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
                                               k_weight, spin_factor);
       // 7.3 Z^el for the field direction a from δρ^E_a = ΔDm
       if (born_charges && mpi->comm.root())
-        add_born_charge_direction(*opt_g_mkij, sDeltaDm_skij, k_weight, spin_factor, a, Z_el_kab);
+        add_born_charge_direction(*opt_g_mkij, sDeltaDm_skij, k_weight, vertex_stars, z_sym, spin_factor, a,
+                                  Z_el_kab);
       // 7.4 Store the mode for the hessian
       hessian.store_mode(ia, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma, &sDeltaG_tskij);
       mpi->comm.barrier();

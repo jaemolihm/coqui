@@ -43,7 +43,8 @@ namespace orbitals
 template<MEMORY_SPACE MEM>
 auto eph_vertex_local(mf::MF& mf,
                       nda::array_const_view<ComplexType,2> dV,
-                      nda::array_const_view<double,1> q_cryst)
+                      nda::array_const_view<double,1> q_cryst,
+                      std::vector<long> const& k_list)
   -> nda::array<ComplexType,5>
 {
   using nda::range;
@@ -51,7 +52,7 @@ auto eph_vertex_local(mf::MF& mf,
 
   auto& comm = mf.mpi()->comm;
   int nspin = mf.nspin();
-  int nk    = mf.nkpts();
+  int nk    = k_list.empty() ? mf.nkpts() : int(k_list.size());  // k points of g: k_list, or all
   int nbnd  = mf.nbnd();
   int NX = mf.fft_grid_dim(0), NY = mf.fft_grid_dim(1), NZ = mf.fft_grid_dim(2);
   long nnr = long(NX)*NY*NZ;
@@ -62,7 +63,7 @@ auto eph_vertex_local(mf::MF& mf,
   utils::check(q_cryst.shape(0) == 3, "eph_vertex_local: q_cryst must have length 3.");
 
   auto kpts_crys = mf.kpts_crystal();
-  nda::array<int,1> kpq_map(nk);
+  nda::array<int,1> kpq_map(mf.nkpts());
   utils::calculate_kpq_map(kpts_crys, q_cryst, kpq_map);
 
   // Memory: the full vertex (nspin,nmodes,nk,nbnd,nbnd) is large. Rather than
@@ -83,8 +84,8 @@ auto eph_vertex_local(mf::MF& mf,
   double t_start = MPI_Wtime();
 
   for(int is=0; is<nspin; ++is) {
-    for(int ik=k0; ik<k1; ++ik) {
-      int ikl = ik - k0;
+    for(int ikl=0; ikl<nk_loc; ++ikl) {
+      int ik = k_list.empty() ? k0 + ikl : k_list[k0 + ikl];
       int ikpq = kpq_map(ik);
       // umklapp reciprocal-lattice vector: k+q = kpq + G0 (integer crystal coords)
       int G0[3];
@@ -145,10 +146,10 @@ auto eph_vertex_local(mf::MF& mf,
 }
 
 template auto eph_vertex_local<HOST_MEMORY>(
-    mf::MF&, nda::array_const_view<ComplexType,2>, nda::array_const_view<double,1>)
+    mf::MF&, nda::array_const_view<ComplexType,2>, nda::array_const_view<double,1>, std::vector<long> const&)
   -> nda::array<ComplexType,5>;
 
-auto bare_eph_vertex(mf::MF& mf, nda::array_const_view<double,1> q_cryst)
+auto bare_eph_vertex(mf::MF& mf, nda::array_const_view<double,1> q_cryst, std::vector<long> const& k_list)
   -> nda::array<ComplexType,5>
 {
   // Rank-0 wall time of each part, logged at its end
@@ -163,9 +164,9 @@ auto bare_eph_vertex(mf::MF& mf, nda::array_const_view<double,1> q_cryst)
     hamilt::pseudopot pp(*pmf);
     auto dv = pp.build_dvloc_ion(mf, q_cryst);
     lap("pseudopotential, dV_loc");
-    auto g = eph_vertex_local<HOST_MEMORY>(mf, dv(), q_cryst);
+    auto g = eph_vertex_local<HOST_MEMORY>(mf, dv(), q_cryst, k_list);
     lap("local part");
-    g += pp.eph_vertex_nonlocal_from_fullbz(mf, q_cryst);
+    g += pp.eph_vertex_nonlocal_from_fullbz(mf, q_cryst, k_list);
     lap("nonlocal part");
     return g;
   }
@@ -173,10 +174,10 @@ auto bare_eph_vertex(mf::MF& mf, nda::array_const_view<double,1> q_cryst)
   hamilt::pseudopot pp(mf);
   auto dv = pp.build_dvloc_ion(mf, q_cryst);                     // (nmodes, nnr), Ha
   lap("pseudopotential, dV_loc");
-  auto g = eph_vertex_local<HOST_MEMORY>(mf, dv(), q_cryst);
+  auto g = eph_vertex_local<HOST_MEMORY>(mf, dv(), q_cryst, k_list);
   lap("local part");
   // 2. Nonlocal part (root only, as the local part)
-  g += pp.eph_vertex_nonlocal(mf, q_cryst);
+  g += pp.eph_vertex_nonlocal(mf, q_cryst, k_list);
   lap("nonlocal part");
   return g;
 }
