@@ -564,6 +564,9 @@ private:
    * concept: the static ΔF branch is one lr_hf::evaluate call with none of this
    * pipeline behind it.
    */
+  /// Allocate _forward_dG_R and _backward_dG_R if they fit in the node memory; see the definition.
+  void allocate_dG_R_caches(const lr_params& p, long field_slots, long Np);
+
   void apply_kernel_gw(sArray_t<Array_view_5D_t>& sSigma_tskij_out,
                        const sArray_t<Array_view_5D_t>& sDeltaG_tskij,
                        thc_reader_t& thc,
@@ -652,6 +655,7 @@ private:
   std::optional<lr_G_R_cache> _forward_dG_R;
   std::optional<lr_G_R_cache> _backward_dG_R;   ///< Π's transposed ΔG^R(β-τ), conjugate of Σ's backward leg for a Hermitian ΔG; only with _forward_dG_R
   bool _forward_dG_R_decided = false;
+  double _accel_hist_bytes_per_rank = 0.0;   ///< the accelerator history (GCR basis or DIIS entries) per rank, striped over the global comm
   double _backward_dG_R_max_defect = 0.0;   ///< largest relative ||ΔG - ΔG†|| of the phase over the calls that had _backward_dG_R
   long _backward_dG_R_calls_used = 0;   ///< number of those calls that passed the Hermiticity test
   std::optional<lr_ibc_DeltaX> _opt_ibc;

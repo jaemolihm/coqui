@@ -46,7 +46,6 @@
 #include "methods/HF/lr_thc_comm.hpp"
 #include "methods/GW/gw_t.h"
 #include "methods/GW/lr_gw.hpp"
-#include "numerics/shared_array/reduce_representatives.hpp"
 #include "methods/HF/pivot_pair_mask.hpp"
 
 namespace methods {
@@ -679,7 +678,7 @@ namespace methods {
           long it_out = minus_t ? (nt - 1 - it_w) : it_w;
 
           // Term 1: ΔG ⊙ W_c
-          // Π cached the forward leg (forward) and, for a Hermitian ΔG, the conjugate of the backward leg (backward)
+          // Π cached ΔG^R(τ) (forward) and, when ΔG is Hermitian, ΔG^R(β-τ) (backward)
           const lr_G_R_cache* cached = minus_t ? backward : forward;
           const bool reuse = cached != nullptr;
           if (do_term1 && !reuse) {
@@ -746,13 +745,12 @@ namespace methods {
             if (_spatial) {
               auto& pairs = *_spatial;
               auto dg = reuse ? cached->values(it_local,0,nda::ellipsis{}).data() : pairs.first.data();
-              const bool conj_dg = reuse && minus_t;   // Π stored the conjugate of ΔG^R(β-τ)
               const double inv_nk = 1.0 / double(nkpts);
               for (long r = 0; r < nkpts; ++r)
                 for (long j = 0; j < long(pairs.cols.size()); ++j) {
                   long c = r * NP_loc * NQ_loc + pairs.cols[j];
                   ComplexType val = 0.;
-                  if (do_term1) val -= (conj_dg ? std::conj(dg[r * long(pairs.cols.size()) + j]) : dg[r * long(pairs.cols.size()) + j]) * terms[0].y[packed ? r * long(pairs.cols.size()) + j : c];
+                  if (do_term1) val -= dg[r * long(pairs.cols.size()) + j] * terms[0].y[packed ? r * long(pairs.cols.size()) + j : c];
                   if (do_term2) val -= terms[nterms-1].x[r * long(pairs.cols.size()) + j] * pairs.second(r,j);
                   pairs.first(r,j) = val * inv_nk;
                 }
@@ -805,11 +803,7 @@ namespace methods {
 
       // Synchronize and distribute across all nodes
       _Timer.start("SIGMA_FINAL_REDUCE");
-      if (_stars && !_pair_mask && !ibc) {
-        // one (nbnd, nbnd) block per representative (s,k) as the workspace of the internode reduction
-        _field_reduce_work.resize(ns * long(_stars->k.representatives.size()), MF->nbnd(), MF->nbnd());
-        math::shm::reduce_representatives(sDeltaSigma_tskij, _stars->k.representatives, _field_reduce_work);
-      } else sDeltaSigma_tskij.all_reduce_parallel();
+      sDeltaSigma_tskij.all_reduce_parallel();
       _Timer.stop("SIGMA_FINAL_REDUCE");
 
       // tr_pairing: the node-replicated ΔΣ holds the masked projections A(k); complete it from the partners

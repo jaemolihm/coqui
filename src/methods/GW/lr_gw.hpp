@@ -327,8 +327,6 @@ namespace methods {
       utils::tr_pair_map_t _tr_pairs;      // pairs {k, -k-q_pert}
       nda::matrix<ComplexType> _ft_buffer;
       nda::array<ComplexType, 3> _W2_tau_RPQ;
-      // Workspace of the internode reduction of the field representatives of ΔΣ, one (nbnd, nbnd) block per representative (s,k)
-      nda::array<ComplexType, 3> _field_reduce_work;
       // Aux→Primary projection of the (P,Q) tile (built at the first τ), and the row groups of the tile it contracts
       std::optional<solvers::thc_solver_comm::two_stage_a2p_t> _a2p;
       std::vector<pivot_pair_mask_t::a2p_group_t> _a2p_groups;

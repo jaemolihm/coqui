@@ -427,8 +427,8 @@ namespace methods {
             probe.start("FIELD_FFT");
             if (!_spatial->cols.empty()) _fft_k->R_to_k_mesh_ordered(_spatial->second, _spatial->second.extent(1) % 256 == 0);
             probe.stop("FIELD_FFT");
-            // For a Hermitian ΔG, Σ's ΔG^R(β-τ) is the complex conjugate of this array (lr_gw reads it back)
-            if (backward) backward->values(it,0,nda::ellipsis{}) = _spatial->second;
+            // Σ's ΔG^R(β-τ) is the complex conjugate of this array when ΔG(τ)† = ΔG(τ); stored conjugated, lr_gw reads it as is
+            if (backward) backward->values(it,0,nda::ellipsis{}) = nda::conj(_spatial->second);
           } else pairs.transform(*_fft_k, dg, pairs.second, true);
           _Timer.stop("PI_LR_FT_R");
           _Timer.start("PI_LR_HADPROD");
