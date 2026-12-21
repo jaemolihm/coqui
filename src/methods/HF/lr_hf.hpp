@@ -71,6 +71,16 @@ struct lr_hf_U_cache {
   bool U_hsex_ready = false;
 };
 
+/// Field-lift workspace of lr_hf: the pair maps of the local (P,Q) tile and the node-shared slab of the representative lift. One driver
+/// phase owns one, shared by its two lr_hf objects (operator, preconditioner), which evaluate one after the other and have the same
+/// symmetry stars and tile; each evaluation consumes the lifted pairs before it returns.
+struct lr_hf_field_cache {
+  std::optional<lr_field_pairs> spatial;
+  std::optional<math::shm::shared_array<nda::array_view<ComplexType, 3>>> field_slab;
+  lr_field_stars const* stars = nullptr;   // stars and tile (P_origin, NP_loc, Q_origin, NQ_loc) that `spatial` was built for
+  std::array<long, 4> tile{};
+};
+
 class lr_hf {
 public:
   void set_field_stars(lr_field_stars const* stars, bool vector, bool tr_odd = false) {
@@ -79,6 +89,8 @@ public:
     _tr_odd = tr_odd;
   }
   void set_shared_U_cache(lr_hf_U_cache* cache) { _shared_U = cache; }
+  /// Optional: share the field-lift workspace with another lr_hf of the same stars and tile (see lr_hf_field_cache). Not owned.
+  void set_shared_field_cache(lr_hf_field_cache* cache) { _shared_field = cache; }
 
   using mpi_context_t = utils::mpi_context_t<mpi3::communicator>;
   template<nda::Array Array_base_t>
@@ -235,9 +247,9 @@ private:
   bool _vector = false;
   bool _tr_odd = false;
   bool _a2p_comm_verified = false;
-  std::optional<lr_field_pairs> _spatial;
+  lr_hf_field_cache _own_field;                  // used if no shared cache is set
+  lr_hf_field_cache* _shared_field = nullptr;   // non-owning
   std::shared_ptr<mpi_context_t> _mpi;
-  std::optional<math::shm::shared_array<nda::array_view<ComplexType, 3>>> _field_slab;
   const mf::MF* _MF;
 
   int _nkpts;

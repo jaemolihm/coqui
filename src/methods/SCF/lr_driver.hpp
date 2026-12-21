@@ -628,6 +628,7 @@ private:
   //     from the operator's.
   //     Declared before the arrays below: darray_t stores a raw communicator_t*,
   //     so communicator-owning objects must outlive the arrays built on them.
+  solvers::lr_hf_field_cache _hf_field;           // field-lift workspace shared by _lr_hf and _lr_hf_pc (declared first: destroyed last)
   std::unique_ptr<solvers::lr_hf> _lr_hf;        // ΔF of the operator, and the ΔF_PQ output
   std::unique_ptr<solvers::lr_hf> _lr_hf_pc;     // ΔF of the preconditioner kernel
   std::unique_ptr<solvers::lr_gw> _lr_gw;        // ΔΣ (term 1 in split-output mode)

@@ -390,6 +390,7 @@ void lr_driver::lr_setup(
   if (K.has_F()) {
     _lr_hf = std::make_unique<solvers::lr_hf>(_mpi, _MF, _lr_dyson.q_vec(), p.hf_div_treatment);
     _lr_hf->set_shared_U_cache(p.hf_U_cache);
+    _lr_hf->set_shared_field_cache(&_hf_field);
   }
   // The preconditioner gets its own lr_hf: lr_hf caches U(R) keyed on the
   // exchange kernel it was first built with, and an HSEX preconditioner contracts
@@ -397,6 +398,7 @@ void lr_driver::lr_setup(
   if (p.precond_kernel.has_F()) {
     _lr_hf_pc = std::make_unique<solvers::lr_hf>(_mpi, _MF, _lr_dyson.q_vec(), p.hf_div_treatment);
     _lr_hf_pc->set_shared_U_cache(p.hf_U_cache);
+    _lr_hf_pc->set_shared_field_cache(&_hf_field);
   }
   if (K.has_sigma()) {
     _lr_gw = std::make_unique<solvers::lr_gw>(_lr_dyson.q_vec(), p.div_treatment, p.tr_pairing, p.response_div_treatment);

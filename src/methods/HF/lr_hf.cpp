@@ -579,17 +579,26 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
       U_ready = true;
     }
     auto U_RPQ_loc = U_buf();
-    if (_stars && _fft_k && !_spatial) {
-      _Timer.start("PAIR_ORBITS");
-      _spatial.emplace(*_stars, *_MF, false, *_fft_k, P_origin, NP_loc, Q_origin, NQ_loc);
-      _Timer.stop("PAIR_ORBITS");
+    auto& field = _shared_field ? *_shared_field : _own_field;
+    auto& spatial = field.spatial;
+    auto& field_slab = field.field_slab;
+    if (_stars && _fft_k) {
+      const std::array<long, 4> tile{P_origin, NP_loc, Q_origin, NQ_loc};
+      if (!spatial) {
+        _Timer.start("PAIR_ORBITS");
+        spatial.emplace(*_stars, *_MF, false, *_fft_k, P_origin, NP_loc, Q_origin, NQ_loc);
+        field.stars = _stars;
+        field.tile = tile;
+        _Timer.stop("PAIR_ORBITS");
+      }
+      utils::check(field.stars == _stars and field.tile == tile, "lr_hf: the shared field-lift workspace was built for other stars or another (P,Q) tile");
     }
 
-    const bool use_field_lift = field_lift_possible;   // true: the call is eligible for the representative lift (_spatial is built above)
-    if (use_field_lift && !_field_slab) {
+    const bool use_field_lift = field_lift_possible;   // true: the call is eligible for the representative lift (spatial is built above)
+    if (use_field_lift && !field_slab) {
       const long nr = _stars->k.representatives.size();
       const long width = std::min(nr, long(_mpi->node_comm.size()));
-      _field_slab.emplace(std::addressof(_mpi->node_comm), std::array<long, 3>{width, thc.Np(), thc.Np()}, false, true);
+      field_slab.emplace(std::addressof(_mpi->node_comm), std::array<long, 3>{width, thc.Np(), thc.Np()}, false, true);
       app_log(2, "field_ibz: HF representative lift {} / {} k, {} matrices per host", nr, nkpts, width);
     }
     std::vector<long> diag_P;
@@ -607,9 +616,9 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
         dDeltaF_skPQ.local() = ComplexType(0.0);
 
         if (use_field_lift) {
-          auto& pairs = *_spatial;
+          auto& pairs = *spatial;
           _Timer.start("PRIM_TO_AUX");
-          lift_field_pairs(*_field_slab, *_stars, pairs, *_fft_k, thc, sDeltaDm_skij.local(),
+          lift_field_pairs(*field_slab, *_stars, pairs, *_fft_k, thc, sDeltaDm_skij.local(),
                            pairs.first, P_origin, Q_origin, _vector, _tr_odd, /*transposed=*/false,
                            /*ibz_map=*/nullptr, compute_hartree ? &diag_P : nullptr,
                            compute_hartree ? &DeltaDm_QQ : nullptr);
@@ -647,10 +656,10 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
                                                 ibc, Dm_unpert);
         _Timer.stop("PRIM_TO_AUX");
 
-        if (_spatial) {
+        if (spatial) {
           // Γ exchange and HSEX carry the signed character of ΔDm. Only
           // representative k blocks are needed by the backprojection.
-          auto& pairs = *_spatial;
+          auto& pairs = *spatial;
           auto dm = nda::reshape(dDeltaDm_skPQ.local(), shape_t<2>{nkpts, NP_loc * NQ_loc});
           _Timer.start("EXCHANGE");
           _Timer.start("FT_R");
