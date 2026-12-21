@@ -116,8 +116,9 @@ auto lr_precompute_W_tRPQ(memory::darray_t<Array_4D_t, communicator_t>& dW_tqPQ_
           nt_half, nkpts, NP, NQ, nt_loc, nk_loc, NP_loc, NQ_loc);
 
   // W(t, R, c) = (1/nk) Σ_q e^{-i q·R} W(t, q, c) for each local τ slice, c the local (P, Q) columns: an FFT on a full
-  // Γ-centred q mesh, else the gemm with f_qR of utils::k_to_R_coefficients (the same convention, fft_kR.hpp)
-  if (math::fft::fft_kR_t::is_full_mp_mesh(MF->Qpts(), MF->lattv(), MF->kp_grid())) {
+  // Γ-centred q mesh (unless COQUI_DEBUG_GEMM_FT), else the gemm with f_qR of utils::k_to_R_coefficients (the same
+  // convention, fft_kR.hpp)
+  if (!utils::debug_gemm_ft() && math::fft::fft_kR_t::is_full_mp_mesh(MF->Qpts(), MF->lattv(), MF->kp_grid())) {
     math::fft::fft_kR_t fft(MF->Qpts(), MF->lattv(), MF->kp_grid());
     for (long it_local = 0; it_local < nt_loc; ++it_local) {
       auto W_2D = nda::reshape(dW_tqPQ.local()(it_local, nda::ellipsis{}), std::array<long, 2>{nkpts, NP_loc * NQ_loc});
