@@ -354,7 +354,7 @@ struct lr_w_irrep_cache {
     std::vector<MPI_Request> sends, receives;
     // 1. Guests receive their matrices, donors send theirs
     if (!shared) {
-      utils::check(n2 <= INT_MAX,"LR W lending: message count");
+      utils::check(n2 <= INT_MAX,"LR W lending: matrix exceeds the MPI count");
       buffer.resize(guest_loan.size(),n2);
       for (long i = 0; i < long(guest_loan.size()); ++i)
         MPI_Irecv(buffer.data()+i*n2,int(n2),MPI_CXX_DOUBLE_COMPLEX,int(loans[guest_loan[i]].donor),tag,comm.get(),&receives.emplace_back());

@@ -1371,9 +1371,9 @@ TEST_CASE("lr_w_lending_products", "[math]")
 
 // lr_w_irrep_cache::lend_checked + solve_lent on random loads, row counts, q splits over several owners, node maps and node caps, with
 // the ΔΠ rows in a window shared by all ranks (as on one host) and in each rank's own memory (as on several nodes), three calls each.
-// Checks: (a) the own and guest products of all ranks together are exactly the nq*nw matrices; every row equals M ΔΠ M of its own (q, ω) after each call
-// (a lost or misplaced guest result changes a row); a donor is never a receiver; (c) the legs received by a node stay within max_node_bytes (the
-// capped trials use a cap of two matrices per node).
+// Checks: (a) the own and guest products of all ranks together are exactly the nq*nw matrices; (b) every row equals M ΔΠ M of its own (q, ω) after
+// each call, in the shared window and in own memory (a lost or misplaced guest result changes a row); a donor is never a receiver; (c) the legs
+// received by a node stay within max_node_bytes (the capped trials use a cap of two matrices per node).
 TEST_CASE("lr_w_lending_random", "[math]")
 {
   using C = ComplexType;
@@ -1411,7 +1411,8 @@ TEST_CASE("lr_w_lending_random", "[math]")
     if (capped) cache.max_node_bytes = 2*n*n*16;
     const bool shared = trial % 2 == 1 && trial % 4 != 3;   // the large matrices stay in each rank's own memory
     if (shared) for (auto& x : node) x = 0;
-    cache.lend_checked(W, [&](long) -> auto const& { return cache.bases[0]; }, shared, node);
+    decltype(cache.bases)::value_type local_basis;   // the legs are dense: the basis lookup is not called
+    cache.lend_checked(W, [&](long) -> auto const& { return local_basis; }, shared, node);
     std::map<long,long> received; std::vector<int> role(ranks, 0);
     for (auto const& l : cache.loans) {
       ++received[node[l.receiver]];
@@ -1469,10 +1470,56 @@ TEST_CASE("lr_w_lending_margin", "[math]")
     const long me = world.rank();
     // rank 0: 6 s; rank 1 (node 0): 0.6 s; the lightest rank of the other nodes (rank 2): 0.6 - gap; all others 0.7 s
     cache.sample = me == 0 ? 6.0 : me == 1 ? 0.6 : me == 2 ? 0.6 - gap : 0.7;
-    cache.lend_checked(W, [&](long) -> auto const& { return cache.bases[0]; }, true, node);
+    decltype(cache.bases)::value_type local_basis;   // the legs are dense: the basis lookup is not called
+    cache.lend_checked(W, [&](long) -> auto const& { return local_basis; }, true, node);
     REQUIRE(!cache.loans.empty());
     CHECK(cache.loans[0].donor == 0);
     CHECK(cache.loans[0].receiver == (gap < cache.internode_margin ? 1 : 2));
   }
+}
+
+// lr_w_irrep_cache::lend_checked with two slow donors (ranks 0 and 1, projected legs) of which only rank 1 has a basis that differs from its receivers' (the lookup
+// returns another column gauge for its q): rank 1 keeps all its matrices, rank 0 still lends, and the products of solve_lent are right on every rank (c^2 ΔΠ for
+// the scalar block c of the row's leg, after the loans were erased).
+TEST_CASE("lr_w_lending_partial_drop", "[math]")
+{
+  using C = ComplexType;
+  auto world = boost::mpi3::environment::get_world_instance();
+  const long ranks = world.size(), me = world.rank();
+  if (ranks < 4) return;
+  const long nw = 6;
+  auto W = make_distributed_array<nda::array<C,4>>(world, {1,ranks,1,1}, {nw,ranks,1,1}, {1,1,1,1});
+  methods::solvers::lr_w_irrep_cache cache;
+  auto make_basis = [](double sign) {
+    decltype(cache.bases)::value_type b;
+    b.Np = 1; b.n_H = 2;
+    b.irrep_dim = b.irrep_mult = {1};
+    b.irrep_kind = {methods::lg_complex};
+    b.col_ptr = b.z_block_offset = {0,1};
+    b.row = b.col0 = {0};
+    b.val = {sign};
+    return b;
+  };
+  auto good = make_basis(1.), bad = make_basis(-1.);
+  auto scalar = [](long q, long w) { return C(0.5 + 0.1*q, 0.2*w - 0.05*q); };
+  for (long w = 0; w < nw; ++w) {
+    auto& leg = cache.rows.emplace_back().right;
+    leg.basis = &good;
+    leg.allocate_blocks(good);
+    leg.blocks[0] = scalar(me, w);
+  }
+  cache.sample = me == 0 ? 60. : me == 1 ? 50. : 1.;
+  std::vector<long> node(ranks, 0);
+  // the receiver of a matrix of q = 1 (rank 1) finds another basis
+  cache.lend_checked(W, [&](long q) -> auto const& { return q == 1 ? bad : good; }, false, node);
+  CHECK(!cache.loans.empty());
+  for (auto const& l : cache.loans) CHECK(l.donor == 0);
+  if (me == 1) CHECK(cache.kept == nw);
+  nda::array<C,3> D(nw, 1, 1);
+  for (long w = 0; w < nw; ++w) D(w, 0, 0) = C(me + 1, w);
+  cache.solve_lent(world, D.data(), me*nw, nullptr, 1, 1,
+      [&](long iw) { D(iw, 0, 0) *= cache.rows[iw].right.blocks[0] * cache.rows[iw].right.blocks[0]; },
+      [&](long i, nda::array_view<C,2> X) { auto c = cache.rows[cache.kept + i].right.blocks[0]; X(0, 0) *= c * c; });
+  for (long w = 0; w < nw; ++w) CHECK(std::abs(D(w, 0, 0) - C(me + 1, w) * scalar(me, w) * scalar(me, w)) < 1e-12);
 }
 } // bdft_tests

@@ -443,6 +443,7 @@ void lr_scr_coulomb_t::lr_dyson_W_in_place(
         [&](long iw) { solve(iw,0); },
         [&](long i, nda::array_view<ComplexType,2> matrix) {
           // the guest's own leg on both sides, as for a kept row (dense: the received W)
+          utils::check(index == size_t(_blocks->kept + i), "LR W: guest {} is not row {} of the cache", i, _blocks->kept + i);
           auto& dense = _blocks->rows.at(index).right.dense_W;
           lr_dyson_one(dense, matrix, dense);
         });

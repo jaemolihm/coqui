@@ -580,8 +580,10 @@ void lr_driver::allocate_dG_R_caches(const lr_params& p, long field_slots, long 
   const bool shared_arena = one_host && blocks && !(blocks->shared_plane_fits && !*blocks->shared_plane_fits);  // true: the W solve will share the arena
   // the first W solve: the shared arena (one host, not yet allocated), or else the two distributed FT copies of ΔΠ
   const double bytes_W = shared_arena ? (blocks->plane ? 0.0 : bytes_dPi) : 2.0 * bytes_dPi;
-  // W lending without the shared arena (lr_w_irrep_cache::lend_checked): at most max_node_bytes of legs and as many of guest ΔΠ buffers per node
-  const double bytes_lend = blocks && blocks->frequency_W && !shared_arena ? 2.0 * double(blocks->max_node_bytes) / double(_mpi->node_comm.size()) : 0.0;
+  // W lending (lr_w_irrep_cache::lend_checked): at most max_node_bytes of received legs per node (a dense loan also allocates its dense W with the
+  // shared arena), and, without the shared arena, as many of guest ΔΠ buffers
+  const bool lending = blocks && blocks->frequency_W;
+  const double bytes_lend = lending ? double(blocks->max_node_bytes) / double(_mpi->node_comm.size()) * (shared_arena ? 1.0 : 2.0) : 0.0;
   const double bytes_lift = double(_ns) * nR * g.np * g.nq * B;   // Π's dense lift ΔG(s,R,P,Q), reused by Σ
   const double bytes_pairs = 2.0 * 2.0 * nR * ncols * B;   // first and second of the pair buffers of Π and of Σ
   const double bytes_slabs = 2.0 * double(Np) * Np * B;   // the node slabs of Π and Σ, one (Np,Np) matrix per rank
