@@ -580,17 +580,19 @@ void lr_driver::allocate_dG_R_caches(const lr_params& p, long field_slots, long 
   const bool shared_arena = one_host && blocks && !(blocks->shared_plane_fits && !*blocks->shared_plane_fits);  // true: the W solve will share the arena
   // the first W solve: the shared arena (one host, not yet allocated), or else the two distributed FT copies of ΔΠ
   const double bytes_W = shared_arena ? (blocks->plane ? 0.0 : bytes_dPi) : 2.0 * bytes_dPi;
+  // W lending without the shared arena (lr_w_irrep_cache::lend_checked): at most max_node_bytes of legs and as many of guest ΔΠ buffers per node
+  const double bytes_lend = blocks && blocks->frequency_W && !shared_arena ? 2.0 * double(blocks->max_node_bytes) / double(_mpi->node_comm.size()) : 0.0;
   const double bytes_lift = double(_ns) * nR * g.np * g.nq * B;   // Π's dense lift ΔG(s,R,P,Q), reused by Σ
   const double bytes_pairs = 2.0 * 2.0 * nR * ncols * B;   // first and second of the pair buffers of Π and of Σ
   const double bytes_slabs = 2.0 * double(Np) * Np * B;   // the node slabs of Π and Σ, one (Np,Np) matrix per rank
   const double bytes_hist = _accel_hist_bytes_per_rank;   // the accelerator history, allocated as the iteration proceeds
-  const double bytes_other = bytes_dPi + bytes_W + bytes_lift + bytes_pairs + bytes_slabs + bytes_hist;
+  const double bytes_other = bytes_dPi + bytes_W + bytes_lend + bytes_lift + bytes_pairs + bytes_slabs + bytes_hist;
   // 2. Log the sum per node (rank 0's node) once
   const double ranks = double(_mpi->node_comm.size());
   app_log(2, "field_ibz: arrays allocated after the dG^R caches, GB on this node: dPi {:.1f}, W solve {:.1f}, Pi dense lift {:.1f}, "
-             "pair buffers {:.1f}, slabs {:.1f}, accelerator history {:.1f}; sum {:.1f}",
+             "pair buffers {:.1f}, slabs {:.1f}, accelerator history {:.1f}, W lending (at most) {:.1f}; sum {:.1f}",
           ranks * bytes_dPi / 1e9, ranks * bytes_W / 1e9, ranks * bytes_lift / 1e9, ranks * bytes_pairs / 1e9,
-          ranks * bytes_slabs / 1e9, ranks * bytes_hist / 1e9, ranks * bytes_other / 1e9);
+          ranks * bytes_slabs / 1e9, ranks * bytes_hist / 1e9, ranks * bytes_lend / 1e9, ranks * bytes_other / 1e9);
   auto new_cache = [&] { return lr_G_R_cache{nda::array<ComplexType,4>(g.values.shape()),g.t0,g.p0,g.q0,g.np,g.nq,g.cols}; };
   // 3. Both legs if they fit, else the forward leg alone, else none
   const bool both = solvers::scr_coulomb_t::fits_in_node_memory(*_mpi, 2.0 * bytes_leg, bytes_other,

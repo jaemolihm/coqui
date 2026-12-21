@@ -130,20 +130,22 @@ struct lr_w_irrep_cache {
     };
   }
 
-  // A whole-q assignment can leave one rank with twice as many products as
-  // its neighbour. Lend the projected tail, once, after the W checks.
-  // IDs refer to the q-major shared response, not the physical q labels.
-  std::vector<long> guest;                ///< id of each guest matrix of this rank, in the order of its rows after `kept`
-  long kept = -1;
+  // Lending of the (iω, q) matrices of ranks that the first call found slow (see lend_checked). A matrix is named by its id, the
+  // q-major position q*nw + iω of the global list of matrices, not by the physical q label.
+  long kept = -1;                         ///< matrices of this rank solved by itself (rows[0..kept-1]); -1 until lend_checked has run
 
-  /// One lent matrix of the global list: the donor keeps the data of row `id - origin of the donor` and gets the result back
+  /// One lent matrix: the donor keeps its ΔΠ row `id - (id of its first row)` and gets the result back from the receiver
   struct loan { long donor, receiver, id; };
-  std::vector<loan> loans;                ///< every lent matrix of all ranks, in the same order on every rank
-  std::vector<long> guest_loan;           ///< index in `loans` of each guest of this rank
+  std::vector<loan> loans;                ///< every lent matrix of all ranks, identical on every rank, in the order the legs were sent
+  std::vector<long> guest_loan;           ///< index in `loans` of each guest of this rank, matching rows[kept + i]
 
+  /// Time in seconds that this rank needed for its matrices in the first product (set by lr_dyson_W_in_place): the load that
+  /// lend_checked balances.
   double sample = 0;
   long max_node_bytes = 8L << 30;         ///< per node: lent legs and, separately, guest ΔΠ buffers
   double internode_margin = 0.3;          ///< s: another node receives a matrix only if its lightest rank is this much lighter than the lightest rank of the donor's node
+  double predicted_ratio = 1;             ///< max/mean over the ranks of the load predicted after lending
+  bool imbalance_reported = false;        ///< true once lr_dyson_W_in_place has logged a measured max/mean above the prediction
 
   void share_blocks(auto& thc, auto const& W, bool shared_plane) {
     if (kept>=0) return;
@@ -195,11 +197,10 @@ struct lr_w_irrep_cache {
     // Every rank runs the same deterministic loop over the allgathered (all, load): the heaviest eligible donor gives
     // its last matrix to a receiver chosen as described above. A rank is never both donor and receiver, so
     // rows[0..kept-1] remain strictly original and rows[kept..] strictly guests.
-    std::map<long,long> leg_node_bytes, dP_node_bytes;   // received per node
+    std::map<long,long> leg_node_bytes, dP_node_bytes;   // received per node while choosing
     std::vector<long> rem(ranks);
     for (long r = 0; r < ranks; ++r) rem[r] = all[r][1];
     std::vector<bool> donated(ranks, false), received(ranks, false);
-    long internode = 0;
     while (true) {
       long r_max = -1;
       for (long r = 0; r < ranks; ++r) {
@@ -231,13 +232,12 @@ struct lr_w_irrep_cache {
       received[peer] = true;
       leg_node_bytes[node_of[peer]] += all[r_max][3];
       dP_node_bytes[node_of[peer]] += dense_mat_bytes;
-      internode += node_of[peer] != node_of[r_max];
     }
 
-    // A degenerate irrep can have more than one valid column gauge. Check
-    // every array used by lr_w_leg::apply before trusting another rank's
-    // coefficients. Finish the exchange even after finding a mismatch.
-    int compatible=1;
+    // A degenerate irrep can have more than one valid column gauge. Check every array used by lr_w_leg::apply before
+    // trusting another rank's coefficients. Finish the exchange even after finding a mismatch. A donor with a mismatch
+    // with any of its receivers keeps all its matrices; the other donors lend as planned.
+    std::vector<int> bad_donor(ranks,0);
     std::vector<bool> checked(ranks);
     for (auto [r,peer,slot]:moves) {
       if (!all[r][2]) continue;
@@ -258,7 +258,7 @@ struct lr_w_irrep_cache {
           utils::check(bytes>=0 && bytes%sizeof(T)==0,"Invalid LR W basis extent");
           std::vector<T> incoming(bytes/sizeof(T));
           MPI_Recv(incoming.data(),bytes,MPI_BYTE,r,0,comm.get(),MPI_STATUS_IGNORE);
-          if (incoming!=v) compatible=0;
+          if (incoming!=v) bad_donor[r]=1;
         }
       };
       verify(b.col_ptr);
@@ -270,15 +270,27 @@ struct lr_w_irrep_cache {
       verify(b.z_block_offset);
       verify(b.irrep_kind);
     }
-    MPI_Allreduce(MPI_IN_PLACE,&compatible,1,MPI_INT,MPI_MIN,comm.get());
-    if (!compatible) {
-      app_log(2,"LR W basis mismatch: preserving original frequency ownership");
-      return;
+    MPI_Allreduce(MPI_IN_PLACE,bad_donor.data(),int(ranks),MPI_INT,MPI_MAX,comm.get());
+    for (long r = 0; r < ranks; ++r)
+      if (bad_donor[r]) app_log(2,"LR W basis mismatch: rank {} (q {}) keeps its matrices", r, physical(all[r][0]/nw));
+    std::erase_if(moves,[&](loan const& l){ return bad_donor[l.donor]; });
+    // what the receivers get, and the loads after lending, from the loans that remain
+    leg_node_bytes.clear();
+    dP_node_bytes.clear();
+    long internode = 0;
+    load = initial;
+    for (auto const& l : moves) {
+      leg_node_bytes[node_of[l.receiver]] += all[l.donor][3];
+      dP_node_bytes[node_of[l.receiver]] += dense_mat_bytes;
+      internode += node_of[l.receiver] != node_of[l.donor];
+      load[l.donor] -= initial[l.donor] / all[l.donor][1];
+      load[l.receiver] += initial[l.donor] / all[l.donor][1];
     }
+    predicted_ratio = *std::max_element(load.begin(),load.end())/mean;
     long n_projected = 0, n_dense = 0;
-    loans = moves;
-    for (long k = 0; k < long(moves.size()); ++k) {
-      auto [r,peer,slot] = moves[k];
+    loans = std::move(moves);
+    for (long k = 0; k < long(loans.size()); ++k) {
+      auto [r,peer,slot] = loans[k];
       if (!all[r][2]) {
         ++n_dense;
         const long n2 = W.global_shape()[2] * W.global_shape()[3];
@@ -292,7 +304,6 @@ struct lr_w_irrep_cache {
           auto& leg = rows.emplace_back().right;
           leg.dense_W.resize(W.global_shape()[2], W.global_shape()[3]);
           MPI_Recv(leg.dense_W.data(), int(n2), MPI_CXX_DOUBLE_COMPLEX, r, 1, comm.get(), MPI_STATUS_IGNORE);
-          guest.push_back(slot);
           guest_loan.push_back(k);
         }
         continue;
@@ -312,7 +323,6 @@ struct lr_w_irrep_cache {
         utils::check(leg.blocks.size()<=INT_MAX && leg.real_blocks.size()<=INT_MAX,"LR W projected block exceeds MPI count");
         MPI_Recv(leg.blocks.data(),int(leg.blocks.size()),MPI_CXX_DOUBLE_COMPLEX,r,0,comm.get(),MPI_STATUS_IGNORE);
         MPI_Recv(leg.real_blocks.data(),int(leg.real_blocks.size()),MPI_DOUBLE,r,2,comm.get(),MPI_STATUS_IGNORE);
-        guest.push_back(slot);
         guest_loan.push_back(k);
       }
     }
@@ -324,47 +334,53 @@ struct lr_w_irrep_cache {
               "guest ΔΠ {:.2f} GiB per call ({}, at most {:.2f} per node); max/mean over the ranks measured {:.3f} -> predicted {:.3f}",
             n_projected, n_dense, internode, gib(legs_total), gib(legs_node_max), gib(dP_total),
             shared_plane ? "in the shared plane, no transfer" : "sent and returned every call", gib(dP_node_max),
-            before/mean, *std::max_element(load.begin(),load.end())/mean);
+            before/mean, predicted_ratio);
   }
 
-  /// Solves the matrices of this rank with the lent matrices of the loans: `own(iw)` for each kept row iw (the lent rows of a
-  /// donor are not visited), `guest(i, matrix)` for each guest i with its ΔΠ matrix (NP x NQ) updated in place.
-  /// With `shared_plane` (`shared` points to the ΔΠ matrices of the node, ordered by id) guests work in place there. Otherwise
-  /// `DP` is the first of the ΔΠ rows of this rank (contiguous, NP x NQ each, first row = id `id_first`): the rows of lent matrices
-  /// go to the guest rank at the start, overlap the kept products, and the guest results come back into the same rows.
+  /// Solves the matrices of this rank and of the loans: `own(iw)` for each kept row iw (the lent rows of a donor are not visited),
+  /// `solve_guest(i, matrix)` for each guest i with its ΔΠ matrix (NP x NQ) updated in place.
+  /// With `shared` (the ΔΠ matrices of the whole node, ordered by id) guests work in place there. Otherwise `DP` is the first of the ΔΠ rows
+  /// of this rank (contiguous, NP x NQ each, the first row has id `id_first`): the rows of lent matrices are sent to the guest rank before
+  /// the kept products, and the guest results come back into the same rows. The sends and receives are nonblocking and complete
+  /// in the waits, so they proceed during the kept products only as far as the MPI library progresses them there.
   /// Called by lr_dyson_W_in_place for every product after share_blocks.
   template<typename Own, typename Guest>
   void solve_lent(mpi3::communicator& comm, ComplexType* DP, long id_first, ComplexType* shared, long NP, long NQ, Own&& own, Guest&& solve_guest) {
     const long me = comm.rank(), n2 = NP*NQ;
-    std::vector<ComplexType> buffer(shared ? 0 : guest.size()*n2);   // guest ΔΠ matrices, guest order
+    // The messages of one (donor, receiver) pair have the same tag and match in loan order (MPI does not overtake messages of one
+    // pair and tag): the receiver posts its receives and sends its results in guest order, the donor its sends and receives in loan order.
+    constexpr int tag = 11;
+    nda::array<ComplexType,2> buffer;   // guest ΔΠ matrices, guest order
     std::vector<MPI_Request> sends, receives;
-    // 1. Guests receive their matrices, donors send theirs (every loan has its own tag)
+    // 1. Guests receive their matrices, donors send theirs
     if (!shared) {
-      utils::check(n2 <= INT_MAX && loans.size() < 30000,"LR W lending: message count");
-      for (long i = 0; i < long(guest.size()); ++i)
-        MPI_Irecv(buffer.data()+i*n2,int(n2),MPI_CXX_DOUBLE_COMPLEX,int(loans[guest_loan[i]].donor),int(guest_loan[i]),comm.get(),&receives.emplace_back());
-      for (long k = 0; k < long(loans.size()); ++k)
-        if (loans[k].donor == me)
-          MPI_Isend(DP+(loans[k].id-id_first)*n2,int(n2),MPI_CXX_DOUBLE_COMPLEX,int(loans[k].receiver),int(k),comm.get(),&sends.emplace_back());
+      utils::check(n2 <= INT_MAX,"LR W lending: message count");
+      buffer.resize(guest_loan.size(),n2);
+      for (long i = 0; i < long(guest_loan.size()); ++i)
+        MPI_Irecv(buffer.data()+i*n2,int(n2),MPI_CXX_DOUBLE_COMPLEX,int(loans[guest_loan[i]].donor),tag,comm.get(),&receives.emplace_back());
+      for (auto const& l : loans)
+        if (l.donor == me)
+          MPI_Isend(DP+(l.id-id_first)*n2,int(n2),MPI_CXX_DOUBLE_COMPLEX,int(l.receiver),tag,comm.get(),&sends.emplace_back());
     }
     // 2. Kept rows
     for (long iw = 0; iw < kept; ++iw) own(iw);
     // 3. Guests, each returned as soon as it is solved
     MPI_Waitall(int(receives.size()),receives.data(),MPI_STATUSES_IGNORE);
     std::vector<MPI_Request> returns;
-    for (long i = 0; i < long(guest.size()); ++i) {
-      ComplexType* data = shared ? shared+guest[i]*n2 : buffer.data()+i*n2;
+    for (long i = 0; i < long(guest_loan.size()); ++i) {
+      auto const& l = loans[guest_loan[i]];
+      ComplexType* data = shared ? shared+l.id*n2 : buffer.data()+i*n2;
       solve_guest(i, nda::array_view<ComplexType,2>({NP,NQ},data));
       if (!shared)
-        MPI_Isend(data,int(n2),MPI_CXX_DOUBLE_COMPLEX,int(loans[guest_loan[i]].donor),int(guest_loan[i]),comm.get(),&returns.emplace_back());
+        MPI_Isend(data,int(n2),MPI_CXX_DOUBLE_COMPLEX,int(l.donor),tag,comm.get(),&returns.emplace_back());
     }
     // 4. Donors take their results back into the rows they sent
     if (!shared) {
       MPI_Waitall(int(sends.size()),sends.data(),MPI_STATUSES_IGNORE);
       receives.clear();
-      for (long k = 0; k < long(loans.size()); ++k)
-        if (loans[k].donor == me)
-          MPI_Irecv(DP+(loans[k].id-id_first)*n2,int(n2),MPI_CXX_DOUBLE_COMPLEX,int(loans[k].receiver),int(k),comm.get(),&receives.emplace_back());
+      for (auto const& l : loans)
+        if (l.donor == me)
+          MPI_Irecv(DP+(l.id-id_first)*n2,int(n2),MPI_CXX_DOUBLE_COMPLEX,int(l.receiver),tag,comm.get(),&receives.emplace_back());
       MPI_Waitall(int(receives.size()),receives.data(),MPI_STATUSES_IGNORE);
       MPI_Waitall(int(returns.size()),returns.data(),MPI_STATUSES_IGNORE);
     }

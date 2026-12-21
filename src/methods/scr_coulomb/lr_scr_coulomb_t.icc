@@ -400,6 +400,7 @@ void lr_scr_coulomb_t::lr_dyson_W_in_place(
   long nblocked = 0;
   // Time and count of the matrices by leg class: 0 dense legs, 1 legs with complex blocks, 2 legs with real blocks
   double class_time[3] = {0, 0, 0}, class_count[3] = {0, 0, 0};
+
   auto leg_class = [](auto& left, auto& right) {
     return (!left.real_blocks.empty() || !right.real_blocks.empty()) ? 2 : (left.basis || right.basis) ? 1 : 0;
   };
@@ -440,20 +441,10 @@ void lr_scr_coulomb_t::lr_dyson_W_in_place(
                  "LR W: lent matrices require whole frequency rows of one q on the Γ field layout");
     _blocks->solve_lent(comm, DeltaPi_loc.data(), origin[1]*nw_g + origin[0], shared, NP_loc, NQ_loc,
         [&](long iw) { solve(iw,0); },
-        [&](long, nda::array_view<ComplexType,2> matrix) {
-          auto& leg=_blocks->rows.at(index++).right;
-          const long cls = leg_class(leg, leg);
-          const double t_matrix = MPI_Wtime();
-          struct lap_t { double& t; double& n; double t0; ~lap_t() { t += MPI_Wtime() - t0; n += 1; } }
-            lap{class_time[cls], class_count[cls], t_matrix};
-          if (leg.basis) {
-            leg.apply<false>(matrix,Tmp_PQ,scratch,leg_work,_Timer);
-            leg.apply<true>(Tmp_PQ,matrix,scratch,leg_work,_Timer);
-            nblocked+=2;
-          } else {
-            nda::blas::gemm(ComplexType(1), leg.dense_W, matrix, ComplexType(0), Tmp_PQ);
-            nda::blas::gemm(ComplexType(1), Tmp_PQ, leg.dense_W, ComplexType(0), matrix);
-          }
+        [&](long i, nda::array_view<ComplexType,2> matrix) {
+          // the guest's own leg on both sides, as for a kept row (dense: the received W)
+          auto& dense = _blocks->rows.at(index).right.dense_W;
+          lr_dyson_one(dense, matrix, dense);
         });
   } else if (weighted) {
     for (long id : weighted->own()) solve(weighted->w_of(id), weighted->local_q(id));
@@ -475,7 +466,7 @@ void lr_scr_coulomb_t::lr_dyson_W_in_place(
     double class_sum[6] = {class_time[0], class_time[1], class_time[2], class_count[0], class_count[1], class_count[2]};
     if (comm.root()) MPI_Reduce(MPI_IN_PLACE, class_sum, 6, MPI_DOUBLE, MPI_SUM, 0, comm.get());
     else MPI_Reduce(class_sum, nullptr, 6, MPI_DOUBLE, MPI_SUM, 0, comm.get());
-    if (_blocks->kept<0) _blocks->sample=local[0];
+    if (_blocks->kept<0) _blocks->sample=local[0];   // the first call fixes the assignment: load of this rank = its measured time
     std::vector<double> all(comm.root() ? 3*comm.size() : 0);
     MPI_Gather(local,3,MPI_DOUBLE,all.data(),3,MPI_DOUBLE,0,comm.get());
     if (comm.root()) {
@@ -487,6 +478,12 @@ void lr_scr_coulomb_t::lr_dyson_W_in_place(
       }
       app_log(2, "LR W products: mean {:.3f} s, max {:.3f} s on rank {} ({:.0f}/{:.0f} legs blocked)",
               sum/comm.size(), all[3*slowest], slowest, all[3*slowest+1], all[3*slowest+2]);
+      // The lending was planned for max/mean = predicted_ratio; report once if a later call is clearly worse
+      if (_blocks->kept>=0 && !_blocks->imbalance_reported && all[3*slowest] > 1.25*_blocks->predicted_ratio*sum/comm.size()) {
+        _blocks->imbalance_reported = true;
+        app_log(1, "LR W lending: measured max/mean {:.3f} is above the predicted {:.3f} (the first call, which fixed the assignment, was not representative)",
+                all[3*slowest]*comm.size()/sum, _blocks->predicted_ratio);
+      }
       auto mean_ms = [&](int c) { return class_sum[3+c] > 0 ? 1e3*class_sum[c]/class_sum[3+c] : 0.0; };
       app_log(2, "LR W products per matrix (mean ms [matrices]): dense {:.2f} [{:.0f}], complex blocks {:.2f} [{:.0f}], "
                  "real blocks {:.2f} [{:.0f}]", mean_ms(0), class_sum[3], mean_ms(1), class_sum[4], mean_ms(2), class_sum[5]);
@@ -934,7 +931,9 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
     memory::darray_view_t<nda::array<ComplexType,4>,mpi3::communicator> view(
         W.communicator(),W.grid(),W.global_shape(),W.origin(),W.block_size(),local);
     lr_dyson_W_in_place(view,W,W,*_balance,_W_full_borrowed,_W_full_borrowed,*_pool_comm,plane.local().data());
+    _Timer.start("LR_W_BLOCK_SETUP");
     _blocks->share_blocks(thc,W,true);
+    _Timer.stop("LR_W_BLOCK_SETUP");
     _Timer.start("LR_W_FT_W_TO_TAU");
     plane.node_sync();
     transform(false);
@@ -968,7 +967,9 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
     _Timer.stop("LR_W_FREQ_COMM");
     lr_dyson_W_in_place(local, W, W, *_balance, _W_full_borrowed, _W_full_borrowed, *_pool_comm);
     // Frequency layout without a shared plane: the first product measures every rank, then matrices are lent between ranks
+    _Timer.start("LR_W_BLOCK_SETUP");
     _blocks->share_blocks(thc, W, false);
+    _Timer.stop("LR_W_BLOCK_SETUP");
     _Timer.start("LR_W_FREQ_COMM");
     math::nda::redistribute(local, dDeltaPi_wqPQ);
     _Timer.stop("LR_W_FREQ_COMM");

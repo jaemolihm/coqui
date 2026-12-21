@@ -1211,12 +1211,12 @@ TEST_CASE("lr_w_shared_basis", "[math]")
       leg.blocks = {ComplexType(w,world.rank())};
     }
     cache.lend_checked(W, [&](long) -> auto const& { return b; }, false);
-    CHECK(cache.kept + long(cache.guest.size()) == long(cache.rows.size()));
+    CHECK(cache.kept + long(cache.guest_loan.size()) == long(cache.rows.size()));
     for (long i=0; i<cache.kept; ++i)
       CHECK(cache.rows[i].right.blocks[0] == ComplexType(i,world.rank()));
-    for (long i=0; i<long(cache.guest.size()); ++i)
-      CHECK(cache.rows[cache.kept+i].right.blocks[0] == ComplexType(cache.guest[i],0));
-    long moved=cache.guest.size();
+    for (long i=0; i<long(cache.guest_loan.size()); ++i)
+      CHECK(cache.rows[cache.kept+i].right.blocks[0] == ComplexType(cache.loans[cache.guest_loan[i]].id,0));
+    long moved=cache.guest_loan.size();
     MPI_Allreduce(MPI_IN_PLACE,&moved,1,MPI_LONG,MPI_SUM,world.get());
     CHECK((moved == 0) == mismatch);
     if (world.root()) CHECK(cache.kept + moved == 6);
@@ -1262,19 +1262,19 @@ TEST_CASE("lr_w_lending_two_stores", "[math]")
       for (long e = 0; e < 8; ++e) leg.real_blocks[e] = real_value(world.rank(), w, e);
     }
     cache.lend_checked(W, [&](long) -> auto const& { return b; }, false);
-    long moved = cache.guest.size();
+    long moved = cache.guest_loan.size();
     MPI_Allreduce(MPI_IN_PLACE, &moved, 1, MPI_LONG, MPI_SUM, world.get());
     CHECK(moved >= 1);   // the slow rank lends
-    CHECK(cache.kept + long(cache.guest.size()) == long(cache.rows.size()));
+    CHECK(cache.kept + long(cache.guest_loan.size()) == long(cache.rows.size()));
     for (long i = 0; i < cache.kept; ++i) {
       auto const& leg = cache.rows[i].right;
       if (dense_donor && world.root()) continue;
       CHECK(leg.blocks[0] == complex_value(world.rank(), i, 0));
       for (long e = 0; e < 8; ++e) CHECK(leg.real_blocks[e] == real_value(world.rank(), i, e));
     }
-    for (long i = 0; i < long(cache.guest.size()); ++i) {
+    for (long i = 0; i < long(cache.guest_loan.size()); ++i) {
       auto const& leg = cache.rows[cache.kept + i].right;
-      long q = cache.guest[i] / nw, w = cache.guest[i] % nw;
+      long q = cache.loans[cache.guest_loan[i]].id / nw, w = cache.loans[cache.guest_loan[i]].id % nw;
       if (dense_donor && q == 0) {
         REQUIRE(leg.basis == nullptr);
         CHECK(leg.dense_W(0, 0) == dense_value(q, w));
@@ -1330,7 +1330,7 @@ TEST_CASE("lr_w_lending_products", "[math]")
       std::vector<long> node_of(ranks);
       for (long r = 0; r < ranks; ++r) node_of[r] = r / ranks_per_node;
       cache.lend_checked(W, [&](long) -> auto const& { return b; }, false, node_of);
-      long guests = cache.guest.size();
+      long guests = cache.guest_loan.size();
       MPI_Allreduce(MPI_IN_PLACE, &guests, 1, MPI_LONG, MPI_SUM, world.get());
       CHECK(guests >= 1);
       long across = 0;
@@ -1367,5 +1367,112 @@ TEST_CASE("lr_w_lending_products", "[math]")
         for (long w = 0; w < nw; ++w) CHECK(nda::frobenius_norm(DP(w, 0, nda::ellipsis{}) - expected(w, nda::ellipsis{})) < 1e-12 * nda::frobenius_norm(expected(w, nda::ellipsis{})));
       }
     }
+}
+
+// lr_w_irrep_cache::lend_checked + solve_lent on random loads, row counts, q splits over several owners, node maps and node caps, with
+// the ΔΠ rows in a window shared by all ranks (as on one host) and in each rank's own memory (as on several nodes), three calls each.
+// Checks: (a) the own and guest products of all ranks together are exactly the nq*nw matrices; every row equals M ΔΠ M of its own (q, ω) after each call
+// (a lost or misplaced guest result changes a row); a donor is never a receiver; (c) the legs received by a node stay within max_node_bytes (the
+// capped trials use a cap of two matrices per node).
+TEST_CASE("lr_w_lending_random", "[math]")
+{
+  using C = ComplexType;
+  auto world = boost::mpi3::environment::get_world_instance();
+  const long ranks = world.size(), me = world.rank();
+  if (ranks < 2) return;
+  std::mt19937 rng(1234);
+  long total_loans = 0, capped_loans = 0;
+  for (int trial = 0; trial < 40; ++trial) {
+    const long n = trial % 4 == 3 ? 150 : 3, nw = 7;
+    const long nq = std::max(1L, ranks / 2 + (long(rng()) & 1));
+    // owners: the rows of a q in contiguous pieces, each piece on one rank
+    std::vector<long> q_of(ranks), lo(ranks), num(ranks), own(nq, ranks / nq);
+    for (long r = 0; r < ranks % nq; ++r) ++own[r];
+    for (long q = 0, r = 0; q < nq; ++q)
+      for (long i = 0; i < own[q]; ++i, ++r) {
+        auto [a, b] = itertools::chunk_range(0L, nw, own[q], i);
+        q_of[r] = q; lo[r] = a; num[r] = b - a;
+      }
+    using matrices = methods::solvers::lr_w_irrep_cache::matrices;
+    matrices W(std::addressof(world), {ranks,1,1,1}, {nw,nq,n,n}, {num[me],1,n,n}, {lo[me],q_of[me],0,0}, {1,1,n,n});
+    auto gen = [&](long q, long w, long k) {
+      std::mt19937 g(1000*k + 100*q + w + 7919*trial); std::normal_distribution<double> d;
+      nda::array<C,2> M(n,n); for (auto& x : M) x = C(d(g), d(g)); return M; };
+    methods::solvers::lr_w_irrep_cache cache;
+    for (long w = 0; w < num[me]; ++w) { cache.rows.emplace_back(); W.local()(w,0,nda::ellipsis{}) = gen(q_of[me], lo[me]+w, 0); }
+    // every rank draws the same loads and node map (same seed)
+    std::vector<long> node(ranks);
+    std::vector<double> samples(ranks);
+    for (long r = 0; r < ranks; ++r) samples[r] = trial % 5 == 0 ? 1.0 : 0.1 + 10.0*(rng()%1000)/1000.;
+    if (trial % 5 == 0) samples[rng() % ranks] = 50;
+    for (long r = 0; r < ranks; ++r) node[r] = 10 * long(rng() % 3);
+    cache.sample = samples[me];
+    const bool capped = trial % 3 == 1;
+    if (capped) cache.max_node_bytes = 2*n*n*16;
+    const bool shared = trial % 2 == 1 && trial % 4 != 3;   // the large matrices stay in each rank's own memory
+    if (shared) for (auto& x : node) x = 0;
+    cache.lend_checked(W, [&](long) -> auto const& { return cache.bases[0]; }, shared, node);
+    std::map<long,long> received; std::vector<int> role(ranks, 0);
+    for (auto const& l : cache.loans) {
+      ++received[node[l.receiver]];
+      CHECK((role[l.donor] & 2) == 0); CHECK((role[l.receiver] & 1) == 0);
+      role[l.donor] |= 1; role[l.receiver] |= 2;
+    }
+    total_loans += cache.loans.size();
+    if (capped) capped_loans += cache.loans.size();
+    for (auto [nd, c] : received) CHECK(c * n*n*16 <= cache.max_node_bytes);
+    // storage of the ΔΠ rows: one array for all ranks in a shared window, or the rank's own rows
+    MPI_Win win; C* base = nullptr; C* plane = nullptr;
+    MPI_Win_allocate_shared(me == 0 ? nq*nw*n*n*16 : 0, 1, MPI_INFO_NULL, world.get(), &base, &win);
+    MPI_Aint size; int unit; MPI_Win_shared_query(win, 0, &size, &unit, &plane);
+    nda::array<C,3> mine(num[me], n, n);
+    const long id0 = q_of[me]*nw + lo[me];
+    C* DP = shared ? plane + id0*n*n : mine.data();
+    nda::array_view<C,3> D({num[me],n,n}, DP);
+    nda::array<C,2> T(n,n);
+    for (int call = 0; call < 3; ++call) {
+      for (long w = 0; w < num[me]; ++w) D(w, nda::ellipsis{}) = gen(q_of[me], lo[me]+w, 1+call);
+      MPI_Barrier(world.get());
+      long solved[1] = {0};
+      cache.solve_lent(world, DP, id0, shared ? plane : nullptr, n, n,
+        [&](long iw) { ++solved[0]; auto X = D(iw, nda::ellipsis{}); nda::blas::gemm(C(1), W.local()(iw,0,nda::ellipsis{}), X, C(0), T); nda::blas::gemm(C(1), T, W.local()(iw,0,nda::ellipsis{}), C(0), X); },
+        [&](long i, nda::array_view<C,2> X) { ++solved[0]; auto& L = cache.rows[cache.kept+i].right.dense_W; nda::blas::gemm(C(1), L, X, C(0), T); nda::blas::gemm(C(1), T, L, C(0), X); });
+      MPI_Barrier(world.get());
+      MPI_Allreduce(MPI_IN_PLACE, solved, 1, MPI_LONG, MPI_SUM, world.get());
+      CHECK(solved[0] == nq*nw);
+      for (long w = 0; w < num[me]; ++w) {
+        auto M = gen(q_of[me], lo[me]+w, 0), X = gen(q_of[me], lo[me]+w, 1+call);
+        nda::blas::gemm(C(1), M, X, C(0), T); nda::blas::gemm(C(1), T, M, C(0), X);
+        CHECK(nda::frobenius_norm(D(w, nda::ellipsis{}) - X) < 1e-12*nda::frobenius_norm(X));
+      }
+    }
+    MPI_Win_free(&win);
+  }
+  CHECK(total_loans > 0);
+  CHECK(capped_loans > 0);
+}
+
+// lr_w_irrep_cache::lend_checked: the first loan of the heaviest rank 0 goes to the lightest rank of its own node (rank 1) if the lightest
+// rank of the other nodes is lighter by less than internode_margin (0.3 s), and to that rank (2) if it is lighter by more.
+TEST_CASE("lr_w_lending_margin", "[math]")
+{
+  auto world = boost::mpi3::environment::get_world_instance();
+  const long ranks = world.size();
+  if (ranks < 4) return;
+  for (double gap : {0.2, 0.5}) {
+    INFO("load gap " << gap);
+    auto W = make_distributed_array<nda::array<ComplexType,4>>(world, {1,ranks,1,1}, {6,ranks,1,1}, {1,1,1,1});
+    methods::solvers::lr_w_irrep_cache cache;
+    for (long w = 0; w < 6; ++w) cache.rows.emplace_back();
+    std::vector<long> node(ranks);
+    for (long r = 0; r < ranks; ++r) node[r] = r / 2;
+    const long me = world.rank();
+    // rank 0: 6 s; rank 1 (node 0): 0.6 s; the lightest rank of the other nodes (rank 2): 0.6 - gap; all others 0.7 s
+    cache.sample = me == 0 ? 6.0 : me == 1 ? 0.6 : me == 2 ? 0.6 - gap : 0.7;
+    cache.lend_checked(W, [&](long) -> auto const& { return cache.bases[0]; }, true, node);
+    REQUIRE(!cache.loans.empty());
+    CHECK(cache.loans[0].donor == 0);
+    CHECK(cache.loans[0].receiver == (gap < cache.internode_margin ? 1 : 2));
+  }
 }
 } // bdft_tests
