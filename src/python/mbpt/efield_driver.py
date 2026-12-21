@@ -37,7 +37,7 @@ _METHODS = ("none", "Hartree", "HF", "GW0", "GW")
 def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=None,
                   reuse_W=False, recompute_W=False,
                   screened_interaction_file=None, born_charges=False, field_from_z=False, field_ibz=False, w_irrep_blocks=False,
-                  field_time_reversal=False, field_forward_cache_gib=0, field_shared_w=False, parent_h_int=None,
+                  field_time_reversal=False, field_forward_cache_gib=0, field_shared_w=False,
                   response_div_treatment=None, field_symmetry_diagnostics=False):
     r"""
     Electronic dielectric tensor eps_inf of an insulator from Q = 0 LR solves.
@@ -55,7 +55,8 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
         ``prefix`` of the ground-state checkpoint and optionally ``output`` (default prefix), ``input_type``,
         ``input_iter``, ``h0_source``, as run_lr.
     h_int : ThcCoulomb
-        THC Coulomb integrals of a full-BZ, npol = 1 mean field that carries ``Orbitals/v0_skxij``.
+        THC Coulomb integrals of a full-BZ, npol = 1 mean field that carries ``Orbitals/v0_skxij`` (with
+        ``field_ibz``: of its symmetry-reduced counterpart).
     method : {"none", "Hartree", "HF", "GW0", "GW"}
         Kernel ladder rung. The ground state must have the self-energy of the rung: Sigma = 0 for
         none/Hartree/HF, the GW Sigma for GW0 and GW (checked in C++). "GW" is the full kernel
@@ -147,12 +148,10 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
         q points. For a split pivot tile, the self-energy gathers the required
         symmetry images from one shared τ slice at a time.
 
-        Eligible HSEX runs with recompute_W=True and reuse_W=False evaluate
-        and check equilibrium W at every q in batches. This path keeps frequency
-        matrices for representative q points, the static HSEX slice and the
-        real-space W columns needed by the self-energy. Other layouts use the
-        standard W setup. The log identifies the batched path with
-        "streamed equilibrium W complete". Default False.
+        Takes the symmetry-reduced (IBZ) mean field and THC, built with closed pivots and parent symmetry
+        (``store_parent_symmetry``), with recompute_W=True and an HSEX preconditioner; the full-BZ input without
+        field_ibz is the dense reference. The equilibrium W is solved on the parent IBZ q points and expanded to the
+        star representatives (log line "parent B3 equilibrium W complete"). Default False.
 
     Returns
     -------
@@ -189,12 +188,6 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
         raise TypeError("field_shared_w must be a boolean.")
     if field_shared_w and (method != "GW" or not field_time_reversal or not w_irrep_blocks):
         raise ValueError("field_shared_w requires GW, field_time_reversal and w_irrep_blocks.")
-    if parent_h_int is not None:
-        if not isinstance(parent_h_int, type(h_int)):
-            raise TypeError("parent_h_int must be a ThcCoulomb instance.")
-        if method not in ("GW0", "GW") or not (recompute_W and not reuse_W and field_ibz and w_irrep_blocks):
-            raise ValueError("parent_h_int requires method in ('GW0', 'GW'), recompute_W=True, "
-                             "reuse_W=False, field_ibz=True, and w_irrep_blocks=True.")
 
     efield_params = dict(params)
     if not isinstance(field_symmetry_diagnostics, (bool, np.bool_)):
@@ -221,10 +214,7 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
         efield_params["response_div_treatment"] = str(response_div_treatment)
 
     from coqui._lib.mbpt_module import run_lr_efield as run_lr_efield_cpp
-    if parent_h_int is not None:
-        run_lr_efield_cpp(json.dumps(efield_params), h_int, parent_h_int)
-    else:
-        run_lr_efield_cpp(json.dumps(efield_params), h_int)
+    run_lr_efield_cpp(json.dumps(efield_params), h_int)
 
     return read_efield_results(params, "run_lr_efield")
 

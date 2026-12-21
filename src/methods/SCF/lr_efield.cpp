@@ -737,8 +737,7 @@ void write_efield_results(std::string const& out_file, efield_results const& res
  */
 template<typename eri_t>
 lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<lr_extra_static_modes> const& extra,
-                                    std::optional<nda::array_const_view<ComplexType, 4>> const& bare_vertex_mkij,
-                                    thc_reader_t* parent_thc) {
+                                    std::optional<nda::array_const_view<ComplexType, 4>> const& bare_vertex_mkij) {
   auto& orig_thc = eri.corr_eri->get();
   auto orig_mf = orig_thc.MF();
   auto& mpi = orig_thc.mpi();
@@ -796,15 +795,16 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   utils::check(io::get_value_with_default<std::string>(pt, "unperturbed", "checkpoint") == "checkpoint",
                "run_lr_efield_calc: unperturbed must be 'checkpoint'.");
 
-  // Unfold-free Γ parent path when h_int is already symmetry-reduced (nkpts_ibz < nkpts).
-  const bool parent_unfold = (orig_mf->nkpts_ibz() < orig_mf->nkpts());
+  // field_ibz takes the symmetry-reduced mean field and THC (nkpts_ibz < nkpts) and builds the unfold-free Γ parent view;
+  // the full-BZ input without field_ibz is the dense reference
+  utils::check(!field_ibz || orig_mf->nkpts_ibz() < orig_mf->nkpts(),
+               "run_lr_efield_calc: field_ibz needs a symmetry-reduced mean field and THC (nkpts_ibz < nkpts), but nkpts_ibz = nkpts = {}. "
+               "Use the IBZ mean field and its THC, or run without field_ibz on the full-BZ input.", orig_mf->nkpts());
   std::shared_ptr<mf::MF> full_mf_owner;
   std::optional<thc_reader_t> full_thc_owner;
   lap("1.1 input parse");
-  if (parent_unfold) {
-    utils::check(parent_thc == nullptr,
-                 "run_lr_efield_calc: parent_h_int is redundant when h_int is already symmetry-reduced.");
-    utils::check(field_from_z && field_ibz && w_blocks && recompute_W && !reuse_W && !with_extra &&
+  if (field_ibz) {
+    utils::check(field_from_z && w_blocks && recompute_W && !reuse_W && !with_extra &&
                  orig_mf->nspin() == 1 && orig_mf->npol() == 1 && !orig_mf->is_augmented() && orig_thc.dZ_incore(),
                  "run_lr_efield_calc: symmetry-reduced parent path requires field_from_z, field_ibz, "
                  "w_irrep_blocks, recompute_W=True, reuse_W=False, nspin=1, npol=1, non-augmented MF, "
@@ -821,8 +821,8 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     app_log(2, "field_ibz: unfold-free Γ parent view active ({} IBZ -> {} full k/q, zero unfolded HDF5 files)",
             orig_mf->nkpts_ibz(), orig_mf->nkpts());
   }
-  auto mf = parent_unfold ? full_mf_owner : orig_mf;
-  thc_reader_t& thc = parent_unfold ? *full_thc_owner : orig_thc;
+  auto mf = field_ibz ? full_mf_owner : orig_mf;
+  thc_reader_t& thc = field_ibz ? *full_thc_owner : orig_thc;
   utils::check(mf->nkpts() == mf->nkpts_ibz(),
                "run_lr_efield_calc: the mean field is symmetry-reduced (nkpts_ibz = {} < nkpts = {}). Unfold it to "
                "the full BZ first (mean_field.unfold_mf and post_proc.unfold_checkpoint).", mf->nkpts_ibz(), mf->nkpts());
@@ -868,11 +868,11 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   std::optional<field_symmetry_t> field_sym;
   mf::parent_symmetry_t parent_group;
   if (field_from_z) {
-    parent_group = parent_unfold ? mf::parent_symmetry_from_mf(*orig_mf)
+    parent_group = field_ibz ? mf::parent_symmetry_from_mf(*orig_mf)
                                  : mf::broadcast_parent_symmetry(mpi->comm, *mf);
     field_sym = make_field_symmetry(parent_group, *mf, born_charges);
     // The parent stars of the unfold-free path use time reversal and are seeded with the IBZ k and q points
-    if (parent_unfold) {
+    if (field_ibz) {
       utils::check(field_tr,
                    "run_lr_efield_calc: the symmetry-reduced parent path uses time reversal in its parent stars and needs "
                    "field_time_reversal = true.");
@@ -915,11 +915,11 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
 
   lap("1.2 checks, parent view and MF/THC setup");
   // 2. Unperturbed state: Dyson solver, G(iω), G(τ), Σ(τ), μ; the ground-state diagnostics
-  // On parent_unfold, load directly on *orig_mf (IBZ) so full-BZ 5D G(iw)/G(tau)/Sigma(tau) are never allocated!
-  auto state = load_lr_unperturbed_state(*mpi, parent_unfold ? *orig_mf : *mf, ft, h0_source, prefix,
+  // On field_ibz, load directly on *orig_mf (IBZ) so full-BZ 5D G(iw)/G(tau)/Sigma(tau) are never allocated!
+  auto state = load_lr_unperturbed_state(*mpi, field_ibz ? *orig_mf : *mf, ft, h0_source, prefix,
                                          input_grp, input_iter, "checkpoint", init_timer);
   std::optional<simple_dyson> full_dyson_owner;
-  if (parent_unfold) {
+  if (field_ibz) {
     auto sH0_full = math::shm::make_shared_array<Array_view_4D_t>(*mpi, {ns, nk, nb, nb}, /*striped=*/true);
     auto sS_full = math::shm::make_shared_array<Array_view_4D_t>(*mpi, {ns, nk, nb, nb}, /*striped=*/true);
     auto kp_to_ibz = orig_mf->kp_to_ibz();
@@ -943,7 +943,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     sS_full.node_sync();
     full_dyson_owner.emplace(mf.get(), &ft, std::move(sH0_full), std::move(sS_full));
   }
-  auto& gs_dyson = parent_unfold ? *full_dyson_owner : state.dyson;
+  auto& gs_dyson = field_ibz ? *full_dyson_owner : state.dyson;
   auto& sG_wskij = state.sG_wskij;
   auto const& sS_skij = gs_dyson.sS_skij();
   app_log(2, "run_lr_efield_calc: LR_INIT timers (s): Dyson {:.3f}, read SCF {:.3f}, update G {:.3f}", init_timer.elapsed("LR_INIT_DYSON"),
@@ -970,7 +970,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     if (field_diagnostics) stars->diag = std::make_shared<field_diag_t>();
     lap("2.2 z-subgroup stars");
     stars->check(mpi->comm, sS_skij.local(), false, "S");
-    if (!parent_unfold) {
+    if (!field_ibz) {
       stars->check(mpi->comm, state.sF_skij.local(), false, "F");
       stars->check(mpi->comm, state.sSigma_tskij.local(), false, "Sigma");
       stars->check(mpi->comm, sG_wskij.local(), false, "G(iw)");
@@ -979,9 +979,9 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   }
   { auto released = std::move(state.sF_skij); }  // free F of the ground state: dead after stars->check
   // IBZ compaction of equilibrium sG_wskij (rotated orbital gauge: G(k) = G(k_ibz) or G(k_ibz)^T).
-  // On parent_unfold, sG_wskij is already IBZ-sized and ibz_G_map comes directly from orig_mf.
+  // On field_ibz, sG_wskij is already IBZ-sized and ibz_G_map comes directly from orig_mf.
   std::optional<ibz_G_map_t> ibz_G_map;
-  if (parent_unfold) {
+  if (field_ibz) {
     ibz_G_map_t m;
     m.nk_ibz = orig_mf->nkpts_ibz();
     m.kp_to_ibz = nda::array<int, 1>(orig_mf->kp_to_ibz());
@@ -1096,33 +1096,24 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   if (has_sigma && !use_precond)
     app_log(2, "  - iter_alg DIIS takes no preconditioner: the HSEX preconditioner is dropped");
   const lr_W_needs W_needs{.W_tRPQ = has_sigma, .W_full = kernel_a.sigma_G_dW || (field_ibz && has_sigma), .Wc0 = has_sigma && use_precond};
-  if (parent_thc) {
-    utils::check(field_ibz && w_blocks && recompute_W && !reuse_W && W_needs.Wc0 && !utils::debug_gemm_ft() && mf->nkpts() > 1,
-                 "run_lr_efield_calc: parent_h_int requires field_ibz, w_irrep_blocks, recompute_W=True, "
-                 "reuse_W=False, HSEX preconditioner, FFT path, and nkpts > 1.");
-  }
-  const bool stream = stars && recompute_W && !reuse_W && W_needs.Wc0 && !utils::debug_gemm_ft()
-      && (parent_unfold || parent_thc != nullptr || mpi->comm.size() == mpi->node_comm.size() || mpi->comm.size() >= long(stars->operations.size())*(field_tr ? 2 : 1))
-      && mf->nkpts()>1
-      && (parent_unfold || parent_thc != nullptr || 4*mpi->comm.size() > 5*long(stars->q.representatives.size()))
-      && (ft.nt_b()+1)/2 == (ft.nw_b()+1)/2 && (ft.nt_f()+1)/2 == (ft.nt_b()+1)/2;
-  // The unfold-free parent path has no full-BZ fallback: G is the compact IBZ array, which only the streamed path reads
-  if (parent_unfold)
-    utils::check(stream,
-                 "run_lr_efield_calc: the symmetry-reduced parent path needs the streamed field W, but a prerequisite fails: "
-                 "field_ibz stars {}, W_needs.Wc0 {}, COQUI_DEBUG_GEMM_FT unset {}, nkpts > 1 {}, IAFT half grids equal {} "
-                 "(true required for each).", stars.has_value(), W_needs.Wc0, !utils::debug_gemm_ft(), mf->nkpts() > 1,
+  // field_ibz builds the field W from the parent-IBZ B3 solve; its prerequisites are checked before any work
+  if (field_ibz)
+    utils::check(W_needs.Wc0 && !utils::debug_gemm_ft() && mf->nkpts() > 1 &&
+                     (ft.nt_b()+1)/2 == (ft.nw_b()+1)/2 && (ft.nt_f()+1)/2 == (ft.nt_b()+1)/2,
+                 "run_lr_efield_calc: field_ibz needs the streamed field W, but a prerequisite fails: "
+                 "W_needs.Wc0 {}, COQUI_DEBUG_GEMM_FT unset {}, nkpts > 1 {}, IAFT half grids equal {} "
+                 "(true required for each).", W_needs.Wc0, !utils::debug_gemm_ft(), mf->nkpts() > 1,
                  (ft.nt_b()+1)/2 == (ft.nw_b()+1)/2 && (ft.nt_f()+1)/2 == (ft.nt_b()+1)/2);
   // The A1 and Σ'' solves run on the stars of the whole parent group (T_d for GaP) and time reversal if the unfold-free
   // parent path streams the field W and field_time_reversal is true; otherwise on the stars of the z-subgroup
-  const bool td_solves = parent_unfold && stream && field_tr;
+  const bool td_solves = field_ibz && field_tr;
   // Stars of the parent group and time reversal, seeded with the parent IBZ k and q: the parent stars of the B3 assembly
   // of the streamed field W and, if td_solves, the stars of the A1 and Σ'' solves. Their sources S, B(iω) and 2 B G B are
   // invariant under the parent group, and on the unfold-free view the kernel is covariant under it (X, Z, G and W at
   // every k/q are images of IBZ data). The v_z and A2 solves stay on the stars of the z-subgroup, since v and V^E are z-vectors.
   std::optional<lr_field_stars> scalar_stars;
   lap("2.5 ground-state checks, kernels");
-  if (parent_unfold && stream) {
+  if (field_ibz) {
     auto parent_ops = mf::parent_symmetry_ops(parent_group, *mf);
     std::vector<long> seed_k(orig_mf->nkpts_ibz()), seed_q(orig_mf->nqpts_ibz());
     std::iota(seed_k.begin(), seed_k.end(), 0L);
@@ -1150,8 +1141,8 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   if (td_solves && blocks) blocks_sc = std::make_shared<solvers::lr_w_irrep_cache>();
   lr_W_inputs W;
   lr_W_operands W_scalar_ops;  // W operands of the parent-group stars of the A1 and Σ'' solves (td_solves only)
-  if (stream) {
-    utils::check(!io::check_child_exists(pt,"div_treatment"),"field W must use checkpoint div_treatment");
+  if (field_ibz) {
+    // Using the field W of the parent-IBZ B3 solve (assembled below, no load_lr_W)
     W.ops = std::make_shared<lr_W_operands>();
     W.div_treatment = equilibrium_div;
     W.hf_div_treatment = read_hf_div_treatment(*mpi,input_file,input_grp);
@@ -1162,7 +1153,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     utils::check(div.find("metal") == std::string::npos,
                  "run_lr_efield_calc: the div_treatment '{}' selects the metallic branch, which is not supported, ε∞ needs the "
                  "gapped treatment (note sec:largeDN).", div);
-  if (!stream) state.opt_sG_tskij.reset();
+  if (!field_ibz) state.opt_sG_tskij.reset();
   build_lr_W_operands(*mpi, thc, ft, W_needs, W);
   if (stars) {
     // Test the actual auxiliary matrices, including every stabilizer at Γ.
@@ -1186,55 +1177,17 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
       utils::check(err < 1e-7, "field_ibz: {} violates {} (relative L2 {:.3e})", name,
                    field_tr ? "spatial or time-reversal symmetry" : "spatial symmetry", err);
     };
-    long n = stars->q.target.size();
-    if (!parent_unfold && !parent_thc && (kernel_a.has_F() || kernel_x.has_F()))
-      check_aux("Z", [&](auto compare) {
-        // Z is collective: all ranks fetch twice per batch, including the tail.
-        for (long base = 0; base < n; base += mpi->comm.size()) {
-          long idx = base + mpi->comm.rank();
-          long i = idx < n ? stars->q.target[idx] : 0;
-          auto src = thc.Z(stars->q.rep(i));
-          auto dst = thc.Z(i);
-          if (idx < n) compare(idx, src, dst);
-        }
-      });
-    if (stream) {
-      init_timer.start("LR_INIT_LOAD_W");
-      if (parent_unfold) {
-        auto chi = thc.basis_bar_head();
-        check_aux("Wc(iw)", [&](auto compare) {
-          assemble_field_W_from_parent_B3(
-              *mpi, orig_thc, ft, state.opt_sG_tskij->local(), *scalar_stars, *stars, *mf, thc, W,
-              [&](long q_full) { return chi(q_full, nda::range::all); },
-              compare, td_solves ? &W_scalar_ops : nullptr, blocks.get(), blocks_sc.get());
-        });
-      } else if (parent_thc) {
-        check_aux("Wc(iw)", [&](auto compare) {
-          stream_field_W_from_parent(*mpi, thc, *parent_thc, ft, *state.opt_sG_tskij,
-                                     *stars, parent_group, W, compare);
-        });
-      } else {
-        check_aux("W(iw)", [&](auto compare) {
-          stream_field_W(*mpi,thc,ft,*state.opt_sG_tskij,*stars,W,compare);
-        });
-      }
-      state.opt_sG_tskij.reset();
-      if (!td_solves) scalar_stars.reset();  // the parent stars served the B3 assembly only
-      init_timer.stop("LR_INIT_LOAD_W");
-    } else if (W_needs.W_full)
-      check_aux("W(iw)", [&](auto compare) {
-        // Only the frequency axis is split so both pivot permutations are local.
-        auto& full = *W.ops->dW_full_wqPQ;
-        auto dense = math::nda::make_distributed_array<nda::array<ComplexType,4>>(
-            mpi->comm, {mpi->comm.size(),1,1,1}, full.global_shape());
-        math::nda::redistribute(full, dense);
-        auto w = dense.local();
-        for (long iw = 0; iw < w.extent(0); ++iw)
-          for (long idx = 0; idx < n; ++idx) {
-            long i = stars->q.target[idx];
-            compare(idx, w(iw,stars->q.rep(i),nda::ellipsis{}), w(iw,i,nda::ellipsis{}));
-          }
-      });
+    init_timer.start("LR_INIT_LOAD_W");
+    auto chi = thc.basis_bar_head();
+    check_aux("Wc(iw)", [&](auto compare) {
+      assemble_field_W_from_parent_B3(
+          *mpi, orig_thc, ft, state.opt_sG_tskij->local(), *scalar_stars, *stars, *mf, thc, W,
+          [&](long q_full) { return chi(q_full, nda::range::all); },
+          compare, td_solves ? &W_scalar_ops : nullptr, blocks.get(), blocks_sc.get());
+    });
+    state.opt_sG_tskij.reset();
+    if (!td_solves) scalar_stars.reset();  // the parent stars served the B3 assembly only
+    init_timer.stop("LR_INIT_LOAD_W");
   }
 
   app_log(2, "run_lr_efield_calc: LR_INIT_LOAD_W {:.3f} s", init_timer.elapsed("LR_INIT_LOAD_W"));
@@ -1274,7 +1227,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   // owners of `cache`. Streamed field W only (the parent B3 assembly writes the cache directly when its layout applies,
   // and leaves no q-distributed copy): a loaded or reuse_W operand is never dropped.
   auto release_q_dist_W = [&](std::shared_ptr<solvers::lr_w_irrep_cache> const& cache, lr_W_operands& ops) {
-    if (stream && cache && cache->frequency_W && ops.dW_full_wqPQ) {
+    if (field_ibz && cache && cache->frequency_W && ops.dW_full_wqPQ) {
       utils::check(cache->frequency_W->global_shape() == ops.dW_full_wqPQ->global_shape(),
                    "field W: frequency cache shape mismatch");
       ops.dW_full_wqPQ.reset();
@@ -1287,7 +1240,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     lr_params p;
     if (phase_stars) p.field_stars = phase_stars;
     if (ibz_G_map) p.ibz_G_map = &*ibz_G_map;
-    if (stream && kernel.sigma_G_dW) p.field_G = &field_G;
+    if (field_ibz && kernel.sigma_G_dW) p.field_G = &field_G;
     if (kernel.sigma_G_dW) p.w_irrep_blocks = phase_blocks;
     p.hf_U_cache = &hf_U_cache;
     fill_lr_kernel_params(p, kernel, W, iter_params, max_iter, tol, /*fix_density=*/false, /*save_DeltaG=*/false);
@@ -1638,7 +1591,6 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
 // run_lr_efield_calc instantiation (THC only, as run_lr_calc)
 template lr_efield_output run_lr_efield_calc(mb_eri_t<thc_reader_t, thc_reader_t, thc_reader_t, thc_reader_t>&,
                                              ptree const&, std::optional<lr_extra_static_modes> const&,
-                                             std::optional<nda::array_const_view<ComplexType, 4>> const&,
-                                             thc_reader_t*);
+                                             std::optional<nda::array_const_view<ComplexType, 4>> const&);
 
 } // namespace methods

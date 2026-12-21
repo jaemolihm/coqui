@@ -346,8 +346,7 @@ struct lr_efield_output {
 template<typename eri_t>
 lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt,
                                     std::optional<lr_extra_static_modes> const& extra = std::nullopt,
-                                    std::optional<nda::array_const_view<ComplexType, 4>> const& bare_vertex_mkij = std::nullopt,
-                                    thc_reader_t* parent_thc = nullptr);
+                                    std::optional<nda::array_const_view<ComplexType, 4>> const& bare_vertex_mkij = std::nullopt);
 
 /**
  * Phonon linear response at wavevector q = `q_vec`: the 3 n_atom bare phonon perturbations g_κα(q) of

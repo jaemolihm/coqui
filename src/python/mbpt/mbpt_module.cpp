@@ -119,13 +119,6 @@ namespace coqui_py {
     methods::run_lr_efield_calc(mb_eri, parser.get_root());
   }
 
-  void run_lr_efield(const std::string &efield_params, ThcCoulomb &h_int, ThcCoulomb &parent_h_int) {
-    auto parser = InputParser(efield_params);
-    methods::mb_eri_t mb_eri(h_int.get_eri());
-    methods::run_lr_efield_calc(mb_eri, parser.get_root(), std::nullopt, std::nullopt,
-                                &parent_h_int.get_eri());
-  }
-
 
   /**
    * @brief Phonon linear response at q from CoQuí's own bare phonon vertex (see methods::run_phonon_calc)
