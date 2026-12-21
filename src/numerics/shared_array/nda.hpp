@@ -79,14 +79,17 @@ namespace math {
         }
         // 2. Rank j gets piece j of every rank; own piece is summed in rank order, 3. then sent to all
         scratch.resize(p * my_len);
-        MPI_Alltoallv(xw, send_bytes.data(), send_displ.data(), MPI_BYTE, scratch.data(), recv_bytes.data(), recv_displ.data(),
-                      MPI_BYTE, inter.get());
+        utils::check(MPI_Alltoallv(xw, send_bytes.data(), send_displ.data(), MPI_BYTE, scratch.data(), recv_bytes.data(),
+                                   recv_displ.data(), MPI_BYTE, inter.get()) == MPI_SUCCESS,
+                     "internode_sum_in_place: MPI_Alltoallv failed");
         for (long e = 0; e < my_len; ++e) {
           T s = scratch[e];
           for (long j = 1; j < p; ++j) s += scratch[j * my_len + e];
           xw[my_lo + e] = s;
         }
-        MPI_Allgatherv(MPI_IN_PLACE, 0, MPI_BYTE, xw, send_bytes.data(), send_displ.data(), MPI_BYTE, inter.get());
+        utils::check(MPI_Allgatherv(MPI_IN_PLACE, 0, MPI_BYTE, xw, send_bytes.data(), send_displ.data(), MPI_BYTE,
+                                    inter.get()) == MPI_SUCCESS,
+                     "internode_sum_in_place: MPI_Allgatherv failed");
       }
     }
 
