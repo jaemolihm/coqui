@@ -22,7 +22,7 @@ inline auto field_W_storage(auto& mpi, lr_field_stars& stars, auto& mf, long nh,
   }
   stars.packed_W.emplace(lr_field_stars::W_tile{grid,block,org,shape});
   auto map = make_pair_orbit_maps(stars.piv, stars.operations, nda::array<double,2>(mf.kpts_crystal()),
-                                 mf.kp_grid(), org[2], shape[2], org[3], shape[3], true);
+                                 mf.kp_grid(), org[2], shape[2], org[3], shape[3], nullptr, true);
   auto pool = mpi.comm.split(org[0], mpi.comm.rank());
   long count = map.reps.size();
   std::vector<long> counts(pool.size());

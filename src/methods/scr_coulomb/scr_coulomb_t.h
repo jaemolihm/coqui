@@ -113,6 +113,17 @@ namespace solvers {
      *                            blocks (its little-group average, so for a THC whose Z is not exactly symmetric W differs
      *                            from the dense solve by that asymmetry). Matrices
      *                            are balanced over the ranks by their block cost. W_ranks_per_matrix must be 0 or 1.
+     * @param unordered_pair_orbits - opt-in (needs w_irrep_blocks, the tau-side branch of dyson_W_from_Pi_tau): Pi and W(tau) are
+     *                            Hermitian in the pivot basis, so only one of the blocks (o, o') and (o', o) of closed pivot blocks
+     *                            is computed (pair_orbit_selection_t): Pi on the representatives of the selected block pairs, the
+     *                            irrep-block entries of the selected block pairs are transformed and exchanged, the unselected
+     *                            entries are filled from their conjugate transposes before the block solve, and W(tau) holds the
+     *                            selected block pairs only (the rest of the tile is zero). Aborts where the dense W tile is needed.
+     *                            Changes results at the anti-Hermitian part of Pi and W.
+     * @param real_pair_orbits  - opt-in (needs unordered_pair_orbits): Pi works in real R space on the representatives: G(tau), G(beta-tau)
+     *                            and Pi are real there (time reversal), so the k <-> R transforms are real transforms of the half spectrum
+     *                            (fft_kR_t::half_to_real, real_to_half), the Hadamard product is real and the G_R_reps cache is real.
+     *                            Changes results at the imaginary part of the R-space values (round-off).
      */
     scr_coulomb_t(
         const imag_axes_ft::IAFT *ft,
@@ -121,7 +132,9 @@ namespace solvers {
       bool pivot_permutation = false,
       bool cache_G_R_reps = false,
       long W_ranks_per_matrix = 0,
-      bool w_irrep_blocks = false);
+      bool w_irrep_blocks = false,
+      bool unordered_pair_orbits = false,
+      bool real_pair_orbits = false);
 
     scr_coulomb_t(scr_coulomb_t const&) = default;
     scr_coulomb_t(scr_coulomb_t &&) = default;
@@ -472,6 +485,8 @@ namespace solvers {
     bool _cache_G_R_reps = false;
     long _W_ranks_per_matrix = 0;
     bool _w_irrep_blocks = false;
+    bool _unordered_pair_orbits = false;
+    bool _real_pair_orbits = false;
     utils::TimerManager _Timer;
     double _W_irrep_t_transform = 0.0, _W_irrep_t_solve = 0.0;   // seconds of this rank in the irrep transforms / block solves
 
@@ -493,6 +508,7 @@ namespace solvers {
       std::shared_ptr<wq_weighted_balance_t> balance;          // who solves which (w, q)
       std::vector<long> solved;                                // ids (q nw + w) of the matrices solved here
       std::vector<long> slot_off;                              // offset of each solved matrix in its store; the last is the total
+      std::optional<pair_orbit_selection_t> selection;         // unordered pair orbits: the selected block pairs of the tile layout
     };
     std::shared_ptr<w_tile_cache_t> _w_tile_cache;
     std::shared_ptr<w_irrep_cache_t> _w_irrep_cache;       // shared between copies of this object
@@ -523,6 +539,8 @@ namespace solvers {
     bool cache_G_R_reps() const { return _cache_G_R_reps; }
     long W_ranks_per_matrix() const { return _W_ranks_per_matrix; }
     bool w_irrep_blocks() const { return _w_irrep_blocks; }
+    bool unordered_pair_orbits() const { return _unordered_pair_orbits; }
+    bool real_pair_orbits() const { return _real_pair_orbits; }
     std::string& screen_type() { return _screen_type; };
     std::string screen_type() const { return _screen_type; };
 

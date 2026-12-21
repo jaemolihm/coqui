@@ -262,6 +262,9 @@ auto distributed_tau_to_w(mpi3::communicator& comm,
   return dX_wskij_out;
 }
 
+/**
+ * A_ij <- (A_ij + A_ij^dagger)/2 over the last two axes of A_ij.
+ */
 template<nda::MemoryArray Array_t>
 void hermitize_in_tau(Array_t &&A_ij, std::string name="") {
   constexpr int rank = ::nda::get_rank<Array_t>;
@@ -275,10 +278,30 @@ void hermitize_in_tau(Array_t &&A_ij, std::string name="") {
   long dim0 = std::accumulate(A_ij.shape().begin(), A_ij.shape().end()-2, 1, std::multiplies<>{});
   auto A_Iij = nda::reshape(A_ij, std::array<long,3>{dim0,nbnd,nbnd});
   nda::array<value_type, 2> buffer(nbnd, nbnd);
-  for (size_t I=0; I<dim0; ++I) {
+  for (long I=0; I<dim0; ++I) {
     buffer = ( A_Iij(I,nda::ellipsis{}) + nda::conj(nda::transpose(A_Iij(I,nda::ellipsis{}))) ) * 0.5;
     A_Iij(I,nda::ellipsis{}) = buffer;
   }
+}
+
+/**
+ * hermitize_in_tau of a node-shared array, with the matrices split between the ranks of node_comm (every rank of the
+ * node calls it). Called by scf_loop for F, K, Sigma, Dm and G, which the node root used to hermitize alone; the
+ * matrices are independent, so the result is bitwise that of the serial call.
+ */
+template<typename sArray>
+void hermitize_in_tau_node_parallel(mpi3::shared_communicator &node_comm, sArray &sA, std::string name="") {
+  auto shape = sA.shape();
+  long dim0 = 1;
+  for (size_t i = 0; i + 2 < shape.size(); ++i) dim0 *= shape[i];
+  long nbnd = shape[shape.size()-1];
+  // 1. This rank's slice [I_begin, I_end) of the leading-axes-flattened matrices
+  auto [I_begin, I_end] = itertools::chunk_range(0, dim0, long(node_comm.size()), long(node_comm.rank()));
+  auto A_Iij = nda::reshape(sA.local(), std::array<long,3>{dim0, nbnd, nbnd});
+  sA.win().fence();
+  // 2. A <- (A + A^dagger)/2 on the slice
+  hermitize_in_tau(A_Iij(nda::range(I_begin, I_end), nda::ellipsis{}), name);
+  sA.win().fence();
 }
 
 auto get_mf_MOs(utils::mpi_context_t<mpi3::communicator> &context, mf::MF &mf)
@@ -496,10 +519,11 @@ double update_mu(double old_mu, dyson_type& dyson, const mf::MF &mf,
  * Compute the total number of electrons as a function of mu and spectra
  * @param mu - [INPUT] chemical potential
  * @param spectra - [INPUT] eigenvalues of F + Sigma(iwn)
- * @return - Nelec
+ * @param comm - [INPUT] the Matsubara sum is striped over its ranks (collective: every rank calls with the same mu)
+ * @return - Nelec, the value of rank 0 of comm on every rank
  */
 double compute_Nelec(double mu, const nda::array<ComplexType, 4> &spectra,
-                     const mf::MF &mf, const imag_axes_ft::IAFT &FT);
+                     const mf::MF &mf, const imag_axes_ft::IAFT &FT, mpi3::communicator &comm);
 
 /**
  * Mixing (damping or DIIS) of the effective quasiparticle Hamiltonian Heff of one qp-SCF

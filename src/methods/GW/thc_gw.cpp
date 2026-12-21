@@ -91,7 +91,7 @@ namespace methods {
                      "EVALUATE_SIGMA_K", "SIGMA_ALLOC_K", "SIGMA_HADPROD_K",
                      "EVALUATE_SIGMA_R", "SIGMA_ALLOC_R", "SIGMA_TRANSPOSE_R", "SIGMA_FT_R", "SIGMA_HADPROD_R",
                      "IMAG_FT_TtoW", "IMAG_FT_WtoT", "FT_REDISTRIBUTE",
-                     "SIGMA_PROJECT_SETUP", "SIGMA_PROJECT_W", "SIGMA_PROJECT_G", "SIGMA_PERM_W", "SIGMA_PERM_G", "SIGMA_UNPACK_ORBITS", "SIGMA_A2P_K", "SIGMA_TREDUCE_K", "SIGMA_FINAL_REDUCE",
+                     "SIGMA_PROJECT_SETUP", "SIGMA_PROJECT_W", "SIGMA_PROJECT_G", "SIGMA_PERM_W", "SIGMA_PERM_G", "SIGMA_UNPACK_ORBITS", "SIGMA_A2P_K", "SIGMA_A2P_STAGEA", "SIGMA_A2P_STAGEB", "SIGMA_Y_REDUCE", "SIGMA_C_REDUCE", "SIGMA_LIFT_STAGE1", "SIGMA_LIFT_SYNC", "SIGMA_TREDUCE_K", "SIGMA_SYM_FINAL", "SIGMA_FINAL_REDUCE",
                      "SIGMA_DIV"} ) {
         _Timer.add(v);
       }
@@ -99,6 +99,9 @@ namespace methods {
       _Timer.start("TOTAL");
       utils::check(mb_state.sS_skij.has_value(),
                    "gw_t::evaluate: sS_skij (overlap matrix) is not initialized in MBState.");
+      utils::check(mb_state.dW_unordered_pair_orbits == _unordered_pair_orbits,
+                   "gw_t::evaluate: W was computed with unordered_pair_orbits = {} but gw_t has unordered_pair_orbits = {}.",
+                   mb_state.dW_unordered_pair_orbits, _unordered_pair_orbits);
       thc_gw_Xqindep(mb_state.sG_tskij.value().local(), mb_state.sSigma_tskij.value(),
                      mb_state.sS_skij.value().local(),
                      thc, mb_state.dW_tqPQ.value(), mb_state.eps_inv_head.value(), std::addressof(mb_state.G_R_reps));
@@ -135,7 +138,7 @@ namespace methods {
         eval_Sigma_all_kspace(G_tskij, dW_tqPQ, sSigma_tskij, thc, true);
         // collect terms from all processors
         _Timer.start("SIGMA_FINAL_REDUCE");
-        sSigma_tskij.all_reduce();
+        sSigma_tskij.all_reduce_parallel();
         _Timer.stop("SIGMA_FINAL_REDUCE");
       } else if (alg == "perm") {
         auto [tpools, qpools, np_P, np_Q] = dW_tqPQ.grid();
@@ -146,7 +149,7 @@ namespace methods {
         eval_Sigma_all_perm(G_tskij, dW_tqPQ, sSigma_tskij, thc, G_R_reps);
         // collect terms from all processors
         _Timer.start("SIGMA_FINAL_REDUCE");
-        sSigma_tskij.all_reduce();
+        sSigma_tskij.all_reduce_parallel();
         _Timer.stop("SIGMA_FINAL_REDUCE");
       } else {
         utils::check(false, "Unkown algorithm for GW self-energy: {}. either \"R\", \"k\" or \"perm\"", alg);

@@ -21,6 +21,7 @@
 
 #undef NDEBUG
 
+#include <tuple>
 #include "catch2/catch.hpp"
 
 #include "mpi3/environment.hpp"
@@ -29,12 +30,15 @@
 
 #include "utilities/test_common.hpp"
 #include "methods/tests/test_common.hpp"
+#include "methods/tests/closed_pivots.hpp"
 #include "utilities/mpi_context.h"
 #include "mean_field/default_MF.hpp"
 
 #include "methods/ERI/mb_eri_context.h"
 #include "methods/GW/lr_sigma_reduce.hpp"
 #include "methods/ERI/eri_utils.hpp"
+#include "methods/GW/g0_div_utils.hpp"
+#include "methods/HF/thc_solver_comm.hpp"
 #include "methods/SCF/simple_dyson.h"
 #include "methods/SCF/scf_driver.hpp"
 #include "methods/scr_coulomb/lr_w_irrep.hpp"
@@ -284,6 +288,330 @@ namespace bdft_tests {
       solve_thc_gw(mf, 1.2, true);
     }
 
+  }
+
+  // gw_t / scr_coulomb_t(unordered_pair_orbits) vs the same solvers without it (both pivot_permutation, w_irrep_blocks and
+  // cache_G_R_reps), one scGW iteration from G0 on LiH 2x2x2 with symmetry and the 79 closed pivots of
+  // thc_hf_pivot_permutation_qe (4 closed blocks): the self-energy Sigma, the Fock matrix F, the density matrix Dm, the energies and the
+  // eps_inv head of a Hermitian W(tau, q) in the pivot basis, summed from the selected block pairs only (selection of the unordered
+  // pair orbits: block pair (o, o') with o <= o', diagonal blocks whole, the rest of the tile zero) vs the dense head of the whole W.
+  // Negative control: the selected half summed without the selection (as the default path does) is off by O(1).
+  // Runs on one rank (the closed THC pivots of qe_lih222_sym need one tile).
+  TEST_CASE("eps_inv_head_unordered_pair_orbits_qe", "[methods][thc][gw][qe][pivot_permutation]") {
+    auto& mpi = utils::make_unit_test_mpi_context();
+    if (mpi->comm.size() != 1) { app_log(2, "eps_inv_head_unordered_pair_orbits_qe skipped: one rank only"); return; }
+    auto mf = std::make_shared<mf::MF>(mf::default_MF(mpi, "qe_lih222_sym"));
+    std::string pivot_file = "pivots_closed_head_lih222.h5", pivot_seed = "pivots_seed_head_lih222.h5";
+    write_closed_pivots(mpi, mf, 8, pivot_file, pivot_seed);
+    auto pt_thc = methods::make_thc_reader_ptree(0, "", "incore", "", "bdft", 1e-3, 0.4*mf->ecutrho());
+    pt_thc.put("pivot_file", pivot_file);
+    thc_reader_t thc(mf, pt_thc);
+
+    long NP = thc.Np(), nq = mf->nqpts_ibz(), nx = 2;
+    auto const& ps = thc.pivot_symmetry();
+    pair_orbit_selection_t sel;
+    sel.block_start = ps.block_start;
+    sel.block_start.push_back(NP);
+    long nb = sel.block_start.size() - 1;
+    sel.block_of.assign(NP, 0);
+    for (long o = 0; o < nb; ++o) for (long p = sel.block_start[o]; p < sel.block_start[o + 1]; ++p) sel.block_of[p] = o;
+    sel.selected = nda::array<bool, 2>(nb, nb);
+    for (long o = 0; o < nb; ++o) for (long o2 = 0; o2 < nb; ++o2) sel.selected(o, o2) = (o <= o2);
+
+    auto dW = math::nda::make_distributed_array<nda::array<ComplexType, 4>>(mpi->comm, {1, 1, 1, 1}, {nx, nq, NP, NP}, {nx, nq, NP, NP});
+    auto dW_half = math::nda::make_distributed_array<nda::array<ComplexType, 4>>(mpi->comm, {1, 1, 1, 1}, {nx, nq, NP, NP}, {nx, nq, NP, NP});
+    nda::array<ComplexType, 2> A(NP, NP);
+    for (long ix = 0; ix < nx; ++ix) for (long iq = 0; iq < nq; ++iq) {
+      for (long i = 0; i < NP; ++i) for (long j = 0; j < NP; ++j) A(i, j) = ComplexType(std::sin(1.3 * i + 0.7 * j + ix + 2 * iq), std::cos(0.9 * i - 1.1 * j + iq));
+      for (long i = 0; i < NP; ++i) for (long j = 0; j < NP; ++j) {
+        ComplexType w = A(i, j) + std::conj(A(j, i));   // Hermitian
+        dW.local()(ix, iq, i, j) = w;
+        dW_half.local()(ix, iq, i, j) = sel(i, j) ? w : ComplexType(0.0);
+      }
+    }
+    auto dense = methods::solvers::div_utils::eval_eps_inv_q(dW, thc, *mf);
+    auto weighted = methods::solvers::div_utils::eval_eps_inv_q(dW_half, thc, *mf, nullptr, false, &sel);
+    auto unweighted = methods::solvers::div_utils::eval_eps_inv_q(dW_half, thc, *mf);
+    double scale = nda::frobenius_norm(dense);
+    double d_weighted = nda::frobenius_norm(weighted - dense) / scale;
+    double d_unweighted = nda::frobenius_norm(unweighted - dense) / scale;
+    app_log(2, "eps_inv head, half tile vs dense: weighted {:.3e}, unweighted (negative control) {:.3e}", d_weighted, d_unweighted);
+    REQUIRE(d_weighted < 1e-12);
+    REQUIRE(d_unweighted > 1e-2);
+    mpi->comm.barrier();
+    if (mpi->comm.root()) { remove(pivot_file.c_str()); remove(pivot_seed.c_str()); }
+    mpi->comm.barrier();
+  }
+
+  // thc_solver_comm::primary_to_aux_row_groups (lift on the selected sub-blocks of the tile, one gemm per run of selected columns of a
+  // closed block) vs thc_solver_comm::primary_to_aux (dense lift) on the selected block pairs of an irregular selection (o == o' or
+  // o < o' on even o + o'), random G(k_ibz, i, j). The unselected entries are not written (they keep a sentinel).
+  // Negative control: the same lift with the last run of every row group dropped differs from the dense lift by O(1) on the selection.
+  // Runs on one rank (one tile) with the closed THC pivots of qe_lih222_sym.
+  TEST_CASE("primary_to_aux_row_groups_qe", "[methods][thc][gw][qe][pivot_permutation]") {
+    auto& mpi = utils::make_unit_test_mpi_context();
+    if (mpi->comm.size() != 1) { app_log(2, "primary_to_aux_row_groups_qe skipped: one rank only"); return; }
+    auto mf = std::make_shared<mf::MF>(mf::default_MF(mpi, "qe_lih222_sym"));
+    std::string pivot_file = "pivots_closed_lift_lih222.h5", pivot_seed = "pivots_seed_lift_lih222.h5";
+    write_closed_pivots(mpi, mf, 8, pivot_file, pivot_seed);
+    auto pt_thc = methods::make_thc_reader_ptree(0, "", "incore", "", "bdft", 1e-3, 0.4*mf->ecutrho());
+    pt_thc.put("pivot_file", pivot_file);
+    thc_reader_t thc(mf, pt_thc);
+
+    long NP = thc.Np(), ns = mf->nspin(), nkibz = mf->nkpts_ibz(), nbnd = mf->nbnd();
+    auto const& ps = thc.pivot_symmetry();
+    auto sel = make_pair_orbit_selection(ps, {0, NP}, {0, NP});   // one tile; the selection is then overwritten by an irregular one
+    long nblk = sel.n_blocks();
+    sel.selected = nda::array<bool, 2>(nblk, nblk);
+    for (long o = 0; o < nblk; ++o) for (long o2 = 0; o2 < nblk; ++o2) sel.selected(o, o2) = (o == o2) or ((o < o2) == ((o + o2) % 2 == 0));
+
+    nda::array<ComplexType, 4> G(ns, nkibz, nbnd, nbnd);
+    for (long is = 0; is < ns; ++is) for (long ik = 0; ik < nkibz; ++ik) for (long a = 0; a < nbnd; ++a) for (long b = 0; b < nbnd; ++b)
+      G(is, ik, a, b) = ComplexType(std::sin(1.3 * a + 0.7 * b + ik + 2 * is), std::cos(0.9 * a - 1.1 * b + ik));
+    auto make_d = [&]() { return math::nda::make_distributed_array<nda::array<ComplexType, 4>>(mpi->comm, {1, 1, 1, 1}, {ns, nkibz, NP, NP}, {ns, nkibz, NP, NP}); };
+    auto d_dense = make_d(), d_groups = make_d(), d_cut = make_d();
+    d_groups.local() = ComplexType(7.0, 7.0);
+    d_cut.local() = ComplexType(7.0, 7.0);
+    methods::solvers::thc_solver_comm::primary_to_aux(0, 0, G, d_dense, thc, mf->kp_to_ibz(), mf->kp_trev());
+    auto groups = sel.row_groups(0, NP, 0, NP);
+    methods::solvers::thc_solver_comm::primary_to_aux_row_groups(G, d_groups, thc, mf->kp_to_ibz(), mf->kp_trev(), groups);
+    auto groups_cut = groups;
+    for (auto& g : groups_cut) if (not g.runs.empty()) g.runs.pop_back();
+    methods::solvers::thc_solver_comm::primary_to_aux_row_groups(G, d_cut, thc, mf->kp_to_ibz(), mf->kp_trev(), groups_cut);
+
+    // row_groups on an interior tile (blocks 1..2 by blocks 1..3) vs local_mask: every (row, run) pair is selected and the runs cover
+    // all selected local columns of the row
+    {
+      REQUIRE(nblk >= 4);
+      long P0 = sel.block_start[1], NPt = sel.block_start[3] - P0, Q0 = sel.block_start[1], NQt = sel.block_start[4] - Q0;
+      auto mask = sel.local_mask(P0, NPt, Q0, NQt);
+      long n_covered = 0, n_selected = 0;
+      for (auto const& g : sel.row_groups(P0, NPt, Q0, NQt))
+        for (long r = g.row0; r < g.row0 + g.nrow; ++r) {
+          for (auto const& run : g.runs) for (long c = run[0]; c < run[1]; ++c) { REQUIRE(mask(r, c)); ++n_covered; }
+          for (long c = 0; c < NQt; ++c) if (mask(r, c)) ++n_selected;
+        }
+      REQUIRE(n_covered == n_selected);
+    }
+
+    double n_ref = 0.0, n_diff = 0.0, n_cut = 0.0, n_unsel = 0.0;
+    for (long is = 0; is < ns; ++is) for (long ik = 0; ik < nkibz; ++ik) for (long P = 0; P < NP; ++P) for (long Q = 0; Q < NP; ++Q) {
+      auto ref = d_dense.local()(is, ik, P, Q);
+      if (sel(P, Q)) {
+        n_ref += std::norm(ref);
+        n_diff += std::norm(d_groups.local()(is, ik, P, Q) - ref);
+        n_cut += std::norm(d_cut.local()(is, ik, P, Q) - ref);
+      } else {
+        n_unsel += std::norm(d_groups.local()(is, ik, P, Q) - ComplexType(7.0, 7.0));
+      }
+    }
+    double rel = std::sqrt(n_diff / n_ref), rel_cut = std::sqrt(n_cut / n_ref);
+    app_log(2, "row-group lift vs dense lift on the selected pairs: {:.3e}; last run dropped (negative control): {:.3e}; unselected entries touched: {:.3e}", rel, rel_cut, std::sqrt(n_unsel));
+    REQUIRE(rel < 1e-13);
+    REQUIRE(rel_cut > 1e-2);
+    REQUIRE(n_unsel == 0.0);
+    mpi->comm.barrier();
+    if (mpi->comm.root()) { remove(pivot_file.c_str()); remove(pivot_seed.c_str()); }
+    mpi->comm.barrier();
+  }
+
+  // thc_solver_comm::lift_left_factor_node (stage 1 X O of the lift, once per node into a node-shared buffer) + primary_to_aux_row_groups reading it
+  // vs primary_to_aux_row_groups forming stage 1 per row group, on an irregular selection, random G(k_ibz, i, j), on a (np_P, np_Q) rank grid whose
+  // tiles are cut at closed-block starts (np_P = np_Q = 1 on one rank, 2 x 2 on four ranks, ...): ranks of one node share the buffer, each reads
+  // the rows of its own P chunk. Relative L2 difference over the selected entries of every rank (round-off: the gemm shapes differ).
+  // Negative control: the same lift with the rows of the first half of the node buffer zeroed after the node sync differs by O(1).
+  // Skipped when the grid has more tiles than closed blocks.
+  TEST_CASE("lift_left_factor_node_qe", "[methods][thc][gw][qe][pivot_permutation]") {
+    auto& mpi = utils::make_unit_test_mpi_context();
+    auto mf = std::make_shared<mf::MF>(mf::default_MF(mpi, "qe_lih222_sym"));
+    std::string pivot_file = "pivots_closed_node_lih222.h5", pivot_seed = "pivots_seed_node_lih222.h5";
+    write_closed_pivots(mpi, mf, 8, pivot_file, pivot_seed);
+    auto pt_thc = methods::make_thc_reader_ptree(0, "", "incore", "", "bdft", 1e-3, 0.4*mf->ecutrho());
+    pt_thc.put("pivot_file", pivot_file);
+    thc_reader_t thc(mf, pt_thc);
+
+    long NP = thc.Np(), ns = mf->nspin(), nkibz = mf->nkpts_ibz(), nbnd = mf->nbnd();
+    auto const& ps = thc.pivot_symmetry();
+    int np = mpi->comm.size();
+    int np_P = 1;
+    for (int i = 1; i * i <= np; ++i) if (np % i == 0) np_P = i;   // the divisor of np closest to sqrt(np) from below
+    int np_Q = np / np_P;
+    long nblk = ps.block_start.size();
+    if (nblk < std::max(np_P, np_Q)) {
+      app_log(2, "lift_left_factor_node_qe skipped: {} closed blocks, grid ({}, {})", nblk, np_P, np_Q);
+    } else {
+      // Tile cuts at closed-block starts
+      auto cut = [&](int n, int i) { return (i == n) ? NP : long(ps.block_start[(i * nblk) / n]); };
+      int ip = mpi->comm.rank() / np_Q, iq = mpi->comm.rank() % np_Q;   // Q fastest, as the Pi grid
+      long P0 = cut(np_P, ip), NPl = cut(np_P, ip + 1) - P0, Q0 = cut(np_Q, iq), NQl = cut(np_Q, iq + 1) - Q0;
+      auto sel = make_pair_orbit_selection(ps, {0, NP}, {0, NP});
+      long nb_sel = sel.n_blocks();
+      sel.selected = nda::array<bool, 2>(nb_sel, nb_sel);
+      for (long o = 0; o < nb_sel; ++o) for (long o2 = 0; o2 < nb_sel; ++o2) sel.selected(o, o2) = (o == o2) or ((o < o2) == ((o + o2) % 2 == 0));
+      auto groups = sel.row_groups(P0, NPl, Q0, NQl);
+
+      nda::array<ComplexType, 4> G(ns, nkibz, nbnd, nbnd);
+      for (long is = 0; is < ns; ++is) for (long ik = 0; ik < nkibz; ++ik) for (long a = 0; a < nbnd; ++a) for (long b = 0; b < nbnd; ++b)
+        G(is, ik, a, b) = ComplexType(std::sin(1.3 * a + 0.7 * b + ik + 2 * is), std::cos(0.9 * a - 1.1 * b + ik));
+      auto make_d = [&]() {
+        return memory::darray_t<nda::array<ComplexType, 4>, mpi3::communicator>(
+            std::addressof(mpi->comm), {1, 1, np_P, np_Q}, {ns, nkibz, NP, NP}, {ns, nkibz, NPl, NQl}, {0, 0, P0, Q0}, {1, 1, 1, 1});
+      };
+      auto d_ref = make_d(), d_node = make_d(), d_bad = make_d();
+      namespace sc = methods::solvers;
+      sc::thc_solver_comm::primary_to_aux_row_groups(G, d_ref, thc, mf->kp_to_ibz(), mf->kp_trev(), groups);
+
+      auto node_comm = mpi->comm.split_shared();
+      auto rows = sc::thc_solver_comm::make_node_rows(node_comm, P0, NPl);
+      math::shm::shared_array<nda::array<ComplexType, 4>> sA(std::addressof(node_comm), {ns, nkibz, rows.nrows, nbnd}, false);
+      sc::thc_solver_comm::lift_left_factor_node(G, thc, mf->kp_to_ibz(), mf->kp_trev(), rows, sA);
+      sA.node_sync();
+      sc::thc_solver_comm::primary_to_aux_row_groups(G, d_node, thc, mf->kp_to_ibz(), mf->kp_trev(), groups, sA.local(), rows.row_of(P0));
+      // negative control: the first half of the node rows lost
+      sA.node_sync();
+      if (node_comm.root()) {
+        auto A_loc = sA.local();
+        A_loc(nda::range::all, nda::range::all, nda::range(0, std::max(1L, rows.nrows / 2)), nda::range::all) = ComplexType(0.0);
+      }
+      sA.node_sync();
+      sc::thc_solver_comm::primary_to_aux_row_groups(G, d_bad, thc, mf->kp_to_ibz(), mf->kp_trev(), groups, sA.local(), rows.row_of(P0));
+
+      double sums[3] = {0.0, 0.0, 0.0};   // ||ref||^2, ||node - ref||^2, ||bad - ref||^2 over the selected entries of this rank
+      for (long is = 0; is < ns; ++is) for (long ik = 0; ik < nkibz; ++ik) for (long P = 0; P < NPl; ++P) for (long Q = 0; Q < NQl; ++Q)
+        if (sel(P0 + P, Q0 + Q)) {
+          auto ref = d_ref.local()(is, ik, P, Q);
+          sums[0] += std::norm(ref);
+          sums[1] += std::norm(d_node.local()(is, ik, P, Q) - ref);
+          sums[2] += std::norm(d_bad.local()(is, ik, P, Q) - ref);
+        }
+      mpi->comm.all_reduce_in_place_n(sums, 3, std::plus<>{});
+      double rel = std::sqrt(sums[1] / sums[0]), rel_bad = std::sqrt(sums[2] / sums[0]);
+      app_log(2, "node-shared stage 1 vs per-group stage 1 on {} x {} ranks: {:.3e}; first half of the node rows lost (negative control): {:.3e}", np_P, np_Q, rel, rel_bad);
+      REQUIRE(sums[0] > 0.0);
+      REQUIRE(rel < 1e-13);
+      REQUIRE(rel_bad > 1e-2);
+    }
+    mpi->comm.barrier();
+    if (mpi->comm.root()) { remove(pivot_file.c_str()); remove(pivot_seed.c_str()); }
+    mpi->comm.barrier();
+  }
+
+  // head of the inverse dielectric function. The flag computes one of the blocks (o, o') and (o', o) of Pi, W and Sigma_aux and
+  // takes the other as the conjugate transpose, so the results differ by the anti-Hermitian parts of Pi, W and Sigma_aux
+  // (round-off of the THC fit and the block solve): the difference must be nonzero (the new path is taken; Catch cannot read the
+  // log of the pair-orbit counts) and below the tolerance, set from the value measured here (in the REQUIRE). Relative L2 differences
+  // ||X_on - X_off|| / ||X_off||. The k and q points of this MF are all time-reversal even, so the trev rows of the maps are not
+  // tested (the GaP gate covers them). The comparison is skipped when the rank grid has more (P, Q) chunks than closed blocks (np >= 32),
+  // or when the tau axis of Pi is split over ranks (np >= 2 on this system: the flag needs the tau-side W Dyson step and aborts otherwise),
+  // so it runs on one rank, one tile (the load-balanced orientation over several tiles is tested by pair_orbits_unordered and the GaP gate).
+  TEST_CASE("thc_gw_unordered_pair_orbits_qe", "[methods][thc][gw][qe][pivot_permutation]") {
+    auto& mpi = utils::make_unit_test_mpi_context();
+    auto mf = std::make_shared<mf::MF>(mf::default_MF(mpi, "qe_lih222_sym"));
+    std::string pivot_file = "pivots_closed_gw_lih222.h5", pivot_seed = "pivots_seed_gw_lih222.h5";
+    auto cleanup = [&]() {
+      mpi->comm.barrier();
+      if (mpi->comm.root()) { remove(pivot_file.c_str()); remove(pivot_seed.c_str()); remove("coqui_uo_off.mbpt.h5"); remove("coqui_uo_on.mbpt.h5"); remove("coqui_uo_real.mbpt.h5"); remove("coqui_uo_nocache.mbpt.h5"); remove("coqui_uo_real_nocache.mbpt.h5"); }
+      mpi->comm.barrier();
+    };
+    write_closed_pivots(mpi, mf, 8, pivot_file, pivot_seed);
+    auto pt_thc = methods::make_thc_reader_ptree(0, "", "incore", "", "bdft", 1e-3, 0.4*mf->ecutrho());
+    pt_thc.put("pivot_file", pivot_file);
+    thc_reader_t thc(mf, pt_thc);
+    imag_axes_ft::IAFT ft(1000, 1.2, imag_axes_ft::ir_basis, "high");
+    long nt_half = (ft.nt_f() % 2 == 0) ? ft.nt_f() / 2 : ft.nt_f() / 2 + 1;
+    auto [t_pgrid, t_bsize] = solvers::scr_coulomb_t::Pi_tau_proc_grid(mpi->comm.size(), nt_half, mf->nqpts_ibz(), mf->nspin(), mf->nkpts());
+    long nblocks = thc.pivot_symmetry().block_start.size();
+    if (t_pgrid[0] != 1 or nblocks < std::max(t_pgrid[2], t_pgrid[3])) {
+      app_log(2, "thc_gw_unordered_pair_orbits_qe skipped: {} closed blocks, grid (t, q, P, Q) = ({}, {}, {}, {})", nblocks,
+              t_pgrid[0], t_pgrid[1], t_pgrid[2], t_pgrid[3]);
+      cleanup();
+      return;
+    }
+
+    struct result_t { nda::array<ComplexType, 5> Sigma; nda::array<ComplexType, 4> F, Dm; nda::array<ComplexType, 1> head; double e_hf, e_corr; };
+    auto run = [&](bool unordered, std::string const& prefix, bool real = false, bool cache_G_R_reps = true) {
+      solvers::hf_t hf("ignore_g0", true);
+      solvers::gw_t gw(&ft, "ignore_g0", prefix, true, true, unordered, real);
+      solvers::scr_coulomb_t scr_eri(&ft, "rpa", "ignore_g0", true, cache_G_R_reps, 0, true, unordered, real);
+      simple_dyson dyson(mf.get(), &ft);
+      MBState mb_state(mpi, ft, prefix);
+      auto eri = mb_eri_t(thc, thc);
+      iter_scf::iter_scf_t iter_sol("damping");
+      auto [e_hf, e_corr] = scf_loop(mb_state, dyson, eri, ft, solvers::mb_solver_t(&hf, &gw, &scr_eri), &iter_sol,
+                                     1, false, 1e-9, true);
+      result_t r{nda::array<ComplexType, 5>(mb_state.sSigma_tskij->local()), nda::array<ComplexType, 4>(mb_state.sF_skij->local()),
+                 nda::array<ComplexType, 4>(mb_state.sDm_skij->local()), nda::array<ComplexType, 1>(*mb_state.eps_inv_head), e_hf, e_corr};
+      if (not unordered) {
+        // anti-Hermitian parts of the last W(tau, q) and of Z(q) of this THC (one rank: the local tile is the whole matrix)
+        auto Wloc = mb_state.dW_tqPQ->local();
+        double dw = 0.0, nw = 0.0, dz = 0.0, nz = 0.0;
+        for (long it = 0; it < Wloc.shape(0); ++it) for (long iq = 0; iq < Wloc.shape(1); ++iq)
+          for (long i = 0; i < Wloc.shape(2); ++i) for (long j = 0; j < Wloc.shape(3); ++j) {
+            dw += std::norm(Wloc(it, iq, i, j) - std::conj(Wloc(it, iq, j, i))); nw += std::norm(Wloc(it, iq, i, j));
+          }
+        for (long iq = 0; iq < mf->nqpts_ibz(); ++iq) {
+          auto Z = thc.Z(iq);
+          for (long i = 0; i < Z.shape(0); ++i) for (long j = 0; j < Z.shape(1); ++j) {
+            dz += std::norm(Z(i, j) - std::conj(Z(j, i))); nz += std::norm(Z(i, j));
+          }
+        }
+        app_log(2, "anti-Hermiticity, default path: ||W - W^H||/||W|| = {:.3e}, ||Z - Z^H||/||Z|| = {:.3e}", std::sqrt(dw / nw), std::sqrt(dz / nz));
+      }
+      mpi->comm.barrier();
+      return r;
+    };
+    auto rel = [](auto const& A, auto const& B) {
+      double d = 0.0, n = 0.0;
+      for (long i = 0; i < A.size(); ++i) { d += std::norm(A.data()[i] - B.data()[i]); n += std::norm(B.data()[i]); }
+      return std::sqrt(d / n);
+    };
+    auto off = run(false, "coqui_uo_off");
+    auto on = run(true, "coqui_uo_on");
+    double d_sigma = rel(on.Sigma, off.Sigma), d_F = rel(on.F, off.F), d_Dm = rel(on.Dm, off.Dm), d_head = rel(on.head, off.head);
+    double d_e = std::max(std::abs(on.e_hf - off.e_hf), std::abs(on.e_corr - off.e_corr));
+    app_log(2, "unordered pair orbits vs default: Sigma {:.3e}, F {:.3e}, Dm {:.3e}, eps_inv_head {:.3e}, |dE| {:.3e}", d_sigma, d_F, d_Dm, d_head, d_e);
+    // measured (np = 1): Sigma 1.8e-7 to 3.0e-7, F 0 (the exchange of the first iteration does not depend on W), Dm 1.2e-10 to 6.9e-10,
+    // head 4.7e-9 to 7.5e-9, |dE| 1.7e-9 to 5.5e-9. The Sigma difference is the size of the anti-Hermitian part of the default-path W
+    // measured above (||W - W^H||/||W|| = 1.9e-7), while Z is Hermitian (||Z - Z^H|| = 0): the fold drops that part of W. Why this
+    // THC (79 pivots) gives W such an anti-Hermitian part (GaP: Sigma 9e-15) was not measured (cond(1 - Pi Z) was not).
+    REQUIRE(d_sigma > 1e-16);            // the new path is taken
+    REQUIRE(d_sigma < 1e-6);
+    REQUIRE(d_F < 1e-9);
+    REQUIRE(d_Dm < 1e-8);
+    REQUIRE(d_head < 1e-7);
+    REQUIRE(d_e < 1e-7);
+    // real_pair_orbits (real half-spectrum transforms, real Hadamard products, real G_R_reps cache) vs unordered_pair_orbits alone: the same G and W
+    // up to the imaginary part of the R-space values (Im W_R / ||W_R|| = 1.8e-13 for the first W on this fixture). The first Pi of the two runs
+    // differs by ||Pi_real - Pi_unordered|| / ||Pi|| = 1.4e-16 (selected block pairs, summed over tau), so the Sigma difference below (1e-7, the
+    // size of the unordered-vs-default one above) arises after Pi, in the W step of this 79-pivot THC (consistent with round-off amplified there;
+    // the amplification itself was not isolated), not in the real Pi. On this 2x2x2 mesh every slot is its own -k (TRIM) and n2/2 + 1 = n2, so the test checks the plumbing of the real transforms
+    // (flag, real cache, shapes) only; the half-spectrum row map and the conjugated read are tested in test_pivot_symmetry.cpp
+    // (pair_orbits_real_half_spectrum) and test_fft_nda.cpp (fft_kR_real), and the accuracy by the GaP and diamond gates.
+    auto real = run(true, "coqui_uo_real", true);
+    double r_sigma = rel(real.Sigma, on.Sigma), r_F = rel(real.F, on.F), r_Dm = rel(real.Dm, on.Dm), r_head = rel(real.head, on.head);
+    double r_e = std::max(std::abs(real.e_hf - on.e_hf), std::abs(real.e_corr - on.e_corr));
+    app_log(2, "real pair orbits vs unordered: Sigma {:.3e}, F {:.3e}, Dm {:.3e}, eps_inv_head {:.3e}, |dE| {:.3e}", r_sigma, r_F, r_Dm, r_head, r_e);
+    REQUIRE(r_sigma > 1e-16);            // the real path is taken
+    REQUIRE(r_sigma < 1e-6);
+    REQUIRE(r_F < 1e-9);
+    REQUIRE(r_Dm < 1e-8);
+    REQUIRE(r_head < 1e-7);
+    REQUIRE(r_e < 1e-7);
+    // cache_G_R_reps = false: Sigma lifts G(tau) itself (the node-shared stage 1 of node_lift_t inside eval_Sigma_all_perm) instead of reading
+    // G_R_reps from Pi; same G and W, so Sigma, F, Dm, the head and the energies agree with the cached run to round-off (complex and real R space).
+    auto nc = run(true, "coqui_uo_nocache", false, false);
+    auto nc_real = run(true, "coqui_uo_real_nocache", true, false);
+    for (auto const& [name, a, b] : {std::tuple{"complex", &nc, &on}, std::tuple{"real", &nc_real, &real}}) {
+      double c_sigma = rel(a->Sigma, b->Sigma), c_F = rel(a->F, b->F), c_Dm = rel(a->Dm, b->Dm), c_head = rel(a->head, b->head);
+      double c_e = std::max(std::abs(a->e_hf - b->e_hf), std::abs(a->e_corr - b->e_corr));
+      app_log(2, "no G_R_reps cache vs cache ({} R space): Sigma {:.3e}, F {:.3e}, Dm {:.3e}, eps_inv_head {:.3e}, |dE| {:.3e}", name, c_sigma, c_F, c_Dm, c_head, c_e);
+      REQUIRE(c_sigma < 1e-10);
+      REQUIRE(c_F < 1e-10);
+      REQUIRE(c_Dm < 1e-10);
+      REQUIRE(c_head < 1e-10);
+      REQUIRE(c_e < 1e-10);
+    }
+    cleanup();
   }
 
   TEST_CASE("thc_rpa_qe", "[methods][thc][rpa][qe]") {

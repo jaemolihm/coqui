@@ -248,6 +248,17 @@ std::string restart_div_treatment(mpi_context_t& mpi, ptree const& pt, const std
  *             Pi and Z, so it differs from the dense solve by their little-group asymmetry; HF exchange keeps the unsymmetrized
  *             Z. The self-energy then does not project W(q_ibz) onto the little group again (it is symmetric already).
  *             Requires nspin = 1, npol = 1 and W_ranks_per_matrix 0 or 1.
+ *  - unordered_pair_orbits: "false" Opt-in (solver gw, needs pivot_permutation, w_irrep_blocks, screen_type "rpa"; aborts with dump_w_to_h5):
+ *             Pi(tau), W(tau) and the pivot-basis self-energy are Hermitian in the pivot pair (P, Q), so only one of the blocks (o, o') and
+ *             (o', o) of closed pivot blocks is computed. The orientation of every pair of blocks balances the pair-orbit
+ *             representatives over the ranks (pair_orbit_selection_t); the diagonal blocks stay whole. The irrep-block entries of the unselected
+ *             block pairs are filled from their conjugate transposes before the block solve, the self-energy adds the conjugate
+ *             transpose of the selected half, and W(tau) holds the selected block pairs only. Changes results at the anti-Hermitian parts of
+ *             Pi, W and Sigma_aux (round-off of the THC fit and of the block solve).
+ *  - real_pair_orbits: "false" Opt-in (needs unordered_pair_orbits): the k <-> R transforms of Pi and of the self-energy run on the half
+ *             spectrum as real transforms (G(R) and W(R) of the representative pairs are real by time reversal), the Hadamard products are real
+ *             and the G_R_reps cache is real (GaP 12^3, 170 bands: Pi 7.8 % and Sigma 3.4 % faster, 51 GB/node less peak memory). Changes results
+ *             at the (round-off) imaginary part of the R-space values.
  *  - cache_G_R_reps: "false" Opt-in (needs pivot_permutation): Pi keeps G(tau) and G(beta-tau) in R space on the pair-orbit
  *             representatives (MBState::G_R_reps) and the self-energy of the same G reuses them instead of lifting,
  *             permuting and Fourier transforming G again. Same results, nt_loc*2*ns*nk*nrep complex numbers per rank
@@ -265,6 +276,11 @@ void mbpt(std::string solver_type, eri_t &eri, ptree const& pt)
   // "mu" (fixed chemical potential) is applied by the Dyson solve of these solvers only
   if (solver_type != "hf" and solver_type != "gw" and solver_type != "rpa" and solver_type != "gf2")
     reject_fixed_mu(pt, "solver " + solver_type + " (supported: hf, gw, rpa, gf2)");
+  // the option is read by solver "gw" only; the other solvers would ignore it
+  utils::check(solver_type == "gw" or not io::get_value_with_default<bool>(pt, "unordered_pair_orbits", false),
+               "unordered_pair_orbits has an effect with solver = \"gw\" only (got \"{}\").", solver_type);
+  utils::check(solver_type == "gw" or not io::get_value_with_default<bool>(pt, "real_pair_orbits", false),
+               "real_pair_orbits has an effect with solver = \"gw\" only (got \"{}\").", solver_type);
   std::string err = std::string("mbpt - Incorrect input - ");
   auto div_treatment = io::get_value_with_default<std::string>(pt, "div_treatment", "gygi");
   auto hf_div_treatment = io::get_value_with_default<std::string>(pt, "hf_div_treatment", "gygi");
@@ -372,9 +388,14 @@ void mbpt(std::string solver_type, eri_t &eri, ptree const& pt)
     utils::check(not w_irrep_blocks or (mf->nspin() == 1 and mf->npol() == 1),
                  "w_irrep_blocks needs nspin = 1 and npol = 1 (the time-reversal law of Pi and Z is used); got nspin = {}, npol = {}.",
                  mf->nspin(), mf->npol());
+    auto unordered_pair_orbits = io::get_value_with_default<bool>(pt, "unordered_pair_orbits", false);
+    // the dense W tile (dump_w_to_h5) holds only the selected block pairs of the unordered pair orbits
+    utils::check(not unordered_pair_orbits or (screen_type == "rpa" and not io::get_value_with_default<bool>(pt, "dump_w_to_h5", false)),
+                 "unordered_pair_orbits needs screen_type = \"rpa\" and aborts with dump_w_to_h5.");
+    auto real_pair_orbits = io::get_value_with_default<bool>(pt, "real_pair_orbits", false);
     solvers::scr_coulomb_t scr_eri(&ft, screen_type, div_treatment, pivot_permutation, cache_G_R_reps,
-                                   W_ranks_per_matrix, w_irrep_blocks);
-    solvers::gw_t gw(&ft, div_treatment, output, pivot_permutation, w_irrep_blocks);
+                                   W_ranks_per_matrix, w_irrep_blocks, unordered_pair_orbits, real_pair_orbits);
+    solvers::gw_t gw(&ft, div_treatment, output, pivot_permutation, w_irrep_blocks, unordered_pair_orbits, real_pair_orbits);
     if (screen_type.substr(0,8)=="gw_edmft") {
 
       auto wannier_file = io::get_value<std::string>(pt,"wannier_file",err+"wannier_file");

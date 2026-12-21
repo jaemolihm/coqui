@@ -38,6 +38,7 @@
 #include "numerics/imag_axes_ft/IAFT.hpp"
 #include "methods/ERI/detail/concepts.hpp"
 #include "methods/ERI/lr_field_stars.hpp"
+#include "methods/ERI/pivot_symmetry.hpp"
 #include "mean_field/MF.hpp"
 
 namespace methods {
@@ -300,17 +301,19 @@ namespace methods {
        * @param thc - [INPUT] THC-ERI
        * @param mf - [INPUT] mean-field object
        * @param is_lr - [INPUT] dW_tqPQ is a linear response ΔW (see extrapolate_eps_inv_q0)
+       * @param selection - [INPUT] if not null, dW_tqPQ holds the selected block pairs of the unordered pair orbits only (see eval_eps_inv_q)
        * @return - inverse of symmetric dielectric function at finite q and q = 0
        */
       template<nda::MemoryArrayOfRank<4> Array_w_t, THC_ERI thc_t, typename communicator_t>
       static auto eps_inv_head_t(memory::darray_t<Array_w_t, communicator_t> &dW_tqPQ, thc_t &thc,
                                  mf::MF &mf, const imag_axes_ft::IAFT *ft,
                                  std::string div_treatment="gygi", bool is_lr=false,
-                                 lr_field_stars const* stars=nullptr, bool vector=false)
+                                 lr_field_stars const* stars=nullptr, bool vector=false,
+                                 pair_orbit_selection_t const* selection=nullptr)
       -> std::tuple<nda::array<ComplexType, 2>, nda::array<ComplexType, 1> > {
 
         // Compute the head (i.e. G=G'=0 component) of the inverse dielectric function at finite q
-        auto eps_inv_t = eval_eps_inv_q(dW_tqPQ, thc, mf, stars, vector);
+        auto eps_inv_t = eval_eps_inv_q(dW_tqPQ, thc, mf, stars, vector, selection);
         auto [nts, nqpts_ibz] = eps_inv_t.shape();
 
         if (thc.MF()->nqpts_ibz() == 1 and div_treatment != "ignore_g0") {
@@ -379,12 +382,18 @@ namespace methods {
        *                             (x can be time τ or Matsubara frequency iω)
        * @param thc        - [INPUT] THC-ERI instance
        * @param mf         - [INPUT] mean-field instance
+       * @param selection  - [INPUT] if not null, dW_xqPQ is Hermitian in (P, Q) and holds the selected block pairs of the unordered pair
+       *                             orbits only (the rest of the tile is zero). The head sum_PQ chi_P W_PQ conj(chi_Q) of a Hermitian W
+       *                             is real, and the unselected block pairs add the conjugate of the selected ones, so
+       *                             head = 2 Re(sum over the tile) - Re(sum over the diagonal blocks), the diagonal blocks being
+       *                             stored whole (weights 1 for the selected off-diagonal block pairs, 1/2 for the diagonal blocks).
        * @return - head of inverse dielectric function with shape [nx, nqpts_ibz],
        *           indexed as eps_inv_x(x_idx, q_idx)
        */
       template<nda::MemoryArrayOfRank<4> Array_w_t, THC_ERI thc_t, typename communicator_t>
       static auto eval_eps_inv_q(memory::darray_t<Array_w_t, communicator_t> &dW_xqPQ,
-                                 thc_t &thc, mf::MF &mf, lr_field_stars const* stars=nullptr, bool vector=false) {
+                                 thc_t &thc, mf::MF &mf, lr_field_stars const* stars=nullptr, bool vector=false,
+                                 pair_orbit_selection_t const* selection = nullptr) {
         auto [nx_loc, nq_loc, NP_loc, NQ_loc] = dW_xqPQ.local_shape();
         auto x_rng = dW_xqPQ.local_range(0);
         auto P_rng = dW_xqPQ.local_range(2);
@@ -399,6 +408,8 @@ namespace methods {
         const double fpi = 4.0*3.14159265358979323846;
         auto Chi_bar_qu = thc.basis_bar_head();
         auto Wloc = dW_xqPQ.local();
+        std::vector<std::array<long, 4>> diag_blocks;   // diagonal blocks (o, o) of the tile, with the unordered pair orbits
+        if (selection) diag_blocks = selection->local_diagonal_blocks(P_rng.first(), NP_loc, Q_rng.first(), NQ_loc);
         // On the compact field layout, rotate each physical q's two
         // contraction vectors instead of expanding the Np × Np matrix.
         nda::array<ComplexType,1> rotated(stars ? NP : 0);
@@ -413,7 +424,16 @@ namespace methods {
             Chi_bar_Q_conj = nda::conj(chi(Q_rng));
             for (auto [ix, x_idx] : itertools::enumerate(x_rng)) {
               math::detail::gemv_guarded(Wloc(ix, slot, nda::ellipsis{}), Chi_bar_Q_conj, buffer_P);
-              eps_inv_x(x_idx, q) += factor * nda::blas::dot(chi(P_rng), buffer_P);
+              ComplexType head = nda::blas::dot(chi(P_rng), buffer_P);
+              if (selection) {
+                // Unordered pair orbits: 2 Re(selected off-diagonal + whole diagonal blocks) - Re(whole diagonal blocks)
+                ComplexType diag = 0.0;
+                for (auto [p0, nP, q0, nQ] : diag_blocks)
+                  for (long a = 0; a < nP; ++a)
+                    for (long c = 0; c < nQ; ++c) diag += chi(P_rng.first() + p0 + a) * Wloc(ix, slot, p0 + a, q0 + c) * Chi_bar_Q_conj(q0 + c);
+                head = 2.0 * head.real() - diag.real();
+              }
+              eps_inv_x(x_idx, q) += factor * head;
             }
           };
           if (stars) {

@@ -138,6 +138,8 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
   // of the local (P, Q) block; the count nrep is estimated as the even split of the Np^2/nsym orbits (the real count
   // is logged by those kernels), 1.2 for the imbalance
   const double nrep_est = std::ceil(double(p.NP) * p.NP / (double(std::max(1L, p.nsym)) * np_tpool) * 1.2);
+  // the entries count complex elements (16 B): the real R-space arrays of real_pair_orbits (8 B) count half
+  const double rep_elem = p.real_pair_orbits ? 0.5 : 1.0;
 
   const double bytes_per = static_cast<double>(sizeof(ComplexType));
   const double to_GB = 1.0 / (1024.0 * 1024.0 * 1024.0);
@@ -281,13 +283,13 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
                       G_PI | G_T2W_IN | (t_side_ft ? G_T2W_FT : 0u)});
     if (p.sigma_alg == "perm") {
       arrays.push_back({"Gp_rep",  fmt::format("({},{},~{})", p.ns, p.nk, long(nrep_est)),
-                        double(p.ns) * p.nk * nrep_est, PERRANK, G_PI});
+                        double(p.ns) * p.nk * nrep_est * rep_elem, PERRANK, G_PI});
       arrays.push_back({"Gn_rep",  fmt::format("({},{},~{})", p.ns, p.nk, long(nrep_est)),
-                        double(p.ns) * p.nk * nrep_est, PERRANK, G_PI});
+                        double(p.ns) * p.nk * nrep_est * rep_elem, PERRANK, G_PI});
       // G_R_reps (MBState): G(tau) and G(beta-tau) of the local taus, alive from Pi until the self-energy has used it
       if (p.cache_G_R_reps)
         arrays.push_back({"G_R_reps", fmt::format("({},2,{},{},~{})", ceil_div(p.nth, ntpools), p.ns, p.nk, long(nrep_est)),
-                          double(ceil_div(p.nth, ntpools)) * 2.0 * p.ns * p.nk * nrep_est, PERRANK,
+                          double(ceil_div(p.nth, ntpools)) * 2.0 * p.ns * p.nk * nrep_est * rep_elem, PERRANK,
                           G_PI | G_T2W_IN | G_T2W_FT | G_T2W_OUT | G_W2T_IN | G_W2T_FT | G_W2T_OUT | G_SIGMA});
       // the lift is staged at the IBZ k only, then permuted
       arrays.push_back({"dbuf_skPQ (IBZ k)", shp4k(p.nki), auxk4(p.nki), TPOOL, G_PI});
@@ -387,9 +389,9 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
       arrays.push_back({"Sigma_aux_skPQ", shp4k(p.nki), auxk4(p.nki), TPOOL, G_SIGMA});
       arrays.push_back({"dGibz_skPQ",    shp4k(p.nki), auxk4(p.nki), TPOOL, G_SIGMA});
       arrays.push_back({"G_rep", fmt::format("({},{},~{})", p.ns, p.nk, long(nrep_est)),
-                        double(p.ns) * p.nk * nrep_est, PERRANK, G_SIGMA});
+                        double(p.ns) * p.nk * nrep_est * rep_elem, PERRANK, G_SIGMA});
       arrays.push_back({"W_rep", fmt::format("({},~{})", p.nq, long(nrep_est)),
-                        double(p.nq) * nrep_est, PERRANK, G_SIGMA});
+                        double(p.nq) * nrep_est * rep_elem, PERRANK, G_SIGMA});
       // project_little_group tables (make_little_group_projector) at the IBZ k and q with |H_x| > 1: 25 B per pair of the local
       // (P, Q) block (upper bound; the points with |H_x| = 1 have none), alive during the projections of Pi and Sigma
       arrays.push_back({"projection tables", fmt::format("<= {} x ({},{})/{}", p.nki + p.nqi, p.NP, p.NP, np_tpool),

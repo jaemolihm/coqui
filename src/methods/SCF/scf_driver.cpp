@@ -216,11 +216,9 @@ auto scf_loop(MBState &mb_state, dyson_type &dyson, eri_t &mb_eri, const imag_ax
       mpi->comm.barrier();
     }
 
-    if (mpi->node_comm.root()) {
-      hermitize_in_tau(sF_skij.local(), "Fock matrix");
-      if (dump_exchange) hermitize_in_tau(sK_skij.value().local(), "exchange matrix");
-      hermitize_in_tau(sSigma_tskij.local(), "dynamic self-energy");
-    }
+    hermitize_in_tau_node_parallel(mpi->node_comm, sF_skij, "Fock matrix");
+    if (dump_exchange) hermitize_in_tau_node_parallel(mpi->node_comm, sK_skij.value(), "exchange matrix");
+    hermitize_in_tau_node_parallel(mpi->node_comm, sSigma_tskij, "dynamic self-energy");
     mpi->comm.barrier();
     Timer.stop("MBPT_SOLVERS");
 
@@ -243,10 +241,8 @@ auto scf_loop(MBState &mb_state, dyson_type &dyson, eri_t &mb_eri, const imag_ax
     // whether to update mu depends on const_mu
     update_G(dyson, *mf, FT, sDm_skij, sG_tskij, sF_skij, sSigma_tskij, mu, const_mu);
     Timer.start("DYSON_HERMITIZE");
-    if (mpi->node_comm.root()) {
-      hermitize_in_tau(sDm_skij.local(), "density matrix");
-      hermitize_in_tau(sG_tskij.local(), "Green's function");
-    }
+    hermitize_in_tau_node_parallel(mpi->node_comm, sDm_skij, "density matrix");
+    hermitize_in_tau_node_parallel(mpi->node_comm, sG_tskij, "Green's function");
     mpi->comm.barrier();
     Timer.stop("DYSON_HERMITIZE");
     Timer.stop("DYSON");

@@ -360,7 +360,7 @@ struct lr_field_pairs {
                  long p0, long np, long q0, long nq)
       : map(make_pair_orbit_maps(stars.piv, stars.operations,
                    polarization ? qpts_to_crystal(mf, mf.Qpts()) : nda::array<double,2>(mf.kpts_crystal()),
-                   mf.kp_grid(), p0, np, q0, nq, /*local_orbits=*/true)),
+                   mf.kp_grid(), p0, np, q0, nq, /*selection=*/nullptr, /*local_orbits=*/true)),
         sign(stars.characters), output((polarization ? stars.q : stars.k).representatives) {
     (void)fft;
     const long nk = mf.nkpts(), n = map.reps.size();

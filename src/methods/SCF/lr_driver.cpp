@@ -354,7 +354,7 @@ void lr_driver::lr_setup(
     auto [nt,nr,np,nq] = stars.packed_W ? stars.packed_W->shape : W.local_shape();
     auto org = stars.packed_W ? stars.packed_W->origin : W.origin();
     auto map = make_pair_orbit_maps(stars.piv, stars.operations, nda::array<double,2>(_MF->kpts_crystal()),
-                                    _MF->kp_grid(), org[2], np, org[3], nq, /*local_orbits=*/true);
+                                    _MF->kp_grid(), org[2], np, org[3], nq, /*selection=*/nullptr, /*local_orbits=*/true);
     G_cols.emplace();
     for (auto [i,j] : map.reps) G_cols->push_back(i*nq + j);
     long local = nt * _ns * nr * long(G_cols->size());

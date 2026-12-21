@@ -38,7 +38,7 @@ namespace iter_scf::diis_timers {
   inline utils::Watch com_dist_ftSigma  {"commutator_dist_tau_to_w_Sigma"};
   inline utils::Watch com_dist_gemm     {"commutator_dist_iwsk_gemm"};
   inline utils::Watch com_dist_wtau     {"commutator_dist_w_to_tau"};
-  inline utils::Watch com_dist_reduce   {"commutator_dist_reduce"};
+  inline utils::Watch com_dist_fence    {"commutator_dist_fence"};
 
   // Element-sliced mixing sub-timers. Per-rank; the global root's values
   // are the ones printed.
@@ -63,7 +63,7 @@ namespace iter_scf::diis_timers {
     row(com_dist_ftSigma);
     row(com_dist_gemm);
     row(com_dist_wtau);
-    row(com_dist_reduce);
+    row(com_dist_fence);
     row(mix_total);
     row(mix_hist_store);
     row(mix_B_dots);

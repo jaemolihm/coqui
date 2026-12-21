@@ -87,8 +87,8 @@ inline std::pair<nda::array<long, 1>, long> pivot_images(utils::symm_op const& S
 
 /**
  * pivot_images of a set of pivots that must be closed: aborts with the number of images that are not pivots.
- * Called by make_pivot_symmetry once per symmetry operation, by thc_reader_t (fill_pivot_maps and the parent-view
- * constructor), by lr_field_stars (star pivot maps) and by lr_w_irrep_cache (irrep pivot permutations).
+ * Called by make_pivot_symmetry once per symmetry operation, by fill_pivot_maps (thc_reader_t, parent-view constructor, lr_field_stars
+ * star pivot maps) and by lr_w_irrep_cache (irrep pivot permutations).
  */
 inline nda::array<long, 1> pivot_images_closed(utils::symm_op const& S,
                                                nda::array<long, 1> const& pivots,
@@ -302,6 +302,177 @@ struct pivot_row_t {
 };
 
 /**
+ * The rows of `rows` (out_row = mesh slot of the point) that the real k -> R transform fft_kR_t::half_to_real needs, renumbered
+ * to the rows of the half spectrum: the point of slot s goes to row half_row(minus_slot(s)) if that is in the half spectrum
+ * (R(r) = sum_k e^{-ikr} X(k) = sum_s e^{+isr} X(-s)); the other points are the conjugates of stored ones (real R space). Called by
+ * eval_Pi_rpa_perm and eval_Sigma_all_perm for real_pair_orbits, before permute_pivot_pairs into an (nkpts_half, nrep) array.
+ */
+inline std::vector<pivot_row_t> half_spectrum_rows(std::vector<pivot_row_t> const& rows, auto const& fft) {
+  std::vector<pivot_row_t> half;
+  for (auto r : rows) {
+    r.out_row = fft.half_row(fft.minus_slot(r.out_row));
+    if (r.out_row >= 0) half.push_back(r);
+  }
+  return half;
+}
+
+/**
+ * Orientation of the unordered pair orbits {(P, Q), (Q, P)} of the pivot pairs, for a matrix M(x) that is Hermitian in the pivot
+ * basis (Pi(q, tau), W(q, tau), G_aux(k, tau), Sigma_aux(k, tau)): M(x)_{QP} = conj(M(x)_{PQ}), so only one of the two blocks
+ * (o, o') and (o', o) of closed pivot blocks (pivot_symmetry_t::block_start) is computed, and the other is its conjugate transpose.
+ * The pair orbits of the space group never leave their pair of closed blocks, so the orientation is a property of the block pair:
+ *   selected(o, o') for o != o': exactly one of (o, o'), (o', o); selected(o, o) = true (the diagonal blocks stay unfolded).
+ * The orientation balances the representatives (orbits of pairs) over the tiles (P chunk, Q chunk) of the orbit-aligned layout
+ * (pivot_block_cuts): the unordered block pairs by decreasing number of orbits go to the tile with the smaller load, then single
+ * block pairs flip to the tile of their transpose while that lowers the larger load of the two tiles, to a fixed point. The input is
+ * the pivot symmetry and the cuts only, so every rank obtains the same selection (ties by block pair order, o < o' row-major).
+ * Built by make_pair_orbit_selection, read by make_pair_orbit_maps, project_little_group and the W Dyson step of
+ * scr_coulomb_t (irrep_tile_entry_lists, fill_hermitian_irrep_blocks) and by the eps^-1 head (eval_eps_inv_q).
+ */
+struct pair_orbit_selection_t {
+  std::vector<long>   block_start;   // (n_blocks + 1) first pivot of each closed block, Np at the end
+  std::vector<long>   block_of;      // (Np) closed block of each pivot
+  nda::array<bool, 2> selected;      // (n_blocks, n_blocks)
+  long n_blocks() const { return long(block_start.size()) - 1; }
+  /// true if the pair (P, Q) lies in a selected block pair
+  bool operator()(long P, long Q) const { return selected(block_of[P], block_of[Q]); }
+  /// (NP, NQ) mask of the pairs of the local block [P0, P0 + NP) x [Q0, Q0 + NQ) in selected block pairs
+  nda::array<bool, 2> local_mask(long P0, long NP, long Q0, long NQ) const {
+    nda::array<bool, 2> m(NP, NQ);
+    for (long iP = 0; iP < NP; ++iP)
+      for (long iQ = 0; iQ < NQ; ++iQ) m(iP, iQ) = (*this)(P0 + iP, Q0 + iQ);
+    return m;
+  }
+  /// Local (iP0, nP, iQ0, nQ) of the diagonal blocks (o, o) inside the local block (a tile cut at block starts holds them whole)
+  std::vector<std::array<long, 4>> local_diagonal_blocks(long P0, long NP, long Q0, long NQ) const {
+    std::vector<std::array<long, 4>> d;
+    for (long o = 0; o < n_blocks(); ++o) {
+      long a = block_start[o], b = block_start[o + 1];
+      if (a >= P0 and b <= P0 + NP and a >= Q0 and b <= Q0 + NQ) d.push_back({a - P0, b - a, a - Q0, b - a});
+    }
+    return d;
+  }
+  /// Runs [c0, c1) of local columns of the tile columns [Q0, Q0 + NQ) (cut at block starts) that lie in selected block pairs with the
+  /// closed block of the row pivot P
+  std::vector<std::array<long, 2>> selected_column_runs(long P, long Q0, long NQ) const {
+    std::vector<std::array<long, 2>> runs;
+    long o = block_of[P];
+    for (long o2 = block_of[Q0]; o2 < n_blocks() and block_start[o2] < Q0 + NQ; ++o2) {
+      if (not selected(o, o2)) continue;
+      long c0 = block_start[o2] - Q0, c1 = block_start[o2 + 1] - Q0;
+      if (not runs.empty() and runs.back()[1] == c0) runs.back()[1] = c1; else runs.push_back({c0, c1});
+    }
+    return runs;
+  }
+  /// Rows [row0, row0 + nrow) of the local tile that form one closed block, with the runs of local columns they pair with in selected
+  /// block pairs
+  struct row_group_t {
+    long row0, nrow;
+    std::vector<std::array<long, 2>> runs;
+  };
+  /**
+   * The row groups of the local block [P0, P0 + NP) x [Q0, Q0 + NQ): one per closed block o of the rows, with the column runs of the
+   * selected block pairs (o, o'). Called by the sub-block lift (primary_to_aux_row_groups) and the sub-block Sigma a2p, which then
+   * touch the selected pairs only. The tile rows are cut at block starts (pivot_block_cuts), which is checked.
+   */
+  std::vector<row_group_t> row_groups(long P0, long NP, long Q0, long NQ) const {
+    std::vector<row_group_t> groups;
+    if (NP == 0 or NQ == 0) return groups;   // empty tile: nothing to lift or project
+    utils::check(block_start[block_of[P0]] == P0 and block_start[block_of[P0 + NP - 1] + 1] == P0 + NP,
+                 "pair_orbit_selection_t::row_groups: the tile rows [{}, {}) are not cut at closed block starts", P0, P0 + NP);
+    utils::check(block_start[block_of[Q0]] == Q0 and block_start[block_of[Q0 + NQ - 1] + 1] == Q0 + NQ,
+                 "pair_orbit_selection_t::row_groups: the tile columns [{}, {}) are not cut at closed block starts", Q0, Q0 + NQ);
+    for (long o = block_of[P0]; o <= block_of[P0 + NP - 1]; ++o)
+      groups.push_back({block_start[o] - P0, block_start[o + 1] - block_start[o], selected_column_runs(block_start[o], Q0, NQ)});
+    return groups;
+  }
+};
+
+/**
+ * pair_orbit_selection_t of the pivot symmetry ps for the tiles cut at P_cuts and Q_cuts (pivot_block_cuts, n + 1 points each):
+ *   1. n(o, o') = number of pair orbits (smallest key P*Np + Q of the orbit under op_perm) whose representative lies in the block
+ *      pair (o, o'); aborts if an orbit leaves its block pair
+ *   2. tile of each block pair (chunk of o in P_cuts, chunk of o' in Q_cuts); the diagonal blocks, and the block pairs of o < o' whose
+ *      two orientations lie in one tile, load their tile; the other pairs sorted by decreasing n (ties in row-major order) go to the
+ *      tile with the smaller load (ties: the orientation (o, o'))
+ *   3. flips of single block pairs that lower the larger load of their two tiles, in the same order, until none does
+ * Called once per call by eval_Pi_rpa_perm, eval_Sigma_all_perm and by the W Dyson step, with the cuts of the tile layout.
+ */
+inline pair_orbit_selection_t make_pair_orbit_selection(pivot_symmetry_t const& ps, std::vector<long> const& P_cuts,
+                                                        std::vector<long> const& Q_cuts) {
+  long nsym = ps.op_perm.extent(0), Np = ps.op_perm.extent(1), nb = ps.block_start.size();
+  for (auto const* cuts : {&P_cuts, &Q_cuts})
+    for (size_t j = 0; j + 1 < cuts->size(); ++j)
+      utils::check(std::binary_search(ps.block_start.begin(), ps.block_start.end(), (*cuts)[j]),
+                   "make_pair_orbit_selection: the tile cut {} is not the start of a closed pivot block", (*cuts)[j]);
+  pair_orbit_selection_t s;
+  s.block_start = ps.block_start;
+  s.block_start.push_back(Np);
+  s.block_of.assign(Np, 0);
+  for (long o = 0; o < nb; ++o)
+    for (long P = s.block_start[o]; P < s.block_start[o + 1]; ++P) s.block_of[P] = o;
+  // 1. orbits per block pair
+  nda::array<long, 2> n_orb = nda::zeros<long>(nb, nb);
+  long nout = 0;
+  for (long P = 0; P < Np; ++P)
+    for (long Q = 0; Q < Np; ++Q) {
+      long key = P * Np + Q;
+      bool is_rep = true;
+      for (long g = 1; g < nsym and is_rep; ++g) is_rep = ps.op_perm(g, P) * Np + ps.op_perm(g, Q) >= key;
+      if (not is_rep) continue;
+      long o = s.block_of[P], o2 = s.block_of[Q];
+      ++n_orb(o, o2);
+      for (long g = 1; g < nsym; ++g)
+        if (s.block_of[ps.op_perm(g, P)] != o or s.block_of[ps.op_perm(g, Q)] != o2) ++nout;
+    }
+  utils::check(nout == 0, "make_pair_orbit_selection: {} pair images leave their pair of closed pivot blocks", nout);
+  // 2. tiles and the greedy orientation
+  auto chunk_of = [](std::vector<long> const& cuts, long p) { return long(std::upper_bound(cuts.begin(), cuts.end(), p) - cuts.begin()) - 1; };
+  long nQ = long(Q_cuts.size()) - 1;
+  std::vector<long> row_chunk(nb), col_chunk(nb);
+  for (long o = 0; o < nb; ++o) { row_chunk[o] = chunk_of(P_cuts, ps.block_start[o]); col_chunk[o] = chunk_of(Q_cuts, ps.block_start[o]); }
+  auto tile = [&](long o, long o2) { return row_chunk[o] * nQ + col_chunk[o2]; };
+  std::vector<long> load((P_cuts.size() - 1) * nQ, 0);
+  struct pair_t { long o, o2, a, b, w; };   // a, b: tiles of (o, o2) and (o2, o)
+  std::vector<pair_t> pairs;
+  s.selected = nda::array<bool, 2>(nb, nb);
+  s.selected = false;
+  for (long o = 0; o < nb; ++o) {
+    s.selected(o, o) = true;
+    load[tile(o, o)] += n_orb(o, o);
+    for (long o2 = o + 1; o2 < nb; ++o2) {
+      long a = tile(o, o2), b = tile(o2, o), w = n_orb(o, o2);
+      s.selected(o, o2) = true;   // the orientation (o, o2), kept for block pairs without orbits or with both orientations in one tile
+      if (a == b) load[a] += w;
+      else if (w > 0) pairs.push_back({o, o2, a, b, w});
+    }
+  }
+  std::stable_sort(pairs.begin(), pairs.end(), [](pair_t const& x, pair_t const& y) { return x.w > y.w; });
+  std::vector<char> on_a(pairs.size());   // the selected orientation is (o, o2), in tile a
+  for (size_t i = 0; i < pairs.size(); ++i) {
+    auto const& p = pairs[i];
+    on_a[i] = load[p.a] <= load[p.b];
+    load[on_a[i] ? p.a : p.b] += p.w;
+  }
+  // 3. flips
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (size_t i = 0; i < pairs.size(); ++i) {
+      auto const& p = pairs[i];
+      long from = on_a[i] ? p.a : p.b, to = on_a[i] ? p.b : p.a;
+      if (std::max(load[from] - p.w, load[to] + p.w) < std::max(load[from], load[to])) {
+        load[from] -= p.w; load[to] += p.w; on_a[i] = !on_a[i]; changed = true;
+      }
+    }
+  }
+  for (size_t i = 0; i < pairs.size(); ++i) {
+    s.selected(pairs[i].o, pairs[i].o2) = on_a[i];
+    s.selected(pairs[i].o2, pairs[i].o) = !on_a[i];
+  }
+  return s;
+}
+
+/**
  * Pair orbits of the local (P, Q) block [P_origin, P_origin + NP) x [Q_origin, Q_origin + NQ) under the space group,
  * (P, Q) -> (pi_g P, pi_g Q) with pi_g = pivot_symmetry_t::op_perm(g, .), and the unpack law of a matrix M(x)_{PQ}
  * that carries the pivot index on both sides (Pi(q_ibz), Sigma_aux(k_ibz)) from the matrix at the points y = R_g^T x:
@@ -321,6 +492,7 @@ struct pair_orbit_maps_t {
   nda::array<long, 2>        src_slot;       // (nsym, n_x) mesh slot of y = R_g^T x
   nda::array<ComplexType, 3> theta_P;        // (nsym, n_x, NP)
   nda::array<ComplexType, 3> theta_Q_conj;   // (nsym, n_x, NQ)
+  nda::array<bool, 2>        selected;       // (NP, NQ) pair in a selected block pair of the unordered orbits; empty: every pair (unfolded)
 };
 
 /**
@@ -395,11 +567,15 @@ inline void log_pair_orbit_counts(auto& comm, long nrep) {
  * Gamma-centered mesh kp_grid. Aborts if an image of a local pivot leaves the block (the layout is not cut at closed
  * pivot blocks) or if R_g^T x is not a mesh point. Called once per call by scr_coulomb_t::eval_Pi_rpa_perm (x = IBZ q),
  * gw_t::eval_Sigma_all_perm (x = IBZ k) and hf_t::thc_hf_Xqindep_perm (x = IBZ k), so that only one pair per orbit goes through the k<->R FFTs.
+ * With a selection (pair_orbit_selection_t, for Hermitian matrices) only the orbits in selected block pairs get a column: the
+ * unselected pairs are the conjugate transpose of selected ones, unpack_pair_orbits leaves them unset, and m.selected is their mask.
+ * With local_orbits an image of a local pivot may leave the block: an orbit is then its intersection with the block.
  */
 inline pair_orbit_maps_t make_pair_orbit_maps(pivot_symmetry_t const& ps, std::vector<utils::symm_op> const& symm_list,
                                               nda::array<double, 2> const& x_crys,
                                               nda::ArrayOfRank<1> auto const& kp_grid,
                                               long P_origin, long NP, long Q_origin, long NQ,
+                                              pair_orbit_selection_t const* selection = nullptr,
                                               bool local_orbits = false) {
   long nsym = ps.op_perm.extent(0), Np = ps.op_perm.extent(1), nx = x_crys.extent(0);
   utils::check(nsym == long(symm_list.size()), "make_pair_orbit_maps: {} permutations for {} operations",
@@ -430,19 +606,21 @@ inline pair_orbit_maps_t make_pair_orbit_maps(pivot_symmetry_t const& ps, std::v
   utils::check(local_orbits || nout == 0, "pivot_permutation: {} pair images leave the local (P, Q) block [{}, {}) x [{}, {}): the "
                "layout is not cut at closed pivot blocks.", nout, P_origin, P_origin + NP, Q_origin, Q_origin + NQ);
 
-  // 2. columns: the pairs that are their own representative, in scan order
+  // 2. columns: the pairs that are their own representative, in scan order (with a selection, those in selected block pairs)
+  if (selection) m.selected = selection->local_mask(P_origin, NP, Q_origin, NQ);
   nda::array<long, 2> column_of_pair = nda::array<long, 2>::zeros({NP, NQ});   // column of a representative pair
   for (long iP = 0; iP < NP; ++iP)
     for (long iQ = 0; iQ < NQ; ++iQ)
-      if (rep_key(iP, iQ) == (P_origin + iP) * Np + Q_origin + iQ) {
+      if (rep_key(iP, iQ) == (P_origin + iP) * Np + Q_origin + iQ and (not selection or m.selected(iP, iQ))) {
         column_of_pair(iP, iQ) = long(m.reps.size());
         m.reps.emplace_back(iP, iQ);
       }
-  // every representative lies in the local block (checked in 1.), so its key decodes to local indices
+  // every representative lies in the local block (checked in 1.), so its key decodes to local indices; the pairs of an unselected
+  // block pair get column 0 (never read)
   m.pair_rep = nda::array<long, 2>(NP, NQ);
   for (long iP = 0; iP < NP; ++iP)
     for (long iQ = 0; iQ < NQ; ++iQ)
-      m.pair_rep(iP, iQ) = column_of_pair(rep_key(iP, iQ) / Np - P_origin, rep_key(iP, iQ) % Np - Q_origin);
+      m.pair_rep(iP, iQ) = selection and not m.selected(iP, iQ) ? 0 : column_of_pair(rep_key(iP, iQ) / Np - P_origin, rep_key(iP, iQ) % Np - Q_origin);
 
   // 3. source slot and theta of every (g, x)
   m.src_slot = nda::array<long, 2>(nsym, nx);
@@ -626,13 +804,15 @@ inline little_group_projector_t make_little_group_projector(pivot_symmetry_t con
  *   1. acc = S_c / |H_x| sum_e w_e M(x)_e on every orbit of the pairs (w_e = theta_{h_e}(c_P) conj(theta_{h_e}(c_Q)))
  *   2. M(x)_e = conj(w_e) acc for every element e of the orbit
  *   3. at a point with an antiunitary element (projector built with `magnetic`): M(x) <- (M(x) + A_{a_0} M(x)) / 2 = P_M M(x)
+ * With `selected` (the mask of m.selected of the unordered orbits) the pairs outside the selected block pairs are left as they are.
  * The result is invariant under every T_h and is M itself when M obeys the law. Called by scr_coulomb_t::eval_Pi_rpa_perm on
  * G(k_ibz), by gw_t::eval_Sigma_all_perm on G(k_ibz) and W(q_ibz) and by hf_t::thc_hf_Xqindep_perm on Dm(k_ibz) and Z(q_ibz), before the pair orbits: unpack_pair_orbits takes the pair (P, Q)
  * from the representative of its orbit at another point, which equals the pair computed at x only if the data obey this law; the
  * THC data of an IBZ point obey it only to the symmetry accuracy of the orbitals and of the fit, and the self-energy X^H Sigma_aux X
  * is a small residual of the cancellation among the elements of Sigma_aux, which amplifies the violation.
  */
-inline void project_little_group(nda::ArrayOfRank<3> auto&& M, little_group_projector_t const& m) {
+inline void project_little_group(nda::ArrayOfRank<3> auto&& M, little_group_projector_t const& m,
+                                 nda::array<bool, 2> const* selected = nullptr) {
   long nx = M.extent(0), NP = m.NP, NQ = m.NQ;
   utils::check(nx == m.n_x() and M.extent(1) == NP and M.extent(2) == NQ,
                "project_little_group: {} matrices of shape ({}, {}) for {} points of block ({}, {})", nx, M.extent(1), M.extent(2),
@@ -645,6 +825,7 @@ inline void project_little_group(nda::ArrayOfRank<3> auto&& M, little_group_proj
     auto const& ptr = m.orbit_ptr[ix]; auto const& pair = m.orbit_pair[ix]; auto const& op = m.orbit_op[ix];
     for (long o = 0; o + 1 < long(ptr.size()); ++o) {
       long c = pair[ptr[o]], cP = c / NQ, cQ = c % NQ;
+      if (selected and not (*selected)(cP, cQ)) continue;   // an orbit stays in its block pair: all its pairs are unselected
       // 1. acc = S_c / |H_x| sum_e w_e M_e
       ComplexType acc = 0.0;
       for (long j = ptr[o]; j < ptr[o + 1]; ++j) acc += m.theta_P(ix, op[j], cP) * m.theta_Q_conj(ix, op[j], cQ) * Mx[pair[j]];
@@ -656,9 +837,11 @@ inline void project_little_group(nda::ArrayOfRank<3> auto&& M, little_group_proj
     if (m.has_anti[ix]) {
       anti_scratch.assign(Mx, Mx + NP * NQ);
       for (long iP = 0; iP < NP; ++iP)
-        for (long iQ = 0; iQ < NQ; ++iQ)
+        for (long iQ = 0; iQ < NQ; ++iQ) {
+          if (selected and not (*selected)(iP, iQ)) continue;
           Mx[iP * NQ + iQ] = 0.5 * (anti_scratch[iP * NQ + iQ] + m.anti_theta_P(ix, iP) * m.anti_theta_Q_conj(ix, iQ)
                                     * std::conj(anti_scratch[m.anti_perm_P(ix, iP) * NQ + m.anti_perm_Q(ix, iQ)]));
+        }
     }
   }
 }
@@ -694,18 +877,38 @@ inline void permute_pivot_pairs(nda::ArrayOfRank<3> auto const& in, nda::ArrayOf
  *   out(ix, P, Q) = theta_P(g, ix, P) theta_Q_conj(g, ix, Q) rep(src_slot(g, ix), column),  (g, column) of the pair.
  * rep holds the mesh rows (row = lexicographic mesh slot) of the representatives at all mesh points. Called by
  * scr_coulomb_t::eval_Pi_rpa_perm (Pi at the IBZ q), gw_t::eval_Sigma_all_perm (Sigma_aux at the IBZ k) and hf_t::thc_hf_Xqindep_perm (F_aux at the IBZ k).
+ * With m.selected set (unordered orbits) only the pairs in selected block pairs are written.
+ * With slot_row (real_pair_orbits, fft_kR_t::real_to_half_read_rows) rep is the half spectrum of a real R-space array and the
+ * row and conjugation of every slot are read from it.
  */
 inline void unpack_pair_orbits(nda::ArrayOfRank<2> auto const& rep, nda::ArrayOfRank<3> auto&& out,
-                               pair_orbit_maps_t const& m) {
+                               pair_orbit_maps_t const& m,
+                               std::vector<std::pair<long, bool>> const* slot_row = nullptr) {
   long nx = out.extent(0), NP = out.extent(1), NQ = out.extent(2);
   utils::check(NP == m.pair_rep.extent(0) and NQ == m.pair_rep.extent(1) and nx == m.src_slot.extent(1),
                "unpack_pair_orbits: block shapes differ");
-  for (long ix = 0; ix < nx; ++ix)
-    for (long iP = 0; iP < NP; ++iP)
-      for (long iQ = 0; iQ < NQ; ++iQ) {
-        int g = m.pair_op(iP, iQ);
-        out(ix, iP, iQ) = m.theta_P(g, ix, iP) * m.theta_Q_conj(g, ix, iQ) * rep(m.src_slot(g, ix), m.pair_rep(iP, iQ));
-      }
+  bool folded = m.selected.size() > 0;   // true if the maps hold the selected block pairs of the unordered orbits only
+  // source_value(slot, column): the entry of rep for the source slot, read from the row of the slot (default) or, for real_pair_orbits,
+  // from its row and conjugation in the half spectrum
+  auto fill = [&](auto&& source_value) {
+    for (long ix = 0; ix < nx; ++ix)
+      for (long iP = 0; iP < NP; ++iP)
+        for (long iQ = 0; iQ < NQ; ++iQ) {
+          if (folded and not m.selected(iP, iQ)) continue;   // conjugate transpose of a selected pair, not computed
+          int g = m.pair_op(iP, iQ);
+          out(ix, iP, iQ) = m.theta_P(g, ix, iP) * m.theta_Q_conj(g, ix, iQ) * source_value(m.src_slot(g, ix), m.pair_rep(iP, iQ));
+        }
+  };
+  if (slot_row) {
+    // Half spectrum of a real R-space array
+    fill([&](long slot, long col) {
+      auto [row, cj] = (*slot_row)[slot];
+      return cj ? std::conj(rep(row, col)) : ComplexType(rep(row, col));
+    });
+  } else {
+    // Every mesh row
+    fill([&](long slot, long col) { return ComplexType(rep(slot, col)); });
+  }
 }
 
 /**
