@@ -427,7 +427,7 @@ namespace methods {
         /// Bytes of the two node-shared buffers (one copy per node).
         double bytes() const { return _bytes; }
 
-        /// Same result as primary_to_aux_row_groups(O_Iab, O_IPQ, ..., row_groups) without the buffers. timer receives start/stop of
+        /// Same result as the dense primary_to_aux on the entries named by row_groups. timer receives start/stop of
         /// stage 1 (name_stage1) and of the node_sync (name_sync); the lift as a whole is timed by the caller.
         template<nda::MemoryArray Array_primary_t, nda::MemoryArray Array_aux_t, THC_ERI thc_t, typename communicator_t, typename row_groups_t, typename timer_t>
         void lift(const Array_primary_t& O_Iab,
@@ -444,7 +444,7 @@ namespace methods {
           timer.start(name_sync);
           sA.node_sync();
           timer.stop(name_sync);
-          primary_to_aux_row_groups(O_Iab, O_IPQ, thc, kp_map, kp_trev, row_groups, sA.local(), _A_row0);
+          primary_to_aux_row_groups(O_IPQ, thc, row_groups, sA.local(), _A_row0);
         }
       private:
         node_rows_t _rows;
@@ -455,78 +455,50 @@ namespace methods {
       };
 
       /**
-       * Basis transformation from the primary basis to the THC auxiliary basis on selected sub-blocks of the local (P, Q) tile only
-       * [array type]: normal array -> distributed array, rank 4 (ns, nkpts_ibz, nbnd, nbnd) -> (ns, nkpts_ibz, Np, Np)
+       * Stage 2 of the primary -> auxiliary lift on selected sub-blocks of the local (P, Q) tile only
+       * [array type]: node-shared stage 1 -> distributed array, (ns, nkpts_ibz, rows, nbnd) -> (ns, nkpts_ibz, Np, Np)
        * Same result as the rank-4 primary_to_aux (ip = iq = 0) on the entries named by the row groups; the other entries of O_IPQ are
-       * not written (undefined). Called by the unordered-pair-orbit Pi and Sigma, whose consumers read the selected block pairs only.
-       * For each row group (the rows of one closed pivot block) A = X(P rows) O is formed once and A conj(X(Q run)^T) once per run
-       * of selected columns, which costs NP nb^2 + nb (selected area) instead of NP nb^2 + nb NP NQ.
-       * _primary_to_aux_impl is not reused: it writes whole row batches times all NQ columns, and per-group column runs would need a
-       * run list threaded through its batching. This function repeats its time-reversal transpose of O and its X O X^dagger structure.
+       * not written (undefined). Called by node_lift_t::lift for the unordered-pair-orbit Pi and Sigma, whose consumers read the selected
+       * block pairs only. For each row group (the rows of one closed pivot block) A conj(X(Q run))^T is formed once per run of selected
+       * columns, which costs nb (selected area) instead of nb NP NQ; A = X O is read from lift_left_factor_node.
        * row_groups_t is a template parameter to avoid including pivot_symmetry.hpp here (it is pair_orbit_selection_t::row_group_t).
+       * @param O_IPQ      - [OUTPUT] (ns, nkpts_ibz, NP_loc, NQ_loc) tile of the auxiliary basis, written on the selected entries
        * @param row_groups - [INPUT] groups with .row0, .nrow (local rows) and .runs (local column ranges [c0, c1)),
        *                     pair_orbit_selection_t::row_groups
-       * @param A_skrb     - [INPUT, OPTIONAL] A(s,k,r,b) = sum_a X(s,k)(rows(r),a) O(s,kp_map(k))(a,b) of lift_left_factor_node (rows of the
-       *                     node), read instead of forming A per row group (empty: A is formed here)
+       * @param A_skrb     - [INPUT] A(s,k,r,b) = sum_a X(s,k)(rows(r),a) O(s,kp_map(k))(a,b) of lift_left_factor_node (rows of the node)
        * @param A_row0     - [INPUT] row of A_skrb that holds the first local P row (P_origin)
        */
-      template<nda::MemoryArray Array_primary_t, nda::MemoryArray Array_aux_t, THC_ERI thc_t, typename communicator_t, typename row_groups_t>
-      static void primary_to_aux_row_groups(const Array_primary_t &O_Iab,
-                                            memory::darray_t<Array_aux_t, communicator_t> &O_IPQ,
+      template<nda::MemoryArray Array_aux_t, THC_ERI thc_t, typename communicator_t, typename row_groups_t>
+      static void primary_to_aux_row_groups(memory::darray_t<Array_aux_t, communicator_t> &O_IPQ,
                                             thc_t &thc,
-                                            nda::ArrayOfRank<1> auto const& kp_map,
-                                            nda::ArrayOfRank<1> auto const& kp_trev,
                                             row_groups_t const& row_groups,
-                                            nda::array_view<const ComplexType, 4> A_skrb = {},
-                                            long A_row0 = 0) {
-        static_assert(nda::get_rank<Array_primary_t> == 4 and nda::get_rank<Array_aux_t> == 4,
-                      "thc_solver_comm::primary_to_aux_row_groups: rank 4 only");
+                                            nda::array_view<const ComplexType, 4> A_skrb,
+                                            long A_row0) {
+        static_assert(nda::get_rank<Array_aux_t> == 4, "thc_solver_comm::primary_to_aux_row_groups: rank 4 only");
         decltype(nda::range::all) all;
-        long P_offset = O_IPQ.origin()[2];
         long Q_offset = O_IPQ.origin()[3];
         utils::check(O_IPQ.global_shape()[1] == O_IPQ.local_shape()[1],
                      "primary_to_aux_row_groups: Does not support mpi distributed along k-axis.");
         auto O_skPQ = O_IPQ.local();
-        long ns = O_Iab.shape(0);
+        long ns = A_skrb.shape(0);
         long nkpts = O_skPQ.shape(1);
-        long nbnd = O_Iab.shape(2);
-        long max_rows = 0;
-        for (auto const& g : row_groups) max_rows = std::max(max_rows, long(g.nrow));
-        bool A_given = A_skrb.size() > 0;   // true if stage 1 comes from lift_left_factor_node
-        if (A_given) {
-          utils::check(A_skrb.shape(0) == ns and A_skrb.shape(1) == nkpts and A_skrb.shape(3) == nbnd,
-                       "primary_to_aux_row_groups: A_skrb shape ({}, {}, {}, {}) does not match (ns, nkpts, ., nbnd) = ({}, {}, ., {})",
-                       A_skrb.shape(0), A_skrb.shape(1), A_skrb.shape(2), A_skrb.shape(3), ns, nkpts, nbnd);
-          for (auto const& g : row_groups)
-            utils::check(A_row0 + g.row0 + g.nrow <= A_skrb.shape(2),
-                         "primary_to_aux_row_groups: rows [{}, {}) of A_skrb exceed its {} rows", A_row0 + g.row0, A_row0 + g.row0 + g.nrow, A_skrb.shape(2));
-        }
-        nda::array<ComplexType, 2> Ask_Pb(A_given ? 0 : max_rows, nbnd);
+        utils::check(A_skrb.shape(0) == O_skPQ.shape(0) and A_skrb.shape(1) == nkpts,
+                     "primary_to_aux_row_groups: A_skrb shape ({}, {}, {}, {}) does not match (ns, nkpts) = ({}, {}) of O_IPQ",
+                     A_skrb.shape(0), A_skrb.shape(1), A_skrb.shape(2), A_skrb.shape(3), O_skPQ.shape(0), nkpts);
+        for (auto const& g : row_groups)
+          utils::check(A_row0 + g.row0 + g.nrow <= A_skrb.shape(2),
+                       "primary_to_aux_row_groups: rows [{}, {}) of A_skrb exceed its {} rows", A_row0 + g.row0, A_row0 + g.row0 + g.nrow, A_skrb.shape(2));
 
         for (long s = 0; s < ns; ++s) {
           for (long k = 0; k < nkpts; ++k) {
             auto X_Pa = thc.X(s, 0, k);
             for (auto const& g : row_groups) {
-              if (g.runs.empty()) continue;
+              // 1. A = X(P rows, :) O of the node, from the node-shared buffer
+              auto A = A_skrb(s, k, nda::range(A_row0 + g.row0, A_row0 + g.row0 + g.nrow), all);
               // 2. O_PQ(P rows, run) = A conj(X(Q run, :))^T for each run of selected columns
-              auto stage2 = [&](auto const& A) {
-                for (auto const& run : g.runs)
-                  math::detail::gemm_guarded(A, nda::dagger(X_Pa(nda::range(Q_offset + run[0], Q_offset + run[1]), all)),
-                                             O_skPQ(s, k, nda::range(g.row0, g.row0 + g.nrow), nda::range(run[0], run[1])));
-              };
-              if (A_given) {
-                // 1. A = X(P rows, :) O of the node, read from the node-shared buffer (lift_left_factor_node)
-                stage2(A_skrb(s, k, nda::range(A_row0 + g.row0, A_row0 + g.row0 + g.nrow), all));
-              } else {
-                // 1. A = X(P rows, :) O, with O transposed for a time-reversal image of the IBZ k-point
-                auto A = Ask_Pb(nda::range(0, g.nrow), all);
-                nda::range X_rows(P_offset + g.row0, P_offset + g.row0 + g.nrow);
-                if (kp_trev(k))
-                  math::detail::gemm_guarded(X_Pa(X_rows, all), nda::transpose(O_Iab(s, kp_map(k), all, all)), A);
-                else
-                  math::detail::gemm_guarded(X_Pa(X_rows, all), O_Iab(s, kp_map(k), all, all), A);
-                stage2(A);
-              }
+              for (auto const& run : g.runs)
+                math::detail::gemm_guarded(A, nda::dagger(X_Pa(nda::range(Q_offset + run[0], Q_offset + run[1]), all)),
+                                           O_skPQ(s, k, nda::range(g.row0, g.row0 + g.nrow), nda::range(run[0], run[1])));
             }
           }
         }

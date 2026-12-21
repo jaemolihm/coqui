@@ -250,8 +250,8 @@ namespace bdft_tests {
     mpi->comm.barrier();
   }
 
-  // thc_solver_comm::primary_to_aux_row_groups (lift on the selected sub-blocks of the tile, one gemm per run of selected columns of a
-  // closed block) vs thc_solver_comm::primary_to_aux (dense lift) on the selected block pairs of an irregular selection (o == o' or
+  // thc_solver_comm::lift_left_factor_node + primary_to_aux_row_groups (stage 2 on the selected sub-blocks of the tile, one gemm per run of
+  // selected columns of a closed block) vs thc_solver_comm::primary_to_aux (dense lift) on the selected block pairs of an irregular selection (o == o' or
   // o < o' on even o + o'), random G(k_ibz, i, j). The unselected entries are not written (they keep a sentinel).
   // Negative control: the same lift with the last run of every row group dropped differs from the dense lift by O(1) on the selection.
   // Runs on one rank (one tile) with the closed THC pivots of qe_lih222_sym.
@@ -281,10 +281,17 @@ namespace bdft_tests {
     d_cut.local() = ComplexType(7.0, 7.0);
     methods::solvers::thc_solver_comm::primary_to_aux(0, 0, G, d_dense, thc, mf->kp_to_ibz(), mf->kp_trev());
     auto groups = sel.row_groups(0, NP, 0, NP);
-    methods::solvers::thc_solver_comm::primary_to_aux_row_groups(G, d_groups, thc, mf->kp_to_ibz(), mf->kp_trev(), groups);
+    // Stage 1 of the node (one tile: all NP rows) into a node-shared buffer, then stage 2 on the row groups
+    namespace sc = methods::solvers;
+    auto node_comm = mpi->comm.split_shared();
+    auto rows = sc::thc_solver_comm::make_node_rows(node_comm, 0, NP);
+    math::shm::shared_array<nda::array<ComplexType, 4>> sA(std::addressof(node_comm), {ns, nkibz, rows.nrows, nbnd}, false);
+    sc::thc_solver_comm::lift_left_factor_node(G, thc, mf->kp_to_ibz(), mf->kp_trev(), rows, sA);
+    sA.node_sync();
+    sc::thc_solver_comm::primary_to_aux_row_groups(d_groups, thc, groups, sA.local(), rows.row_of(0));
     auto groups_cut = groups;
     for (auto& g : groups_cut) if (not g.runs.empty()) g.runs.pop_back();
-    methods::solvers::thc_solver_comm::primary_to_aux_row_groups(G, d_cut, thc, mf->kp_to_ibz(), mf->kp_trev(), groups_cut);
+    sc::thc_solver_comm::primary_to_aux_row_groups(d_cut, thc, groups_cut, sA.local(), rows.row_of(0));
 
     // row_groups on an interior tile (blocks 1..2 by blocks 1..3) vs local_mask: every (row, run) pair is selected and the runs cover
     // all selected local columns of the row
@@ -323,7 +330,7 @@ namespace bdft_tests {
   }
 
   // thc_solver_comm::lift_left_factor_node (stage 1 X O of the lift, once per node into a node-shared buffer) + primary_to_aux_row_groups reading it
-  // vs primary_to_aux_row_groups forming stage 1 per row group, on an irregular selection, random G(k_ibz, i, j), on a (np_P, np_Q) rank grid whose
+  // vs the dense thc_solver_comm::primary_to_aux of the same tile, on an irregular selection, random G(k_ibz, i, j), on a (np_P, np_Q) rank grid whose
   // tiles are cut at closed-block starts (np_P = np_Q = 1 on one rank, 2 x 2 on four ranks, ...): ranks of one node share the buffer, each reads
   // the rows of its own P chunk. Relative L2 difference over the selected entries of every rank (round-off: the gemm shapes differ).
   // Negative control: the same lift with the rows of the first half of the node buffer zeroed after the node sync differs by O(1).
@@ -366,14 +373,14 @@ namespace bdft_tests {
       };
       auto d_ref = make_d(), d_node = make_d(), d_bad = make_d();
       namespace sc = methods::solvers;
-      sc::thc_solver_comm::primary_to_aux_row_groups(G, d_ref, thc, mf->kp_to_ibz(), mf->kp_trev(), groups);
+      sc::thc_solver_comm::primary_to_aux(0, 0, G, d_ref, thc, mf->kp_to_ibz(), mf->kp_trev());
 
       auto node_comm = mpi->comm.split_shared();
       auto rows = sc::thc_solver_comm::make_node_rows(node_comm, P0, NPl);
       math::shm::shared_array<nda::array<ComplexType, 4>> sA(std::addressof(node_comm), {ns, nkibz, rows.nrows, nbnd}, false);
       sc::thc_solver_comm::lift_left_factor_node(G, thc, mf->kp_to_ibz(), mf->kp_trev(), rows, sA);
       sA.node_sync();
-      sc::thc_solver_comm::primary_to_aux_row_groups(G, d_node, thc, mf->kp_to_ibz(), mf->kp_trev(), groups, sA.local(), rows.row_of(P0));
+      sc::thc_solver_comm::primary_to_aux_row_groups(d_node, thc, groups, sA.local(), rows.row_of(P0));
       // negative control: the first half of the node rows lost
       sA.node_sync();
       if (node_comm.root()) {
@@ -381,7 +388,7 @@ namespace bdft_tests {
         A_loc(nda::range::all, nda::range::all, nda::range(0, std::max(1L, rows.nrows / 2)), nda::range::all) = ComplexType(0.0);
       }
       sA.node_sync();
-      sc::thc_solver_comm::primary_to_aux_row_groups(G, d_bad, thc, mf->kp_to_ibz(), mf->kp_trev(), groups, sA.local(), rows.row_of(P0));
+      sc::thc_solver_comm::primary_to_aux_row_groups(d_bad, thc, groups, sA.local(), rows.row_of(P0));
 
       double sums[3] = {0.0, 0.0, 0.0};   // ||ref||^2, ||node - ref||^2, ||bad - ref||^2 over the selected entries of this rank
       for (long is = 0; is < ns; ++is) for (long ik = 0; ik < nkibz; ++ik) for (long P = 0; P < NPl; ++P) for (long Q = 0; Q < NQl; ++Q)
@@ -393,7 +400,7 @@ namespace bdft_tests {
         }
       mpi->comm.all_reduce_in_place_n(sums, 3, std::plus<>{});
       double rel = std::sqrt(sums[1] / sums[0]), rel_bad = std::sqrt(sums[2] / sums[0]);
-      app_log(2, "node-shared stage 1 vs per-group stage 1 on {} x {} ranks: {:.3e}; first half of the node rows lost (negative control): {:.3e}", np_P, np_Q, rel, rel_bad);
+      app_log(2, "node-shared stage 1 + row-group stage 2 vs dense lift on {} x {} ranks: {:.3e}; first half of the node rows lost (negative control): {:.3e}", np_P, np_Q, rel, rel_bad);
       REQUIRE(sums[0] > 0.0);
       REQUIRE(rel < 1e-13);
       REQUIRE(rel_bad > 1e-2);
