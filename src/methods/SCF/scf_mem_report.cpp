@@ -288,7 +288,7 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
       arrays.push_back({"Gn_rep",  fmt::format("({},{},~{})", p.ns, p.nk, long(nrep_est)),
                         double(p.ns) * p.nk * nrep_est * rep_elem, PERRANK, G_PI});
       // G_R_reps (MBState): G(tau) and G(beta-tau) of the local taus, alive from Pi until the self-energy has used it. Pi keeps it only
-      // if it fits in the node memory (scr_coulomb_t::cache_G_R_reps_fits, logged by Pi): listed as an upper bound, together with the node
+      // if it fits in the node memory (scr_coulomb_t::fits_in_node_memory, logged by Pi): listed as an upper bound, together with the node
       // lift buffers that the self-energy allocates when it is not kept
       {
         arrays.push_back({"G_R_reps", fmt::format("({},2,{},{},~{})", ceil_div(p.nth, ntpools), p.ns, p.nk, long(nrep_est)),

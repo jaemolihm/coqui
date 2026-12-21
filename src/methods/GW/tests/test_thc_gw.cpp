@@ -676,16 +676,16 @@ namespace bdft_tests {
     REQUIRE(solvers::scr_coulomb_t::pivot_permutation_ineligibility(*mf, false, false).find("in core") != std::string::npos);
   }
 
-  // cache_G_R_reps_fits at the boundary: with 0.6 of the free memory of the node the cache fits alone, and does not fit together with
+  // fits_in_node_memory at the boundary: with 0.6 of the free memory of the node the cache fits alone, and does not fit together with
   // other arrays of the same size (the margin of 0.4 covers the change of the free memory between the reads).
-  TEST_CASE("cache_G_R_reps_fits_boundary", "[methods][thc][gw][pivot_permutation]") {
+  TEST_CASE("fits_in_node_memory_boundary", "[methods][thc][gw][pivot_permutation]") {
     auto& mpi = utils::make_unit_test_mpi_context();
     double avail_node = 0.0;   // free memory of this node, as read by the node root
     if (mpi->node_comm.root()) avail_node = double(utils::read_proc_mem().mem_available_kb) * 1024.0;
     mpi->node_comm.broadcast_n(&avail_node, 1, 0);
     double cache_per_rank = 0.6 * avail_node / double(mpi->node_comm.size());
-    REQUIRE(solvers::scr_coulomb_t::cache_G_R_reps_fits(*mpi, cache_per_rank, 0.0));
-    REQUIRE(not solvers::scr_coulomb_t::cache_G_R_reps_fits(*mpi, cache_per_rank, cache_per_rank));
+    REQUIRE(solvers::scr_coulomb_t::fits_in_node_memory(*mpi, cache_per_rank, 0.0));
+    REQUIRE(not solvers::scr_coulomb_t::fits_in_node_memory(*mpi, cache_per_rank, cache_per_rank));
   }
 
   // head of the inverse dielectric function. The fast symmetry path (pivot_permutation) computes one of the blocks (o, o') and (o', o) of

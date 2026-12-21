@@ -604,7 +604,7 @@ void lr_driver::apply_kernel_gw(
   if (forward_layout) {
     auto const& g = G_pair().first;
     const double bytes_per_rank = double(g.values.size()) * double(sizeof(ComplexType));
-    if (solvers::scr_coulomb_t::cache_G_R_reps_fits(*_mpi, bytes_per_rank, bytes_per_rank, "field_ibz: forward dG^R cache",
+    if (solvers::scr_coulomb_t::fits_in_node_memory(*_mpi, bytes_per_rank, bytes_per_rank, "field_ibz: forward dG^R cache",
                                                     "Sigma recomputes the forward leg"))
       forward.emplace(lr_G_R_cache{nda::array<ComplexType,4>(g.values.shape()),g.t0,g.p0,g.q0,g.np,g.nq,g.cols});
   } else if (p.field_stars && p.kernel.sigma_G_dW)

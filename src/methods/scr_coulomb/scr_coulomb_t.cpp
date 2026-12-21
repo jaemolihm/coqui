@@ -70,7 +70,7 @@ namespace solvers {
                  n_closed_blocks, nproc, pgrid[2], pgrid[3], n_axis, n_closed_blocks);
   }
 
-  bool scr_coulomb_t::cache_G_R_reps_fits(utils::mpi_context_t<mpi3::communicator>& mpi, double cache_bytes_per_rank,
+  bool scr_coulomb_t::fits_in_node_memory(utils::mpi_context_t<mpi3::communicator>& mpi, double cache_bytes_per_rank,
                                           double other_bytes_per_rank, std::string const& what, std::string const& otherwise,
                                           double shm_bytes_per_rank) {
     // 1. bytes of the cache, of the other arrays and of the /dev/shm part per node; free memory and free /dev/shm of the node root

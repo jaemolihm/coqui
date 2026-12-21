@@ -105,7 +105,7 @@ namespace solvers {
      *                            real transforms of the half spectrum), and W is solved in the irrep blocks of the magnetic little group of
      *                            each IBZ q with the tau <-> omega transforms on the irrep-block entries (dyson_W_tau_irreps); W(tau) then
      *                            holds the selected block pairs only. Pi keeps G(tau) and G(beta-tau) in R space for gw_t's self-energy of
-     *                            the same G (MBState::G_R_reps) when that cache fits in the memory of every node (cache_G_R_reps_fits).
+     *                            the same G (MBState::G_R_reps) when that cache fits in the memory of every node (fits_in_node_memory).
      */
     scr_coulomb_t(
         const imag_axes_ft::IAFT *ft,
@@ -140,7 +140,7 @@ namespace solvers {
      * @param shm_bytes_per_rank - bytes of the cache that live in /dev/shm (shared arrays); the node must also have this much free
      *                             tmpfs space (statvfs), since a shortage there aborts in striped_shm_t instead of falling back
      */
-    static bool cache_G_R_reps_fits(utils::mpi_context_t<mpi3::communicator>& mpi, double cache_bytes_per_rank, double other_bytes_per_rank,
+    static bool fits_in_node_memory(utils::mpi_context_t<mpi3::communicator>& mpi, double cache_bytes_per_rank, double other_bytes_per_rank,
                                     std::string const& what = "G_R_reps cache", std::string const& otherwise = "the self-energy lifts G again",
                                     double shm_bytes_per_rank = 0.0);
 
@@ -446,7 +446,7 @@ namespace solvers {
      *                   (nts, ns , nkpts_ibz, nbnd, nbnd)
      * @param thc      - [INPUT] THC-ERI instance
      * @param G_R_reps - [OUTPUT] if not null: reset, then G(tau) and G(beta-tau) of the representatives in R space (MBState::G_R_reps)
-     *                   if cache_G_R_reps_fits
+     *                   if fits_in_node_memory
      * @return - Polarization function in k space on the orbit-aligned layout: (nts, nqpts_ibz, Np, Np)
      */
     auto eval_Pi_rpa_perm(const nda::MemoryArrayOfRank<5> auto &G_tskij, THC_ERI auto &thc,

@@ -851,7 +851,7 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
       nt_half == dW_full_wqPQ.global_shape()[0] &&
       dDeltaPi_tqPQ.global_shape() == _blocks->frequency_W->global_shape();  // true on every rank or none
   if (shared_layout && !_blocks->shared_plane_fits)  // the decision is taken once, since the arena itself lowers the free memory
-    _blocks->shared_plane_fits = scr_coulomb_t::cache_G_R_reps_fits(*thc.mpi(), bytes / double(nproc), bytes / double(nproc),
+    _blocks->shared_plane_fits = scr_coulomb_t::fits_in_node_memory(*thc.mpi(), bytes / double(nproc), bytes / double(nproc),
                                                                     "field_ibz: shared W arena", "distributed FT", bytes / double(nproc));
   const bool use_shared = shared_layout && *_blocks->shared_plane_fits;  // the arena fits in the free memory of the node
   if (requested && !use_shared) {
