@@ -122,8 +122,9 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
     phonon_params.update(method=str(method), efield=bool(efield), lr_hessian=hessian, max_iter=int(max_iter),
                          tol=float(tol), fix_density=bool(fix_density), iter_alg=iter_alg,
                          precond_method=str(precond_method), reuse_W=bool(reuse_W), recompute_W=bool(recompute_W),
-                         save_DeltaG=bool(save_DeltaG), tr_pairing=bool(tr_pairing),
-                         w_irrep_blocks=bool(w_irrep_blocks))
+                         save_DeltaG=bool(save_DeltaG), tr_pairing=bool(tr_pairing))
+    if not efield:  # run_lr_efield_calc rejects the key (w_irrep_blocks with efield is rejected above)
+        phonon_params["w_irrep_blocks"] = bool(w_irrep_blocks)
     if screened_interaction_file is not None:
         phonon_params["screened_interaction_file"] = str(screened_interaction_file)
     if precond_tol is not None:
