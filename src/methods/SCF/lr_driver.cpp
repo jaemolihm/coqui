@@ -132,7 +132,7 @@ lr_driver::lr_driver(simple_dyson& dyson, nda::array<double, 1> const& q_vec)
   for (auto& v : {"LR_SCF", "LR_DRIVER_SETUP",
                   "LR_DRIVER_PRESETUP", "LR_DRIVER_SETUP_G_TAU", "LR_DRIVER_SETUP_W", "LR_DRIVER_SETUP_G_R",
                   "LR_DRIVER_SETUP_DELTAMU", "LR_DRIVER_SETUP_ALLOC", "LR_DRIVER_SETUP_IBC", "LR_RESET",
-                  "LR_DYSON", "LR_HF", "LR_GW_SIGMA",
+                  "LR_DYSON", "LR_HF", "LR_HF_EXPAND", "LR_GW_SIGMA",
                    "LR_GW_PI", "LR_GW_W", "LR_QPGW_STATIC",
                    "LR_ITER_ALG", "LR_PRECOND", "LR_PRECOND_START", "LR_SAVE", "LR_CONVERGENCE",
                    "LR_FINAL_KERNEL"}) {
@@ -753,7 +753,11 @@ void lr_driver::apply_kernel(
         !precond && p.include_xc,
         hsex ? &(*hsex) : nullptr,
         p.exclude_hartree_head);
-    if (p.field_stars) p.field_stars->expand(*_mpi, sDeltaF_out, p.vector_source, p.tr_odd);
+    if (p.field_stars) {
+      _Timer.start("LR_HF_EXPAND");
+      p.field_stars->expand(*_mpi, sDeltaF_out, p.vector_source, p.tr_odd);
+      _Timer.stop("LR_HF_EXPAND");
+    }
     _Timer.stop("LR_HF");
     _mpi->comm.barrier();
   }
@@ -1672,6 +1676,8 @@ void lr_driver::print_timers(solvers::lr_rpa_pi* pi_solver,
   app_log(2, "      - LR HF (total):          {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_HF"), _Timer.number_of_calls("LR_HF"));
   if (_lr_hf or _lr_hf_pc)
     solvers::lr_hf::print_subclocks_all(2, sub_indent, {_lr_hf.get(), _lr_hf_pc.get()});
+  if (_Timer.number_of_calls("LR_HF_EXPAND") > 0)
+    app_log(2, "{0}  - Field star expansion of ΔF:  {1:8.3f} sec  {2:4d} calls", sub_indent, _Timer.elapsed("LR_HF_EXPAND"), _Timer.number_of_calls("LR_HF_EXPAND"));
   app_log(2, "      - LR GW Pi (total):       {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_GW_PI"), _Timer.number_of_calls("LR_GW_PI"));
   if (pi_solver) pi_solver->print_subclocks(2, sub_indent);
   app_log(2, "      - LR GW W (total):        {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_GW_W"), _Timer.number_of_calls("LR_GW_W"));

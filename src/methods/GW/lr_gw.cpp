@@ -46,7 +46,7 @@
 #include "methods/HF/lr_thc_comm.hpp"
 #include "methods/GW/gw_t.h"
 #include "methods/GW/lr_gw.hpp"
-#include "methods/GW/lr_sigma_reduce.hpp"
+#include "numerics/shared_array/reduce_representatives.hpp"
 #include "methods/HF/pivot_pair_mask.hpp"
 
 namespace methods {
@@ -798,7 +798,7 @@ namespace methods {
       if (_stars && !_pair_mask && !ibc) {
         // one (nbnd, nbnd) block per representative (s,k) as the workspace of the internode reduction
         _field_reduce_work.resize(ns * long(_stars->k.representatives.size()), MF->nbnd(), MF->nbnd());
-        reduce_field_sigma(sDeltaSigma_tskij, _stars->k.representatives, _field_reduce_work);
+        math::shm::reduce_representatives(sDeltaSigma_tskij, _stars->k.representatives, _field_reduce_work);
       } else sDeltaSigma_tskij.all_reduce_parallel();
       _Timer.stop("SIGMA_FINAL_REDUCE");
 

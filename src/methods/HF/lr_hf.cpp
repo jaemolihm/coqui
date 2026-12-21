@@ -27,6 +27,7 @@
 #include "nda/nda.hpp"
 #include "nda/blas.hpp"
 #include "numerics/gemm_guard.hpp"
+#include "numerics/shared_array/reduce_representatives.hpp"
 
 #include <numbers>
 
@@ -773,7 +774,10 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
     // sDeltaF_skij node-locally. Reduce once here, before the symmetrization reads
     // the transposed element and before the caller sees ΔF.
     _Timer.start("FINAL_REDUCE");
-    sDeltaF_skij.all_reduce_parallel();
+    // Only the representative k are nonzero (A2P above writes them alone; the caller expands the others), unless npol > 1
+    // where the Hartree block above fills every k
+    if (_stars && npol == 1) math::shm::reduce_representatives(sDeltaF_skij, _stars->k.representatives);
+    else                     sDeltaF_skij.all_reduce_parallel();
     _Timer.stop("FINAL_REDUCE");
 
     if (npol > 1) {

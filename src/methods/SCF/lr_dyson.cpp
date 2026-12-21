@@ -24,6 +24,7 @@
 
 #include "methods/SCF/lr_dyson.hpp"
 #include "methods/ERI/lr_field_stars.hpp"
+#include "numerics/shared_array/reduce_representatives.hpp"
 #include "nda/nda.hpp"
 #include "nda/blas.hpp"
 #include "itertools/itertools.hpp"
@@ -357,7 +358,7 @@ void lr_dyson::solve_lr_dyson_impl(
             long ik = _stars->k.representatives[k + dk_org];
             dm_dst(s + ds_org, ik, di_rng, dj_rng) = dm_src(s, k, nda::range::all, nda::range::all);
           }
-        sDeltaDm_skij.all_reduce_parallel();
+        math::shm::reduce_representatives(sDeltaDm_skij, _stars->k.representatives);   // only the representatives are nonzero
         _stars->expand(*_context, sDeltaDm_skij, _vector, _tr_odd);
       } else {
         math::nda::gather_to_shm(dDeltaDm_skij, sDeltaDm_skij);
@@ -495,8 +496,11 @@ ComplexType lr_dyson::solve_lr_dyson_dm_only(sArray_t<Array_view_4D_t>& sDeltaDm
       else       nda::blas::gemm(ComplexType(1.0), G_kq, XG, ComplexType(1.0), DeltaDm_k);
     }
   }
-  sDeltaDm_skij.all_reduce_parallel();
-  if (_stars) _stars->expand(*_context, sDeltaDm_skij, _vector, _tr_odd);
+  if (_stars) {
+    // Only the representatives are nonzero; the others are rebuilt by expand
+    math::shm::reduce_representatives(sDeltaDm_skij, _stars->k.representatives);
+    _stars->expand(*_context, sDeltaDm_skij, _vector, _tr_odd);
+  } else sDeltaDm_skij.all_reduce_parallel();
   _Timer.stop("LR_DYSON_DM_ONLY");
 
   const ComplexType Delta_mu = apply_fix_density(sDeltaDm_skij, fix_density);

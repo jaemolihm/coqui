@@ -36,7 +36,7 @@
 #include "mean_field/default_MF.hpp"
 
 #include "methods/ERI/mb_eri_context.h"
-#include "methods/GW/lr_sigma_reduce.hpp"
+#include "numerics/shared_array/reduce_representatives.hpp"
 #include "methods/ERI/eri_utils.hpp"
 #include "methods/GW/g0_div_utils.hpp"
 #include "methods/HF/thc_solver_comm.hpp"
@@ -54,7 +54,7 @@ namespace bdft_tests {
 
   using namespace methods;
 
-  // Representative-only ΔΣ reduction vs the full shared-array sum on
+  // Representative-only reduction (ΔΣ rank 5, ΔF rank 4) vs the full shared-array sum on
   // synthetic even and uneven nodes, with noncontiguous k and scratch tails.
   TEST_CASE("lr_field_sigma_reduction", "[methods][thc][gw]") {
     auto world = boost::mpi3::environment::get_world_instance();
@@ -79,11 +79,29 @@ namespace bdft_tests {
         b.local() = a.local();
       }
       a.all_reduce_parallel();
-      solvers::reduce_field_sigma(b,reps,work);
+      math::shm::reduce_representatives(b,reps,work);
       double err = 0.;
       if (node.root()) for (long i=0; i<long(a.size()); ++i)
         err += std::norm(a.local().data()[i] - b.local().data()[i]);
       REQUIRE(world.all_reduce_value(err,std::plus<>{}) == 0.);
+      // The same sum on a rank-4 array (ΔF, ΔDm), with the scratch allocated by the call
+      using window4 = math::shm::shared_array<nda::array_view<ComplexType,4>>;
+      window4 c(std::addressof(world),std::addressof(inter),std::addressof(node),std::array<long,4>{2,11,5,5});
+      window4 d(std::addressof(world),std::addressof(inter),std::addressof(node),std::array<long,4>{2,11,5,5});
+      if (node.root()) {
+        for (long s=0; s<2; ++s)
+          for (long k: reps)
+            for (long i=0; i<5; ++i)
+              for (long j=0; j<5; ++j)
+                c.local()(s,k,i,j) = ComplexType(100*s+10*k+i, 2*j-color);
+        d.local() = c.local();
+      }
+      c.all_reduce_parallel();
+      math::shm::reduce_representatives(d,reps);
+      double err4 = 0.;
+      if (node.root()) for (long i=0; i<long(c.size()); ++i)
+        err4 += std::norm(c.local().data()[i] - d.local().data()[i]);
+      REQUIRE(world.all_reduce_value(err4,std::plus<>{}) == 0.);
     };
     run(0,4);
     run(world.rank()%4,4);
