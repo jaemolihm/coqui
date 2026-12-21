@@ -525,6 +525,9 @@ private:
  * (ΔH0 = S), v_α of phase X (ΔH0 = v0_α) and, without ΔH0 and without the source, Σ'' of phase X. The two
  * node-shared ΔF, ΔΣ(τ) are what lr_solve_one leaves in its output arrays; nothing else turns them into iω arrays.
  *
+ * nk is the number of slots of the solve (the IBZ, or with field stars the star representatives): ΔH0, ΔF, ΔΣ(τ) and H(iω)
+ * all have it.
+ *
  * @param DeltaH0_skij     - [INPUT] view of node-replicated ΔH0 (ns, nk, nb, nb); std::nullopt: zero
  * @param sDeltaF_skij     - [INPUT] ΔF (ns, nk, nb, nb)
  * @param sDeltaSigma_tskij- [INPUT] ΔΣ(τ) (nt_f, ns, nk, nb, nb); nullptr for a Σ-free kernel
@@ -536,8 +539,7 @@ void lr_total_one_body_perturbation_w(utils::mpi_context_t<mpi3::communicator>& 
                                       opt_const_view_4D_t DeltaH0_skij,
                                       sArray_t<Array_view_4D_t> const& sDeltaF_skij,
                                       sArray_t<Array_view_5D_t> const* sDeltaSigma_tskij,
-                                      sArray_t<Array_view_5D_t>& sH_wskij,
-                                      lr_field_stars const* stars = nullptr);
+                                      sArray_t<Array_view_5D_t>& sH_wskij);
 
 } // namespace methods
 

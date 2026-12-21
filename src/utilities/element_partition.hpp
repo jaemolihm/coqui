@@ -252,6 +252,32 @@ std::pair<double, double> striped_norm(Comm& comm, ArrA const& a, ArrB const& b,
   return {std::sqrt(acc[0]), std::sqrt(acc[1])};
 }
 
+/**
+ * @brief striped_norm of arrays on the slots of field stars: slot j counts weight[j]^2 times.
+ *
+ * The flattened arrays are (ns, n_slot, nb, nb) (or with a leading time axis), so the element g = first + i of
+ * the flattened full array belongs to slot (g / nb2) % weight.size(), nb2 = nb². `first` is the position of this rank's
+ * slice in the full array. An empty `weight` is the plain striped_norm. Called for the ΔF and ΔDm norms of the LR
+ * driver and for the full-BZ norm of ΔDm of run_lr_efield_calc.
+ *
+ * @return {||A||, ||A - A_prev||} over the full BZ
+ */
+template<typename Comm, typename ArrA, typename ArrB>
+std::pair<double, double> striped_norm_slots(Comm& comm, ArrA const& a, ArrB const& b, bool compute_diff,
+                                             long first, long nb2, std::vector<double> const& weight) {
+  if (weight.empty()) return striped_norm(comm, a, b, compute_diff);
+  if (compute_diff)
+    check(a.size() == b.size(), "striped_norm_slots: slice sizes differ ({} vs {})", a.size(), b.size());
+  double acc[2] = {0.0, 0.0};
+  for (long i = 0; i < long(a.size()); ++i) {
+    const double w = weight[((first + i) / nb2) % weight.size()];
+    acc[0] += w * w * std::norm(a(i));
+    if (compute_diff) acc[1] += w * w * std::norm(a(i) - b(i));
+  }
+  comm.all_reduce_in_place_n(acc, 2, std::plus<>{});
+  return {std::sqrt(acc[0]), std::sqrt(acc[1])};
+}
+
 } // namespace utils
 
 #endif // UTILITIES_ELEMENT_PARTITION_HPP

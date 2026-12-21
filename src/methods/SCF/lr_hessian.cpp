@@ -89,7 +89,7 @@ lr_hessian_t::lr_hessian_t(
     imag_axes_ft::IAFT const& FT,
     nda::array<double, 1> const& k_weight,
     double spin_factor, long nmodes, bool has_sigma,
-    long ns, long nk_ibz, long nbnd, bool plain_only, bool has_dynamic_source)
+    long ns, long nk_resp, long nbnd, bool plain_only, bool has_dynamic_source)
     : _mpi(std::move(mpi)),
       _FT(&FT),
       _spin_factor(spin_factor),
@@ -100,9 +100,9 @@ lr_hessian_t::lr_hessian_t(
       _has_Gw(_has_sigma || has_dynamic_source),
       _nt(FT.nt_f()),
       _nw(FT.nw_f()),
-      _nk(nk_ibz),
+      _nk(nk_resp),
       _nbnd(nbnd),
-      _nF(ns * nk_ibz * nbnd * nbnd),
+      _nF(ns * nk_resp * nbnd * nbnd),
       _Timer() {
 
   for (auto& v : {"LR_HESS_STORE", "LR_HESS_REBUILD", "LR_HESS_DYSON",

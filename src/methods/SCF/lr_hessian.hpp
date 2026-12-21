@@ -192,9 +192,9 @@ void write_lr_hessian(std::string const& file, lr_hessian_result_t const& r, nda
  * [A^{q}(k)]† — so both operands are read at the SAME stored index k and there is
  * no shift to apply.
  *
- * The k-sum itself is the driver's IBZ convention, not something this contraction
- * establishes: everything is carried on nkpts_ibz with the unperturbed k_weight,
- * and w_k is the weight of k. At finite q the little group of q is smaller than
+ * The k-sum itself is the driver's convention, not something this contraction
+ * establishes: everything is carried on the slots of the solves (the IBZ, or with field
+ * stars the representatives with the weight k_weight × star size), and w_k is the weight of k. At finite q the little group of q is smaller than
  * the full point group, so that reduction is the driver's assumption to justify
  * (compute_lr_Nelec makes the same one). Here it only fixes where the weights go:
  * into the right operand, once, at store time.
@@ -280,7 +280,8 @@ public:
    * @param spin_factor - [INPUT] 2 for a spin-unpolarized scalar run, 1 otherwise
    * @param nmodes      - [INPUT] perturbations solved in this batch
    * @param has_sigma   - [INPUT] the kernel carries a dynamic ΔΣ, so `Tr_ω` is live
-   * @param ns, nk_ibz, nbnd - [INPUT] band-array dimensions
+   * @param ns, nk_resp, nbnd - [INPUT] band-array dimensions; nk_resp is the number of slots of the solves (the IBZ,
+   *                      or with field stars the star representatives)
    * @param has_dynamic_source  - [INPUT] some solve carries a dynamic one-body source ΔH(iω): the left
    *                      operand of the plain and static' terms gains Tr_ω(ΔH_λ, ΔG_p) and
    *                      Tr_ω(ΔH_λ, ΔG'_p), the ΔH(iω) store is kept (it is used only by the contraction;
@@ -297,7 +298,7 @@ public:
                         imag_axes_ft::IAFT const& FT,
                         nda::array<double, 1> const& k_weight,
                         double spin_factor, long nmodes, bool has_sigma,
-                        long ns, long nk_ibz, long nbnd, bool plain_only = false,
+                        long ns, long nk_resp, long nbnd, bool plain_only = false,
                         bool has_dynamic_source = false);
 
   lr_hessian_t(lr_hessian_t const&) = delete;

@@ -970,8 +970,7 @@ void lr_hf::LR_HF_K_correction(sArray_t<AF_t>& sDeltaF_skij,
   nda::matrix<ComplexType> buffer(nbnd, nbnd);
   auto DeltaF_loc = sDeltaF_skij.local();
   sDeltaF_skij.node_sync();
-  // With field stars ΔDm and ΔF are on the slots of the representatives; the rotation to the other k carries exchange and its head together,
-  // also under HSEX.
+  // ΔDm and ΔF are on the slots of the solve: the IBZ, or with field stars the star representatives
   for (long i = node_rank; i < ns * nk_resp; i += node_size) {
     long is = i / nk_resp, slot = i % nk_resp;
     long ik = _stars ? _stars->k.representatives[slot] : slot;

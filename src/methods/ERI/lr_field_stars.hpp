@@ -33,6 +33,13 @@ struct field_stars {
   std::vector<long> target, operation;
   std::vector<bool> anti;
 
+  /// sqrt of the star size of each slot (weight of its representative): the full-BZ norm of an array on the slots counts slot j weight_j² times
+  std::vector<double> slot_weight() const {
+    std::vector<double> w;
+    for (long ik : representatives) w.push_back(weight[ik]);
+    return w;
+  }
+
   // Count physical representatives, excluding any padded solver slots.
   bool covers_full_mesh() const { return long(representatives.size()) == rep.size(); }
 

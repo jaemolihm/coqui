@@ -555,8 +555,11 @@ ComplexType lr_dyson::compute_lr_Nelec(const DeltaDm_t& sDeltaDm_skij) {
 
   ComplexType DeltaN(0.0);
 
-  // Field stars: ΔDm holds the representatives, and the star of slot j contributes star_factor(j) times its trace,
-  // the sum over its members of the sign with which the rotation takes the trace of the representative to theirs.
+  // Field stars: ΔDm holds the representatives, and the star of slot j contributes star_factor(j) k_weight(rep) Tr[S ΔDm](rep):
+  // star_factor is the sum over the members of the star of the sign with which the rotation takes the trace of the
+  // representative to theirs. This equals the sum over the star of w_k Tr[S(k) ΔDm(k)] if (1) S is invariant under the
+  // operations of the star, so that Tr[S(k) ΔDm(k)] is the rotated trace of the representative, and (2) w_k is the same
+  // for every member of a star.
   const long nresp = n_resp();
   std::vector<double> star_factor(nresp, 1.0);
   if (_stars) {
@@ -666,10 +669,13 @@ void lr_total_one_body_perturbation_w(utils::mpi_context_t<mpi3::communicator>& 
                                       opt_const_view_4D_t DeltaH0_skij,
                                       sArray_t<Array_view_4D_t> const& sDeltaF_skij,
                                       sArray_t<Array_view_5D_t> const* sDeltaSigma_tskij,
-                                      sArray_t<Array_view_5D_t>& sH_wskij,
-                                      lr_field_stars const* stars) {
+                                      sArray_t<Array_view_5D_t>& sH_wskij) {
   decltype(nda::range::all) all;
   auto [nw, ns, nk, nb, nb2] = sH_wskij.shape();
+  utils::check(sDeltaF_skij.shape() == std::array<long, 4>{ns, nk, nb, nb2} and
+                   (!DeltaH0_skij or DeltaH0_skij->shape() == std::array<long, 4>{ns, nk, nb, nb2}),
+               "lr_total_one_body_perturbation_w: ΔF and ΔH0 must have the shape (ns, nk, nb, nb) = ({}, {}, {}, {}) of H(iw).",
+               ns, nk, nb, nb2);
   if (sDeltaSigma_tskij) {
     // 1.1 Make ΔΣ(τ) written by other ranks visible, and H(iω) free to be overwritten (earlier readers are done)
     utils::check(sDeltaSigma_tskij->shape() == std::array<long, 5>{FT.nt_f(), ns, nk, nb, nb2} and
@@ -690,14 +696,13 @@ void lr_total_one_body_perturbation_w(utils::mpi_context_t<mpi3::communicator>& 
     // 1.1 Σ-free kernel: H(iω) = 0
     sH_wskij.set_zero();
   }
-  // 2. H(iω) += ΔH0 + ΔF at every iω, for the (s,k) strided over this node's ranks; ΔF is on the slots of the stars
+  // 2. H(iω) += ΔH0 + ΔF at every iω, for the (s,k) strided over this node's ranks
   nda::matrix<ComplexType> one_body(nb, nb2);
   for (long sk = mpi.node_comm.rank(); sk < ns * nk; sk += mpi.node_comm.size()) {
-    long is = sk / nk, slot = sk % nk;
-    long ik = stars ? stars->k.representatives[slot] : slot;
-    one_body = sDeltaF_skij.local()(is, slot, all, all);
+    long is = sk / nk, ik = sk % nk;
+    one_body = sDeltaF_skij.local()(is, ik, all, all);
     if (DeltaH0_skij) one_body += (*DeltaH0_skij)(is, ik, all, all);
-    for (long n = 0; n < nw; ++n) sH_wskij.local()(n, is, slot, all, all) += one_body;
+    for (long n = 0; n < nw; ++n) sH_wskij.local()(n, is, ik, all, all) += one_body;
   }
   // 3. Publish H(iω) to the node
   sH_wskij.node_sync();

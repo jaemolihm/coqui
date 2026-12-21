@@ -685,14 +685,10 @@ private:
   nda::array<ComplexType, 1> _DeltaDm_prev;
 
   // --- Field stars: ΔF, ΔDm and ΔH0 of the solve are on the slots of the star representatives (the layout of ΔG(τ), ΔΣ(τ)).
-  /// Size of the star of each slot (empty without stars). The full-BZ norm of ΔF or ΔDm counts slot j _star_size[j] times.
-  std::vector<double> _star_size;
-  /// ΔH0 of the current solve on the slots (the caller's ΔH0 is on every k); allocated by the first solve with a ΔH0
-  std::optional<sArray_t<Array_view_4D_t>> _sDeltaH0_resp;
-  /// ‖a‖ and ‖a - b‖ (compare_diff) over the global communicator, for this rank's slices a, b of an F-sized array of `layout`; with
-  /// field stars the full-BZ norms, which weight each slot by its star size
-  std::pair<double, double> field_norm(iter_scf::hist_vec_layout const& layout, nda::array_const_view<ComplexType, 1> a,
-                                        nda::array_const_view<ComplexType, 1> b, bool compare_diff) const;
+  /// sqrt of the star size of each slot (empty without stars): the full-BZ norms and GCR products of ΔF, ΔDm count slot j _slot_weight[j]^2 times
+  std::vector<double> _slot_weight;
+  /// Number of k of ΔF, ΔDm, ΔH0, the slots (star representatives with field stars, else the IBZ), set by lr_setup
+  long _n_resp = 0;
 
   // --- ΔDm-only Dyson pass (Σ-free operator kernel).
   /// The ΔF the last ΔDm-only pass was fed. The ΔG(τ) of that ΔDm is formed from

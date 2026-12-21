@@ -390,7 +390,7 @@ namespace methods {
      * Builds the projection of the tile (np_Q tiles per grid row) and its row groups. Called once, at the first τ of _eval_sigma_Rspace, because
      * the window and the tile are known there; collective on _tau_comm (it splits the P row and the Q column of the pool).
      * The k list is the field representatives, or the whole BZ: X(k+q) = thc.X(kpq_map(kp_map(k))) on the left, X(kp_map(k)) on the right,
-     * the aux tile read at k; the window holds the list contiguously (compact) or at the k of each entry.
+     * the aux tile read at k; the window holds the list contiguously (one slot per entry).
      */
     void lr_gw::_init_a2p(thc_reader_t& thc, long np_Q, long P_origin, long Q_origin, long NP_loc, long NQ_loc, long nkpts,
                           sArrv_5D_t const& sDeltaSigma_tskij) {

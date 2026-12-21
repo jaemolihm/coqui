@@ -323,36 +323,24 @@ double max_trace_G_half_beta(imag_axes_ft::IAFT const& FT, sArray_t<Array_view_5
   return max_tr;
 }
 
-// utils::striped_norm (element_partition.hpp) is not reused: it takes a pre-sliced pair (a, b) and returns √‖a‖², while
-// this needs ‖A‖² of a whole node-shared window.
 /**
  * Σ_ij |A_ij|² of a node-shared array, striped over the global communicator.
  *
  * Called by run_lr_efield_calc for ‖Σ_GS(τ)‖² (is the ground-state self-energy zero), ‖S‖² and ‖ΔDm‖² (with `stars`, the
- * full-BZ norm of the ΔDm on the representatives). Every node holds the full array, so each rank sums one contiguous chunk of
- * the flattened array and the partial sums are reduced.
+ * full-BZ norm of the ΔDm on the representatives, utils::striped_norm_slots). Every node holds the full array, so each rank
+ * takes one contiguous chunk of the flattened array and the partial sums are reduced.
  *
  * Collective on the global communicator; every rank returns the same value.
  */
 template<typename sArray_type>
 double striped_norm2(utils::mpi_context_t<mpi3::communicator>& mpi, sArray_type const& sA,
                      lr_field_stars const* stars = nullptr) {
-  // 1. This rank's contiguous chunk of the flattened array; a rank-4 array on the slots of the stars (ΔDm) counts slot j
-  //    star size times (w² = weight[representative]²)
-  ComplexType const* data = sA.local().data();
   auto [i0, i1] = itertools::chunk_range(0, long(sA.local().size()), long(mpi.comm.size()), long(mpi.comm.rank()));
-  double norm2 = 0.0;
-  for (long i = i0; i < i1; ++i) {
-    double w2 = 1.0;
-    if (stars) {
-      const long nb2 = sA.local().extent(2) * sA.local().extent(3);
-      const double w = stars->k.weight[stars->k.representatives[(i / nb2) % sA.local().extent(1)]];
-      w2 = w * w;
-    }
-    norm2 += w2 * std::norm(data[i]);
-  }
-  // 2. Sum over the ranks
-  return mpi.comm.all_reduce_value(norm2);
+  nda::array_const_view<ComplexType, 1> chunk(std::array<long, 1>{i1 - i0}, sA.local().data() + i0);
+  const long nb2 = sA.local().extent(sA.local().rank - 2) * sA.local().extent(sA.local().rank - 1);
+  const double norm = utils::striped_norm_slots(mpi.comm, chunk, chunk, false, i0, nb2,
+                                                stars ? stars->k.slot_weight() : std::vector<double>{}).first;
+  return norm * norm;
 }
 
 /**
@@ -409,6 +397,28 @@ nda::array<double, 2> norm_S_sk(sArray_t<Array_view_4D_t> const& sS_skij, lr_fie
       S_norm_sk(is, slot) = std::sqrt(norm2);
     }
   return S_norm_sk;
+}
+
+/**
+ * The slice of a node-replicated (ns, nk, nb, nb) array at the star representatives, node-shared (ns, n_slot, nb, nb).
+ *
+ * Called by run_lr_efield_calc for S (phase A1) and v0_α (phase X), the ΔH0 of lr_solve_one, which takes ΔH0 on the slots
+ * of ΔF (the layout of ΔG(τ)) while S and v0_α are computed on every k. Collective on the global communicator.
+ *
+ * @return the slice; std::nullopt without stars (the array is already on its slots)
+ */
+std::optional<sArray_t<Array_view_4D_t>> slice_at_representatives(utils::mpi_context_t<mpi3::communicator>& mpi,
+                                                                  nda::array_const_view<ComplexType, 4> full,
+                                                                  lr_field_stars const* stars) {
+  if (!stars) return std::nullopt;
+  const long ns = full.extent(0), nr = stars->k.representatives.size();
+  // 1. Each node rank copies its strided share of the (s, slot) matrices
+  auto slice = math::shm::make_shared_array<Array_view_4D_t>(mpi, {ns, nr, full.extent(2), full.extent(3)}, /*striped=*/true);
+  slice.node_sync();
+  for (long i = mpi.node_comm.rank(); i < ns * nr; i += mpi.node_comm.size())
+    slice.local()(i / nr, i % nr, nda::ellipsis{}) = full(i / nr, stars->k.representatives[i % nr], nda::ellipsis{});
+  slice.node_sync();
+  return slice;
 }
 
 /**
@@ -1234,11 +1244,14 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     // A1 has finished assigning W to its frequency owners
     release_q_dist_W(blocks_sc, *W_ops_sc);
     // 4.1 ΔH0 = S solve, ΔF and ΔΣ of its final Dyson pass
+    auto sS_slots = slice_at_representatives(*mpi, sS_skij.local(), sc_stars);
+    opt_const_view_4D_t S_h0 = sS_skij.local();  // ΔH0 = S on the slots of the solve
+    if (sS_slots) S_h0.emplace(sS_slots->local());
     res.niter(0) = std::get<0>(driver.lr_solve_one(*opt_sDeltaG, *opt_sDeltaDm, *opt_sDeltaF, pDeltaSigma,
-                                                   sS_skij.local(), thc, p));
+                                                   S_h0, thc, p));
     // 4.2 B(iω) = S + ΔF + τ->ω ΔΣ(τ)
     opt_sB_sc.emplace(make_5D(nw, nk_sc));
-    lr_total_one_body_perturbation_w(*mpi, ft, sS_skij.local(), *opt_sDeltaF, pDeltaSigma, *opt_sB_sc, sc_stars);
+    lr_total_one_body_perturbation_w(*mpi, ft, S_h0, *opt_sDeltaF, pDeltaSigma, *opt_sB_sc);
     // 4.3 κ̄ = ΔN[G']/Ω = -ΔN[ΔG]/Ω (G' = -ΔG);  ‖ΔDm‖/‖S‖;  ‖B - S‖/‖S‖ over (iω, s, k).
     //     κ̄ is real: S = S† and every source obeys ΔH(-iω) = ΔH(iω)†, so ΔDm = ΔDm† and Tr[S ΔDm] is real
     res.kappa_bar = -driver.dyson().compute_lr_Nelec(*opt_sDeltaDm).real() / volume;
@@ -1265,7 +1278,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     // The solve has finished reading 2 B G B. Drop the view before overwriting the source with Σ''(iω).
     p.DeltaH_wskij.reset();
     lr_total_one_body_perturbation_w(*mpi, ft, /*DeltaH0_skij=*/std::nullopt, *opt_sDeltaF, pDeltaSigma,
-                                     *opt_sSigma2_sc, sc_stars);
+                                     *opt_sSigma2_sc);
     res.dkappa_dmu = driver.dyson().compute_lr_Nelec(*opt_sDeltaDm).real() / volume;
     mpi->comm.barrier();
   }
@@ -1305,7 +1318,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     scalar_stars.reset();
   }
   lap("4b.2 free parent-star operands");
-  // ΔG(τ) and ΔΣ(τ) of the v_z and A2 solves, on the slots of the stars of the z-subgroup
+  // ΔG(τ), ΔΣ(τ), ΔDm and ΔF of the v_z and A2 solves, on the slots of the stars of the z-subgroup
   if (field_ibz) {
     // The parent-star arrays are dead: freed before the z-subgroup ones are allocated
     opt_sDeltaDm.reset();
@@ -1336,11 +1349,13 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
       p.vector_source = true;
       p.tr_odd = true;
       if (stars) stars->check(mpi->comm, v0_a, true, "v_z", true);
+      auto sv0_slots = slice_at_representatives(*mpi, v0_a, stars ? &*stars : nullptr);
+      opt_const_view_4D_t v0_h0 = v0_a;  // ΔH0 = v0_α on the slots of the solve
+      if (sv0_slots) v0_h0.emplace(sv0_slots->local());
       res.niter(1 + a) = std::get<0>(driver.lr_solve_one(sDeltaG_tskij, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma,
-                                                         v0_a, thc, p));
+                                                         v0_h0, thc, p));
       opt_sv_wskij[ia].emplace(make_5D(nw, nk_resp));
-      lr_total_one_body_perturbation_w(*mpi, ft, v0_a, sDeltaF_skij, pDeltaSigma, *opt_sv_wskij[ia],
-                                       stars ? &*stars : nullptr);
+      lr_total_one_body_perturbation_w(*mpi, ft, v0_h0, sDeltaF_skij, pDeltaSigma, *opt_sv_wskij[ia]);
     }
     opt_sv0_skxij.reset();  // free v0_α immediately after Phase X step 5.1
     for (auto& opt_sv : opt_sv_wskij) sv_ptrs.push_back(&*opt_sv);
@@ -1372,8 +1387,9 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   lr_efield_output out;
   out.niter_extra = nda::zeros<long>(n_extra);
   {
-    // With field_ibz the vertex computed here covers the star representatives only; the caller's vertex covers every k
-    field_stars const* vertex_stars = (stars && !bare_vertex_mkij) ? &stars->k : nullptr;
+    // With field_ibz the vertex covers the star representatives only (the slots of ΔDm); a caller's vertex covers every k
+    utils::check(!(stars && bare_vertex_mkij), "run_lr_efield_calc: bare_vertex_mkij (every k) cannot be combined with field_ibz.");
+    field_stars const* vertex_stars = stars ? &stars->k : nullptr;
     std::optional<nda::array_const_view<ComplexType, 4>> opt_g_mkij;  // root only, (3 n_atom, k of the vertex, nb, nb)
     nda::array<ComplexType, 5> g_root_skij;                            // root only, (ns, 3 n_atom, k of the vertex, nb, nb)
     if (born_charges) {

@@ -75,7 +75,7 @@ namespace methods {
  *
  * The iterate is (ΔF, ΔΣ(τ)), ΔΣ empty for a Σ-free kernel; every vector here
  * is this rank's slice of the concatenation [ΔF; ΔΣ]. The inner product is
- * Re Σ conj(a) b over it, unweighted, the same combined product the
+ * Re Σ conj(a) b over it (weighted per slot of field stars, see set_star_weights), the same combined product the
  * B-matrix of iter_scf::diis_mixer uses: with fix_density at q = Γ the map is
  * ℝ-linear only, and the real inner product is what keeps GCR exact there.
  * The map must be affine for w = A z and the recycled pairs to hold, which rules
@@ -100,26 +100,17 @@ public:
     utils::check(_cap >= 1, "lr_gcr: the basis capacity must be >= 1.");
   }
 
-  /// Restrict basis vectors to this rank's representative band-matrix runs, for ΔF and ΔΣ on the slots of the stars.
-  /// weights has one entry per slot (sqrt of the star size): scaling by it preserves the full-BZ real inner product.
+  /// Weight the inner product of ΔF and ΔΣ on the slots of field stars: slot j counts weights[j]^2 times, the number of
+  /// k of its star in the full BZ (weights[j] = sqrt of the star size). Every vector of the basis holds the entries of
+  /// this rank's slices scaled by weights[j], so the plain real inner product is the full-BZ one.
   void set_star_weights(iter_scf::hist_vec_layout const& layout, std::vector<double> const& weights, long nb2) {
-    _compressed = true;
-    _runs.clear();
-    _compact = 0;
-    auto append = [&](auto slice, long offset) {
+    _w = nda::array<double, 1>(layout.F_len() + layout.S_len());
+    auto fill = [&](auto slice, long offset) {
       auto [first, end] = slice;
-      for (long i = first; i < end;) {
-        long len = std::min(end - i, nb2 - i % nb2);
-        double w = weights[(i / nb2) % weights.size()];
-        if (w != 0) {
-          _runs.push_back({offset + i - first, _compact, len, w});
-          _compact += len;
-        }
-        i += len;
-      }
+      for (long i = first; i < end; ++i) _w(offset + i - first) = weights[(i / nb2) % weights.size()];
     };
-    append(layout.F_startend(), 0);
-    append(layout.S_startend(), layout.F_len());
+    fill(layout.F_startend(), 0);
+    fill(layout.S_startend(), layout.F_len());
   }
 
   /// A step with η below this redirects the next probe along the newest image.
@@ -162,7 +153,7 @@ public:
    * The iterate is given as two arguments, each a full array (F_inout, S_inout), and the probe as this
    * rank's slices of both. S_inout may be empty (a ΔF-only iterate, `layout.S_size_total() == 0`). Internally the two
    * slices are concatenated into one vector [F; S], and every inner product is
-   * Re⟨F, F'⟩ + Re⟨S, S'⟩, unweighted.
+   * Re⟨F, F'⟩ + Re⟨S, S'⟩, weighted per slot if set_star_weights was called.
    *
    * @param layout       - [INPUT]  slicing of the flattened F and S across ranks
    * @param F_inout   - [IN/OUT] the full ΔF (pass .local()); g(y) on entry, and
@@ -185,7 +176,7 @@ public:
                  "lr_gcr: probe slices ({}, {}) != partition slices ({}, {})",
                  probe_vec.F.size(), probe_vec.S.size(), layout.F_len(), layout.S_len());
     const long full = layout.F_len() + layout.S_len();
-    const long n = _compressed ? _compact : full;
+    const long n = full;
     auto F_range = layout.F_range();
     auto S_range = layout.S_range();
     auto F_slice = layout.F_view_slice(F_inout);
@@ -194,23 +185,14 @@ public:
     if (_g.size() != n) { _g = Vec1D(n); _y = Vec1D(n); }
     const long f_len = layout.F_len();
     const bool has_S = layout.S_size_total() > 0;
-    if (_compressed) {
-      if (has_S) {
-        auto S_slice = layout.S_view_slice(S_inout);
-        pack_pair(F_slice, S_slice, f_len, _g);
-        pack_pair(probe_vec.F, probe_vec.S, f_len, _y);
-      } else {
-        pack_F(F_slice, _g);
-        pack_F(probe_vec.F, _y);
-      }
-    } else {
-      _g(F_range) = F_slice;
-      _y(F_range) = probe_vec.F;
-      if (has_S) {
-        _g(S_range) = layout.S_view_slice(S_inout);
-        _y(S_range) = probe_vec.S;
-      }
+    _g(F_range) = F_slice;
+    _y(F_range) = probe_vec.F;
+    if (has_S) {
+      _g(S_range) = layout.S_view_slice(S_inout);
+      _y(S_range) = probe_vec.S;
     }
+    scale(_g);
+    scale(_y);
     _g -= _y;                             // r(y) = g(y) − y
     const bool probe_was_kick = _kick;
     bool kick = false, extended = false;
@@ -318,11 +300,12 @@ public:
     } else if (precond) {
       // Next probe x + M⁻¹ r
       if (_z.size() != n) _z = Vec1D(n);
-      if (_compressed) {
-        Vec1D fg(full), fy(full);
-        unpack(_r, fg);
+      if (_w.size() > 0) {
+        Vec1D fg = _r, fy(full);
+        unscale(fg);
         (*precond)(fg, fy);
-        pack(fy, _z);
+        _z = fy;
+        scale(_z);
       } else (*precond)(_r, _z);
       _y() = _x + _z;
     } else {
@@ -352,72 +335,19 @@ public:
   }
 
 private:
-  // This rank's slices of vec = [F; S] (compact if star weights are set) into the full arrays F_inout, S_inout.
+  // Per-element weight of [F; S] on this rank's slices (empty: unweighted)
+  nda::array<double, 1> _w;
+  void scale(Vec1D& v) const { for (long i = 0; i < _w.size(); ++i) v(i) *= _w(i); }
+  void unscale(Vec1D& v) const { for (long i = 0; i < _w.size(); ++i) v(i) /= _w(i); }
+
+  // This rank's slices of vec = [F; S] (weighted if star weights are set) into the full arrays F_inout, S_inout.
   template<typename FView, typename SView>
   void store_vec(iter_scf::hist_vec_layout const& layout, Vec1D const& vec, FView F_inout, SView S_inout) const {
-    const long f_len = layout.F_len();
-    const bool has_S = layout.S_size_total() > 0;
-    auto F_slice = layout.F_view_slice(F_inout);
-    if (_compressed) {
-      if (has_S) {
-        auto S_slice = layout.S_view_slice(S_inout);
-        unpack_pair(vec, f_len, F_slice, S_slice);
-      } else {
-        unpack_F(vec, F_slice);
-      }
-    } else {
-      F_slice = vec(layout.F_range());
-      if (has_S) layout.S_view_slice(S_inout) = vec(layout.S_range());
-    }
-  }
-
-  struct run { long full, compact, len; double weight; };
-  std::vector<run> _runs;
-  bool _compressed = false;
-  long _compact = 0;
-  void pack(Vec1D const& full, Vec1D& compact) const {
-    for (auto r : _runs)
-      for (long j = 0; j < r.len; ++j) compact(r.compact+j) = r.weight * full(r.full+j);
-  }
-  void unpack(Vec1D const& compact, Vec1D& full) const {
-    full = 0.0; // images are reconstructed after the shared slices are gathered
-    for (auto r : _runs)
-      for (long j = 0; j < r.len; ++j) full(r.full+j) = compact(r.compact+j) / r.weight;
-  }
-  template<typename FSlice>
-  void pack_F(FSlice const& F_s, Vec1D& compact) const {
-    for (auto r : _runs)
-      for (long j = 0; j < r.len; ++j) compact(r.compact+j) = r.weight * F_s(r.full+j);
-  }
-  template<typename FSlice, typename SSlice>
-  void pack_pair(FSlice const& F_s, SSlice const& S_s, long f_len, Vec1D& compact) const {
-    for (auto r : _runs) {
-      if (r.full < f_len) {
-        for (long j = 0; j < r.len; ++j) compact(r.compact+j) = r.weight * F_s(r.full+j);
-      } else {
-        long s0 = r.full - f_len;
-        for (long j = 0; j < r.len; ++j) compact(r.compact+j) = r.weight * S_s(s0+j);
-      }
-    }
-  }
-  template<typename FSlice>
-  void unpack_F(Vec1D const& compact, FSlice&& F_s) const {
-    F_s = 0.0;
-    for (auto r : _runs)
-      for (long j = 0; j < r.len; ++j) F_s(r.full+j) = compact(r.compact+j) / r.weight;
-  }
-  template<typename FSlice, typename SSlice>
-  void unpack_pair(Vec1D const& compact, long f_len, FSlice&& F_s, SSlice&& S_s) const {
-    F_s = 0.0;
-    S_s = 0.0;
-    for (auto r : _runs) {
-      if (r.full < f_len) {
-        for (long j = 0; j < r.len; ++j) F_s(r.full+j) = compact(r.compact+j) / r.weight;
-      } else {
-        long s0 = r.full - f_len;
-        for (long j = 0; j < r.len; ++j) S_s(s0+j) = compact(r.compact+j) / r.weight;
-      }
-    }
+    Vec1D plain;
+    if (_w.size() > 0) { plain = vec; unscale(plain); }
+    Vec1D const& v = (_w.size() > 0) ? plain : vec;
+    layout.F_view_slice(F_inout) = v(layout.F_range());
+    if (layout.S_size_total() > 0) layout.S_view_slice(S_inout) = v(layout.S_range());
   }
 
   size_t _cap;
