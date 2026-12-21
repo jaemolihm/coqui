@@ -593,6 +593,9 @@ inline void assemble_field_W_from_parent_B3(
     utils::check(dW_tau.global_shape() == std::array<long, 4>{nh, nq_p, n, n},
                  "field W parent B3: unexpected W(tau) shape");
     lap("1b W Dyson (tau -> w, solves, w -> tau)");
+    // W(tau, q_p) from the tau-side Dyson step holds the pairs (P, Q) of the selected block pairs only; the others are conj(W_{QP}), since
+    // W(tau, q) is Hermitian. sel is null if every pair is held (frequency-side Dyson step, split tau axis)
+    auto const* sel = scr.w_tau_pair_selection();
     scr.print_timers(2);  // the split of 1a and 1b (tau <-> w exchanges, transforms, block solves), rank 0
     MPI_Allreduce(MPI_IN_PLACE, seen.data(), int(seen.size()), MPI_INT, MPI_SUM, comm.get());
     MPI_Allreduce(MPI_IN_PLACE, owner.data(), int(owner.size()), MPI_INT, MPI_SUM, comm.get());
@@ -624,8 +627,9 @@ inline void assemble_field_W_from_parent_B3(
             const long u = pp.q_perm(q_full, a), v = pp.q_perm(q_full, b);
             const auto ph = pp.q_phase(q_full, a) * std::conj(pp.q_phase(q_full, b));
             const long r_idx = anti ? v : u, c_idx = anti ? u : v;
+            const bool flip = sel and not (*sel)(r_idx, c_idx);   // true if (r_idx, c_idx) is not computed: conj of the transposed pair
             for (long t = 0; t < nt_loc; ++t)
-              pk(t, q_full, c, 0) = ph * qsl(t0_dst + t, r_idx, c_idx);
+              pk(t, q_full, c, 0) = ph * (flip ? std::conj(qsl(t0_dst + t, c_idx, r_idx)) : qsl(t0_dst + t, r_idx, c_idx));
           }
         }
       }
@@ -669,7 +673,7 @@ inline void assemble_field_W_from_parent_B3(
         const long q1 = std::min(nq_p, q0 + batch_q);
         // Build requests: pack key = ((t * nq_p + q_p) * n + src_P) * n + src_Q, each with the index of its ref
         std::vector<std::vector<std::pair<int64_t, long>>> req_by_r(ranks);
-        struct ref_t { long t_rel, q_full, c; ComplexType ph; long pos; };
+        struct ref_t { long t_rel, q_full, c; ComplexType ph; long pos; bool flip; };
         std::vector<ref_t> refs;
         for (long q_p = q0; q_p < q1; ++q_p) {
           for (long q_full : parent_q_star[q_p]) {
@@ -677,14 +681,16 @@ inline void assemble_field_W_from_parent_B3(
             for (long c = 0; c < ncols; ++c) {
               const long a = p0_dst + cols[c].first, b = q0_dst + cols[c].second;
               const long u = pp.q_perm(q_full, a), v = pp.q_perm(q_full, b);
-              const long sP = anti ? v : u, sQ = anti ? u : v;
+              const long sP0 = anti ? v : u, sQ0 = anti ? u : v;
+              const bool flip = sel and not (*sel)(sP0, sQ0);   // true if (sP0, sQ0) is not computed: conj of the transposed pair
+              const long sP = flip ? sQ0 : sP0, sQ = flip ? sP0 : sQ0;
               const auto ph = pp.q_phase(q_full, a) * std::conj(pp.q_phase(q_full, b));
               for (long t = 0; t < nt_loc; ++t) {
                 const long tg = t0_dst + t;
                 const long r_src = owner_of(tg, sP, sQ);
                 const int64_t key = ((int64_t(tg) * nq_p + q_p) * n + sP) * n + sQ;
                 req_by_r[r_src].push_back({key, long(refs.size())});
-                refs.push_back({t, q_full, c, ph, -1});
+                refs.push_back({t, q_full, c, ph, -1, flip});
               }
             }
           }
@@ -734,7 +740,7 @@ inline void assemble_field_W_from_parent_B3(
                       recv_val.data(), sc.data(), sd.data(), MPI_CXX_DOUBLE_COMPLEX, comm.get());
         phase(3);
         for (auto const& rf : refs)
-          packed.local()(rf.t_rel, rf.q_full, rf.c, 0) = rf.ph * recv_val[rf.pos];
+          packed.local()(rf.t_rel, rf.q_full, rf.c, 0) = rf.ph * (rf.flip ? std::conj(recv_val[rf.pos]) : recv_val[rf.pos]);
         phase(4);
       }
       app_log(2, "field_ibz: parent B3 step 2 phases (rank 0, {} batches): requests {:.3f}, key exchange {:.3f}, "
