@@ -77,7 +77,7 @@ static lr_field_G_pair::pair_t build_field_G_pair(
   };
   auto first = make(), second = make();
   math::shm::shared_array<nda::array_view<ComplexType,3>> slab(
-      std::addressof(team), std::array<long,3>{width,thc.Np(),thc.Np()}, false);
+      std::addressof(team), std::array<long,3>{width,thc.Np(),thc.Np()}, false, true);
   app_log(2, "field_ibz: equilibrium G compact lift {} / {} k, FFT both legs", nr, nk);
   for (long it = 0; it < nt; ++it) {
     auto lift = [&](long idx, lr_G_R_cache& cache) {

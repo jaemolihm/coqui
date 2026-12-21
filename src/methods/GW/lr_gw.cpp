@@ -355,7 +355,7 @@ namespace methods {
         int eligible = (compact_in || width == pool || 2 * batches * pool <= nkpts) ? 1 : 0;
         MPI_Allreduce(MPI_IN_PLACE, &eligible, 1, MPI_INT, MPI_MIN, mpi->comm.get());
         if (eligible) {
-          _field_slab.emplace(std::addressof(local_team), std::array<long,3>{width,thc.Np(),thc.Np()}, false);
+          _field_slab.emplace(std::addressof(local_team), std::array<long,3>{width,thc.Np(),thc.Np()}, false, true);
           app_log(2, "field_ibz: Sigma representative lift {} / {} k, {} matrices per host in pool of {}",
                   nr, nkpts, width, pool);
         }
@@ -575,7 +575,7 @@ namespace methods {
         auto shape = dDeltaW_tqPQ->global_shape();
         std::array<long, 3> slab_shape{shape[1], shape[2], shape[3]};
         if (!_w_slab) {
-          _w_slab.emplace(*_tau_mpi, slab_shape, false);
+          _w_slab.emplace(*_tau_mpi, slab_shape, false, true);
           app_log(2, "LR field response: {} representative q, shared single-tau gather", shape[1]);
         } else {
           utils::check(_w_slab->shape() == slab_shape, "lr_gw: compact ΔW slab shape changed");

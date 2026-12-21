@@ -149,7 +149,7 @@ namespace methods {
         int eligible = (compact_DeltaG || width == pool || 2 * batches * pool <= nkpts) ? 1 : 0;
         MPI_Allreduce(MPI_IN_PLACE, &eligible, 1, MPI_INT, MPI_MIN, mpi->comm.get());
         if (eligible) {
-          _field_slab.emplace(std::addressof(local_team), std::array<long,3>{width,thc.Np(),thc.Np()}, false);
+          _field_slab.emplace(std::addressof(local_team), std::array<long,3>{width,thc.Np(),thc.Np()}, false, true);
           app_log(2, "field_ibz: Pi representative lift {} / {} k, {} matrices per host in pool of {}",
                   nr, nkpts, width, pool);
         }
