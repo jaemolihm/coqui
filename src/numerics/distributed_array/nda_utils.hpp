@@ -757,11 +757,9 @@ struct redistribute_schedule {
 };
 
 /**
- * Pack and unpack buffers of redistribute_alltoallv, kept by a caller that redistributes repeatedly (lr_dyson: 30 calls
- * per run). A buffer allocated afresh for every call costs 0.1-0.2 s per call at 96-192 ranks inside MPI_Alltoallv
- * (first touch of its pages and their registration with the network layer, measured: 9.3 s of the exchange in 49 calls
- * against 1.3 s with kept buffers), and the cost does not depend on the data moved. The buffers only grow; the owner
- * frees them with its own destruction.
+ * Pack and unpack buffers of redistribute_alltoallv, kept by a caller that redistributes repeatedly (lr_dyson). With
+ * kept buffers the exchange between nodes is faster than with buffers allocated afresh for each call. The buffers only
+ * grow; the owner frees them with its own destruction.
  */
 template<typename value_t>
 struct redistribute_staging_t {
