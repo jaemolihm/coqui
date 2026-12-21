@@ -865,6 +865,22 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     parent_group = parent_unfold ? mf::parent_symmetry_from_mf(*orig_mf)
                                  : mf::broadcast_parent_symmetry(mpi->comm, *mf);
     field_sym = make_field_symmetry(parent_group, *mf, born_charges);
+    // The parent stars of the unfold-free path use time reversal and are seeded with the IBZ k and q points
+    if (parent_unfold) {
+      utils::check(field_tr,
+                   "run_lr_efield_calc: the symmetry-reduced parent path uses time reversal in its parent stars and needs "
+                   "field_time_reversal = true.");
+      auto parent_ops = mf::parent_symmetry_ops(parent_group, *mf);
+      auto seeds = [](long n) { std::vector<long> v(n); std::iota(v.begin(), v.end(), 0L); return v; };  // IBZ points 0 .. n-1
+      auto kk = two_seeds_in_one_star(nda::array<double, 2>(mf->kpts_crystal()), parent_ops, seeds(orig_mf->nkpts_ibz()), /*time_reversal=*/true);
+      utils::check(!kk.has_value(),
+                   "run_lr_efield_calc: the symmetry-reduced parent path needs a mean field reduced with time reversal: its "
+                   "IBZ k points {} and {} lie in one star of the parent group and time reversal.", kk ? (*kk)[0] : 0, kk ? (*kk)[1] : 0);
+      auto qq = two_seeds_in_one_star(qpts_to_crystal(*mf, mf->Qpts()), parent_ops, seeds(orig_mf->nqpts_ibz()), /*time_reversal=*/true);
+      utils::check(!qq.has_value(),
+                   "run_lr_efield_calc: the symmetry-reduced parent path needs q points reduced with the parent group and time "
+                   "reversal (no no_q_sym): its IBZ q points {} and {} lie in one star.", qq ? (*qq)[0] : 0, qq ? (*qq)[1] : 0);
+    }
     // Born charges use the atom map of every operation (born_charges_from_z, and the star sum when field_ibz)
     if (born_charges) {
       auto moved = first_atom_moved_by_op(*field_sym);

@@ -95,6 +95,17 @@ TEST_CASE("born_charge_star_sum", "[born_charges]") {
     field_stars stars(nda::array<double, 2>(mf.kpts_crystal()), ops, characters, time_reversal);
     const long nk = mf.nkpts(), nr = stars.representatives.size();
     REQUIRE(nr < nk);
+    // The guard of the symmetry-reduced parent path: the star representatives are one seed per star; adding any other
+    // member of a star as a seed puts two seeds in one star
+    nda::array<double, 2> pts(mf.kpts_crystal());
+    REQUIRE_FALSE(two_seeds_in_one_star(pts, ops, stars.representatives, time_reversal).has_value());
+    long member = 0;
+    while (stars.rep(member) == member) ++member;  // a point that is not its star's representative
+    auto seeds_two = stars.representatives;
+    seeds_two.push_back(member);
+    auto pair = two_seeds_in_one_star(pts, ops, seeds_two, time_reversal);
+    REQUIRE(pair.has_value());
+    REQUIRE(((*pair)[0] == stars.rep(member) || (*pair)[1] == stars.rep(member)));
 
     // 2. The vertex at every k and at the representatives
     nda::array<double, 1> q = {0.0, 0.0, 0.0};
