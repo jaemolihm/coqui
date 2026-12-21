@@ -959,8 +959,9 @@ inline bool pivots_are_closed(mf::MF const& mf, nda::array<long, 1> const& pivot
 inline constexpr double pivot_collocation_tol = 1e-10;
 
 /**
- * Relative defect max |X(k)_P - k_phase(k,P) X(k_ibz)_{k_perm(k,P)}| / max |X| of the collocation matrix over every k that is not a
- * time-reversal image, the relation the permutation kernels rely on. The k-points are striped over the ranks of comm (collective).
+ * Relative defect max |X(k)_P - X_image(k)_P| / max |X| of the collocation matrix over every k-point, the relation the permutation
+ * kernels rely on: X_image = k_phase(k,P) X(kp_to_ibz(k))_{k_perm(k,P)} for a k that is not a time-reversal image, and
+ * X_image = conj(X(kp_trev_pair(k))) for a time-reversal image. The k-points are striped over the ranks of comm (collective).
  * Called by thc_reader_t::build() once per THC file, before the file is written; the relation holds when the defect is at most
  * pivot_collocation_tol.
  * @param X_all - [INPUT] (nsp, nkpts, Np, nb) collocation matrix of all k-points
@@ -968,14 +969,16 @@ inline constexpr double pivot_collocation_tol = 1e-10;
 inline double pivot_collocation_defect(mf::MF const& mf, pivot_symmetry_t const& ps,
                                        nda::ArrayOfRank<4> auto const& X_all, mpi3::communicator& comm) {
   double dmax = 0.0, xmax = 0.0;   // squared defect and squared magnitude, as std::norm
-  long nk_nontrev = mf.nkpts() - mf.nkpts_trev_pairs();
   for (long id = 0; id < X_all.extent(0); ++id)
-    for (long k = comm.rank(); k < nk_nontrev; k += comm.size()) {
+    for (long k = comm.rank(); k < mf.nkpts(); k += comm.size()) {
       auto Xk = X_all(id, k, nda::ellipsis{});
-      auto Xi = X_all(id, mf.kp_to_ibz(k), nda::ellipsis{});
+      bool trev = mf.kp_trev(k);   // true if k is the time-reversal image of another k-point
+      auto Xi = X_all(id, trev ? mf.kp_trev_pair(k) : mf.kp_to_ibz(k), nda::ellipsis{});
       for (long P = 0; P < Xk.extent(0); ++P)
         for (long a = 0; a < Xk.extent(1); ++a) {
-          dmax = std::max(dmax, std::norm(Xk(P, a) - ps.k_phase(k, P) * Xi(ps.k_perm(k, P), a)));
+          // 1. the image of X at the partner (time reversal) or at the IBZ point (permutation and phase)
+          ComplexType image = trev ? std::conj(Xi(P, a)) : ps.k_phase(k, P) * Xi(ps.k_perm(k, P), a);
+          dmax = std::max(dmax, std::norm(Xk(P, a) - image));
           xmax = std::max(xmax, std::norm(Xk(P, a)));
         }
     }

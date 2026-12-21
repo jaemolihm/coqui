@@ -586,10 +586,14 @@ namespace bdft_tests {
 
   // pivot_collocation_defect (the predicate of the build-time check of thc_reader_t: X(k) = phase X(k_ibz)[perm]) on the collocation matrix
   // of the closed THC pivots of qe_lih222_sym: the defect is below pivot_collocation_tol; after scaling one row of X(k) at a k-point that is
-  // not its IBZ representative by 1.01 the defect is above it (relative defect 1e-2 / |X| scale, about 1e-2).
+  // not its IBZ representative by 1.01 the defect is above it (relative defect 1e-2 / |X| scale, about 1e-2); the same for a row of a
+  // time-reversal image k-point, where the relation is X(k) = conj(X(kp_trev_pair(k))).
   TEST_CASE("pivot_collocation_defect_qe", "[methods][thc][gw][qe][pivot_permutation]") {
     auto& mpi = utils::make_unit_test_mpi_context();
-    auto mf = std::make_shared<mf::MF>(mf::default_MF(mpi, "qe_lih222_sym"));
+    // at least one of the MFs has time-reversal image k-points
+    long n_trev_mf = 0;   // number of tested MFs that have time-reversal image k-points
+    for (std::string mf_key : {"qe_lih222_sym", "qe_lih223_sym"}) {
+    auto mf = std::make_shared<mf::MF>(mf::default_MF(mpi, mf_key));
     std::string pivot_file = "pivots_closed_defect_lih222.h5", pivot_seed = "pivots_seed_defect_lih222.h5";
     write_closed_pivots(mpi, mf, 8, pivot_file, pivot_seed);
     auto pt_thc = methods::make_thc_reader_ptree(0, "", "incore", "", "bdft", 1e-3, 0.4*mf->ecutrho());
@@ -610,9 +614,24 @@ namespace bdft_tests {
     app_log(2, "pivot collocation defect: {:.3e} (tolerance {:.1e}); one row of X(k = {}) scaled by 1.01: {:.3e}", defect, pivot_collocation_tol, k_bad, defect_bad);
     REQUIRE(defect <= pivot_collocation_tol);
     REQUIRE(defect_bad > pivot_collocation_tol);
+    // a time-reversal image k-point is covered by X(k) = conj(X(kp_trev_pair(k))): scaling one of its rows is detected (skipped if the MF has none)
+    app_log(2, "pivot collocation defect: {} time-reversal pairs", mf->nkpts_trev_pairs());
+    if (mf->nkpts_trev_pairs() > 0) {
+      X_all(0, k_bad, 0, nda::range::all) /= 1.01;
+      REQUIRE(pivot_collocation_defect(*mf, ps, X_all, mpi->comm) <= pivot_collocation_tol);
+      long k_trev = nk - 1;
+      REQUIRE(mf->kp_trev(k_trev));
+      X_all(0, k_trev, 0, nda::range::all) *= 1.01;
+      double defect_trev = pivot_collocation_defect(*mf, ps, X_all, mpi->comm);
+      app_log(2, "pivot collocation defect, one row of the time-reversal image X(k = {}) scaled by 1.01: {:.3e}", k_trev, defect_trev);
+      REQUIRE(defect_trev > pivot_collocation_tol);
+    }
     mpi->comm.barrier();
     if (mpi->comm.root()) { remove(pivot_file.c_str()); remove(pivot_seed.c_str()); }
     mpi->comm.barrier();
+    if (mf->nkpts_trev_pairs() > 0) ++n_trev_mf;
+    }
+    REQUIRE(n_trev_mf > 0);   // the time-reversal branch is exercised
   }
 
   // pivot_ineligibility / cache rule: scr_coulomb_t::pivot_permutation_ineligibility names the first condition of the fast path that fails
