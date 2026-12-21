@@ -2438,6 +2438,26 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
   nda::array<long,1> q_slot;
   nda::array<long,1> k_of_row, kconj_of_row;   // row i of Tkur is k-point k_of_row(i); its trev image is kconj_of_row(i) or -1
 
+  // Real-field condition of the FFT path (fft_kR_t packs two real columns per FFT): T(k,u,r) must be real at the self-conjugate
+  // k (TRIM), i.e. the band window (and its sub-windows) must close every degenerate set there. The caller (after each
+  // run_pass, on every rank, so the collective is called equally often) all-reduces max|Im T| / max|T| over the TRIM rows;
+  // the largest ratio of the run is logged at level 2.
+  constexpr double trim_im_tol = 1e-6;
+  double trim_im_ratio_max = 0.0;
+  auto check_trim_real = [&]() {
+    auto [d,s] = fft_k->take_trim_defect();
+    std::array<double,2> ds = {d,s};
+    mpi->comm.all_reduce_in_place_n(ds.data(),2,mpi3::max<>{});
+    const double ratio = ds[1] > 0.0 ? ds[0]/ds[1] : 0.0;
+    trim_im_ratio_max = std::max(trim_im_ratio_max,ratio);
+    utils::check(ratio <= trim_im_tol, "thc: with use_fft_kR the pair density T(k,u,r) is taken as real at the self-conjugate "
+                 "k-points (time-reversal invariant momenta), but max|Im T|/max|T| = {:.3e} there (tolerance {:.0e}). Likely "
+                 "causes: the band window cuts a degenerate set of bands at a self-conjugate k-point (a_range, b_range, "
+                 "nbnd_protected or the end of the band range between degenerate bands), or the wavefunctions there are not "
+                 "converged (e.g. a QE scf run with diago_full_acc = .false. and empty bands). Use a window that closes the "
+                 "degenerate sets, regenerate the mean field with converged bands, or use_fft_kR = false.",ratio,trim_im_tol);
+  };
+
   // k->R by dense gemm (not fft_on): TRur(R,c) = sum_{k in BZ} exp(-ikR)/nk T(k,c), with T(trev(k)) = conj T(k)
   // (2 Re over the pairs). The FFT path fuses k->R, |T|^2 and R->q in fft_kR_t::k_to_q_pair_density.
   auto k_to_R_all = [&](auto& Tkur, auto& TRur) {
@@ -2855,20 +2875,14 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
               const ComplexType ph = sym_phase_k(ik,r);
               if( k < nkpts_ibz ) {
                 ComplexType const* U = UT + (k*nnr+r)*nI + c0;
-                for( long j=0; j<w; ++j ) {
-                  const ComplexType v = ph*U[j];
-                  s[j*ld+p] = v;
-                  if( pc >= 0 ) s[j*ld+pc] = std::conj(v);
-                }
+                for( long j=0; j<w; ++j ) fft_k->store_packed(s,ld,j,p,pc,ph*U[j]);
               } else {
                 ComplexType const* Ub = UT + (kp_to_ibz(k)*nnr+sym_M_S(k_to_s(k)-1,r))*nI;
                 for( long j=0; j<w; ++j ) {
                   long P = u_first+c0+j;
                   long iI_ibz = ps->k_perm(k,P) - u_first;   // the block is closed under k_perm
                   ComplexType const c = std::conj(ps->k_phase(k,P));
-                  const ComplexType v = ph*(c*Ub[iI_ibz]);
-                  s[j*ld+p] = v;
-                  if( pc >= 0 ) s[j*ld+pc] = std::conj(v);
+                  fft_k->store_packed(s,ld,j,p,pc,ph*(c*Ub[iI_ibz]));
                 }
               }
             }
@@ -3005,12 +3019,16 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
 
       // pass 1: all bands. pass 2 (unprotected tail, subtracted) only when active.
       run_pass(0, 0, ComplexType(1.0), scl_isp);
-      if(apf_active)
+      if(fft_on) check_trim_real();
+      if(apf_active) {
         run_pass(a0_aug, b0_aug, ComplexType(apf_w), ComplexType(1.0));
+        if(fft_on) check_trim_real();
+      }
 
     } // b : loop over nIpts segments
     Timer.stop("ZUR");
   } // ispin/ipol
+  if(fft_on) app_log(2," - max|Im T|/max|T| at the self-conjugate k-points (use_fft_kR): {:.3e}",trim_im_ratio_max);
   dPsia.reset();
   if (not same_orb_range) delete dPsib;
   swfc_to_rho_sym = math::shm::shared_array<nda::array_view<long,2>>(*mpi,{1,1});

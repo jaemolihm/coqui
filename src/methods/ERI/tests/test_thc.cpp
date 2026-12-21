@@ -1407,6 +1407,24 @@ TEST_CASE("thc_isdf_pivot_symmetry_ranges", "[methods]")
   check_thc_isdf_pivot_symmetry("qe_si333_sym",true,true,20);
 }
 
+// use_fft_kR abort when a band window cuts a degenerate set at a time-reversal invariant k: si333 a_range [0,2) cuts the
+// triplet of bands [1,3] at Gamma, so max|Im T|/max|T| = O(0.1..1) there (L0: 0.37), far above the 1e-6 tolerance. The
+// abort is MPI_Abort, so the case is hidden from the normal run and registered as the ctest test
+// test_methods_eri_fft_kR_trim_abort, which passes when the run prints the abort message (CMakeLists.txt).
+TEST_CASE("thc_use_fft_kR_trim_abort", "[.trim_abort]")
+{
+  auto& mpi = utils::make_unit_test_mpi_context();
+  auto mf = mf::default_MF(mpi, "qe_si333_sym");
+  auto pt = make_thc_ptree(mf.ecutrho()*0.3,1,1024,1e-4,1);
+  pt.put("use_fft_kR",true);
+  methods::thc thc(std::addressof(mf), *mpi, pt);
+  long nbnd = mf.nbnd();
+  nda::range a_rng(2), b_rng(nbnd);
+  auto [ri,dXa,dXb] = thc.interpolating_points<HOST_MEMORY>(0,nbnd*4,a_rng,b_rng);
+  thc.evaluate<HOST_MEMORY>(ri,dXa,dXb,false,a_rng,b_rng);
+  FAIL("the build with a window cutting a degenerate set at a TRIM point did not abort");
+}
+
 TEST_CASE("thc_ecut_center_q_geometry", "[methods]")
 {
   auto& mpi = utils::make_unit_test_mpi_context();

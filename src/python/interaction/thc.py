@@ -77,10 +77,16 @@ def make_thc_coulomb(mf, params):
         - ``use_fft_kR`` *(bool, optional, default ``False``)* — compute the k -> R
           and R -> q Fourier transforms of the ISDF interpolating-vector build by
           FFT (full-mesh complex FFT; the time-reversal partners of the computed
-          k-points are filled by conjugation) instead of dense matrix products.
-          The result is the same up to round-off. Requires the k-points to be the
-          unshifted full Monkhorst-Pack mesh and host memory with orbitals on an FFT
-          grid (aborts otherwise); not stored in ``save``.
+          k-points are filled by conjugation, two real columns per FFT) instead of
+          dense matrix products. The result is the same up to round-off. Requires
+          the k-points to be the unshifted full Monkhorst-Pack mesh and host memory
+          with orbitals on an FFT grid (aborts otherwise); not stored in ``save``.
+          The transforms treat the pair density as real at the time-reversal
+          invariant k-points, so the band windows (``a_range``, ``b_range``,
+          ``nbnd_protected`` and its tail) must close every degenerate set there and
+          the bands must be converged: the build aborts if max|Im T|/max|T| exceeds
+          1e-6 at those k-points (logged at verbosity 2). ``use_fft_kR=False`` has no
+          such condition.
         - ``isdf_pivot_symmetry`` *(bool, optional, default ``False``)* — in the ISDF
           interpolating-vector build, compute the collocation-matrix transform at the
           irreducible k-points only and obtain the other k-points by the permutation

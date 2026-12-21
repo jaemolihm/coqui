@@ -446,13 +446,17 @@ TEST_CASE("fft_kR_paths", "[fft]")
 #endif
 
 #if defined(ENABLE_FFTW)
-// fft_kR_t::k_to_q_pair_density (fused k->R, Z = conj(T_a) T_b, R->q per column block, time-reversal-reduced rows with
-// the conjugate fill) vs the unfused sequence: fft_kR_t::k_to_R on the explicitly conj-filled full-mesh inputs, Hadamard
-// product, R_to_k of the engine on the -k list (first nq rows). Non-cubic mesh with TRIM points, scrambled k list; the
+// fft_kR_t::k_to_q_pair_density (fused k->R, Z = T_a T_b, R->q per column block, two real columns per complex FFT,
+// time-reversal-reduced rows with the conjugate fill) vs the unpacked complex sequence: fft_kR_t::k_to_R on the explicitly
+// conj-filled full-mesh inputs, Hadamard product conj(T_a) T_b, R_to_k of the engine on the -k list (first nq rows). The
+// rows of the self-conjugate k are real (the condition of the packing). Non-cubic mesh with TRIM points, scrambled k list; the
 // output is a column view that aliases the input T_a (the ISDF build writes Z(q) over the columns of T_a(k)). Both legs of
-// the ISDF build: in_b != in_a, and in_b = in_a (|T|^2, second transform skipped).
-// Tolerance 1e-13 relative: FFTs of the same data in a different order. The callable overload is compared bitwise with
-// the array overload (see the section at the end of the loop).
+// the ISDF build: in_b != in_a, and in_b = in_a (T^2, second transform skipped). nc = 300 gives tiles of 128, 128 and 44
+// columns, and the callable overload below runs a tile of odd width (127), where the last packed row holds one column.
+// Tolerance 1e-13 relative: FFTs of the same data in a different order (the packing adds no more than round-off; a wrong
+// unpacking sign or slot of -q gives O(1)). The callable overload is compared with the array overload to the same tolerance
+// (a tile packs other column pairs than the array overload, so the two differ at round-off; see the section at the end of the loop). The defect recorded for the rows of the self-conjugate k is 0 for real rows and the
+// size of Im T / |T| for complex ones.
 static void check_fft_kR_pair_density(std::array<long,3> n)
 {
   using nda::range;
@@ -499,6 +503,12 @@ static void check_fft_kR_pair_density(std::array<long,3> n)
   nda::array<ComplexType,2> Ta_wide(nrow, nc+11), Tb(nrow, nc);
   for(auto& v : Ta_wide) v = ComplexType(nd(gen), nd(gen));
   for(auto& v : Tb) v = ComplexType(nd(gen), nd(gen));
+  nda::array<ComplexType,2> Ta_wide_complex(Ta_wide);   // with Im at the self-conjugate rows, for the defect check
+  for(long r=0; r<nrow; ++r)
+    if(kc_rows[r] < 0) {
+      for(long c=0; c<Ta_wide.shape(1); ++c) Ta_wide(r,c) = ComplexType(Ta_wide(r,c).real(), 0.0);
+      for(long c=0; c<nc; ++c) Tb(r,c) = ComplexType(Tb(r,c).real(), 0.0);
+    }
 
   math::fft::fft_kR_t F(kpts, lattv, kp_grid);
   math::fft::fft_kR_t Fq(mkpts, lattv, kp_grid);   // the output list: -k, first nq rows (reference only)
@@ -537,10 +547,10 @@ static void check_fft_kR_pair_density(std::array<long,3> n)
     REQUIRE(nda::frobenius_norm(d1) == 0.0);
     REQUIRE(nda::frobenius_norm(d2) == 0.0);
 
-    // callable overload (tile loader + store) vs the array overload on the same inputs, bitwise: tiles in reverse
+    // callable overload (tile loader + store) vs the array overload on the same inputs (round-off): tiles in reverse
     // order, each a random set of columns (the tiles of the ISDF build read their columns from a transposed layout), with
-    // the widths of the array overload's blocks (a different tile composition changes no column). The loader fills the
-    // conjugate images by hand, as the array overload's gather does. With wrong_row the loader reads row 2 where it is asked
+    // the widths of the array overload's blocks (a different tile composition changes no column beyond round-off). The loader fills the
+    // conjugate images with store_packed, as the array overload's gather does. With wrong_row the loader reads row 2 where it is asked
     // for row 1 (a rotation-row error): the result must then differ.
     nda::array<ComplexType,2> Zarr(nq,nc);
     nda::array<ComplexType,2> A(Ta_rows);
@@ -558,11 +568,7 @@ static void check_fft_kR_pair_density(std::array<long,3> n)
                       std::vector<long> const& slot, std::vector<long> const& slot_conj) {
         for(long i=0; i<nrow; ++i) {
           long irow = (wrong_row and i==1) ? 2 : i;
-          for(long j=0; j<b; ++j) {
-            ComplexType v = X(irow, perm[tile_c0[t]+j]);
-            s[j*ld+slot[i]] = v;
-            if(slot_conj[i] >= 0) s[j*ld+slot_conj[i]] = std::conj(v);
-          }
+          for(long j=0; j<b; ++j) F.store_packed(s, ld, j, slot[i], slot_conj[i], X(irow, perm[tile_c0[t]+j]));
         }
       };
       F.k_to_q_pair_density(3, [&](long t) { return tile_w[t]; }, k_of_row, kconj_of_row, q_slot, nq, same_leg,
@@ -578,9 +584,44 @@ static void check_fft_kR_pair_density(std::array<long,3> n)
       return Zcall;
     };
     nda::array<ComplexType,2> Zdiff(run_tiles(false) - Zarr);
-    REQUIRE(nda::frobenius_norm(Zdiff) == 0.0);
+    REQUIRE(nda::frobenius_norm(Zdiff)/nda::frobenius_norm(Zarr) <= 1e-13);
     nda::array<ComplexType,2> Zbad(run_tiles(true) - Zarr);
     REQUIRE(nda::frobenius_norm(Zbad)/nda::frobenius_norm(Zarr) > 1e-3);
+
+    // the defect of the self-conjugate rows: 0 for the real rows above, O(1) for the complex ones
+    {
+      auto [d0,s0] = F.take_trim_defect();
+      REQUIRE(s0 > 0.0);
+      REQUIRE(d0 == 0.0);
+      nda::array<ComplexType,2> Ac(Ta_wide_complex(range::all, range(3,3+nc)));
+      nda::array<ComplexType,2> Zc(nq,nc);
+      F.k_to_q_pair_density(Ac, Ac, k_of_row, kconj_of_row, q_slot, Zc);
+      auto [d1_,s1_] = F.take_trim_defect();
+      REQUIRE(d1_/s1_ > 0.1);
+    }
+
+    // a tile of odd width (127 columns, the last packed row holds one column) vs the array overload
+    {
+      nda::array<ComplexType,2> Zodd(nq,nc);
+      Zodd() = ComplexType(0.0);
+      F.k_to_q_pair_density(1, [&](long) { return 127L; }, k_of_row, kconj_of_row, q_slot, nq, same_leg,
+          [&](long, long b, ComplexType* sa, ComplexType* sb, long ld, std::vector<long> const& slot,
+              std::vector<long> const& slot_conj) {
+            for(long i=0; i<nrow; ++i)
+              for(long j=0; j<b; ++j) {
+                F.store_packed(sa, ld, j, slot[i], slot_conj[i], A(i,j));
+                if(not same_leg) F.store_packed(sb, ld, j, slot[i], slot_conj[i], Tb(i,j));
+              }
+          },
+          [&](long, long b, auto const& z) {
+            for(long r=0; r<nq; ++r)
+              for(long j=0; j<b; ++j) Zodd(r,j) = z(r,j);
+          });
+      F.take_trim_defect();
+      nda::array<ComplexType,2> Zodd_c(Zodd(range::all, range(127)));
+      nda::array<ComplexType,2> Zref_c(Zarr(range::all, range(127)));
+      REQUIRE(nda::frobenius_norm(Zodd_c-Zref_c)/nda::frobenius_norm(Zref_c) <= 1e-13);
+    }
   }
 }
 

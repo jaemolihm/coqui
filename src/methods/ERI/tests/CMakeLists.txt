@@ -29,6 +29,13 @@ target_link_libraries(test_${TEST_ID} catch_main utils numerics meanfield eri_li
 add_mpi_unit_test(test_${TEST_ID} "${PROJECT_UNIT_TEST_DIR}/test_${TEST_ID}" ${CTEST_NPROC})
 set_tests_properties(test_${TEST_ID} PROPERTIES WORKING_DIRECTORY ${PROJECT_UNIT_TEST_DIR})
 
+# use_fft_kR must abort on a band window that cuts a degenerate set at a TRIM k (aborts via MPI_Abort, so the pass condition is the message)
+add_test(NAME test_${TEST_ID}_fft_kR_trim_abort
+         COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${PROJECT_UNIT_TEST_DIR}/test_${TEST_ID} "[.trim_abort]"
+         WORKING_DIRECTORY ${PROJECT_UNIT_TEST_DIR})
+set_tests_properties(test_${TEST_ID}_fft_kR_trim_abort PROPERTIES
+                     PASS_REGULAR_EXPRESSION "max\\|Im T\\|/max\\|T\\| = ")
+
 
 #set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR}/bin)
 

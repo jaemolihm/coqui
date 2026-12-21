@@ -146,8 +146,12 @@ auto make_wfc_to_rho(utils::mpi_context_t<mpi3::communicator>& mpi,
  *          also restricted to that sphere. Needs orbitals on an FFT grid. If the sphere does not fit the FFT mesh
  *          alias-free, the mesh is enlarged (logged).
  *  - use_fft_kR: false. true replaces the dense k->R and R->q gemms of the ISDF build by FFTs (full-mesh c2c, the
- *          time-reversal partners are filled by conjugation). Same result up to round-off. Aborts unless the
+ *          time-reversal partners are filled by conjugation; two real columns per FFT). Same result up to round-off. Aborts unless the
  *          k-points are the unshifted full Monkhorst-Pack mesh. Host memory with orbitals on an FFT grid only (aborts otherwise).
+ *          The transforms treat T(k,u,r) as Hermitian over the mesh, so it must be real at the time-reversal invariant
+ *          k-points: the band windows (a_range, b_range, nbnd_protected and the tail of the exclusion) must close every
+ *          degenerate set there, and the bands must be converged. The build aborts if max|Im T|/max|T| > 1e-6
+ *          there (logged at level 2); use_fft_kR = false has no such condition.
  *  - isdf_pivot_symmetry: false. true computes T(k,u,r) of the ISDF build at the IBZ k only and rotates it into the other
  *          k by the permutation of the pivots (needs pivots closed under the space group, e.g. a
  *          closed pivot_file, listed orbit by orbit if there is more than one node or block; ecut_center = "q"; use_fft_kR = true with
