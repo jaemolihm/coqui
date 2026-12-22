@@ -694,9 +694,6 @@ template<typename MF_t>
 auto pseudopot::build_dvloc_ion(MF_t &mf, nda::array_const_view<double,1> q_cryst)
   -> nda::array<ComplexType,2>
 {
-  using nda::range;
-  decltype(range::all) all;
-
   utils::check(ptype == pp_ncpp_t, "pseudopot::build_dvloc_ion: only NCPP is supported.");
   utils::check(q_cryst.shape(0) == 3, "build_dvloc_ion: q_cryst must have length 3.");
 
@@ -733,6 +730,7 @@ auto pseudopot::build_dvloc_ion(MF_t &mf, nda::array_const_view<double,1> q_crys
       for(long iz=0; iz<NZ; ++iz) {
         long m2 = (iz < (NZ+1)/2) ? iz : iz-NZ;
         // 1. slot m stands for every G = m + t.N; take the one with the smallest |q+G|
+        //    (equal |q+G|: the first in the loop order)
         double qG[3] = {0.0, 0.0, 0.0};
         double qG2 = std::numeric_limits<double>::max();
         for(long t0=-1; t0<=1; ++t0)

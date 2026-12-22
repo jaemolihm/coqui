@@ -718,6 +718,7 @@ inline std::string field_ibz_ineligible_reason(mf::MF const& mf, thc_reader_t& t
   // 2. the mean field and the THC
   if (mf.nspin() != 1 || mf.npol() != 1) return "spin-polarized or noncollinear mean field; field_ibz needs nspin = npol = 1";
   if (mf.is_augmented()) return "augmented basis";
+  if (mf.has_padded_bands()) return "the active band count depends on k (keep_multiplets)";
   if (!thc.dZ_incore()) return "the THC Coulomb kernel is not in core (storage = incore)";
   for (auto const& op : mf.symm_list())
     if (std::abs(op.ft(0)) + std::abs(op.ft(1)) + std::abs(op.ft(2)) >= 1e-12)

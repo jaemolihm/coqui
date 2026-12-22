@@ -138,7 +138,7 @@ mf::MF add_augmentation(mf::MF& mf, std::string fn,
 //
 // All band cuts follow the base mean field's keep_multiplets. With it (nspin = 1) no cut splits a multiplet:
 //  - the base bands are already cut per k (mf nbnd_k(k));
-//  - originals: M(k) = the first gap >= M of the base eigenvalues at k (MF::closed_nbnd_k; all of nbnd_k(k) if M = N);
+//  - originals: M(k) = the first gap >= M of the base eigenvalues at k (MF::closed_nbnd_k; all of nbnd_k(k) if M = nbnd);
 //  - augmentation: the singular-value cut of orthonormalize_augmentation moves down to the previous gap;
 // and the basis is checked to be closed under symmetry when it is written. The slots are packed
 // [originals M(k) | augmentation | zeros]; nbnd_k(k) and M(k) are stored. Without it M(k) = M and the number of

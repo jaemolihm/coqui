@@ -183,7 +183,7 @@ namespace coqui_py {
      * orbitals::add_augmentation_dpsi). With keep_multiplets on this mean field no band cut
      * of the basis splits a degenerate multiplet. δψ(n,k)
      * carries momentum k+q and is deposited on the 'w' grid at k+q. The buffer
-     * bands m ∈ [M, nbnd) are added back using the screened vertex g_scr and
+     * bands m ∈ [M(k+q), N) (N: band count of the elph.x run) are added back using the screened vertex g_scr and
      * eigenvalues read (and converted Ry→Ha) from
      * {elph_dir}/elph_bare.iq{iq}.h5 (also the source of q). Requires npol==1
      * (an IBZ mean field only with Gamma-only iq_list and all modes). See orbitals::add_augmentation_dpsi.
@@ -198,7 +198,7 @@ namespace coqui_py {
      *                          (empty → all modes 1..nmodes)
      * @param nbnd_aug          δψ bands used per mode (R; -1 → all in file)
      * @param nbnd_mf           original bands kept M (<=0 or >nbnd → keep all
-     *                          nbnd; buffer fills [M, nbnd))
+     *                          nbnd)
      * @param smearing_deltapsi buffer denominator smearing σ (Ha)
      * @param epstol        dimensionless singular-value cutoff (thresholds s,
      *                      the residual amplitude of the dtau_step-scaled state)

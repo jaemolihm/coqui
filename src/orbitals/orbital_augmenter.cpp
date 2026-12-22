@@ -718,10 +718,6 @@ elph_bare_data_t read_elph_bare(
   return elph_bare_data_t{std::move(g_scr), std::move(et_k), std::move(et_kq), std::move(xk_cryst), xq};
 }
 
-} // anonymous namespace
-
-namespace {
-
 /**
  * The band count of the elph.x runs of iq_list: the nbnd attribute of elph_bare.iq*.h5, which QE's delta-psi is
  * orthogonalized against. add_augmentation_dpsi ends its buffer sum there. Aborts unless every iq has the same count.
@@ -911,11 +907,11 @@ mf::MF add_augmentation_dpsi(mf::MF& mf, std::string fn,
   app_log(2,"  - elph directory              : {}", elph_dir);
   app_log(2,"  - phonon iq list (size {})     : {}", nq, [&]{
             std::string s; for(auto q : iq_list) s += std::to_string(q)+" "; return s; }());
-  app_log(2,"  - active bands (N)            : {}", N);
+  app_log(2,"  - active bands (nbnd)         : {}", N);
   app_log(2,"  - bands of the base file      : {}", mf.nbnd_stored());
   app_log(2,"  - original bands kept (M)     : {}", M);
   app_log(2,"  - δψ bands used (R)           : {} (R_max = {})", R, R_max);
-  app_log(2,"  - keep_multiplets (base): {}", closed);
+  app_log(2,"  - keep_multiplets (base)      : {}", closed);
   app_log(2,"  - modes per q                 : {} of {} ({})", nmodes_sel, nmodes, [&]{
             std::string s; for(auto m : modes) s += std::to_string(m)+" "; return s; }());
   app_log(2,"  - buffer bands m ∈ [M(k), {}) (elph band count): M(k) in [{}, {}]", N_buf,

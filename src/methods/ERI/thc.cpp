@@ -246,9 +246,9 @@ thc_band_counts_t thc_band_counts(mf::MF& mf, ptree const& pt)
                                                      : mf.closed_nbnd_k(nbnd_protected);
   }
   // protected counts that differ between k-points (empty: constant, every active band protected, or no protection)
-  bool all_protected = N_P_k.size() > 0;
-  for( long k=0; k<N_P_k.size(); ++k ) all_protected = all_protected and N_P_k(k) == mf.nbnd_k(int(k));
-  if( N_P_k.size() > 0 and not all_protected and
+  res.all_protected = N_P_k.size() > 0;
+  for( long k=0; k<N_P_k.size(); ++k ) res.all_protected = res.all_protected and N_P_k(k) == mf.nbnd_k(int(k));
+  if( N_P_k.size() > 0 and not res.all_protected and
       std::adjacent_find(N_P_k.begin(), N_P_k.end(), std::not_equal_to<>{}) != N_P_k.end() )
     res.protected_k = N_P_k;
   return res;
@@ -403,9 +403,7 @@ thc::thc(mf::MF *mf_,
       app_log(2,"  thc: k index {}: N_P = {} protected bands (nbnd_protected = {}, whole multiplets)",
               ik, N_P_k(ik), nbnd_protected);
   long const N_P_min = N_P_k.size() > 0 ? *std::min_element(N_P_k.begin(), N_P_k.end()) : -1;
-  bool all_protected = N_P_k.size() > 0;
-  for( long k=0; k<N_P_k.size(); ++k ) all_protected = all_protected and N_P_k(k) == mf->nbnd_k(int(k));
-  if( all_protected ) {
+  if( counts.all_protected ) {
     // Every band protected: the tail [N_P, nbnd) is empty, so all weights would
     // be one and there are no unprotected-unprotected pairs. Accepted as an
     // explicit no-op (identical to omitting nbnd_protected), but the weight

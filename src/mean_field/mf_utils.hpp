@@ -52,15 +52,15 @@ inline decltype(auto) make_MF(
     double ecut = 0.0, int nbnd = -1,
     bool keep_multiplets = false)
 {
+  utils::check(not keep_multiplets or mf_source == bdft_source or mf_source == qe_source,
+               "make_MF: keep_multiplets is only supported for qe and bdft.");
   if(mf_source == bdft_source) {
     return MF(bdft::bdft_readonly(mpi_context, outdir, prefix, ecut, nbnd, keep_multiplets));
   } else if(mf_source == qe_source) {
     return MF(qe::qe_readonly(mpi_context, outdir, prefix, ecut, nbnd, ftype, keep_multiplets));
   } else if(mf_source == pyscf_source){
-    utils::check(not keep_multiplets, "make_MF: keep_multiplets is only supported for qe and bdft.");
     return MF(pyscf::pyscf_readonly(mpi_context, outdir, prefix));
   } else if(mf_source == model_source){
-    utils::check(not keep_multiplets, "make_MF: keep_multiplets is only supported for qe and bdft.");
     return MF(model::model_readonly(mpi_context, outdir, prefix, nbnd));
   }
   APP_ABORT("Error in make_MF: Unknown source.");
@@ -100,6 +100,8 @@ inline decltype(auto) make_MF(const std::shared_ptr<utils::mpi_context_t<comm_t>
   utils::check(not io::check_child_exists(pt,"drop_split_multiplets"),
                "mean_field: 'drop_split_multiplets' was removed; use 'keep_multiplets'.");
   auto keep_multiplets = io::get_value_with_default<bool>(pt,"keep_multiplets",false);
+  utils::check(not keep_multiplets or mf_type == "qe" or mf_type == "bdft",
+               "make_MF: keep_multiplets is only supported for qe and bdft.");
   if(mf_type == "qe") {
     utils::check(ftype == "xml" or ftype == "h5", "Error: Invalid file type: {}", ftype);
     mf_input_file_type_e mf_ftype = (ftype=="xml"?xml_input_type:h5_input_type);
@@ -107,10 +109,8 @@ inline decltype(auto) make_MF(const std::shared_ptr<utils::mpi_context_t<comm_t>
   } else if(mf_type == "bdft") {
     return MF(bdft::bdft_readonly(mpi_context, outdir, prefix, ecut, nbnd, keep_multiplets));
   } else if(mf_type == "pyscf") {
-    utils::check(not keep_multiplets, "make_MF: keep_multiplets is only supported for qe and bdft.");
     return MF(pyscf::pyscf_readonly(mpi_context, outdir, prefix));
   } else if(mf_type == "model") {
-    utils::check(not keep_multiplets, "make_MF: keep_multiplets is only supported for qe and bdft.");
     return MF(model::model_readonly(mpi_context, outdir, prefix, nbnd));
   }
   APP_ABORT("Error: Unknown mean_field type: {}", mf_type);

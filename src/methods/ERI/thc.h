@@ -77,6 +77,7 @@ struct thc_band_counts_t
   nda::array<int,1> N_P_k;       // protected bands per k (nbnd_protected > 0 only)
   nda::array<int,1> original_k;  // M_k if it differs between k-points and the basis keeps multiplets, else empty
   nda::array<int,1> protected_k; // N_P_k if it differs between k-points, else empty
+  bool all_protected = false;    // nbnd_protected > 0 covers every active band of every k
 };
 
 thc_band_counts_t thc_band_counts(mf::MF& mf, ptree const& pt);
