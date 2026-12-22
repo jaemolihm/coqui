@@ -48,12 +48,9 @@ namespace fft {
 
 /**
  * Blocked-FFT replacement for the dense k<->R Fourier-transform gemms used by
- * the LR solvers (gemm(f_Rk, ·) / gemm(f_kR, ·)).
+ * the LR solvers and the ground-state Pi (gemm(f_Rk, ·) / gemm(f_kR, ·)).
  *
- * Design note (why the existing gemm / plain batched-FFT paths are not reused):
- * the LR arrays are (nk, ncols) row-major with k as the SLOW axis, and the k axis
- * is in the mesh order of the k-point list, not in lexicographic Monkhorst-Pack
- * mesh order; no existing wrapper permutes it.
+ * The arrays are (nk, ncols) row-major with k as the SLOW axis. Two paths:
  *  - Strided path (k_to_R_mesh_ordered, R_to_k_clobber: the caller supplies the rows in
  *    mesh order, in place): unnormalized FFTW batched plan with element stride ncols over
  *    blocks of _sblock columns. No transposes.
@@ -298,7 +295,7 @@ public:
 #endif
   }
 
-  /// out(k, c) = Σ_R e^{+i k·R} in(R, c); out may hold only the first out.shape(0) <= nk k-points
+  /// out(k, c) = Σ_R e^{+i k·R} in(R, c)
   void R_to_k(::nda::MemoryArrayOfRank<2> auto const& in,
               ::nda::MemoryArrayOfRank<2> auto&& out) {
     apply(in, out, /*forward=*/false, 1.0,
@@ -456,13 +453,13 @@ public:
   }
 
   /**
-   * R_to_k that overwrites `in` with its transform and copies out.shape(0) <= nk k rows to `out`:
+   * R_to_k that overwrites `in` with its transform and copies the nk k rows to `out`:
    * out(k, c) = Σ_R e^{+i k·R} in(R, c). Same result as R_to_k, but the FFT runs in place on `in`
    * (strided, no transposes), so `in` is destroyed and must not alias `out`.
    */
-  void R_to_k_clobber(::nda::MemoryArrayOfRank<2> auto&& in, ::nda::MemoryArrayOfRank<2> auto&& out) {
-    const long nrow_out = out.shape(0);
-    utils::check(in.shape(0) == _nk && in.shape(1) == out.shape(1) && nrow_out <= _nk,
+  void R_to_k_clobber(::nda::MemoryArrayOfRank<2> auto&& in,
+                      ::nda::MemoryArrayOfRank<2> auto&& out) {
+    utils::check(in.shape(0) == _nk && out.shape(0) == _nk && in.shape(1) == out.shape(1),
                  "fft_kR_t::R_to_k_clobber: shape mismatch in=({},{}) out=({},{}) nk={}",
                  in.shape(0), in.shape(1), out.shape(0), out.shape(1), _nk);
     utils::check(in.indexmap().is_contiguous() && out.indexmap().is_contiguous(),
@@ -472,7 +469,7 @@ public:
     // 1. strided in-place FFT of `in`: row p of the result is the k-point with mesh slot p
     strided_fft(in.data(), in.shape(1), /*forward=*/false);
     // 2. out(k, :) = in(slot(k), :)
-    for (long r = 0; r < nrow_out; ++r) out(r, ::nda::range::all) = in(_mesh_of_k[r], ::nda::range::all);
+    for (long r = 0; r < _nk; ++r) out(r, ::nda::range::all) = in(_mesh_of_k[r], ::nda::range::all);
   }
 
 private:
@@ -526,10 +523,8 @@ private:
              ::nda::MemoryArrayOfRank<2> auto&& out,
              bool forward, double scale, bool perm_in, bool perm_out, Runs const* runs = nullptr) {
 #if defined(ENABLE_FFTW)
-    // perm_out (R_to_k) may write a prefix of the k rows
-    const long nrow_out = out.shape(0);
-    utils::check(in.shape(0) == _nk && in.shape(1) == out.shape(1) &&
-                 (nrow_out == _nk || (perm_out && nrow_out <= _nk)),
+    utils::check(in.shape(0) == _nk && out.shape(0) == _nk &&
+                 in.shape(1) == out.shape(1),
                  "fft_kR_t::apply: shape mismatch in=({},{}) out=({},{}) nk={}",
                  in.shape(0), in.shape(1), out.shape(0), out.shape(1), _nk);
     const long nc = in.shape(1);
@@ -537,7 +532,7 @@ private:
     // Transform the columns [cbeg, cend)
     auto apply_range = [&](long cbeg, long cend) {
       utils::check(cbeg >= 0 && cend <= nc, "fft_kR_t::apply: column range [{}, {}) outside [0, {})", cbeg, cend, nc);
-      run_blocks(cbeg, cend, nrow_out, forward, scale, perm_out, out,
+      run_blocks(cbeg, cend, forward, scale, perm_out, out,
                  [&](long c0, long b) {
                    // gather: _scratch(j, p) = in(r, c0 + j), p = mesh index of row r
                    for (long r = 0; r < _nk; ++r) {
@@ -609,10 +604,10 @@ private:
 
 #if defined(ENABLE_FFTW)
   // Column-blocked transpose + FFT + transpose used by apply, for the columns [cbeg, cend).
-  // `gather(c0, b)` fills _scratch(0..b-1, 0..nk-1) with the input columns c0..c0+b-1; the first nrow_out rows are
+  // `gather(c0, b)` fills _scratch(0..b-1, 0..nk-1) with the input columns c0..c0+b-1; the nk rows are
   // written to out. `out` and the arrays the gather reads may have any strides (a column sub-range of a larger
   // array is fine).
-  void run_blocks(long cbeg, long cend, long nrow_out, bool forward, double scale, bool perm_out,
+  void run_blocks(long cbeg, long cend, bool forward, double scale, bool perm_out,
                   ::nda::MemoryArrayOfRank<2> auto&& out, auto&& gather) {
     ComplexType* s = _scratch.data();  // raw buffer for the in-place FFT
     for (long c0 = cbeg; c0 < cend; c0 += _block) {
@@ -622,7 +617,7 @@ private:
       if (forward) impl::host::fwdfft(plan, s, s);
       else         impl::host::invfft(plan, s, s);
       // scatter (with scale): out(r, c0 + j) = scale * _scratch(j, p)
-      for (long r = 0; r < nrow_out; ++r) {
+      for (long r = 0; r < _nk; ++r) {
         const long p = perm_out ? _mesh_of_k[r] : r;
         for (long j = 0; j < b; ++j) out(r, c0 + j) = scale * _scratch(j, p);
       }
@@ -760,7 +755,7 @@ private:
   // Columns are processed in groups of _block. Block size 128–256 was empirically optimal.
   long _block = default_block;
   // Column block of the strided path; the GS Pi FFT time was the same for 64 to 1024 (gap113, 96 ranks).
-  long _sblock = 512;
+  static constexpr long _sblock = 512;
   // Column block of the padded-scratch strided path (see strided_fft)
   long _pblock = 64;
   // Padding (in elements) of the scratch row length: a power-of-two row length (nk = 512 -> 8 KiB)

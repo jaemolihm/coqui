@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <random>
 #include <numeric>
+#include <cstdint>
 #include "catch2/catch.hpp"
 
 #include "configuration.hpp"
@@ -294,8 +295,7 @@ TEST_CASE("fft_nda", "[fft]")
 
 #if defined(ENABLE_FFTW)
 // fft_kR_t::is_full_mp_mesh on a permuted full mesh, an IBZ-like subset, a half-shifted mesh and a
-// duplicated point; for the full mesh, R_to_k (full and first-rows-only output) vs the direct sum
-// out(k, c) = sum_R e^{+i k.R} in(R, c) with R the lexicographic mesh index.
+// duplicated point.
 TEST_CASE("fft_kR_mesh_check", "[fft]")
 {
   const std::array<long, 3> n = {2, 2, 3};
@@ -323,35 +323,14 @@ TEST_CASE("fft_kR_mesh_check", "[fft]")
   auto kpts_dup = kpts;
   kpts_dup(nk - 1, nda::range::all) = kpts(0, nda::range::all);
   REQUIRE_FALSE(math::fft::fft_kR_t::is_full_mp_mesh(kpts_dup, lattv, kp_grid));
-
-  // R_to_k vs direct sum, all rows and a prefix of the rows
-  const long nc = 5;
-  nda::array<ComplexType, 2> in(nk, nc);
-  utils::fillRandomArray(in);
-  nda::array<ComplexType, 2> ref(nk, nc);
-  ref() = 0.0;
-  for (long r = 0; r < nk; ++r)
-    for (long p = 0; p < nk; ++p) {
-      long R0 = p / (n[1]*n[2]), R1 = (p / n[2]) % n[1], R2 = p % n[2];
-      double phase = kpts(r, 0)*R0 + kpts(r, 1)*R1 + kpts(r, 2)*R2;
-      ComplexType e(std::cos(phase), std::sin(phase));
-      for (long c = 0; c < nc; ++c) ref(r, c) += e * in(p, c);
-    }
-  math::fft::fft_kR_t fft(kpts, lattv, kp_grid);
-  nda::array<ComplexType, 2> out(nk, nc);
-  fft.R_to_k(in, out);
-  REQUIRE(nda::frobenius_norm(out - ref) / nda::frobenius_norm(ref) < 1e-12);
-  const long nk_prefix = 3;
-  nda::array<ComplexType, 2> out_prefix(nk_prefix, nc);
-  fft.R_to_k(in, out_prefix);
-  REQUIRE(nda::frobenius_norm(out_prefix - ref(nda::range(nk_prefix), nda::range::all)) / nda::frobenius_norm(ref) < 1e-12);
 }
 
 // fft_kR_t on a mesh in lexicographic order (strided path) and in reversed order (transpose path),
 // 600 columns (a full 512-column block and a 88-column tail): k_to_R, k_to_mR and R_to_k, in place and
-// out of place, k_to_R_mesh_ordered (unnormalized), R_to_k_clobber with a prefix output and R_to_k_mesh_ordered,
-// the mesh-ordered ones also with padded_scratch (nine 64-column blocks and a 24-column tail), each vs the direct
-// sum over the lexicographic mesh index R.
+// out of place, k_to_R_mesh_ordered (unnormalized), R_to_k_clobber and R_to_k_mesh_ordered,
+// the mesh-ordered ones also with padded_scratch (nine 64-column blocks and a 24-column tail), and the strided calls also on
+// an array whose 64-byte alignment differs from that of the first strided call (so a separate cached plan),
+// each vs the direct sum over the lexicographic mesh index R.
 TEST_CASE("fft_kR_paths", "[fft]")
 {
   const std::array<long, 3> n = {2, 3, 4};
@@ -416,15 +395,10 @@ TEST_CASE("fft_kR_paths", "[fft]")
     work = in;
     fft.R_to_k(work, work);  REQUIRE(rel(work, ref_k) < tol);
 
-    // R_to_k_clobber: all rows and a prefix of the rows
+    // R_to_k_clobber
     work = in;
     fft.R_to_k_clobber(work, out);
     REQUIRE(rel(out, ref_k) < tol);
-    const long nk_prefix = 5;
-    Arr out_prefix(nk_prefix, nc);
-    work = in;
-    fft.R_to_k_clobber(work, out_prefix);
-    REQUIRE(nda::frobenius_norm(out_prefix - ref_k(nda::range(nk_prefix), nda::range::all)) / nda::frobenius_norm(ref_k) < tol);
 
     // k_to_R_mesh_ordered: rows permuted to mesh order first
     Arr mesh_in(nk, nc);
@@ -441,6 +415,22 @@ TEST_CASE("fft_kR_paths", "[fft]")
       for (long r = 0; r < nk; ++r) ref_mesh_k(fft.mesh_slot(r), nda::range::all) = ref_k(r, nda::range::all);
       REQUIRE(rel(mesh_work, ref_mesh_k) < tol);
     }
+
+    Arr base = mesh_in;   // the strided plan of this alignment is cached by the first call
+    fft.k_to_R_mesh_ordered(base);
+
+    // strided path on an array 16 bytes (mod 64) past the alignment of base, whose plan is cached above
+    auto slot16 = [](void const* ptr) { return long(reinterpret_cast<std::uintptr_t>(ptr) % 64 / 16); };
+    nda::array<ComplexType, 1> flat(nk * nc + 4);
+    const long off = ((slot16(base.data()) + 1 - slot16(flat.data())) % 4 + 4) % 4;
+    nda::array_view<ComplexType, 2> shifted(std::array<long, 2>{nk, nc}, flat.data() + off);
+    REQUIRE(slot16(shifted.data()) == (slot16(base.data()) + 1) % 4);
+    shifted = mesh_in;
+    fft.k_to_R_mesh_ordered(shifted);
+    REQUIRE(rel(Arr(shifted / double(nk)), ref_f) < tol);
+    shifted = in;
+    fft.R_to_k_clobber(shifted, out);
+    REQUIRE(rel(out, ref_k) < tol);
   }
 }
 // Sign of the R transform on one tile, behind the reuse of Pi's transposed backward leg by Sigma in LR-GW: for a Hermitian dG,

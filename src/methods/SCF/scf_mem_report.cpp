@@ -301,9 +301,6 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
       arrays.push_back({"dGp_sRPQ",  shp4k(p.nk),  auxk4(p.nk), TPOOL,   G_PI});
       arrays.push_back({"dGn_sRPQ",  shp4k(p.nk),  auxk4(p.nk), TPOOL,   G_PI});
     }
-    if (p.sigma_alg != "perm" and p.nk_trev != 0)   // the lift is staged only when some k are time-reversal images (eval_Pi_rpa_Rspace)
-      arrays.push_back({"dbuf_skPQ", shp4k(p.nk - p.nk_trev), auxk4(p.nk - p.nk_trev),
-                        TPOOL, G_PI});
     // Rank-local scratch, so its "one copy" is the largest rank's local block.
     const long NP_loc = ceil_div(p.NP, np_P);
     const long NQ_loc = ceil_div(p.NP, np_Q);
@@ -528,7 +525,7 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
     row("aux τ (q-local)", pg4(pi_pgrid, "(t,q,P,Q)"), bs4(pi_bsize),
         "dPi_tqPQ, dW_tqPQ");
     row("aux G^R pool", fmt::format("(s,R,P,Q)=(1,1,{},{})", np_P, np_Q), "(1,1,1,1)",
-        "dGp_sRPQ, dGn_sRPQ, dbuf_skPQ  [on t_intra_comm]");
+        "dGp_sRPQ, dGn_sRPQ  [on t_intra_comm]");
     if (t_side_ft)
       row("aux FT buffer", pg4(pi_pgrid, "(·,q,P,Q)"), bs4(pi_bsize), "buffer_wi");
     else

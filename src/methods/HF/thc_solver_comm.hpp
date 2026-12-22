@@ -117,9 +117,9 @@ namespace methods {
        * @param kp_map  - [INPUT] mapping of k-point indices to their symmetry-related ones inside IBZ
        * @param kp_trev - [INPUT] whether time-reversal symmetry is needed in combination
        *                  with space group symmetry
-       * @param k_out_row - [INPUT] rank-4 O_Iab only: row of O_IPQ's k axis that receives k-point k
-       *                  (empty: row k). eval_Pi_rpa_Rspace lifts G(k) into its lexicographic
-       *                  FFT mesh slot with it.
+       * @param k_out_row - [INPUT] rank-4 O_Iab only: row of O_IPQ's k axis that receives k-point k,
+       *                  for the first k_out_row.size() k-points only (empty: all k, row k).
+       *                  eval_Pi_rpa_Rspace lifts G(k) into its lexicographic FFT mesh slot with it.
        */
       template<nda::MemoryArray Array_primary_t, nda::MemoryArray Array_aux_t, THC_ERI thc_t, typename communicator_t>
       static void primary_to_aux(int ip, int iq, const Array_primary_t &O_Iab,
@@ -686,7 +686,8 @@ namespace methods {
        * @param comm_size - [INPUT] size of the mpi communicator
        * @param P_offset  - [INPUT] local offset for P index
        * @param Q_offset  - [INPUT] local offset for Q index
-       * @param k_out_row - [INPUT] row of O_tskPQ's k axis that receives k-point k (empty: row k)
+       * @param k_out_row - [INPUT] row of O_tskPQ's k axis that receives k-point k, for the first
+       *                    k_out_row.size() k-points only (empty: all k, row k)
        */
       template<nda::Array Array_primary_t, nda::Array Array_aux_t, THC_ERI thc_t>
       static void _primary_to_aux_impl(int ip, int iq,
@@ -708,19 +709,20 @@ namespace methods {
         size_t ns         = O_tskab.shape(N-4);
         size_t nkpts_ibz  = O_tskab.shape(N-3);
         size_t nbnd       = O_tskab.shape(N-2);
-        size_t nkpts      = O_tskPQ.shape(N-3);
+        size_t nk_out     = O_tskPQ.shape(N-3);
+        size_t nkpts      = k_out_row.empty() ? nk_out : k_out_row.size();   // k-points lifted
         size_t NP_loc     = O_tskPQ.shape(N-2);
         size_t NQ_loc     = O_tskPQ.shape(N-1);
         utils::check(NP_loc+P_offset <= thc.Np(), "thc_solver_comm::primary_to_aux_impl: NP_loc+P_offset > thc.Np()");
         utils::check(NQ_loc+Q_offset <= thc.Np(), "thc_solver_comm::primary_to_aux_impl: NQ_loc+Q_offset > thc.Np()");
-        utils::check(k_out_row.empty() or k_out_row.size() == nkpts, "thc_solver_comm::primary_to_aux_impl: k_out_row.size() != nkpts");
+        utils::check(nkpts <= nk_out, "thc_solver_comm::primary_to_aux_impl: k_out_row.size() > number of output k rows");
 
         // dim_i = (t, s) or (s)
         size_t dim_i = std::accumulate(O_tskPQ.shape().begin(), O_tskPQ.shape().end()-3, (size_t)1, std::multiplies<>{});
         utils::check(dim_i == std::accumulate(O_tskab.shape().begin(), O_tskab.shape().end()-3, (size_t)1, std::multiplies<>{}),
                      "thc_solver_comm::primary_to_aux_impl: dim_i mismatched");
 
-        auto O_ikPQ_4D = nda::reshape(O_tskPQ, shape_t<4>{dim_i, nkpts, NP_loc, NQ_loc});
+        auto O_ikPQ_4D = nda::reshape(O_tskPQ, shape_t<4>{dim_i, nk_out, NP_loc, NQ_loc});
         auto O_ikab_4D = nda::reshape(O_tskab, shape_t<4>{dim_i, nkpts_ibz, nbnd, nbnd});
 
         if (nbatch < 0) nbatch = utils::find_min_col(comm_size, dim_i*nkpts);

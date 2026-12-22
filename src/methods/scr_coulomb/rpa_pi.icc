@@ -70,7 +70,7 @@ namespace solvers {
     if (paths.k_fft && !_fft_k)
       _fft_k.emplace(MF->kpts(), MF->lattv(), MF->kp_grid());
     if (paths.q_fft && !_fft_q)
-      _fft_q.emplace(MF->Qpts(), MF->lattv(), MF->kp_grid());
+      _fft_q.emplace(MF->Qpts_ibz(), MF->lattv(), MF->kp_grid());
     if (nkpts != 1) {
       static bool pi_ft_path_logged = false;
       if (!pi_ft_path_logged) {
@@ -104,13 +104,13 @@ namespace solvers {
     // inside the FFT), ik on the gemm path.
     std::vector<long> k_row(nkpts);
     for (long ik = 0; ik < long(nkpts); ++ik) k_row[ik] = paths.k_fft ? _fft_k->mesh_slot(ik) : ik;
-    // The lift is staged in dbuf_skPQ only if some k are time-reversal images of others (kp_trev);
-    // otherwise it writes G(k) directly into row k_row[k] of dGp_sRPQ / dGn_sRPQ.
-    const bool lift_direct = (nkpts_no_trev == long(nkpts));   // no k-point is a time-reversal image
-    std::optional<std::decay_t<decltype(dGp_sRPQ)>> dbuf_skPQ;
-    if (!lift_direct)
-      dbuf_skPQ.emplace(make_distributed_array<local_Array_4D_t>(
-          t_intra_comm, {1, 1, np_P, np_Q}, {ns, nkpts_no_trev, Np, Np}));
+    // The time-reversal images (kp_trev) are the last nkpts - nkpts_no_trev k-points, and their partners
+    // kp_trev_pair(k) are among the first nkpts_no_trev
+    for (long ik = 0; ik < long(nkpts); ++ik) {
+      utils::check(bool(kp_trev(ik)) == (ik >= nkpts_no_trev), "eval_Pi_rpa_Rspace: time-reversal images are not the last k-points");
+      utils::check(!kp_trev(ik) or kp_trev_pair(ik) < nkpts_no_trev, "eval_Pi_rpa_Rspace: kp_trev_pair is an image");
+    }
+    const std::span<const long> lift_row(k_row.data(), nkpts_no_trev);
     // gemm k-leg staging only: nda zero-fills on construction, so allocating this
     // on the FFT path would fault in pages that are never read.
     nda::matrix<ComplexType> X_R_PQ;
@@ -122,29 +122,19 @@ namespace solvers {
     auto Pi_tqPQ_loc  = dPi_tqPQ.local();
     auto Gp_sRPQ_loc  = dGp_sRPQ.local();
     auto Gn_sRPQ_loc  = dGn_sRPQ.local();
-    // G(k) of one tau on the (s,k,P,Q) layout is lifted into dlift_p / dlift_n: into row k_row[k] of Gx_loc directly,
-    // or, with time-reversal images, into dbuf_skPQ (row k), then unpacked into row k_row[k] of Gx_loc as
-    // G(k) = conj(G(kp_trev_pair(k))) for the images.
-    auto& dlift_p = lift_direct ? dGp_sRPQ : *dbuf_skPQ;
-    auto& dlift_n = lift_direct ? dGn_sRPQ : *dbuf_skPQ;
-    const std::span<const long> lift_row = lift_direct ? std::span<const long>(k_row) : std::span<const long>();
-    auto unpack_trev = [&](auto&& Gx_loc) {
-      auto buf_skPQ_loc = dbuf_skPQ->local();
-      for (size_t ik=0; ik<nkpts; ++ik) {
-        if (kp_trev(ik)) {
-          Gx_loc(all,k_row[ik],all,all) = nda::conj(buf_skPQ_loc(all,kp_trev_pair(ik),all,all));
-        } else {
-          Gx_loc(all,k_row[ik],all,all) = buf_skPQ_loc(all,ik,all,all);
-        }
-      }
+    // G(k) of one tau on the (s,k,P,Q) layout: primary_to_aux lifts the first nkpts_no_trev k-points into rows
+    // k_row[k] of dGx_sRPQ; the images are then filled in place as G(k) = conj(G(kp_trev_pair(k))).
+    auto fill_trev_images = [&](auto&& Gx_loc) {
+      for (long ik = nkpts_no_trev; ik < long(nkpts); ++ik)
+        Gx_loc(all,k_row[ik],all,all) = nda::conj(Gx_loc(all,k_row[kp_trev_pair(ik)],all,all));
     };
 
     for (size_t it=0; it<nt_loc; it++) {
       // setup Gp
       _Timer.start("PI_PRIM_TO_AUX");
-      thc_solver_comm::primary_to_aux(0, 0, G_tskij(it+t_origin,nda::ellipsis{}), dlift_p, thc, MF->kp_to_ibz(), MF->kp_trev(), lift_row);
+      thc_solver_comm::primary_to_aux(0, 0, G_tskij(it+t_origin,nda::ellipsis{}), dGp_sRPQ, thc, MF->kp_to_ibz(), MF->kp_trev(), lift_row);
+      fill_trev_images(Gp_sRPQ_loc);
       _Timer.stop("PI_PRIM_TO_AUX");
-      if (!lift_direct) unpack_trev(Gp_sRPQ_loc);
       if (nkpts!=1) {
         _Timer.start("PI_FT_R");
         for (size_t is=0; is<ns; ++is) {
@@ -163,9 +153,9 @@ namespace solvers {
       // setup Gn
       _Timer.start("PI_PRIM_TO_AUX");
       thc_solver_comm::primary_to_aux(0, 0, G_tskij(G_tskij.shape(0)-it-t_origin-1,nda::ellipsis{}),
-                                      dlift_n, thc, MF->kp_to_ibz(), MF->kp_trev(), lift_row);
+                                      dGn_sRPQ, thc, MF->kp_to_ibz(), MF->kp_trev(), lift_row);
+      fill_trev_images(Gn_sRPQ_loc);
       _Timer.stop("PI_PRIM_TO_AUX");
-      if (!lift_direct) unpack_trev(Gn_sRPQ_loc);
       if (nkpts!=1) {
         _Timer.start("PI_FT_R");
         for (size_t is=0; is<ns; ++is) {
@@ -183,8 +173,7 @@ namespace solvers {
 
       // Hadamard product: GG_R(k) = scale * sum_s Gp_R(s,k) conj(Gn_R(s,k)), written over Gp_R(s=0), with
       // scale = sp_factor on the gemm path and sp_factor / nk^2 on the FFT path (the k->R FFTs are left
-      // unnormalized: each carries a factor nk). Written out instead of math::had_sum, which scales each term
-      // before summing, (p0*f) + (p1*f), where this loop computes (p0 + p1)*f: the bits differ for ns = 2.
+      // unnormalized: each carries a factor nk)
       _Timer.start("PI_HADPROD_R");
       auto GG_RPQ = Gp_sRPQ_loc(0, nda::ellipsis{});
       {
@@ -209,7 +198,7 @@ namespace solvers {
                                    shape_t<2>{nqpts_ibz, NP_loc*NQ_loc});
         auto GGR_2D = nda::reshape(GG_RPQ, shape_t<2>{nkpts, NP_loc*NQ_loc});
         if (paths.q_fft) {
-          // Using FFT on the full q mesh, writing only the first nqpts_ibz rows (the IBZ q-points)
+          // Using FFT on the full q mesh (nqpts_ibz == nkpts)
           // (GG_RPQ is not used after this point)
           _fft_q->R_to_k_clobber(GGR_2D, Piq_2D);
         } else {
