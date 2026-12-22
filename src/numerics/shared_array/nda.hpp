@@ -35,6 +35,7 @@
 #include "numerics/distributed_array/nda.hpp"
 #include "utilities/mpi_context.h"
 #include "numerics/shared_array/striped_shm.hpp"
+#include "numerics/shared_array/detail/concepts.hpp"
 
 #include "utilities/check.hpp"
 
@@ -55,7 +56,7 @@ namespace math {
      * The array is cut into windows of `window` elements (a count below 2^31 bytes, and a scratch of one window).
      */
     template<typename T>
-    void internode_sum_in_place(mpi3::communicator& inter, T* x, long n, long window = 1L << 21) {
+    void internode_sum_in_place(mpi3::communicator& inter, T* x, long n, long window = internode_window_elems) {
       static_assert(std::is_trivially_copyable_v<T>, "internode_sum_in_place: T must be trivially copyable");
       const long p = inter.size(), me = inter.rank();
       if (p == 1 or n == 0) return;

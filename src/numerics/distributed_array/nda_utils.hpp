@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <memory>
 #include <numeric>
 #include <utility>
 #include <tuple>
@@ -1647,19 +1648,109 @@ void scatter_slow(int p, ::nda::MemoryArray auto const& A, dArrG_t& G)
 
 }
 
+namespace detail {
+
+/**
+ * Complete the node-shared array sA after every rank wrote its own tile into it: rank r of each node sends its tile to rank r of
+ * every other node (allgatherv over sA.internode_comm(), which holds rank r of every node) and writes the tiles it receives into
+ * the node's copy. Called by gather_to_shm when the nodes have equal sizes and the tiles are distributed over sA's communicator,
+ * so that every element is in the tile of exactly one rank; it moves (N-1)/N of the array per node, half of what zero +
+ * all_reduce_parallel sends.
+ *
+ * `tile_rng` is this rank's tile in the index space of sA (for a transposed gather, the ranges of dA with the last two swapped);
+ * the tile is packed from sA's own copy, which every rank has just written. The tiles are exchanged in steps of rows along
+ * dimension 0 through one uninitialized scratch of at most `window_elems` elements for all the tiles of a step (n_peers tiles of
+ * window_elems / n_peers elements). The counts of the allgatherv are in elements (a contiguous MPI type of sizeof(value_t) bytes),
+ * so the caller guarantees that one row of every tile fits: n_peers * max row elements <= window_elems < 2^31.
+ */
+template<math::shm::SharedArray sArr_t>
+void allgather_tiles_over_nodes(sArr_t &sA, std::vector<::nda::range> const& tile_rng, long window_elems = math::shm::internode_window_elems) {
+
+  static constexpr int rank = get_rank<std::decay_t<sArr_t>>;
+  using value_t = typename std::decay_t<sArr_t>::value_type;
+  auto& inter = *sA.internode_comm();
+  const long n_peers = inter.size(), me = inter.rank();
+  auto sA_loc = sA.local();
+  utils::check(window_elems < (1L << 31), "allgather_tiles_over_nodes: window of {} elements exceeds the MPI count range", window_elems);
+
+  // 1. Origin and shape of the tile of every member of the internode communicator
+  std::vector<long> mine(2 * rank, 0), tiles(2 * rank * n_peers);
+  bool empty = false;
+  for (int r = 0; r < rank; ++r) empty = empty or tile_rng[r].size() == 0;
+  for (int r = 0; r < rank and not empty; ++r) { mine[r] = tile_rng[r].first(); mine[rank + r] = tile_rng[r].size(); }
+  inter.all_gather_n(mine.data(), 2 * rank, tiles.data());
+  auto origin = [&](long k, int r) { return tiles[2 * rank * k + r]; };
+  auto shape  = [&](long k, int r) { return tiles[2 * rank * k + rank + r]; };
+
+  // 2. Rows per step of each tile, and the number of steps
+  std::vector<long> inner(n_peers, 1), rows(n_peers, 1);
+  long n_steps = 1, scratch_elems = 0;
+  for (long k = 0; k < n_peers; ++k) {
+    for (int r = 1; r < rank; ++r) inner[k] *= shape(k, r);
+    if (inner[k] > 0) {
+      rows[k] = window_elems / (n_peers * inner[k]);
+      utils::check(rows[k] >= 1, "allgather_tiles_over_nodes: a row of {} elements of the tile of member {} does not fit the window of {} elements for {} nodes",
+                   inner[k], k, window_elems, n_peers);
+    }
+    n_steps = std::max(n_steps, (shape(k, 0) + rows[k] - 1) / rows[k]);
+    scratch_elems += std::min(rows[k], shape(k, 0)) * inner[k];
+  }
+  std::unique_ptr<std::byte[]> scratch_mem(new std::byte[std::max(1L, scratch_elems) * long(sizeof(value_t))]);   // not initialized
+  value_t* scratch = reinterpret_cast<value_t*>(scratch_mem.get());
+  MPI_Datatype elem_type;
+  utils::check(MPI_Type_contiguous(int(sizeof(value_t)), MPI_BYTE, &elem_type) == MPI_SUCCESS and MPI_Type_commit(&elem_type) == MPI_SUCCESS,
+               "allgather_tiles_over_nodes: MPI_Type_contiguous failed");
+
+  // 3. Step s: rows [s*rows_k, (s+1)*rows_k) of every tile, as a view of sA and a view of the scratch at displs[k]
+  std::vector<int> counts(n_peers), displs(n_peers);
+  auto slab = [&](long k, long s) {
+    const long lo = std::min(s * rows[k], shape(k, 0)), hi = std::min((s + 1) * rows[k], shape(k, 0));
+    std::vector<::nda::range> rng_v(rank);
+    std::array<long, rank> slab_shape;
+    for (int r = 0; r < rank; ++r) { rng_v[r] = ::nda::range(origin(k, r), origin(k, r) + shape(k, r)); slab_shape[r] = shape(k, r); }
+    rng_v[0] = ::nda::range(origin(k, 0) + lo, origin(k, 0) + hi);
+    slab_shape[0] = hi - lo;
+    return std::make_pair(get_sub_matrix<rank>(sA_loc, rng_v), ::nda::array_view<value_t, rank>(slab_shape, scratch + displs[k]));
+  };
+  for (long s = 0; s < n_steps; ++s) {
+    long off = 0;
+    for (long k = 0; k < n_peers; ++k) {
+      const long lo = std::min(s * rows[k], shape(k, 0)), hi = std::min((s + 1) * rows[k], shape(k, 0));
+      counts[k] = int((hi - lo) * inner[k]);
+      displs[k] = int(off);
+      off += counts[k];
+    }
+    // 3a. Pack this rank's slab into its place of the receive buffer
+    if (counts[me] > 0) { auto [sub, buf] = slab(me, s); buf = sub; }
+    // 3b. In-place allgatherv of the slabs over the nodes
+    utils::check(MPI_Allgatherv(MPI_IN_PLACE, 0, elem_type, scratch, counts.data(), displs.data(), elem_type, inter.get()) == MPI_SUCCESS,
+                 "allgather_tiles_over_nodes: MPI_Allgatherv failed");
+    // 3c. Write the slabs of the other nodes into the node's copy
+    for (long k = 0; k < n_peers; ++k)
+      if (k != me and counts[k] > 0) { auto [sub, buf] = slab(k, s); sub = buf; }
+  }
+  MPI_Type_free(&elem_type);
+}
+
+} // detail
+
 /**
  * Replicate a distributed array into a shared-memory array, one full copy per node.
  *
- * Optional `Timer` splits the call into its five phases under the clock names
- * GATHER_SHM_{ZERO,ASSIGN,SKEW,REDUCE,BARRIER}. The internode reduction is the only
- * phase that touches the fabric, and it is spread over the ranks of a node
- * (shared_array::all_reduce_parallel), so attributing the cost between it and the
+ * Every rank writes its tile into the node's copy. The copies of the other nodes are then added in one of two ways:
+ * - the nodes have equal sizes, there is more than one, dA lives on sA's group of ranks, and all the tiles' rows of one step fit the scratch window: each node rank allgathers its tile with the same rank of the other nodes
+ *   (detail::allgather_tiles_over_nodes);
+ * - otherwise sA is zeroed first and the copies are summed (shared_array::all_reduce_parallel).
+ *
+ * Optional `Timer` splits the call into its phases under the clock names
+ * GATHER_SHM_{ZERO,ASSIGN,SKEW,INTERNODE,BARRIER}; ZERO is only used by the second way. INTERNODE is the only
+ * phase that touches the fabric, and it is spread over the ranks of a node, so attributing the cost between it and the
  * node-local phases is what the breakdown is for.
  *
  * With `transpose_last_two`, `sA` has the axes of `dA` with the last two swapped,
  * sA(..., j, i) = dA(..., i, j). The swap happens while each rank assigns its local block,
  * so the caller needs no second shared copy and no transposing pass by the node root
- * (thc_reader_t::gather_X_shm: X(s,k,a,u) -> X(s,k,u,a)).
+ * (thc_reader_t::gather_X_shm: X(s,k,a,u) -> X(s,k,u,a)). The tiles of the allgather are the swapped blocks, read from sA.
  */
 template<DistributedArray dArr_t, math::shm::SharedArray sArr_t>
 void gather_to_shm(const dArr_t &dA, sArr_t &sA, utils::TimerManager* Timer = nullptr,
@@ -1678,21 +1769,41 @@ requires( get_rank<std::decay_t<dArr_t>> == get_rank<std::decay_t<sArr_t>> ) {
   auto tic = [&](const char* c) { if(Timer) Timer->start(c); };
   auto toc = [&](const char* c) { if(Timer) Timer->stop(c); };
 
-  tic("GATHER_SHM_ZERO");
-  sA.set_zero();
-  toc("GATHER_SHM_ZERO");
-  auto sA_loc = sA.local();
-
-  // Gather at the root node
-//  gather(0, dA, &sA_loc);
-
-  tic("GATHER_SHM_ASSIGN");
+  // The tile of this rank in the index space of sA
   std::vector<::nda::range> rng_v(rank,::nda::range(0));
   for(int r=0; r<rank; ++r)
     rng_v[r] = dA.local_range(r);
   if constexpr (rank >= 2) {
     if(transpose_last_two) std::swap(rng_v[rank-2], rng_v[rank-1]);
   }
+
+  // Gather the tiles if the nodes have equal sizes, there is more than one, dA is on sA's ranks, and one row of every tile fits the
+  // window of the allgather (n_peers * largest row <= window); the same on all ranks. The allreduce of this decision is also the barrier
+  // that keeps the writes of the tiles below behind the previous users of sA (set_zero's node_sync on the other path).
+  bool use_allgather = false;
+  if (sA.internode_comm() != nullptr and sA.communicator() != nullptr) {
+    int cmp = MPI_UNEQUAL;
+    MPI_Comm_compare(dA.communicator()->get(), sA.communicator()->get(), &cmp);
+    long row_elems = 1, nsize = sA.node_comm()->size();
+    for (int r = 1; r < rank; ++r) row_elems *= rng_v[r].size();
+    if (dA.local().size() == 0) row_elems = 0;
+    // one min over {nsize, -nsize, -row_elems, -not_same_ranks}: equal node sizes if min = max of nsize; the largest row; any rank with another communicator
+    std::array<long, 4> mm = {nsize, -nsize, -row_elems, -long(cmp != MPI_IDENT and cmp != MPI_CONGRUENT)};
+    sA.communicator()->all_reduce_in_place_n(mm.data(), 4, boost::mpi3::min<>{});
+    const bool equal_nodes = mm[0] == -mm[1];
+    if (equal_nodes) utils::check(sA.internode_comm()->size() * nsize == sA.communicator()->size(), "gather_to_shm: internode communicator does not span the nodes");
+    use_allgather = mm[3] == 0 and equal_nodes and sA.internode_comm()->size() > 1 and
+                    sA.internode_comm()->size() * (-mm[2]) <= math::shm::internode_window_elems;
+  }
+
+  if (not use_allgather) {
+    tic("GATHER_SHM_ZERO");
+    sA.set_zero();
+    toc("GATHER_SHM_ZERO");
+  }
+  auto sA_loc = sA.local();
+
+  tic("GATHER_SHM_ASSIGN");
   if (dA.local().size() > 0) {
     auto sA_sub = detail::get_sub_matrix<rank>(sA_loc,rng_v);
     if (transpose_last_two) {
@@ -1708,11 +1819,7 @@ requires( get_rank<std::decay_t<dArr_t>> == get_rank<std::decay_t<sArr_t>> ) {
   toc("GATHER_SHM_ASSIGN");
 
   // The store above is purely local, so this barrier absorbs whatever imbalance
-  // the ranks arrived with, keeping upstream skew out of the reduce clock below.
-  // It is not needed for correctness: all_reduce_parallel opens and closes with
-  // node_sync(), which publishes these stores and matches the collective by node
-  // rank. Timed separately rather than added — charging it to the local store
-  // reported skew as gather cost.
+  // the ranks arrived with, keeping upstream skew out of the internode clock below.
   tic("GATHER_SHM_SKEW");
   sA.communicator()->barrier();
   toc("GATHER_SHM_SKEW");
@@ -1720,10 +1827,16 @@ requires( get_rank<std::decay_t<dArr_t>> == get_rank<std::decay_t<sArr_t>> ) {
   // MAM Note: In some MPI implementations/systems, the first call to a collective can be very
   //           slow (e.g. x100 slower). Not clear why, seems to happen more in shared memory.
   //           If this problem persist, reduce on regular memory and copy to shm locally
-  // All_reduce among all nodes, split across the ranks of a node.
-  tic("GATHER_SHM_REDUCE");
-  sA.all_reduce_parallel();
-  toc("GATHER_SHM_REDUCE");
+  tic("GATHER_SHM_INTERNODE");
+  if (use_allgather) {
+    // Allgather the tiles over the nodes
+    detail::allgather_tiles_over_nodes(sA, rng_v);
+    sA.node_sync();
+  } else {
+    // All_reduce among all nodes, split across the ranks of a node
+    sA.all_reduce_parallel();
+  }
+  toc("GATHER_SHM_INTERNODE");
 
   tic("GATHER_SHM_BARRIER");
   sA.communicator()->barrier();

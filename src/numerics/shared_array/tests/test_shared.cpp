@@ -94,9 +94,9 @@ TEST_CASE("distributed_shared_nda", "[math]") {
 }
 
 /**
- * gather_to_shm replicates a distributed array into one shared-memory copy per node
- * via an internode reduction of disjoint blocks. The reduction is split across the
- * ranks of a node (shared_array::all_reduce_parallel), so the interesting behaviour
+ * gather_to_shm replicates a distributed array into one shared-memory copy per node,
+ * by an allgather of the tiles over the internode communicators for nodes of equal size, else by an internode reduction of
+ * disjoint blocks (shared_array::all_reduce_parallel), which is split across the ranks of a node. The interesting behaviour
  * only appears with more than one node.
  *
  * A single test machine is one node, so carve it into synthetic "nodes" by splitting
@@ -137,7 +137,33 @@ TEST_CASE("gather_to_shm_synthetic_nodes", "[math]") {
     auto sA = shared_array<Array_view_t>(std::addressof(world),
                                          std::addressof(fake_internode),
                                          std::addressof(fake_node), gshape);
-    gather_to_shm(dA, sA);
+    utils::TimerManager timer;
+    for (auto c : {"GATHER_SHM_ZERO", "GATHER_SHM_ASSIGN", "GATHER_SHM_SKEW", "GATHER_SHM_INTERNODE", "GATHER_SHM_BARRIER"}) timer.add(c);
+    gather_to_shm(dA, sA, &timer);
+    // The tiles are allgathered (no set_zero) if the fake nodes have equal sizes and there is more than one
+    long nsz[2] = {long(fake_node.size()), -long(fake_node.size())};
+    world.all_reduce_in_place_n(nsz, 2, boost::mpi3::min<>{});
+    const bool equal_nodes = nsz[0] == -nsz[1] and world.size() > nsz[0];
+    REQUIRE(timer.number_of_calls("GATHER_SHM_ZERO") == (equal_nodes ? 0 : 1));
+
+    // The allgather alone, with a window that fits one row (15 elements) of every peer but gives 2 rows per step: the tiles of
+    // 2-3 rows (17 rows over the ranks) take 1-2 steps, the last one short
+    if (equal_nodes) {
+      auto sA2 = shared_array<Array_view_t>(std::addressof(world), std::addressof(fake_internode), std::addressof(fake_node), gshape);
+      std::vector<nda::range> rng_v = {dA.local_range(0), dA.local_range(1), dA.local_range(2)};
+      auto sA2_loc = sA2.local();
+      if (dA.local().size() > 0) sA2_loc(rng_v[0], rng_v[1], rng_v[2]) = dA.local();
+      sA2.node_sync();
+      detail::allgather_tiles_over_nodes(sA2, rng_v, 15 * long(fake_internode.size()) * 2);   // 2 rows per step
+      sA2.node_sync();
+      double e2 = 0.0;
+      if (fake_node.root()) {
+        Array_t diff2(sA2.local() - ref);
+        e2 = nda::frobenius_norm(nda::reshape(diff2, std::array<long, 2>{gshape[0], gshape[1] * gshape[2]}));
+      }
+      e2 = world.all_reduce_value(e2, boost::mpi3::max<>{});
+      REQUIRE(e2 < 1e-14);
+    }
 
     double err = 0.0;
     if (fake_node.root()) {
@@ -216,7 +242,8 @@ TEST_CASE("gather_to_shm_transpose_last_two", "[math]") {
 
   using Array_t = nda::array<ComplexType, 4>;
   using Array_view_t = nda::array_view<ComplexType, 4>;
-  shape_t<4> gshape = {2, 5, 7, 6};   // (s, k, a, u), not divisible by the rank count
+  // (s, k, a, u), not divisible by the rank count; a != u so that a tile with the last two axes not swapped has the wrong extent
+  shape_t<4> gshape = {2, 5, 7, 6};
   shape_t<4> tshape = {2, 5, 6, 7};   // (s, k, u, a)
 
   Array_t ref(gshape);
@@ -243,8 +270,13 @@ TEST_CASE("gather_to_shm_transpose_last_two", "[math]") {
     // Transposing gather into a window or a striped array
     auto sT = shared_array<Array_view_t>(std::addressof(world), std::addressof(fake_internode),
                                          std::addressof(fake_node), tshape, /*zero_init=*/false, striped);
-    gather_to_shm(dA, sT, nullptr, /*transpose_last_two=*/true);
-
+    utils::TimerManager timer;
+    for (auto c : {"GATHER_SHM_ZERO", "GATHER_SHM_ASSIGN", "GATHER_SHM_SKEW", "GATHER_SHM_INTERNODE", "GATHER_SHM_BARRIER"}) timer.add(c);
+    gather_to_shm(dA, sT, &timer, /*transpose_last_two=*/true);
+    // The tiles are allgathered (no set_zero) if the fake nodes have equal sizes and there is more than one
+    long nsz[2] = {long(fake_node.size()), -long(fake_node.size())};
+    world.all_reduce_in_place_n(nsz, 2, boost::mpi3::min<>{});
+    REQUIRE(timer.number_of_calls("GATHER_SHM_ZERO") == ((nsz[0] == -nsz[1] and world.size() > nsz[0]) ? 0 : 1));
     double err = 0.0, err_ref = 0.0;
     if (fake_node.root()) {
       auto A = sA.local();

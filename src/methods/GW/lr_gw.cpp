@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <optional>
 
@@ -39,6 +40,7 @@
 #include "utilities/Timer.hpp"
 #include "utilities/kpoint_utils.hpp"
 #include "utilities/lr_utils.hpp"
+#include "utilities/element_partition.hpp"
 
 #include "mean_field/MF.hpp"
 #include "methods/ERI/detail/concepts.hpp"
@@ -293,6 +295,25 @@ namespace methods {
         mpi->comm.all_reduce_in_place_n(&pools_in_node, 1, mpi3::min<>{});
         app_log(2, "  LR τ pools: {} pools of {} ranks: {}", grid[0], _tau_comm->size(),
                 pools_in_node ? "each pool inside one node" : "pools span nodes");
+
+        // The τ points of a node: the union of its pools' ranges [t_origin, t_origin + nt_loc), which must be one range
+        long nt_loc = dW_ref.local_shape()[0];
+        // min over the node of {first, -last}
+        std::array<long, 2> node_t = {nt_loc > 0 ? t_origin : std::numeric_limits<long>::max(), nt_loc > 0 ? -(t_origin + nt_loc) : 0};
+        mpi->node_comm.all_reduce_in_place_n(node_t.data(), 2, mpi3::min<>{});
+        node_t[1] = -node_t[1];
+        long n_t_node = mpi->node_comm.all_reduce_value(_tau_comm->rank() == 0 ? nt_loc : 0L, std::plus<>{});   // τ points of the pools of the node
+        // equal node sizes: min of {size, -size} is {smallest, -largest}
+        std::array<long, 2> nsize = {long(mpi->node_comm.size()), -long(mpi->node_comm.size())};
+        mpi->comm.all_reduce_in_place_n(nsize.data(), 2, mpi3::min<>{});
+        long node_ok = pools_in_node and nsize[0] == -nsize[1] and (n_t_node == 0 or node_t[1] - node_t[0] == n_t_node);   // 1 if the node's ΔΣ slabs can be gathered
+        mpi->comm.all_reduce_in_place_n(&node_ok, 1, mpi3::min<>{});
+        app_log(2, "  LR ΔΣ final reduce: {}", node_ok ? "allgather of the τ slabs of each node" : "all_reduce of the arrays");
+        if (node_ok) {
+          _sigma_node_t_range = std::array<long, 2>{n_t_node > 0 ? node_t[0] : 0, n_t_node > 0 ? node_t[1] : 0};
+        } else {
+          _sigma_node_t_range.reset();
+        }
       }
 
       // The ΔG aux buffer is read by term 1 only.
@@ -302,8 +323,9 @@ namespace methods {
             {1, 1, P_bs, Q_bs}));
 
       // Σ is undivided along (s,k) and lives on _tau_comm, so each τ slab of ΔΣ is written only by its pool: the
-      // Aux→Primary projection adds its k chunks to the node-shared ΔΣ (_a2p), and the all_reduce_parallel that closes
-      // _eval_sigma_Rspace sums a pool's per-node partials when the pool spans nodes.
+      // Aux→Primary projection adds its k chunks to the node-shared ΔΣ (_a2p). The end of _eval_sigma_Rspace gathers the
+      // slabs of each node when every pool is inside a node (_sigma_node_t_range), else all_reduce_parallel sums a
+      // pool's per-node partials.
 
       // W2 tau-slice buffer (term 2 only; term 1 uses a contiguous view)
       // Compact field ΔW transforms directly into the pair workspace.
@@ -804,7 +826,13 @@ namespace methods {
       _Timer.start("SIGMA_FINAL_WAIT");   // the wait for the slowest tau pool, separated from the transfer
       sDeltaSigma_tskij.communicator()->barrier();
       _Timer.stop("SIGMA_FINAL_WAIT");
-      sDeltaSigma_tskij.all_reduce_parallel();
+      if (_sigma_node_t_range) {
+        // Gather the slabs of each node
+        _complete_sigma_over_nodes(sDeltaSigma_tskij);
+      } else {
+        // Sum the arrays over the nodes
+        sDeltaSigma_tskij.all_reduce_parallel();
+      }
       _Timer.stop("SIGMA_FINAL_REDUCE");
 
       // tr_pairing: the node-replicated ΔΣ holds the masked projections A(k); complete it from the partners
@@ -931,6 +959,46 @@ namespace methods {
       }
     }
 
+
+    // =========================================================================
+    // _complete_sigma_over_nodes: ΔΣ(τ) from the τ slabs of each node
+    // =========================================================================
+    void lr_gw::_complete_sigma_over_nodes(sArrv_5D_t& sDeltaSigma_tskij) {
+      auto& inter = *sDeltaSigma_tskij.internode_comm();
+      const long n_peers = inter.size();
+      const long nt = sDeltaSigma_tskij.shape()[0];
+      const long n = sDeltaSigma_tskij.local().size();
+      const long n_per_t = n / nt;
+      const long nchunks = sDeltaSigma_tskij.node_comm()->size();
+      const long my_chunk = sDeltaSigma_tskij.node_comm()->rank();
+      const long half = nt / 2;   // the reflected slab nt-1-it is written for it < half
+      utils::check(n_peers * sDeltaSigma_tskij.node_comm()->size() == sDeltaSigma_tskij.communicator()->size(),
+                   "lr_gw::_complete_sigma_over_nodes: internode communicator does not span the nodes");
+
+      // 1. τ range of the node of every member of the internode communicator
+      std::vector<long> t_ranges(2 * n_peers);
+      inter.all_gather_n(_sigma_node_t_range->data(), 2, t_ranges.data());
+
+      // 2. Forward and reflected element ranges of each node, of which this rank moves its chunk
+      std::vector<long> lo_fwd(n_peers), hi_fwd(n_peers), lo_ref(n_peers), hi_ref(n_peers);
+      for (long k = 0; k < n_peers; ++k) {
+        const long t0 = t_ranges[2 * k], t1 = t_ranges[2 * k + 1];
+        const long t1_ref = std::min(t1, half);   // reflected slabs [nt - t1_ref, nt - t0), empty if t0 >= half
+        const long len_fwd = (t1 - t0) * n_per_t, len_ref = std::max(0L, t1_ref - t0) * n_per_t;
+        auto [f0, f1] = utils::part_map::slice(len_fwd, nchunks, my_chunk);
+        auto [r0, r1] = utils::part_map::slice(len_ref, nchunks, my_chunk);
+        lo_fwd[k] = t0 * n_per_t + f0;
+        hi_fwd[k] = t0 * n_per_t + f1;
+        lo_ref[k] = (nt - t1_ref) * n_per_t + r0;
+        hi_ref[k] = (nt - t1_ref) * n_per_t + r1;
+      }
+
+      // 3. In-place allgatherv of the two ranges
+      sDeltaSigma_tskij.node_sync();
+      utils::allgatherv_ranges_in_place(inter, sDeltaSigma_tskij.local().data(), n, lo_fwd, hi_fwd);
+      utils::allgatherv_ranges_in_place(inter, sDeltaSigma_tskij.local().data(), n, lo_ref, hi_ref);
+      sDeltaSigma_tskij.node_sync();
+    }
 
     // =========================================================================
     // _recover_pair_masked_sigma: ΔΣ(k) = A(k) + conj(T_{k+q}) A(-k-q)^T T_k^T

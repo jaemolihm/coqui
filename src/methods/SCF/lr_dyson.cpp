@@ -72,7 +72,7 @@ lr_dyson::lr_dyson(simple_dyson& dyson, nda::array<double, 1> const& q_vec)
                   "LR_DYSON_DM", "LR_DYSON_NELEC", "LR_DYSON_DELTAMU", "LR_DYSON_MISC",
                   "LR_DYSON_DM_ONLY",
                   "GATHER_SHM_ZERO", "GATHER_SHM_ASSIGN", "GATHER_SHM_SKEW",
-                  "GATHER_SHM_REDUCE", "GATHER_SHM_BARRIER"}) {
+                  "GATHER_SHM_INTERNODE", "GATHER_SHM_BARRIER"}) {
     _Timer.add(v);
   }
   _context->comm.barrier();

@@ -194,7 +194,7 @@ namespace methods {
 
       for (auto &v: {"BUILD_TOTAL", "BUILD_THC", "BUILD_GATHER", "BUILD_WRITE",
                      "BUILD_WRITE_X", "BUILD_WRITE_Y", "READ_X", "READ_V", "GATHER_SHM_ZERO", "GATHER_SHM_ASSIGN", "GATHER_SHM_SKEW",
-                     "GATHER_SHM_REDUCE", "GATHER_SHM_BARRIER"})
+                     "GATHER_SHM_INTERNODE", "GATHER_SHM_BARRIER"})
         _Timer.add(v);
 
       if (build_eri) {
@@ -1306,16 +1306,16 @@ namespace methods {
   private:
     /// Breakdown of BUILD_GATHER (X and Y gathers together) by gather_to_shm phase; printed by the three build paths.
     void print_gather_timers() const {
-      app_log(2, "        - zero fill:                 {0:.3f} sec", _Timer.elapsed("GATHER_SHM_ZERO"));
+      app_log(2, "        - zero fill:                 {0:.3f} sec  ({1} calls; none if the tiles are allgathered)", _Timer.elapsed("GATHER_SHM_ZERO"), _Timer.number_of_calls("GATHER_SHM_ZERO"));
       app_log(2, "        - local assign (transposed): {0:.3f} sec", _Timer.elapsed("GATHER_SHM_ASSIGN"));
-      app_log(2, "        - pre-reduce barrier (skew): {0:.3f} sec", _Timer.elapsed("GATHER_SHM_SKEW"));
-      app_log(2, "        - internode all_reduce:      {0:.3f} sec", _Timer.elapsed("GATHER_SHM_REDUCE"));
+      app_log(2, "        - barrier before the exchange (skew): {0:.3f} sec", _Timer.elapsed("GATHER_SHM_SKEW"));
+      app_log(2, "        - internode exchange:        {0:.3f} sec", _Timer.elapsed("GATHER_SHM_INTERNODE"));
       app_log(2, "        - trailing barrier:          {0:.3f} sec", _Timer.elapsed("GATHER_SHM_BARRIER"));
     }
 
     /// Node-shared striped (s,k,Np,norb) array for the collocation matrix X or Y. Striped so that the zero fill and the
     /// first touch run on all ranks of the node, not on the one rank that owns a single window file. The constructor
-    /// does not zero it (zero_init = false): gather_to_shm zero-fills it, on all ranks of the node, before the assign.
+    /// does not zero it (zero_init = false): gather_to_shm writes every element (it zero-fills only on its all_reduce path).
     sArray_t<Array_view_t<HOST_MEMORY,4>> make_collocation_shm(long norb) {
       return sArray_t<Array_view_t<HOST_MEMORY,4>>(*_mpi, {_ns_in_basis*_npol_in_basis, _nkpts, _Np, norb},
                                                    /*zero_init=*/false, /*striped=*/true);

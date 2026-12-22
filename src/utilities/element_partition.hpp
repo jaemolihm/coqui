@@ -137,6 +137,34 @@ part_map make_part_map(MPI_Context_t& mpi) {
 }
 
 /**
+ * @brief In-place allgatherv over `inter` of the element ranges [lo[k], hi[k]) of data[0, n), where member k of `inter` holds
+ *        range k (and every member holds the whole array otherwise). The range core of complete_node_slices; also called for
+ *        the node's τ slabs of the LR ΔΣ (lr_gw). Collective on `inter`.
+ *
+ * Chunked because MPI counts are `int`; without it the LR ΔΣ (10 GB in one call) silently truncates.
+ * MPI_IN_PLACE (rather than mpi3's all_gatherv_n) because the send region is this rank's range *of the receive buffer*,
+ * which a non-in-place allgatherv may not alias.
+ */
+inline void allgatherv_ranges_in_place(boost::mpi3::communicator& inter, ComplexType* data, long n,
+                                       std::vector<long> const& lo, std::vector<long> const& hi) {
+  const long n_peers = inter.size();
+  const long max_chunk = 1000000000L;  // < 2^31, so counts/displs fit in int
+  std::vector<int> counts(n_peers), displs(n_peers);
+  for (long c0 = 0; c0 < n; c0 += max_chunk) {
+    const long c1 = std::min(c0 + max_chunk, n);
+    for (long k = 0; k < n_peers; ++k) {
+      const long a = std::max(lo[k], c0);
+      const long b = std::min(hi[k], c1);
+      counts[k] = (int)std::max(0L, b - a);
+      displs[k] = (counts[k] > 0) ? (int)(a - c0) : 0;
+    }
+    check(MPI_Allgatherv(MPI_IN_PLACE, 0, MPI_CXX_DOUBLE_COMPLEX, data + c0, counts.data(), displs.data(),
+                         MPI_CXX_DOUBLE_COMPLEX, inter.handle()) == MPI_SUCCESS,
+          "allgatherv_ranges_in_place: MPI_Allgatherv failed");
+  }
+}
+
+/**
  * @brief Complete the node-replicated array data[0, n) after every rank wrote only its own part_map slice.
  *        Called by every rank of the node, between the node syncs of complete_shared_slices and, directly, by
  *        lr_hessian_t::rebuild_raw_kernel; collective on the internode communicators.
@@ -144,11 +172,7 @@ part_map make_part_map(MPI_Context_t& mpi) {
  * Nodes of equal size: rank r of the node does an in-place allgatherv of its own slices over its internode communicator, which holds
  * rank r of every node, so all node ranks move data between the nodes at once. Nodes of unequal size: the internode communicator of
  * rank r > 0 does not reach every node, so the node root alone does the allgatherv of the whole run of parts of its node.
- * Chunked because MPI counts are `int`; without it the LR ΔΣ (10 GB in one call) silently truncates.
- *
- * MPI_IN_PLACE (rather than mpi3's all_gatherv_n) because the send region is
- * this rank's slice *of the receive buffer*, which a non-in-place allgatherv
- * may not alias.
+ * The allgatherv itself is allgatherv_ranges_in_place.
  */
 template<typename MPI_Context_t>
 void complete_node_slices(MPI_Context_t& mpi, part_map const& pmap, ComplexType* data, long n) {
@@ -169,21 +193,8 @@ void complete_node_slices(MPI_Context_t& mpi, part_map const& pmap, ComplexType*
     }
   }
 
-  // 2. In-place allgatherv in chunks of [c0, c1) of the array
-  const long max_chunk = 1000000000L;  // < 2^31, so counts/displs fit in int
-  std::vector<int> counts(n_peers), displs(n_peers);
-  for (long c0 = 0; c0 < n; c0 += max_chunk) {
-    const long c1 = std::min(c0 + max_chunk, n);
-    for (long k = 0; k < n_peers; ++k) {
-      const long a = std::max(lo[k], c0);
-      const long b = std::min(hi[k], c1);
-      counts[k] = (int)std::max(0L, b - a);
-      displs[k] = (counts[k] > 0) ? (int)(a - c0) : 0;
-    }
-    MPI_Allgatherv(MPI_IN_PLACE, 0, MPI_CXX_DOUBLE_COMPLEX,
-                   data + c0, counts.data(), displs.data(),
-                   MPI_CXX_DOUBLE_COMPLEX, inter.handle());
-  }
+  // 2. In-place allgatherv of the ranges
+  allgatherv_ranges_in_place(inter, data, n, lo, hi);
 }
 
 /**

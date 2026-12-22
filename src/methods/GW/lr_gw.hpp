@@ -312,6 +312,10 @@ namespace methods {
       bool _setup_term1 = false, _setup_term2 = false;
       std::optional<mpi3::communicator> _tau_comm;
       std::optional<utils::mpi_context_t<mpi3::communicator>> _tau_mpi;
+      // Set if every τ pool is inside one node, the nodes have equal sizes and the τ points of a node are one range [first, last)
+      // of the W τ grid (the range of this rank's node): the node's ΔΣ slabs are then complete once its pools have finished, and
+      // _complete_sigma_over_nodes gathers them instead of summing the arrays
+      std::optional<std::array<long, 2>> _sigma_node_t_range;
       std::optional<math::shm::shared_array<nda::array_view<ComplexType,3>>> _field_slab;
       std::optional<math::shm::shared_array<nda::array_view<ComplexType,3>>> _w_slab;
       std::optional<dArr_loc_4D_t> _dG_skPQ, _dSigma_skPQ;
@@ -403,6 +407,15 @@ namespace methods {
        * Split over the node's ranks by (τ, s, pair {k, -k-q}); every node does all of ΔΣ.
        */
       void _recover_pair_masked_sigma(sArrv_5D_t& sDeltaSigma_tskij);
+
+      /**
+       * Complete the node-replicated ΔΣ(τ) after every τ pool of a node wrote its slabs (only if _sigma_node_t_range is set): the node holds the
+       * forward slabs it_out = [t0, t1) of the first half of the W grid and the reflected slabs nt-1-it_out of those below nt/2, all
+       * finished and disjoint from the other nodes' slabs. Rank r of the node allgathers its chunk of these two element ranges with
+       * rank r of the other nodes (allgatherv_ranges_in_place), which moves half of what summing the arrays does.
+       * Called by every rank at the end of _eval_sigma_Rspace; collective on the internode communicators.
+       */
+      void _complete_sigma_over_nodes(sArrv_5D_t& sDeltaSigma_tskij);
 
       /**
        * LR-aware divergence correction: ΔΣ^div = factor · S(k+q) · ΔG · S(k)
