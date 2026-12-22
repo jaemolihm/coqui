@@ -883,13 +883,8 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
       owner/=grid;
     }
     if (!_blocks->plane) {
-      // Striped /dev/shm backing: first-touch page allocation of the plane runs in parallel over files
+      // Striped /dev/shm backing: the pages are allocated in parallel over files at the construction (where MADV_POPULATE_WRITE exists)
       _blocks->plane.emplace(*thc.mpi(),shape,false,true);
-      auto& p = *_blocks->plane;
-      // Parallel NUMA-local first-touch: each rank faults its own contiguous
-      // frequency-owner slice (q, lo..lo+num-1, :, :), strictly disjoint across ranks.
-      p.local()(q, nda::range(lo, lo + num), nda::range::all, nda::range::all) = ComplexType(0.0);
-      p.node_sync();
       app_log(2,"field_ibz: shared W arena {} bytes ({:.3f} GiB) retained through X",long(bytes),bytes/(1L<<30));
     }
     auto& plane = *_blocks->plane;

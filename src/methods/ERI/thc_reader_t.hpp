@@ -99,6 +99,7 @@ namespace methods {
       _dSinv_Ivec(std::nullopt),
       _Timer() {
       _ecut = _thc_builder_opt.value().get_ecut();
+      _ecut_center = _thc_builder_opt.value().get_ecut_center();
       utils::check(x_range.first() >= 0 and x_range.last() <= _nbnd, 
                    "X orbitals out of range: ({},{}), nbnd:{}",x_range.first(),x_range.last(),_nbnd);
       utils::check(y_range.first() >= 0 and y_range.last() <= _nbnd,
@@ -111,8 +112,15 @@ namespace methods {
       utils::check( _Np>0 or thresh>0.0, "Error in thc_reader_t: Must set nIpts and/or thresh");
       utils::check( _pivot_file == "" or _cd_dir == "",
                     "thc_reader_t: pivot_file is not supported together with cd_dir (LS-THC).");
+      utils::check( _pivot_file == "" or io::get_value_with_default<std::string>(pt,"pivot_selection","cholesky") == "cholesky",
+                    "thc_reader_t: pivot_selection = 'orbit_closed' selects the pivots itself and cannot be combined with pivot_file.");
       utils::check( _pivot_file == "" or not isdf_only,
                     "thc_reader_t: pivot_file is not supported with isdf_only.");
+      utils::check( _ecut_center == "origin" or _cd_dir == "",
+                    "thc_reader_t: ecut_center = 'q' is not supported together with cd_dir (LS-THC): the fit "
+                    "does not form the interpolating vectors in G-space.");
+      utils::check( _ecut_center == "origin" or not isdf_only,
+                    "thc_reader_t: ecut_center = 'q' is not supported with isdf_only.");
       if(_storage == eri_storage_e::outcore and _eri_file == "")
         _eri_file = "./thc.eri.h5";
 
@@ -185,7 +193,8 @@ namespace methods {
       _dZ_cache.dZ.reset();
 
       for (auto &v: {"BUILD_TOTAL", "BUILD_THC", "BUILD_GATHER", "BUILD_WRITE",
-                     "READ_X", "READ_V"})
+                     "BUILD_WRITE_X", "BUILD_WRITE_Y", "READ_X", "READ_V", "GATHER_SHM_ZERO", "GATHER_SHM_ASSIGN", "GATHER_SHM_SKEW",
+                     "GATHER_SHM_REDUCE", "GATHER_SHM_BARRIER"})
         _Timer.add(v);
 
       if (build_eri) {
@@ -275,7 +284,7 @@ namespace methods {
           utils::check(fft_grid.size() == 3 and fft_grid(0) == mesh(0) and
                        fft_grid(1) == mesh(1) and fft_grid(2) == mesh(2),
                        "thc_reader_t: FFT mesh mismatch between pivot_file ({},{},{}) and "
-                       "the current THC grid ({},{},{}). Use the same ecut in both calculations.",
+                       "the current THC grid ({},{},{}). Use the same ecut and ecut_center in both calculations.",
                        fft_grid(0), fft_grid(1), fft_grid(2), mesh(0), mesh(1), mesh(2));
         } else {
           app_log(1, "[WARNING] thc_reader_t: pivot_file lacks the 'fft_grid' dataset; "
@@ -367,6 +376,28 @@ namespace methods {
       check_pivot_symmetry_at_build();
 
       // save if requested
+      write_eri_file();
+      if (_storage == eri_storage_e::outcore) _dZ.reset();
+      _Timer.stop("BUILD_TOTAL");
+
+      _thc_builder_opt.value().print_timers();
+      capture_builder_state();
+      app_log(2, "  THC-READER::BUILD()");
+      app_log(2, "  -------------------");
+      app_log(2, "    Build total:                     {0:.3f} sec", _Timer.elapsed("BUILD_TOTAL"));
+      app_log(2, "      - compute thc-eri:             {0:.3f} sec", _Timer.elapsed("BUILD_THC"));
+      app_log(2, "      - gather collocation matrices: {0:.3f} sec", _Timer.elapsed("BUILD_GATHER"));
+      print_gather_timers();
+      print_write_timers();
+      app_log(2, " ");
+
+      print_thc_summary();
+    }
+
+    /// Writes the THC file (bdft format) at _eri_file: metadata, the X (and Y) collocation matrices, then the interpolating
+    /// points and V. Collective: rank 0 writes, the others take part in the gather inside save. Called at the end of
+    /// build and build_from_CD, once the matrices are gathered into _X_shm / _Y_shm. Does nothing if _eri_file is empty.
+    void write_eri_file() {
       if (_eri_file != "") {
         _Timer.start("BUILD_WRITE");
         if (_mpi->comm.root()) {
@@ -386,11 +417,15 @@ namespace methods {
             h5::h5_write(grp, "nqpts_ibz", _nqpts_ibz);
             h5::h5_write(grp, "ecut", _thc_builder_opt.value().get_ecut());
             nda::h5_write(grp, "fft_grid", _thc_builder_opt.value().get_fft_mesh(), false);
-            auto X_0 = _X_shm.local(); 
+            auto X_0 = _X_shm.local();
+            _Timer.start("BUILD_WRITE_X");
             nda::h5_write(grp, "collocation_matrix", X_0, false);
+            _Timer.stop("BUILD_WRITE_X");
             if(_Y_shm.has_value()) {
-              auto Y_0 = _Y_shm.value().local(); 
+              auto Y_0 = _Y_shm.value().local();
+              _Timer.start("BUILD_WRITE_Y");
               nda::h5_write(grp, "Y_collocation_matrix", Y_0, false);
+              _Timer.stop("BUILD_WRITE_Y");
             }
             _thc_builder_opt.value().save(grp, _format, _rp, _dZ, _Chi_head, _Chi_bar_head);
           } else {
@@ -407,21 +442,15 @@ namespace methods {
         _mpi->comm.barrier();
         _Timer.stop("BUILD_WRITE");
       }
-      if (_storage == eri_storage_e::outcore) _dZ.reset();
-      _Timer.stop("BUILD_TOTAL");
+    }
 
-      _thc_builder_opt.value().print_timers();
-      capture_builder_state();
-      app_log(2, "  THC-READER::BUILD()");
-      app_log(2, "  -------------------");
-      app_log(2, "    Build total:                     {0:.3f} sec", _Timer.elapsed("BUILD_TOTAL"));
-      app_log(2, "      - compute thc-eri:             {0:.3f} sec", _Timer.elapsed("BUILD_THC"));
-      app_log(2, "      - gather collocation matrices: {0:.3f} sec", _Timer.elapsed("BUILD_GATHER"));
-      if (_Timer.elapsed("BUILD_WRITE") > 0)
-        app_log(2, "      - write eri:                   {0:.3f} sec", _Timer.elapsed("BUILD_WRITE"));
-      app_log(2, " ");
-
-      print_thc_summary();
+    /// Prints the write timers of write_eri_file (nothing if no file was written). `label` is the padded name of the
+    /// total line, "write ISDF:" for build_isdf_only.
+    void print_write_timers(std::string const& label = "write eri:") {
+      if (_Timer.elapsed("BUILD_WRITE") > 0) {
+        app_log(2, "      - {:<29}{:.3f} sec", label, _Timer.elapsed("BUILD_WRITE"));
+        app_log(2, "        - X, Y collocation matrices (rank 0): {0:.3f}, {1:.3f} sec; V: IO (save) in the THC timers", _Timer.elapsed("BUILD_WRITE_X"), _Timer.elapsed("BUILD_WRITE_Y"));
+      }
     }
 
     void build_from_CD() {
@@ -526,45 +555,7 @@ namespace methods {
       _Timer.stop("BUILD_GATHER");
 
       // save if requested
-      if (_eri_file != "") {
-        _Timer.start("BUILD_WRITE");
-        if (_mpi->comm.root()) {
-          h5::file file(_eri_file, 'w');
-          h5::group grp(file);
-          if (_format == "bdft") {
-            std::vector<int> arng = {x_range.first(),x_range.last()};
-            std::vector<int> brng = {y_range.first(),y_range.last()};
-            h5::h5_write(grp, "Np", (int)_Np);
-            h5::h5_write(grp, "number_of_bands", (int)_nbnd);
-            h5::h5_write(grp, "X_orbital_range", arng);
-            h5::h5_write(grp, "Y_orbital_range", brng);
-            nda::h5_write(grp, "kpts", _MF->kpts(), false);
-            nda::h5_write(grp, "qpts", _MF->Qpts(), false);
-            h5::h5_write(grp, "nkpts_ibz", _nkpts_ibz);
-            h5::h5_write(grp, "nqpts_ibz", _nqpts_ibz);
-            h5::h5_write(grp, "ecut", _thc_builder_opt.value().get_ecut());
-            nda::h5_write(grp, "fft_grid", _thc_builder_opt.value().get_fft_mesh(), false);
-            auto X_0 = _X_shm.local();
-            nda::h5_write(grp, "collocation_matrix", X_0, false);
-            if(_Y_shm.has_value()) {
-              auto Y_0 = _Y_shm.value().local();
-              nda::h5_write(grp, "Y_collocation_matrix", Y_0, false);
-            }
-            _thc_builder_opt.value().save(grp, _format, _rp, _dZ, _Chi_head, _Chi_bar_head);
-          } else {
-            APP_ABORT("thc: Unknown file format: {}", _format);
-          }
-        } else {
-          h5::group grp;
-          if(_format == "bdft" ) {
-            _thc_builder_opt.value().save(grp, _format, _rp, _dZ, _Chi_head, _Chi_bar_head);
-          } else {
-            APP_ABORT("thc: Unknown file format: {}", _format);
-          }
-        }
-        _mpi->comm.barrier();
-        _Timer.stop("BUILD_WRITE");
-      }
+      write_eri_file();
       if (_storage == eri_storage_e::outcore) _dZ.reset();
       _Timer.stop("BUILD_TOTAL");
       _thc_builder_opt.value().print_timers();
@@ -574,8 +565,8 @@ namespace methods {
       app_log(2, "    Build total:                     {0:.3f} sec", _Timer.elapsed("BUILD_TOTAL"));
       app_log(2, "      - compute thc-eri:             {0:.3f} sec", _Timer.elapsed("BUILD_THC"));
       app_log(2, "      - gather collocation matrices: {0:.3f} sec", _Timer.elapsed("BUILD_GATHER"));
-      if (_Timer.elapsed("BUILD_WRITE") > 0)
-        app_log(2, "      - write eri:                   {0:.3f} sec", _Timer.elapsed("BUILD_WRITE"));
+      print_gather_timers();
+      print_write_timers();
       app_log(2, " ");
 
       print_thc_summary();
@@ -624,7 +615,9 @@ namespace methods {
             h5::h5_write(grp, "nqpts_ibz", _nqpts_ibz);
             h5::h5_write(grp, "ecut", _thc_builder_opt.value().get_ecut());
             nda::h5_write(grp, "fft_grid", _thc_builder_opt.value().get_fft_mesh(), false);
+            _Timer.start("BUILD_WRITE_X");
             nda::h5_write(grp, "collocation_matrix", _X_shm.local(), false);
+            _Timer.stop("BUILD_WRITE_X");
             _thc_builder_opt.value().save(grp, _format, _rp, dzeta_qur, write_zeta_on_fft_mesh);
           } else {
             APP_ABORT("thc: Unknown file format: {}", _format);
@@ -651,9 +644,9 @@ namespace methods {
       app_log(2, "    Build total:                     {0:.3f} sec", _Timer.elapsed("BUILD_TOTAL"));
       app_log(2, "      - compute ISDF:                {0:.3f} sec", _Timer.elapsed("BUILD_ISDF"));
       app_log(2, "      - gather collocation matrices: {0:.3f} sec", _Timer.elapsed("BUILD_GATHER"));
+      print_gather_timers();
       app_log(2, "      - ISDF check:                  {0:.3f} sec", _Timer.elapsed("ISDF_CHECK"));
-      if (_Timer.elapsed("BUILD_WRITE") > 0)
-        app_log(2, "      - write ISDF:                  {0:.3f} sec", _Timer.elapsed("BUILD_WRITE"));
+      print_write_timers("write ISDF:");
       app_log(2, "***************************************************\n");
     }
 
@@ -667,6 +660,10 @@ namespace methods {
 
       if (grp.has_dataset("ecut") and grp.has_dataset("fft_grid")) {
         h5::h5_read(grp, "ecut", _ecut);
+        // a file without the dataset was built with the origin-centred sphere
+        _ecut_center = "origin";
+        if (grp.has_dataset("ecut_center")) h5::h5_read(grp, "ecut_center", _ecut_center);
+        if (_ecut_center != "origin") app_log(1, "  THC ecut_center = {} (from file)", _ecut_center);
         nda::array<long, 1> fft_grid;
         nda::h5_read(grp, "fft_grid", fft_grid);
         _rho_g = grids::truncated_g_grid(_ecut, fft_grid, _MF->recv());
@@ -695,30 +692,24 @@ namespace methods {
       utils::check(_rp.shape(0) == _Np,
                    "thc_reader_t::build: rp.shape() != Np. Inconsistent dimensions from the precomputed THC-ERI.");
 
-      if(_X_shm.shape() != std::array<long,4>{_ns_in_basis*_npol_in_basis, _nkpts, _Np, x_range.size()}) {
-        _X_shm = math::shm::make_shared_array<Array_view_t<HOST_MEMORY,4>>(
-            *_mpi, {_ns_in_basis*_npol_in_basis, _nkpts, _Np, x_range.size()});
-        _mpi->node_comm.barrier(); 
-      }
-      _X_shm.win().fence();
+      if(_X_shm.shape() != std::array<long,4>{_ns_in_basis*_npol_in_basis, _nkpts, _Np, x_range.size()})
+        _X_shm = make_collocation_shm(x_range.size());
+      _X_shm.node_sync();
       if (_mpi->node_comm.root()) {
         auto Xloc = _X_shm.local();
         nda::h5_read(grp, "collocation_matrix", Xloc);
       }
-      _X_shm.win().fence();
+      _X_shm.node_sync();
 
       if(x_range != y_range) {
-        if(not _Y_shm.has_value() or _Y_shm.value().shape() != std::array<long,4>{_ns_in_basis*_npol_in_basis, _nkpts, _Np, y_range.size()}) {
-          _Y_shm = math::shm::make_shared_array<Array_view_t<HOST_MEMORY,4>>(
-              *_mpi, {_ns_in_basis*_npol_in_basis, _nkpts, _Np, y_range.size()});
-          _mpi->node_comm.barrier();
-        }
-        _Y_shm.value().win().fence();
+        if(not _Y_shm.has_value() or _Y_shm.value().shape() != std::array<long,4>{_ns_in_basis*_npol_in_basis, _nkpts, _Np, y_range.size()})
+          _Y_shm = make_collocation_shm(y_range.size());
+        _Y_shm.value().node_sync();
         if (_Y_shm.value().node_comm()->root()) {
           auto Yloc = _Y_shm.value().local();
           nda::h5_read(grp, "Y_collocation_matrix", Yloc);
         }
-        _Y_shm.value().win().fence();
+        _Y_shm.value().node_sync();
       }
 
       const bool read_Z   = (_storage == eri_storage_e::incore);
@@ -1226,6 +1217,9 @@ namespace methods {
     // Truncated G-space grid (ecut, FFT mesh, reciprocal vectors) captured
     // from the thc builder at init time. Survives builder reset.
     grids::truncated_g_grid const& rho_g() const { return _rho_g; }
+    // Centre of the Coulomb sphere V(q) was summed over: "origin" (|G|^2 <= 2 ecut) or "q" (|G - Q|^2 <= 2 ecut).
+    // From the builder on the build path, from the THC file ("ecut_center", absent = "origin") on the read path.
+    std::string const& ecut_center() const { return _ecut_center; }
     // Potential evaluator (defines v(G+q)) captured from the thc builder at
     // init time. Survives builder reset.
     pots::potential_t& vG() {
@@ -1307,51 +1301,39 @@ namespace methods {
     }
 
   private:
-    void gather_X_shm(math::nda::DistributedArrayOfRank<4> auto &dXa) {
-      using nda::range;
-      int norb = x_range.size();
-      if(_X_shm.shape() != std::array<long,4>{_ns_in_basis*_npol_in_basis, _nkpts, _Np, norb} ) {
-        _X_shm = math::shm::make_shared_array<Array_view_t<HOST_MEMORY,4>>(
-            *_mpi, {_ns_in_basis*_npol_in_basis, _nkpts, _Np, norb});
-      }
-      auto sX_buffer = math::shm::make_shared_array<nda::array_view<ComplexType, 4>>(
-          *_mpi, {_ns_in_basis*_npol_in_basis, _nkpts, norb, _Np});
-      math::nda::gather_to_shm(dXa, sX_buffer);
-
-      if (_X_shm.node_comm()->root()) {
-        for (int is = 0; is < _ns_in_basis*_npol_in_basis; ++is) {
-          for (int ik = 0; ik < _nkpts; ++ik) {
-            auto Xsk_trans = sX_buffer.local()(is, ik, range::all, range::all); // (norb, Np)
-            auto Xsk = _X_shm.local()(is, ik, range::all, range::all); // (Np, norb)
-            Xsk = nda::transpose(Xsk_trans);
-          }
-        }
-      }
-      _X_shm.communicator()->barrier();
+    /// Breakdown of BUILD_GATHER (X and Y gathers together) by gather_to_shm phase; printed by the three build paths.
+    void print_gather_timers() const {
+      app_log(2, "        - zero fill:                 {0:.3f} sec", _Timer.elapsed("GATHER_SHM_ZERO"));
+      app_log(2, "        - local assign (transposed): {0:.3f} sec", _Timer.elapsed("GATHER_SHM_ASSIGN"));
+      app_log(2, "        - pre-reduce barrier (skew): {0:.3f} sec", _Timer.elapsed("GATHER_SHM_SKEW"));
+      app_log(2, "        - internode all_reduce:      {0:.3f} sec", _Timer.elapsed("GATHER_SHM_REDUCE"));
+      app_log(2, "        - trailing barrier:          {0:.3f} sec", _Timer.elapsed("GATHER_SHM_BARRIER"));
     }
 
-    void gather_Y_shm(math::nda::DistributedArrayOfRank<4> auto &dXb) {
-      using nda::range;
-      int norb = y_range.size();
-      if( not _Y_shm.has_value() or
-          _Y_shm.value().shape() != std::array<long,4>{_ns_in_basis*_npol_in_basis, _nkpts, _Np, norb} ) {
-        _Y_shm = math::shm::make_shared_array<Array_view_t<HOST_MEMORY,4>>(
-            *_mpi, {_ns_in_basis*_npol_in_basis, _nkpts, _Np, norb});
-      }
-      auto sY_buffer = math::shm::make_shared_array<Array_view_t<HOST_MEMORY,4>>(
-            *_mpi, {_ns_in_basis*_npol_in_basis, _nkpts, norb, _Np});
-      math::nda::gather_to_shm(dXb, sY_buffer);
+    /// Node-shared striped (s,k,Np,norb) array for the collocation matrix X or Y. Striped so that the zero fill and the
+    /// first touch run on all ranks of the node, not on the one rank that owns a single window file. The constructor
+    /// does not zero it (zero_init = false): gather_to_shm zero-fills it, on all ranks of the node, before the assign.
+    sArray_t<Array_view_t<HOST_MEMORY,4>> make_collocation_shm(long norb) {
+      return sArray_t<Array_view_t<HOST_MEMORY,4>>(*_mpi, {_ns_in_basis*_npol_in_basis, _nkpts, _Np, norb},
+                                                   /*zero_init=*/false, /*striped=*/true);
+    }
 
-      if (_Y_shm.value().node_comm()->root()) {
-        for (int is = 0; is < _ns_in_basis*_npol_in_basis; ++is) {
-          for (int ik = 0; ik < _nkpts; ++ik) {
-            auto Ysk_trans = sY_buffer.local()(is, ik, range::all, range::all); // (norb, Np)
-            auto Ysk = _Y_shm.value().local()(is, ik, range::all, range::all); // (Np, norb)
-            Ysk = nda::transpose(Ysk_trans);
-          }
-        }
-      }
-      _Y_shm.value().communicator()->barrier();
+    /// Replicates the distributed X(s,k,a,u) into the node-shared _X_shm(s,k,u,a), transposing while each rank
+    /// assigns its local block. Called by build/build_from_CD/build_isdf_only once per build, on all ranks.
+    void gather_X_shm(math::nda::DistributedArrayOfRank<4> auto &dXa) {
+      long norb = x_range.size();
+      if(_X_shm.shape() != std::array<long,4>{_ns_in_basis*_npol_in_basis, _nkpts, _Np, norb} )
+        _X_shm = make_collocation_shm(norb);
+      math::nda::gather_to_shm(dXa, _X_shm, &_Timer, /*transpose_last_two=*/true);
+    }
+
+    /// Same as gather_X_shm, for Y (only when y_range != x_range).
+    void gather_Y_shm(math::nda::DistributedArrayOfRank<4> auto &dXb) {
+      long norb = y_range.size();
+      if( not _Y_shm.has_value() or
+          _Y_shm.value().shape() != std::array<long,4>{_ns_in_basis*_npol_in_basis, _nkpts, _Np, norb} )
+        _Y_shm = make_collocation_shm(norb);
+      math::nda::gather_to_shm(dXb, _Y_shm.value(), &_Timer, /*transpose_last_two=*/true);
     }
 
     void isdf_check(dArray_t<HOST_MEMORY, 3> const& dzeta_qur) {
@@ -1415,6 +1397,7 @@ namespace methods {
     // Plane-wave cutoff. Captured from the builder on the build path; read from
     // the THC checkpoint ("ecut") on the read path.
     double _ecut = 0.0;
+    std::string _ecut_center = "origin";   // centre of the Coulomb sphere of V(q): "origin" or "q"
     // rho_g and vG copied from the thc builder before it is reset at the end of
     // init(). Persisted so downstream consumers can still apply √v(G+q) after
     // the builder is gone.

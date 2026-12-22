@@ -1086,6 +1086,67 @@ TEST_CASE("block_ranks_per_node", "[math]")
   CHECK(utils::block_ranks_per_node(world, node) == world.size());
 }
 
+// slate_ops::lu_solve<true> on a Hermitian matrix: the SLATE branch (grids over the world communicator) vs the serial
+// getrf/getrs branch (one 1x1 grid per rank, which ignores `hermitian`) vs X_ref = A^-1 B (dense nda::inverse), as
+// thc::intvec_impl calls it for the least-squares fit (C(q) X = Z(q)) and the overlap inverse. The two branches agree
+// only because A is Hermitian. Relative Frobenius errors below 1e-12, at sizes not divisible by the rank count or tile.
+TEST_CASE("lu_solve_hermitian_serial_vs_slate", "[math]")
+{
+  auto world = boost::mpi3::environment::get_world_instance();
+  auto self = world.split(world.rank());
+
+  for (long N : {40l, 97l}) {
+    const long M = N + 11;
+    std::mt19937 gen(4321);
+    std::normal_distribution<double> dist(0.0, 1.0);
+    nda::matrix<ComplexType> G(N, N), B(N, M);
+    for (long i = 0; i < N; ++i) {
+      for (long j = 0; j < N; ++j) G(i, j) = ComplexType(dist(gen), dist(gen));
+      for (long j = 0; j < M; ++j) B(i, j) = ComplexType(dist(gen), dist(gen));
+    }
+    // A = G G^H / N + 0.5 I, exactly Hermitian (symmetrized)
+    nda::matrix<ComplexType> A(N, N);
+    for (long i = 0; i < N; ++i)
+      for (long j = 0; j < N; ++j) {
+        ComplexType a(0.0), b(0.0);
+        for (long k = 0; k < N; ++k) {
+          a += G(i, k) * std::conj(G(j, k));
+          b += G(j, k) * std::conj(G(i, k));
+        }
+        A(i, j) = 0.5 * (a + std::conj(b)) / double(N);
+      }
+    for (long i = 0; i < N; ++i) A(i, i) = ComplexType(A(i, i).real() + 0.5, 0.0);
+    nda::matrix<ComplexType> X_ref(nda::inverse(A) * B);
+    double X_ref_norm = nda::frobenius_norm(X_ref);
+
+    auto check_grid = [&](auto& comm, long np_i, long np_j, long bsize, const char* label) {
+      using Array_2D_t = nda::array<ComplexType, 2>;
+      auto dA = make_distributed_array<Array_2D_t>(comm, shape_t<2>{np_i, np_j}, shape_t<2>{N, N},
+                                                   shape_t<2>{bsize, bsize}, true);
+      auto dB = make_distributed_array<Array_2D_t>(comm, shape_t<2>{np_i, np_j}, shape_t<2>{N, M},
+                                                   shape_t<2>{bsize, bsize}, true);
+      dA.local() = A(dA.local_range(0), dA.local_range(1));
+      dB.local() = B(dB.local_range(0), dB.local_range(1));
+      long info = math::nda::slate_ops::lu_solve<true>(dA, dB);
+      REQUIRE(info == 0);
+      double err = 0.0;
+      auto Bloc = dB.local();
+      for (auto [i, in] : itertools::enumerate(dB.local_range(0)))
+        for (auto [j, jn] : itertools::enumerate(dB.local_range(1)))
+          err += std::norm(Bloc(i, j) - X_ref(in, jn));
+      err = std::sqrt(comm.all_reduce_value(err, std::plus<>{})) / X_ref_norm;
+      app_log(2, "  lu_solve<true> ({}): N = {}, pgrid = ({}, {}), bsize = {}, rel err vs A^-1 B = {:.3e}",
+              label, N, np_i, np_j, bsize, err);
+      INFO(label << ": N = " << N << ", pgrid = (" << np_i << ", " << np_j << "), bsize = " << bsize);
+      CHECK(err < 1e-12);
+    };
+
+    for (auto [np_i, np_j, bsize] : dyson_grids(world.size(), N, 16))
+      check_grid(world, np_i, np_j, bsize, "slate");
+    check_grid(self, 1, 1, std::min(16l, N), "serial");
+  }
+}
+
 // Whole-frequency owner slices vs an indexed tiled reference in both directions.
 // Nonuniform sizes catch dropped frequencies, wrong q labels and duplicate rows.
 TEST_CASE("lr_w_frequency_distribution", "[math]")

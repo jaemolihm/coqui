@@ -175,7 +175,7 @@ def test_hf_restart_on_unfold(mpi, system):
     # the same iteration restarted on the IBZ system (both fixtures have time-reversal k; the conjugation of the unfolded
     # projectors at time-reversal k changes F only for qe_si333_sym, whose projectors are complex there). F_skij is compared in
     # L2 norm; the two runs differ by the THC fit of each system (separate fits, fit not run-to-run reproducible),
-    # hence a tolerance of the THC fit (measured 2.5e-4 for lih223, 7.6e-4 for si333), not round-off. Without the
+    # hence a tolerance of the THC fit (measured 2.5e-4 for lih223, 7.8e-4 for si333), not round-off. Without the
     # conjugation of the unfolded projectors at time-reversal k, si333 gives 4.4e-2.
     thc_params = {"storage": "incore", "thresh": 1e-4, "chol_block_size": 1, "init": True}
     hf = {"outdir": "./", "niter": 2, "beta": 10, "conv_thr": 1e-14, "iaft": {"prec": "medium", "basis": "dlr"},

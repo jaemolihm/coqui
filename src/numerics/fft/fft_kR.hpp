@@ -72,6 +72,9 @@ namespace fft {
  */
 class fft_kR_t {
 public:
+  // columns per transpose block (cache tile) unless the constructor is given another
+  static constexpr long default_block = 128;
+
   /**
    * @param kpts_cart - [INPUT] k-points in CARTESIAN coordinates (nk, 3)
    * @param lattv     - [INPUT] lattice vectors as rows (3, 3)
@@ -81,7 +84,7 @@ public:
   fft_kR_t(::nda::ArrayOfRank<2> auto const& kpts_cart,
            ::nda::ArrayOfRank<2> auto const& lattv,
            ::nda::ArrayOfRank<1> auto const& kp_grid,
-           long block = 128)
+           long block = default_block)
     : _block(block) {
 #if defined(ENABLE_FFTW)
     _n[0] = kp_grid(0); _n[1] = kp_grid(1); _n[2] = kp_grid(2);
@@ -117,6 +120,24 @@ public:
     return validate_mesh(kpts_cart, lattv, kp_grid, mesh_of_k).empty();
   }
 
+  /**
+   * Lexicographic mesh slot of every k-point of a list on the full Gamma-centered MP mesh (aborts otherwise, like the
+   * constructor). Gives the output rows of k_to_q_pair_density without building an engine on that list.
+   * @param kpts_cart - [INPUT] k-points in CARTESIAN coordinates (nk, 3)
+   * @param lattv     - [INPUT] lattice vectors as rows (3, 3)
+   * @param kp_grid   - [INPUT] MP mesh dimensions (3)
+   */
+  static ::nda::array<long, 1> mesh_slots(::nda::ArrayOfRank<2> auto const& kpts_cart,
+                                          ::nda::ArrayOfRank<2> auto const& lattv,
+                                          ::nda::ArrayOfRank<1> auto const& kp_grid) {
+    std::vector<long> mesh_of_k;
+    const std::string mesh_error = validate_mesh(kpts_cart, lattv, kp_grid, mesh_of_k);
+    utils::check(mesh_error.empty(), "fft_kR_t::mesh_slots: {}", mesh_error);
+    ::nda::array<long, 1> slots(long(mesh_of_k.size()));
+    for (long k = 0; k < slots.size(); ++k) slots(k) = mesh_of_k[k];
+    return slots;
+  }
+
   fft_kR_t(const fft_kR_t&) = delete;
   fft_kR_t& operator=(const fft_kR_t&) = delete;
 
@@ -143,6 +164,140 @@ public:
           /*perm_in=*/true, /*perm_out=*/false);
   }
 
+  /**
+   * out(q, c) = Σ_R e^{+i q·R} Z(R, c) with Z(R, c) = T_a(R, c) T_b(R, c) and
+   * T_x(R, c) = (1/nk) Σ_{k∈BZ} e^{-i k·R} in_x_full(k, c), for the output k-points whose mesh slots are q_slot.
+   * The inputs are Hermitian over the mesh (T(-k) = conj T(k)), so T(R) and Z(R) are real; the build relies on that
+   * (see the packing below). Each block of columns goes through k -> R, the pointwise product and R -> q inside the scratch of
+   * this object, so the (nk, nc) array of T(R) or Z(R) is never stored. The inputs are time-reversal-reduced: row i holds T at
+   * k-list index k_of_row(i), and if kconj_of_row(i) >= 0 the k-list index kconj_of_row(i) (the time-reversal image
+   * -k) holds conj(in(i, c)); every k-list index must be filled exactly once (checked), and a self-conjugate k
+   * (TRIM) has kconj_of_row = -1 and its row is taken as real (its imaginary part is dropped and recorded, see
+   * take_trim_defect). If `in_b` is the same array as `in_a` (same data pointer) then Z = T_a² and the second transform
+   * is skipped.
+   * Packing (two real columns per complex FFT; the existing complex plans, no r2c/c2r): the columns j = 2m and 2m + 1 of a
+   * tile share the scratch row m, which holds the packed field F_{2m} + i F_{2m+1} (store_packed). Both k -> R and R -> q
+   * run on the packed rows: after k -> R, T_{2m}(R) = Re and T_{2m+1}(R) = Im of the packed row (T real), the product is
+   * packed again as Y_m(R) = Z_{2m}(R) + i Z_{2m+1}(R) with Z_j = T_{a,j} T_{b,j}, and after R -> q
+   *   (1)  Z_{2m}(q)   = [Y_m(q) + conj(Y_m(-q))] / 2,
+   *        Z_{2m+1}(q) = [Y_m(q) - conj(Y_m(-q))] / (2i),
+   * because Z_j(R) is real, so Z_j(-q) = conj(Z_j(q)) and conj(Y_m(-q)) = Z_{2m}(q) - i Z_{2m+1}(q).
+   * The result equals that of the complex transforms of the conj-filled full-mesh inputs up to round-off (not bitwise).
+   * Called by the ISDF build (thc::get_ZquG_Cquv_fft_shared_memory) for the pair density at the IBZ q. The existing
+   * k_to_R + R_to_k pair covers the same transform but needs the full (nk, nc) array of T(R) between the two calls
+   * (the largest buffer of the build) and the full-mesh input, i.e. the conjugate images stored. `out` may alias the
+   * columns of `in_a` or `in_b`: a block is read before it is written. The output loop is not run_blocks' scatter,
+   * because the Hadamard product and the second FFT sit between the first FFT and the scatter.
+   * @param in_a, in_b   - [INPUT]  (nrow, nc)
+   * @param k_of_row     - [INPUT]  k-list index of each row of the inputs (nrow)
+   * @param kconj_of_row - [INPUT]  k-list index of the time-reversal image of each row, or -1 (nrow)
+   * @param q_slot       - [INPUT]  mesh slot of output row r (mesh_slots of the output k list), at least out.shape(0) entries
+   * @param out          - [OUTPUT] (nq <= nk, nc)
+   */
+  void k_to_q_pair_density(::nda::MemoryArrayOfRank<2> auto const& in_a,
+                           ::nda::MemoryArrayOfRank<2> auto const& in_b,
+                           ::nda::ArrayOfRank<1> auto const& k_of_row,
+                           ::nda::ArrayOfRank<1> auto const& kconj_of_row,
+                           ::nda::ArrayOfRank<1> auto const& q_slot,
+                           ::nda::MemoryArrayOfRank<2> auto&& out) {
+#if defined(ENABLE_FFTW)
+    const long nrow = in_a.shape(0);
+    const bool same_leg = (in_b.data() == in_a.data());
+    utils::check(in_b.shape(0) == nrow && in_b.shape(1) == in_a.shape(1),
+                 "fft_kR_t::k_to_q_pair_density: shape mismatch in_a=({},{}) in_b=({},{})",
+                 in_a.shape(0), in_a.shape(1), in_b.shape(0), in_b.shape(1));
+    utils::check(out.shape(0) <= _nk && in_a.shape(1) == out.shape(1) && q_slot.shape(0) >= out.shape(0),
+                 "fft_kR_t::k_to_q_pair_density: shape mismatch in=({},{}) out=({},{}) nk={} nq_slot={}",
+                 in_a.shape(0), in_a.shape(1), out.shape(0), out.shape(1), _nk, q_slot.shape(0));
+    // tile t = columns [t * _block, t * _block + b) of the inputs and of out
+    const long nc = in_a.shape(1);
+    const long ntile = (nc + _block - 1) / _block;
+    k_to_q_pair_density(
+        ntile, [&](long t) { return std::min(_block, nc - t * _block); }, k_of_row, kconj_of_row, q_slot, out.shape(0),
+        same_leg,
+        [&](long t, long b, ComplexType* sa, ComplexType* sb, long ld, std::vector<long> const& slot,
+            std::vector<long> const& slot_conj) {
+          gather_tr(in_a, slot, slot_conj, t * _block, b, sa, ld, 0);
+          if (!same_leg) gather_tr(in_b, slot, slot_conj, t * _block, b, sb, ld, 1);
+        },
+        [&](long t, long b, auto const& z) {
+          const long c0 = t * _block;
+          for (long r = 0; r < out.shape(0); ++r)
+            for (long j = 0; j < b; ++j) out(r, c0 + j) = z(r, j);
+        });
+#else
+    (void)in_a; (void)in_b; (void)k_of_row; (void)kconj_of_row; (void)q_slot; (void)out;
+    utils::check(false, "fft_kR_t::k_to_q_pair_density: requires an FFTW build");
+#endif
+  }
+
+  /**
+   * The fused k -> R, T_a T_b, R -> q of the array overload (with its packing of two real columns per FFT), on tiles that
+   * `load` builds and `store` consumes, so that the (nrow, nc) input and the (nq, nc) output need not exist as arrays (the
+   * ISDF build with isdf_pivot_symmetry computes the columns of a tile from the IBZ data it reads). Tile t < ntile has at
+   * most _block columns, in any order of t.
+   * Called by the array overload above and by thc::get_ZquG_Cquv_fft_shared_memory (every use_fft_kR build).
+   * @param ntile        - [INPUT]  number of tiles this rank handles
+   * @param width        - [INPUT]  long(long t): number of columns b <= _block of tile t. It is asked before load(t), because
+   *                                the FFT plan of the new width (ceil(b/2) packed rows) is measured on the scratch
+   * @param k_of_row, kconj_of_row - [INPUT] as of the array overload: each row of the logical input is the k-list index
+   *                                 k_of_row(i), with its time-reversal image kconj_of_row(i) or -1
+   * @param q_slot       - [INPUT]  mesh slot of output row r, at least nq entries
+   * @param nq           - [INPUT]  number of output rows (<= nk)
+   * @param same_leg     - [INPUT]  true: Z = T_a², `load` fills s_a only (s_b == s_a) and the second FFT is skipped
+   * @param load         - [INPUT]  void(long t, long b, ComplexType* s_a, ComplexType* s_b, long ld, slot, slot_conj): writes
+   *                                 T_x(k, column j of tile t) for every row i and column j < b by
+   *                                 store_packed(s_x, ld, j, slot[i], slot_conj[i], value), j ascending within a row i
+   * @param store        - [INPUT]  void(long t, long b, z): z(r, j) = Z(q_slot(r), column j of tile t) for r < nq, j < b
+   */
+  template <class Width, class Load, class Store>
+  void k_to_q_pair_density(long ntile, Width&& width, ::nda::ArrayOfRank<1> auto const& k_of_row,
+                           ::nda::ArrayOfRank<1> auto const& kconj_of_row,
+                           ::nda::ArrayOfRank<1> auto const& q_slot, long nq, bool same_leg, Load&& load,
+                           Store&& store) {
+#if defined(ENABLE_FFTW)
+    utils::check(nq <= _nk && q_slot.shape(0) >= nq,
+                 "fft_kR_t::k_to_q_pair_density: nq={} must be <= nk={} and <= the {} entries of q_slot", nq, _nk, q_slot.shape(0));
+    for (long r = 0; r < nq; ++r)
+      utils::check(q_slot(r) >= 0 && q_slot(r) < _nk, "fft_kR_t::k_to_q_pair_density: q_slot({}) = {} out of range", r, q_slot(r));
+    auto [slot_of_row, slot_conj_of_row] = tr_slots(k_of_row.shape(0), k_of_row, kconj_of_row);
+    const long ld = _nk + _scratch_pad;
+    const double scale = 1.0 / double(_nk);
+    ComplexType* sa = _scratch.data();
+    ComplexType* sb = same_leg ? sa : second_scratch();
+    // mesh slot of -q of every output row, for the unpacking (1)
+    std::vector<long> mq_slot(nq);
+    for (long r = 0; r < nq; ++r) mq_slot[r] = mesh_slot_of_minus(q_slot(r));
+    for (long t = 0; t < ntile; ++t) {
+      // 1. T_x(k, c) of the tile, k -> R on the packed rows: scratch(m, R) = T_{2m}(R) + i T_{2m+1}(R), T real
+      const long b = width(t);
+      const long npair = (b + 1) / 2;
+      auto& plan = plan_for_width(npair);
+      load(t, b, sa, sb, ld, slot_of_row, slot_conj_of_row);
+      impl::host::fwdfft(plan, sa, sa);
+      if (!same_leg) impl::host::fwdfft(plan, sb, sb);
+      // 2. Y_m(R) = Z_{2m}(R) + i Z_{2m+1}(R), Z_j = T_{a,j} T_{b,j}, in place in the first scratch
+      for (long m = 0; m < npair; ++m)
+        for (long p = 0; p < _nk; ++p) {
+          const ComplexType ta = scale * sa[m * ld + p];
+          const ComplexType tb = same_leg ? ta : scale * sb[m * ld + p];
+          sa[m * ld + p] = ComplexType(ta.real() * tb.real(), ta.imag() * tb.imag());
+        }
+      // 3. R -> q of the packed rows: Y_m(q) = Σ_R e^{+iqR} Y_m(R)
+      impl::host::invfft(plan, sa, sa);
+      // 4. unpack with (1) at q and -q
+      store(t, b, [&](long r, long j) {
+        const ComplexType y = sa[(j / 2) * ld + q_slot(r)];
+        const ComplexType yc = std::conj(sa[(j / 2) * ld + mq_slot[r]]);
+        return (j % 2 == 0) ? 0.5 * (y + yc) : ComplexType(0.0, -0.5) * (y - yc);
+      });
+    }
+#else
+    (void)ntile; (void)width; (void)k_of_row; (void)kconj_of_row; (void)q_slot; (void)nq; (void)same_leg; (void)load; (void)store;
+    utils::check(false, "fft_kR_t::k_to_q_pair_density: requires an FFTW build");
+#endif
+  }
+
   /// out(k, c) = Σ_R e^{+i k·R} in(R, c); out may hold only the first out.shape(0) <= nk k-points
   void R_to_k(::nda::MemoryArrayOfRank<2> auto const& in,
               ::nda::MemoryArrayOfRank<2> auto&& out) {
@@ -152,6 +307,53 @@ public:
 
   /// Number of k-points of the mesh.
   long nkpts() const { return _nk; }
+  /// Width of the column blocks of the scratch: the most columns a k_to_q_pair_density tile has.
+  long block_width() const { return _block; }
+
+  /**
+   * Writes one value T_j(k) of the tile scratch of k_to_q_pair_density in its packed form: the columns 2m and 2m + 1 share the
+   * row m, which holds T_{2m} + i T_{2m+1}; the time-reversal image slot_conj >= 0 gets the conjugate of each field. The
+   * even column assigns and the odd column adds, so a loader writes j ascending for each row of T, and every slot of the
+   * mesh is assigned by the even column (slot and slot_conj of the rows cover the mesh once). A self-conjugate row
+   * (slot_conj < 0, T(k) must be real there) keeps only Re v. For each leg, the largest |Im v| and the largest |v| over the
+   * self-conjugate rows are recorded for take_trim_defect.
+   * Called by the load callables of k_to_q_pair_density (thc::get_ZquG_Cquv_fft_shared_memory and the array overload).
+   * @param s          - [OUTPUT] tile scratch with rows of ld elements
+   * @param j          - [INPUT]  column of the tile (0 <= j < b)
+   * @param slot       - [INPUT]  mesh slot of the k-point of v
+   * @param slot_conj  - [INPUT]  mesh slot of its time-reversal image, or -1 (self-conjugate)
+   * @param v          - [INPUT]  T(k) of the column j
+   * @param leg        - [INPUT]  0: first leg (a), 1: second leg (b) of the pair density; selects the record of the defect
+   */
+  void store_packed(ComplexType* s, long ld, long j, long slot, long slot_conj, ComplexType v, int leg) {
+    // 1. self-conjugate row: record the defect of the real-field assumption and the scale of this leg there
+    if (slot_conj < 0) {
+      _trim_im2[leg]  = std::max(_trim_im2[leg], v.imag() * v.imag());
+      _trim_abs2[leg] = std::max(_trim_abs2[leg], std::norm(v));
+      v = ComplexType(v.real(), 0.0);
+    }
+    // 2. field j % 2 of the row j / 2, and its conjugate image
+    ComplexType* row = s + (j / 2) * ld;
+    if (j % 2 == 0) {
+      row[slot] = v;
+      if (slot_conj >= 0) row[slot_conj] = std::conj(v);
+    } else {
+      row[slot] += ComplexType(-v.imag(), v.real());
+      if (slot_conj >= 0) row[slot_conj] += ComplexType(v.imag(), v.real());
+    }
+  }
+
+  /**
+   * {max|Im T|, max|T|} of leg a, then of leg b, over the self-conjugate rows of the values written by store_packed since the
+   * last call, then resets. The caller all-reduces the four numbers over its ranks and compares max|Im T| / max|T| of each leg
+   * (0 where max|T| = 0) with its tolerance: the packed transform is exact only if T(k) is real at the self-conjugate k.
+   */
+  std::array<double, 4> take_trim_defect() {
+    std::array<double, 4> d{std::sqrt(_trim_im2[0]), std::sqrt(_trim_abs2[0]), std::sqrt(_trim_im2[1]), std::sqrt(_trim_abs2[1])};
+    _trim_im2 = {0.0, 0.0};
+    _trim_abs2 = {0.0, 0.0};
+    return d;
+  }
 
   /**
    * k_to_R / k_to_mR / R_to_k on the columns of `runs` only: each run r (members c0, len) is the column range
@@ -276,7 +478,7 @@ public:
 private:
   /**
    * Map each k-point to its lexicographic MP-mesh slot and validate the grid.
-   * Called by the constructor (which aborts on an error) and by is_full_mp_mesh.
+   * Called by the constructor (which aborts on an error), by is_full_mp_mesh and by mesh_slots.
    * @param mesh_of_k - [OUTPUT] mesh_of_k[k] = mesh slot of k-point k (valid if the result is empty)
    * @return empty string if the points are the full Gamma-centered mesh, else the reason it is not
    */
@@ -330,32 +532,19 @@ private:
                  (nrow_out == _nk || (perm_out && nrow_out <= _nk)),
                  "fft_kR_t::apply: shape mismatch in=({},{}) out=({},{}) nk={}",
                  in.shape(0), in.shape(1), out.shape(0), out.shape(1), _nk);
-    utils::check(in.indexmap().is_contiguous() && out.indexmap().is_contiguous(),
-                 "fft_kR_t::apply: arrays must be contiguous");
     const long nc = in.shape(1);
 
-    ComplexType* s = _scratch.data();  // raw buffer for the in-place FFT
-
-    // Process the columns [cbeg, cend) in blocks of width <= _block: transpose a block into
-    // k-contiguous scratch, FFT in place, then transpose (scatter) back.
+    // Transform the columns [cbeg, cend)
     auto apply_range = [&](long cbeg, long cend) {
       utils::check(cbeg >= 0 && cend <= nc, "fft_kR_t::apply: column range [{}, {}) outside [0, {})", cbeg, cend, nc);
-      for (long c0 = cbeg; c0 < cend; c0 += _block) {
-        const long b = std::min(_block, cend - c0);
-        auto& plan = plan_for_width(b);
-        // gather: _scratch(j, p) = in(r, c0 + j), p = mesh index of row r
-        for (long r = 0; r < _nk; ++r) {
-          const long p = perm_in ? _mesh_of_k[r] : r;
-          for (long j = 0; j < b; ++j) _scratch(j, p) = in(r, c0 + j);
-        }
-        if (forward) impl::host::fwdfft(plan, s, s);
-        else         impl::host::invfft(plan, s, s);
-        // scatter (with scale): out(r, c0 + j) = scale * _scratch(j, p)
-        for (long r = 0; r < nrow_out; ++r) {
-          const long p = perm_out ? _mesh_of_k[r] : r;
-          for (long j = 0; j < b; ++j) out(r, c0 + j) = scale * _scratch(j, p);
-        }
-      }
+      run_blocks(cbeg, cend, nrow_out, forward, scale, perm_out, out,
+                 [&](long c0, long b) {
+                   // gather: _scratch(j, p) = in(r, c0 + j), p = mesh index of row r
+                   for (long r = 0; r < _nk; ++r) {
+                     const long p = perm_in ? _mesh_of_k[r] : r;
+                     for (long j = 0; j < b; ++j) _scratch(j, p) = in(r, c0 + j);
+                   }
+                 });
     };
     if constexpr (std::is_void_v<Runs>) {
       apply_range(0, nc);
@@ -367,6 +556,79 @@ private:
     utils::check(false, "fft_kR_t::apply: built without FFTW");
 #endif
   }
+
+#if defined(ENABLE_FFTW)
+  // Mesh slot of -k for the k with mesh slot p (lexicographic: p = (m0 n1 + m1) n2 + m2, -m = (n - m) % n per axis)
+  long mesh_slot_of_minus(long p) const {
+    const long m2 = p % _n[2], m1 = (p / _n[2]) % _n[1], m0 = p / (_n[1] * _n[2]);
+    return (((_n[0] - m0) % _n[0]) * _n[1] + (_n[1] - m1) % _n[1]) * _n[2] + (_n[2] - m2) % _n[2];
+  }
+
+  // Mesh slots of the rows of a time-reversal-reduced input and of their images (-1: none), for k_to_q_pair_density.
+  // Aborts unless every slot of the mesh is filled exactly once.
+  auto tr_slots(long nrow, ::nda::ArrayOfRank<1> auto const& k_of_row,
+                ::nda::ArrayOfRank<1> auto const& kconj_of_row) const {
+    utils::check(k_of_row.shape(0) == nrow && kconj_of_row.shape(0) == nrow,
+                 "fft_kR_t: row maps must have nrow={} entries", nrow);
+    std::vector<long> slot_of_row(nrow), slot_conj_of_row(nrow, -1);
+    std::vector<int> filled(_nk, 0);
+    for (long i = 0; i < nrow; ++i) {
+      utils::check(k_of_row(i) >= 0 && k_of_row(i) < _nk, "fft_kR_t: k_of_row({}) out of range", i);
+      slot_of_row[i] = _mesh_of_k[k_of_row(i)];
+      ++filled[slot_of_row[i]];
+      if (kconj_of_row(i) >= 0) {
+        utils::check(kconj_of_row(i) < _nk, "fft_kR_t: kconj_of_row({}) out of range", i);
+        slot_conj_of_row[i] = _mesh_of_k[kconj_of_row(i)];
+        ++filled[slot_conj_of_row[i]];
+      }
+    }
+    utils::check(std::all_of(filled.begin(), filled.end(), [](int f) { return f == 1; }),
+                 "fft_kR_t: the rows and their time-reversal images must fill every k-point once");
+    return std::make_pair(std::move(slot_of_row), std::move(slot_conj_of_row));
+  }
+
+  // Packed rows of the tile scratch: s(j / 2, slot_of_row[i]) holds T_{2m}(k) + i T_{2m+1}(k), and the conjugate image the
+  // conjugate of each field, for the b columns c0.. of the rows i (s has rows of ld = _nk + _scratch_pad elements)
+  void gather_tr(::nda::MemoryArrayOfRank<2> auto const& in, std::vector<long> const& slot_of_row,
+                 std::vector<long> const& slot_conj_of_row, long c0, long b, ComplexType* s, long ld, int leg) {
+    for (long i = 0; i < in.shape(0); ++i)
+      for (long j = 0; j < b; ++j) store_packed(s, ld, j, slot_of_row[i], slot_conj_of_row[i], in(i, c0 + j), leg);
+  }
+
+  // Second buffer of k_to_q_pair_density for the packed rows of the second leg (ceil(_block / 2) rows of the layout of
+  // _scratch), with the same 64-byte alignment as _scratch (FFTW's new-array execute with the plans made on _scratch
+  // requires the planned alignment), allocated on first use.
+  ComplexType* second_scratch() {
+    const long n = ((_block + 1) / 2) * (_nk + _scratch_pad);
+    if (_scratch_b.empty()) _scratch_b.resize(n + 4);
+    auto* p = _scratch_b.data();
+    while ((reinterpret_cast<std::uintptr_t>(p) - reinterpret_cast<std::uintptr_t>(_scratch.data())) % 64 != 0) ++p;
+    return p;
+  }
+#endif
+
+#if defined(ENABLE_FFTW)
+  // Column-blocked transpose + FFT + transpose used by apply, for the columns [cbeg, cend).
+  // `gather(c0, b)` fills _scratch(0..b-1, 0..nk-1) with the input columns c0..c0+b-1; the first nrow_out rows are
+  // written to out. `out` and the arrays the gather reads may have any strides (a column sub-range of a larger
+  // array is fine).
+  void run_blocks(long cbeg, long cend, long nrow_out, bool forward, double scale, bool perm_out,
+                  ::nda::MemoryArrayOfRank<2> auto&& out, auto&& gather) {
+    ComplexType* s = _scratch.data();  // raw buffer for the in-place FFT
+    for (long c0 = cbeg; c0 < cend; c0 += _block) {
+      const long b = std::min(_block, cend - c0);
+      auto& plan = plan_for_width(b);
+      gather(c0, b);
+      if (forward) impl::host::fwdfft(plan, s, s);
+      else         impl::host::invfft(plan, s, s);
+      // scatter (with scale): out(r, c0 + j) = scale * _scratch(j, p)
+      for (long r = 0; r < nrow_out; ++r) {
+        const long p = perm_out ? _mesh_of_k[r] : r;
+        for (long j = 0; j < b; ++j) out(r, c0 + j) = scale * _scratch(j, p);
+      }
+    }
+  }
+#endif
 
 #if defined(ENABLE_FFTW)
   // Batched-FFT plan for `width` (<= _block) columns, built on first use and
@@ -496,7 +758,7 @@ private:
 
   // Cache tile for the hand-rolled transpose+FFT+transpose.
   // Columns are processed in groups of _block. Block size 128–256 was empirically optimal.
-  long _block = 128;
+  long _block = default_block;
   // Column block of the strided path; the GS Pi FFT time was the same for 64 to 1024 (gap113, 96 ranks).
   long _sblock = 512;
   // Column block of the padded-scratch strided path (see strided_fft)
@@ -508,6 +770,9 @@ private:
   long _nk = 0;                           // total k-points = n0*n1*n2
   std::vector<long> _mesh_of_k;           // _mesh_of_k[k] = lexicographic mesh slot of input k-point k
   ::nda::array<ComplexType, 2> _scratch;  // (_block, _nk + _scratch_pad) k-contiguous transpose buffer for the FFT
+  // squares of the largest |Im v| and |v| over the self-conjugate rows written by store_packed, per leg
+  std::array<double, 2> _trim_im2 = {0.0, 0.0}, _trim_abs2 = {0.0, 0.0};
+  std::vector<ComplexType> _scratch_b;    // second transpose buffer of k_to_q_pair_density (see second_scratch)
   ::nda::array<ComplexType, 2> _pscratch; // (_nk, _pblock + _scratch_pad) buffer of the padded-scratch strided path
   ::nda::array<ComplexType, 2> _rscratch_h; // (nkpts_half, _pblock + _scratch_pad) half-spectrum buffer of the real transforms
   ::nda::array<double, 2> _rscratch_r;      // (_nk, _pblock + _scratch_pad) real-space buffer of the real transforms
