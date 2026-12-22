@@ -1,14 +1,11 @@
 #ifndef METHODS_TESTS_CLOSED_PIVOTS_HPP
 #define METHODS_TESTS_CLOSED_PIVOTS_HPP
 
-#include <algorithm>
-#include <set>
 #include <string>
 #include <vector>
 
 #include "nda/nda.hpp"
 #include "nda/h5.hpp"
-#include "utilities/symmetry.hpp"
 #include "methods/ERI/eri_utils.hpp"
 #include "methods/tests/test_common.hpp"
 

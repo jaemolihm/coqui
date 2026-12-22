@@ -554,6 +554,9 @@ namespace methods {
         utils::check(x_range == y_range, "thc_reader::build: x_range != y_range with missing dXb value.");
       _Timer.stop("BUILD_GATHER");
 
+      // check the collocation matrix against the pivot permutation before anything is written
+      check_pivot_symmetry_at_build();
+
       // save if requested
       write_eri_file();
       if (_storage == eri_storage_e::outcore) _dZ.reset();
@@ -1235,11 +1238,11 @@ namespace methods {
     auto const& ri() const { return _rp; }
 
     /**
-     * Called by build() after the collocation matrix is gathered and before the THC file is written, so that a failed check leaves
+     * Called by build() and build_from_CD() after the collocation matrix is gathered and before the THC file is written, so that a failed check leaves
      * no file: if the pivots are closed under the space group of an IBZ mean field, builds the pivot maps from the mesh of the
      * builder and aborts if X(k) differs from the permuted X(k_ibz) (pivot_collocation_defect). Other pivots are not checked.
-     * Only build() runs it: build_from_CD and build_isdf_only do not accept pivot_file, and a THC file read from disk is
-     * not checked (consistency of the file with the mean field is a separate matter, independent of closed pivots).
+     * build_isdf_only makes no Coulomb matrix and does not run it; a THC file read from disk is not checked (consistency of the
+     * file with the mean field is a separate matter, independent of closed pivots).
      * Reads _X_shm directly, since X() needs _initialized.
      */
     void check_pivot_symmetry_at_build() {

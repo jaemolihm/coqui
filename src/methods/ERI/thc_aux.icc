@@ -2545,7 +2545,7 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
     auto [dmax,xmax] = pivot_symmetry_defect(*ps,ks,kp_to_ibz,pivots,ar.size(),X_kPa);
     double dx[2] = {dmax, xmax};
     mpi->comm.all_reduce_in_place_n(dx,2,mpi3::max<>{});
-    utils::check(dx[0] <= 1e-10*dx[1], "Error in get_ZquG_Cquv_fft_shared_memory: X(k) is not the permuted X(k_ibz) "
+    utils::check(dx[0] <= pivot_collocation_tol*dx[1], "Error in get_ZquG_Cquv_fft_shared_memory: X(k) is not the permuted X(k_ibz) "
                  "(leg {}, spin/pol {}, max defect {:.3e}, max |X| {:.3e}). The pivots are not closed under the space "
                  "group, or the symmetry conventions are violated.", leg, isp_, dx[0], dx[1]);
   };

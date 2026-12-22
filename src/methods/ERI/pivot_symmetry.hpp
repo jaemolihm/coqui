@@ -959,9 +959,9 @@ inline void fft_grid_rotation_map(utils::symm_op const& S, nda::ArrayOfRank<1> a
  * pivot_symmetry_t) over the k-points `ks`, the pivots `pivots` and the bands a < na, and the largest |X(k)_{P,a}|
  * over the same set: {max defect, max |X|}. X(k, P, a) returns the collocation matrix of k-point k at pivot P, band a;
  * it must be defined at k_ibz(k) and at k_perm(k, P) for every listed pivot (a set of pivots closed under the
- * permutations of the k-points listed). Called by thc_reader_t::pivot_symmetry (all pivots, every k) and by the
- * ISDF build (get_ZquG_Cquv_fft_shared_memory, the pivots of one block, with X the conjugate of the shared-memory
- * collocation matrix) before the IBZ rows are rotated into the other k-points.
+ * permutations of the k-points listed). Called by the ISDF build (get_ZquG_Cquv_fft_shared_memory, the pivots of one
+ * block, with X the conjugate of the shared-memory collocation matrix) before the IBZ rows are rotated into the other
+ * k-points, and by the unit tests.
  */
 inline std::pair<double, double> pivot_symmetry_defect(pivot_symmetry_t const& ps,
                                                        nda::ArrayOfRank<1> auto const& ks,
@@ -984,7 +984,7 @@ inline std::pair<double, double> pivot_symmetry_defect(pivot_symmetry_t const& p
 /**
  * Permutation and phase maps of the pivots (see pivot_symmetry_t) of an IBZ MF, from the pivot grid indices and
  * the FFT mesh of the THC. Aborts with the number of pivot images missing from the set if it is not closed under the
- * space group. Called once per THC reader by thc_reader_t::pivot_symmetry() and, for the check of the collocation matrix, by thc_reader_t::build().
+ * space group. Called once per THC reader by thc_reader_t::pivot_symmetry(), by thc_reader_t::check_pivot_symmetry_at_build() (collocation-matrix check of build() and build_from_CD()) and by thc::intvec_impl (isdf_pivot_symmetry).
  * With node_comm the four (nk, Np) and (nq, Np) tables (about 120 MB per rank at 1728 k-points and 1479 pivots) are one copy per node,
  * filled by the ranks of the node by rows (collective over node_comm); without it every caller holds private tables.
  */
