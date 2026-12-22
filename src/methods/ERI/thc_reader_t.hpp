@@ -183,6 +183,11 @@ namespace methods {
                    pmf.nbnd() == full_mf->nbnd() && pmf.nspin() == full_mf->nspin() &&
                    pmf.npol() == full_mf->npol(),
                    "thc_reader_t::make_parent_unfold_view: MF dimensions mismatch");
+      auto pnb = pmf.nbnd_k();
+      auto fnb = full_mf->nbnd_k();
+      utils::check(std::equal(pnb.begin(), pnb.end(), fnb.begin(), fnb.end()),
+                   "thc_reader_t::make_parent_unfold_view: the active band counts nbnd_k of full_mf and of the parent "
+                   "THC mean field differ");
       thc_reader_t view(std::move(full_mf), parent_thc);
       return view;
     }

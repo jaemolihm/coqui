@@ -904,6 +904,12 @@ namespace methods {
         long info = nda::lapack::gelss(A_fit, B, S, -1.0, rank);
         utils::check(info == 0, "lr_gw::_init_tr_sewing: gelss failed (info={}) at k={}", info, k);
         nda::array<ComplexType, 2> T(B(nda::range(0, nbnd), nda::range::all));
+        // padded bands of k (zero columns of X(k) and X(-k)) do not mix with the active ones: T_k = 1 on them
+        for (long i = MF->nbnd_k(int(k)); i < nbnd; ++i) {
+          T(i, nda::range::all) = ComplexType(0.0);
+          T(nda::range::all, i) = ComplexType(0.0);
+          T(i, i) = 1.0;
+        }
         nda::array<ComplexType, 2> res(Np, nbnd);
         nda::blas::gemm(ComplexType(1.0), nda::array<ComplexType, 2>(A), T, ComplexType(0.0), res);
         res -= Xm;

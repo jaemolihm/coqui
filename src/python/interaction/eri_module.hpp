@@ -95,6 +95,11 @@ namespace coqui_py {
                    "nbnd = {}), THC on {} (nkpts_ibz = {}, nbnd = {}).",
                    parent_mf->filename(), parent_mf->nkpts_ibz(), parent_mf->nbnd(), thc_mf->filename(),
                    thc_mf->nkpts_ibz(), thc_mf->nbnd());
+      auto view_nbnd_k = parent_mf->nbnd_k();
+      auto thc_nbnd_k = thc_mf->nbnd_k();
+      utils::check(std::equal(view_nbnd_k.begin(), view_nbnd_k.end(), thc_nbnd_k.begin(), thc_nbnd_k.end()),
+                   "ThcCoulomb.full_bz_view: the active band counts nbnd_k of the view's mean field and of the THC's differ; "
+                   "open both with the same keep_multiplets and nbnd.");
       return ThcCoulomb(std::make_shared<methods::thc_reader_t>(
                             methods::thc_reader_t::make_parent_unfold_view(full_mf, *_thc)), _thc);
     }
