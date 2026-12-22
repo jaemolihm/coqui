@@ -56,7 +56,7 @@ std::string lr_W_cache_mismatch(lr_W_operands const& ops, lr_W_needs const& need
   if (needs.Wc0 && !ops.dWc0_qPQ) return "kept W lacks W_c(iν=0)";
   if (needs.Wloc_gs && !ops.Wloc_gs_wabcd) return "kept W lacks W^loc";
   // 1b. The I/J/K chain is present iff this call asks for it, with the same counts
-  if (needs.ijk_chain() != ops.ijk_chain.has_value()) return "kept W has another I/J/K chain setting";
+  if (needs.has_ijk_chain() != ops.ijk_chain.has_value()) return "kept W has another I/J/K chain setting";
   if (ops.ijk_chain && std::array<long, 3>{ops.ijk_chain->I, ops.ijk_chain->J, ops.ijk_chain->K} != needs.ijk_rows)
     return "kept W has another I/J/K chain";
   // 2. Each present operand has the shape and tiling of a build of this call
@@ -328,6 +328,7 @@ solvers::ijk_chain_t build_ijk_chain(utils::mpi_context_t<mpi3::communicator>& m
     return {std::move(rows), std::move(E)};
   };
   auto log_basis = [&](nda::vector<double> const& s, std::string const& name) {
+    utils::check(s.size() >= 3, "ijk_rows: the {} basis has only {} singular values, need at least 3 to log them", name, s.size());
     app_log(2, "  ijk_chain {} basis: singular values s_0 = {:.3e}, s_k/s_0 at the last 3 k = {:.3e} {:.3e} {:.3e}", name,
             s(0), s(s.size() - 3) / s(0), s(s.size() - 2) / s(0), s(s.size() - 1) / s(0));
   };
@@ -473,7 +474,7 @@ void build_lr_W_operands(utils::mpi_context_t<mpi3::communicator>& mpi, thc_read
   }
 
   // 1b. The I/J/K chain (approximate derivative), from the raw W_c(iν) before Z is added
-  if (needs.ijk_chain()) {
+  if (needs.has_ijk_chain()) {
     utils::check(needs.W_tRPQ and needs.W_full and sG_tskij != nullptr and sSigma_tskij != nullptr,
                  "build_lr_W_operands: ijk_rows needs W_tRPQ, W_full, G(τ) and Σ(τ)");
     timer.start("IJK_CHAIN");
@@ -530,8 +531,8 @@ void build_lr_W_operands(utils::mpi_context_t<mpi3::communicator>& mpi, thc_read
   // 5. The raw W_c(iω) is consumed: moved into W_full, released by the ω→τ transform, or only a source of the ν = 0 slice
   W.opt_dWc_wqPQ.reset();
   app_log(2, "  build_lr_W_operands: ω→τ {:.3f} sec, W_full(iω) = W_c + Z {:.3f} sec, W_tRPQ {:.3f} sec, "
-          "W_c(iν=0) {:.3f} sec", timer.elapsed("W_TAU"), timer.elapsed("W_FULL"), timer.elapsed("W_TRPQ"),
-          timer.elapsed("WC0"));
+          "W_c(iν=0) {:.3f} sec, I/J/K chain {:.3f} sec", timer.elapsed("W_TAU"), timer.elapsed("W_FULL"),
+          timer.elapsed("W_TRPQ"), timer.elapsed("WC0"), timer.elapsed("IJK_CHAIN"));
   utils::memlog("build_lr_W_operands: after");
 }
 

@@ -551,7 +551,10 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
         key raises ValueError); a missing key samples that step fully. This is an APPROXIMATE derivative
         (the exact derivative of the sampled map, not of the production ground-state map); incompatible
         with split_sigma_terms, the local projection, DeltaX/DeltaV_qPQ, qp_static_sigma,
-        unperturbed="mf_dft", hessian and the dynamic source. With reuse_W the kept W operands carry the
+        unperturbed="mf_dft" and the dynamic source. With ``hessian`` the hessian is that of the sampled
+        kernel, which is not self-adjoint (the left and right row projections differ): ``herm_M`` then
+        measures the chain's asymmetry, not its accuracy against the dense kernel; validate the row
+        counts against a dense run. With reuse_W the kept W operands carry the
         chain: another (I, J, K) rebuilds them.
     split_sigma_terms : bool, optional
         If True, store the two one-shot ΔΣ terms separately (default False):

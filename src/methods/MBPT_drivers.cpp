@@ -1189,6 +1189,9 @@ std::optional<double> read_fixed_mu(mpi_context_t& mpi,
  *                          (default false; release_lr_W_cache() drops them).
  *                          The caller guarantees that the kept W belongs to
  *                          this call's ground state, THC and projector
+ *   ijk_rows.{I, J, K}     I/J/K chain (experimental, approximate derivative, off by default): rows of
+ *                          ΔΠ(τ), ΔW(ν) and ΔΣ(τ) that are computed, the rest interpolated; a missing key
+ *                          samples that step fully (see Python run_lr)
  *   translate_home_cell    translate the local projector to the home cell (default false;
  *                          read only when the local projection is requested)
  *   iter_alg.{alg, mixing, max_subsp_size, diis_warmup}
@@ -1660,6 +1663,8 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
                 io::get_value_with_default<long>(pt, "ijk_rows.K", ft.nt_f())};
     // The chain interpolates only the full-BZ ΔΠ, ΔW and ΔΣ of the fused kernel. lr_hessian is allowed: it reads the
     // returned ΔDm, ΔF, ΔΣ(τ) (all τ, after the Σ interpolation) and evaluates the kernel only through apply_kernel.
+    // The hessian is then that of the sampled kernel K_chain, which is not self-adjoint (the left and right row
+    // projections differ): herm_M measures the chain's asymmetry, not its accuracy against the dense kernel.
     utils::check(total_kernel.sigma_G_dW && !split_sigma_terms && local == nullptr && !has_pert_arrays && !qp_static_sigma &&
                  unperturbed == "checkpoint" && !has_dynamic_source,
                  "run_lr_calc: ijk_rows needs gw_mode = 'full' (or method 'GW') and is incompatible with split_sigma_terms, the local "
@@ -1667,6 +1672,9 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
     utils::check(ijk_rows[0] >= 1 && ijk_rows[1] >= 1 && ijk_rows[2] >= 1,
                  "run_lr_calc: ijk_rows counts must be >= 1, got I = {}, J = {}, K = {}.",
                  ijk_rows[0], ijk_rows[1], ijk_rows[2]);
+    if (hessian)
+      app_log(1, "run_lr_calc: lr_hessian with ijk_rows is the hessian of the sampled, non-self-adjoint kernel: herm_M "
+              "measures the chain's asymmetry, not its accuracy; validate the row counts against a dense run.");
   }
 
   // The W operands this run reads, from the kernel, the HSEX exchange or preconditioner, and GW+EDMFT
@@ -1736,7 +1744,7 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   // The ground-state G(τ) is read only by the W recompute and the GW+EDMFT G^loc above; release it before the W
   // operands are built, so it is not held through the W transforms
   // (the I/J/K chain builds its Π(τ) basis from it, so it is released after the build then)
-  if (W_needs.ijk_chain()) {
+  if (W_needs.has_ijk_chain()) {
     build_lr_W_operands(*mpi, eri.corr_eri->get(), ft, W_needs, W, &sG_tskij, &state.sSigma_tskij);
     opt_sG_tskij.reset();
   } else {
@@ -2088,6 +2096,8 @@ run_phonon_calc(eri_t &eri, ptree const& pt, nda::array<double, 1> const& q_vec)
   utils::check(std::filesystem::exists(output + ".mbpt.h5"),
                "run_phonon_calc: output {}.mbpt.h5 must exist (the per-mode results are appended to it).", output);
   if (with_efield) {
+    utils::check(!io::check_child_exists(pt, "ijk_rows"),
+                 "run_phonon_calc: efield = true does not support ijk_rows (the efield phases ignore it).");
     utils::check(q_vec(0) == 0.0 && q_vec(1) == 0.0 && q_vec(2) == 0.0,
                  "run_phonon_calc: efield = true needs q = 0, got ({}, {}, {}).", q_vec(0), q_vec(1), q_vec(2));
     utils::check(!io::get_value_with_default<bool>(pt, "fix_density", false),

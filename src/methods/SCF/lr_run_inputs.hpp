@@ -464,7 +464,7 @@ struct lr_W_needs {
   /// build_lr_W_operands builds lr_W_operands::ijk_chain from the ground state and carries W on the chain's rows;
   /// needs W_tRPQ and W_full.
   std::array<long, 3> ijk_rows{0, 0, 0};
-  bool ijk_chain() const { return ijk_rows[0] > 0; }
+  bool has_ijk_chain() const { return ijk_rows[0] > 0; }
   bool any() const { return W_tRPQ || W_full || Wc0 || Wloc_gs; }
 };
 
