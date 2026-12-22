@@ -408,51 +408,33 @@ inline void assemble_field_W_from_parent_B3(
   for (size_t i = 0; i < solved_omega.size(); ++i)
     local_idx[solved_omega[i].q_p * nh + solved_omega[i].iw] = long(i);
 
-  // Step 5a: Scatter static HSEX dWc0_qPQ (iw == 0)
+  // Step 5a: Static HSEX dWc0_qPQ (iw == 0): the parent W_c(iw=0) of every parent IBZ q is made node-shared, and each rank
+  // fills its own (q, P, Q) tile with the images of the parent matrices
   auto& wc = ops.dWc0_qPQ.emplace(make_distributed_array<nda::array<ComplexType, 3>>(
       comm, utils::lr_aux_kernel_pgrid(ranks), {nk, n, n}));
   {
-    using namespace field_W_detail;
-    auto wc_tiles = tiles(comm, wc.origin()[0], wc.local_shape()[0],
-                          wc.origin()[1], wc.local_shape()[1],
-                          wc.origin()[2], wc.local_shape()[2]);
-    exchange msg(ranks);
-    msg.reserve(comm, [&](long r) {
-      long count = 0;
-      const long q0 = wc_tiles(r, 0), q1 = q0 + wc_tiles(r, 1);
-      const long blk = wc_tiles(r, 3) * wc_tiles(r, 5);
-      for (long q_full = q0; q_full < q1; ++q_full)
-        if (owner[parent_stars.q.slot[q_full] * nh] == rank) count += blk;
-      return count;
-    });
-    for (long r = 0; r < ranks; ++r) {
-      long off = msg.sd[r];
-      const long q0 = wc_tiles(r, 0), q1 = q0 + wc_tiles(r, 1);
-      const long p0 = wc_tiles(r, 2), np = wc_tiles(r, 3);
-      const long r0 = wc_tiles(r, 4), nq_l = wc_tiles(r, 5);
-      for (long q_full = q0; q_full < q1; ++q_full) {
-        const long qp = parent_stars.q.slot[q_full];
-        if (owner[qp * nh] != rank) continue;
-        auto const& src = solved_omega[local_idx[qp * nh]].Wc;
-        for (long a = 0; a < np; ++a)
-          for (long b = 0; b < nq_l; ++b)
-            msg.send[off++] = image_parent_elem(src, q_full, p0 + a, r0 + b);
-      }
-    }
-    msg.run(comm);
-    std::vector<long> roff(ranks);
-    for (long r = 0; r < ranks; ++r) roff[r] = msg.rd[r];
+    // 1. Owner of (q_p, 0) writes slot q_p; the other slots stay zero until the node copies are summed
+    auto sW0 = math::shm::make_shared_array<nda::array_view<ComplexType, 3>>(mpi, {nq_p, n, n});
+    for (long qp = 0; qp < nq_p; ++qp)
+      if (owner[qp * nh] == rank) sW0.local()(qp, nda::ellipsis{}) = solved_omega[local_idx[qp * nh]].Wc;
+    sW0.all_reduce_parallel();
+    // 2. dWc0(q, a, b) = phase_q(a) phase_q(b)^* W_c(q_p)[perm_q(a), perm_q(b)] on the tile of this rank (indices
+    //    transposed for an anti q)
     const long my_q0 = wc.origin()[0], my_nq = wc.local_shape()[0];
-    const long blk = wc.local_shape()[1] * wc.local_shape()[2];
+    const long p0 = wc.origin()[1], np = wc.local_shape()[1];
+    const long r0 = wc.origin()[2], nq_l = wc.local_shape()[2];
+    auto wc_loc = wc.local();
+    auto sW0_loc = sW0.local();
     for (long j = 0; j < my_nq; ++j) {
       const long q_full = my_q0 + j;
-      const long r_src = owner[parent_stars.q.slot[q_full] * nh];
-      std::copy_n(msg.recv.data() + roff[r_src], blk, wc.local()(j, nda::ellipsis{}).data());
-      roff[r_src] += blk;
+      auto src = sW0_loc(parent_stars.q.slot[q_full], nda::ellipsis{});
+      for (long a = 0; a < np; ++a)
+        for (long b = 0; b < nq_l; ++b)
+          wc_loc(j, a, b) = image_parent_elem(src, q_full, p0 + a, r0 + b);
     }
   }
 
-  lap("5a scatter of the static HSEX dWc0");
+  lap("5a static HSEX dWc0 (node-shared parent W)");
 
   // Step 5b: Scatter the representative W(iω) of a star set in bounded frequency waves, for the field stars and, if
   // given, the parent stars' operands (whose representatives are the parent IBZ q, so every image is the identity).
@@ -541,13 +523,15 @@ inline void assemble_field_W_from_parent_B3(
           }
         phase(2);
       }
-      long sent_max[2] = {sent[0], sent[1]};
-      comm.all_reduce_in_place_n(sent_max, 2, mpi3::max<>{});
+      // Max over ranks of the elements sent (exact in a double below 2^53) and of the pack and exchange times
+      double max_all[4] = {double(sent[0]), double(sent[1]), t_phase[0], t_phase[1]};
+      comm.all_reduce_in_place_n(max_all, 4, mpi3::max<>{});
       comm.all_reduce_in_place_n(sent, 2, std::plus<>{});
       app_log(2, "field_ibz: parent B3 step 5b {} reps (rank 0): pack {:.3f}, exchange {:.3f}, unpack {:.3f} s; "
-                 "source matrices per rank max {} mean {:.1f}; sent per rank max {:.3f} mean {:.3f} GiB",
-              nr_t, t_phase[0], t_phase[1], t_phase[2], sent_max[0], double(sent[0]) / ranks,
-              sent_max[1] * 16.0 / (1L << 30), sent[1] * 16.0 / ranks / (1L << 30));
+                 "source matrices per rank max {} mean {:.1f}; sent per rank max {:.3f} mean {:.3f} GiB; "
+                 "max over ranks: pack {:.3f}, exchange {:.3f} s",
+              nr_t, t_phase[0], t_phase[1], t_phase[2], long(max_all[0]), double(sent[0]) / ranks,
+              max_all[1] * 16.0 / (1L << 30), sent[1] * 16.0 / ranks / (1L << 30), max_all[2], max_all[3]);
       app_log(2, "field_ibz: W_full of {} reps on the {} layout", nr_t, frequency ? "frequency" : "q-distributed");
     }
     return full;
