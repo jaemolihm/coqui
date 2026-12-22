@@ -36,7 +36,7 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
                max_iter=50, tol=1e-8, fix_density=False, iter_alg=None,
                precond_method="none", precond_tol=None, precond_max_iter=None,
                reuse_W=False, recompute_W=False, screened_interaction_file=None,
-               save_DeltaG=True, nbnd_save=None, tr_pairing=False,
+               save_DeltaG=False, nbnd_save=None, tr_pairing=False,
                w_irrep_blocks=False):
     r"""
     Phonon linear response at wavevector q: the 3 n_atom bare phonon perturbations solved in one batch.

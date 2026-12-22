@@ -434,7 +434,7 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
            unperturbed="checkpoint",
            split_sigma_terms=False,
            div_treatment=None,
-           save_DeltaG=True,
+           save_DeltaG=False,
            nbnd_save=None,
            method=None,
            precond_method="none",
@@ -597,9 +597,9 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
         the ground-state treatment, read from "scf/div_treatment" and
         "scf/hf_div_treatment" in the checkpoint.
     save_DeltaG : bool, optional
-        Write DeltaG_tskij to the checkpoint (default True). It is the largest
-        LR dataset and nothing downstream reads it back, so a phonon sweep can
-        turn it off.
+        Write DeltaG_tskij to the checkpoint (default False). It is the largest
+        LR dataset; pass True for post-processing that reads it (IBC, finite-difference
+        comparisons).
     hessian : {"none", "plain", "symmetric"}, optional
         Free-energy hessian (default "none"; a bool raises TypeError).
         "plain" writes the plain contraction ``hessian`` (linear in ΔDm; its
@@ -910,7 +910,7 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
     return niter, delta_mu
 
 def run_lr_g0w0(params, h_int, q_vec, DeltaH0_skij, div_treatment=None,
-                save_DeltaG=True, nbnd_save=None):
+                save_DeltaG=False, nbnd_save=None):
     """
     One-shot G0W0@DFT electron-phonon linear response.
 
@@ -935,8 +935,8 @@ def run_lr_g0w0(params, h_int, q_vec, DeltaH0_skij, div_treatment=None,
         DeltaSigma_GdW_tskij = the G0·dW0 piece, broken out separately
         DeltaF_skij          = exchange ΔK (= -dG0·v, the v part of dG0·W0)
         DeltaG_tskij         = G0·(ΔH0 + ΔF + ΔΣ)·G0, the Dyson response to the
-                               one-shot ΔF/ΔΣ (save_DeltaG=True); DeltaDm_skij
-                               is its density matrix
+                               one-shot ΔF/ΔΣ (written only with save_DeltaG=True);
+                               DeltaDm_skij is its density matrix
     so dG0·W_c0 = DeltaSigma_tskij - DeltaSigma_GdW_tskij, and the full
     dG0·W0 = DeltaF_skij + (DeltaSigma_tskij - DeltaSigma_GdW_tskij). No output
     holds dG0 = G0·ΔH0·G0 itself.
@@ -964,9 +964,8 @@ def run_lr_g0w0(params, h_int, q_vec, DeltaH0_skij, div_treatment=None,
         and a mean-field checkpoint carries no ground-state value to inherit.
         Use "gygi_metal" for metals; see run_lr's ``div_treatment`` entry.
     save_DeltaG : bool, optional
-        Write DeltaG_tskij to the checkpoint (default True). A one-shot G0W0
-        sweep reads only ΔΣ / ΔF back, so turning it off keeps the largest
-        dataset off disk for the duration of the run.
+        Write DeltaG_tskij, the largest LR dataset, to the checkpoint (default
+        False). The call returns no ΔG, so pass True to have it on disk.
     nbnd_save : int or None, optional
         Keep only the leading nbnd_save x nbnd_save band block of the
         imaginary-time arrays. See run_lr for the full description.

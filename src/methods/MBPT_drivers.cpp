@@ -1361,14 +1361,14 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   const bool hessian = (hessian_mode != "none");
   const bool hessian_stationary = (hessian_mode == "symmetric");
 
-  // LR output volume. Defaults reproduce the previous checkpoint byte for byte.
-  //   save_DeltaG — write DeltaG_tskij at all. It is the biggest LR dataset and
-  //     nothing reads it back, so a phonon sweep can drop it.
+  // LR output volume.
+  //   save_DeltaG — write DeltaG_tskij (default false). It is the biggest LR dataset; only the
+  //     IBC/finite-difference post-processing reads it back.
   //   nbnd_save   — keep only the leading nbnd_save x nbnd_save band block of the
   //     imaginary-time arrays. The result is a protected-band block, not a
   //     full-basis object; each trimmed dataset says so via an "nbnd_save"
   //     attribute. Absent = no trim.
-  auto save_DeltaG = io::get_value_with_default<bool>(pt, "save_DeltaG", true);
+  auto save_DeltaG = io::get_value_with_default<bool>(pt, "save_DeltaG", false);
   std::optional<long> nbnd_save;
   if (io::check_exists<long>(pt, "nbnd_save")) {
     nbnd_save = io::get_value<long>(pt, "nbnd_save");
@@ -2186,7 +2186,7 @@ run_phonon_calc(eri_t &eri, ptree const& pt, nda::array<double, 1> const& q_vec)
   for (auto key : {"fix_density", "lr_hessian", "precond_method", "efield"})
     if (io::check_child_exists(pt_efield, key)) pt_efield.erase(key);
   pt_efield.put("born_charges", true);  // Z_E and Z_ion (Z_ph, Z_sym need Z_κ; Z_E is checked against H_plain below)
-  const bool save_DeltaG = io::get_value_with_default<bool>(pt, "save_DeltaG", true);
+  const bool save_DeltaG = io::get_value_with_default<bool>(pt, "save_DeltaG", false);
   std::optional<long> nbnd_save;
   if (io::check_exists<long>(pt, "nbnd_save")) nbnd_save = io::get_value<long>(pt, "nbnd_save");
   auto sg_mskij = math::shm::make_shared_from_root_input<ComplexType, 5>(*mpi, g_mskij);

@@ -228,7 +228,7 @@ struct lr_params {
   /// Whether the caller reads sDeltaG_tskij after the solve (checkpoint dump or a hessian store_mode).
   /// A batch that mixes solves with and without a dynamic source sets it; this matters only for a Σ-free kernel,
   /// since a kernel with a Σ forms ΔG(τ) in every pass.
-  bool save_DeltaG = true;
+  bool save_DeltaG = false;
   lr_iter_params iter_params{};   ///< GCR, DIIS or damping
 
   // --- Preconditioner (GCR or damping) ---
