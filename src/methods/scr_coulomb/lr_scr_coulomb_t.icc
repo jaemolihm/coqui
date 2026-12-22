@@ -202,7 +202,7 @@ inline lr_scr_coulomb_t::dArr4D_concrete_t lr_scr_coulomb_t::_select_q_rows(
         W_qloc_loc(nda::range::all, sel[i], nda::range::all, nda::range::all);
 
   // 2. q-dist layout of nsel q points
-  auto [q_pgrid, q_bsize] = utils::lr_W_tau_local_dist(comm.size(), nw, nsel, NP);
+  auto [q_pgrid, q_bsize] = scr_coulomb_fourier_t::ft_buffer_dist(comm.size(), {nw, nsel, NP, NP});
   auto W_out = make_distributed_array<local_t>(comm, q_pgrid, {nw, nsel, NP, NQ}, q_bsize);
   math::nda::redistribute(W_sel, W_out);
   return W_out;
@@ -247,7 +247,7 @@ void lr_scr_coulomb_t::build_W_full_operands(
       long nr = physical.size(), ranks = dW_full_wqPQ.communicator()->size();
       long padded = ((nr + ranks - 1) / ranks) * ranks;
       if (padded > nr && 4 * (padded - nr) <= nr &&
-          utils::lr_W_tau_local_dist(ranks, nw, nr, NP).first[1] < ranks) {
+          scr_coulomb_fourier_t::ft_buffer_dist(ranks, {nw, nr, NP, NP}).first[1] < ranks) {
         _padded_reps = physical;
         _padded_reps.resize(padded, physical.front());
         app_log(2, "field_ibz: W layout {} physical q, {} padded slots", nr, padded);
@@ -313,7 +313,7 @@ void lr_scr_coulomb_t::build_W_full_operands(
  * LR W Dyson in Matsubara frequency space (in-place):
  *   ΔW_c(q, iω) = W_full(q+Q, iω) · ΔΠ(q, iω) · W_full(q, iω)
  *
- * All operands are on the q-dist distribution (utils::lr_W_tau_local_dist)
+ * All operands are on the q-dist distribution (scr_coulomb_fourier_t::ft_buffer_dist)
  * {1, nqpools, np_P, np_Q}, with matched grids and matched (P, Q) block sizes.
  * For Q=Γ the (q+Q) sector is local; for Q≠Γ we fetch the required W_full slices
  * from peers within q_pool_comm via Alltoallv.
@@ -503,7 +503,7 @@ void lr_scr_coulomb_t::lr_dyson_W_in_place(
  * On output: dDeltaPi_tqPQ is overwritten with ΔW_c(τ) in q-local distribution.
  *
  * Uses precomputed W_full(iω) on the q-dist distribution
- * (utils::lr_W_tau_local_dist). The FT functions handle the redistribute internally.
+ * (scr_coulomb_fourier_t::ft_buffer_dist). The FT functions handle the redistribute internally.
  * With tr_pairing the Dyson runs on the compact ΔΠ of the representatives and the partners are filled by transposition.
  */
 template<nda::MemoryArrayOfRank<4> local_Array_t, typename communicator_t,
@@ -799,44 +799,7 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
     // The q-distributed equilibrium copy was released. Derive the same FT
     // staging grid independently of the (ω,q) ownership of the solver.
     auto shape = dW_full_wqPQ.global_shape();
-    std::tie(w_pgrid,w_bsize) = utils::lr_W_tau_local_dist(nproc,shape[0],shape[1],shape[2]);
-  }
-
-  // Guard the fusion: if W_full is not on the q-dist distribution, both
-  // transforms below silently pay an extra global redistribute (~24% of the
-  // LR-GW run). Every LR W(iω) is built on utils::lr_W_tau_local_dist, so a mismatch
-  // here is a programming error, not a configuration.
-  //
-  // Only above one rank, for the same reason as the block-size check in
-  // lr_dyson_W_in_place: tau_to_w's single-rank fast path ignores the requested
-  // distribution and passes the input's block size through, so at one rank
-  // W_full carries whatever its τ-side producer had. gshape[0] is not read by
-  // ft_buffer_dist, hence the 1.
-  //
-  // Both the gate and the recomputed layout use W_full's OWN communicator, since
-  // that is what the fast path and ft_buffer_dist inside the transform key on.
-  //
-  // The comparison is deliberately against the FT engine's OWN ft_buffer_dist and
-  // not against utils::lr_W_tau_local_dist: that equality IS the definition of fusion,
-  // because ft_buffer_dist is what tau_to_w / w_to_tau compare the requested
-  // layout against internally. So this check doubles as the runtime tripwire for
-  // drift between lr_W_tau_local_dist and the ft_buffer_dist it duplicates.
-  const long w_nproc = dW_full_wqPQ.communicator()->size();
-  if (w_nproc > 1) {
-    auto [b_pgrid, b_bsize] = scr_coulomb_fourier_t::ft_buffer_dist(
-        w_nproc, {1L, dW_full_wqPQ.global_shape()[1],
-                  dW_full_wqPQ.global_shape()[2], dW_full_wqPQ.global_shape()[3]});
-    utils::check(w_pgrid == b_pgrid and w_bsize == b_bsize,
-                 "solve_lr_dyson_W: W_full is not on the q-dist distribution, so "
-                 "both Fourier transforms pay an extra global redistribute (has "
-                 "utils::lr_W_tau_local_dist drifted from "
-                 "scr_coulomb_fourier_t::ft_buffer_dist?). "
-                 "W_full pgrid ({}, {}, {}, {}) bsize ({}, {}, {}, {}); "
-                 "q-dist pgrid ({}, {}, {}, {}) bsize ({}, {}, {}, {}).",
-                 w_pgrid[0], w_pgrid[1], w_pgrid[2], w_pgrid[3],
-                 w_bsize[0], w_bsize[1], w_bsize[2], w_bsize[3],
-                 b_pgrid[0], b_pgrid[1], b_pgrid[2], b_pgrid[3],
-                 b_bsize[0], b_bsize[1], b_bsize[2], b_bsize[3]);
+    std::tie(w_pgrid,w_bsize) = scr_coulomb_fourier_t::ft_buffer_dist(nproc, {shape[0], shape[1], shape[2], shape[3]});
   }
 
   // On one host the FT and the frequency owners can use the same storage.

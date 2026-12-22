@@ -87,7 +87,7 @@ namespace solvers {
      * cache directly; this pins the setup to the concrete LR instantiation, so a future GPU build fails to
      * compile at the definition.
      *
-     * @param dW_full_wqPQ - [IN] W_full(iω) on the q-dist distribution (utils::lr_W_tau_local_dist), not consumed
+     * @param dW_full_wqPQ - [IN] W_full(iω) on the q-dist distribution (scr_coulomb_fourier_t::ft_buffer_dist), not consumed
      * @param thc          - [IN] THC-ERI handler
      */
     void build_W_full_qpQ(const dArr4D_concrete_t& dW_full_wqPQ, THC_ERI auto& thc);
@@ -105,7 +105,7 @@ namespace solvers {
      * representatives, and the balance and the lent rows are built on those. Valid for a TR-even static
      * perturbation (ΔΠ(-(q+Q)) = ΔΠ(q)^T) and W(-q) = W(q)^T.
      *
-     * @param dW_full_wqPQ - [IN] W_full(iω) on the q-dist distribution (utils::lr_W_tau_local_dist), not consumed
+     * @param dW_full_wqPQ - [IN] W_full(iω) on the q-dist distribution (scr_coulomb_fourier_t::ft_buffer_dist), not consumed
      * @param thc          - [IN] THC-ERI handler
      * @param tr_pairing   - [IN] evaluate ΔW on the representatives of the TR pairs only
      * @param ranks_per_node - [IN] mpi_context_t::ranks_per_node of the LR communicator, for the q-local τ layouts
@@ -126,7 +126,7 @@ namespace solvers {
      *
      * @param dDeltaPi_tqPQ   - [IN/OUT] ΔΠ(τ) on input, ΔW_c(τ) on output (τ-dist)
      * @param dW_full_wqPQ    - [IN] W_c(iω) + V on the q-dist distribution
-     *                          (utils::lr_W_tau_local_dist), not consumed
+     *                          (scr_coulomb_fourier_t::ft_buffer_dist), not consumed
      * @param thc             - [IN] THC-ERI handler
      * @param compact_field - [IN] replace the output by representative ΔW for tile-local field consumers
      * @param pi_masked       - [IN] ΔΠ is the pair-masked M ⊙ ΔΠ of lr_rpa_pi(tr_pairing) (needs tr_pairing operands)
@@ -145,7 +145,7 @@ namespace solvers {
      *   Δ^Q W^{q}(iω) = W_full^{q+Q}(iω) · Δ^Q Π^{q}(iω) · W_full^{q}(iω)
      * where q is the bosonic wavevector of Coulomb interaction and Q is the perturbation wavevector.
      *
-     * All operands must be on the q-dist distribution (utils::lr_W_tau_local_dist) —
+     * All operands must be on the q-dist distribution (scr_coulomb_fourier_t::ft_buffer_dist) —
      * same processor grid and same (P, Q)
      * block size, since each one's SLATE tile map is built from its own block
      * size. On output, dDeltaPi_wqPQ contains ΔW_c(iω).

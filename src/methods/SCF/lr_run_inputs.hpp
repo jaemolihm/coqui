@@ -284,7 +284,7 @@ auto load_W_and_eps_inv_head(
  * @param input_grp   - SCF group name in checkpoint
  * @param screened_interaction_file - Explicit path to W_qtPQ, "" = auto-derive
  * @return (dW_wqPQ, eps_inv_head, div_treatment) — W on the Matsubara axis on
- *         the q-dist distribution (utils::lr_W_tau_local_dist),
+ *         the q-dist distribution (scr_coulomb_fourier_t::ft_buffer_dist),
  *         head on the τ axis
  */
 template<typename mpi_context_t, typename THC_t>
@@ -300,8 +300,8 @@ auto lr_load_W_omega(
       mpi, thc, input_file, input_grp, ft.nt_f(), screened_interaction_file);
 
   long nw_half = (ft.nw_b() % 2 == 0) ? ft.nw_b() / 2 : ft.nw_b() / 2 + 1;
-  auto [w_pgrid, w_bsize] = utils::lr_W_tau_local_dist(
-      mpi.comm.size(), nw_half, thc.MF()->nkpts(), thc.Np());
+  auto [w_pgrid, w_bsize] = solvers::scr_coulomb_fourier_t::ft_buffer_dist(
+      mpi.comm.size(), {nw_half, thc.MF()->nkpts(), thc.Np(), thc.Np()});
 
   solvers::scr_coulomb_fourier_t setup_ft(&ft);
   auto dW_wqPQ = setup_ft.tau_to_w(dW_tqPQ, w_pgrid, w_bsize, /*reset_input=*/true,
@@ -333,7 +333,7 @@ auto lr_load_W_omega(
  * scr_coulomb_t::eval_Pi_qdep, as in run_gw. cRPA is not supported.
  *
  * W comes back on the **frequency** axis as (w,q,P,Q), on the grid the LR path
- * wants (utils::lr_W_tau_local_dist) — the one layout lr_driver accepts.
+ * wants (scr_coulomb_fourier_t::ft_buffer_dist) — the one layout lr_driver accepts.
  * The W Dyson is solved in ω anyway, so returning ω saves the ω→τ transform
  * back onto Π's τ grid *and* the redistribute onto the LR tiling that would
  * follow it — the LR driver does one ω→τ straight onto its own grid instead.
@@ -372,8 +372,8 @@ auto recompute_W_and_eps_inv_head(
   solvers::scr_coulomb_t scr(&ft, (mb_local == nullptr) ? "rpa" : "gw_edmft", div_treatment);
 
   long nw_half = (ft.nw_b() % 2 == 0) ? ft.nw_b() / 2 : ft.nw_b() / 2 + 1;
-  auto [w_pgrid, w_bsize] = utils::lr_W_tau_local_dist(
-      mpi.comm.size(), nw_half, nkpts, thc.Np());
+  auto [w_pgrid, w_bsize] = solvers::scr_coulomb_fourier_t::ft_buffer_dist(
+      mpi.comm.size(), {nw_half, nkpts, thc.Np(), thc.Np()});
 
   auto dPi_tqPQ = [&]() {
     if (mb_local == nullptr) {
@@ -491,7 +491,7 @@ struct lr_W_inputs {
  * kept set is used only if it holds every operand of `needs` with this call's shapes; else it is dropped and
  * rebuilt from the source, and the call keeps the new set (under reuse_W `W.ops` is that set, filled by
  * build_lr_W_operands, and W^loc by run_lr_calc). On a build, `W.opt_dWc_wqPQ` holds W_c(iω) on the q-dist
- * distribution (utils::lr_W_tau_local_dist) and `W.ops` the heads; build_lr_W_operands turns them into the operands. `needs.any()` is
+ * distribution (scr_coulomb_fourier_t::ft_buffer_dist) and `W.ops` the heads; build_lr_W_operands turns them into the operands. `needs.any()` is
  * false when the kernel carries neither a Σ nor the HSEX exchange; then only the divergence treatment of the
  * exchange side is read. `init_timer` carries LR_INIT_LOAD_W.
  */

@@ -169,10 +169,10 @@ lr_kernel_spec kernel_spec_from_method(std::string const& name) {
 //   q-dist (τ-local):  pgrid = {1, nqpools, np_P, np_Q}  — tau/omega undivided
 //
 // Everything on the ω axis lives on q-dist as well
-// (utils::lr_W_tau_local_dist returns it), which is what lets both
+// (scr_coulomb_fourier_t::ft_buffer_dist returns it), which is what lets both
 // Fourier transforms write straight into their output with no staging buffer.
 //
-//   W operands, built by the caller (build_lr_W_operands) from W_c(w,q,P,Q), q-dist (utils::lr_W_tau_local_dist):
+//   W operands, built by the caller (build_lr_W_operands) from W_c(w,q,P,Q), q-dist (scr_coulomb_fourier_t::ft_buffer_dist):
 //     w_to_tau:          q-dist → (t,q,P,Q) straight onto the τ-dist tiling
 //     lr_precompute_W_full: + Z(q) in place on the ω copy → W_full(iω)
 //     lr_precompute_W_tRPQ: q→R in place on the τ copy → (t,R,P,Q), τ-dist
@@ -379,7 +379,6 @@ void lr_driver::lr_setup(
                         p.tr_pairing && K.sigma_G_dW ? utils::make_tr_pair_map(_MF->kpts_crystal(), _lr_dyson.q_vec()).reps.size() : 0, packed_G_elements,
                         G_cols && active_W(*W_ops,p) && !p.embedding && !p.split_sigma_terms && K.sigma_dG_W
                             ? active_W(*W_ops,p)->global_shape()[1] : _nkpts, W_ops, _n_resp);
-  print_distribution_summary(thc.Np(), K.has_sigma(), K.sigma_G_dW, _n_resp);
   _Timer.stop("LR_DRIVER_PRESETUP");
 
   _Timer.start("LR_DRIVER_SETUP");
@@ -437,6 +436,9 @@ void lr_driver::lr_setup(
                                   _mpi->ranks_per_node);
     _Timer.stop("LR_DRIVER_SETUP_W");
   }
+  // The q count of the W(iω) arrays the FT stages is read from the W_full operand the Dyson and the transforms use
+  print_distribution_summary(thc.Np(), K.has_sigma(), K.sigma_G_dW,
+                             K.sigma_G_dW ? active_W(*_W_ops,p)->global_shape()[1] : _nkpts, _n_resp);
 
   // Precompute the unperturbed G^R(τ)/G^R(β−τ) pair in aux basis (constant
   // across SCF iterations and across perturbations; consumed by evaluate_lr_Pi
@@ -1599,13 +1601,12 @@ void lr_driver::print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
 
 
 
-void lr_driver::print_distribution_summary(long NP, bool any_Sigma, bool needs_dW, long n_resp_k) {
+void lr_driver::print_distribution_summary(long NP, bool any_Sigma, bool needs_dW, long nq_W, long n_resp_k) {
   const long nproc = _mpi->comm.size();
   const long nw   = _dyson.FT()->nw_f();
   const long nwb  = _dyson.FT()->nw_b();
   const long nwbh = (nwb % 2 == 0) ? nwb / 2 : nwb / 2 + 1;
   const long nth  = (_nts % 2 == 0) ? _nts / 2 : _nts / 2 + 1;
-  const long nq   = _nkpts;
   const long nkr  = (n_resp_k > 0) ? n_resp_k : _nkpts_ibz;
 
   // Aux τ-dist (q-local) grid — the same helper the allocators use.
@@ -1635,7 +1636,7 @@ void lr_driver::print_distribution_summary(long NP, bool any_Sigma, bool needs_d
   // transforms fuse. The (P, Q) block is reported because it is the SLATE tile the
   // ω-side Dyson runs on.
   if (needs_dW) {
-    auto [w_pg, w_bs] = utils::lr_W_tau_local_dist(nproc, nwbh, nq, NP);
+    auto [w_pg, w_bs] = solvers::scr_coulomb_fourier_t::ft_buffer_dist(nproc, {nwbh, nq_W, NP, NP});
     const char* arrs = is_q_gamma() ? "FT staging buffers, dW_full_wqPQ"
                                     : "FT staging buffers, dW_full_wqPQ, _dW_full_qpQ";
     app_log(2, "    {:<22s}{:<30s}{}", "aux q-dist (ω-side)",

@@ -157,7 +157,7 @@ struct lr_W_operands {
   using dArr_4D_t = memory::darray_t<nda::array<ComplexType, 4>, mpi3::communicator>;
 
   std::optional<dArr_4D_t> dW_tRPQ;         ///< W_c(t,R,P,Q), τ-dist (utils::lr_W_q_local_dist)
-  std::optional<dArr_4D_t> dW_full_wqPQ;    ///< W_c(iω) + Z(q), q-dist (utils::lr_W_tau_local_dist)
+  std::optional<dArr_4D_t> dW_full_wqPQ;    ///< W_c(iω) + Z(q), q-dist (scr_coulomb_fourier_t::ft_buffer_dist)
   std::optional<dArr_3D_t> dWc0_qPQ;        ///< W_c(iν=0)(q,P,Q) on utils::lr_aux_kernel_pgrid, HSEX kernel
   double hsex_head_factor = 1.0;            ///< Re ε⁻¹(iν=0) = 1 + Re eps_inv_head_w(0), the q→0 Madelung scale of dWc0_qPQ
   nda::array<ComplexType, 1> eps_inv_head;   ///< ε⁻¹ - 1 head on τ (lr_gw term-1 correction)
@@ -492,7 +492,7 @@ public:
    * LR arrays uses, so the estimate above can be cross-checked against the
    * actual layouts. Printed right after print_memory_estimate.
    */
-  void print_distribution_summary(long NP, bool any_Sigma, bool needs_dW, long n_resp_k = 0);
+  void print_distribution_summary(long NP, bool any_Sigma, bool needs_dW, long nq_W, long n_resp_k = 0);
 
   void print_setup_timers();
 

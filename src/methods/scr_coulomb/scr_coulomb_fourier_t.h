@@ -117,8 +117,9 @@ namespace solvers {
      * both transforms fuse — tau_to_w writes straight into W(iω) and w_to_tau
      * reads straight out of it, one global redistribute each instead of two — at
      * the price of the ω-side W Dyson running as a SLATE SUMMA on the (P, Q)
-     * subgrid instead of a rank-local gemm. solve_lr_dyson_W asserts it, since
-     * losing it costs ~24% of the LR-GW run and is otherwise silent.
+     * subgrid instead of a rank-local gemm. Nothing checks it at runtime: a
+     * W(iω) off this layout still gives the right result but silently pays one extra
+     * global redistribute per transform (~24% of the LR-GW run).
      *
      * The returned (P, Q) block is square, and that is load-bearing rather than
      * cosmetic: the fused branches of tau_to_w / w_to_tau compare block size as

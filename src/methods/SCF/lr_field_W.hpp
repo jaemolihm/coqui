@@ -3,6 +3,7 @@
 #include "methods/SCF/lr_precompute.hpp"
 #include "methods/ERI/lr_field_stars.hpp"
 #include "methods/scr_coulomb/lr_w_irrep.hpp"
+#include "methods/scr_coulomb/scr_coulomb_fourier_t.h"
 #include "numerics/distributed_array/slate_ops.hpp"
 
 namespace methods {
@@ -466,7 +467,7 @@ inline void assemble_field_W_from_parent_B3(
     const long nr_t = stars_t.q.representatives.size();
     const bool frequency = cache && lr_w_irrep_cache::frequency_layout(ranks, nh, nr_t);
     auto make_q_dist = [&]() -> lr_W_operands::dArr_4D_t& {
-      auto [grid, bs] = utils::lr_W_tau_local_dist(ranks, nh, nr_t, n);
+      auto [grid, bs] = solvers::scr_coulomb_fourier_t::ft_buffer_dist(ranks, {nh, nr_t, n, n});
       auto& W = ops_t.dW_full_wqPQ.emplace(make_distributed_array<nda::array<ComplexType, 4>>(comm, grid, {nh, nr_t, n, n}, bs));
       utils::check(W.local_shape()[0] == nh, "field W parent B3: split frequency axis");
       return W;
