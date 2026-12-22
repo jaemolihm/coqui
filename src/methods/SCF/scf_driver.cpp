@@ -107,6 +107,7 @@ auto scf_loop(MBState &mb_state, dyson_type &dyson, eri_t &mb_eri, const imag_ax
     // already computed instead of recomputing the identical one inside set_fock.
     hamilt::set_fock(*mf, dyson.PSP(), sF_skij, true, &dyson.sH0_skij());
   } else {
+    chkpt::check_nbnd_k(mpi->comm, *mf, mb_state.coqui_prefix);
     input_iter = chkpt::read_scf(mpi->node_comm, sF_skij, sSigma_tskij, mu,
                                  mb_state.coqui_prefix, input_grp, input_iter);
     app_log(1, "  Status of the restarted run = {}",
@@ -431,6 +432,7 @@ double qp_scf_loop(
   if (!restart) {
     hamilt::set_fock(*mf, psp.get(), sHeff_skij, false);
   } else {
+    chkpt::check_nbnd_k(mpi->comm, *mf, mb_state.coqui_prefix);
     init_it = chkpt::read_qpscf(mpi->node_comm, sHeff_skij, mu, mb_state.coqui_prefix);
   }
   
@@ -451,7 +453,7 @@ double qp_scf_loop(
 
   // Obtains MO coefficients and energies from the given mean-field object
   Timer.start("CANONICALIZATION");
-  update_MOs(sMO_skia, sE_ska, sHeff_skij, sS_skij);
+  update_MOs(sMO_skia, sE_ska, sHeff_skij, sS_skij, mf->nbnd_k_ibz());
   mu = update_mu(mu, *mf, sE_ska, FT.beta(), qp_params.mu_tolerance, qp_params.mu_update_alg);
   update_Dm(sDm_skij, sMO_skia, sE_ska, mu, FT.beta());
   Timer.stop("CANONICALIZATION");
@@ -530,7 +532,7 @@ double qp_scf_loop(
     Timer.start("CANONICALIZATION");
     if (qp_params.qp_scf_mode != "evscf") {
       // update MO_skia and E_ska
-      update_MOs(sMO_skia, sE_ska, sHeff_skij, sS_skij);
+      update_MOs(sMO_skia, sE_ska, sHeff_skij, sS_skij, mf->nbnd_k_ibz());
     }
     mu = update_mu(mu, *mf, sE_ska, FT.beta(), qp_params.mu_tolerance, qp_params.mu_update_alg);
     update_Dm(sDm_skij, sMO_skia, sE_ska, mu, FT.beta());

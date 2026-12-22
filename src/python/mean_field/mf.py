@@ -66,6 +66,18 @@ def make_mf(mpi, params, mf_type):
         - ``filetype`` *(str, optional, default ``"h5"``)* — input file format.
           ``"h5"`` for pw2coqui HDF5 output (recommended); ``"xml"`` for the legacy
           pw2bgw XML format.
+        - ``drop_split_multiplets`` *(bool, optional, default ``False``)* — keep the
+          degenerate multiplets of the band window whole: at each k-point whose top band
+          ``nbnd`` splits a multiplet (gap < ``1e-4`` Hartree), the multiplet is dropped
+          and the k-point keeps a smaller, symmetry-closed active band count
+          ``nbnd_k(k) < nbnd``. The slots ``[nbnd_k(k), nbnd)`` stay in the rectangular
+          arrays as zero-padded bands. A multiplet cut at the top of the file itself is
+          detected by the unitarity of the symmetry rotation matrix. It refuses to drop
+          an occupied band (``occ > 1e-8``). Available for ``"qe"`` and ``"bdft"`` only,
+          and not for augmented, ``npol = 2`` or ``nspin = 2`` files. Methods that treat every band slot
+          as a real band abort on such a mean field: post-processing quasiparticle
+          interpolation, the DCA Dyson solver, the Wannier90 interface, ``unfold_wfc``
+          and the orbital augmentation / auxiliary-orbital constructors.
 
         **"bdft"** — reads a CoQuí BDFT HDF5 file:
 
@@ -73,6 +85,7 @@ def make_mf(mpi, params, mf_type):
           ``-1`` reads all bands.
         - ``ecut`` *(float, optional, default ``0.0``, units: Hartree)* — same
           semantics as for ``"qe"``.
+        - ``drop_split_multiplets`` — same semantics as for ``"qe"``.
 
         **"model"** — reads a model Hamiltonian HDF5 file:
 

@@ -77,6 +77,8 @@ bdft_readonly::bdft_readonly(std::shared_ptr<mf::MF> parent)
     swfc_maps(*(sys.mpi), std::array<long, 4>{1, 1, 1, 1}),
     _parent(std::move(parent))
 {
+  utils::check(not _parent->has_padded_bands(), "bdft_readonly(parent): not supported with drop_split_multiplets "
+               "(k-dependent active band count)");
   sys._symm = mf::make_identity_bz_symm(*_parent);
   sys.k_weight = nda::array<double, 1>(_parent->nkpts(), 1.0 / double(_parent->nkpts()));
   sys.has_v0 = _parent->has_v0();

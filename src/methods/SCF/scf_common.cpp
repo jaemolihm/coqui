@@ -55,7 +55,8 @@ double compute_Nelec(double mu, const nda::array<ComplexType, 4> &spectra,
     ComplexType omega_mu = FT.omega(wn) + mu;
     for (size_t is = 0; is < _ns; ++is) {
       for (size_t ik = 0; ik < nkpts; ++ik) {
-        for (size_t ib = 0; ib < _nbnd; ++ib) {
+        size_t nb_k = mf.nbnd_k(ik);
+        for (size_t ib = 0; ib < nb_k; ++ib) {
           Xw(n, is) += k_weight(ik) / (omega_mu - spectra(n, is, ik, ib));
         }
       }
@@ -209,15 +210,20 @@ auto eval_thermodynamic_properties(comm_t& comm, dyson_type &dyson,
     for (size_t sk = rank; sk < ns * nkpts_ibz; sk += size) {
       size_t is = sk / nkpts_ibz;
       size_t ik = sk % nkpts_ibz;
+      size_t nb_k = MF->nbnd_k(ik);
+      // eigenvalues of the active block [0, nb_k): S is singular on the padding
+      auto active = nda::range(nb_k);
+      auto F_active = F(active, active);
+      auto S_active = S_ij(active, active);
       if (F_has_H0) {
-        F = sF_skij.local()(is, ik, all, all);
+        F_active = sF_skij.local()(is, ik, active, active);
       } else {
-        F = sF_skij.local()(is, ik, all, all) + dyson.sH0_skij().local()(is, ik, all, all);
+        F_active = sF_skij.local()(is, ik, active, active) + dyson.sH0_skij().local()(is, ik, active, active);
       }
-      S_ij = dyson.sS_skij().local()(is, ik, all, all);
-      auto eigenvalues = nda::linalg::eigenvalues(F, S_ij);
+      S_active = dyson.sS_skij().local()(is, ik, active, active);
+      auto eigenvalues = nda::linalg::eigenvalues(F_active, S_active);
       ComplexType buffer(0.0, 0.0);
-      for (size_t ibnd = 0; ibnd < nbnd; ++ibnd) {
+      for (size_t ibnd = 0; ibnd < nb_k; ++ibnd) {
         if (eigenvalues(ibnd) - mu > 0) {
           buffer += std::log(1.0 + std::exp(-beta * (eigenvalues(ibnd) - mu)));
         } else {
@@ -276,6 +282,8 @@ auto eval_thermodynamic_properties(comm_t& comm, dyson_type &dyson,
       }
       // calculate G_0 \Sigma by solving G_0^{-1} X = \Sigma
       G0_inv = omega_mu * dyson.sS_skij().local()(is, ik, all, all) - F;
+      // unit diagonal on the padded block [nb_k, nbnd) keeps G0_inv non-singular
+      for (size_t i = MF->nbnd_k(ik); i < nbnd; ++i) G0_inv(i, i) = ComplexType(1.0);
       // nda tensor branch requires F_layout. 
       G0_Sigma_w_F_layout = Sigma_w_ij;
       nda::lapack::getrf(G0_inv, ipiv);

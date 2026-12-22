@@ -145,6 +145,7 @@ namespace methods {
 
     _Timer.start("EMBED_READ");
     // Read MBPT results
+    chkpt::check_nbnd_k(_context->comm, *_MF, mb_state.coqui_prefix);
     utils::check(chkpt::read_scf(_context->node_comm, sVhf_skij, sSigma_tskij, mu, mb_state.coqui_prefix) == gw_iter,
                  "embed_t::dmft_embed_impl: "
                  "Inconsistent gw iterations. gw_iter ({}) is not the last iteration in {}",

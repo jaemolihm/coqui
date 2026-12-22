@@ -309,7 +309,8 @@ auto get_mf_MOs(utils::mpi_context_t<mpi3::communicator> &context, mf::MF &mf)
   -> std::tuple<sArray_t<Array_view_4D_t>, sArray_t<Array_view_3D_t> >;
 
 void update_MOs(sArray_t<Array_view_4D_t> &sMO_skij, sArray_t<Array_view_3D_t> &sE_ski,
-                const sArray_t<Array_view_4D_t> &sF_skij, const sArray_t<Array_view_4D_t> &sS_skij);
+                const sArray_t<Array_view_4D_t> &sF_skij, const sArray_t<Array_view_4D_t> &sS_skij,
+                nda::array_const_view<int, 1> nbnd_k);
 
 void update_Dm(sArray_t<Array_view_4D_t> &sDm_skij,
                const sArray_t<Array_view_4D_t> &sMO_skij, const sArray_t<Array_view_3D_t> &sE_ski,
@@ -348,13 +349,15 @@ double compute_Nelec(double mu, const mf::MF &mf, const sArray_t<Array_view_3D_t
  * @param mu            - [INPUT] chemical potential
  * @param FT            - [INPUT] Fourier transform driver on imaginary axes
  * @param qp_params    - [INPUT] setups for quasiparticle eqn
+ * @param nbnd_k        - [INPUT] active band count per k of the tensors (nkpts,); padded bands (a >= nbnd_k(k)) are skipped and keep their input E (0 from update_MOs)
  */
 void solve_qp_eqn(sArray_t<Array_view_3D_t> &sE_ska,
                   const sArray_t<Array_view_5D_t> &sSigma_tskij,
                   const sArray_t<Array_view_4D_t> &sVhf_skij,
                   const sArray_t<Array_view_4D_t> &sMO_skia,
                   double mu,
-                  const imag_axes_ft::IAFT &FT, qp_params_t &qp_params);
+                  const imag_axes_ft::IAFT &FT, qp_params_t &qp_params,
+                  nda::array_const_view<int, 1> nbnd_k);
 
 /**
  * Given a dynamic self-energy in the primary basis, return the static approximation (Phys. Rev. Lett. 96, 226402 (2006)) of it
@@ -369,12 +372,14 @@ void solve_qp_eqn(sArray_t<Array_view_3D_t> &sE_ska,
  * @param mu           - [INPUT] chemical potential
  * @param FT           - [INPUT] Fourier transform driver on imaginary axes
  * @param qp_params   - [INPUT] setups for quasi-paritcle eqn, including mode "qp_energy" or mode "fermi"
+ * @param nbnd_k       - [INPUT] active band count per k of the tensors (nkpts,); the MO matrix is inverted on the active bands [0, nbnd_k(k)) only
  * @return static approximation to the dynamic self-energy in the primary basis
  */
 auto qp_approx(const sArray_t<Array_view_5D_t> &sSigma_tskij,
                const sArray_t<Array_view_4D_t> &sMO_skia,
                const sArray_t<Array_view_3D_t> &sE_ska, double mu,
-               const imag_axes_ft::IAFT &FT, qp_params_t &qp_params)
+               const imag_axes_ft::IAFT &FT, qp_params_t &qp_params,
+               nda::array_const_view<int, 1> nbnd_k)
   -> sArray_t<Array_view_4D_t>;
 
 /**
@@ -404,13 +409,15 @@ auto qp_approx(const sArray_t<Array_view_5D_t> &sSigma_tskij,
  * @param q_is_gamma        - [INPUT] whether q ≈ 0 (enables Hermitization)
  * @param FT                - [INPUT] imaginary-axes Fourier transform driver
  * @param qp_params         - [INPUT] AC/off-diagonal parameters (frozen qpGW run)
+ * @param nbnd_k            - [INPUT] active band count per k of the tensors (nkpts,); row a of ΔV(k) is active below nbnd_k(kpq_map(k)), column b below nbnd_k(k)
  * @return static ΔV_QPGW(k) in the primary basis, (ns, nkpts, nb, nb)
  */
 auto lr_qp_approx(const sArray_t<Array_view_5D_t> &sDeltaSigma_tskij,
                   const sArray_t<Array_view_4D_t> &sMO_skia,
                   const sArray_t<Array_view_3D_t> &sE_ska, double mu,
                   const nda::array<int, 1> &kpq_map, bool q_is_gamma,
-                  const imag_axes_ft::IAFT &FT, const qp_params_t &qp_params)
+                  const imag_axes_ft::IAFT &FT, const qp_params_t &qp_params,
+                  nda::array_const_view<int, 1> nbnd_k)
   -> sArray_t<Array_view_4D_t>;
 
 /**
