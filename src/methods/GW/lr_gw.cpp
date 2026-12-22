@@ -266,7 +266,7 @@ namespace methods {
       auto bsize  = dW_ref.block_size();
       auto lshape = dW_ref.local_shape();
       auto origin = dW_ref.origin();
-      if (do_term1 && _stars && _stars->packed_W) {
+      if (do_term1 && _stars) {
         auto const& tile = *_stars->packed_W;
         grid = tile.grid;
         bsize = tile.block;
@@ -472,7 +472,7 @@ namespace methods {
       // The PQ grid/block parameters are re-derived from dW_ref inside
       // _setup_workspace; here we only need the local PQ shape for the loop.
       dArr_4D_t const& dW_ref = do_term1 ? *dW_tRPQ : *dDeltaW_tqPQ;
-      const bool packed = do_term1 && _stars && _stars->packed_W;
+      const bool packed = do_term1 && _stars;
       auto dW_lshape = packed ? _stars->packed_W->shape : dW_ref.local_shape();
       auto origin = packed ? _stars->packed_W->origin : dW_ref.origin();
       auto NP_loc = dW_lshape[2], NQ_loc = dW_lshape[3];

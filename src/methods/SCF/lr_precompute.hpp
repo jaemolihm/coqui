@@ -307,12 +307,11 @@ void lr_precompute_W_full(memory::darray_t<Array_4D_t, communicator_t>& dW_c_wqP
  *
  * @param G_tskij - [INPUT] Unperturbed G(τ), (nt_f, ns, nkpts_ibz, nbnd, nbnd)
  * @param thc     - [INPUT] THC-ERI handler
- * @param cols    - Physical pivot columns used by both field kernels, or all columns if absent.
  * @return Two local caches distributed like the τ and pivot axes of W.
  */
 template<THC_ERI THC_t>
 auto lr_precompute_G_R_pair(const nda::array_view<ComplexType, 5>& G_tskij,
-                            THC_t& thc, std::optional<std::vector<long>> const& cols = std::nullopt) {
+                            THC_t& thc) {
   using local_Array_4D_t = nda::array<ComplexType, 4>;
   using math::nda::make_distributed_array;
   decltype(nda::range::all) all;
@@ -353,18 +352,13 @@ auto lr_precompute_G_R_pair(const nda::array_view<ComplexType, 5>& G_tskij,
 
   auto [ns_loc,nk_loc,NP_loc,NQ_loc] = dG_skPQ.local_shape();
   auto origin = dG_skPQ.origin();
-  long nc = cols ? long(cols->size()) : NP_loc*NQ_loc;
+  long nc = NP_loc*NQ_loc;
   auto make_cache = [&] {
     return lr_G_R_cache{nda::array<ComplexType,4>(nt_loc,ns,nkpts,nc),
-                        t_origin,origin[2],origin[3],NP_loc,NQ_loc,cols};
+                        t_origin,origin[2],origin[3],NP_loc,NQ_loc,std::nullopt};
   };
   auto dG_tsRPQ = make_cache(), dG_mtau_tsRPQ = make_cache();
-  nda::matrix<ComplexType> ft_out(nkpts,nc), selected;
-  if (cols) {
-    for (long c : *cols)
-      utils::check(c >= 0 && c < NP_loc*NQ_loc, "G^R column outside local pivot tile");
-    selected.resize(nkpts,nc);
-  }
+  nda::matrix<ComplexType> ft_out(nkpts,nc);
 
   for (long it = 0; it < nt_loc; ++it) {
     long it_g = t_origin + it;
@@ -376,17 +370,10 @@ auto lr_precompute_G_R_pair(const nda::array_view<ComplexType, 5>& G_tskij,
                                                dG_skPQ, thc, MF->kp_to_ibz(), MF->kp_trev());
 
       auto G_skPQ_loc = dG_skPQ.local();
-      // Keep the collective lift even on ranks without selected columns.
-      if (nc == 0) continue;
       for (long is = 0; is < ns; ++is) {
         auto G_2D = nda::reshape(G_skPQ_loc(is, nda::ellipsis{}),
                                  std::array<long, 2>{nkpts, NP_loc * NQ_loc});
-        if (cols) {
-          // k→R acts independently on each column.
-          for (long k = 0; k < nkpts; ++k)
-            for (long j = 0; j < nc; ++j) selected(k,j) = G_2D(k,(*cols)[j]);
-          math::detail::gemm_guarded(f_Rk, selected, ft_out);
-        } else if (nkpts != 1) {
+        if (nkpts != 1) {
           math::detail::gemm_guarded(f_Rk, G_2D, ft_out);
         } else {
           ft_out() = G_2D;

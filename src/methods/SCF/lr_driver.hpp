@@ -167,14 +167,8 @@ struct lr_W_operands {
   std::optional<nda::array<ComplexType, 5>> Wloc_gs_wabcd;
 };
 
-// One field call, with immutable equilibrium G and THC throughout A1, X and A2.
-// Only compact equilibrium arrays cross phase boundaries.
-struct lr_field_G_pair {
-  using pair_t = std::pair<lr_G_R_cache, lr_G_R_cache>;
-  ComplexType const* source = nullptr;
-  thc_reader_t const* thc = nullptr;
-  std::optional<pair_t> data;
-};
+/// The equilibrium G^R(τ) and G^R(β-τ) of a driver in the aux basis
+using lr_G_R_pair_t = std::pair<lr_G_R_cache, lr_G_R_cache>;
 
 /**
  * Everything an LR solve needs that does not depend on the perturbation ΔH0:
@@ -190,7 +184,6 @@ struct lr_field_G_pair {
  * field it was computed from.
  */
 struct lr_params {
-  lr_field_G_pair* field_G = nullptr;  ///< Streamed A1 and A2 only
   lr_field_stars const* field_stars = nullptr;  ///< Γ only; owned by the field driver
   ibz_G_map_t const* ibz_G_map = nullptr;  ///< Optional IBZ compaction map for equilibrium sG_wskij / _sG_tskij
   bool tr_odd = false;  ///< Only the velocity changes sign under time reversal.
@@ -647,11 +640,7 @@ private:
   // --- Cached operands (constant across perturbations and SCF iterations) ---
   std::optional<sArray_t<Array_view_5D_t>> _sG_tskij;  // unperturbed G(τ), fitted from lr_setup's G(iω)
   const lr_W_operands* _W_ops = nullptr;         // caller-owned W operands, read only (set by lr_setup)
-  std::optional<lr_field_G_pair::pair_t> _owned_G_pair;
-  lr_field_G_pair::pair_t const* _field_G_pair = nullptr;
-  lr_field_G_pair::pair_t const& G_pair() const {
-    return _field_G_pair ? *_field_G_pair : *_owned_G_pair;
-  }
+  std::optional<lr_G_R_pair_t> _G_pair;  // equilibrium G^R pair of this driver (sigma_G_dW kernels), built by lr_setup
   /// Forward ΔG^R(τ) written by Π and read by Σ in the same kernel call (field_ibz GW); allocated in the first call of the driver
   /// (one phase) if it fits in the node memory, empty otherwise (Σ recomputes it)
   std::optional<lr_G_R_cache> _forward_dG_R;

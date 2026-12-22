@@ -1112,8 +1112,8 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
             scalar_stars->k.representatives.size(), nk, stars->k.representatives.size());
   }
   lap("2.6 parent-group stars");
-  // W block caches of the A2 (and v_z) solves (blocks) and of the A1 and Σ'' solves (blocks_sc), for GW. The parent B3 assembly
-  // writes W_full(iω) into their frequency layout.
+  // W block caches of the A2 solve (blocks) and of the A1 solve (blocks_sc), GW only. The parent B3 assembly writes W_full(iω)
+  // into their frequency layout.
   std::shared_ptr<solvers::lr_w_irrep_cache> blocks, blocks_sc;
   if (w_blocks) {
     blocks = std::make_shared<solvers::lr_w_irrep_cache>();
@@ -1196,8 +1196,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   // W.ops and W_scalar_ops must outlive the lr_driver that p is given to.
   // exclude_hartree_head stays false: at Q = 0 the THC Coulomb has no G = 0 term, so V is already V̄ (lr_hf::build_Uq_PQ).
   // A1 and A2 evaluate ΔW; Σ'' and v_z do not. With field_ibz, A1 and A2 each build their W frequency cache (block cache) from
-  // the W operands of their star set (W_scalar_ops and blocks_sc for A1, W.ops and blocks for A2); the dense run shares one.
-  lr_field_G_pair field_G;
+  // the W operands of their star set (W_scalar_ops and blocks_sc for A1, W.ops and blocks for A2); the dense run has no block cache (blocks and blocks_sc are null) and both phases read W_full from the shared W.ops.
   solvers::lr_hf_U_cache hf_U_cache;
   lr_W_operands* W_ops_sc = field_ibz ? &W_scalar_ops : W.ops.get();  // W operands of the A1 and Σ'' solves
   // The q-distributed W_full(iω) of `ops` is dead once the lr_setup of the phase has assigned it to the frequency
@@ -1217,7 +1216,6 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     lr_params p;
     if (phase_stars) p.field_stars = phase_stars;
     if (ibz_G_map) p.ibz_G_map = &*ibz_G_map;
-    if (field_ibz && kernel.sigma_G_dW) p.field_G = &field_G;
     if (kernel.sigma_G_dW) p.w_irrep_blocks = phase_blocks;
     p.hf_U_cache = &hf_U_cache;
     fill_lr_kernel_params(p, kernel, W, iter_params, max_iter, tol, /*fix_density=*/false, /*save_DeltaG=*/false);
@@ -1263,12 +1261,14 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     res.B_minus_S_rel = B_minus_S_relative_norm(*mpi, *opt_sB_sc, sS_skij, S_norm2, sc_stars);
     mpi->comm.barrier();
   }
+  // Σ'' (kernel_x, no ΔW rung) reads no W block cache: free the A1 one
+  blocks_sc.reset();
 
   lap("4 phase A1 solve");
   // 4a. Phase Σ'' on the sc_stars: Σ'' = ΔF + ΔΣ(iω) of the solve with ΔH0 = 0 and the source 2 B G B, with K^X
   {
     lr_driver driver(gs_dyson, q_vec);
-    auto p = make_params(kernel_x, /*DeltaH_wskij_source=*/std::nullopt, sc_stars, blocks_sc);
+    auto p = make_params(kernel_x, /*DeltaH_wskij_source=*/std::nullopt, sc_stars, nullptr);
     driver.lr_setup(sG_wskij, thc, W_ops_sc, p);
     // 4a.1 The source 2 B G B
     opt_sSigma2_sc.emplace(make_5D(nw, nk_sc));
@@ -1316,8 +1316,6 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     dWc0_loan.reset();
     W_scalar_ops.dW_tRPQ.reset();
     W_scalar_ops.dW_full_wqPQ.reset();
-    blocks_sc.reset();
-    field_G.data.reset();
     scalar_stars.reset();
   }
   lap("4b.2 free parent-star operands");
@@ -1342,7 +1340,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   // 5. Phase X: v_α (ΔH0 = v0_α) with K^X, then terms 2 and 3
   {
     lr_driver driver(gs_dyson, q_vec);
-    auto p = make_params(kernel_x, /*DeltaH_wskij_source=*/std::nullopt, stars ? &*stars : nullptr, blocks);
+    auto p = make_params(kernel_x, /*DeltaH_wskij_source=*/std::nullopt, stars ? &*stars : nullptr, nullptr);
     driver.lr_setup(sG_wskij, thc, W.ops.get(), p);
     decltype(nda::range::all) all;
     // 5.1 v_α = ΔH0 + ΔF + ΔΣ(iω) of the solve with ΔH0 = v0_α and no dynamic source, for the solved directions

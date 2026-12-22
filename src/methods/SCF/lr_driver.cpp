@@ -41,7 +41,7 @@ namespace methods {
 
 // The equilibrium factors have unit character and even time reversal. Both
 // need k -> R (never k -> -R), with the same 1/nk convention as f_Rk.
-static lr_field_G_pair::pair_t build_field_G_pair(
+static lr_G_R_pair_t build_field_G_pair(
     nda::array_view<ComplexType,5> const& G, thc_reader_t& thc,
     lr_field_stars const& stars, std::optional<std::vector<long>> const& cols,
     ibz_G_map_t const* ibz_map = nullptr) {
@@ -51,21 +51,18 @@ static lr_field_G_pair::pair_t build_field_G_pair(
   const auto [nt,nk,np,nq] = tile.shape;
   const auto [t0,r0,p0,q0] = tile.origin;
   const long nr = stars.k.representatives.size();
-  if (G.extent(1) != 1 || nr >= nk || !math::fft::fft_kR_t::is_full_mp_mesh(
-          mf->kpts(), mf->lattv(), mf->kp_grid())) {
-    utils::check(!ibz_map || G.extent(2) == nk, "build_field_G_pair: compact IBZ G requires field lift");
-    return lr_precompute_G_R_pair(G, thc, cols);
-  }
+  const bool full_mesh = math::fft::fft_kR_t::is_full_mp_mesh(mf->kpts(), mf->lattv(), mf->kp_grid());
+  utils::check(G.extent(1) == 1 && nr < nk && full_mesh && ibz_map && G.extent(2) == ibz_map->nk_ibz,
+               "build_field_G_pair: the field G lift requires nspin = 1 (got {}), "
+               "nr < nk (nr = {}, nk = {}), a full Monkhorst-Pack mesh (got {}) and an IBZ G of nk_ibz k-points "
+               "(G has {}, nk_ibz = {})",
+               G.extent(1), nr, nk, full_mesh, G.extent(2), ibz_map ? ibz_map->nk_ibz : -1L);
 
-  // Every host in this time pool owns a replica of the band input. As in
-  // the response lift, use the dense path if replication outweighs savings.
+  // Every host in this time pool owns a replica of the band input.
   auto pool = mpi->comm.split(t0, mpi->comm.rank());
   auto ctx = utils::make_mpi_context(pool);
   auto& team = ctx.node_comm;
-  const long width = team.size(), batches = (nr+width-1)/width;
-  int eligible = ((ibz_map && G.extent(2) == ibz_map->nk_ibz) || width == pool.size() || 2*batches*pool.size() <= nk) ? 1 : 0;
-  MPI_Allreduce(MPI_IN_PLACE, &eligible, 1, MPI_INT, MPI_MIN, mpi->comm.get());
-  if (!eligible) return lr_precompute_G_R_pair(G, thc, cols);
+  const long width = team.size();
 
   math::fft::fft_kR_t fft(mf->kpts(), mf->lattv(), mf->kp_grid());
   lr_field_pairs pairs(stars, *mf, false, fft, p0, np, q0, nq);
@@ -102,7 +99,7 @@ static lr_field_G_pair::pair_t build_field_G_pair(
 // Only the private streamed Γ operand can transfer sole ownership to P5.
 // A field solve without a complete frequency cache always uses the original.
 static auto const& active_W(lr_W_operands const& ops, lr_params const& p) {
-  if (!ops.dW_full_wqPQ && p.field_stars && p.field_stars->packed_W && p.w_irrep_blocks)
+  if (!ops.dW_full_wqPQ && p.field_stars && p.w_irrep_blocks)
     return p.w_irrep_blocks->frequency_W;
   return ops.dW_full_wqPQ;
 }
@@ -344,10 +341,10 @@ void lr_driver::lr_setup(
   long packed_G_elements = -1;
   if (K.sigma_G_dW && p.field_stars && _nkpts > 1 && !utils::debug_gemm_ft()) {
     utils::check(W_ops && W_ops->dW_tRPQ, "field G cache requires the W(t,R) layout");
-    auto const& W = *W_ops->dW_tRPQ;
     auto const& stars = *p.field_stars;
-    auto [nt,nr,np,nq] = stars.packed_W ? stars.packed_W->shape : W.local_shape();
-    auto org = stars.packed_W ? stars.packed_W->origin : W.origin();
+    utils::check(stars.packed_W.has_value(), "field G cache requires the packed W tile of the field stars");
+    auto [nt,nr,np,nq] = stars.packed_W->shape;
+    auto org = stars.packed_W->origin;
     auto map = make_pair_orbit_maps(stars.piv, stars.operations, nda::array<double,2>(_MF->kpts_crystal()),
                                     _MF->kp_grid(), org[2], np, org[3], nq, /*selection=*/nullptr, /*local_orbits=*/true);
     G_cols.emplace();
@@ -445,42 +442,13 @@ void lr_driver::lr_setup(
   // across SCF iterations and across perturbations; consumed by evaluate_lr_Pi
   // and Σ term 2).
   if (K.sigma_G_dW) {
-    auto* cache = G_cols && p.field_stars->packed_W ? p.field_G : nullptr;
-    _field_G_pair = nullptr;
-    if (cache && cache->data) {
-      auto const& W = *p.field_stars->packed_W;
-      auto [nt,nr,np,nq] = W.shape;
-      auto matches = [&](lr_G_R_cache const& g) {
-        return g.t0 == W.origin[0] && g.p0 == W.origin[2] && g.q0 == W.origin[3] &&
-               g.np == np && g.nq == nq && g.cols == G_cols &&
-               g.values.shape() == std::array<long,4>{nt,_ns,nr,long(G_cols->size())};
-      };
-      int same = cache->source == sG_wskij.local().data() && cache->thc == &thc &&
-                 matches(cache->data->first) && matches(cache->data->second);
-      // Precompute is collective. A mismatch anywhere requires a rebuild everywhere.
-      if (_mpi->comm.all_reduce_value(same, std::plus<>{}) == _mpi->comm.size()) {
-        _field_G_pair = &*cache->data;
-        app_log(1, "field_ibz: reusing A1 compact G^R pair in A2");
-      } else {
-        cache->data.reset();  // The A1 driver has already been destroyed.
-        cache = nullptr;
-      }
-    }
-    if (!_field_G_pair) {
-      _Timer.start("LR_DRIVER_SETUP_G_R");
-      utils::memlog("lr_driver::lr_setup: before G^R pair precompute");
-      auto pair = cache ? build_field_G_pair(_sG_tskij->local(), thc, *p.field_stars, G_cols, p.ibz_G_map)
-                        : lr_precompute_G_R_pair(_sG_tskij->local(), thc, G_cols);
-      if (cache) {
-        cache->source = sG_wskij.local().data();
-        cache->thc = &thc;
-        _field_G_pair = &cache->data.emplace(std::move(pair));
-      } else {
-        _owned_G_pair.emplace(std::move(pair));
-      }
-      utils::memlog("lr_driver::lr_setup: after G^R pair precompute");
-      _Timer.stop("LR_DRIVER_SETUP_G_R");
-    }
+    _Timer.start("LR_DRIVER_SETUP_G_R");
+    utils::memlog("lr_driver::lr_setup: before G^R pair precompute");
+    // Field solve (G_cols set): pair on the pivot columns of the star set; otherwise the dense pair
+    _G_pair.emplace(G_cols ? build_field_G_pair(_sG_tskij->local(), thc, *p.field_stars, G_cols, p.ibz_G_map)
+                           : lr_precompute_G_R_pair(_sG_tskij->local(), thc));
+    utils::memlog("lr_driver::lr_setup: after G^R pair precompute");
+    _Timer.stop("LR_DRIVER_SETUP_G_R");
   }
 
   // lr_dyson linearizes about the caller's exact G(iω) (kept alive and unchanged until the last solve); the Δμ
@@ -572,7 +540,7 @@ void lr_driver::lr_setup(
  */
 void lr_driver::allocate_dG_R_caches(const lr_params& p, long field_slots, long Np) {
   // 1. Bytes per rank of the caches and of the arrays allocated after them, from this rank's tile (t, R, columns) of the G^R pair
-  auto const& g = G_pair().first;
+  auto const& g = _G_pair->first;
   constexpr double B = sizeof(ComplexType);
   const long nt_loc = g.values.shape()[0], nR = g.values.shape()[2], ncols = g.values.shape()[3];
   const double bytes_leg = double(g.values.size()) * B;
@@ -684,7 +652,7 @@ void lr_driver::apply_kernel_gw(
   }
   auto dDeltaPi_tqPQ = _lr_pi->evaluate_lr_Pi(
       _sG_tskij->local(), sDeltaG_tskij.local(), thc,
-      G_pair().first, G_pair().second, ibc_ptr, field_slots, forward, backward);
+      _G_pair->first, _G_pair->second, ibc_ptr, field_slots, forward, backward);
   // ΔΠ += upfold(δΠ_imp - δΠ_dc[δG^loc]), on ΔΠ's own blocks, before the ΔW solve
   nda::array<ComplexType, 5> dGloc_tsIab;
   if (dc) {
@@ -743,7 +711,7 @@ void lr_driver::apply_kernel_gw(
         &S_loc, p.eps_inv_head);
     _lr_gw2->evaluate_sigma_DeltaW(
         *sDeltaSigma_term2_tskij, _sG_tskij->local(), dDeltaW_tqPQ, thc,
-        G_pair().first, G_pair().second, &S_loc, &delta_eps_inv_head);
+        _G_pair->first, _G_pair->second, &S_loc, &delta_eps_inv_head);
     // Accumulate term2 into sSigma_tskij_out so it holds the total ΔΣ.
     // Both arrays are node-replicated shared memory (each solver all_reduced
     // its result), so add once per node on the node root.
@@ -759,7 +727,7 @@ void lr_driver::apply_kernel_gw(
     gw_solver.evaluate_sigma(
         sSigma_tskij_out, sDeltaG_tskij.local(), *_W_ops->dW_tRPQ,
         _sG_tskij->local(), dDeltaW_tqPQ, thc,
-        G_pair().first, G_pair().second, ibc_ptr,
+        _G_pair->first, _G_pair->second, ibc_ptr,
         &S_loc, p.eps_inv_head, &delta_eps_inv_head,
         compact ? std::addressof(_lr_pi->field_lift_scratch()) : nullptr, forward, backward);
   }
