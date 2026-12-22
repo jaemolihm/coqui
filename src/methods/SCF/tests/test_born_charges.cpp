@@ -61,7 +61,7 @@ TEST_CASE("born_charge_star_sum", "[born_charges]") {
 
   const std::string prefix = "born_star_si333";
   for (bool time_reversal : {false, true}) {
-    // 1. Unfolded mean field; the operations with R ẑ = ±ẑ and no translation, atoms fixed
+    // 1. Unfolded mean field; the operations with R ẑ = ±ẑ, atoms fixed
     auto mf_sym = mf::default_MF(mpi, "qe_si333_sym", mf::h5_input_type);
     mf::unfold_mf(mf_sym, prefix + ".h5");
     mpi->comm.barrier();
@@ -74,24 +74,11 @@ TEST_CASE("born_charge_star_sum", "[born_charges]") {
     for (long g = 0; g < long(group_ops.size()); ++g) {
       nda::array<double, 2> R(group.R_cart(g, all, all));
       if (std::abs(std::abs(R(2, 2)) - 1.0) > 1e-8) continue;
-      if (std::abs(group.ft(g, 0)) + std::abs(group.ft(g, 1)) + std::abs(group.ft(g, 2)) > 1e-8) continue;
       ops.push_back(group_ops[g]);
       characters.push_back(std::copysign(1.0, R(2, 2)));
-      z_sym.op.push_back(g);
       z_sym.R.push_back(R);
-      z_sym.axis.push_back(2);
       z_sym.atom_map.push_back({0, 1});
     }
-    // The guard of run_lr_efield_calc: atoms fixed by every operation pass; one operation that exchanges the atoms is
-    // reported with its parent-group index, the atom and its image, whatever the axis of its R ẑ
-    REQUIRE_FALSE(first_atom_moved_by_op(z_sym).has_value());
-    auto z_sym_swap = z_sym;
-    z_sym_swap.atom_map.back() = {1, 0};
-    auto moved = first_atom_moved_by_op(z_sym_swap);
-    REQUIRE(moved.has_value());
-    REQUIRE((*moved) == std::array<long, 3>{z_sym.op.back(), 0, 1});
-    z_sym_swap.axis.back() = 0;  // an operation that maps ẑ to x̂ is checked too
-    REQUIRE(first_atom_moved_by_op(z_sym_swap).has_value());
     field_stars stars(nda::array<double, 2>(mf.kpts_crystal()), ops, characters, time_reversal);
     const long nk = mf.nkpts(), nr = stars.representatives.size();
     REQUIRE(nr < nk);

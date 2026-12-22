@@ -510,7 +510,7 @@ double trace_GE_relative(ComplexType dN, sArray_t<Array_view_4D_t> const& sDelta
  * Point-group data of the mean field for field_ibz: the used operations and, if with_atoms, their atom maps.
  *
  * Called by run_lr_efield_calc before any solve, with the point group of the symmetry-reduced mean field
- * (mf::parent_symmetry_from_mf). Aborts unless the operations (fractional translation 0)
+ * (mf::parent_symmetry_from_mf). Aborts unless the operations of the group (fractional translation 0)
  *   1. map ẑ to each of ±x̂, ±ŷ, ±ẑ at least once, and
  *   2. act irreducibly on vectors, so that the only rank-2 tensor invariant under the group is proportional to the
  *      identity (the group average of a test matrix T equals tr(T)/3 times the identity): ε∞ is then isotropic, and
@@ -519,23 +519,16 @@ double trace_GE_relative(ComplexType dN, sArray_t<Array_view_4D_t> const& sDelta
  */
 field_symmetry_t make_field_symmetry(mf::parent_symmetry_t const& ps, mf::MF const& mf, bool with_atoms) {
   const double tol = 1e-8;
-  // 1. The operations of the point group without fractional translation
-  long nsym = ps.R_cart.extent(0);
-  std::vector<nda::array<double, 2>> ops;
-  std::vector<long> op_index;  // of each entry of ops in the parent group
-  for (long i = 0; i < nsym; ++i)
-    if (std::abs(ps.ft(i, 0)) + std::abs(ps.ft(i, 1)) + std::abs(ps.ft(i, 2)) < tol) {
-      ops.emplace_back(ps.R_cart(i, nda::ellipsis{}));
-      op_index.push_back(i);
-    }
+  // 1. The operations of the point group (all without fractional translation, see field_ibz_ineligible_reason)
+  const long nsym = ps.R_cart.extent(0);
   // 2. Irreducibility: (1/|G|) Σ_g R T R^T = tr(T)/3 on a test matrix T
   nda::array<double, 2> T = {{1.0, 0.3, -0.7}, {0.2, 2.0, 0.5}, {-0.4, 0.9, 3.0}};
   nda::array<double, 2> T_avg = nda::zeros<double>(3, 3);
-  for (auto const& R : ops)
+  for (long i = 0; i < nsym; ++i)
     for (int a = 0; a < 3; ++a)
       for (int b = 0; b < 3; ++b)
         for (int c = 0; c < 3; ++c)
-          for (int d = 0; d < 3; ++d) T_avg(a, b) += R(a, c) * T(c, d) * R(b, d) / double(ops.size());
+          for (int d = 0; d < 3; ++d) T_avg(a, b) += ps.R_cart(i, a, c) * T(c, d) * ps.R_cart(i, b, d) / double(nsym);
   const double trace_third = (T(0, 0) + T(1, 1) + T(2, 2)) / 3.0;
   double dev = 0.0;
   for (int a = 0; a < 3; ++a)
@@ -546,13 +539,13 @@ field_symmetry_t make_field_symmetry(mf::parent_symmetry_t const& ps, mf::MF con
   // 3. The operations with R ẑ = ± e_axis
   field_symmetry_t sym;
   std::array<bool, 3> axis_found = {false, false, false};
-  for (size_t i = 0; i < ops.size(); ++i) {
-    auto const& R = ops[i];
+  for (long i = 0; i < nsym; ++i) {
+    nda::array<double, 2> R(ps.R_cart(i, nda::ellipsis{}));
     int axis = 0;
     for (int a = 1; a < 3; ++a)
       if (std::abs(R(a, 2)) > std::abs(R(axis, 2))) axis = a;
     if (std::abs(std::abs(R(axis, 2)) - 1.0) > tol) continue;
-    sym.op.push_back(op_index[i]);
+    sym.op.push_back(i);
     sym.R.push_back(R);
     sym.axis.push_back(axis);
     axis_found[axis] = true;
@@ -598,8 +591,12 @@ field_symmetry_t make_field_symmetry(mf::parent_symmetry_t const& ps, mf::MF con
  *
  * Called by run_lr_efield_calc with field_ibz, on the root, after the ẑ solve; the row (κ, 2, :) of Z_el_kab is
  * the input and the whole of it is overwritten.
+ *
+ * Returns the symmetrization residual of the ẑ rows, r = ‖Z_z - A_H(Z_z)‖ / ‖Z_el‖, with Z_z(κ, β) the input rows,
+ * A_H the average over the operations with axis ẑ (the group H) of Z_z(κ, β) → sign Σ_β R(β', β) Z_z(κ, β) at the atom
+ * g κ, and Z_el the output. It is zero for a ẑ row that is covariant under H, as the exact response is.
  */
-void born_charges_from_z(field_symmetry_t const& sym, nda::array<ComplexType, 3>& Z_el_kab) {
+double born_charges_from_z(field_symmetry_t const& sym, nda::array<ComplexType, 3>& Z_el_kab) {
   const long n_atom = Z_el_kab.extent(0);
   nda::array<ComplexType, 3> Z_z(Z_el_kab);
   Z_el_kab() = 0.0;
@@ -615,6 +612,14 @@ void born_charges_from_z(field_symmetry_t const& sym, nda::array<ComplexType, 3>
   for (long kappa = 0; kappa < n_atom; ++kappa)
     for (int a = 0; a < 3; ++a)
       for (int b = 0; b < 3; ++b) Z_el_kab(kappa, a, b) /= double(count[a]);
+  // The averaged ẑ rows A_H(Z_z) are the output rows (κ, 2, :)
+  double dev2 = 0.0, nrm2 = 0.0;
+  for (long kappa = 0; kappa < n_atom; ++kappa)
+    for (int b = 0; b < 3; ++b) dev2 += std::norm(Z_z(kappa, 2, b) - Z_el_kab(kappa, 2, b));
+  for (long kappa = 0; kappa < n_atom; ++kappa)
+    for (int a = 0; a < 3; ++a)
+      for (int b = 0; b < 3; ++b) nrm2 += std::norm(Z_el_kab(kappa, a, b));
+  return std::sqrt(dev2 / nrm2);
 }
 
 /// Warning level of the run_lr_efield_calc diagnostics (trace_G_half_beta, |κ̄| 4π/|ε∞ - 1|, trace_GE_rel, herm_M): a
@@ -641,6 +646,7 @@ struct efield_results {
   // Born charges, written only if born_charges is set
   born_charge_form Z_E;    ///< Z_el, Z_star, Z_sum_rule: Z^el = -Re H_plain[(κβ), a], field solves contracted with g
   double Z_el_imag_max = 0.0;  ///< max |Im Z^el| of the complex trace of Z_E
+  double Z_z_sym_rel = 0.0;    ///< field_ibz: ‖Z_z - A_H(Z_z)‖ / ‖Z_el‖ of the ẑ rows before born_charges_from_z (see there)
 };
 
 /**
@@ -679,6 +685,7 @@ void write_efield_results(std::string const& out_file, efield_results const& res
   if (res.Z_E.el.size() > 0) {
     write_born_charge_form(grp, "", res.Z_E);
     h5::h5_write(grp, "Z_el_imag_max", res.Z_el_imag_max);
+    if (res.field_from_z) h5::h5_write(grp, "Z_z_sym_rel", res.Z_z_sym_rel);
   }
   // 3. The run's settings
   h5::h5_write_attribute(grp, "method", res.method);
@@ -696,8 +703,8 @@ void write_efield_results(std::string const& out_file, efield_results const& res
  * Called by run_lr_efield_calc at entry with field_ibz, before any work, so that an input outside the path aborts with one
  * reason instead of falling back to a dense path or failing inside a kernel. Covers the conditions of the call and of the
  * mean-field/THC data that can be read without building anything; the cubic point group, time-reversal reduction,
- * atom-permuting operations (Born charges), metallic head and star-covariance conditions are checked at their points of use
- * in run_lr_efield_calc, also before any solve.
+ * metallic head and star-covariance conditions are checked at their points of use in run_lr_efield_calc, also before any
+ * solve.
  */
 inline std::string field_ibz_ineligible_reason(mf::MF const& mf, thc_reader_t& thc, std::string const& method, bool recompute_W,
                                                bool reuse_W, bool with_extra, std::string const& iter_alg) {
@@ -951,16 +958,6 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   if (field_ibz) {
     parent_group = mf::parent_symmetry_from_mf(*orig_mf);
     field_sym = make_field_symmetry(parent_group, *mf, born_charges);
-    // Born charges use the atom map of every operation (born_charges_from_z and the star sum)
-    if (born_charges) {
-      auto moved = first_atom_moved_by_op(*field_sym);
-      if (moved.has_value())
-        utils::check(false,
-                     "run_lr_efield_calc: the Born charges with field_ibz are untested for operations that map an atom to a "
-                     "different atom, but operation {} of the parent group maps atom {} to atom {}. Run with born_charges = "
-                     "false (ε∞ only), without field_ibz (it does not use the atom map), or with the origin of the cell shifted "
-                     "(e.g. diamond with the origin at a bond centre is rejected, with the origin on an atom it passes).", (*moved)[0], (*moved)[1], (*moved)[2]);
-    }
   }
 
   utils::TimerManager init_timer;
@@ -1019,9 +1016,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
       if (field_sym->axis[i] != 2) continue;
       ops.push_back(parent[field_sym->op[i]]);
       characters.push_back(std::copysign(1.0, field_sym->R[i](2, 2)));
-      z_sym.op.push_back(field_sym->op[i]);
       z_sym.R.push_back(field_sym->R[i]);
-      z_sym.axis.push_back(2);
       if (born_charges) z_sym.atom_map.push_back(field_sym->atom_map[i]);
     }
     stars.emplace(mpi->comm, thc, ops, characters);
@@ -1513,7 +1508,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   // 8b. Z_E: Z^el(κ, α, β) = Re Z_el_kab(κ, α, β); the sum rule Σ_κ Z*_κ = 0 is a diagnostic
   if (born_charges) {
     // With field_ibz only the ẑ row of Z_el_kab was solved (root): the x and y rows follow by the point group
-    if (field_ibz && mpi->comm.root()) born_charges_from_z(*field_sym, Z_el_kab);
+    if (field_ibz && mpi->comm.root()) res.Z_z_sym_rel = born_charges_from_z(*field_sym, Z_el_kab);
     nda::array<double, 3> Z_el = nda::zeros<double>(Z_ion.size(), n_dirs, n_dirs);
     for (long kappa = 0; kappa < Z_ion.size(); ++kappa)
       for (long a = 0; a < n_dirs; ++a)
@@ -1556,7 +1551,11 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   app_log(1, "\n  ε∞ (xx, yy, zz) = {:.6f}  {:.6f}  {:.6f}", eps_inf(0, 0), eps_inf(1, 1), eps_inf(2, 2));
   if (born_charges && mpi->comm.root()) {  // Z_el_kab is filled on the root only
     log_born_charge_stars("Z*", res.Z_E);
-    app_log(1, "  sum rule max|Σ_κ Z*| = {:.2e}, max|Im Z^el| = {:.2e}", max_abs_sum_rule(res.Z_E), res.Z_el_imag_max);
+    if (field_ibz)  // Z_z_sym_rel is the check of the atom maps, the only one on a crystal without a dense reference
+      app_log(1, "  sum rule max|Σ_κ Z*| = {:.2e}, max|Im Z^el| = {:.2e}, Z_z_sym_rel = {:.2e}", max_abs_sum_rule(res.Z_E),
+              res.Z_el_imag_max, res.Z_z_sym_rel);
+    else
+      app_log(1, "  sum rule max|Σ_κ Z*| = {:.2e}, max|Im Z^el| = {:.2e}", max_abs_sum_rule(res.Z_E), res.Z_el_imag_max);
   }
 
   lap("9 diagnostics and log");

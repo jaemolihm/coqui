@@ -119,8 +119,8 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
         Requires method GW0 or GW, ``recompute_W=True``, ``reuse_W=False``, the GCR accelerator, nspin = npol = 1, a
         non-augmented basis, symmorphic operations, a mean field reduced with time reversal, an in-core THC with closed
         pivots, a cubic point group and, for GW, a response head that is invariant under it (``div_treatment`` of the
-        checkpoint, or ``response_div_treatment``, with the ``_closed`` suffix, or ``gygi_average`` or ``ignore_g0``);
-        Born charges also need operations that do not permute atoms. An input that does not qualify aborts before any
+        checkpoint, or ``response_div_treatment``, with the ``_closed`` suffix, or ``gygi_average`` or ``ignore_g0``).
+        An input that does not qualify aborts before any
         solve with the reason. Not available in ``run_phonon(efield=True)``.
 
     removed_options
@@ -137,7 +137,9 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
         ``kappa_bar``, ``dkappa_dmu``, ``DeltaDm_Gp_rel``, ``B_minus_S_rel``, ``trace_GE_rel`` (3,), ``niter`` (8,); and
         ``method``, ``tol``, ``precond_method`` ("HSEX" or "none"). With ``born_charges``:
         ``Z_el``, ``Z_star`` (n_atom, 3, 3), ``Z_sum_rule`` (3, 3) = sum over atoms of Z_star (zero for the exact Z*), and
-        ``Z_el_imag_max`` (max |Im| of the complex trace).
+        ``Z_el_imag_max`` (max |Im| of the complex trace), and with ``field_ibz`` also ``Z_z_sym_rel`` =
+        ‖Z_z - A_H(Z_z)‖ / ‖Z_el‖, the deviation of the ẑ rows of Z_el from their average over the operations with
+        R ẑ = ±ẑ.
 
     Notes
     -----
