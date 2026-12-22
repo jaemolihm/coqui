@@ -151,15 +151,18 @@ mf::MF add_augmentation(mf::MF& mf, std::string fn,
 // rows n >= R(k) at k are exactly zero (no δψ, no buffer term) and add nothing above epstol. R(k) is an error if it
 // exceeds the bands in the δψ file. nbnd_aug = -1 (all file bands) follows the same rule; nbnd_aug = 0 reads no δψ.
 //
-// QE orthogonalizes δψ against all N nscf bands, so the
+// QE orthogonalizes δψ against all N nscf bands of the elph.x run, so the
 // contribution of the bands m ∈ [M, N) above the kept originals is added back:
 //   δψ(n,k) += Σ_{m=M(k+q)}^{N-1} ψ(m,k+q) g_scr(mode,m,n) reg(e(n,k) - e(m,k+q)),
-// making the state the response orthogonal to only the kept bands. N is the number
-// of bands stored in the base file, not the nbnd the mean field was opened with: bands
-// above it, and bands zero-padded above nbnd_k(k), are read from the file for this sum
-// (an error if the file itself holds zeros there; the elph data must cover N bands).
+// making the state the response orthogonal to only the kept bands. N is the nbnd attribute
+// of elph_bare.iq*.h5, the same for every iq, with and without keep_multiplets; it is not the
+// nbnd the mean field was opened with. The base file must hold these N bands (bands above the
+// mean field's nbnd, and bands zero-padded above nbnd_k(k), are read from the file for this
+// sum; an error if the file stores fewer than N bands or holds zeros there), i.e. the base
+// must come from the nscf used for elph.x. Bands of the file above N are not read, and M(k)
+// and R(k) may not exceed N.
 // reg is a sharp, continuous 1/x cutoff (1/x for |x|>smearing, x/smearing² otherwise);
-// with it the augmentation is independent of N (any base dataset with enough
+// with it the augmentation is independent of N (any elph run with enough
 // bands gives the same result). All energies/vertices are converted Ry→Ha at
 // read. mode_list selects which modes contribute (1-based indices into the
 // nmodes modes of each iq; empty = all modes 1..nmodes). The

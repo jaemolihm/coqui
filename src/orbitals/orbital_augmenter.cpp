@@ -723,6 +723,27 @@ elph_bare_data_t read_elph_bare(
 namespace {
 
 /**
+ * The band count of the elph.x runs of iq_list: the nbnd attribute of elph_bare.iq*.h5, which QE's delta-psi is
+ * orthogonalized against. add_augmentation_dpsi ends its buffer sum there. Aborts unless every iq has the same count.
+ */
+long read_elph_nbnd(utils::mpi_context_t<boost::mpi3::communicator,boost::mpi3::shared_communicator>& mpi,
+                    std::string const& elph_dir, std::vector<long> const& iq_list)
+{
+  std::vector<int> nbnd(iq_list.size(), 0);
+  if(mpi.comm.root())
+    for(size_t i=0; i<iq_list.size(); ++i) {
+      h5::file f(elph_dir + "/elph_bare.iq" + std::to_string(iq_list[i]) + ".h5", 'r');
+      h5::h5_read_attribute(f, "nbnd", nbnd[i]);
+    }
+  mpi.comm.broadcast_n(nbnd.data(), nbnd.size(), 0);
+  for(size_t i=1; i<iq_list.size(); ++i)
+    utils::check(nbnd[i] == nbnd[0],
+                 "add_augmentation_dpsi: the band count of the elph run differs between iq: {} at iq {}, {} at iq {}.",
+                 nbnd[0], iq_list[0], nbnd[i], iq_list[i]);
+  return nbnd[0];
+}
+
+/**
  * Bands [0, N_buf) of every IBZ k-point on the 'w' grid, distributed as pgrid {s, k, bnd = 1, g}, as stored in the
  * base file: unlike mf::read_distributed_orbital_set, bands the mean field does not activate (above nbnd, or zero
  * padded above nbnd_k) are returned too. add_augmentation_dpsi needs them for its buffer sum. Aborts when a band
@@ -741,7 +762,7 @@ auto read_stored_bands(mf::MF& mf, std::array<long,4> pgrid, long N_buf, std::ar
   auto psi = math::nda::make_distributed_array<larray>(mpi.comm,pgrid,{nspin,nkpts_ibz,N_buf,ngm},bsize);
   nda::array<double,3> norm2(nspin,nkpts_ibz,N_buf);
   norm2() = 0.0;
-  // 1. read the local k and G slices band block by band block
+  // 1. read the local k and G slices, the N_buf bands of each (s,k) at once
   nda::array<ComplexType,2> buf(N_buf, psi.local_range(3).size());
   for(auto [is,s] : itertools::enumerate(psi.local_range(0)))
     for(auto [ik,k] : itertools::enumerate(psi.local_range(1))) {
@@ -780,7 +801,6 @@ mf::MF add_augmentation_dpsi(mf::MF& mf, std::string fn,
   long nkpts_ibz = mf.nkpts_ibz();
   long nkpts = mf.nkpts();
   long N = mf.nbnd();          // active band count of the base mean field
-  long N_buf = mf.nbnd_stored(); // bands of the base file (the nscf count δψ was orthogonalized against)
   // M = number of original bands kept in the augmented MF. Default (<=0 or >N)
   // keeps all N -> buffer range [M,N) is empty (dedicated-bundle behavior).
   long M = (nbnd_mf <= 0 or nbnd_mf > N) ? N : nbnd_mf;
@@ -864,6 +884,25 @@ mf::MF add_augmentation_dpsi(mf::MF& mf, std::string fn,
   long n_raw_per = nmodes_sel * nq;
   long n_raw = R_max * n_raw_per;
 
+  // 3. N_buf = the end of the buffer sum: the band count of the elph run, which δψ is orthogonalized against. The base
+  //    file must hold these bands; bands above are not read. Originals and δψ source bands are bands of that run.
+  //    Without δψ states (R = 0) there is no buffer and only the originals are read.
+  long N_buf = M_max;
+  if(R > 0) {
+    N_buf = read_elph_nbnd(mpi, elph_dir, iq_list);
+    utils::check(N_buf <= mf.nbnd_stored(),
+                 "add_augmentation_dpsi: the elph run has {} bands, the base file stores only {}. The base mean field "
+                 "must come from the nscf used for elph.x.", N_buf, mf.nbnd_stored());
+    for(long ik=0; ik<nkpts_ibz; ++ik) {
+      utils::check(M_k(ik) <= N_buf,
+                   "add_augmentation_dpsi: M(k) = {} original bands at k index {} exceeds the {} bands of the elph run; "
+                   "lower nbnd_mf.", M_k(ik), ik, N_buf);
+      utils::check(R_k[size_t(ik)] <= N_buf,
+                   "add_augmentation_dpsi: R(k) = {} source bands at k index {} exceeds the {} bands of the elph run; "
+                   "lower nbnd_aug.", R_k[size_t(ik)], ik, N_buf);
+    }
+  }
+
   app_log(2,"*****************************************************");
   app_log(2,"*            Basis augmentation (dpsi):             *");
   app_log(2,"*****************************************************");
@@ -873,13 +912,13 @@ mf::MF add_augmentation_dpsi(mf::MF& mf, std::string fn,
   app_log(2,"  - phonon iq list (size {})     : {}", nq, [&]{
             std::string s; for(auto q : iq_list) s += std::to_string(q)+" "; return s; }());
   app_log(2,"  - active bands (N)            : {}", N);
-  app_log(2,"  - bands of the base file      : {}", N_buf);
+  app_log(2,"  - bands of the base file      : {}", mf.nbnd_stored());
   app_log(2,"  - original bands kept (M)     : {}", M);
   app_log(2,"  - δψ bands used (R)           : {} (R_max = {})", R, R_max);
   app_log(2,"  - keep_multiplets (base): {}", closed);
   app_log(2,"  - modes per q                 : {} of {} ({})", nmodes_sel, nmodes, [&]{
             std::string s; for(auto m : modes) s += std::to_string(m)+" "; return s; }());
-  app_log(2,"  - buffer bands m ∈ [M(k), {}) : M(k) in [{}, {}]", N_buf,
+  app_log(2,"  - buffer bands m ∈ [M(k), {}) (elph band count): M(k) in [{}, {}]", N_buf,
           *std::min_element(M_k.begin(), M_k.end()), M_max);
   app_log(2,"  - buffer smearing (Ha)        : {:.4e}", smearing);
   app_log(2,"  - raw states per k            : {} ({} q·modes x R_max {})", n_raw, n_raw_per, R_max);
@@ -901,7 +940,7 @@ mf::MF add_augmentation_dpsi(mf::MF& mf, std::string fn,
   std::array<long,4> bs_orig = {1,1,M_max,gblk};
   std::array<long,4> bs_raw  = {1,1,n_raw,gblk};
 
-  // Read the N_buf bands of the base file: [0,M) are the kept originals, [M,N_buf) supply the
+  // Read the bands [0,N_buf) of the base file: [0,M) are the kept originals, [M,N_buf) supply the
   // buffer ψ(m,k+q). (Bands are not distributed, so band-axis slicing is local.)
   auto psi_all = read_stored_bands<larray>(mf,pgrid,N_buf,bs_all);
 
@@ -972,8 +1011,8 @@ mf::MF add_augmentation_dpsi(mf::MF& mf, std::string fn,
       }
     utils::check(g_loc.shape()[1] >= nmodes,
                  "add_augmentation_dpsi: elph nmode {} < nmodes {}.", g_loc.shape()[1], nmodes);
-    utils::check(g_loc.shape()[2] >= N_buf and ed.et_k.shape(1) >= N_buf and ed.et_kq.shape(1) >= N_buf,
-                 "add_augmentation_dpsi: elph band count {} < {} bands of the base file.", g_loc.shape()[2], N_buf);
+    utils::check(ed.et_k.shape(1) == N_buf and ed.et_kq.shape(1) == N_buf,
+                 "add_augmentation_dpsi: et_k/et_kq of iq {} do not have the {} bands of the elph run.", iq, N_buf);
 
     nda::array<double,1> qv(3); qv(0)=ed.xq(0); qv(1)=ed.xq(1); qv(2)=ed.xq(2);
     // Rotating the IBZ δψ to the star is valid only at q = Γ (e^{iq·L} = 1)
@@ -1037,7 +1076,7 @@ mf::MF add_augmentation_dpsi(mf::MF& mf, std::string fn,
                 out(lr) += ComplexType{dk.evc_raw(n, 2*ig), dk.evc_raw(n, 2*ig+1)};
             }
             // (2) buffer bands m ∈ [M(k+q),N_buf): += ψ(m,k+q) g_scr(mode,m,n) reg(e(n,k)-e(m,k+q)).
-            // These are the bands above the M(k+q) kept originals, up to the nscf count N_buf,
+            // These are the bands above the M(k+q) kept originals, up to the band count N_buf of the elph run,
             // which QE's δψ (⊥ all N_buf bands) excluded — adding them back makes the state the
             // response orthogonal to only the kept bands. That includes the bands the base mean field
             // does not activate (above nbnd, or padded above nbnd_k).

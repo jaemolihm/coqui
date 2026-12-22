@@ -677,10 +677,15 @@ namespace methods {
       auto check = [&](std::string const& name, nda::array<int,1> const& now) {
         nda::array<int,1> stored;
         if (grp.has_dataset(name)) nda::h5_read(grp, name, stored);
+        auto list = [](nda::array<int,1> const& a) {
+          std::string res;
+          for (auto n : a) res += (res.empty() ? "" : " ") + std::to_string(n);
+          return "[" + res + "]";
+        };
         utils::check(stored.size() == now.size() and std::equal(stored.begin(), stored.end(), now.begin()),
-                     "thc_reader_t: {} of {} differs from the current run ({} k-dependent counts in the file, {} now; "
-                     "0 means the same count at every k). Rebuild the THC file or use the parameters it was built with.",
-                     name, _eri_file, stored.size(), now.size());
+                     "thc_reader_t: {} of {} differs from the current run: {} in the file, {} now (counts per k; [] means "
+                     "the same count at every k). Pass the nbnd_protected (and nbnd_orig) used to build the file, or "
+                     "rebuild it.", name, _eri_file, list(stored), list(now));
       };
       check("nbnd_protected_k", _expected_counts->protected_k);
       check("nbnd_orig_k", _expected_counts->original_k);

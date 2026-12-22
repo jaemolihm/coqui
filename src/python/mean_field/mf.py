@@ -276,13 +276,16 @@ def augment_mf_dpsi(mf, prefix, outdir="./", *, deltapsi_dir, elph_dir,
     An error is raised if ``R(k)`` exceeds the bands in the δψ file.
     ``nbnd_aug = -1`` takes all file bands as ``nbnd_aug``.
 
-    QE orthogonalizes δψ against all N nscf bands, so the contribution of the
-    bands m ∈ [M, N) above the kept originals is added back. N is the number of
-    bands stored in the base file (also those above the ``nbnd`` the mean field
-    was opened with, and those zero-padded by ``keep_multiplets``; the elph data
-    must cover N bands). The contribution is added using the screened
-    electron-phonon vertex ``g_scr`` and eigenvalues (and q) read from
-    ``{elph_dir}/elph_bare.iq{iq}.h5`` (converted Ry→Ha):
+    QE orthogonalizes δψ against all N nscf bands of the ``elph.x`` run, so the
+    contribution of the bands m ∈ [M, N) above the kept originals is added back.
+    N is the ``nbnd`` attribute of ``elph_bare.iq{iq}.h5`` (the same for every
+    iq), with and without ``keep_multiplets``. The base file must hold these N
+    bands (also those above the ``nbnd`` the mean field was opened with, and
+    those zero-padded by ``keep_multiplets``), so the base mean field must come
+    from the nscf used for ``elph.x``; bands of the file above N are not read,
+    and ``M(k)`` and ``R(k)`` may not exceed N. The contribution is added using
+    the screened electron-phonon vertex ``g_scr`` and eigenvalues (and q) read
+    from ``{elph_dir}/elph_bare.iq{iq}.h5`` (converted Ry→Ha):
 
         δψ(n,k) += Σ_{m=M(k+q)}^{N-1} ψ(m,k+q) g_scr(mode,m,n)
                                  · reg(e(n,k) - e(m,k+q)),

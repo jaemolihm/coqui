@@ -1046,8 +1046,8 @@ public:
       nda::tensor::scale(ComplexType(1.0),Orb,nda::tensor::op::CONJ);
   }
 
-  template<nda::ArrayOfRank<2> A2D>
   // b_stop >= 0 reads the stored bands below b_stop (get_stored_orbital_set) instead of the nbnd_k(ik) active ones
+  template<nda::ArrayOfRank<2> A2D>
   void orbital_set_from_h5_impl(std::string orb_prefix, char OT, int is, int ik, int b0, int nb, A2D&& Orb, nda::range r,
                                 int b_stop = -1)
   {
