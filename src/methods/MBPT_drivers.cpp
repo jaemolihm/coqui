@@ -1494,6 +1494,16 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   utils::check(std::filesystem::exists(input_file),
                "run_lr_calc: Input checkpoint {} does not exist!", input_file);
 
+  // A full_bz_view mean field reads the IBZ checkpoint and expands it in memory (load_lr_unperturbed_state); the
+  // inputs below have no such expansion
+  if (mf->is_parent_unfold_view()) {
+    utils::check(unperturbed == "checkpoint", "run_lr_calc: unperturbed = 'mf_dft' is not supported on a full_bz_view.");
+    utils::check(!qp_static_sigma, "run_lr_calc: qp_static_sigma is not supported on a full_bz_view.");
+    utils::check(local == nullptr,
+                 "run_lr_calc: the local projection (embedding) is not supported on a full_bz_view.");
+    utils::check(!has_pert_arrays, "run_lr_calc: DeltaX (IBC) and DeltaV_qPQ are not supported on a full_bz_view.");
+  }
+
   utils::memlog("run_lr_calc: entry");
 
   // fix_density imposes dN = 0 on a ground state that searched for the number of electrons

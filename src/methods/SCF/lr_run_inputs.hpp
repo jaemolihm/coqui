@@ -436,6 +436,55 @@ struct lr_unperturbed_state {
   double mu = 0.0;
 };
 
+/// How a one-particle quantity at a k point paired by time reversal follows from its IBZ representative
+enum class trev_rule {
+  conjugate,  ///< A(k) = A(k_ibz)*: H0, S, F, Dm, G(τ), Σ(τ)
+  transpose   ///< A(k) = A(k_ibz)^T: G(iω)
+};
+
+/**
+ * Expands a node-shared one-particle quantity from the IBZ of `parent` to the full BZ in the gauge of its
+ * parent_unfold_view: in the rotated orbital basis of the view A(k) = A(kp_to_ibz(k)), with `rule` at the k points
+ * of kp_trev. `sA_ibz` is (..., nkpts_ibz, nbnd, nbnd); the result is (..., nkpts, nbnd, nbnd), striped. Collective
+ * over the node; each rank copies its share of the (leading index, k) blocks.
+ *
+ * Called by load_lr_unperturbed_state on a view and by run_lr_efield_calc (field_ibz) for H0 and S, so that no
+ * unfolded file is written.
+ */
+template<typename array_view_t>
+math::shm::shared_array<array_view_t> expand_ibz_to_full_bz(utils::mpi_context_t<mpi3::communicator>& mpi,
+                                                            mf::MF const& parent,
+                                                            math::shm::shared_array<array_view_t> const& sA_ibz,
+                                                            trev_rule rule) {
+  constexpr int rank = math::shm::shared_array<array_view_t>::rank;
+  auto A_ibz = sA_ibz.local();
+  auto shape = A_ibz.shape();
+  const long nk_ibz = shape[rank - 3], nb = shape[rank - 1];
+  utils::check(nk_ibz == parent.nkpts_ibz(), "expand_ibz_to_full_bz: the array has {} k points, the IBZ {}.",
+               nk_ibz, parent.nkpts_ibz());
+  const long nk = parent.nkpts();
+  shape[rank - 3] = nk;
+  auto sA = math::shm::make_shared_array<array_view_t>(mpi, shape, /*striped=*/true);
+  auto A = sA.local();
+  long nlead = 1;
+  for (int d = 0; d < rank - 3; ++d) nlead *= shape[d];
+  auto kp_to_ibz = parent.kp_to_ibz();
+  auto kp_trev = parent.kp_trev();
+  for (long i = mpi.node_comm.rank(); i < nlead * nk; i += mpi.node_comm.size()) {
+    const long il = i / nk, ik = i % nk;
+    nda::array_const_view<ComplexType, 2> in({nb, nb}, A_ibz.data() + (il * nk_ibz + kp_to_ibz(ik)) * nb * nb);
+    nda::array_view<ComplexType, 2> out({nb, nb}, A.data() + i * nb * nb);
+    if (not kp_trev(ik))
+      out = in;
+    else if (rule == trev_rule::conjugate)
+      out = nda::conj(in);
+    else
+      out = nda::transpose(in);
+  }
+  sA.node_sync();
+  return sA;
+}
+
 /**
  * Builds the unperturbed Dyson solver, F, Σ(τ), μ, G(τ), Dm and G(iω) of an LR run.
  *
@@ -443,6 +492,9 @@ struct lr_unperturbed_state {
  * and solves the Dyson equation; "mf_dft" builds the DFT/KS mean-field G0 (F, Σ stay unused). `ft` stays
  * caller-owned: the Dyson solver keeps a pointer to it. The timers LR_INIT_DYSON, LR_INIT_READ_SCF and
  * LR_INIT_UPDATE_G of `init_timer` are the run's init table.
+ *
+ * On a parent_unfold_view `mf`, the state is loaded on the symmetry-reduced parent (whose checkpoint `prefix` is)
+ * and expanded in memory to the full BZ of the view.
  */
 lr_unperturbed_state load_lr_unperturbed_state(utils::mpi_context_t<mpi3::communicator>& mpi, mf::MF& mf,
                                                imag_axes_ft::IAFT& ft, std::string const& h0_source,

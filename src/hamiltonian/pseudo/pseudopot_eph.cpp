@@ -21,6 +21,7 @@
 #include <fstream>
 #include <filesystem>
 #include <cmath>
+#include <optional>
 #include <vector>
 
 #include "configuration.hpp"
@@ -108,6 +109,102 @@ namespace {
   }
 }
 
+void pseudopot::projector_overlaps_at_k(h5::group& grp, long ik_grp, int npw_k, nda::array_const_view<long,1> k2g_k,
+                                        int npwx, nda::array_const_view<double,1> kcart,
+                                        nda::array_const_view<int,2> mill_w, nda::array_const_view<double,2> recv,
+                                        auto const& psi, auto&& P0, auto&& P1, auto&& P2)
+{
+  using nda::range;
+  decltype(range::all) all;
+
+  const long nb = psi.extent(0), ngm = psi.extent(1), nkb = P0.extent(0);
+  const bool with_P2 = P2.extent(0) > 0;
+  // 1. (k+G)_d psi and (k+G)_i (k+G)_j psi
+  nda::array<ComplexType,3> psi_w(3, nb, ngm), psi_w2(with_P2 ? 6 : 0, nb, ngm);
+  for( long g=0; g<ngm; ++g ) {
+    double kpg[3];
+    for( int d=0; d<3; ++d )
+      kpg[d] = kcart(d)
+             + double(mill_w(g,0))*recv(0,d)
+             + double(mill_w(g,1))*recv(1,d)
+             + double(mill_w(g,2))*recv(2,d);
+    for( long ia=0; ia<nb; ++ia ) {
+      ComplexType v = psi(ia,g);
+      for( int d=0; d<3; ++d ) psi_w(d,ia,g) = kpg[d]*v;
+      if( with_P2 )
+        for( int p=0; p<6; ++p )
+          psi_w2(p,ia,g) = kpg[d2_pair_i[p]]*kpg[d2_pair_j[p]]*v;
+    }
+  }
+  // 2. overlaps with every projector
+  nda::array<ComplexType,2> buff(1,npwx);
+  nda::array<ComplexType,1> vkb(ngm);
+  for( int ib=0; ib<nkb; ++ib ) {
+    read_projector_vkb(grp, ik_grp, ib, npw_k, k2g_k, buff, vkb);
+    nda::blas::gemv(ComplexType(1.0), psi, vkb, ComplexType(0.0), P0(ib,all));
+    for( int d=0; d<3; ++d )
+      nda::blas::gemv(ComplexType(1.0), psi_w(d,all,all), vkb, ComplexType(0.0), P1(d,ib,all));
+    if( with_P2 )
+      for( int p=0; p<6; ++p )
+        nda::blas::gemv(ComplexType(1.0), psi_w2(p,all,all), vkb, ComplexType(0.0), P2(p,ib,all));
+  }
+}
+
+template<typename MF_t>
+void pseudopot::fullbz_overlaps_at_k(MF_t &mf, h5::group& fb_grp, long k, auto&& P0, auto&& P1, auto&& P2)
+{
+  using nda::range;
+
+  // 1. the projector group's k point equal to k up to a reciprocal lattice vector G0
+  int npwx = 0;
+  h5::h5_read_attribute(fb_grp, "max_npw", npwx);
+  nda::array<double, 2> k_qe;
+  nda::array<int, 1> npw_qe;
+  nda::h5_read(fb_grp, "kpoints", k_qe);
+  nda::h5_read(fb_grp, "npw", npw_qe);
+  auto kpts_crys = mf.kpts_crystal();
+  long ik_qe = utils::find_kpoint(k_qe, kpts_crys(k, 0), kpts_crys(k, 1), kpts_crys(k, 2));
+  utils::check(ik_qe >= 0, "fullbz_overlaps_at_k: k={} not found in fullbz kpoints.", k);
+  std::array<int, 3> G0;
+  for (int d = 0; d < 3; ++d) G0[d] = int(std::lround(kpts_crys(k, d) - k_qe(ik_qe, d)));
+
+  // 2. projector Miller indices (of k_qe) -> 'w' grid index of the orbitals at k
+  auto wfc_g = mf.wfc_truncated_grid();
+  long ngm = wfc_g->size();
+  long wfc_nnr = wfc_g->nnr();
+  auto fft2gv = wfc_g->fft_to_gv();
+  long NX = wfc_g->mesh(0), NY = wfc_g->mesh(1), NZ = wfc_g->mesh(2);
+  nda::array<int, 2> mill_w(ngm, 3);
+  utils::generate_miller_index(wfc_g->gv_to_fft(), mill_w, wfc_g->mesh());
+
+  int npw_k = npw_qe(ik_qe);
+  nda::array<int, 2> mill_qe(npw_k, 3);
+  nda::h5_read(fb_grp, "miller_k" + std::to_string(ik_qe), mill_qe);
+  nda::array<long, 1> k2g_k(npwx);
+  for (int i = 0; i < npw_k; ++i) {
+    long n1 = mill_qe(i, 0) - G0[0]; if (n1 < 0) n1 += NX;
+    long n2 = mill_qe(i, 1) - G0[1]; if (n2 < 0) n2 += NY;
+    long n3 = mill_qe(i, 2) - G0[2]; if (n3 < 0) n3 += NZ;
+    utils::check(n1 >= 0 && n1 < NX && n2 >= 0 && n2 < NY && n3 >= 0 && n3 < NZ,
+                 "fullbz_overlaps_at_k: shifted Miller out of bounds");
+    long N = (n1 * NY + n2) * NZ + n3;
+    utils::check(N >= 0 && N < wfc_nnr, "fullbz_overlaps_at_k: grid index out of bounds");
+    k2g_k(i) = fft2gv(N);
+    utils::check(k2g_k(i) >= 0 && k2g_k(i) < ngm, "fullbz_overlaps_at_k: unmapped G vector");
+  }
+
+  // 3. overlaps of the view's orbitals at k
+  nda::array<ComplexType, 2> psi_k(mf.nbnd(), ngm);
+  mf.get_orbital_set('w', 0, int(k), range(mf.nbnd()), psi_k);
+  auto kcart = mf.kpts();
+  auto recv_ = mf.recv();
+  nda::array<double, 1> kc(3);
+  for (int d = 0; d < 3; ++d) kc(d) = kcart(k, d);
+  nda::array<double, 2> recv(3, 3);
+  recv = recv_;
+  projector_overlaps_at_k(fb_grp, ik_qe, npw_k, k2g_k, npwx, kc, mill_w, recv, psi_k, P0, P1, P2);
+}
+
 template<typename MF_t>
 void pseudopot::eph_projector_overlaps(MF_t &mf, nda::array<ComplexType,5>& P,
                                        nda::array<ComplexType,5>* P2)
@@ -120,6 +217,9 @@ void pseudopot::eph_projector_overlaps(MF_t &mf, nda::array<ComplexType,5>& P,
   utils::check(input_file_type == mf::h5_input_type,
                "pseudopot::eph_projector_overlaps: only h5 input is supported "
                "(input_file_type must be h5).");
+  utils::check(not mf.is_parent_unfold_view(),
+               "pseudopot::eph_projector_overlaps: not available on a full_bz_view mean field (its projectors are "
+               "read per k); use compute_bare_eph_vertex / eph_vertex_nonlocal.");
   utils::check(std::filesystem::exists(input_file_name),
                "pseudopot::eph_projector_overlaps: missing file: {}", input_file_name);
 
@@ -169,51 +269,23 @@ void pseudopot::eph_projector_overlaps(MF_t &mf, nda::array<ComplexType,5>& P,
   auto psi = dPsia.local();
   utils::check(psi.extent(3) == npol*ngm, "eph_projector_overlaps: shape mismatch.");
   auto bloc = dPsia.local_range(2);   // local band range
-  long nb_loc = bloc.size();
 
-  nda::array<ComplexType,2> buff(1,npwx);
-  nda::array<ComplexType,1> vkb(ngm);
-  // (k+G)_d weighted copies of the local orbitals, d = x,y,z
-  nda::array<ComplexType,3> psi_w(3, nb_loc, npol*ngm);
-  // (k+G)_i(k+G)_j weighted copies (six symmetric pairs), only if P2 requested
-  nda::array<ComplexType,3> psi_w2;
-  if( P2 ) psi_w2 = nda::array<ComplexType,3>(6, nb_loc, npol*ngm);
+  nda::array<double,2> recv(3,3);
+  recv = recv_;
+  nda::array<double,1> kc(3);
+  nda::array<ComplexType,5> P2_none(0, nspin, nk, nkb*npol, nbnd);
+  auto& P2_out = P2 ? *P2 : P2_none;
 
   for( auto [is,s] : itertools::enumerate(dPsia.local_range(0)) ) {
     for( auto [ik,k] : itertools::enumerate(dPsia.local_range(1)) ) {
-      // build (k+G)_d * psi (and (k+G)_i(k+G)_j * psi if P2) for this k
-      for( int ip=0; ip<npol; ++ip )
-        for( long g=0; g<ngm; ++g ) {
-          double kpg[3];
-          for( int d=0; d<3; ++d )
-            kpg[d] = kcart(k,d)
-                   + double(mill_w(g,0))*recv_(0,d)
-                   + double(mill_w(g,1))*recv_(1,d)
-                   + double(mill_w(g,2))*recv_(2,d);
-          for( long ia=0; ia<nb_loc; ++ia ) {
-            ComplexType v = psi(is,ik,ia,ip*ngm+g);
-            for( int d=0; d<3; ++d ) psi_w(d,ia,ip*ngm+g) = kpg[d]*v;
-            if( P2 )
-              for( int p=0; p<6; ++p )
-                psi_w2(p,ia,ip*ngm+g) = kpg[d2_pair_i[p]]*kpg[d2_pair_j[p]]*v;
-          }
-        }
-      for( int ib=0; ib<nkb; ++ib ) {
-        read_projector_vkb(grp, k, ib, npw(k), k2g(k,all), buff, vkb);
-        for( int ip=0; ip<npol; ++ip ) {
-          // NOTE: P(0) = <beta|phi> duplicates the overlap read_vnl_h5 already
-          // computes into the member Pskna. It is recomputed here because for
-          // some mf implementations the overlaps may not be available.
-          nda::blas::gemv(ComplexType(1.0), psi(is,ik,all,range(ip*ngm,(ip+1)*ngm)), vkb,
-                          ComplexType(0.0), P(0,s,k,ib*npol+ip,bloc));
-          for( int d=0; d<3; ++d )
-            nda::blas::gemv(ComplexType(1.0), psi_w(d,all,range(ip*ngm,(ip+1)*ngm)), vkb,
-                            ComplexType(0.0), P(d+1,s,k,ib*npol+ip,bloc));
-          if( P2 )
-            for( int p=0; p<6; ++p )
-              nda::blas::gemv(ComplexType(1.0), psi_w2(p,all,range(ip*ngm,(ip+1)*ngm)), vkb,
-                              ComplexType(0.0), (*P2)(p,s,k,ib*npol+ip,bloc));
-        }
+      for( int d=0; d<3; ++d ) kc(d) = kcart(k,d);
+      // NOTE: P(0) = <beta|phi> duplicates the overlap read_vnl_h5 already computes into the member Pskna. It is
+      // recomputed here because for some mf implementations the overlaps may not be available.
+      for( int ip=0; ip<npol; ++ip ) {
+        auto mu = range(ip, nkb*npol, npol);   // ib*npol+ip
+        projector_overlaps_at_k(grp, k, npw(k), k2g(k,all), npwx, kc, mill_w, recv,
+                                psi(is,ik,all,range(ip*ngm,(ip+1)*ngm)), P(0,s,k,mu,bloc),
+                                P(range(1,4),s,k,mu,bloc), P2_out(all,s,k,mu,bloc));
       }
     }
   }
@@ -228,6 +300,7 @@ auto pseudopot::eph_vertex_nonlocal(MF_t &mf, nda::array_const_view<double,1> q_
   using nda::range;
   decltype(range::all) all;
 
+  if (mf.is_parent_unfold_view()) return eph_vertex_nonlocal_from_fullbz(mf, q_cryst, k_list);
   utils::check(npol == 1, "pseudopot::eph_vertex_nonlocal: only npol=1 supported.");
   // The Bmat/g_nl assembly below uses only spin-0 overlaps and replicates over
   // spin; that is valid only for nspin==1. For collinear spin (nspin==2) the
@@ -340,9 +413,7 @@ auto pseudopot::eph_vertex_nonlocal_from_fullbz(MF_t &mf, nda::array_const_view<
   decltype(range::all) all;
 
   utils::check(npol == 1 && nspin == 1, "eph_vertex_nonlocal_from_fullbz: only nspin=1, npol=1 supported.");
-  utils::check(q_cryst.shape(0) == 3 &&
-               std::abs(q_cryst(0)) + std::abs(q_cryst(1)) + std::abs(q_cryst(2)) < 1e-10,
-               "eph_vertex_nonlocal_from_fullbz: only q=0 (Gamma) is supported.");
+  utils::check(q_cryst.shape(0) == 3, "eph_vertex_nonlocal_from_fullbz: q_cryst must have length 3.");
   utils::check(ptype == pp_ncpp_t && input_file_type == mf::h5_input_type,
                "eph_vertex_nonlocal_from_fullbz: requires NCPP h5 input.");
   utils::check(mf.nkpts() == mf.nkpts_ibz(),
@@ -354,19 +425,12 @@ auto pseudopot::eph_vertex_nonlocal_from_fullbz(MF_t &mf, nda::array_const_view<
   long nat    = ityp.size();
   long nmodes = 3 * nat;
 
-  // Read fullbz projector group metadata from parent h5 file
+  // full-BZ projector group of the parent h5 file
   h5::file file(input_file_name, 'r');
   h5::group hgrp = h5::group(file).open_group("Hamiltonian");
   std::string pp_type;
   h5::h5_read_attribute(hgrp, "pp_type", pp_type);
   h5::group fb_grp = hgrp.open_group(pp_type + "/fullbz");
-
-  int npwx = 0;
-  h5::h5_read_attribute(fb_grp, "max_npw", npwx);
-  nda::array<double, 2> k_qe;
-  nda::array<int, 1> npw_qe;
-  nda::h5_read(fb_grp, "kpoints", k_qe);
-  nda::h5_read(fb_grp, "npw", npw_qe);
 
   // Diagonal D-matrix (Hartree)
   auto D = Dion();
@@ -390,17 +454,11 @@ auto pseudopot::eph_vertex_nonlocal_from_fullbz(MF_t &mf, nda::array_const_view<
     }
   }
 
-  // Wavefunction truncated grid and Miller indices
-  auto wfc_g = mf.wfc_truncated_grid();
-  long ngm = wfc_g->size();
-  long wfc_nnr = wfc_g->nnr();
-  auto fft2gv = wfc_g->fft_to_gv();
-  long NX = wfc_g->mesh(0), NY = wfc_g->mesh(1), NZ = wfc_g->mesh(2);
-  nda::array<int, 2> mill_w(ngm, 3);
-  utils::generate_miller_index(wfc_g->gv_to_fft(), mill_w, wfc_g->mesh());
+  // k+q map (crystal coordinates)
   auto kpts_crys = mf.kpts_crystal();
-  auto kcart = mf.kpts();
-  auto recv_ = mf.recv();
+  nda::array<double, 1> q(3); q(0) = q_cryst(0); q(1) = q_cryst(1); q(2) = q_cryst(2);
+  nda::array<int, 1> kpq_map(mf.nkpts());
+  utils::calculate_kpq_map(kpts_crys, q, kpq_map);
 
   int rank = mpi->comm.rank(), np = mpi->comm.size();
   auto [k0, k1] = itertools::chunk_range(0L, nk, long(np), long(rank));
@@ -408,73 +466,35 @@ auto pseudopot::eph_vertex_nonlocal_from_fullbz(MF_t &mf, nda::array_const_view<
   nda::array<ComplexType, 5> gloc(nspin, nmodes, nk_loc, nb, nb);
   gloc() = ComplexType(0.0);
 
-  nda::array<ComplexType, 2> psi_k(nb, ngm);
-  nda::array<ComplexType, 3> psi_w(3, nb, ngm);
-  nda::array<ComplexType, 2> buff(1, npwx);
-  nda::array<ComplexType, 1> vkb(ngm);
+  // Bmat(m, mu') of one k (see eph_vertex_nonlocal), from the overlaps at that k alone
   nda::array<ComplexType, 2> P0(nproj, nb);
-  nda::array<ComplexType, 3> P1(3, nproj, nb);
-  nda::array<ComplexType, 2> Bmat_k(nb, M), W(nb, M);
-  nda::array<int, 2> mill_qe;
-  nda::array<long, 1> k2g_k(npwx);
-
-  for (long kl = 0; kl < nk_loc; ++kl) {
-    long k = k_list.empty() ? k0 + kl : k_list[k0 + kl];
-    long ik_qe = utils::find_kpoint(k_qe, kpts_crys(k, 0), kpts_crys(k, 1), kpts_crys(k, 2));
-    utils::check(ik_qe >= 0, "eph_vertex_nonlocal_from_fullbz: k={} not found in fullbz kpoints.", k);
-    std::array<int, 3> G0;
-    for (int d = 0; d < 3; ++d) G0[d] = int(std::lround(kpts_crys(k, d) - k_qe(ik_qe, d)));
-
-    int npw_k = npw_qe(ik_qe);
-    mill_qe.resize(npw_k, 3);
-    nda::h5_read(fb_grp, "miller_k" + std::to_string(ik_qe), mill_qe);
-    for (int i = 0; i < npw_k; ++i) {
-      long n1 = mill_qe(i, 0) - G0[0]; if (n1 < 0) n1 += NX;
-      long n2 = mill_qe(i, 1) - G0[1]; if (n2 < 0) n2 += NY;
-      long n3 = mill_qe(i, 2) - G0[2]; if (n3 < 0) n3 += NZ;
-      utils::check(n1 >= 0 && n1 < NX && n2 >= 0 && n2 < NY && n3 >= 0 && n3 < NZ,
-                   "eph_vertex_nonlocal_from_fullbz: shifted Miller out of bounds");
-      long N = (n1 * NY + n2) * NZ + n3;
-      utils::check(N >= 0 && N < wfc_nnr, "eph_vertex_nonlocal_from_fullbz: grid index out of bounds");
-      k2g_k(i) = fft2gv(N);
-      utils::check(k2g_k(i) >= 0 && k2g_k(i) < ngm, "eph_vertex_nonlocal_from_fullbz: unmapped G vector");
-    }
-
-    mf.get_orbital_set('w', 0, int(k), range(nb), psi_k);
-    for (long g = 0; g < ngm; ++g) {
-      double kpg[3];
-      for (int d = 0; d < 3; ++d)
-        kpg[d] = kcart(k, d)
-               + double(mill_w(g, 0)) * recv_(0, d)
-               + double(mill_w(g, 1)) * recv_(1, d)
-               + double(mill_w(g, 2)) * recv_(2, d);
-      for (long ia = 0; ia < nb; ++ia) {
-        ComplexType v = psi_k(ia, g);
-        for (int d = 0; d < 3; ++d) psi_w(d, ia, g) = kpg[d] * v;
-      }
-    }
-
-    for (int ib = 0; ib < nproj; ++ib) {
-      read_projector_vkb(fb_grp, ik_qe, ib, npw_k, k2g_k(), buff, vkb);
-      nda::blas::gemv(ComplexType(1.0), psi_k, vkb, ComplexType(0.0), P0(ib, all));
-      for (int d = 0; d < 3; ++d)
-        nda::blas::gemv(ComplexType(1.0), psi_w(d, all, all), vkb, ComplexType(0.0), P1(d, ib, all));
-    }
-
+  nda::array<ComplexType, 3> P1(3, nproj, nb), P2(0, nproj, nb);
+  auto fill_Bmat = [&](long k, nda::array<ComplexType, 2>& Bmat) {
+    fullbz_overlaps_at_k(mf, fb_grp, k, P0, P1, P2);
     for (long m = 0; m < nb; ++m)
       for (long ip = 0; ip < nproj; ++ip) {
         ComplexType b = P0(ip, m);
         for (int idir = 0; idir < 3; ++idir) {
           ComplexType db = ComplexType(0.0, 1.0) * P1(idir, ip, m);
-          Bmat_k(m, ip + nproj * idir) = (b + db) / s2;
-          Bmat_k(m, ip + nproj * (idir + 3)) = (b - db) / s2;
+          Bmat(m, ip + nproj * idir) = (b + db) / s2;
+          Bmat(m, ip + nproj * (idir + 3)) = (b - db) / s2;
         }
       }
+  };
+
+  // g(k)[m,n] = sum_mu' conj(Bmat(k+q)(m,mu')) D_thc(mu',mode) Bmat(k)(n,mu')
+  nda::array<ComplexType, 2> Bmat_k(nb, M), Bmat_kq(nb, M), W(nb, M);
+  for (long kl = 0; kl < nk_loc; ++kl) {
+    long k = k_list.empty() ? k0 + kl : k_list[k0 + kl];
+    long kq = kpq_map(k);
+    fill_Bmat(k, Bmat_k);
+    if (kq != k) fill_Bmat(kq, Bmat_kq);
+    auto const& Bmat_bra = (kq == k) ? Bmat_k : Bmat_kq;
 
     for (long imode = 0; imode < nmodes; ++imode) {
       for (long m = 0; m < nb; ++m)
         for (long mu = 0; mu < M; ++mu)
-          W(m, mu) = std::conj(Bmat_k(m, mu)) * Dthc(mu, imode);
+          W(m, mu) = std::conj(Bmat_bra(m, mu)) * Dthc(mu, imode);
       nda::blas::gemm(ComplexType(1.0), W, nda::transpose(Bmat_k),
                       ComplexType(0.0), gloc(0, imode, kl, all, all));
     }
@@ -508,10 +528,11 @@ auto pseudopot::eph_vertex_nonlocal_d2(MF_t &mf)
 
   utils::check(npol == 1, "pseudopot::eph_vertex_nonlocal_d2: only npol=1 supported.");
   utils::check(nspin == 1, "pseudopot::eph_vertex_nonlocal_d2: only nspin=1 supported.");
-  utils::check(mf.nkpts() == nkpts_ibz,
+  const bool view = mf.is_parent_unfold_view();  // true: pp is that of the symmetry-reduced parent, projectors per k
+  utils::check(view or mf.nkpts() == nkpts_ibz,
                "eph_vertex_nonlocal_d2: requires a full-BZ k-grid (nkpts == nkpts_ibz).");
 
-  long nk     = nkpts_ibz;
+  long nk     = mf.nkpts();
   long nb     = mf.nbnd();
   long nproj  = n_proj();
   long nat    = ityp.size();
@@ -520,7 +541,22 @@ auto pseudopot::eph_vertex_nonlocal_d2(MF_t &mf)
   // projector overlaps at q=0: P(0)=<beta|phi>, P(1..3)=<beta|(k+G)_d phi>,
   // P2(p)=<beta|(k+G)_i(k+G)_j phi> for the 6 symmetric Cartesian pairs.
   nda::array<ComplexType,5> P, P2;
-  eph_projector_overlaps(mf, P, &P2);
+  std::optional<h5::file> file;  // a default-constructed h5::file is an in-memory file, so it is opened only for a view
+  h5::group fb_grp;
+  if( view ) {
+    // Using the full-BZ projectors of the parent file, one k at a time
+    utils::check(ptype == pp_ncpp_t and input_file_type == mf::h5_input_type,
+                 "eph_vertex_nonlocal_d2: a full_bz_view requires NCPP h5 input.");
+    file.emplace(input_file_name, 'r');
+    h5::group hgrp = h5::group(*file).open_group("Hamiltonian");
+    std::string pp_type;
+    h5::h5_read_attribute(hgrp, "pp_type", pp_type);
+    fb_grp = hgrp.open_group(pp_type + "/fullbz");
+  } else {
+    // Using the overlaps at every k of the full-BZ file
+    eph_projector_overlaps(mf, P, &P2);
+  }
+  nda::array<ComplexType,3> Pk(4, nproj, nb), P2k(6, nproj, nb);   // overlaps at the current k
 
   // per-projector atom index and diagonal KB strength D_mu (Hartree, ONCV)
   auto D = Dion();   // (nsp, nhm, nhm)
@@ -554,6 +590,14 @@ auto pseudopot::eph_vertex_nonlocal_d2(MF_t &mf)
 
   for(long k=k0; k<k1; ++k) {
     long kl = k - k0;
+    if( view ) {
+      auto P0k = Pk(0,all,all);
+      auto P1k = Pk(range(1,4),all,all);
+      fullbz_overlaps_at_k(mf, fb_grp, k, P0k, P1k, P2k);
+    } else {
+      Pk  = P(all,0,k,all,all);
+      P2k = P2(all,0,k,all,all);
+    }
     for(long ka=0; ka<nat; ++ka) {
       long off = ofs(ka), nmu = nh(ityp(ka));
       if(nmu == 0) continue;
@@ -566,22 +610,22 @@ auto pseudopot::eph_vertex_nonlocal_d2(MF_t &mf)
       for(long j=0; j<nmu; ++j) {
         ComplexType Dj = D(ityp(ka), j, j);
         for(long m=0; m<nb; ++m) {
-          DP0(j,m) = Dj * P(0,0,k,off+j,m);
-          for(int d=0; d<3; ++d) DP1[d](j,m) = Dj * P(d+1,0,k,off+j,m);
-          for(int p=0; p<6; ++p) DP2[p](j,m) = Dj * P2(p,0,k,off+j,m);
+          DP0(j,m) = Dj * Pk(0,off+j,m);
+          for(int d=0; d<3; ++d) DP1[d](j,m) = Dj * Pk(d+1,off+j,m);
+          for(int p=0; p<6; ++p) DP2[p](j,m) = Dj * P2k(p,off+j,m);
         }
       }
 
       // bra blocks (unscaled), (nmu, nb) views
-      auto P0b = P(0,0,k,mu_rng,all);
+      auto P0b = Pk(0,mu_rng,all);
 
       for(int i=0; i<3; ++i) {
         for(int j=0; j<3; ++j) {
           int  pij   = pair_of(i,j);
           auto gout  = g2loc(0,ka,i,j,kl,all,all);
-          auto P2b   = P2(pij,0,k,mu_rng,all);
-          auto P1i   = P(i+1,0,k,mu_rng,all);
-          auto P1j   = P(j+1,0,k,mu_rng,all);
+          auto P2b   = P2k(pij,mu_rng,all);
+          auto P1i   = Pk(i+1,mu_rng,all);
+          auto P1j   = Pk(j+1,mu_rng,all);
           // g2(m,n) = sum_mu D_mu [ -conj(P2_ij)_m P0_n - conj(P0)_m P2_ij_n
           //                         + conj(P1_i)_m P1_j_n + conj(P1_j)_m P1_i_n ]
           nda::blas::gemm(ComplexType(-1.0), nda::dagger(P2b), DP0,      ComplexType(0.0), gout);

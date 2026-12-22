@@ -219,9 +219,10 @@ class pseudopot
   auto eph_vertex_nonlocal(MF_t& mf, nda::array_const_view<double,1> q_cryst, std::vector<long> const& k_list = {})
     -> nda::array<ComplexType,5>;
 
-  /// Nonlocal q=0 bare e-ph vertex reading full-BZ projectors directly from
-  /// Hamiltonian/<pp_type>/fullbz of a symmetry-reduced parent h5 file (for parent_unfold_view), at the k points of
-  /// k_list (the k axis of the result; empty: all k points).
+  /// eph_vertex_nonlocal for a parent_unfold_view mf (eph_vertex_nonlocal forwards to it): same g_nl, same phase
+  /// convention (the projectors of the k + q mesh point, no umklapp phase), with the projector overlaps built per k from
+  /// Hamiltonian/<pp_type>/fullbz of the symmetry-reduced parent h5 file and the orbitals of the view. At the k points
+  /// of k_list (the k axis of the result; empty: all k points).
   template<typename MF_t>
   auto eph_vertex_nonlocal_from_fullbz(MF_t& mf, nda::array_const_view<double,1> q_cryst, std::vector<long> const& k_list = {})
     -> nda::array<ComplexType,5>;
@@ -402,6 +403,20 @@ class pseudopot
   void build_projector_k2g(MF_t& mf, h5::group& grp,
                            nda::array_const_view<int,1> npw,
                            nda::array_view<long,2> k2g);
+
+  // The projector overlaps of the orbitals psi (nb, ngm) at one k, with the projectors of group grp at its k-point
+  // index ik_grp: P0(mu, a) = <beta_mu|psi_a>, P1(d, mu, a) = <beta_mu|(k+G)_d psi_a> and, if P2.extent(0) > 0,
+  // P2(p, mu, a) = <beta_mu|(k+G)_i(k+G)_j psi_a> (six symmetric pairs). kcart: k in Cartesian 1/bohr; k2g_k: projector
+  // Miller index -> 'w' grid index. Shared by eph_projector_overlaps and fullbz_overlaps_at_k.
+  void projector_overlaps_at_k(h5::group& grp, long ik_grp, int npw_k, nda::array_const_view<long,1> k2g_k, int npwx,
+                               nda::array_const_view<double,1> kcart, nda::array_const_view<int,2> mill_w,
+                               nda::array_const_view<double,2> recv, auto const& psi, auto&& P0, auto&& P1, auto&& P2);
+
+  // projector_overlaps_at_k at the full-BZ k point k of a parent_unfold_view mf (npol = 1, spin 0): orbitals of the view,
+  // projectors of the group fb_grp = Hamiltonian/<pp_type>/fullbz of the parent h5 file, whose k point may differ from
+  // k by a reciprocal lattice vector G0. Used by eph_vertex_nonlocal_from_fullbz and eph_vertex_nonlocal_d2.
+  template<typename MF_t>
+  void fullbz_overlaps_at_k(MF_t& mf, h5::group& fb_grp, long k, auto&& P0, auto&& P1, auto&& P2);
 
   // Read projector `ib` at IBZ k-point `k` ("projector_k{k}"), scatter its
   // conjugate onto the truncated 'w' grid via k2g_k, returning vkb(ngm). `buff`

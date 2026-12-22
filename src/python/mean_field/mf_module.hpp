@@ -68,6 +68,16 @@ namespace coqui_py {
     Mf& operator=(Mf const&) = default;
     Mf& operator=(Mf &&) = default;
 
+    /// In-memory full-BZ view of this symmetry-reduced mean field: the orbitals at every k are rotated from the IBZ on
+    /// demand, nothing is written to disk. The view keeps this mean field alive. Pair it with
+    /// ThcCoulomb.full_bz_view for run_lr / run_phonon from the IBZ ground-state checkpoint.
+    Mf full_bz_view() const {
+      utils::check(_mf->nkpts_ibz() < _mf->nkpts(),
+                   "Mf.full_bz_view: the mean field is not symmetry-reduced (nkpts_ibz = nkpts = {}); use it as it is.",
+                   _mf->nkpts());
+      return Mf(std::make_shared<mf::MF>(mf::bdft::bdft_readonly(_mf)));
+    }
+
     bool operator==(const Mf& other) const {
       return _mf == other._mf;
     }
@@ -216,6 +226,8 @@ namespace coqui_py {
     std::tuple<nda::array<ComplexType, 5>, nda::array<ComplexType, 3>,
                nda::array<int, 1>, nda::array<int, 1>, nda::array<int, 1>>
     eph_projector_overlaps() const {
+      utils::check(not _mf->is_parent_unfold_view(),
+                   "Mf.eph_projector_overlaps: not available on a full_bz_view mean field.");
       hamilt::pseudopot pp(*_mf);
       nda::array<ComplexType, 5> P;
       pp.eph_projector_overlaps(*_mf, P);
@@ -229,7 +241,7 @@ namespace coqui_py {
     /// on every other rank. npol=1, full-BZ k-grid.
     nda::array<ComplexType, 5> eph_vertex_nonlocal(
         nda::array_const_view<double, 1> q_cryst) const {
-      hamilt::pseudopot pp(*_mf);
+      hamilt::pseudopot pp(pseudopot_mf());
       return pp.eph_vertex_nonlocal(*_mf, q_cryst);
     }
 
@@ -265,7 +277,7 @@ namespace coqui_py {
     /// empty on every other rank. npol=1, full-BZ k-grid. Use together with a local
     /// part (e.g. eph_vertex_local on a d^2V_loc field at q=0) to assemble g2.
     nda::array<ComplexType, 7> eph_vertex_nonlocal_d2() const {
-      hamilt::pseudopot pp(*_mf);
+      hamilt::pseudopot pp(pseudopot_mf());
       return pp.eph_vertex_nonlocal_d2(*_mf);
     }
 
@@ -281,7 +293,7 @@ namespace coqui_py {
     /// "g2_bare"/"d2H0_bare" quantity QE stores at q=Gamma. Returned full on the
     /// MPI root and empty on every other rank. npol=1, full-BZ k-grid.
     nda::array<ComplexType, 7> compute_bare_eph_vertex_d2() const {
-      hamilt::pseudopot pp(*_mf);
+      hamilt::pseudopot pp(pseudopot_mf());
       // nonlocal part, compact atom-diagonal (nspin,nat,3,3,nk,nb,nb); root only
       auto g2 = pp.eph_vertex_nonlocal_d2(*_mf);
       // local part: 6*nat symmetric-pair d2V fields, evaluated at q=0
@@ -323,6 +335,14 @@ namespace coqui_py {
 
     C2PY_IGNORE
     auto get_mf() const { return _mf; }
+
+    /// Mean field whose file holds the pseudopotential: the symmetry-reduced parent of a full_bz_view, else this one.
+    C2PY_IGNORE
+    mf::MF& pseudopot_mf() const {
+      if (not _mf->is_parent_unfold_view()) return *_mf;
+      mf::check_full_bz_projectors(*_mf->parent_mf());
+      return *_mf->parent_mf();
+    }
 
     friend std::ostream& operator<<(std::ostream& out, const Mf& handler) {
       out << "CoQuí mean-field state\n"

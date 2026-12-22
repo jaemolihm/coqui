@@ -96,6 +96,34 @@ lr_unperturbed_state load_lr_unperturbed_state(utils::mpi_context_t<mpi3::commun
                                                std::string const& h0_source, std::string const& prefix,
                                                std::string const& input_grp, long input_iter,
                                                std::string const& unperturbed, utils::TimerManager& init_timer) {
+  if (mf.is_parent_unfold_view()) {
+    // 0. A full-BZ view: load on the IBZ parent, then expand each array and release the IBZ one
+    auto& parent = *mf.parent_mf();
+    auto ibz = load_lr_unperturbed_state(mpi, parent, ft, h0_source, prefix, input_grp, input_iter, unperturbed,
+                                         init_timer);
+    auto expand = [&](auto& sA, trev_rule rule) {
+      auto sA_full = expand_ibz_to_full_bz(mpi, parent, sA, rule);
+      { auto released = std::move(sA); }
+      return sA_full;
+    };
+    init_timer.start("LR_INIT_UPDATE_G");
+    simple_dyson dyson(&mf, &ft, expand_ibz_to_full_bz(mpi, parent, ibz.dyson.sH0_skij(), trev_rule::conjugate),
+                       expand_ibz_to_full_bz(mpi, parent, ibz.dyson.sS_skij(), trev_rule::conjugate));
+    auto sF_skij = expand(ibz.sF_skij, trev_rule::conjugate);
+    auto sDm_skij = expand(ibz.sDm_skij, trev_rule::conjugate);
+    std::optional<math::shm::shared_array<Array_view_5D_t>> opt_sG_tskij;
+    opt_sG_tskij.emplace(expand(*ibz.opt_sG_tskij, trev_rule::conjugate));
+    ibz.opt_sG_tskij.reset();
+    auto sSigma_tskij = expand(ibz.sSigma_tskij, trev_rule::conjugate);
+    auto sG_wskij = expand(ibz.sG_wskij, trev_rule::transpose);
+    init_timer.stop("LR_INIT_UPDATE_G");
+    app_log(2, "load_lr_unperturbed_state: expanded the IBZ state in memory ({} -> {} k points)", parent.nkpts_ibz(),
+            mf.nkpts());
+    utils::memlog("load_lr_unperturbed_state: after expansion to the full BZ");
+    return lr_unperturbed_state{std::move(dyson), std::move(sF_skij), std::move(sDm_skij), std::move(opt_sG_tskij),
+                                std::move(sSigma_tskij), std::move(sG_wskij), ibz.mu};
+  }
+
   // 1. Dyson solver with the requested H0 source
   utils::check(h0_source == "compute" || h0_source == "checkpoint",
                "load_lr_unperturbed_state: h0_source must be 'compute' or 'checkpoint', got '{}'", h0_source);
@@ -221,6 +249,9 @@ lr_W_inputs load_lr_W(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_
     }
     if (!reuse_W_done) {
       // W is not reused from memory, either recompute or read from file
+      utils::check(recompute_W or not mf->is_parent_unfold_view(),
+                   "load_lr_W: a stored W has the IBZ q points of the ground state and cannot be read on a full_bz_view "
+                   "mean field; pass recompute_W=True.");
       W.ops = std::make_shared<lr_W_operands>();
       if (reuse_W) W_cache = W.ops;  // replaces any kept set; filled in place by build_lr_W_operands (W^loc by run_lr_calc)
       if (recompute_W) {

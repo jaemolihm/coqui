@@ -866,6 +866,9 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   utils::check(!field_ibz || orig_mf->nkpts_ibz() < orig_mf->nkpts(),
                "run_lr_efield_calc: field_ibz needs a symmetry-reduced mean field and THC (nkpts_ibz < nkpts), but nkpts_ibz = nkpts = {}. "
                "Use the IBZ mean field and its THC, or run without field_ibz on the full-BZ input.", orig_mf->nkpts());
+  utils::check(not orig_mf->is_parent_unfold_view(),
+               "run_lr_efield_calc: a full_bz_view input is not supported; pass the symmetry-reduced mean field and THC "
+               "with field_ibz, or an unfolded full-BZ set.");
   std::shared_ptr<mf::MF> full_mf_owner;
   std::optional<thc_reader_t> full_thc_owner;
   lap("1.1 input parse");
@@ -977,27 +980,8 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
                                          input_grp, input_iter, "checkpoint", init_timer);
   std::optional<simple_dyson> full_dyson_owner;
   if (field_ibz) {
-    auto sH0_full = math::shm::make_shared_array<Array_view_4D_t>(*mpi, {ns, nk, nb, nb}, /*striped=*/true);
-    auto sS_full = math::shm::make_shared_array<Array_view_4D_t>(*mpi, {ns, nk, nb, nb}, /*striped=*/true);
-    auto kp_to_ibz = orig_mf->kp_to_ibz();
-    auto kp_trev = orig_mf->kp_trev();
-    auto H0_ibz = state.dyson.sH0_skij().local();
-    auto S_ibz = state.dyson.sS_skij().local();
-    for (long ik = mpi->node_comm.rank(); ik < nk; ik += mpi->node_comm.size()) {
-      const long ik_ibz = kp_to_ibz(ik);
-      const bool tr = kp_trev(ik);
-      for (long is = 0; is < ns; ++is) {
-        if (tr) {
-          sH0_full.local()(is, ik, nda::ellipsis{}) = nda::conj(H0_ibz(is, ik_ibz, nda::ellipsis{}));
-          sS_full.local()(is, ik, nda::ellipsis{}) = nda::conj(S_ibz(is, ik_ibz, nda::ellipsis{}));
-        } else {
-          sH0_full.local()(is, ik, nda::ellipsis{}) = H0_ibz(is, ik_ibz, nda::ellipsis{});
-          sS_full.local()(is, ik, nda::ellipsis{}) = S_ibz(is, ik_ibz, nda::ellipsis{});
-        }
-      }
-    }
-    sH0_full.node_sync();
-    sS_full.node_sync();
+    auto sH0_full = expand_ibz_to_full_bz(*mpi, *orig_mf, state.dyson.sH0_skij(), trev_rule::conjugate);
+    auto sS_full = expand_ibz_to_full_bz(*mpi, *orig_mf, state.dyson.sS_skij(), trev_rule::conjugate);
     full_dyson_owner.emplace(mf.get(), &ft, std::move(sH0_full), std::move(sS_full));
   }
   auto& gs_dyson = field_ibz ? *full_dyson_owner : state.dyson;

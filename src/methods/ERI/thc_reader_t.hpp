@@ -805,14 +805,15 @@ namespace methods {
       if(x_range == y_range) {
         return X<MEM>(is,ip,ik);
       } else {
-        utils::check(_Y_shm.has_value(), "thc_reader::Y(is,ik): _Y_shm has no value.");
+        auto const& y_shm = _parent_view ? _parent_view->parent->_Y_shm : _Y_shm;
+        utils::check(y_shm.has_value(), "thc_reader::Y(is,ik): _Y_shm has no value.");
         utils::check(is >= 0 and is < _ns, "Error in thc::reader_t::Y(is,ip,ik): is out of bounds: is:{}",is);
         utils::check(ip >= 0 and ip < _npol, "Error in thc::reader_t::Y(is,ip,ik): is out of bounds: ip:{}",ip);
         _Timer.start("READ_X");
         int id = is*_npol_in_basis+ip;
         if(_ns_in_basis == 1) id = std::min(ip,_npol_in_basis-1);
         else if(_npol_in_basis == 1) id = is;
-        auto Ysk = _Y_shm.value().local()(id, ik, nda::ellipsis{});
+        auto Ysk = y_shm.value().local()(id, ik, nda::ellipsis{});
         _Timer.stop("READ_X");
         if constexpr (MEM == HOST_MEMORY) {
           return std::as_const(Ysk);  // to make sure it is not modified
@@ -825,22 +826,14 @@ namespace methods {
     template<MEMORY_SPACE MEM = HOST_MEMORY>
     auto Y() const {
       _check_initialized("Y");
+      if(x_range == y_range) return X<MEM>();
+      auto const& y_shm = _parent_view ? _parent_view->parent->_Y_shm : _Y_shm;
+      utils::check(y_shm.has_value(), "thc_reader::Y(): _Y_shm has no value.");
       if constexpr (MEM == HOST_MEMORY) {
-        if(x_range == y_range) {
-          auto X_ = _X_shm.local();
-          return std::as_const(X_);
-        } else {
-          utils::check(_Y_shm.has_value(), "thc_reader::Y(): _Y_shm has no value.");
-          auto Y_ = _Y_shm.value().local();
-          return std::as_const(Y_);
-        }
+        auto Y_ = y_shm.value().local();
+        return std::as_const(Y_);
       } else {
-        if(x_range == y_range) {
-          return memory::to_memory_space<MEM>(_X_shm.local());
-        } else {
-          utils::check(_Y_shm.has_value(), "thc_reader::Y(): _Y_shm has no value.");
-          return memory::to_memory_space<MEM>(_Y_shm.value().local());
-        }
+        return memory::to_memory_space<MEM>(y_shm.value().local());
       }
     }
 

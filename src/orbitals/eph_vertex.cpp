@@ -29,6 +29,7 @@
 #include "nda/blas.hpp"
 
 #include "orbitals/eph_vertex.h"
+#include "mean_field/symmetry/unfold_bz.h"
 #include "hamiltonian/pseudo/pseudopot.h"
 
 namespace orbitals
@@ -159,19 +160,10 @@ auto bare_eph_vertex(mf::MF& mf, nda::array_const_view<double,1> q_cryst, std::v
     app_log(2, "bare_eph_vertex: {:<32s} {:9.3f} s", part, now - t_mark);
     t_mark = now;
   };
-  if (mf.is_parent_unfold_view()) {
-    auto pmf = mf.parent_mf();
-    hamilt::pseudopot pp(*pmf);
-    auto dv = pp.build_dvloc_ion(mf, q_cryst);
-    lap("pseudopotential, dV_loc");
-    auto g = eph_vertex_local<HOST_MEMORY>(mf, dv(), q_cryst, k_list);
-    lap("local part");
-    g += pp.eph_vertex_nonlocal_from_fullbz(mf, q_cryst, k_list);
-    lap("nonlocal part");
-    return g;
-  }
+  // A full_bz_view mf takes the pseudopotential (and its full-BZ projectors) of its symmetry-reduced parent
+  if (mf.is_parent_unfold_view()) mf::check_full_bz_projectors(*mf.parent_mf());
   // 1. Local part from the ionic dV_loc on the FFT grid
-  hamilt::pseudopot pp(mf);
+  hamilt::pseudopot pp(mf.is_parent_unfold_view() ? *mf.parent_mf() : mf);
   auto dv = pp.build_dvloc_ion(mf, q_cryst);                     // (nmodes, nnr), Ha
   lap("pseudopotential, dV_loc");
   auto g = eph_vertex_local<HOST_MEMORY>(mf, dv(), q_cryst, k_list);
