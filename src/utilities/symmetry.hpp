@@ -1061,11 +1061,11 @@ auto generate_dmatrix(MF_t &mf,
                                            nda::transpose(psi(0,b_rng,all)),
                           ComplexType(0.0),Temp(nda::range(nb),nda::range(nb)));
           update_D_unitary_error(Temp(nda::range(nb),nda::range(nb)), isk);
-          // dump into sp_d
+          // dump into sp_d: all nb*nb entries of the block, so the stored block is the unitary D block
+          // (small entries are genuine rotation components)
           for( int a=0; a<nb; ++a )
             for( int b=0; b<nb; ++b )
-              if( std::abs(Temp(a,b)) > 1e-8 )
-                sp_d[ib+a][ib+b] = Temp(a,b);  
+              sp_d[ib+a][ib+b] = Temp(a,b);
         } else {
           nda::blas::gemm(ComplexType(1.0),psi(1,b_rng,all),
                                            nda::transpose(psi(0,b_rng,all)),
