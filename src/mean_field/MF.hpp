@@ -27,6 +27,7 @@
 #include "IO/ptree/ptree_utilities.hpp"
 #include "utilities/variant_helpers.hpp"
 #include "utilities/concepts.hpp"
+#include "utilities/symmetry.hpp"
 
 #include <map>
 #include <complex>
@@ -299,6 +300,57 @@ class MF
     { return std::visit( [&](auto&& v) { return v.nbnd(); }, var ); }
     auto nbnd_aux() const 
     { return std::visit( [&](auto&& v) { return v.nbnd_aux(); }, var ); }
+    bool has_padded_bands() const
+    {
+      if(std::holds_alternative<qe::qe_readonly>(var))
+        return std::get<qe::qe_readonly>(var).has_padded_bands();
+      if(std::holds_alternative<bdft::bdft_readonly>(var))
+        return std::get<bdft::bdft_readonly>(var).has_padded_bands();
+      return false;
+    }
+    // True if the mean field was determined with keep_multiplets: no band cut may split a multiplet
+    bool keep_multiplets() const
+    {
+      if(std::holds_alternative<qe::qe_readonly>(var))
+        return std::get<qe::qe_readonly>(var).keep_multiplets();
+      if(std::holds_alternative<bdft::bdft_readonly>(var))
+        return std::get<bdft::bdft_readonly>(var).keep_multiplets();
+      return false;
+    }
+    // Original bands per k of an augmented basis built with keep_multiplets; empty otherwise
+    nda::array<int, 1> nbnd_orig_k() const
+    {
+      if(std::holds_alternative<bdft::bdft_readonly>(var))
+        return nda::array<int, 1>(std::get<bdft::bdft_readonly>(var).nbnd_orig_k());
+      return nda::array<int, 1>{};
+    }
+    // nbnd_mf of an augmented basis built with keep_multiplets (-1 otherwise)
+    int augmented_nbnd_mf() const
+    {
+      if(std::holds_alternative<bdft::bdft_readonly>(var))
+        return std::get<bdft::bdft_readonly>(var).augmented_nbnd_mf();
+      return -1;
+    }
+    int nbnd_k(int ik) const
+    {
+      if(std::holds_alternative<qe::qe_readonly>(var))
+        return std::get<qe::qe_readonly>(var).nbnd_k(ik);
+      if(std::holds_alternative<bdft::bdft_readonly>(var))
+        return std::get<bdft::bdft_readonly>(var).nbnd_k(ik);
+      return int(nbnd());
+    }
+    // Active band counts of the IBZ k-points, the first nkpts_ibz entries of nbnd_k(): the layout of the tensors
+    // with an IBZ k axis (H0, F, MO, E, ...).
+    nda::array<int, 1> nbnd_k_ibz() const
+    { return nda::array<int, 1>(nbnd_k()(nda::range(nkpts_ibz()))); }
+    nda::array<int, 1> nbnd_k() const
+    {
+      if(std::holds_alternative<qe::qe_readonly>(var))
+        return nda::array<int, 1>(std::get<qe::qe_readonly>(var).nbnd_k());
+      if(std::holds_alternative<bdft::bdft_readonly>(var))
+        return nda::array<int, 1>(std::get<bdft::bdft_readonly>(var).nbnd_k());
+      return nda::array<int, 1>(nkpts(), int(nbnd()));
+    }
     auto nspin_in_basis() const 
     { return std::visit( [&](auto&& v) { return v.get_sys().nspin_in_basis; }, var ); }
     auto npol_in_basis() const 
@@ -312,6 +364,24 @@ class MF
     { 
       auto a = std::visit( [&](auto&& v) { return v.get_sys().eigval(); }, var ); 
       return a(nda::range::all,nda::range::all,nda::range(nbnd()));
+    }
+    // Number of bands per k that holds the first n bands without splitting a multiplet of the mean field. With
+    // keep_multiplets this is the smallest eigenvalue gap >= n among the levels of k (its nbnd_k(k) active bands; the
+    // M(k) originals of an augmented basis, whose other states have no spectrum), otherwise n at every k. Aborts if n
+    // exceeds the levels of some k. Gives M(k) of the delta-psi augmentation and N_P(k) of the THC protected bands.
+    nda::array<int, 1> closed_nbnd_k(long n) const
+    {
+      nda::array<int, 1> res(nkpts(), int(n));
+      if(not keep_multiplets()) return res;
+      auto levels = is_augmented() ? nbnd_orig_k() : nbnd_k();
+      auto eig = eigval();
+      for(int ik=0; ik<nkpts(); ++ik) {
+        long m = utils::degenerate_gap_up(eig(0,ik,nda::range(levels(ik))), n);
+        utils::check(m >= 0, "closed_nbnd_k: {} bands requested, but k index {} has only {} with a spectrum (the active "
+                     "bands of the mean field, or the originals of an augmented basis).", n, ik, levels(ik));
+        res(ik) = int(m);
+      }
+      return res;
     }
     auto occ(int is, int ik, int n) const { return occ()(is,ik,n); }
     auto eigval(int is, int ik, int n) const { return eigval()(is,ik,n); }
@@ -395,8 +465,9 @@ class MF
 
     // Per-band THC fit weights over the full BZ, (nspin, nkpts, nbnd): for an
     // augmented basis, min(s,1) for the augmentation states (s = residual
-    // singular value of the dtau_step-scaled raw state) and 1 for the original
-    // bands. All ones for non-augmented systems (and augmented files that
+    // singular value of the dtau_step-scaled raw state; with keep_multiplets
+    // its mean over the multiplet of s), 1 for the original bands and a tiny
+    // positive value on zero-padded slots. All ones for non-augmented systems (and augmented files that
     // predate the weights).
     nda::array<double,3> augmented_band_weights() const
     {
@@ -433,6 +504,26 @@ class MF
     template<nda::ArrayOfRank<4> A4D>
     void get_orbital_set(char OT, int ispin, nda::range k_rng, nda::range b_rng, nda::range p_rng, A4D&& Orb, nda::range r = {-1,-1})
     { std::visit( [&](auto&& v) { v.get_orbital_set(OT,ispin,k_rng,b_rng,p_rng,std::forward<A4D>(Orb),r); }, var ); }
+
+    // Bands stored in the file at each k-point (>= nbnd()); nbnd() for the readers without stored files
+    int nbnd_stored() const
+    {
+      if(std::holds_alternative<qe::qe_readonly>(var))
+        return std::get<qe::qe_readonly>(var).nbnd_stored();
+      if(std::holds_alternative<bdft::bdft_readonly>(var))
+        return std::get<bdft::bdft_readonly>(var).nbnd_stored();
+      return int(nbnd());
+    }
+    // 'w' orbitals as stored on disk, padded and cut bands included (qe and bdft readers only)
+    void get_stored_orbital_set(int ispin, int k, nda::range b_rng, nda::array_view<ComplexType,2> Orb, nda::range r)
+    {
+      if(std::holds_alternative<qe::qe_readonly>(var))
+        std::get<qe::qe_readonly>(var).get_stored_orbital_set(ispin,k,b_rng,Orb,r);
+      else if(std::holds_alternative<bdft::bdft_readonly>(var))
+        std::get<bdft::bdft_readonly>(var).get_stored_orbital_set(ispin,k,b_rng,Orb,r);
+      else
+        utils::check(false, "MF::get_stored_orbital_set: not supported by this mean-field reader.");
+    }
 
     // Raw orbital-read IO diagnostic (only implemented by readers that support
     // it, e.g. qe_readonly). No-op otherwise. Bracket a read phase with

@@ -22,6 +22,7 @@
 #include "chkpt_utils.h"
 #include "utilities/check.hpp"
 #include "mean_field/symmetry/unfold_bz.h"
+#include "mean_field/active_bands.hpp"
 #include "numerics/imag_axes_ft/iaft_utils.hpp"
 #include "utilities/h5_utils.hpp"
 
@@ -46,6 +47,7 @@ void write_metadata(communicator_t &comm, const mf::MF &mf, const imag_axes_ft::
     h5::h5_write(sys_grp, "number_of_kpoints", mf.nkpts());
     h5::h5_write(sys_grp, "number_of_kpoints_ibz", mf.nkpts_ibz());
     h5::h5_write(sys_grp, "number_of_orbitals", mf.nbnd());
+    if (mf.has_padded_bands()) nda::h5_write(sys_grp, "nbnd_k", mf.nbnd_k(), false);
     h5::h5_write(sys_grp, "number_of_polarizations", mf.npol());
     h5::h5_write(sys_grp, "volume", mf.volume());
     h5::h5_write(sys_grp, "madelung", mf.madelung());
@@ -170,6 +172,22 @@ void dump_scf(communicator_t &comm, long iter,
     h5::h5_write(iter_grp, "mu", mu);
   }
   comm.barrier();
+}
+
+void check_nbnd_k(mpi3::communicator &comm, const mf::MF &mf, std::string output) {
+  // 1. root reads system/nbnd_k (empty: legacy all-active file) and broadcasts it
+  long n_stored = 0;
+  nda::array<int, 1> nbnd_k_stored;
+  if (comm.root()) {
+    h5::file file(output + ".mbpt.h5", 'r');
+    nbnd_k_stored = mf::read_stored_nbnd_k(h5::group(file).open_group("system"));
+    n_stored = nbnd_k_stored.extent(0);
+  }
+  comm.broadcast_n(&n_stored, 1, 0);
+  if (!comm.root()) nbnd_k_stored = nda::array<int, 1>(n_stored);
+  comm.broadcast_n(nbnd_k_stored.data(), n_stored, 0);
+  // 2. same layout as the mean field in use
+  mf::check_nbnd_k_compatible(nbnd_k_stored, mf.nbnd_k(), mf.nbnd(), output + ".mbpt.h5");
 }
 
 template<typename X_t, typename Xt_t>

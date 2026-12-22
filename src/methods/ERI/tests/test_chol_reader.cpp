@@ -85,6 +85,7 @@ namespace bdft_tests
     REQUIRE(V.shape() == shape_t<3>{(long)chol.Np(), (long)chol.nbnd(), (long)chol.nbnd()});
     std::cout << "Reading type = " << chol.chol_read_type() << std::endl;
 
+    mpi->comm.barrier();
     if(mpi->comm.root())
       remove("chol_info.h5");
   }

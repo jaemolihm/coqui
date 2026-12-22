@@ -1606,6 +1606,7 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
         *mpi, {mf->nspin(), mf->nkpts_ibz(), mf->nbnd(), mf->nbnd()}));
     opt_sE_qp.emplace(math::shm::make_shared_array<nda::array_view<ComplexType, 3>>(
         *mpi, {mf->nspin(), mf->nkpts_ibz(), mf->nbnd()}));
+    chkpt::check_nbnd_k(mpi->comm, *mf, prefix);
     chkpt::read_qp_MOs(mpi->node_comm, opt_sMO_qp.value(), opt_sE_qp.value(),
                        prefix, input_grp, input_iter);
     mpi->comm.barrier();
@@ -2398,6 +2399,7 @@ nda::array<ComplexType, 5> lr_gw_sigma_DeltaG_calc(
   auto sS_skij = math::shm::make_shared_array<Array_view_4D_t>(
       *mpi, {ns, nkpts_ibz, nbnd, nbnd});
   if (div_corr) {
+    chkpt::check_nbnd_k(mpi->comm, *mf, prefix);
     chkpt::read_ovlp(mpi->node_comm, prefix, sS_skij);
   }
 
@@ -2464,6 +2466,7 @@ nda::array<ComplexType, 5> gw_evaluate_sigma_calc(
   // Read overlap matrix from checkpoint for divergence correction
   auto sS_skij = math::shm::make_shared_array<Array_view_4D_t>(
       *mpi, {ns, nkpts_ibz, nbnd, nbnd});
+  chkpt::check_nbnd_k(mpi->comm, *mf, prefix);
   chkpt::read_ovlp(mpi->node_comm, prefix, sS_skij);
 
   solvers::gw_t gw(&ft, div_treatment);
@@ -2921,6 +2924,7 @@ nda::array<ComplexType, 5> lr_gw_sigma_DeltaW_calc(
   auto sS_skij = math::shm::make_shared_array<Array_view_4D_t>(
       *mpi, {ns, nkpts_ibz, nbnd, nbnd});
   if (div_corr) {
+    chkpt::check_nbnd_k(mpi->comm, *mf, prefix);
     chkpt::read_ovlp(mpi->node_comm, prefix, sS_skij);
   }
 
@@ -3074,6 +3078,7 @@ nda::array<ComplexType, 5> gw_evaluate_sigma_with_W_calc(
   // Read overlap matrix from checkpoint for divergence correction
   auto sS_skij = math::shm::make_shared_array<Array_view_4D_t>(
       *mpi, {ns, nkpts_ibz, nbnd, nbnd});
+  chkpt::check_nbnd_k(mpi->comm, *mf, prefix);
   chkpt::read_ovlp(mpi->node_comm, prefix, sS_skij);
 
   // Use standard gw_t code path

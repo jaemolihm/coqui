@@ -161,20 +161,33 @@ def make_thc_coulomb(mf, params):
           rather than treated as ``mu = 0`` — and an ``N_P`` leaving at least one
           unoccupied band protected, since the reference band is ``N_P-1`` and
           ``E(N_P-1) - mu`` must be positive.
-          ``nbnd_protected == nbnd`` is accepted as an explicit no-op: the
+          ``nbnd_protected == nbnd`` (also with padded k-points: every active band of
+          every k is protected) is accepted as an explicit no-op: the
           unprotected tail is empty, so no weights are built and
           ``exclude_unprotected_pairs`` is forced off, giving a run identical to
           plain THC while the preconditions are still checked (a dry run).
           Passing ``exclude_unprotected_pairs=True`` explicitly in that case is an
           error rather than a silent no-op.
+          On a mean field with ``keep_multiplets`` the protected set holds whole
+          multiplets per k: ``N_P(k)`` is the first eigenvalue gap at or above
+          ``nbnd_protected`` among the active bands (among the ``M(k)`` originals of
+          an augmented basis, which are stored in it), so ``N_P(k) >= nbnd_protected``;
+          it is ``mf.closed_nbnd_k(nbnd_protected)``, an error if some k has fewer
+          bands. ``exclude_unprotected_pairs`` (below) then drops the pairs of band
+          ``a`` at k and ``b`` at k' with ``a >= N_P(k)`` and ``b >= N_P(k')``
+          (a k-dependent ``N_P(k)`` needs the CPU build). When ``N_P(k)`` or ``M(k)``
+          differ between k-points they are stored in the ``save`` file, and reading
+          it with parameters giving other counts is an error.
         - ``nbnd_orig`` *(int, optional, default ``-1``)* — number of original
           (non-augmentation) bands of an augmented mean field, i.e. where the
-          augmentation block starts in the ``[originals | augmentation]`` basis.
-          Required together with ``nbnd_protected`` on an augmented mean field and
-          rejected otherwise: the block boundary cannot be inferred from the mean
-          field. It is the split point of the two weightings above — energy
-          weights cover ``[nbnd_protected, nbnd_orig)``, augmentation singular
-          values ``[nbnd_orig, nbnd)``.
+          augmentation block starts in the ``[originals | augmentation]`` basis;
+          rejected on an ordinary mean field. It is the split point of the two
+          weightings above — energy weights cover ``[nbnd_protected, nbnd_orig)``,
+          augmentation singular values ``[nbnd_orig, nbnd)``. Required with
+          ``nbnd_protected`` on an augmented basis built without
+          ``keep_multiplets``. With ``keep_multiplets`` the basis stores the
+          originals ``M(k)``, so it is optional; if given it must equal the
+          ``nbnd_mf`` of the augmentation.
         - ``exclude_unprotected_pairs`` *(bool, optional, default ``True`` when
           ``nbnd_protected > 0``)* — research diagnostic. When ``True``, drop
           the unprotected-unprotected pair densities
@@ -182,7 +195,7 @@ def make_thc_coulomb(mf, params):
           metric AND the interpolating-vector / Coulomb-matrix (zeta) fit; the
           returned collocation and the pair densities in the ERIs are unchanged,
           so it only changes which pairs the fit prioritizes. The unprotected set
-          is the band tail ``[nbnd_protected, nbnd)`` (so ``nbnd_protected`` is
+          is the band tail ``[nbnd_protected, nbnd)`` of each k (so ``nbnd_protected`` is
           required, and on an augmented mean field the augmentation states count
           as unprotected). The zeta-fit part is implemented on the host/CPU
           backend only (a GPU run with ``True`` errors).

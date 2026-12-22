@@ -46,6 +46,7 @@
 #include "methods/ERI/thc.h"
 #include "methods/ERI/chol_reader_t.hpp"
 #include "mean_field/MF.hpp"
+#include "mean_field/active_bands.hpp"
 
 namespace methods {
 
@@ -138,7 +139,8 @@ namespace methods {
     thc_reader_t(std::shared_ptr<mf::MF> MF,
                  std::string storage,
                  std::string eri_file = "",
-                 bool get_Sinv_Ivec = false, bool intialize = true):
+                 bool get_Sinv_Ivec = false, bool intialize = true,
+                 std::optional<thc_band_counts_t> expected_counts = std::nullopt):
       _MF(MF), _mpi(_MF->mpi()), _MEM_EVAL( DEFAULT_MEMORY_SPACE ),
       _storage(string_to_eri_storage_enum(storage)), 
       _eri_file(eri_file), 
@@ -158,6 +160,7 @@ namespace methods {
       _dSinv_Ivec(std::nullopt),
       _Chi_head(_nqpts_ibz, _Np), _Chi_bar_head(_nqpts_ibz, _Np),
       _Timer() {
+      _expected_counts = std::move(expected_counts);
       if (intialize) init(false);
     };
 
@@ -411,6 +414,9 @@ namespace methods {
             h5::h5_write(grp, "number_of_bands", (int)_nbnd);
             h5::h5_write(grp, "X_orbital_range", arng);
             h5::h5_write(grp, "Y_orbital_range", brng);
+            // band layout the collocation matrices were fitted with (absent: every band active)
+            if (_MF->has_padded_bands()) nda::h5_write(grp, "nbnd_k", _MF->nbnd_k(), false);
+            write_band_counts(grp);
             nda::h5_write(grp, "kpts", _MF->kpts(), false);
             nda::h5_write(grp, "qpts", _MF->Qpts(), false);
             h5::h5_write(grp, "nkpts_ibz", _nkpts_ibz);
@@ -612,6 +618,9 @@ namespace methods {
           h5::group grp(file);
           if (_format == "bdft") {
             h5::h5_write(grp, "Np", (int)_Np);
+            // band layout the collocation matrices were fitted with (absent: every band active)
+            if (_MF->has_padded_bands()) nda::h5_write(grp, "nbnd_k", _MF->nbnd_k(), false);
+            write_band_counts(grp);
             nda::h5_write(grp, "kpts", _MF->kpts(), false);
             nda::h5_write(grp, "qpts", _MF->Qpts(), false);
             h5::h5_write(grp, "nkpts_ibz", _nkpts_ibz);
@@ -653,6 +662,35 @@ namespace methods {
       app_log(2, "***************************************************\n");
     }
 
+    /// Writes N_P(k) and M(k) of the builder next to nbnd_k; only the ones that differ between k-points.
+    void write_band_counts(h5::group& grp) {
+      auto const& N_P = _thc_builder_opt.value().get_protected_bands_k();
+      auto const& M = _thc_builder_opt.value().get_original_bands_k();
+      if (N_P.size() > 0) nda::h5_write(grp, "nbnd_protected_k", N_P, false);
+      if (M.size() > 0) nda::h5_write(grp, "nbnd_orig_k", M, false);
+    }
+
+    /// Aborts when the per-k protected or original counts of an existing THC file differ from the ones the parameters
+    /// and mean field of this run produce (thc_band_counts); an absent dataset stands for counts that are the same at
+    /// every k. Called by read() when the caller gave the expected counts (make_thc).
+    void check_band_counts(h5::group const& grp) {
+      auto check = [&](std::string const& name, nda::array<int,1> const& now) {
+        nda::array<int,1> stored;
+        if (grp.has_dataset(name)) nda::h5_read(grp, name, stored);
+        auto list = [](nda::array<int,1> const& a) {
+          std::string res;
+          for (auto n : a) res += (res.empty() ? "" : " ") + std::to_string(n);
+          return "[" + res + "]";
+        };
+        utils::check(stored.size() == now.size() and std::equal(stored.begin(), stored.end(), now.begin()),
+                     "thc_reader_t: {} of {} differs from the current run: {} in the file, {} now (counts per k; [] means "
+                     "the same count at every k). Pass the nbnd_protected (and nbnd_orig) used to build the file, or "
+                     "rebuild it.", name, _eri_file, list(stored), list(now));
+      };
+      check("nbnd_protected_k", _expected_counts->protected_k);
+      check("nbnd_orig_k", _expected_counts->original_k);
+    }
+
     void read() {
       _Timer.start("BUILD_TOTAL");
       // Cache precomputed THC ERIs
@@ -677,6 +715,9 @@ namespace methods {
         app_log(1, "[WARNING] thc_reader_t::read: THC file lacks 'ecut'/'fft_grid' datasets "
                    "(written by older versions); rho_g()/vG() will be unavailable.");
       }
+
+      mf::check_nbnd_k_compatible(mf::read_stored_nbnd_k(grp), _MF->nbnd_k(), _nbnd, _eri_file);
+      if (_expected_counts.has_value()) check_band_counts(grp);
 
       {
         std::vector<int> arng(2);  
@@ -1390,6 +1431,7 @@ namespace methods {
     std::string _X_type;
 
     std::optional<thc> _thc_builder_opt;
+    std::optional<thc_band_counts_t> _expected_counts; // counts an existing file must have (read path)
     // Plane-wave cutoff. Captured from the builder on the build path; read from
     // the THC checkpoint ("ecut") on the read path.
     double _ecut = 0.0;

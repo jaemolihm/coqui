@@ -2124,31 +2124,17 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
 
   // exclude_unprotected_pairs: unprotected-tail sub-range for the two-pass fit.
   // When active, each Ipt-block runs twice: pass 1 over all bands (as usual) and
-  // pass 2 restricted to the tail [unprot_band_start, nbnd), whose result is
+  // pass 2 restricted to the tail [N_P(k), nbnd) of each k, whose result is
   // scaled by -1 and accumulated into C_quv / Z_qug (M_keep = M_full - M_aug).
   // Both legs of each pass are sliced before the pair density is formed, so the
-  // subtracted term is |rho_tail|^2. Guarded so exclude_unprotected_pairs ==
+  // subtracted term is |rho_tail|^2; T(k) of a leg holds the tail of its own k, so a pair (a at k, b at k')
+  // is dropped iff a >= N_P(k) and b >= N_P(k'). Guarded so exclude_unprotected_pairs ==
   // false runs pass 1 only and is byte-identical.
   const bool apf_active = exclude_unprotected_pairs;
   const RealType apf_w = RealType(-1.0);
-  long a0_aug = 0, b0_aug = 0;
-  if(apf_active) {
-    utils::check(unprot_band_start >= 0,
-                 "Error in get_ZquG_Cquv_fft_shared_memory: unprot_band_start not set for "
-                 "exclude_unprotected_pairs.");
-    // Both ranges must straddle the tail start: above it the sub-range would be empty,
-    // silently turning the exclusion into a no-op instead of an error.
-    utils::check(a_range.first() <= unprot_band_start and unprot_band_start < a_range.last(),
-                 "Error in get_ZquG_Cquv_fft_shared_memory: exclude_unprotected_pairs requires an "
-                 "orbital range [{}, {}) containing the unprotected tail start ({}).",
-                 a_range.first(), a_range.last(), unprot_band_start);
-    utils::check(b_range.first() <= unprot_band_start and unprot_band_start < b_range.last(),
-                 "Error in get_ZquG_Cquv_fft_shared_memory: exclude_unprotected_pairs requires an "
-                 "orbital range [{}, {}) containing the unprotected tail start ({}).",
-                 b_range.first(), b_range.last(), unprot_band_start);
-    a0_aug = unprot_band_start - a_range.first();
-    b0_aug = unprot_band_start - b_range.first();
-  }
+  auto const a0_aug = unprot_tail_offsets(a_range, "get_ZquG_Cquv_fft_shared_memory");
+  auto const b0_aug = unprot_tail_offsets(b_range, "get_ZquG_Cquv_fft_shared_memory");
+  nda::array<long,1> const all_bands(nkpts, 0);
 
   /*
    * (Significant) Memory usage in the remaining of this routine:
@@ -2360,7 +2346,9 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
   // sX_loc rows [row0, row0+nrow_u) of the pivot axis are contracted into rows [0, nrow_u) of sTkug_u. sym: sX_loc is
   // the node-shared IBZ X (row k = IBZ k, pivots in global order), the rows are the pivots [u_first, u_first+nI) of
   // the block; otherwise sX_loc is the per-block X (row ik = position in kp_order) and the rows are this node's.
-  auto fill_Tkug_u = [&](auto& dP, auto const& sX_loc, int ispin_, int ipol_, long row0, long nrow_u, long b_lo=0) {
+  // b_lo(k): first band contracted at k (all_bands, or the unprotected tail of the leg)
+  auto fill_Tkug_u = [&](auto& dP, auto const& sX_loc, int ispin_, int ipol_, long row0, long nrow_u,
+                         nda::array<long,1> const& b_lo) {
     long nb = dP.global_shape()[2];
     auto dPloc = dP.local();
     auto g_src = dP.local_range(4);
@@ -2393,16 +2381,26 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
         if( sym ) {
           // Using IBZ k only
           if( nrow_u > 0 )
-            for( long k=0; k<nkpts_ibz; ++k )
-              nda::blas::gemm(sX_loc(k,nda::range(row0,row0+nrow_u),nda::range(b_lo,nb)),
-                              sPloc(ispin_,k,nda::range(b_lo,nb),ipol_,nda::range(c0,c1)),
-                              sTkug_u_loc(k,nda::range(0,nrow_u),nda::range(gb0+c0,gb0+c1)));
+            for( long k=0; k<nkpts_ibz; ++k ) {
+              nda::range b_rng(b_lo(k),nb);
+              auto T = sTkug_u_loc(k,nda::range(0,nrow_u),nda::range(gb0+c0,gb0+c1));
+              if( b_rng.size() > 0 )
+                nda::blas::gemm(sX_loc(k,nda::range(row0,row0+nrow_u),b_rng),
+                                sPloc(ispin_,k,b_rng,ipol_,nda::range(c0,c1)), T);
+              else
+                T = ComplexType(0.0);
+            }
         } else {
           // Using every explicit k
-          for( auto [ik,k] : itertools::enumerate(kp_order) )
-            nda::blas::gemm(sX_loc(ik,nda::range(row0,row0+nrow_u),nda::range(b_lo,nb)),
-                            sPloc(ispin_,kp_to_ibz(k),nda::range(b_lo,nb),ipol_,nda::range(c0,c1)),
-                            sTkug_u_loc(ik,nda::range(0,nrow_u),nda::range(gb0+c0,gb0+c1)));
+          for( auto [ik,k] : itertools::enumerate(kp_order) ) {
+            nda::range b_rng(b_lo(k),nb);
+            auto T = sTkug_u_loc(ik,nda::range(0,nrow_u),nda::range(gb0+c0,gb0+c1));
+            if( b_rng.size() > 0 )
+              nda::blas::gemm(sX_loc(ik,nda::range(row0,row0+nrow_u),b_rng),
+                              sPloc(ispin_,kp_to_ibz(k),b_rng,ipol_,nda::range(c0,c1)), T);
+            else
+              T = ComplexType(0.0);
+          }
         }
       }
       Timer.stop("GEMM");
@@ -2729,11 +2727,12 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
 
       // Compute one block pass over the band sub-ranges [a_lo,nb) / [b_lo,nb) and
       // extract into C_quv / Z_qug as dst = out_beta*dst + out_alpha*src. Called
-      // once over all bands (a_lo=b_lo=0, out_alpha=1, out_beta=scl_isp) and, when
+      // once over all bands (a_lo=b_lo=all_bands, out_alpha=1, out_beta=scl_isp) and, when
       // exclude_unprotected_pairs is active, a second time over the unprotected
       // tail (a_lo=a0_aug, b_lo=b0_aug, out_alpha=-1, out_beta=1) to subtract the
       // tail contribution. Buffers/FFT plan are shared across passes.
-      auto run_pass = [&](long a_lo, long b_lo, ComplexType out_alpha, ComplexType out_beta) {
+      auto run_pass = [&](nda::array<long,1> const& a_lo, nda::array<long,1> const& b_lo, ComplexType out_alpha,
+                          ComplexType out_beta) {
       // reset kI to the k-range (it is reused as the q-range in step 4c below)
       std::tie(kI0,kI1) = itertools::chunk_range(0,nkloc*nI,mpi->node_comm.size(),mpi->node_comm.rank());
       kI_rng = nda::range(kI0,kI1);
@@ -3014,7 +3013,7 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
       }; // run_pass
 
       // pass 1: all bands. pass 2 (unprotected tail, subtracted) only when active.
-      run_pass(0, 0, ComplexType(1.0), scl_isp);
+      run_pass(all_bands, all_bands, ComplexType(1.0), scl_isp);
       if(fft_on) check_trim_real();
       if(apf_active) {
         run_pass(a0_aug, b0_aug, ComplexType(apf_w), ComplexType(1.0));

@@ -91,6 +91,11 @@ namespace coqui_py {
 
     auto nelec() const { return _mf->nelec(); }
     auto nbnd() const { return _mf->nbnd(); }
+    /// Number of bands per k-point (nkpts,) that holds the first n bands without splitting a multiplet: n at every k
+    /// without keep_multiplets; with it the smallest eigenvalue gap >= n (of the active bands; of the original bands
+    /// of an augmented basis). This is N_P(k) of make_thc_coulomb(nbnd_protected=n) and M(k) of
+    /// augment_mf_dpsi(nbnd_mf=n); its maximum is the smallest nbnd_save that cuts no protected multiplet.
+    nda::array<int, 1> closed_nbnd_k(long n) const { return _mf->closed_nbnd_k(n); }
     auto nspin() const { return _mf->nspin(); }
     auto npol() const { return _mf->npol(); }
 
@@ -174,8 +179,9 @@ namespace coqui_py {
      *
      * Appends orthonormalized DFPT response wavefunctions (δψ) read from
      * {deltapsi_dir}/deltapsi_iq{iq}_mode{m}_ik{k}.hdf5, using the first R(k)
-     * bands of each mode at source k for every phonon iq in iq_list (R(k) = nbnd_aug
-     * if nbnd_aug_break_degeneracy, else extended to the next gap of the base eigenvalues). δψ(n,k)
+     * bands of each mode at source k for every phonon iq in iq_list (R(k): see
+     * orbitals::add_augmentation_dpsi). With keep_multiplets on this mean field no band cut
+     * of the basis splits a degenerate multiplet. δψ(n,k)
      * carries momentum k+q and is deposited on the 'w' grid at k+q. The buffer
      * bands m ∈ [M, nbnd) are added back using the screened vertex g_scr and
      * eigenvalues read (and converted Ry→Ha) from
@@ -197,19 +203,17 @@ namespace coqui_py {
      * @param epstol        dimensionless singular-value cutoff (thresholds s,
      *                      the residual amplitude of the dtau_step-scaled state)
      * @param dtau_step     displacement step (bohr) scaling the raw δψ states
-     * @param nbnd_aug_break_degeneracy  true: R(k) = nbnd_aug at every k; false: R(k) extended so
-     *                      that [0, R(k)) holds whole degenerate multiplets (tolerance 1e-4 Ha)
      */
     Mf augment_basis_deltapsi(const std::string& prefix, const std::string& outdir,
                           const std::string& deltapsi_dir, const std::string& elph_dir,
                           const std::vector<long>& iq_list, long nmodes,
                           const std::vector<long>& mode_list,
                           long nbnd_aug, long nbnd_mf, double smearing_deltapsi,
-                          double epstol, double dtau_step, bool nbnd_aug_break_degeneracy) const {
+                          double epstol, double dtau_step) const {
       std::string fn = outdir + "/" + prefix + ".h5";
       auto new_mf = orbitals::add_augmentation_dpsi<HOST_MEMORY>(
           *_mf, fn, deltapsi_dir, elph_dir, iq_list, nmodes, mode_list,
-          nbnd_aug, nbnd_mf, smearing_deltapsi, epstol, dtau_step, nbnd_aug_break_degeneracy);
+          nbnd_aug, nbnd_mf, smearing_deltapsi, epstol, dtau_step);
       return Mf(std::make_shared<mf::MF>(std::move(new_mf)));
     }
 

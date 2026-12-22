@@ -209,6 +209,302 @@ TEST_CASE("thc_intpts_ibz", "[methods]")
 
 }
 
+// Pivot selection and interpolating vectors of exclude_unprotected_pairs with a k-dependent protected count
+// (keep_multiplets), against a brute-force construction from the orbitals of every full-BZ k in which the pairs
+// (a at k, b at k) with a >= N_P(k) and b >= N_P(k) are removed. N_P(k) comes from the test's own gap search.
+//  - pivots: the greedy Cholesky of the brute-force metric M(r,r') replayed on the returned points; each chosen point
+//    (each new orbit for orbit_closed) must hold the largest residual;
+//  - zeta(q = Gamma): C zeta = Z with C_uv = M(r_u,r_v), Z_u(r) = M(r_u,r), up to the FFT normalization.
+// Control: the same two checks with one protected count at every k must fail.
+TEST_CASE("thc_exclude_pairs_k_dependent", "[methods]")
+{
+  decltype(nda::range::all) all;
+  auto& mpi = utils::make_unit_test_mpi_context();
+  if(mpi->comm.size() > 1) return;   // the brute-force arrays are compared on one rank (ctest: _exclude_pairs_np1)
+
+  // The orbit_closed case runs isdf_pivot_symmetry, whose fit rotates the IBZ orbitals while the brute force reads
+  // those of every k: they differ by the symmetry breaking of the QE run, hence the looser zeta bound (measured 1.3e-5,
+  // and 0.27 with a uniform count). Its thresh is tighter so that the pivot set depends on the protected count.
+  struct case_t { std::string src, selection; bool isdf_sym; double thresh, zeta_tol; };
+  for(auto const& [src, selection, isdf_sym, thresh, zeta_tol] : {
+        case_t{"qe_si333_sym", "cholesky", false, 1e-3, 1e-6},
+        case_t{"qe_si333_sym", "orbit_closed", true, 1e-5, 1e-4},
+        case_t{"qe_lih222", "cholesky", false, 1e-3, 1e-6}}) {
+    auto [outdir, prefix] = utils::utest_filename(src);
+    ptree mf_pt;
+    mf_pt.put("prefix", prefix);
+    mf_pt.put("outdir", outdir);
+    mf_pt.put("filetype", "xml");
+    mf_pt.put("keep_multiplets", true);
+    auto mf = mf::make_MF(mpi, mf_pt, "qe");
+    long const nk = mf.nkpts(), nb = mf.nbnd();
+    auto eig = mf.eigval();
+
+    // smallest protected request whose whole-multiplet count differs between k-points, and that count per k
+    auto protected_count = [&](long n, long k) {
+      long m = n, nb_k = mf.nbnd_k(int(k));
+      while(m < nb_k and std::abs(eig(0,k,m) - eig(0,k,m-1)) < 1e-4) ++m;
+      return m;
+    };
+    long n_req = -1;
+    nda::array<long,1> n_p(nk);
+    for(long n=2; n<nb and n_req<0; ++n) {
+      bool usable = true;
+      for(long k=0; k<nk; ++k) {
+        usable = usable and n <= mf.nbnd_k(int(k));
+        if(usable) n_p(k) = protected_count(n, k);
+      }
+      if(usable and *std::min_element(n_p.begin(), n_p.end()) != *std::max_element(n_p.begin(), n_p.end()) and
+         *std::min_element(n_p.begin(), n_p.end()) < nb) n_req = n;
+    }
+    REQUIRE(n_req > 0);
+
+    auto pt = make_thc_ptree(mf.ecutrho(), 1, 1024, thresh, 1);
+    pt.put("nbnd_protected", n_req);
+    pt.put("band_weights", false);
+    pt.put("pivot_selection", selection);
+    pt.put("isdf_pivot_symmetry", isdf_sym);
+    if(isdf_sym) {   // required by isdf_pivot_symmetry
+      pt.put("ecut_center", "q");
+      pt.put("use_fft_kR", true);
+    }
+    methods::thc thc(std::addressof(mf), *mpi, pt);
+    auto [ri, Xa, Xb] = thc.interpolating_points<HOST_MEMORY>(0, -1);
+    auto Zg = thc.evaluate_isdf_only<HOST_MEMORY>(ri, Xa, Xb);
+    long const np = ri.size();
+
+    auto mesh = thc.get_fft_mesh();
+    for(int d=0; d<3; ++d) REQUIRE(mesh(d) == mf.fft_grid_dim()(d));
+    long const nnr = mesh(0)*mesh(1)*mesh(2);
+    std::vector<nda::array<ComplexType,2>> U;
+    for(long k=0; k<nk; ++k) {
+      U.emplace_back(nb, nnr);
+      mf.get_orbital_set('r', 0, int(k), nda::range(nb), U.back());
+      for(long b=mf.nbnd_k(int(k)); b<nb; ++b) U.back()(b,all) = ComplexType(0.0);
+    }
+
+    // brute-force columns M(.,p) of the pivots and the diagonal, with the tail of k starting at first_tail(k)
+    auto metric = [&](nda::array<long,1> const& first_tail) {
+      auto M = nda::array<double,2>::zeros({np, nnr});
+      auto D = nda::array<double,1>::zeros({nnr});
+      nda::array<ComplexType,1> P(nnr), Pt(nnr);
+      for(long k=0; k<nk; ++k) {
+        long const t = first_tail(k);
+        for(long r=0; r<nnr; ++r) {
+          double n = 0.0, nt = 0.0;
+          for(long a=0; a<nb; ++a) {
+            double const w = std::norm(U[k](a,r));
+            n += w;
+            if(a >= t) nt += w;
+          }
+          D(r) += n*n - nt*nt;
+        }
+        for(long u=0; u<np; ++u) {
+          P() = ComplexType(0.0);
+          Pt() = ComplexType(0.0);
+          for(long a=0; a<nb; ++a) {
+            ComplexType const c = std::conj(U[k](a,ri(u)));
+            for(long r=0; r<nnr; ++r) P(r) += c*U[k](a,r);
+            if(a >= t) for(long r=0; r<nnr; ++r) Pt(r) += c*U[k](a,r);
+          }
+          for(long r=0; r<nnr; ++r) M(u,r) += std::norm(P(r)) - std::norm(Pt(r));
+        }
+      }
+      // normalisation of the thc metric (Znorm^4 of the weighted orbitals), to compare with thresh
+      M() /= double(nb*nb*nk);
+      D() /= double(nb*nb*nk);
+      return std::make_pair(std::move(M), std::move(D));
+    };
+
+    // Greedy replay of the pivot search on (M, D): largest 1 - D(chosen)/max D over the steps.
+    //  cholesky: the points are chosen in the order returned.
+    //  orbit_closed: the orbits are returned sorted by grid index, so at each step the one with the largest residual is
+    //  chosen among those not yet taken; its members are taken in increasing grid index, without a vector below thresh.
+    //  The last check (D <= thresh after all orbits, > thresh before the last) is its stopping rule.
+    auto pivot_defect = [&](nda::array<double,2> const& M, nda::array<double,1> D) {
+      nda::array<double,2> L(np, nnr);
+      long nL = 0;
+      double defect = 0.0;
+      auto max_D = [&]() { return *std::max_element(D.begin(), D.end()); };
+      nda::array<double,2> Ms = M;
+      if(selection == "orbit_closed") {
+        // thc searches with the group average M(r,r') = 1/|G| sum_h M(h r, h r') (and D likewise), which differs from
+        // M by the symmetry breaking of the input orbitals
+        auto symm = mf.symm_list();
+        long const ng = symm.size();
+        nda::array<long,2> img(ng, nnr);
+        for(long h=0; h<ng; ++h) {
+          for(long r=0; r<nnr; ++r) img(h,r) = r;
+          utils::transform_r(symm[h], nda::array<long,1>::zeros({3}), mesh, img(h,all));
+        }
+        nda::array<double,1> Ds(nnr, 0.0);
+        Ms() = 0.0;
+        for(long h=0; h<ng; ++h) {
+          for(long r=0; r<nnr; ++r) Ds(r) += D(img(h,r))/double(ng);
+          for(long u=0; u<np; ++u) {
+            auto it = std::find(ri.begin(), ri.end(), img(h,ri(u)));
+            if(it == ri.end()) return 1.0;   // the points are not closed under the group
+            long const v = std::distance(ri.begin(), it);
+            for(long r=0; r<nnr; ++r) Ms(u,r) += M(v,img(h,r))/double(ng);
+          }
+        }
+        D = Ds;
+      }
+      auto take = [&](long u) {
+        long const p = ri(u);
+        L(nL,all) = Ms(u,all);
+        for(long v=0; v<nL; ++v) L(nL,all) -= L(v,p)*L(v,all);
+        L(nL,all) /= std::sqrt(D(p));
+        for(long r=0; r<nnr; ++r) D(r) -= L(nL,r)*L(nL,r);
+        ++nL;
+      };
+      if(selection == "cholesky") {
+        for(long u=0; u<np; ++u) {
+          defect = std::max(defect, 1.0 - D(ri(u))/max_D());
+          if(D(ri(u)) <= 0.0) return 1.0;
+          take(u);
+        }
+        return defect;
+      }
+      std::vector<std::vector<long>> orbits;   // positions in ri of the members of each orbit
+      std::set<long> seen;
+      for(long u=0; u<np; ++u) {
+        if(seen.count(ri(u))) continue;
+        std::set<long> orbit;
+        nda::array<long,1> img(1);
+        for(auto const& op : mf.symm_list()) {
+          img(0) = ri(u);
+          utils::transform_r(op, nda::array<long,1>::zeros({3}), mesh, img);
+          orbit.insert(img(0));
+        }
+        std::vector<long> members;
+        for(long p : orbit) {   // increasing grid index
+          auto it = std::find(ri.begin(), ri.end(), p);
+          if(it == ri.end()) return 1.0;   // not closed
+          members.push_back(std::distance(ri.begin(), it));
+          seen.insert(p);
+        }
+        orbits.push_back(members);
+      }
+      std::vector<bool> taken(orbits.size(), false);
+      for(size_t step=0; step<orbits.size(); ++step) {
+        size_t best = 0;
+        double D_best = -1e300;
+        for(size_t o=0; o<orbits.size(); ++o)
+          if(not taken[o])
+            for(long u : orbits[o])
+              if(D(ri(u)) > D_best) { D_best = D(ri(u)); best = o; }
+        if(max_D() <= thresh) return 1.0;
+        defect = std::max(defect, 1.0 - D_best/max_D());
+        taken[best] = true;
+        // members in increasing grid index, one below thresh gets no vector (utils::chol of the orbit block)
+        for(long u : orbits[best])
+          if(std::abs(D(ri(u))) > thresh) take(u);
+        for(long u : orbits[best]) D(ri(u)) = 0.0;
+      }
+      return max_D() <= thresh ? defect : 1.0;
+    };
+
+    // largest over the IBZ q of |c z_ref - z| / |z| of the interpolating vectors, c the best complex factor per q.
+    // z_ref = C^-1 Z with psi_k = e^{ik.r} u_k, F_k(u,r) = sum_a psi*_a,k(r_u) psi_a,k(r), Z(u,r) = sum_k F_k F*_{k+q}
+    // over the kept pairs (both bands of the unprotected tail dropped) and C(u,v) = Z(u,r_v). thc returns the Fourier
+    // components of e^{iq.r} z_ref.
+    auto zeta_error = [&](nda::array<long,1> const& first_tail) {
+      auto lattv = mf.lattv();
+      nda::array<double,2> rvec(nnr,3);
+      for(long i=0, r=0; i<mesh(0); ++i)
+        for(long j=0; j<mesh(1); ++j)
+          for(long k=0; k<mesh(2); ++k, ++r)
+            for(int d=0; d<3; ++d)
+              rvec(r,d) = double(i)/mesh(0)*lattv(0,d) + double(j)/mesh(1)*lattv(1,d) + double(k)/mesh(2)*lattv(2,d);
+      auto dot_r = [&](auto const& v, long r) { return v(0)*rvec(r,0) + v(1)*rvec(r,1) + v(2)*rvec(r,2); };
+      auto slots = thc.get_rho_g().gv_to_fft();   // the first G of the interpolating vectors, for either ecut_center
+      auto g_rng = Zg.local_range(2);
+      double err_max = 0.0;
+      for(long iq=0; iq<mf.nqpts_ibz(); ++iq) {
+        auto q = mf.Qpts()(iq,all);
+        nda::matrix<ComplexType> Z(np, nnr);
+        Z() = ComplexType(0.0);
+        nda::array<ComplexType,1> P(nnr), Pt(nnr), Pq(nnr), Ptq(nnr);
+        for(long k=0; k<nk; ++k) {
+          long const kb = mf.qk_to_k2(int(mf.qminus()(iq)),int(k));   // kb = k + q mod G
+          auto kk = mf.kpts()(k,all);
+          auto kkb = mf.kpts()(kb,all);
+          for(long u=0; u<np; ++u) {
+            auto densities = [&](long ik, nda::array<ComplexType,1>& all_b, nda::array<ComplexType,1>& tail) {
+              all_b() = ComplexType(0.0);
+              tail() = ComplexType(0.0);
+              for(long a=0; a<nb; ++a) {
+                ComplexType const c = std::conj(U[ik](a,ri(u)));
+                for(long r=0; r<nnr; ++r) all_b(r) += c*U[ik](a,r);
+                if(a >= first_tail(ik)) for(long r=0; r<nnr; ++r) tail(r) += c*U[ik](a,r);
+              }
+            };
+            densities(k, P, Pt);
+            densities(kb, Pq, Ptq);
+            for(long r=0; r<nnr; ++r) {
+              double const a1 = dot_r(kk,r) - dot_r(kk,ri(u)), a2 = dot_r(kkb,r) - dot_r(kkb,ri(u));
+              ComplexType const x = P(r)*std::polar(1.0,a1), y = Pq(r)*std::polar(1.0,a2);
+              ComplexType const xt = Pt(r)*std::polar(1.0,a1), yt = Ptq(r)*std::polar(1.0,a2);
+              Z(u,r) += x*std::conj(y) - xt*std::conj(yt);
+            }
+          }
+        }
+        nda::matrix<ComplexType> C(np, np);
+        for(long u=0; u<np; ++u)
+          for(long v=0; v<np; ++v) C(u,v) = Z(u,ri(v));
+        nda::matrix<ComplexType> Cinv = nda::inverse(C);
+        nda::matrix<ComplexType> zr(np, nnr);
+        nda::blas::gemm(ComplexType(1.0), Cinv, Z, ComplexType(0.0), zr);
+        nda::array<ComplexType,4> in(np, mesh(0), mesh(1), mesh(2)), out(np, mesh(0), mesh(1), mesh(2));
+        auto in2 = nda::reshape(in, std::array<long,2>{np, nnr});
+        auto out2 = nda::reshape(out, std::array<long,2>{np, nnr});
+        math::nda::fft<true> F(in, out, math::fft::FFT_ESTIMATE);
+        for(long u=0; u<np; ++u)
+          for(long r=0; r<nnr; ++r) in2(u,r) = zr(u,r)*std::polar(1.0, dot_r(q,r));
+        F.forward(in, out);
+        auto z = Zg.local()(iq,all,all);
+        REQUIRE(z.extent(0) == np);
+        ComplexType num = 0.0;
+        double den = 0.0, nrm = 0.0;
+        for(long u=0; u<np; ++u)
+          for(auto [j,g] : itertools::enumerate(g_rng)) {
+            if(g >= slots.size()) continue;
+            ComplexType const ref = out2(u,slots(g));
+            num += std::conj(ref)*z(u,j);
+            den += std::norm(ref);
+            nrm += std::norm(z(u,j));
+          }
+        ComplexType const c = num/den;
+        double res = 0.0;
+        for(long u=0; u<np; ++u)
+          for(auto [j,g] : itertools::enumerate(g_rng))
+            if(g < slots.size()) res += std::norm(c*out2(u,slots(g)) - z(u,j));
+        app_log(2, "thc_exclude_pairs_k_dependent: iq {} zeta error {:.3e}", iq, std::sqrt(res/nrm));
+        err_max = std::max(err_max, std::sqrt(res/nrm));
+      }
+      return err_max;
+    };
+
+    auto [M, D] = metric(n_p);
+    double const d_piv = pivot_defect(M, D);
+    double const d_zeta = zeta_error(n_p);
+    nda::array<long,1> uniform(nk);
+    uniform() = n_req;
+    auto [Mu, Du] = metric(uniform);
+    double const d_piv_uni = pivot_defect(Mu, Du);
+    double const d_zeta_uni = zeta_error(uniform);
+    app_log(1, "thc_exclude_pairs_k_dependent: {} {} isdf_pivot_symmetry={}: nbnd_protected = {}, N_P(k) in [{}, {}], "
+               "{} pivots; pivot defect {:.3e} (uniform count: {:.3e}), zeta error {:.3e} (uniform count: {:.3e})",
+            src, selection, isdf_sym, n_req, *std::min_element(n_p.begin(), n_p.end()),
+            *std::max_element(n_p.begin(), n_p.end()), np, d_piv, d_piv_uni, d_zeta, d_zeta_uni);
+    CHECK(d_piv < 1e-5);
+    CHECK(d_zeta < zeta_tol);
+    CHECK(d_piv_uni > 1e-3);
+    CHECK(d_zeta_uni > 1e-3);
+  }
+}
+
 TEST_CASE("thc_intpts", "[methods]")
 {
   auto& mpi = utils::make_unit_test_mpi_context();

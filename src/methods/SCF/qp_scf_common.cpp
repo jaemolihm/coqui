@@ -40,6 +40,16 @@
 
 namespace methods {
 
+// Aborts unless nbnd_k holds one active band count in [1, nbnd] per k of the tensors it is paired with. Called at
+// entry of the QP kernels, which take the band layout as a view aligned with the k axis of their tensors.
+inline void check_nbnd_k_layout(std::string const& who, nda::array_const_view<int, 1> nbnd_k, long nkpts, long nbnd) {
+  utils::check(nbnd_k.extent(0) == nkpts,
+               "{}: nbnd_k has {} entries but the tensors have {} k-points.", who, nbnd_k.extent(0), nkpts);
+  utils::check(*std::min_element(nbnd_k.begin(), nbnd_k.end()) >= 1 and
+               *std::max_element(nbnd_k.begin(), nbnd_k.end()) <= nbnd,
+               "{}: nbnd_k must lie in [1, nbnd = {}].", who, nbnd);
+}
+
 auto get_mf_MOs(utils::mpi_context_t<mpi3::communicator> &context, mf::MF &mf)
   -> std::tuple<sArray_t<Array_view_4D_t>, sArray_t<Array_view_3D_t> > {
   using math::shm::make_shared_array;
@@ -54,14 +64,20 @@ auto get_mf_MOs(utils::mpi_context_t<mpi3::communicator> &context, mf::MF &mf)
                                                      {mf.nspin(), mf.nkpts_ibz(), mf.nbnd(), mf.nbnd()});
   auto sE_ski = make_shared_array<Array_view_3D_t>(context.comm, context.internode_comm, context.node_comm,
                                                    {mf.nspin(), mf.nkpts_ibz(), mf.nbnd()});
-  update_MOs(sMO_skij, sE_ski, sF_skij, sS_skij);
+  update_MOs(sMO_skij, sE_ski, sF_skij, sS_skij, mf.nbnd_k_ibz());
 
   return std::make_tuple(std::move(sMO_skij), std::move(sE_ski));
 }
 
+// Solves F C = S C E for each (s, ibz k). At a k with padded bands (nbnd_k(ik) < nbnd), F and S vanish on the
+// padded block, so S is singular there: only the active block [0, nbnd_k(ik)) is diagonalized, and the padded
+// MO rows and columns and energies are exactly zero. update_Dm, update_G and update_G_omega then give exactly
+// zero on the padding, and compute_Nelec counts only the active bands.
 void update_MOs(sArray_t<Array_view_4D_t> &sMO_skij, sArray_t<Array_view_3D_t> &sE_ski,
-                const sArray_t<Array_view_4D_t> &sF_skij, const sArray_t<Array_view_4D_t> &sS_skij) {
+                const sArray_t<Array_view_4D_t> &sF_skij, const sArray_t<Array_view_4D_t> &sS_skij,
+                nda::array_const_view<int, 1> nbnd_k) {
   auto [ns, nkpts, nbnd, nbnd2] = sF_skij.shape();
+  check_nbnd_k_layout("update_MOs", nbnd_k, nkpts, nbnd);
   sMO_skij.node_sync();
   sE_ski.node_sync();
   for (long sk = sF_skij.node_comm()->rank(); sk < ns*nkpts; sk+=sF_skij.node_comm()->size()) {
@@ -69,10 +85,18 @@ void update_MOs(sArray_t<Array_view_4D_t> &sMO_skij, sArray_t<Array_view_3D_t> &
     long ik = sk % nkpts;
     auto F         = sF_skij.local()(is, ik, nda::ellipsis{});
     auto S         = sS_skij.local()(is, ik, nda::ellipsis{});
+    long nb_k = nbnd_k(ik);
 
-    auto [mo_e, coeffs] = nda::linalg::eigenelements(F, S);
-    sMO_skij.local()(is, ik, nda::ellipsis{}) = coeffs;
-    for (long i = 0; i < sE_ski.shape()[2]; ++i) sE_ski.local()(is, ik, i) = mo_e(i);
+    // 1. Diagonalize the active block (all bands when nb_k == nbnd)
+    nda::range active(nb_k);
+    nda::matrix<ComplexType> F_active(F(active, active)), S_active(S(active, active));
+    auto [mo_e, coeffs] = nda::linalg::eigenelements(F_active, S_active);
+    // 2. Zero the padded rows and columns of MO and the padded energies
+    sMO_skij.local()(is, ik, nda::ellipsis{}) = ComplexType(0.0);
+    sE_ski.local()(is, ik, nda::ellipsis{}) = ComplexType(0.0);
+    // 3. MO(active, active) = coeffs, E(active) = mo_e
+    sMO_skij.local()(is, ik, active, active) = coeffs;
+    for (long i = 0; i < nb_k; ++i) sE_ski.local()(is, ik, i) = mo_e(i);
   }
   sMO_skij.node_sync();
   sE_ski.node_sync();
@@ -200,12 +224,53 @@ void compute_G_from_mf(h5::group iter_grp, imag_axes_ft::IAFT &ft,
   sG_tskij.communicator()->barrier();
 }
 
+// Pade-fits the active columns of the (nw, dim1) Matsubara data Sigma_loc_2D and returns their indices
+// active_I: AC column j is the entry active_I[j]. A padded entry is identically zero, so its Pade
+// recursion divides 0/0; AC.init therefore never sees it. When every entry is active, Sigma_loc_2D is
+// passed through without a copy. Called by solve_qp_eqn, qp_approx and lr_qp_approx; the caller evaluates
+// AC only at the returned columns and writes the results back to the entries active_I[j].
+template<typename IsActive>
+std::vector<long> init_ac_on_active_entries(analyt_cont::AC_t &AC, nda::ArrayOfRank<1> auto const &iw_mesh,
+                                            nda::ArrayOfRank<2> auto const &Sigma_loc_2D, int Nfit,
+                                            IsActive &&is_active) {
+  long nw = Sigma_loc_2D.extent(0);
+  long dim1 = Sigma_loc_2D.extent(1);
+  // 1. entries to fit
+  std::vector<long> active_I;
+  active_I.reserve(dim1);
+  for (long I = 0; I < dim1; ++I)
+    if (is_active(I)) active_I.push_back(I);
+  // 2. fit them: AC.init(Sigma(:, active_I))
+  if (long(active_I.size()) == dim1) {
+    AC.init(iw_mesh, Sigma_loc_2D, Nfit);
+  } else if (not active_I.empty()) {
+    nda::array<ComplexType, 2> Sigma_active(nw, long(active_I.size()));
+    for (long j = 0; j < long(active_I.size()); ++j) Sigma_active(nda::range::all, j) = Sigma_loc_2D(nda::range::all, active_I[j]);
+    AC.init(iw_mesh, Sigma_active, Nfit);
+  }
+  return active_I;
+}
+
+// Inverse of the MO matrix C(is, ik) restricted to the active bands [0, nb_k); rows and columns
+// of the padded bands stay zero. C is singular on the padding, so the full matrix cannot be inverted.
+// Called by add_evscf_vcorr, qp_approx and lr_qp_approx to map an MO-basis operator (QP energies or V_QPGW) back to the primary basis.
+template<typename MOinv_t, typename MO_t>
+void invert_active_MO(MOinv_t &&MOinv, MO_t const &MO, long nb_k) {
+  // 1. MOinv = 0
+  MOinv = 0.0;
+  // 2. MOinv(act, act) = C(act, act)^{-1}; with nb_k == nbnd this is the inverse of the full matrix
+  nda::range act(nb_k);
+  nda::matrix<ComplexType> MO_active = MO(act, act);
+  MOinv(act, act) = nda::inverse(MO_active);
+}
+
 void solve_qp_eqn(sArray_t<Array_view_3D_t> &sE_ska,
                   const sArray_t<Array_view_5D_t> &sSigma_tskij,
                   const sArray_t<Array_view_4D_t> &sVhf_skij,
                   const sArray_t<Array_view_4D_t> &sMO_skia,
                   double mu,
-                  const imag_axes_ft::IAFT &FT, qp_params_t &qp_params) {
+                  const imag_axes_ft::IAFT &FT, qp_params_t &qp_params,
+                  nda::array_const_view<int, 1> nbnd_k) {
   using math::shm::make_shared_array;
   using math::nda::make_distributed_array;
   using local_Array_4D_t = nda::array<ComplexType, 4>;
@@ -213,6 +278,7 @@ void solve_qp_eqn(sArray_t<Array_view_3D_t> &sE_ska,
 
   auto comm = sE_ska.communicator();
   auto [ns, nkpts, nbnd, nbnd2] = sVhf_skij.shape();
+  check_nbnd_k_layout("solve_qp_eqn", nbnd_k, nkpts, nbnd);
   auto nt = FT.nt_f();
   auto nw = FT.nw_f();
 
@@ -313,40 +379,42 @@ void solve_qp_eqn(sArray_t<Array_view_3D_t> &sE_ska,
     app_log(2, "  - ac algorithm:                               {}", qp_params.ac_alg);
     app_log(2, "  - eta:                                        {}", qp_params.eta);
     app_log(2, "  - tolerance for quasi-particle equation:      {}\n", qp_params.tol);
-    AC.init(iw_mesh, Sigma_loc_2D, qp_params.Nfit);
-    if (qp_params.qp_type == "sc" or qp_params.qp_type == "sc_bisection") {
-      double res;
-      for (size_t I = 0; I < dim1; ++I) {
+    // 1. Pade fit of the active (s, k, a) entries only
+    auto active_I = init_ac_on_active_entries(AC, iw_mesh, Sigma_loc_2D, qp_params.Nfit, [&](long I) {
+      auto [is, ik, ia] = I_to_ska(I);
+      return long(ia) < nbnd_k(ik); // false for a padded band slot of a k point with fewer active bands
+    });
+    // 2. QP equation of one active entry I, whose Pade column is j
+    utils::check(qp_params.qp_type == "sc" or qp_params.qp_type == "sc_bisection" or
+                 qp_params.qp_type == "sc_newton" or qp_params.qp_type == "linearized" or
+                 qp_params.qp_type == "spectral",
+                 "solve_qp_eqn: unknown type of qp equation: {}", qp_params.qp_type);
+    auto solve_entry = [&](size_t I, size_t j) {
+      if (qp_params.qp_type == "sc" or qp_params.qp_type == "sc_bisection") {
+        double res;
         std::tie(E_loc_1D(I), res) =
-            qp_eqn_bisection(Vhf_loc_1D(I).real(), AC, I, mu, E_loc_1D(I).real(), qp_params.tol, qp_params.eta);
-      }
-    } else if (qp_params.qp_type == "sc_newton") {
-      bool conv;
-      double res;
-      for (size_t I = 0; I < dim1; ++I) {
+            qp_eqn_bisection(Vhf_loc_1D(I).real(), AC, j, mu, E_loc_1D(I).real(), qp_params.tol, qp_params.eta);
+      } else if (qp_params.qp_type == "sc_newton") {
+        bool conv;
+        double res;
         std::tie(E_loc_1D(I), res, conv) =
-            qp_eqn_secant(Vhf_loc_1D(I).real(), AC, I, mu, E_loc_1D(I).real(), 400, qp_params.tol, qp_params.eta);
+            qp_eqn_secant(Vhf_loc_1D(I).real(), AC, j, mu, E_loc_1D(I).real(), 400, qp_params.tol, qp_params.eta);
         if (!conv) {
           auto [is, ik, ia] = I_to_ska(I);
           app_warning("secant method fails to converge at (s,k,a) = ({},{},{}); residual = {}", is, ik, ia, res);
         }
-      }
-    } else if (qp_params.qp_type == "linearized") {
-      for (size_t I = 0; I < dim1; ++I) {
-        E_loc_1D(I) = qp_eqn_linearized(Vhf_loc_1D(I).real(), AC, I, mu, E_loc_1D(I).real(), qp_params.eta);
-      }
-    } else if (qp_params.qp_type == "spectral") {
-      bool conv;
-      for (size_t I = 0; I < dim1; ++I) {
-        std::tie(E_loc_1D(I), conv) = qp_eqn_spectral(Vhf_loc_1D(I).real(), AC, I, mu, E_loc_1D(I).real(), qp_params.tol, qp_params.eta);
+      } else if (qp_params.qp_type == "linearized") {
+        E_loc_1D(I) = qp_eqn_linearized(Vhf_loc_1D(I).real(), AC, j, mu, E_loc_1D(I).real(), qp_params.eta);
+      } else if (qp_params.qp_type == "spectral") {
+        bool conv;
+        std::tie(E_loc_1D(I), conv) = qp_eqn_spectral(Vhf_loc_1D(I).real(), AC, j, mu, E_loc_1D(I).real(), qp_params.tol, qp_params.eta);
         if (!conv) {
           auto [is, ik, ia] = I_to_ska(I);
           app_warning("spectral method fails to converge at (s,k,a) = ({},{},{})", is, ik, ia);
         }
       }
-    } else {
-      utils::check(false, "solve_qp_eqn: unknown type of qp equation: {}", qp_params.qp_type);
-    }
+    };
+    for (size_t j = 0; j < active_I.size(); ++j) solve_entry(active_I[j], j);
   }
   dSigma_wska.reset();
   dVhf_ska.reset();
@@ -406,7 +474,8 @@ void add_evscf_vcorr(MBState &mb_state,
   }
 
   // Solve the QP equation to get new QP energies. 
-  solve_qp_eqn(sE_ska, mb_state.sSigma_tskij.value(), sHeff_skij, sMO_skia, mu, FT, qp_params);
+  auto nbnd_k = eri.MF()->nbnd_k_ibz();
+  solve_qp_eqn(sE_ska, mb_state.sSigma_tskij.value(), sHeff_skij, sMO_skia, mu, FT, qp_params, nbnd_k);
   mb_state.sG_tskij.reset();
   mb_state.sSigma_tskij.reset();
 
@@ -417,8 +486,7 @@ void add_evscf_vcorr(MBState &mb_state,
   for (size_t sk = mpi->node_comm.rank(); sk < ns*nkpts; sk += mpi->node_comm.size()) {
     size_t is = sk / nkpts;
     size_t ik = sk % nkpts;
-    auto MO = make_matrix_view(sMO_skia.local()(is, ik, nda::ellipsis{}));
-    sMOinv_skai.local()(is, ik, nda::ellipsis{}) = nda::inverse(MO);
+    invert_active_MO(sMOinv_skai.local()(is, ik, nda::ellipsis{}), sMO_skia.local()(is, ik, nda::ellipsis{}), nbnd_k(ik));
   }
   sMOinv_skai.node_sync();
 
@@ -443,7 +511,8 @@ void add_evscf_vcorr(MBState &mb_state,
 auto qp_approx(const sArray_t<Array_view_5D_t> &sSigma_tskij,
                const sArray_t<Array_view_4D_t> &sMO_skia,
                const sArray_t<Array_view_3D_t> &sE_ska, double mu,
-               const imag_axes_ft::IAFT &FT, qp_params_t &qp_params)
+               const imag_axes_ft::IAFT &FT, qp_params_t &qp_params,
+               nda::array_const_view<int, 1> nbnd_k)
                -> sArray_t<Array_view_4D_t> {
   using math::shm::make_shared_array;
   using math::nda::make_distributed_array;
@@ -453,6 +522,7 @@ auto qp_approx(const sArray_t<Array_view_5D_t> &sSigma_tskij,
   auto internode_comm = sSigma_tskij.internode_comm();
   auto node_comm = sSigma_tskij.node_comm();
   auto [ns, nkpts, nbnd] = sE_ska.shape();
+  check_nbnd_k_layout("qp_approx", nbnd_k, nkpts, nbnd);
   auto nt = FT.nt_f();
   auto nw = FT.nw_f();
 
@@ -526,20 +596,24 @@ auto qp_approx(const sArray_t<Array_view_5D_t> &sSigma_tskij,
   app_log(2, "  - eta:                        {}", qp_params.eta);
   app_log(2, "  - off-diagonal mode:          {}\n", qp_params.off_diag_mode);
   auto Sigma_loc_2D = nda::reshape(dSigma_wskab.local(), std::array<long, 2>{nw, dim1});
-  AC.init(iw_mesh, Sigma_loc_2D, qp_params.Nfit);
+  // Pade fit of the active (s, k, a, b) entries only: Vcorr stays zero on the padded bands
+  auto active_I = init_ac_on_active_entries(AC, iw_mesh, Sigma_loc_2D, qp_params.Nfit, [&](long I) {
+    auto [s, k, a, b] = I_to_skab(I);
+    return long(a) < nbnd_k(k) and long(b) < nbnd_k(k);
+  });
 
   auto sVcorr_skij = make_shared_array<Array_view_4D_t>(*comm, *internode_comm, *node_comm, {ns, nkpts, nbnd, nbnd});
   sVcorr_skij.node_sync();
-  for (size_t I = 0; I < dim1; ++I) {
-    auto [s, k, a, b] = I_to_skab(I);
+  for (size_t j = 0; j < active_I.size(); ++j) {
+    auto [s, k, a, b] = I_to_skab(active_I[j]);
     if (qp_params.off_diag_mode == "qp_energy") {
       double eps_a = sE_ska.local()(s, k, a).real() - mu;
       double eps_b = sE_ska.local()(s, k, b).real() - mu;
-      sVcorr_skij.local()(s, k, a, b) = 0.5 * ( AC.evaluate(ComplexType(eps_a, qp_params.eta), I)
-                                                 + AC.evaluate(ComplexType(eps_b, qp_params.eta), I) );
+      sVcorr_skij.local()(s, k, a, b) = 0.5 * ( AC.evaluate(ComplexType(eps_a, qp_params.eta), j)
+                                                 + AC.evaluate(ComplexType(eps_b, qp_params.eta), j) );
     } else if (qp_params.off_diag_mode == "fermi") {
       double eps_a = (a == b)? sE_ska.local()(s, k, a).real() - mu : 0.0;
-      sVcorr_skij.local()(s, k, a, b) = AC.evaluate(ComplexType(eps_a, qp_params.eta), I);
+      sVcorr_skij.local()(s, k, a, b) = AC.evaluate(ComplexType(eps_a, qp_params.eta), j);
     } else {
       utils::check(false, "qp_approx: unknown off-diagonal mode: {}", qp_params.off_diag_mode);
     }
@@ -553,8 +627,7 @@ auto qp_approx(const sArray_t<Array_view_5D_t> &sSigma_tskij,
   for (size_t sk = node_comm->rank(); sk < ns*nkpts; sk += node_comm->size()) {
     size_t is = sk / nkpts;
     size_t ik = sk % nkpts;
-    auto MO = make_matrix_view(sMO_skia.local()(is, ik, nda::ellipsis{}));
-    sMOinv_skai.local()(is, ik, nda::ellipsis{}) = nda::inverse(MO);
+    invert_active_MO(sMOinv_skai.local()(is, ik, nda::ellipsis{}), sMO_skia.local()(is, ik, nda::ellipsis{}), nbnd_k(ik));
   }
   sMOinv_skai.node_sync();
 
@@ -591,7 +664,8 @@ auto lr_qp_approx(const sArray_t<Array_view_5D_t> &sDeltaSigma_tskij,
                   const sArray_t<Array_view_4D_t> &sMO_skia,
                   const sArray_t<Array_view_3D_t> &sE_ska, double mu,
                   const nda::array<int, 1> &kpq_map, bool q_is_gamma,
-                  const imag_axes_ft::IAFT &FT, const qp_params_t &qp_params)
+                  const imag_axes_ft::IAFT &FT, const qp_params_t &qp_params,
+                  nda::array_const_view<int, 1> nbnd_k)
                   -> sArray_t<Array_view_4D_t> {
   using math::shm::make_shared_array;
   using math::nda::make_distributed_array;
@@ -601,6 +675,8 @@ auto lr_qp_approx(const sArray_t<Array_view_5D_t> &sDeltaSigma_tskij,
   auto internode_comm = sDeltaSigma_tskij.internode_comm();
   auto node_comm = sDeltaSigma_tskij.node_comm();
   auto [ns, nkpts, nbnd] = sE_ska.shape();
+  check_nbnd_k_layout("lr_qp_approx", nbnd_k, nkpts, nbnd);
+  utils::check(kpq_map.extent(0) == nkpts, "lr_qp_approx: kpq_map has {} entries for {} k-points.", kpq_map.extent(0), nkpts);
   auto nt = FT.nt_f();
   auto nw = FT.nw_f();
 
@@ -674,22 +750,26 @@ auto lr_qp_approx(const sArray_t<Array_view_5D_t> &sDeltaSigma_tskij,
   app_log(2, "  - off-diagonal mode:          {}", qp_params.off_diag_mode);
   app_log(2, "  - Hermitize (q=0):            {}\n", q_is_gamma ? "yes" : "no");
   auto DeltaSigma_loc_2D = nda::reshape(dDeltaSigma_wskab.local(), std::array<long, 2>{nw, dim1});
-  AC.init(iw_mesh, DeltaSigma_loc_2D, qp_params.Nfit);
+  // Pade fit of the active entries only: rows a on k+q (nbnd_k(kq)), columns b on k (nbnd_k(k)); ΔVcorr stays zero elsewhere
+  auto active_I = init_ac_on_active_entries(AC, iw_mesh, DeltaSigma_loc_2D, qp_params.Nfit, [&](long I) {
+    auto [s, k, a, b] = I_to_skab(I);
+    return long(a) < nbnd_k(kpq_map(k)) and long(b) < nbnd_k(k);
+  });
 
   auto sDeltaVcorr_skij = make_shared_array<Array_view_4D_t>(*comm, *internode_comm, *node_comm, {ns, nkpts, nbnd, nbnd});
   sDeltaVcorr_skij.node_sync();
-  for (size_t I = 0; I < dim1; ++I) {
-    auto [s, k, a, b] = I_to_skab(I);
+  for (size_t j = 0; j < active_I.size(); ++j) {
+    auto [s, k, a, b] = I_to_skab(active_I[j]);
     long kq = kpq_map(k);
     if (qp_params.off_diag_mode == "qp_energy") {
       // left index a on k+q, right index b on k
       double eps_a = sE_ska.local()(s, kq, a).real() - mu;
       double eps_b = sE_ska.local()(s, k,  b).real() - mu;
-      sDeltaVcorr_skij.local()(s, k, a, b) = 0.5 * ( AC.evaluate(ComplexType(eps_a, qp_params.eta), I)
-                                                 + AC.evaluate(ComplexType(eps_b, qp_params.eta), I) );
+      sDeltaVcorr_skij.local()(s, k, a, b) = 0.5 * ( AC.evaluate(ComplexType(eps_a, qp_params.eta), j)
+                                                 + AC.evaluate(ComplexType(eps_b, qp_params.eta), j) );
     } else if (qp_params.off_diag_mode == "fermi") {
       double eps_a = (a == b)? sE_ska.local()(s, kq, a).real() - mu : 0.0;
-      sDeltaVcorr_skij.local()(s, k, a, b) = AC.evaluate(ComplexType(eps_a, qp_params.eta), I);
+      sDeltaVcorr_skij.local()(s, k, a, b) = AC.evaluate(ComplexType(eps_a, qp_params.eta), j);
     } else {
       utils::check(false, "lr_qp_approx: unknown off-diagonal mode: {}", qp_params.off_diag_mode);
     }
@@ -703,8 +783,7 @@ auto lr_qp_approx(const sArray_t<Array_view_5D_t> &sDeltaSigma_tskij,
   for (size_t sk = node_comm->rank(); sk < ns*nkpts; sk += node_comm->size()) {
     size_t is = sk / nkpts;
     size_t ik = sk % nkpts;
-    auto MO = make_matrix_view(sMO_skia.local()(is, ik, nda::ellipsis{}));
-    sMOinv_skai.local()(is, ik, nda::ellipsis{}) = nda::inverse(MO);
+    invert_active_MO(sMOinv_skai.local()(is, ik, nda::ellipsis{}), sMO_skia.local()(is, ik, nda::ellipsis{}), nbnd_k(ik));
   }
   sMOinv_skai.node_sync();
 
@@ -767,7 +846,7 @@ void add_qpscf_vcorr(MBState &mb_state,
   FT.check_leakage(mb_state.sSigma_tskij.value(), imag_axes_ft::fermion, "Self-energy");
 
   // Add the correlation contribution to the QP Hamiltonian.
-  auto sVcorr_skij = qp_approx(mb_state.sSigma_tskij.value(),  sMO_skia, sE_ska, mu, FT, qp_params);
+  auto sVcorr_skij = qp_approx(mb_state.sSigma_tskij.value(),  sMO_skia, sE_ska, mu, FT, qp_params, eri.MF()->nbnd_k_ibz());
   if (mpi->node_comm.root()) sHeff_skij.local() += sVcorr_skij.local();
   mpi->comm.barrier();
  
@@ -791,8 +870,9 @@ double compute_Nelec(double mu, const mf::MF &mf, const sArray_t<Array_view_3D_t
   double nel = 0.0;
   for (size_t s = 0; s < ns; ++s) {
     for (size_t k = 0; k < nkpts; ++k) {
-      nel_i = FD_occ(sE_ski.local()(s, k, nda::range::all));
-      nel += k_weight(k) * nda::sum(nel_i);
+      size_t nb_k = mf.nbnd_k(k);
+      nel_i(nda::range(nb_k)) = FD_occ(sE_ski.local()(s, k, nda::range(nb_k)));
+      nel += k_weight(k) * nda::sum(nel_i(nda::range(nb_k)));
     }
   }
   if (ns == 1 and mf.npol()==1) nel *= 2.0;
@@ -930,7 +1010,7 @@ void write_mf_data(mf::MF &mf, const imag_axes_ft::IAFT &ft,
   hamilt::set_fock(mf, std::addressof(psp), sHeff_skij, false);
   hamilt::set_H0(mf, std::addressof(psp), sH0_skij);
   hamilt::set_ovlp(mf, sS_skij);
-  update_MOs(sMO_skia, sE_ska, sHeff_skij, sS_skij);
+  update_MOs(sMO_skia, sE_ska, sHeff_skij, sS_skij, mf.nbnd_k_ibz());
   mu = update_mu(mu, mf, sE_ska, ft.beta());
   update_Dm(sDm_skij, sMO_skia, sE_ska, mu, ft.beta());
 
