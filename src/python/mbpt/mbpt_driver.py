@@ -1140,9 +1140,10 @@ def lr_qp_approx(h_int, prefix, DeltaSigma_tskij, MO_skia, E_ska, mu,
     DeltaSigma_tskij : np.ndarray
         Dynamic ΔΣ_k(τ), shape (nt, ns, nk, nb, nb), complex.
     MO_skia : np.ndarray
-        Frozen QP MO coefficients C, shape (ns, nk, nb, nb), complex.
+        Frozen QP MO coefficients C, shape (ns, nk, nb, nb), complex. Must be on h_int's
+        mean-field bands and k grid.
     E_ska : np.ndarray
-        Frozen QP energies ε, shape (ns, nk, nb), complex.
+        Frozen QP energies ε, shape (ns, nk, nb), complex. Same bands and k grid as MO_skia.
     mu : float
         Frozen chemical potential.
     kpq_map : np.ndarray

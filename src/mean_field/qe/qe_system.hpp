@@ -33,6 +33,7 @@
 #include "utilities/concepts.hpp"
 
 #include "mean_field/mf_source.hpp"
+#include "mean_field/active_bands.hpp"
 #include "mean_field/symmetry/bz_symmetry.hpp"
 
 namespace mf
@@ -120,6 +121,7 @@ struct qe_system
     int nkpts_ibz = symm.nkpts_ibz;
     k_weight = nda::array<double, 1>::zeros({nkpts_ibz});
     npw      = nda::array<int, 1>::zeros({nkpts});
+    nbnd_k   = nda::array<int, 1>(nkpts, nbnd);
     eigval   = nda::array<double, 3>::zeros({nspin,nkpts,nbnd});
     eigval_aux   = nda::array<double, 3>::zeros({nspin,nkpts,nbnd_aux});
     aux_weight   = nda::array<double, 3>::zeros({nspin,nkpts,nbnd_aux});
@@ -215,6 +217,7 @@ struct qe_system
     int nkpts_ibz = symm.nkpts_ibz;
     k_weight = nda::array<double, 1>::zeros({nkpts_ibz});
     npw      = nda::array<int, 1>::zeros({nkpts});
+    nbnd_k   = nda::array<int, 1>(nkpts, nbnd);
     eigval   = nda::array<double, 3>::zeros({nspin,nkpts,nbnd});
     eigval_aux   = nda::array<double, 3>::zeros({nspin,nkpts,nbnd_aux});
     aux_weight   = nda::array<double, 3>::zeros({nspin,nkpts,nbnd_aux});
@@ -298,6 +301,16 @@ struct qe_system
         
     nda::h5_write(ogrp, "eigval", eigval, false);
     nda::h5_write(ogrp, "occ", occ, false);
+    if(has_padded_bands()) nda::h5_write(ogrp, "nbnd_k", nbnd_k, false);
+  }
+
+  // True when some k-point has an active band count nbnd_k(ik) below nbnd.
+  bool has_padded_bands() const { return mf::has_padded_bands(nbnd_k, nbnd); }
+
+  // Apply per-IBZ-k active band counts: see mf::set_nbnd_k.
+  void set_nbnd_k(nda::array<int, 1> const& nbnd_k_ibz)
+  {
+    nbnd_k = mf::set_nbnd_k(nbnd_k_ibz, symm.kp_to_ibz, nbnd, eigval, occ);
   }
 
   // MPI handler for communicators
@@ -366,6 +379,10 @@ struct qe_system
 
   // number of plane waves at a given k-point 
   nda::array<int, 1> npw;
+
+  // active band count per k-point (<= nbnd, constant on each symmetry star);
+  // slots [nbnd_k(ik), nbnd) are zero-padded decoupled bands.
+  nda::array<int, 1> nbnd_k;
 
   // eigenvalues: [spin, kpoint, band]
   nda::array<double, 3> eigval;
