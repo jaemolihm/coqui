@@ -524,8 +524,12 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
   if (aux_path) {
     row("aux τ (q-local)", pg4(pi_pgrid, "(t,q,P,Q)"), bs4(pi_bsize),
         "dPi_tqPQ, dW_tqPQ");
-    row("aux G^R pool", fmt::format("(s,R,P,Q)=(1,1,{},{})", np_P, np_Q), "(1,1,1,1)",
-        "dGp_sRPQ, dGn_sRPQ  [on t_intra_comm]");
+    if (p.sigma_alg == "perm")
+      row("aux IBZ lift buffer", fmt::format("(s,k,P,Q)=(1,1,{},{})", np_P, np_Q), "(1,1,1,1)",
+          "dbuf_skPQ (IBZ k)  [on comm]");
+    else
+      row("aux G^R pool", fmt::format("(s,R,P,Q)=(1,1,{},{})", np_P, np_Q), "(1,1,1,1)",
+          "dGp_sRPQ, dGn_sRPQ  [on t_intra_comm]");
     if (t_side_ft)
       row("aux FT buffer", pg4(pi_pgrid, "(·,q,P,Q)"), bs4(pi_bsize), "buffer_wi");
     else

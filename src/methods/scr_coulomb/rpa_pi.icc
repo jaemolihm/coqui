@@ -173,7 +173,8 @@ namespace solvers {
 
       // Hadamard product: GG_R(k) = scale * sum_s Gp_R(s,k) conj(Gn_R(s,k)), written over Gp_R(s=0), with
       // scale = sp_factor on the gemm path and sp_factor / nk^2 on the FFT path (the k->R FFTs are left
-      // unnormalized: each carries a factor nk)
+      // unnormalized: each carries a factor nk). Written out instead of math::had_sum, which scales each term before
+      // summing, (p0*f) + (p1*f), where this loop computes (p0 + p1)*f: the bits differ for ns = 2.
       _Timer.start("PI_HADPROD_R");
       auto GG_RPQ = Gp_sRPQ_loc(0, nda::ellipsis{});
       {

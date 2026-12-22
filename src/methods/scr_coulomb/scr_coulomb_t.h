@@ -516,7 +516,7 @@ namespace solvers {
     scr_coulomb_fourier_t _scr_fourier;
 
     // Blocked-FFT engines for the spatial k<->R transform in eval_Pi_rpa_Rspace.
-    // Built lazily; _fft_k transforms the kpts-indexed G, _fft_q the Qpts-indexed Pi.
+    // Built lazily; _fft_k transforms the kpts-indexed G, _fft_q the Qpts_ibz-indexed Pi.
     // Used per leg as decided by Pi_transform_paths.
     std::optional<math::fft::fft_kR_t> _fft_k, _fft_q;
   public:

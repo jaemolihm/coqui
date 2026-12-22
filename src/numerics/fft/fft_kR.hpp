@@ -47,10 +47,9 @@ namespace math {
 namespace fft {
 
 /**
- * Blocked-FFT replacement for the dense k<->R Fourier-transform gemms used by
- * the LR solvers and the ground-state Pi (gemm(f_Rk, ·) / gemm(f_kR, ·)).
+ * Blocked-FFT replacement for the dense k<->R Fourier-transform gemms (gemm(f_Rk, ·) / gemm(f_kR, ·)).
  *
- * The arrays are (nk, ncols) row-major with k as the SLOW axis. Two paths:
+ * The arrays are (nk, ncols) row-major with k as the SLOW axis. Main paths:
  *  - Strided path (k_to_R_mesh_ordered, R_to_k_clobber: the caller supplies the rows in
  *    mesh order, in place): unnormalized FFTW batched plan with element stride ncols over
  *    blocks of _sblock columns. No transposes.
@@ -751,7 +750,7 @@ private:
   // Column block of the strided path; the GS Pi FFT time was the same for 64 to 1024 (gap113, 96 ranks).
   static constexpr long _sblock = 512;
   // Column block of the padded-scratch strided path (see strided_fft)
-  long _pblock = 64;
+  static constexpr long _pblock = 64;
   // Padding (in elements) of the scratch row length: a power-of-two row length (nk = 512 -> 8 KiB)
   // maps the transposed writes to one cache set (transposes 1.6-2.6x slower in a micro-benchmark).
   static constexpr long _scratch_pad = 4;

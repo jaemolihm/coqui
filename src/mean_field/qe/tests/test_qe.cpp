@@ -66,7 +66,6 @@ TEST_CASE("qe_dmat", "[mean_field_qe]")
     REQUIRE( dm.shape()[0] == dm_s.size() );
     for(int i=0; i<dm.shape()[0]; ++i)
     {
-      // lazy
       auto Acsr = math::sparse::to_mat(dm_s[i]);
       auto d = nda::frobenius_norm(Acsr-dm.local()(i,nda::ellipsis{}));
       REQUIRE(d <= 1e-13);

@@ -416,8 +416,10 @@ TEST_CASE("fft_kR_paths", "[fft]")
       REQUIRE(rel(mesh_work, ref_mesh_k) < tol);
     }
 
-    Arr base = mesh_in;   // the strided plan of this alignment is cached by the first call
-    fft.k_to_R_mesh_ordered(base);
+    // A fresh object: the first strided call (on base) creates the plan of its alignment, the call on the shifted array must create a second one
+    math::fft::fft_kR_t fft_align(kpts, lattv, kp_grid);
+    Arr base = mesh_in;
+    fft_align.k_to_R_mesh_ordered(base);
 
     // strided path on an array 16 bytes (mod 64) past the alignment of base, whose plan is cached above
     auto slot16 = [](void const* ptr) { return long(reinterpret_cast<std::uintptr_t>(ptr) % 64 / 16); };
@@ -426,10 +428,10 @@ TEST_CASE("fft_kR_paths", "[fft]")
     nda::array_view<ComplexType, 2> shifted(std::array<long, 2>{nk, nc}, flat.data() + off);
     REQUIRE(slot16(shifted.data()) == (slot16(base.data()) + 1) % 4);
     shifted = mesh_in;
-    fft.k_to_R_mesh_ordered(shifted);
+    fft_align.k_to_R_mesh_ordered(shifted);
     REQUIRE(rel(Arr(shifted / double(nk)), ref_f) < tol);
     shifted = in;
-    fft.R_to_k_clobber(shifted, out);
+    fft_align.R_to_k_clobber(shifted, out);
     REQUIRE(rel(out, ref_k) < tol);
   }
 }
@@ -614,14 +616,14 @@ static void check_fft_kR_pair_density(std::array<long,3> n)
       return full;
     };
     nda::array<ComplexType,2> Ta_rows(Ta_wide(range::all, range(3,3+nc)));
-    nda::array<ComplexType,2> RA(nk,nc), RB(nk,nc), Zref(nk,nc), ref(nq,nc);
+    nda::array<ComplexType,2> RA(nk,nc), RB(nk,nc), Zref(nk,nc);
     F.k_to_R(fill_full(Ta_rows), RA);
     if(same_leg) RB = RA;
     else F.k_to_R(fill_full(Tb), RB);
     for(long R=0; R<nk; ++R) for(long c=0; c<nc; ++c) Zref(R,c) = std::conj(RA(R,c))*RB(R,c);
     nda::array<ComplexType,2> ref_full(nk,nc);
     Fq.R_to_k(Zref, ref_full);   // all nk rows of the -k list; the first nq are compared
-    ref = ref_full(range(nq), range::all);
+    nda::array<ComplexType,2> ref(ref_full(range(nq), range::all));
 
     // fused, out = rows 0..nq of the columns of T_a (aliases the input columns)
     nda::array<ComplexType,2> Ta_io(Ta_wide);
