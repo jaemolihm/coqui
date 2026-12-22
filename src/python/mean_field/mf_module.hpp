@@ -189,8 +189,9 @@ namespace coqui_py {
      * @param epstol        dimensionless singular-value cutoff (thresholds s,
      *                      the residual amplitude of the dtau_step-scaled state)
      * @param dtau_step     displacement step (bohr) scaling the raw δψ states
-     * @param nbnd_aug_break_degeneracy  true: R(k) = nbnd_aug at every k; false: R(k) extended so
-     *                      that [0, R(k)) holds whole degenerate multiplets (tolerance 1e-4 Ha)
+     * @param nbnd_aug_break_degeneracy  true: R(k) = nbnd_aug and a uniform kept count at every k; false: R(k)
+     *                      extended so that [0, R(k)) holds whole degenerate multiplets (tolerance 1e-4 Ha) and the
+     *                      count per k cut at a singular-value multiplet boundary (mf nbnd_k)
      */
     Mf augment_basis_deltapsi(const std::string& prefix, const std::string& outdir,
                           const std::string& deltapsi_dir, const std::string& elph_dir,

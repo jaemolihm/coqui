@@ -418,7 +418,8 @@ public:
   // orbitals at time-reversal-paired k, so a full-BZ band x band matrix would need a
   // rotation convention nothing else in the file carries. nullptr writes no dataset
   // and serves only the provisional write in orbitals::build_ks_matrix_ibz -- a basis
-  // emitted without the matrix is unusable. Also marks the system augmented and writes
+  // emitted without the matrix is unusable. `nbnd_k_ibz` (IBZ, empty = all bands active)
+  // is the active band count per k; the bands above it must be zero in psi and H_KS. Also marks the system augmented and writes
   // the pseudopotential so downstream can recompute H0.
   template<class MF>
   bdft_readonly(MF& mf, std::string fn,
@@ -426,7 +427,8 @@ public:
                 nda::array<double,3> const& eigval_ibz,
                 std::string augment_type_in,
                 nda::array<double,3> const& band_weights_ibz,
-                nda::array_view<ComplexType,4> const* H_KS_ibz) :
+                nda::array_view<ComplexType,4> const* H_KS_ibz,
+                nda::array<int,1> const& nbnd_k_ibz = {}) :
     sys(mf,fn,false),
     h5file(std::nullopt),
     ecut(sys.ecutrho), fft_mesh(sys.fft_mesh),
@@ -493,6 +495,10 @@ public:
         for(int ik=0; ik<nkpts; ++ik)
           sys.aug_band_weight(is,ik,all) = band_weights_ibz(is,sys.bz().kp_to_ibz(ik),all);
     }
+
+    // k-dependent active band count: zeroes eigval/occ of the padded bands and is stored as Orbitals/nbnd_k
+    if(nbnd_k_ibz.size() > 0)
+      sys.set_nbnd_k(nbnd_k_ibz);
 
     sys.mpi->comm.barrier();
     nda::range s_range(sys.nspin);

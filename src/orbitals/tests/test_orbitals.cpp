@@ -749,6 +749,97 @@ TEST_CASE("aug_ibz_symmetry", "[orbit]")
   comm.barrier(); if (comm.root()) std::filesystem::remove_all(parent_dir); comm.barrier();
 }
 
+// orthonormalize_augmentation on synthetic states with known singular values, vs the hand-derived counts, weights and
+// padding. Originals e_0, e_1; raw state a at k = sum_i Q(a,i) s_i e_{2+i} + e_0, with Q a fixed orthogonal mixing, so
+// the residual block has singular values s_i. epstol = 0.2 keeps s >= 0.2.
+//   k0: s = {0.5, 0.2(1+1e-7), 0.2(1-1e-7), 0.05, 0}: the cut splits the doublet at 0.2, so k0 keeps 1 state
+//   k1: s = {0.4, 0.3(1+1e-7), 0.3(1-1e-7), 0.1, 0.01}: the cut is at a gap, so k1 keeps 3 states (one doublet)
+// nbnd_aug_break_degeneracy = true keeps the uniform count 3 at both k with one weight per state.
+TEST_CASE("aug_multiplet_cut", "[orbit]")
+{
+  auto& mpi = utils::make_unit_test_mpi_context();
+  using larray = memory::array<HOST_MEMORY, ComplexType, 4>;
+  long const ns = 1, nk = 2, nb = 2, nraw = 5, ng = 16, np = mpi->comm.size();
+  double const d = 1e-7;
+  std::array<std::array<double, 5>, 2> const s = {{{0.5, 0.2*(1+d), 0.2*(1-d), 0.05, 0.0},
+                                                   {0.4, 0.3*(1+d), 0.3*(1-d), 0.1, 0.01}}};
+  // Householder reflection: a dense orthogonal mixing of the raw rows
+  nda::array<double, 2> Q(nraw, nraw);
+  for(long a = 0; a < nraw; ++a)
+    for(long b = 0; b < nraw; ++b)
+      Q(a, b) = (a == b ? 1.0 : 0.0) - 2.0 * (a + 1.0) * (b + 1.0) / 55.0;
+
+  auto make = [&](long nbands) {
+    return math::nda::make_distributed_array<larray>(mpi->comm, {1, 1, 1, np}, {ns, nk, nbands, ng},
+                                                     {1, 1, nbands, std::max(1l, (ng + np - 1) / np)});
+  };
+  auto run = [&](bool break_degeneracy) {
+    auto psi = make(nb);
+    auto raw = make(nraw);
+    psi.local() = ComplexType(0.0);
+    raw.local() = ComplexType(0.0);
+    for(auto [ik, k] : itertools::enumerate(psi.local_range(1)))
+      for(auto [ig, g] : itertools::enumerate(psi.local_range(3))) {
+        for(long b = 0; b < nb; ++b)
+          if(g == b) psi.local()(0, ik, b, ig) = 1.0;
+        for(long a = 0; a < nraw; ++a) {
+          if(g == 0) raw.local()(0, ik, a, ig) = 1.0;
+          if(g >= nb and g < nb + nraw) raw.local()(0, ik, a, ig) = Q(a, g - nb) * s[k][g - nb];
+        }
+      }
+    return orbitals::orthonormalize_augmentation(psi, raw, 0.2, break_degeneracy);
+  };
+
+  // <psi_a|psi_b> of the output at each k, on all ranks
+  auto gram = [&](auto const& psi_out) {
+    long nbt = psi_out.global_shape()[2];
+    auto G = nda::array<ComplexType, 3>::zeros({nk, nbt, nbt});
+    for(auto [ik, k] : itertools::enumerate(psi_out.local_range(1)))
+      for(long a = 0; a < nbt; ++a)
+        for(long b = 0; b < nbt; ++b)
+          for(long ig = 0; ig < psi_out.local_shape()[3]; ++ig)
+            G(k, a, b) += std::conj(psi_out.local()(0, ik, a, ig)) * psi_out.local()(0, ik, b, ig);
+    mpi->comm.all_reduce_in_place_n(G.data(), G.size(), std::plus<>{});
+    return G;
+  };
+  auto check_block = [&](auto const& G, long ik, long n_active) {
+    for(long a = 0; a < G.extent(1); ++a)
+      for(long b = 0; b < G.extent(2); ++b) {
+        if(a < n_active and b < n_active)
+          REQUIRE(std::abs(G(ik, a, b) - (a == b ? 1.0 : 0.0)) < 1e-10);
+        else
+          REQUIRE(G(ik, a, b) == ComplexType(0.0));   // padded slots are exactly zero
+      }
+  };
+
+  {
+    auto [psi_out, w, nbnd_k] = run(false);
+    REQUIRE(psi_out.global_shape()[2] == nb + 3);
+    REQUIRE(nbnd_k(0) == nb + 1);
+    REQUIRE(nbnd_k(1) == nb + 3);
+    auto G = gram(psi_out);
+    check_block(G, 0, nb + 1);
+    check_block(G, 1, nb + 3);
+    // augmentation slots in ascending order of s; one weight (the mean) per multiplet
+    REQUIRE(std::abs(w(0, 0, nb) - 0.5) < 1e-12);
+    REQUIRE(w(0, 0, nb + 1) == orbitals::padded_band_weight);
+    REQUIRE(w(0, 0, nb + 2) == orbitals::padded_band_weight);
+    REQUIRE(std::abs(w(0, 1, nb) - 0.3) < 1e-12);
+    REQUIRE(w(0, 1, nb) == w(0, 1, nb + 1));
+    REQUIRE(std::abs(w(0, 1, nb + 2) - 0.4) < 1e-12);
+  }
+  {
+    auto [psi_out, w, nbnd_k] = run(true);
+    REQUIRE(psi_out.global_shape()[2] == nb + 3);
+    REQUIRE(nbnd_k(0) == nb + 3);
+    REQUIRE(nbnd_k(1) == nb + 3);
+    check_block(gram(psi_out), 0, nb + 3);
+    REQUIRE(std::abs(w(0, 0, nb) - 0.2*(1-d)) < 1e-10);
+    REQUIRE(std::abs(w(0, 0, nb + 1) - 0.2*(1+d)) < 1e-10);
+    REQUIRE(std::abs(w(0, 0, nb + 2) - 0.5) < 1e-12);
+  }
+}
+
 TEST_CASE("eig_select", "[orbit]")
 {
   auto& mpi = utils::make_unit_test_mpi_context();

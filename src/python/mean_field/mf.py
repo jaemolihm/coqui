@@ -238,16 +238,24 @@ def augment_mf_dpsi(mf, prefix, outdir="./", *, deltapsi_dir, elph_dir,
     with ``e_B(k) - e_{B-1}(k) >= 1e-4`` Ha (the degeneracy tolerance of the symmetry
     rotations; ``e`` = eigenvalues of ``mf`` at k), so the source window holds
     whole degenerate multiplets at every k and the source span is closed under the
-    little group of k. The uniform kept count can still split a singular-value
-    multiplet of the overlap, so unitarity of the dense symmetry rotations is not
-    guaranteed. Rows ``n >= R(k)`` of the raw states are zero. The uniform kept band
-    count is ``max_k #(s >= epstol)``; if padding to it would take a
-    vector with overlap eigenvalue < 1e-10 (a zero row or a nearly dependent raw
-    state), an error is raised. An error is also raised if ``R(k)``
-    exceeds the bands in the δψ file or no gap is found among the N bands of
-    ``mf``. ``nbnd_aug_break_degeneracy=True`` uses ``R(k) = nbnd_aug`` at every k
-    and only warns when padding takes a near-null vector. ``nbnd_aug = -1`` takes all file bands as
-    ``nbnd_aug`` and follows the same rule.
+    little group of k. Rows ``n >= R(k)`` of the raw states are zero.
+    An error is raised if ``R(k)`` exceeds the bands in the δψ file or no gap is
+    found among the N bands of ``mf``, or if the M kept originals cut a degenerate
+    multiplet at some k. ``nbnd_aug = -1`` takes all file bands as ``nbnd_aug``
+    and follows the same rule.
+
+    The orthonormalized states are then cut at each k at ``s >= epstol`` (s: singular
+    values of the residual block). If the cut falls inside a multiplet of s (relative
+    gap below 1e-5) it moves down to the previous gap, dropping the whole multiplet, so
+    the number of augmentation states depends on k (``mf.nbnd_k``; the slots above the
+    active count are exactly zero in the orbitals, eigenvalues, occupations and
+    H_KS, and ``nbnd`` is the largest count). The basis is then closed under symmetry.
+    Each multiplet has one THC fit weight, the mean of min(s,1) over it.
+
+    ``nbnd_aug_break_degeneracy=True`` uses ``R(k) = nbnd_aug`` at every k and keeps
+    the uniform count ``max_k #(s >= epstol)`` at every k (k with fewer are padded
+    with sub-cut vectors; a near-null one only warns), with one weight min(s,1) per
+    state.
 
     QE orthogonalizes δψ against all N nscf bands, so the contribution of the
     bands m ∈ [M, N) above the kept originals is added back using the screened
@@ -264,8 +272,8 @@ def augment_mf_dpsi(mf, prefix, outdir="./", *, deltapsi_dir, elph_dir,
     (big nbnd, nbnd_dpsi) reproduces any smaller (M, R) calculation. The
     R·nmodes·len(iq_list) raw states per k (units 1/bohr) are scaled by
     ``dtau_step`` (bohr), orthogonalized against the M originals (although they
-    should already be orthogonal), truncated with the dimensionless
-    singular-value cutoff ``epstol``, and padded to a uniform band count. The
+    should already be orthogonal) and truncated with the dimensionless
+    singular-value cutoff ``epstol``. The
     singular values s (capped at 1) are stored as per-band weights and applied
     to the THC pivot search and interpolating vector fit; the SCF basis and THC
     collocation matrices stay orthonormal and unweighted.
@@ -321,8 +329,9 @@ def augment_mf_dpsi(mf, prefix, outdir="./", *, deltapsi_dir, elph_dir,
     dtau_step : float
         Displacement step in bohr multiplying the raw δψ states (default 0.1).
     nbnd_aug_break_degeneracy : bool
-        ``False`` (default): extend ``R(k)`` to the next eigenvalue gap (closed
-        window, see above). ``True``: ``R(k) = nbnd_aug`` at every k.
+        ``False`` (default): symmetry-closed basis (window extended to the next
+        eigenvalue gap, k-dependent count cut at a singular-value gap, see above).
+        ``True``: ``R(k) = nbnd_aug`` and a uniform count at every k.
     """
     return mf.augment_basis_deltapsi(prefix, outdir, deltapsi_dir, elph_dir,
                                  [int(i) for i in iq_list],

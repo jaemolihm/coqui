@@ -36,6 +36,14 @@
 namespace orbitals
 {
 
+// Two consecutive singular values s_i >= s_{i+1} of the augmentation residual are one multiplet when
+// (s_i - s_{i+1})/s_i < aug_multiplet_rel_gap_tol. Measured on delta-psi spectra (Si 2x2x2, diamond 4x4x4): splitting
+// inside multiplets <= 8.4e-8, smallest gap between distinct values 6.0e-5.
+constexpr double aug_multiplet_rel_gap_tol = 1e-5;
+// THC fit weight of a zero-padded slot (k-dependent augmentation count). Its orbital is zero, so only the positivity
+// check of thc needs it nonzero; being tiny it does not count in the effective band number of the THC metric.
+constexpr double padded_band_weight = 1e-12;
+
 /**
  * Strategy that turns a block of base orbitals into raw (non-orthonormal)
  * augmentation states, expressed on the SAME 'w' truncated-G grid as the base
@@ -125,16 +133,16 @@ mf::MF add_augmentation(mf::MF& mf, std::string fn,
 // the deposit index j = kpq_map(ik) (with the umklapp G0 shift), for the first
 // R(k) bands of the source k.
 //
+// nbnd_aug_break_degeneracy = false also requires the M kept originals to hold whole degenerate multiplets at every
+// k, and cuts the orthonormalized states at a singular-value multiplet boundary (see orthonormalize_augmentation), so
+// the basis is closed under symmetry and the number of active bands depends on k (mf nbnd_k).
+//
 // R(k) = nbnd_aug (=R) if nbnd_aug_break_degeneracy, else the smallest B >= R with
 // e_B(k) - e_{B-1}(k) >= utils::degenerate_eigval_tol (1e-4 Ha, the grouping tolerance of generate_dmatrix;
 // e = eigenvalues of the base mf at k, sorted per k). The source window then holds whole degenerate
-// multiplets at every k, so the source span is closed under the little group of k. The uniform kept count
-// n_aug_max can still split a singular-value multiplet of the overlap, so unitarity of the symmetry rotations D
-// is not guaranteed. The raw array has R_max = max_k R(k) rows per (iq, mode); rows n >= R(k) at k are
+// multiplets at every k, so the source span is closed under the little group of k. The raw array has R_max = max_k R(k) rows per (iq, mode); rows n >= R(k) at k are
 // exactly zero (no δψ, no buffer term) and give zero overlap eigenvalues, so they add nothing above epstol. R(k) is an error if it exceeds the bands in the δψ file or if no gap is found
-// among the N bands of mf. If padding to n_aug_max takes a vector with overlap eigenvalue < 1e-10 (a zero
-// row or a nearly dependent raw state) the closed-window path aborts; with nbnd_aug_break_degeneracy it only
-// warns. nbnd_aug = -1 (all file bands)
+// among the N bands of mf. nbnd_aug = -1 (all file bands)
 // follows the same rule; nbnd_aug = 0 reads no δψ.
 //
 // QE orthogonalizes δψ against all N nscf bands, so the
@@ -174,16 +182,21 @@ mf::MF add_augmentation_dpsi(mf::MF& mf, std::string fn,
  *   2. diagonalize the residual overlap (eigenvalues λ = s², with s the
  *      singular value of the residual block) and keep the vectors with
  *      s = √λ >= `epstol`.
- * To keep a uniform band count, n_aug_max = max_k (#kept) is computed and the
- * top n_aug_max vectors are retained at every k. Singular values are logged at
- * verbosity >= 2 (k=0) and >= 3 (all k). Returns
+ * nbnd_aug_break_degeneracy = false (nspin = 1 only): the cut at each k is moved down to the previous gap when it
+ * falls inside a multiplet of s (see aug_multiplet_rel_gap_tol), dropping the split multiplet, so k keeps cnt(k)
+ * states; the arrays have n_aug_max = max_k cnt(k) augmentation slots and the slots above cnt(k) are zero. Each
+ * multiplet has one fit weight, the mean of min(s,1) over it; padded slots have padded_band_weight. A kept vector
+ * with overlap eigenvalue < 1e-10 (epstol below ~1e-5) is an error.
+ * nbnd_aug_break_degeneracy = true: uniform count, n_aug_max = max_k (#kept) and the top n_aug_max vectors are
+ * retained at every k, padding k with fewer by sub-cut vectors (a near-null one only logs a warning); the weight
+ * is min(s,1) per state.
+ * Singular values are logged at verbosity >= 2 (k=0) and >= 3 (all k). Returns
  *   - the assembled orthonormal basis [originals | augmentation],
  *     (nspin, nkpts_ibz, nbnd + n_aug_max, ngm), distributed as psi_orig;
  *   - per-band THC fit weights (nspin, nkpts_ibz, nbnd + n_aug_max), replicated
- *     on every rank: 1 for the originals, min(s, 1) for the augmentation states.
+ *     on every rank: 1 for the originals;
+ *   - the active band count nbnd + cnt(k) per k, (nkpts_ibz).
  * `raw_aug` is overwritten (holds the projected residual on return).
- * If padding to n_aug_max takes a vector with overlap eigenvalue < 1e-10 (a zero or linearly dependent raw state at that k):
- * nbnd_aug_break_degeneracy = false raises an error, true logs a warning.
  */
 template<MEMORY_SPACE MEM = HOST_MEMORY, utils::Communicator comm_t>
 auto orthonormalize_augmentation(
@@ -191,7 +204,7 @@ auto orthonormalize_augmentation(
                     memory::darray_t<memory::array<MEM, ComplexType, 4>, comm_t>& raw_aug,
                     double epstol, bool nbnd_aug_break_degeneracy = true)
   -> std::tuple<memory::darray_t<memory::array<MEM, ComplexType, 4>, comm_t>,
-                nda::array<double, 3>>;
+                nda::array<double, 3>, nda::array<int, 1>>;
 
 /**
  * Kinetic-energy diagonal ⟨φ_i|T|φ_i⟩ = Σ_G ½|k+G|²|φ_i(G)|² on the 'w' grid,

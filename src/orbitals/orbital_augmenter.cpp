@@ -130,13 +130,21 @@ std::shared_ptr<orbital_augmenter_t> make_augmenter(mf::MF& mf, ptree const& pt,
   return nullptr;
 }
 
+namespace {
+
+// True if the singular values s_hi >= s_lo are one multiplet: relative gap below aug_multiplet_rel_gap_tol.
+// Used by orthonormalize_augmentation for the multiplet-closed cut and the per-multiplet fit weight.
+bool same_multiplet(double s_hi, double s_lo) { return s_hi - s_lo < aug_multiplet_rel_gap_tol * s_hi; }
+
+} // anonymous namespace
+
 template<MEMORY_SPACE MEM, utils::Communicator comm_t>
 auto orthonormalize_augmentation(
                     darray_t<memory::array<MEM, ComplexType, 4>, comm_t>& psi_orig,
                     darray_t<memory::array<MEM, ComplexType, 4>, comm_t>& raw_aug,
                     double epstol, bool nbnd_aug_break_degeneracy)
   -> std::tuple<darray_t<memory::array<MEM, ComplexType, 4>, comm_t>,
-                nda::array<double, 3>>
+                nda::array<double, 3>, nda::array<int, 1>>
 {
   using larray = memory::array<MEM, ComplexType, 4>;
   decltype(nda::range::all) all;
@@ -156,6 +164,8 @@ auto orthonormalize_augmentation(
   utils::check(psi_orig.local_range(3)==raw_aug.local_range(3),
                "orthonormalize_augmentation: G-range mismatch.");
   utils::check(n_raw>0 and nbnd>0, "orthonormalize_augmentation: empty input.");
+  utils::check(nbnd_aug_break_degeneracy or nspin_tot == 1,
+               "orthonormalize_augmentation: the multiplet-closed cut supports nspin = 1 only, got {}.", nspin_tot);
 
   long color = psi_orig.origin()[0]*nkpts_tot + psi_orig.origin()[1];
   auto k_comm = comm->split(color, comm->rank());
@@ -242,11 +252,29 @@ auto orthonormalize_augmentation(
     }
     comm->all_reduce_in_place_n(sv_all.data(), sv_all.size(), std::plus<>{});
   }
+
+  // augmentation states kept per k: n_aug_max everywhere if nbnd_aug_break_degeneracy, else a multiplet-closed cut
+  nda::array<long,1> n_aug_k(nkpts_tot);
+  n_aug_k() = n_aug_max;
+  if(not nbnd_aug_break_degeneracy) {
+    // 1. cnt = #(s >= epstol); move the cut down while it falls inside a multiplet of s
+    for(long ik=0; ik<nkpts_tot; ++ik) {
+      auto s = sv_all(0, ik, nda::range::all);   // descending
+      long cnt = std::count_if(s.begin(), s.end(), [epstol](double x) { return x >= epstol; });
+      while(cnt > 0 and cnt < n_raw and same_multiplet(s(cnt-1), s(cnt))) --cnt;
+      n_aug_k(ik) = cnt;
+      app_log(2, "  Basis augmentation: k index {} keeps {} augmentation states (multiplet-closed cut).", ik, cnt);
+    }
+    // 2. array size: the largest count; the other k are zero-padded
+    n_aug_max = *std::max_element(n_aug_k.begin(), n_aug_k.end());
+    app_log(2, "  Basis augmentation: active augmentation states per k in [{}, {}], n_aug_max = {}.",
+            *std::min_element(n_aug_k.begin(), n_aug_k.end()), n_aug_max, n_aug_max);
+  }
   {
     auto sv_line = [&](long is, long ik) {
       std::string line;
       for(long i=0; i<n_raw; ++i) {
-        if(i == n_aug_max) line += " |";
+        if(i == n_aug_k(ik)) line += " |";
         line += fmt::format(" {:.3e}", sv_all(is,ik,i));
       }
       return line;
@@ -260,14 +288,23 @@ auto orthonormalize_augmentation(
       }
   }
 
-  // per-band THC fit weights: 1 for the originals, min(s,1) for the kept
-  // augmentation states (band nbnd+r pairs with the r-th largest s at each k)
+  // per-band THC fit weights: 1 for the originals, min(s,1) for the kept augmentation states, averaged over
+  // each multiplet of s if the cut is multiplet-closed (band nbnd+r pairs with the r-th smallest kept s at k)
   auto weights = nda::array<double,3>::zeros({nspin_tot, nkpts_tot, nbnd + n_aug_max});
   weights(nda::range::all, nda::range::all, nda::range(0,nbnd)) = 1.0;
   for(long is=0; is<nspin_tot; ++is)
-    for(long ik=0; ik<nkpts_tot; ++ik)
-      for(long r=0; r<n_aug_max; ++r)
-        weights(is, ik, nbnd + r) = std::min(sv_all(is, ik, n_aug_max-1-r), 1.0);
+    for(long ik=0; ik<nkpts_tot; ++ik) {
+      long cnt = n_aug_k(ik);
+      // [i, j) = one multiplet of the descending singular values (a single value if degeneracy may be broken)
+      for(long i=0, j=0; i<cnt; i=j) {
+        double w = 0.0;
+        for(j=i; j<cnt and (j==i or (not nbnd_aug_break_degeneracy and
+                                     same_multiplet(sv_all(is,ik,j-1), sv_all(is,ik,j)))); ++j)
+          w += std::min(sv_all(is,ik,j), 1.0);
+        for(long l=i; l<j; ++l) weights(is, ik, nbnd + cnt-1-l) = w / double(j-i);
+      }
+      for(long r=cnt; r<n_aug_max; ++r) weights(is, ik, nbnd + r) = padded_band_weight;
+    }
 
   // pass 2: assemble [originals | augmentation]
   long nbnd_tot = nbnd + n_aug_max;
@@ -285,19 +322,19 @@ auto orthonormalize_augmentation(
       out_all(is,ik,nda::range(0,nbnd),all) = orig_loc;
 
       if(n_aug_max == 0) continue;   // no augmentation block: originals only
+      long cnt = n_aug_k(k_range.first()+ik);
+      out_all(is,ik,nda::range(nbnd+cnt,nbnd_tot),all) = ComplexType(0.0);   // padded slots
+      if(cnt == 0) continue;
       auto const& V = Vs[isk];
       auto const& v = Es[isk];
-      for(long r=0;r<n_aug_max;++r) {
-        long src = n_raw - n_aug_max + r;   // largest eigenvalues are last
+      for(long r=0;r<cnt;++r) {
+        long src = n_raw - cnt + r;   // largest eigenvalues are last
         double lam = v(src);
         if(lam < 1e-10) {
           if(not nbnd_aug_break_degeneracy) { // A null vector would enter the basis: abort
-            long n_nonnull = std::count_if(v.data(), v.data() + v.size(), [](double x){ return x >= 1e-10; });
-            utils::check(false, "Basis augmentation: padding to the uniform count n_aug_max = {} takes a null vector "
-                         "(overlap eigenvalue {:.3e} < 1e-10) at spin {}, deposit k index {}, which has {} raw states above "
-                         "epstol and only {} with overlap eigenvalue >= 1e-10. Raise epstol, or use "
-                         "nbnd_aug_break_degeneracy=True.", n_aug_max, lam, s_range.first()+is, k_range.first()+ik,
-                         counts[isk], n_nonnull);
+            utils::check(false, "Basis augmentation: epstol = {:.3e} keeps a null vector (overlap eigenvalue "
+                         "{:.3e} < 1e-10) at spin {}, deposit k index {}. Raise epstol.", epstol, lam,
+                         s_range.first()+is, k_range.first()+ik);
           } else if(comm->root()) { // Warn only
             app_warning("Basis augmentation: retaining near-null vector (overlap eigenvalue "
                         "{:.3e} < 1e-10). Consider lowering nbnd_aug or raising epstol.", lam);
@@ -306,11 +343,13 @@ auto orthonormalize_augmentation(
         double inv = 1.0/std::sqrt(std::max(lam, 1e-300));
         for(long j=0;j<n_raw;++j) R(r,j) = V(src,j)*inv;
       }
-      nda::blas::gemm(R, aug_loc, out_all(is,ik,nda::range(nbnd,nbnd_tot),all));
+      nda::blas::gemm(R(nda::range(0,cnt),all), aug_loc, out_all(is,ik,nda::range(nbnd,nbnd+cnt),all));
     }
   }
   comm->barrier();
-  return std::make_tuple(std::move(psi_out), std::move(weights));
+  nda::array<int,1> nbnd_k_ibz(nkpts_tot);   // active band count per k
+  for(long ik=0; ik<nkpts_tot; ++ik) nbnd_k_ibz(ik) = int(nbnd + n_aug_k(ik));
+  return std::make_tuple(std::move(psi_out), std::move(weights), std::move(nbnd_k_ibz));
 }
 
 template<MEMORY_SPACE MEM, utils::Communicator comm_t>
@@ -385,7 +424,8 @@ std::pair<nda::array<double,3>, sArray_4d_t>
 build_ks_matrix_ibz(mf::MF& mf, std::string const& fn, DArr const& psi,
                     nda::array<double,3> const& band_weights,
                     nda::array<double,3> const& kinetic_eig_ibz,
-                    std::string const& augment_type)
+                    std::string const& augment_type,
+                    nda::array<int,1> const& nbnd_k_ibz = {})
 {
   // Provisional write: build the augmented h5 with the kinetic seed so its pseudopot
   // (rebuilt for the augmented band count) and orbitals can be read back. The caller
@@ -394,7 +434,7 @@ build_ks_matrix_ibz(mf::MF& mf, std::string const& fn, DArr const& psi,
   // augmentation is a one-time setup step, so the extra write is acceptable.
   // no H_KS yet -- that is what this function is about to build
   auto aug_mf = mf::MF(mf::bdft::bdft_readonly(mf, fn, psi, kinetic_eig_ibz,
-                                               augment_type, band_weights, nullptr));
+                                               augment_type, band_weights, nullptr, nbnd_k_ibz));
   auto psp = hamilt::make_pseudopot(aug_mf);
   if (not psp->has_local_vhxc()) {
     // What sits at `fn` is a complete-looking augmented basis carrying no H_KS_skij --
@@ -560,7 +600,8 @@ mf::MF add_augmentation(mf::MF& mf, std::string fn,
   }
 
   // project against originals, SVD-truncate, uniformize -> [orig | aug]
-  auto [psi_full, band_weights] = orthonormalize_augmentation<MEM>(psi_orig, raw_aug, epstol);
+  // uniform count at every k (nbnd_aug_break_degeneracy = true), so the returned counts are not stored
+  auto [psi_full, band_weights, nbnd_k_ibz] = orthonormalize_augmentation<MEM>(psi_orig, raw_aug, epstol);
 
   // DFT Kohn-Sham matrix seed for the (non-eigen) augmented basis.
   auto eig_ibz = rayleigh_eigvals<MEM>(mf, psi_full);
@@ -723,6 +764,17 @@ mf::MF add_augmentation_dpsi(mf::MF& mf, std::string fn,
                  "add_augmentation_dpsi: an IBZ mean field (nkpts_ibz {} < nkpts {}) needs all {} modes, each once "
                  "(a mode subset is not invariant under the symmetry operations).",
                  nkpts_ibz, nkpts, 3*natom);
+  }
+  // the kept originals [0, M) must hold whole degenerate multiplets of the base mean field at every IBZ k
+  if(M < N and not nbnd_aug_break_degeneracy) {
+    auto eig = mf.eigval();
+    for(long ik=0; ik<nkpts_ibz; ++ik) {
+      double gap = eig(0,ik,M) - eig(0,ik,M-1);
+      utils::check(std::abs(gap) >= utils::degenerate_eigval_tol,
+                   "add_augmentation_dpsi: the kept originals (nbnd_mf = {}) cut a degenerate multiplet at k index "
+                   "{}: gap e({}) - e({}) = {:.3e} Ha < {:.1e}. Change nbnd_mf or use "
+                   "nbnd_aug_break_degeneracy=True.", M, ik, M, M-1, gap, utils::degenerate_eigval_tol);
+    }
   }
   utils::check(nq > 0, "add_augmentation_dpsi: empty iq_list.");
   utils::check(dtau_step > 0.0, "add_augmentation_dpsi: dtau_step must be > 0, got {}.", dtau_step);
@@ -950,22 +1002,22 @@ mf::MF add_augmentation_dpsi(mf::MF& mf, std::string fn,
   raw_aug.local() *= ComplexType(dtau_step);
 
   // project against originals, SVD-truncate, uniformize -> [orig | aug]
-  auto [psi_full, band_weights] = orthonormalize_augmentation<MEM>(psi_orig, raw_aug, epstol,
-                                                                       nbnd_aug_break_degeneracy);
+  auto [psi_full, band_weights, nbnd_k_ibz] = orthonormalize_augmentation<MEM>(psi_orig, raw_aug, epstol,
+                                                                                    nbnd_aug_break_degeneracy);
 
   // DFT Kohn-Sham matrix seed for the (non-eigen) augmented basis.
   auto eig_ibz  = rayleigh_eigvals<MEM>(mf, psi_full);
-  auto ks = build_ks_matrix_ibz(mf, fn, psi_full, band_weights, eig_ibz, std::string("dpsi"));
+  auto ks = build_ks_matrix_ibz(mf, fn, psi_full, band_weights, eig_ibz, std::string("dpsi"), nbnd_k_ibz);
   auto H_KS = ks.second.local();
   return mf::MF(mf::bdft::bdft_readonly(mf, fn, psi_full, ks.first, std::string("dpsi"),
-                                        band_weights, &H_KS));
+                                        band_weights, &H_KS, nbnd_k_ibz));
 }
 
 // explicit template instantiations
 template mf::MF add_augmentation<HOST_MEMORY>(mf::MF&,std::string,std::shared_ptr<orbital_augmenter_t>,long,double,double);
 template mf::MF add_augmentation_dpsi<HOST_MEMORY>(mf::MF&,std::string,std::string,std::string,std::vector<long> const&,long,std::vector<long> const&,long,long,double,double,double,bool);
 template nda::array<double, 3> rayleigh_eigvals<HOST_MEMORY,communicator>(mf::MF&, darray_t<host_array<ComplexType, 4>, communicator>&);
-template std::tuple<darray_t<host_array<ComplexType, 4>, communicator>, nda::array<double, 3>>
+template std::tuple<darray_t<host_array<ComplexType, 4>, communicator>, nda::array<double, 3>, nda::array<int, 1>>
 orthonormalize_augmentation(darray_t<host_array<ComplexType, 4>, communicator>&,
                             darray_t<host_array<ComplexType, 4>, communicator>&, double, bool);
 
