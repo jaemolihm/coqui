@@ -218,6 +218,12 @@ class pseudopot
   auto eph_vertex_nonlocal(MF_t& mf, nda::array_const_view<double,1> q_cryst)
     -> nda::array<ComplexType,5>;
 
+  /// Nonlocal q=0 bare e-ph vertex reading full-BZ projectors directly from
+  /// Hamiltonian/<pp_type>/fullbz of a symmetry-reduced parent h5 file (for parent_unfold_view).
+  template<typename MF_t>
+  auto eph_vertex_nonlocal_from_fullbz(MF_t& mf, nda::array_const_view<double,1> q_cryst)
+    -> nda::array<ComplexType,5>;
+
   /**
    * Bare nonlocal part of the q=0 second-order electron-phonon vertex, stored
    * compactly as (nspin, nat, 3, 3, nk, nb, nb) with dims (atom, cart_i, cart_j):

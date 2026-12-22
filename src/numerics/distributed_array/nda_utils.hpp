@@ -939,8 +939,11 @@ void redistribute_alltoallv(Arr1_t& A, Arr2_t& B, get_value_t<Arr1_t> a = 1, get
     max_B = std::max(max_B, sb);
   }
 
-  std::vector<value_t> buffer_A(max_A);
-  std::vector<value_t> buffer_B(max_B);
+  // Staging buffers as nda arrays: nda leaves real arrays uninitialized and takes complex ones from calloc, whose fresh
+  // pages come zeroed from the kernel, so no write pass over the buffers precedes the exchange (every element is
+  // written by the pack or the all_to_all_v before it is read)
+  ::nda::array<value_t, 1> buffer_A(max_A);
+  ::nda::array<value_t, 1> buffer_B(max_B);
   std::vector<int> A_cnt(mpi_size, 0), A_disp(mpi_size, 0);
   std::vector<int> B_cnt(mpi_size, 0), B_disp(mpi_size, 0);
 
@@ -1631,13 +1634,25 @@ void scatter_slow(int p, ::nda::MemoryArray auto const& A, dArrG_t& G)
  * phase that touches the fabric, and it is spread over the ranks of a node
  * (shared_array::all_reduce_parallel), so attributing the cost between it and the
  * node-local phases is what the breakdown is for.
+ *
+ * With `transpose_last_two`, `sA` has the axes of `dA` with the last two swapped,
+ * sA(..., j, i) = dA(..., i, j). The swap happens while each rank assigns its local block,
+ * so the caller needs no second shared copy and no transposing pass by the node root
+ * (thc_reader_t::gather_X_shm: X(s,k,a,u) -> X(s,k,u,a)).
  */
 template<DistributedArray dArr_t, math::shm::SharedArray sArr_t>
-void gather_to_shm(const dArr_t &dA, sArr_t &sA, utils::TimerManager* Timer = nullptr)
+void gather_to_shm(const dArr_t &dA, sArr_t &sA, utils::TimerManager* Timer = nullptr,
+                   bool transpose_last_two = false)
 requires( get_rank<std::decay_t<dArr_t>> == get_rank<std::decay_t<sArr_t>> ) {
 
   static constexpr int rank = get_rank<std::decay_t<dArr_t>>;
-  utils::check(dA.global_shape() == sA.shape(), "Shape mismatch.");
+  utils::check(rank >= 2 or not transpose_last_two, "gather_to_shm: transpose_last_two needs rank >= 2.");
+  // sA axes = dA axes, with the last two swapped if transpose_last_two
+  auto sA_shape_expected = dA.global_shape();
+  if constexpr (rank >= 2) {
+    if(transpose_last_two) std::swap(sA_shape_expected[rank-2], sA_shape_expected[rank-1]);
+  }
+  utils::check(sA_shape_expected == sA.shape(), "Shape mismatch.");
 
   auto tic = [&](const char* c) { if(Timer) Timer->start(c); };
   auto toc = [&](const char* c) { if(Timer) Timer->stop(c); };
@@ -1654,8 +1669,21 @@ requires( get_rank<std::decay_t<dArr_t>> == get_rank<std::decay_t<sArr_t>> ) {
   std::vector<::nda::range> rng_v(rank,::nda::range(0));
   for(int r=0; r<rank; ++r)
     rng_v[r] = dA.local_range(r);
-  if (dA.local().size() > 0)
-    ::nda::tensor::assign(dA.local(),detail::get_sub_matrix<rank>(sA_loc,rng_v));
+  if constexpr (rank >= 2) {
+    if(transpose_last_two) std::swap(rng_v[rank-2], rng_v[rank-1]);
+  }
+  if (dA.local().size() > 0) {
+    auto sA_sub = detail::get_sub_matrix<rank>(sA_loc,rng_v);
+    if (transpose_last_two) {
+      if constexpr (rank >= 2) {
+        // Copy the host block through a view with its last two axes swapped (a device block is copied to host first)
+        auto dA_loc_h = ::nda::to_host(dA.local());
+        sA_sub = ::nda::transposed_view<rank-2,rank-1>(dA_loc_h);
+      }
+    } else {
+      ::nda::tensor::assign(dA.local(),sA_sub);
+    }
+  }
   toc("GATHER_SHM_ASSIGN");
 
   // The store above is purely local, so this barrier absorbs whatever imbalance

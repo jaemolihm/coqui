@@ -36,6 +36,16 @@
 #include "numerics/shared_array/nda.hpp"
 #include "utilities/test_common.hpp"
 
+#include <chrono>
+#include <cstring>
+#include <memory>
+#include <filesystem>
+#include <sys/mman.h>
+#include <thread>
+#include <vector>
+#include <string>
+#include <unistd.h>
+
 namespace bdft_tests
 {
 
@@ -150,6 +160,79 @@ TEST_CASE("gather_to_shm_synthetic_nodes", "[math]") {
 }
 
 /**
+ * gather_to_shm(dA, sA, nullptr, transpose_last_two = true) vs the plain gather followed by a host transpose of
+ * the last two axes: bitwise equal, for window and striped targets, on the processor grids of the reader's dXa {1, nkpool, nx, ny} and on ragged fake nodes.
+ */
+TEST_CASE("gather_to_shm_transpose_last_two", "[math]") {
+  auto world = mpi3::environment::get_world_instance();
+  auto phys_node = world.split_shared();
+  if (phys_node.size() != world.size() or world.size() < 4) {
+    WARN("gather_to_shm_transpose_last_two not run: needs >= 4 ranks on one machine");
+    return;
+  }
+
+  using Array_t = nda::array<ComplexType, 4>;
+  using Array_view_t = nda::array_view<ComplexType, 4>;
+  shape_t<4> gshape = {2, 5, 7, 6};   // (s, k, a, u), not divisible by the rank count
+  shape_t<4> tshape = {2, 5, 6, 7};   // (s, k, u, a)
+
+  Array_t ref(gshape);
+  for (long s = 0; s < gshape[0]; ++s)
+    for (long k = 0; k < gshape[1]; ++k)
+      for (long a = 0; a < gshape[2]; ++a)
+        for (long u = 0; u < gshape[3]; ++u)
+          ref(s, k, a, u) = ComplexType(1.0 + s + 10 * k + 100 * a + 1000 * u, 0.25 - a * u);
+
+  auto run = [&](int nfake, int split_at, shape_t<4> grid, bool striped, const std::string& tag) {
+    int color = (split_at < 0) ? (world.rank() * nfake) / world.size()
+                               : ((world.rank() < split_at) ? 0 : 1);
+    auto fake_node = phys_node.split(color, world.rank());
+    auto fake_internode = world.split(fake_node.rank(), world.rank());
+
+    auto dA = make_distributed_array<Array_t>(world, grid, gshape);
+    if (dA.local().size() > 0)
+      dA.local() = ref(dA.local_range(0), dA.local_range(1), dA.local_range(2), dA.local_range(3));
+
+    // Reference: plain gather, then transpose on the node root
+    auto sA = shared_array<Array_view_t>(std::addressof(world), std::addressof(fake_internode),
+                                         std::addressof(fake_node), gshape);
+    gather_to_shm(dA, sA);
+    // Transposing gather into a window or a striped array
+    auto sT = shared_array<Array_view_t>(std::addressof(world), std::addressof(fake_internode),
+                                         std::addressof(fake_node), tshape, /*zero_init=*/false, striped);
+    gather_to_shm(dA, sT, nullptr, /*transpose_last_two=*/true);
+
+    double err = 0.0, err_ref = 0.0;
+    if (fake_node.root()) {
+      auto A = sA.local();
+      auto T = sT.local();
+      for (long s = 0; s < gshape[0]; ++s)
+        for (long k = 0; k < gshape[1]; ++k)
+          for (long a = 0; a < gshape[2]; ++a)
+            for (long u = 0; u < gshape[3]; ++u) {
+              err += (T(s, k, u, a) != A(s, k, a, u)) ? 1.0 : 0.0;
+              err_ref += (A(s, k, a, u) != ref(s, k, a, u)) ? 1.0 : 0.0;
+            }
+    }
+    err = world.all_reduce_value(err, std::plus<>{});
+    err_ref = world.all_reduce_value(err_ref, std::plus<>{});
+    app_log(2, "gather_to_shm transpose_last_two [{}]: mismatches = {}, plain gather mismatches = {}", tag, err, err_ref);
+    REQUIRE(err_ref == 0.0);
+    REQUIRE(err == 0.0);
+  };
+
+  long np = world.size();
+  for (bool striped : {false, true}) {
+    std::string st = striped ? "striped" : "window";
+    run(1, -1, {1, 1, np, 1}, striped, st + ", a over ranks, 1 node");
+    run(2, -1, {1, 1, 1, np}, striped, st + ", u over ranks, 2 nodes");
+    run(2, -1, {1, np, 1, 1}, striped, st + ", k over ranks, 2 nodes");
+    if (np % 2 == 0)
+      run(2, np / 2 + 1, {1, 1, 2, np / 2}, striped, st + ", (2, np/2) grid, ragged");
+  }
+}
+
+/**
  * reduce_scatter_add writes each node rank's stripe of the node sum into the window;
  * all_reduce_parallel then sums the nodes. Same synthetic-node carving as above.
  * Integer-valued data, so every comparison is exact.
@@ -174,12 +257,14 @@ TEST_CASE("reduce_scatter_add_synthetic_nodes", "[math]") {
       return ComplexType(double(r + 1 + 3 * i + 1000 * c), double((i % 7) - r - 5 * c));
     };
 
-    struct case_t { long W, offset, n, chunk; };
+    struct case_t { long W, offset, n, chunk; std::vector<long> ids{}; };
     std::vector<case_t> cases = {
         {1300, 0, 1234, 1L << 22},   // n not divisible by any comm size here
         {12, 5, 3, 1L << 22},        // n < comm size: some stripes are empty
         {1100, 7, 1000, 64},         // several chunks, n % chunk != 0
         {10, 4, 0, 1L << 22},        // empty range
+        // Packed blocks against the same exact world sum, with split blocks and untouched gaps.
+        {82, 3, 33, 7, {0, 2, 6}},
     };
     const ComplexType scl0(2.0, -1.0), scl1(-3.0, 0.0);
 
@@ -191,7 +276,7 @@ TEST_CASE("reduce_scatter_add_synthetic_nodes", "[math]") {
       for (int c = 0; c < 2; ++c) {
         std::vector<ComplexType> buf(cs.n);
         for (long i = 0; i < cs.n; ++i) buf[i] = part(c, world.rank(), i);
-        reduce_scatter_add(sA, buf.data(), cs.offset, cs.n, (c == 0 ? scl0 : scl1), cs.chunk);
+        reduce_scatter_add(sA, fake_node, buf.data(), cs.offset, cs.n, (c == 0 ? scl0 : scl1), cs.chunk, cs.ids);
       }
       sA.all_reduce_parallel();
 
@@ -202,6 +287,11 @@ TEST_CASE("reduce_scatter_add_synthetic_nodes", "[math]") {
       for (long j = 0; j < cs.W; ++j) {
         ComplexType ref(0.0);
         long i = j - cs.offset;
+        if (!cs.ids.empty() and i >= 0) {
+          long block = cs.n / long(cs.ids.size());
+          auto it = std::find(cs.ids.begin(), cs.ids.end(), i / block);
+          i = it == cs.ids.end() ? -1 : (it - cs.ids.begin()) * block + i % block;
+        }
         if (i >= 0 and i < cs.n) {
           for (int c = 0; c < 2; ++c) {
             ComplexType s(0.0);
@@ -273,6 +363,182 @@ TEST_CASE("reduce_scatter_add_synthetic_nodes", "[math]") {
   run(2, world.size() / 2 + 1, "ragged");
   run(2, world.size() - 1, "ragged, 1-rank node");
   run(world.size(), -1, "1 rank per node");
+}
+
+// Striped /dev/shm array (shared_array striped=true): every rank writes rank-tagged values into its own
+// element slice (element-granular, so slice boundaries fall inside the page-granular stripes), and after
+// node_sync every rank compares every element with the value its owner wrote. Also checks that no file of
+// the array is left in /dev/shm after construction and that a copy keeps the data.
+TEST_CASE("striped_shared_array", "[math]") {
+  auto world = mpi3::environment::get_world_instance();
+  auto node_comm = world.split_shared();
+  if (node_comm.size() < 4) {
+    WARN("striped_shared_array not run: needs >= 4 ranks on one node (got " << node_comm.size() << ")");
+    return;
+  }
+  // Only files of this node's root process count, so a concurrent CoQuí job on the node cannot disturb the test
+  long root_pid = long(getpid());
+  node_comm.broadcast_n(&root_pid, 1, 0);
+  const std::string prefix = "coqui_stripe_" + std::to_string(root_pid) + "_";
+  auto count_stripe_files = [&] {
+    long n = 0;
+    for (auto const& e : std::filesystem::directory_iterator("/dev/shm"))
+      if (e.path().filename().string().rfind(prefix, 0) == 0) ++n;
+    return n;
+  };
+  auto value = [](int owner, long i) { return ComplexType(double(owner + 1) + 1000.0 * i, -double(i % 13)); };
+
+  // 100003 * 7 * 3 elements of 16 B (stripes of a few MB, prime extents)
+  const long n0 = 100003, n1 = 7, n2 = 3, size = n0 * n1 * n2;
+  using array_t = shared_array<nda::array_view<ComplexType, 3>>;
+  array_t A(std::addressof(node_comm), {n0, n1, n2}, false, true);
+  node_comm.barrier();
+  REQUIRE(count_stripe_files() == 0);
+
+  const int np = node_comm.size();
+  auto check_all = [&](array_t& X) {
+    long nbad = 0;
+    auto flat = ::nda::reshape(X.local(), std::array<long, 1>{size});
+    for (int r = 0; r < np; ++r) {
+      auto [b, e] = itertools::chunk_range(0, size, np, r);
+      for (long i = b; i < e; ++i) if (flat(i) != value(r, i)) ++nbad;
+    }
+    return nbad;
+  };
+  {
+    auto [b, e] = itertools::chunk_range(0, size, np, node_comm.rank());
+    auto flat = ::nda::reshape(A.local(), std::array<long, 1>{size});
+    for (long i = b; i < e; ++i) flat(i) = value(node_comm.rank(), i);
+  }
+  A.node_sync();
+  REQUIRE(check_all(A) == 0);
+
+  array_t B(A);
+  node_comm.barrier();
+  REQUIRE(count_stripe_files() == 0);
+  REQUIRE(check_all(B) == 0);
+
+  // Move assignment releases the old storage of the target (collectively) and keeps the data of the source
+  array_t C(std::addressof(node_comm), {n0, n1, n2}, false, true);
+  C = std::move(B);
+  node_comm.barrier();
+  REQUIRE(check_all(C) == 0);
+  // Copy assignment releases the old storage and reallocates
+  C = A;
+  node_comm.barrier();
+  REQUIRE(check_all(C) == 0);
+  REQUIRE(count_stripe_files() == 0);
+}
+
+// Release of a striped range (striped_shm_t destructor): (a) the pages of every stripe are freed by the
+// Release of a striped range (striped_shm_t destructor). A second mapping of every stripe (mremap with old
+// size 0) keeps the pages alive after the release unmaps the range, so mincore on it shows what was punched.
+//  - One-rank node: the release punches the only stripe.
+//  - >= 2 ranks: (a) every stripe is punched, none left resident;
+//    (b) no stripe is punched before the barrier: rank 1 enters the release 1 s after the others and must
+//        still read every rank's data intact.
+TEST_CASE("striped_shm_release", "[math]") {
+  auto world = mpi3::environment::get_world_instance();
+
+  // A node with one rank: the release barrier is trivial and the rank punches the only stripe
+  {
+    auto self = world.split(world.rank());
+    auto self_node = self.split_shared();
+    REQUIRE(self_node.size() == 1);
+    const size_t page = size_t(sysconf(_SC_PAGESIZE));
+    const size_t nbytes = 17 * page + 5;
+    auto mem = std::make_unique<striped_shm_t>(self_node, nbytes);
+    std::memset(mem->data(), 1, nbytes);
+    const size_t len = 18 * page;
+    void* d = ::mremap(mem->data(), 0, len, MREMAP_MAYMOVE);
+    REQUIRE(d != MAP_FAILED);
+    std::vector<unsigned char> vec(18);
+    REQUIRE(::mincore(d, len, vec.data()) == 0);
+    for (auto v : vec) REQUIRE((v & 1) == 1);
+    mem.reset();
+    REQUIRE(::mincore(d, len, vec.data()) == 0);
+    for (auto v : vec) REQUIRE((v & 1) == 0);
+    ::munmap(d, len);
+  }
+
+  auto node_comm = world.split_shared();
+  if (node_comm.size() < 4) {
+    WARN("striped_shm_release not run: needs >= 4 ranks on one node (got " << node_comm.size() << ")");
+    return;
+  }
+  const int np = node_comm.size(), rank = node_comm.rank();
+  const size_t page = size_t(sysconf(_SC_PAGESIZE));
+  const size_t nbytes = 5 * np * page * 7 + 123;  // last stripe short, not page aligned
+  auto mem = std::make_unique<striped_shm_t>(node_comm, nbytes);
+  const size_t stripe = mem->stripe_bytes();
+  const size_t nstripes = (nbytes + stripe - 1) / stripe;
+  char* base = static_cast<char*>(mem->data());
+  auto fill = [&](int owner) { return char(1 + owner); };
+  {
+    size_t b = std::min(nbytes, size_t(rank) * stripe), e = std::min(nbytes, b + stripe);
+    std::memset(base + b, fill(rank), e - b);
+  }
+  node_comm.barrier();
+
+  // A second mapping of every stripe (mremap with old size 0 duplicates a shared mapping) keeps the pages
+  // alive after the release unmaps the range: mincore on the duplicate then shows whether they were punched.
+  auto resident_pages = [&](char* a, size_t len) {
+    std::vector<unsigned char> vec(len / page);
+    REQUIRE(::mincore(a, len, vec.data()) == 0);
+    size_t n = 0;
+    for (auto v : vec) n += (v & 1);
+    return n;
+  };
+  std::vector<char*> dup;
+  std::vector<size_t> dup_len;
+  for (size_t i = 0; i < nstripes; ++i) {
+    size_t len = (std::min(stripe, nbytes - i * stripe) + page - 1) / page * page;
+    void* d = ::mremap(base + i * stripe, 0, len, MREMAP_MAYMOVE);
+    REQUIRE(d != MAP_FAILED);
+    dup.push_back(static_cast<char*>(d));
+    dup_len.push_back(len);
+    REQUIRE(resident_pages(dup.back(), len) == len / page);  // all pages present before the release
+  }
+
+  node_comm.barrier();  // every rank has checked its duplicates before any rank releases
+
+  // rank 1 releases late and reads everything while the others wait in the release barrier
+  long nbad = 0;
+  if (rank == 1) {
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    for (size_t i = 0; i < nbytes; ++i)
+      if (base[i] != fill(int(i / stripe))) ++nbad;
+  }
+  mem.reset();
+  node_comm.barrier();
+  REQUIRE(nbad == 0);
+
+  // every stripe has been punched, by the rank that owns it or another one
+  for (size_t i = 0; i < nstripes; ++i) {
+    REQUIRE(resident_pages(dup[i], dup_len[i]) == 0);
+    ::munmap(dup[i], dup_len[i]);
+  }
+}
+
+// Pre-faulting of a striped range (striped_shm_t constructor, madvise MADV_POPULATE_WRITE, kernel >= 5.14): right after
+// construction, before any write, every page of the range is in the page cache (mincore on the shared mapping) and reads
+// zero. Any node size, last stripe short and not page aligned.
+TEST_CASE("striped_shm_prefault", "[math]") {
+  auto world = mpi3::environment::get_world_instance();
+  auto node_comm = world.split_shared();
+  const int np = node_comm.size();
+  const size_t page = size_t(sysconf(_SC_PAGESIZE));
+  const size_t nbytes = 5 * np * page * 7 + 123;
+  striped_shm_t mem(node_comm, nbytes);
+  char* base = static_cast<char*>(mem.data());
+  node_comm.barrier();   // every rank has populated its stripe
+  const size_t npages = (nbytes + page - 1) / page;
+  std::vector<unsigned char> vec(npages);
+  REQUIRE(::mincore(base, npages * page, vec.data()) == 0);
+  for (auto v : vec) REQUIRE((v & 1) == 1);
+  long nonzero = 0;
+  for (size_t i = 0; i < nbytes; ++i) nonzero += (base[i] != 0);
+  REQUIRE(nonzero == 0);
 }
 
 } // bdft_tests

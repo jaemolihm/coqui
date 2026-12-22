@@ -332,6 +332,173 @@ auto pseudopot::eph_vertex_nonlocal(MF_t &mf, nda::array_const_view<double,1> q_
 }
 
 template<typename MF_t>
+auto pseudopot::eph_vertex_nonlocal_from_fullbz(MF_t &mf, nda::array_const_view<double,1> q_cryst)
+  -> nda::array<ComplexType,5>
+{
+  using nda::range;
+  decltype(range::all) all;
+
+  utils::check(npol == 1 && nspin == 1, "eph_vertex_nonlocal_from_fullbz: only nspin=1, npol=1 supported.");
+  utils::check(q_cryst.shape(0) == 3 &&
+               std::abs(q_cryst(0)) + std::abs(q_cryst(1)) + std::abs(q_cryst(2)) < 1e-10,
+               "eph_vertex_nonlocal_from_fullbz: only q=0 (Gamma) is supported.");
+  utils::check(ptype == pp_ncpp_t && input_file_type == mf::h5_input_type,
+               "eph_vertex_nonlocal_from_fullbz: requires NCPP h5 input.");
+  utils::check(mf.nkpts() == mf.nkpts_ibz(),
+               "eph_vertex_nonlocal_from_fullbz: requires a full-BZ MF view.");
+
+  long nk     = mf.nkpts();
+  long nb     = mf.nbnd();
+  long nproj  = n_proj();
+  long nat    = ityp.size();
+  long nmodes = 3 * nat;
+
+  // Read fullbz projector group metadata from parent h5 file
+  h5::file file(input_file_name, 'r');
+  h5::group hgrp = h5::group(file).open_group("Hamiltonian");
+  std::string pp_type;
+  h5::h5_read_attribute(hgrp, "pp_type", pp_type);
+  h5::group fb_grp = hgrp.open_group(pp_type + "/fullbz");
+
+  int npwx = 0;
+  h5::h5_read_attribute(fb_grp, "max_npw", npwx);
+  nda::array<double, 2> k_qe;
+  nda::array<int, 1> npw_qe;
+  nda::h5_read(fb_grp, "kpoints", k_qe);
+  nda::h5_read(fb_grp, "npw", npw_qe);
+
+  // Diagonal D-matrix (Hartree)
+  auto D = Dion();
+  check_dion_diagonal(D());
+  nda::array<long, 1> proj_atom(nproj), proj_ih(nproj);
+  for (long ia = 0; ia < nat; ++ia)
+    for (int j = 0; j < nh(ityp(ia)); ++j) {
+      proj_atom(ofs(ia) + j) = ia;
+      proj_ih(ofs(ia) + j) = j;
+    }
+  long M = 6 * nproj;
+  double s2 = std::sqrt(2.0);
+  nda::array<ComplexType, 2> Dthc(M, nmodes);
+  Dthc() = ComplexType(0.0);
+  for (long ip = 0; ip < nproj; ++ip) {
+    ComplexType Dii = D(ityp(proj_atom(ip)), proj_ih(ip), proj_ih(ip));
+    for (int idir = 0; idir < 3; ++idir) {
+      long imode = proj_atom(ip) * 3 + idir;
+      Dthc(ip + nproj * idir, imode) = Dii;
+      Dthc(ip + nproj * (idir + 3), imode) = -Dii;
+    }
+  }
+
+  // Wavefunction truncated grid and Miller indices
+  auto wfc_g = mf.wfc_truncated_grid();
+  long ngm = wfc_g->size();
+  long wfc_nnr = wfc_g->nnr();
+  auto fft2gv = wfc_g->fft_to_gv();
+  long NX = wfc_g->mesh(0), NY = wfc_g->mesh(1), NZ = wfc_g->mesh(2);
+  nda::array<int, 2> mill_w(ngm, 3);
+  utils::generate_miller_index(wfc_g->gv_to_fft(), mill_w, wfc_g->mesh());
+  auto kpts_crys = mf.kpts_crystal();
+  auto kcart = mf.kpts();
+  auto recv_ = mf.recv();
+
+  int rank = mpi->comm.rank(), np = mpi->comm.size();
+  auto [k0, k1] = itertools::chunk_range(0L, nk, long(np), long(rank));
+  long nk_loc = k1 - k0;
+  nda::array<ComplexType, 5> gloc(nspin, nmodes, nk_loc, nb, nb);
+  gloc() = ComplexType(0.0);
+
+  nda::array<ComplexType, 2> psi_k(nb, ngm);
+  nda::array<ComplexType, 3> psi_w(3, nb, ngm);
+  nda::array<ComplexType, 2> buff(1, npwx);
+  nda::array<ComplexType, 1> vkb(ngm);
+  nda::array<ComplexType, 2> P0(nproj, nb);
+  nda::array<ComplexType, 3> P1(3, nproj, nb);
+  nda::array<ComplexType, 2> Bmat_k(nb, M), W(nb, M);
+  nda::array<int, 2> mill_qe;
+  nda::array<long, 1> k2g_k(npwx);
+
+  for (long k = k0; k < k1; ++k) {
+    long kl = k - k0;
+    long ik_qe = utils::find_kpoint(k_qe, kpts_crys(k, 0), kpts_crys(k, 1), kpts_crys(k, 2));
+    utils::check(ik_qe >= 0, "eph_vertex_nonlocal_from_fullbz: k={} not found in fullbz kpoints.", k);
+    std::array<int, 3> G0;
+    for (int d = 0; d < 3; ++d) G0[d] = int(std::lround(kpts_crys(k, d) - k_qe(ik_qe, d)));
+
+    int npw_k = npw_qe(ik_qe);
+    mill_qe.resize(npw_k, 3);
+    nda::h5_read(fb_grp, "miller_k" + std::to_string(ik_qe), mill_qe);
+    for (int i = 0; i < npw_k; ++i) {
+      long n1 = mill_qe(i, 0) - G0[0]; if (n1 < 0) n1 += NX;
+      long n2 = mill_qe(i, 1) - G0[1]; if (n2 < 0) n2 += NY;
+      long n3 = mill_qe(i, 2) - G0[2]; if (n3 < 0) n3 += NZ;
+      utils::check(n1 >= 0 && n1 < NX && n2 >= 0 && n2 < NY && n3 >= 0 && n3 < NZ,
+                   "eph_vertex_nonlocal_from_fullbz: shifted Miller out of bounds");
+      long N = (n1 * NY + n2) * NZ + n3;
+      utils::check(N >= 0 && N < wfc_nnr, "eph_vertex_nonlocal_from_fullbz: grid index out of bounds");
+      k2g_k(i) = fft2gv(N);
+      utils::check(k2g_k(i) >= 0 && k2g_k(i) < ngm, "eph_vertex_nonlocal_from_fullbz: unmapped G vector");
+    }
+
+    mf.get_orbital_set('w', 0, int(k), range(nb), psi_k);
+    for (long g = 0; g < ngm; ++g) {
+      double kpg[3];
+      for (int d = 0; d < 3; ++d)
+        kpg[d] = kcart(k, d)
+               + double(mill_w(g, 0)) * recv_(0, d)
+               + double(mill_w(g, 1)) * recv_(1, d)
+               + double(mill_w(g, 2)) * recv_(2, d);
+      for (long ia = 0; ia < nb; ++ia) {
+        ComplexType v = psi_k(ia, g);
+        for (int d = 0; d < 3; ++d) psi_w(d, ia, g) = kpg[d] * v;
+      }
+    }
+
+    for (int ib = 0; ib < nproj; ++ib) {
+      read_projector_vkb(fb_grp, ik_qe, ib, npw_k, k2g_k(), buff, vkb);
+      nda::blas::gemv(ComplexType(1.0), psi_k, vkb, ComplexType(0.0), P0(ib, all));
+      for (int d = 0; d < 3; ++d)
+        nda::blas::gemv(ComplexType(1.0), psi_w(d, all, all), vkb, ComplexType(0.0), P1(d, ib, all));
+    }
+
+    for (long m = 0; m < nb; ++m)
+      for (long ip = 0; ip < nproj; ++ip) {
+        ComplexType b = P0(ip, m);
+        for (int idir = 0; idir < 3; ++idir) {
+          ComplexType db = ComplexType(0.0, 1.0) * P1(idir, ip, m);
+          Bmat_k(m, ip + nproj * idir) = (b + db) / s2;
+          Bmat_k(m, ip + nproj * (idir + 3)) = (b - db) / s2;
+        }
+      }
+
+    for (long imode = 0; imode < nmodes; ++imode) {
+      for (long m = 0; m < nb; ++m)
+        for (long mu = 0; mu < M; ++mu)
+          W(m, mu) = std::conj(Bmat_k(m, mu)) * Dthc(mu, imode);
+      nda::blas::gemm(ComplexType(1.0), W, nda::transpose(Bmat_k),
+                      ComplexType(0.0), gloc(0, imode, kl, all, all));
+    }
+  }
+
+  nda::array<ComplexType, 5> g;
+  if (mpi->comm.root()) {
+    g = nda::array<ComplexType, 5>(nspin, nmodes, nk, nb, nb);
+    g() = ComplexType(0.0);
+    if (nk_loc > 0) g(all, all, range(k0, k1), all, all) = gloc;
+    for (int p = 1; p < np; ++p) {
+      auto [pk0, pk1] = itertools::chunk_range(0L, nk, long(np), long(p));
+      long pnk = pk1 - pk0;
+      if (pnk == 0) continue;
+      nda::array<ComplexType, 5> tmp(nspin, nmodes, pnk, nb, nb);
+      mpi->comm.receive_n(tmp.data(), tmp.size(), p, 0);
+      g(all, all, range(pk0, pk1), all, all) = tmp;
+    }
+  } else if (nk_loc > 0) {
+    mpi->comm.send_n(gloc.data(), gloc.size(), 0, 0);
+  }
+  return g;
+}
+
+template<typename MF_t>
 auto pseudopot::eph_vertex_nonlocal_d2(MF_t &mf)
   -> nda::array<ComplexType,7>
 {
@@ -705,6 +872,8 @@ auto pseudopot::build_d2vloc_ion(MF_t &mf)
 template void pseudopot::eph_projector_overlaps(mf::MF &, nda::array<ComplexType,5>&,
                                                 nda::array<ComplexType,5>*);
 template auto pseudopot::eph_vertex_nonlocal(mf::MF &, nda::array_const_view<double,1>)
+    -> nda::array<ComplexType,5>;
+template auto pseudopot::eph_vertex_nonlocal_from_fullbz(mf::MF &, nda::array_const_view<double,1>)
     -> nda::array<ComplexType,5>;
 template auto pseudopot::eph_vertex_nonlocal_d2(mf::MF &)
     -> nda::array<ComplexType,7>;

@@ -37,6 +37,7 @@
 #include "h5/h5.hpp"
 
 #include "numerics/distributed_array/nda.hpp"
+#include "methods/ERI/pivot_symmetry.hpp"
 #include "numerics/distributed_array/h5.hpp"
 #include "numerics/shared_array/nda.hpp"
 
@@ -98,6 +99,7 @@ namespace methods {
       _dSinv_Ivec(std::nullopt),
       _Timer() {
       _ecut = _thc_builder_opt.value().get_ecut();
+      _ecut_center = _thc_builder_opt.value().get_ecut_center();
       utils::check(x_range.first() >= 0 and x_range.last() <= _nbnd, 
                    "X orbitals out of range: ({},{}), nbnd:{}",x_range.first(),x_range.last(),_nbnd);
       utils::check(y_range.first() >= 0 and y_range.last() <= _nbnd,
@@ -110,8 +112,15 @@ namespace methods {
       utils::check( _Np>0 or thresh>0.0, "Error in thc_reader_t: Must set nIpts and/or thresh");
       utils::check( _pivot_file == "" or _cd_dir == "",
                     "thc_reader_t: pivot_file is not supported together with cd_dir (LS-THC).");
+      utils::check( _pivot_file == "" or io::get_value_with_default<std::string>(pt,"pivot_selection","cholesky") == "cholesky",
+                    "thc_reader_t: pivot_selection = 'orbit_closed' selects the pivots itself and cannot be combined with pivot_file.");
       utils::check( _pivot_file == "" or not isdf_only,
                     "thc_reader_t: pivot_file is not supported with isdf_only.");
+      utils::check( _ecut_center == "origin" or _cd_dir == "",
+                    "thc_reader_t: ecut_center = 'q' is not supported together with cd_dir (LS-THC): the fit "
+                    "does not form the interpolating vectors in G-space.");
+      utils::check( _ecut_center == "origin" or not isdf_only,
+                    "thc_reader_t: ecut_center = 'q' is not supported with isdf_only.");
       if(_storage == eri_storage_e::outcore and _eri_file == "")
         _eri_file = "./thc.eri.h5";
 
@@ -157,6 +166,23 @@ namespace methods {
     thc_reader_t(thc_reader_t const&) = default;
     thc_reader_t(thc_reader_t &&) = default;
     thc_reader_t& operator=(thc_reader_t const&) = default;
+
+    /// Build a zero-copy full-BZ view wrapping an already-loaded in-core IBZ `parent_thc`.
+    /// Delegates X() directly to `parent_thc` without duplicating _X_shm or _dZ, materializes
+    /// full-BZ head vectors once, and rotates Z(q) / dZ(...) on demand via exact unwrapped q-routes.
+    static thc_reader_t make_parent_unfold_view(std::shared_ptr<mf::MF> full_mf, thc_reader_t const& parent_thc) {
+      utils::check(parent_thc._initialized, "thc_reader_t::make_parent_unfold_view: parent_thc not initialized");
+      utils::check(parent_thc.dZ_incore(), "thc_reader_t::make_parent_unfold_view: parent_thc must be incore");
+      utils::check(full_mf->nkpts() == full_mf->nkpts_ibz() && full_mf->nqpts() == full_mf->nqpts_ibz(),
+                   "thc_reader_t::make_parent_unfold_view: full_mf must be full-BZ");
+      auto const& pmf = *parent_thc._MF;
+      utils::check(pmf.nkpts() == full_mf->nkpts() && pmf.nqpts() == full_mf->nqpts() &&
+                   pmf.nbnd() == full_mf->nbnd() && pmf.nspin() == full_mf->nspin() &&
+                   pmf.npol() == full_mf->npol(),
+                   "thc_reader_t::make_parent_unfold_view: MF dimensions mismatch");
+      thc_reader_t view(std::move(full_mf), parent_thc);
+      return view;
+    }
     thc_reader_t& operator=(thc_reader_t &&) = default;
 
     void init(bool build_eri) {
@@ -167,7 +193,8 @@ namespace methods {
       _dZ_cache.dZ.reset();
 
       for (auto &v: {"BUILD_TOTAL", "BUILD_THC", "BUILD_GATHER", "BUILD_WRITE",
-                     "READ_X", "READ_V"})
+                     "BUILD_WRITE_X", "BUILD_WRITE_Y", "READ_X", "READ_V", "GATHER_SHM_ZERO", "GATHER_SHM_ASSIGN", "GATHER_SHM_SKEW",
+                     "GATHER_SHM_REDUCE", "GATHER_SHM_BARRIER"})
         _Timer.add(v);
 
       if (build_eri) {
@@ -257,7 +284,7 @@ namespace methods {
           utils::check(fft_grid.size() == 3 and fft_grid(0) == mesh(0) and
                        fft_grid(1) == mesh(1) and fft_grid(2) == mesh(2),
                        "thc_reader_t: FFT mesh mismatch between pivot_file ({},{},{}) and "
-                       "the current THC grid ({},{},{}). Use the same ecut in both calculations.",
+                       "the current THC grid ({},{},{}). Use the same ecut and ecut_center in both calculations.",
                        fft_grid(0), fft_grid(1), fft_grid(2), mesh(0), mesh(1), mesh(2));
         } else {
           app_log(1, "[WARNING] thc_reader_t: pivot_file lacks the 'fft_grid' dataset; "
@@ -346,6 +373,28 @@ namespace methods {
       Z_loc *= _nkpts;
 
       // save if requested
+      write_eri_file();
+      if (_storage == eri_storage_e::outcore) _dZ.reset();
+      _Timer.stop("BUILD_TOTAL");
+
+      _thc_builder_opt.value().print_timers();
+      capture_builder_state();
+      app_log(2, "  THC-READER::BUILD()");
+      app_log(2, "  -------------------");
+      app_log(2, "    Build total:                     {0:.3f} sec", _Timer.elapsed("BUILD_TOTAL"));
+      app_log(2, "      - compute thc-eri:             {0:.3f} sec", _Timer.elapsed("BUILD_THC"));
+      app_log(2, "      - gather collocation matrices: {0:.3f} sec", _Timer.elapsed("BUILD_GATHER"));
+      print_gather_timers();
+      print_write_timers();
+      app_log(2, " ");
+
+      print_thc_summary();
+    }
+
+    /// Writes the THC file (bdft format) at _eri_file: metadata, the X (and Y) collocation matrices, then the interpolating
+    /// points and V. Collective: rank 0 writes, the others take part in the gather inside save. Called at the end of
+    /// build and build_from_CD, once the matrices are gathered into _X_shm / _Y_shm. Does nothing if _eri_file is empty.
+    void write_eri_file() {
       if (_eri_file != "") {
         _Timer.start("BUILD_WRITE");
         if (_mpi->comm.root()) {
@@ -365,11 +414,15 @@ namespace methods {
             h5::h5_write(grp, "nqpts_ibz", _nqpts_ibz);
             h5::h5_write(grp, "ecut", _thc_builder_opt.value().get_ecut());
             nda::h5_write(grp, "fft_grid", _thc_builder_opt.value().get_fft_mesh(), false);
-            auto X_0 = _X_shm.local(); 
+            auto X_0 = _X_shm.local();
+            _Timer.start("BUILD_WRITE_X");
             nda::h5_write(grp, "collocation_matrix", X_0, false);
+            _Timer.stop("BUILD_WRITE_X");
             if(_Y_shm.has_value()) {
-              auto Y_0 = _Y_shm.value().local(); 
+              auto Y_0 = _Y_shm.value().local();
+              _Timer.start("BUILD_WRITE_Y");
               nda::h5_write(grp, "Y_collocation_matrix", Y_0, false);
+              _Timer.stop("BUILD_WRITE_Y");
             }
             _thc_builder_opt.value().save(grp, _format, _rp, _dZ, _Chi_head, _Chi_bar_head);
           } else {
@@ -386,21 +439,15 @@ namespace methods {
         _mpi->comm.barrier();
         _Timer.stop("BUILD_WRITE");
       }
-      if (_storage == eri_storage_e::outcore) _dZ.reset();
-      _Timer.stop("BUILD_TOTAL");
+    }
 
-      _thc_builder_opt.value().print_timers();
-      capture_builder_state();
-      app_log(2, "  THC-READER::BUILD()");
-      app_log(2, "  -------------------");
-      app_log(2, "    Build total:                     {0:.3f} sec", _Timer.elapsed("BUILD_TOTAL"));
-      app_log(2, "      - compute thc-eri:             {0:.3f} sec", _Timer.elapsed("BUILD_THC"));
-      app_log(2, "      - gather collocation matrices: {0:.3f} sec", _Timer.elapsed("BUILD_GATHER"));
-      if (_Timer.elapsed("BUILD_WRITE") > 0)
-        app_log(2, "      - write eri:                   {0:.3f} sec", _Timer.elapsed("BUILD_WRITE"));
-      app_log(2, " ");
-
-      print_thc_summary();
+    /// Prints the write timers of write_eri_file (nothing if no file was written). `label` is the padded name of the
+    /// total line, "write ISDF:" for build_isdf_only.
+    void print_write_timers(std::string const& label = "write eri:") {
+      if (_Timer.elapsed("BUILD_WRITE") > 0) {
+        app_log(2, "      - {:<29}{:.3f} sec", label, _Timer.elapsed("BUILD_WRITE"));
+        app_log(2, "        - X, Y collocation matrices (rank 0): {0:.3f}, {1:.3f} sec; V: IO (save) in the THC timers", _Timer.elapsed("BUILD_WRITE_X"), _Timer.elapsed("BUILD_WRITE_Y"));
+      }
     }
 
     void build_from_CD() {
@@ -505,45 +552,7 @@ namespace methods {
       _Timer.stop("BUILD_GATHER");
 
       // save if requested
-      if (_eri_file != "") {
-        _Timer.start("BUILD_WRITE");
-        if (_mpi->comm.root()) {
-          h5::file file(_eri_file, 'w');
-          h5::group grp(file);
-          if (_format == "bdft") {
-            std::vector<int> arng = {x_range.first(),x_range.last()};
-            std::vector<int> brng = {y_range.first(),y_range.last()};
-            h5::h5_write(grp, "Np", (int)_Np);
-            h5::h5_write(grp, "number_of_bands", (int)_nbnd);
-            h5::h5_write(grp, "X_orbital_range", arng);
-            h5::h5_write(grp, "Y_orbital_range", brng);
-            nda::h5_write(grp, "kpts", _MF->kpts(), false);
-            nda::h5_write(grp, "qpts", _MF->Qpts(), false);
-            h5::h5_write(grp, "nkpts_ibz", _nkpts_ibz);
-            h5::h5_write(grp, "nqpts_ibz", _nqpts_ibz);
-            h5::h5_write(grp, "ecut", _thc_builder_opt.value().get_ecut());
-            nda::h5_write(grp, "fft_grid", _thc_builder_opt.value().get_fft_mesh(), false);
-            auto X_0 = _X_shm.local();
-            nda::h5_write(grp, "collocation_matrix", X_0, false);
-            if(_Y_shm.has_value()) {
-              auto Y_0 = _Y_shm.value().local();
-              nda::h5_write(grp, "Y_collocation_matrix", Y_0, false);
-            }
-            _thc_builder_opt.value().save(grp, _format, _rp, _dZ, _Chi_head, _Chi_bar_head);
-          } else {
-            APP_ABORT("thc: Unknown file format: {}", _format);
-          }
-        } else {
-          h5::group grp;
-          if(_format == "bdft" ) {
-            _thc_builder_opt.value().save(grp, _format, _rp, _dZ, _Chi_head, _Chi_bar_head);
-          } else {
-            APP_ABORT("thc: Unknown file format: {}", _format);
-          }
-        }
-        _mpi->comm.barrier();
-        _Timer.stop("BUILD_WRITE");
-      }
+      write_eri_file();
       if (_storage == eri_storage_e::outcore) _dZ.reset();
       _Timer.stop("BUILD_TOTAL");
       _thc_builder_opt.value().print_timers();
@@ -553,8 +562,8 @@ namespace methods {
       app_log(2, "    Build total:                     {0:.3f} sec", _Timer.elapsed("BUILD_TOTAL"));
       app_log(2, "      - compute thc-eri:             {0:.3f} sec", _Timer.elapsed("BUILD_THC"));
       app_log(2, "      - gather collocation matrices: {0:.3f} sec", _Timer.elapsed("BUILD_GATHER"));
-      if (_Timer.elapsed("BUILD_WRITE") > 0)
-        app_log(2, "      - write eri:                   {0:.3f} sec", _Timer.elapsed("BUILD_WRITE"));
+      print_gather_timers();
+      print_write_timers();
       app_log(2, " ");
 
       print_thc_summary();
@@ -603,7 +612,9 @@ namespace methods {
             h5::h5_write(grp, "nqpts_ibz", _nqpts_ibz);
             h5::h5_write(grp, "ecut", _thc_builder_opt.value().get_ecut());
             nda::h5_write(grp, "fft_grid", _thc_builder_opt.value().get_fft_mesh(), false);
+            _Timer.start("BUILD_WRITE_X");
             nda::h5_write(grp, "collocation_matrix", _X_shm.local(), false);
+            _Timer.stop("BUILD_WRITE_X");
             _thc_builder_opt.value().save(grp, _format, _rp, dzeta_qur, write_zeta_on_fft_mesh);
           } else {
             APP_ABORT("thc: Unknown file format: {}", _format);
@@ -630,9 +641,9 @@ namespace methods {
       app_log(2, "    Build total:                     {0:.3f} sec", _Timer.elapsed("BUILD_TOTAL"));
       app_log(2, "      - compute ISDF:                {0:.3f} sec", _Timer.elapsed("BUILD_ISDF"));
       app_log(2, "      - gather collocation matrices: {0:.3f} sec", _Timer.elapsed("BUILD_GATHER"));
+      print_gather_timers();
       app_log(2, "      - ISDF check:                  {0:.3f} sec", _Timer.elapsed("ISDF_CHECK"));
-      if (_Timer.elapsed("BUILD_WRITE") > 0)
-        app_log(2, "      - write ISDF:                  {0:.3f} sec", _Timer.elapsed("BUILD_WRITE"));
+      print_write_timers("write ISDF:");
       app_log(2, "***************************************************\n");
     }
 
@@ -646,6 +657,10 @@ namespace methods {
 
       if (grp.has_dataset("ecut") and grp.has_dataset("fft_grid")) {
         h5::h5_read(grp, "ecut", _ecut);
+        // a file without the dataset was built with the origin-centred sphere
+        _ecut_center = "origin";
+        if (grp.has_dataset("ecut_center")) h5::h5_read(grp, "ecut_center", _ecut_center);
+        if (_ecut_center != "origin") app_log(1, "  THC ecut_center = {} (from file)", _ecut_center);
         nda::array<long, 1> fft_grid;
         nda::h5_read(grp, "fft_grid", fft_grid);
         _rho_g = grids::truncated_g_grid(_ecut, fft_grid, _MF->recv());
@@ -674,30 +689,24 @@ namespace methods {
       utils::check(_rp.shape(0) == _Np,
                    "thc_reader_t::build: rp.shape() != Np. Inconsistent dimensions from the precomputed THC-ERI.");
 
-      if(_X_shm.shape() != std::array<long,4>{_ns_in_basis*_npol_in_basis, _nkpts, _Np, x_range.size()}) {
-        _X_shm = math::shm::make_shared_array<Array_view_t<HOST_MEMORY,4>>(
-            *_mpi, {_ns_in_basis*_npol_in_basis, _nkpts, _Np, x_range.size()});
-        _mpi->node_comm.barrier(); 
-      }
-      _X_shm.win().fence();
+      if(_X_shm.shape() != std::array<long,4>{_ns_in_basis*_npol_in_basis, _nkpts, _Np, x_range.size()})
+        _X_shm = make_collocation_shm(x_range.size());
+      _X_shm.node_sync();
       if (_mpi->node_comm.root()) {
         auto Xloc = _X_shm.local();
         nda::h5_read(grp, "collocation_matrix", Xloc);
       }
-      _X_shm.win().fence();
+      _X_shm.node_sync();
 
       if(x_range != y_range) {
-        if(not _Y_shm.has_value() or _Y_shm.value().shape() != std::array<long,4>{_ns_in_basis*_npol_in_basis, _nkpts, _Np, y_range.size()}) {
-          _Y_shm = math::shm::make_shared_array<Array_view_t<HOST_MEMORY,4>>(
-              *_mpi, {_ns_in_basis*_npol_in_basis, _nkpts, _Np, y_range.size()});
-          _mpi->node_comm.barrier();
-        }
-        _Y_shm.value().win().fence();
+        if(not _Y_shm.has_value() or _Y_shm.value().shape() != std::array<long,4>{_ns_in_basis*_npol_in_basis, _nkpts, _Np, y_range.size()})
+          _Y_shm = make_collocation_shm(y_range.size());
+        _Y_shm.value().node_sync();
         if (_Y_shm.value().node_comm()->root()) {
           auto Yloc = _Y_shm.value().local();
           nda::h5_read(grp, "Y_collocation_matrix", Yloc);
         }
-        _Y_shm.value().win().fence();
+        _Y_shm.value().node_sync();
       }
 
       const bool read_Z   = (_storage == eri_storage_e::incore);
@@ -761,7 +770,8 @@ namespace methods {
       int id = is*_npol_in_basis+ip;
       if(_ns_in_basis == 1) id = std::min(ip,_npol_in_basis-1);
       else if(_npol_in_basis == 1) id = is;
-      auto Xsk = _X_shm.local()(id, ik, nda::ellipsis{});
+      auto const& x_shm = _parent_view ? _parent_view->parent->_X_shm : _X_shm;
+      auto Xsk = x_shm.local()(id, ik, nda::ellipsis{});
       _Timer.stop("READ_X");
       if constexpr (MEM == HOST_MEMORY) {
         return std::as_const(Xsk);  // to make sure it is not modified
@@ -773,11 +783,12 @@ namespace methods {
     template<MEMORY_SPACE MEM = HOST_MEMORY>
     auto X() const {
       _check_initialized("X");
+      auto const& x_shm = _parent_view ? _parent_view->parent->_X_shm : _X_shm;
       if constexpr (MEM == HOST_MEMORY) {
-        auto X_ = _X_shm.local();
+        auto X_ = x_shm.local();
         return std::as_const(X_);
       } else {
-        return memory::to_memory_space<MEM>(_X_shm.local());
+        return memory::to_memory_space<MEM>(x_shm.local());
       }
     }
 
@@ -830,6 +841,14 @@ namespace methods {
     template<MEMORY_SPACE MEM = HOST_MEMORY>
     memory::array<MEM, ComplexType, 2> Z_same_q(int iq) const {
       _check_initialized("Z_same_q");
+      if (_parent_view) {
+        auto const& pv = *_parent_view;
+        auto Zj = pv.parent->Z_same_q<HOST_MEMORY>(int(pv.q_to_ibz(iq)));
+        nda::array<ComplexType, 2> Zq(_Np, _Np);
+        pv.rotate_Z(iq, Zj, Zq);
+        if constexpr (MEM == HOST_MEMORY) return Zq;
+        else return memory::to_memory_space<MEM>(Zq);
+      }
       _Timer.start("READ_V");
       nda::array<ComplexType, 2> Zq(_Np, _Np);
       if (_storage == eri_storage_e::incore) {
@@ -857,6 +876,14 @@ namespace methods {
       _check_initialized("Z");
       if (same_q)
         return Z_same_q<MEM>(iq);
+      if (_parent_view) {
+        auto const& pv = *_parent_view;
+        auto Zj = pv.parent->Z<HOST_MEMORY>(int(pv.q_to_ibz(iq)), false);
+        nda::array<ComplexType, 2> Zq(_Np, _Np);
+        pv.rotate_Z(iq, Zj, Zq);
+        if constexpr (MEM == HOST_MEMORY) return Zq;
+        else return memory::to_memory_space<MEM>(Zq);
+      }
       _Timer.start("READ_V");
       nda::array<ComplexType, 2> Zq(_Np, _Np);
       if (_storage == eri_storage_e::incore) {
@@ -881,12 +908,77 @@ namespace methods {
       }
     }
 
+    // Gather parent Z(qj) into a node-shared (Np, Np) buffer without all_reduce
+    // or per-rank full-matrix copies. Collective on _mpi->comm.
+    void gather_parent_Z_to_shm(long qj,
+        math::shm::shared_array<nda::array_view<ComplexType, 2>>& sZj) const {
+      auto const& parent = *_parent_view->parent;
+      sZj.win().fence();
+      if (_mpi->comm.root()) {
+        auto Zloc = sZj.local();
+        if (parent._storage == eri_storage_e::incore) {
+          nda::array<ComplexType, 2> Zbuf(_Np, _Np);
+          Zbuf() = ComplexType(0.0);
+          math::nda::gather_sub_matrix(qj, 0, parent._dZ, &Zbuf);
+          Zloc() = Zbuf();
+        } else {
+          h5::file file(parent._eri_file, 'r');
+          h5::group grp(file);
+          nda::h5_read(grp, "coulomb_matrix", Zloc,
+                       std::tuple{qj, nda::range::all, nda::range::all});
+        }
+      } else if (parent._storage == eri_storage_e::incore) {
+        nda::array<ComplexType, 2> dummy;
+        math::nda::gather_sub_matrix(qj, 0, parent._dZ, &dummy);
+      }
+      if (_mpi->node_comm.root() && _mpi->internode_comm.size() > 1) {
+        auto Zloc = sZj.local();
+        _mpi->internode_comm.broadcast_n(Zloc.data(), Zloc.size(), 0);
+      }
+      sZj.win().fence();
+    }
+
     // version that requires less communication
     template<MEMORY_SPACE MEM = HOST_MEMORY>
     memory::array<MEM, ComplexType, 2> Z(long iq, nda::range P_rng, nda::range Q_rng,
                                  long qpool_id, long nqpool,
                                  mpi3::communicator &q_intra_comm) const {
       _check_initialized("Z");
+      if (_parent_view) {
+        auto const& pv = *_parent_view;
+        nda::array<ComplexType, 2> Z_PQ(P_rng.size(), Q_rng.size());
+        Z_PQ() = 0.0;
+        math::shm::shared_array<nda::array_view<ComplexType, 2>> sZj(*_mpi, {_Np, _Np});
+        for (long iqpool = 0; iqpool < nqpool; ++iqpool) {
+          long iqq = (qpool_id == iqpool and q_intra_comm.root()) ? iq : 0;
+          _mpi->comm.all_reduce_in_place_n(&iqq, 1, std::plus<>{});
+          gather_parent_Z_to_shm(pv.q_to_ibz(iqq), sZj);
+          if (qpool_id == iqpool) {
+            auto Zj = sZj.local();
+            const bool conj_z = (pv.q_sign(iqq) < 0);
+            const long nP_loc = P_rng.size(), nQ_loc = Q_rng.size();
+            std::vector<long> uQ(nQ_loc);
+            std::vector<ComplexType> conj_aQ(nQ_loc);
+            for (long b = 0; b < nQ_loc; ++b) {
+              const long l = Q_rng.first() + b;
+              uQ[b] = pv.u_q(iqq, l);
+              conj_aQ[b] = std::conj(pv.a_q(iqq, l));
+            }
+            for (long a = 0; a < nP_loc; ++a) {
+              const long p = P_rng.first() + a;
+              const long up = pv.u_q(iqq, p);
+              const auto ap = pv.a_q(iqq, p);
+              auto const* zrow = Zj(up, nda::range::all).data();
+              for (long b = 0; b < nQ_loc; ++b) {
+                const auto zval = zrow[uQ[b]];
+                Z_PQ(a, b) = ap * conj_aQ[b] * (conj_z ? std::conj(zval) : zval);
+              }
+            }
+          }
+        }
+        if constexpr (MEM == HOST_MEMORY) return Z_PQ;
+        else return memory::to_memory_space<MEM>(Z_PQ);
+      }
       _Timer.start("READ_V");
       nda::array<ComplexType, 2> Z_PQ(P_rng.size(), Q_rng.size());
       Z_PQ() = 0.0;
@@ -928,16 +1020,80 @@ namespace methods {
     // one more distributed copy of the Coulomb matrix (nqpts_ibz*Np^2 complex) and stays
     // until release_dZ_cache(). Every call returns its own copy, since callers overwrite
     // it in place (U(q) -> U(R) in thc_hf).
+    //
+    // block = (origin, local shape) of this rank's (q, P, Q) block on pgrid, in place of the chunk layout of
+    // (pgrid, bsize): the orbit-aligned layout of pivot_permutation (pivot_orbit_block). It is not cached: the
+    // result is redistributed from _dZ on every call, so use_cache is ignored.
     template<MEMORY_SPACE MEM = HOST_MEMORY>
-    auto dZ(std::array<long, 3> pgrid, std::array<long, 3> bsize = {0, 0, 0}, bool use_cache = false) const {
+    auto dZ(std::array<long, 3> pgrid, std::array<long, 3> bsize = {0, 0, 0}, bool use_cache = false,
+            std::optional<std::pair<std::array<long, 3>, std::array<long, 3>>> block = std::nullopt) const {
       _check_initialized("dZ");
+      utils::check(not block.has_value() or MEM == HOST_MEMORY, "thc_reader_t::dZ: a block needs HOST_MEMORY");
       _Timer.start("READ_V");
-      use_cache = use_cache and _storage == eri_storage_e::incore;
+      use_cache = use_cache and _storage == eri_storage_e::incore and not block.has_value();
       bool hit = use_cache and _dZ_cache.dZ.has_value()
                  and _dZ_cache.pgrid == pgrid and _dZ_cache.bsize == bsize;
       dArray_t<HOST_MEMORY,3> dZ_qPQ = hit ? *_dZ_cache.dZ :
+          block.has_value() ?
+          dArray_t<HOST_MEMORY,3>(std::addressof(_mpi->comm), pgrid, {_nqpts_ibz, _Np, _Np}, block->second,
+                                  block->first, {1, 1, 1}) :
           math::nda::make_distributed_array<Array_t<HOST_MEMORY,3>>(_mpi->comm, pgrid, {_nqpts_ibz, _Np, _Np}, bsize);
-      if (_storage == eri_storage_e::incore) {
+      if (_parent_view) {
+        if (not hit) {
+          auto const& pv = *_parent_view;
+          auto q_rng = dZ_qPQ.local_range(0);
+          auto P_rng = dZ_qPQ.local_range(1);
+          auto Q_rng = dZ_qPQ.local_range(2);
+          auto Z_loc = dZ_qPQ.local();
+          const long nq_ibz = pv.parent->nqpts_ibz();
+          const long nP_loc = P_rng.size(), nQ_loc = Q_rng.size();
+          math::shm::shared_array<nda::array_view<ComplexType, 2>> sZj(*_mpi, {_Np, _Np});
+          std::vector<std::vector<std::pair<long, long>>> q_by_ibz(nq_ibz);
+          for (auto [iq_l, q] : itertools::enumerate(q_rng))
+            q_by_ibz[pv.q_to_ibz(q)].push_back({iq_l, q});
+          std::vector<long> uQ(nQ_loc);
+          std::vector<ComplexType> conj_aQ(nQ_loc);
+          for (long qj = 0; qj < nq_ibz; ++qj) {
+            gather_parent_Z_to_shm(qj, sZj);
+            auto Zj = sZj.local();
+            for (auto [iq_l, q] : q_by_ibz[qj]) {
+              const bool conj_z = (pv.q_sign(q) < 0);
+              for (long b = 0; b < nQ_loc; ++b) {
+                const long l = Q_rng.first() + b;
+                uQ[b] = pv.u_q(q, l);
+                conj_aQ[b] = std::conj(pv.a_q(q, l));
+              }
+              auto* dst_mat = Z_loc(iq_l, nda::ellipsis{}).data();
+              if (conj_z) {
+                for (long a = 0; a < nP_loc; ++a) {
+                  const long p = P_rng.first() + a;
+                  const long up = pv.u_q(q, p);
+                  const auto ap = pv.a_q(q, p);
+                  auto const* zrow = Zj(up, nda::range::all).data();
+                  auto* drow = dst_mat + a * nQ_loc;
+                  for (long b = 0; b < nQ_loc; ++b)
+                    drow[b] = ap * conj_aQ[b] * std::conj(zrow[uQ[b]]);
+                }
+              } else {
+                for (long a = 0; a < nP_loc; ++a) {
+                  const long p = P_rng.first() + a;
+                  const long up = pv.u_q(q, p);
+                  const auto ap = pv.a_q(q, p);
+                  auto const* zrow = Zj(up, nda::range::all).data();
+                  auto* drow = dst_mat + a * nQ_loc;
+                  for (long b = 0; b < nQ_loc; ++b)
+                    drow[b] = ap * conj_aQ[b] * zrow[uQ[b]];
+                }
+              }
+            }
+          }
+          if (use_cache) {
+            _dZ_cache.pgrid = pgrid;
+            _dZ_cache.bsize = bsize;
+            _dZ_cache.dZ = dZ_qPQ;
+          }
+        }
+      } else if (_storage == eri_storage_e::incore) {
         if (not hit) {
           math::nda::redistribute(_dZ, dZ_qPQ);
           if (use_cache) {
@@ -1041,6 +1197,9 @@ namespace methods {
     // Truncated G-space grid (ecut, FFT mesh, reciprocal vectors) captured
     // from the thc builder at init time. Survives builder reset.
     grids::truncated_g_grid const& rho_g() const { return _rho_g; }
+    // Centre of the Coulomb sphere V(q) was summed over: "origin" (|G|^2 <= 2 ecut) or "q" (|G - Q|^2 <= 2 ecut).
+    // From the builder on the build path, from the THC file ("ecut_center", absent = "origin") on the read path.
+    std::string const& ecut_center() const { return _ecut_center; }
     // Potential evaluator (defines v(G+q)) captured from the thc builder at
     // init time. Survives builder reset.
     pots::potential_t& vG() {
@@ -1054,6 +1213,41 @@ namespace methods {
     // guarantee MPI-independent r_P (ordinary THC pivot selection can be slightly
     // MPI-nondeterministic at loose thresholds).
     auto const& ri() const { return _rp; }
+
+    /**
+     * Permutation and phase maps of the pivots under the space group, built on first use (aborts if the pivots
+     * are not closed under the group). Called by the permutation GW self-energy once per run.
+     */
+    pivot_symmetry_t const& pivot_symmetry() const {
+      if (not _pivot_symmetry.has_value()) {
+        nda::array<long,1> rp(_rp.size());
+        rp = _rp;
+        _pivot_symmetry = make_pivot_symmetry(*_MF, rp, _rho_g.mesh());
+        // Check X(k)_P = k_phase(k,P) X(k_ibz)_{k_perm(k,P)} on the collocation matrix of every k that is not a
+        // time-reversal image: the relation the permutation kernels rely on
+        auto const& ps = _pivot_symmetry.value();
+        double dmax = 0.0, xmax = 0.0;
+        nda::array<long, 1> ks(_nkpts - _MF->nkpts_trev_pairs());
+        for (long k = 0; k < ks.size(); ++k) ks(k) = k;
+        nda::array<long, 1> k_ibz(_nkpts);
+        for (long k = 0; k < _nkpts; ++k) k_ibz(k) = _MF->kp_to_ibz(k);
+        nda::array<long, 1> pivots(_Np);
+        for (long P = 0; P < _Np; ++P) pivots(P) = P;
+        for (long is = 0; is < _ns; ++is) {
+          std::vector<decltype(X(is, 0, 0))> Xk;
+          for (long k = 0; k < _nkpts; ++k) Xk.push_back(X(is, 0, k));
+          auto X_kPa = [&](long k, long P, long a) { return Xk[k](P, a); };
+          auto [d, x] = pivot_symmetry_defect(ps, ks, k_ibz, pivots, Xk[0].extent(1), X_kPa);
+          dmax = std::max(dmax, d);
+          xmax = std::max(xmax, x);
+        }
+        app_log(2, "  Pivot symmetry: max |X(k) - phase * X(k_ibz)[perm]| = {:.2e} (max |X| = {:.2e})", dmax, xmax);
+        utils::check(dmax <= 1e-10 * xmax,
+                     "thc_reader_t::pivot_symmetry: X(k) is not the permuted X(k_ibz) (max defect {:.3e}, max |X| "
+                     "{:.3e}). Pivot closure or the symmetry conventions are violated.", dmax, xmax);
+      }
+      return _pivot_symmetry.value();
+    }
     int Np() const { return _Np; }
     int nkpts() const { return _nkpts; }
     int nkpts_ibz() const { return _nkpts_ibz; }
@@ -1069,7 +1263,7 @@ namespace methods {
     const std::string thc_X_type() const { return _X_type; }
     // True when the Coulomb matrix _dZ is held in memory (incore), so a redistribute
     // in dZ() reuses resident data rather than re-reading from disk.
-    bool dZ_incore() const { return _storage == eri_storage_e::incore; }
+    bool dZ_incore() const { return _parent_view ? _parent_view->parent->dZ_incore() : (_storage == eri_storage_e::incore); }
     void release_dZ_cache() const { _dZ_cache.dZ.reset(); }
     std::string filename() const { return _eri_file; }
     //mpi3::communicator* comm() const { return std::addressof(_mpi->comm); }
@@ -1087,51 +1281,39 @@ namespace methods {
     }
 
   private:
-    void gather_X_shm(math::nda::DistributedArrayOfRank<4> auto &dXa) {
-      using nda::range;
-      int norb = x_range.size();
-      if(_X_shm.shape() != std::array<long,4>{_ns_in_basis*_npol_in_basis, _nkpts, _Np, norb} ) {
-        _X_shm = math::shm::make_shared_array<Array_view_t<HOST_MEMORY,4>>(
-            *_mpi, {_ns_in_basis*_npol_in_basis, _nkpts, _Np, norb});
-      }
-      auto sX_buffer = math::shm::make_shared_array<nda::array_view<ComplexType, 4>>(
-          *_mpi, {_ns_in_basis*_npol_in_basis, _nkpts, norb, _Np});
-      math::nda::gather_to_shm(dXa, sX_buffer);
-
-      if (_X_shm.node_comm()->root()) {
-        for (int is = 0; is < _ns_in_basis*_npol_in_basis; ++is) {
-          for (int ik = 0; ik < _nkpts; ++ik) {
-            auto Xsk_trans = sX_buffer.local()(is, ik, range::all, range::all); // (norb, Np)
-            auto Xsk = _X_shm.local()(is, ik, range::all, range::all); // (Np, norb)
-            Xsk = nda::transpose(Xsk_trans);
-          }
-        }
-      }
-      _X_shm.communicator()->barrier();
+    /// Breakdown of BUILD_GATHER (X and Y gathers together) by gather_to_shm phase; printed by the three build paths.
+    void print_gather_timers() const {
+      app_log(2, "        - zero fill:                 {0:.3f} sec", _Timer.elapsed("GATHER_SHM_ZERO"));
+      app_log(2, "        - local assign (transposed): {0:.3f} sec", _Timer.elapsed("GATHER_SHM_ASSIGN"));
+      app_log(2, "        - pre-reduce barrier (skew): {0:.3f} sec", _Timer.elapsed("GATHER_SHM_SKEW"));
+      app_log(2, "        - internode all_reduce:      {0:.3f} sec", _Timer.elapsed("GATHER_SHM_REDUCE"));
+      app_log(2, "        - trailing barrier:          {0:.3f} sec", _Timer.elapsed("GATHER_SHM_BARRIER"));
     }
 
-    void gather_Y_shm(math::nda::DistributedArrayOfRank<4> auto &dXb) {
-      using nda::range;
-      int norb = y_range.size();
-      if( not _Y_shm.has_value() or
-          _Y_shm.value().shape() != std::array<long,4>{_ns_in_basis*_npol_in_basis, _nkpts, _Np, norb} ) {
-        _Y_shm = math::shm::make_shared_array<Array_view_t<HOST_MEMORY,4>>(
-            *_mpi, {_ns_in_basis*_npol_in_basis, _nkpts, _Np, norb});
-      }
-      auto sY_buffer = math::shm::make_shared_array<Array_view_t<HOST_MEMORY,4>>(
-            *_mpi, {_ns_in_basis*_npol_in_basis, _nkpts, norb, _Np});
-      math::nda::gather_to_shm(dXb, sY_buffer);
+    /// Node-shared striped (s,k,Np,norb) array for the collocation matrix X or Y. Striped so that the zero fill and the
+    /// first touch run on all ranks of the node, not on the one rank that owns a single window file. The constructor
+    /// does not zero it (zero_init = false): gather_to_shm zero-fills it, on all ranks of the node, before the assign.
+    sArray_t<Array_view_t<HOST_MEMORY,4>> make_collocation_shm(long norb) {
+      return sArray_t<Array_view_t<HOST_MEMORY,4>>(*_mpi, {_ns_in_basis*_npol_in_basis, _nkpts, _Np, norb},
+                                                   /*zero_init=*/false, /*striped=*/true);
+    }
 
-      if (_Y_shm.value().node_comm()->root()) {
-        for (int is = 0; is < _ns_in_basis*_npol_in_basis; ++is) {
-          for (int ik = 0; ik < _nkpts; ++ik) {
-            auto Ysk_trans = sY_buffer.local()(is, ik, range::all, range::all); // (norb, Np)
-            auto Ysk = _Y_shm.value().local()(is, ik, range::all, range::all); // (Np, norb)
-            Ysk = nda::transpose(Ysk_trans);
-          }
-        }
-      }
-      _Y_shm.value().communicator()->barrier();
+    /// Replicates the distributed X(s,k,a,u) into the node-shared _X_shm(s,k,u,a), transposing while each rank
+    /// assigns its local block. Called by build/build_from_CD/build_isdf_only once per build, on all ranks.
+    void gather_X_shm(math::nda::DistributedArrayOfRank<4> auto &dXa) {
+      long norb = x_range.size();
+      if(_X_shm.shape() != std::array<long,4>{_ns_in_basis*_npol_in_basis, _nkpts, _Np, norb} )
+        _X_shm = make_collocation_shm(norb);
+      math::nda::gather_to_shm(dXa, _X_shm, &_Timer, /*transpose_last_two=*/true);
+    }
+
+    /// Same as gather_X_shm, for Y (only when y_range != x_range).
+    void gather_Y_shm(math::nda::DistributedArrayOfRank<4> auto &dXb) {
+      long norb = y_range.size();
+      if( not _Y_shm.has_value() or
+          _Y_shm.value().shape() != std::array<long,4>{_ns_in_basis*_npol_in_basis, _nkpts, _Np, norb} )
+        _Y_shm = make_collocation_shm(norb);
+      math::nda::gather_to_shm(dXb, _Y_shm.value(), &_Timer, /*transpose_last_two=*/true);
     }
 
     void isdf_check(dArray_t<HOST_MEMORY, 3> const& dzeta_qur) {
@@ -1195,6 +1377,7 @@ namespace methods {
     // Plane-wave cutoff. Captured from the builder on the build path; read from
     // the THC checkpoint ("ecut") on the read path.
     double _ecut = 0.0;
+    std::string _ecut_center = "origin";   // centre of the Coulomb sphere of V(q): "origin" or "q"
     // rho_g and vG copied from the thc builder before it is reset at the end of
     // init(). Persisted so downstream consumers can still apply √v(G+q) after
     // the builder is gone.
@@ -1252,6 +1435,131 @@ namespace methods {
     memory::array<HOST_MEMORY, ComplexType, 2> _Chi_head;
     memory::array<HOST_MEMORY, ComplexType, 2> _Chi_bar_head;
     memory::array<HOST_MEMORY, long, 1> _rp;
+    mutable std::optional<pivot_symmetry_t> _pivot_symmetry;
+
+    struct parent_unfold_data_t {
+      thc_reader_t const* parent = nullptr;
+      nda::array<long, 1> q_to_ibz;
+      nda::array<int, 1> q_sign;
+      nda::array<long, 2> u_q;
+      nda::array<ComplexType, 2> a_q;
+
+      void rotate_Z(long iq, nda::array<ComplexType, 2> const& Zj, nda::array<ComplexType, 2>& Zq) const {
+        const long Np = u_q.extent(1);
+        const bool conj_z = (q_sign(iq) < 0);
+        for (long p = 0; p < Np; ++p) {
+          const long up = u_q(iq, p);
+          const auto ap = a_q(iq, p);
+          for (long l = 0; l < Np; ++l) {
+            const long ul = u_q(iq, l);
+            const auto zval = Zj(up, ul);
+            Zq(p, l) = ap * std::conj(a_q(iq, l)) * (conj_z ? std::conj(zval) : zval);
+          }
+        }
+      }
+    };
+    std::optional<parent_unfold_data_t> _parent_view;
+
+    // Private constructor for make_parent_unfold_view (zero copy of _X_shm / _dZ).
+    thc_reader_t(std::shared_ptr<mf::MF> full_mf, thc_reader_t const& parent_thc)
+      : _MF(std::move(full_mf)), _mpi(_MF->mpi()),
+        _MEM_EVAL(parent_thc._MEM_EVAL),
+        _initialized(true),
+        _storage(eri_storage_e::incore),
+        _eri_file(parent_thc._eri_file),
+        _format(parent_thc._format),
+        _X_type(parent_thc._X_type),
+        _ecut(parent_thc._ecut),
+        _rho_g(parent_thc._rho_g),
+        _Np(parent_thc._Np),
+        _nkpts(_MF->nkpts()), _nkpts_ibz(_MF->nkpts_ibz()),
+        _nqpts(_MF->nqpts()), _nqpts_ibz(_MF->nqpts_ibz()),
+        _ns(_MF->nspin()), _ns_in_basis(_MF->nspin_in_basis()), _nbnd(_MF->nbnd()),
+        _npol(_MF->npol()), _npol_in_basis(_MF->npol_in_basis()),
+        _get_Sinv_Ivec(false),
+        x_range(parent_thc.x_range), y_range(parent_thc.y_range),
+        _dZ(math::nda::make_distributed_array<Array_t<HOST_MEMORY, 3>>(_mpi->comm, {_mpi->comm.size(), 1, 1}, {_mpi->comm.size(), 1, 1})),
+        _X_shm(math::shm::make_shared_array<Array_view_t<HOST_MEMORY, 4>>(*_mpi, {1, 1, 1, 1})),
+        _Y_shm(std::nullopt),
+        _dSinv_Ivec(std::nullopt),
+        _Chi_head(_nqpts, _Np), _Chi_bar_head(_nqpts, _Np),
+        _rp(parent_thc._rp),
+        _Timer()
+    {
+      auto const& pmf = *parent_thc._MF;
+      auto symm_list = pmf.symm_list();
+      const long nq_ibz = pmf.nqpts_ibz();
+      auto q_full_crys = qpts_to_crystal(*_MF, _MF->Qpts());
+      auto q_ibz_crys = qpts_to_crystal(pmf, pmf.Qpts_ibz());
+      nda::array<long, 1> mesh(_rho_g.mesh());
+      std::vector<std::pair<long, long>> sorted(_Np);
+      for (long p = 0; p < _Np; ++p) sorted[p] = {_rp(p), p};
+      std::sort(sorted.begin(), sorted.end());
+      std::vector<nda::array<long, 1>> op_img(symm_list.size());
+      for (size_t g = 0; g < symm_list.size(); ++g)
+        op_img[g] = detail::pivot_images(symm_list[g], _rp, mesh, sorted);
+
+      parent_unfold_data_t pv;
+      pv.parent = &parent_thc;
+      pv.q_to_ibz.resize(_nqpts);
+      pv.q_sign.resize(_nqpts);
+      pv.u_q.resize(_nqpts, _Np);
+      pv.a_q.resize(_nqpts, _Np);
+
+      nda::array<ComplexType, 1> ph_q(_Np), ph_qj(_Np);
+      nda::array<double, 1> y_pos(3), qj_vec(3);
+      auto const& ch_p = parent_thc.basis_head();
+      auto const& chb_p = parent_thc.basis_bar_head();
+
+      for (long q = 0; q < _nqpts; ++q) {
+        long found_qj = -1, found_g = -1;
+        int found_s = 0;
+        for (int s : {1, -1}) {
+          for (long qj = 0; qj < nq_ibz && found_qj < 0; ++qj) {
+            for (size_t g = 0; g < symm_list.size(); ++g) {
+              auto const& Rinv = symm_list[g].Rinv;
+              double maxd = 0.0;
+              for (int a = 0; a < 3; ++a) {
+                double y = Rinv(0, a) * q_ibz_crys(qj, 0) + Rinv(1, a) * q_ibz_crys(qj, 1) + Rinv(2, a) * q_ibz_crys(qj, 2);
+                maxd = std::max(maxd, std::abs(double(s) * y - q_full_crys(q, a)));
+              }
+              if (maxd < 1e-8) {
+                found_qj = qj;
+                found_g = long(g);
+                found_s = s;
+                break;
+              }
+            }
+          }
+          if (found_qj >= 0) break;
+        }
+        utils::check(found_qj >= 0,
+                     "thc_reader_t::make_parent_unfold_view: no exact unwrapped q-route for q={} ({}, {}, {})",
+                     q, q_full_crys(q, 0), q_full_crys(q, 1), q_full_crys(q, 2));
+        pv.q_to_ibz(q) = found_qj;
+        pv.q_sign(q) = found_s;
+        auto const& img = op_img[found_g];
+        for (int a = 0; a < 3; ++a) {
+          y_pos(a) = double(found_s) * q_full_crys(q, a);  // = q_j R_g^{-1}
+          qj_vec(a) = q_ibz_crys(found_qj, a);
+        }
+        utils::rspace_phase_factor(y_pos, mesh, _rp, ph_q);
+        utils::rspace_phase_factor(qj_vec, mesh, _rp, ph_qj);
+        const bool conj_y = (found_s < 0);
+        for (long p = 0; p < _Np; ++p) {
+          const long up = img(p);
+          auto phase = ph_q(p) / ph_qj(up);
+          if (conj_y) phase = std::conj(phase);
+          pv.u_q(q, p) = up;
+          pv.a_q(q, p) = phase;
+          auto y_head = ch_p(found_qj, up);
+          auto yb_head = chb_p(found_qj, up);
+          _Chi_head(q, p) = std::conj(phase) * (conj_y ? std::conj(y_head) : y_head);
+          _Chi_bar_head(q, p) = std::conj(phase) * (conj_y ? std::conj(yb_head) : yb_head);
+        }
+      }
+      _parent_view.emplace(std::move(pv));
+    }
 
     mutable utils::TimerManager _Timer;
   };

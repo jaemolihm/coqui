@@ -259,6 +259,7 @@ auto chol(Arr& A, nda::array<int,1>& piv, double cut = 1e-8, bool transpose = fa
           v = std::real(A(i,i));
         }
       piv(nc)=k;
+      v = std::sqrt(v);
       A(k,k) = v;
       for(int j=k+1; j<n; ++j)
         A(j,k) = A(j,k) / v;

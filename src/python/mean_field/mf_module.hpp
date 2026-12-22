@@ -154,11 +154,11 @@ namespace coqui_py {
     }
 
     /**
-     * @brief Write the unfolded mean field of this symmetry-reduced mean-field system to the bdft h5 file filename.
-     * See mf::unfold_mf.
+     * @brief Write the unfolded mean field of this symmetry-reduced mean-field system to the bdft h5 file filename,
+     * with its point group (ParentSymmetry/) if store_parent_symmetry. See mf::unfold_mf.
      */
-    void unfold_mf(const std::string& filename) const {
-      mf::unfold_mf(*_mf, filename);
+    void unfold_mf(const std::string& filename, bool store_parent_symmetry) const {
+      mf::unfold_mf(*_mf, filename, store_parent_symmetry);
     }
 
     /**

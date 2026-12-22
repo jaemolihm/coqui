@@ -546,5 +546,244 @@ namespace methods {
       mpi->comm.barrier();
       _Timer.stop("SYNC");
     }
+
+    /**
+     * Fock matrix at the IBZ k-points from the THC auxiliary basis, with the exchange evaluated on pair orbits.
+     * Called by hf_t::evaluate for hf_t(pivot_permutation = true) on an IBZ THC whose pivots are closed under the
+     * space group and listed orbit by orbit (the pivot_permutation of scr_coulomb_t and gw_t).
+     * The exchange is the S3 self-energy kernel (gw_t::eval_Sigma_all_perm) with W -> Z and G(tau) -> Dm. The
+     * convolution runs in R space on one representative pair (P0, Q0) per orbit {(pi_g P, pi_g Q)} of the local
+     * (P, Q) block (pair_orbit_maps_t), and F_aux(k_ibz) of every pair is unpacked from the representatives:
+     *   1. Processor grid cut at closed pivot blocks; k <-> R transforms on the full k and q meshes
+     *   2-3. FFT plans, pivot maps, pair orbits of the local block
+     *   4. Dm lifted at the IBZ k (primary_to_aux)
+     *   5. Z of the IBZ q on the local block
+     *   6. Hartree: J_P = sum_Q Z(0)_{PQ} Dm_QQ, Dm_QQ = f/nk sum_k Dm(k)_{QQ}, from the unprojected Dm and Z(0) of
+     *      the local block and one all_reduce of J
+     *   7. Dm(k_ibz) and Z(q_ibz) projected onto the pair law of their little group (project_little_group)
+     *   8. Z(q)_c of the representatives at every q from the IBZ Z (permute_pivot_pairs): X(q) = conj(X(-q)) for a
+     *      trev q; q -> R
+     *   9. Dm(k)_c of the representatives at every k from Dm at the IBZ k (Dm(k) = conj(Dm(pair)) for a trev k),
+     *      F_R = -1/nk^2 Dm_R Z_R with X_R = sum_k e^{-ikR} X(k) (unnormalized FFTs), F(k)_c = sum_R e^{ikR} F_R,
+     *      F_aux(k_ibz)_{PQ} by unpack_pair_orbits
+     *   10. F_aux(k_ibz)_{PP} += J_P
+     *   11. F_ab(k_ibz) = sum_{PQ} conj(X(P,a;k)) F_PQ X(Q,b;k), one projection per k_ibz (aux_to_primary)
+     * with f = 2 for one spin. thc_hf_Xqindep_wsymm instead sums the IBZ q of each symmetry group and rotates the
+     * projected F with the D matrices (24 projections per k instead of one).
+     * The (P, Q) layout is cut at closed pivot blocks, so that every permutation maps the local block onto itself.
+     */
+    template<nda::MemoryArray AF_t>
+    void hf_t::thc_hf_Xqindep_perm(const nda::MemoryArrayOfRank<4> auto &Dm_skij,
+                                   sArray_t<AF_t> &sF_skij, THC_ERI auto &thc,
+                                   const nda::MemoryArrayOfRank<4> auto &S_skij,
+                                   bool compute_hartree, bool compute_exchange) {
+      using local_Array_4D_t = nda::array<ComplexType, 4>;
+
+      auto MF = thc.MF();
+      auto mpi = thc.mpi();
+      long NP = thc.Np();
+      long ns = Dm_skij.extent(0);
+      long npol = MF->npol();
+      long nkpts = MF->nkpts();
+      long nqpts = MF->nqpts();
+      long nkpts_ibz = MF->nkpts_ibz();
+      long nqpts_ibz = MF->nqpts_ibz();
+      utils::check(Dm_skij.extent(1) == nkpts_ibz, "Shape mismatch: Dm_skij");
+      utils::check(sF_skij.shape()[1] == nkpts_ibz, "Shape mismatch: F_skij");
+      utils::check(S_skij.extent(1) == nkpts_ibz, "Shape mismatch: S_skij");
+      utils::check(npol == 1, "Non-collinear calculations not yet implemented.");
+      utils::check(nkpts != 1 and nqpts == nkpts, "hf_t::thc_hf_Xqindep_perm: needs more than one k-point and "
+                   "nqpts = nkpts (FFT on the full mesh)");
+      sF_skij.set_zero();
+      if (not compute_hartree and not compute_exchange) return;
+
+      // 1. Orbit-aligned (P, Q) layout of the processor grid of the other THC-HF paths
+      _Timer.start("SETUP");
+      int np = mpi->comm.size();
+      int np_P = utils::find_proc_grid_min_diff(np, 1, 1);
+      int np_Q = np / np_P;
+      auto const& ps = thc.pivot_symmetry();
+      auto P_cuts = pivot_block_cuts(ps.block_start, NP, np_P);
+      auto Q_cuts = pivot_block_cuts(ps.block_start, NP, np_Q);
+      auto [P_origin, NP_loc, Q_origin, NQ_loc] = pivot_orbit_block(mpi->comm.rank(), np_P, np_Q, P_cuts, Q_cuts);
+      app_log(2, "  Evaluation of J/K matrix (pivot permutation, exchange in R space on pair orbits):");
+      app_log(2, "    - processor grid for density matrix:  (s, k, P, Q) = ({}, {}, {}, {})\n", 1, 1, np_P, np_Q);
+
+      // 2. k <-> R transforms by FFT on the full k and q meshes; row of k and q in the representative arrays: its
+      //    lexicographic mesh slot
+      if (!_fft_k) {
+        // Plans of the first call
+        _fft_k.emplace(MF->kpts(), MF->lattv(), MF->kp_grid());
+        _fft_q.emplace(MF->Qpts(), MF->lattv(), MF->kp_grid());
+      }
+      utils::check(_fft_k->nkpts() == nkpts and _fft_q->nkpts() == nqpts,
+                   "hf_t::thc_hf_Xqindep_perm: the cached FFT plans ({} k, {} q) belong to another mean-field object",
+                   _fft_k->nkpts(), _fft_q->nkpts());
+      std::vector<long> k_row(nkpts), q_row(nqpts);
+      for (long ik = 0; ik < nkpts; ++ik) k_row[ik] = _fft_k->mesh_slot(ik);
+      for (long iq = 0; iq < nqpts; ++iq) q_row[iq] = _fft_q->mesh_slot(iq);
+
+      // 3. Pivot maps (abort if the pivots are not closed), the rows of Dm and Z of every k and q of the mesh and the
+      //    pair orbits of the local block (F_aux at the IBZ k)
+      auto qp_trev = MF->qp_trev();
+      auto qp_to_ibz = MF->qp_to_ibz();
+      auto qminus = MF->qminus();
+      auto kp_trev = MF->kp_trev();
+      auto kp_trev_pair = MF->kp_trev_pair();
+      auto kp_to_ibz = MF->kp_to_ibz();
+      for (long ik = 0; ik < nkpts_ibz; ++ik)
+        utils::check(MF->ks_to_k(0, ik) == ik and kp_to_ibz(ik) == ik and not kp_trev(ik),
+                     "hf_t::thc_hf_Xqindep_perm: IBZ k-point {} is not its own IBZ image", ik);
+      auto k_maps = make_local_pivot_maps(ps.k_perm, ps.k_phase, kp_trev, P_origin, NP_loc, Q_origin, NQ_loc);
+      auto q_maps = make_local_pivot_maps(ps.q_perm, ps.q_phase, qp_trev, P_origin, NP_loc, Q_origin, NQ_loc);
+      std::vector<pivot_row_t> Dm_rows, Z_rows;
+      for (long ik = 0; ik < nkpts; ++ik) {
+        // Dm(k) = conj(Dm(pair)) for a trev k-point
+        long kk = kp_trev(ik) ? kp_trev_pair(ik) : ik;
+        utils::check(not kp_trev(kk), "hf_t::thc_hf_Xqindep_perm: the partner of trev k {} is a trev k", ik);
+        Dm_rows.push_back({kk, long(kp_to_ibz(kk)), k_row[ik], bool(kp_trev(ik))});
+      }
+      for (long iq = 0; iq < nqpts; ++iq) {
+        // Z(q) = conj(Z(-q)) for a trev q-point
+        long qq = qp_trev(iq) ? qminus(iq) : iq;
+        utils::check(not qp_trev(qq), "hf_t::thc_hf_Xqindep_perm: -q of the trev q-point {} is also a trev q-point.", iq);
+        Z_rows.push_back({qq, long(qp_to_ibz(qq)), q_row[iq], bool(qp_trev(iq))});
+      }
+      auto symm_list = MF->symm_list();
+      nda::array<double, 2> k_ibz_crys(MF->kpts_crystal_ibz());
+      auto orbits = make_pair_orbit_maps(ps, symm_list, k_ibz_crys, MF->kp_grid(), P_origin, NP_loc, Q_origin, NQ_loc);
+      long nrep = orbits.reps.size();
+      log_pair_orbit_counts(mpi->comm, nrep);
+      _Timer.stop("SETUP");
+
+      // 4. Dm lifted at the IBZ k on the orbit-aligned layout
+      _Timer.start("ALLOC");
+      auto make_block_4D = [&](long nk) {
+        return memory::darray_t<local_Array_4D_t, mpi3::communicator>(
+            std::addressof(mpi->comm), {1, 1, np_P, np_Q}, {ns, nk, NP, NP}, {ns, nk, NP_loc, NQ_loc},
+            {0, 0, P_origin, Q_origin}, {1, 1, 1, 1});
+      };
+      auto dDm_skPQ = make_block_4D(nkpts_ibz);
+      auto dF_skPQ = make_block_4D(nkpts_ibz);
+      _Timer.stop("ALLOC");
+      _Timer.start("PRIM_TO_AUX");
+      thc_solver_comm::primary_to_aux(0, 0, Dm_skij, dDm_skPQ, thc, MF->kp_to_ibz(), MF->kp_trev());
+      _Timer.stop("PRIM_TO_AUX");
+
+      auto F_aux = dF_skPQ.local();
+      F_aux() = ComplexType(0.0);
+      auto Dm_ibz = dDm_skPQ.local();
+
+      // 5. Z of the IBZ q on the orbit-aligned layout (the block of this rank), used by the exchange and the Hartree term
+      _Timer.start("READ_Z");
+      auto dZ_qPQ = thc.dZ({1, np_P, np_Q}, {0, 0, 0}, /*use_cache=*/false,
+                           std::make_pair(std::array<long, 3>{0, P_origin, Q_origin},
+                                          std::array<long, 3>{nqpts_ibz, NP_loc, NQ_loc}));
+      _Timer.stop("READ_Z");
+      // 6. Hartree from the unprojected Dm and Z(0) (as thc_hf_Xqindep_wsymm; the pair law is only needed by the
+      //    pair orbits): J_P = sum_Q Z(0)_{PQ} Dm_QQ, Dm_QQ = f/nk sum_{s,k} Dm(k)_{QQ} from Dm at the IBZ k (the diagonal
+      //    pair (Q, Q) of the local block maps onto the local block); each rank sums its Q columns, one all_reduce
+      long diag_begin = std::max(P_origin, Q_origin);
+      long diag_end = std::min(P_origin + NP_loc, Q_origin + NQ_loc);
+      nda::array<ComplexType, 1> J_PP(NP);
+      J_PP() = ComplexType(0.0);
+      if (compute_hartree) {
+        _Timer.start("COULOMB");
+        double factor = (ns == 1 and npol == 1) ? 2.0 : 1.0;
+        nda::array<ComplexType, 1> Dm_QQ(NP);
+        Dm_QQ() = ComplexType(0.0);
+        for (long is = 0; is < ns; ++is)
+          for (long ik = 0; ik < nkpts; ++ik) {
+            long kk = kp_trev(ik) ? kp_trev_pair(ik) : ik;
+            for (long P = diag_begin; P < diag_end; ++P) {
+              long iP = P - P_origin, iQ = P - Q_origin;
+              ComplexType v = k_maps.phase_P(kk, iP) * k_maps.phase_Q_conj(kk, iQ)
+                            * Dm_ibz(is, kp_to_ibz(kk), k_maps.perm_P(kk, iP), k_maps.perm_Q(kk, iQ));
+              Dm_QQ(P) += kp_trev(ik) ? std::conj(v) : v;
+            }
+          }
+        Dm_QQ *= ComplexType(factor / double(nkpts));
+        mpi->comm.all_reduce_in_place_n(Dm_QQ.data(), Dm_QQ.size(), std::plus<>{});
+        nda::array<ComplexType, 2> Z0_loc(dZ_qPQ.local()(0, nda::ellipsis{}));
+        nda::array<ComplexType, 1> Dm_Q_loc(Dm_QQ(nda::range(Q_origin, Q_origin + NQ_loc)));
+        nda::array<ComplexType, 1> J_loc(NP_loc);
+        nda::blas::gemv(Z0_loc, Dm_Q_loc, J_loc);
+        for (long iP = 0; iP < NP_loc; ++iP) J_PP(P_origin + iP) = J_loc(iP);
+        mpi->comm.all_reduce_in_place_n(J_PP.data(), J_PP.size(), std::plus<>{});
+        _Timer.stop("COULOMB");
+      }
+
+      if (compute_exchange) {
+        // 7. Dm(k_ibz) and Z(q_ibz) projected onto the pair law of their little group (the pair orbits assume it)
+        _Timer.start("PROJECT_LG");
+        bool magnetic = MF->npol() == 1;   // magnetic little group when the stored matrices of a time-reversal image are the conjugates of their partners (npol = 1, any nspin)
+        auto projector_k = make_little_group_projector(ps, symm_list, k_ibz_crys, P_origin, NP_loc, Q_origin, NQ_loc, magnetic);
+        for (long is = 0; is < ns; ++is) project_little_group(Dm_ibz(is, nda::ellipsis{}), projector_k);
+        nda::array<double, 2> q_ibz_crys = qpts_to_crystal(*MF, MF->Qpts_ibz());
+        auto projector_q = make_little_group_projector(ps, symm_list, q_ibz_crys, P_origin, NP_loc, Q_origin, NQ_loc, magnetic);
+        auto Z_ibz = dZ_qPQ.local();
+        project_little_group(Z_ibz(nda::range(nqpts_ibz), nda::ellipsis{}), projector_q);
+        _Timer.stop("PROJECT_LG");
+
+        // 8. Z of the representatives at every q from the IBZ Z, then q -> R
+        nda::array<ComplexType, 2> Z_rep(nqpts, nrep);
+        _Timer.start("PERM_Z");
+        permute_pivot_pairs(dZ_qPQ.local(), Z_rep, q_maps, orbits, Z_rows);
+        _Timer.stop("PERM_Z");
+        _Timer.start("FT_R");
+        _fft_q->k_to_R_mesh_ordered(Z_rep, true);
+        _Timer.stop("FT_R");
+
+        // 9. Dm of the representatives at every k (per spin), F_R = -1/nk^2 Dm_R Z_R, back to k (in place), F_aux of
+        //    every pair at the IBZ k
+        const double factor = -1.0/(double(nkpts)*double(nkpts));
+        nda::array<ComplexType, 2> Dm_rep(nkpts, nrep);
+        for (long is = 0; is < ns; ++is) {
+          _Timer.start("PERM_DM");
+          permute_pivot_pairs(Dm_ibz(is, nda::ellipsis{}), Dm_rep, k_maps, orbits, Dm_rows);
+          _Timer.stop("PERM_DM");
+          _Timer.start("FT_R");
+          _fft_k->k_to_R_mesh_ordered(Dm_rep, true);
+          _Timer.stop("FT_R");
+          _Timer.start("HADPROD_R");
+          for (long R = 0; R < nkpts; ++R) {
+            ComplexType* d = std::addressof(Dm_rep(R, 0));
+            const ComplexType* z = std::addressof(Z_rep(R, 0));
+            for (long c = 0; c < nrep; ++c) d[c] = factor * (d[c] * z[c]);
+          }
+          _Timer.stop("HADPROD_R");
+          _Timer.start("FT_R");
+          _fft_k->R_to_k_mesh_ordered(Dm_rep, true);
+          _Timer.stop("FT_R");
+          _Timer.start("UNPACK_ORBITS");
+          unpack_pair_orbits(Dm_rep, F_aux(is, nda::ellipsis{}), orbits);
+          _Timer.stop("UNPACK_ORBITS");
+        }
+      }
+
+      // 10. Hartree: F_aux(k_ibz)_{PP} += J_P (after the exchange: unpack_pair_orbits assigns F_aux)
+      if (compute_hartree) {
+        _Timer.start("COULOMB");
+        for (long is = 0; is < ns; ++is)
+          for (long ik = 0; ik < nkpts_ibz; ++ik)
+            for (long P = diag_begin; P < diag_end; ++P)
+              F_aux(is, ik, P - P_origin, P - Q_origin) += J_PP(P);
+        _Timer.stop("COULOMB");
+      }
+      dZ_qPQ.reset();
+
+      // 11. F_ab(k_ibz) = sum_{PQ} conj(X(P,a;k)) F_PQ X(Q,b;k), one projection per k_ibz
+      _Timer.start("AUX_TO_PRIM");
+      thc_solver_comm::aux_to_primary(0, 0, ComplexType(1.0), dF_skPQ, sF_skij, thc, MF->ks_to_k(0));
+      _Timer.stop("AUX_TO_PRIM");
+
+      _Timer.start("EXCHANGE");
+      if (compute_exchange) HF_K_correction(sF_skij, Dm_skij, S_skij, MF->madelung());
+      _Timer.stop("EXCHANGE");
+      _Timer.start("SYNC");
+      mpi->comm.barrier();
+      _Timer.stop("SYNC");
+    }
+
   } // solvers
 } // methods

@@ -261,7 +261,7 @@ void build_lr_W_operands(utils::mpi_context_t<mpi3::communicator>& mpi, thc_read
   auto& ops = *W.ops;
   auto& dWc_wqPQ = *W.opt_dWc_wqPQ;
   utils::TimerManager timer;
-  for (auto& v : {"W_TAU", "W_TRPQ", "WC0"}) timer.add(v);
+  for (auto& v : {"W_TAU", "W_FULL", "W_TRPQ", "WC0"}) timer.add(v);
   utils::memlog("build_lr_W_operands: before");
 
   // 1. W_c(iν=0) for HSEX, taken from the correlation-only W_c (before Z is added in place below)
@@ -284,11 +284,13 @@ void build_lr_W_operands(utils::mpi_context_t<mpi3::communicator>& mpi, thc_read
     auto dW_tqPQ = setup_ft.w_to_tau(dWc_wqPQ, tq_pgrid, tq_bsize, /*reset_input=*/!needs.W_full,
                                      __app_verbosity__ >= 3);
     // 3. W_full(iω) = W_c(iω) + Z(q) in place, only after the τ copy and the ν = 0 slice have been taken
+    timer.stop("W_TAU");
     if (needs.W_full) {
+      timer.start("W_FULL");
       lr_precompute_W_full(dWc_wqPQ, thc);
       ops.dW_full_wqPQ.emplace(std::move(dWc_wqPQ));
+      timer.stop("W_FULL");
     }
-    timer.stop("W_TAU");
 
     // 4. q→R in place on the τ copy: W_c(t,R,P,Q)
     timer.start("W_TRPQ");
@@ -298,8 +300,9 @@ void build_lr_W_operands(utils::mpi_context_t<mpi3::communicator>& mpi, thc_read
 
   // 5. The raw W_c(iω) is consumed: moved into W_full, released by the ω→τ transform, or only a source of the ν = 0 slice
   W.opt_dWc_wqPQ.reset();
-  app_log(2, "  build_lr_W_operands: ω→τ (+ W_full(iω)) {:.3f} sec, W_tRPQ {:.3f} sec, W_c(iν=0) {:.3f} sec",
-          timer.elapsed("W_TAU"), timer.elapsed("W_TRPQ"), timer.elapsed("WC0"));
+  app_log(2, "  build_lr_W_operands: ω→τ {:.3f} sec, W_full(iω) = W_c + Z {:.3f} sec, W_tRPQ {:.3f} sec, "
+          "W_c(iν=0) {:.3f} sec", timer.elapsed("W_TAU"), timer.elapsed("W_FULL"), timer.elapsed("W_TRPQ"),
+          timer.elapsed("WC0"));
   utils::memlog("build_lr_W_operands: after");
 }
 

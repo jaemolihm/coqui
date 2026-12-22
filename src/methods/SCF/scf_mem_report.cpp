@@ -126,13 +126,18 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
 
   // The single t-pool sub-communicator size of the run: Pi splits comm on t_origin
   // into np_P*np_Q, and the k-space Sigma splits dW_tqPQ's comm the same way
-  // (asserted equal at thc_gw.icc:269), so one divisor serves every t-pool row.
+  // (asserted equal in eval_Sigma_all_kspace), so one divisor serves every t-pool row.
   auto [pi_pgrid, pi_bsize] =
       solvers::scr_coulomb_t::Pi_tau_proc_grid(nproc, p.nth, p.nqi, p.ns, p.nk);
   const long ntpools  = std::max(1L, pi_pgrid[0]);
   const long np_P     = std::max(1L, pi_pgrid[2]);
   const long np_Q     = std::max(1L, pi_pgrid[3]);
   const long np_tpool = std::max(1L, np_P * np_Q);
+
+  // pivot_permutation (eval_Pi_rpa_perm, eval_Sigma_all_perm): the FFTs run on the representative pair of each orbit
+  // of the local (P, Q) block; the count nrep is estimated as the even split of the Np^2/nsym orbits (the real count
+  // is logged by those kernels), 1.2 for the imbalance
+  const double nrep_est = std::ceil(double(p.NP) * p.NP / (double(std::max(1L, p.nsym)) * np_tpool) * 1.2);
 
   const double bytes_per = static_cast<double>(sizeof(ComplexType));
   const double to_GB = 1.0 / (1024.0 * 1024.0 * 1024.0);
@@ -232,6 +237,7 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
   // W_omega_proc_grid have no meaning (and reject NP = 0) without them.
   const bool aux_path = p.thc_eri and p.have_scr;
   std::array<long, 4> ftb_pgrid{}, ftb_bsize{}, wo_pgrid{}, wo_bsize{};
+  bool t_side_ft = false;
   if (aux_path) {
     // redistribute_alltoallv stages the local block of both endpoints and chunks
     // those buffers to a per-rank byte budget; nchunk follows the largest local
@@ -240,13 +246,20 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
     const std::array<long, 4> w_gshape = {p.nwh, p.nqi, p.NP, p.NP};
     std::tie(ftb_pgrid, ftb_bsize) =
         solvers::scr_coulomb_fourier_t::ft_buffer_dist(nproc, t_gshape);
-    std::tie(wo_pgrid, wo_bsize) =
-        solvers::scr_coulomb_t::W_omega_proc_grid(nproc, p.nqi, p.nw_b, p.NP);
+    // Out-of-core Z keeps the W_omega_proc_grid (dyson_W_from_Pi_tau)
+    std::tie(wo_pgrid, wo_bsize) = p.eri_incore
+        ? solvers::scr_coulomb_t::W_omega_balanced_proc_grid(nproc, p.nqi, p.nw_b, p.NP, p.w_irrep_blocks ? 1 : p.W_ranks_per_matrix)
+        : solvers::scr_coulomb_t::W_omega_proc_grid(nproc, p.nqi, p.nw_b, p.NP);
     // When the W(iw) distribution is already the FT buffer distribution, both
     // Fourier calls take their fast branch: tau_to_w transforms straight into
     // W(iw) and w_to_tau straight out of it, so there is no omega-side staging
     // buffer and one redistribute each instead of two.
     const bool w_ft_fast = (wo_pgrid == ftb_pgrid and wo_bsize == ftb_bsize);
+    // When the τ axis of Π and W(τ) is undivided (one t-pool, the IBZ case) and
+    // W(iω) is not on the FT buffer distribution, both Fourier calls FT on the
+    // aux τ layout itself: no τ-side staging buffer, one ω-side buffer on the aux
+    // τ layout, and one ω-side redistribute each (scr_coulomb_fourier_t).
+    t_side_ft = (pi_pgrid[0] == 1 and not w_ft_fast);
     auto max_local = [&](std::array<long, 4> const& gs, std::array<long, 4> const& pg) {
       double n = 1.0;
       for (int i = 0; i < 4; ++i) n *= double(ceil_div(gs[i], std::max(1L, pg[i])));
@@ -257,46 +270,95 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
           std::max(1.0, double(math::nda::redistribute_chunk_cap_bytes()) / bytes_per);
       return long(std::min(double(nproc), std::max(1.0, std::ceil(std::max(m1, m2) / cap_elem))));
     };
+    const long NP_loc_w = ceil_div(p.NP, wo_pgrid[2]);   // local (P, Q) block of the W(iω) layout
+    const long NQ_loc_w = ceil_div(p.NP, wo_pgrid[3]);
     const long nchunk_t = nchunk_of(max_local(t_gshape, pi_pgrid),
                                     max_local(t_gshape, ftb_pgrid));
     const long nchunk_w = nchunk_of(max_local(w_gshape, wo_pgrid),
-                                    max_local(w_gshape, ftb_pgrid));
+                                    max_local(w_gshape, t_side_ft ? pi_pgrid : ftb_pgrid));
 
-    arrays.push_back({"dPi_tqPQ",  shp4a(p.nth), aux4(p.nth), DIST, G_PI | G_T2W_IN});
-    arrays.push_back({"dGp_sRPQ",  shp4k(p.nk),  auxk4(p.nk), TPOOL,   G_PI});
-    arrays.push_back({"dGn_sRPQ",  shp4k(p.nk),  auxk4(p.nk), TPOOL,   G_PI});
-    arrays.push_back({"dbuf_skPQ", shp4k(p.nk - p.nk_trev), auxk4(p.nk - p.nk_trev),
-                      TPOOL, G_PI});
+    arrays.push_back({"dPi_tqPQ",  shp4a(p.nth), aux4(p.nth), DIST,
+                      G_PI | G_T2W_IN | (t_side_ft ? G_T2W_FT : 0u)});
+    if (p.sigma_alg == "perm") {
+      arrays.push_back({"Gp_rep",  fmt::format("({},{},~{})", p.ns, p.nk, long(nrep_est)),
+                        double(p.ns) * p.nk * nrep_est, PERRANK, G_PI});
+      arrays.push_back({"Gn_rep",  fmt::format("({},{},~{})", p.ns, p.nk, long(nrep_est)),
+                        double(p.ns) * p.nk * nrep_est, PERRANK, G_PI});
+      // G_R_reps (MBState): G(tau) and G(beta-tau) of the local taus, alive from Pi until the self-energy has used it
+      if (p.cache_G_R_reps)
+        arrays.push_back({"G_R_reps", fmt::format("({},2,{},{},~{})", ceil_div(p.nth, ntpools), p.ns, p.nk, long(nrep_est)),
+                          double(ceil_div(p.nth, ntpools)) * 2.0 * p.ns * p.nk * nrep_est, PERRANK,
+                          G_PI | G_T2W_IN | G_T2W_FT | G_T2W_OUT | G_W2T_IN | G_W2T_FT | G_W2T_OUT | G_SIGMA});
+      // the lift is staged at the IBZ k only, then permuted
+      arrays.push_back({"dbuf_skPQ (IBZ k)", shp4k(p.nki), auxk4(p.nki), TPOOL, G_PI});
+    } else {
+      arrays.push_back({"dGp_sRPQ",  shp4k(p.nk),  auxk4(p.nk), TPOOL,   G_PI});
+      arrays.push_back({"dGn_sRPQ",  shp4k(p.nk),  auxk4(p.nk), TPOOL,   G_PI});
+    }
+    if (p.sigma_alg != "perm" and p.nk_trev != 0)   // the lift is staged only when some k are time-reversal images (eval_Pi_rpa_Rspace)
+      arrays.push_back({"dbuf_skPQ", shp4k(p.nk - p.nk_trev), auxk4(p.nk - p.nk_trev),
+                        TPOOL, G_PI});
     // Rank-local scratch, so its "one copy" is the largest rank's local block.
     const long NP_loc = ceil_div(p.NP, np_P);
     const long NQ_loc = ceil_div(p.NP, np_Q);
-    if (!solvers::scr_coulomb_t::Pi_use_fft(p.nk, p.nqi))
+    const auto& pi_paths = p.pi_paths;
+    if (p.nk != 1 && !pi_paths.k_fft) {
       arrays.push_back({"X_R_PQ", fmt::format("({},{})", p.nk, NP_loc * NQ_loc),
                         double(p.nk) * NP_loc * NQ_loc, PERRANK, G_PI});
-    arrays.push_back({"sf_Rk", fmt::format("({},{})", p.nk, p.nk),
-                      double(p.nk) * p.nk, SHARED, G_PI});
-    arrays.push_back({"sf_qR", fmt::format("({},{})", p.nqi, p.nk),
-                      double(p.nqi) * p.nk, SHARED, G_PI});
+      arrays.push_back({"sf_Rk", fmt::format("({},{})", p.nk, p.nk),
+                        double(p.nk) * p.nk, SHARED, G_PI});
+    }
+    if (p.nk != 1 && !pi_paths.q_fft && p.sigma_alg != "perm")
+      arrays.push_back({"sf_qR", fmt::format("({},{})", p.nqi, p.nk),
+                        double(p.nqi) * p.nk, SHARED, G_PI});
 
     // ---------------- transient: W tau<->omega FT + W Dyson ----------------
-    // Each FT is redistribute -> FT -> redistribute; a staging buffer pair lives
-    // only inside a redistribute, and the τ- and ω-side arrays only overlap
+    // Each FT is redistribute -> FT -> redistribute, or under t_side_ft FT ->
+    // redistribute (τ -> ω) and redistribute -> FT (ω -> τ); a staging buffer pair
+    // lives only inside a redistribute, and the τ- and ω-side arrays only overlap
     // during the FT itself, so every array carries the moments it is alive in.
-    arrays.push_back({"buffer_ti (FT τ)", shp4a(p.nth), aux4(p.nth), DIST,
-                      G_T2W_IN | G_T2W_FT | G_W2T_FT | G_W2T_OUT});
+    if (!t_side_ft)
+      arrays.push_back({"buffer_ti (FT τ)", shp4a(p.nth), aux4(p.nth), DIST,
+                        G_T2W_IN | G_T2W_FT | G_W2T_FT | G_W2T_OUT});
     if (!w_ft_fast)
-      arrays.push_back({"buffer_wi (FT ω)", shp4a(p.nwh), aux4(p.nwh), DIST,
+      arrays.push_back({t_side_ft ? "buffer_wi (on Π layout)" : "buffer_wi (FT ω)", shp4a(p.nwh), aux4(p.nwh), DIST,
                         G_T2W_FT | G_T2W_OUT | G_W2T_IN | G_W2T_FT});
-    arrays.push_back({"W(iω) (dPi_wqPQ)", shp4a(p.nwh), aux4(p.nwh), DIST,
-                      w_ft_fast ? (G_T2W_FT | G_W2T_FT) : (G_T2W_OUT | G_W2T_IN)});
+    // W(iω) has the undivided ω axis and nproc / (np_P np_Q) q pools of ceil(nq / pools) q points, so the busiest
+    // rank holds max_local(...), more than the global size / nproc when the pools outnumber the q points
+    const uint32_t w_iw_mask = w_ft_fast ? (G_T2W_FT | G_W2T_FT) : (G_T2W_OUT | G_W2T_IN);
+    arrays.push_back({"W(iω) (dPi_wqPQ)", shp4a(p.nwh), max_local(w_gshape, wo_pgrid), PERRANK, w_iw_mask});
+    // Matrices lent to the pools beyond the last q (wq_tail_balance_t): an upper bound of the borrowed Π rows and of
+    // the Z blocks, one per lending segment (at most one per q pool that holds an extra q point)
+    if (p.w_irrep_blocks) {
+      // w_irrep_blocks: one rank per matrix. The Z blocks of all IBZ q (node-shared; at most NP^2 per q, less for q with a nontrivial
+      // little group: upper bound), the rank-local scratch of one block solve (the blocks of Pi, A and X: at most 3 NP^2 together,
+      // the transform scratch NP m: at most NP^2 more; upper bound), and the Pi rows borrowed from other ranks (estimate: the mean
+      // number of matrices per rank; the W log prints the actual maximum)
+      const double n_mat_mean = std::ceil(double(p.nqi) * double(p.nwh) / double(nproc));
+      arrays.push_back({"Z blocks (W irreps)", fmt::format("<= {} x ({},{})", p.nqi, p.NP, p.NP),
+                        double(p.nqi) * double(p.NP) * double(p.NP), SHARED, PERSIST});
+      arrays.push_back({"scratch (W irreps)", fmt::format("<= 4 x ({},{})", p.NP, p.NP),
+                        4.0 * double(p.NP) * double(p.NP), PERRANK, w_iw_mask});
+      arrays.push_back({"Pi_borrowed (W irreps)", fmt::format("~{} x ({},{})", long(n_mat_mean), p.NP, p.NP),
+                        n_mat_mean * double(p.NP) * double(p.NP), PERRANK, w_iw_mask});
+    } else if (wo_pgrid[0] == 1 and p.nqi % wo_pgrid[1] != 0) {
+      const long n_q_floor = p.nqi / wo_pgrid[1];
+      const long rows_max = std::min(p.nwh, ceil_div(p.nqi * p.nwh, wo_pgrid[1]) - n_q_floor * p.nwh);
+      const long segs_max = std::min(rows_max, p.nqi % wo_pgrid[1]);
+      arrays.push_back({"Pi_borrowed (W Dyson)", fmt::format("<= {} x ({},{})", rows_max, NP_loc_w, NQ_loc_w),
+                        double(rows_max) * NP_loc_w * NQ_loc_w, PERRANK, w_iw_mask});
+      arrays.push_back({"Z_borrowed (W Dyson)", fmt::format("<= {} x ({},{})", segs_max, NP_loc_w, NQ_loc_w),
+                        double(segs_max) * NP_loc_w * NQ_loc_w, PERRANK, w_iw_mask});
+    }
     // redistribute_alltoallv stages the local block of *both* endpoints in
     // contiguous buffers, chunked to a per-rank byte budget. Both endpoints of
     // the τ-side redistributes are aux τ grids and of the ω-side ones aux ω
     // grids, so each pair is 2 x that grid / nchunk.
-    arrays.push_back({"redistribute bufs (τ)",
-                      fmt::format("2 x {} / {}", shp4a(p.nth), nchunk_t),
-                      2.0 * aux4(p.nth) / double(nchunk_t), DIST,
-                      G_T2W_IN | G_W2T_OUT});
+    if (!t_side_ft)
+      arrays.push_back({"redistribute bufs (τ)",
+                        fmt::format("2 x {} / {}", shp4a(p.nth), nchunk_t),
+                        2.0 * aux4(p.nth) / double(nchunk_t), DIST,
+                        G_T2W_IN | G_W2T_OUT});
     if (!w_ft_fast)
       arrays.push_back({"redistribute bufs (ω)",
                         fmt::format("2 x {} / {}", shp4a(p.nwh), nchunk_w),
@@ -304,8 +366,9 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
                         G_T2W_OUT | G_W2T_IN});
 
     // W stays in (t,q) all the way to the Sigma solver, which frees it at
-    // scf_driver.cpp -- or keeps it to the end of the run under keep_w.
-    uint32_t w_mask = G_W2T_OUT | G_SIGMA;
+    // scf_driver.cpp -- or keeps it to the end of the run under keep_w. Under
+    // t_side_ft it is the FT output, so it is alive during the ω -> τ FT too.
+    uint32_t w_mask = G_W2T_OUT | G_SIGMA | (t_side_ft ? G_W2T_FT : 0u);
     if (p.keep_w) w_mask |= G_MIX | G_DYSON_W | G_DYSON_T;
     arrays.push_back({"dW_tqPQ", shp4a(p.nth), aux4(p.nth), DIST, w_mask});
   }
@@ -317,9 +380,25 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
       // copy that feeds primary_to_aux) is alive while dG_tskPQ already exists.
       arrays.push_back({"dG_tskPQ (= dSigma)", shp5a(p.nth), aux5(p.nth), DIST, G_SIGMA});
       arrays.push_back({"sG_ttskij",    shp5b(p.nt_f), band5(p.nt_f), SHARED, G_SIGMA});
+    } else if (p.sigma_alg == "perm") {
+      // eval_Sigma_all_perm: Sigma_PQ of the IBZ k only, G lifted at the IBZ k, and the representative arrays of G
+      // and W (nrep_est: see the Pi arrays). The orbit-aligned (P, Q) blocks are up to the max/mean of the layout
+      // (logged by eval_Pi_rpa_perm) larger than the even split modelled here.
+      arrays.push_back({"Sigma_aux_skPQ", shp4k(p.nki), auxk4(p.nki), TPOOL, G_SIGMA});
+      arrays.push_back({"dGibz_skPQ",    shp4k(p.nki), auxk4(p.nki), TPOOL, G_SIGMA});
+      arrays.push_back({"G_rep", fmt::format("({},{},~{})", p.ns, p.nk, long(nrep_est)),
+                        double(p.ns) * p.nk * nrep_est, PERRANK, G_SIGMA});
+      arrays.push_back({"W_rep", fmt::format("({},~{})", p.nq, long(nrep_est)),
+                        double(p.nq) * nrep_est, PERRANK, G_SIGMA});
+      // project_little_group tables (make_little_group_projector) at the IBZ k and q with |H_x| > 1: 25 B per pair of the local
+      // (P, Q) block (upper bound; the points with |H_x| = 1 have none), alive during the projections of Pi and Sigma
+      arrays.push_back({"projection tables", fmt::format("<= {} x ({},{})/{}", p.nki + p.nqi, p.NP, p.NP, np_tpool),
+                        1.6 * double(p.nki + p.nqi) * double(p.NP) * double(p.NP) / double(np_tpool), PERRANK, G_SIGMA});
+      arrays.push_back({"Sigma_skij_partial", shp4b(), band4(), PERRANK, G_SIGMA});
     } else {
       // Exact: none of the three is reset inside eval_Sigma_all_kspace.
-      arrays.push_back({"dSigma_skPQ",   shp4k(p.nki), auxk4(p.nki), TPOOL, G_SIGMA});
+      arrays.push_back({"Sigma_aux_isskPQ", fmt::format("({},{},{},{},{})", p.nsym_q, p.ns, p.nki, p.NP, p.NP),
+                        double(p.nsym_q) * auxk4(p.nki), TPOOL, G_SIGMA});
       arrays.push_back({"dG_skPQ",       shp4k(p.nk - p.nk_trev),
                         auxk4(p.nk - p.nk_trev), TPOOL, G_SIGMA});
       arrays.push_back({"Sigma_skij_partial", shp4b(), band4(), PERRANK, G_SIGMA});
@@ -382,7 +461,7 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
               (i == peak_grp) ? "  <- peak" : "");
   app_log(2, "    ranks/node = {}, nodes = {}, t-pools = {} (t-pool comm = {} ranks)",
           rpn, n_nodes, ntpools, np_tpool);
-  app_log(2, "    not modeled: HF Fock-build scratch (~nk·NP·nb); _Vxc; the W Dyson scratch");
+  app_log(2, "    not modeled: HF Fock-build scratch (~nk·NP·nb); _Vxc; the W Dyson scratch incl. the redistributed Z (nq_loc·NP_loc·NQ_loc)");
   if (p.n_thc_readers > 1)
     app_log(2, "    the {} THC readers are assumed to share the correlated reader's NP/nbnd/"
                "x_range shapes", p.n_thc_readers);
@@ -422,8 +501,11 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
         "dPi_tqPQ, dW_tqPQ");
     row("aux G^R pool", fmt::format("(s,R,P,Q)=(1,1,{},{})", np_P, np_Q), "(1,1,1,1)",
         "dGp_sRPQ, dGn_sRPQ, dbuf_skPQ  [on t_intra_comm]");
-    row("aux FT buffer", pg4(ftb_pgrid, "(·,q,P,Q)"), bs4(ftb_bsize),
-        "buffer_ti, buffer_wi");
+    if (t_side_ft)
+      row("aux FT buffer", pg4(pi_pgrid, "(·,q,P,Q)"), bs4(pi_bsize), "buffer_wi");
+    else
+      row("aux FT buffer", pg4(ftb_pgrid, "(·,q,P,Q)"), bs4(ftb_bsize),
+          "buffer_ti, buffer_wi");
     row("aux ω (W Dyson)", pg4(wo_pgrid, "(w,q,P,Q)"), bs4(wo_bsize), "W(iω) (dPi_wqPQ)");
   }
 
@@ -439,7 +521,7 @@ double print_scf_memory_estimate(const utils::mpi_context_t<mpi3::communicator>&
       std::array<long, 4> k_pgrid = {1, 1, np_P, np_Q};
       std::array<long, 4> k_bsize = {1, pi_bsize[1], pi_bsize[2], pi_bsize[3]};
       row("aux Σ, k-space", pg4(k_pgrid, "(s,k,P,Q)"), bs4(k_bsize),
-          "dSigma_skPQ, dG_skPQ  [on t_intra_comm]");
+          "dG_skPQ  [on t_intra_comm]");
     }
   }
 

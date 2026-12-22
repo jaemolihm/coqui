@@ -98,6 +98,62 @@ inline long grid_flat_index(std::array<long,3> const& i, std::array<long,3> cons
   return (wrap(i[0],N[0])*N[1] + wrap(i[1],N[1]))*N[2] + wrap(i[2],N[2]);
 }
 
+/**
+ * Time-reversal pairing of the q points of a static TR-even perturbation Q: ΔW_Q(q') = ΔW_Q(q)^T for
+ * q' = -(q+Q), so one of each pair {q, q'} carries all the information.
+ *
+ * partner[iq] = index of -(q_iq + Q) in the mesh; reps = the iq with iq <= partner[iq] (a fixed point
+ * partner[iq] == iq is its own representative), in increasing order; rep_index[iq] = position in reps of the
+ * representative of the pair of iq; partners = the iq that are not representatives, in increasing order.
+ * With dense_trim (make_tr_pair_map) the pairs in which q or q+Q is a TRIM point have both members as
+ * representatives (rep_index of each is its own position).
+ */
+struct tr_pair_map_t {
+  nda::array<long, 1> partner;
+  std::vector<long> reps;
+  nda::array<long, 1> rep_index;
+  std::vector<long> partners;
+};
+
+/**
+ * @brief Build the time-reversal pairing q -> -(q+Q) of a full k mesh (see tr_pair_map_t)
+ *
+ * Called by lr_scr_coulomb_t::build_W_full_operands when ΔW is evaluated on the representatives only, and by
+ * lr_gw::_init_tr_sewing (with Q and with Q = 0) for the ΔΣ pair reduction.
+ *
+ * @param kpts_crys   - [INPUT] k-points (= q-points) in crystal coordinates (nkpts, 3)
+ * @param q_vec       - [INPUT] perturbation wavevector Q in crystal coordinates (3,)
+ * @param dense_trim  - [INPUT] make both members of a pair representatives when q or q+Q is a TRIM point (2q = 0 mod 1),
+ *                      where W(-q) = W(q)^T holds only up to the THC-fit asymmetry of W, so that ΔW there is computed
+ *                      without the pairing
+ */
+inline tr_pair_map_t make_tr_pair_map(nda::ArrayOfRank<2> auto const& kpts_crys,
+                                      nda::ArrayOfRank<1> auto const& q_vec, bool dense_trim = false) {
+  long nkpts = kpts_crys.shape(0);
+  utils::check(kpts_crys.shape(1) == 3 and q_vec.shape(0) == 3, "make_tr_pair_map: wrong shapes");
+  tr_pair_map_t pairs{nda::array<long, 1>(nkpts), {}, nda::array<long, 1>(nkpts), {}};
+  auto is_trim = [](double a, double b, double c) {
+    return std::abs(2 * a - std::round(2 * a)) < 1e-6 and std::abs(2 * b - std::round(2 * b)) < 1e-6 and
+           std::abs(2 * c - std::round(2 * c)) < 1e-6;
+  };
+  for (long iq = 0; iq < nkpts; ++iq) {
+    pairs.partner(iq) = find_kpoint(kpts_crys, -kpts_crys(iq, 0) - q_vec(0), -kpts_crys(iq, 1) - q_vec(1),
+                                    -kpts_crys(iq, 2) - q_vec(2), 1e-6);
+    utils::check(pairs.partner(iq) >= 0, "make_tr_pair_map: could not find -(q+Q) for iq={}", iq);
+  }
+  for (long iq = 0; iq < nkpts; ++iq) {
+    utils::check(pairs.partner(pairs.partner(iq)) == iq, "make_tr_pair_map: q -> -(q+Q) is not an involution at iq={}", iq);
+    // 1. representative: the smaller index of the pair, both members for a pair with q or q+Q a TRIM point (dense_trim)
+    bool dense = dense_trim and (is_trim(kpts_crys(iq, 0), kpts_crys(iq, 1), kpts_crys(iq, 2)) or
+                                 is_trim(kpts_crys(iq, 0) + q_vec(0), kpts_crys(iq, 1) + q_vec(1), kpts_crys(iq, 2) + q_vec(2)));
+    if (iq <= pairs.partner(iq) or dense) pairs.reps.push_back(iq);
+    else pairs.partners.push_back(iq);
+  }
+  for (long r = 0; r < long(pairs.reps.size()); ++r) pairs.rep_index(pairs.reps[r]) = r;
+  for (long iq : pairs.partners) pairs.rep_index(iq) = pairs.rep_index(pairs.partner(iq));
+  return pairs;
+}
+
 namespace detail {
 /*
  * Index a list of points (crystal coordinates) as the complete Gamma-centred N0 x N1 x N2 grid:

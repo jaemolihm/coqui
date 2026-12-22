@@ -36,7 +36,9 @@ _METHODS = ("none", "Hartree", "HF", "GW0", "GW")
 
 def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=None,
                   reuse_W=False, recompute_W=False,
-                  screened_interaction_file=None, born_charges=False):
+                  screened_interaction_file=None, born_charges=False, field_from_z=False, field_ibz=False, w_irrep_blocks=False,
+                  field_time_reversal=False, field_forward_cache_gib=0, field_shared_w=False, parent_h_int=None,
+                  response_div_treatment=None):
     r"""
     Electronic dielectric tensor eps_inf of an insulator from Q = 0 LR solves.
 
@@ -87,6 +89,57 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
         twice that size. This is the cheap path: no phonon solves (``run_phonon(efield=True)`` is the route to the
         phonon modes, Z_ph and Z_sym).
 
+    field_from_z : bool
+        If True, solve the field along z only (four solves instead of eight) and obtain the x and y directions from
+        the point group of the mean field: ``eps_inf`` and the other (3, 3) tensors are the isotropic zz value times
+        delta_ab, and the Born charges of the x, y fields are those of z rotated by the operations that map z to
+        +-x, +-y (averaged over them, with the atoms mapped). Valid for a cubic point group; it needs the mean-field
+        file written by ``mean_field.unfold_mf`` with ``store_parent_symmetry=True``, and (for GW, whose ΔW rung reads the response head) a ground state whose
+        ``div_treatment`` carries the ``_closed`` suffix, or is ``gygi_average`` or ``ignore_g0``: the head of the
+        response to a field along z is otherwise not the rotation of that along x (checked in C++). The result differs from the eight-solve run by the asymmetry of the
+        LR operator under the point group, set by the THC fit. ``niter`` and ``trace_GE_rel`` are zero for the directions
+        not solved. Not available in ``run_phonon(efield=True)``.
+
+    w_irrep_blocks : bool
+        With GW, project equilibrium W into little-group blocks and retain all
+        response blocks. Requires closed pivots and parent symmetry. A field
+        solve may split frequencies across ranks to keep whole pivot matrices.
+        If the products still require distributed pivot tiles they run densely.
+        A W leg with relative off-block norm above 1e-7 also uses the dense
+        product. Default False.
+
+    field_time_reversal : bool
+        Extend the field_ibz stars by time reversal. The velocity is odd and
+        the electric response is even. The corresponding input checks must pass.
+
+    field_forward_cache_gib : int
+        Maximum GiB for the forward ΔG data reused from Π in Σ during one
+        kernel call. Zero disables reuse (default). Values 1 through 64
+        require full GW and field_time_reversal=True. Single-host compact
+        field layouts reuse the data if it fits, otherwise Σ recomputes it.
+        Allow separate headroom for the rest of the calculation.
+
+    field_shared_w : bool
+        Opt in to node-shared W transforms for full GW. Requires field_time_reversal
+        and w_irrep_blocks. Unsupported layouts retain the distributed transforms.
+        The shared workspace has a separate 64 GiB limit. Default False.
+
+    field_ibz : bool
+        Use unitary spatial stars for the z-field GCR solve. Requires field_from_z,
+        a single spin channel, closed pivots and a spatially covariant checkpoint.
+        Checks the overlap, F, self-energy, G, response sources and the bare Z
+        and screened W matrices used in the calculation. A failed symmetry
+        check stops the calculation. Full GW can keep ΔΠ and ΔW on representative
+        q points. For a split pivot tile, the self-energy gathers the required
+        symmetry images from one shared τ slice at a time.
+
+        Eligible HSEX runs with recompute_W=True and reuse_W=False evaluate
+        and check equilibrium W at every q in batches. This path keeps frequency
+        matrices for representative q points, the static HSEX slice and the
+        real-space W columns needed by the self-energy. Other layouts use the
+        standard W setup. The log identifies the batched path with
+        "streamed equilibrium W complete". Default False.
+
     Returns
     -------
     dict
@@ -111,7 +164,27 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
     if screened_interaction_file is not None and recompute_W:
         raise ValueError("run_lr_efield: screened_interaction_file and recompute_W are mutually exclusive.")
 
+    if isinstance(field_forward_cache_gib, bool) or not isinstance(field_forward_cache_gib, (int, np.integer)):
+        raise TypeError("field_forward_cache_gib must be an integer.")
+    if not 0 <= field_forward_cache_gib <= 64:
+        raise ValueError("field_forward_cache_gib must be in [0,64].")
+    if field_forward_cache_gib and (method != "GW" or not field_time_reversal):
+        raise ValueError("Forward ΔG caching requires GW and field_time_reversal=True.")
+
+    if not isinstance(field_shared_w, (bool, np.bool_)):
+        raise TypeError("field_shared_w must be a boolean.")
+    if field_shared_w and (method != "GW" or not field_time_reversal or not w_irrep_blocks):
+        raise ValueError("field_shared_w requires GW, field_time_reversal and w_irrep_blocks.")
+    if parent_h_int is not None:
+        if not isinstance(parent_h_int, type(h_int)):
+            raise TypeError("parent_h_int must be a ThcCoulomb instance.")
+        if method not in ("GW0", "GW") or not (recompute_W and not reuse_W and field_ibz and w_irrep_blocks):
+            raise ValueError("parent_h_int requires method in ('GW0', 'GW'), recompute_W=True, "
+                             "reuse_W=False, field_ibz=True, and w_irrep_blocks=True.")
+
     efield_params = dict(params)
+    efield_params["field_shared_w"] = bool(field_shared_w)
+    efield_params["field_forward_cache_gib"] = int(field_forward_cache_gib)
     efield_params["method"] = method
     efield_params["max_iter"] = int(max_iter)
     efield_params["tol"] = float(tol)
@@ -119,11 +192,20 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
     efield_params["reuse_W"] = bool(reuse_W)
     efield_params["recompute_W"] = bool(recompute_W)
     efield_params["born_charges"] = bool(born_charges)
+    efield_params["field_from_z"] = bool(field_from_z)
+    efield_params["field_ibz"] = bool(field_ibz)
+    efield_params["field_time_reversal"] = bool(field_time_reversal)
+    efield_params["w_irrep_blocks"] = bool(w_irrep_blocks)
     if screened_interaction_file is not None:
         efield_params["screened_interaction_file"] = str(screened_interaction_file)
+    if response_div_treatment is not None:
+        efield_params["response_div_treatment"] = str(response_div_treatment)
 
     from coqui._lib.mbpt_module import run_lr_efield as run_lr_efield_cpp
-    run_lr_efield_cpp(json.dumps(efield_params), h_int)
+    if parent_h_int is not None:
+        run_lr_efield_cpp(json.dumps(efield_params), h_int, parent_h_int)
+    else:
+        run_lr_efield_cpp(json.dumps(efield_params), h_int)
 
     return read_efield_results(params, "run_lr_efield")
 

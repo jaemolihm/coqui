@@ -28,6 +28,7 @@
 #include "numerics/shared_array/nda.hpp"
 #include "numerics/distributed_array/nda.hpp"
 #include "numerics/gemm_guard.hpp"
+#include "numerics/hadamard_sum.hpp"
 #include "numerics/nda_functions.hpp"
 
 #include "IO/app_loggers.h"
@@ -45,13 +46,13 @@
 namespace methods {
   namespace solvers {
 
-    lr_rpa_pi::lr_rpa_pi(nda::array<double, 1> const& q_pert)
+    lr_rpa_pi::lr_rpa_pi(nda::array<double, 1> const& q_pert, bool tr_pairing)
       : _q_pert(q_pert),
+        _tr_pairing(tr_pairing),
         _Timer() {
 
       for (auto& v: {"EVALUATE_LR_PI", "PI_LR_ALLOC", "PI_LR_PRIM_TO_AUX",
-                      "PI_LR_TREV_PHASE", "PI_LR_FT_R", "PI_LR_HADPROD",
-                      "PI_LR_SCALE"}) {
+                      "PI_LR_FT_R", "PI_LR_HADPROD"}) {
         _Timer.add(v);
       }
     }
@@ -67,7 +68,8 @@ namespace methods {
     }
 
     void lr_rpa_pi::_setup_workspace(thc_reader_t& thc,
-                                      dArr_4D_t const& dDeltaPi_tqPQ, long ns) {
+                                      dArr_4D_t const& dDeltaPi_tqPQ, long ns,
+                                      bool compact_DeltaG) {
       if (_setup_done) return;
       using local_Array_4D_t = nda::array<ComplexType, 4>;
       using math::nda::make_distributed_array;
@@ -129,8 +131,43 @@ namespace methods {
           {1, 1, tau_bsize[2], tau_bsize[3]}));
       // Out-of-place FT buffer (term 1 uses it for ΔG^R, term 2 for ΔG^{-R};
       // the two terms run sequentially, so one buffer suffices).
-      _fft_out.resize(nkpts, NP_loc*NQ_loc);
-      _DeltaPi_RPQ.resize(nkpts, NP_loc, NQ_loc);
+      if (!_stars || !_fft_q) {
+        _fft_out.resize(nkpts, NP_loc*NQ_loc);
+        _DeltaPi_RPQ.resize(nkpts, NP_loc, NQ_loc);
+      }
+
+      if (_stars && _fft_q)
+        _spatial.emplace(*_stars, *MF, true, *_fft_q, P_origin, NP_loc, Q_origin, NQ_loc);
+      if (_spatial && utils::is_q_gamma(_q_pert) && !_tr_pairing && _stars->k.representatives.size() < size_t(nkpts)) {
+        _tau_mpi.emplace(utils::make_mpi_context(*_t_intra_comm));
+        // A τ pool may span hosts. Each host independently forms complete batches
+        // from its node-replicated ΔG, so the shared window needs no inter-host reduction.
+        auto& local_team = _tau_mpi->node_comm;
+        const long nr = _stars->k.representatives.size(), width = local_team.size();
+        const long pool = _tau_mpi->comm.size(), batches = (nr + width - 1) / width;
+        int eligible = (compact_DeltaG || width == pool || 2 * batches * pool <= nkpts) ? 1 : 0;
+        MPI_Allreduce(MPI_IN_PLACE, &eligible, 1, MPI_INT, MPI_MIN, mpi->comm.get());
+        if (eligible) {
+          _field_slab.emplace(std::addressof(local_team), std::array<long,3>{width,thc.Np(),thc.Np()}, false);
+          app_log(2, "field_ibz: Pi representative lift {} / {} k, {} matrices per host in pool of {}",
+                  nr, nkpts, width, pool);
+        }
+      }
+      if (_tr_pairing) {
+        utils::check(ns == 1 && MF->npol() == 1, "lr_rpa_pi: tr_pairing requires nspin = npol = 1");
+        utils::check(nkpts == 1 || !use_gemm_ft,
+                     "lr_rpa_pi: tr_pairing needs the FFT k<->R transform (COQUI_DEBUG_GEMM_FT is set)");
+        // 1. Pieces of the pivot axis: cut at the (P,Q) tile boundaries of every rank of the t group, L pieces per interval
+        std::array<long, 4> my_tile = {P_origin, P_origin + NP_loc, Q_origin, Q_origin + NQ_loc};
+        std::vector<long> cuts(4 * _t_intra_comm->size());
+        _t_intra_comm->all_gather_n(my_tile.data(), 4, cuts.data());
+        const int L = 4;  // pieces per tile interval, as lr_gw
+        // 2. This rank's active sub-blocks; the entries outside them of ΔΠ_RPQ stay zero (only the active runs are written)
+        _pair_mask.emplace(make_pivot_pair_mask(Np, P_origin, NP_loc, Q_origin, NQ_loc, cuts, L));
+        _DeltaPi_RPQ = ComplexType(0.0);
+        app_log(3, "    tr_pairing: pair mask L = {}, {:.1f}% of the local (P,Q) tile active",
+                L, 100.0 * double(_pair_mask->n_active()) / std::max(1.0, double(NP_loc * NQ_loc)));
+      }
 
       _setup_done = true;
     }
@@ -170,9 +207,9 @@ namespace methods {
         const nda::array_view<ComplexType, 5>& G_tskij,
         const nda::array_view<ComplexType, 5>& DeltaG_tskij,
         thc_reader_t& thc,
-        const dArr_5D_t& dG_tsRPQ,
-        const dArr_5D_t& dG_mtau_tsRPQ,
-        const lr_ibc_DeltaX* ibc)
+        const lr_G_R_cache& dG_tsRPQ,
+        const lr_G_R_cache& dG_mtau_tsRPQ,
+        const lr_ibc_DeltaX* ibc, long field_slots, lr_G_R_cache* forward)
     {
       using local_Array_4D_t = nda::array<ComplexType, 4>;
       using math::nda::make_distributed_array;
@@ -194,7 +231,13 @@ namespace methods {
                    "lr_rpa_pi::evaluate_lr_Pi: Symmetry not allowed. nqpts={}, nqpts_ibz={}, nkpts={}",
                    MF->nqpts(), MF->nqpts_ibz(), MF->nkpts());
 
-      utils::check(G_tskij.shape() == DeltaG_tskij.shape(),
+      const bool compact_dG = (_stars && DeltaG_tskij.shape(2) == long(_stars->k.representatives.size()) &&
+                               DeltaG_tskij.shape(2) < nkpts);
+      utils::check(G_tskij.shape(0) == DeltaG_tskij.shape(0) &&
+                   G_tskij.shape(1) == DeltaG_tskij.shape(1) &&
+                   (G_tskij.shape(2) == DeltaG_tskij.shape(2) || compact_dG || G_tskij.shape(2) <= nkpts) &&
+                   G_tskij.shape(3) == DeltaG_tskij.shape(3) &&
+                   G_tskij.shape(4) == DeltaG_tskij.shape(4),
                    "lr_rpa_pi::evaluate_lr_Pi: G and DeltaG shape mismatch. G=({},{},{},{},{}), DeltaG=({},{},{},{},{})",
                    G_tskij.shape(0), G_tskij.shape(1), G_tskij.shape(2), G_tskij.shape(3), G_tskij.shape(4),
                    DeltaG_tskij.shape(0), DeltaG_tskij.shape(1), DeltaG_tskij.shape(2), DeltaG_tskij.shape(3), DeltaG_tskij.shape(4));
@@ -208,15 +251,19 @@ namespace methods {
                  tau_pgrid[0], tau_pgrid[1], tau_pgrid[2], tau_pgrid[3]);
 
       _Timer.start("PI_LR_ALLOC");
+      const bool packed = field_slots != 0;
+      if (packed)
+        utils::check(_stars && !_tr_pairing && !ibc && field_slots >= long(_stars->q.representatives.size()) &&
+                     field_slots < nkpts && !utils::debug_gemm_ft(), "Invalid compact field polarization");
       auto dDeltaPi_tqPQ = make_distributed_array<local_Array_4D_t>(
-          mpi->comm, tau_pgrid, {nt_half, nkpts, Np, Np}, tau_bsize);
+          mpi->comm, tau_pgrid, {nt_half, packed ? field_slots : nkpts, Np, Np}, tau_bsize);
       auto [t_origin, q_origin, P_origin, Q_origin] = dDeltaPi_tqPQ.origin();
       auto [nt_loc, nq_loc, NP_loc, NQ_loc] = dDeltaPi_tqPQ.local_shape();
 
       // One-time setup (comm split, shm FT-coefficient windows, phase array,
       // work buffers), built lazily on the first call and reused across SCF
       // iterations. Kept out of the kernel for readability.
-      _setup_workspace(thc, dDeltaPi_tqPQ, ns);
+      _setup_workspace(thc, dDeltaPi_tqPQ, ns, compact_dG);
 
       // Local aliases so the loop body below reads as before
       // gemm-path coefficients (_sf_Rk/_sf_qR/_f_minus_Rk) are dereferenced
@@ -230,22 +277,34 @@ namespace methods {
 
       auto DeltaG_skPQ_loc = dDeltaG_skPQ.local();
       auto DeltaPi_tqPQ_loc  = dDeltaPi_tqPQ.local();
+      utils::check(!_tr_pairing || ibc == nullptr, "lr_rpa_pi: tr_pairing does not support the IBC ΔX terms");
+      const pivot_pair_mask_t* mask = _pair_mask ? &*_pair_mask : nullptr;
+      if (mask) DeltaPi_tqPQ_loc = ComplexType(0.0);  // the entries outside the active blocks are never written
+
+      // ΔΠ^R(R, c) [+]= factor · x(R, c) · y(R, c) · (y_scale(R)) on the columns c of the active runs of the mask (all columns
+      // without a mask), each run with its mask weight; the row R of x, y and out has ncol columns
+      auto had_sum_masked = [&](ComplexType* out, const ComplexType* x, const ComplexType* y, long nR, long ncol,
+                                bool conj_y, const ComplexType* y_scale_R, double factor, bool accumulate) {
+        for (long iR = 0; iR < nR; ++iR)
+          for (auto const& run : mask->runs) {
+            const long off = iR * ncol + run.c0;
+            math::had_sum_term_t term{x + off, y + off, conj_y, y_scale_R != nullptr,
+                                      y_scale_R ? y_scale_R[iR] : ComplexType(1.0)};
+            math::had_sum(out + off, &term, 1, run.len, factor * run.weight, accumulate);
+          }
+      };
 
       // Unperturbed G^R factors are supplied precomputed (constant across SCF
       // iterations; IBC-independent — corrections enter via ΔG): the per-τ G
       // Primary→Aux and k→R FT are skipped and the Hadamard products read the
       // cache slices directly. The cache must share Π's (it,s,R,P,Q) τ-dist.
-      std::array<long, 5> want_lshape = {nt_loc, ns, nkpts, NP_loc, NQ_loc};
-      for (auto const* c : {&dG_tsRPQ, &dG_mtau_tsRPQ}) {
-        utils::check(c->local_shape() == want_lshape && c->origin()[0] == t_origin &&
-                     c->origin()[3] == P_origin && c->origin()[4] == Q_origin,
-                     "evaluate_lr_Pi: G^R cache layout mismatch vs Π τ-dist "
-                     "(want local_shape (t,s,R,P,Q)=({},{},{},{},{}), origin t/P/Q={}/{}/{}).",
-                     nt_loc, ns, nkpts, NP_loc, NQ_loc, t_origin, P_origin, Q_origin);
+      for (auto const* c : {&dG_tsRPQ, &dG_mtau_tsRPQ})
+        c->check(t_origin, nt_loc, ns, nkpts, P_origin, NP_loc, Q_origin, NQ_loc, _spatial);
+
+      if (forward) {
+        utils::check(packed && _field_slab && !ibc && ns == 1, "forward ΔG requires packed field Π");
+        forward->check(t_origin, nt_loc, ns, nkpts, P_origin, NP_loc, Q_origin, NQ_loc, _spatial);
       }
-
-      auto had_prod2 = nda::map([](ComplexType x, ComplexType y) { return (x * y); });
-
       // ============================================
       // Main loop over τ
       // ============================================
@@ -261,36 +320,69 @@ namespace methods {
         //     Input: DeltaG_tskij(τ), Output: dDeltaG_skPQ
         _Timer.start("PI_LR_PRIM_TO_AUX");
         auto G_tau = unpert_G_slice(ibc, it_global);
-        lr_thc_comm::primary_to_aux(0, 0, DeltaG_tskij(it_global, nda::ellipsis{}),
+        auto first = [&]() -> nda::array_view<ComplexType,2> {
+          if (forward) return forward->values(it,0,nda::ellipsis{});
+          return _spatial->first();
+        };
+        if (_field_slab && !ibc) {
+          auto first_view = first();
+          lift_field_pairs(*_field_slab, *_stars, *_spatial, *_fft_k, thc, DeltaG_tskij(it_global, nda::ellipsis{}),
+                           first_view, P_origin, Q_origin, _vector, _tr_odd, false);
+        } else {
+          utils::check(!compact_dG, "lr_rpa_pi: compact DeltaG requires field representative lift");
+          lr_thc_comm::primary_to_aux(0, 0, DeltaG_tskij(it_global, nda::ellipsis{}),
                                      dDeltaG_skPQ, thc,
                                      MF->kp_to_ibz(), MF->kp_trev(), _kpq_map,
-                                     ibc, G_tau ? &*G_tau : nullptr);
+                                     ibc, G_tau ? &*G_tau : nullptr, mask);
+        }
         _Timer.stop("PI_LR_PRIM_TO_AUX");
 
         // === Steps 3+4 fused: k→R FT of ΔG + Hadamard with cached G^R(β-τ) ===
         //     ΔΠ^{(1),R}_{PQ}(τ) = Σ_s ΔG^R(s,τ) · conj(G^R(s,β-τ))
-        if (nkpts != 1) {
+        if (_spatial) {
+          _Timer.start("PI_LR_FT_R");
+          auto dg = nda::reshape(DeltaG_skPQ_loc, shape_t<2>{nkpts, NP_loc * NQ_loc});
+          if (_field_slab && !ibc) {
+            auto v = first();
+            if (!_spatial->cols.empty()) _fft_k->k_to_R_mesh_ordered(v, v.extent(1) % 256 == 0);
+          } else _spatial->transform(*_fft_k, dg, _spatial->first);
+          _Timer.stop("PI_LR_FT_R");
+        } else if (nkpts != 1) {
           for (long is = 0; is < ns; ++is) {
             auto DeltaG_2D = nda::reshape(DeltaG_skPQ_loc(is, nda::ellipsis{}),
                                            shape_t<2>{nkpts, NP_loc * NQ_loc});
             _Timer.start("PI_LR_FT_R");
-            if (_fft_k) _fft_k->k_to_R(DeltaG_2D, fft_out);
-            else        math::detail::gemm_guarded(_sf_Rk->local(), DeltaG_2D, fft_out);
+            if (_fft_k) {
+              if (mask) _fft_k->k_to_R(DeltaG_2D, fft_out, mask->runs);  // active (P,Q) columns only
+              else      _fft_k->k_to_R(DeltaG_2D, fft_out);
+            } else {
+              math::detail::gemm_guarded(_sf_Rk->local(), DeltaG_2D, fft_out);
+            }
             _Timer.stop("PI_LR_FT_R");
 
+            // ΔΠ^{(1),R}(s) = sp_factor · ΔG^R(s,τ) · conj(G^R(s,β-τ)), summed over s
             _Timer.start("PI_LR_HADPROD");
-            auto A_3D = nda::reshape(fft_out, shape_t<3>{nkpts, NP_loc, NQ_loc});
-            auto B_3D = dG_mtau_tsRPQ.local()(it, is, nda::ellipsis{});
-            if (is == 0) DeltaPi_RPQ = had_prod2(A_3D, nda::conj(B_3D));
-            else         DeltaPi_RPQ += had_prod2(A_3D, nda::conj(B_3D));
+            if (mask) {
+              had_sum_masked(DeltaPi_RPQ.data(), fft_out.data(), dG_mtau_tsRPQ.values(it, is, nda::ellipsis{}).data(),
+                             nkpts, NP_loc * NQ_loc, true, nullptr, sp_factor, is > 0);
+            } else {
+              math::had_sum_term_t term1{fft_out.data(), dG_mtau_tsRPQ.values(it, is, nda::ellipsis{}).data(), true};
+              math::had_sum(DeltaPi_RPQ.data(), &term1, 1, DeltaPi_RPQ.size(), sp_factor, is > 0);
+            }
             _Timer.stop("PI_LR_HADPROD");
           }
         } else {
+          // nkpts == 1: R = 0 only, no FT; ΔΠ^{(1),R}(s) = sp_factor · ΔG(s,τ) · conj(G(s,β-τ)), summed over s
           _Timer.start("PI_LR_HADPROD");
-          auto Gm_skPQ = dG_mtau_tsRPQ.local()(it, nda::ellipsis{});
-          DeltaPi_RPQ = had_prod2(DeltaG_skPQ_loc(0, nda::ellipsis{}), nda::conj(Gm_skPQ(0, nda::ellipsis{})));
-          for (long s = 1; s < ns; ++s) {
-            DeltaPi_RPQ += had_prod2(DeltaG_skPQ_loc(s, nda::ellipsis{}), nda::conj(Gm_skPQ(s, nda::ellipsis{})));
+          for (long s = 0; s < ns; ++s) {
+            if (mask) {
+              had_sum_masked(DeltaPi_RPQ.data(), DeltaG_skPQ_loc(s, nda::ellipsis{}).data(),
+                             dG_mtau_tsRPQ.values(it, s, nda::ellipsis{}).data(), 1, NP_loc * NQ_loc, true, nullptr, sp_factor, s > 0);
+            } else {
+              math::had_sum_term_t term1{DeltaG_skPQ_loc(s, nda::ellipsis{}).data(),
+                                         dG_mtau_tsRPQ.values(it, s, nda::ellipsis{}).data(), true};
+              math::had_sum(DeltaPi_RPQ.data(), &term1, 1, DeltaPi_RPQ.size(), sp_factor, s > 0);
+            }
           }
           _Timer.stop("PI_LR_HADPROD");
         }
@@ -305,11 +397,43 @@ namespace methods {
         //     Dagger and output conjugation are handled inside primary_to_aux_transposed.
         _Timer.start("PI_LR_PRIM_TO_AUX");
         auto G_beta = unpert_G_slice(ibc, it_beta_minus);
-        lr_thc_comm::primary_to_aux_transposed(0, 0, DeltaG_tskij(it_beta_minus, nda::ellipsis{}),
+        if (_field_slab && !ibc)
+          lift_field_pairs(*_field_slab, *_stars, *_spatial, *_fft_k, thc, DeltaG_tskij(it_beta_minus, nda::ellipsis{}),
+                           _spatial->second, P_origin, Q_origin, _vector, _tr_odd, true);
+        else {
+          utils::check(!compact_dG, "lr_rpa_pi: compact DeltaG requires field representative lift");
+          lr_thc_comm::primary_to_aux_transposed(0, 0, DeltaG_tskij(it_beta_minus, nda::ellipsis{}),
                                                 dDeltaG_skPQ, thc,
                                                 MF->kp_to_ibz(), MF->kp_trev(), _kpq_map,
-                                                ibc, G_beta ? &*G_beta : nullptr);
+                                                ibc, G_beta ? &*G_beta : nullptr, mask);
+        }
         _Timer.stop("PI_LR_PRIM_TO_AUX");
+
+        if (_spatial) {
+          // Γ: exp(ip·R) = 1. The two ΔG lifts carry opposite Fourier signs.
+          auto& pairs = *_spatial;
+          _Timer.start("PI_LR_FT_R");
+          auto dg = nda::reshape(DeltaG_skPQ_loc, shape_t<2>{nkpts, NP_loc * NQ_loc});
+          if (_field_slab && !ibc) {
+            if (!_spatial->cols.empty()) _fft_k->R_to_k_mesh_ordered(_spatial->second, _spatial->second.extent(1) % 256 == 0);
+          } else pairs.transform(*_fft_k, dg, pairs.second, true);
+          _Timer.stop("PI_LR_FT_R");
+          _Timer.start("PI_LR_HADPROD");
+          auto lhs = first();
+          auto gm = dG_mtau_tsRPQ.values(it,0,nda::ellipsis{}).data();
+          auto gp = dG_tsRPQ.values(it,0,nda::ellipsis{}).data();
+          const double pi_scale = sp_factor / double(nkpts);
+          for (long r = 0; r < nkpts; ++r)
+            for (long j = 0; j < long(pairs.cols.size()); ++j) {
+              long c = r * long(pairs.cols.size()) + j;
+              pairs.first(r,j) = pi_scale * (lhs(r,j) * std::conj(gm[c]) + gp[c] * pairs.second(r,j));
+            }
+          _Timer.stop("PI_LR_HADPROD");
+          _Timer.start("PI_LR_FT_R");
+          pairs.inverse(*_fft_q, DeltaPi_tqPQ_loc(it,nda::ellipsis{}), _vector, packed);
+          _Timer.stop("PI_LR_FT_R");
+          continue;
+        }
 
         // === Steps 7+8+9 fused: k→(-R) FT of ΔG + phase + Hadamard with cached G^R(τ) ===
         //     ΔΠ^{(2),R}(τ) += Σ_s G^R(s,τ) · e^{ip·R} [ΔG^{-R}(s,β-τ)]^T
@@ -318,46 +442,58 @@ namespace methods {
             auto DeltaG_2D = nda::reshape(DeltaG_skPQ_loc(is, nda::ellipsis{}),
                                            shape_t<2>{nkpts, NP_loc * NQ_loc});
             _Timer.start("PI_LR_FT_R");
-            if (_fft_k) _fft_k->k_to_mR(DeltaG_2D, fft_out);
-            else        math::detail::gemm_guarded(f_minus_Rk, DeltaG_2D, fft_out);
+            if (_fft_k) {
+              if (mask) _fft_k->k_to_mR(DeltaG_2D, fft_out, mask->runs);  // active (P,Q) columns only
+              else      _fft_k->k_to_mR(DeltaG_2D, fft_out);
+            } else {
+              math::detail::gemm_guarded(f_minus_Rk, DeltaG_2D, fft_out);
+            }
             _Timer.stop("PI_LR_FT_R");
 
-            // Phase multiply on fft_out: e^{ip·R} for each R
-            _Timer.start("PI_LR_TREV_PHASE");
-            auto B_3D = nda::reshape(fft_out, shape_t<3>{nkpts, NP_loc, NQ_loc});
-            for (long iR = 0; iR < nkpts; ++iR) {
-              B_3D(iR, nda::ellipsis{}) *= phase_ipR(iR);
-            }
-            _Timer.stop("PI_LR_TREV_PHASE");
-
+            // ΔΠ^{(2),R}(s) += sp_factor · G^R(s,τ) · e^{ip·R} ΔG^{-R}(s,β-τ)^T, row by row in R for the phase
             _Timer.start("PI_LR_HADPROD");
-            auto A_3D = dG_tsRPQ.local()(it, is, nda::ellipsis{});
-            DeltaPi_RPQ += had_prod2(A_3D, B_3D);
+            const long ncols = NP_loc * NQ_loc;
+            const ComplexType* G_cached = dG_tsRPQ.values(it, is, nda::ellipsis{}).data();
+            if (mask) {
+              had_sum_masked(DeltaPi_RPQ.data(), G_cached, fft_out.data(), nkpts, ncols, false, phase_ipR.data(), sp_factor, true);
+            } else {
+              for (long iR = 0; iR < nkpts; ++iR) {
+                math::had_sum_term_t term2{G_cached + iR*ncols, fft_out.data() + iR*ncols, false, true, phase_ipR(iR)};
+                math::had_sum(DeltaPi_RPQ.data() + iR*ncols, &term2, 1, ncols, sp_factor, true);
+              }
+            }
             _Timer.stop("PI_LR_HADPROD");
           }
         } else {
-          // nkpts == 1: R = 0 only, where e^{ip·R} = 1
+          // nkpts == 1: R = 0 only, where e^{ip·R} = 1; ΔΠ^{(2),R}(s) += sp_factor · G(s,τ) · ΔG(s,β-τ)^T
           _Timer.start("PI_LR_HADPROD");
-          auto G_skPQ_cached = dG_tsRPQ.local()(it, nda::ellipsis{});
           for (long s = 0; s < ns; ++s) {
-            DeltaPi_RPQ += had_prod2(G_skPQ_cached(s, nda::ellipsis{}), DeltaG_skPQ_loc(s, nda::ellipsis{}));
+            if (mask) {
+              had_sum_masked(DeltaPi_RPQ.data(), dG_tsRPQ.values(it, s, nda::ellipsis{}).data(),
+                             DeltaG_skPQ_loc(s, nda::ellipsis{}).data(), 1, NP_loc * NQ_loc, false, nullptr, sp_factor, true);
+            } else {
+              math::had_sum_term_t term2{dG_tsRPQ.values(it, s, nda::ellipsis{}).data(),
+                                         DeltaG_skPQ_loc(s, nda::ellipsis{}).data()};
+              math::had_sum(DeltaPi_RPQ.data(), &term2, 1, DeltaPi_RPQ.size(), sp_factor, true);
+            }
           }
           _Timer.stop("PI_LR_HADPROD");
         }
 
-        // === Step 10: sp_factor · (ΔΠ^{(1)} + ΔΠ^{(2)}) → ΔΠ^q  [R→q FT] ===
+        // === Step 10: ΔΠ^R = ΔΠ^{(1)} + ΔΠ^{(2)} (sp_factor applied inside the Hadamard sums) → ΔΠ^q  [R→q FT] ===
         //     Input: DeltaPi_RPQ. Output: DeltaPi_tqPQ_loc
-        _Timer.start("PI_LR_SCALE");
-        DeltaPi_RPQ *= sp_factor;
-        _Timer.stop("PI_LR_SCALE");
-
         if (nkpts != 1) {
           _Timer.start("PI_LR_FT_R");
           auto DeltaPi_tq_2D = nda::reshape(DeltaPi_tqPQ_loc(it, nda::ellipsis{}),
                                               shape_t<2>{nkpts, NP_loc * NQ_loc});
           auto DeltaPi_R_2D = nda::reshape(DeltaPi_RPQ, shape_t<2>{nkpts, NP_loc * NQ_loc});
-          if (_fft_q) _fft_q->R_to_k(DeltaPi_R_2D, DeltaPi_tq_2D);
-          else        math::detail::gemm_guarded(_sf_qR->local(), DeltaPi_R_2D, DeltaPi_tq_2D);
+          // DeltaPi_RPQ is rebuilt for the next tau, so the FFT may overwrite it
+          if (_fft_q) {
+            if (mask) _fft_q->R_to_k(DeltaPi_R_2D, DeltaPi_tq_2D, mask->runs);  // active (P,Q) columns only; ΔΠ_RPQ is kept
+            else      _fft_q->R_to_k_clobber(DeltaPi_R_2D, DeltaPi_tq_2D);
+          } else {
+            math::detail::gemm_guarded(_sf_qR->local(), DeltaPi_R_2D, DeltaPi_tq_2D);
+          }
           _Timer.stop("PI_LR_FT_R");
         } else {
           DeltaPi_tqPQ_loc(it, nda::ellipsis{}) = DeltaPi_RPQ;

@@ -71,7 +71,11 @@ namespace solvers {
      * a full aux grid — the whole (τ/ω, q, P, Q) array in the ft_buffer_dist
      * layout, so ~1/nproc of it per rank — because the local IAFT kernel consumes
      * the entire τ/ω axis at once. A buffer is skipped when the caller's
-     * distribution already matches ft_buffer_dist.
+     * distribution already matches ft_buffer_dist. When the τ-side array (input
+     * of tau_to_w, output of w_to_tau) has its τ axis undivided (grid[0] == 1)
+     * and the ω-side array is not on ft_buffer_dist (the ground-state IBZ W layout
+     * with ω pools), the local FT runs on the τ-side array's own distribution
+     * instead: one redistribute per transform instead of two.
      *
      * check_leakage runs the IAFT leakage diagnostic on the τ-side array. It is a
      * caller-supplied flag rather than something decided here, matching
@@ -88,12 +92,17 @@ namespace solvers {
                   bool check_leakage = true)
     -> memory::darray_t<local_Array_t, mpi3::communicator>;
 
+    /**
+     * t_block_out: optional (origin, local shape) of the τ-side output on t_pgrid_out (the orbit-aligned layout of
+     * pivot_permutation, scr_coulomb_t::Pi_tau_orbit_block); default: the chunk layout of (t_pgrid_out, t_bsize_out).
+     */
     template<nda::MemoryArrayOfRank<4> local_Array_t, typename communicator_t>
     auto w_to_tau(memory::darray_t<local_Array_t, communicator_t> &dW_wqPQ_pos,
                   std::array<long, 4> t_pgrid_out,
                   std::array<long, 4> t_bsize_out = {},
                   bool reset_input = false,
-                  bool check_leakage = true)
+                  bool check_leakage = true,
+                  std::optional<std::pair<std::array<long, 4>, std::array<long, 4>>> t_block_out = std::nullopt)
     -> memory::darray_t<local_Array_t, mpi3::communicator>;
 
     /**

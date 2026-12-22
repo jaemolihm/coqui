@@ -78,7 +78,7 @@ auto eph_vertex_local(mf::MF& mf,
       std::array<long,5>{nspin, nmodes, nk_loc, nbnd, nbnd});
 
   nda::array<ComplexType,2> psik(nbnd,nnr), psikq(nbnd,nnr), psikq_conj(nbnd,nnr), B(nbnd,nnr);
-  nda::array<ComplexType,1> phase(nnr);
+  nda::array<ComplexType,1> phase(nnr), weight(nnr);
 
   for(int is=0; is<nspin; ++is) {
     for(int ik=k0; ik<k1; ++ik) {
@@ -98,13 +98,19 @@ auto eph_vertex_local(mf::MF& mf,
             phase((long(ix)*NY+iy)*NZ+iz) = ComplexType(std::cos(ph), std::sin(ph));
           }
       mf.get_orbital_set('r', is, ik,   range(0,nbnd), psik);
-      mf.get_orbital_set('r', is, ikpq, range(0,nbnd), psikq);
-      psikq_conj = nda::conj(psikq);
+      // A diagonal crystal-momentum transfer needs only one orbital read
+      // and inverse FFT. Keep the umklapp phase for reciprocal shifts.
+      if (ikpq == ik) {
+        psikq_conj = nda::conj(psik);
+      } else {
+        mf.get_orbital_set('r', is, ikpq, range(0,nbnd), psikq);
+        psikq_conj = nda::conj(psikq);
+      }
       for(int mode=0; mode<nmodes; ++mode) {
-        for(long r=0; r<nnr; ++r) {
-          ComplexType w = phase(r)*dV(mode,r);
-          for(int n=0; n<nbnd; ++n) B(n,r) = w*psik(n,r);
-        }
+        // Weight a contiguous row of the C-order orbital matrix at a time.
+        for(long r=0; r<nnr; ++r) weight(r) = phase(r)*dV(mode,r);
+        for(int n=0; n<nbnd; ++n)
+          for(long r=0; r<nnr; ++r) B(n,r) = weight(r)*psik(n,r);
         // g(is,mode,ik,m,n) = (1/nnr) Σ_r conj(u_{m,kpq}(r)) e^{iG0r} dV(r) u_{n,k}(r)
         nda::blas::gemm(ComplexType(1.0/double(nnr)), psikq_conj, nda::transpose(B),
                         ComplexType(0.0), gloc(is,mode,ikl,all,all));
@@ -140,6 +146,14 @@ template auto eph_vertex_local<HOST_MEMORY>(
 auto bare_eph_vertex(mf::MF& mf, nda::array_const_view<double,1> q_cryst)
   -> nda::array<ComplexType,5>
 {
+  if (mf.is_parent_unfold_view()) {
+    auto pmf = mf.parent_mf();
+    hamilt::pseudopot pp(*pmf);
+    auto dv = pp.build_dvloc_ion(mf, q_cryst);
+    auto g = eph_vertex_local<HOST_MEMORY>(mf, dv(), q_cryst);
+    g += pp.eph_vertex_nonlocal_from_fullbz(mf, q_cryst);
+    return g;
+  }
   // 1. Local part from the ionic dV_loc on the FFT grid
   hamilt::pseudopot pp(mf);
   auto dv = pp.build_dvloc_ion(mf, q_cryst);                     // (nmodes, nnr), Ha

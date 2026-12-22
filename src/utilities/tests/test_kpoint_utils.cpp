@@ -130,3 +130,53 @@ TEST_CASE("Qpt_maps_regular_grid", "[utilities][kpoint]") {
     REQUIRE_FALSE(utils::calculate_Qpt_maps_regular_grid(nda::array<long, 1>{3, 1, 1}, kinc, kinc, qk3, qm3));
   }
 }
+
+// make_tr_pair_map on a permuted 4x4x4 mesh against a direct count: partner is the involution q -> -(q+Q), the fixed
+// points (2q = -Q mod 1) are their own representatives, and every other q has exactly one representative
+TEST_CASE("make_tr_pair_map", "[utilities][kpoint]") {
+  auto k = permute(make_grid({4, 4, 4}, true), 7);
+  const long nk = k.shape(0);
+  // Q, number of fixed points: Gamma 8 (the TRIM points), (1/4,0,0) none, (1/2,0,0) 8 (q_x = +-1/4, q_y, q_z in {0,1/2})
+  for (auto [Q, nfixed] : {std::pair<std::array<double, 3>, long>{{0, 0, 0}, 8},
+                           {{0.25, 0, 0}, 0}, {{0.5, 0, 0}, 8}}) {
+    nda::array<double, 1> q_vec = {Q[0], Q[1], Q[2]};
+    auto pairs = utils::make_tr_pair_map(k, q_vec);
+    long nfixed_found = 0;
+    for (long iq = 0; iq < nk; ++iq) {
+      long p = pairs.partner(iq);
+      REQUIRE(utils::wrapped_norm2(k(iq, 0) + k(p, 0) + Q[0], k(iq, 1) + k(p, 1) + Q[1], k(iq, 2) + k(p, 2) + Q[2]) < 1e-12);
+      REQUIRE(pairs.partner(p) == iq);
+      if (p == iq) ++nfixed_found;
+      // the representative of the pair is the smaller index, and rep_index points at it
+      REQUIRE(pairs.reps[pairs.rep_index(iq)] == std::min(iq, p));
+    }
+    REQUIRE(nfixed_found == nfixed);
+    REQUIRE(long(pairs.reps.size()) == nfixed + (nk - nfixed) / 2);
+    REQUIRE(std::is_sorted(pairs.reps.begin(), pairs.reps.end()));
+    REQUIRE(long(pairs.partners.size()) == nk - long(pairs.reps.size()));
+
+    // dense_trim: both members of every pair with q or q+Q at a TRIM point (2q = 0 mod 1) are representatives, the other
+    // pairs are unchanged
+    auto dense = utils::make_tr_pair_map(k, q_vec, true);
+    auto is_trim = [&](long iq, double shift) {
+      bool t = true;
+      for (int d = 0; d < 3; ++d) {
+        double c = 2 * (k(iq, d) + shift * Q[d]);
+        t = t and std::abs(c - std::round(c)) < 1e-6;
+      }
+      return t;
+    };
+    long nrep_expected = 0;
+    for (long iq = 0; iq < nk; ++iq) {
+      long p = pairs.partner(iq);
+      bool trim_pair = is_trim(iq, 0.0) or is_trim(iq, 1.0);
+      bool is_rep = (iq <= p) or trim_pair;
+      nrep_expected += is_rep;
+      REQUIRE((dense.reps[dense.rep_index(iq)] == iq) == is_rep);
+      if (!is_rep) REQUIRE(dense.reps[dense.rep_index(iq)] == p);
+    }
+    REQUIRE(long(dense.reps.size()) == nrep_expected);
+    REQUIRE(long(dense.partners.size()) == nk - nrep_expected);
+    REQUIRE(std::is_sorted(dense.reps.begin(), dense.reps.end()));
+  }
+}

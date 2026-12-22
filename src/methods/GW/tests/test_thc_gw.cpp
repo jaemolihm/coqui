@@ -33,9 +33,12 @@
 #include "mean_field/default_MF.hpp"
 
 #include "methods/ERI/mb_eri_context.h"
+#include "methods/GW/lr_sigma_reduce.hpp"
 #include "methods/ERI/eri_utils.hpp"
 #include "methods/SCF/simple_dyson.h"
 #include "methods/SCF/scf_driver.hpp"
+#include "methods/scr_coulomb/lr_w_irrep.hpp"
+#include "numerics/distributed_array/nda_utils.hpp"
 #include "mean_field/model_hamiltonian/model_readonly.hpp"
 #include "mean_field/model_hamiltonian/tests/model_test_utils.hpp"
 
@@ -44,6 +47,91 @@
 namespace bdft_tests {
 
   using namespace methods;
+
+  // Representative-only ΔΣ reduction vs the full shared-array sum on
+  // synthetic even and uneven nodes, with noncontiguous k and scratch tails.
+  TEST_CASE("lr_field_sigma_reduction", "[methods][thc][gw]") {
+    auto world = boost::mpi3::environment::get_world_instance();
+    auto host = world.split_shared();
+    if (world.size() < 4 || host.size() != world.size()) return;
+    auto run = [&](int color, long capacity) {
+      auto node = host.split(color, world.rank());
+      auto inter = world.split(node.rank(), world.rank());
+      using window = math::shm::shared_array<nda::array_view<ComplexType,5>>;
+      std::array<long,5> shape{7,2,11,5,5};
+      std::vector<long> reps{0,2,7,10};
+      window a(std::addressof(world),std::addressof(inter),std::addressof(node),shape);
+      window b(std::addressof(world),std::addressof(inter),std::addressof(node),shape);
+      nda::array<ComplexType,3> work(capacity,5,5);
+      if (node.root()) {
+        for (long t=0; t<7; ++t)
+          for (long s=0; s<2; ++s)
+            for (long k: reps)
+              for (long i=0; i<5; ++i)
+                for (long j=0; j<5; ++j)
+                  a.local()(t,s,k,i,j) = ComplexType(1000*t+100*s+10*k+i, 2*j-color);
+        b.local() = a.local();
+      }
+      a.all_reduce_parallel();
+      solvers::reduce_field_sigma(b,reps,work);
+      double err = 0.;
+      if (node.root()) for (long i=0; i<long(a.size()); ++i)
+        err += std::norm(a.local().data()[i] - b.local().data()[i]);
+      REQUIRE(world.all_reduce_value(err,std::plus<>{}) == 0.);
+    };
+    run(0,4);
+    run(world.rank()%4,4);
+    run(world.rank() == 0 ? 0 : 1,3);
+  }
+
+  TEST_CASE("lr_field_frequency_ownership", "[methods][thc][gw]") {
+    // Compare all per-rank rectangles to exact (q,ω) coverage and the old maximum row count.
+    auto check = [](long nw, long nq, long ranks) {
+      long cap = (nw + ranks/nq - 1) / (ranks/nq);
+      std::vector<double> cost(nq);
+      for (long j = 0; j < nq; ++j) cost[j] = (j % 3 == 0) ? 0.4 : (j % 3 == 1 ? 0.625 : 1.);
+      std::vector<int> seen(nw*nq);
+      for (long r = 0; r < ranks; ++r) {
+        auto [q,lo,hi] = solvers::lr_w_irrep_cache::frequency_slice(nw, ranks, r, cost);
+        REQUIRE((q >= 0 && q < nq && lo >= 0 && hi <= nw && hi > lo && hi-lo <= cap));
+        for (long w = lo; w < hi; ++w) ++seen[q*nw+w];
+      }
+      REQUIRE(std::all_of(seen.begin(), seen.end(), [](int count) { return count == 1; }));
+    };
+    for (long nq = 1; nq <= 7; ++nq)
+      for (long ranks = nq+1; ranks <= 7*nq; ++ranks) check(7, nq, ranks);
+    check(41, 13, 24);
+    check(41, 59, 96);
+    check(41, 59, 480);
+    check(41, 163, 384);
+  }
+
+  TEST_CASE("lr_field_frequency_redistribute", "[methods][thc][gw]") {
+    // Compare pivot-tiled input -> rebalanced frequency slabs -> pivot tiles with the
+    // original integer-valued data. The sole extra owner must move to the last q.
+    auto& comm = utils::make_unit_test_mpi_context()->comm;
+    long ranks = comm.size(), nq = ranks - 1;
+    if (ranks < 3) { WARN("frequency redistribution requires at least 3 ranks"); return; }
+    std::vector<double> cost(nq, 0.54);
+    cost.back() = 1.;
+    using cache = solvers::lr_w_irrep_cache;
+    auto [q,lo,hi] = cache::frequency_slice(7, ranks, comm.rank(), cost);
+    auto tile = math::nda::make_distributed_array<nda::array<ComplexType,4>>(
+        comm, {1,1,ranks,1}, {7,nq,ranks,2});
+    cache::matrices split(std::addressof(comm), {ranks,1,1,1}, tile.global_shape(),
+                          {hi-lo,1,ranks,2}, {lo,q,0,0}, {1,1,ranks,2});
+    for (long i = 0; i < long(tile.local().size()); ++i)
+      tile.local().data()[i] = ComplexType(i+1,comm.rank());
+    nda::array<ComplexType,4> original(tile.local());
+    math::nda::redistribute(tile,split);
+    tile.local() = ComplexType{};
+    math::nda::redistribute(split,tile);
+    REQUIRE((comm.rank() != ranks-1 || q == nq-1));
+    double error = 0.;
+    for (long i = 0; i < long(original.size()); ++i)
+      error += std::norm(tile.local().data()[i] - original.data()[i]);
+    REQUIRE(error == 0.);
+  }
 
   TEST_CASE("thc_g0w0_qe_bdft", "[methods][thc][gw][qe][bdft]") {
     auto& mpi_context = utils::make_unit_test_mpi_context();

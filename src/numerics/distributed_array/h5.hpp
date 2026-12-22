@@ -28,11 +28,18 @@
 #include "nda/h5.hpp"
 #include "numerics/distributed_array/nda.hpp"
 #include "utilities/stl_utils.hpp"
+#include "utilities/Timer.hpp"
 
 namespace math::nda {
 
+/**
+ * Gathers a distributed array at rank 0 and writes it as one dataset.
+ *
+ * Optional `Timer` (registered clocks "H5_GATHER", "H5_WRITE") splits the call into the gather at the root and the
+ * root's HDF5 write; the other ranks only gather.
+ */
 void h5_write(h5::group& g, std::string name, 
-              DistributedArray auto const& A)  
+              DistributedArray auto const& A, utils::TimerManager* Timer = nullptr)  
 {
 #if defined(__TIME__H5__)
   H5_Timer.start("TOTAL");
@@ -51,6 +58,7 @@ void h5_write(h5::group& g, std::string name,
   if (comm->root()) {
     // MAM: this might be a problem in GPU! Move to host in GPU case!
     local_Array_rank_t A_loc(A.global_shape());
+    if(Timer) Timer->start("H5_GATHER");
 #if defined(__TIME__H5__)
   H5_Timer.start("COMM");
 #endif
@@ -58,6 +66,8 @@ void h5_write(h5::group& g, std::string name,
 #if defined(__TIME__H5__)
   H5_Timer.stop("COMM");
 #endif
+    if(Timer) Timer->stop("H5_GATHER");
+    if(Timer) Timer->start("H5_WRITE");
 #if defined(__TIME__H5__)
   H5_Timer.start("IO");
 #endif
@@ -65,9 +75,12 @@ void h5_write(h5::group& g, std::string name,
 #if defined(__TIME__H5__)
   H5_Timer.stop("IO");
 #endif
+    if(Timer) Timer->stop("H5_WRITE");
   } else {
     local_Array_rank_t A_loc;
+    if(Timer) Timer->start("H5_GATHER");
     math::nda::gather(0, A, std::addressof(A_loc));
+    if(Timer) Timer->stop("H5_GATHER");
   }
   comm->barrier();
 // MAM: very slow in Rusty. I suspect it is coming from the use of strided data?

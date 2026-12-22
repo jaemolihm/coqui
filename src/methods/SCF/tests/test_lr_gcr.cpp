@@ -336,4 +336,51 @@ TEST_CASE("lr_gcr_kick_skew", "[methods_scf]") {
   }
 }
 
+// Compare signed-star GCR to the full affine Γ problem, including a nontrivial
+// preconditioner on the two slots. Unequal stars test the sqrt(multiplicity) norm.
+TEST_CASE("lr_gcr_signed_stars", "[methods_scf]") {
+  auto world = mpi3::environment::get_world_instance();
+  utils::part_map pmap;
+  pmap.nparts = world.size();
+  pmap.part_idx = world.rank();
+  const iter_scf::hist_vec_layout layout(pmap, 3, 6);
+  methods::lr_gcr dense(8), stars(8);
+  stars.set_star_weights(layout, {std::sqrt(2.), 0., 1.}, 1);
+  precond_t pc = [&](auto const& r, auto& z) {
+    z(layout.F_range()) = 0.75 * r(layout.F_range());
+    z(layout.S_range()) = 1.25 * r(layout.S_range());
+  };
+  nda::array<ComplexType, 1> x(9);
+  x = 0.0;
+  for (int step = 0; step < 5; ++step) {
+    auto probe = [&](methods::lr_gcr& gcr) {
+      nda::array<ComplexType, 4> F(1,1,3,1);
+      nda::array<ComplexType, 5> S(2,1,1,3,1);
+      auto [f0,f1] = layout.F_startend();
+      auto [s0,s1] = layout.S_startend();
+      iter_scf::hist_vec prev{x(nda::range(f0,f1)), x(nda::range(3+s0,3+s1))};
+      for (long j = 0; j < 9; ++j) {
+        long rep = j % 3 == 1 ? j - 1 : j;
+        auto b = (j == rep ? 1. : -1.) * pseudo(rep,0,0.3);
+        (j < 3 ? F.data()[j] : S.data()[j-3]) = b + 0.04 * rep * x(j);
+      }
+      bool done = false;
+      double norm = gcr.step(world, layout, F(), S(), prev, 1e-13, done, &pc);
+      nda::array<ComplexType,1> y(9);
+      y = 0.;
+      y(nda::range(f0,f1)) = layout.F_view_slice(F);
+      y(nda::range(3+s0,3+s1)) = layout.S_view_slice(S);
+      world.all_reduce_in_place_n(y.data(), y.size(), std::plus<>{});
+      return std::pair{norm, y};
+    };
+    auto [n, y] = probe(dense);
+    auto [nc, yc] = probe(stars);
+    for (int j = 1; j < 9; j += 3) yc(j) = -yc(j-1);
+    REQUIRE(std::abs(n - nc) < 1e-12);
+    yc -= y;
+    REQUIRE(std::sqrt(std::real(nda::blas::dotc(yc, yc))) < 1e-12);
+    x = y;
+  }
+}
+
 } // namespace bdft_tests

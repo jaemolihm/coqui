@@ -48,6 +48,7 @@
 #include "hamiltonian/pseudo/pseudopot_to_h5.hpp"
 
 namespace mf {
+class MF;
 namespace bdft {
 
 namespace detail {
@@ -252,7 +253,16 @@ public:
   // Read the stored velocity matrix Orbitals/v0_skxij -- (nspin, nkpts_ibz, 3, nbnd_stored,
   // nbnd_stored) over the IBZ -- into `v0`; see mf::read_band_matrix_dataset.
   long read_v0(nda::array_view<ComplexType,5> v0) const
-  { return mf::read_band_matrix_dataset<5>(sys.filename, "v0_skxij", v0); }
+  {
+    if (_parent) return read_v0_from_parent(v0);
+    return mf::read_band_matrix_dataset<5>(sys.filename, "v0_skxij", v0);
+  }
+
+  /// Parent-backed full-BZ view (unfold-free Γ parent path). Defined in bdft_readonly.cpp.
+  explicit bdft_readonly(std::shared_ptr<mf::MF> parent);
+
+  bool is_parent_unfold_view() const { return _parent != nullptr; }
+  std::shared_ptr<mf::MF> parent_mf() const { return _parent; }
 
   bdft_readonly(bdft_readonly const& other):
     sys(other.sys),
@@ -262,7 +272,8 @@ public:
     ksymms(other.ksymms),
     swfc_maps(other.swfc_maps),
     sk_to_n(other.sk_to_n),
-    dmat( other.dmat ) {}
+    dmat( other.dmat ),
+    _parent(other._parent) {}
 
   bdft_readonly(bdft_system&& bdft_sys):
     sys(std::move(bdft_sys) ),
@@ -622,7 +633,8 @@ public:
       ecut(other.ecut), fft_mesh(other.fft_mesh), 
       wfc_g(std::move(other.wfc_g)), ksymms(std::move(other.ksymms)),
       swfc_maps(std::move(other.swfc_maps)), 
-      sk_to_n(std::move(other.sk_to_n)), dmat( std::move(other.dmat) ) {}
+      sk_to_n(std::move(other.sk_to_n)), dmat( std::move(other.dmat) ),
+      _parent(std::move(other._parent)) {}
 
   ~bdft_readonly() { close(); }
 
@@ -636,6 +648,7 @@ public:
     this->wfc_g = other.wfc_g;
     this->ksymms = other.ksymms;
     this->swfc_maps = other.swfc_maps;
+    this->_parent = other._parent;
     return *this;
   }
 
@@ -649,6 +662,7 @@ public:
     this->ksymms = std::move(other.ksymms);
     this->swfc_maps = std::move(other.swfc_maps);
     this->wfc_g = std::move(other.wfc_g);
+    this->_parent = std::move(other._parent);
     return *this;
   }
 
@@ -678,6 +692,16 @@ public:
   template<nda::ArrayOfRank<1> A1D>
   void get_orbital(char OT, int _ispin, int ik, int m, A1D&& Orb, nda::range r = {-1,-1})
   { 
+    if (_parent) {
+      if constexpr (nda::mem::on_host<std::decay_t<A1D>> or nda::mem::on_unified<std::decay_t<A1D>>) {
+        delegate_orbital(OT, _ispin, ik, m, Orb(), r);
+      } else {
+        nda::array<ComplexType, 1> Ohost(Orb.shape());
+        delegate_orbital(OT, _ispin, ik, m, Ohost(), r);
+        Orb = Ohost;
+      }
+      return;
+    }
     int ispin = std::min(_ispin, sys.nspin_in_basis-1);
     utils::check(OT=='r' or OT=='g' or OT=='w',"Unknown orbital type in qe_readonly::get_orbital.");
     open_if_needed();
@@ -695,6 +719,16 @@ public:
   void get_orbital_set(char OT, int _ispin, int k, nda::range b_rng, A2D&& Orb, nda::range r = {-1,-1})
   { 
     static_assert(std::decay_t<A2D>::layout_t::is_stride_order_C(), "Layout mismatch.");
+    if (_parent) {
+      if constexpr (nda::mem::on_host<std::decay_t<A2D>> or nda::mem::on_unified<std::decay_t<A2D>>) {
+        delegate_orbital_set_2d(OT, _ispin, k, b_rng, Orb(), r);
+      } else {
+        nda::array<ComplexType, 2> Ohost(Orb.shape());
+        delegate_orbital_set_2d(OT, _ispin, k, b_rng, Ohost(), r);
+        Orb = Ohost;
+      }
+      return;
+    }
     int ispin = std::min(_ispin, sys.nspin_in_basis-1);
     utils::check(OT=='r' or OT=='g' or OT=='w',"Unknown orbital type in qe_readonly::get_orbital.");
     utils::check(Orb.shape()[0] >= b_rng.size(), "Dimension mismatch.");
@@ -715,6 +749,11 @@ public:
   void get_orbital_set(char OT, int _ispin, nda::range k_rng, nda::range b_rng, A3D&& Orb, nda::range r = {-1,-1})
   {
     static_assert(std::decay_t<A3D>::layout_t::is_stride_order_C(), "Layout mismatch.");
+    if (_parent) {
+      for (auto [ik, k] : itertools::enumerate(k_rng))
+        get_orbital_set(OT, _ispin, k, b_rng, Orb(ik, nda::range::all, nda::range::all), r);
+      return;
+    }
     int ispin = std::min(_ispin, sys.nspin_in_basis-1);
     utils::check(OT=='r' or OT=='g' or OT=='w',"Unknown orbital type in qe_readonly::get_orbital.");
     utils::check(Orb.shape()[0] >= k_rng.size() and 
@@ -813,6 +852,12 @@ public:
    *     - it = 0 if trev(ik)==false or 1 otherwise
    */
   math::shm::shared_array<nda::array_view<long,4>> swfc_maps;
+
+  // Optional parent MF for unfold-free full-BZ view (nullptr for standard HDF5 bdft_readonly).
+  std::shared_ptr<mf::MF> _parent;
+  long read_v0_from_parent(nda::array_view<ComplexType, 5> v0) const;
+  void delegate_orbital(char OT, int ispin, int ik, int m, nda::array_view<ComplexType, 1> Orb, nda::range r);
+  void delegate_orbital_set_2d(char OT, int ispin, int k, nda::range b_rng, nda::array_view<ComplexType, 2> Orb, nda::range r);
 
   // shared ptr to pseudopot object. Not constructed here.
   // can be set from the outside to avoid recomputing. 

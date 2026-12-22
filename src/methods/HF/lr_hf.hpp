@@ -34,6 +34,7 @@
 #include "numerics/distributed_array/nda.hpp"
 #include "numerics/fft/fft_kR.hpp"
 #include "methods/ERI/detail/concepts.hpp"
+#include "methods/ERI/lr_field_stars.hpp"
 #include "methods/SCF/lr_ibc.hpp"
 #include "utilities/lr_utils.hpp"
 
@@ -61,8 +62,24 @@ namespace solvers {
  * The LR Exchange term is:
  *   ΔK_ij(k) = -Σ_k' V(k-k'+q) · ΔDm_ij(k')
  */
+struct lr_hf_U_cache {
+  nda::array<ComplexType, 2> Vq_PQ;
+  bool Vq_ready = false;
+  nda::array<ComplexType, 3> U_bare_RPQ;
+  bool U_bare_ready = false;
+  nda::array<ComplexType, 3> U_hsex_RPQ;
+  bool U_hsex_ready = false;
+};
+
 class lr_hf {
 public:
+  void set_field_stars(lr_field_stars const* stars, bool vector, bool tr_odd = false) {
+    _stars = stars;
+    _vector = vector;
+    _tr_odd = tr_odd;
+  }
+  void set_shared_U_cache(lr_hf_U_cache* cache) { _shared_U = cache; }
+
   using mpi_context_t = utils::mpi_context_t<mpi3::communicator>;
   template<nda::Array Array_base_t>
   using sArray_t = math::shm::shared_array<Array_base_t>;
@@ -213,7 +230,13 @@ public:
   }
 
 private:
+  lr_field_stars const* _stars = nullptr;
+  bool _vector = false;
+  bool _tr_odd = false;
+  bool _a2p_comm_verified = false;
+  std::optional<lr_field_pairs> _spatial;
   std::shared_ptr<mpi_context_t> _mpi;
+  std::optional<math::shm::shared_array<nda::array_view<ComplexType, 3>>> _field_slab;
   const mf::MF* _MF;
 
   int _nkpts;
@@ -257,6 +280,7 @@ private:
   nda::array<ComplexType, 2> _Vxc_q_PQ;   // Vxc(q)_PQ tile at _q_ibz_idx
   bool _U_RPQ_cached = false;
   nda::array<ComplexType, 3> _U_RPQ;      // U(R)_PQ, exchange channel
+  lr_hf_U_cache* _shared_U = nullptr;     // Optional cross-phase U(R)/V(q) cache (non-owning, zero copy)
 
   /// Fill `Uq_PQ` with the direct-channel kernel V(q) (+ Vxc(q) when compute_xc,
   /// with the G = 0 term of V removed when exclude_hartree_head) on the

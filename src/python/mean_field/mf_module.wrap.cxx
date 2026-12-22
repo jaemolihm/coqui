@@ -209,10 +209,11 @@ static auto const fun_32 = c2py::dispatcher_f_kw_t{c2py::cmethod(
 
 // unfold_mf
 static auto const fun_35 = c2py::dispatcher_f_kw_t{c2py::cmethod(
-    [](coqui_py::Mf const &self, const std::string &filename) {
-      return self.unfold_mf(filename);
+    [](coqui_py::Mf const &self, const std::string &filename,
+       bool store_parent_symmetry) {
+      return self.unfold_mf(filename, store_parent_symmetry);
     },
-    "self", "filename")};
+    "self", "filename", "store_parent_symmetry")};
 
 // volume
 static auto const fun_33 = c2py::dispatcher_f_kw_t{c2py::cmethod(

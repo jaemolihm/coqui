@@ -340,11 +340,18 @@ static auto const fun_15 = c2py::dispatcher_f_kw_t{c2py::cfun(
     "h_int", "q_vec", "u_mP")};
 
 // run_lr_efield
-static auto const fun_17 = c2py::dispatcher_f_kw_t{c2py::cfun(
-    [](const std::string &efield_params, coqui_py::ThcCoulomb &h_int) {
-      return coqui_py::run_lr_efield(efield_params, h_int);
-    },
-    "efield_params", "h_int")};
+static auto const fun_17 = c2py::dispatcher_f_kw_t{
+    c2py::cfun(
+        [](const std::string &efield_params, coqui_py::ThcCoulomb &h_int) {
+          return coqui_py::run_lr_efield(efield_params, h_int);
+        },
+        "efield_params", "h_int"),
+    c2py::cfun(
+        [](const std::string &efield_params, coqui_py::ThcCoulomb &h_int,
+           coqui_py::ThcCoulomb &parent_h_int) {
+          return coqui_py::run_lr_efield(efield_params, h_int, parent_h_int);
+        },
+        "efield_params", "h_int", "parent_h_int")};
 
 // run_phonon
 static auto const fun_18 = c2py::dispatcher_f_kw_t{c2py::cfun(

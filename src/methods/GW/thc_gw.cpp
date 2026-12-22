@@ -91,7 +91,7 @@ namespace methods {
                      "EVALUATE_SIGMA_K", "SIGMA_ALLOC_K", "SIGMA_HADPROD_K",
                      "EVALUATE_SIGMA_R", "SIGMA_ALLOC_R", "SIGMA_TRANSPOSE_R", "SIGMA_FT_R", "SIGMA_HADPROD_R",
                      "IMAG_FT_TtoW", "IMAG_FT_WtoT", "FT_REDISTRIBUTE",
-                     "SIGMA_A2P_K", "SIGMA_TREDUCE_K", "SIGMA_FINAL_REDUCE",
+                     "SIGMA_PROJECT_SETUP", "SIGMA_PROJECT_W", "SIGMA_PROJECT_G", "SIGMA_PERM_W", "SIGMA_PERM_G", "SIGMA_UNPACK_ORBITS", "SIGMA_A2P_K", "SIGMA_TREDUCE_K", "SIGMA_FINAL_REDUCE",
                      "SIGMA_DIV"} ) {
         _Timer.add(v);
       }
@@ -101,7 +101,7 @@ namespace methods {
                    "gw_t::evaluate: sS_skij (overlap matrix) is not initialized in MBState.");
       thc_gw_Xqindep(mb_state.sG_tskij.value().local(), mb_state.sSigma_tskij.value(),
                      mb_state.sS_skij.value().local(),
-                     thc, mb_state.dW_tqPQ.value(), mb_state.eps_inv_head.value());
+                     thc, mb_state.dW_tqPQ.value(), mb_state.eps_inv_head.value(), std::addressof(mb_state.G_R_reps));
       _Timer.stop("TOTAL");
 
       print_thc_gw_timers();
@@ -115,7 +115,8 @@ namespace methods {
                         memory::darray_t<Array_4D_t, communicator_t> &dW_tqPQ,
                         sArray_t<Array_5D_t> &sSigma_tskij,
                         THC_ERI auto &thc,
-                        std::string alg) {
+                        std::string alg,
+                        std::optional<MBState::G_R_reps_t> *G_R_reps) {
       sSigma_tskij.set_zero();
       if (alg == "R") {
         auto [tpools, qpools, np_P, np_Q] = dW_tqPQ.grid();
@@ -136,8 +137,19 @@ namespace methods {
         _Timer.start("SIGMA_FINAL_REDUCE");
         sSigma_tskij.all_reduce();
         _Timer.stop("SIGMA_FINAL_REDUCE");
+      } else if (alg == "perm") {
+        auto [tpools, qpools, np_P, np_Q] = dW_tqPQ.grid();
+        app_log(2, "  Evaluation of GW self-energy:");
+        app_log(2, "    - processor grid for W: (t, q, P, Q) = ({}, {}, {}, {})\n", tpools, qpools, np_P, np_Q);
+
+        // t and beta-t of every local tau in one call: the IBZ W is permuted once per tau
+        eval_Sigma_all_perm(G_tskij, dW_tqPQ, sSigma_tskij, thc, G_R_reps);
+        // collect terms from all processors
+        _Timer.start("SIGMA_FINAL_REDUCE");
+        sSigma_tskij.all_reduce();
+        _Timer.stop("SIGMA_FINAL_REDUCE");
       } else {
-        utils::check(false, "Unkown algorithm for GW self-energy: {}. either \"R\" or \"k\"", alg);
+        utils::check(false, "Unkown algorithm for GW self-energy: {}. either \"R\", \"k\" or \"perm\"", alg);
       }
     }
 
@@ -152,11 +164,11 @@ namespace methods {
     template void gw_t::evaluate(MBState&, const thc_reader_t&, bool);
 
     template void gw_t::eval_Sigma_all(const Arr &, memory::darray_t<Arr4D, mpi3::communicator> &, sArray_t<Arrv> &,
-          thc_reader_t&, std::string); 
+          thc_reader_t&, std::string, std::optional<MBState::G_R_reps_t> *);
     template void gw_t::eval_Sigma_all(const Arrv &, memory::darray_t<Arr4D, mpi3::communicator> &, sArray_t<Arrv> &,
-          thc_reader_t&, std::string); 
+          thc_reader_t&, std::string, std::optional<MBState::G_R_reps_t> *);
     template void gw_t::eval_Sigma_all(const Arrv2 &, memory::darray_t<Arr4D, mpi3::communicator> &, sArray_t<Arrv> &,
-          thc_reader_t&, std::string); 
+          thc_reader_t&, std::string, std::optional<MBState::G_R_reps_t> *);
 
     template void gw_t::Sigma_div_correction(sArray_t<Arrv> &, const Arr &, const Arrv4D &, thc_reader_t &,
           const nda::array<ComplexType, 1> &);

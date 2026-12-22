@@ -24,7 +24,14 @@
 
 #include "catch2/catch.hpp"
 #include <complex>
+#include <filesystem>
 #include <algorithm>
+#include <array>
+#include <cmath>
+#include <random>
+#include <set>
+#include <sstream>
+#include <vector>
 #include "stdio.h"
 
 #include "configuration.hpp"
@@ -35,11 +42,14 @@
 
 #include "IO/AppAbort.hpp"
 #include "IO/app_loggers.h"
+#include "spdlog/sinks/ostream_sink.h"
+#include <map>
 #include "utilities/test_common.hpp"
 
 #include "h5/h5.hpp"
 #include "nda/nda.hpp"
 #include "nda/blas.hpp"
+#include "nda/linalg.hpp"
 #include "nda/h5.hpp"
 
 #include "mean_field/MF.hpp"
@@ -49,6 +59,9 @@
 #include "methods/ERI/eri_utils.hpp"
 #include "methods/ERI/thc.h"
 #include "methods/ERI/cholesky.h"
+#include "methods/tests/test_common.hpp"
+#include "utilities/freemem.h"
+#include "numerics/fft/fft_kR.hpp"
 
 namespace bdft_tests
 {
@@ -1048,5 +1061,847 @@ TEST_CASE("thc_chol_ls", "[methods]") {
 }
 #endif
 */
+
+
+// largest number of aliases m + t.mesh (t in {-2..2}^3) of one slot m of the Miller box that lie in the sphere
+// |G + dk|^2 <= 2 ecut, over all slots
+long max_aliases(nda::ArrayOfRank<1> auto const& mesh, nda::ArrayOfRank<2> auto const& recv, double ecut,
+                 nda::ArrayOfRank<1> auto const& dk)
+{
+  long nmax = 0;
+  for(long i0=-long(mesh(0))/2; i0<=long(mesh(0))/2; ++i0)
+  for(long i1=-long(mesh(1))/2; i1<=long(mesh(1))/2; ++i1)
+  for(long i2=-long(mesh(2))/2; i2<=long(mesh(2))/2; ++i2) {
+    long cnt = 0;
+    for(long t0=-2; t0<=2; ++t0) for(long t1=-2; t1<=2; ++t1) for(long t2=-2; t2<=2; ++t2) {
+      double h[3];
+      for(int a=0; a<3; ++a)
+        h[a] = double(i0+t0*mesh(0))*recv(0,a) + double(i1+t1*mesh(1))*recv(1,a) + double(i2+t2*mesh(2))*recv(2,a) + dk(a);
+      if(h[0]*h[0]+h[1]*h[1]+h[2]*h[2] <= 2.0*ecut) ++cnt;
+    }
+    nmax = std::max(nmax,cnt);
+  }
+  return nmax;
+}
+
+// dk = -L/2 for the shortest vector L of the mesh superlattice {sum_i t_i N_i b_i}: the origin and L are both at the
+// distance |L|/2 from the centre of the sphere |G + dk|^2 <= 2 ecut
+nda::array<double,1> dk_at_shortest_superlattice_midpoint(nda::ArrayOfRank<1> auto const& mesh,
+                                                          nda::ArrayOfRank<2> auto const& recv)
+{
+  double l2min = 1e300;
+  nda::array<double,1> L(3), Lmin(3);
+  for(long t0=-3; t0<=3; ++t0) for(long t1=-3; t1<=3; ++t1) for(long t2=-3; t2<=3; ++t2) {
+    if(t0==0 and t1==0 and t2==0) continue;
+    for(int a=0; a<3; ++a) L(a) = double(t0*mesh(0))*recv(0,a) + double(t1*mesh(1))*recv(1,a) + double(t2*mesh(2))*recv(2,a);
+    double l2 = L(0)*L(0)+L(1)*L(1)+L(2)*L(2);
+    if(l2 < l2min) { l2min = l2; Lmin = L; }
+  }
+  nda::array<double,1> dk(3);
+  for(int a=0; a<3; ++a) dk(a) = -0.5*Lmin(a);
+  return dk;
+}
+
+// The q-centred Coulomb sphere S_q = {G : |G - Q|^2 <= 2 ecut} (ecut_center = "q") on the THC mesh.
+//  (a) at Q = 0 the labels of rho_g.gv_to_fft() reproduce rho_g bit for bit (S_0 = rho_g);
+//  (b) for every IBZ q and every lattice rotation R with R Q = Q + G0: {R (G - Q)} over S_q equals {G - Q} as a
+//      set. The same set built on rho_g (ecut_center = "origin") breaks it for some umklapp rotation (G0 != 0);
+//  (c) shifted_sphere_ecut_max(mesh): below it no slot has two aliases in S_q for any q (checked on random dk),
+//      above it one does (dk = -L/2, L the shortest mesh-superlattice vector).
+// THC V(q,u,v) of the ISDF build with use_fft_kR=true (FFT k->R and R->q) vs use_fft_kR=false (dense gemm) on the same
+// interpolating points. si333 (1 TRIM point) and lih223 (4) have time-reversal pairs, so the conjugate fill of
+// fft_kR_t::k_to_q_pair_density and the self-conjugate rows are both exercised; GaAs222_hf has only TRIM points and no pairs.
+// With a_range != b_range the Xb branch of the build is taken. The gemm and the FFT evaluate the same sums, so the default
+// tolerance is round-off: 1e-12 relative (Frobenius norm of the difference over the norm of V), about 100x the measured
+// difference (1e-14); see thc_use_fft_kR_all_trim for its larger one.
+static void check_thc_use_fft_kR(std::string const& mf_name, bool distinct_ranges, long n_trim,
+                                 long na_window = 0, long nb_window = 0, double tol = 1e-12)
+{
+  auto& mpi = utils::make_unit_test_mpi_context();
+  auto mf = mf::default_MF(mpi, mf_name);
+  REQUIRE( mf.nkpts() - 2*mf.nkpts_trev_pairs() == n_trim );   // self-conjugate (TRIM) k-points
+
+  auto gather_V = [&](auto const& dV) {
+    nda::array<ComplexType,3> V(dV.global_shape());
+    math::nda::gather(0,dV,std::addressof(V));
+    mpi->comm.broadcast_n(V.data(),V.size(),0);
+    return V;
+  };
+
+  auto pt_off = make_thc_ptree(mf.ecutrho()*0.3,1,1024,1e-4,1);
+  auto pt_on = pt_off;
+  pt_on.put("use_fft_kR",true);
+  methods::thc thc_off(std::addressof(mf), *mpi, pt_off);
+  methods::thc thc_on(std::addressof(mf), *mpi, pt_on);
+  REQUIRE( not thc_off.get_use_fft_kR() );
+  REQUIRE( thc_on.get_use_fft_kR() );
+
+  long nbnd = mf.nbnd();
+  nda::range a_rng = distinct_ranges ? nda::range(nbnd/2) : nda::range(-1,-1);
+  nda::range b_rng = distinct_ranges ? nda::range(nbnd) : nda::range(-1,-1);
+  // the windows [0,na_window), [0,nb_window) of the bands, when given
+  if(na_window > 0) { a_rng = nda::range(na_window); b_rng = nda::range(nb_window); }
+  auto [ri,dXa,dXb] = thc_off.interpolating_points<HOST_MEMORY>(0,nbnd*4,a_rng,b_rng);
+  REQUIRE( dXb.has_value() == distinct_ranges );
+  auto V_off = gather_V(std::get<0>(thc_off.evaluate<HOST_MEMORY>(ri,dXa,dXb,false,a_rng,b_rng)));
+  auto V_on = gather_V(std::get<0>(thc_on.evaluate<HOST_MEMORY>(ri,dXa,dXb,false,a_rng,b_rng)));
+
+  double nrm = 0.0, diff = 0.0;
+  for(long i=0; i<V_off.size(); ++i) {
+    nrm += std::norm(V_off.data()[i]);
+    diff += std::norm(V_on.data()[i]-V_off.data()[i]);
+  }
+  app_log(0,"thc_use_fft_kR {} (distinct ranges: {}): |V_on-V_off|/|V| = {}",mf_name,distinct_ranges,std::sqrt(diff/nrm));
+  REQUIRE( std::sqrt(diff/nrm) <= tol );
+}
+
+// Si 333: 3x3x3 mesh, Gamma is the only TRIM point
+TEST_CASE("thc_use_fft_kR", "[methods]")
+{
+  check_thc_use_fft_kR("qe_si333_sym",false,1);
+}
+
+// A mean field without time-reversal pairs whose 8 k-points are all time-reversal invariant (GaAs 2x2x2, noinv): every k-point is a
+// self-conjugate row of the FFT path. V of use_fft_kR on vs off on the band windows [0,5) x [0,9) (distinct ranges) and [0,9) x [0,9),
+// which close the degenerate sets at every k. The FFT path drops Im T at these k, which is the time-reversal defect of the
+// band projectors: 3.8e-11 and 1.5e-10 (relative, max over k) for the windows [0,5) and [0,9), with the fixture converged to
+// diago_full_acc and conv_thr = 1e-12.
+//  - distinct ranges: Im(Ta^* Tb) is of first order in the defects of both legs. V_on - V_off is 7.9e-10; it is 4.7e-7 for
+//    wavefunctions of the same system with a 400 to 700 times larger defect.
+//  - equal ranges: |T|^2 has the defect at second order only. V_on - V_off = 5.5e-11 does not depend on the defect.
+// The bound 1e-8 is 13 times the measured distinct-range difference and 47 times below that of the larger defect.
+TEST_CASE("thc_use_fft_kR_all_trim", "[methods]")
+{
+  check_thc_use_fft_kR("qe_GaAs222_hf",true,8,5,9,1e-8);
+  check_thc_use_fft_kR("qe_GaAs222_hf",false,8,9,9,1e-8);
+}
+
+// a_range != b_range: the Xb branch of the build
+TEST_CASE("thc_use_fft_kR_ranges", "[methods]")
+{
+  check_thc_use_fft_kR("qe_si333_sym",true,1);
+}
+
+// ISDF build on u-whole layouts, V, the dual head Zbar and S^-1 zeta (I) from thc.evaluate vs a dense host reference
+// built from the gathered interpolating vectors zeta(q,u,G) of thc.evaluate_isdf_only (same fit): S = zeta zeta^H,
+// V = Z~ Z~^H / (Omega Nk) with Z~ = sqrt(v) zeta, Zbar = conj(S)^-1 Z_qu (Z_qu = the returned head vector) and
+// I = S^-1 zeta, with nda::inverse. Run on the default grid (one pool per q point, G split inside the pool) and on one
+// pool of all ranks (1,1,np). The reference sums the same terms in another order and solves with a dense inverse, so
+// all three agree to round-off: tolerance 1e-12 relative, about 1000x the measured difference (<= 1e-15 at np 1 and 4;
+// cond(S) is small on this fixture). V must be exactly Hermitian in (u,v): S and V are mirrored from the
+// lower triangle after the pool reduction. The whole comparison is repeated with use_least_squares = true (serial gelss with
+// a rank cutoff instead of the LU), whose zeta must agree with the LU zeta to 1e-12 (measured 5.4e-15). The reference
+// shares zeta with the build: an independent C, Z would need the pair densities rebuilt from the orbitals, which is not done.
+// A pool grid with an uneven number of q points per pool is not covered
+// (the Si 333 mesh gives an even split at the tested np).
+TEST_CASE("thc_local_gram", "[methods]")
+{
+  auto& mpi = utils::make_unit_test_mpi_context();
+  auto mf = mf::default_MF(mpi, "qe_si333_sym");
+
+  auto gather_3d = [&](auto const& dA) {
+    nda::array<ComplexType,3> A(dA.global_shape());
+    math::nda::gather(0,dA,std::addressof(A));
+    mpi->comm.broadcast_n(A.data(),A.size(),0);
+    return A;
+  };
+  auto rel_diff = [](auto const& A, auto const& B) {
+    double nrm = 0.0, diff = 0.0;
+    for(long i=0; i<A.size(); ++i) {
+      nrm += std::norm(B.data()[i]);
+      diff += std::norm(A.data()[i]-B.data()[i]);
+    }
+    return std::sqrt(diff/nrm);
+  };
+
+  auto pt = make_thc_ptree(mf.ecutrho()*0.3,1,1024,1e-4,1);
+  methods::thc thc(std::addressof(mf), *mpi, pt);
+  auto pt_ls = pt;
+  pt_ls.put("use_least_squares",true);
+  methods::thc thc_ls(std::addressof(mf), *mpi, pt_ls);
+  long nbnd = mf.nbnd();
+  nda::range all_rng(-1,-1);
+  auto [ri,dXa,dXb] = thc.interpolating_points<HOST_MEMORY>(0,nbnd*4,all_rng,all_rng);
+
+  // zeta of the LU solve on each grid, to compare with the least-squares solve (use_least_squares = true, serial gelss)
+  std::map<std::array<long,3>,nda::array<ComplexType,3>> zeta_lu;
+  for(bool least_squares : {false,true})
+  for(auto pgrid : {std::array<long,3>{0,0,0}, std::array<long,3>{1,1,long(mpi->comm.size())}}) {
+    auto& thc_run = least_squares ? thc_ls : thc;
+    auto zeta = gather_3d(thc_run.evaluate_isdf_only<HOST_MEMORY>(ri,dXa,dXb,all_rng,all_rng,pgrid));
+    if(not least_squares) zeta_lu[pgrid] = zeta;
+    else {
+      // the two solvers of C zeta = Z agree to round-off
+      double d_ls = rel_diff(zeta,zeta_lu[pgrid]);
+      app_log(0,"thc_local_gram: grid ({},{},{}): |zeta_ls-zeta_lu|/|zeta_lu| = {}",pgrid[0],pgrid[1],pgrid[2],d_ls);
+      REQUIRE( d_ls <= 1e-12 );
+    }
+    auto [V,Zhead,Zbar,I] = thc_run.evaluate<HOST_MEMORY>(ri,dXa,dXb,true,all_rng,all_rng,pgrid);
+    REQUIRE( I.has_value() );
+    auto Vg = gather_3d(V), Ig = gather_3d(*I);
+
+    // Dense reference
+    long nq = zeta.extent(0), Np = zeta.extent(1), ng = zeta.extent(2);
+    nda::array<ComplexType,3> V_ref(nq,Np,Np), I_ref(nq,Np,ng);
+    nda::array<ComplexType,2> Zbar_ref(nq,Np);
+    nda::array<RealType,1> v_zero = {0.0,0.0,0.0};
+    auto vG = thc_run.get_vG();   // evaluate is not const
+    memory::unified_array<ComplexType,1> v_G(ng);   // v(|G - Q|)
+    for(long q=0; q<nq; ++q) {
+      nda::array<ComplexType,2> zq = zeta(q,nda::range::all,nda::range::all);
+      nda::array<ComplexType,2> S(Np,Np), Zt(zq), Vq(Np,Np);
+      nda::blas::gemm(ComplexType(1.0), zq, nda::dagger(zq), ComplexType(0.0), S);
+      vG.evaluate(v_G, mf.lattv(), thc_run.get_rho_g().g_vectors(), v_zero, mf.Qpts()(q,nda::range::all));
+      for(long u=0; u<Np; ++u)
+        for(long g=0; g<ng; ++g) Zt(u,g) *= std::sqrt(v_G(g));
+      nda::blas::gemm(ComplexType(1.0)/mf.volume()/mf.nkpts(), Zt, nda::dagger(Zt), ComplexType(0.0), Vq);
+      V_ref(q,nda::range::all,nda::range::all) = Vq;
+      nda::matrix<ComplexType> Sm(S), Scm(Np,Np), Iq(Np,ng);
+      for(long u=0; u<Np; ++u)
+        for(long v=0; v<Np; ++v) Scm(u,v) = std::conj(S(u,v));
+      nda::matrix<ComplexType> Sinv = nda::inverse(Sm), Scinv = nda::inverse(Scm);
+      nda::blas::gemm(ComplexType(1.0), Sinv, zq, ComplexType(0.0), Iq);
+      I_ref(q,nda::range::all,nda::range::all) = Iq;
+      for(long u=0; u<Np; ++u) {
+        ComplexType x = 0.0;
+        for(long v=0; v<Np; ++v) x += Scinv(u,v)*Zhead(q,v);
+        Zbar_ref(q,u) = x;
+      }
+    }
+
+    double dV = rel_diff(Vg,V_ref), dZbar = rel_diff(Zbar,Zbar_ref), dI = rel_diff(Ig,I_ref);
+    double herm = 0.0;
+    for(long q=0; q<nq; ++q)
+      for(long u=0; u<Np; ++u)
+        for(long v=0; v<Np; ++v) herm = std::max(herm, std::abs(Vg(q,u,v)-std::conj(Vg(q,v,u))));
+    app_log(0,"thc_local_gram (least squares: {}): grid ({},{},{}): |V-V_ref|/|V_ref| = {}, |Zbar-Zbar_ref|/|Zbar_ref| = {}, "
+              "|I-I_ref|/|I_ref| = {}, max|V-V^H| = {}",least_squares,pgrid[0],pgrid[1],pgrid[2],dV,dZbar,dI,herm);
+    REQUIRE( dV <= 1e-12 );
+    REQUIRE( dZbar <= 1e-12 );
+    REQUIRE( dI <= 1e-12 );
+    REQUIRE( herm == 0.0 );
+  }
+}
+
+// LiH 2x2x3 mesh: several TRIM points next to the time-reversal pairs
+TEST_CASE("thc_use_fft_kR_multi_trim", "[methods]")
+{
+  check_thc_use_fft_kR("qe_lih223_sym",false,4);
+}
+
+// THC V(q,u,v) of the ISDF build with isdf_pivot_symmetry=true (T(k) at the IBZ k, rotated into the other k; node and
+// in-node blocks cut at closed pivot blocks) vs false (T(k) at every k), on pivots closed under the space group and listed
+// orbit by orbit (orbits of the interpolating points of the IBZ fit), ecut_center = "q", use_fft_kR = true. With
+// several_blocks a small memory_frac limits the pivots per node and block to the mean of the largest closed block and Np, so that the
+// build runs several contiguous closed blocks per node; the test asserts that the log reports >= 2 blocks. The pivot
+// count of those cases is set by max_seed (Si333: Np = 254 and 52, largest closed block 24, so memory_frac has a window of
+// 24..Np-1 pivots per node and block); more pivots amplify round-off in the fit more. Distinct ranges
+// at large Np (on vs off at np 1; the off build with use_fft_kR=false instead of true, same pivots, differs from off by the
+// same amount): LiH222 Np = 289: on-vs-off 1.1e-5, off(fft kR)-vs-off(gemm kR) 1.4e-5, off np 1 vs np 4 7.7e-6;
+// Si333 Np = 262: on-vs-off 5.3e-8, off(fft)-vs-off(gemm) 5.2e-8 (off np 1 vs np 4 is bitwise equal there). So the large-Np
+// difference is the fit amplification of round-off; the case stays at Np = 52, where on-vs-off is 2e-11.
+// The THC fit amplifies round-off: changing np from 1 to 4
+// moves V (off) by 1.6e-10 (a_range = b_range) and 3.0e-9 (distinct ranges), and on vs off differ by 2.6e-10..4.9e-10 and
+// 2.4e-9..2.7e-9; the tolerance is 1e-8, while a wrong rotation (grid map, phase or permutation) gives O(1).
+static void check_thc_isdf_pivot_symmetry(std::string const& mf_name, bool distinct_ranges, bool several_blocks, int max_seed)
+{
+  auto& mpi = utils::make_unit_test_mpi_context();
+  auto mf = mf::default_MF(mpi, mf_name);
+
+  auto gather_V = [&](auto const& dV) {
+    nda::array<ComplexType,3> V(dV.global_shape());
+    math::nda::gather(0,dV,std::addressof(V));
+    mpi->comm.broadcast_n(V.data(),V.size(),0);
+    return V;
+  };
+  auto rel_diff = [&](nda::array<ComplexType,3> const& A, nda::array<ComplexType,3> const& B) {
+    double nrm = 0.0, diff = 0.0;
+    for(long i=0; i<A.size(); ++i) { nrm += std::norm(B.data()[i]); diff += std::norm(A.data()[i]-B.data()[i]); }
+    return std::sqrt(diff/nrm);
+  };
+
+  auto pt_off = make_thc_ptree(mf.ecutrho()*0.3,1,1024,1e-4,1);
+  pt_off.put("ecut_center","q");
+  pt_off.put("use_fft_kR",true);
+  methods::thc thc_off(std::addressof(mf), *mpi, pt_off);
+
+  long nbnd = mf.nbnd();
+  nda::range a_rng = distinct_ranges ? nda::range(nbnd/2) : nda::range(-1,-1);
+  nda::range b_rng = distinct_ranges ? nda::range(nbnd) : nda::range(-1,-1);
+
+  // 1. interpolating points of the IBZ fit, closed under the space group and listed orbit by orbit
+  auto [ri_seed,dXs,dXs_b] = thc_off.interpolating_points<HOST_MEMORY>(0,max_seed,a_rng,b_rng);
+  auto mesh = thc_off.get_fft_mesh();
+  nda::array<long,1> seed(ri_seed.size());
+  for(long i=0; i<seed.size(); ++i) seed(i) = ri_seed.data()[i];
+  auto closed = methods::close_pivots_under_symmetry(mf, seed, mesh);
+  memory::array<HOST_MEMORY,long,1> ri(closed.size());
+  for(long i=0; i<closed.size(); ++i) ri(i) = closed(i);
+
+  // 2. blocks: cap on the pivots per node and block at the largest closed block
+  auto ps = methods::make_pivot_symmetry(mf, closed, mesh);
+  long nblocks = ps.block_start.size(), max_block = 0;
+  for(long b=0; b<nblocks; ++b)
+    max_block = std::max(max_block, (b+1<nblocks ? ps.block_start[b+1] : long(closed.size())) - ps.block_start[b]);
+  // 3. thc_on; several_blocks: memory_frac such that the build fits the mean of the largest closed block and Np pivots per node and block, from
+  //    nI_per_node = floor((freemem * memory_frac - fixed) / per_pivot) with per_pivot and fixed of the memory model of the
+  //    build (methods::isdf_shm_model), so that the pivots (Np > max_block + 1) are cut into several blocks
+  auto pt_on = pt_off;
+  pt_on.put("isdf_pivot_symmetry",true);
+  if(several_blocks) {
+    REQUIRE( nblocks >= 2 );
+    REQUIRE( 2*max_block < long(closed.size()) );
+    auto model = methods::isdf_shm_model(mf.nkpts(), mf.nkpts_trev_pairs(), mf.nkpts_ibz(), mf.nqpts_ibz(),
+                   mpi->internode_comm.size(), mf.nbnd(), mf.wfc_truncated_grid()->size(), mesh(0)*mesh(1)*mesh(2),
+                   true, true, distinct_ranges, mpi->node_comm.size(), long(closed.size()),
+                   mf.nspin_in_basis(), mf.npol_in_basis());
+    double frac = (0.5*(max_block+long(closed.size()))*model.per_pivot + model.fixed) * sizeof(ComplexType) /
+                  (double(utils::freemem())*1024.0*1024.0);
+    REQUIRE( frac <= 1.0 );
+    pt_on.put("memory_frac",frac);
+  }
+  methods::thc thc_on(std::addressof(mf), *mpi, pt_on);
+  REQUIRE( thc_on.get_isdf_pivot_symmetry() );
+  auto [dXa,dXb] = thc_off.interpolating_basis<HOST_MEMORY>(ri,0,a_rng,b_rng);
+  REQUIRE( dXb.has_value() == distinct_ranges );
+  auto V_off = gather_V(std::get<0>(thc_off.evaluate<HOST_MEMORY>(ri,dXa,dXb,false,a_rng,b_rng)));
+  // the build logs "# of blocks used to process Ipts:N" (level 2): capture it
+  std::ostringstream log_stream;
+  auto log_sink = std::make_shared<spdlog::sinks::ostream_sink_mt>(log_stream);
+  auto logger = app_get_logger("std_console","%v");
+  logger->sinks().push_back(log_sink);
+  int verbosity_saved = __app_verbosity__;
+  set_output_level(mpi->comm.root(),2);
+  auto V_on = gather_V(std::get<0>(thc_on.evaluate<HOST_MEMORY>(ri,dXa,dXb,false,a_rng,b_rng)));
+  logger->flush();
+  logger->sinks().pop_back();
+  set_output_level(mpi->comm.root(),verbosity_saved);
+  // parse the log on the root, broadcast the result (-1: not found), then assert on every rank
+  long nblk_run = -1;
+  if(mpi->comm.root()) {
+    auto text = log_stream.str();
+    std::string const key = "# of blocks used to process Ipts:";
+    auto pos = text.find(key);
+    if(pos != std::string::npos) nblk_run = std::stol(text.substr(pos + key.size()));
+  }
+  mpi->comm.broadcast_n(&nblk_run,1,0);
+  REQUIRE( nblk_run >= 1 );
+  if(several_blocks) {
+    REQUIRE( nblk_run >= 2 );   // the memory_frac above makes the build run several blocks per node
+    // pivots per node and block: fewer than all pivots (the build aborts if a closed block does not fit)
+    long nI_run = -1;
+    if(mpi->comm.root()) {
+      auto text = log_stream.str();
+      std::string const key = "# of Ipts/iteration/node:";
+      auto pos = text.find(key);
+      if(pos != std::string::npos) nI_run = std::stol(text.substr(pos + key.size()));
+    }
+    mpi->comm.broadcast_n(&nI_run,1,0);
+    REQUIRE( nI_run >= 1 );
+    REQUIRE( nI_run < long(closed.size()) );
+  }
+
+  double d_on = rel_diff(V_on,V_off);
+  app_log(0,"thc_isdf_pivot_symmetry {} (distinct ranges: {}, several blocks: {}): Np = {}, {} closed blocks (largest {}), {} ISDF blocks, "
+            "|V_on-V_off|/|V| = {:.3e}",
+          mf_name,distinct_ranges,several_blocks,closed.size(),nblocks,max_block,nblk_run,d_on);
+  REQUIRE( d_on <= 1e-8 );
+}
+
+TEST_CASE("thc_isdf_pivot_symmetry", "[methods]")
+{
+  check_thc_isdf_pivot_symmetry("qe_lih222_sym",false,false,6);
+}
+
+// Si 333: operations of order 3 (not their own inverse), so a rotation by S^-1 instead of S is detected
+TEST_CASE("thc_isdf_pivot_symmetry_si333", "[methods]")
+{
+  check_thc_isdf_pivot_symmetry("qe_si333_sym",false,true,40);
+}
+
+// a_range != b_range: the Xb leg of the build
+TEST_CASE("thc_isdf_pivot_symmetry_ranges", "[methods]")
+{
+  check_thc_isdf_pivot_symmetry("qe_si333_sym",true,true,20);
+}
+
+// pivot_selection = "orbit_closed": the list (including the order) equals the golden list of the dense numpy reference
+// (reference/orbit_closed_reference.py next to this file: weighted pair densities of the IBZ orbitals with star weights,
+// group average, orbit by orbit Cholesky with the members in increasing grid index, orbits ordered by their smallest index)
+// on the same fixture, mesh and thresh; make_pivot_symmetry accepts the list and cuts it into one closed block per orbit.
+// The golden lists are rank-count independent (the test runs at np 1, 2, 4, 5). pt_extra adds options to the thc ptree.
+static void check_orbit_closed_pivots(mf::MF& mf, double ecut_frac, double thresh, std::map<std::string,std::string> const& pt_extra,
+                                      std::vector<long> const& golden, long n_orbits)
+{
+  auto& mpi = utils::make_unit_test_mpi_context();
+  auto pt = make_thc_ptree(mf.ecutrho()*ecut_frac,1,1024,thresh,1);
+  pt.put("pivot_selection","orbit_closed");
+  for(auto const& [key,val] : pt_extra) pt.put(key,val);
+  methods::thc thc(std::addressof(mf), *mpi, pt);
+  nda::range all_rng(-1,-1);
+  auto [ri,dXa,dXb] = thc.interpolating_points<HOST_MEMORY>(0,0,all_rng,all_rng);
+  auto mesh = thc.get_fft_mesh();
+  std::string list;
+  for(long i=0; i<ri.size(); ++i) list += (i ? "," : "") + std::to_string(ri.data()[i]);
+  app_log(0,"orbit_closed_pivots: mesh {} {} {}, Np = {}: {}", mesh(0), mesh(1), mesh(2), ri.size(), list);
+  REQUIRE( ri.size() == long(golden.size()) );
+  for(long i=0; i<ri.size(); ++i) REQUIRE( ri.data()[i] == golden[i] );
+  nda::array<long,1> closed(ri.size());
+  for(long i=0; i<ri.size(); ++i) closed(i) = ri.data()[i];
+  auto ps = methods::make_pivot_symmetry(mf, closed, mesh);
+  REQUIRE( long(ps.block_start.size()) == n_orbits );
+}
+
+static void check_orbit_closed_pivots(std::string const& mf_name, double ecut_frac, double thresh,
+                                      std::vector<long> const& golden, long n_orbits)
+{
+  auto& mpi = utils::make_unit_test_mpi_context();
+  auto mf = mf::default_MF(mpi, mf_name);
+  check_orbit_closed_pivots(mf, ecut_frac, thresh, {}, golden, n_orbits);
+}
+
+// Directory ./dir/ holding the QE fixture `fixture` with a Fermi energy at the middle of the gap between band nocc-1 and
+// nocc over the IBZ k (System/fermi_energy; nbnd_protected needs one and the fixtures lack it); the other fixture files are
+// symlinks. The copy is written on the root. Returns the MF read from it.
+static mf::MF make_mf_with_midgap_efermi(std::string const& fixture, std::string const& dir, long nocc)
+{
+  auto& mpi = utils::make_unit_test_mpi_context();
+  auto mf0 = mf::default_MF(mpi, fixture);
+  double vbm = -1e10, cbm = 1e10;
+  for(long k=0; k<mf0.nkpts_ibz(); ++k) {
+    vbm = std::max(vbm, double(mf0.eigval()(0,k,nocc-1)));
+    cbm = std::min(cbm, double(mf0.eigval()(0,k,nocc)));
+  }
+  auto [outdir, pf] = utils::utest_filename(fixture);
+  std::string fn = dir + "/" + pf + ".coqui.h5";
+  if (mpi->comm.root()) {
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    for (auto const& e : std::filesystem::directory_iterator(outdir))
+      if (e.path().filename() != pf + ".coqui.h5")
+        std::filesystem::create_symlink(std::filesystem::absolute(e.path()), dir + "/" + e.path().filename().string());
+    std::filesystem::copy_file(outdir + pf + ".coqui.h5", fn);
+    h5::file f(fn, 'a');
+    h5::group sgrp = h5::group(f).open_group("System");
+    h5::h5_write_attribute(sgrp, "fermi_energy", 0.5*(vbm+cbm));
+  }
+  mpi->comm.barrier();
+  return mf::make_MF(mpi, mf::qe_source, dir + "/", pf, mf::h5_input_type);
+}
+
+// Si 333 (operations of order 3), 13^3 mesh, thresh 1e-4: Np = 339 in 30 orbits (271 vectors, 68 members without one); smallest
+// relative gap between the largest residual of the chosen orbit and of the best other orbit 8.0e-3, smallest |D(u)/thresh - 1|
+// over the visited members 1.6e-3 (reference output, rerun), both far above the round-off of D (~1e-12 relative)
+TEST_CASE("thc_orbit_closed_pivots_si333", "[methods]")
+{
+  check_orbit_closed_pivots("qe_si333_sym",0.3,1e-4,{
+    0, 3, 10, 39, 49, 130, 133, 507, 517, 637, 1690, 1693, 1729, 5, 8, 65, 73, 104, 109, 845, 853, 949, 1352, 1357,
+    1417, 38, 158, 168, 350, 494, 506, 2030, 2040, 2054, 2066, 2184, 2186, 87, 89, 123, 128, 149, 152, 1023, 1025,
+    1131, 1142, 1157, 1166, 1527, 1532, 1599, 1610, 1664, 1670, 1865, 1868, 1937, 1946, 1976, 1982, 113, 125, 126,
+    1361, 1469, 1478, 1529, 1530, 1625, 1634, 1638, 1646, 183, 192, 300, 1704, 187, 188, 235, 240, 248, 252, 859, 864,
+    924, 1028, 1032, 1080, 197, 203, 275, 353, 359, 365, 372, 443, 444, 1367, 1379, 1380, 211, 214, 250, 523, 526,
+    547, 552, 586, 588, 1030, 1054, 1056, 219, 315, 323, 531, 651, 661, 1875, 1883, 1899, 1909, 2003, 2005, 230, 233,
+    290, 298, 329, 334, 698, 701, 794, 805, 833, 841, 1538, 1546, 1574, 1585, 1678, 1681, 2045, 2050, 2081, 2089,
+    2146, 2149, 244, 304, 309, 868, 976, 985, 1708, 1713, 1756, 1765, 1821, 1825, 267, 271, 319, 1203, 1207, 1275,
+    1285, 1327, 1333, 1879, 1951, 1957, 374, 376, 470, 480, 496, 504, 1718, 1728, 1848, 2056, 2064, 2160, 375, 483,
+    492, 1887, 1896, 2004, 424, 426, 448, 452, 474, 476, 1048, 1050, 1120, 1128, 1146, 1152, 1384, 1388, 1432, 1440,
+    1484, 1488, 1722, 1724, 1770, 1776, 1796, 1800, 450, 1386, 1458, 1464, 549, 550, 562, 718, 554, 558, 614, 623,
+    666, 671, 1394, 1403, 1511, 2070, 2075, 2135, 556, 640, 647, 1732, 1739, 1823, 592, 595, 604, 608, 643, 644, 1060,
+    1063, 1108, 1115, 1147, 1151, 1228, 1232, 1264, 1271, 1316, 1319, 1735, 1736, 1771, 1775, 1784, 1787, 831, 843,
+    844, 1923, 2019, 2027, 2091, 2092, 2175, 2183, 2188, 2195, 915, 921, 993, 1929, 1099, 1111, 1112, 1267, 1268,
+    1280, 1168, 1948, 2008, 2013, 1299, 1347, 1351, 1455, 1515, 1520, 2127, 2131, 2139, 2144, 2191, 2192, 1323, 1325,
+    1349, 1791, 1793, 1827, 1832, 1853, 1856, 2129, 2165, 2168, 1467, 1468, 1503, 1507, 1516, 1519, 1971, 1975, 2023,
+    2140, 2143, 2179, 1492, 1493, 1505, 1804, 1805, 1828, 1831, 1841, 1843, 1973, 1997, 1999
+  },30);
+}
+
+// LiH 222 (48 operations), 19^3 mesh, thresh 1e-4: Np = 303 in 18 orbits (212 vectors); margins 1.8e-2 (orbit choice) and 9.4e-3 (thresh)
+TEST_CASE("thc_orbit_closed_pivots_lih222", "[methods]")
+{
+  check_orbit_closed_pivots("qe_lih222_sym",0.3,1e-4,{
+    0, 2, 17, 38, 55, 323, 325, 722, 739, 1045, 6137, 6139, 6175, 8, 11, 152, 163, 209, 217, 2888, 2899, 3097, 3971,
+    3979, 4123, 41, 52, 59, 71, 111, 112, 268, 269, 309, 321, 328, 339, 725, 736, 779, 793, 988, 991, 1085, 1097,
+    1121, 1135, 1349, 1351, 1821, 1822, 2109, 2126, 2128, 2144, 5056, 5057, 5092, 5095, 5111, 5113, 5781, 5793, 5871,
+    5888, 6099, 6104, 6142, 6153, 6232, 6248, 6441, 6446, 120, 121, 139, 241, 259, 260, 2172, 2173, 2280, 2287, 2299,
+    2305, 2533, 2641, 2647, 4345, 4579, 4592, 4705, 4706, 4921, 4934, 4940, 4952, 382, 395, 400, 414, 647, 648, 742,
+    756, 1008, 1785, 1803, 1804, 5435, 5436, 5454, 6231, 6483, 6497, 6591, 6592, 6825, 6839, 6844, 6857, 398, 704,
+    721, 6518, 6535, 6841, 407, 515, 521, 749, 875, 882, 2909, 2915, 2927, 2934, 3041, 3042, 4197, 4198, 4305, 4312,
+    4324, 4330, 6357, 6364, 6490, 6718, 6724, 6832, 777, 1047, 1062, 6177, 6192, 6462, 782, 790, 934, 1124, 1132,
+    1142, 1151, 1294, 1295, 3208, 3209, 3227, 4012, 4030, 4031, 5944, 5945, 6088, 6097, 6107, 6115, 6305, 6449, 6457,
+    831, 834, 993, 1005, 1050, 1059, 1857, 1860, 2073, 2088, 2130, 2142, 5097, 5109, 5151, 5166, 5379, 5382, 6180,
+    6189, 6234, 6246, 6405, 6408, 1156, 1390, 1403, 5836, 5849, 6083, 1246, 1251, 1300, 1308, 1395, 1398, 2956, 2961,
+    3100, 3113, 3195, 3203, 4036, 4044, 4126, 4139, 4278, 4283, 5841, 5844, 5931, 5939, 5988, 5993, 1304, 1322, 1323,
+    2668, 2676, 2686, 2695, 2838, 2839, 3028, 3037, 3199, 4040, 4202, 4211, 4400, 4401, 4544, 4553, 4563, 4571, 5916,
+    5917, 5935, 1544, 1886, 1904, 1905, 5334, 5335, 5353, 5695, 1914, 2076, 2085, 5154, 5163, 5325, 2367, 2385, 2386,
+    3049, 3053, 3067, 3072, 3143, 3144, 3409, 3414, 3504, 3735, 3825, 3830, 4095, 4096, 4167, 4172, 4186, 4190, 4853,
+    4854, 4872, 3430, 3448, 3449, 3790, 3791, 3809
+  },18);
+}
+
+// Si 333 with nbnd_protected = 5 (Fermi energy at midgap, nocc = 4): band weights w = (E_4 - mu)/(E_b - mu) on bands 5..7
+// (n_eff != nb) and the unprotected tail [5,8) subtracted from the metric (exclude_unprotected_pairs, on by default). Np = 272 in
+// 27 orbits (reference: 202 vectors; margins 1.3e-2 orbit choice, 1.9e-3 thresh). Without the weights or without the tail the
+// list is another one (only the weights dropped: 304 points, only the tail dropped: 249 points, neither: 339 points), so this golden
+// list fails if either is dropped.
+TEST_CASE("thc_orbit_closed_pivots_si333_weights_tail", "[methods]")
+{
+  auto mf = make_mf_with_midgap_efermi("qe_si333_sym","./si333_efermi",4);
+  check_orbit_closed_pivots(mf,0.3,1e-4,{{"nbnd_protected","5"}},{
+    3, 10, 39, 49, 130, 133, 507, 517, 637, 1690, 1693, 1729, 5, 8, 65, 73, 104, 109, 845, 853, 949, 1352, 1357, 1417, 38,
+    158, 168, 350, 494, 506, 2030, 2040, 2054, 2066, 2184, 2186, 63, 147, 154, 687, 819, 830, 1863, 1870, 1911, 1922,
+    2002, 2006, 113, 125, 126, 1361, 1469, 1478, 1529, 1530, 1625, 1634, 1638, 1646, 183, 192, 300, 1704, 185, 190, 209,
+    216, 274, 276, 521, 528, 612, 1366, 1368, 1392, 194, 326, 337, 2042, 2053, 2185, 197, 203, 275, 353, 359, 365, 372,
+    443, 444, 1367, 1379, 1380, 225, 693, 729, 732, 244, 304, 309, 868, 976, 985, 1708, 1713, 1756, 1765, 1821, 1825, 267,
+    271, 319, 1203, 1207, 1275, 1285, 1327, 1333, 1879, 1951, 1957, 374, 376, 470, 480, 496, 504, 1718, 1728, 1848, 2056,
+    2064, 2160, 375, 483, 492, 1887, 1896, 2004, 411, 414, 447, 453, 486, 489, 879, 882, 951, 960, 990, 996, 1383, 1389,
+    1419, 1428, 1497, 1500, 1890, 1893, 1926, 1932, 1965, 1968, 450, 1386, 1458, 1464, 554, 558, 614, 623, 666, 671, 1394,
+    1403, 1511, 2070, 2075, 2135, 675, 2079, 2187, 2196, 737, 797, 802, 1577, 1582, 1642, 916, 920, 928, 933, 980, 981,
+    1084, 1089, 1149, 1760, 1761, 1773, 987, 1011, 1013, 1767, 1851, 1858, 2103, 2105, 2163, 2170, 2189, 2194, 1099, 1111,
+    1112, 1267, 1268, 1280, 1168, 1948, 2008, 2013, 1299, 1347, 1351, 1455, 1515, 1520, 2127, 2131, 2139, 2144, 2191,
+    2192, 1323, 1325, 1349, 1791, 1793, 1827, 1832, 1853, 1856, 2129, 2165, 2168, 1480, 1504, 1506, 1636, 1672, 1675,
+    1972, 1974, 1984, 1987, 2010, 2011, 1648, 1649, 1660, 1662, 1673, 1674, 1816, 1818, 1842, 1985, 1986, 1998
+  },27);
+}
+
+// Same with exclude_unprotected_pairs = false: weights only. Np = 249 in 25 orbits (reference: 205 vectors; margins 4.2e-3, 1.4e-3)
+TEST_CASE("thc_orbit_closed_pivots_si333_weights_only", "[methods]")
+{
+  auto mf = make_mf_with_midgap_efermi("qe_si333_sym","./si333_efermi_notail",4);
+  check_orbit_closed_pivots(mf,0.3,1e-4,{{"nbnd_protected","5"},{"exclude_unprotected_pairs","false"}},{
+    0, 3, 10, 39, 49, 130, 133, 507, 517, 637, 1690, 1693, 1729, 5, 8, 65, 73, 104, 109, 845, 853, 949, 1352, 1357, 1417,
+    38, 158, 168, 350, 494, 506, 2030, 2040, 2054, 2066, 2184, 2186, 63, 147, 154, 687, 819, 830, 1863, 1870, 1911, 1922,
+    2002, 2006, 98, 103, 163, 1190, 1195, 1274, 1286, 1339, 1346, 2035, 2119, 2126, 113, 125, 126, 1361, 1469, 1478, 1529,
+    1530, 1625, 1634, 1638, 1646, 183, 192, 300, 1704, 194, 326, 337, 2042, 2053, 2185, 197, 203, 275, 353, 359, 365, 372,
+    443, 444, 1367, 1379, 1380, 244, 304, 309, 868, 976, 985, 1708, 1713, 1756, 1765, 1821, 1825, 267, 271, 319, 1203,
+    1207, 1275, 1285, 1327, 1333, 1879, 1951, 1957, 375, 483, 492, 1887, 1896, 2004, 386, 389, 458, 467, 497, 503, 542,
+    545, 626, 636, 665, 672, 1550, 1559, 1562, 1572, 1679, 1680, 2057, 2063, 2069, 2076, 2147, 2148, 398, 402, 446, 454,
+    498, 502, 710, 714, 782, 792, 834, 840, 1382, 1390, 1406, 1416, 1510, 1512, 2058, 2062, 2082, 2088, 2134, 2136, 450,
+    1386, 1458, 1464, 549, 550, 562, 718, 556, 640, 647, 1732, 1739, 1823, 675, 2079, 2187, 2196, 736, 738, 784, 790, 810,
+    814, 1408, 1414, 1486, 1746, 1750, 1798, 1099, 1111, 1112, 1267, 1268, 1280, 1143, 1179, 1182, 1611, 1683, 1689, 2115,
+    2118, 2151, 2157, 2190, 2193, 1168, 1948, 2008, 2013, 1467, 1468, 1503, 1507, 1516, 1519, 1971, 1975, 2023, 2140,
+    2143, 2179, 1492, 1493, 1505, 1804, 1805, 1828, 1831, 1841, 1843, 1973, 1997, 1999
+  },25);
+}
+
+// pivot_selection = "orbit_closed" takes whole orbits, so it cannot reach a requested number of points: nIpts > 0 aborts
+// (MPI_Abort, hidden case registered as test_methods_eri_orbit_closed_nIpts_abort, CMakeLists.txt).
+TEST_CASE("thc_orbit_closed_nIpts_abort", "[.orbit_closed_nIpts_abort]")
+{
+  auto& mpi = utils::make_unit_test_mpi_context();
+  auto mf = mf::default_MF(mpi, "qe_si333_sym");
+  auto pt = make_thc_ptree(mf.ecutrho()*0.3,1,1024,1e-4,1);
+  pt.put("pivot_selection","orbit_closed");
+  methods::thc thc(std::addressof(mf), *mpi, pt);
+  nda::range all_rng(-1,-1);
+  auto [ri,dXa,dXb] = thc.interpolating_points<HOST_MEMORY>(0,100,all_rng,all_rng);
+  FAIL("orbit_closed with nIpts = 100 did not abort");
+}
+
+// pivot_selection = "orbit_closed" on a mean field whose only symmetry is the identity (qe_lih222: no orbits to close) aborts at
+// the construction (registered as test_methods_eri_orbit_closed_nosym_abort).
+TEST_CASE("thc_orbit_closed_nosym_abort", "[.orbit_closed_nosym_abort]")
+{
+  auto& mpi = utils::make_unit_test_mpi_context();
+  auto mf = mf::default_MF(mpi, "qe_lih222");
+  auto pt = make_thc_ptree(mf.ecutrho()*0.3,1,1024,1e-4,1);
+  pt.put("pivot_selection","orbit_closed");
+  methods::thc thc(std::addressof(mf), *mpi, pt);
+  FAIL("orbit_closed on a mean field without symmetry did not abort");
+}
+
+// use_fft_kR abort when a band window cuts a degenerate set at a time-reversal invariant k: si333 a_range [0,2) cuts the
+// triplet of bands [1,3] at Gamma, so max|Im T|/max|T| = 3.2e-2 there (measured, per leg over the TRIM rows), far above the 1e-6 tolerance. The
+// abort is MPI_Abort, so the case is hidden from the normal run and registered as the ctest test
+// test_methods_eri_fft_kR_trim_abort, which passes when the run prints the abort message (CMakeLists.txt).
+TEST_CASE("thc_use_fft_kR_trim_abort", "[.trim_abort]")
+{
+  auto& mpi = utils::make_unit_test_mpi_context();
+  auto mf = mf::default_MF(mpi, "qe_si333_sym");
+  auto pt = make_thc_ptree(mf.ecutrho()*0.3,1,1024,1e-4,1);
+  pt.put("use_fft_kR",true);
+  methods::thc thc(std::addressof(mf), *mpi, pt);
+  long nbnd = mf.nbnd();
+  nda::range a_rng(2), b_rng(nbnd);
+  auto [ri,dXa,dXb] = thc.interpolating_points<HOST_MEMORY>(0,nbnd*4,a_rng,b_rng);
+  thc.evaluate<HOST_MEMORY>(ri,dXa,dXb,false,a_rng,b_rng);
+  FAIL("the build with a window cutting a degenerate set at a TRIM point did not abort");
+}
+
+// ecut_center = "q": more interpolating points than plane waves of the smallest Coulomb sphere (min_q |S_q| = 59 at ecut = 5 a.u. on
+// LiH 2x2x2) make S singular, so the pivot search itself refuses to return them (this is all make_thc_pivots calls). The abort is
+// MPI_Abort, so the case is hidden from the normal run and registered as the ctest test test_methods_eri_npts_search_abort,
+// which passes when the run prints the message (CMakeLists.txt).
+TEST_CASE("thc_npts_vs_pw_search_abort", "[.npts_search_abort]")
+{
+  auto& mpi = utils::make_unit_test_mpi_context();
+  auto mf = mf::default_MF(mpi, "qe_lih222");
+  auto pt = make_thc_ptree(5.0,1,1024,1e-12,1);
+  pt.put("ecut_center","q");
+  methods::thc thc(std::addressof(mf), *mpi, pt);
+  nda::range all_rng(-1,-1);
+  auto [ri,dXa,dXb] = thc.interpolating_points<HOST_MEMORY>(0,300,all_rng,all_rng);
+  FAIL("the pivot search returned more interpolating points than plane waves without aborting");
+}
+
+// The same bound for pivots that do not come from the search (pivot_file): 300 grid points as pivots, collocation matrices from
+// interpolating_basis, and the fit (thc::evaluate -> intvec_impl) must refuse them. Registered as
+// test_methods_eri_npts_pivot_file_abort (CMakeLists.txt).
+TEST_CASE("thc_npts_vs_pw_pivot_file_abort", "[.npts_pivot_file_abort]")
+{
+  auto& mpi = utils::make_unit_test_mpi_context();
+  auto mf = mf::default_MF(mpi, "qe_lih222");
+  auto pt = make_thc_ptree(5.0,1,1024,1e-12,1);
+  pt.put("ecut_center","q");
+  methods::thc thc(std::addressof(mf), *mpi, pt);
+  long nnr = thc.get_rho_g().nnr();
+  REQUIRE( nnr > 300 );
+  nda::array<long,1> ri(300);
+  for(long i=0; i<300; ++i) ri(i) = i*(nnr/300);
+  nda::range all_rng(-1,-1);
+  auto [dXa,dXb] = thc.interpolating_basis<HOST_MEMORY>(ri,0,all_rng,all_rng);
+  thc.evaluate<HOST_MEMORY>(ri,dXa,dXb,false,all_rng,all_rng);
+  FAIL("the fit of more pivots than plane waves from a pivot list did not abort");
+}
+
+// use_fft_kR abort at the construction for a mean field without time-reversal pairs (noinv): the 2x2x3 LiH mesh has k-points
+// with a reduced coordinate 1/3 that have no partner and are not time-reversal invariant. The abort is MPI_Abort, so the
+// case is hidden from the normal run and registered as the ctest test test_methods_eri_fft_kR_no_trev_abort, which
+// passes when the run prints the message (CMakeLists.txt).
+TEST_CASE("thc_use_fft_kR_no_trev_abort", "[.no_trev_abort]")
+{
+  auto& mpi = utils::make_unit_test_mpi_context();
+  auto mf = mf::default_MF(mpi, "qe_lih223");
+  REQUIRE( mf.nkpts_trev_pairs() == 0 );
+  auto pt = make_thc_ptree(mf.ecutrho()*0.3,1,1024,1e-4,1);
+  pt.put("use_fft_kR",true);
+  methods::thc thc(std::addressof(mf), *mpi, pt);
+  FAIL("use_fft_kR with k-points without a time-reversal partner did not abort");
+}
+
+// use_fft_kR abort at the construction for npol = 2 (GaAs with spin-orbit): T per spinor component is not real at the
+// time-reversal invariant k-points. Registered as test_methods_eri_fft_kR_npol2_abort (CMakeLists.txt), as above.
+TEST_CASE("thc_use_fft_kR_npol2_abort", "[.npol2_abort]")
+{
+  auto& mpi = utils::make_unit_test_mpi_context();
+  auto mf = mf::default_MF(mpi, "qe_GaAs222_so");
+  REQUIRE( mf.npol_in_basis() == 2 );
+  auto pt = make_thc_ptree(mf.ecutrho()*0.3,1,1024,1e-4,1);
+  pt.put("use_fft_kR",true);
+  methods::thc thc(std::addressof(mf), *mpi, pt);
+  FAIL("use_fft_kR with npol = 2 did not abort");
+}
+
+TEST_CASE("thc_ecut_center_q_geometry", "[methods]")
+{
+  auto& mpi = utils::make_unit_test_mpi_context();
+  auto mf = mf::default_MF(mpi, "qe_lih222_sym");
+
+  auto pt = make_thc_ptree(mf.ecutrho()*0.3,1,1024,1e-4,1);
+  pt.put("ecut_center","q");
+  methods::thc thc(std::addressof(mf), *mpi, pt);
+  REQUIRE( thc.get_ecut_center() == "q" );
+  auto const& rho_g = thc.get_rho_g();
+  auto const& recv = mf.recv();
+  auto mesh = rho_g.mesh();
+  double ecut = rho_g.ecut();
+  nda::array<double,1> dk0(3);
+  dk0() = 0.0;
+
+  // (a)
+  {
+    auto [miller,gcart,in_sphere] = grids::sphere_labels(rho_g.gv_to_fft(),mesh,recv,ecut,dk0);
+    REQUIRE( rho_g.size() > 0 );
+    for(long g=0; g<rho_g.size(); ++g) {
+      REQUIRE( in_sphere(g) );
+      for(int a=0; a<3; ++a) REQUIRE( gcart(g,a) == rho_g.g_vectors()(g,a) );  // bitwise
+    }
+  }
+
+  // lattice rotations: R b_i = sum_j M_ij b_j with M integer and R orthogonal, i.e. R = B^T M^T B^-T (B: rows b_i)
+  using mat_t = std::array<std::array<double,3>,3>;
+  auto matmul = [](mat_t const& X, mat_t const& Y) {
+    mat_t Z{};
+    for(int i=0; i<3; ++i) for(int j=0; j<3; ++j) for(int k=0; k<3; ++k) Z[i][j] += X[i][k]*Y[k][j];
+    return Z;
+  };
+  auto matT = [](mat_t const& X) {
+    mat_t Z{};
+    for(int i=0; i<3; ++i) for(int j=0; j<3; ++j) Z[i][j] = X[j][i];
+    return Z;
+  };
+  mat_t B{}, Binv{};
+  {
+    nda::matrix<double> Bn(3,3);
+    for(int i=0; i<3; ++i) for(int j=0; j<3; ++j) Bn(i,j) = recv(i,j);
+    nda::inverse3_in_place(Bn);
+    for(int i=0; i<3; ++i) for(int j=0; j<3; ++j) { B[i][j] = recv(i,j); Binv[i][j] = Bn(i,j); }
+  }
+  std::vector<mat_t> rots;
+  for(long code=0; code<19683; ++code) {
+    mat_t M{};
+    long c = code;
+    for(int i=0; i<3; ++i) for(int j=0; j<3; ++j) { M[i][j] = double(c%3-1); c/=3; }
+    mat_t R = matmul(matmul(matT(B),matT(M)),matT(Binv));
+    mat_t RRt = matmul(R,matT(R));
+    bool ortho = true, ident = true;
+    for(int i=0; i<3; ++i) for(int j=0; j<3; ++j) {
+      ortho = ortho and (std::abs(RRt[i][j]-(i==j?1.0:0.0)) < 1e-8);
+      ident = ident and (std::abs(R[i][j]-(i==j?1.0:0.0)) < 1e-8);
+    }
+    if(ortho and not ident) rots.push_back(R);
+  }
+  REQUIRE( rots.size() > 0 );
+  auto apply = [](mat_t const& R, std::array<double,3> const& w) {
+    std::array<double,3> v{};
+    for(int i=0; i<3; ++i) for(int j=0; j<3; ++j) v[i] += R[i][j]*w[j];
+    return v;
+  };
+
+  // (b)
+  auto key = [](std::array<double,3> const& w) {
+    return std::array<long,3>{long(std::llround(w[0]*1e6)),long(std::llround(w[1]*1e6)),long(std::llround(w[2]*1e6))};
+  };
+  long nfail_q = 0, nfail_origin_umklapp = 0, nfail_origin_plain = 0, numklapp = 0;
+  // G axis of the interpolating vectors: union of the slots of S_q over the IBZ q, rho_g first
+  nda::array<double,2> dk_list(mf.nqpts_ibz(),3);
+  for(long iq=0; iq<mf.nqpts_ibz(); ++iq)
+    for(int a=0; a<3; ++a) dk_list(iq,a) = -mf.Qpts()(iq,a);
+  auto U = grids::sphere_union_slots(rho_g.gv_to_fft(),mesh,recv,ecut,dk_list);
+  REQUIRE( U.size() >= rho_g.size() );
+  for(long g=0; g<rho_g.size(); ++g) REQUIRE( U(g) == rho_g.gv_to_fft(g) );
+  for(long iq=0; iq<mf.nqpts_ibz(); ++iq) {
+    std::array<double,3> Q{mf.Qpts()(iq,0),mf.Qpts()(iq,1),mf.Qpts()(iq,2)};
+    nda::array<double,1> dk(3);
+    for(int a=0; a<3; ++a) dk(a) = -Q[a];
+    auto [miller,gcart,in_sphere] = grids::sphere_labels(U,mesh,recv,ecut,dk);
+    std::set<std::array<long,3>> Sq, So;
+    std::vector<std::array<double,3>> wq, wo;
+    for(long g=0; g<U.size(); ++g) {
+      std::array<double,3> w;
+      for(int a=0; a<3; ++a) w[a] = gcart(g,a) - Q[a];
+      if(in_sphere(g)) { Sq.insert(key(w)); wq.push_back(w); }
+    }
+    for(long g=0; g<rho_g.size(); ++g) {
+      std::array<double,3> wg;
+      for(int a=0; a<3; ++a) wg[a] = rho_g.g_vectors()(g,a) - Q[a];
+      So.insert(key(wg)); wo.push_back(wg);
+    }
+    for(auto const& R : rots) {
+      // R Q = Q + G0 with G0 in the reciprocal lattice: crystal coordinates (R Q - Q) B^-1
+      auto RQ = apply(R,Q);
+      bool in_lg = true, umklapp = false;
+      for(int j=0; j<3; ++j) {
+        double x = 0.0;
+        for(int a=0; a<3; ++a) x += (RQ[a]-Q[a]) * Binv[a][j];
+        in_lg = in_lg and (std::abs(x-std::round(x)) < 1e-8);
+        umklapp = umklapp or (std::abs(std::round(x)) > 0.5);
+      }
+      if(not in_lg) continue;
+      if(umklapp) ++numklapp;
+      auto equal_sets = [&](std::vector<std::array<double,3>> const& ws, std::set<std::array<long,3>> const& S) {
+        for(auto const& w : ws) if(S.count(key(apply(R,w))) == 0) return false;
+        return true;
+      };
+      if(not equal_sets(wq,Sq)) ++nfail_q;
+      if(not equal_sets(wo,So)) { if(umklapp) ++nfail_origin_umklapp; else ++nfail_origin_plain; }
+    }
+  }
+  app_log(2, "thc_ecut_center_q_geometry: umklapp (q,R) pairs: {}, failures: q {}, origin umklapp {}, origin plain {}",
+          numklapp, nfail_q, nfail_origin_umklapp, nfail_origin_plain);
+  REQUIRE( numklapp > 0 );
+  REQUIRE( nfail_q == 0 );               // the q-centred sphere is invariant under every little-group rotation
+  REQUIRE( nfail_origin_plain == 0 );
+  REQUIRE( nfail_origin_umklapp > 0 );   // teeth: the origin-centred sphere is not, for umklapp rotations
+
+  // (c) collision count of max_aliases
+  double ecut_max = grids::shifted_sphere_ecut_max(mesh,recv);
+  REQUIRE( ecut_max > ecut );  // the mesh of this fixture holds the sphere alias-free (else thc has enlarged it)
+  {
+    std::mt19937 gen(7);
+    std::uniform_real_distribution<double> uni(-1.0,1.0);
+    nda::array<double,1> dk(3);
+    for(int trial=0; trial<10; ++trial) {
+      for(int a=0; a<3; ++a) dk(a) = 2.0*uni(gen);
+      REQUIRE( max_aliases(mesh,recv,0.999*ecut_max,dk) <= 1 );
+    }
+  }
+  {
+    auto dk = dk_at_shortest_superlattice_midpoint(mesh,recv);
+    REQUIRE( max_aliases(mesh,recv,1.001*ecut_max,dk) >= 2 );
+  }
+}
+
+// grids::enlarge_mesh_for_shifted_sphere on a simple-cubic cell whose sphere radius in units of |b| has the fractional
+// part 0.7: find_fft_mesh boxes the origin-centred sphere with N = 11, but N |b| < 2 sqrt(2 ecut), so a slot can carry
+// two aliases of the q-centred sphere; the enlarged mesh (13) cannot.
+TEST_CASE("thc_ecut_center_mesh_enlarge", "[methods]")
+{
+  auto& mpi = utils::make_unit_test_mpi_context();
+  double b = 2.0*3.14159265358979323846/10.0;
+  nda::array<double,2> recv(3,3);
+  recv() = 0.0;
+  for(int i=0; i<3; ++i) recv(i,i) = b;
+  double ecut = 0.5*std::pow(5.7*b,2);
+  std::vector<utils::symm_op> symm(1);
+  symm[0].R() = 0.0; symm[0].Rinv() = 0.0; symm[0].ft() = 0.0;
+  for(int i=0; i<3; ++i) { symm[0].R(i,i) = 1.0; symm[0].Rinv(i,i) = 1.0; }
+
+  nda::array<int,1> mesh = grids::find_fft_mesh(mpi->comm,ecut,recv,symm);
+  REQUIRE( mesh(0) == 11 );
+  REQUIRE( ecut >= grids::shifted_sphere_ecut_max(mesh,recv) );
+  // teeth: the sphere centred at the midpoint of the shortest superlattice vector puts two aliases on one slot
+  REQUIRE( max_aliases(mesh,recv,ecut,dk_at_shortest_superlattice_midpoint(mesh,recv)) >= 2 );
+
+  nda::array<int,1> mesh2 = grids::enlarge_mesh_for_shifted_sphere(mesh,ecut,recv,symm);
+  REQUIRE( mesh2(0) == 13 );
+  REQUIRE( mesh2(1) == 13 );
+  REQUIRE( mesh2(2) == 13 );
+  REQUIRE( ecut < grids::shifted_sphere_ecut_max(mesh2,recv) );
+  REQUIRE( max_aliases(mesh2,recv,ecut,dk_at_shortest_superlattice_midpoint(mesh2,recv)) <= 1 );
+  // a mesh that already holds is returned unchanged
+  nda::array<int,1> mesh3 = grids::enlarge_mesh_for_shifted_sphere(mesh2,ecut,recv,symm);
+  REQUIRE( mesh3(0) == mesh2(0) );
+}
+
+// thc with ecut_center = "q" on a simple-cubic mean field (SrVO3, ecut = 1.4 ecutwfc): the FFT mesh of the origin sphere
+// (find_fft_mesh) is too small for the q-centred sphere, so the constructor enlarges it (and logs it); the build then
+// runs on the larger mesh (swfc_to_rho, pivot search, Muv). The mesh is the one of grids::enlarge_mesh_for_shifted_sphere
+// and holds the sphere alias-free, while "origin" keeps the find_fft_mesh mesh.
+TEST_CASE("thc_ecut_center_mesh_enlarge_wiring", "[methods]")
+{
+  auto& mpi = utils::make_unit_test_mpi_context();
+  auto mf = mf::default_MF(mpi, "qe_svo222_sym");
+  REQUIRE( mf.has_wfc_grid() );
+  double ecut = 1.4*mf.wfc_truncated_grid()->ecut();
+
+  auto pt_origin = make_thc_ptree(ecut,1,1024,1e-3,1);
+  methods::thc thc_origin(std::addressof(mf), *mpi, pt_origin);
+  auto mesh0 = thc_origin.get_fft_mesh();
+
+  auto pt_q = make_thc_ptree(ecut,1,1024,1e-3,1);
+  pt_q.put("ecut_center","q");
+  methods::thc thc_q(std::addressof(mf), *mpi, pt_q);
+  auto mesh = thc_q.get_fft_mesh();
+
+  // the origin mesh is not alias-free for this ecut, the enlarged one is
+  nda::array<int,1> m0(3);
+  for(int i=0; i<3; ++i) m0(i) = int(mesh0(i));
+  REQUIRE( thc_origin.get_rho_g().ecut() >= grids::shifted_sphere_ecut_max(m0,mf.recv()) );
+  auto expected = grids::enlarge_mesh_for_shifted_sphere(m0,thc_origin.get_rho_g().ecut(),mf.recv(),mf.symm_list());
+  for(int i=0; i<3; ++i) {
+    REQUIRE( mesh(i) == expected(i) );
+    REQUIRE( mesh(i) > mesh0(i) );
+  }
+  nda::array<int,1> m(3);
+  for(int i=0; i<3; ++i) m(i) = int(mesh(i));
+  REQUIRE( thc_q.get_rho_g().ecut() < grids::shifted_sphere_ecut_max(m,mf.recv()) );
+  // the same sphere of G at dk = 0
+  REQUIRE( thc_q.get_rho_g().size() == thc_origin.get_rho_g().size() );
+
+  // the build runs on the larger mesh
+  auto [ri,Xa,Xb] = thc_q.interpolating_points<HOST_MEMORY>();
+  REQUIRE( ri.size() > 0 );
+  auto Muv = thc_q.evaluate<HOST_MEMORY>(ri,Xa,Xb);
+}
 
 } // bdft_tests

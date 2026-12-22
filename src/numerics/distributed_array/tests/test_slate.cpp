@@ -43,6 +43,8 @@
 #include "utilities/test_common.hpp"
 #include "utilities/lr_utils.hpp"
 #include "methods/scr_coulomb/scr_coulomb_fourier_t.h"
+#include "methods/scr_coulomb/wq_tail_balance.hpp"
+#include "methods/scr_coulomb/lr_scr_coulomb_t.hpp"
 
 namespace bdft_tests
 {
@@ -1047,4 +1049,200 @@ TEST_CASE("distributed_dyson_lu_solve", "[math]")
   }
 }
 
+// slate_ops::lu_solve<true> on a Hermitian matrix: the SLATE branch (grids over the world communicator) vs the serial
+// getrf/getrs branch (one 1x1 grid per rank, which ignores `hermitian`) vs X_ref = A^-1 B (dense nda::inverse), as
+// thc::intvec_impl calls it for the least-squares fit (C(q) X = Z(q)) and the overlap inverse. The two branches agree
+// only because A is Hermitian. Relative Frobenius errors below 1e-12, at sizes not divisible by the rank count or tile.
+TEST_CASE("lu_solve_hermitian_serial_vs_slate", "[math]")
+{
+  auto world = boost::mpi3::environment::get_world_instance();
+  auto self = world.split(world.rank());
+
+  for (long N : {40l, 97l}) {
+    const long M = N + 11;
+    std::mt19937 gen(4321);
+    std::normal_distribution<double> dist(0.0, 1.0);
+    nda::matrix<ComplexType> G(N, N), B(N, M);
+    for (long i = 0; i < N; ++i) {
+      for (long j = 0; j < N; ++j) G(i, j) = ComplexType(dist(gen), dist(gen));
+      for (long j = 0; j < M; ++j) B(i, j) = ComplexType(dist(gen), dist(gen));
+    }
+    // A = G G^H / N + 0.5 I, exactly Hermitian (symmetrized)
+    nda::matrix<ComplexType> A(N, N);
+    for (long i = 0; i < N; ++i)
+      for (long j = 0; j < N; ++j) {
+        ComplexType a(0.0), b(0.0);
+        for (long k = 0; k < N; ++k) {
+          a += G(i, k) * std::conj(G(j, k));
+          b += G(j, k) * std::conj(G(i, k));
+        }
+        A(i, j) = 0.5 * (a + std::conj(b)) / double(N);
+      }
+    for (long i = 0; i < N; ++i) A(i, i) = ComplexType(A(i, i).real() + 0.5, 0.0);
+    nda::matrix<ComplexType> X_ref(nda::inverse(A) * B);
+    double X_ref_norm = nda::frobenius_norm(X_ref);
+
+    auto check_grid = [&](auto& comm, long np_i, long np_j, long bsize, const char* label) {
+      using Array_2D_t = nda::array<ComplexType, 2>;
+      auto dA = make_distributed_array<Array_2D_t>(comm, shape_t<2>{np_i, np_j}, shape_t<2>{N, N},
+                                                   shape_t<2>{bsize, bsize}, true);
+      auto dB = make_distributed_array<Array_2D_t>(comm, shape_t<2>{np_i, np_j}, shape_t<2>{N, M},
+                                                   shape_t<2>{bsize, bsize}, true);
+      dA.local() = A(dA.local_range(0), dA.local_range(1));
+      dB.local() = B(dB.local_range(0), dB.local_range(1));
+      long info = math::nda::slate_ops::lu_solve<true>(dA, dB);
+      REQUIRE(info == 0);
+      double err = 0.0;
+      auto Bloc = dB.local();
+      for (auto [i, in] : itertools::enumerate(dB.local_range(0)))
+        for (auto [j, jn] : itertools::enumerate(dB.local_range(1)))
+          err += std::norm(Bloc(i, j) - X_ref(in, jn));
+      err = std::sqrt(comm.all_reduce_value(err, std::plus<>{})) / X_ref_norm;
+      app_log(2, "  lu_solve<true> ({}): N = {}, pgrid = ({}, {}), bsize = {}, rel err vs A^-1 B = {:.3e}",
+              label, N, np_i, np_j, bsize, err);
+      INFO(label << ": N = " << N << ", pgrid = (" << np_i << ", " << np_j << "), bsize = " << bsize);
+      CHECK(err < 1e-12);
+    };
+
+    for (auto [np_i, np_j, bsize] : dyson_grids(world.size(), N, 16))
+      check_grid(world, np_i, np_j, bsize, "slate");
+    check_grid(self, 1, 1, std::min(16l, N), "serial");
+  }
+}
+
+// Whole-frequency owner slices vs an indexed tiled reference in both directions.
+// Nonuniform sizes catch dropped frequencies, wrong q labels and duplicate rows.
+TEST_CASE("lr_w_frequency_distribution", "[math]")
+{
+  auto world = boost::mpi3::environment::get_world_instance();
+  const long ranks = world.size();
+  if (ranks < 2) return;
+  const long n = 2*ranks + 1, nq = ranks/2 + 1 - (ranks == 2), nw = 7;
+  auto tiled = make_distributed_array<nda::array<ComplexType,4>>(
+      world, {1,1,ranks,1}, {nw,nq,n,n}, {1,1,1,n});
+  auto values = [](auto& array, bool initialize) {
+    auto x = array.local();
+    auto [w0,q0,p0,r0] = array.origin();
+    double error = 0;
+    for (long w = 0; w < x.extent(0); ++w)
+      for (long q = 0; q < x.extent(1); ++q)
+        for (long p = 0; p < x.extent(2); ++p)
+          for (long r = 0; r < x.extent(3); ++r) {
+            ComplexType v(w+w0+7*(q+q0), p+p0+array.global_shape()[2]*(r+r0));
+            if (initialize) x(w,q,p,r) = v;
+            else error += std::norm(x(w,q,p,r)-v);
+          }
+    return error;
+  };
+  values(tiled, true);
+  using cache = methods::solvers::lr_w_irrep_cache;
+  auto [q,lo,hi] = cache::frequency_slice(nw, ranks, world.rank(), std::vector<double>(nq,1.));
+  cache::matrices owned(std::addressof(world), {ranks,1,1,1}, tiled.global_shape(),
+                        {hi-lo,1,n,n}, {lo,q,0,0}, {1,1,n,n});
+  math::nda::redistribute(tiled, owned);
+  auto error = values(owned, false);
+  tiled.local() = ComplexType{};
+  math::nda::redistribute(owned, tiled);
+  REQUIRE(error == 0);
+  REQUIRE(values(tiled, false) == 0);
+}
+
+TEST_CASE("wq_tail_balance", "[math]")
+{
+  // wq_tail_balance_t on (w, q, P, Q) layouts with uneven q pools vs the plain layout: every lent row reaches its
+  // borrower unchanged, each rank processes floor or ceil of nq*nw/nqpools matrices (also with fewer q points than
+  // pools: the pools beyond the last q borrow), and a row changed on the
+  // borrower returns to the owner's slot (exact copies).
+  using methods::solvers::wq_tail_balance_t;
+  using Array_4D_t = nda::array<ComplexType, 4>;
+  auto world = boost::mpi3::environment::get_world_instance();
+  const long np = world.size();
+  const long nw = 7, NP = 6;
+  auto value = [](long w, long q, long P, long Q) { return ComplexType(w + 100 * q, P + 10 * Q); };
+
+  // (npools, np_P, np_Q, nq): q pools of single ranks, and of two ranks when np is even
+  // also fewer q points than pools (the pools beyond the last q hold none, as in W_omega_balanced_proc_grid)
+  std::vector<std::array<long, 4>> cases = {{np, 1, 1, 2 * np + 1}, {np, 1, 1, 3 * np - 1}, {np, 1, 1, np - np / 4 - 1},
+                                            {np, 1, 1, (np + 1) / 2}};
+  if (np % 2 == 0) cases.push_back({np / 2, 2, 1, np + 1});
+  std::erase_if(cases, [](auto const& c) { return c[3] < 1; });
+  for (auto [npools, npP, npQ, nq] : cases) {
+    INFO("npools = " << npools << ", (P, Q) grid = (" << npP << ", " << npQ << "), nq = " << nq);
+    auto dX = make_distributed_array<Array_4D_t>(world, {1, npools, npP, npQ}, {nw, nq, NP, NP}, {1, 1, 1, 1});
+    auto X = dX.local();
+    auto [ow, oq, oP, oQ] = dX.origin();
+    for (long w = 0; w < X.extent(0); ++w)
+      for (long q = 0; q < X.extent(1); ++q)
+        for (long P = 0; P < X.extent(2); ++P)
+          for (long Q = 0; Q < X.extent(3); ++Q) X(w, q, P, Q) = value(w, q + oq, P + oP, Q + oQ);
+
+    wq_tail_balance_t balance(dX);
+    REQUIRE(balance.active() == (nq % npools != 0));
+    long nq_loc = X.extent(1);
+    long nmat = nq_loc * nw - (balance.tail() >= 0 ? nw - balance.n_kept() : 0) + balance.n_borrowed();
+    long nmax = world.all_reduce_value(nmat, boost::mpi3::max<>{});
+    long nmin = world.all_reduce_value(nmat, boost::mpi3::min<>{});
+    REQUIRE(nmax == (nq * nw + npools - 1) / npools);
+    REQUIRE(nmin == nq * nw / npools);
+
+    nda::array<ComplexType, 3> B;
+    balance.lend_rows(X, B);
+    long n = nq / npools, npq = npP * npQ;
+    for (auto const& seg : balance.borrowed()) {
+      long owner_pool = seg.peer / npq;
+      long q_tail = (owner_pool + 1) * (n + 1) - 1;
+      for (long w = seg.w0; w < seg.w1; ++w)
+        for (long P = 0; P < B.extent(1); ++P)
+          for (long Q = 0; Q < B.extent(2); ++Q)
+            REQUIRE(B(seg.row0 + w - seg.w0, P, Q) == value(w, q_tail, P + oP, Q + oQ));
+    }
+    B *= ComplexType(-1.0);
+    balance.return_rows(B, X);
+    long tail = balance.tail();
+    for (long w = 0; w < nw; ++w)
+      for (long q = 0; q < nq_loc; ++q) {
+        double sign = (q == tail and w >= balance.n_kept()) ? -1.0 : 1.0;
+        for (long P = 0; P < X.extent(2); ++P)
+          for (long Q = 0; Q < X.extent(3); ++Q) REQUIRE(X(w, q, P, Q) == sign * value(w, q + oq, P + oP, Q + oQ));
+      }
+  }
+}
+
+
+// Artificially make rank 0 slow. Check that equal column gauges allow exact
+// transfers and opposite gauges leave every projected row on its old rank.
+TEST_CASE("lr_w_shared_basis", "[math]")
+{
+  auto world = boost::mpi3::environment::get_world_instance();
+  const long ranks = world.size();
+  if (ranks < 2) return;
+  auto W = make_distributed_array<nda::array<ComplexType,4>>(
+      world, {1,ranks,1,1}, {6,ranks,1,1}, {1,1,1,1});
+  for (bool mismatch : {true,false}) {
+    methods::solvers::lr_w_irrep_cache cache;
+    auto& b = cache.bases.emplace_back();
+    b.Np = 1;
+    b.n_H = 2;
+    b.irrep_dim = b.irrep_mult = {1};
+    b.col_ptr = b.z_block_offset = {0,1};
+    b.row = b.col0 = {0};
+    b.val = {mismatch && !world.root() ? -1. : 1.};
+    cache.sample = world.root() ? 60. : 1.;
+    for (long w = 0; w < 6; ++w) {
+      auto& leg = cache.rows.emplace_back().right;
+      leg.basis = &b;
+      leg.blocks = {ComplexType(w,world.rank())};
+    }
+    cache.lend_checked(W, [&](long) -> auto const& { return b; });
+    CHECK(cache.kept + long(cache.guest.size()) == long(cache.rows.size()));
+    for (long i=0; i<cache.kept; ++i)
+      CHECK(cache.rows[i].right.blocks[0] == ComplexType(i,world.rank()));
+    for (long i=0; i<long(cache.guest.size()); ++i)
+      CHECK(cache.rows[cache.kept+i].right.blocks[0] == ComplexType(cache.guest[i],0));
+    long moved=cache.guest.size();
+    MPI_Allreduce(MPI_IN_PLACE,&moved,1,MPI_LONG,MPI_SUM,world.get());
+    CHECK((moved == 0) == mismatch);
+    if (world.root()) CHECK(cache.kept + moved == 6);
+  }
+}
 } // bdft_tests
