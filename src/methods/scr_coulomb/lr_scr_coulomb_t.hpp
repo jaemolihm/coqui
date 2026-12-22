@@ -64,10 +64,7 @@ namespace solvers {
   class lr_scr_coulomb_t {
   public:
     long n_field_slots() const { return long(_reps().size()); }
-    void set_field_stars(lr_field_stars const& stars, bool vector) {
-      _stars = &stars;
-      _vector = vector;
-    }
+    void set_field_stars(lr_field_stars const& stars) { _stars = &stars; }
 
     // Concrete LR distributed-array type (host, mpi3); used by the W_full(q+Q)
     // member cache below.
@@ -128,7 +125,6 @@ namespace solvers {
      * @param dW_full_wqPQ    - [IN] W_c(iω) + V on the q-dist distribution
      *                          (scr_coulomb_fourier_t::ft_buffer_dist), not consumed
      * @param thc             - [IN] THC-ERI handler
-     * @param compact_field - [IN] replace the output by representative ΔW for tile-local field consumers
      * @param pi_masked       - [IN] ΔΠ is the pair-masked M ⊙ ΔΠ of lr_rpa_pi(tr_pairing) (needs tr_pairing operands)
      */
     template<nda::MemoryArrayOfRank<4> local_Array_t, typename communicator_t,
@@ -137,7 +133,7 @@ namespace solvers {
         memory::darray_t<local_Array_t, communicator_t>& dDeltaPi_tqPQ,
         const dW_full_t& dW_full_wqPQ,
         THC_ERI auto& thc,
-        bool pi_masked = false, bool compact_field = false);
+        bool pi_masked = false);
 
     /**
      * LR W Dyson in Matsubara frequency space (in-place).
@@ -150,7 +146,6 @@ namespace solvers {
      * block size, since each one's SLATE tile map is built from its own block
      * size. On output, dDeltaPi_wqPQ contains ΔW_c(iω).
      *
-     * With w_irrep_blocks the previously cached W blocks must correspond to this layout.
      * solve_lr_dyson_W supplies the
      * (q+Q) operand from _dW_full_qpQ_wqPQ, the balance with the borrowed rows and
      * the q-pool communicator (all built once in build_W_full_operands); for Q=Γ it passes dW_full_wqPQ
@@ -220,16 +215,10 @@ namespace solvers {
 
   private:
     lr_field_stars const* _stars = nullptr;
-    bool _vector = false;
-    std::vector<long> _padded_reps;
     std::vector<long> const& _reps() const {
-      if (!_padded_reps.empty()) return _padded_reps;
       static const std::vector<long> empty;
       return _stars ? _stars->q.representatives : (_pairs ? _pairs->reps : empty);
     }
-
-    template<class DRep, class DFull>
-    void _expand_field_stars(DRep& rep, DFull& full);
 
     std::shared_ptr<lr_w_irrep_cache> _blocks;
     utils::TimerManager _Timer;

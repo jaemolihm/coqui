@@ -1190,21 +1190,11 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   // stay valid while p is used.
   // W.ops and W_scalar_ops must outlive the lr_driver that p is given to.
   // exclude_hartree_head stays false: at Q = 0 the THC Coulomb has no G = 0 term, so V is already V̄ (lr_hf::build_Uq_PQ).
-  // A1 and A2 evaluate ΔW; Σ'' and v_z do not. With field_ibz, A1 and A2 each build their W frequency cache (block cache) from
-  // the W operands of their star set (W_scalar_ops and blocks_sc for A1, W.ops and blocks for A2); the dense run has no block cache (blocks and blocks_sc are null) and both phases read W_full from the shared W.ops.
+  // A1 and A2 evaluate ΔW; Σ'' and v_z do not. With field_ibz, A1 and A2 read W_full from the frequency layout of their block
+  // cache (blocks_sc, blocks), which the parent B3 assembly filled, or from their W operands when that layout does not apply
+  // (W_scalar_ops for A1, W.ops for A2); the dense run has no block cache (blocks and blocks_sc are null) and both phases read W_full from the shared W.ops.
   solvers::lr_hf_U_cache hf_U_cache;
   lr_W_operands* W_ops_sc = field_ibz ? &W_scalar_ops : W.ops.get();  // W operands of the A1 and Σ'' solves
-  // The q-distributed W_full(iω) of `ops` is dead once the lr_setup of the phase has assigned it to the frequency
-  // owners of `cache`. Streamed field W only (the parent B3 assembly writes the cache directly when its layout applies,
-  // and leaves no q-distributed copy): a loaded or reuse_W operand is never dropped.
-  auto release_q_dist_W = [&](std::shared_ptr<solvers::lr_w_irrep_cache> const& cache, lr_W_operands& ops) {
-    if (field_ibz && cache && cache->frequency_W && ops.dW_full_wqPQ) {
-      utils::check(cache->frequency_W->global_shape() == ops.dW_full_wqPQ->global_shape(),
-                   "field W: frequency cache shape mismatch");
-      ops.dW_full_wqPQ.reset();
-      app_log(2,"field_ibz: released q-distributed W after frequency cache setup");
-    }
-  };
   // The lr_params of a phase on the star set `phase_stars` and the W block cache `phase_blocks`
   auto make_params = [&](lr_kernel_spec const& kernel, opt_const_view_5D_t DeltaH_wskij_source,
                          lr_field_stars const* phase_stars, std::shared_ptr<solvers::lr_w_irrep_cache> const& phase_blocks) {
@@ -1237,8 +1227,6 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     lr_driver driver(gs_dyson, q_vec);
     auto p = make_params(kernel_a, /*DeltaH_wskij_source=*/std::nullopt, sc_stars, blocks_sc);
     driver.lr_setup(sG_wskij, thc, W_ops_sc, p);
-    // A1 has finished assigning W to its frequency owners
-    release_q_dist_W(blocks_sc, *W_ops_sc);
     // 4.1 ΔH0 = S solve, ΔF and ΔΣ of its final Dyson pass
     auto sS_slots = slice_at_representatives(*mpi, sS_skij.local(), sc_stars);
     opt_const_view_4D_t S_h0 = sS_skij.local();  // ΔH0 = S on the slots of the solve
@@ -1414,7 +1402,6 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     // The hessian stores ΔG of every mode; an extra-mode solve of a Σ-free kernel has no dynamic source to trigger it
     p.save_DeltaG = with_extra;
     driver.lr_setup(sG_wskij, thc, W.ops.get(), p);
-    release_q_dist_W(blocks, *W.ops);  // the W frequency cache of the z-subgroup stars is built just now
     lr_hessian_t hessian(mpi, ft, k_weight_resp, spin_factor, n_modes, has_sigma, ns, nk_resp, nb, /*plain_only=*/false,
                          /*has_dynamic_source=*/true);
     const auto S_norm_sk = norm_S_sk(sS_skij, stars ? &*stars : nullptr);

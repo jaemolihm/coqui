@@ -215,19 +215,18 @@ void lr_scr_coulomb_t::build_W_full_operands(
   _ranks_per_node = ranks_per_node;
   // Operands of the Dyson: the full W_full, or the compact W_full(rep) of the TR pairs
   const dArr4D_concrete_t* dW_ops = &dW_full_wqPQ;
-  if (_stars && dW_full_wqPQ.global_shape()[1] == long(_stars->q.representatives.size())) {
-    utils::check(_is_q_gamma && !tr_pairing, "compact field W requires Gamma");
+  if (_stars) {
+    // field_ibz: W is the compact field W of the representatives
+    utils::check(dW_full_wqPQ.global_shape()[1] == long(_stars->q.representatives.size()) && _is_q_gamma && !tr_pairing,
+                 "field_ibz needs the compact field W (one row per representative) at Γ without TR pairing");
     _init_kpq_map(thc);
-  } else if (tr_pairing || _stars) {
-    utils::check(!_stars || (_is_q_gamma && !tr_pairing), "field_ibz needs Gamma without TR pairing");
+  } else if (tr_pairing) {
     // Pairs {q, -(q+Q)}: W_full(rep) and W_full(rep+Q) on the q-dist layout of the representatives
     using math::nda::make_distributed_array;
     _Timer.start("LR_W_COMM_QPQ");
     _init_kpq_map(thc);
-    if (tr_pairing) {
-      _pairs.emplace(utils::make_tr_pair_map(thc.MF()->kpts_crystal(), _q_pert));
-      _partners = _pairs->partners;
-    }
+    _pairs.emplace(utils::make_tr_pair_map(thc.MF()->kpts_crystal(), _q_pert));
+    _partners = _pairs->partners;
 
     // 1. W_full on a q-undivided layout, where every rank holds all q of its (w, P, Q) block; one redistribute
     //    serves both row selections. The redistribute only reads its source; the const_cast is for its signature.
@@ -238,21 +237,6 @@ void lr_scr_coulomb_t::build_W_full_operands(
     math::nda::redistribute(const_cast<dArr4D_concrete_t&>(dW_full_wqPQ), W_qloc);
 
     // 2. W_full(rep) and W_full(rep+Q)
-    // A nearly full q pool can force distributed pivot products for all rows.
-    // Duplicate a real W and ΔΠ row to keep the fused FT layout. Expansion
-    // reads only the original star slots, so no padding enters physical sums.
-    _padded_reps.clear();
-    if (_stars) {
-      auto const& physical = _stars->q.representatives;
-      long nr = physical.size(), ranks = dW_full_wqPQ.communicator()->size();
-      long padded = ((nr + ranks - 1) / ranks) * ranks;
-      if (padded > nr && 4 * (padded - nr) <= nr &&
-          scr_coulomb_fourier_t::ft_buffer_dist(ranks, {nw, nr, NP, NP}).first[1] < ranks) {
-        _padded_reps = physical;
-        _padded_reps.resize(padded, physical.front());
-        app_log(2, "field_ibz: W layout {} physical q, {} padded slots", nr, padded);
-      }
-    }
     _dW_rep_wqPQ.emplace(_select_q_rows(W_qloc, _reps()));
     dW_ops = &*_dW_rep_wqPQ;
     if (not _is_q_gamma) {
@@ -262,6 +246,7 @@ void lr_scr_coulomb_t::build_W_full_operands(
     }
     _Timer.stop("LR_W_COMM_QPQ");
   } else {
+    // All q points, W_full(q) and W_full(q+Q)
     build_W_full_qpQ(dW_full_wqPQ, thc);
   }
   // LR_W_COMM_BALANCE times this setup only; the per-call ΔΠ lend and return are part of EVALUATE_LR_W
@@ -269,17 +254,11 @@ void lr_scr_coulomb_t::build_W_full_operands(
   if (blocks && _stars && _is_q_gamma) {
     const auto [nw,nq,n,m] = dW_ops->global_shape();
     long ranks = dW_ops->communicator()->size();
-    if (lr_w_irrep_cache::frequency_layout(ranks, nw, nq)) {
-      // Activation is collective. The same physical representatives are used
-      // by A1 and A2, including rows whose W needs the dense fallback.
-      if (!blocks->frequency_W) {
-        auto& W = blocks->frequency_W.emplace(
-            lr_w_irrep_cache::frequency_buffer(dW_ops->communicator(), dW_ops->global_shape(), thc, _reps()));
-        math::nda::redistribute(const_cast<dArr4D_concrete_t&>(*dW_ops), W);
-        app_log(2, "LR W frequency distribution: {} ranks, {} q", ranks, nq);
-      }
-      dW_ops = &*blocks->frequency_W;
-    }
+    // The field W builder (assemble_field_W_from_parent_B3) writes W into the frequency layout of the cache whenever
+    // lr_w_irrep_cache::frequency_layout applies, with the same arguments
+    if (lr_w_irrep_cache::frequency_layout(ranks, nw, nq))
+      utils::check(blocks->frequency_W && std::addressof(*blocks->frequency_W) == dW_ops,
+                   "build_W_full_operands: the field W is not the frequency layout of the block cache");
   }
   // q pool of this rank: the ranks sharing its (w, q) block, ordered by rank (the SLATE grid of one matrix)
   auto origin = dW_ops->origin();
@@ -293,17 +272,11 @@ void lr_scr_coulomb_t::build_W_full_operands(
   _Timer.stop("LR_W_COMM_BALANCE");
   if (blocks && _pool_comm->size() == 1) {
     _blocks = std::move(blocks);
-    if (_blocks->bases.empty()) {
-      _Timer.start("LR_W_BLOCK_SETUP");
-      _blocks->build(thc, *dW_ops, _is_q_gamma ? nullptr : &*_dW_full_qpQ_wqPQ,
-                     _W_full_borrowed, _W_full_qpQ_borrowed, _reps(), _kpq_map, _stars != nullptr);
-      _Timer.stop("LR_W_BLOCK_SETUP");
-    } else {
-      utils::check(_is_q_gamma && _blocks->representatives == _reps(),
-                   "LR W block reuse requires identical Γ representative layouts");
-      if (_blocks->schedule) _blocks->schedule->lend(dW_ops->local(), _W_full_borrowed);
-      app_log(2, "LR W blocks: reusing cached Γ operands for this phase");
-    }
+    utils::check(_blocks->bases.empty(), "build_W_full_operands: a block cache is built once (one cache per lr_driver)");
+    _Timer.start("LR_W_BLOCK_SETUP");
+    _blocks->build(thc, *dW_ops, _is_q_gamma ? nullptr : &*_dW_full_qpQ_wqPQ,
+                   _W_full_borrowed, _W_full_qpQ_borrowed, _reps(), _kpq_map, _stars != nullptr);
+    _Timer.stop("LR_W_BLOCK_SETUP");
   } else if (blocks) {
     app_log(1, "LR W blocks: distributed pivot tiles require dense products");
   }
@@ -512,27 +485,13 @@ void lr_scr_coulomb_t::solve_lr_dyson_W(
     memory::darray_t<local_Array_t, communicator_t>& dDeltaPi_tqPQ,
     const dW_full_t& dW_full_wqPQ,
     THC_ERI auto& thc,
-    bool pi_masked, bool compact_field)
+    bool pi_masked)
 {
-  if (compact_field && _stars && dDeltaPi_tqPQ.global_shape()[1] == n_field_slots()) {
-    // Π already wrote the representative slots. Keep this layout through
-    // the two FTs and the Dyson solve. M2 may also supply W directly.
-    utils::check(!pi_masked && _is_q_gamma, "Compact field Dyson requires unmasked Γ slots");
-    if (dW_full_wqPQ.global_shape()[1] == n_field_slots())
-      _solve_lr_dyson_W_on(dDeltaPi_tqPQ, dW_full_wqPQ, thc);
-    else {
-      utils::check(_dW_rep_wqPQ && _dW_rep_wqPQ->global_shape()[1] == n_field_slots(),
-                   "Missing field W representatives");
-      _solve_lr_dyson_W_on(dDeltaPi_tqPQ, *_dW_rep_wqPQ, thc);
-    }
-    return;
-  }
-
-  // Every q is already in physical order when each star is a singleton.
-  // build_W_full_operands then used W directly and made no selected copy.
-  if (!_pairs && (!_stars || _stars->q.covers_full_mesh())) {
+  // Dyson on all q points, or on the representative slots of field_ibz (ΔΠ and W have the same slots)
+  if (!_pairs) {
     utils::check(!pi_masked, "solve_lr_dyson_W: a masked ΔΠ needs the tr_pairing operands");
-    // Dyson on all q points
+    utils::check(dW_full_wqPQ.global_shape()[1] == dDeltaPi_tqPQ.global_shape()[1],
+                 "solve_lr_dyson_W: ΔΠ and W_full must have the same q slots");
     _solve_lr_dyson_W_on(dDeltaPi_tqPQ, dW_full_wqPQ, thc);
     return;
   }
@@ -565,57 +524,15 @@ void lr_scr_coulomb_t::solve_lr_dyson_W(
 
     // 2. TR-even check of the pair relation ΔΠ(-(q+Q)) = ΔΠ(q)^T, then ΔW_rep = W_full(rep+Q) ΔΠ_rep W_full(rep)
     _Timer.start("LR_W_TR_PAIR");
-    if (_pairs) _check_tr_pair_relation(dDeltaPi_rep, dDeltaPi_tqPQ);
+    _check_tr_pair_relation(dDeltaPi_rep, dDeltaPi_tqPQ);
     _Timer.stop("LR_W_TR_PAIR");
   }
   _solve_lr_dyson_W_on(dDeltaPi_rep, *_dW_rep_wqPQ, thc);
 
   // 3. ΔW(τ, reps[r]) = ΔW_rep(τ, r), ΔW(τ, -(q+Q)) = ΔW(τ, q)^T
   _Timer.start("LR_W_TR_PAIR");
-  if (compact_field) dDeltaPi_tqPQ = std::move(dDeltaPi_rep);
-  else if (_stars) _expand_field_stars(dDeltaPi_rep, dDeltaPi_tqPQ);
-  else _expand_tr_pairs(dDeltaPi_rep, dDeltaPi_tqPQ);
+  _expand_tr_pairs(dDeltaPi_rep, dDeltaPi_tqPQ);
   _Timer.stop("LR_W_TR_PAIR");
-}
-
-// The point-group action permutes both pivot axes. With split pivot tiles, put
-// entire matrices on each time rank temporarily so even nonlocal images are exact.
-template<class DRep, class DFull>
-void lr_scr_coulomb_t::_expand_field_stars(DRep& rep, DFull& full) {
-  auto& comm = *full.communicator();
-  auto const& piv = _stars->piv;
-  auto const& star = _stars->q;
-  auto [nt,nq,np,nqaux] = full.global_shape();
-  std::vector<long> slot(nq);
-  for (long r = 0; r < long(star.representatives.size()); ++r) slot[star.representatives[r]] = r;
-  auto expand = [&](auto src, auto dst) {
-    for (long t = 0; t < src.extent(0); ++t)
-      for (long i = 0; i < nq; ++i) {
-        long r = slot[star.rep(i)];
-        if (star.rep(i) == i) {
-          dst(t,i,nda::ellipsis{}) = src(t,r,nda::ellipsis{});
-          continue;
-        }
-        for (long p = 0; p < np; ++p) {
-          auto a = (_vector ? star.sign[i] : 1.0) * piv.q_phase(i,p);
-          auto row = src(t,r,piv.q_perm(i,p),nda::range::all);
-          for (long q = 0; q < nqaux; ++q)
-            dst(t,i,p,q) = a * std::conj(piv.q_phase(i,q))
-                           * (star.anti[i] ? src(t,r,piv.q_perm(i,q),piv.q_perm(i,p)) : row(piv.q_perm(i,q)));
-        }
-      }
-  };
-  if (full.grid()[0] == comm.size()) {
-    expand(rep.local(), full.local());
-    return;
-  }
-  using math::nda::make_distributed_array;
-  std::array<long,4> grid{comm.size(),1,1,1};
-  auto src = make_distributed_array<nda::array<ComplexType,4>>(comm, grid, rep.global_shape());
-  auto dst = make_distributed_array<nda::array<ComplexType,4>>(comm, grid, full.global_shape());
-  math::nda::redistribute(rep, src);
-  expand(src.local(), dst.local());
-  math::nda::redistribute(dst, full);
 }
 
 // Contract in lr_scr_coulomb_t.hpp.
@@ -796,8 +713,8 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
   auto w_bsize = dW_full_wqPQ.block_size();
   if (_blocks && _blocks->frequency_W &&
       std::addressof(dW_full_wqPQ)==std::addressof(*_blocks->frequency_W)) {
-    // The q-distributed equilibrium copy was released. Derive the same FT
-    // staging grid independently of the (ω,q) ownership of the solver.
+    // W is the frequency layout of the block cache. Derive the FT staging grid
+    // from its shape, independently of the (ω,q) ownership of the solver.
     auto shape = dW_full_wqPQ.global_shape();
     std::tie(w_pgrid,w_bsize) = scr_coulomb_fourier_t::ft_buffer_dist(nproc, {shape[0], shape[1], shape[2], shape[3]});
   }
@@ -834,7 +751,7 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
     _Timer.start("LR_W_FT_TAU_TO_W");
     std::array<long,4> shape{nq,nw,n,n};
     // This allocation is never read before stage(true) covers every
-    // element. Check the regular partition, including any padded q slots.
+    // element. Check the regular partition.
     long owner=W.communicator()->rank();
     for (int a=3;a>=0;--a) {
       long size=dDeltaPi_tqPQ.global_shape()[a], grid=dDeltaPi_tqPQ.grid()[a];

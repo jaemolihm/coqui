@@ -40,7 +40,7 @@ struct field_stars {
     return w;
   }
 
-  // Count physical representatives, excluding any padded solver slots.
+  // True if every momentum is its own representative.
   bool covers_full_mesh() const { return long(representatives.size()) == rep.size(); }
 
   field_stars(nda::array<double, 2> const& pts, std::vector<utils::symm_op> const& ops,
@@ -414,10 +414,6 @@ struct lr_field_pairs {
           dst_mat[e.dst_pq] = s * thP[e.p] * thQ[e.q] * src_row[e.rep];
       }
     }
-    // The padded FT grid repeats the first physical representative.
-    if (packed)
-      for (long slot = output.size(); slot < dst.extent(0); ++slot)
-        dst(slot,nda::ellipsis{}) = dst(0,nda::ellipsis{});
     if (probe) probe->stop("FIELD_UNPACK");
   }
 };

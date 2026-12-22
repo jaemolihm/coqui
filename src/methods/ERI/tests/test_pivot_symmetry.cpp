@@ -245,7 +245,7 @@ TEST_CASE("field_stars_time_reversal", "[pivot_symmetry]") {
   nda::array<double,2> pts = {{0.,0.,0.},{0.,0.,0.25},{0.,0.,0.50},{0.,0.,0.75}};
   field_stars spatial(pts, ops, {1.});
   field_stars magnetic(pts, ops, {1.}, true);
-  // The all-q Dyson branch applies only to the unpadded singleton stars.
+  // The all-q Dyson branch applies only to the singleton stars.
   REQUIRE(spatial.covers_full_mesh());
   REQUIRE_FALSE(magnetic.covers_full_mesh());
   REQUIRE(spatial.representatives.size() == 4);

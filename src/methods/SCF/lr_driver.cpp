@@ -96,8 +96,8 @@ static lr_G_R_pair_t build_field_G_pair(
   return {std::move(first),std::move(second)};
 }
 
-// Only the private streamed Γ operand can transfer sole ownership to P5.
-// A field solve without a complete frequency cache always uses the original.
+// Field GW runs read W_full from the frequency layout of the block cache when the parent B3 assembly wrote it there
+// (ops.dW_full_wqPQ is then empty); otherwise from ops.dW_full_wqPQ.
 static auto const& active_W(lr_W_operands const& ops, lr_params const& p) {
   if (!ops.dW_full_wqPQ && p.field_stars && p.w_irrep_blocks)
     return p.w_irrep_blocks->frequency_W;
@@ -413,7 +413,7 @@ void lr_driver::lr_setup(
     _lr_scr = std::make_unique<solvers::lr_scr_coulomb_t>(_dyson.FT(), _lr_dyson.q_vec());
   }
 
-  if (p.field_stars && _lr_scr) _lr_scr->set_field_stars(*p.field_stars, p.vector_source);
+  if (p.field_stars && _lr_scr) _lr_scr->set_field_stars(*p.field_stars);
 
   // The W operands this kernel reads, built by the caller
   const bool needs_hsex = p.exchange_static_W || p.precond_hsex;
@@ -670,7 +670,7 @@ void lr_driver::apply_kernel_gw(
   // Step 3c-3d: ΔW_c(τ) via solve_lr_dyson_W (in-place, uses cached W_full)
   _Timer.start("LR_GW_W");
   if (p.field_stars) app_log(2, "LR field W to Sigma: {}", compact ? "compact" : "expanded");
-  _lr_scr->solve_lr_dyson_W(dDeltaPi_tqPQ, *active_W(*_W_ops,p), thc, p.tr_pairing, compact);  // ΔΠ is pair-masked when tr_pairing
+  _lr_scr->solve_lr_dyson_W(dDeltaPi_tqPQ, *active_W(*_W_ops,p), thc, p.tr_pairing);  // ΔΠ is pair-masked when tr_pairing
   // dDeltaPi_tqPQ now contains ΔW_c(τ) in q-local distribution
   auto& dDeltaW_tqPQ = dDeltaPi_tqPQ;  // alias for clarity
 

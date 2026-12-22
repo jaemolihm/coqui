@@ -254,7 +254,7 @@ namespace methods {
       _Timer.start("PI_LR_ALLOC");
       const bool packed = field_slots != 0;
       if (packed)
-        utils::check(_stars && !_tr_pairing && !ibc && field_slots >= long(_stars->q.representatives.size()) &&
+        utils::check(_stars && !_tr_pairing && !ibc && field_slots == long(_stars->q.representatives.size()) &&
                      field_slots < nkpts && !utils::debug_gemm_ft(), "Invalid compact field polarization");
       auto dDeltaPi_tqPQ = make_distributed_array<local_Array_4D_t>(
           mpi->comm, tau_pgrid, {nt_half, packed ? field_slots : nkpts, Np, Np}, tau_bsize);
