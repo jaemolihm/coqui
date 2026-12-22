@@ -247,8 +247,12 @@ public:
   // is the diagonal. Only the leading H.extent(2) bands are fetched, as an h5
   // hyperslab, so opening the basis with fewer bands never materializes the full
   // stored matrix. Returns nbnd_stored, so the caller can report a truncating read.
+  // On a parent view H is over the full BZ, expanded from the parent's IBZ matrix.
   long read_hks_matrix(nda::array_view<ComplexType,4> H) const
-  { return mf::read_band_matrix_dataset<4>(sys.filename, "H_KS_skij", H); }
+  {
+    if (_parent) return read_hks_from_parent(H);
+    return mf::read_band_matrix_dataset<4>(sys.filename, "H_KS_skij", H);
+  }
 
   // Read the stored velocity matrix Orbitals/v0_skxij -- (nspin, nkpts_ibz, 3, nbnd_stored,
   // nbnd_stored) over the IBZ -- into `v0`; see mf::read_band_matrix_dataset.
@@ -856,6 +860,7 @@ public:
   // Optional parent MF for unfold-free full-BZ view (nullptr for standard HDF5 bdft_readonly).
   std::shared_ptr<mf::MF> _parent;
   long read_v0_from_parent(nda::array_view<ComplexType, 5> v0) const;
+  long read_hks_from_parent(nda::array_view<ComplexType, 4> H) const;
   void delegate_orbital(char OT, int ispin, int ik, int m, nda::array_view<ComplexType, 1> Orb, nda::range r);
   void delegate_orbital_set_2d(char OT, int ispin, int k, nda::range b_rng, nda::array_view<ComplexType, 2> Orb, nda::range r);
 

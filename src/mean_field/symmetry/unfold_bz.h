@@ -157,6 +157,11 @@ namespace mf {
   /// Build an identity-only full-BZ bz_symm preserving exact k-point order of `parent`.
   bz_symm make_identity_bz_symm(MF const& parent);
 
+  /// Kohn-Sham matrix of an augmented `parent` at every k, H_full (nspin, nkpts, nb, nb) with nb <= parent.nbnd():
+  /// H_KS(k) = H_KS(kp_to_ibz(k)), conjugated at time-reversal k (the orbital gauge of the unfolded basis). Returns the
+  /// stored band count. The calling rank performs the h5 read. Used by unfold_mf and by the parent_unfold_view reader.
+  long unfold_hks_matrix(MF const& parent, nda::array_view<ComplexType, 4> H_full);
+
   /// Rotate IBZ velocity matrix v0 of `parent` into full-BZ `v0_full` (nspin, nkpts, 3, nbnd, nbnd).
   void rotate_v0_to_full_bz(MF const& parent, nda::array_view<ComplexType, 5> v0_full);
 

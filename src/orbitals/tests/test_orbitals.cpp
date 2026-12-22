@@ -726,6 +726,31 @@ TEST_CASE("aug_ibz_symmetry", "[orbit]")
     auto view = std::make_shared<mf::MF>(mf::make_MF(mpi, mf::bdft_source, "./", "aug_ibz_view", mf::h5_input_type));
     REQUIRE(view->is_augmented());
     REQUIRE(view->nkpts_ibz() == view->nkpts());
+
+    // The in-memory parent view (mf::bdft::bdft_readonly(parent)) vs the unfold_mf file: augmented flag and type, band
+    // weights and H_KS at every k, the same copy/conj of the IBZ data (round-off)
+    {
+      mf::MF mem(mf::bdft::bdft_readonly{aug_ptr});
+      REQUIRE(mem.is_parent_unfold_view());
+      REQUIRE(mem.is_augmented());
+      REQUIRE(mem.has_hks_matrix());
+      REQUIRE(mem.augment_type() == view->augment_type());
+      auto w_mem = mem.augmented_band_weights(), w_file = view->augmented_band_weights();
+      REQUIRE(w_mem.shape() == w_file.shape());
+      double w_diff = 0.0, h_diff = 0.0, h_norm = 0.0;
+      for (long i = 0; i < w_mem.size(); ++i) w_diff = std::max(w_diff, std::abs(w_mem.data()[i] - w_file.data()[i]));
+      nda::array<ComplexType,4> H_mem(mem.nspin(), mem.nkpts(), mem.nbnd(), mem.nbnd()), H_file(H_mem.shape());
+      mem.read_hks_matrix(H_mem());
+      view->read_hks_matrix(H_file());
+      for (long i = 0; i < H_mem.size(); ++i) {
+        h_diff += std::norm(H_mem.data()[i] - H_file.data()[i]);
+        h_norm += std::norm(H_file.data()[i]);
+      }
+      app_log(2, "aug_ibz_symmetry: parent view vs unfold_mf file: max |w diff| = {:.3e}, ||H_KS diff||/||H_KS|| = {:.3e}",
+              w_diff, std::sqrt(h_diff / h_norm));
+      REQUIRE(w_diff < 1e-12);
+      REQUIRE(std::sqrt(h_diff / h_norm) < 1e-12);
+    }
     auto F_view = fock(view, make_pt(view, "aug_ibz_pivots.h5", true));
     auto F_view_nw = fock(view, make_pt(view, "aug_ibz_pivots.h5", false));
 

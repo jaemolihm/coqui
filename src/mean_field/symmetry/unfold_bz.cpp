@@ -499,6 +499,23 @@ namespace {
   }
 } // anonymous
 
+  long unfold_hks_matrix(MF const& parent, nda::array_view<ComplexType, 4> H_full) {
+    long ns = parent.nspin(), nkpts = parent.nkpts(), nb = H_full.extent(2);
+    utils::check(H_full.shape() == std::array<long, 4>{ns, nkpts, nb, nb}, "unfold_hks_matrix: shape mismatch");
+    nda::array<ComplexType, 4> H_ibz(ns, parent.nkpts_ibz(), nb, nb);
+    long nbnd_stored = parent.read_hks_matrix(H_ibz());
+    auto kp_to_ibz = parent.kp_to_ibz();
+    auto kp_trev = parent.kp_trev();
+    for (long is = 0; is < ns; ++is)
+      for (long ik = 0; ik < nkpts; ++ik) {
+        if (kp_trev(ik))
+          H_full(is, ik, nda::ellipsis{}) = nda::conj(H_ibz(is, kp_to_ibz(ik), nda::ellipsis{}));
+        else
+          H_full(is, ik, nda::ellipsis{}) = H_ibz(is, kp_to_ibz(ik), nda::ellipsis{});
+      }
+    return nbnd_stored;
+  }
+
   void rotate_v0_to_full_bz(MF const& parent, nda::array_view<ComplexType, 5> v0_full) {
     long ns = parent.nspin(), nkpts = parent.nkpts(), nb = parent.nbnd();
     utils::check(v0_full.shape() == std::array<long, 5>{ns, nkpts, 3, nb, nb},
@@ -619,22 +636,10 @@ namespace {
       bdft::detail::write_wfc_metadata(ogrp, *mf.wfc_truncated_grid());
       bdft::detail::write_orbitals(mf, ogrp, nkpts, mf.nbnd());
 
-      // Augmented mf: Kohn-Sham matrix of the basis at every k, H_KS(k) = H_KS(kp_to_ibz(k)) (conjugated at
-      // time-reversal k), the rule of the orbitals above
+      // Augmented mf: Kohn-Sham matrix of the basis at every k, by the rule of the orbitals above
       if (mf.is_augmented()) {
-        long ns = mf.nspin(), nb = mf.nbnd();
-        nda::array<ComplexType,4> H_ibz(ns, mf.nkpts_ibz(), nb, nb);
-        mf.read_hks_matrix(H_ibz());
-        nda::array<ComplexType,4> H_full(ns, nkpts, nb, nb);
-        auto kp_to_ibz = mf.kp_to_ibz();
-        auto kp_trev = mf.kp_trev();
-        for (long is=0; is<ns; ++is)
-          for (long ik=0; ik<nkpts; ++ik) {
-            if (kp_trev(ik))
-              H_full(is, ik, nda::ellipsis{}) = nda::conj(H_ibz(is, kp_to_ibz(ik), nda::ellipsis{}));
-            else
-              H_full(is, ik, nda::ellipsis{}) = H_ibz(is, kp_to_ibz(ik), nda::ellipsis{});
-          }
+        nda::array<ComplexType,4> H_full(mf.nspin(), nkpts, mf.nbnd(), mf.nbnd());
+        unfold_hks_matrix(mf, H_full());
         nda::h5_write(ogrp, "H_KS_skij", H_full, false);
       }
 

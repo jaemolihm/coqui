@@ -80,6 +80,13 @@ bdft_readonly::bdft_readonly(std::shared_ptr<mf::MF> parent)
   sys._symm = mf::make_identity_bz_symm(*_parent);
   sys.k_weight = nda::array<double, 1>(_parent->nkpts(), 1.0 / double(_parent->nkpts()));
   sys.has_v0 = _parent->has_v0();
+  // An augmented basis stays one on the view: set_fock then seeds from H_KS (read_hks_matrix) instead of diag(eigval)
+  sys.augmented = _parent->is_augmented();
+  if (sys.augmented) {
+    sys.augment_type = _parent->augment_type();
+    sys.aug_band_weight = _parent->augmented_band_weights();  // already over the full BZ
+    sys.has_hks_matrix = _parent->has_hks_matrix();
+  }
   utils::check(sys._symm.nkpts == _parent->nkpts() && sys._symm.nkpts_ibz == _parent->nkpts(),
                "bdft_readonly(parent): failed to build full-BZ identity bz_symm");
 }
@@ -87,6 +94,10 @@ bdft_readonly::bdft_readonly(std::shared_ptr<mf::MF> parent)
 long bdft_readonly::read_v0_from_parent(nda::array_view<ComplexType, 5> v0) const {
   mf::rotate_v0_to_full_bz(*_parent, v0);
   return _parent->nbnd();
+}
+
+long bdft_readonly::read_hks_from_parent(nda::array_view<ComplexType, 4> H) const {
+  return mf::unfold_hks_matrix(*_parent, H);
 }
 
 void bdft_readonly::delegate_orbital(char OT, int ispin, int ik, int m,
