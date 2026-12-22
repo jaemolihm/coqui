@@ -619,7 +619,9 @@ static void check_fft_kR_pair_density(std::array<long,3> n)
     if(same_leg) RB = RA;
     else F.k_to_R(fill_full(Tb), RB);
     for(long R=0; R<nk; ++R) for(long c=0; c<nc; ++c) Zref(R,c) = std::conj(RA(R,c))*RB(R,c);
-    Fq.R_to_k(Zref, ref);
+    nda::array<ComplexType,2> ref_full(nk,nc);
+    Fq.R_to_k(Zref, ref_full);   // all nk rows of the -k list; the first nq are compared
+    ref = ref_full(range(nq), range::all);
 
     // fused, out = rows 0..nq of the columns of T_a (aliases the input columns)
     nda::array<ComplexType,2> Ta_io(Ta_wide);
