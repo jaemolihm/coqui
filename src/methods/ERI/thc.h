@@ -481,10 +481,12 @@ class thc
   // Research diagnostic: when true, drop the unprotected-unprotected pair
   // densities (M_keep = M_full - M_aug) from the pivot-point-selection metric
   // and the host zeta-fit. The unprotected set is the band tail
-  // [unprot_band_start, nbnd), independent of any band weights. Default false
+  // [N_P(k), nbnd) of each k, independent of any band weights. Default false
   // leaves both paths byte-identical.
   bool exclude_unprotected_pairs = false;
-  long unprot_band_start = -1;
+  nda::array<long,1> unprot_band_start;   // N_P(k) of every k (set when exclude_unprotected_pairs is on)
+
+  nda::array<long,1> unprot_tail_offsets(nda::range r, std::string const& where) const;
 
   // Semilocal xc-kernel matrix. An empty path (the default) disables the whole
   // path and leaves the Coulomb-only behavior byte-identical. When set, the

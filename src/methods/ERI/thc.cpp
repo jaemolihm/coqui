@@ -43,6 +43,7 @@
 #include "numerics/distributed_array/h5.hpp"
 
 #include "mean_field/MF.hpp"
+#include "utilities/symmetry.hpp"
 #include "methods/ERI/thc_xc_kernel.hpp"
 
 #include "methods/ERI/thc.h"
@@ -293,7 +294,7 @@ thc::thc(mf::MF *mf_,
 
   // Per-band fit weights for the pivot search and the zeta fit. band_weights is the
   // master switch for both sources, which are combinable band range by band range:
-  // the energy suppression of the band tail [nbnd_protected, nbnd_energy_end) and,
+  // the energy suppression of the unprotected tail [N_P(k), end of the original bands) and,
   // on an augmented mean field, the stored augmentation singular values on the
   // augmentation block [nbnd_orig, nbnd). Both feed the same band_weight table.
   bool protected_weights = false;
@@ -301,7 +302,12 @@ thc::thc(mf::MF *mf_,
   bool band_weights = io::get_value_with_default<bool>(pt,"band_weights",true);
   bool aug_weights = augmented and band_weights;
   long nbnd_orig = io::get_value_with_default<long>(pt,"nbnd_orig",-1);
-  long nbnd_energy_end = mf->nbnd();
+  // With keep_multiplets the protected set is cut per k, at N_P(k) = the smallest gap >= nbnd_protected of the
+  // band levels (MF::closed_nbnd_k): all active bands of an ordinary mean field, the M(k) originals of an augmented
+  // one, so N_P(k) = M(k) when nbnd_protected equals the nbnd_mf the basis was built with.
+  bool const closed = mf->keep_multiplets();
+  nda::array<int,1> M_k;    // originals per k of an augmented basis (augmented only)
+  nda::array<int,1> N_P_k;  // protected bands per k (nbnd_protected > 0 only)
   if( nbnd_orig > 0 ) {
     utils::check(augmented,
                  "thc: nbnd_orig = {} is only meaningful for an augmented mean field.", nbnd_orig);
@@ -319,7 +325,7 @@ thc::thc(mf::MF *mf_,
     utils::check(mf->has_efermi(),
                  "thc: nbnd_protected requires a mean field carrying a Fermi energy; regenerate "
                  "the h5 with a pw2coqui that writes System/fermi_energy.");
-    {
+    if( not closed ) {
       auto nbnd_k = mf->nbnd_k();
       long nbnd_k_min = *std::min_element(nbnd_k.begin(), nbnd_k.end());
       utils::check(nbnd_protected <= nbnd_k_min,
@@ -338,10 +344,26 @@ thc::thc(mf::MF *mf_,
       utils::check(nbnd_protected <= nbnd_orig,
                    "thc: invalid nbnd_protected = {}. Requires nbnd_protected <= nbnd_orig = {}.",
                    nbnd_protected, nbnd_orig);
-      nbnd_energy_end = nbnd_orig;
+      M_k = nda::array<int,1>(mf->nkpts());
+      M_k() = int(nbnd_orig);
+      if( closed ) {
+        M_k = mf->nbnd_orig_k();
+        utils::check(M_k.size() == mf->nkpts(), "thc: augmented mean field with keep_multiplets and no "
+                     "Orbitals/nbnd_orig_k; rebuild it.");
+        // nbnd_orig is the nbnd_mf the basis was built with; the stored M(k) >= nbnd_mf are what is used
+        long M_max = *std::max_element(M_k.begin(), M_k.end());
+        utils::check(nbnd_orig <= M_max, "thc: nbnd_orig = {} exceeds the {} original bands stored in the augmented "
+                     "basis; pass the nbnd_mf it was built with.", nbnd_orig, M_max);
+      }
     }
+    N_P_k = mf->closed_nbnd_k(nbnd_protected);
+    if( closed )
+      for( long ik=0; ik<mf->nkpts_ibz(); ++ik )
+        app_log(2,"  thc: k index {}: N_P = {} protected bands (nbnd_protected = {}, whole multiplets)",
+                ik, N_P_k(ik), nbnd_protected);
   }
-  if( nbnd_protected > 0 and nbnd_protected == mf->nbnd() ) {
+  long const N_P_min = N_P_k.size() > 0 ? *std::min_element(N_P_k.begin(), N_P_k.end()) : -1;
+  if( nbnd_protected > 0 and N_P_min == mf->nbnd() ) {
     // Every band protected: the tail [N_P, nbnd) is empty, so all weights would
     // be one and there are no unprotected-unprotected pairs. Accepted as an
     // explicit no-op (identical to omitting nbnd_protected), but the weight
@@ -379,32 +401,40 @@ thc::thc(mf::MF *mf_,
                  "thc: band weight table shape ({},{},{}) does not match (nspin,nkpts,nbnd) = "
                  "({},{},{}).", band_weight.extent(0), band_weight.extent(1),
                  band_weight.extent(2), ns, nk, nb);
-    // w(s,k,b) = (E(s,k,N_P-1) - mu)/(E(s,k,b) - mu) on [N_P, nbnd_energy_end),
+    // w(s,k,b) = (E(s,k,N_P-1) - mu)/(E(s,k,b) - mu) on [N_P(k), end),
     // which is the full tail of an ordinary mean field and the original-band
     // tail of an augmented one. E(s,k,N_P-1) is the last protected band.
-    if( nbnd_protected > 0 and nbnd_energy_end > nbnd_protected ) {
+    if( nbnd_protected > 0 ) {
       double mu = mf->efermi();
       auto eig = mf->eigval();
       for( long is=0; is<ns; ++is )
         for( long k=0; k<nk; ++k ) {
-          double eP = eig(is,k,nbnd_protected-1) - mu;
+          long const n_p = N_P_k(k);
+          // energy weights on the originals of an augmented basis, on the active bands otherwise; the zero slots
+          // keep the base weight
+          long const end = augmented ? long(M_k(k)) : long(mf->nbnd_k(k));
+          if( end <= n_p ) continue;
+          protected_weights = true;
+          double eP = eig(is,k,n_p-1) - mu;
           utils::check(eP > 0.0,
                        "thc: nbnd_protected = {}: reference band E(s={},k={},b={}) - mu = {} is not "
-                       "positive. The reference band is nbnd_protected-1, so choose nbnd_protected "
+                       "positive. The reference band is the last protected one, so choose nbnd_protected "
                        "strictly greater than the number of occupied bands (at least one "
                        "unoccupied band must be protected).",
-                       nbnd_protected, is, k, nbnd_protected-1, eP);
-          // active bands only; the padded bands [nbnd_k(k), nbnd) keep the base weight
-          for( long b=nbnd_protected; b<std::min<long>(nbnd_energy_end, mf->nbnd_k(k)); ++b ) {
+                       nbnd_protected, is, k, n_p-1, eP);
+          double w_min = 1.0;
+          for( long b=n_p; b<end; ++b ) {
             double de = eig(is,k,b) - mu;
             utils::check(de > 0.0,
                          "thc: nbnd_protected = {}: E(s={},k={},b={}) - mu = {} is not positive. "
                          "Choose nbnd_protected strictly greater than the number of occupied bands.",
                          nbnd_protected, is, k, b, de);
             band_weight(is,k,b) = eP/de;
+            w_min = std::min(w_min, eP/de);
           }
+          if( closed and k < mf->nkpts_ibz() )
+            app_log(2,"  thc: k index {}: energy weights on [{}, {}), min = {:.6e}", k, n_p, end, w_min);
         }
-      protected_weights = true;
     }
   }
   if( band_weight.size() > 0 ) {
@@ -419,19 +449,24 @@ thc::thc(mf::MF *mf_,
       if(protected_weights) {
         double wmax = *std::max_element(w0, w1);
         app_log(1,"  Protected-band weights applied to THC pivot search and fit: "
-                  "nbnd_protected = {} (reference band index {}), mu = {} a.u., "
-                  "energy-weighted band range [{}, {}), weights in [{:.3e}, {:.3e}].",
-                nbnd_protected, nbnd_protected-1, mf->efermi(),
-                nbnd_protected, nbnd_energy_end, wmin, wmax);
-        if(aug_weights and nbnd_orig < mf->nbnd()) {
+                  "nbnd_protected = {}, protected bands per k in [{}, {}], mu = {} a.u., "
+                  "weights in [{:.3e}, {:.3e}].",
+                nbnd_protected, N_P_min, *std::max_element(N_P_k.begin(), N_P_k.end()), mf->efermi(),
+                wmin, wmax);
+        if(aug_weights and *std::min_element(M_k.begin(), M_k.end()) < mf->nbnd()) {
           // Report the range actually present on the augmentation block: an h5 written
           // before augmented_band_weights existed loads as all ones, which would make a
           // claim of "singular values" false.
-          auto aug_blk = band_weight(nda::range::all, nda::range::all,
-                                     nda::range(nbnd_orig, mf->nbnd()));
-          double amin = nda::min_element(aug_blk), amax = nda::max_element(aug_blk);
-          app_log(1,"  Augmentation band weights on [{}, {}): [{:.3e}, {:.3e}]{}",
-                  nbnd_orig, mf->nbnd(), amin, amax,
+          // over the active augmentation slots [M(k), nbnd_k(k)) (the zero slots carry padded_band_weight)
+          double amin = 1e300, amax = 0.0;
+          for( long is=0; is<mf->nspin(); ++is )
+            for( long k=0; k<mf->nkpts(); ++k )
+              for( long b=M_k(k); b<mf->nbnd_k(k); ++b ) {
+                amin = std::min(amin, band_weight(is,k,b));
+                amax = std::max(amax, band_weight(is,k,b));
+              }
+          app_log(1,"  Augmentation band weights of the active augmentation states: [{:.3e}, {:.3e}]{}",
+                  amin, amax,
                   (std::abs(amin-1.0) <= 1e-14 and std::abs(amax-1.0) <= 1e-14) ?
                     " (all ones: the mean field carries no augmentation singular values)" : "");
         }
@@ -445,21 +480,22 @@ thc::thc(mf::MF *mf_,
   }
 
   // Research diagnostic (exclude_unprotected_pairs): drop the unprotected-
-  // unprotected pair densities. Defaults on whenever nbnd_protected > 0; the
-  // unprotected set is the band tail [nbnd_protected, nbnd). Off by default
-  // otherwise, in which case nothing below runs and the pivot/fit paths stay
-  // byte-identical.
+  // unprotected pair densities, those of a at k and b at k' with a >= N_P(k) and b >= N_P(k'). Defaults on
+  // whenever nbnd_protected > 0. Off by default otherwise, in which case nothing below runs and the pivot/fit
+  // paths stay byte-identical.
   if(exclude_unprotected_pairs) {
     long nb = mf->nbnd();
-    utils::check(nbnd_protected > 0 and nbnd_protected < nb,
+    utils::check(N_P_min > 0 and N_P_min < nb,
                  "thc: exclude_unprotected_pairs is on but the number of protected bands is "
                  "unknown (nbnd_protected = {}, need 0 < nbnd_protected < nbnd = {}).",
                  nbnd_protected, nb);
-    unprot_band_start = nbnd_protected;
+    unprot_band_start = nda::array<long,1>(N_P_k.size());
+    for( long k=0; k<N_P_k.size(); ++k ) unprot_band_start(k) = N_P_k(k);
     bool by_default = not io::check_child_exists(pt,"exclude_unprotected_pairs");
     app_log(1,"  THC exclude_unprotected_pairs active ({}): dropping unprotected-unprotected "
-              "pair densities; unprotected band range = [{}, {}).",
-            by_default ? "default for nbnd_protected > 0" : "explicit", unprot_band_start, nb);
+              "pair densities; unprotected band range = [N_P(k), {}) with N_P(k) in [{}, {}].",
+            by_default ? "default for nbnd_protected > 0" : "explicit", nb, N_P_min,
+            *std::max_element(N_P_k.begin(), N_P_k.end()));
   }
 
   // G axis of the interpolating vectors
@@ -507,6 +543,29 @@ thc::thc(mf::MF *mf_,
                  // gather at the root and HDF5 write of math::nda::h5_write (coulomb_matrix) inside IO_SAVE
                  "H5_GATHER","H5_WRITE"} )
     Timer.add(v);
+}
+
+// First tail band of every k relative to r, N_P(k) - r.first(): the bands of r above it form the unprotected tail
+// that exclude_unprotected_pairs subtracts from the pivot metric and the fit. r.size() (empty tail) without it.
+// Called by the pivot searches and the fit (where), which slice their per-k band ranges with it.
+nda::array<long,1> thc::unprot_tail_offsets(nda::range r, std::string const& where) const
+{
+  nda::array<long,1> off(mf->nkpts());
+  off() = r.size();
+  if(not exclude_unprotected_pairs) return off;
+  utils::check(unprot_band_start.size() == off.size(), "Error in {}: unprot_band_start not set for "
+               "exclude_unprotected_pairs.", where);
+  // Every k must start its tail inside the range, and some k must have one: outside it the sub-range would be
+  // empty or negative, silently turning the exclusion into a no-op instead of an error.
+  for(long k=0; k<off.size(); ++k) {
+    utils::check(r.first() <= unprot_band_start(k) and unprot_band_start(k) <= r.last(),
+                 "Error in {}: exclude_unprotected_pairs requires an orbital range [{}, {}) containing the unprotected "
+                 "tail start ({}).", where, r.first(), r.last(), unprot_band_start(k));
+    off(k) = unprot_band_start(k) - r.first();
+  }
+  utils::check(*std::min_element(off.begin(), off.end()) < r.size(), "Error in {}: exclude_unprotected_pairs with an "
+               "empty unprotected tail at every k for the orbital range [{}, {}).", where, r.first(), r.last());
+  return off;
 }
 
 thc::~thc()

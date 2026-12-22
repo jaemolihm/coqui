@@ -63,6 +63,16 @@ inline std::vector<int> degenerate_group_bounds(nda::ArrayOfRank<1> auto const& 
   return bounds;
 }
 
+// Smallest group boundary >= n of the levels ev: the number of bands that holds the first n and whole multiplets,
+// -1 if n exceeds the number of levels. Used for every band count of keep_multiplets that is extended upwards
+// (MF::closed_nbnd_k, the delta-psi source window of add_augmentation_dpsi).
+inline long degenerate_gap_up(nda::ArrayOfRank<1> auto const& ev, long n)
+{
+  for(int b : degenerate_group_bounds(ev))
+    if(b >= n) return b;
+  return -1;
+}
+
 
 struct symm_op
 {
@@ -898,7 +908,8 @@ auto generate_dmatrix(MF_t &mf,
                       std::vector<utils::symm_op> const& symms, 
                       nda::ArrayOfRank<1> auto const& slist,
                       bool assume_irreducible=true,
-                      bool normalize=true)
+                      bool normalize=true,
+                      double* D_unitary_error_out=nullptr)
 {
   constexpr auto MEM = HOST_MEMORY;
   decltype(nda::range::all) all;
@@ -1180,9 +1191,12 @@ auto generate_dmatrix(MF_t &mf,
   // Report D_unitary_error and where it occurs (lowest isk among the ranks holding the maximum)
   {
     double D_unitary_error_max = comm.all_reduce_value(D_unitary_error, boost::mpi3::max<>{});
-    // A padded mean field is built to keep whole multiplets (drop_split_multiplets): a D that is not unitary
+    // A padded mean field is built to keep whole multiplets (keep_multiplets): a D that is not unitary
     // on the active bands means the window still splits one.
-    utils::check(not mf.has_padded_bands() or D_unitary_error_max <= multiplet_unitarity_tol,
+    // a caller that asks for the error judges it itself
+    if(D_unitary_error_out != nullptr) *D_unitary_error_out = D_unitary_error_max;
+    utils::check(D_unitary_error_out != nullptr or not mf.has_padded_bands()
+                 or D_unitary_error_max <= multiplet_unitarity_tol,
                  "generate_dmatrix: max ||D D^dagger - 1||_max = {:.3e} > {:.1e} on the active bands of a mean field "
                  "with padded bands: the active window splits a degenerate multiplet.",
                  D_unitary_error_max, multiplet_unitarity_tol);

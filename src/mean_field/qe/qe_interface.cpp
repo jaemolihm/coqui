@@ -47,7 +47,7 @@ qe_system read_xml(std::shared_ptr<utils::mpi_context_t<mpi3::communicator>> mpi
                    std::string outdir, std::string prefix,
                    int nbnd_overwrite,
                    bool no_q_sym,
-                   bool drop_split_multiplets) 
+                   bool keep_multiplets) 
 {
   app_log(3," Reading QE xml file.");
 
@@ -185,10 +185,10 @@ qe_system read_xml(std::shared_ptr<utils::mpi_context_t<mpi3::communicator>> mpi
   auto spinorbit = io::get_value<bool>(pt, "qes:espresso.output.band_structure.spinorbit"); 
   auto efermi = io::get_value<double>(pt, "qes:espresso.output.band_structure.fermi_energy"); 
 
-  utils::check(not drop_split_multiplets or not noncolin,
-               "qe_interface: drop_split_multiplets is not supported for npol > 1 files.");
-  utils::check(not drop_split_multiplets or nspin == 1,
-               "qe_interface: drop_split_multiplets is not supported for nspin = 2 files "
+  utils::check(not keep_multiplets or not noncolin,
+               "qe_interface: keep_multiplets is not supported for npol > 1 files.");
+  utils::check(not keep_multiplets or nspin == 1,
+               "qe_interface: keep_multiplets is not supported for nspin = 2 files "
                "(the degenerate groups and the symmetry rotation are built from spin 0 only).");
   // adjust nbnd_overwrite if needed
   if(nbnd_overwrite <= 0) nbnd_overwrite = nbnd;
@@ -222,7 +222,7 @@ qe_system read_xml(std::shared_ptr<utils::mpi_context_t<mpi3::communicator>> mpi
     }
   }
   nda::array<int, 1> nbnd_k_ibz;
-  if(drop_split_multiplets) nbnd_k_ibz = mf::nbnd_k_from_eigvals(eigval_full, nkpts, nbnd_overwrite);
+  if(keep_multiplets) nbnd_k_ibz = mf::nbnd_k_from_eigvals(eigval_full, nkpts, nbnd_overwrite);
   nda::array<double, 3> eigval(eigval_full(nda::range::all, nda::range::all, nda::range(nbnd_overwrite)));
   nda::array<double, 3> occ(occ_full(nda::range::all, nda::range::all, nda::range(nbnd_overwrite)));
   // MAM: scale by 0.5 if nspin==1
@@ -295,7 +295,8 @@ qe_system read_xml(std::shared_ptr<utils::mpi_context_t<mpi3::communicator>> mpi
 		alat,npwx,ngm,ngms,nelec,3,nspin,(noncolin?2:1),spinorbit,
 		ecrho,species,at_ids,at_pos,fft_mesh,
 		lattv,bg,kp_grid,kpts,k_weight,npw,eigval,occ,symm_list,efermi,true,not noinv);
-  if(drop_split_multiplets) sys.set_nbnd_k(nbnd_k_ibz);
+  sys.keep_multiplets = keep_multiplets;
+  if(keep_multiplets) sys.set_nbnd_k(nbnd_k_ibz);
   return sys;
 }
 
@@ -303,7 +304,7 @@ qe_system read_h5(std::shared_ptr<utils::mpi_context_t<mpi3::communicator>> mpi,
                   std::string outdir, 
                   std::string prefix,
                   int nbnd_overwrite,
-                  bool drop_split_multiplets)
+                  bool keep_multiplets)
 {
   using nda::range;
   app_log(3," Reading QE h5 file.");
@@ -463,10 +464,10 @@ qe_system read_h5(std::shared_ptr<utils::mpi_context_t<mpi3::communicator>> mpi,
   nda::array<int, 1> npw(npwx);
   nda::h5_read(grp, "Orbitals/npw", npw);
 
-  utils::check(not drop_split_multiplets or npol == 1,
-               "qe_interface: drop_split_multiplets is not supported for npol > 1 files.");
-  utils::check(not drop_split_multiplets or nspin == 1,
-               "qe_interface: drop_split_multiplets is not supported for nspin = 2 files "
+  utils::check(not keep_multiplets or npol == 1,
+               "qe_interface: keep_multiplets is not supported for npol > 1 files.");
+  utils::check(not keep_multiplets or nspin == 1,
+               "qe_interface: keep_multiplets is not supported for nspin = 2 files "
                "(the degenerate groups and the symmetry rotation are built from spin 0 only).");
   // adjust nbnd_overwrite if needed
   if(nbnd_overwrite <= 0) nbnd_overwrite = nbnd;
@@ -481,7 +482,7 @@ qe_system read_h5(std::shared_ptr<utils::mpi_context_t<mpi3::communicator>> mpi,
     utils::check( e_.extent(0) == nspin and 
                   e_.extent(1) >= nkpts_ibz and e_.extent(2) >= nbnd_overwrite, 
                   "Error with eigval: Incorrect dimensions in h5.");
-    if(drop_split_multiplets) nbnd_k_ibz = mf::nbnd_k_from_eigvals(e_, nkpts_ibz, nbnd_overwrite);
+    if(keep_multiplets) nbnd_k_ibz = mf::nbnd_k_from_eigvals(e_, nkpts_ibz, nbnd_overwrite);
     // Mapping from IBZ-FBZ is done by qe_system, so only provide IBZ data
     eigval() = e_(range(nspin),range(nkpts_ibz),range(nbnd_overwrite));
     nda::h5_read(grp, "Orbitals/occ", e_);
@@ -509,7 +510,8 @@ qe_system read_h5(std::shared_ptr<utils::mpi_context_t<mpi3::communicator>> mpi,
                   ecrho,species,at_ids,at_pos,fft_mesh,
                   lattv,bg,kp_grid,kpts,k_weight,npw,eigval,occ,symm_list,efermi,has_efermi,bz);
     sys.has_v0 = ogrp.has_dataset("v0_skxij");
-    if(drop_split_multiplets) sys.set_nbnd_k(nbnd_k_ibz);
+    sys.keep_multiplets = keep_multiplets;
+    if(keep_multiplets) sys.set_nbnd_k(nbnd_k_ibz);
     return sys;
   } else {
     qe_system sys(std::move(mpi),outdir,prefix,h5_input_type,false,
@@ -517,7 +519,8 @@ qe_system read_h5(std::shared_ptr<utils::mpi_context_t<mpi3::communicator>> mpi,
                   ecrho,species,at_ids,at_pos,fft_mesh,
                   lattv,bg,kp_grid,kpts,k_weight,npw,eigval,occ,symm_list,efermi,has_efermi,not noinv);
     sys.has_v0 = ogrp.has_dataset("v0_skxij");
-    if(drop_split_multiplets) sys.set_nbnd_k(nbnd_k_ibz);
+    sys.keep_multiplets = keep_multiplets;
+    if(keep_multiplets) sys.set_nbnd_k(nbnd_k_ibz);
     return sys;
   } 
 }

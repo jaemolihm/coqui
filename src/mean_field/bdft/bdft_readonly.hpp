@@ -22,6 +22,7 @@
 #ifndef COQUI_BDFT_READONLY_HPP
 #define COQUI_BDFT_READONLY_HPP
 
+#include <filesystem>
 #include <map>
 #include <string>
 #include <memory>
@@ -191,6 +192,8 @@ public:
   decltype(auto) nbnd_k() const { return sys.nbnd_k(); }
   int nbnd_k(int ik) const { return sys.nbnd_k(ik); }
   bool has_padded_bands() const { return sys.has_padded_bands(); }
+  bool keep_multiplets() const { return sys.keep_multiplets; }
+  auto const& nbnd_orig_k() const { return sys.nbnd_orig_k; }
   int fft_grid_size() const { return fft_mesh(0)*fft_mesh(1)*fft_mesh(2); }
   int nnr() const { return fft_grid_size(); }
   decltype(auto) fft_grid_dim() const { return fft_mesh(); }
@@ -213,8 +216,8 @@ public:
   bdft_readonly(std::shared_ptr<utils::mpi_context_t<comm_t>> mpi,
                 std::string outdir, std::string prefix, 
                 double ecut_ = 0.0, long n_ = -1,
-                bool drop_split_multiplets = false):
-    sys(std::move(mpi), outdir, prefix, n_, drop_split_multiplets),
+                bool keep_multiplets = false):
+    sys(std::move(mpi), outdir, prefix, n_, keep_multiplets),
     h5file(std::nullopt),
     ecut(ecut_<=0.1?sys.ecutrho:ecut_), 
     fft_mesh( ecut_>0.0 ? nda::stack_array<int, 3>{grids::find_fft_mesh(sys.mpi->comm,ecut,sys.recv,sys.bz().symm_list)} : sys.fft_mesh),
@@ -224,7 +227,7 @@ public:
   {
     // build symmetry rotations: only correct with orthogonal bases, fix!
     auto slist = utils::find_inverse_symmetry(sys.bz().qsymms,sys.bz().symm_list);
-    if(drop_split_multiplets and slist.size() > 0)
+    if(sys.scan_multiplets and slist.size() > 0)
       sys.set_nbnd_k(mf::drop_nonunitary_top_multiplets(*this, sys.bz().symm_list));
     if(slist.size() > 0) 
       std::tie(sk_to_n,dmat) = utils::generate_dmatrix<true>(*this, sys.bz().symm_list, slist, /*assume_irreducible=*/not sys.augmented);
@@ -314,7 +317,7 @@ public:
     constexpr int i0 = (rank==3?0:1);
     decltype(nda::range::all) all;
 
-    utils::check(not mf.has_padded_bands(), "bdft_readonly(psi): not supported with drop_split_multiplets "
+    utils::check(not mf.has_padded_bands(), "bdft_readonly(psi): not supported with keep_multiplets "
                  "(k-dependent active band count)");
     utils::check( sys.nspin == sys.nspin_in_basis, "Error: Finish implementation of nspin_in_basis");
     // can only change orbitals, 
@@ -328,6 +331,9 @@ public:
     if(b0 < 0 or b0 > sys.nbnd) b0 = sys.nbnd;
     int norb = psi.global_shape()[i0+1]; 
     int ngm = wfc_g.size();
+    // a new set of bands: nothing makes it keep multiplets whole
+    sys.keep_multiplets = false;
+    sys.nbnd_orig_k = nda::array<int, 1>{};
     sys.nbnd = norb+b0; 
     sys.nbnd_k = nda::array<int, 1>(sys.bz().nkpts, sys.nbnd);
     sys.occ = nda::array<double,3>::zeros({sys.nspin,sys.bz().nkpts,norb+b0}); 
@@ -428,7 +434,8 @@ public:
                 std::string augment_type_in,
                 nda::array<double,3> const& band_weights_ibz,
                 nda::array_view<ComplexType,4> const* H_KS_ibz,
-                nda::array<int,1> const& nbnd_k_ibz = {}) :
+                nda::array<int,1> const& nbnd_k_ibz = {},
+                nda::array<int,1> const& nbnd_orig_k_ibz = {}) :
     sys(mf,fn,false),
     h5file(std::nullopt),
     ecut(sys.ecutrho), fft_mesh(sys.fft_mesh),
@@ -441,8 +448,6 @@ public:
     constexpr int i0 = (rank==3?0:1);
     decltype(nda::range::all) all;
 
-    utils::check(not mf.has_padded_bands(), "bdft_readonly(augmented): not supported with drop_split_multiplets "
-                 "(k-dependent active band count)");
     utils::check( sys.nspin == sys.nspin_in_basis, "Error: Finish implementation of nspin_in_basis");
     utils::check( wfc_g.size() == psi.global_shape()[i0+2], "Shape mismatch.");
     utils::check( sys.bz().nkpts_ibz == psi.global_shape()[i0+0], "Shape mismatch.");
@@ -499,6 +504,14 @@ public:
     // k-dependent active band count: zeroes eigval/occ of the padded bands and is stored as Orbitals/nbnd_k
     if(nbnd_k_ibz.size() > 0)
       sys.set_nbnd_k(nbnd_k_ibz);
+    // original bands per k, recorded for a basis that keeps multiplets whole (sys.keep_multiplets is the base's)
+    sys.nbnd_orig_k = nda::array<int, 1>{};
+    if(sys.keep_multiplets) {
+      utils::check(nbnd_orig_k_ibz.size() == nkpts_ibz, "bdft_readonly(augmented): nbnd_orig_k has {} entries for {} "
+                   "IBZ k-points.", nbnd_orig_k_ibz.size(), nkpts_ibz);
+      sys.nbnd_orig_k = nda::array<int, 1>(nkpts);
+      for(int ik=0; ik<nkpts; ++ik) sys.nbnd_orig_k(ik) = nbnd_orig_k_ibz(sys.bz().kp_to_ibz(ik));
+    }
 
     sys.mpi->comm.barrier();
     nda::range s_range(sys.nspin);
@@ -555,12 +568,24 @@ public:
     }
     sys.mpi->comm.barrier();
 
-    // build symmetry rotations
+    // build symmetry rotations. A basis created with keep_multiplets must be closed under them: this is a
+    // check of the cuts made (nothing is cut here), and the file written above is removed if it fails.
     auto slist = utils::find_inverse_symmetry(sys.bz().qsymms,sys.bz().symm_list);
+    double D_error = 0.0;
     if(slist.size() > 0)
-      std::tie(sk_to_n,dmat) = utils::generate_dmatrix<true>(*this, sys.bz().symm_list, slist, /*assume_irreducible=*/not sys.augmented);
+      std::tie(sk_to_n,dmat) = utils::generate_dmatrix<true>(*this, sys.bz().symm_list, slist,
+                                   /*assume_irreducible=*/not sys.augmented, /*normalize=*/true,
+                                   sys.keep_multiplets ? &D_error : nullptr);
+    if(D_error > utils::multiplet_unitarity_tol) {
+      if(sys.mpi->comm.root()) std::filesystem::remove(sys.filename);
+      sys.mpi->comm.barrier();
+      utils::check(false, "bdft_readonly(augmented): the augmented basis is not closed under symmetry, "
+                   "max ||D D^dagger - 1||_max = {:.3e} > {:.1e}, although keep_multiplets is set: a cut still "
+                   "splits a degenerate multiplet (of the base bands, the kept originals or the augmentation "
+                   "states). '{}' has been removed.", D_error, utils::multiplet_unitarity_tol, sys.filename);
+    }
 
-    print_metadata("CoQuí mean-field reader (augmented basis)");
+print_metadata("CoQuí mean-field reader (augmented basis)");
     sys.mpi->comm.barrier();
   }
 
@@ -576,7 +601,7 @@ public:
   { 
     decltype(nda::range::all) all;
         
-    utils::check(not mf.has_padded_bands(), "bdft_readonly(aux): not supported with drop_split_multiplets "
+    utils::check(not mf.has_padded_bands(), "bdft_readonly(aux): not supported with keep_multiplets "
                  "(k-dependent active band count)");
     utils::check( sys.nspin == sys.nspin_in_basis, "Error: Finish implementation of nspin_in_basis");
     utils::check( mf.nbnd_aux() == 0, "Error in bdft_readonly constructor(mf, orb_list): mf.nbnd_aux>0: {}",mf.nbnd_aux());
@@ -586,6 +611,9 @@ public:
     int ngm = wfc_g.size();
     long naux = orb_list.shape()[1]; 
     long nbnd_0 = sys.nbnd;
+    // a new set of bands: nothing makes it keep multiplets whole
+    sys.keep_multiplets = false;
+    sys.nbnd_orig_k = nda::array<int, 1>{};
     sys.nbnd = n0; 
     sys.nbnd_k = nda::array<int, 1>(sys.bz().nkpts, sys.nbnd);
     sys.nbnd_aux = naux;

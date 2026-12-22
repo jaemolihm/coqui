@@ -167,6 +167,14 @@ def make_thc_coulomb(mf, params):
           plain THC while the preconditions are still checked (a dry run).
           Passing ``exclude_unprotected_pairs=True`` explicitly in that case is an
           error rather than a silent no-op.
+          On a mean field with ``keep_multiplets`` the protected set holds whole
+          multiplets per k: ``N_P(k)`` is the first eigenvalue gap at or above
+          ``nbnd_protected`` among the active bands (among the ``M(k)`` originals of
+          an augmented basis, which are stored in it), so ``N_P(k) >= nbnd_protected``;
+          it is ``mf.closed_nbnd_k(nbnd_protected)``, an error if some k has fewer
+          bands. ``exclude_unprotected_pairs`` (below) then drops the pairs of band
+          ``a`` at k and ``b`` at k' with ``a >= N_P(k)`` and ``b >= N_P(k')``
+          (a k-dependent ``N_P(k)`` needs the CPU build).
         - ``nbnd_orig`` *(int, optional, default ``-1``)* — number of original
           (non-augmentation) bands of an augmented mean field, i.e. where the
           augmentation block starts in the ``[originals | augmentation]`` basis.
@@ -174,7 +182,8 @@ def make_thc_coulomb(mf, params):
           rejected otherwise: the block boundary cannot be inferred from the mean
           field. It is the split point of the two weightings above — energy
           weights cover ``[nbnd_protected, nbnd_orig)``, augmentation singular
-          values ``[nbnd_orig, nbnd)``.
+          values ``[nbnd_orig, nbnd)``. With ``keep_multiplets`` pass the
+          ``nbnd_mf`` of the augmentation; the split point at k is the stored ``M(k)``.
         - ``exclude_unprotected_pairs`` *(bool, optional, default ``True`` when
           ``nbnd_protected > 0``)* — research diagnostic. When ``True``, drop
           the unprotected-unprotected pair densities

@@ -50,17 +50,17 @@ inline decltype(auto) make_MF(
     const std::shared_ptr<utils::mpi_context_t<comm_t>> &mpi_context, mf_source_e mf_source,
     std::string outdir, std::string prefix, mf_input_file_type_e ftype = xml_input_type,
     double ecut = 0.0, int nbnd = -1,
-    bool drop_split_multiplets = false)
+    bool keep_multiplets = false)
 {
   if(mf_source == bdft_source) {
-    return MF(bdft::bdft_readonly(mpi_context, outdir, prefix, ecut, nbnd, drop_split_multiplets));
+    return MF(bdft::bdft_readonly(mpi_context, outdir, prefix, ecut, nbnd, keep_multiplets));
   } else if(mf_source == qe_source) {
-    return MF(qe::qe_readonly(mpi_context, outdir, prefix, ecut, nbnd, ftype, drop_split_multiplets));
+    return MF(qe::qe_readonly(mpi_context, outdir, prefix, ecut, nbnd, ftype, keep_multiplets));
   } else if(mf_source == pyscf_source){
-    utils::check(not drop_split_multiplets, "make_MF: drop_split_multiplets is only supported for qe and bdft.");
+    utils::check(not keep_multiplets, "make_MF: keep_multiplets is only supported for qe and bdft.");
     return MF(pyscf::pyscf_readonly(mpi_context, outdir, prefix));
   } else if(mf_source == model_source){
-    utils::check(not drop_split_multiplets, "make_MF: drop_split_multiplets is only supported for qe and bdft.");
+    utils::check(not keep_multiplets, "make_MF: keep_multiplets is only supported for qe and bdft.");
     return MF(model::model_readonly(mpi_context, outdir, prefix, nbnd));
   }
   APP_ABORT("Error in make_MF: Unknown source.");
@@ -97,18 +97,18 @@ inline decltype(auto) make_MF(const std::shared_ptr<utils::mpi_context_t<comm_t>
   auto ecut = io::get_value_with_default<double>(pt,"ecut",0.0);
   auto nbnd = io::get_value_with_default<int>(pt,"nbnd",-1);
   auto ftype = io::get_value_with_default<std::string>(pt,"filetype","h5");
-  auto drop_split_multiplets = io::get_value_with_default<bool>(pt,"drop_split_multiplets",false);
+  auto keep_multiplets = io::get_value_with_default<bool>(pt,"keep_multiplets",false);
   if(mf_type == "qe") {
     utils::check(ftype == "xml" or ftype == "h5", "Error: Invalid file type: {}", ftype);
     mf_input_file_type_e mf_ftype = (ftype=="xml"?xml_input_type:h5_input_type);
-    return MF(qe::qe_readonly(mpi_context, outdir, prefix, ecut, nbnd, mf_ftype, drop_split_multiplets));
+    return MF(qe::qe_readonly(mpi_context, outdir, prefix, ecut, nbnd, mf_ftype, keep_multiplets));
   } else if(mf_type == "bdft") {
-    return MF(bdft::bdft_readonly(mpi_context, outdir, prefix, ecut, nbnd, drop_split_multiplets));
+    return MF(bdft::bdft_readonly(mpi_context, outdir, prefix, ecut, nbnd, keep_multiplets));
   } else if(mf_type == "pyscf") {
-    utils::check(not drop_split_multiplets, "make_MF: drop_split_multiplets is only supported for qe and bdft.");
+    utils::check(not keep_multiplets, "make_MF: keep_multiplets is only supported for qe and bdft.");
     return MF(pyscf::pyscf_readonly(mpi_context, outdir, prefix));
   } else if(mf_type == "model") {
-    utils::check(not drop_split_multiplets, "make_MF: drop_split_multiplets is only supported for qe and bdft.");
+    utils::check(not keep_multiplets, "make_MF: keep_multiplets is only supported for qe and bdft.");
     return MF(model::model_readonly(mpi_context, outdir, prefix, nbnd));
   }
   APP_ABORT("Error: Unknown mean_field type: {}", mf_type);

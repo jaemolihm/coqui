@@ -140,7 +140,7 @@ auto thc::weighted_orbitals_on_r_partition(std::vector<nda::array<long,1>> const
  * increasing). Host memory, npol = 1, q = 0, a_range = b_range.
  *
  * With Psi_ka(r) the weighted orbitals of the IBZ k (Znorm included), W_k the number of full-BZ k that map to k, and the
- * tail the bands a >= a_tail:
+ * tail the bands a >= a_tail(k):
  *   P(p,r)  = sum_a conj(Psi_ka(p)) Psi_ka(r),  A(p,r) = sum_{s,k} W_k [ |P(p,r)|^2 - |P_tail(p,r)|^2 ]   (p in O)
  *   M(r0,r) = 1/|G| sum_h A(h r0, h r),  M(g r0, g r) = M(r0, r)      (r0 = first member of O)
  *   D(r)    = M(r,r) - sum_v R_v(r)^2,  S(p,r) = M(p,r) - sum_v R_v(p) R_v(r)
@@ -167,14 +167,8 @@ nda::array<long,1> thc::orbit_closed_pivots(nda::range a_range)
   RealType n_eff = effective_band_count(a_range);
   ComplexType Znorm = ComplexType(1.0)/std::sqrt(std::sqrt(RealType(n_eff*n_eff*nspins*nkpts)));
 
-  // bands >= a_tail form the tail subtracted from the metric (exclude_unprotected_pairs); empty otherwise
-  long a_tail = na;
-  if(exclude_unprotected_pairs) {
-    utils::check(a_range.first() <= unprot_band_start and unprot_band_start < a_range.last(),
-                 "Error in thc::orbit_closed_pivots: exclude_unprotected_pairs requires an orbital range [{}, {}) "
-                 "containing the unprotected tail start ({}).", a_range.first(), a_range.last(), unprot_band_start);
-    a_tail = unprot_band_start - a_range.first();
-  }
+  // bands >= a_tail(k) form the tail subtracted from the metric (exclude_unprotected_pairs); empty otherwise
+  auto const a_tail = unprot_tail_offsets(a_range, "thc::orbit_closed_pivots");
 
   // 1. W_k = number of full-BZ k-points in the star of the IBZ k, time-reversal partners included
   auto kp_to_ibz = mf->kp_to_ibz();
@@ -221,7 +215,7 @@ nda::array<long,1> thc::orbit_closed_pivots(nda::range a_range)
   auto distPsia = weighted_orbitals_on_r_partition<HOST_MEMORY>(ir_r_set,a_range,Znorm);
   auto Psia = nda::reshape(distPsia.local(),shape_t<4>{nspins,nkpts_ibz,na,nr});
 
-  // 3. D(r) = M(r,r) = 1/|G| sum_h A0(h r),  A0(r) = sum_{s,k} W_k [ (sum_a |Psi(r)|^2)^2 - (sum_{a>=a_tail} |Psi(r)|^2)^2 ]
+  // 3. D(r) = M(r,r) = 1/|G| sum_h A0(h r),  A0(r) = sum_{s,k} W_k [ (sum_a |Psi(r)|^2)^2 - (sum_{a>=a_tail(k)} |Psi(r)|^2)^2 ]
   nda::array<RealType,1> D(nr,0.0);
   {
     nda::array<RealType,1> A0(nr,0.0);
@@ -231,7 +225,7 @@ nda::array<long,1> thc::orbit_closed_pivots(nda::range a_range)
           RealType pt = 0.0, pp = 0.0;
           for(long a=0; a<na; ++a) {
             RealType n2 = std::norm(Psia(is,k,a,r));
-            (a < a_tail ? pp : pt) += n2;
+            (a < a_tail(k) ? pp : pt) += n2;
           }
           A0(r) += Wk(k)*(pp*pp + 2.0*pp*pt);
         }
@@ -301,10 +295,11 @@ nda::array<long,1> thc::orbit_closed_pivots(nda::range a_range)
         for(long k=0; k<nkpts_ibz; ++k) {
           Pp() = ComplexType(0.0);
           Pt() = ComplexType(0.0);
-          if(a_tail > 0)
-            nda::blas::gemm(nda::transpose(Pc(is,k,nda::range(0,a_tail),all)),Psia(is,k,nda::range(0,a_tail),all),Pp);
-          if(a_tail < na)
-            nda::blas::gemm(nda::transpose(Pc(is,k,nda::range(a_tail,na),all)),Psia(is,k,nda::range(a_tail,na),all),Pt);
+          long const t = a_tail(k);
+          if(t > 0)
+            nda::blas::gemm(nda::transpose(Pc(is,k,nda::range(0,t),all)),Psia(is,k,nda::range(0,t),all),Pp);
+          if(t < na)
+            nda::blas::gemm(nda::transpose(Pc(is,k,nda::range(t,na),all)),Psia(is,k,nda::range(t,na),all),Pt);
           for(long i=0; i<m; ++i)
             for(long r=0; r<nr; ++r)
               A(i,r) += Wk(k)*(std::norm(Pp(i,r)) + 2.0*std::real(std::conj(Pp(i,r))*Pt(i,r)));
@@ -431,7 +426,7 @@ auto thc::chol_metric_impl_ibz(int iq, int nIpts, nda::range a_range, nda::range
 
   // Research diagnostic (exclude_unprotected_pairs): subtract M_aug from the pivot
   // metric (M_keep = M_full - M_aug), where M_aug is the same construction
-  // restricted to the unprotected band tail [unprot_band_start, nbnd). The Diag
+  // restricted to the unprotected band tail [N_P(k), nbnd) of each k. The Diag
   // and Tab blocks below then run twice, over all bands (+1) and over the tail
   // (-1); the band restriction is applied before each square, so the subtracted
   // term is |rho_tail|^2 and not (rho_full - rho_tail)^2. The per-band weights
@@ -440,19 +435,12 @@ auto thc::chol_metric_impl_ibz(int iq, int nIpts, nda::range a_range, nda::range
   // semidefiniteness; the 1e-14 residual floor in the pivot loop below guards
   // against pathological cases.
   const bool apf_active = exclude_unprotected_pairs;
-  long a0_aug = 0;
-  if(apf_active) {
-    utils::check(unprot_band_start >= 0,
-                 "Error in chol_metric_impl_ibz: unprot_band_start not set for exclude_unprotected_pairs.");
-    // The range must straddle the tail start: below it there is nothing to subtract,
-    // and above it the sub-range would be empty, silently turning the exclusion into
-    // a no-op instead of an error.
-    utils::check(a_range.first() <= unprot_band_start and unprot_band_start < a_range.last(),
-                 "Error in chol_metric_impl_ibz: exclude_unprotected_pairs requires an orbital "
-                 "range [{}, {}) containing the unprotected tail start ({}).",
-                 a_range.first(), a_range.last(), unprot_band_start);
-    a0_aug = unprot_band_start - a_range.first();
-  }
+  auto const a0_aug = unprot_tail_offsets(a_range, "thc::chol_metric_impl_ibz");
+  if constexpr (MEM != HOST_MEMORY)
+    utils::check(not apf_active or *std::min_element(a0_aug.begin(), a0_aug.end()) ==
+                                   *std::max_element(a0_aug.begin(), a0_aug.end()),
+                 "Error in chol_metric_impl_ibz: exclude_unprotected_pairs with a k-dependent protected band count "
+                 "(keep_multiplets) is only implemented on the host.");
 
   // setting up pointer to appropriate communicator here, to simplify code below 
   auto& local_comm = utils::get_dev_comm<MEM>(*mpi);
@@ -562,13 +550,14 @@ auto thc::chol_metric_impl_ibz(int iq, int nIpts, nda::range a_range, nda::range
   memory::array<MEM,ComplexType,1> Diag(r_range.size(),0.0);
   if constexpr (MEM==HOST_MEMORY) {
     memory::array<MEM,ComplexType,1> Tr(r_range.size(),0.0);
-    // one accumulation pass over the band sub-range [a_lo, na), with sign
-    // sgn: pass 1 is (0, +1) and, when exclude_unprotected_pairs is active,
-    // pass 2 is (a0_aug, -1).
-    auto diag_pass = [&](long a_lo, RealType sgn) {
-      nda::range a_rng(a_lo, a_range.size());
+    // one accumulation pass over all bands or over the tail [a0_aug(k), na), with sign
+    // sgn: pass 1 is (false, +1) and, when exclude_unprotected_pairs is active,
+    // pass 2 is (true, -1).
+    auto diag_pass = [&](bool tail, RealType sgn) {
       for( auto ispin : itertools::range(nspins) ) {
         for( auto k : itertools::range(nkpts_ibz) ) {
+          nda::range a_rng(tail ? a0_aug(k) : 0, a_range.size());
+          if( a_rng.size() == 0 ) continue;
           RealType scl = sgn*( trev_pair(k) >= 0 ? 2.0 : 1.0 );
           for( auto r : itertools::range(r_range.size()) ) {
             auto Lrr = nda::blas::dotc(Psia(ispin,k,a_rng,r),Psia(ispin,k,a_rng,r));
@@ -584,8 +573,8 @@ auto thc::chol_metric_impl_ibz(int iq, int nIpts, nda::range a_range, nda::range
         }
       }
     };
-    diag_pass(0, 1.0);
-    if( apf_active ) diag_pass(a0_aug, -1.0);
+    diag_pass(false, 1.0);
+    if( apf_active ) diag_pass(true, -1.0);
   } else {
     // is it worth using all this memory to speed up the contraction???
     // consider batching over kpoints
@@ -611,7 +600,7 @@ auto thc::chol_metric_impl_ibz(int iq, int nIpts, nda::range a_range, nda::range
       }
     };
     diag_pass(0, ComplexType(1.0));
-    if( apf_active ) diag_pass(a0_aug, ComplexType(-1.0));
+    if( apf_active ) diag_pass(a0_aug(0), ComplexType(-1.0));
   }
   // find index and value of maximum element  
   utils::max_element_multi(Diag,lmax_res_val(nda::range(0,block_size)),
@@ -754,15 +743,16 @@ auto thc::chol_metric_impl_ibz(int iq, int nIpts, nda::range a_range, nda::range
     if constexpr (MEM==HOST_MEMORY) {
       // MAM: could dispatch with batched gemm, but nda implementation is not ideal,
       //      e.g. how to transpose the A/B matrices meaningfully?
-      // one [gemm -> conj(L)*L -> Tab] pass over the band sub-range [a_lo, na),
-      // with sign sgn: pass 1 is (0, +1) and, when exclude_unprotected_pairs is
-      // active, pass 2 is (a0_aug, -1). Lr is fully rewritten by the gemm, so
-      // both passes share it.
-      auto tab_pass = [&](long a_lo, RealType sgn) {
-      nda::range a_rng(a_lo, a_range.size());
+      // one [gemm -> conj(L)*L -> Tab] pass over all bands or over the tail [a0_aug(k), na),
+      // with sign sgn: pass 1 is (false, +1) and, when exclude_unprotected_pairs is
+      // active, pass 2 is (true, -1). Lr is rewritten by the gemm for every k that is
+      // read below, so both passes share it.
+      auto tab_pass = [&](bool tail, RealType sgn) {
       Timer.start("ip_chol_gemm");
       for( auto is : itertools::range(nspins) ) {
         for( auto k : itertools::range(nkpts_ibz) ) {
+          nda::range a_rng(tail ? a0_aug(k) : 0, a_range.size());
+          if( a_rng.size() == 0 ) continue;
           nda::blas::gemm(nda::transpose(Paki4d(is,k,a_rng,all)),
                           Psia(is,k,a_rng,all),Lr(is,k,all,all));
         }
@@ -773,6 +763,7 @@ auto thc::chol_metric_impl_ibz(int iq, int nIpts, nda::range a_range, nda::range
       {
         for( auto ispin : itertools::range(nspins) )
           for( auto ik : itertools::range(nkpts_ibz) ) {
+            if( tail and a0_aug(ik) == a_range.size() ) continue;
             {
               RealType scl = sgn*( trev_pair(ik)>=0 ? 2.0 : 1.0 );
               auto L_ = L5D(ispin,ik,all,0,all);
@@ -791,8 +782,8 @@ auto thc::chol_metric_impl_ibz(int iq, int nIpts, nda::range a_range, nda::range
       }
       Timer.stop("ip_chol_hadd");
       };
-      tab_pass(0, 1.0);
-      if( apf_active ) tab_pass(a0_aug, -1.0);
+      tab_pass(false, 1.0);
+      if( apf_active ) tab_pass(true, -1.0);
     } else {
       auto tab_pass = [&](long a_lo, ComplexType sgn) {
       auto Paki4d_ = Paki4d(all,all,nda::range(a_lo,a_range.size()),all);
@@ -822,7 +813,7 @@ auto thc::chol_metric_impl_ibz(int iq, int nIpts, nda::range a_range, nda::range
       Timer.stop("ip_chol_hadd");
       };
       tab_pass(0, ComplexType(1.0));
-      if( apf_active ) tab_pass(a0_aug, ComplexType(-1.0));
+      if( apf_active ) tab_pass(a0_aug(0), ComplexType(-1.0));
     }
 
     // orthonormalize cholesky vector
@@ -1205,7 +1196,7 @@ auto thc::chol_metric_impl(int iq, int nIpts, nda::range a_range, nda::range b_r
 
   // Research diagnostic (exclude_unprotected_pairs): subtract M_aug from the pivot
   // metric (M_keep = M_full - M_aug), where M_aug is the same metric construction
-  // restricted to the unprotected band tail [unprot_band_start, nbnd). Everything
+  // restricted to the unprotected band tail [N_P(k), nbnd) of each k (a at k, b at k-q). Everything
   // below is gated on apf_active so the default (exclude_unprotected_pairs ==
   // false) path is byte-identical. The per-band weights are already folded into
   // Psia/Psib, so the tail restriction automatically carries w_a*w_b; do not
@@ -1214,26 +1205,15 @@ auto thc::chol_metric_impl(int iq, int nIpts, nda::range a_range, nda::range b_r
   // guards against pathological cases.
   const bool apf_active = exclude_unprotected_pairs;
   const RealType apf_w = RealType(-1.0);
-  long a0_aug = 0, b0_aug = 0;
-  if(apf_active) {
-    utils::check(C_skai==nullptr,
-                 "Error in chol_metric_impl: exclude_unprotected_pairs not supported with rotated orbitals (C_skai).");
-    utils::check(unprot_band_start >= 0,
-                 "Error in chol_metric_impl: unprot_band_start not set for exclude_unprotected_pairs.");
-    // Both ranges must straddle the tail start: below it there is nothing to subtract,
-    // and above it the sub-range would be empty, silently turning the exclusion into a
-    // no-op instead of an error.
-    utils::check(a_range.first() <= unprot_band_start and unprot_band_start < a_range.last(),
-                 "Error in chol_metric_impl: exclude_unprotected_pairs requires an orbital range "
-                 "[{}, {}) containing the unprotected tail start ({}).",
-                 a_range.first(), a_range.last(), unprot_band_start);
-    utils::check(b_range.first() <= unprot_band_start and unprot_band_start < b_range.last(),
-                 "Error in chol_metric_impl: exclude_unprotected_pairs requires an orbital range "
-                 "[{}, {}) containing the unprotected tail start ({}).",
-                 b_range.first(), b_range.last(), unprot_band_start);
-    a0_aug = unprot_band_start - a_range.first();
-    b0_aug = unprot_band_start - b_range.first();
-  }
+  utils::check(not apf_active or C_skai==nullptr,
+               "Error in chol_metric_impl: exclude_unprotected_pairs not supported with rotated orbitals (C_skai).");
+  auto const a0_aug = unprot_tail_offsets(a_range, "thc::chol_metric_impl");
+  auto const b0_aug = unprot_tail_offsets(b_range, "thc::chol_metric_impl");
+  if constexpr (MEM != HOST_MEMORY)
+    utils::check(not apf_active or *std::min_element(a0_aug.begin(), a0_aug.end()) ==
+                                   *std::max_element(a0_aug.begin(), a0_aug.end()),
+                 "Error in chol_metric_impl: exclude_unprotected_pairs with a k-dependent protected band count "
+                 "(keep_multiplets) is only implemented on the host.");
 
   // processor grid for accumulating collation matrix. Redistribution to requested grid at the end
   long nkpool = utils::find_proc_grid_max_npools(mpi->comm.size(),nkpts,distr_tol);
@@ -1437,14 +1417,14 @@ auto thc::chol_metric_impl(int iq, int nIpts, nda::range a_range, nda::range b_r
               auto Rrr = nda::blas::dotc(Psib(is,kb,all,p,r),Psib(is,kb,all,p,r));
               Diag(r) += std::conj(Lrr) * Rrr;
             }
-            if( apf_active ) {
-              auto Lrr_a = nda::blas::dotc(Psia(is,ka,nda::range(a0_aug,a_range.size()),p,r),
-                                           Psia(is,ka,nda::range(a0_aug,a_range.size()),p,r));
+            if( apf_active and a0_aug(ka) < a_range.size() and b0_aug(kb) < b_range.size() ) {
+              auto Lrr_a = nda::blas::dotc(Psia(is,ka,nda::range(a0_aug(ka),a_range.size()),p,r),
+                                           Psia(is,ka,nda::range(a0_aug(ka),a_range.size()),p,r));
               if( single_psi ) {
                 Diag(r) += apf_w * std::conj(Lrr_a) * Lrr_a;
               } else {
-                auto Rrr_a = nda::blas::dotc(Psib(is,kb,nda::range(b0_aug,b_range.size()),p,r),
-                                             Psib(is,kb,nda::range(b0_aug,b_range.size()),p,r));
+                auto Rrr_a = nda::blas::dotc(Psib(is,kb,nda::range(b0_aug(kb),b_range.size()),p,r),
+                                             Psib(is,kb,nda::range(b0_aug(kb),b_range.size()),p,r));
                 Diag(r) += apf_w * std::conj(Lrr_a) * Rrr_a;
               }
             }
@@ -1481,7 +1461,7 @@ auto thc::chol_metric_impl(int iq, int nIpts, nda::range a_range, nda::range b_r
       }
     }
     if( apf_active ) {
-      auto Psia_aug = Psia(all,all,nda::range(a0_aug,a_range.size()),all,all);
+      auto Psia_aug = Psia(all,all,nda::range(a0_aug(0),a_range.size()),all,all);
       memory::device_array<ComplexType,4> Lr_a(nspins,nkpts,npol,r_range.size());
       nda::tensor::contract(nda::conj(Psia_aug),"skapr",Psia_aug,"skapr",Lr_a,"skpr");
       if(single_psi) {
@@ -1492,7 +1472,7 @@ auto thc::chol_metric_impl(int iq, int nIpts, nda::range a_range, nda::range b_r
                                                        Lr_a(is,k,p,all),"r",
                                     ComplexType(1.0),Diag,"r");
       } else {
-        auto Psib_aug = Psib(all,all,nda::range(b0_aug,b_range.size()),all,all);
+        auto Psib_aug = Psib(all,all,nda::range(b0_aug(0),b_range.size()),all,all);
         memory::device_array<ComplexType,4> Rr_a(nspins,nkpts,npol,r_range.size());
         nda::tensor::contract(nda::conj(Psib_aug),"skbpr",Psib_aug,"skbpr",Rr_a,"skpr");
         for( auto is : itertools::range(nspins) )
@@ -1695,19 +1675,26 @@ auto thc::chol_metric_impl(int iq, int nIpts, nda::range a_range, nda::range b_r
     // The band restriction is applied to both gemm factors *before* the square,
     // so this subtracts |rho_tail|^2, not (rho_full - rho_tail)^2.
     if( apf_active ) {
-      nda::range a_aug(a0_aug, a_range.size());
-      nda::range b_aug(b0_aug, b_range.size());
       if constexpr (MEM==HOST_MEMORY) {
         for( auto is : itertools::range(nspins) ) {
           for( auto k : itertools::range(nkpts) ) {
             long ka = k;
             long kb = mf->qk_to_k2(iq, ka);
+            nda::range a_aug(a0_aug(ka), a_range.size());
+            nda::range b_aug(b0_aug(kb), b_range.size());
             for( auto p : itertools::range(npol) ) {
-              nda::blas::gemm(nda::transpose(Paki5d(is,ka,a_aug,p,all)),
-                              Psia(is,ka,a_aug,p,all),Lr_a(is,ka,p,all,all));
-              if(not single_psi)
-                nda::blas::gemm(nda::transpose(Pbki5d(is,kb,b_aug,p,all)),
-                                Psib(is,kb,b_aug,p,all),Rr_a(is,kb,p,all,all));
+              if( a_aug.size() > 0 )
+                nda::blas::gemm(nda::transpose(Paki5d(is,ka,a_aug,p,all)),
+                                Psia(is,ka,a_aug,p,all),Lr_a(is,ka,p,all,all));
+              else
+                Lr_a(is,ka,p,all,all) = ComplexType(0.0);
+              if(not single_psi) {
+                if( b_aug.size() > 0 )
+                  nda::blas::gemm(nda::transpose(Pbki5d(is,kb,b_aug,p,all)),
+                                  Psib(is,kb,b_aug,p,all),Rr_a(is,kb,p,all,all));
+                else
+                  Rr_a(is,kb,p,all,all) = ComplexType(0.0);
+              }
             }
           }
         }
@@ -1724,6 +1711,8 @@ auto thc::chol_metric_impl(int iq, int nIpts, nda::range a_range, nda::range b_r
               Tab(ib,r) += ComplexType(apf_w)*nda::blas::dotc(La3D(all,ib,r),Ra3D(all,ib,r));
         }
       } else {
+        nda::range a_aug(a0_aug(0), a_range.size());
+        nda::range b_aug(b0_aug(0), b_range.size());
         auto Paki5d_aug = Paki5d(all,all,a_aug,all,all);
         auto Psia_aug = Psia(all,all,a_aug,all,all);
         if(single_psi) {

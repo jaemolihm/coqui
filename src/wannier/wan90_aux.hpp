@@ -1003,7 +1003,7 @@ auto compute_amn_projections_2(utils::mpi_context_t<mpi3::communicator> &mpi, mf
  */
 inline auto get_eig(mf::MF &mf, nda::array<int, 1> const& kp_map, nda::array<int,1> const& band_list)
 {
-  utils::check(not mf.has_padded_bands(), "wannier::get_eig: not supported with drop_split_multiplets "
+  utils::check(not mf.has_padded_bands(), "wannier::get_eig: not supported with keep_multiplets "
                "(k-dependent active band count)");
   nda::array<double,3> eigv(mf.nspin(),kp_map.size(),band_list.size());
   for( auto [ik, k] : itertools::enumerate(kp_map) )

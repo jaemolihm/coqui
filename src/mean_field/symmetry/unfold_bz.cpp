@@ -263,7 +263,7 @@ namespace methods {
     utils::check(mf_sym.mf_type()==mf::mf_source_e::qe_source and mf_nosym.mf_type()==mf::mf_source_e::qe_source,
                  "unfold_wfc: mf_source != qe_source");
     utils::check(not mf_sym.has_padded_bands() and not mf_nosym.has_padded_bands(),
-                 "unfold_wfc: not supported with drop_split_multiplets (k-dependent active band count)");
+                 "unfold_wfc: not supported with keep_multiplets (k-dependent active band count)");
     utils::check(mf_sym.nkpts()==mf_nosym.nkpts(), "unfold_wfc: inconsistent nkpts between mf_sym and mf_nosym");
     utils::check(mf_sym.nspin()==mf_nosym.nspin(), "unfold_wfc: inconsistent nspin between mf_sym and mf_nosym");
     utils::check(mf_sym.nbnd()>=mf_nosym.nbnd(), "unfold_wfc: mf_sym.nbnd()<mf_nosym.nbnd()");

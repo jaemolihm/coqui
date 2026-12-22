@@ -142,7 +142,7 @@ template<MEMORY_SPACE MEM, utils::Communicator comm_t>
 auto orthonormalize_augmentation(
                     darray_t<memory::array<MEM, ComplexType, 4>, comm_t>& psi_orig,
                     darray_t<memory::array<MEM, ComplexType, 4>, comm_t>& raw_aug,
-                    double epstol, bool nbnd_aug_break_degeneracy)
+                    double epstol, bool closed_cut, nda::array<int, 1> const& n_orig_k)
   -> std::tuple<darray_t<memory::array<MEM, ComplexType, 4>, comm_t>,
                 nda::array<double, 3>, nda::array<int, 1>>
 {
@@ -164,8 +164,11 @@ auto orthonormalize_augmentation(
   utils::check(psi_orig.local_range(3)==raw_aug.local_range(3),
                "orthonormalize_augmentation: G-range mismatch.");
   utils::check(n_raw>0 and nbnd>0, "orthonormalize_augmentation: empty input.");
-  utils::check(nbnd_aug_break_degeneracy or nspin_tot == 1,
-               "orthonormalize_augmentation: the multiplet-closed cut supports nspin = 1 only, got {}.", nspin_tot);
+  utils::check(n_orig_k.size() == 0 or n_orig_k.size() == nkpts_tot,
+               "orthonormalize_augmentation: n_orig_k has {} entries for {} k-points.", n_orig_k.size(), nkpts_tot);
+  // original bands per k: the leading M(k) rows of psi_orig, whose other rows are zero
+  nda::array<long, 1> M_k(nkpts_tot);
+  for(long ik=0; ik<nkpts_tot; ++ik) M_k(ik) = (n_orig_k.size() == 0) ? nbnd : long(n_orig_k(ik));
 
   long color = psi_orig.origin()[0]*nkpts_tot + psi_orig.origin()[1];
   auto k_comm = comm->split(color, comm->rank());
@@ -181,8 +184,7 @@ auto orthonormalize_augmentation(
   // pass 1: project against originals, form residual overlap, diagonalize
   std::vector<nda::array<ComplexType,2>> Vs;  // eigenvectors as rows, per local (is,ik)
   std::vector<nda::array<double,1>>      Es;   // eigenvalues (ascending), per local (is,ik)
-  std::vector<long>                      counts;
-  Vs.reserve(ns*nk); Es.reserve(ns*nk); counts.reserve(ns*nk);
+  Vs.reserve(ns*nk); Es.reserve(ns*nk);
 
   nda::array<ComplexType,2> P0(n_raw, nbnd);
   nda::array<ComplexType,2> S1(n_raw, n_raw);
@@ -218,7 +220,6 @@ auto orthonormalize_augmentation(
       long cnt = 0;
       for(long i=0;i<n_raw;++i) if(v(i) >= epstol*epstol) ++cnt;
       n_aug_max = std::max(n_aug_max, cnt);
-      counts.push_back(cnt);
       Vs.push_back(S1);
       Es.push_back(v);
     }
@@ -226,16 +227,6 @@ auto orthonormalize_augmentation(
 
   n_aug_max = comm->all_reduce_value(n_aug_max, boost::mpi3::max<>{});
   utils::check(n_aug_max<=n_raw, "orthonormalize_augmentation: n_aug_max>n_raw (logic error).");
-  if(n_aug_max == 0 and comm->root())
-    app_warning("Basis augmentation: no states above epstol={:.3e}; returning the "
-                "un-augmented basis ({} bands).", epstol, nbnd);
-  {
-    long cmin = counts.empty()? n_aug_max : *std::min_element(counts.begin(),counts.end());
-    cmin = comm->all_reduce_value(cmin, boost::mpi3::min<>{});
-    app_log(2, "  Basis augmentation: raw states/k = {}, kept per k (n_aug_max) = {}, "
-               "min above epstol = {}, epstol (singular value) = {:.3e}", n_raw, n_aug_max, cmin, epstol);
-  }
-
   // full singular-value spectrum, replicated on every rank: each (s,k) block is
   // filled by the root of its k-pool and summed. Es holds eigenvalues lambda in
   // ascending order; store s = sqrt(lambda) in descending order.
@@ -253,23 +244,33 @@ auto orthonormalize_augmentation(
     comm->all_reduce_in_place_n(sv_all.data(), sv_all.size(), std::plus<>{});
   }
 
-  // augmentation states kept per k: n_aug_max everywhere if nbnd_aug_break_degeneracy, else a multiplet-closed cut
+  // augmentation states kept per k: n_aug_max (the largest count above epstol) everywhere, or with closed_cut a
+  // per-k cut that keeps multiplets of s whole
   nda::array<long,1> n_aug_k(nkpts_tot);
   n_aug_k() = n_aug_max;
-  if(not nbnd_aug_break_degeneracy) {
+  if(closed_cut) {
     // 1. cnt = #(s >= epstol); move the cut down while it falls inside a multiplet of s
     for(long ik=0; ik<nkpts_tot; ++ik) {
       auto s = sv_all(0, ik, nda::range::all);   // descending
       long cnt = std::count_if(s.begin(), s.end(), [epstol](double x) { return x >= epstol; });
       while(cnt > 0 and cnt < n_raw and same_multiplet(s(cnt-1), s(cnt))) --cnt;
       n_aug_k(ik) = cnt;
-      app_log(2, "  Basis augmentation: k index {} keeps {} augmentation states (multiplet-closed cut).", ik, cnt);
+      app_log(2, "  Basis augmentation: k index {} keeps {} original bands and {} augmentation states "
+                 "(multiplet-closed cuts).", ik, M_k(ik), cnt);
     }
-    // 2. array size: the largest count; the other k are zero-padded
+    // 2. the largest count
     n_aug_max = *std::max_element(n_aug_k.begin(), n_aug_k.end());
-    app_log(2, "  Basis augmentation: active augmentation states per k in [{}, {}], n_aug_max = {}.",
-            *std::min_element(n_aug_k.begin(), n_aug_k.end()), n_aug_max, n_aug_max);
   }
+  app_log(2, "  Basis augmentation: raw states/k = {}, augmentation states kept per k in [{}, {}], "
+             "epstol (singular value) = {:.3e}", n_raw, *std::min_element(n_aug_k.begin(), n_aug_k.end()),
+          n_aug_max, epstol);
+  if(n_aug_max == 0 and comm->root())
+    app_warning("Basis augmentation: no states above epstol={:.3e}; returning the "
+                "un-augmented basis ({} bands).", epstol, nbnd);
+  // active bands per k, [originals M(k) | augmentation], and the array size; slots above are zero
+  nda::array<int,1> nbnd_k_ibz(nkpts_tot);
+  for(long ik=0; ik<nkpts_tot; ++ik) nbnd_k_ibz(ik) = int(M_k(ik) + n_aug_k(ik));
+  long nbnd_tot = *std::max_element(nbnd_k_ibz.begin(), nbnd_k_ibz.end());
   {
     auto sv_line = [&](long is, long ik) {
       std::string line;
@@ -288,26 +289,24 @@ auto orthonormalize_augmentation(
       }
   }
 
-  // per-band THC fit weights: 1 for the originals, min(s,1) for the kept augmentation states, averaged over
-  // each multiplet of s if the cut is multiplet-closed (band nbnd+r pairs with the r-th smallest kept s at k)
-  auto weights = nda::array<double,3>::zeros({nspin_tot, nkpts_tot, nbnd + n_aug_max});
-  weights(nda::range::all, nda::range::all, nda::range(0,nbnd)) = 1.0;
+  // per-band THC fit weights: 1 for the originals, min(s,1) for the kept augmentation states (averaged over each
+  // multiplet of s if closed_cut; band M(k)+r pairs with the r-th smallest kept s), padded_band_weight above
+  auto weights = nda::array<double,3>::zeros({nspin_tot, nkpts_tot, nbnd_tot});
   for(long is=0; is<nspin_tot; ++is)
     for(long ik=0; ik<nkpts_tot; ++ik) {
-      long cnt = n_aug_k(ik);
-      // [i, j) = one multiplet of the descending singular values (a single value if degeneracy may be broken)
+      long cnt = n_aug_k(ik), M = M_k(ik);
+      weights(is, ik, nda::range(0,M)) = 1.0;
+      // [i, j) = one multiplet of the descending singular values (a single value without closed_cut)
       for(long i=0, j=0; i<cnt; i=j) {
         double w = 0.0;
-        for(j=i; j<cnt and (j==i or (not nbnd_aug_break_degeneracy and
-                                     same_multiplet(sv_all(is,ik,j-1), sv_all(is,ik,j)))); ++j)
+        for(j=i; j<cnt and (j==i or (closed_cut and same_multiplet(sv_all(is,ik,j-1), sv_all(is,ik,j)))); ++j)
           w += std::min(sv_all(is,ik,j), 1.0);
-        for(long l=i; l<j; ++l) weights(is, ik, nbnd + cnt-1-l) = w / double(j-i);
+        for(long l=i; l<j; ++l) weights(is, ik, M + cnt-1-l) = w / double(j-i);
       }
-      for(long r=cnt; r<n_aug_max; ++r) weights(is, ik, nbnd + r) = padded_band_weight;
+      for(long b=M+cnt; b<nbnd_tot; ++b) weights(is, ik, b) = padded_band_weight;
     }
 
-  // pass 2: assemble [originals | augmentation]
-  long nbnd_tot = nbnd + n_aug_max;
+  // pass 2: assemble [originals | augmentation | zeros]
   auto psi_out = math::nda::make_distributed_array<larray>(*comm, psi_orig.grid(),
       {nspin_tot, nkpts_tot, nbnd_tot, ngm},
       {psi_orig.block_size()[0], psi_orig.block_size()[1], nbnd_tot, psi_orig.block_size()[3]});
@@ -319,11 +318,9 @@ auto orthonormalize_augmentation(
     for(long ik=0; ik<nk; ++ik, ++isk) {
       auto orig_loc = orig_all(is,ik,all,all);
       auto aug_loc  = aug_all(is,ik,all,all);   // residual A⊥ (local slice)
-      out_all(is,ik,nda::range(0,nbnd),all) = orig_loc;
-
-      if(n_aug_max == 0) continue;   // no augmentation block: originals only
-      long cnt = n_aug_k(k_range.first()+ik);
-      out_all(is,ik,nda::range(nbnd+cnt,nbnd_tot),all) = ComplexType(0.0);   // padded slots
+      long M = M_k(k_range.first()+ik), cnt = n_aug_k(k_range.first()+ik);
+      out_all(is,ik,all,all) = ComplexType(0.0);
+      out_all(is,ik,nda::range(0,M),all) = orig_loc(nda::range(0,M),all);
       if(cnt == 0) continue;
       auto const& V = Vs[isk];
       auto const& v = Es[isk];
@@ -331,7 +328,7 @@ auto orthonormalize_augmentation(
         long src = n_raw - cnt + r;   // largest eigenvalues are last
         double lam = v(src);
         if(lam < 1e-10) {
-          if(not nbnd_aug_break_degeneracy) { // A null vector would enter the basis: abort
+          if(closed_cut) { // A null vector would enter the basis: abort
             utils::check(false, "Basis augmentation: epstol = {:.3e} keeps a null vector (overlap eigenvalue "
                          "{:.3e} < 1e-10) at spin {}, deposit k index {}. Raise epstol.", epstol, lam,
                          s_range.first()+is, k_range.first()+ik);
@@ -343,12 +340,10 @@ auto orthonormalize_augmentation(
         double inv = 1.0/std::sqrt(std::max(lam, 1e-300));
         for(long j=0;j<n_raw;++j) R(r,j) = V(src,j)*inv;
       }
-      nda::blas::gemm(R(nda::range(0,cnt),all), aug_loc, out_all(is,ik,nda::range(nbnd,nbnd+cnt),all));
+      nda::blas::gemm(R(nda::range(0,cnt),all), aug_loc, out_all(is,ik,nda::range(M,M+cnt),all));
     }
   }
   comm->barrier();
-  nda::array<int,1> nbnd_k_ibz(nkpts_tot);   // active band count per k
-  for(long ik=0; ik<nkpts_tot; ++ik) nbnd_k_ibz(ik) = int(nbnd + n_aug_k(ik));
   return std::make_tuple(std::move(psi_out), std::move(weights), std::move(nbnd_k_ibz));
 }
 
@@ -425,7 +420,8 @@ build_ks_matrix_ibz(mf::MF& mf, std::string const& fn, DArr const& psi,
                     nda::array<double,3> const& band_weights,
                     nda::array<double,3> const& kinetic_eig_ibz,
                     std::string const& augment_type,
-                    nda::array<int,1> const& nbnd_k_ibz = {})
+                    nda::array<int,1> const& nbnd_k_ibz = {},
+                    nda::array<int,1> const& nbnd_orig_k_ibz = {})
 {
   // Provisional write: build the augmented h5 with the kinetic seed so its pseudopot
   // (rebuilt for the augmented band count) and orbitals can be read back. The caller
@@ -434,7 +430,8 @@ build_ks_matrix_ibz(mf::MF& mf, std::string const& fn, DArr const& psi,
   // augmentation is a one-time setup step, so the extra write is acceptable.
   // no H_KS yet -- that is what this function is about to build
   auto aug_mf = mf::MF(mf::bdft::bdft_readonly(mf, fn, psi, kinetic_eig_ibz,
-                                               augment_type, band_weights, nullptr, nbnd_k_ibz));
+                                               augment_type, band_weights, nullptr, nbnd_k_ibz,
+                                               nbnd_orig_k_ibz));
   auto psp = hamilt::make_pseudopot(aug_mf);
   if (not psp->has_local_vhxc()) {
     // What sits at `fn` is a complete-looking augmented basis carrying no H_KS_skij --
@@ -522,7 +519,7 @@ mf::MF add_augmentation(mf::MF& mf, std::string fn,
 
   utils::check(nspin == nspin_in_basis,
                "add_augmentation: nspin_in_basis != nspin not supported yet.");
-  utils::check(not mf.has_padded_bands(), "add_augmentation: not supported with drop_split_multiplets "
+  utils::check(not mf.has_padded_bands(), "add_augmentation: not supported with keep_multiplets "
                "(k-dependent active band count)");
   // generate_raw carries no polarization axis, and the augment writer sizes eigval
   // as (nspin, nkpts, norb) while the reader expects npol*nbnd -- the two
@@ -544,6 +541,9 @@ mf::MF add_augmentation(mf::MF& mf, std::string fn,
   app_log(2,"  - raw states per k            : {} ({} channels x {})", n_raw, n_raw_per, nbnd_aug);
   app_log(2,"  - dtau_step (bohr)            : {:.4e}", dtau_step);
   app_log(2,"  - singular-value cutoff       : {:.3e} (dimensionless, thresholds s)", epstol);
+  // every base band is an original at every k (stored if the base mean field has keep_multiplets)
+  nda::array<int,1> M_k(nkpts_ibz);
+  M_k() = int(nbnd);
 
   /* 4d processor grid: {s, k, bnd, g}. Bands are not distributed. */
   std::array<long,4> pgrid;
@@ -569,10 +569,10 @@ mf::MF add_augmentation(mf::MF& mf, std::string fn,
     // eigenvalues.
     auto eig_ibz = rayleigh_eigvals<MEM>(mf, psi_orig);
     auto ks = build_ks_matrix_ibz(mf, fn, psi_orig, nda::array<double,3>{}, eig_ibz,
-                                augmenter->type());
+                                augmenter->type(), M_k, M_k);
     auto H_KS = ks.second.local();
     return mf::MF(mf::bdft::bdft_readonly(mf, fn, psi_orig, ks.first, augmenter->type(),
-                                          nda::array<double,3>{}, &H_KS));
+                                          nda::array<double,3>{}, &H_KS, M_k, M_k));
   }
 
   // base block used to generate the raw augmentation states
@@ -599,16 +599,15 @@ mf::MF add_augmentation(mf::MF& mf, std::string fn,
     raw_aug.local() *= ComplexType(dtau_step);
   }
 
-  // project against originals, SVD-truncate, uniformize -> [orig | aug]
-  // uniform count at every k (nbnd_aug_break_degeneracy = true), so the returned counts are not stored
+  // project against originals, SVD-truncate -> [originals | augmentation], the same count at every k
   auto [psi_full, band_weights, nbnd_k_ibz] = orthonormalize_augmentation<MEM>(psi_orig, raw_aug, epstol);
 
   // DFT Kohn-Sham matrix seed for the (non-eigen) augmented basis.
   auto eig_ibz = rayleigh_eigvals<MEM>(mf, psi_full);
-  auto ks = build_ks_matrix_ibz(mf, fn, psi_full, band_weights, eig_ibz, augmenter->type());
+  auto ks = build_ks_matrix_ibz(mf, fn, psi_full, band_weights, eig_ibz, augmenter->type(), nbnd_k_ibz, M_k);
   auto H_KS = ks.second.local();
   return mf::MF(mf::bdft::bdft_readonly(mf, fn, psi_full, ks.first, augmenter->type(),
-                                        band_weights, &H_KS));
+                                        band_weights, &H_KS, nbnd_k_ibz, M_k));
 }
 
 namespace {
@@ -711,8 +710,7 @@ mf::MF add_augmentation_dpsi(mf::MF& mf, std::string fn,
                              std::vector<long> const& iq_list, long nmodes_in,
                              std::vector<long> const& mode_list,
                              long nbnd_aug, long nbnd_mf,
-                             double smearing, double epstol, double dtau_step,
-                             bool nbnd_aug_break_degeneracy)
+                             double smearing, double epstol, double dtau_step)
 {
   using larray = typename memory::array<MEM,ComplexType,4>;
   decltype(nda::range::all) all;
@@ -744,8 +742,6 @@ mf::MF add_augmentation_dpsi(mf::MF& mf, std::string fn,
 
   utils::check(nspin == nspin_in_basis,
                "add_augmentation_dpsi: nspin_in_basis != nspin not supported yet.");
-  utils::check(not mf.has_padded_bands(), "add_augmentation_dpsi: not supported with drop_split_multiplets "
-               "(k-dependent active band count)");
   // The elph eigenvalues/vertex read from elph_bare.iq*.h5 have no spin axis, so
   // the buffer-band correction would use the wrong dE/g_scr for a minority spin.
   utils::check(nspin == 1,
@@ -765,17 +761,17 @@ mf::MF add_augmentation_dpsi(mf::MF& mf, std::string fn,
                  "(a mode subset is not invariant under the symmetry operations).",
                  nkpts_ibz, nkpts, 3*natom);
   }
-  // the kept originals [0, M) must hold whole degenerate multiplets of the base mean field at every IBZ k
-  if(M < N and not nbnd_aug_break_degeneracy) {
-    auto eig = mf.eigval();
-    for(long ik=0; ik<nkpts_ibz; ++ik) {
-      double gap = eig(0,ik,M) - eig(0,ik,M-1);
-      utils::check(std::abs(gap) >= utils::degenerate_eigval_tol,
-                   "add_augmentation_dpsi: the kept originals (nbnd_mf = {}) cut a degenerate multiplet at k index "
-                   "{}: gap e({}) - e({}) = {:.3e} Ha < {:.1e}. Change nbnd_mf or use "
-                   "nbnd_aug_break_degeneracy=True.", M, ik, M, M-1, gap, utils::degenerate_eigval_tol);
-    }
+  // With keep_multiplets (recorded in the base mean field) no cut may split a degenerate multiplet:
+  // M(k) = the smallest gap >= M of the base eigenvalues (all nbnd_k(k) active bands if M keeps all N);
+  // [M(k), N) is the buffer. Without it M(k) = M and the cuts are made as requested.
+  bool closed = mf.keep_multiplets();
+  nda::array<int,1> M_k(nkpts_ibz);
+  M_k() = int(M);
+  if(closed) {
+    if(M < N) M_k = mf.closed_nbnd_k(M)(nda::range(nkpts_ibz));
+    else M_k = mf.nbnd_k_ibz();
   }
+  long M_max = *std::max_element(M_k.begin(), M_k.end());
   utils::check(nq > 0, "add_augmentation_dpsi: empty iq_list.");
   utils::check(dtau_step > 0.0, "add_augmentation_dpsi: dtau_step must be > 0, got {}.", dtau_step);
 
@@ -788,26 +784,21 @@ mf::MF add_augmentation_dpsi(mf::MF& mf, std::string fn,
     nbnd_file = methods::detail::read_Deltapsi_k(dprefix, 0, mf.wfc_truncated_grid()->mesh()).nbnd;
     if(R < 0 or R > nbnd_file) R = nbnd_file;
   }
-  // 1. R(k) = min{B >= R : e_B(k) - e_{B-1}(k) >= degenerate_eigval_tol} on the IBZ k of the base mean field,
-  //    so that the source window [0, R(k)) holds whole degenerate multiplets (e sorted per k).
+  // 1. Source window [0, R(k)) of δψ bands. closed: it holds whole multiplets, extended up to the next gap of
+  //    the base eigenvalues and bounded by the nbnd_k(k) active bands; otherwise R(k) = R.
   //    Rows n >= R(k) of the raw array stay exactly zero.
   std::vector<long> R_k(size_t(nkpts_ibz), R);
-  if(R > 0 and not nbnd_aug_break_degeneracy) { // closed window: extend R(k) to the next gap
+  if(R > 0 and closed) {
     auto eig = mf.eigval();
     for(long ik=0; ik<nkpts_ibz; ++ik) {
-      long B = R;
-      while(B < N and std::abs(eig(0,ik,B) - eig(0,ik,B-1)) < utils::degenerate_eigval_tol) ++B;
-      utils::check(B < N, "add_augmentation_dpsi: no gap above band {} within the {} bands of the base mean field "
-                   "at k index {}{}; lower nbnd_aug or use nbnd_aug_break_degeneracy=True.", R, N, ik,
-                   R >= N ? " (nbnd_aug >= the base mean field's nbnd)" : "");
-      R_k[size_t(ik)] = B;
+      long nb_k = mf.nbnd_k(int(ik));
+      R_k[size_t(ik)] = utils::degenerate_gap_up(eig(0,ik,nda::range(nb_k)), std::min(R, nb_k));
     }
   }
   // 2. The file must hold R(k) bands at every k (checked against the first file)
   for(long ik=0; ik<nkpts_ibz; ++ik)
     utils::check(R_k[size_t(ik)] <= nbnd_file,
-                 "add_augmentation_dpsi: R(k) = {} at k index {} exceeds bands in δψ file ({}); lower nbnd_aug "
-                 "or use nbnd_aug_break_degeneracy=True.", R_k[size_t(ik)], ik, nbnd_file);
+                 "add_augmentation_dpsi: R(k) = {} at k index {} exceeds bands in δψ file ({}); lower nbnd_aug.", R_k[size_t(ik)], ik, nbnd_file);
   long R_max = *std::max_element(R_k.begin(), R_k.end());   // row stride of the raw array per (iq, mode)
   long n_raw_per = nmodes_sel * nq;
   long n_raw = R_max * n_raw_per;
@@ -823,10 +814,11 @@ mf::MF add_augmentation_dpsi(mf::MF& mf, std::string fn,
   app_log(2,"  - h5/nscf bands (N)           : {}", N);
   app_log(2,"  - original bands kept (M)     : {}", M);
   app_log(2,"  - δψ bands used (R)           : {} (R_max = {})", R, R_max);
-  app_log(2,"  - nbnd_aug_break_degeneracy   : {}", nbnd_aug_break_degeneracy);
+  app_log(2,"  - keep_multiplets (base): {}", closed);
   app_log(2,"  - modes per q                 : {} of {} ({})", nmodes_sel, nmodes, [&]{
             std::string s; for(auto m : modes) s += std::to_string(m)+" "; return s; }());
-  app_log(2,"  - buffer bands m ∈ [{}, {})   : {} band(s)", M, N, std::max(0L, N-M));
+  app_log(2,"  - buffer bands m ∈ [M(k), {}) : M(k) in [{}, {}]", N,
+          *std::min_element(M_k.begin(), M_k.end()), M_max);
   app_log(2,"  - buffer smearing (Ha)        : {:.4e}", smearing);
   app_log(2,"  - raw states per k            : {} ({} q·modes x R_max {})", n_raw, n_raw_per, R_max);
   for(long ik=0; ik<nkpts_ibz; ++ik)
@@ -844,7 +836,7 @@ mf::MF add_augmentation_dpsi(mf::MF& mf, std::string fn,
   }
   long gblk = std::max(1L, (ngm + pgrid[3] - 1)/pgrid[3]);
   std::array<long,4> bs_all  = {1,1,N,gblk};
-  std::array<long,4> bs_orig = {1,1,M,gblk};
+  std::array<long,4> bs_orig = {1,1,M_max,gblk};
   std::array<long,4> bs_raw  = {1,1,n_raw,gblk};
 
   // Read all N h5/nscf bands: [0,M) are the kept originals, [M,N) supply the
@@ -852,10 +844,13 @@ mf::MF add_augmentation_dpsi(mf::MF& mf, std::string fn,
   auto psi_all = mf::read_distributed_orbital_set<larray>(mf,mpi.comm,'w',pgrid,
                     {0,nspin},{0,nkpts_ibz},{0,N},bs_all);
 
-  // psi_orig = first M bands (the kept originals) as its own distributed array.
+  // psi_orig = the kept originals, bands [0, M(k)), as its own distributed array (zero above M(k)).
   auto psi_orig = math::nda::make_distributed_array<larray>(mpi.comm,pgrid,
-                    {nspin,nkpts_ibz,M,ngm},bs_orig);
-  psi_orig.local() = psi_all.local()(all,all,nda::range(0,M),all);
+                    {nspin,nkpts_ibz,M_max,ngm},bs_orig);
+  psi_orig.local() = psi_all.local()(all,all,nda::range(0,M_max),all);
+  for(auto [ik,k] : itertools::enumerate(psi_orig.local_range(1)))
+    if(M_k(k) < M_max)   // nda cannot assign to a view with an empty axis
+      psi_orig.local()(all,ik,nda::range(M_k(k),M_max),all) = ComplexType(0.0);
 
   if(R == 0) {
     // No δψ states: emit the M kept originals in the augmented bdft format
@@ -865,10 +860,10 @@ mf::MF add_augmentation_dpsi(mf::MF& mf, std::string fn,
     // momentum add_augmentation(nbnd_aug==0) baseline.
     auto eig_ibz = rayleigh_eigvals<MEM>(mf, psi_orig);
     auto ks = build_ks_matrix_ibz(mf, fn, psi_orig, nda::array<double,3>{}, eig_ibz,
-                                std::string("dpsi"));
+                                std::string("dpsi"), M_k, M_k);
     auto H_KS = ks.second.local();
     return mf::MF(mf::bdft::bdft_readonly(mf, fn, psi_orig, ks.first, std::string("dpsi"),
-                                          nda::array<double,3>{}, &H_KS));
+                                          nda::array<double,3>{}, &H_KS, M_k, M_k));
   }
 
   // 'w' grid Miller indices + FFT-linear → row lookup (for regridding δψ)
@@ -937,6 +932,7 @@ mf::MF add_augmentation_dpsi(mf::MF& mf, std::string fn,
       long ik = inv_map(j);                        // source k
       utils::check(ik >= 0, "add_augmentation_dpsi: no source k for deposit index {}.", j);
       long Rk = R_k[size_t(ik)];                   // δψ source bands at the source k
+      long Mj = M_k(j);                            // kept originals at the deposit k
       // umklapp G0 = round(k(ik)+q - k(j)); δψ Miller h → h+G0 in the k(j) frame
       long G0[3];
       for(int d=0; d<3; ++d)
@@ -979,12 +975,13 @@ mf::MF add_augmentation_dpsi(mf::MF& mf, std::string fn,
               if(lr >= 0)
                 out(lr) += ComplexType{dk.evc_raw(n, 2*ig), dk.evc_raw(n, 2*ig+1)};
             }
-            // (2) buffer bands m ∈ [M,N): += ψ(m,k+q) g_scr(mode,m,n) reg(e(n,k)-e(m,k+q)).
-            // These are the bands above the M kept originals (and up to the nscf
+            // (2) buffer bands m ∈ [M(k+q),N): += ψ(m,k+q) g_scr(mode,m,n) reg(e(n,k)-e(m,k+q)).
+            // These are the bands above the M(k+q) kept originals (and up to the nscf
             // count N), which QE's δψ (⊥ all N bands) excluded — adding them back
-            // makes the state the response orthogonal to only the M kept bands.
+            // makes the state the response orthogonal to only the kept bands. Padded bands of the base
+            // mean field read as ψ = 0.
             // reg is a sharp, continuous 1/x cutoff: 1/x for |x|>σ, x/σ² for |x|≤σ.
-            for(long m=M; m<N; ++m) {
+            for(long m=Mj; m<N; ++m) {
               double dE  = ed.et_k(ik,n) - ed.et_kq(ik,m);
               double reg = (std::abs(dE) > smearing) ? (1.0/dE) : (dE/(smearing*smearing));
               ComplexType coef = g_loc(ik,mode,m,n) * reg;
@@ -1001,24 +998,25 @@ mf::MF add_augmentation_dpsi(mf::MF& mf, std::string fn,
   // values used for truncation and THC fit weights
   raw_aug.local() *= ComplexType(dtau_step);
 
-  // project against originals, SVD-truncate, uniformize -> [orig | aug]
+  // project against originals, SVD-truncate -> [originals | augmentation | zeros]
   auto [psi_full, band_weights, nbnd_k_ibz] = orthonormalize_augmentation<MEM>(psi_orig, raw_aug, epstol,
-                                                                                    nbnd_aug_break_degeneracy);
+                                                                                    closed, M_k);
 
   // DFT Kohn-Sham matrix seed for the (non-eigen) augmented basis.
   auto eig_ibz  = rayleigh_eigvals<MEM>(mf, psi_full);
-  auto ks = build_ks_matrix_ibz(mf, fn, psi_full, band_weights, eig_ibz, std::string("dpsi"), nbnd_k_ibz);
+  auto ks = build_ks_matrix_ibz(mf, fn, psi_full, band_weights, eig_ibz, std::string("dpsi"), nbnd_k_ibz, M_k);
   auto H_KS = ks.second.local();
   return mf::MF(mf::bdft::bdft_readonly(mf, fn, psi_full, ks.first, std::string("dpsi"),
-                                        band_weights, &H_KS, nbnd_k_ibz));
+                                        band_weights, &H_KS, nbnd_k_ibz, M_k));
 }
 
 // explicit template instantiations
 template mf::MF add_augmentation<HOST_MEMORY>(mf::MF&,std::string,std::shared_ptr<orbital_augmenter_t>,long,double,double);
-template mf::MF add_augmentation_dpsi<HOST_MEMORY>(mf::MF&,std::string,std::string,std::string,std::vector<long> const&,long,std::vector<long> const&,long,long,double,double,double,bool);
+template mf::MF add_augmentation_dpsi<HOST_MEMORY>(mf::MF&,std::string,std::string,std::string,std::vector<long> const&,long,std::vector<long> const&,long,long,double,double,double);
 template nda::array<double, 3> rayleigh_eigvals<HOST_MEMORY,communicator>(mf::MF&, darray_t<host_array<ComplexType, 4>, communicator>&);
 template std::tuple<darray_t<host_array<ComplexType, 4>, communicator>, nda::array<double, 3>, nda::array<int, 1>>
 orthonormalize_augmentation(darray_t<host_array<ComplexType, 4>, communicator>&,
-                            darray_t<host_array<ComplexType, 4>, communicator>&, double, bool);
+                            darray_t<host_array<ComplexType, 4>, communicator>&, double, bool,
+                            nda::array<int, 1> const&);
 
 } // orbitals

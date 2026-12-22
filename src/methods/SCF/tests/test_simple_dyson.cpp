@@ -123,7 +123,7 @@ namespace bdft_tests {
   }
 
   // simple_dyson + update_mu + eval_hf_energy on a variable-nbnd_k mean field (qe_si333_sym nbnd=6,
-  // drop_split_multiplets=true) against its unfolded full-BZ view. Checks that padded entries of H0, S,
+  // keep_multiplets=true) against its unfolded full-BZ view. Checks that padded entries of H0, S,
   // F, Dm, G(tau), G(iw) are identically 0, that IBZ and full-BZ Dyson solutions match to round-off
   // (1e-10 on mu and the energies, 1e-11 relative on Dm and G: the IBZ run and the unfolded full-BZ run are related
   // by an exact symmetry, so they differ by round-off of the symmetry rotation of the inputs and of the k sums), and that sum_k w_k Tr[Dm(k) S(k)] (x2 for nspin=1) reproduces nelec: the padded E=0 states lie
@@ -239,7 +239,7 @@ namespace bdft_tests {
 
 
   // update_MOs + update_mu (qp) + update_Dm on a variable-nbnd_k mean field (qe_si333_sym nbnd=6,
-  // drop_split_multiplets=true): padded MO rows/columns, E and Dm are exactly 0; the active eigenvalues equal an
+  // keep_multiplets=true): padded MO rows/columns, E and Dm are exactly 0; the active eigenvalues equal an
   // independent eigenvalues(F_active, S_active) per IBZ k (same LAPACK driver on the sliced blocks: 1e-10);
   // and sum_k w_k Tr[Dm S] (x2 for nspin=1) reproduces nelec to the bisection tolerance of update_mu (1e-12 here,
   // checked at 1e-9). A quasiparticle step is then run through solve_qp_eqn, qp_approx and lr_qp_approx (see below).
@@ -350,7 +350,7 @@ namespace bdft_tests {
 
 
   // lr_qp_approx at q = (1/3, 0, 0) on the unfolded full-BZ mean field of qe_si333_sym (nbnd=6,
-  // drop_split_multiplets=true, nbnd_k = {4,5,6,6} on the IBZ), k+q from utils::calculate_kpq_map. The perturbation is
+  // keep_multiplets=true, nbnd_k = {4,5,6,6} on the IBZ), k+q from utils::calculate_kpq_map. The perturbation is
   // DeltaSigma_k(tau) = f(tau) M_k with a random M_k nonzero on all active rows (nbnd_k(k+q)) and columns (nbnd_k(k)),
   // f(iw) a single-pole function. The result is compared (Frobenius norm of the difference over that of the
   // reference, tolerance 1e-8: round-off of the Pade fit and of the matrix inverses) with a reference sliced by hand:

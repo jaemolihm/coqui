@@ -302,6 +302,7 @@ struct qe_system
     nda::h5_write(ogrp, "eigval", eigval, false);
     nda::h5_write(ogrp, "occ", occ, false);
     if(has_padded_bands()) nda::h5_write(ogrp, "nbnd_k", nbnd_k, false);
+    if(keep_multiplets) h5::h5_write_attribute(ogrp, "keep_multiplets", int(1));
   }
 
   // True when some k-point has an active band count nbnd_k(ik) below nbnd.
@@ -383,6 +384,8 @@ struct qe_system
   // active band count per k-point (<= nbnd, constant on each symmetry star);
   // slots [nbnd_k(ik), nbnd) are zero-padded decoupled bands.
   nda::array<int, 1> nbnd_k;
+  // read with keep_multiplets: no band cut may split a degenerate multiplet (bdft_system carries the same)
+  bool keep_multiplets = false;
 
   // eigenvalues: [spin, kpoint, band]
   nda::array<double, 3> eigval;

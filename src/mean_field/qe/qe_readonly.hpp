@@ -83,6 +83,8 @@ public:
   decltype(auto) nbnd_k() const { return sys.nbnd_k(); }
   int nbnd_k(int ik) const { return sys.nbnd_k(ik); }
   bool has_padded_bands() const { return sys.has_padded_bands(); }
+  bool keep_multiplets() const { return sys.keep_multiplets; }
+  nda::array<int, 1> nbnd_orig_k() const { return {}; }
   int fft_grid_size() const { return fft_mesh(0)*fft_mesh(1)*fft_mesh(2); }
   int nnr() const { return fft_grid_size(); }
   decltype(auto) fft_grid_dim() const { return fft_mesh(); }
@@ -114,11 +116,11 @@ public:
               double ecut_ = 0.0,
               long n_ = -1,
               mf_input_file_type_e fmt = xml_input_type,
-              bool drop_split_multiplets = false) : 
+              bool keep_multiplets = false) : 
 // if fmt==qe_h5_storage and the h5 file has all the necessary information (make static check function),
 // add routine to restart from h5 directly without having to reconstruct bz_symm info
-    sys( (fmt==xml_input_type) ? read_xml(std::move(mpi),outdir,prefix,n_,false,drop_split_multiplets) :
-                                 read_h5(std::move(mpi),outdir,prefix,n_,drop_split_multiplets) ),
+    sys( (fmt==xml_input_type) ? read_xml(std::move(mpi),outdir,prefix,n_,false,keep_multiplets) :
+                                 read_h5(std::move(mpi),outdir,prefix,n_,keep_multiplets) ),
     k2g_list(sys.bz().nkpts,std::nullopt),
     wfc_k2g_list(sys.bz().nkpts,std::nullopt),
     ecut( ecut_>0.0 ? ecut_ : sys.ecutrho ),
@@ -127,7 +129,7 @@ public:
   {
     // build symmetry rotations
     auto slist = utils::find_inverse_symmetry(sys.bz().qsymms,sys.bz().symm_list);
-    if(drop_split_multiplets and slist.size() > 0)
+    if(keep_multiplets and slist.size() > 0)
       sys.set_nbnd_k(mf::drop_nonunitary_top_multiplets(*this, sys.bz().symm_list));
     if(slist.size() > 0) 
       std::tie(sk_to_n,dmat) = utils::generate_dmatrix<true>(*this,sys.bz().symm_list,slist);

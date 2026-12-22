@@ -750,11 +750,11 @@ TEST_CASE("aug_ibz_symmetry", "[orbit]")
 }
 
 // orthonormalize_augmentation on synthetic states with known singular values, vs the hand-derived counts, weights and
-// padding. Originals e_0, e_1; raw state a at k = sum_i Q(a,i) s_i e_{2+i} + e_0, with Q a fixed orthogonal mixing, so
+// padding. Originals e_0, e_1 (e_1 absent at k1: M = {2, 1}, as after a closed cut of the originals); raw state a at k = sum_i Q(a,i) s_i e_{2+i} + e_0, with Q a fixed orthogonal mixing, so
 // the residual block has singular values s_i. epstol = 0.2 keeps s >= 0.2.
 //   k0: s = {0.5, 0.2(1+1e-7), 0.2(1-1e-7), 0.05, 0}: the cut splits the doublet at 0.2, so k0 keeps 1 state
 //   k1: s = {0.4, 0.3(1+1e-7), 0.3(1-1e-7), 0.1, 0.01}: the cut is at a gap, so k1 keeps 3 states (one doublet)
-// nbnd_aug_break_degeneracy = true keeps the uniform count 3 at both k with one weight per state.
+// closed_cut = false keeps the uniform count 3 at both k with one weight per state, and both originals.
 TEST_CASE("aug_multiplet_cut", "[orbit]")
 {
   auto& mpi = utils::make_unit_test_mpi_context();
@@ -773,21 +773,22 @@ TEST_CASE("aug_multiplet_cut", "[orbit]")
     return math::nda::make_distributed_array<larray>(mpi->comm, {1, 1, 1, np}, {ns, nk, nbands, ng},
                                                      {1, 1, nbands, std::max(1l, (ng + np - 1) / np)});
   };
-  auto run = [&](bool break_degeneracy) {
+  auto run = [&](bool closed_cut, nda::array<int, 1> const& M_k) {
     auto psi = make(nb);
     auto raw = make(nraw);
     psi.local() = ComplexType(0.0);
     raw.local() = ComplexType(0.0);
     for(auto [ik, k] : itertools::enumerate(psi.local_range(1)))
       for(auto [ig, g] : itertools::enumerate(psi.local_range(3))) {
-        for(long b = 0; b < nb; ++b)
+        long const n_orig = M_k.size() == 0 ? nb : M_k(k);
+        for(long b = 0; b < n_orig; ++b)
           if(g == b) psi.local()(0, ik, b, ig) = 1.0;
         for(long a = 0; a < nraw; ++a) {
           if(g == 0) raw.local()(0, ik, a, ig) = 1.0;
           if(g >= nb and g < nb + nraw) raw.local()(0, ik, a, ig) = Q(a, g - nb) * s[k][g - nb];
         }
       }
-    return orbitals::orthonormalize_augmentation(psi, raw, 0.2, break_degeneracy);
+    return orbitals::orthonormalize_augmentation(psi, raw, 0.2, closed_cut, M_k);
   };
 
   // <psi_a|psi_b> of the output at each k, on all ranks
@@ -813,23 +814,25 @@ TEST_CASE("aug_multiplet_cut", "[orbit]")
   };
 
   {
-    auto [psi_out, w, nbnd_k] = run(false);
-    REQUIRE(psi_out.global_shape()[2] == nb + 3);
+    nda::array<int, 1> const M_k = {int(nb), 1};
+    auto [psi_out, w, nbnd_k] = run(true, M_k);
+    // slots [originals M(k) | augmentation | zeros]: k0 = 2 + 1 (one padded), k1 = 1 + 3
+    REQUIRE(psi_out.global_shape()[2] == nb + 2);
     REQUIRE(nbnd_k(0) == nb + 1);
-    REQUIRE(nbnd_k(1) == nb + 3);
+    REQUIRE(nbnd_k(1) == 4);
     auto G = gram(psi_out);
     check_block(G, 0, nb + 1);
-    check_block(G, 1, nb + 3);
+    check_block(G, 1, 4);
     // augmentation slots in ascending order of s; one weight (the mean) per multiplet
     REQUIRE(std::abs(w(0, 0, nb) - 0.5) < 1e-12);
     REQUIRE(w(0, 0, nb + 1) == orbitals::padded_band_weight);
-    REQUIRE(w(0, 0, nb + 2) == orbitals::padded_band_weight);
-    REQUIRE(std::abs(w(0, 1, nb) - 0.3) < 1e-12);
-    REQUIRE(w(0, 1, nb) == w(0, 1, nb + 1));
-    REQUIRE(std::abs(w(0, 1, nb + 2) - 0.4) < 1e-12);
+    REQUIRE(w(0, 1, 0) == 1.0);
+    REQUIRE(std::abs(w(0, 1, 1) - 0.3) < 1e-12);
+    REQUIRE(w(0, 1, 1) == w(0, 1, 2));
+    REQUIRE(std::abs(w(0, 1, 3) - 0.4) < 1e-12);
   }
   {
-    auto [psi_out, w, nbnd_k] = run(true);
+    auto [psi_out, w, nbnd_k] = run(false, {});
     REQUIRE(psi_out.global_shape()[2] == nb + 3);
     REQUIRE(nbnd_k(0) == nb + 3);
     REQUIRE(nbnd_k(1) == nb + 3);

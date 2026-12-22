@@ -66,18 +66,22 @@ def make_mf(mpi, params, mf_type):
         - ``filetype`` *(str, optional, default ``"h5"``)* — input file format.
           ``"h5"`` for pw2coqui HDF5 output (recommended); ``"xml"`` for the legacy
           pw2bgw XML format.
-        - ``drop_split_multiplets`` *(bool, optional, default ``False``)* — keep the
-          degenerate multiplets of the band window whole: at each k-point whose top band
-          ``nbnd`` splits a multiplet (gap < ``1e-4`` Hartree), the multiplet is dropped
-          and the k-point keeps a smaller, symmetry-closed active band count
-          ``nbnd_k(k) < nbnd``. The slots ``[nbnd_k(k), nbnd)`` stay in the rectangular
-          arrays as zero-padded bands. A multiplet cut at the top of the file itself is
-          detected by the unitarity of the symmetry rotation matrix. It refuses to drop
-          an occupied band (``occ > 1e-8``). Available for ``"qe"`` and ``"bdft"`` only,
-          and not for augmented, ``npol = 2`` or ``nspin = 2`` files. Methods that treat every band slot
-          as a real band abort on such a mean field: post-processing quasiparticle
-          interpolation, the DCA Dyson solver, the Wannier90 interface, ``unfold_wfc``
-          and the orbital augmentation / auxiliary-orbital constructors.
+        - ``keep_multiplets`` *(bool, optional, default ``False``)* — no band cut
+          splits a degenerate multiplet, here and in everything built on this mean field.
+          The band window ``nbnd`` and the augmentation states move **down** to the previous
+          gap (bands above the file may be missing); the protected bands of
+          ``make_thc_coulomb`` and the originals kept by ``augment_mf_dpsi`` move **up** to
+          the next gap, so more than requested may be kept (``mf.closed_nbnd_k(n)``). At each
+          k-point whose top band ``nbnd`` splits a multiplet (gap < ``1e-4`` Hartree), the
+          multiplet is dropped and the k-point keeps a smaller, symmetry-closed active
+          band count ``nbnd_k(k) < nbnd``; the slots ``[nbnd_k(k), nbnd)`` stay in the
+          rectangular arrays as zero-padded bands. A multiplet cut at the top of the file
+          itself is detected by the unitarity of the symmetry rotation matrix. It refuses
+          to drop an occupied band (``occ > 1e-8``). Available for ``"qe"`` and ``"bdft"``
+          only, not for ``npol = 2`` or ``nspin = 2`` files. Methods that treat every band
+          slot as a real band abort on a padded mean field: post-processing quasiparticle
+          interpolation, the DCA Dyson solver, the Wannier90 interface, ``unfold_wfc``,
+          momentum augmentation and the auxiliary-orbital constructors.
 
         **"bdft"** — reads a CoQuí BDFT HDF5 file:
 
@@ -85,7 +89,12 @@ def make_mf(mpi, params, mf_type):
           ``-1`` reads all bands.
         - ``ecut`` *(float, optional, default ``0.0``, units: Hartree)* — same
           semantics as for ``"qe"``.
-        - ``drop_split_multiplets`` — same semantics as for ``"qe"``.
+        - ``keep_multiplets`` — same semantics as for ``"qe"``. A file written from
+          a mean field that has it records it and its band counts, which are then used as
+          stored (passing the flag again changes nothing), so the same parameters work in
+          every script. Passing it for a plain file written without it cuts the bands; for
+          an augmented file written without it, or with a smaller ``nbnd``, it is an
+          error.
 
         **"model"** — reads a model Hamiltonian HDF5 file:
 
@@ -222,7 +231,7 @@ def unfold_mf(mf, params):
 def augment_mf_dpsi(mf, prefix, outdir="./", *, deltapsi_dir, elph_dir,
                     iq_list=(1,), nmodes=None, modes=None, nbnd_aug=-1,
                     nbnd_mf=None, smearing_deltapsi=0.02, epstol=1e-4,
-                    dtau_step=0.1, nbnd_aug_break_degeneracy=False):
+                    dtau_step=0.1):
     """Create a δψ-augmented mean-field system from an existing one.
 
     The base ``mf`` carries ``N = mf.nbnd()`` nscf/h5 bands; ``nbnd_mf`` (=M)
@@ -233,45 +242,50 @@ def augment_mf_dpsi(mf, prefix, outdir="./", *, deltapsi_dir, elph_dir,
     first ``R(k)`` response bands δψ(n,k) are used (``R(k)`` below). Since δψ(n,k) carries
     crystal momentum k+q, it augments the wavefunction at **k+q (mod G)**.
 
-    ``R(k)`` is the number of δψ source bands at the source k-point. With
-    ``nbnd_aug_break_degeneracy=False`` (default) it is the smallest ``B >= nbnd_aug``
-    with ``e_B(k) - e_{B-1}(k) >= 1e-4`` Ha (the degeneracy tolerance of the symmetry
-    rotations; ``e`` = eigenvalues of ``mf`` at k), so the source window holds
-    whole degenerate multiplets at every k and the source span is closed under the
-    little group of k. Rows ``n >= R(k)`` of the raw states are zero.
-    An error is raised if ``R(k)`` exceeds the bands in the δψ file or no gap is
-    found among the N bands of ``mf``, or if the M kept originals cut a degenerate
-    multiplet at some k. ``nbnd_aug = -1`` takes all file bands as ``nbnd_aug``
-    and follows the same rule.
+    All band cuts follow ``keep_multiplets`` of ``mf`` (see ``make_mf``).
 
-    The orthonormalized states are then cut at each k at ``s >= epstol`` (s: singular
-    values of the residual block). If the cut falls inside a multiplet of s (relative
-    gap below 1e-5) it moves down to the previous gap, dropping the whole multiplet, so
-    the number of augmentation states depends on k (``mf.nbnd_k``; the slots above the
-    active count are exactly zero in the orbitals, eigenvalues, occupations and
-    H_KS, and ``nbnd`` is the largest count). The basis is then closed under symmetry.
-    Each multiplet has one THC fit weight, the mean of min(s,1) over it.
+    With it, no cut splits a degenerate multiplet, so the basis is closed under
+    symmetry and every count may depend on k (``nspin = 1``):
 
-    ``nbnd_aug_break_degeneracy=True`` uses ``R(k) = nbnd_aug`` at every k and keeps
-    the uniform count ``max_k #(s >= epstol)`` at every k (k with fewer are padded
-    with sub-cut vectors; a near-null one only warns), with one weight min(s,1) per
-    state.
+    - the base bands are already cut to ``mf``'s ``nbnd_k(k)``;
+    - the originals are cut to ``M(k)``, the first eigenvalue gap (>= 1e-4 Ha) at or
+      above ``nbnd_mf`` (``mf.closed_nbnd_k(nbnd_mf)``; all ``nbnd_k(k)`` bands if
+      ``nbnd_mf`` is ``None`` or >= ``nbnd``; an error if ``nbnd_mf > nbnd_k(k)``); the
+      bands above go into the buffer sum;
+    - the augmentation states are cut at ``s >= epstol`` (s: singular values of the
+      residual block), moved down to the previous gap (relative gap >= 1e-5) when the
+      cut falls inside a multiplet of s, with one THC fit weight per multiplet;
+    - the basis is checked to be closed under symmetry when written (an error
+      otherwise, and no file is left).
+
+    The bands are packed ``[originals M(k) | augmentation | zeros]``; ``nbnd_k`` and
+    M(k) are stored in the file, the slots above the active count are exactly zero in
+    the orbitals, eigenvalues, occupations and H_KS, and ``nbnd`` is the largest count.
+    The δψ source window ``R(k)`` (which bands of the file are read; not a cut of the
+    basis) is ``nbnd_aug`` extended up to the next eigenvalue gap, at most ``nbnd_k(k)``.
+
+    Without it, ``M(k) = nbnd_mf``, ``R(k) = nbnd_aug`` and the number of augmentation
+    states is ``max_k #(s >= epstol)`` at every k (k with fewer are padded with sub-cut
+    vectors; a near-null one only warns), with one weight min(s,1) per state.
+
+    An error is raised if ``R(k)`` exceeds the bands in the δψ file.
+    ``nbnd_aug = -1`` takes all file bands as ``nbnd_aug``.
 
     QE orthogonalizes δψ against all N nscf bands, so the contribution of the
     bands m ∈ [M, N) above the kept originals is added back using the screened
     electron-phonon vertex ``g_scr`` and eigenvalues (and q) read from
     ``{elph_dir}/elph_bare.iq{iq}.h5`` (converted Ry→Ha):
 
-        δψ(n,k) += Σ_{m=M}^{N-1} ψ(m,k+q) g_scr(mode,m,n)
+        δψ(n,k) += Σ_{m=M(k+q)}^{N-1} ψ(m,k+q) g_scr(mode,m,n)
                                  · reg(e(n,k) - e(m,k+q)),
 
-    making the state the response orthogonal to only the M kept bands. ``reg`` is
+    making the state the response orthogonal to only the kept bands. ``reg`` is
     a sharp, continuous 1/x cutoff (``1/x`` for ``|x|>σ``, ``x/σ²`` otherwise,
     with σ = ``smearing_deltapsi``); with it the augmentation is **independent of
     N** — a single large dataset
     (big nbnd, nbnd_dpsi) reproduces any smaller (M, R) calculation. The
     R·nmodes·len(iq_list) raw states per k (units 1/bohr) are scaled by
-    ``dtau_step`` (bohr), orthogonalized against the M originals (although they
+    ``dtau_step`` (bohr), orthogonalized against the originals (although they
     should already be orthogonal) and truncated with the dimensionless
     singular-value cutoff ``epstol``. The
     singular values s (capped at 1) are stored as per-band weights and applied
@@ -314,7 +328,7 @@ def augment_mf_dpsi(mf, prefix, outdir="./", *, deltapsi_dir, elph_dir,
         1-based mode indices contributing δψ raw states (subset of
         ``1..nmodes``). ``None`` uses all modes.
     nbnd_aug : int
-        Number of δψ bands used per mode (lower bound of ``R(k)``; ``-1`` = all bands in the file).
+        Number of δψ bands used per mode (``R(k)`` above; ``-1`` = all bands in the file).
     nbnd_mf : int or None
         Number of original bands kept (M). ``None`` (or > N) keeps all N bands,
         giving an empty buffer [M, N) — use this for a dedicated bundle where
@@ -328,10 +342,6 @@ def augment_mf_dpsi(mf, prefix, outdir="./", *, deltapsi_dir, elph_dir,
         ``s >= epstol``.
     dtau_step : float
         Displacement step in bohr multiplying the raw δψ states (default 0.1).
-    nbnd_aug_break_degeneracy : bool
-        ``False`` (default): symmetry-closed basis (window extended to the next
-        eigenvalue gap, k-dependent count cut at a singular-value gap, see above).
-        ``True``: ``R(k) = nbnd_aug`` and a uniform count at every k.
     """
     return mf.augment_basis_deltapsi(prefix, outdir, deltapsi_dir, elph_dir,
                                  [int(i) for i in iq_list],
@@ -340,7 +350,7 @@ def augment_mf_dpsi(mf, prefix, outdir="./", *, deltapsi_dir, elph_dir,
                                  int(nbnd_aug),
                                  -1 if nbnd_mf is None else int(nbnd_mf),
                                  float(smearing_deltapsi), float(epstol),
-                                 float(dtau_step), bool(nbnd_aug_break_degeneracy))
+                                 float(dtau_step))
 
 
 def _model_spectrum(H0, nelec, kpoint_weights):

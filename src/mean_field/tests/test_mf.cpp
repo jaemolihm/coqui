@@ -517,11 +517,11 @@ TEST_CASE("unfold_mf", "[mean_field]")
   }
 }
 
-// drop_split_multiplets=true against the cut-window control (false): per-k nbnd_k star-invariance, zero-padded
+// keep_multiplets=true against the cut-window control (false): per-k nbnd_k star-invariance, zero-padded
 // orbitals/eigenvalues/occupations, D-matrix unitarity, and unfold_mf round-trip persistence of Orbitals/nbnd_k.
 // Tolerances: the D-matrix unitarity error of closed multiplets is <= 3e-7 on qe_si333_sym (loose QE convergence of
 // the fixture) -> 1e-6, and round-off on qe_lih222_sym -> 1e-12.
-TEST_CASE("drop_split_multiplets", "[mean_field]")
+TEST_CASE("keep_multiplets", "[mean_field]")
 {
   auto& mpi = utils::make_unit_test_mpi_context();
   auto& comm = mpi->comm;
@@ -566,7 +566,7 @@ TEST_CASE("drop_split_multiplets", "[mean_field]")
   };
 
   // si333 nbnd=6: the window cut splits a multiplet at ik=0,1 (control: false, D not unitary), against
-  // drop_split_multiplets=true (nbnd_k closed per IBZ k; D unitary to the fixture's convergence)
+  // keep_multiplets=true (nbnd_k closed per IBZ k; D unitary to the fixture's convergence)
   SECTION("si333_nb6_drop") {
     auto [outdir, prefix] = utils::utest_filename("qe_si333_sym");
 
@@ -586,7 +586,7 @@ TEST_CASE("drop_split_multiplets", "[mean_field]")
     check_padding(mf_drop);
 
     // unfold_mf round trip keeps Orbitals/nbnd_k and the zero-padded orbitals
-    std::string unf = "unfold_drop_split_multiplets_si333";
+    std::string unf = "unfold_keep_multiplets_si333";
     mf::unfold_mf(mf_drop, unf + ".h5");
     comm.barrier();
     auto mf_unf = mf::make_MF(mpi, mf::bdft_source, "./", unf, mf::h5_input_type);
@@ -600,7 +600,7 @@ TEST_CASE("drop_split_multiplets", "[mean_field]")
     comm.barrier();
   }
 
-  // lih222 nbnd=7 with drop_split_multiplets=true: D unitary to round-off and zero padding
+  // lih222 nbnd=7 with keep_multiplets=true: D unitary to round-off and zero padding
   SECTION("lih222_nb7_drop") {
     auto [outdir, prefix] = utils::utest_filename("qe_lih222_sym");
 
@@ -622,7 +622,7 @@ TEST_CASE("drop_split_multiplets", "[mean_field]")
     REQUIRE(max_dmat_unitarity_err(mf_drop) < 1e-6);
   }
 
-  // drop_nonunitary_top_multiplets on the 6-band qe_si333_sym window (drop_split_multiplets=false): no band lies
+  // drop_nonunitary_top_multiplets on the 6-band qe_si333_sym window (keep_multiplets=false): no band lies
   // above the window, so the eigenvalue stage (mf::nbnd_k_from_eigvals) keeps 6 everywhere, and only the unitarity of D
   // on the top group drops the cut multiplets: nbnd_k = {4, 5, 6, 6}. The test builds the 6-band eigenvalue window by
   // hand from the qe_readonly(nbnd=6) eigenvalues, so the eigenvalue stage cannot see bands 6 and 7 of the file.
@@ -643,8 +643,8 @@ TEST_CASE("drop_split_multiplets", "[mean_field]")
     REQUIRE(nbnd_k_unitarity(3) == 6);
   }
 
-  // bdft reader on a file without Orbitals/nbnd_k: the unfolded 8-band qe_si333_sym (drop_split_multiplets=false)
-  // read with nbnd=6 and drop_split_multiplets=true gives the same nbnd_k as the qe reader ({4, 5, 6, 6})
+  // bdft reader on a file without Orbitals/nbnd_k: the unfolded 8-band qe_si333_sym (keep_multiplets=false)
+  // read with nbnd=6 and keep_multiplets=true gives the same nbnd_k as the qe reader ({4, 5, 6, 6})
   SECTION("bdft_read_drop_without_file_nbnd_k") {
     auto [outdir, prefix] = utils::utest_filename("qe_si333_sym");
     auto mf_qe = mf::make_MF(mpi, mf::qe_source, outdir, prefix, mf::h5_input_type, 0.0, -1, false);

@@ -129,7 +129,7 @@ inline void check_nbnd_k_compatible(nda::array<int, 1> const& nbnd_k_stored, nda
 {
   std::string msg = nbnd_k_mismatch(nbnd_k_stored, nbnd_k_now, nbnd);
   utils::check(msg.empty(), "{}: the band layout (nbnd_k) differs from the mean field in use: {}. "
-               "Rebuild it with the same drop_split_multiplets / nbnd.", what, msg);
+               "Rebuild it with the same keep_multiplets / nbnd (for an augmented basis also epstol / nbnd_aug / nbnd_mf).", what, msg);
 }
 
 // Given the stored eigenvalues eigval_full(nspin, >=nkpts_ibz, nbnd_file) and a target band count
@@ -139,7 +139,7 @@ inline void check_nbnd_k_compatible(nda::array<int, 1> const& nbnd_k_stored, nda
 // each IBZ k (the rest is zero padding): the scan is capped there, and a cutoff at or beyond it truncates nothing,
 // so it is not tested. A boundary at the end of the stored spectrum is not tested either, since the bands above
 // it are unknown: drop_nonunitary_top_multiplets tests it with the symmetry rotation.
-// Called by read_xml, read_h5 and bdft_system when drop_split_multiplets is set (nspin = 1 only).
+// Called by read_xml, read_h5 and bdft_system when keep_multiplets is set (nspin = 1 only).
 inline nda::array<int, 1>
 nbnd_k_from_eigvals(nda::ArrayOfRank<3> auto const& eigval_full, int nkpts_ibz, int nbnd_target,
                     nda::array<int, 1> const& nbnd_active_file = {})
@@ -190,7 +190,7 @@ int active_count_after_dropping_open_groups(std::vector<int> const& bounds, F&& 
 // are not tested here: generate_dmatrix checks the unitarity of D on all active bands. This catches a multiplet
 // cut at the top of the file itself (nbnd_target == nbnd_file, partners never computed), which
 // nbnd_k_from_eigvals cannot see. Called by the readonly
-// mean-field constructors when drop_split_multiplets is set (nspin = 1), after nbnd_k from nbnd_k_from_eigvals is
+// mean-field constructors when keep_multiplets is set (nspin = 1), after nbnd_k from nbnd_k_from_eigvals is
 // already in mf.
 template<typename MF_t>
 nda::array<int, 1> drop_nonunitary_top_multiplets(MF_t &mf, std::vector<utils::symm_op> const& symms)
