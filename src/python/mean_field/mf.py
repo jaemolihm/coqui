@@ -76,8 +76,9 @@ def make_mf(mpi, params, mf_type):
           an occupied band (``occ > 1e-8``). Available for ``"qe"`` and ``"bdft"`` only,
           and not for augmented, ``npol = 2`` or ``nspin = 2`` files. Methods that treat every band slot
           as a real band abort on such a mean field: post-processing quasiparticle
-          interpolation, the DCA Dyson solver, the Wannier90 interface, ``unfold_wfc``
-          and the orbital augmentation / auxiliary-orbital constructors.
+          interpolation, the DCA Dyson solver, the Wannier90 interface, ``unfold_wfc``,
+          the orbital augmentation / auxiliary-orbital constructors and ``run_lr``
+          with ``tr_pairing``.
 
         **"bdft"** — reads a CoQuí BDFT HDF5 file:
 

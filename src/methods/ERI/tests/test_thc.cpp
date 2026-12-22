@@ -58,6 +58,7 @@
 #include "grids/g_grids.hpp"
 #include "methods/ERI/eri_utils.hpp"
 #include "methods/ERI/thc.h"
+#include "methods/ERI/thc_reader_t.hpp"
 #include "methods/ERI/cholesky.h"
 #include "methods/tests/test_common.hpp"
 #include "utilities/freemem.h"
@@ -1513,6 +1514,40 @@ TEST_CASE("thc_orbit_closed_pivots_si333", "[methods]")
     1349, 1791, 1793, 1827, 1832, 1853, 1856, 2129, 2165, 2168, 1467, 1468, 1503, 1507, 1516, 1519, 1971, 1975, 2023,
     2140, 2143, 2179, 1492, 1493, 1505, 1804, 1805, 1828, 1831, 1841, 1843, 1973, 1997, 1999
   },30);
+}
+
+// pivot_selection = "orbit_closed" on a padded mean field (qe_si333_sym, nbnd = 6, drop_split_multiplets = true: nbnd_k = 4, 5, 6, 6 at the
+// IBZ k, the padded orbitals are zero): the pivot list is closed under the space group (pivots_are_closed) and cut into 22 closed
+// blocks, the collocation matrix X is exactly zero on the padded columns [nbnd_k(k), nbnd) at every k, and it obeys
+// X(k) = phase X(k_ibz)[perm] at every k to round-off (measured defect 1.3e-15 at np 1 and 4; tolerance 1e-12, the build-time check of
+// thc_reader_t allows pivot_collocation_tol = 1e-10).
+TEST_CASE("thc_orbit_closed_pivots_padded_si333", "[methods]")
+{
+  auto& mpi = utils::make_unit_test_mpi_context();
+  auto [outdir, prefix] = utils::utest_filename("qe_si333_sym");
+  auto mf = std::make_shared<mf::MF>(mf::make_MF(mpi, mf::qe_source, outdir, prefix, mf::h5_input_type, 0.0, 6, true));
+  REQUIRE( mf->has_padded_bands() );
+  REQUIRE( mf->nbnd_k(0) == 4 );
+
+  // 1. THC build with orbit_closed pivots (its own check of the collocation defect runs at pivot_collocation_tol)
+  auto pt = methods::make_thc_reader_ptree(0,"","incore","","bdft",1e-4,mf->ecutrho()*0.3);
+  pt.put("pivot_selection","orbit_closed");
+  pt.put("ecut_center","q");
+  pt.put("use_fft_kR",true);
+  methods::thc_reader_t thc(mf, pt);
+  // 2. the pivots are closed under the group and cut into closed blocks
+  nda::array<long,1> closed(thc.ri());
+  REQUIRE( methods::pivots_are_closed(*mf, closed, thc.rho_g().mesh()) );
+  auto const& ps = thc.pivot_symmetry();
+  REQUIRE( ps.block_start.size() == 22 );
+  // 3. X is zero on the padded columns of every k
+  for(long k=0; k<mf->nkpts(); ++k)
+    for(long b=mf->nbnd_k(k); b<mf->nbnd(); ++b)
+      REQUIRE( nda::max_element(nda::abs(thc.X(0,0,k)(nda::range::all,b))) == 0.0 );
+  // 4. X(k) = phase X(k_ibz)[perm] at every k
+  double defect = methods::pivot_collocation_defect(*mf, ps, thc.X(), mpi->comm);
+  app_log(0,"thc_orbit_closed_pivots_padded_si333: Np = {}, {} closed blocks, collocation defect {:.3e}", thc.Np(), ps.block_start.size(), defect);
+  REQUIRE( defect <= 1e-12 );
 }
 
 // LiH 222 (48 operations), 19^3 mesh, thresh 1e-4: Np = 303 in 18 orbits (212 vectors); margins 1.8e-2 (orbit choice) and 9.4e-3 (thresh)

@@ -281,9 +281,6 @@ thc::thc(mf::MF *mf_,
                "identity is present, so there are no orbits to close). Use pivot_selection = 'cholesky'.");
   utils::check(pivot_selection != "orbit_closed" or mf->npol_in_basis() == 1,
                "Error in thc: pivot_selection = 'orbit_closed' is implemented for npol = 1 only.");
-  utils::check(pivot_selection != "orbit_closed" or not mf->has_padded_bands(),
-               "Error in thc: pivot_selection = 'orbit_closed' is not supported with drop_split_multiplets "
-               "(k-dependent active band count). Use pivot_selection = 'cholesky'.");
   utils::check(not isdf_pivot_symmetry or ecut_center == "q",
                "Error in thc: isdf_pivot_symmetry requires ecut_center = 'q' (got '{}').",ecut_center);
   utils::check(not isdf_pivot_symmetry or (use_fft_kR and mf->nkpts() > 1),

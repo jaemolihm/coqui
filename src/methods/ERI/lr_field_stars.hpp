@@ -170,10 +170,12 @@ struct lr_field_stars {
     for (long aidx = comm.rank(); aidx < sewing.shape()[0]; aidx += comm.size()) {
       long i = k.target[aidx];
       auto u = sewing.local()(aidx, nda::ellipsis{});
+      // 0. the identity member: u = 1 on the active bands, zero on the padded rows and columns (drop_split_multiplets)
       if (k.operation[aidx] == 0 && !k.anti[aidx]) {
-        for (long b = 0; b < nb; ++b) u(b, b) = 1.0;
+        for (long b = 0; b < thc.MF()->nbnd_k(i); ++b) u(b, b) = 1.0;
         continue;
       }
+      // 1. a = diag(phase) perm(X_rep), conjugated for an antiunitary member
       auto xr = thc.X(0, 0, k.rep(i));
       nda::array<ComplexType, 2> a(np, nb), xm(thc.X(0, 0, i));
       for (long p = 0; p < np; ++p)
@@ -181,19 +183,26 @@ struct lr_field_stars {
           auto x = xr(piv.k_perm(aidx,p), b);
           a(p,b) = piv.k_phase(aidx,p) * (k.anti[aidx] ? std::conj(x) : x);
         }
+      // 2. u = argmin ||a u - X_member||_F by least squares (minimum-norm solution)
       nda::matrix<ComplexType, nda::F_layout> fit(a), rhs(xm);
       nda::array<double, 1> s(nb);
       int rank = 0;
       auto info = nda::lapack::gelss(fit, rhs, s, -1.0, rank);
-      utils::check(info == 0 && rank == nb, "field_ibz: rank deficient collocation matrix at k={}", i);
+      // 3. a has rank nbnd_k(k): the columns b >= nbnd_k(k) of a and X_member are zero (drop_split_multiplets), so the minimum-norm
+      //    u is zero on the padded rows and columns. The member and its representative have one active band count because
+      //    mf::set_nbnd_k copies the IBZ count to every k of the star and the field stars are subsets of the stars.
+      const long nb_act = thc.MF()->nbnd_k(i);
+      utils::check(nb_act == thc.MF()->nbnd_k(k.rep(i)), "field_ibz: k={} and its representative differ in active band count", i);
+      utils::check(info == 0 && rank == nb_act, "field_ibz: rank deficient collocation matrix at k={}: rank {}, active bands {}",
+                   i, rank, nb_act);
       u = rhs(nda::range(0, nb), nda::range::all);
       nda::array<ComplexType, 2> res(np, nb), unit(nb, nb);
       nda::blas::gemm(ComplexType(1), a, u, ComplexType(0), res);
       res -= xm;
       nda::blas::gemm(ComplexType(1), nda::dagger(u), u, ComplexType(0), unit);
-      for (long b = 0; b < nb; ++b) unit(b,b) -= 1.0;
+      for (long b = 0; b < nb_act; ++b) unit(b,b) -= 1.0;
       auto err = nda::frobenius_norm(res) / nda::frobenius_norm(xm);
-      auto dev = nda::frobenius_norm(unit) / std::sqrt(double(nb));
+      auto dev = nda::frobenius_norm(unit) / std::sqrt(double(nb_act));
       utils::check(err < 1e-8 && dev < 1e-8, "field_ibz: k={} sewing fit {:.3e}, unitarity {:.3e}", i, err, dev);
     }
     sewing.all_reduce_parallel();

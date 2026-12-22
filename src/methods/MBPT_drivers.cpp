@@ -327,8 +327,6 @@ void mbpt(std::string solver_type, eri_t &eri, ptree const& pt)
   using namespace solvers;
   auto pivot_permutation = io::get_value_with_default<bool>(pt, "pivot_permutation", false);
   if (pivot_permutation) {
-    utils::check(not mf->has_padded_bands(), "pivot_permutation is not supported with drop_split_multiplets "
-                 "(k-dependent active band count).");
     // The HF exchange and the GW fast path cut the (P, Q) grid at closed pivot blocks (no dense fallback for this)
     if constexpr (requires { eri.corr_eri->get().pivot_symmetry(); })
       scr_coulomb_t::check_closed_blocks_fit_grid(mpi->comm.size(), eri.corr_eri->get().pivot_symmetry().block_start.size());
