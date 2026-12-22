@@ -56,9 +56,7 @@ using namespace math::nda;
 template <int Rank> using shape_t = std::array<long, Rank>;
 using mpi_context_t = utils::mpi_context_t<mpi3::communicator,mpi3::shared_communicator>;
 using math::shm::make_shared_array;
-using math::shm::shared_array;
 using array_view_4d_t = nda::array_view<ComplexType, 4>;
-using array_view_3d_t = nda::array_view<ComplexType, 3>;
 
 template<MEMORY_SPACE MEM>
 void qe_one_body_components(mpi_context_t& mpi_context, mf::MF& mfobj)

@@ -23,6 +23,7 @@
 
 #include "catch2/catch.hpp"
 
+#include <array>
 #include <memory>
 #include <string>
 
