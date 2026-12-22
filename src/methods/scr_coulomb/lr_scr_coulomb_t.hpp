@@ -102,9 +102,13 @@ namespace solvers {
      * representatives, and the balance and the lent rows are built on those. Valid for a TR-even static
      * perturbation (ΔΠ(-(q+Q)) = ΔΠ(q)^T) and W(-q) = W(q)^T.
      *
-     * @param dW_full_wqPQ - [IN] W_full(iω) on the q-dist distribution (scr_coulomb_fourier_t::ft_buffer_dist), not consumed
+     * With field stars (field_ibz) W_full is the compact field W, one q row per representative, and the Dyson runs on it.
+     *
+     * @param dW_full_wqPQ - [IN] W_full(iω) on the q-dist distribution (scr_coulomb_fourier_t::ft_buffer_dist), not consumed;
+     *                       with field stars in the frequency layout of `blocks`, it must be blocks->frequency_W
      * @param thc          - [IN] THC-ERI handler
      * @param tr_pairing   - [IN] evaluate ΔW on the representatives of the TR pairs only
+     * @param blocks       - [IN] a fresh cache, built here once (one cache per lr_driver)
      * @param ranks_per_node - [IN] mpi_context_t::ranks_per_node of the LR communicator, for the q-local τ layouts
      */
     void build_W_full_operands(const dArr4D_concrete_t& dW_full_wqPQ, THC_ERI auto& thc, bool tr_pairing = false,
@@ -117,6 +121,7 @@ namespace solvers {
      * Input: dDeltaPi_tqPQ in q-local (τ-dist) distribution.
      * On output: dDeltaPi_tqPQ is overwritten with ΔW_c(τ) in q-local distribution.
      *
+     * With field stars, ΔΠ and W_full are both on the representative slots and the Dyson runs on them directly.
      * With tr_pairing (build_W_full_operands) the Dyson runs on the representatives of the pairs {q, -(q+Q)},
      * and ΔW(τ, -(q+Q)) = ΔW(τ, q)^T fills the other q points. Every call checks the pair relation of ΔΠ, or, when ΔΠ
      * comes masked (pi_masked), completes the representatives: ΔΠ(q) = M ⊙ ΔΠ(q) + (M ⊙ ΔΠ(-(q+Q)))^T.

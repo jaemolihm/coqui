@@ -516,7 +516,7 @@ namespace methods {
         utils::check(dDeltaW_tqPQ->origin()[0] == t_origin,
                      "lr_gw: term1 t_origin={} != term2 t_origin={}", t_origin, dDeltaW_tqPQ->origin()[0]);
         const long nq = dDeltaW_tqPQ->global_shape()[1];
-        const bool compact = _stars && nq >= long(_stars->q.representatives.size()) && nq < nkpts;
+        const bool compact = _stars && nq == long(_stars->q.representatives.size()) && nq < nkpts;
         utils::check(dDeltaW_tqPQ->grid()[1] == 1 && dDeltaW_tqPQ->origin()[1] == 0 &&
                      dDeltaW_tqPQ->local_shape()[1] == nq && (nq == nkpts || compact),
                      "lr_gw: term2 needs an undivided q axis with full or field-representative rows "

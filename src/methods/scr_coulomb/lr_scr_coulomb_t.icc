@@ -213,13 +213,21 @@ void lr_scr_coulomb_t::build_W_full_operands(
     const dArr4D_concrete_t& dW_full_wqPQ, THC_ERI auto& thc, bool tr_pairing,
     std::shared_ptr<lr_w_irrep_cache> blocks, long ranks_per_node) {
   _ranks_per_node = ranks_per_node;
-  // Operands of the Dyson: the full W_full, or the compact W_full(rep) of the TR pairs
+  // Operands of the Dyson: the full W_full, or the compact W_full(rep) of the TR pairs or of the field stars
   const dArr4D_concrete_t* dW_ops = &dW_full_wqPQ;
   if (_stars) {
     // field_ibz: W is the compact field W of the representatives
     utils::check(dW_full_wqPQ.global_shape()[1] == long(_stars->q.representatives.size()) && _is_q_gamma && !tr_pairing,
                  "field_ibz needs the compact field W (one row per representative) at Γ without TR pairing");
     _init_kpq_map(thc);
+    if (blocks) {
+      // The field W builder (assemble_field_W_from_parent_B3) writes W into the frequency layout of the cache whenever
+      // lr_w_irrep_cache::frequency_layout applies, with the same arguments
+      const auto [nw,nq,n,m] = dW_full_wqPQ.global_shape();
+      if (lr_w_irrep_cache::frequency_layout(dW_full_wqPQ.communicator()->size(), nw, nq))
+        utils::check(blocks->frequency_W && std::addressof(*blocks->frequency_W) == &dW_full_wqPQ,
+                     "build_W_full_operands: the field W is not the frequency layout of the block cache");
+    }
   } else if (tr_pairing) {
     // Pairs {q, -(q+Q)}: W_full(rep) and W_full(rep+Q) on the q-dist layout of the representatives
     using math::nda::make_distributed_array;
@@ -251,15 +259,6 @@ void lr_scr_coulomb_t::build_W_full_operands(
   }
   // LR_W_COMM_BALANCE times this setup only; the per-call ΔΠ lend and return are part of EVALUATE_LR_W
   _Timer.start("LR_W_COMM_BALANCE");
-  if (blocks && _stars && _is_q_gamma) {
-    const auto [nw,nq,n,m] = dW_ops->global_shape();
-    long ranks = dW_ops->communicator()->size();
-    // The field W builder (assemble_field_W_from_parent_B3) writes W into the frequency layout of the cache whenever
-    // lr_w_irrep_cache::frequency_layout applies, with the same arguments
-    if (lr_w_irrep_cache::frequency_layout(ranks, nw, nq))
-      utils::check(blocks->frequency_W && std::addressof(*blocks->frequency_W) == dW_ops,
-                   "build_W_full_operands: the field W is not the frequency layout of the block cache");
-  }
   // q pool of this rank: the ranks sharing its (w, q) block, ordered by rank (the SLATE grid of one matrix)
   auto origin = dW_ops->origin();
   _pool_comm.emplace(dW_ops->communicator()->split(origin[0] + dW_ops->global_shape()[0] * origin[1],
@@ -478,6 +477,7 @@ void lr_scr_coulomb_t::lr_dyson_W_in_place(
  * Uses precomputed W_full(iω) on the q-dist distribution
  * (scr_coulomb_fourier_t::ft_buffer_dist). The FT functions handle the redistribute internally.
  * With tr_pairing the Dyson runs on the compact ΔΠ of the representatives and the partners are filled by transposition.
+ * With field stars (field_ibz) ΔΠ and W_full are both on the representative slots and the Dyson runs on them directly.
  */
 template<nda::MemoryArrayOfRank<4> local_Array_t, typename communicator_t,
          typename dW_full_t>
@@ -711,8 +711,7 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
   // transforms below fuse away their matching redistribute.
   auto w_pgrid = dW_full_wqPQ.grid();
   auto w_bsize = dW_full_wqPQ.block_size();
-  if (_blocks && _blocks->frequency_W &&
-      std::addressof(dW_full_wqPQ)==std::addressof(*_blocks->frequency_W)) {
+  if (_blocks && _blocks->frequency_W) {
     // W is the frequency layout of the block cache. Derive the FT staging grid
     // from its shape, independently of the (ω,q) ownership of the solver.
     auto shape = dW_full_wqPQ.global_shape();

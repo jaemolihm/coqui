@@ -40,9 +40,6 @@ struct field_stars {
     return w;
   }
 
-  // True if every momentum is its own representative.
-  bool covers_full_mesh() const { return long(representatives.size()) == rep.size(); }
-
   field_stars(nda::array<double, 2> const& pts, std::vector<utils::symm_op> const& ops,
               std::vector<double> const& characters, bool time_reversal = false,
               std::vector<long> const& seed_reps = {})
