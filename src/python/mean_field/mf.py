@@ -142,7 +142,12 @@ def augment_mf(mf, prefix, outdir="./", augment_type="momentum",
     band count across k-points. The singular values s (capped at 1) are stored
     as per-band weights and applied to the THC pivot search and interpolating
     vector fit; the SCF basis and THC collocation matrices stay orthonormal
-    and unweighted.
+    and unweighted. With ``keep_multiplets`` of ``mf`` no cut splits a
+    multiplet, as in :func:`augment_mf_dpsi`: ``nbnd_aug`` is moved up to the
+    next eigenvalue gap at each k, the ``epstol`` cut down to the previous gap
+    of the singular values, the augmentation count may depend on k
+    (``nbnd_k``, zero padding), the originals are the ``nbnd_k(k)`` active
+    bands of ``mf`` and the basis is checked to be closed under symmetry.
 
     The result is written to ``{outdir}/{prefix}.h5`` as a bdft mean-field and
     returned as a new :class:`Mf`. Because the augmented basis is not an
@@ -272,7 +277,10 @@ def augment_mf_dpsi(mf, prefix, outdir="./", *, deltapsi_dir, elph_dir,
     ``nbnd_aug = -1`` takes all file bands as ``nbnd_aug``.
 
     QE orthogonalizes δψ against all N nscf bands, so the contribution of the
-    bands m ∈ [M, N) above the kept originals is added back using the screened
+    bands m ∈ [M, N) above the kept originals is added back. N is the number of
+    bands stored in the base file (also those above the ``nbnd`` the mean field
+    was opened with, and those zero-padded by ``keep_multiplets``; the elph data
+    must cover N bands). The contribution is added using the screened
     electron-phonon vertex ``g_scr`` and eigenvalues (and q) read from
     ``{elph_dir}/elph_bare.iq{iq}.h5`` (converted Ry→Ha):
 

@@ -336,6 +336,7 @@ struct qe_system
   int npol = 0;                         // # of polarization (1:closed/collinear, 2:non-collinear)
   int npol_in_basis = 0;                // # number of polarization in basis set
   int nbnd = 0;                         // actual number of bands in coqui calculation
+  int nbnd_file = 0;                    // bands stored in the file read (>= nbnd); 0 if not read from one
   int nbnd_aux = 0;                     // number of auxiliary bands
   int natoms = 0;                       // # of atoms
   int nspecies = 0;		                // # of species

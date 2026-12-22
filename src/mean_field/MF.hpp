@@ -324,6 +324,13 @@ class MF
         return nda::array<int, 1>(std::get<bdft::bdft_readonly>(var).nbnd_orig_k());
       return nda::array<int, 1>{};
     }
+    // nbnd_mf of an augmented basis built with keep_multiplets (-1 otherwise)
+    int augmented_nbnd_mf() const
+    {
+      if(std::holds_alternative<bdft::bdft_readonly>(var))
+        return std::get<bdft::bdft_readonly>(var).augmented_nbnd_mf();
+      return -1;
+    }
     int nbnd_k(int ik) const
     {
       if(std::holds_alternative<qe::qe_readonly>(var))
@@ -497,6 +504,26 @@ class MF
     template<nda::ArrayOfRank<4> A4D>
     void get_orbital_set(char OT, int ispin, nda::range k_rng, nda::range b_rng, nda::range p_rng, A4D&& Orb, nda::range r = {-1,-1})
     { std::visit( [&](auto&& v) { v.get_orbital_set(OT,ispin,k_rng,b_rng,p_rng,std::forward<A4D>(Orb),r); }, var ); }
+
+    // Bands stored in the file at each k-point (>= nbnd()); nbnd() for the readers without stored files
+    int nbnd_stored() const
+    {
+      if(std::holds_alternative<qe::qe_readonly>(var))
+        return std::get<qe::qe_readonly>(var).nbnd_stored();
+      if(std::holds_alternative<bdft::bdft_readonly>(var))
+        return std::get<bdft::bdft_readonly>(var).nbnd_stored();
+      return int(nbnd());
+    }
+    // 'w' orbitals as stored on disk, padded and cut bands included (qe and bdft readers only)
+    void get_stored_orbital_set(int ispin, int k, nda::range b_rng, nda::array_view<ComplexType,2> Orb, nda::range r)
+    {
+      if(std::holds_alternative<qe::qe_readonly>(var))
+        std::get<qe::qe_readonly>(var).get_stored_orbital_set(ispin,k,b_rng,Orb,r);
+      else if(std::holds_alternative<bdft::bdft_readonly>(var))
+        std::get<bdft::bdft_readonly>(var).get_stored_orbital_set(ispin,k,b_rng,Orb,r);
+      else
+        utils::check(false, "MF::get_stored_orbital_set: not supported by this mean-field reader.");
+    }
 
     // Raw orbital-read IO diagnostic (only implemented by readers that support
     // it, e.g. qe_readonly). No-op otherwise. Bracket a read phase with

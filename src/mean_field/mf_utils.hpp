@@ -97,6 +97,8 @@ inline decltype(auto) make_MF(const std::shared_ptr<utils::mpi_context_t<comm_t>
   auto ecut = io::get_value_with_default<double>(pt,"ecut",0.0);
   auto nbnd = io::get_value_with_default<int>(pt,"nbnd",-1);
   auto ftype = io::get_value_with_default<std::string>(pt,"filetype","h5");
+  utils::check(not io::check_child_exists(pt,"drop_split_multiplets"),
+               "mean_field: 'drop_split_multiplets' was removed; use 'keep_multiplets'.");
   auto keep_multiplets = io::get_value_with_default<bool>(pt,"keep_multiplets",false);
   if(mf_type == "qe") {
     utils::check(ftype == "xml" or ftype == "h5", "Error: Invalid file type: {}", ftype);

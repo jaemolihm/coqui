@@ -295,6 +295,7 @@ qe_system read_xml(std::shared_ptr<utils::mpi_context_t<mpi3::communicator>> mpi
 		alat,npwx,ngm,ngms,nelec,3,nspin,(noncolin?2:1),spinorbit,
 		ecrho,species,at_ids,at_pos,fft_mesh,
 		lattv,bg,kp_grid,kpts,k_weight,npw,eigval,occ,symm_list,efermi,true,not noinv);
+  sys.nbnd_file = nbnd;
   sys.keep_multiplets = keep_multiplets;
   if(keep_multiplets) sys.set_nbnd_k(nbnd_k_ibz);
   return sys;
@@ -510,6 +511,7 @@ qe_system read_h5(std::shared_ptr<utils::mpi_context_t<mpi3::communicator>> mpi,
                   ecrho,species,at_ids,at_pos,fft_mesh,
                   lattv,bg,kp_grid,kpts,k_weight,npw,eigval,occ,symm_list,efermi,has_efermi,bz);
     sys.has_v0 = ogrp.has_dataset("v0_skxij");
+    sys.nbnd_file = nbnd;
     sys.keep_multiplets = keep_multiplets;
     if(keep_multiplets) sys.set_nbnd_k(nbnd_k_ibz);
     return sys;
@@ -519,6 +521,7 @@ qe_system read_h5(std::shared_ptr<utils::mpi_context_t<mpi3::communicator>> mpi,
                   ecrho,species,at_ids,at_pos,fft_mesh,
                   lattv,bg,kp_grid,kpts,k_weight,npw,eigval,occ,symm_list,efermi,has_efermi,not noinv);
     sys.has_v0 = ogrp.has_dataset("v0_skxij");
+    sys.nbnd_file = nbnd;
     sys.keep_multiplets = keep_multiplets;
     if(keep_multiplets) sys.set_nbnd_k(nbnd_k_ibz);
     return sys;

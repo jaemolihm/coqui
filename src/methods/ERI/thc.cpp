@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <tuple>
 #include <iomanip>
 
@@ -166,6 +167,93 @@ auto make_wfc_to_rho(utils::mpi_context_t<mpi3::communicator>& mpi,
 
 }
 
+/**
+ * The per-k band counts that nbnd_protected, nbnd_orig and the mean field define, with the checks on those options.
+ * Used by the thc constructor (fit weights, pair exclusion, and the counts it stores with a THC file) and by make_thc,
+ * which compares the stored counts of an existing file with the ones of the current parameters.
+ */
+thc_band_counts_t thc_band_counts(mf::MF& mf, ptree const& pt)
+{
+  thc_band_counts_t res;
+  bool const augmented = mf.is_augmented();
+  long const nbnd_protected = io::get_value_with_default<long>(pt,"nbnd_protected",-1);
+  long const nbnd_orig = io::get_value_with_default<long>(pt,"nbnd_orig",-1);
+  // With keep_multiplets the protected set is cut per k, at N_P(k) = the smallest gap >= nbnd_protected of the
+  // band levels (MF::closed_nbnd_k): all active bands of an ordinary mean field, the M(k) originals of an augmented
+  // one, so N_P(k) = M(k) when nbnd_protected equals the nbnd_mf the basis was built with.
+  bool const closed = mf.keep_multiplets();
+  auto& M_k = res.M_k;
+  auto& N_P_k = res.N_P_k;
+  // originals per k of an augmented basis that keeps multiplets; stored with the THC file when they vary
+  if( augmented and closed ) {
+    M_k = mf.nbnd_orig_k();
+    utils::check(M_k.size() == mf.nkpts(), "thc: augmented mean field with keep_multiplets and no "
+                 "Orbitals/nbnd_orig_k; rebuild it.");
+    if( std::adjacent_find(M_k.begin(), M_k.end(), std::not_equal_to<>{}) != M_k.end() )
+      res.original_k = M_k;
+  }
+  if( nbnd_orig > 0 ) {
+    utils::check(augmented,
+                 "thc: nbnd_orig = {} is only meaningful for an augmented mean field.", nbnd_orig);
+    utils::check(nbnd_protected > 0,
+                 "thc: nbnd_orig = {} requires nbnd_protected > 0.", nbnd_orig);
+    utils::check(nbnd_orig <= mf.nbnd(),
+                 "thc: invalid nbnd_orig = {}. Requires nbnd_orig <= nbnd = {}.",
+                 nbnd_orig, mf.nbnd());
+  }
+  if( nbnd_protected > 0 ) {
+    long nb = mf.nbnd();
+    utils::check(nbnd_protected <= nb,
+                 "thc: invalid nbnd_protected = {}. Requires 0 < nbnd_protected <= nbnd = {}.",
+                 nbnd_protected, nb);
+    utils::check(mf.has_efermi(),
+                 "thc: nbnd_protected requires a mean field carrying a Fermi energy; regenerate "
+                 "the h5 with a pw2coqui that writes System/fermi_energy.");
+    if( not closed ) {
+      auto nbnd_k = mf.nbnd_k();
+      long nbnd_k_min = *std::min_element(nbnd_k.begin(), nbnd_k.end());
+      utils::check(nbnd_protected <= nbnd_k_min,
+                   "thc: invalid nbnd_protected = {}. Requires nbnd_protected <= min_k nbnd_k = {} "
+                   "(the protected bands must be active at every k).", nbnd_protected, nbnd_k_min);
+    }
+    if( augmented and closed ) {
+      // M(k) comes from the mean field; a given nbnd_orig is only checked against the nbnd_mf of the basis
+      long const nbnd_mf = mf.augmented_nbnd_mf();
+      utils::check(nbnd_mf > 0, "thc: augmented mean field with keep_multiplets and no nbnd_mf record; rebuild it.");
+      utils::check(nbnd_orig <= 0 or nbnd_orig == nbnd_mf,
+                   "thc: nbnd_orig = {} differs from the nbnd_mf = {} the augmented basis was built with.",
+                   nbnd_orig, nbnd_mf);
+      utils::check(nbnd_protected <= nbnd_mf,
+                   "thc: invalid nbnd_protected = {}. Requires nbnd_protected <= nbnd_mf = {} of the augmented basis.",
+                   nbnd_protected, nbnd_mf);
+    } else if( augmented ) {
+      // The augmented basis is [originals | augmentation]; the energy weight is
+      // defined on the originals only, and their count is not recorded in a basis
+      // built without keep_multiplets, so the caller must supply it.
+      utils::check(nbnd_orig > 0,
+                   "thc: nbnd_protected = {} on an augmented mean field requires nbnd_orig, the "
+                   "number of original (non-augmentation) bands: the energy weights cover "
+                   "[nbnd_protected, nbnd_orig) and the augmentation singular values cover "
+                   "[nbnd_orig, nbnd = {}).", nbnd_protected, nb);
+      utils::check(nbnd_protected <= nbnd_orig,
+                   "thc: invalid nbnd_protected = {}. Requires nbnd_protected <= nbnd_orig = {}.",
+                   nbnd_protected, nbnd_orig);
+      M_k = nda::array<int,1>(mf.nkpts());
+      M_k() = int(nbnd_orig);
+    }
+    // every active band of every k if nbnd_protected == nbnd (padded k-points have fewer levels than nbnd)
+    N_P_k = (not augmented and nbnd_protected == nb) ? nda::array<int,1>(mf.nbnd_k())
+                                                     : mf.closed_nbnd_k(nbnd_protected);
+  }
+  // protected counts that differ between k-points (empty: constant, every active band protected, or no protection)
+  bool all_protected = N_P_k.size() > 0;
+  for( long k=0; k<N_P_k.size(); ++k ) all_protected = all_protected and N_P_k(k) == mf.nbnd_k(int(k));
+  if( N_P_k.size() > 0 and not all_protected and
+      std::adjacent_find(N_P_k.begin(), N_P_k.end(), std::not_equal_to<>{}) != N_P_k.end() )
+    res.protected_k = N_P_k;
+  return res;
+}
+
 /*
  * Creates a thc object with arguments in property tree.
  *  Important options:
@@ -203,25 +291,28 @@ auto make_wfc_to_rho(utils::mpi_context_t<mpi3::communicator>& mpi,
  *          b >= N_P are energy suppressed in the pivot search and zeta fit by
  *          the weight (E(s,k,N_P-1) - mu)/(E(s,k,b) - mu), with mu the Fermi
  *          energy of the mean field. Requires a mean field carrying a Fermi
- *          energy. On an augmented mean field the energy weights stop at
- *          nbnd_orig (see below) and the augmentation block keeps its singular
- *          values. N_P == nbnd is accepted as an explicit no-op: the
+ *          energy. On an augmented mean field the energy weights stop at the
+ *          originals (see nbnd_orig) and the augmentation block keeps its
+ *          singular values. N_P == nbnd is accepted as an explicit no-op: the
  *          unprotected tail is empty, so no weights are built and
  *          exclude_unprotected_pairs is forced off, reproducing plain THC while
- *          still checking the preconditions.
+ *          still checking the preconditions. With keep_multiplets the protected
+ *          set of each k is moved up to the next gap, N_P(k) >= nbnd_protected.
  *  - nbnd_orig: "-1". Number of original (non-augmentation) bands of an
  *          augmented mean field, i.e. the start of the augmentation block in
- *          the [originals | augmentation] basis. Required with nbnd_protected
- *          on an augmented mean field, meaningless otherwise: thc cannot infer
- *          the block boundary from the mean field. Energy weights then cover
- *          [nbnd_protected, nbnd_orig) and the stored augmentation singular
- *          values cover [nbnd_orig, nbnd).
+ *          the [originals | augmentation] basis; meaningless on an ordinary one.
+ *          Required with nbnd_protected on an augmented mean field without
+ *          keep_multiplets. With keep_multiplets the basis stores the originals
+ *          of each k, M(k), so it is optional; if given it must equal the
+ *          nbnd_mf the basis was built with. Energy weights then cover
+ *          [N_P(k), M(k)) and the stored augmentation singular values the slots
+ *          from M(k) on.
  *  - exclude_unprotected_pairs: "nbnd_protected > 0". Research diagnostic. When
  *          true, drop the unprotected-unprotected pair densities
  *          (M_keep = M_full - M_aug) from the pivot-point-selection metric and,
  *          in make_thc_coulomb, the host zeta-fit. The unprotected set is the
  *          band tail [nbnd_protected, nbnd), so nbnd_protected is required. On
- *          an augmented mean field that tail runs past nbnd_orig, i.e. the
+ *          an augmented mean field that tail runs past the originals, i.e. the
  *          augmentation states count as unprotected.
  *  - Vxc_file: "". Path to an HDF5 file holding semilocal xc-kernel coefficient
  *          fields (QE elph.x with write_xc_kernel = .true.). When non-empty, the
@@ -296,74 +387,25 @@ thc::thc(mf::MF *mf_,
   // master switch for both sources, which are combinable band range by band range:
   // the energy suppression of the unprotected tail [N_P(k), end of the original bands) and,
   // on an augmented mean field, the stored augmentation singular values on the
-  // augmentation block [nbnd_orig, nbnd). Both feed the same band_weight table.
+  // augmentation block, from M(k) = nbnd_orig on. Both feed the same band_weight table.
   bool protected_weights = false;
   bool augmented = mf->is_augmented();
   bool band_weights = io::get_value_with_default<bool>(pt,"band_weights",true);
   bool aug_weights = augmented and band_weights;
-  long nbnd_orig = io::get_value_with_default<long>(pt,"nbnd_orig",-1);
-  // With keep_multiplets the protected set is cut per k, at N_P(k) = the smallest gap >= nbnd_protected of the
-  // band levels (MF::closed_nbnd_k): all active bands of an ordinary mean field, the M(k) originals of an augmented
-  // one, so N_P(k) = M(k) when nbnd_protected equals the nbnd_mf the basis was built with.
-  bool const closed = mf->keep_multiplets();
-  nda::array<int,1> M_k;    // originals per k of an augmented basis (augmented only)
-  nda::array<int,1> N_P_k;  // protected bands per k (nbnd_protected > 0 only)
-  if( nbnd_orig > 0 ) {
-    utils::check(augmented,
-                 "thc: nbnd_orig = {} is only meaningful for an augmented mean field.", nbnd_orig);
-    utils::check(nbnd_protected > 0,
-                 "thc: nbnd_orig = {} requires nbnd_protected > 0.", nbnd_orig);
-    utils::check(nbnd_orig <= mf->nbnd(),
-                 "thc: invalid nbnd_orig = {}. Requires nbnd_orig <= nbnd = {}.",
-                 nbnd_orig, mf->nbnd());
-  }
-  if( nbnd_protected > 0 ) {
-    long nb = mf->nbnd();
-    utils::check(nbnd_protected <= nb,
-                 "thc: invalid nbnd_protected = {}. Requires 0 < nbnd_protected <= nbnd = {}.",
-                 nbnd_protected, nb);
-    utils::check(mf->has_efermi(),
-                 "thc: nbnd_protected requires a mean field carrying a Fermi energy; regenerate "
-                 "the h5 with a pw2coqui that writes System/fermi_energy.");
-    if( not closed ) {
-      auto nbnd_k = mf->nbnd_k();
-      long nbnd_k_min = *std::min_element(nbnd_k.begin(), nbnd_k.end());
-      utils::check(nbnd_protected <= nbnd_k_min,
-                   "thc: invalid nbnd_protected = {}. Requires nbnd_protected <= min_k nbnd_k = {} "
-                   "(the protected bands must be active at every k).", nbnd_protected, nbnd_k_min);
-    }
-    if( augmented ) {
-      // The augmented basis is [originals | augmentation]; the energy weight is
-      // defined on the originals only, and their count is not recoverable from
-      // the mean field, so the caller must supply it.
-      utils::check(nbnd_orig > 0,
-                   "thc: nbnd_protected = {} on an augmented mean field requires nbnd_orig, the "
-                   "number of original (non-augmentation) bands: the energy weights cover "
-                   "[nbnd_protected, nbnd_orig) and the augmentation singular values cover "
-                   "[nbnd_orig, nbnd = {}).", nbnd_protected, nb);
-      utils::check(nbnd_protected <= nbnd_orig,
-                   "thc: invalid nbnd_protected = {}. Requires nbnd_protected <= nbnd_orig = {}.",
-                   nbnd_protected, nbnd_orig);
-      M_k = nda::array<int,1>(mf->nkpts());
-      M_k() = int(nbnd_orig);
-      if( closed ) {
-        M_k = mf->nbnd_orig_k();
-        utils::check(M_k.size() == mf->nkpts(), "thc: augmented mean field with keep_multiplets and no "
-                     "Orbitals/nbnd_orig_k; rebuild it.");
-        // nbnd_orig is the nbnd_mf the basis was built with; the stored M(k) >= nbnd_mf are what is used
-        long M_max = *std::max_element(M_k.begin(), M_k.end());
-        utils::check(nbnd_orig <= M_max, "thc: nbnd_orig = {} exceeds the {} original bands stored in the augmented "
-                     "basis; pass the nbnd_mf it was built with.", nbnd_orig, M_max);
-      }
-    }
-    N_P_k = mf->closed_nbnd_k(nbnd_protected);
-    if( closed )
-      for( long ik=0; ik<mf->nkpts_ibz(); ++ik )
-        app_log(2,"  thc: k index {}: N_P = {} protected bands (nbnd_protected = {}, whole multiplets)",
-                ik, N_P_k(ik), nbnd_protected);
-  }
+  // bands protected per k and, on an augmented basis that keeps multiplets, originals per k
+  auto const counts = thc_band_counts(*mf, pt);
+  auto const& M_k = counts.M_k;
+  auto const& N_P_k = counts.N_P_k;
+  original_bands_k = counts.original_k;
+  protected_bands_k = counts.protected_k;
+  if( mf->keep_multiplets() )
+    for( long ik=0; ik<mf->nkpts_ibz() and ik<N_P_k.size(); ++ik )
+      app_log(2,"  thc: k index {}: N_P = {} protected bands (nbnd_protected = {}, whole multiplets)",
+              ik, N_P_k(ik), nbnd_protected);
   long const N_P_min = N_P_k.size() > 0 ? *std::min_element(N_P_k.begin(), N_P_k.end()) : -1;
-  if( nbnd_protected > 0 and N_P_min == mf->nbnd() ) {
+  bool all_protected = N_P_k.size() > 0;
+  for( long k=0; k<N_P_k.size(); ++k ) all_protected = all_protected and N_P_k(k) == mf->nbnd_k(int(k));
+  if( all_protected ) {
     // Every band protected: the tail [N_P, nbnd) is empty, so all weights would
     // be one and there are no unprotected-unprotected pairs. Accepted as an
     // explicit no-op (identical to omitting nbnd_protected), but the weight
@@ -371,14 +413,14 @@ thc::thc(mf::MF *mf_,
     // the exclusion's metric subtraction would otherwise run over a zero-length
     // band range. The has_efermi precondition above still applies, so this stays
     // a faithful dry run of a real protected-band setup.
-    utils::check(not (exclude_unprotected_pairs and
+    utils::check(not (exclude_unprotected_pairs and nbnd_protected == mf->nbnd() and
                       io::check_child_exists(pt,"exclude_unprotected_pairs")),
                  "thc: exclude_unprotected_pairs = true is meaningless with nbnd_protected = "
                  "nbnd = {}, since the unprotected band range [{}, {}) is empty.",
                  mf->nbnd(), mf->nbnd(), mf->nbnd());
     exclude_unprotected_pairs = false;
-    app_log(1,"  nbnd_protected = nbnd = {}: all bands protected, so every weight is one and no "
-              "pairs are dropped. This run is identical to plain THC.", mf->nbnd());
+    app_log(1,"  nbnd_protected = {}: all active bands of every k-point are protected, so every weight is one "
+              "and no pairs are dropped. This run is identical to plain THC.", nbnd_protected);
   } else if( nbnd_protected > 0 and not band_weights ) {
     // band_weights is the master switch: it turns off the energy suppression of the
     // protected-band tail as well as the augmentation singular values. nbnd_protected
@@ -432,7 +474,7 @@ thc::thc(mf::MF *mf_,
             band_weight(is,k,b) = eP/de;
             w_min = std::min(w_min, eP/de);
           }
-          if( closed and k < mf->nkpts_ibz() )
+          if( mf->keep_multiplets() and k < mf->nkpts_ibz() )
             app_log(2,"  thc: k index {}: energy weights on [{}, {}), min = {:.6e}", k, n_p, end, w_min);
         }
     }

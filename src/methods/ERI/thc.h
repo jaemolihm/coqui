@@ -70,6 +70,17 @@ inline std::string read_ecut_center(ptree const& pt)
   return c;
 }
 
+// Per-k band counts of the protected-band options (see thc_band_counts).
+struct thc_band_counts_t
+{
+  nda::array<int,1> M_k;         // originals per k of an augmented basis (augmented only)
+  nda::array<int,1> N_P_k;       // protected bands per k (nbnd_protected > 0 only)
+  nda::array<int,1> original_k;  // M_k if it differs between k-points and the basis keeps multiplets, else empty
+  nda::array<int,1> protected_k; // N_P_k if it differs between k-points, else empty
+};
+
+thc_band_counts_t thc_band_counts(mf::MF& mf, ptree const& pt);
+
 // Number of consecutive grid points r whose Z(q,u,r) a rank stages before it stores them into Zqur, in the ISDF build with
 // isdf_pivot_symmetry (see isdf_shm_model)
 inline constexpr long isdf_r_stage = 32;
@@ -157,6 +168,9 @@ class thc
   auto get_ecut() const { return ecut; }
   // "origin": V(q) sums over the sphere |G|^2 <= 2 ecut (rho_g); "q": over |G - Q|^2 <= 2 ecut
   std::string const& get_ecut_center() const { return ecut_center; }
+  // N_P(k) and M(k) when they differ between k-points, empty otherwise
+  nda::array<int,1> const& get_protected_bands_k() const { return protected_bands_k; }
+  nda::array<int,1> const& get_original_bands_k() const { return original_bands_k; }
   // true: k->R and R->q of the ISDF build by FFT (math::fft::fft_kR_t); false: dense gemm
   bool get_use_fft_kR() const { return use_fft_kR; }
   // true: the ISDF build computes T(k) at the IBZ k only and rotates it into the other k (needs pivots closed under the space group)
@@ -485,6 +499,11 @@ class thc
   // leaves both paths byte-identical.
   bool exclude_unprotected_pairs = false;
   nda::array<long,1> unprot_band_start;   // N_P(k) of every k (set when exclude_unprotected_pairs is on)
+
+  // N_P(k) of the protected bands and M(k) of the originals of an augmented basis, set only when they differ between
+  // k-points. thc_reader_t stores them in the THC file and compares them on reading.
+  nda::array<int,1> protected_bands_k;
+  nda::array<int,1> original_bands_k;
 
   nda::array<long,1> unprot_tail_offsets(nda::range r, std::string const& where) const;
 

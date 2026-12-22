@@ -194,6 +194,7 @@ public:
   bool has_padded_bands() const { return sys.has_padded_bands(); }
   bool keep_multiplets() const { return sys.keep_multiplets; }
   auto const& nbnd_orig_k() const { return sys.nbnd_orig_k; }
+  int augmented_nbnd_mf() const { return sys.augmented_nbnd_mf; }
   int fft_grid_size() const { return fft_mesh(0)*fft_mesh(1)*fft_mesh(2); }
   int nnr() const { return fft_grid_size(); }
   decltype(auto) fft_grid_dim() const { return fft_mesh(); }
@@ -334,6 +335,7 @@ public:
     // a new set of bands: nothing makes it keep multiplets whole
     sys.keep_multiplets = false;
     sys.nbnd_orig_k = nda::array<int, 1>{};
+    sys.augmented_nbnd_mf = -1;
     sys.nbnd = norb+b0; 
     sys.nbnd_k = nda::array<int, 1>(sys.bz().nkpts, sys.nbnd);
     sys.occ = nda::array<double,3>::zeros({sys.nspin,sys.bz().nkpts,norb+b0}); 
@@ -435,7 +437,8 @@ public:
                 nda::array<double,3> const& band_weights_ibz,
                 nda::array_view<ComplexType,4> const* H_KS_ibz,
                 nda::array<int,1> const& nbnd_k_ibz = {},
-                nda::array<int,1> const& nbnd_orig_k_ibz = {}) :
+                nda::array<int,1> const& nbnd_orig_k_ibz = {},
+                int augmented_nbnd_mf = -1) :
     sys(mf,fn,false),
     h5file(std::nullopt),
     ecut(sys.ecutrho), fft_mesh(sys.fft_mesh),
@@ -506,7 +509,10 @@ public:
       sys.set_nbnd_k(nbnd_k_ibz);
     // original bands per k, recorded for a basis that keeps multiplets whole (sys.keep_multiplets is the base's)
     sys.nbnd_orig_k = nda::array<int, 1>{};
+    sys.augmented_nbnd_mf = -1;
     if(sys.keep_multiplets) {
+      utils::check(augmented_nbnd_mf > 0, "bdft_readonly(augmented): missing nbnd_mf of the basis.");
+      sys.augmented_nbnd_mf = augmented_nbnd_mf;
       utils::check(nbnd_orig_k_ibz.size() == nkpts_ibz, "bdft_readonly(augmented): nbnd_orig_k has {} entries for {} "
                    "IBZ k-points.", nbnd_orig_k_ibz.size(), nkpts_ibz);
       sys.nbnd_orig_k = nda::array<int, 1>(nkpts);
@@ -585,7 +591,7 @@ public:
                    "states). '{}' has been removed.", D_error, utils::multiplet_unitarity_tol, sys.filename);
     }
 
-print_metadata("CoQuí mean-field reader (augmented basis)");
+    print_metadata("CoQuí mean-field reader (augmented basis)");
     sys.mpi->comm.barrier();
   }
 
@@ -614,6 +620,7 @@ print_metadata("CoQuí mean-field reader (augmented basis)");
     // a new set of bands: nothing makes it keep multiplets whole
     sys.keep_multiplets = false;
     sys.nbnd_orig_k = nda::array<int, 1>{};
+    sys.augmented_nbnd_mf = -1;
     sys.nbnd = n0; 
     sys.nbnd_k = nda::array<int, 1>(sys.bz().nkpts, sys.nbnd);
     sys.nbnd_aux = naux;
@@ -794,6 +801,20 @@ print_metadata("CoQuí mean-field reader (augmented basis)");
       orbital_set_from_h5("Orbitals/psi",OT,ispin,k,b_rng.first(),nb-n2,Orb(nda::range(nb-n2),nda::range::all),r_);
     if( n2 > 0 ) 
       orbital_set_from_h5("Orbitals/aux_psi",OT,ispin,k,n2b,n2,Orb(nda::range(nb-n2,nb),nda::range::all),r_);
+  }
+
+  // Bands stored in the orbital file at each k-point (>= nbnd() when opened with a smaller nbnd)
+  int nbnd_stored() const { return std::max(sys.nbnd_file, sys.nbnd); }
+
+  // 'w' orbitals of bands b_rng at k as stored on disk: bands above nbnd_k(k) are not zeroed and b_rng may reach
+  // nbnd_stored(). Used by the δψ augmentation buffer sum, which needs every band δψ was orthogonalized against.
+  void get_stored_orbital_set(int ispin, int k, nda::range b_rng, nda::array_view<ComplexType,2> Orb, nda::range r)
+  {
+    utils::check(not _parent, "bdft_readonly::get_stored_orbital_set: not supported on an unfold view.");
+    open_if_needed();
+    check_dimensions('w',k,1,Orb,r);
+    orbital_set_from_h5_impl("Orbitals/psi",'w',std::min(ispin, sys.nspin_in_basis-1),k,b_rng.first(),b_rng.size(),
+                             Orb,r,nbnd_stored());
   }
 
   template<nda::ArrayOfRank<3> A3D>
@@ -1026,7 +1047,9 @@ print_metadata("CoQuí mean-field reader (augmented basis)");
   }
 
   template<nda::ArrayOfRank<2> A2D>
-  void orbital_set_from_h5_impl(std::string orb_prefix, char OT, int is, int ik, int b0, int nb, A2D&& Orb, nda::range r)
+  // b_stop >= 0 reads the stored bands below b_stop (get_stored_orbital_set) instead of the nbnd_k(ik) active ones
+  void orbital_set_from_h5_impl(std::string orb_prefix, char OT, int is, int ik, int b0, int nb, A2D&& Orb, nda::range r,
+                                int b_stop = -1)
   {
     static_assert(nda::mem::on_host<std::decay_t<A2D>> or nda::mem::on_unified<std::decay_t<A2D>>, "Memory mismatch.");
     static_assert(nda::is_complex_v<typename std::decay_t<A2D>::value_type>, "Type mismatch");
@@ -1035,7 +1058,7 @@ print_metadata("CoQuí mean-field reader (augmented basis)");
     Orb() = ComplexType(0.0);
     int nb_eff = nb;
     if(orb_prefix == "Orbitals/psi") {
-      nb_eff = std::max(0, std::min(nb, sys.nbnd_k(ik) - b0));
+      nb_eff = std::max(0, std::min(nb, (b_stop < 0 ? sys.nbnd_k(ik) : b_stop) - b0));
       if(nb_eff <= 0) return;
     }
     long ngm = wfc_g.size();

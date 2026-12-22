@@ -129,7 +129,8 @@ inline void check_nbnd_k_compatible(nda::array<int, 1> const& nbnd_k_stored, nda
 {
   std::string msg = nbnd_k_mismatch(nbnd_k_stored, nbnd_k_now, nbnd);
   utils::check(msg.empty(), "{}: the band layout (nbnd_k) differs from the mean field in use: {}. "
-               "Rebuild it with the same keep_multiplets / nbnd (for an augmented basis also epstol / nbnd_aug / nbnd_mf).", what, msg);
+               "Rebuild it with the same keep_multiplets / nbnd (for an augmented basis also epstol / nbnd_aug / "
+               "nbnd_mf).", what, msg);
 }
 
 // Given the stored eigenvalues eigval_full(nspin, >=nkpts_ibz, nbnd_file) and a target band count

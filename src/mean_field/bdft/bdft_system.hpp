@@ -135,6 +135,8 @@ namespace mf {
       // basis info
       // # of primary single-particle basis
       int nbnd = 0;
+      // primary bands stored in the file read (>= nbnd); 0 if not read from one
+      int nbnd_file = 0;
       // # of auxiliary single-particle basis
       int nbnd_aux = 0;
       // active band count per k-point (<= nbnd, constant on each symmetry star);
@@ -146,6 +148,8 @@ namespace mf {
       // augmented basis built with keep_multiplets: number of original bands per k-point, M(k); the active
       // slots are [originals M(k) | augmentation, nbnd_k(k) - M(k)]. Empty otherwise.
       nda::array<int, 1> nbnd_orig_k;
+      // and the nbnd_mf that basis was built with (M(k) >= nbnd_mf); -1 otherwise
+      int augmented_nbnd_mf = -1;
       // set by initialize_from_h5 when this read determines the mean field (keep_multiplets on a file that
       // does not record it, or a smaller nbnd): the readonly constructor then runs the unitarity-based drop
       bool scan_multiplets = false;
@@ -261,6 +265,7 @@ namespace mf {
         if(has_padded_bands()) nda::h5_write(ogrp, "nbnd_k", nbnd_k, false);
         if(keep_multiplets) h5::h5_write_attribute(ogrp, "keep_multiplets", int(1));
         if(nbnd_orig_k.size() > 0) nda::h5_write(ogrp, "nbnd_orig_k", nbnd_orig_k, false);
+        if(augmented_nbnd_mf > 0) h5::h5_write_attribute(ogrp, "augmented_nbnd_mf", augmented_nbnd_mf);
         if(augmented) {
           if(aug_band_weight.size() > 0) {
             nda::h5_write(ogrp, "augmented_band_weights", aug_band_weight, false);
@@ -369,7 +374,7 @@ namespace mf {
         }
         h5::h5_read_attribute(ogrp, "number_of_bands", nbnd);
         utils::check(_nbnd!=0, "Error in bdft_system: nbnd==0.");
-        long const nbnd_file = nbnd;
+        nbnd_file = nbnd;
         if(_nbnd > 0) {
           utils::check(_nbnd <= nbnd, 
                        "Error in initialize_from_h5: nbnd:{} nbnd in h5:{}",_nbnd,nbnd);
@@ -458,6 +463,9 @@ namespace mf {
                        nbnd_orig_k.extent(0), nkpts);
         }
 
+        if(H5Aexists(h5::hid_t(ogrp), "augmented_nbnd_mf") > 0)
+          h5::h5_read_attribute(ogrp, "augmented_nbnd_mf", augmented_nbnd_mf);
+
         has_v0 = ogrp.has_dataset("v0_skxij");
 
         if(nbnd_aux>0) {
@@ -533,6 +541,7 @@ namespace mf {
         nbnd_k     = mf.nbnd_k();
         keep_multiplets = mf.keep_multiplets();
         nbnd_orig_k = mf.nbnd_orig_k();
+        augmented_nbnd_mf = mf.augmented_nbnd_mf();
 
       }
 

@@ -109,10 +109,12 @@ auto make_thc(std::shared_ptr<mf::MF> mf, ptree const& pt) -> thc_reader_t {
                  requested, save, saved);
   }
 
-  thc_reader_t eri = (build_eri?
-                      thc_reader_t(std::move(mf), pt, false, false, init) :
-                      thc_reader_t(std::move(mf), storage, save, false, init));
-  return eri;
+  if (build_eri) return thc_reader_t(std::move(mf), pt, false, false, init);
+
+  // the per-k band counts of the file must be the ones of these parameters; only a mean field that keeps multiplets
+  // has counts that differ between k-points
+  auto const counts = mf->keep_multiplets() ? thc_band_counts(*mf, pt) : thc_band_counts_t{};
+  return thc_reader_t(std::move(mf), storage, save, false, init, counts);
 };
 
 void make_isdf(std::shared_ptr<mf::MF> mf, ptree const& pt) {

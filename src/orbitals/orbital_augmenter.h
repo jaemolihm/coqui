@@ -48,7 +48,7 @@ constexpr double padded_band_weight = 1e-12;
  * Strategy that turns a block of base orbitals into raw (non-orthonormal)
  * augmentation states, expressed on the SAME 'w' truncated-G grid as the base
  * orbitals. This is the only augmentation-specific step: everything downstream
- * (projection against the originals, SVD truncation, uniformization) is generic
+ * (projection against the originals, SVD truncation, zero padding to one band count) is generic
  * and lives in add_augmentation / orthonormalize_augmentation.
  */
 struct orbital_augmenter_t
@@ -118,7 +118,10 @@ std::shared_ptr<orbital_augmenter_t> make_augmenter(mf::MF& mf, ptree const& pt,
 // s = ||dtau_step·(dψ)⊥||. Returns a new bdft mean-field flagged as augmented,
 // carrying per-band THC fit weights min(s,1) (1 for the originals).
 // nbnd_aug = -1 transforms all bands; nbnd_aug = 0 adds no states and returns
-// the original orbitals in the augmented bdft format (baseline).
+// the original orbitals in the augmented bdft format (baseline). With
+// keep_multiplets of mf no cut splits a multiplet: nbnd_aug is moved up to the
+// next gap at each k, the epstol cut down to the previous gap of s, the count
+// may depend on k, and the originals are the nbnd_k(k) active bands of mf.
 template<MEMORY_SPACE MEM = HOST_MEMORY>
 mf::MF add_augmentation(mf::MF& mf, std::string fn,
                         std::shared_ptr<orbital_augmenter_t> augmenter,
@@ -151,8 +154,11 @@ mf::MF add_augmentation(mf::MF& mf, std::string fn,
 // QE orthogonalizes δψ against all N nscf bands, so the
 // contribution of the bands m ∈ [M, N) above the kept originals is added back:
 //   δψ(n,k) += Σ_{m=M(k+q)}^{N-1} ψ(m,k+q) g_scr(mode,m,n) reg(e(n,k) - e(m,k+q)),
-// making the state the response orthogonal to only the kept bands. reg is a
-// sharp, continuous 1/x cutoff (1/x for |x|>smearing, x/smearing² otherwise);
+// making the state the response orthogonal to only the kept bands. N is the number
+// of bands stored in the base file, not the nbnd the mean field was opened with: bands
+// above it, and bands zero-padded above nbnd_k(k), are read from the file for this sum
+// (an error if the file itself holds zeros there; the elph data must cover N bands).
+// reg is a sharp, continuous 1/x cutoff (1/x for |x|>smearing, x/smearing² otherwise);
 // with it the augmentation is independent of N (any base dataset with enough
 // bands gives the same result). All energies/vertices are converted Ry→Ha at
 // read. mode_list selects which modes contribute (1-based indices into the

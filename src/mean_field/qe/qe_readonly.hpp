@@ -85,6 +85,7 @@ public:
   bool has_padded_bands() const { return sys.has_padded_bands(); }
   bool keep_multiplets() const { return sys.keep_multiplets; }
   nda::array<int, 1> nbnd_orig_k() const { return {}; }
+  int augmented_nbnd_mf() const { return -1; }
   int fft_grid_size() const { return fft_mesh(0)*fft_mesh(1)*fft_mesh(2); }
   int nnr() const { return fft_grid_size(); }
   decltype(auto) fft_grid_dim() const { return fft_mesh(); }
@@ -257,6 +258,17 @@ public:
     nda::range r_=r;
     check_dimensions(OT,Orb,r_);
     orbital_set_from_h5(OT,ispin,k,b_rng,Orb,r_);
+  }
+
+  // Bands stored in the wavefunction files at each k-point (>= nbnd() when opened with a smaller nbnd)
+  int nbnd_stored() const { return std::max(sys.nbnd_file, sys.nbnd); }
+
+  // 'w' orbitals of bands b_rng at k as stored on disk: bands above nbnd_k(k) are not zeroed and b_rng may reach
+  // nbnd_stored(). Used by the δψ augmentation buffer sum, which needs every band δψ was orthogonalized against.
+  void get_stored_orbital_set(int ispin, int k, nda::range b_rng, nda::array_view<ComplexType,2> Orb, nda::range r)
+  {
+    check_dimensions('w',Orb,r);
+    orbital_set_from_h5_impl('w',ispin,k,b_rng,Orb,r,nbnd_stored());
   }
 
   template<nda::ArrayOfRank<3> A3D>
@@ -613,7 +625,9 @@ private:
   }
 
   template<nda::ArrayOfRank<2> A2D>
-  void orbital_set_from_h5_impl(char OT, int ispin, int ik, nda::range b_rng, A2D&& Orb, nda::range r)
+  // b_stop >= 0 reads the stored bands below b_stop (get_stored_orbital_set) instead of the nbnd_k(ik) active ones
+  void orbital_set_from_h5_impl(char OT, int ispin, int ik, nda::range b_rng, A2D&& Orb, nda::range r,
+                                int b_stop = -1)
   {
     static_assert(nda::mem::on_host<std::decay_t<A2D>> or nda::mem::on_unified<std::decay_t<A2D>>, "Memory mismatch.");
     using view = nda::array_view<RealType, 2>;
@@ -624,11 +638,12 @@ private:
     if(nb <= 0) return;
     utils::check(ispin >= 0 and ispin < sys.nspin,"ispin:{} out of range:(0,{})",ispin,sys.nspin);
     utils::check(ik >= 0 and ik < sys.bz().nkpts,"ik:{} out of range:(0,{})",ik,sys.bz().nkpts);
-    utils::check(b_rng.first() >= 0 and b_rng.last() <= sys.nbnd, "Band range:({},{}) out of bounds:(0,{})",b_rng.first(),b_rng.last(),sys.nbnd);
+    utils::check(b_rng.first() >= 0 and b_rng.last() <= std::max(sys.nbnd, b_stop),
+                 "Band range:({},{}) out of bounds:(0,{})",b_rng.first(),b_rng.last(),sys.nbnd);
     utils::check(Orb.shape()[0] >= nb, "Dimension mismatch.");
     utils::check(Orb.shape()[1] >= r.size(), "Dimension mismatch.");
     Orb() = ComplexType(0.0);
-    int b_end = std::min<int>(b_rng.last(), sys.nbnd_k(ik));
+    int b_end = std::min<int>(b_rng.last(), b_stop < 0 ? sys.nbnd_k(ik) : b_stop);
     int nb_eff = b_end - int(b_rng.first());
     if(nb_eff <= 0) return;
     nda::range b_rng_eff(b_rng.first(), b_end);

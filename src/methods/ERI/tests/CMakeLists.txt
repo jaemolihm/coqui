@@ -71,6 +71,11 @@ add_test(NAME test_${TEST_ID}_orbit_closed_nosym_abort
 set_tests_properties(test_${TEST_ID}_orbit_closed_nosym_abort PROPERTIES
                      PASS_REGULAR_EXPRESSION "needs a mean field with space-group symmetry")
 
+# thc_exclude_pairs_k_dependent compares with brute-force arrays on one rank and returns early on more
+add_test(NAME test_${TEST_ID}_exclude_pairs_np1
+         COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 1 ${PROJECT_UNIT_TEST_DIR}/test_${TEST_ID} "thc_exclude_pairs_k_dependent"
+         WORKING_DIRECTORY ${PROJECT_UNIT_TEST_DIR})
+
 
 #set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR}/bin)
 

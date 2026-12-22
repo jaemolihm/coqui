@@ -220,7 +220,7 @@ TEST_CASE("thc_exclude_pairs_k_dependent", "[methods]")
 {
   decltype(nda::range::all) all;
   auto& mpi = utils::make_unit_test_mpi_context();
-  if(mpi->comm.size() > 1) return;   // the brute-force arrays are compared on one rank
+  if(mpi->comm.size() > 1) return;   // the brute-force arrays are compared on one rank (ctest: _exclude_pairs_np1)
 
   // The orbit_closed case runs isdf_pivot_symmetry, whose fit rotates the IBZ orbitals while the brute force reads
   // those of every k: they differ by the symmetry breaking of the QE run, hence the looser zeta bound (measured 1.3e-5,
@@ -405,51 +405,95 @@ TEST_CASE("thc_exclude_pairs_k_dependent", "[methods]")
       return max_D() <= thresh ? defect : 1.0;
     };
 
-    // |c z_ref - z| / |z| of the Gamma interpolating vectors, c the best complex factor
-    auto zeta_error = [&](nda::array<double,2> const& M) {
-      nda::matrix<double> C(np, np);
-      for(long u=0; u<np; ++u)
-        for(long v=0; v<np; ++v) C(u,v) = M(u,ri(v));
-      nda::matrix<double> Cinv = nda::inverse(C);
-      nda::array<double,2> zr(np, nnr);
-      nda::blas::gemm(1.0, Cinv, nda::matrix_const_view<double>(M), 0.0, zr);
-      nda::array<ComplexType,4> in(np, mesh(0), mesh(1), mesh(2)), out(np, mesh(0), mesh(1), mesh(2));
-      auto in2 = nda::reshape(in, std::array<long,2>{np, nnr});
-      auto out2 = nda::reshape(out, std::array<long,2>{np, nnr});
-      math::nda::fft<true> F(in, out, math::fft::FFT_ESTIMATE);
-      for(long u=0; u<np; ++u)
-        for(long r=0; r<nnr; ++r) in2(u,r) = ComplexType(zr(u,r));
-      F.forward(in, out);
+    // largest over the IBZ q of |c z_ref - z| / |z| of the interpolating vectors, c the best complex factor per q.
+    // z_ref = C^-1 Z with psi_k = e^{ik.r} u_k, F_k(u,r) = sum_a psi*_a,k(r_u) psi_a,k(r), Z(u,r) = sum_k F_k F*_{k+q}
+    // over the kept pairs (both bands of the unprotected tail dropped) and C(u,v) = Z(u,r_v). thc returns the Fourier
+    // components of e^{iq.r} z_ref.
+    auto zeta_error = [&](nda::array<long,1> const& first_tail) {
+      auto lattv = mf.lattv();
+      nda::array<double,2> rvec(nnr,3);
+      for(long i=0, r=0; i<mesh(0); ++i)
+        for(long j=0; j<mesh(1); ++j)
+          for(long k=0; k<mesh(2); ++k, ++r)
+            for(int d=0; d<3; ++d)
+              rvec(r,d) = double(i)/mesh(0)*lattv(0,d) + double(j)/mesh(1)*lattv(1,d) + double(k)/mesh(2)*lattv(2,d);
+      auto dot_r = [&](auto const& v, long r) { return v(0)*rvec(r,0) + v(1)*rvec(r,1) + v(2)*rvec(r,2); };
       auto slots = thc.get_rho_g().gv_to_fft();   // the first G of the interpolating vectors, for either ecut_center
-      auto z = Zg.local()(0,all,all);
       auto g_rng = Zg.local_range(2);
-      REQUIRE(z.extent(0) == np);
-      ComplexType num = 0.0;
-      double den = 0.0, nrm = 0.0;
-      for(long u=0; u<np; ++u)
-        for(auto [j,g] : itertools::enumerate(g_rng)) {
-          if(g >= slots.size()) continue;
-          ComplexType const ref = out2(u,slots(g));
-          num += std::conj(ref)*z(u,j);
-          den += std::norm(ref);
-          nrm += std::norm(z(u,j));
+      double err_max = 0.0;
+      for(long iq=0; iq<mf.nqpts_ibz(); ++iq) {
+        auto q = mf.Qpts()(iq,all);
+        nda::matrix<ComplexType> Z(np, nnr);
+        Z() = ComplexType(0.0);
+        nda::array<ComplexType,1> P(nnr), Pt(nnr), Pq(nnr), Ptq(nnr);
+        for(long k=0; k<nk; ++k) {
+          long const kb = mf.qk_to_k2(int(mf.qminus()(iq)),int(k));   // kb = k + q mod G
+          auto kk = mf.kpts()(k,all);
+          auto kkb = mf.kpts()(kb,all);
+          for(long u=0; u<np; ++u) {
+            auto densities = [&](long ik, nda::array<ComplexType,1>& all_b, nda::array<ComplexType,1>& tail) {
+              all_b() = ComplexType(0.0);
+              tail() = ComplexType(0.0);
+              for(long a=0; a<nb; ++a) {
+                ComplexType const c = std::conj(U[ik](a,ri(u)));
+                for(long r=0; r<nnr; ++r) all_b(r) += c*U[ik](a,r);
+                if(a >= first_tail(ik)) for(long r=0; r<nnr; ++r) tail(r) += c*U[ik](a,r);
+              }
+            };
+            densities(k, P, Pt);
+            densities(kb, Pq, Ptq);
+            for(long r=0; r<nnr; ++r) {
+              double const a1 = dot_r(kk,r) - dot_r(kk,ri(u)), a2 = dot_r(kkb,r) - dot_r(kkb,ri(u));
+              ComplexType const x = P(r)*std::polar(1.0,a1), y = Pq(r)*std::polar(1.0,a2);
+              ComplexType const xt = Pt(r)*std::polar(1.0,a1), yt = Ptq(r)*std::polar(1.0,a2);
+              Z(u,r) += x*std::conj(y) - xt*std::conj(yt);
+            }
+          }
         }
-      ComplexType const c = num/den;
-      double res = 0.0;
-      for(long u=0; u<np; ++u)
-        for(auto [j,g] : itertools::enumerate(g_rng))
-          if(g < slots.size()) res += std::norm(c*out2(u,slots(g)) - z(u,j));
-      return std::sqrt(res/nrm);
+        nda::matrix<ComplexType> C(np, np);
+        for(long u=0; u<np; ++u)
+          for(long v=0; v<np; ++v) C(u,v) = Z(u,ri(v));
+        nda::matrix<ComplexType> Cinv = nda::inverse(C);
+        nda::matrix<ComplexType> zr(np, nnr);
+        nda::blas::gemm(ComplexType(1.0), Cinv, Z, ComplexType(0.0), zr);
+        nda::array<ComplexType,4> in(np, mesh(0), mesh(1), mesh(2)), out(np, mesh(0), mesh(1), mesh(2));
+        auto in2 = nda::reshape(in, std::array<long,2>{np, nnr});
+        auto out2 = nda::reshape(out, std::array<long,2>{np, nnr});
+        math::nda::fft<true> F(in, out, math::fft::FFT_ESTIMATE);
+        for(long u=0; u<np; ++u)
+          for(long r=0; r<nnr; ++r) in2(u,r) = zr(u,r)*std::polar(1.0, dot_r(q,r));
+        F.forward(in, out);
+        auto z = Zg.local()(iq,all,all);
+        REQUIRE(z.extent(0) == np);
+        ComplexType num = 0.0;
+        double den = 0.0, nrm = 0.0;
+        for(long u=0; u<np; ++u)
+          for(auto [j,g] : itertools::enumerate(g_rng)) {
+            if(g >= slots.size()) continue;
+            ComplexType const ref = out2(u,slots(g));
+            num += std::conj(ref)*z(u,j);
+            den += std::norm(ref);
+            nrm += std::norm(z(u,j));
+          }
+        ComplexType const c = num/den;
+        double res = 0.0;
+        for(long u=0; u<np; ++u)
+          for(auto [j,g] : itertools::enumerate(g_rng))
+            if(g < slots.size()) res += std::norm(c*out2(u,slots(g)) - z(u,j));
+        app_log(2, "thc_exclude_pairs_k_dependent: iq {} zeta error {:.3e}", iq, std::sqrt(res/nrm));
+        err_max = std::max(err_max, std::sqrt(res/nrm));
+      }
+      return err_max;
     };
 
     auto [M, D] = metric(n_p);
     double const d_piv = pivot_defect(M, D);
-    double const d_zeta = zeta_error(M);
+    double const d_zeta = zeta_error(n_p);
     nda::array<long,1> uniform(nk);
     uniform() = n_req;
     auto [Mu, Du] = metric(uniform);
     double const d_piv_uni = pivot_defect(Mu, Du);
-    double const d_zeta_uni = zeta_error(Mu);
+    double const d_zeta_uni = zeta_error(uniform);
     app_log(1, "thc_exclude_pairs_k_dependent: {} {} isdf_pivot_symmetry={}: nbnd_protected = {}, N_P(k) in [{}, {}], "
                "{} pivots; pivot defect {:.3e} (uniform count: {:.3e}), zeta error {:.3e} (uniform count: {:.3e})",
             src, selection, isdf_sym, n_req, *std::min_element(n_p.begin(), n_p.end()),
