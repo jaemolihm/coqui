@@ -21,6 +21,7 @@
 #include <fstream>
 #include <filesystem>
 #include <cmath>
+#include <limits>
 #include <vector>
 
 #include "configuration.hpp"
@@ -746,10 +747,24 @@ auto pseudopot::build_dvloc_ion(MF_t &mf, nda::array_const_view<double,1> q_crys
       long m1 = (iy < (NY+1)/2) ? iy : iy-NY;
       for(long iz=0; iz<NZ; ++iz) {
         long m2 = (iz < (NZ+1)/2) ? iz : iz-NZ;
-        double qG[3];
-        for(int d=0; d<3; ++d)
-          qG[d] = double(m0)*recvv(0,d) + double(m1)*recvv(1,d)
-                + double(m2)*recvv(2,d) + qc[d];
+        // 1. slot m stands for every G = m + t.N; take the one with the smallest |q+G|
+        double qG[3] = {0.0, 0.0, 0.0};
+        double qG2 = std::numeric_limits<double>::max();
+        for(long t0=-1; t0<=1; ++t0)
+        for(long t1=-1; t1<=1; ++t1)
+        for(long t2=-1; t2<=1; ++t2) {
+          double v[3], v2 = 0.0;
+          for(int d=0; d<3; ++d) {
+            v[d] = double(m0+t0*NX)*recvv(0,d) + double(m1+t1*NY)*recvv(1,d)
+                 + double(m2+t2*NZ)*recvv(2,d) + qc[d];
+            v2 += v[d]*v[d];
+          }
+          if(v2 < qG2) {
+            qG2 = v2;
+            for(int d=0; d<3; ++d) qG[d] = v[d];
+          }
+        }
+        // 2. dV(q+G) = -i (q+G)_d vloc_sp(|q+G|) e^{-i(q+G).tau_ka}
         double qGm = std::sqrt(qG[0]*qG[0]+qG[1]*qG[1]+qG[2]*qG[2]);
         for(long it=0; it<nsp; ++it) vGsp[it] = vloc_of_g(vsp[it], qGm, Omega);
         for(long ka=0; ka<nat; ++ka) {

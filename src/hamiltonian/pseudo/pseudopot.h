@@ -256,7 +256,11 @@ class pseudopot
    *
    * with vloc_sp(|q+G|) reconstructed from the per-species radial local
    * pseudopotential (h5 group "vloc_radial", written by pw2coqui) via the
-   * erf-compensated Simpson radial FT (QE vloc_of_g/setlocq). Returns
+   * erf-compensated Simpson radial FT (QE vloc_of_g/setlocq).
+   * eph_vertex_local multiplies dV(r) by conj(psi_{k+q}) psi_k, whose components q+G fill a sphere centred at
+   * q+G = 0. A point of the FFT grid stands for all G = m + t.N, so G is the one with the smallest |q+G|
+   * (grids::sphere_labels makes the same choice for the Coulomb matrix, but aborts when two G are in its sphere).
+   * The result is then the same at q and q + G0 up to e^{-i G0.r}. Returns
    * (nmodes, nnr) in **Hartree** (the UPF vloc is Rydberg; converted here),
    * C order (ix*NY+iy)*NZ+iz — the layout eph_vertex_local expects.
    */
