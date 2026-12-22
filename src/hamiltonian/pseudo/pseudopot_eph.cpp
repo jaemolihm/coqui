@@ -293,131 +293,13 @@ void pseudopot::eph_projector_overlaps(MF_t &mf, nda::array<ComplexType,5>& P,
   if( P2 ) mpi->comm.all_reduce_in_place_n(P2->data(), P2->size(), std::plus<>{});
 }
 
-template<typename MF_t>
-auto pseudopot::eph_vertex_nonlocal(MF_t &mf, nda::array_const_view<double,1> q_cryst, std::vector<long> const& k_list)
+template<typename MF_t, typename overlaps_t>
+auto pseudopot::assemble_nonlocal_vertex(MF_t &mf, nda::array_const_view<double,1> q_cryst,
+                                         std::vector<long> const& k_list, overlaps_t&& overlaps_at_k)
   -> nda::array<ComplexType,5>
 {
   using nda::range;
   decltype(range::all) all;
-
-  if (mf.is_parent_unfold_view()) return eph_vertex_nonlocal_from_fullbz(mf, q_cryst, k_list);
-  utils::check(npol == 1, "pseudopot::eph_vertex_nonlocal: only npol=1 supported.");
-  // The Bmat/g_nl assembly below uses only spin-0 overlaps and replicates over
-  // spin; that is valid only for nspin==1. For collinear spin (nspin==2) the
-  // orbitals differ per spin, so the nonlocal vertex would be wrong for the
-  // minority spin. Guard until per-spin assembly is implemented.
-  utils::check(nspin == 1, "pseudopot::eph_vertex_nonlocal: only nspin=1 supported.");
-  utils::check(q_cryst.shape(0) == 3, "eph_vertex_nonlocal: q_cryst must have length 3.");
-  utils::check(mf.nkpts() == nkpts_ibz,
-               "eph_vertex_nonlocal: requires a full-BZ k-grid (nkpts == nkpts_ibz).");
-
-  long nk     = nkpts_ibz;
-  long nb     = mf.nbnd();
-  long nproj  = n_proj();
-  long nat    = ityp.size();
-  long nmodes = 3*nat;
-
-  // projector overlaps: P(d, s, k, mu, a); P(0)=<beta|phi>, P(1..3)=<beta|(k+G)_d phi>
-  nda::array<ComplexType,5> P;
-  eph_projector_overlaps(mf, P);
-
-  // k+q map (crystal coordinates)
-  auto kpts_crys = mf.kpts_crystal();
-  nda::array<double,1> q(3); q(0)=q_cryst(0); q(1)=q_cryst(1); q(2)=q_cryst(2);
-  nda::array<int,1> kpq_map(nk);
-  utils::calculate_kpq_map(kpts_crys, q, kpq_map);
-
-  // projector -> (atom, projector-within-atom) maps
-  nda::array<long,1> proj_atom(nproj), proj_ih(nproj);
-  for(long ia=0; ia<nat; ++ia)
-    for(int j=0; j<nh(ityp(ia)); ++j) { proj_atom(ofs(ia)+j)=ia; proj_ih(ofs(ia)+j)=j; }
-
-  auto D = Dion();   // (nsp, nhm, nhm), Hartree
-  check_dion_diagonal(D());
-  long M = 6*nproj;
-  double s2 = std::sqrt(2.0);
-
-  // Bmat(k, m, mu') = (<beta_ip|phi_m,k> +/- i<beta_ip|(k+G)_d phi_m,k>)/sqrt(2),
-  //   mu' = ip + nproj*idir (+ nproj*3 for the '-' block); QE alphap_QE = i*CoQui.
-  nda::array<ComplexType,3> Bmat(nk, nb, M);
-  for(long k=0; k<nk; ++k)
-    for(long m=0; m<nb; ++m)
-      for(long ip=0; ip<nproj; ++ip) {
-        ComplexType b = P(0,0,k,ip,m);
-        for(int idir=0; idir<3; ++idir) {
-          ComplexType db = ComplexType(0.0,1.0)*P(1+idir,0,k,ip,m);
-          Bmat(k,m, ip+nproj*idir)     = (b + db)/s2;
-          Bmat(k,m, ip+nproj*(idir+3)) = (b - db)/s2;
-        }
-      }
-
-  // D_thc(mu', mode): block-diagonal D-matrix, +Dii for the '+' block, -Dii for '-'
-  nda::array<ComplexType,2> Dthc(M, nmodes); Dthc() = ComplexType(0.0);
-  for(long ip=0; ip<nproj; ++ip) {
-    ComplexType Dii = D(ityp(proj_atom(ip)), proj_ih(ip), proj_ih(ip));
-    for(int idir=0; idir<3; ++idir) {
-      long imode = proj_atom(ip)*3 + idir;
-      Dthc(ip+nproj*idir,     imode) =  Dii;
-      Dthc(ip+nproj*(idir+3), imode) = -Dii;
-    }
-  }
-
-  // g(s,mode,k)[m,n] = sum_mu' conj(Bmat(kq,m,mu')) D_thc(mu',mode) Bmat(k,n,mu')
-  // Memory: the full (nspin,nmodes,nk,nb,nb) vertex is large, so each rank builds
-  // only its contiguous k-block into a small local buffer; the blocks are then
-  // gathered to the root (Bmat, built from the replicated projector overlaps, is
-  // small and kept whole so kq outside the local block is still available).
-  // Returned full on the root and empty on every other rank.
-  const long nk_g = k_list.empty() ? nk : k_list.size();  // k points of g: k_list, or all
-  int rank = mpi->comm.rank(), np = mpi->comm.size();
-  auto [k0, k1] = itertools::chunk_range(0L, nk_g, long(np), long(rank));
-  long nk_loc = k1 - k0;
-  nda::array<ComplexType,5> gloc(nspin, nmodes, nk_loc, nb, nb); gloc() = ComplexType(0.0);
-  nda::array<ComplexType,2> W(nb, M);
-  for(long kl=0; kl<nk_loc; ++kl) {
-    long k = k_list.empty() ? k0 + kl : k_list[k0 + kl];
-    long kq = kpq_map(k);
-    for(long imode=0; imode<nmodes; ++imode) {
-      for(long m=0; m<nb; ++m)
-        for(long mu=0; mu<M; ++mu)
-          W(m,mu) = std::conj(Bmat(kq,m,mu)) * Dthc(mu,imode);
-      nda::blas::gemm(ComplexType(1.0), W, nda::transpose(Bmat(k,all,all)),
-                      ComplexType(0.0), gloc(0,imode,kl,all,all));
-    }
-  }
-  for(int is=1; is<nspin; ++is) gloc(is,all,all,all,all) = gloc(0,all,all,all,all);
-
-  nda::array<ComplexType,5> g;
-  if(mpi->comm.root()) {
-    g = nda::array<ComplexType,5>(nspin, nmodes, nk_g, nb, nb); g() = ComplexType(0.0);
-    if(nk_loc > 0) g(all,all,range(k0,k1),all,all) = gloc;
-    for(int p=1; p<np; ++p) {
-      auto [pk0, pk1] = itertools::chunk_range(0L, nk_g, long(np), long(p));
-      long pnk = pk1 - pk0;
-      if(pnk == 0) continue;
-      nda::array<ComplexType,5> tmp(nspin, nmodes, pnk, nb, nb);
-      mpi->comm.receive_n(tmp.data(), tmp.size(), p, 0);
-      g(all,all,range(pk0,pk1),all,all) = tmp;
-    }
-  } else if(nk_loc > 0) {
-    mpi->comm.send_n(gloc.data(), gloc.size(), 0, 0);
-  }
-  return g;
-}
-
-template<typename MF_t>
-auto pseudopot::eph_vertex_nonlocal_from_fullbz(MF_t &mf, nda::array_const_view<double,1> q_cryst, std::vector<long> const& k_list)
-  -> nda::array<ComplexType,5>
-{
-  using nda::range;
-  decltype(range::all) all;
-
-  utils::check(npol == 1 && nspin == 1, "eph_vertex_nonlocal_from_fullbz: only nspin=1, npol=1 supported.");
-  utils::check(q_cryst.shape(0) == 3, "eph_vertex_nonlocal_from_fullbz: q_cryst must have length 3.");
-  utils::check(ptype == pp_ncpp_t && input_file_type == mf::h5_input_type,
-               "eph_vertex_nonlocal_from_fullbz: requires NCPP h5 input.");
-  utils::check(mf.nkpts() == mf.nkpts_ibz(),
-               "eph_vertex_nonlocal_from_fullbz: requires a full-BZ MF view.");
 
   long nk     = k_list.empty() ? mf.nkpts() : long(k_list.size());  // k points of g: k_list, or all
   long nb     = mf.nbnd();
@@ -425,24 +307,26 @@ auto pseudopot::eph_vertex_nonlocal_from_fullbz(MF_t &mf, nda::array_const_view<
   long nat    = ityp.size();
   long nmodes = 3 * nat;
 
-  // full-BZ projector group of the parent h5 file
-  h5::file file(input_file_name, 'r');
-  h5::group hgrp = h5::group(file).open_group("Hamiltonian");
-  std::string pp_type;
-  h5::h5_read_attribute(hgrp, "pp_type", pp_type);
-  h5::group fb_grp = hgrp.open_group(pp_type + "/fullbz");
+  // k+q map (crystal coordinates)
+  auto kpts_crys = mf.kpts_crystal();
+  nda::array<double, 1> q(3); q(0) = q_cryst(0); q(1) = q_cryst(1); q(2) = q_cryst(2);
+  nda::array<int, 1> kpq_map(mf.nkpts());
+  utils::calculate_kpq_map(kpts_crys, q, kpq_map);
 
-  // Diagonal D-matrix (Hartree)
-  auto D = Dion();
-  check_dion_diagonal(D());
+  // projector -> (atom, projector-within-atom) maps
   nda::array<long, 1> proj_atom(nproj), proj_ih(nproj);
   for (long ia = 0; ia < nat; ++ia)
     for (int j = 0; j < nh(ityp(ia)); ++j) {
       proj_atom(ofs(ia) + j) = ia;
       proj_ih(ofs(ia) + j) = j;
     }
+
+  auto D = Dion();   // (nsp, nhm, nhm), Hartree
+  check_dion_diagonal(D());
   long M = 6 * nproj;
   double s2 = std::sqrt(2.0);
+
+  // D_thc(mu', mode): block-diagonal D-matrix, +Dii for the '+' block, -Dii for '-'
   nda::array<ComplexType, 2> Dthc(M, nmodes);
   Dthc() = ComplexType(0.0);
   for (long ip = 0; ip < nproj; ++ip) {
@@ -454,23 +338,12 @@ auto pseudopot::eph_vertex_nonlocal_from_fullbz(MF_t &mf, nda::array_const_view<
     }
   }
 
-  // k+q map (crystal coordinates)
-  auto kpts_crys = mf.kpts_crystal();
-  nda::array<double, 1> q(3); q(0) = q_cryst(0); q(1) = q_cryst(1); q(2) = q_cryst(2);
-  nda::array<int, 1> kpq_map(mf.nkpts());
-  utils::calculate_kpq_map(kpts_crys, q, kpq_map);
-
-  int rank = mpi->comm.rank(), np = mpi->comm.size();
-  auto [k0, k1] = itertools::chunk_range(0L, nk, long(np), long(rank));
-  long nk_loc = k1 - k0;
-  nda::array<ComplexType, 5> gloc(nspin, nmodes, nk_loc, nb, nb);
-  gloc() = ComplexType(0.0);
-
-  // Bmat(m, mu') of one k (see eph_vertex_nonlocal), from the overlaps at that k alone
+  // Bmat(m, mu') = (<beta_ip|phi_m,k> +/- i<beta_ip|(k+G)_d phi_m,k>)/sqrt(2),
+  //   mu' = ip + nproj*idir (+ nproj*3 for the '-' block); QE alphap_QE = i*CoQui.
   nda::array<ComplexType, 2> P0(nproj, nb);
-  nda::array<ComplexType, 3> P1(3, nproj, nb), P2(0, nproj, nb);
+  nda::array<ComplexType, 3> P1(3, nproj, nb);
   auto fill_Bmat = [&](long k, nda::array<ComplexType, 2>& Bmat) {
-    fullbz_overlaps_at_k(mf, fb_grp, k, P0, P1, P2);
+    overlaps_at_k(k, P0, P1);
     for (long m = 0; m < nb; ++m)
       for (long ip = 0; ip < nproj; ++ip) {
         ComplexType b = P0(ip, m);
@@ -482,7 +355,15 @@ auto pseudopot::eph_vertex_nonlocal_from_fullbz(MF_t &mf, nda::array_const_view<
       }
   };
 
-  // g(k)[m,n] = sum_mu' conj(Bmat(k+q)(m,mu')) D_thc(mu',mode) Bmat(k)(n,mu')
+  // g(mode,k)[m,n] = sum_mu' conj(Bmat(k+q)(m,mu')) D_thc(mu',mode) Bmat(k)(n,mu')
+  // Memory: the full (nspin,nmodes,nk,nb,nb) vertex is large, so each rank builds only its contiguous k-block into a
+  // small local buffer (nspin = 1, checked by the callers); the blocks are then gathered to the root.
+  // Returned full on the root and empty on every other rank.
+  int rank = mpi->comm.rank(), np = mpi->comm.size();
+  auto [k0, k1] = itertools::chunk_range(0L, nk, long(np), long(rank));
+  long nk_loc = k1 - k0;
+  nda::array<ComplexType, 5> gloc(nspin, nmodes, nk_loc, nb, nb);
+  gloc() = ComplexType(0.0);
   nda::array<ComplexType, 2> Bmat_k(nb, M), Bmat_kq(nb, M), W(nb, M);
   for (long kl = 0; kl < nk_loc; ++kl) {
     long k = k_list.empty() ? k0 + kl : k_list[k0 + kl];
@@ -517,6 +398,66 @@ auto pseudopot::eph_vertex_nonlocal_from_fullbz(MF_t &mf, nda::array_const_view<
     mpi->comm.send_n(gloc.data(), gloc.size(), 0, 0);
   }
   return g;
+}
+
+template<typename MF_t>
+auto pseudopot::eph_vertex_nonlocal(MF_t &mf, nda::array_const_view<double,1> q_cryst, std::vector<long> const& k_list)
+  -> nda::array<ComplexType,5>
+{
+  using nda::range;
+  decltype(range::all) all;
+
+  if (mf.is_parent_unfold_view()) return eph_vertex_nonlocal_from_fullbz(mf, q_cryst, k_list);
+  utils::check(npol == 1, "pseudopot::eph_vertex_nonlocal: only npol=1 supported.");
+  // The Bmat/g_nl assembly below uses only spin-0 overlaps and replicates over
+  // spin; that is valid only for nspin==1. For collinear spin (nspin==2) the
+  // orbitals differ per spin, so the nonlocal vertex would be wrong for the
+  // minority spin. Guard until per-spin assembly is implemented.
+  utils::check(nspin == 1, "pseudopot::eph_vertex_nonlocal: only nspin=1 supported.");
+  utils::check(q_cryst.shape(0) == 3, "eph_vertex_nonlocal: q_cryst must have length 3.");
+  utils::check(mf.nkpts() == nkpts_ibz,
+               "eph_vertex_nonlocal: requires a full-BZ k-grid (nkpts == nkpts_ibz).");
+
+  // projector overlaps: P(d, s, k, mu, a); P(0)=<beta|phi>, P(1..3)=<beta|(k+G)_d phi>
+  nda::array<ComplexType,5> P;
+  eph_projector_overlaps(mf, P);
+
+  // P is over the k points of mf: P0, P1 of k are its slices
+  return assemble_nonlocal_vertex(mf, q_cryst, k_list, [&](long k, auto& P0, auto& P1) {
+    P0() = P(0, 0, k, all, all);
+    P1() = P(range(1, 4), 0, k, all, all);
+  });
+}
+
+template<typename MF_t>
+auto pseudopot::eph_vertex_nonlocal_from_fullbz(MF_t &mf, nda::array_const_view<double,1> q_cryst, std::vector<long> const& k_list)
+  -> nda::array<ComplexType,5>
+{
+  using nda::range;
+  decltype(range::all) all;
+
+  utils::check(npol == 1 && nspin == 1, "eph_vertex_nonlocal_from_fullbz: only nspin=1, npol=1 supported.");
+  utils::check(q_cryst.shape(0) == 3, "eph_vertex_nonlocal_from_fullbz: q_cryst must have length 3.");
+  utils::check(ptype == pp_ncpp_t && input_file_type == mf::h5_input_type,
+               "eph_vertex_nonlocal_from_fullbz: requires NCPP h5 input.");
+  utils::check(mf.nkpts() == mf.nkpts_ibz(),
+               "eph_vertex_nonlocal_from_fullbz: requires a full-BZ MF view.");
+
+  long nb     = mf.nbnd();
+  long nproj  = n_proj();
+
+  // full-BZ projector group of the parent h5 file
+  h5::file file(input_file_name, 'r');
+  h5::group hgrp = h5::group(file).open_group("Hamiltonian");
+  std::string pp_type;
+  h5::h5_read_attribute(hgrp, "pp_type", pp_type);
+  h5::group fb_grp = hgrp.open_group(pp_type + "/fullbz");
+
+  // the overlaps of one k are computed from the view's orbitals when the assembly asks for it
+  nda::array<ComplexType, 3> P2(0, nproj, nb);
+  return assemble_nonlocal_vertex(mf, q_cryst, k_list, [&](long k, auto& P0, auto& P1) {
+    fullbz_overlaps_at_k(mf, fb_grp, k, P0, P1, P2);
+  });
 }
 
 template<typename MF_t>

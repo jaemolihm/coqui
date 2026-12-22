@@ -72,9 +72,7 @@ namespace coqui_py {
     /// demand, nothing is written to disk. The view keeps this mean field alive. Pair it with
     /// ThcCoulomb.full_bz_view for run_lr / run_phonon from the IBZ ground-state checkpoint.
     Mf full_bz_view() const {
-      utils::check(_mf->nkpts_ibz() < _mf->nkpts(),
-                   "Mf.full_bz_view: the mean field is not symmetry-reduced (nkpts_ibz = nkpts = {}); use it as it is.",
-                   _mf->nkpts());
+      mf::check_unfoldable(*_mf, "Mf.full_bz_view");
       return Mf(std::make_shared<mf::MF>(mf::bdft::bdft_readonly(_mf)));
     }
 

@@ -579,17 +579,21 @@ namespace {
     return read_full_bz_projector_type(mf);
   }
 
+  void check_unfoldable(MF const& mf, std::string const& caller) {
+    utils::check(mf.nkpts() != mf.nkpts_ibz(),
+                 "{}: the mean-field system has no symmetry reduction (nkpts = nkpts_ibz = {}).", caller, mf.nkpts());
+    utils::check(mf.nbnd_aux() == 0, "{}: nbnd_aux > 0 is not supported.", caller);
+    utils::check(mf.npol() == 1, "{}: npol > 1 is not supported.", caller);
+    utils::check(not mf.is_augmented() or mf.has_hks_matrix(), "{}: the augmented mean field {} has no Orbitals/H_KS_skij.",
+                 caller, mf.filename());
+  }
+
   void unfold_mf(MF &mf, std::string filename, bool store_parent_symmetry) {
     auto mpi = mf.mpi();
     auto& comm = mpi->comm;
 
     // Supported inputs; the full-BZ projectors are checked before anything is written
-    utils::check(mf.nkpts() != mf.nkpts_ibz(),
-                 "unfold_mf: the mean-field system has no symmetry reduction (nkpts = nkpts_ibz = {}).", mf.nkpts());
-    utils::check(mf.nbnd_aux() == 0, "unfold_mf: nbnd_aux > 0 is not supported.");
-    utils::check(mf.npol() == 1, "unfold_mf: npol > 1 is not supported.");
-    utils::check(not mf.is_augmented() or mf.has_hks_matrix(),
-                 "unfold_mf: the augmented mean field {} has no Orbitals/H_KS_skij.", mf.filename());
+    check_unfoldable(mf, "unfold_mf");
     std::string pp_type = read_full_bz_projector_type(mf);
 
     // System of the unfolded mean field: full-BZ k list in the order of mf, identity as the only symmetry

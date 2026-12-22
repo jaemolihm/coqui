@@ -262,7 +262,7 @@ public:
     return mf::read_band_matrix_dataset<5>(sys.filename, "v0_skxij", v0);
   }
 
-  /// Parent-backed full-BZ view (unfold-free Γ parent path). Defined in bdft_readonly.cpp.
+  /// Parent-backed full-BZ view (field_ibz and Mf.full_bz_view). Defined in bdft_readonly.cpp.
   explicit bdft_readonly(std::shared_ptr<mf::MF> parent);
 
   bool is_parent_unfold_view() const { return _parent != nullptr; }
@@ -857,7 +857,7 @@ public:
    */
   math::shm::shared_array<nda::array_view<long,4>> swfc_maps;
 
-  // Optional parent MF for unfold-free full-BZ view (nullptr for standard HDF5 bdft_readonly).
+  // Optional parent MF for in-memory full-BZ view (nullptr for standard HDF5 bdft_readonly).
   std::shared_ptr<mf::MF> _parent;
   long read_v0_from_parent(nda::array_view<ComplexType, 5> v0) const;
   long read_hks_from_parent(nda::array_view<ComplexType, 4> H) const;

@@ -115,30 +115,8 @@ static auto const fun_thc_full_bz_view = c2py::dispatcher_f_kw_t{c2py::cmethod(
     },
     "self", "mf_view")};
 
-// coulomb_matrix
-static auto const fun_thc_coulomb_matrix = c2py::dispatcher_f_kw_t{c2py::cmethod(
-    [](coqui_py::ThcCoulomb const &self, int iq) {
-      return self.coulomb_matrix(iq);
-    },
-    "self", "iq")};
-
-// basis_head
-static auto const fun_thc_basis_head = c2py::dispatcher_f_kw_t{c2py::cmethod(
-    [](coqui_py::ThcCoulomb const &self) { return self.basis_head(); }, "self")};
-
-// basis_bar_head
-static auto const fun_thc_basis_bar_head = c2py::dispatcher_f_kw_t{c2py::cmethod(
-    [](coqui_py::ThcCoulomb const &self) { return self.basis_bar_head(); },
-    "self")};
-
 static const auto doc_thc_full_bz_view = fun_thc_full_bz_view.doc(
     R"DOC(In-memory full-BZ view of a THC built on a symmetry-reduced mean field, on mf.full_bz_view().)DOC");
-static const auto doc_thc_coulomb_matrix = fun_thc_coulomb_matrix.doc(
-    R"DOC(V(q)_PQ at the q point iq, (Np, Np), replicated on every rank (collective).)DOC");
-static const auto doc_thc_basis_head = fun_thc_basis_head.doc(
-    R"DOC(Head vectors (nq, Np) of the interpolating vectors.)DOC");
-static const auto doc_thc_basis_bar_head = fun_thc_basis_bar_head.doc(
-    R"DOC(Head vectors (nq, Np) of the dual interpolating vectors.)DOC");
 static const auto doc_d_0 = fun_0.doc(R"DOC()DOC");
 static const auto doc_d_1 = fun_1.doc(R"DOC()DOC");
 static const auto doc_d_2 = fun_2.doc(R"DOC()DOC");
@@ -186,12 +164,6 @@ PyMethodDef c2py::tp_methods<coqui_py::ThcCoulomb>[] = {
      METH_VARARGS | METH_KEYWORDS, doc_d_12.c_str()},
     {"full_bz_view", (PyCFunction)c2py::pyfkw<fun_thc_full_bz_view>,
      METH_VARARGS | METH_KEYWORDS, doc_thc_full_bz_view.c_str()},
-    {"coulomb_matrix", (PyCFunction)c2py::pyfkw<fun_thc_coulomb_matrix>,
-     METH_VARARGS | METH_KEYWORDS, doc_thc_coulomb_matrix.c_str()},
-    {"basis_head", (PyCFunction)c2py::pyfkw<fun_thc_basis_head>,
-     METH_VARARGS | METH_KEYWORDS, doc_thc_basis_head.c_str()},
-    {"basis_bar_head", (PyCFunction)c2py::pyfkw<fun_thc_basis_bar_head>,
-     METH_VARARGS | METH_KEYWORDS, doc_thc_basis_bar_head.c_str()},
     {"has_Vxc", (PyCFunction)c2py::pyfkw<fun_thc_has_vxc>,
      METH_VARARGS | METH_KEYWORDS, doc_thc_has_vxc.c_str()},
     {"Vxc", (PyCFunction)c2py::pyfkw<fun_thc_vxc>, METH_VARARGS | METH_KEYWORDS,

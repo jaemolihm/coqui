@@ -133,6 +133,11 @@ namespace mf {
    */
   void unfold_mf(MF &mf, std::string filename, bool store_parent_symmetry=false);
 
+  /// Abort unless `mf` can be taken to the full BZ: symmetry-reduced, nbnd_aux = 0, npol = 1 (no spinor rotation is
+  /// applied), and Orbitals/H_KS_skij if augmented. Shared by unfold_mf and the in-memory view Mf.full_bz_view;
+  /// `caller` starts the message.
+  void check_unfoldable(MF const& mf, std::string const& caller);
+
   /// Point group of the symmetry-reduced mean field that an unfolded mean field was written from (unfold_mf with
   /// store_parent_symmetry): operation i maps cartesian x to R_cart[i] x; ft(i, :) is System/BZ/Symmetries/s{i}/ft as stored (the only consumer uses the operations with ft = 0).
   struct parent_symmetry_t {

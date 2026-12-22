@@ -418,6 +418,14 @@ class pseudopot
   template<typename MF_t>
   void fullbz_overlaps_at_k(MF_t& mf, h5::group& fb_grp, long k, auto&& P0, auto&& P1, auto&& P2);
 
+  // The nonlocal e-ph vertex g_nl(nspin, 3 n_atom, nk, nb, nb) at q (crystal), m at k+q and n at k, on the root (empty
+  // on the other ranks; collective), for the k points of k_list (empty: all). overlaps_at_k(k, P0, P1) fills
+  // P0(mu, a) = <beta_mu|phi_a,k> and P1(d, mu, a) = <beta_mu|(k+G)_d phi_a,k> of spin 0. Shared by eph_vertex_nonlocal
+  // (overlaps of all k computed first) and eph_vertex_nonlocal_from_fullbz (computed per k on a view).
+  template<typename MF_t, typename overlaps_t>
+  auto assemble_nonlocal_vertex(MF_t& mf, nda::array_const_view<double,1> q_cryst, std::vector<long> const& k_list,
+                                overlaps_t&& overlaps_at_k) -> nda::array<ComplexType,5>;
+
   // Read projector `ib` at IBZ k-point `k` ("projector_k{k}"), scatter its
   // conjugate onto the truncated 'w' grid via k2g_k, returning vkb(ngm). `buff`
   // is a (1, npwx) scratch. Shared by read_vnl_h5 and eph_projector_overlaps.

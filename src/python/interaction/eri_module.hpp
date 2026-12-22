@@ -80,10 +80,6 @@ namespace coqui_py {
     // create a new Mf from _thc's MF
     auto mf() const { return Mf(_thc->MF()); }
 
-    // Semilocal xc-kernel matrix Vxc(q)_PQ, present when the THC was built with
-    // "Vxc_file" or read from a THC file carrying the "Vxc" dataset. Exposed
-    // separately from the Coulomb matrix on purpose: Vxc is only valid in the
-    // direct (Hartree) channel.
     /// In-memory full-BZ view of this THC (built on a symmetry-reduced mean field, closed pivots, incore) on the mean
     /// field view mf.full_bz_view() of that mean field: X is shared, V(q) is rotated from the IBZ q on demand. The
     /// returned object keeps this one's integrals alive.
@@ -95,18 +91,18 @@ namespace coqui_py {
       auto thc_mf = _thc->MF();
       utils::check(parent_mf->filename() == thc_mf->filename() and parent_mf->nkpts_ibz() == thc_mf->nkpts_ibz() and
                        parent_mf->nbnd() == thc_mf->nbnd(),
-                   "ThcCoulomb.full_bz_view: the view is not one of the mean field of this THC ({} vs {}).",
-                   parent_mf->filename(), thc_mf->filename());
+                   "ThcCoulomb.full_bz_view: the view is not one of the mean field of this THC: view of {} (nkpts_ibz = {}, "
+                   "nbnd = {}), THC on {} (nkpts_ibz = {}, nbnd = {}).",
+                   parent_mf->filename(), parent_mf->nkpts_ibz(), parent_mf->nbnd(), thc_mf->filename(),
+                   thc_mf->nkpts_ibz(), thc_mf->nbnd());
       return ThcCoulomb(std::make_shared<methods::thc_reader_t>(
                             methods::thc_reader_t::make_parent_unfold_view(full_mf, *_thc)), _thc);
     }
 
-    /// V(q)_PQ at the q point iq, (Np, Np), replicated on every rank (collective).
-    nda::array<ComplexType, 2> coulomb_matrix(int iq) const { return _thc->Z(iq); }
-    /// Head vectors (nq, Np) of the interpolating vectors and of their duals.
-    nda::array<ComplexType, 2> basis_head() const { return nda::array<ComplexType, 2>(_thc->basis_head()); }
-    nda::array<ComplexType, 2> basis_bar_head() const { return nda::array<ComplexType, 2>(_thc->basis_bar_head()); }
-
+    // Semilocal xc-kernel matrix Vxc(q)_PQ, present when the THC was built with
+    // "Vxc_file" or read from a THC file carrying the "Vxc" dataset. Exposed
+    // separately from the Coulomb matrix on purpose: Vxc is only valid in the
+    // direct (Hartree) channel.
     auto has_Vxc() const { return _thc->has_Vxc(); }
     nda::array<ComplexType, 2> Vxc(int iq) const { return _thc->Vxc(iq); }
 

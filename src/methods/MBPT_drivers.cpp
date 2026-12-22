@@ -204,6 +204,34 @@ std::string restart_div_treatment(mpi_context_t& mpi, ptree const& pt, const std
   return *stored;
 }
 
+/// Abort a ground-state solver on a full_bz_view mean field, which only the linear-response drivers expand.
+static void reject_full_bz_view(mf::MF const& mf, std::string const& solver_type) {
+  utils::check(not mf.is_parent_unfold_view(),
+               "mbpt: solver {} on a full_bz_view mean field; a view is for linear response only (run_lr, run_phonon). Run "
+               "the ground state on the symmetry-reduced or unfolded set.", solver_type);
+}
+
+/**
+ * Deletes the groups linear_response/ and linear_response_efield/ that earlier run_lr, run_lr_efield or run_phonon
+ * calls left in `output`.mbpt.h5 (collective; the root writes).
+ *
+ * Called for run_phonon only, right before its first result is written (by run_lr_calc, or by the per-solve callback
+ * with efield), so that a rejected or aborted run leaves the file as it was.
+ */
+template<typename mpi_context_t>
+static void drop_lr_result_groups(mpi_context_t& mpi, std::string const& output) {
+  if (mpi.comm.root()) {
+    h5::file file(output + ".mbpt.h5", 'a');
+    h5::group root_grp(file);
+    for (std::string name : {"linear_response", "linear_response_efield"})
+      if (root_grp.has_subgroup(name)) {
+        H5Ldelete(h5::hid_t(root_grp), name.c_str(), H5P_DEFAULT);
+        app_log(1, "run_phonon_calc: removed {}/ of an earlier run from {}.mbpt.h5", name, output);
+      }
+  }
+  mpi.comm.barrier();
+}
+
 /**
  * Many-body perturbation calculations from a given mean-field and ERI objects with arguments in property tree.
  * Optional arguments (with default values):
@@ -258,6 +286,7 @@ void mbpt(std::string solver_type, eri_t &eri, ptree const& pt)
   if (mpi->comm.size()%mpi->node_comm.size()!=0) {
     APP_ABORT("MBPT: number of processors on each node should be the same.");
   }
+  reject_full_bz_view(*mf, solver_type);
   // "mu" (fixed chemical potential) is applied by the Dyson solve of these solvers only
   if (solver_type != "hf" and solver_type != "gw" and solver_type != "rpa" and solver_type != "gf2")
     reject_fixed_mu(pt, "solver " + solver_type + " (supported: hf, gw, rpa, gf2)");
@@ -550,6 +579,7 @@ void mbpt(std::string solver_type, eri_t &eri, ptree const& pt,
   if (mpi->comm.size()%mpi->node_comm.size()!=0) {
     APP_ABORT("MBPT: number of processors on each node should be the same.");
   }
+  reject_full_bz_view(*mf, solver_type);
   std::string err = std::string("mbpt - Incorrect input - ");
   auto div_treatment = io::get_value_with_default<std::string>(pt, "div_treatment", "gygi");
   auto hf_div_treatment = io::get_value_with_default<std::string>(pt, "hf_div_treatment", "gygi");
@@ -1255,7 +1285,8 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
                                      std::optional<nda::array<ComplexType, 4>> const& DeltaX_right_root,
                                      std::optional<nda::array<ComplexType, 3>> const& DeltaV_qPQ_root,
                                      const lr_local_inputs* local,
-                                     std::optional<nda::array<ComplexType, 6>> const& DeltaH_mwskij_root) {
+                                     std::optional<nda::array<ComplexType, 6>> const& DeltaH_mwskij_root,
+                                     bool replace_lr_results) {
   auto mf = eri.corr_eri->get().MF();
   auto& mpi = eri.corr_eri->get().mpi();
 
@@ -1386,6 +1417,9 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
                  "(gw_mode != none): f_xc and ΔΣ_GW both carry the correlation "
                  "response, so the two together double-count it. include_xc works only "
                  "in the Hartree mode.");
+    utils::check(not mf->is_parent_unfold_view(),
+                 "run_lr_calc: include_xc = true is not supported on a full_bz_view (the view carries no xc kernel); "
+                 "use an unfolded full-BZ mean field and its THC.");
     utils::check(eri.corr_eri->get().has_Vxc(),
                  "run_lr_calc: include_xc = true but the THC integrals carry no "
                  "xc-kernel matrix. Rebuild the THC with 'Vxc_file' set (deleting "
@@ -1502,6 +1536,9 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
     utils::check(local == nullptr,
                  "run_lr_calc: the local projection (embedding) is not supported on a full_bz_view.");
     utils::check(!has_pert_arrays, "run_lr_calc: DeltaX (IBC) and DeltaV_qPQ are not supported on a full_bz_view.");
+    utils::check(recompute_W or not (total_kernel.has_sigma() or exchange_static_W or precond_hsex),
+                 "run_lr_calc: a stored W has the IBZ q points of the ground state and cannot be read on a full_bz_view "
+                 "mean field; pass recompute_W=True.");
   }
 
   utils::memlog("run_lr_calc: entry");
@@ -1959,6 +1996,7 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
 
     // Write results. A single-perturbation run keeps writing into
     // "linear_response/" so its checkpoint layout is unchanged.
+    if (replace_lr_results and m == 0) drop_lr_result_groups(*mpi, output);
     lr_init_timer.start("LR_DUMP");
     // ε⁻¹(iν=0) for an HSEX run, absent otherwise. dump_lr keys the whole HSEX
     // provenance block off whether this is engaged.
@@ -2103,7 +2141,8 @@ template std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_calc
     std::optional<nda::array<ComplexType, 4>> const&,
     std::optional<nda::array<ComplexType, 3>> const&,
     const lr_local_inputs*,
-    std::optional<nda::array<ComplexType, 6>> const&);
+    std::optional<nda::array<ComplexType, 6>> const&,
+    bool);
 
 
 /**
@@ -2137,7 +2176,8 @@ run_phonon_calc(eri_t &eri, ptree const& pt, nda::array<double, 1> const& q_vec)
                mf->nspin(), mf->npol());
   utils::check(mf->nkpts() == mf->nkpts_ibz(),
                "run_phonon_calc: the mean field is symmetry-reduced (nkpts_ibz = {} < nkpts = {}). Unfold it to the "
-               "full BZ first (mean_field.unfold_mf and post_proc.unfold_checkpoint).", mf->nkpts_ibz(), mf->nkpts());
+               "full BZ first: in memory with mean_field.full_bz_view() and h_int.full_bz_view() (recompute_W = true), "
+               "or on disk with mean_field.unfold_mf and post_proc.unfold_checkpoint.", mf->nkpts_ibz(), mf->nkpts());
   utils::check(std::filesystem::exists(output + ".mbpt.h5"),
                "run_phonon_calc: output {}.mbpt.h5 must exist (the per-mode results are appended to it).", output);
   if (with_efield) {
@@ -2156,19 +2196,7 @@ run_phonon_calc(eri_t &eri, ptree const& pt, nda::array<double, 1> const& q_vec)
              "of the checkpoint's ground-state map only for none on a bare-G0 checkpoint, HF on HF and GW on scGW; "
              "GW0 on scGW or Hartree on HF run, but are not that derivative.", method, prefix, with_efield);
 
-  // 2. The output describes this run only: drop the result groups any earlier LR run left in it
-  if (mpi->comm.root()) {
-    h5::file file(output + ".mbpt.h5", 'a');
-    h5::group root_grp(file);
-    for (std::string name : {"linear_response", "linear_response_efield"})
-      if (root_grp.has_subgroup(name)) {
-        H5Ldelete(h5::hid_t(root_grp), name.c_str(), H5P_DEFAULT);
-        app_log(1, "run_phonon_calc: removed {}/ of an earlier run from {}.mbpt.h5", name, output);
-      }
-  }
-  mpi->comm.barrier();
-
-  // 3. g (ns, 3 n_atom, nk, nb, nb) on the root, as the stack (3 n_atom, ns, nk, nb, nb) of either branch (ns = 1)
+  // 2. g (ns, 3 n_atom, nk, nb, nb) on the root, as the stack (3 n_atom, ns, nk, nb, nb) of either branch (ns = 1)
   auto g_skij = orbitals::bare_eph_vertex(*mf, q_vec);
   std::optional<nda::array<ComplexType, 5>> g_mskij;
   if (mpi->comm.root()) {
@@ -2177,10 +2205,13 @@ run_phonon_calc(eri_t &eri, ptree const& pt, nda::array<double, 1> const& q_vec)
     g_mskij = nda::reshape(std::move(g_skij), shape_mskij);
   }
 
-  // 4. efield = false: the stack is the ΔH0 of run_lr_calc
-  if (!with_efield) return run_lr_calc(eri, pt, q_vec, g_mskij);
+  // 3. efield = false: the stack is the ΔH0 of run_lr_calc. The output describes this run only, so both branches drop the
+  //    result groups of earlier LR runs right before their first write
+  if (!with_efield)
+    return run_lr_calc(eri, pt, q_vec, g_mskij, std::nullopt, std::nullopt, std::nullopt, nullptr, std::nullopt,
+                       /*replace_lr_results=*/true);
 
-  // 5. efield = true: the stack is the extra static modes of the run_lr_efield_calc phases (the phonon modes 3 + 3κ + β)
+  // 4. efield = true: the stack is the extra static modes of the run_lr_efield_calc phases (the phonon modes 3 + 3κ + β)
   //    The efield run drives the kernel, the hessian, fix_density and the preconditioner itself, and rejects those keys
   ptree pt_efield(pt);
   for (auto key : {"fix_density", "lr_hessian", "precond_method", "efield"})
@@ -2194,16 +2225,19 @@ run_phonon_calc(eri_t &eri, ptree const& pt, nda::array<double, 1> const& q_vec)
   const bool phonon_block_stationary = hessian == "symmetric";  // true: the phonon columns of the hessian are stationary
   const long n_modes = sg_mskij.shape()[0];                     // 3 n_atom
 
-  // 5.1 Each phonon solve to linear_response/mode{m+1}, as run_lr (Δμ = 0: no fix_density)
+  // 4.1 Each phonon solve to linear_response/mode{m+1}, as run_lr (Δμ = 0: no fix_density)
   lr_extra_static_modes extra;
   extra.DeltaH0_mskij = &sg_mskij;
   extra.stationary_hessian = phonon_block_stationary;
   using sArray_5D_t = math::shm::shared_array<nda::array_view<ComplexType, 5>>;
   using sArray_4D_t = math::shm::shared_array<nda::array_view<ComplexType, 4>>;
+  bool results_dropped = false;  // true once the groups of earlier runs are deleted, at the first solve
   extra.on_solve = [&](long m, long niter, sArray_5D_t const& sDeltaG_tskij, sArray_4D_t const& sDeltaDm_skij,
                        sArray_4D_t const& sDeltaF_skij, sArray_5D_t const* pDeltaSigma,
                        lr_efield_solve_labels const& labels) {
     app_log(1, "  phonon mode {} (atom {}, direction {}): {} iterations", m, m / 3, m % 3, niter);
+    if (!results_dropped) drop_lr_result_groups(*mpi, output);
+    results_dropped = true;
     const sArray_5D_t* no_DeltaSigma2 = nullptr;  // no split-term ΔΣ
     const sArray_4D_t* no_DeltaVcorr = nullptr;   // no IBC correction
     chkpt::dump_lr(mpi->comm, output + ".mbpt.h5", q_vec, sDeltaG_tskij, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma,
@@ -2217,7 +2251,7 @@ run_phonon_calc(eri_t &eri, ptree const& pt, nda::array<double, 1> const& q_vec)
   std::optional<nda::array_const_view<ComplexType, 4>> bare_vertex_mkij(sg_mskij.local()(all, 0, nda::ellipsis{}));
   auto out = run_lr_efield_calc(eri, pt_efield, extra, bare_vertex_mkij);
 
-  // 5.2 On the root (out.Z_el is filled there only): the phonon x phonon block of the hessian as run_lr writes it, and
+  // 4.2 On the root (out.Z_el is filled there only): the phonon x phonon block of the hessian as run_lr writes it, and
   //     Z_ph^el(κ, a, β) = -Re H_plain[a, 3+3κ+β], Z_sym^el(κ, a, β) = -Re H_sym[3+3κ+β, a] (the hessian omits the 1/Ω
   //     of the pairing, as Z_el); Z_E = -Re H_plain[3+3κ+β, a] is checked against Z_el
   if (mpi->comm.root()) {
@@ -2243,7 +2277,7 @@ run_phonon_calc(eri_t &eri, ptree const& pt, nda::array<double, 1> const& q_vec)
     const auto Z_ph = make_born_charge_form(std::move(Z_ph_el), out.Z_ion);
     const auto Z_sym = make_born_charge_form(std::move(Z_sym_el), out.Z_ion);
 
-    // 5.3 The two forms, next to Z_el, in linear_response_efield/ of run_lr_efield_calc, and their log lines
+    // 4.3 The two forms, next to Z_el, in linear_response_efield/ of run_lr_efield_calc, and their log lines
     {
       h5::file file(output + ".mbpt.h5", 'a');
       h5::group root_grp(file);

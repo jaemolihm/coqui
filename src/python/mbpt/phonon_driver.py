@@ -48,7 +48,8 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
     and breaks the acoustic sum rule; the production route is the augmented basis.
 
     Output (``<output>.mbpt.h5``, which must exist), the same for either ``efield``. The groups ``linear_response/``
-    and ``linear_response_efield/`` of any earlier run_lr, run_lr_efield or run_phonon call are deleted first, so
+    and ``linear_response_efield/`` of any earlier run_lr, run_lr_efield or run_phonon call are deleted right before
+    the first result is written (a rejected or aborted run leaves the file as it was), so
     the file holds this run's results only (the default output is the ground-state checkpoint: pass ``output`` to
     keep earlier results):
 
@@ -67,6 +68,10 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
     h_int : ThcCoulomb
         THC Coulomb integrals of a full-BZ, nspin = 1, npol = 1 mean field with the radial pseudopotential data of the
         bare vertex (``vloc_radial``, ``z_valence``). With ``efield`` also the velocity matrix ``Orbitals/v0_skxij``.
+        With a symmetry-reduced ground state and ``efield=False`` pass the in-memory view
+        ``h_int.full_bz_view(mf.full_bz_view())`` with ``recompute_W=True`` (required whenever W is read: a GW kernel
+        or HSEX); no unfolded h5 file is written. ``efield=True`` rejects a view; see run_lr for its other
+        restrictions.
     q_vec : array_like (3,)
         Phonon wavevector in crystal coordinates; must be 0 with ``efield``.
     method : {"none", "Hartree", "HF", "GW0", "GW", "HSEX"}

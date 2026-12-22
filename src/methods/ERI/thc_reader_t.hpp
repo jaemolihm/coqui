@@ -1575,6 +1575,10 @@ namespace methods {
         }
       }
       _parent_view.emplace(std::move(pv));
+      // The Coulomb kernel definition of the parent: the centre of the V(q) sphere and the evaluator of v(G+q), both
+      // read by lr_thc::compute_delta_V. _Vxc is left empty: a view has no xc kernel (run_lr rejects include_xc).
+      _ecut_center = parent_thc._ecut_center;
+      _vG_opt = parent_thc._vG_opt;
     }
 
     mutable utils::TimerManager _Timer;

@@ -249,9 +249,6 @@ lr_W_inputs load_lr_W(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_
     }
     if (!reuse_W_done) {
       // W is not reused from memory, either recompute or read from file
-      utils::check(recompute_W or not mf->is_parent_unfold_view(),
-                   "load_lr_W: a stored W has the IBZ q points of the ground state and cannot be read on a full_bz_view "
-                   "mean field; pass recompute_W=True.");
       W.ops = std::make_shared<lr_W_operands>();
       if (reuse_W) W_cache = W.ops;  // replaces any kept set; filled in place by build_lr_W_operands (W^loc by run_lr_calc)
       if (recompute_W) {

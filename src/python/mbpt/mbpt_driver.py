@@ -475,7 +475,11 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
           converged DeltaDm, so a run that does not do IBC should leave this off.
           npol > 1 is not supported for the _PQ output.
     h_int : ThcCoulomb
-        THC ERI handler
+        THC ERI handler. With a symmetry-reduced ground state pass the in-memory view
+        ``h_int.full_bz_view(mf.full_bz_view())``: the IBZ checkpoint is expanded to the full BZ in memory and no
+        unfolded h5 file is written. On a view ``recompute_W=True`` is required whenever W is read (a GW kernel or
+        HSEX), and ``unperturbed="mf_dft"``, ``include_xc``, ``qp_static_sigma``, the local projection (embedding)
+        and ``DeltaX``/``DeltaV_qPQ`` are rejected. A view serves linear response only.
     q_vec : array-like
         Perturbation wavevector in crystal coordinates, shape (3,)
     DeltaH0_skij : np.ndarray or None
@@ -552,8 +556,9 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
         If True, recompute W on the fly from the checkpoint Green's function
         (RPA: Π = eval_Pi_qdep(G), W_c = dyson_W_from_Pi_tau(Π)) instead of
         reading it from disk. Guarantees W is consistent with the currently-
-        loaded THC. Standard GW (RPA) only; requires the no-symmetry (full-q)
-        ground state. Default False.
+        loaded THC. Standard GW (RPA) only; requires a full-BZ ``h_int``
+        (no-symmetry ground state, or a full_bz_view of a symmetry-reduced
+        one, which has no other source of W). Default False.
     unperturbed : str, optional
         Unperturbed reference (default "checkpoint"):
         - "checkpoint": interacting G rebuilt from the checkpoint F+Σ (scGW LR)
@@ -860,7 +865,7 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
     lr_params["w_irrep_blocks"] = bool(w_irrep_blocks)
     if div_treatment is not None:
         lr_params["div_treatment"] = str(div_treatment)
-    # LR output volume (read by C++ dump_lr). Defaults keep the checkpoint as-is.
+    # LR output volume (read by C++ dump_lr). By default DeltaG_tskij is not written and nothing is trimmed.
     lr_params["save_DeltaG"] = bool(save_DeltaG)
     if nbnd_save is not None:
         lr_params["nbnd_save"] = int(nbnd_save)
@@ -948,7 +953,8 @@ def run_lr_g0w0(params, h_int, q_vec, DeltaH0_skij, div_treatment=None,
         The checkpoint is used only for the IAFT grid + metadata; G0 is rebuilt
         from the mean field.
     h_int : ThcCoulomb
-        THC ERI handler. Requires the no-symmetry (full-q) ground state.
+        THC ERI handler. Requires the no-symmetry (full-q) ground state; a
+        full_bz_view is rejected.
     q_vec : array-like
         Perturbation wavevector in crystal coordinates, shape (3,).
     DeltaH0_skij : np.ndarray or None
@@ -1015,7 +1021,8 @@ def run_lr_qpgw(params, h_int, q_vec, DeltaH0_skij,
         prefix/output/input_type/input_iter (see run_lr). Must point at a
         converged qpGW checkpoint.
     h_int : ThcCoulomb
-        THC ERI handler. Requires the no-symmetry (full-q) ground state.
+        THC ERI handler. Requires the no-symmetry (full-q) ground state; a
+        full_bz_view is rejected.
     q_vec : array-like
         Perturbation wavevector in crystal coordinates, shape (3,).
     DeltaH0_skij : np.ndarray or None
