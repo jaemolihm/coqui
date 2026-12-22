@@ -157,6 +157,52 @@ TEST_CASE("eph_bare_vertex", "[eph]")
   }
 }
 
+// Local bare vertex at q against the one at q + G0 for reciprocal lattice vectors G0: equal, since k+q and k+q+G0 are the
+// same stored k-point. The FFT grid of qe_si333_sym (15,15,15) is tight: with G taken from the box centred at G = 0 instead of
+// the one with the smallest |q+G| the difference is 9.5e-6. The mean field is unfolded, since the vertex needs the full BZ.
+TEST_CASE("eph_local_vertex_q_periodic", "[eph]")
+{
+  auto& mpi = utils::make_unit_test_mpi_context();
+  auto mf_sym = mf::default_MF(mpi, "qe_si333_sym", mf::h5_input_type);
+  std::string prefix = "unfold_eph_local_q_periodic";
+  mf::unfold_mf(mf_sym, prefix + ".h5");
+  mpi->comm.barrier();
+  auto mf = mf::make_MF(mpi, mf::bdft_source, "./", prefix, mf::h5_input_type);
+  hamilt::pseudopot pp(mf);
+  auto g_local = [&](nda::array<double,1> const& q) {
+    auto dv = pp.build_dvloc_ion(mf, q());
+    return orbitals::eph_vertex_local<HOST_MEMORY>(mf, dv(), q());
+  };
+
+  auto kpts = mf.kpts_crystal();
+  int const G0[4][3] = {{-1,0,0}, {1,0,0}, {-1,-1,-1}, {1,-1,0}};
+  double err_max = 0.0;
+  // 1. q = k - k_0 for every k-point: all q of the mesh
+  for(long ik=0; ik<mf.nkpts(); ++ik) {
+    nda::array<double,1> q(3), qG(3);
+    for(int d=0; d<3; ++d) q(d) = kpts(ik,d) - kpts(0,d);
+    auto g = g_local(q);
+    for(auto const& G : G0) {
+      for(int d=0; d<3; ++d) qG(d) = q(d) + G[d];
+      auto gG = g_local(qG);
+      if(not mpi->comm.root()) continue;
+      // 2. ||g(q+G0) - g(q)|| / ||g(q)||
+      double num2 = 0.0, den2 = 0.0;
+      for(long i=0; i<g.size(); ++i) {
+        num2 += std::norm(gG.data()[i] - g.data()[i]);
+        den2 += std::norm(g.data()[i]);
+      }
+      err_max = std::max(err_max, std::sqrt(num2/den2));
+    }
+  }
+  app_log(2, "  eph local vertex: max_q,G0 |g(q+G0) - g(q)| / |g(q)| = {:.3e}, FFT grid ({},{},{})", err_max,
+          mf.fft_grid_dim(0), mf.fft_grid_dim(1), mf.fft_grid_dim(2));
+  if(mpi->comm.root()) {
+    CHECK(err_max < 1e-11);
+    std::filesystem::remove(prefix + ".h5");
+  }
+}
+
 /**
  * Bare e-ph vertex on the unfolded mean field of a symmetric system (mf::unfold_mf, projectors copied from the pw2coqui
  * full-BZ group with the Miller shift -G0) against the one on a no-symmetry calculation of the same system (separate QE
