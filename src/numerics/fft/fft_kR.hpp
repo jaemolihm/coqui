@@ -264,7 +264,7 @@ public:
     ComplexType* sb = same_leg ? sa : second_scratch();
     // mesh slot of -q of every output row, for the unpacking (1)
     std::vector<long> mq_slot(nq);
-    for (long r = 0; r < nq; ++r) mq_slot[r] = mesh_slot_of_minus(q_slot(r));
+    for (long r = 0; r < nq; ++r) mq_slot[r] = minus_slot(q_slot(r));
     for (long t = 0; t < ntile; ++t) {
       // 1. T_x(k, c) of the tile, k -> R on the packed rows: scratch(m, R) = T_{2m}(R) + i T_{2m+1}(R), T real
       const long b = width(t);
@@ -553,12 +553,6 @@ private:
   }
 
 #if defined(ENABLE_FFTW)
-  // Mesh slot of -k for the k with mesh slot p (lexicographic: p = (m0 n1 + m1) n2 + m2, -m = (n - m) % n per axis)
-  long mesh_slot_of_minus(long p) const {
-    const long m2 = p % _n[2], m1 = (p / _n[2]) % _n[1], m0 = p / (_n[1] * _n[2]);
-    return (((_n[0] - m0) % _n[0]) * _n[1] + (_n[1] - m1) % _n[1]) * _n[2] + (_n[2] - m2) % _n[2];
-  }
-
   // Mesh slots of the rows of a time-reversal-reduced input and of their images (-1: none), for k_to_q_pair_density.
   // Aborts unless every slot of the mesh is filled exactly once.
   auto tr_slots(long nrow, ::nda::ArrayOfRank<1> auto const& k_of_row,

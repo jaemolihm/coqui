@@ -227,7 +227,8 @@ std::string restart_div_treatment(mpi_context_t& mpi, ptree const& pt, const std
  *             with W permuted from the IBZ q, all on a (P, Q) layout cut at pivot orbits so that every permutation is
  *             rank-local. The HF exchange of the IBZ k-points is evaluated the same way, with Z in place of W and the
  *             density matrix in place of G (also for solver "hf"). Requires THC pivots closed under the space group
- *             (pivot_file) and listed orbit by orbit (relabel_thc_orbits.py for an existing THC file); aborts otherwise.
+ *             and listed orbit by orbit (pivot_selection = "orbit_closed", a pivot_file, or relabel_thc_orbits.py for an
+ *             existing THC file); aborts otherwise.
  *             For solver gw (screen_type "rpa") the switch also selects the fast path of Pi, W and Sigma: the W Dyson step of every IBZ q
  *             is solved in the irrep blocks of the magnetic little group of q (its unitary and antiunitary elements; W is then
  *             symmetric, it differs from the dense solve by the little-group asymmetry of Pi and Z; HF exchange keeps the unsymmetrized Z),
