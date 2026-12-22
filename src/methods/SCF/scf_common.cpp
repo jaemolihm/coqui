@@ -47,7 +47,7 @@ double compute_Nelec(double mu, const nda::array<ComplexType, 4> &spectra,
   auto k_weight = mf.k_weight();
   double scl = (_ns == 1 and mf.npol() == 1 ? -2.0 : -1.0); 
 
-  // 1. Xw(n, s) = sum_{k,b} w_k / (iw_n + mu - e_{nskb}); the frequencies are striped over comm, each rank
+  // 1. Xw(n, s) = sum_{k, b < nbnd_k(k)} w_k / (iw_n + mu - e_{nskb}); the frequencies are striped over comm, each rank
   //    holds zero rows elsewhere and the sum over ranks completes Xw (adding exact zeros)
   auto [n_begin, n_end] = itertools::chunk_range(0, long(_nw), long(comm.size()), long(comm.rank()));
   for (long n = n_begin; n < n_end; ++n) {

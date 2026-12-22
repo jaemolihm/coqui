@@ -130,8 +130,6 @@ struct lr_field_stars {
       }
     const long nk = k.rep.size(), nb = thc.MF()->nbnd(), np = thc.Np();
     utils::check(thc.MF()->nspin() == 1 && np >= nb, "field_ibz requires one spin channel and Np >= nbnd");
-    utils::check(not thc.MF()->has_padded_bands(), "field_ibz is not supported with drop_split_multiplets "
-                 "(k-dependent active band count)");
     app_log(2, "field_ibz: {} unitary operations, {} / {} k and {} / {} q representatives",
             ops.size(), k.representatives.size(), nk, q.representatives.size(), q.rep.size());
     piv.pivots = nda::array<long, 1>(thc.ri());

@@ -1652,6 +1652,8 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
                  "run_lr_calc: tr_pairing requires nspin = npol = 1 (nspin={}, npol={}).", mf->nspin(), mf->npol());
     utils::check(!local, "run_lr_calc: tr_pairing does not support the local projection (embedding sources are not TR-even).");
     utils::check(!has_dynamic_source, "run_lr_calc: tr_pairing does not support a dynamic source ΔH(iω).");
+    utils::check(not mf->has_padded_bands(), "run_lr_calc: tr_pairing is not supported with drop_split_multiplets "
+                 "(k-dependent active band count).");
   }
   // Split-term output (one-shot G0W0): array for the G0·dW0 piece; the total
   // ΔΣ (= dG0·W_c0 + G0·dW0) stays in sDeltaSigma_tskij.
