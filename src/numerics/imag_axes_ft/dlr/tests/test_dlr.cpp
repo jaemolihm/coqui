@@ -452,7 +452,7 @@ namespace bdft_tests {
   }
 
   // Noise amplification of the iw -> tau fits between the Matsubara nodes, max_m sum_j w(m) |(B T)(m, j)| / w(j) with B
-  // the exact tau -> i w_m map at m up to 2 beta wmax, vs a bound: < 10 on the default nodes (measured 3.6 to 5.1) for
+  // the exact tau -> i w_m map at m up to 2 beta wmax, vs a bound: < 10 on the default nodes (measured 3.8 to 5.8) for
   // the weighted fit (w = |m|), the plain fermionic and the bosonic fit (w = 1). At these wmax the scGW loop of GaP
   // does not converge on the cppdlr nodes, where at least one of the three is > 30.
   TEST_CASE("dlr_nodes_amplification", "[iaft][dlr]") {

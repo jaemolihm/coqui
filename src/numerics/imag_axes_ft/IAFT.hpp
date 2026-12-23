@@ -338,6 +338,15 @@ namespace imag_axes_ft {
         return "";
       }, grid_var);
     }
+    // DLR only: move to the given nodes, with the same poles (see dlr::DLR::use_nodes)
+    C2PY_IGNORE
+    void use_dlr_nodes([[maybe_unused]] nda::array<double, 1> const& tau_mesh, [[maybe_unused]] nda::array<long, 1> const& wn_mesh_f,
+                       [[maybe_unused]] nda::array<long, 1> const& wn_mesh_b) {
+      utils::check(basis() == dlr_basis, "IAFT::use_dlr_nodes: the basis is not DLR.");
+#ifdef ENABLE_DLR
+      std::get<dlr::DLR>(grid_var).use_nodes(tau_mesh, wn_mesh_f, wn_mesh_b);
+#endif
+    }
     int nt_f() const {
       return std::visit( [&](auto&& v) { return v.nt_f; }, grid_var);
     }

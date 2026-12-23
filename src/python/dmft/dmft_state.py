@@ -198,7 +198,7 @@ class DMFTState(object):
         self.iteration = dmft_io.update_impurity_results_from_chkpt(self.solver_results, solver_chkpt) + 1
 
         # Sigma_iw_data and Pi_iw_data are on the Matsubara nodes of solver_chkpt, which have to be those of self.iaft.
-        # The array sizes do not show it: the two choices of dlr_nodes give the same numbers of nodes.
+        # The array sizes do not show it: all selections of the DLR nodes give the same numbers of nodes.
         with HDFArchive(solver_chkpt, 'r') as ar:
             has_grid = 'imaginary_fourier_transform' in ar
         if not has_grid:
@@ -210,7 +210,7 @@ class DMFTState(object):
             if not np.array_equal(iaft_solver.wn_mesh(stats), self.iaft.wn_mesh(stats)):
                 raise ValueError(
                     f"DMFTState.load: the impurity results in {solver_chkpt} are on other Matsubara nodes ({stats}) than the "
-                    f"GW checkpoint. Use a new impurity checkpoint, or a GW checkpoint with the same iaft parameters "
+                    f"GW checkpoint. Use a new impurity checkpoint, or the GW checkpoint that belongs to it "
                     f"(\"dlr_nodes\": \"cppdlr\" for a file that stores no dlr_nodes).")
 
         # check dimensions of loaded impurity results

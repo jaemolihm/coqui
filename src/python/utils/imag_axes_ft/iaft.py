@@ -26,13 +26,14 @@ from .iaft_sparse_ir import _IAFTIRAdapter
 try:
     from coqui._lib.iaft_module import IAFT as IAFTCpp
     from coqui._lib.iaft_module import build_g_tau_ref, build_g_iw_ref
-    from coqui._lib.iaft_module import string_to_basis_enum
+    from coqui._lib.iaft_module import string_to_basis_enum, read_iaft
     _IAFT_CPP_IMPORT_ERROR = None
 except ImportError as exc:
     IAFTCpp = None
     build_g_tau_ref = None
     build_g_iw_ref = None
     string_to_basis_enum = None
+    read_iaft = None
     _IAFT_CPP_IMPORT_ERROR = exc
 
 """
@@ -163,6 +164,10 @@ class _IAFTCppAdapter(object):
             )
 
         self.dlr_nodes = dlr_nodes
+        self._cache_backend_attributes()
+
+    def _cache_backend_attributes(self):
+        """Read the accuracy labels and the meshes from ``self._iaft_cpp``."""
         self.prec = self._iaft_cpp.prec()
         self.eps = self._iaft_cpp.eps()
 
@@ -264,7 +269,7 @@ class _IAFTCppAdapter(object):
             self.lmbda == other.lmbda and
             self.eps == other.eps and
             self.basis == other.basis and
-            self.dlr_nodes == other.dlr_nodes
+            _mesh_difference(self, _iaft_meshes(other)) is None
         )
 
     def tau_mesh(self, stats: str, rel_notation: bool=False):
@@ -578,17 +583,22 @@ def _read_chkpt_meshes(iaft_grp):
     return meshes
 
 
-def _mesh_difference(iaft, stored_meshes):
-    """
-    First difference between the meshes of a file (:func:`_read_chkpt_meshes`) and those of `iaft`, as a sentence.
-    None if they agree: to 1e-10 for the tau meshes, exactly for the integer Matsubara meshes.
-    """
-    meshes = {
+def _iaft_meshes(iaft):
+    """The meshes of `iaft`, with the keys and conventions of :func:`_read_chkpt_meshes`."""
+    return {
         'tau_mesh (fermion)': np.asarray(iaft.tau_mesh('f', rel_notation=True)),
         'tau_mesh (boson)':   np.asarray(iaft.tau_mesh('b', rel_notation=True)),
         'iwn_mesh (fermion)': np.asarray(iaft.wn_mesh('f')),
         'iwn_mesh (boson)':   np.asarray(iaft.wn_mesh('b')),
     }
+
+
+def _mesh_difference(iaft, stored_meshes):
+    """
+    First difference between the meshes of a file (:func:`_read_chkpt_meshes`) and those of `iaft`, as a sentence.
+    None if they agree: to 1e-10 for the tau meshes, exactly for the integer Matsubara meshes.
+    """
+    meshes = _iaft_meshes(iaft)
     for label, stored in stored_meshes.items():
         new = meshes[label]
         if stored.shape != new.shape:
@@ -600,14 +610,27 @@ def _mesh_difference(iaft, stored_meshes):
     return None
 
 
+def _are_dlr_nodes(stored_meshes, iaft):
+    """
+    Whether a DLR grid with the poles of `iaft` can be put on the meshes of a file: all present, as many nodes as in `iaft`,
+    ascending, mirror symmetric, tau in [-1, 1], fermionic (bosonic) indices odd (even). The C++ reader aborts otherwise.
+    """
+    meshes = _iaft_meshes(iaft)
+    if stored_meshes.keys() != meshes.keys() or any(v.shape != meshes[k].shape for k, v in stored_meshes.items()):
+        return False
+    nodes = list(stored_meshes.values())
+    return (all(np.all(np.diff(x) > 0) and np.all(np.abs(x + x[::-1]) <= 1e-12) for x in nodes)
+            and all(np.abs(stored_meshes[f'tau_mesh ({s})']).max() <= 1.0 for s in ('fermion', 'boson'))
+            and np.all(stored_meshes['iwn_mesh (fermion)'] % 2 == 1) and np.all(stored_meshes['iwn_mesh (boson)'] % 2 == 0))
+
+
 def _validate_grid_against_checkpoint(iaft, stored_meshes, chkpt_h5):
     """
     Check that an IAFT rebuilt from a checkpoint's metadata lands on the same
     imaginary-axis grid the stored data actually lives on.
 
-    A grid rebuilt from (beta, wmax, prec|eps, dlr_nodes) only reproduces the original if the
-    DLR/IR backend builds it the same way in the writing and reading builds, so this
-    catches any basis-library change that alters the grid. 
+    :meth:`IAFT.from_coqui_chkpt` puts a DLR grid on the stored nodes, unless their number differs or they are no DLR nodes.
+    An IR grid is rebuilt from (beta, wmax, prec|eps) and has to reproduce the stored one.
 
     :raise ValueError: if any stored mesh disagrees with the rebuilt one.
     """
@@ -618,10 +641,9 @@ def _validate_grid_against_checkpoint(iaft, stored_meshes, chkpt_h5):
         return
 
     explanation = (
-        f"The imaginary-axis grid is rebuilt from the checkpoint's metadata (beta, wmax, prec/eps, dlr_nodes),\n"
-        "so it reproduces the original only when the DLR/IR backend builds the same grid between \n"
-        "the code that wrote the checkpoint and the code reading it now. A difference means the two"
-        "disagree, typically because the basis library was updated in between. \n"
+        "The imaginary-axis grid is rebuilt from the checkpoint's metadata (beta, wmax, prec/eps, dlr_nodes). A DLR grid is\n"
+        "then moved to the stored nodes, which needs the same number of nodes; an IR grid must reproduce the stored one.\n"
+        "A difference means that the code that wrote the checkpoint and the code reading it now disagree, typically because the basis library was updated in between. \n"
         "Rebuild CoQui using the consistent DLR/IR backend or regenerate the checkpoint with the \n"
         "current build.")
 
@@ -863,7 +885,8 @@ class IAFT(object):
         """
         Reconstruct an IAFT instance from a CoQuí HDF5 checkpoint file.
 
-        Reads the ``'imaginary_fourier_transform'`` group written by :meth:`save`.
+        Reads the ``'imaginary_fourier_transform'`` group written by :meth:`save`. A DLR grid is put on the nodes
+        stored in the file, also if this build would select others.
         Defaults to the IR basis when the checkpoint does not record a basis field
         (backward compatibility with older checkpoints).
 
@@ -896,6 +919,10 @@ class IAFT(object):
             stored_meshes = _read_chkpt_meshes(iaft_grp)
 
         iaft = cls(beta, wmax, prec=prec, eps=eps, verbose=verbose, basis=basis, dlr_nodes=dlr_nodes)
+        # Nodes of a version with another selection, or of another CPU: the C++ reader puts the DLR grid on the stored nodes
+        if basis == "dlr" and _mesh_difference(iaft, stored_meshes) and _are_dlr_nodes(stored_meshes, iaft):
+            iaft._impl._iaft_cpp = read_iaft(chkpt_h5, False)
+            iaft._impl._cache_backend_attributes()
         # The grid above was rebuilt from the scalars only; confirm it is the grid the
         # stored data actually lives on before handing it back.
         _validate_grid_against_checkpoint(iaft, stored_meshes, chkpt_h5)
@@ -918,7 +945,7 @@ class IAFT(object):
             difference = _mesh_difference(self, _read_chkpt_meshes(h5_grp['imaginary_fourier_transform']))
             if difference:
                 raise ValueError(f"IAFT.save: the file already holds data on another imaginary-axis grid. {difference} Use a new "
-                                 f"file, or the iaft parameters of that file (with \"dlr_nodes\": \"cppdlr\" if it stores no dlr_nodes).")
+                                 "file, or the grid of that file (IAFT.from_coqui_chkpt).")
         self._impl.save(h5_grp)
 
     def __str__(self):
