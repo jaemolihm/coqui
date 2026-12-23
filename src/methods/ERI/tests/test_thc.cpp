@@ -59,6 +59,7 @@
 #include "methods/ERI/eri_utils.hpp"
 #include "methods/ERI/thc.h"
 #include "methods/ERI/thc_reader_t.hpp"
+#include "methods/ERI/little_group_basis.hpp"
 #include "methods/ERI/cholesky.h"
 #include "methods/tests/test_common.hpp"
 #include "utilities/freemem.h"
@@ -1600,7 +1601,12 @@ TEST_CASE("thc_use_fft_kR_multi_trim", "[methods]")
 // The THC fit amplifies round-off: changing np from 1 to 4
 // moves V (off) by 1.6e-10 (a_range = b_range) and 3.0e-9 (distinct ranges), and on vs off differ by 2.6e-10..4.9e-10 and
 // 2.4e-9..2.7e-9; the tolerance is 1e-8, while a wrong rotation (grid map, phase or permutation) gives O(1).
-static void check_thc_isdf_pivot_symmetry(std::string const& mf_name, bool distinct_ranges, bool several_blocks, int max_seed)
+// The build with isdf_pivot_symmetry averages V over the little group of q and the head vectors chi and Zbar over the operations that
+// keep q. They are compared with the averages of the off build (1e-8) and with the off build itself (tol_raw; a wrong phase in the
+// average gives O(1)). tol_raw is 1e-5 for LiH222, whose orbitals break the symmetry (little-group asymmetry of C(q) 7.6e-9, Si333
+// 1e-15): there the average changes V by 1.4e-7 and the head vectors by 1.2e-6. V_on is invariant under every element of the magnetic little group of every
+// IBZ q to round-off (<= 1e-14 relative), which the fit alone does not give (the value of V_off is logged).
+static void check_thc_isdf_pivot_symmetry(std::string const& mf_name, bool distinct_ranges, bool several_blocks, int max_seed, double tol_raw = 1e-8)
 {
   auto& mpi = utils::make_unit_test_mpi_context();
   auto mf = mf::default_MF(mpi, mf_name);
@@ -1611,7 +1617,7 @@ static void check_thc_isdf_pivot_symmetry(std::string const& mf_name, bool disti
     mpi->comm.broadcast_n(V.data(),V.size(),0);
     return V;
   };
-  auto rel_diff = [&](nda::array<ComplexType,3> const& A, nda::array<ComplexType,3> const& B) {
+  auto rel_diff = [](auto const& A, auto const& B) {
     double nrm = 0.0, diff = 0.0;
     for(long i=0; i<A.size(); ++i) { nrm += std::norm(B.data()[i]); diff += std::norm(A.data()[i]-B.data()[i]); }
     return std::sqrt(diff/nrm);
@@ -1661,7 +1667,8 @@ static void check_thc_isdf_pivot_symmetry(std::string const& mf_name, bool disti
   REQUIRE( thc_on.get_isdf_pivot_symmetry() );
   auto [dXa,dXb] = thc_off.interpolating_basis<HOST_MEMORY>(ri,0,a_rng,b_rng);
   REQUIRE( dXb.has_value() == distinct_ranges );
-  auto V_off = gather_V(std::get<0>(thc_off.evaluate<HOST_MEMORY>(ri,dXa,dXb,false,a_rng,b_rng)));
+  auto fit_off = thc_off.evaluate<HOST_MEMORY>(ri,dXa,dXb,false,a_rng,b_rng);
+  auto V_off = gather_V(std::get<0>(fit_off));
   // the build logs "# of blocks used to process Ipts:N" (level 2): capture it
   std::ostringstream log_stream;
   auto log_sink = std::make_shared<spdlog::sinks::ostream_sink_mt>(log_stream);
@@ -1669,7 +1676,8 @@ static void check_thc_isdf_pivot_symmetry(std::string const& mf_name, bool disti
   logger->sinks().push_back(log_sink);
   int verbosity_saved = __app_verbosity__;
   set_output_level(mpi->comm.root(),2);
-  auto V_on = gather_V(std::get<0>(thc_on.evaluate<HOST_MEMORY>(ri,dXa,dXb,false,a_rng,b_rng)));
+  auto fit_on = thc_on.evaluate<HOST_MEMORY>(ri,dXa,dXb,false,a_rng,b_rng);
+  auto V_on = gather_V(std::get<0>(fit_on));
   logger->flush();
   logger->sinks().pop_back();
   set_output_level(mpi->comm.root(),verbosity_saved);
@@ -1702,12 +1710,64 @@ static void check_thc_isdf_pivot_symmetry(std::string const& mf_name, bool disti
   app_log(0,"thc_isdf_pivot_symmetry {} (distinct ranges: {}, several blocks: {}): Np = {}, {} closed blocks (largest {}), {} ISDF blocks, "
             "|V_on-V_off|/|V| = {:.3e}",
           mf_name,distinct_ranges,several_blocks,closed.size(),nblocks,max_block,nblk_run,d_on);
-  REQUIRE( d_on <= 1e-8 );
+  REQUIRE( d_on <= tol_raw );
+
+  // 4. head vectors
+  double d_chi = rel_diff(std::get<1>(fit_on),std::get<1>(fit_off)), d_zbar = rel_diff(std::get<2>(fit_on),std::get<2>(fit_off));
+  // 5. largest ||e V(q) - V(q)|| / ||V(q)|| over the IBZ q and the elements e of the magnetic little group of q
+  auto symm_list = mf.symm_list();
+  auto q_crys = methods::qpts_to_crystal(mf, mf.Qpts_ibz());
+  long Np = closed.size(), n_elements = 0;
+  auto asymmetry = [&](nda::array<ComplexType,3> const& V) {
+    double worst = 0.0;
+    for(long q=0; q<V.extent(0); ++q) {
+      auto rep = methods::make_little_group_rep(ps, symm_list, q_crys(q,nda::range::all));
+      for(auto const& e : methods::magnetic_little_group_elements(rep)) {
+        double nrm = 0.0, diff = 0.0;
+        for(long P=0; P<Np; ++P)
+          for(long R=0; R<Np; ++R) {
+            ComplexType m = V(q,e.perm(P),e.perm(R));
+            diff += std::norm(e.phase(P)*std::conj(e.phase(R))*(e.antiunitary ? std::conj(m) : m) - V(q,P,R));
+            nrm += std::norm(V(q,P,R));
+          }
+        worst = std::max(worst, std::sqrt(diff/nrm));
+        ++n_elements;
+      }
+    }
+    return worst;
+  };
+  double a_on = asymmetry(V_on), a_off = asymmetry(V_off);
+  app_log(0,"thc_isdf_pivot_symmetry {}: head vectors on vs off: chi {:.3e}, Zbar {:.3e}; little-group asymmetry of V: on {:.3e}, off {:.3e}",
+          mf_name,d_chi,d_zbar,a_on,a_off);
+  REQUIRE( n_elements > 2*V_on.extent(0) );
+  REQUIRE( d_chi <= tol_raw );
+  REQUIRE( d_zbar <= tol_raw );
+  REQUIRE( a_on <= 1e-14 );
+  // 6. on vs the averages of the off build
+  nda::array<ComplexType,3> V_avg(V_off.shape());
+  nda::array<ComplexType,2> chi_avg(V_off.extent(0),Np), zbar_avg(V_off.extent(0),Np);
+  for(long q=0; q<V_off.extent(0); ++q) {
+    auto x = q_crys(q,nda::range::all);
+    methods::average_little_group_columns(methods::make_little_group_rep(ps, symm_list, x), V_off(q,nda::ellipsis{}), nda::range(Np),
+                                          V_avg(q,nda::ellipsis{}));
+    auto rep0 = methods::make_little_group_rep(ps, symm_list, x, false);
+    for(auto [v, avg] : {std::make_pair(&std::get<1>(fit_off),&chi_avg), std::make_pair(&std::get<2>(fit_off),&zbar_avg)}) {
+      nda::array<ComplexType,1> z(Np);
+      for(long P=0; P<Np; ++P) z(P) = std::conj((*v)(q,P));
+      methods::average_little_group_vector(rep0, z);
+      for(long P=0; P<Np; ++P) (*avg)(q,P) = std::conj(z(P));
+    }
+  }
+  double e_V = rel_diff(V_on,V_avg), e_chi = rel_diff(std::get<1>(fit_on),chi_avg), e_zbar = rel_diff(std::get<2>(fit_on),zbar_avg);
+  app_log(0,"thc_isdf_pivot_symmetry {}: on vs averaged off: V {:.3e}, chi {:.3e}, Zbar {:.3e}",mf_name,e_V,e_chi,e_zbar);
+  REQUIRE( e_V <= 1e-8 );
+  REQUIRE( e_chi <= 1e-8 );
+  REQUIRE( e_zbar <= 1e-8 );
 }
 
 TEST_CASE("thc_isdf_pivot_symmetry", "[methods]")
 {
-  check_thc_isdf_pivot_symmetry("qe_lih222_sym",false,false,6);
+  check_thc_isdf_pivot_symmetry("qe_lih222_sym",false,false,6,1e-5);
 }
 
 // Si 333: operations of order 3 (not their own inverse), so a rotation by S^-1 instead of S is detected

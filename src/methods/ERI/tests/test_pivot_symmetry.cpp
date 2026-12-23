@@ -823,6 +823,75 @@ TEST_CASE("little_group_basis", "[pivot_symmetry]") {
   REQUIRE(d2_seen);
 }
 
+// average_little_group_columns and average_little_group_vector, the average of V(q) and of the head vectors in the ISDF build, on the
+// 16 pivots of the little_group_basis test, at points with and without time-reversal and umklapp elements:
+//   - the matrix of physical_symmetric_matrix (Bloch-function law, magnetic) is unchanged (<= 1e-13 relative);
+//   - a random Hermitian matrix becomes invariant under H_x (little_group_average) and under the antiunitary element (antiunitary_image)
+//     (<= 1e-13 relative; before the average it is not, > 0.1); columns evaluated in two ranges give an exactly Hermitian matrix;
+//   - the vector sum_{g: y = x} X_g + sum_{gT: y = -x} conj(X_g), X_g(P) = psi(Rinv_g r_P) (Bloch-function law) is unchanged by the vector
+//     average with umklapp = false (<= 1e-13 relative) but not by the one with umklapp elements (> 0.1); a random vector is not (> 0.1).
+TEST_CASE("little_group_fit_average", "[pivot_symmetry]") {
+  const long n = 4, Np = n * n;
+  const double pi = 3.14159265358979323846;
+  long n_umklapp = 0, n_anti = 0;
+  for (auto const& list : {c4_symm_list(), c4v_symm_list()})
+    for (auto const& xc : std::vector<std::array<double, 3>>{{0.0, 0.0, 0.0}, {0.5, 0.0, 0.0}, {0.5, 0.5, 0.0}, {0.25, 0.25, 0.0}, {0.25, 0.0, 0.0}}) {
+      auto ps = c4_pivot_symmetry(list);
+      nda::array<double, 1> x = {xc[0], xc[1], xc[2]};
+      auto rep = make_little_group_rep(ps, list, x), rep0 = make_little_group_rep(ps, list, x, false);
+      n_umklapp += (rep0.size() < rep.size());
+      n_anti += (rep0.n_anti > 0);
+      auto average = [&](nda::array<ComplexType, 2> const& M) {
+        nda::array<ComplexType, 2> A(Np, Np);
+        double diff = 0.0, norm = 0.0;
+        for (auto rg : {nda::range(0, 5), nda::range(5, Np)}) {
+          auto [d, m] = average_little_group_columns(rep, M, rg, A(nda::range::all, rg));
+          diff += d; norm += m;
+        }
+        return std::make_pair(A, std::sqrt(diff / norm));
+      };
+      // 1. matrices
+      auto Ms = physical_symmetric_matrix(list, xc, n, 6, 11, true);
+      for (long P = 0; P < Np; ++P)
+        for (long Q = 0; Q <= P; ++Q) Ms(Q, P) = (P == Q ? ComplexType(Ms(P, P).real()) : std::conj(Ms(P, Q)));
+      REQUIRE(average(Ms).second <= 1e-13);
+      auto M = random_hermitian(Np, 5);
+      auto [A, change] = average(M);
+      if (rep.size() + rep.n_anti > 1) REQUIRE(change > 0.1);
+      REQUIRE(nda::frobenius_norm(little_group_average(rep, A) - A) <= 1e-13 * nda::frobenius_norm(A));
+      if (rep.n_anti > 0) REQUIRE(nda::frobenius_norm(antiunitary_image(rep, A) - A) <= 1e-13 * nda::frobenius_norm(A));
+      for (long P = 0; P < Np; ++P)
+        for (long Q = 0; Q < Np; ++Q) REQUIRE(A(P, Q) == std::conj(A(Q, P)));
+      // 2. vectors
+      std::mt19937 gen(3);
+      std::normal_distribution<double> nd(0.0, 1.0);
+      std::vector<ComplexType> u(Np);
+      for (auto& c : u) c = ComplexType(nd(gen), nd(gen));
+      nda::array<ComplexType, 1> v = nda::zeros<ComplexType>(Np), r(Np);
+      for (auto& c : r) c = ComplexType(nd(gen), nd(gen));
+      for (auto const& op : list)
+        for (int sign : {1, -1}) {
+          double e = 0.0;
+          for (int c = 0; c < 3; ++c) e += std::abs(op.R(0, c) * xc[0] + op.R(1, c) * xc[1] + op.R(2, c) * xc[2] - sign * xc[c]);
+          if (e > 1e-9) continue;
+          for (long P = 0; P < Np; ++P) {
+            double r0 = op.Rinv(0, 0) * (P / n) + op.Rinv(0, 1) * (P % n), r1 = op.Rinv(1, 0) * (P / n) + op.Rinv(1, 1) * (P % n);
+            long ia = ((std::llround(r0) % n) + n) % n, ib = ((std::llround(r1) % n) + n) % n;
+            // R_g^T x = sign x, so psi of the point sign x: psi(Rinv_g r) is a Bloch function of x after conj for sign = -1
+            ComplexType X = std::exp(ComplexType{0.0, 2 * pi * (xc[0] * r0 + xc[1] * r1) / n}) * u[ia * n + ib];
+            v(P) += (sign > 0 ? X : std::conj(X));
+          }
+        }
+      auto v_umklapp = v;
+      double dv = average_little_group_vector(rep0, v), dr = average_little_group_vector(rep0, r);
+      REQUIRE(dv <= 1e-13);
+      if (rep0.size() < rep.size()) REQUIRE(average_little_group_vector(rep, v_umklapp) > 0.1);
+      if (rep0.size() + rep0.n_anti > 1) REQUIRE(dr > 0.1);
+    }
+  REQUIRE(n_umklapp > 0);
+  REQUIRE(n_anti > 0);
+}
+
 // broadcast_little_group_basis from a root other than 0, as scr_coulomb_t::build_w_irrep_cache does with the basis of IBZ q built on rank
 // q mod nranks: the basis built on rank (case index) mod nranks and broadcast from it equals the basis built on this rank, field by field
 // (exact), at the points of the little_group_basis test (including |H| = 1 and 2-dimensional irreps). On one rank every root is 0.

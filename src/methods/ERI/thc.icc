@@ -2445,10 +2445,29 @@ auto thc::intvec_impl(nda::MemoryArrayOfRank<1> auto const& IPts,
     nda::array<ComplexType, 2> Zbar_h(nqpts_ibz, nIpts);   // host copy, summed over the world below
     Zbar_h() = 0.0;
     Timer.stop("ALLOC_post");
+    // isdf_pivot_symmetry: the symmetry error of the orbitals and the round-off of C(q) and Z(q) are amplified in ζ(q) by the
+    // ill-conditioned solve. The average over the little group of q (with time reversal) removes them from the head vectors
+    // (step 6) and from V(q) (step 8). Aborts if it changes one of them by more than max_asymmetry (relative L2) or by NaN.
+    constexpr double max_asymmetry = 1e-3;
+    std::array<double,3> change = {0.0,0.0,0.0};   // largest change of V, chi and Zbar over the IBZ q
+    long n_asymmetric = 0;                          // number of changes that are not <= max_asymmetry
+    auto record_change = [&](int i, double c) {
+      change[i] = std::max(change[i], c);
+      if(not (c <= max_asymmetry)) ++n_asymmetric;
+    };
+    std::vector<utils::symm_op> symm_list;
+    nda::array<double, 2> q_crys;
+    nda::array<ComplexType, 2> chi_h;   // averaged chi, summed over the world below
+    if(ps) {
+      symm_list = mf->symm_list();
+      q_crys = qpts_to_crystal(*mf, mf->Qpts_ibz());
+      chi_h = nda::zeros<ComplexType>(nqpts_ibz, nIpts);
+    }
     // Per q of the pool:
     //   5. S(q,u,v) = sum_G ζ(q,u,G) conj(ζ(q,v,G)), summed over the pool, exactly Hermitian;
     //   6. S [I | x] = [ζ | ζ(G=0)] for the owned columns I = S^-1 ζ (only if return_Sinv_Ivec) and, on one rank of
-    //      the pool per q, the dual head Zbar = conj(x), with ζ(G=0) = conj(chi)
+    //      the pool per q, the dual head Zbar = conj(x), with ζ(G=0) = conj(chi). isdf_pivot_symmetry: ζ(G=0) and x averaged
+    //      over the operations that map q to q or -q without a reciprocal lattice vector (the others map G = 0 to another G)
     const long pool_size = q_intra_comm.size(), pool_rank = q_intra_comm.rank();
     for (auto [iq, q]: itertools::enumerate(Z_quG.local_range(0))) {
       Timer.start("ZBAR_gram");
@@ -2468,13 +2487,27 @@ auto thc::intvec_impl(nda::MemoryArrayOfRank<1> auto const& IPts,
         solve_on_rank(gram_uv, B, ncol);
         if (ncol_I > 0) IquG->local()(iq,all,all) = B(all, nda::range(ncol_I));
         if (head_owner) {
-          for (long iu = 0; iu < nIpts; ++iu) Zbar_h(q,iu) = std::conj(ComplexType(B(iu, ncol_I)));
+          nda::array<ComplexType, 1> x(nIpts);
+          x() = B(all, ncol_I);
+          if (ps) {
+            auto rep = make_little_group_rep(*ps, symm_list, q_crys(q,all), false);
+            nda::array<ComplexType, 1> zeta0(nIpts);
+            for (long iu = 0; iu < nIpts; ++iu) zeta0(iu) = std::conj(ComplexType(Z_qu(q,iu)));
+            record_change(1, average_little_group_vector(rep, zeta0));
+            record_change(2, average_little_group_vector(rep, x));
+            for (long iu = 0; iu < nIpts; ++iu) chi_h(q,iu) = std::conj(zeta0(iu));
+          }
+          for (long iu = 0; iu < nIpts; ++iu) Zbar_h(q,iu) = std::conj(x(iu));
         }
       }
       Timer.stop("ZBAR_solve");
     }
     Timer.start("ZBAR_head");
     mpi->comm.all_reduce_in_place_n(Zbar_h.data(), Zbar_h.size(), std::plus<>{});
+    if(ps) {
+      mpi->comm.all_reduce_in_place_n(chi_h.data(), chi_h.size(), std::plus<>{});
+      Z_qu = chi_h;
+    }
     Timer.start("ALLOC_post");
     memory::array<MEM,ComplexType, 2> Zbar_qu(nqpts_ibz, nIpts);
     Timer.stop("ALLOC_post");
@@ -2505,10 +2538,28 @@ auto thc::intvec_impl(nda::MemoryArrayOfRank<1> auto const& IPts,
           Zloc(iq, iu, ig) *= sqrtVg(g);
         }
     }
-    // 8. V(q,u,v) = sum_G Z̃(q,u,G) conj(Z̃(q,v,G)) / (Omega Nk), summed over the pool, the own v columns kept
+    // 8. V(q,u,v) = sum_G Z̃(q,u,G) conj(Z̃(q,v,G)) / (Omega Nk), summed over the pool, the own v columns kept;
+    //    isdf_pivot_symmetry: averaged over the magnetic little group of q
     for( auto [iq,q] : itertools::enumerate(Z_quG.local_range(0)) ) {
       thc_gram::pool_gram(Zloc(iq,all,all), gram_uv, q_intra_comm);
-      C_quv.local()(iq,all,all) = gram_uv(all,C_quv.local_range(2));
+      if(ps) {
+        auto rep = make_little_group_rep(*ps, symm_list, q_crys(q,all));
+        auto [diff, norm] = average_little_group_columns(rep, gram_uv, C_quv.local_range(2), C_quv.local()(iq,all,all));
+        std::array<double,2> sums = {diff, norm};
+        q_intra_comm.all_reduce_in_place_n(sums.data(), 2, std::plus<>{});
+        record_change(0, std::sqrt(sums[0]/sums[1]));
+      } else {
+        C_quv.local()(iq,all,all) = gram_uv(all,C_quv.local_range(2));
+      }
+    }
+    if(ps) {
+      mpi->comm.all_reduce_in_place_n(change.data(), 3, mpi3::max<>{});
+      mpi->comm.all_reduce_in_place_n(&n_asymmetric, 1, std::plus<>{});
+      app_log(2, "  Little-group average of the ISDF fit: largest relative change of V(q) {:.1e}, chi {:.1e}, Zbar {:.1e}",
+              change[0], change[1], change[2]);
+      utils::check(n_asymmetric == 0, "thc::intvec_impl: the ISDF fit does not have the symmetry of the little group of q: "
+                   "relative change by the average of V(q) {:.1e}, chi {:.1e}, Zbar {:.1e} (limit {:.0e}; or NaN).",
+                   change[0], change[1], change[2], max_asymmetry);
     }
     nda::tensor::scale(ComplexType(1.0)/mf->volume()/mf->nkpts(), C_quv.local());
     Timer.stop("VCoul");

@@ -33,8 +33,8 @@ namespace methods {
  *   theta_{g,x}(P) = exp(i x.r_P) / exp(i y.r_{pi_g P}),   y = R_g^T x (unwrapped: y = x + G, G a reciprocal lattice vector),
  *
  * i.e. the law (E5) of pair_orbit_maps_t with source slot = target slot. A matrix M(x) that carries the pivot index on
- * both sides (Pi(x), Z(x)) obeys M = D_g M D_g^H up to its little-group asymmetry. Built by make_little_group_rep, read by
- * make_little_group_basis.
+ * both sides (Pi(x), Z(x), V(x)) obeys M = D_g M D_g^H up to its little-group asymmetry. Built by make_little_group_rep, read by
+ * make_little_group_basis and magnetic_little_group_elements.
  */
 struct little_group_rep_t {
   std::vector<long> ops;                          // indices of H_x in symm_list
@@ -48,9 +48,14 @@ struct little_group_rep_t {
   nda::array<ComplexType, 1> anti_theta;          // theta_a(P)
 };
 
-/// little_group_rep_t of the point x_crys (crystal coordinates). Called by make_little_group_basis.
+/**
+ * little_group_rep_t of the point x_crys (crystal coordinates). With umklapp = false only the operations with R_g^T x = x (unitary)
+ * and R_g^T x = -x (antiunitary) exactly, not modulo a reciprocal lattice vector: the group of a vector that belongs to one
+ * reciprocal lattice vector, as the G = 0 component of the interpolating vectors. Called by make_little_group_basis and by
+ * thc::intvec_impl (isdf_pivot_symmetry; umklapp = false for the head vectors).
+ */
 inline little_group_rep_t make_little_group_rep(pivot_symmetry_t const& ps, std::vector<utils::symm_op> const& symm_list,
-                                                nda::ArrayOfRank<1> auto const& x_crys) {
+                                                nda::ArrayOfRank<1> auto const& x_crys, bool umklapp = true) {
   long nsym = ps.op_perm.extent(0), Np = ps.op_perm.extent(1);
   utils::check(nsym == long(symm_list.size()), "make_little_group_rep: {} permutations for {} operations", nsym, symm_list.size());
   little_group_rep_t rep;
@@ -60,12 +65,13 @@ inline little_group_rep_t make_little_group_rep(pivot_symmetry_t const& ps, std:
   utils::rspace_phase_factor(x, ps.mesh, ps.pivots, ph_x);
   for (long g = 0; g < nsym; ++g) {
     // 1. y = R_g^T x; g is in H_x if y = x mod 1, and gT is antiunitary in the magnetic little group if y = -x mod 1
+    //    (umklapp = false: y = x and y = -x)
     bool in_H = true, in_anti = true;
     for (int a = 0; a < 3; ++a) {
       y(a) = symm_list[g].R(0, a) * x(0) + symm_list[g].R(1, a) * x(1) + symm_list[g].R(2, a) * x(2);
       double d = y(a) - x(a), e = y(a) + x(a);
-      if (std::abs(d - std::round(d)) > 1e-6) in_H = false;
-      if (std::abs(e - std::round(e)) > 1e-6) in_anti = false;
+      if (std::abs(umklapp ? d - std::round(d) : d) > 1e-6) in_H = false;
+      if (std::abs(umklapp ? e - std::round(e) : e) > 1e-6) in_anti = false;
     }
     if (not in_H and not in_anti) continue;
     // 2. theta_{g,x}(P) = exp(i x.r_P) / exp(i y.r_{pi_g P})
@@ -91,6 +97,94 @@ inline little_group_rep_t make_little_group_rep(pivot_symmetry_t const& ps, std:
     }
   }
   return rep;
+}
+
+/// Element e of the magnetic little group on the pivots: (e v)_P = phase(P) v_{perm(P)}, with conj(v) if antiunitary.
+struct magnetic_element_t {
+  nda::array<long, 1> perm;
+  nda::array<ComplexType, 1> phase;
+  bool antiunitary;
+};
+
+/**
+ * All elements of the magnetic little group of rep: D_g for g in H_x and, with antiunitary elements, the coset A_0 D_g,
+ * (A_0 D_g v)_P = theta_a(P) conj(theta_g(pi_a P)) conj(v_{pi_g pi_a P}). Called by average_little_group_columns and
+ * average_little_group_vector.
+ */
+inline std::vector<magnetic_element_t> magnetic_little_group_elements(little_group_rep_t const& rep) {
+  std::vector<magnetic_element_t> elements;
+  for (long k = 0; k < rep.size(); ++k) elements.push_back({rep.perm[k], rep.theta[k], false});
+  if (rep.n_anti > 0)
+    for (long k = 0; k < rep.size(); ++k) {
+      long Np = rep.anti_perm.size();
+      magnetic_element_t e{nda::array<long, 1>(Np), nda::array<ComplexType, 1>(Np), true};
+      for (long P = 0; P < Np; ++P) {
+        long Pa = rep.anti_perm(P);
+        e.perm(P) = rep.perm[k](Pa);
+        e.phase(P) = rep.anti_theta(P) * std::conj(rep.theta[k](Pa));
+      }
+      elements.push_back(std::move(e));
+    }
+  return elements;
+}
+
+/**
+ * Columns Q_range of the average of an exactly Hermitian matrix M over the magnetic little group,
+ *   A_{PQ} = (1/n) sum_e phase_e(P) conj(phase_e(Q)) M_{perm_e P, perm_e Q}   (conj(M) for antiunitary e),
+ * exactly Hermitian across the ranks that hold different columns: the element (P, Q) with P < Q is evaluated as conj of (Q, P).
+ * Unlike the block transforms of little_group_basis_t it needs no symmetry-adapted basis and no second Np x Np matrix.
+ * Called by thc::intvec_impl on V(q) (isdf_pivot_symmetry).
+ * @param A - [OUTPUT] (Np, Q_range.size())
+ * @return {sum |A - M|^2, sum |M|^2} over the columns
+ */
+inline std::pair<double, double> average_little_group_columns(little_group_rep_t const& rep, nda::ArrayOfRank<2> auto const& M,
+                                                              nda::range Q_range, nda::ArrayOfRank<2> auto&& A) {
+  long Np = M.extent(0), Q0 = Q_range.first(), NQ = Q_range.size();
+  auto elements = magnetic_little_group_elements(rep);
+  // 1. A_{PQ} = sum_e phase_e(P) conj(phase_e(Q)) M_{perm_e P, perm_e Q}
+  A() = ComplexType(0.0);
+  for (auto const& e : elements)
+    for (long P = 0; P < Np; ++P) {
+      long Pe = e.perm(P);
+      for (long iQ = 0; iQ < NQ; ++iQ) {
+        long Q = Q0 + iQ;
+        ComplexType m = M(Pe, e.perm(Q));
+        if (e.antiunitary) m = std::conj(m);
+        A(P, iQ) += (P >= Q ? e.phase(P) * std::conj(e.phase(Q)) * m
+                            : std::conj(e.phase(Q) * std::conj(e.phase(P)) * std::conj(m)));
+      }
+    }
+  // 2. divide by the number of elements, real diagonal; |A - M|^2 and |M|^2
+  double diff = 0.0, norm = 0.0;
+  for (long P = 0; P < Np; ++P)
+    for (long iQ = 0; iQ < NQ; ++iQ) {
+      A(P, iQ) /= double(elements.size());
+      if (P == Q0 + iQ) A(P, iQ) = ComplexType(A(P, iQ).real(), 0.0);
+      diff += std::norm(A(P, iQ) - M(P, Q0 + iQ));
+      norm += std::norm(M(P, Q0 + iQ));
+    }
+  return {diff, norm};
+}
+
+/**
+ * Average of a vector over the magnetic little group, v_P <- (1/n) sum_e phase_e(P) v_{perm_e P} (conj(v) for antiunitary e): the
+ * law of zeta(q, P, G = 0) for rep built with umklapp = false. Called by thc::intvec_impl on the head vectors.
+ * @return ||v_new - v|| / ||v||
+ */
+inline double average_little_group_vector(little_group_rep_t const& rep, nda::array<ComplexType, 1>& v) {
+  long Np = v.size();
+  auto elements = magnetic_little_group_elements(rep);
+  nda::array<ComplexType, 1> w = nda::zeros<ComplexType>(Np);
+  for (auto const& e : elements)
+    for (long P = 0; P < Np; ++P) w(P) += e.phase(P) * (e.antiunitary ? std::conj(v(e.perm(P))) : v(e.perm(P)));
+  double diff = 0.0, norm = 0.0;
+  for (long P = 0; P < Np; ++P) {
+    w(P) /= double(elements.size());
+    diff += std::norm(w(P) - v(P));
+    norm += std::norm(v(P));
+  }
+  v = w;
+  return std::sqrt(diff / norm);
 }
 
 /// Largest deviation of {D_g} from a group (closure_defect) and the pair of elements (g, h) that attains it.

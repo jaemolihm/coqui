@@ -49,6 +49,7 @@
 
 #include "methods/ERI/thc.h"
 #include "methods/ERI/pivot_symmetry.hpp"
+#include "methods/ERI/little_group_basis.hpp"
 
 namespace methods
 {
@@ -281,7 +282,9 @@ thc_band_counts_t thc_band_counts(mf::MF& mf, ptree const& pt)
  *          closed pivot_file or pivot_selection = "orbit_closed", listed orbit by orbit if there is more than one node or
  *          block; ecut_center = "q"; use_fft_kR = true with more than one k-point; orbitals on an FFT grid; npol = 1; host memory).
  *          It sets the defaults of those three options accordingly (pivot_selection only without a pivot_file).
- *          Same result as false up to round-off. Aborts if the pivots are not closed or X(k) is not the permuted X(k_ibz).
+ *          V(q) and the head vectors are averaged over the little group of q including time reversal (not Vxc of vxc_file).
+ *          The result differs from false by the symmetry error of the orbitals and of the fit, logged at level 2; aborts
+ *          above 1e-3. Aborts if the pivots are not closed or X(k) is not the permuted X(k_ibz).
  *  - pivot_selection: "cholesky". "orbit_closed" takes whole orbits of the space group in each step of the pivot search,
  *          so the list is closed under the group and listed orbit by orbit, as isdf_pivot_symmetry needs. A member of an
  *          orbit whose residual is not above thresh stays a pivot without a Cholesky vector. Aborts with nIpts, pivot_file,

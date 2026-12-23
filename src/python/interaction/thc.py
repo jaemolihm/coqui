@@ -100,7 +100,10 @@ def make_thc_coulomb(mf, params):
         - ``isdf_pivot_symmetry`` *(bool, optional, default ``thc_symmetry``)* — in the ISDF
           interpolating-vector build, compute the collocation-matrix transform at the
           irreducible k-points only and obtain the other k-points by the permutation
-          of the pivots under the space group. The result is the same up to round-off.
+          of the pivots under the space group, and average V(q) and its head vectors
+          over the little group of q including time reversal. The result differs by the
+          symmetry error of the orbitals and of the fit (logged at verbosity 2); aborts
+          above 1e-3. A file read back is used as stored, not averaged.
           Sets the defaults of the options it needs: ``pivot_selection="orbit_closed"``
           (unless ``pivot_file`` is given), ``ecut_center="q"`` and ``use_fft_kR=True``;
           an explicit other value aborts.
