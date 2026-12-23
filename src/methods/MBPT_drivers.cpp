@@ -115,8 +115,9 @@ inline void dump_W_to_h5(MBState& mb_state, const std::string& output) {
  * @param prefix - [INPUT] stem of the ground-state checkpoint. Nothing is done if it is `output`: ft was read from that file
  * @param output - [INPUT] stem of the output file, which must exist
  * @param ft     - [INPUT] grid of the ground state
- * @param replaces_results - [INPUT] the run deletes the results the file holds before it writes its own (run_phonon_calc).
- *   Results without a grid are then accepted, and the grid is recorded by a second call after they are deleted
+ * @param replaces_results - [INPUT] the run will delete the results the file holds (run_phonon_calc). The call then only
+ *   checks: results without a grid are accepted, data on another grid is not (the grid may also describe other groups of
+ *   the file). A second call after the deletion records the grid
  */
 template<typename mpi_context_t>
 static void record_lr_grid(mpi_context_t& mpi, std::string const& prefix, std::string const& output, imag_axes_ft::IAFT const& ft,
@@ -141,7 +142,7 @@ static void record_lr_grid(mpi_context_t& mpi, std::string const& prefix, std::s
                        and same(old.wn_mesh_b(), ft.wn_mesh_b()),
                    "Linear response: output {} holds data on another imaginary-axis grid than the ground state {}.mbpt.h5. {}",
                    filename, prefix, advice);
-    } else if (not(has_results and replaces_results)) {
+    } else if (not replaces_results) {
       utils::check(not has_results or ft.dlr_nodes() != "value_based",
                    "Linear response: output {} holds results of an older version without their imaginary-axis grid. {}", filename, advice);
       h5::file file(filename, 'a');
