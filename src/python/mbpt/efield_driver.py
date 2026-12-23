@@ -38,9 +38,9 @@ _REMOVED_OPTIONS = ("field_from_z", "field_time_reversal", "w_irrep_blocks", "fi
 
 
 def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=None,
-                  reuse_W=False, recompute_W=False,
-                  screened_interaction_file=None, born_charges=False, field_ibz=False, response_div_treatment=None,
-                  **removed_options):
+                  reuse_W=False, recompute_W=None,
+                  screened_interaction_file=None, born_charges=False, field_ibz=None, response_div_treatment=None,
+                  thc_symmetry=False, **removed_options):
     r"""
     Electronic dielectric tensor eps_inf of an insulator from Q = 0 LR solves.
 
@@ -103,8 +103,16 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
         (see ``field_ibz``); a ``metal`` treatment is rejected for either head. None (default): the response head
         uses the checkpoint value, and the result is that of a run without the option.
 
-    field_ibz : bool
-        The one symmetry switch (default False). With it, ``h_int`` and the mean field are the symmetry-reduced (IBZ)
+    thc_symmetry : bool
+        Use the symmetry among the THC points (default False). With the THC and ground state of a symmetry-reduced (IBZ)
+        mean field, both made with ``thc_symmetry=True``, it recomputes W and chooses the path, which is logged: ``field_ibz``
+        where it is available (cubic point group, see its conditions below), else the full-BZ view of ``h_int`` in memory with
+        the three field directions. Explicit ``field_ibz`` and ``recompute_W`` win. ``field_ibz`` for GW needs a
+        point-group invariant response head, e.g. ``response_div_treatment="gygi_closed"``, and aborts without it. No effect on
+        a full-BZ ``h_int``.
+
+    field_ibz : bool or None
+        The symmetry path of cubic crystals (default None: chosen by ``thc_symmetry``, else off). With it, ``h_int`` and the mean field are the symmetry-reduced (IBZ)
         ones, made with closed pivots (the point group is that of the mean field), and the run uses their
         symmetry; the full-BZ input without ``field_ibz`` is the dense reference (eight solves). What it selects:
 
@@ -168,9 +176,14 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
     efield_params["tol"] = float(tol)
     efield_params["iter_alg"] = dict(iter_alg or {})
     efield_params["reuse_W"] = bool(reuse_W)
-    efield_params["recompute_W"] = bool(recompute_W)
     efield_params["born_charges"] = bool(born_charges)
-    efield_params["field_ibz"] = bool(field_ibz)
+    efield_params["thc_symmetry"] = bool(thc_symmetry)
+    if screened_interaction_file is not None:  # W of a file: thc_symmetry does not recompute it
+        recompute_W = False
+    if recompute_W is not None:
+        efield_params["recompute_W"] = bool(recompute_W)
+    if field_ibz is not None:
+        efield_params["field_ibz"] = bool(field_ibz)
     if screened_interaction_file is not None:
         efield_params["screened_interaction_file"] = str(screened_interaction_file)
     if response_div_treatment is not None:

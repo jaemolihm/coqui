@@ -507,21 +507,16 @@ double trace_GE_relative(ComplexType dN, sArray_t<Array_view_4D_t> const& sDelta
 }
 
 /**
- * Point-group data of the mean field for field_ibz: the used operations and, if with_atoms, their atom maps.
+ * Why ε∞ of this point group does not follow from the field along ẑ alone, or "" if it does. The operations of the group must
+ *   1. act irreducibly on vectors, so that the only rank-2 tensor invariant under the group is proportional to the identity
+ *      (the group average of a test matrix T equals tr(T)/3 times the identity): ε∞ is then isotropic, and
+ *   2. map ẑ to each of ±x̂, ±ŷ, ±ẑ at least once.
  *
- * Called by run_lr_efield_calc before any solve, with the point group of the symmetry-reduced mean field
- * (mf::parent_symmetry_from_mf). Aborts unless the operations of the group (fractional translation 0)
- *   1. map ẑ to each of ±x̂, ±ŷ, ±ẑ at least once, and
- *   2. act irreducibly on vectors, so that the only rank-2 tensor invariant under the group is proportional to the
- *      identity (the group average of a test matrix T equals tr(T)/3 times the identity): ε∞ is then isotropic, and
- *      its zz element is all the field solves have to give,
- * and, with_atoms, unless every used operation maps each atom to an atom (R r_κ = r_κ' + lattice vector).
+ * Called by make_field_symmetry and by run_lr_efield_calc, which with thc_symmetry chooses between field_ibz and the full-BZ view.
  */
-field_symmetry_t make_field_symmetry(mf::parent_symmetry_t const& ps, mf::MF const& mf, bool with_atoms) {
-  const double tol = 1e-8;
-  // 1. The operations of the point group (all without fractional translation, see field_ibz_ineligible_reason)
+std::string point_group_ineligible_reason(mf::parent_symmetry_t const& ps) {
+  // 1. (1/|G|) Σ_g R T R^T = tr(T)/3 on a test matrix T
   const long nsym = ps.R_cart.extent(0);
-  // 2. Irreducibility: (1/|G|) Σ_g R T R^T = tr(T)/3 on a test matrix T
   nda::array<double, 2> T = {{1.0, 0.3, -0.7}, {0.2, 2.0, 0.5}, {-0.4, 0.9, 3.0}};
   nda::array<double, 2> T_avg = nda::zeros<double>(3, 3);
   for (long i = 0; i < nsym; ++i)
@@ -533,12 +528,34 @@ field_symmetry_t make_field_symmetry(mf::parent_symmetry_t const& ps, mf::MF con
   double dev = 0.0;
   for (int a = 0; a < 3; ++a)
     for (int b = 0; b < 3; ++b) dev = std::max(dev, std::abs(T_avg(a, b) - (a == b ? trace_third : 0.0)));
-  utils::check(dev < 1e-6,
-               "run_lr_efield_calc: field_ibz needs a point group that acts irreducibly on vectors (cubic), so that ε∞ is "
-               "isotropic; the group average of a test tensor deviates from the isotropic one by {:.2e}.", dev);
-  // 3. The operations with R ẑ = ± e_axis
+  if (dev >= 1e-6)
+    return fmt::format("it needs a point group that acts irreducibly on vectors (cubic), so that ε∞ is isotropic; the group average "
+                       "of a test tensor deviates from the isotropic one by {:.2e}", dev);
+  // 2. R ẑ = ± e_axis for every axis
+  for (int axis = 0; axis < 3; ++axis) {
+    bool found = false;
+    for (long i = 0; i < nsym; ++i) found = found || std::abs(std::abs(ps.R_cart(i, axis, 2)) - 1.0) <= 1e-8;
+    if (!found)
+      return "it needs operations that map ẑ to ±x̂, ±ŷ and ±ẑ; the point group of the mean field has none for at least one axis";
+  }
+  return "";
+}
+
+/**
+ * Point-group data of the mean field for field_ibz: the operations with R ẑ = ±e_axis and, if with_atoms, their atom maps.
+ *
+ * Called by run_lr_efield_calc before any solve, with the point group of the symmetry-reduced mean field
+ * (mf::parent_symmetry_from_mf). Aborts if point_group_ineligible_reason gives a reason and, with_atoms, unless every used
+ * operation maps each atom to an atom (R r_κ = r_κ' + lattice vector).
+ */
+field_symmetry_t make_field_symmetry(mf::parent_symmetry_t const& ps, mf::MF const& mf, bool with_atoms) {
+  const double tol = 1e-8;
+  // 1. The point group (all operations without fractional translation, see field_ibz_ineligible_reason)
+  const std::string reason = point_group_ineligible_reason(ps);
+  utils::check(reason.empty(), "run_lr_efield_calc: field_ibz is not available for this crystal: {}.", reason);
+  const long nsym = ps.R_cart.extent(0);
+  // 2. The operations with R ẑ = ± e_axis
   field_symmetry_t sym;
-  std::array<bool, 3> axis_found = {false, false, false};
   for (long i = 0; i < nsym; ++i) {
     nda::array<double, 2> R(ps.R_cart(i, nda::ellipsis{}));
     int axis = 0;
@@ -548,12 +565,8 @@ field_symmetry_t make_field_symmetry(mf::parent_symmetry_t const& ps, mf::MF con
     sym.op.push_back(i);
     sym.R.push_back(R);
     sym.axis.push_back(axis);
-    axis_found[axis] = true;
   }
-  utils::check(axis_found[0] && axis_found[1] && axis_found[2],
-               "run_lr_efield_calc: field_ibz needs operations that map ẑ to ±x̂, ±ŷ and ±ẑ; the point group of the mean "
-               "field has none for at least one axis.");
-  // 4. Atom maps: the atom at R r_κ, found modulo the lattice
+  // 3. Atom maps: the atom at R r_κ, found modulo the lattice
   if (with_atoms) {
     const long n_atom = mf.number_of_atoms();
     nda::array<double, 2> pos(mf.atomic_positions());
@@ -766,7 +779,10 @@ inline std::string field_ibz_ineligible_reason(mf::MF const& mf, thc_reader_t& t
  *                   bare ionic vertex g contracted with ΔDm after each G^E_α solve. Writes Z_el, Z_star
  *                   (n_atom, 3, 3), Z_sum_rule (3, 3) = Σ_κ Z*, Z_el_imag_max. Needs nspin = 1 and the
  *                   vloc_radial/z_valence data of the mean-field h5 (those of Python compute_bare_eph_vertex).
- *   field_ibz       false; the one symmetry switch. If true, h_int and the mean field are the symmetry-reduced (IBZ) ones, built
+ *   thc_symmetry    false; if true and the mean field is symmetry-reduced, recompute_W defaults to true and, unless field_ibz is
+ *                   given, the path is chosen here: field_ibz if its conditions on the call, the mean field, the THC and the point
+ *                   group hold, else the in-memory full-BZ view of the input with the three field directions (the reason is logged).
+ *   field_ibz       false; the field_ibz path itself. If true, h_int and the mean field are the symmetry-reduced (IBZ) ones, built
  *                   with closed pivots (the point group is that of the mean field), and the run is chosen to use their symmetry: only the field
  *                   along ẑ is solved (four solves instead of eight: A1, v_z, Σ'', G^E_z) and the x and y directions follow
  *                   from the point group of the mean field (ε∞ and every field tensor is the isotropic t_zz δ_ab, the Born
@@ -834,15 +850,25 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   auto max_iter = io::get_value_with_default<int>(pt, "max_iter", 50);
   auto tol = io::get_value_with_default<double>(pt, "tol", 1e-8);
   auto reuse_W = io::get_value_with_default<bool>(pt, "reuse_W", false);
-  auto recompute_W = io::get_value_with_default<bool>(pt, "recompute_W", false);
+  // true: use the symmetry among the THC points of a symmetry-reduced input
+  const bool thc_symmetry = io::get_value_with_default<bool>(pt, "thc_symmetry", false) && orig_mf->nkpts_ibz() < orig_mf->nkpts();
+  auto recompute_W = io::get_value_with_default<bool>(pt, "recompute_W", thc_symmetry);
   auto screened_interaction_file = io::get_value_with_default<std::string>(pt, "screened_interaction_file", "");
   auto response_div_treatment = io::get_value_with_default<std::string>(pt, "response_div_treatment", "");
   auto born_charges = io::get_value_with_default<bool>(pt, "born_charges", false);
-  auto field_ibz = io::get_value_with_default<bool>(pt, "field_ibz", false);  // the one symmetry switch; see the keys above
+  const bool with_extra = extra.has_value();  // true only if called by run_phonon_calc (efield = True)
+  auto field_ibz = io::get_value_with_default<bool>(pt, "field_ibz", false);
+  if (thc_symmetry && !io::check_child_exists(pt, "field_ibz")) {
+    std::string reason = field_ibz_ineligible_reason(*orig_mf, orig_thc, method, recompute_W, reuse_W, with_extra,
+                                                     read_lr_iter_params(pt, /*qp_static_sigma=*/false).alg);
+    if (reason.empty()) reason = point_group_ineligible_reason(mf::parent_symmetry_from_mf(*orig_mf));
+    field_ibz = reason.empty();
+    if (field_ibz) app_log(1, "thc_symmetry: field_ibz, only the field along z is solved.");
+    else app_log(1, "thc_symmetry: field_ibz is not available ({}); the three field directions are solved on the full-BZ view.", reason);
+  }
   // field_ibz fixes the rest of its path: the field along ẑ only, stars extended by time reversal, and for GW the
   // equilibrium W in little-group irrep blocks (w_blocks)
   const bool w_blocks = field_ibz && method == "GW";  // true: irrep-block W cache, whose ΔW rung only GW has
-  const bool with_extra = extra.has_value();  // true only if called by run_phonon_calc (efield = True)
   utils::check(tol >= 0.0, "run_lr_efield_calc: tol must be >= 0, got {}.", tol);
   utils::check(max_iter >= 1, "run_lr_efield_calc: max_iter must be >= 1, got {}.", max_iter);
   utils::check(method == "none" || method == "Hartree" || method == "HF" || method == "GW0" || method == "GW",
@@ -875,17 +901,20 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     utils::check(reason.empty(), "run_lr_efield_calc: field_ibz is not available for this input: {}.", reason);
     solvers::scr_coulomb_t::check_closed_blocks_fit_grid(mpi->comm.size(), orig_thc.pivot_symmetry().block_start.size());   // before any work: the parent W tiles are cut at closed blocks
     utils::check(!bare_vertex_mkij.has_value(), "run_lr_efield_calc: bare_vertex_mkij (every k) is not available with field_ibz.");
+  }
+  if (field_ibz || thc_symmetry) {
     if (born_charges) mf::check_full_bz_projectors(*orig_mf);
+    mf::check_unfoldable(*orig_mf, "run_lr_efield_calc");
     full_mf_owner = std::make_shared<mf::MF>(mf::bdft::bdft_readonly(orig_mf));
     full_thc_owner.emplace(thc_reader_t::make_parent_unfold_view(full_mf_owner, orig_thc));
-    app_log(2, "field_ibz: unfold-free Γ parent view active ({} IBZ -> {} full k/q, zero unfolded HDF5 files)",
+    app_log(2, "run_lr_efield_calc: unfold-free Γ parent view active ({} IBZ -> {} full k/q, zero unfolded HDF5 files)",
             orig_mf->nkpts_ibz(), orig_mf->nkpts());
   }
-  auto mf = field_ibz ? full_mf_owner : orig_mf;
-  thc_reader_t& thc = field_ibz ? *full_thc_owner : orig_thc;
+  auto mf = full_mf_owner ? full_mf_owner : orig_mf;
+  thc_reader_t& thc = full_thc_owner ? *full_thc_owner : orig_thc;
   utils::check(mf->nkpts() == mf->nkpts_ibz(),
                "run_lr_efield_calc: the mean field is symmetry-reduced (nkpts_ibz = {} < nkpts = {}). Pass "
-               "h_int.full_bz_view(mean_field.full_bz_view()) with recompute_W = true, set field_ibz for a cubic crystal, or unfold "
+               "thc_symmetry = true, or h_int.full_bz_view(mean_field.full_bz_view()) with recompute_W = true, or unfold "
                "on disk (mean_field.unfold_mf and post_proc.unfold_checkpoint).", mf->nkpts_ibz(), mf->nkpts());
   utils::check(mf->npol() == 1, "run_lr_efield_calc: npol = {} is not supported, only npol = 1.", mf->npol());
   utils::check(mf->has_v0(),

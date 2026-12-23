@@ -426,6 +426,11 @@ def run_qpgw(params, h_int,
               h_int_hf = h_int_hf, h_int_hartree = h_int_hartree, h_int_exchange = h_int_exchange,
               projector_info = None, local_polarizabilities = None)
 
+def _full_bz_h_int(h_int):
+    """h_int, or its in-memory full-BZ view if its mean field is symmetry-reduced (thc_symmetry of run_lr and run_phonon)"""
+    return h_int.full_bz_view(h_int.mf().full_bz_view()) if h_int.nkpts_ibz() < h_int.nkpts() else h_int
+
+
 def run_lr(params, h_int, q_vec, DeltaH0_skij,
            include_hartree=True, include_exchange=True,
            gw_mode="none",
@@ -433,7 +438,7 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
            DeltaX_left=None, DeltaX_right=None,
            DeltaV_qPQ=None,
            screened_interaction_file=None,
-           recompute_W=False,
+           recompute_W=None,
            unperturbed="checkpoint",
            split_sigma_terms=False,
            div_treatment=None,
@@ -444,8 +449,8 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
            precond_tol=None, precond_max_iter=None,
            hessian="none",
            *, projector_info=None, local_polarizabilities=None, lr_impurity_response=None,
-           reuse_W=False, exclude_hartree_head=False, DeltaH_mwskij=None, tr_pairing=False,
-           w_irrep_blocks=False):
+           reuse_W=False, exclude_hartree_head=False, DeltaH_mwskij=None, tr_pairing=None,
+           w_irrep_blocks=None, thc_symmetry=False):
     """
     Run unified linear response calculation.
 
@@ -561,7 +566,7 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
         reading it from disk. Guarantees W is consistent with the currently-
         loaded THC. Standard GW (RPA) only; requires a full-BZ ``h_int``
         (no-symmetry ground state, or a full_bz_view of a symmetry-reduced
-        one, which has no other source of W). Default False.
+        one, which has no other source of W). Default: thc_symmetry.
     unperturbed : str, optional
         Unperturbed reference (default "checkpoint"):
         - "checkpoint": interacting G rebuilt from the checkpoint F+Σ (scGW LR)
@@ -594,14 +599,21 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
         symmetry, especially at time-reversal-invariant momenta (TRIM), and cause differences from
         dense results; these depend on the number of ranks, since the halves are cut at the pivot blocks of the ranks.
         Requires gw_mode="full", nspin = npol = 1, no DeltaX_left/DeltaX_right,
-        no dynamic source and no local projection. Defaults to False.
+        no dynamic source and no local projection. Defaults to thc_symmetry with gw_mode="full".
+    thc_symmetry : bool, optional
+        Use the symmetry among the THC points (default False): pass the THC and ground state of a symmetry-reduced (IBZ)
+        mean field, both made with thc_symmetry=True; ΔH0 and the outputs are on the full BZ (mf.full_bz_view()).
+        h_int is replaced by its full-BZ view in memory, recompute_W is on and, with gw_mode="full" (method="GW"), tr_pairing
+        and w_irrep_blocks too. An option given explicitly wins: a ΔH0 that is not time-reversal even needs tr_pairing=False.
+        A view does not take DeltaX, DeltaV_qPQ or a local projection.
     w_irrep_blocks : bool, optional
         In full GW, apply equilibrium W in little-group blocks. Requires closed pivots and stored parent
         symmetry. Retains all ΔΠ blocks. Projecting W can change results if the inputs break symmetry.
         The products need every W(iω, q) matrix on one rank. The q points of the Dyson (all, or one per pair with
         tr_pairing) are split in q pools up to as many ranks as q points, and in frequency ranges up to nw times
         that, with nw the number of bosonic frequencies of the half mesh. With more ranks all products are dense, as
-        they are for individual W matrices whose relative Frobenius projection error exceeds 1e-7. Default False.
+        they are for individual W matrices whose relative Frobenius projection error exceeds 1e-7. Default:
+        thc_symmetry with gw_mode="full".
     div_treatment : str or None, optional
         Divergence treatment for the ε⁻¹ head. Accepted only for
         unperturbed="mf_dft"; a hard error otherwise, since the LR run must reuse
@@ -819,6 +831,13 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
     if source_error is not None:
         raise ValueError(source_error)
 
+    if thc_symmetry:
+        h_int = _full_bz_h_int(h_int)
+    # thc_symmetry sets the options that are not given; the two ΔW options exist for the full kernel only
+    full_kernel = (gw_mode == "full") if method is None else (method == "GW")
+    tr_pairing = (thc_symmetry and full_kernel) if tr_pairing is None else tr_pairing
+    w_irrep_blocks = (thc_symmetry and full_kernel) if w_irrep_blocks is None else w_irrep_blocks
+    recompute_W = (thc_symmetry and screened_interaction_file is None) if recompute_W is None else recompute_W
     if recompute_W and screened_interaction_file is not None:
         raise ValueError(
             "run_lr: screened_interaction_file and recompute_W are mutually "

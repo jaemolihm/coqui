@@ -1646,7 +1646,7 @@ void lr_driver::print_distribution_summary(long NP, bool any_Sigma, bool needs_d
   if (needs_dW) {
     auto [w_pg, w_bs] = solvers::scr_coulomb_fourier_t::ft_buffer_dist(nproc, {nwbh, nq_W, NP, NP});
     const char* arrs = is_q_gamma() ? "FT staging buffers, dW_full_wqPQ"
-                                    : "FT staging buffers, dW_full_wqPQ, _dW_full_qpQ (w_irrep_blocks: see the LR W blocks line)";
+                                    : "FT staging buffers, dW_full_wqPQ, _dW_full_qpQ";
     app_log(2, "    {:<22s}{:<30s}{}", "aux q-dist (ω-side)",
             pg4(w_pg, "(w,q,P,Q)"),
             fmt::format("{}; (P,Q) block {}x{}", arrs, w_bs[2], w_bs[3]));

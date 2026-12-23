@@ -28,6 +28,7 @@ import json
 import numpy as np
 
 from .efield_driver import read_efield_results
+from .mbpt_driver import _full_bz_h_int
 
 _METHODS = ("none", "Hartree", "HF", "GW0", "GW")
 
@@ -35,9 +36,9 @@ _METHODS = ("none", "Hartree", "HF", "GW0", "GW")
 def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
                max_iter=50, tol=1e-8, fix_density=False, iter_alg=None,
                precond_method="none", precond_tol=None, precond_max_iter=None,
-               reuse_W=False, recompute_W=False, screened_interaction_file=None,
-               save_DeltaG=False, nbnd_save=None, tr_pairing=False,
-               w_irrep_blocks=False):
+               reuse_W=False, recompute_W=None, screened_interaction_file=None,
+               save_DeltaG=False, nbnd_save=None, tr_pairing=None,
+               w_irrep_blocks=None, thc_symmetry=False):
     r"""
     Phonon linear response at wavevector q: the 3 n_atom bare phonon perturbations solved in one batch.
 
@@ -91,6 +92,11 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
     hessian : {"none", "plain", "symmetric"}
         Phonon-block datasets to write, as run_lr's ``hessian``. "symmetric" costs one extra Dyson solve per phonon
         mode; "none" and "plain" cost none (with ``efield``, the three field modes always get theirs).
+    thc_symmetry : bool
+        Use the symmetry among the THC points (default False), as run_lr: pass the THC and ground state of a symmetry-reduced
+        (IBZ) mean field, both made with ``thc_symmetry=True``. ``h_int`` is replaced by its full-BZ view in memory,
+        ``recompute_W`` is on and, for method "GW" with ``efield=False``, ``tr_pairing`` and ``w_irrep_blocks``
+        too. An option given explicitly wins.
     max_iter, tol, fix_density, iter_alg, precond_method, precond_tol, precond_max_iter, reuse_W, recompute_W,
     screened_interaction_file, save_DeltaG, nbnd_save, tr_pairing, w_irrep_blocks
         Forwarded to run_lr; see run_lr. ``tr_pairing`` (ΔW on the TR-pair representatives, ΔΠ and ΔΣ on half of the pivot pairs) needs ``efield=False``.
@@ -110,6 +116,13 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
         raise ValueError(f"run_phonon: hessian must be one of 'none', 'plain', 'symmetric', got {hessian!r}.")
     if recompute_W and screened_interaction_file is not None:
         raise ValueError("run_phonon: screened_interaction_file and recompute_W are mutually exclusive.")
+    if thc_symmetry:
+        h_int = _full_bz_h_int(h_int)
+    # thc_symmetry sets the options that are not given; the two ΔW options exist for the full kernel outside the efield phases
+    blocks = thc_symmetry and method == "GW" and not efield
+    tr_pairing = blocks if tr_pairing is None else tr_pairing
+    w_irrep_blocks = blocks if w_irrep_blocks is None else w_irrep_blocks
+    recompute_W = (thc_symmetry and screened_interaction_file is None) if recompute_W is None else recompute_W
     if w_irrep_blocks and efield:
         raise ValueError("run_phonon: w_irrep_blocks is not available with efield=True (the efield phases do not forward it; "
                          "run_lr_efield with field_ibz=True applies W blocks itself).")
