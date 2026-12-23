@@ -265,6 +265,46 @@ struct lr_field_stars {
     dst.node_sync();
   }
 
+  /// Average every representative slot of the compact response `a` over the little group G_k of its representative k
+  /// (operations and time reversal with g k = k), in place:
+  ///   a(l, s) <- 1/|G_k| sum_{g in G_k} g · a(l, s)   (rotate, with the characters of a z-vector and the sign of a TR-odd source).
+  /// Returns ||P a - a|| / ||a|| over all slots. a is (L, nk_slots, nb, nb), node-shared; the leading axes l (τ, spin) are flattened.
+  /// Called by lr_driver::apply_kernel on ΔF and ΔΣ. The response to an invariant source is invariant, so the part removed is numerical
+  /// error; lr_driver warns if it is large, since then a kernel term breaks the symmetry. The error must not reach the next iteration: the
+  /// lift to the star and the unpacking of the pivot pair orbits assume the invariance, and turn a part of ΔG that breaks it into a ΔG_PQ
+  /// that is not of the form X M X†, which large cancelling V_PQ and W_PQ amplify.
+  double project_little_group(auto& mpi, auto& a, bool vector, bool tr_odd) const {
+    const long nb = sewing.shape()[1], nk = k.representatives.size();
+    auto m = nda::reshape(a.local(), std::array<long, 3>{a.local().size()/(nb*nb), nb, nb});
+    utils::check(m.extent(0) % nk == 0, "lr_field_stars::project_little_group: {} matrices on {} slots", m.extent(0), nk);
+    // 1. The nontrivial elements of G_k per slot: the entries of `target` after the mesh points
+    std::vector<std::vector<long>> stabilizers(nk);
+    for (long i = k.rep.size(); i < long(k.target.size()); ++i) stabilizers[k.slot[k.target[i]]].push_back(i);
+    // 2. The average, striped over the ranks of the node with the slot as the slow index: the group order differs between the slots
+    const long nl = m.extent(0) / nk;
+    nda::array<ComplexType, 2> tmp(nb, nb), rot(nb, nb), sum(nb, nb);
+    double norms[2]{};   // ||P a - a||², ||a||² of this node
+    for (long n = mpi.node_comm.rank(); n < m.extent(0); n += mpi.node_comm.size()) {
+      const long slot = n / nl;
+      auto mj = m((n % nl) * nk + slot, nda::ellipsis{});
+      norms[1] += std::pow(nda::frobenius_norm(mj), 2);
+      auto const& group = stabilizers[slot];
+      if (group.empty()) continue;
+      sum = mj;
+      for (long i : group) {
+        rotate(i, vector, tr_odd, mj, rot, tmp);
+        sum += rot;
+      }
+      sum /= double(group.size() + 1);
+      rot = sum - mj;
+      norms[0] += std::pow(nda::frobenius_norm(rot), 2);
+      mj = sum;
+    }
+    a.node_sync();
+    mpi.node_comm.all_reduce_in_place_n(norms, 2, std::plus<>{});
+    return norms[1] > 0.0 ? std::sqrt(norms[0] / norms[1]) : 0.0;
+  }
+
   void check(auto& comm, auto const& a, bool vector, std::string const& label, bool tr_odd = false) const {
     const long nk = k.rep.size(), nb = sewing.shape()[1];
     nda::array<ComplexType, 2> tmp(nb,nb), rot(nb,nb);

@@ -769,6 +769,12 @@ void lr_driver::apply_kernel(
     sArray_t<Array_view_5D_t>* sDeltaSigma_term2_tskij,
     nda::array<ComplexType, 4>* DeltaF_PQ_out) {
 
+  // field_ibz: remove the numerical error that breaks the little group of k from the kernel output (lr_field_stars::project_little_group)
+  auto average_little_group = [&](auto& a) {
+    if (p.field_stars)
+      _little_group_defect = std::max(_little_group_defect, p.field_stars->project_little_group(*_mpi, a, p.vector_source, p.tr_odd));
+  };
+
   // The operator alone takes the static inputs and the IBC correction.
   const lr_kernel_spec& terms = precond ? p.precond_kernel : p.kernel;
   if (terms.has_F()) {
@@ -784,6 +790,7 @@ void lr_driver::apply_kernel(
         !precond && p.include_xc,
         hsex ? &(*hsex) : nullptr,
         p.exclude_hartree_head);
+    average_little_group(sDeltaF_out);
     _Timer.stop("LR_HF");
     _mpi->comm.barrier();
   }
@@ -793,6 +800,9 @@ void lr_driver::apply_kernel(
     utils::check(pDeltaG_tskij != nullptr, "lr_driver::apply_kernel: Σ kernel requires ΔG(τ).");
     apply_kernel_gw(*pDeltaSigma_out, *pDeltaG_tskij, thc, p,
                     sDeltaSigma_term2_tskij);
+    _Timer.start("LR_GW_SIGMA");
+    average_little_group(*pDeltaSigma_out);
+    _Timer.stop("LR_GW_SIGMA");
   }
 }
 
@@ -1741,6 +1751,11 @@ void lr_driver::print_timers(solvers::lr_rpa_pi* pi_solver,
   if (_backward_dG_R)
     app_log(2, "field_ibz: backward dG^R from Pi used in {} kernel calls; largest ||dG - dG^dagger|| / ||dG|| = {:.3e}",
             _backward_dG_R_calls_used, _backward_dG_R_max_defect);
+  if (_little_group_defect > 0.0)
+    app_log(2, "field_ibz: largest little-group-breaking share removed from dF, dSigma = {:.3e}", _little_group_defect);
+  if (_little_group_defect > 1e-6)
+    app_log(1, "  [WARNING] field_ibz: a share {:.3e} of dF or dSigma broke the little group of k and was removed. Numerical error is of the "
+               "order 1e-9 or less: a term of the kernel may break the symmetry.", _little_group_defect);
   // The hessian clocks are reported by lr_hessian_t::print_timers.
 }
 
