@@ -57,6 +57,16 @@ namespace methods
 
 namespace mpi3 = boost::mpi3;
 
+// Value of the option "ecut_center" ("origin" by default), lower-cased and validated. Used by the thc constructor and
+// by make_thc, which compares it with the value saved in an existing THC file.
+inline std::string read_ecut_center(ptree const& pt)
+{
+  auto c = io::get_value_with_default<std::string>(pt,"ecut_center","origin");
+  io::tolower(c);
+  utils::check(c == "origin" or c == "q", "thc: Invalid ecut_center: '{}'. Valid values: 'origin', 'q'.", c);
+  return c;
+}
+
 class thc
 {
   template<int N>
@@ -94,6 +104,8 @@ class thc
   void print_metadata();
 
   auto get_ecut() const { return ecut; }
+  // "origin": V(q) sums over the sphere |G|^2 <= 2 ecut (rho_g); "q": over |G - Q|^2 <= 2 ecut
+  std::string const& get_ecut_center() const { return ecut_center; }
   auto const& get_fft_mesh() const { return rho_g.mesh(); }
   // Semilocal xc-kernel matrix Vxc(q,u,v), built during evaluate() when
   // Vxc_file is set. Same shape/distribution as the Coulomb matrix, but a
@@ -346,11 +358,30 @@ class thc
   // pw cutoff for density grid  
   double ecut = 0.0;
 
+  // centre of the plane-wave sphere summed in V(q): "origin" or "q"
+  std::string ecut_center = "origin";
+
   // truncated density grid
   grids::truncated_g_grid rho_g; 
 
   // maps from the wfc truncated grid to full fft grid of rho_g  
   math::shm::shared_array<nda::array_view<long,1>> swfc_to_rho;
+
+  // FFT slots of the G axis of the interpolating vectors Z(q,u,G): rho_g.gv_to_fft() for "origin"; for "q" the
+  // union over the IBZ q of the slots of the spheres |G - Q|^2 <= 2 ecut, rho_g.gv_to_fft() first
+  memory::unified_array<long,1> coul_slots;
+  // smallest number of G in a sphere S_q over the IBZ q ("q"), else rho_g.size(); bounds the rank of the fit
+  long npw_min = 0;
+
+  // Labels of the columns coul_slots in the Coulomb sphere of q: (Miller (n,3), G cartesian (n,3), in_sphere (n)).
+  // Called by intvec_impl (mask, v(|G - Q|)), build_Vxc_quv (xc kernel) and the constructor (npw_min) so that all see
+  // the same sphere: |G - Q|^2 <= 2 ecut for "q", the slots of rho_g (dk = 0) for "origin".
+  auto coulomb_sphere_labels(nda::ArrayOfRank<1> auto const& Qvec) const
+  {
+    nda::array<double,1> dk(3);
+    for(int a=0; a<3; ++a) dk(a) = (ecut_center == "q" ? -Qvec(a) : 0.0);
+    return grids::sphere_labels(coul_slots,rho_g.mesh(),mf->recv(),rho_g.ecut(),dk);
+  }
 
   // object that evaluates potential, v[G,Q]
   pots::potential_t vG;  

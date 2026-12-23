@@ -904,6 +904,11 @@ nda::array<ComplexType, 3> lr_thc::compute_delta_V(
 
   auto const& mf = *_reader.MF();
 
+  // δV below differentiates the origin-centred sphere sum over rho_g; the q-centred map is not differentiated.
+  utils::check(_reader.ecut_center() == "origin",
+               "lr_thc::compute_delta_V: not implemented for a THC Coulomb matrix built with ecut_center = '{}'; "
+               "it differentiates the origin-centred sphere sum.", _reader.ecut_center());
+
   utils::check(mf.npol() == 1,
                "lr_thc::compute_delta_V: non-collinear (npol > 1) not supported.");
   utils::check(mf.nkpts() == mf.nkpts_ibz(),

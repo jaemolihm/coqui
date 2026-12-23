@@ -25,6 +25,11 @@
 #include "catch2/catch.hpp"
 #include <complex>
 #include <algorithm>
+#include <array>
+#include <cmath>
+#include <random>
+#include <set>
+#include <vector>
 #include "stdio.h"
 
 #include "configuration.hpp"
@@ -40,6 +45,7 @@
 #include "h5/h5.hpp"
 #include "nda/nda.hpp"
 #include "nda/blas.hpp"
+#include "nda/linalg.hpp"
 #include "nda/h5.hpp"
 
 #include "mean_field/MF.hpp"
@@ -1048,5 +1054,264 @@ TEST_CASE("thc_chol_ls", "[methods]") {
 }
 #endif
 */
+
+
+// largest number of aliases m + t.mesh (t in {-2..2}^3) of one slot m of the Miller box that lie in the sphere
+// |G + dk|^2 <= 2 ecut, over all slots
+long max_aliases(nda::ArrayOfRank<1> auto const& mesh, nda::ArrayOfRank<2> auto const& recv, double ecut,
+                 nda::ArrayOfRank<1> auto const& dk)
+{
+  long nmax = 0;
+  for(long i0=-long(mesh(0))/2; i0<=long(mesh(0))/2; ++i0)
+  for(long i1=-long(mesh(1))/2; i1<=long(mesh(1))/2; ++i1)
+  for(long i2=-long(mesh(2))/2; i2<=long(mesh(2))/2; ++i2) {
+    long cnt = 0;
+    for(long t0=-2; t0<=2; ++t0) for(long t1=-2; t1<=2; ++t1) for(long t2=-2; t2<=2; ++t2) {
+      double h[3];
+      for(int a=0; a<3; ++a)
+        h[a] = double(i0+t0*mesh(0))*recv(0,a) + double(i1+t1*mesh(1))*recv(1,a) + double(i2+t2*mesh(2))*recv(2,a) + dk(a);
+      if(h[0]*h[0]+h[1]*h[1]+h[2]*h[2] <= 2.0*ecut) ++cnt;
+    }
+    nmax = std::max(nmax,cnt);
+  }
+  return nmax;
+}
+
+// dk = -L/2 for the shortest vector L of the mesh superlattice {sum_i t_i N_i b_i}: the origin and L are both at the
+// distance |L|/2 from the centre of the sphere |G + dk|^2 <= 2 ecut
+nda::array<double,1> dk_at_shortest_superlattice_midpoint(nda::ArrayOfRank<1> auto const& mesh,
+                                                          nda::ArrayOfRank<2> auto const& recv)
+{
+  double l2min = 1e300;
+  nda::array<double,1> L(3), Lmin(3);
+  for(long t0=-3; t0<=3; ++t0) for(long t1=-3; t1<=3; ++t1) for(long t2=-3; t2<=3; ++t2) {
+    if(t0==0 and t1==0 and t2==0) continue;
+    for(int a=0; a<3; ++a) L(a) = double(t0*mesh(0))*recv(0,a) + double(t1*mesh(1))*recv(1,a) + double(t2*mesh(2))*recv(2,a);
+    double l2 = L(0)*L(0)+L(1)*L(1)+L(2)*L(2);
+    if(l2 < l2min) { l2min = l2; Lmin = L; }
+  }
+  nda::array<double,1> dk(3);
+  for(int a=0; a<3; ++a) dk(a) = -0.5*Lmin(a);
+  return dk;
+}
+
+// The q-centred Coulomb sphere S_q = {G : |G - Q|^2 <= 2 ecut} (ecut_center = "q") on the THC mesh.
+//  (a) at Q = 0 the labels of rho_g.gv_to_fft() reproduce rho_g bit for bit (S_0 = rho_g);
+//  (b) for every IBZ q and every lattice rotation R with R Q = Q + G0: {R (G - Q)} over S_q equals {G - Q} as a
+//      set. The same set built on rho_g (ecut_center = "origin") breaks it for some umklapp rotation (G0 != 0);
+//  (c) shifted_sphere_ecut_max(mesh): below it no slot has two aliases in S_q for any q (checked on random dk),
+//      above it one does (dk = -L/2, L the shortest mesh-superlattice vector).
+TEST_CASE("thc_ecut_center_q_geometry", "[methods]")
+{
+  auto& mpi = utils::make_unit_test_mpi_context();
+  auto mf = mf::default_MF(mpi, "qe_lih222_sym");
+
+  auto pt = make_thc_ptree(mf.ecutrho()*0.3,1,1024,1e-4,1);
+  pt.put("ecut_center","q");
+  methods::thc thc(std::addressof(mf), *mpi, pt);
+  REQUIRE( thc.get_ecut_center() == "q" );
+  auto const& rho_g = thc.get_rho_g();
+  auto const& recv = mf.recv();
+  auto mesh = rho_g.mesh();
+  double ecut = rho_g.ecut();
+  nda::array<double,1> dk0(3);
+  dk0() = 0.0;
+
+  // (a)
+  {
+    auto [miller,gcart,in_sphere] = grids::sphere_labels(rho_g.gv_to_fft(),mesh,recv,ecut,dk0);
+    REQUIRE( rho_g.size() > 0 );
+    for(long g=0; g<rho_g.size(); ++g) {
+      REQUIRE( in_sphere(g) );
+      for(int a=0; a<3; ++a) REQUIRE( gcart(g,a) == rho_g.g_vectors()(g,a) );  // bitwise
+    }
+  }
+
+  // lattice rotations: R b_i = sum_j M_ij b_j with M integer and R orthogonal, i.e. R = B^T M^T B^-T (B: rows b_i)
+  using mat_t = std::array<std::array<double,3>,3>;
+  auto matmul = [](mat_t const& X, mat_t const& Y) {
+    mat_t Z{};
+    for(int i=0; i<3; ++i) for(int j=0; j<3; ++j) for(int k=0; k<3; ++k) Z[i][j] += X[i][k]*Y[k][j];
+    return Z;
+  };
+  auto matT = [](mat_t const& X) {
+    mat_t Z{};
+    for(int i=0; i<3; ++i) for(int j=0; j<3; ++j) Z[i][j] = X[j][i];
+    return Z;
+  };
+  mat_t B{}, Binv{};
+  {
+    nda::matrix<double> Bn(3,3);
+    for(int i=0; i<3; ++i) for(int j=0; j<3; ++j) Bn(i,j) = recv(i,j);
+    nda::inverse3_in_place(Bn);
+    for(int i=0; i<3; ++i) for(int j=0; j<3; ++j) { B[i][j] = recv(i,j); Binv[i][j] = Bn(i,j); }
+  }
+  std::vector<mat_t> rots;
+  for(long code=0; code<19683; ++code) {
+    mat_t M{};
+    long c = code;
+    for(int i=0; i<3; ++i) for(int j=0; j<3; ++j) { M[i][j] = double(c%3-1); c/=3; }
+    mat_t R = matmul(matmul(matT(B),matT(M)),matT(Binv));
+    mat_t RRt = matmul(R,matT(R));
+    bool ortho = true, ident = true;
+    for(int i=0; i<3; ++i) for(int j=0; j<3; ++j) {
+      ortho = ortho and (std::abs(RRt[i][j]-(i==j?1.0:0.0)) < 1e-8);
+      ident = ident and (std::abs(R[i][j]-(i==j?1.0:0.0)) < 1e-8);
+    }
+    if(ortho and not ident) rots.push_back(R);
+  }
+  REQUIRE( rots.size() > 0 );
+  auto apply = [](mat_t const& R, std::array<double,3> const& w) {
+    std::array<double,3> v{};
+    for(int i=0; i<3; ++i) for(int j=0; j<3; ++j) v[i] += R[i][j]*w[j];
+    return v;
+  };
+
+  // (b)
+  auto key = [](std::array<double,3> const& w) {
+    return std::array<long,3>{long(std::llround(w[0]*1e6)),long(std::llround(w[1]*1e6)),long(std::llround(w[2]*1e6))};
+  };
+  long nfail_q = 0, nfail_origin_umklapp = 0, nfail_origin_plain = 0, numklapp = 0;
+  // G axis of the interpolating vectors: union of the slots of S_q over the IBZ q, rho_g first
+  nda::array<double,2> dk_list(mf.nqpts_ibz(),3);
+  for(long iq=0; iq<mf.nqpts_ibz(); ++iq)
+    for(int a=0; a<3; ++a) dk_list(iq,a) = -mf.Qpts()(iq,a);
+  auto U = grids::sphere_union_slots(rho_g.gv_to_fft(),mesh,recv,ecut,dk_list);
+  REQUIRE( U.size() >= rho_g.size() );
+  for(long g=0; g<rho_g.size(); ++g) REQUIRE( U(g) == rho_g.gv_to_fft(g) );
+  for(long iq=0; iq<mf.nqpts_ibz(); ++iq) {
+    std::array<double,3> Q{mf.Qpts()(iq,0),mf.Qpts()(iq,1),mf.Qpts()(iq,2)};
+    nda::array<double,1> dk(3);
+    for(int a=0; a<3; ++a) dk(a) = -Q[a];
+    auto [miller,gcart,in_sphere] = grids::sphere_labels(U,mesh,recv,ecut,dk);
+    std::set<std::array<long,3>> Sq, So;
+    std::vector<std::array<double,3>> wq, wo;
+    for(long g=0; g<U.size(); ++g) {
+      std::array<double,3> w;
+      for(int a=0; a<3; ++a) w[a] = gcart(g,a) - Q[a];
+      if(in_sphere(g)) { Sq.insert(key(w)); wq.push_back(w); }
+    }
+    for(long g=0; g<rho_g.size(); ++g) {
+      std::array<double,3> wg;
+      for(int a=0; a<3; ++a) wg[a] = rho_g.g_vectors()(g,a) - Q[a];
+      So.insert(key(wg)); wo.push_back(wg);
+    }
+    for(auto const& R : rots) {
+      // R Q = Q + G0 with G0 in the reciprocal lattice: crystal coordinates (R Q - Q) B^-1
+      auto RQ = apply(R,Q);
+      bool in_lg = true, umklapp = false;
+      for(int j=0; j<3; ++j) {
+        double x = 0.0;
+        for(int a=0; a<3; ++a) x += (RQ[a]-Q[a]) * Binv[a][j];
+        in_lg = in_lg and (std::abs(x-std::round(x)) < 1e-8);
+        umklapp = umklapp or (std::abs(std::round(x)) > 0.5);
+      }
+      if(not in_lg) continue;
+      if(umklapp) ++numklapp;
+      auto equal_sets = [&](std::vector<std::array<double,3>> const& ws, std::set<std::array<long,3>> const& S) {
+        for(auto const& w : ws) if(S.count(key(apply(R,w))) == 0) return false;
+        return true;
+      };
+      if(not equal_sets(wq,Sq)) ++nfail_q;
+      if(not equal_sets(wo,So)) { if(umklapp) ++nfail_origin_umklapp; else ++nfail_origin_plain; }
+    }
+  }
+  app_log(2, "thc_ecut_center_q_geometry: umklapp (q,R) pairs: {}, failures: q {}, origin umklapp {}, origin plain {}",
+          numklapp, nfail_q, nfail_origin_umklapp, nfail_origin_plain);
+  REQUIRE( numklapp > 0 );
+  REQUIRE( nfail_q == 0 );               // the q-centred sphere is invariant under every little-group rotation
+  REQUIRE( nfail_origin_plain == 0 );
+  REQUIRE( nfail_origin_umklapp > 0 );   // teeth: the origin-centred sphere is not, for umklapp rotations
+
+  // (c) collision count of max_aliases
+  double ecut_max = grids::shifted_sphere_ecut_max(mesh,recv);
+  REQUIRE( ecut_max > ecut );  // the mesh of this fixture holds the sphere alias-free (else thc has enlarged it)
+  {
+    std::mt19937 gen(7);
+    std::uniform_real_distribution<double> uni(-1.0,1.0);
+    nda::array<double,1> dk(3);
+    for(int trial=0; trial<10; ++trial) {
+      for(int a=0; a<3; ++a) dk(a) = 2.0*uni(gen);
+      REQUIRE( max_aliases(mesh,recv,0.999*ecut_max,dk) <= 1 );
+    }
+  }
+  {
+    auto dk = dk_at_shortest_superlattice_midpoint(mesh,recv);
+    REQUIRE( max_aliases(mesh,recv,1.001*ecut_max,dk) >= 2 );
+  }
+}
+
+// grids::enlarge_mesh_for_shifted_sphere on a simple-cubic cell whose sphere radius in units of |b| has the fractional
+// part 0.7: find_fft_mesh boxes the origin-centred sphere with N = 11, but N |b| < 2 sqrt(2 ecut), so a slot can carry
+// two aliases of the q-centred sphere; the enlarged mesh (13) cannot.
+TEST_CASE("thc_ecut_center_mesh_enlarge", "[methods]")
+{
+  auto& mpi = utils::make_unit_test_mpi_context();
+  double b = 2.0*3.14159265358979323846/10.0;
+  nda::array<double,2> recv(3,3);
+  recv() = 0.0;
+  for(int i=0; i<3; ++i) recv(i,i) = b;
+  double ecut = 0.5*std::pow(5.7*b,2);
+  std::vector<utils::symm_op> symm(1);
+  symm[0].R() = 0.0; symm[0].Rinv() = 0.0; symm[0].ft() = 0.0;
+  for(int i=0; i<3; ++i) { symm[0].R(i,i) = 1.0; symm[0].Rinv(i,i) = 1.0; }
+
+  nda::array<int,1> mesh = grids::find_fft_mesh(mpi->comm,ecut,recv,symm);
+  REQUIRE( mesh(0) == 11 );
+  REQUIRE( ecut >= grids::shifted_sphere_ecut_max(mesh,recv) );
+  // teeth: the sphere centred at the midpoint of the shortest superlattice vector puts two aliases on one slot
+  REQUIRE( max_aliases(mesh,recv,ecut,dk_at_shortest_superlattice_midpoint(mesh,recv)) >= 2 );
+
+  nda::array<int,1> mesh2 = grids::enlarge_mesh_for_shifted_sphere(mesh,ecut,recv,symm);
+  REQUIRE( mesh2(0) == 13 );
+  REQUIRE( mesh2(1) == 13 );
+  REQUIRE( mesh2(2) == 13 );
+  REQUIRE( ecut < grids::shifted_sphere_ecut_max(mesh2,recv) );
+  REQUIRE( max_aliases(mesh2,recv,ecut,dk_at_shortest_superlattice_midpoint(mesh2,recv)) <= 1 );
+  // a mesh that already holds is returned unchanged
+  nda::array<int,1> mesh3 = grids::enlarge_mesh_for_shifted_sphere(mesh2,ecut,recv,symm);
+  REQUIRE( mesh3(0) == mesh2(0) );
+}
+
+// thc with ecut_center = "q" on a simple-cubic mean field (SrVO3, ecut = 1.4 ecutwfc): the FFT mesh of the origin sphere
+// (find_fft_mesh) is too small for the q-centred sphere, so the constructor enlarges it (and logs it); the build then
+// runs on the larger mesh (swfc_to_rho, pivot search, Muv). The mesh is the one of grids::enlarge_mesh_for_shifted_sphere
+// and holds the sphere alias-free, while "origin" keeps the find_fft_mesh mesh.
+TEST_CASE("thc_ecut_center_mesh_enlarge_wiring", "[methods]")
+{
+  auto& mpi = utils::make_unit_test_mpi_context();
+  auto mf = mf::default_MF(mpi, "qe_svo222_sym");
+  REQUIRE( mf.has_wfc_grid() );
+  double ecut = 1.4*mf.wfc_truncated_grid()->ecut();
+
+  auto pt_origin = make_thc_ptree(ecut,1,1024,1e-3,1);
+  methods::thc thc_origin(std::addressof(mf), *mpi, pt_origin);
+  auto mesh0 = thc_origin.get_fft_mesh();
+
+  auto pt_q = make_thc_ptree(ecut,1,1024,1e-3,1);
+  pt_q.put("ecut_center","q");
+  methods::thc thc_q(std::addressof(mf), *mpi, pt_q);
+  auto mesh = thc_q.get_fft_mesh();
+
+  // the origin mesh is not alias-free for this ecut, the enlarged one is
+  nda::array<int,1> m0(3);
+  for(int i=0; i<3; ++i) m0(i) = int(mesh0(i));
+  REQUIRE( thc_origin.get_rho_g().ecut() >= grids::shifted_sphere_ecut_max(m0,mf.recv()) );
+  auto expected = grids::enlarge_mesh_for_shifted_sphere(m0,thc_origin.get_rho_g().ecut(),mf.recv(),mf.symm_list());
+  for(int i=0; i<3; ++i) {
+    REQUIRE( mesh(i) == expected(i) );
+    REQUIRE( mesh(i) > mesh0(i) );
+  }
+  nda::array<int,1> m(3);
+  for(int i=0; i<3; ++i) m(i) = int(mesh(i));
+  REQUIRE( thc_q.get_rho_g().ecut() < grids::shifted_sphere_ecut_max(m,mf.recv()) );
+  // the same sphere of G at dk = 0
+  REQUIRE( thc_q.get_rho_g().size() == thc_origin.get_rho_g().size() );
+
+  // the build runs on the larger mesh
+  auto [ri,Xa,Xb] = thc_q.interpolating_points<HOST_MEMORY>();
+  REQUIRE( ri.size() > 0 );
+  auto Muv = thc_q.evaluate<HOST_MEMORY>(ri,Xa,Xb);
+}
 
 } // bdft_tests

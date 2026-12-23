@@ -102,8 +102,10 @@ xc_kernel_fields_t read_xc_kernel_fields(std::string const& fname,
  * Vxc^q_{uv} for one q-point, from the interpolating vectors in G-space.
  *
  * @param xc         - [INPUT] kernel fields on their own (finer or equal) mesh
- * @param rho_g      - [INPUT] truncated G-grid the interpolating vectors live on
- * @param zeta_uG    - [INPUT] (Np, rho_g.size()) zeta^q_u(G), replicated
+ * @param miller     - [INPUT] (nG, 3) integer (Miller) label of each G column of zeta_uG
+ * @param gcart      - [INPUT] (nG, 3) the same G in Cartesian coordinates
+ * @param active     - [INPUT] (nG) false for a column outside the Coulomb sphere; its zeta is zero and it is skipped
+ * @param zeta_uG    - [INPUT] (Np, nG) zeta^q_u(G), replicated
  * @param q_cart     - [INPUT] q in Cartesian coordinates (2*pi included)
  * @param volume     - [INPUT] cell volume
  * @param block_size - [INPUT] number of pivots per real-space block
@@ -115,7 +117,9 @@ xc_kernel_fields_t read_xc_kernel_fields(std::string const& fname,
  */
 nda::array<ComplexType, 2> compute_Vxc_for_q(
     xc_kernel_fields_t const& xc,
-    grids::truncated_g_grid const& rho_g,
+    nda::array<long, 2> const& miller,
+    nda::array<double, 2> const& gcart,
+    nda::array<bool, 1> const& active,
     nda::array<ComplexType, 2> const& zeta_uG,
     nda::stack_array<double, 3> const& q_cart,
     double volume,

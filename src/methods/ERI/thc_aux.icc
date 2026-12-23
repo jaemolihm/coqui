@@ -930,7 +930,7 @@ auto thc::get_ZquG_Cquv(nda::MemoryArrayOfRank<1> auto const& IPts,
     std::array<long, 3> block_size = { 
       1,  // keep at one to minimize load imbalance 
       std::min(long(default_block_size), std::min(nIpts/pgrid[1], nIpts/pgrid[2]) ),
-      std::min(long(default_block_size), rho_g.size()/pgrid[2] )
+      std::min(long(default_block_size), coul_slots.size()/pgrid[2] )
     };
     app_log(2," - block sizes: ({},{},{})",block_size[0],block_size[1],block_size[2]);
     app_log(2," - Calculating Zqur with fft algorithm ");
@@ -1204,18 +1204,18 @@ auto thc::get_ZquG_Cquv_rspace(nda::MemoryArrayOfRank<1> auto const& IPts,
 
     Timer.start("ALLOC");
     auto Z_{make_distributed_array<local_uArray_t>(mpi->comm,Z_qur.grid(),
-              {nqpts_ibz,nIpts,rho_g.size()})};
+              {nqpts_ibz,nIpts,coul_slots.size()})};
     Timer.stop("ALLOC");
     // copy from fft mesh to reduced g-grid
     for( auto [iq,q] : itertools::enumerate(Z_qur.local_range(0)) ) {
-      // Z_(iq, :, :) = Z_qux(iq, :, gv_to_fft)
-      nda::copy_select(false,1,rho_g.gv_to_fft(), 
+      // Z_(iq, :, :) = Z_qux(iq, :, coul_slots)
+      nda::copy_select(false,1,coul_slots, 
                        ComplexType(1.0),Z_qur.local()(iq,all,all),
                        ComplexType(0.0),Z_.local()(iq,all,all));
     }
     Z_qur.reset(); // returning memory in case it is needed!
     auto Z2_{make_distributed_array<local_uArray_t>(mpi->comm,pgrid,
-                                                    {nqpts_ibz,nIpts,rho_g.size()},
+                                                    {nqpts_ibz,nIpts,coul_slots.size()},
                                                     block_size)};
     Timer.start("COMM");
     math::nda::redistribute(Z_,Z2_);
@@ -1341,7 +1341,7 @@ auto thc::get_ZquG_Cquv_fft(nda::MemoryArrayOfRank<1> auto const& IPts,
     // the largest memory usage is in get_ZquG_Cquv, so using just that
     mem = ( 
             /* global distributed memory  */
-            nqpts_ibz*nIpts*(rho_g.size()+nIpts)/ntasks                  +  // Z_qug, C_quv
+            nqpts_ibz*nIpts*(coul_slots.size()+nIpts)/ntasks                  +  // Z_qug, C_quv
             nspins*nkpts_ibz*a_range.size()*npol*wfc_grid->size()/ntasks      +  // dPsia 
       
             /* local memory */
@@ -1353,7 +1353,7 @@ auto thc::get_ZquG_Cquv_fft(nda::MemoryArrayOfRank<1> auto const& IPts,
             ((Xb!=nullptr?3.0:2.0)*nkpts-nkpts_trev_pairs)*rho_g.nnr()          // Tkur_a, TRur_a
           );
     if(ntasks > 1) {
-      mem = std::max( mem, 4.0*nqpts_ibz*nIpts*rho_g.size()/ntasks); // redistribute Z_qug at the end
+      mem = std::max( mem, 4.0*nqpts_ibz*nIpts*coul_slots.size()/ntasks); // redistribute Z_qug at the end
       mem = std::max( mem, 4.0*nqpts_ibz*nIpts*nIpts/ntasks); // redistribute C_quv at the end
     }
     mem *= sizeof(ComplexType) / (1024.0 * 1024.0 * 1024.0); 
@@ -1370,7 +1370,7 @@ auto thc::get_ZquG_Cquv_fft(nda::MemoryArrayOfRank<1> auto const& IPts,
   // C(q,u,v)
   Timer.start("ALLOC");
   auto Z_qug = math::nda::make_distributed_array<local_3Array_t>(mpi->comm,{1,mpi->comm.size(),1},
-                {nqpts_ibz,nIpts,rho_g.size()});
+                {nqpts_ibz,nIpts,coul_slots.size()});
   auto C_quv = math::nda::make_distributed_array<local_3Array_t>(mpi->comm,{1,mpi->comm.size(),1},
                 {nqpts_ibz,nIpts,nIpts});
   utils::check(Z_qug.local_range(0) == C_quv.local_range(0) and
@@ -1880,7 +1880,7 @@ auto thc::get_ZquG_Cquv_fft(nda::MemoryArrayOfRank<1> auto const& IPts,
         auto Irng = nda::range(b0,b0+nI);
         arch::set_device_synchronization(false);
         for( auto iq : nda::range(nqpts_ibz) )
-          nda::copy_select(false,1,rho_g.gv_to_fft(),ComplexType(1.0),Z3D(iq,all,all),
+          nda::copy_select(false,1,coul_slots,ComplexType(1.0),Z3D(iq,all,all),
                            ComplexType(1.0),Z_qug.local()(iq,Irng,all));
         arch::set_device_synchronization(true);
       }
@@ -1983,7 +1983,7 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
     // the largest memory usage is in get_ZquG_Cquv, so using just that
     mem = ( 
             /* global distributed memory  */
-            nqpts_ibz*nIpts*(rho_g.size()+nIpts)/nnodes                  +  // Z_qug, C_quv
+            nqpts_ibz*nIpts*(coul_slots.size()+nIpts)/nnodes                  +  // Z_qug, C_quv
             nspins*nkpts_ibz*a_range.size()*npol*wfc_grid->size()/nnodes      +  // dPsia 
       
             /* shared memory per node */
@@ -2014,7 +2014,7 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
   } 
   Timer.start("A_darray");
   memory::darray_t<local_3Array_t,mpi3::communicator> Z_qug(std::addressof(mpi->comm), {1,ntasks,1},
-                {nqpts_ibz,nIpts,rho_g.size()},{nqpts_ibz,nI1_core-nI0_core,rho_g.size()},
+                {nqpts_ibz,nIpts,coul_slots.size()},{nqpts_ibz,nI1_core-nI0_core,coul_slots.size()},
                 {0,nI0_core,0},{1,1,1});
   memory::darray_t<local_3Array_t,mpi3::communicator> C_quv(std::addressof(mpi->comm), {1,ntasks,1},
                 {nqpts_ibz,nIpts,nIpts},{nqpts_ibz,nI1_core-nI0_core,nIpts},
@@ -2658,11 +2658,11 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
                                                          TRur_1d.data());
         long u0 = Z_qug.local_range(1).first();
         long u1 = Z_qug.local_range(1).last();
-        // Z_qug(iq, :, :) += Z2D(iq, :, gv_to_fft)
+        // Z_qug(iq, :, :) += Z2D(iq, :, coul_slots)
         for( auto iq : nda::range(nqpts_ibz) ) {
           for( auto [i,iu] : itertools::enumerate(iu_for_sXb(ib, node_id, nda::range(nI))) ) {
             if(iu >= u0 and iu < u1)
-              nda::copy_select(false,rho_g.gv_to_fft(),out_alpha,Z3D(iq,i,all),
+              nda::copy_select(false,coul_slots,out_alpha,Z3D(iq,i,all),
                    out_beta,Z_qug.local()(iq,iu-u0,all));
           }
         }
