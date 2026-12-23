@@ -364,8 +364,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt,
  * The block is the phonon x phonon electronic part of the force constants only: no ionic, ⟨∂²V_ion⟩ or LO-TO term.
  * It is the exact derivative of the checkpoint's ground-state map only for method none on a bare-G0 checkpoint, HF on
  * HF and GW on scGW; other pairs (GW0 on scGW, Hartree on HF) run and are logged.
- * Requires nspin = 1, npol = 1 and a full-BZ mean field (a full_bz_view is one; efield = true does not take a view)
- * with the radial pseudopotential data of the bare vertex.
+ * Requires nspin = 1, npol = 1 and a full-BZ mean field (a full_bz_view is one) with the radial pseudopotential data of the bare vertex.
  * `output` must be an existing .mbpt.h5; its linear_response/ and linear_response_efield/ groups (of any earlier run_lr,
  * run_lr_efield or run_phonon) are deleted right before this run writes its first result: a rejected or aborted run
  * leaves the file as it was.

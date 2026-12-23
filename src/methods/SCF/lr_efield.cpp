@@ -801,8 +801,8 @@ inline std::string field_ibz_ineligible_reason(mf::MF const& mf, thc_reader_t& t
  *   - Phase A2 runs at fixed μ (no fix_density), as the field solves do.
  * The returned lr_efield_output also carries Z_ion and the field form Z^el when born_charges is set.
  *
- * Requires a full-BZ, npol = 1 mean field with the velocity matrix v0 (pw2coqui add_velocity), and a ground state
- * whose self-energy is that of `method` (Σ = 0 for none/Hartree/HF, the GW Σ for GW0 and GW).
+ * Requires a full-BZ, npol = 1 mean field (a full_bz_view is one: the IBZ checkpoint is expanded in memory, W recomputed)
+ * with the velocity matrix v0 (pw2coqui add_velocity), and a ground state whose self-energy is that of `method` (Σ = 0 for none/Hartree/HF, the GW Σ for GW0 and GW).
  *
  * @return the hessian of all modes, the extra-mode iteration counts, Z_ion and Z^el of the field solves
  */
@@ -867,9 +867,6 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   utils::check(!field_ibz || orig_mf->nkpts_ibz() < orig_mf->nkpts(),
                "run_lr_efield_calc: field_ibz needs a symmetry-reduced mean field and THC (nkpts_ibz < nkpts), but nkpts_ibz = nkpts = {}. "
                "Use the IBZ mean field and its THC, or run without field_ibz on the full-BZ input.", orig_mf->nkpts());
-  utils::check(not orig_mf->is_parent_unfold_view(),
-               "run_lr_efield_calc: a full_bz_view input is not supported; pass the symmetry-reduced mean field and THC "
-               "with field_ibz, or an unfolded full-BZ set.");
   std::shared_ptr<mf::MF> full_mf_owner;
   std::optional<thc_reader_t> full_thc_owner;
   lap("1.1 input parse");
@@ -888,8 +885,9 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   auto mf = field_ibz ? full_mf_owner : orig_mf;
   thc_reader_t& thc = field_ibz ? *full_thc_owner : orig_thc;
   utils::check(mf->nkpts() == mf->nkpts_ibz(),
-               "run_lr_efield_calc: the mean field is symmetry-reduced (nkpts_ibz = {} < nkpts = {}). Unfold it to "
-               "the full BZ first (mean_field.unfold_mf and post_proc.unfold_checkpoint).", mf->nkpts_ibz(), mf->nkpts());
+               "run_lr_efield_calc: the mean field is symmetry-reduced (nkpts_ibz = {} < nkpts = {}). Pass "
+               "h_int.full_bz_view(mean_field.full_bz_view()) with recompute_W = true, set field_ibz for a cubic crystal, or unfold "
+               "on disk (mean_field.unfold_mf and post_proc.unfold_checkpoint).", mf->nkpts_ibz(), mf->nkpts());
   utils::check(mf->npol() == 1, "run_lr_efield_calc: npol = {} is not supported, only npol = 1.", mf->npol());
   utils::check(mf->has_v0(),
                "run_lr_efield_calc: the mean field has no velocity matrix Orbitals/v0_skxij. Regenerate it with "
@@ -907,6 +905,10 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   kernel_x.hartree = false;
   kernel_x.sigma_G_dW = false;
   const bool has_sigma = kernel_a.has_sigma();
+  // A full_bz_view input expands the IBZ checkpoint in memory (load_lr_unperturbed_state), but not a stored W
+  utils::check(recompute_W || !has_sigma || !mf->is_parent_unfold_view() || field_ibz,
+               "run_lr_efield_calc: a stored W has the IBZ q points of the ground state and cannot be read on a full_bz_view "
+               "mean field; pass recompute_W=True.");
 
   // The response head Δε⁻¹ (ΔW rung, G·ΔW) takes the override response_div_treatment if given, else the div_treatment of the checkpoint
   // (read after the ground state is checked, see "equilibrium head" below). The checks of the override come first, before any setup.

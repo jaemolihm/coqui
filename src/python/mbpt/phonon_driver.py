@@ -68,10 +68,9 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
     h_int : ThcCoulomb
         THC Coulomb integrals of a full-BZ, nspin = 1, npol = 1 mean field with the radial pseudopotential data of the
         bare vertex (``vloc_radial``, ``z_valence``). With ``efield`` also the velocity matrix ``Orbitals/v0_skxij``.
-        With a symmetry-reduced ground state and ``efield=False`` pass the in-memory view
+        With a symmetry-reduced ground state pass the in-memory view
         ``h_int.full_bz_view(mf.full_bz_view())`` with ``recompute_W=True`` (required whenever W is read: a GW kernel
-        or HSEX); no unfolded h5 file is written. ``efield=True`` rejects a view; see run_lr for its other
-        restrictions.
+        or HSEX); no unfolded h5 file is written. See run_lr for the restrictions of a view.
     q_vec : array_like (3,)
         Phonon wavevector in crystal coordinates; must be 0 with ``efield``.
     method : {"none", "Hartree", "HF", "GW0", "GW", "HSEX"}

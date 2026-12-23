@@ -58,7 +58,10 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
         ``input_iter``, ``h0_source``, as run_lr.
     h_int : ThcCoulomb
         THC Coulomb integrals of a full-BZ, npol = 1 mean field that carries ``Orbitals/v0_skxij`` (with
-        ``field_ibz``: of its symmetry-reduced counterpart).
+        ``field_ibz``: of its symmetry-reduced counterpart). With a symmetry-reduced ground state of any crystal system pass
+        the in-memory view ``h_int.full_bz_view(mf.full_bz_view())`` with ``recompute_W=True`` (required for GW0 and GW): the
+        IBZ checkpoint is expanded in memory and no unfolded h5 file is written; the three field directions are solved on
+        the full BZ.
     method : {"none", "Hartree", "HF", "GW0", "GW"}
         Kernel ladder rung. The ground state must have the self-energy of the rung: Sigma = 0 for
         none/Hartree/HF, the GW Sigma for GW0 and GW (checked in C++). "GW" is the full kernel
