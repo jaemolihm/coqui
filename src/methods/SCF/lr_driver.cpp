@@ -374,7 +374,7 @@ void lr_driver::lr_setup(
   // representatives have the size listed for them; field stars have no copy)
   const bool W_q_copy = K.sigma_G_dW && p.w_irrep_blocks && !p.field_stars && !p.tr_pairing && active_W(*W_ops,p) &&
       solvers::lr_scr_coulomb_t::w_blocks_need_own_layout(_mpi->comm.size(), active_W(*W_ops,p)->global_shape()[0],
-                                                          active_W(*W_ops,p)->global_shape()[1], thc.Np());
+                                                          active_W(*W_ops,p)->global_shape()[1]);
   print_memory_estimate(thc.Np(), K.has_sigma(), K.sigma_G_dW, n_sigma_prev,
                         inner_hist, !p.precond_kernel.empty() && !borrow_delta_G,
                         p.fix_density && _lr_dyson.is_q_gamma(),
@@ -1646,7 +1646,7 @@ void lr_driver::print_distribution_summary(long NP, bool any_Sigma, bool needs_d
   if (needs_dW) {
     auto [w_pg, w_bs] = solvers::scr_coulomb_fourier_t::ft_buffer_dist(nproc, {nwbh, nq_W, NP, NP});
     const char* arrs = is_q_gamma() ? "FT staging buffers, dW_full_wqPQ"
-                                    : "FT staging buffers, dW_full_wqPQ, _dW_full_qpQ";
+                                    : "FT staging buffers, dW_full_wqPQ, _dW_full_qpQ (w_irrep_blocks: see the LR W blocks line)";
     app_log(2, "    {:<22s}{:<30s}{}", "aux q-dist (ω-side)",
             pg4(w_pg, "(w,q,P,Q)"),
             fmt::format("{}; (P,Q) block {}x{}", arrs, w_bs[2], w_bs[3]));

@@ -112,8 +112,6 @@ class wq_tail_balance_t {
       _n_kept = kept(pool);
     }
     if (pool >= r) _n_borrowed = taken(pool);
-    long nmax = std::max(_n_borrowed, nw) * NP_loc * NQ_loc;
-    utils::check(nmax < INT_MAX, "wq_tail_balance_t: message of {} elements exceeds the MPI int count", nmax);
   }
 
   /// true if any rank of the communicator lends a matrix (same value on every rank)
@@ -171,6 +169,10 @@ class wq_tail_balance_t {
   template<typename F>
   void exchange(bool lend, F&& pack, ComplexType* B_recv, ComplexType const* B_send) const {
     long m = _NP_loc * _NQ_loc;
+    for (auto const* segments : {&_lent, &_borrowed})
+      for (auto const& s : *segments)
+        utils::check((s.w1 - s.w0) * m < INT_MAX, "wq_tail_balance_t: message of {} elements exceeds the MPI int count",
+                     (s.w1 - s.w0) * m);
     std::vector<MPI_Request> req;
     std::vector<nda::array<ComplexType, 3>> owner_buf(_lent.size());
     for (auto [i, s] : itertools::enumerate(_lent)) owner_buf[i].resize(std::array<long, 3>{s.w1 - s.w0, _NP_loc, _NQ_loc});

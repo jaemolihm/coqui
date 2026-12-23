@@ -125,9 +125,8 @@ namespace solvers {
      * layout: ft_buffer_dist of the n_slots q points splits the matrices over (P, Q) tiles, and there are at least as many
      * (iω, q) matrices as ranks. Also read by the memory estimate of lr_driver.
      */
-    static bool w_blocks_need_own_layout(long np, long nw, long n_slots, long NP) {
-      auto pgrid = scr_coulomb_fourier_t::ft_buffer_dist(np, {nw, n_slots, NP, NP}).first;
-      return pgrid[2] * pgrid[3] > 1 && np <= nw * n_slots;
+    static bool w_blocks_need_own_layout(long np, long nw, long n_slots) {
+      return utils::find_proc_grid_max_npools(np, n_slots, 0.2) < np && np <= nw * n_slots;
     }
 
     /**
@@ -161,7 +160,7 @@ namespace solvers {
      *   Δ^Q W^{q}(iω) = W_full^{q+Q}(iω) · Δ^Q Π^{q}(iω) · W_full^{q}(iω)
      * where q is the bosonic wavevector of Coulomb interaction and Q is the perturbation wavevector.
      *
-     * All operands must be on the q-dist distribution (scr_coulomb_fourier_t::ft_buffer_dist) —
+     * All operands must be on one distribution, that of the operands of build_W_full_operands —
      * same processor grid and same (P, Q)
      * block size, since each one's SLATE tile map is built from its own block
      * size. On output, dDeltaPi_wqPQ contains ΔW_c(iω).

@@ -589,7 +589,8 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
         half of the pivot pairs and use the same transpose relation to complete them.
         The code checks the sewing relation for ΔG at two τ points. THC fitting errors can break this
         symmetry, especially at time-reversal-invariant momenta (TRIM), and cause differences from
-        dense results. Requires gw_mode="full", nspin = npol = 1, no DeltaX_left/DeltaX_right,
+        dense results; these depend on the number of ranks, since the halves are cut at the pivot blocks of the ranks.
+        Requires gw_mode="full", nspin = npol = 1, no DeltaX_left/DeltaX_right,
         no dynamic source and no local projection. Defaults to False.
     w_irrep_blocks : bool, optional
         In full GW, apply equilibrium W in little-group blocks. Requires closed pivots and stored parent

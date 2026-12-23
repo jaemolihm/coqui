@@ -112,7 +112,8 @@ namespace solvers {
      * skips the matching redistribute) and build W_full(iω) to match.
      * Only gshape[1..3] (q, P, Q) are read; τ/ω extent is irrelevant.
      *
-     * On the LR path this is *the* distribution every W(iω) is carried on, which
+     * On the LR path this is *the* distribution every W(iω) is carried on (except
+     * the operands of the irrep blocks, lr_scr_coulomb_t::build_W_full_operands), which
      * is an invariant rather than any one producer's preference: it is what makes
      * both transforms fuse — tau_to_w writes straight into W(iω) and w_to_tau
      * reads straight out of it, one global redistribute each instead of two — at

@@ -235,9 +235,9 @@ void lr_scr_coulomb_t::build_W_full_operands(
     const long np = dW_full_wqPQ.communicator()->size();
     const long n_slots = tr_pairing ? long(_reps().size()) : nq;
     // true if the blocks need whole W(iω, q) matrices and ft_buffer_dist of the slots splits them over (P, Q) tiles
-    const bool whole = blocks && w_blocks_need_own_layout(np, nw, n_slots, NP);
+    const bool whole_matrices = blocks && w_blocks_need_own_layout(np, nw, n_slots);
 
-    if (not tr_pairing and not whole) {
+    if (not tr_pairing and not whole_matrices) {
       // All q points on ft_buffer_dist: W_full(q) is the caller's, W_full(q+Q) is exchanged within the q pools
       build_W_full_qpQ(dW_full_wqPQ, thc);
     } else {
@@ -252,31 +252,39 @@ void lr_scr_coulomb_t::build_W_full_operands(
       }
       if (not _is_q_gamma)
         for (long q : slot_q) slot_qpQ.push_back(_kpq_map(q));
-      const bool frequency = whole && lr_w_irrep_cache::frequency_layout(np, nw, n_slots);
+      const bool frequency_rectangles = whole_matrices && lr_w_irrep_cache::frequency_layout(np, nw, n_slots);
 
-      // 1. W_full on a q-undivided layout, where every rank holds all q of its (w, P, Q) block; one redistribute
-      //    serves both row selections. The redistribute only reads its source; the const_cast is for its signature.
-      auto [qloc_pgrid, qloc_bsize] = utils::lr_W_q_local_dist(np, nw, NP, _ranks_per_node);
-      auto W_qloc = make_distributed_array<nda::array<ComplexType, 4>>(*dW_full_wqPQ.communicator(), qloc_pgrid,
-                                                                       {nw, nq, NP, NQ}, qloc_bsize);
-      math::nda::redistribute(const_cast<dArr4D_concrete_t&>(dW_full_wqPQ), W_qloc);
-
-      // 2. W_full(slot) and W_full(slot+Q)
+      // Empty operand of the slots on the layout above
       auto new_operand = [&]() -> dArr4D_concrete_t {
-        if (frequency)
+        if (frequency_rectangles)
           return lr_w_irrep_cache::frequency_buffer(dW_full_wqPQ.communicator(), {nw, n_slots, NP, NQ}, thc, slot_q, slot_qpQ);
         std::array<long, 4> pgrid = {1, np, 1, 1}, bsize = {1, 1, NP, NQ};
-        if (not whole) std::tie(pgrid, bsize) = scr_coulomb_fourier_t::ft_buffer_dist(np, {nw, n_slots, NP, NP});
+        if (not whole_matrices) std::tie(pgrid, bsize) = scr_coulomb_fourier_t::ft_buffer_dist(np, {nw, n_slots, NP, NP});
         return make_distributed_array<nda::array<ComplexType, 4>>(*dW_full_wqPQ.communicator(), pgrid,
                                                                   {nw, n_slots, NP, NQ}, bsize);
       };
-      dArr4D_concrete_t& W_slots = frequency ? blocks->frequency_W.emplace(new_operand()) : _dW_slots_wqPQ.emplace(new_operand());
-      _select_q_rows(W_qloc, slot_q, W_slots);
+      dArr4D_concrete_t& W_slots =
+          frequency_rectangles ? blocks->frequency_W.emplace(new_operand()) : _dW_slots_wqPQ.emplace(new_operand());
       dW_ops = &W_slots;
-      if (not _is_q_gamma) _select_q_rows(W_qloc, slot_qpQ, _dW_full_qpQ_wqPQ.emplace(new_operand()));
-      if (whole)
+      // The redistributes only read their source; the const_cast is for their signature
+      auto& W_full = const_cast<dArr4D_concrete_t&>(dW_full_wqPQ);
+
+      // 1. All q points are slots: W_full(slot) is W_full on the new layout
+      if (not tr_pairing) math::nda::redistribute(W_full, W_slots);
+
+      // 2. Selected rows, W_full(rep) and W_full(slot+Q): from a q-undivided layout, where every rank holds all q of its
+      //    (w, P, Q) block; one redistribute serves both selections
+      if (tr_pairing or not _is_q_gamma) {
+        auto [qloc_pgrid, qloc_bsize] = utils::lr_W_q_local_dist(np, nw, NP, _ranks_per_node);
+        auto W_qloc = make_distributed_array<nda::array<ComplexType, 4>>(*dW_full_wqPQ.communicator(), qloc_pgrid,
+                                                                         {nw, nq, NP, NQ}, qloc_bsize);
+        math::nda::redistribute(W_full, W_qloc);
+        if (tr_pairing) _select_q_rows(W_qloc, slot_q, W_slots);
+        if (not _is_q_gamma) _select_q_rows(W_qloc, slot_qpQ, _dW_full_qpQ_wqPQ.emplace(new_operand()));
+      }
+      if (whole_matrices)
         app_log(2, "LR W blocks: one rank per matrix, {} x {} (iω, q) matrices on {} ranks in {}", nw, n_slots, np,
-                frequency ? "frequency rectangles" : "q pools");
+                frequency_rectangles ? "frequency rectangles" : "q pools");
       _Timer.stop("LR_W_COMM_QPQ");
     }
   }
@@ -310,8 +318,8 @@ void lr_scr_coulomb_t::build_W_full_operands(
  * LR W Dyson in Matsubara frequency space (in-place):
  *   ΔW_c(q, iω) = W_full(q+Q, iω) · ΔΠ(q, iω) · W_full(q, iω)
  *
- * All operands are on the q-dist distribution (scr_coulomb_fourier_t::ft_buffer_dist)
- * {1, nqpools, np_P, np_Q}, with matched grids and matched (P, Q) block sizes.
+ * All operands are on the distribution of the Dyson operands (build_W_full_operands): ft_buffer_dist
+ * {1, nqpools, np_P, np_Q}, or one rank per matrix with irrep blocks; matched grids and (P, Q) block sizes.
  * For Q=Γ the (q+Q) sector is local; for Q≠Γ we fetch the required W_full slices
  * from peers within q_pool_comm via Alltoallv.
  *
@@ -435,7 +443,7 @@ void lr_scr_coulomb_t::lr_dyson_W_in_place(
   if (_blocks && _blocks->kept>=0) {
     // Lent matrices: guests solve in the shared plane of the node, or on ΔΠ rows sent to them (lr_w_irrep_cache::solve_lent)
     utils::check(nq_loc==1 && _is_q_gamma && !weighted && !balance.active() && (shared || DeltaPi_loc.indexmap().is_contiguous()),
-                 "LR W: lent matrices require whole frequency rows of one q on the Γ field layout");
+                 "LR W: lent matrices require whole frequency rows of one q at Q = Γ");
     _blocks->solve_lent(comm, DeltaPi_loc.data(), origin[1]*nw_g + origin[0], shared, NP_loc, NQ_loc,
         [&](long iw) { solve(iw,0); },
         [&](long i, nda::array_view<ComplexType,2> matrix) {
@@ -499,8 +507,7 @@ void lr_scr_coulomb_t::lr_dyson_W_in_place(
  * Input: dDeltaPi_tqPQ in q-local (τ-dist) distribution.
  * On output: dDeltaPi_tqPQ is overwritten with ΔW_c(τ) in q-local distribution.
  *
- * Uses precomputed W_full(iω) on the q-dist distribution
- * (scr_coulomb_fourier_t::ft_buffer_dist). The FT functions handle the redistribute internally.
+ * Uses the W_full(iω) operands of build_W_full_operands. The FT functions handle the redistribute internally.
  * With tr_pairing the Dyson runs on the compact ΔΠ of the representatives and the partners are filled by transposition.
  * With field stars (field_ibz) ΔΠ and W_full are both on the representative slots and the Dyson runs on them directly.
  */
@@ -736,8 +743,9 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
 
   // ω-space distribution for the Dyson step: the per-(iω,q)-tile matmul
   // ΔW_c = W_full(q+Q)·ΔΠ·W_full(q) requires ΔΠ(iω) co-distributed with W_full,
-  // so just adopt W_full's distribution. That is the q-dist layout, so both
-  // transforms below fuse away their matching redistribute.
+  // so just adopt W_full's distribution. If that is ft_buffer_dist, both
+  // transforms below fuse away their matching redistribute; on the q pools of
+  // the irrep blocks each has one more.
   auto w_pgrid = dW_full_wqPQ.grid();
   auto w_bsize = dW_full_wqPQ.block_size();
   if (_blocks && _blocks->frequency_W) {
