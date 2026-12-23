@@ -92,10 +92,18 @@ def make_thc_coulomb(mf, params):
           degenerate set there and the bands must be converged. The build aborts if
           max|Im T|/max|T| over those k-points, taken for each of the two legs of the
           pair density, exceeds 1e-6 (the largest ratio is logged at verbosity 2).
-        - ``isdf_pivot_symmetry`` *(bool, optional, default ``False``)* — in the ISDF
+        - ``thc_symmetry`` *(bool, optional, default ``False``)* — use the space-group
+          symmetry among the THC points, on top of the reduction of the k and q meshes to
+          the IBZ: sets the default of ``isdf_pivot_symmetry`` to ``True``. Pass it to
+          ``run_gw`` too. It selects other THC points and another Coulomb sphere, so results
+          change within the ``thresh`` and ``ecut`` convergence.
+        - ``isdf_pivot_symmetry`` *(bool, optional, default ``thc_symmetry``)* — in the ISDF
           interpolating-vector build, compute the collocation-matrix transform at the
           irreducible k-points only and obtain the other k-points by the permutation
           of the pivots under the space group. The result is the same up to round-off.
+          Sets the defaults of the options it needs: ``pivot_selection="orbit_closed"``
+          (unless ``pivot_file`` is given), ``ecut_center="q"`` and ``use_fft_kR=True``;
+          an explicit other value aborts.
           Requires pivots closed under the space group (``pivot_selection="orbit_closed"``
           or a closed ``pivot_file``, listed orbit by orbit if there is more than one
           node or block),

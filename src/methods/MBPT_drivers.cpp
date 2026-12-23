@@ -250,7 +250,8 @@ static void drop_lr_result_groups(mpi_context_t& mpi, std::string const& output)
  *  - prefix: "bdft.mbpt" Prefix used when output is not provided.
  *  - restart: "false" Restart from a previous bdft.scf calculation. div_treatment and hf_div_treatment are taken from
  *             the checkpoint when it stores them; a value that would run differently is an error.
- *  - pivot_permutation: "false" Opt-in (gw, IBZ THC, screen_type "rpa"): Pi and the self-energy lift G at the IBZ
+ *  - thc_symmetry: "false" Default of pivot_permutation; the same key turns on the symmetry of the THC points in the THC build.
+ *  - pivot_permutation: thc_symmetry. Opt-in (gw, IBZ THC, screen_type "rpa"): Pi and the self-energy lift G at the IBZ
  *             k-points only and permute it to the full BZ, and the self-energy sums the full-BZ q at the IBZ k-points
  *             with W permuted from the IBZ q, all on a (P, Q) layout cut at pivot orbits so that every permutation is
  *             rank-local. The HF exchange of the IBZ k-points is evaluated the same way, with Z in place of W and the
@@ -353,7 +354,8 @@ void mbpt(std::string solver_type, eri_t &eri, ptree const& pt)
   std::unique_ptr<iter_scf::iter_scf_t> iter_solver;
 
   using namespace solvers;
-  auto pivot_permutation = io::get_value_with_default<bool>(pt, "pivot_permutation", false);
+  auto pivot_permutation = io::get_value_with_default<bool>(pt, "pivot_permutation",
+                                                            io::get_value_with_default<bool>(pt, "thc_symmetry", false));
   if (pivot_permutation) {
     // The HF exchange and the GW fast path cut the (P, Q) grid at closed pivot blocks (no dense fallback for this)
     if constexpr (requires { eri.corr_eri->get().pivot_symmetry(); })

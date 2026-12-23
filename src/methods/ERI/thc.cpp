@@ -275,10 +275,12 @@ thc_band_counts_t thc_band_counts(mf::MF& mf, ptree const& pt)
  *          exclusion) must close every degenerate set there, and the bands must be converged. The build aborts if
  *          max|Im T|/max|T| over those k-points, taken for each of the two legs of the pair density, exceeds 1e-6
  *          (the largest ratio is logged at level 2).
+ *  - thc_symmetry: false. Default of isdf_pivot_symmetry; the same key turns on the symmetry of the THC points in the gw solver.
  *  - isdf_pivot_symmetry: false. true computes T(k,u,r) of the ISDF build at the IBZ k only and rotates it into the other
  *          k by the permutation of the pivots (needs pivots closed under the space group, e.g. a
  *          closed pivot_file or pivot_selection = "orbit_closed", listed orbit by orbit if there is more than one node or
  *          block; ecut_center = "q"; use_fft_kR = true with more than one k-point; orbitals on an FFT grid; npol = 1; host memory).
+ *          It sets the defaults of those three options accordingly (pivot_selection only without a pivot_file).
  *          Same result as false up to round-off. Aborts if the pivots are not closed or X(k) is not the permuted X(k_ibz).
  *  - pivot_selection: "cholesky". "orbit_closed" takes whole orbits of the space group in each step of the pivot search,
  *          so the list is closed under the group and listed orbit by orbit, as isdf_pivot_symmetry needs. A member of an
@@ -340,9 +342,9 @@ thc::thc(mf::MF *mf_,
   ecut( io::get_value_with_default<double>(pt,"ecut",
           mf->has_wfc_grid() ? 1.4*mf->wfc_truncated_grid()->ecut() : 0.4*mf->ecutrho()) ),
   ecut_center( read_ecut_center(pt) ),
-  use_fft_kR( io::get_value_with_default<bool>(pt,"use_fft_kR",false) ),
-  isdf_pivot_symmetry( io::get_value_with_default<bool>(pt,"isdf_pivot_symmetry",false) ),
-  pivot_selection( io::get_value_with_default<std::string>(pt,"pivot_selection","cholesky") ),
+  use_fft_kR( io::get_value_with_default<bool>(pt,"use_fft_kR",read_isdf_pivot_symmetry(pt)) ),
+  isdf_pivot_symmetry( read_isdf_pivot_symmetry(pt) ),
+  pivot_selection( read_pivot_selection(pt) ),
   rho_g( detail::make_grid(mpi->comm,ecut,*mf,ecut_center) ),
   swfc_to_rho(detail::make_wfc_to_rho(*mpi,(mf->has_wfc_grid()?*(mf->wfc_truncated_grid()):rho_g),rho_g)),
   vG( io::check_child_exists(pt,"potential") ? io::find_child(pt,"potential") : ptree{}),

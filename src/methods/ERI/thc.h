@@ -60,11 +60,27 @@ struct pivot_symmetry_t;
 
 namespace mpi3 = boost::mpi3;
 
-// Value of the option "ecut_center" ("origin" by default), lower-cased and validated. Used by the thc constructor and
-// by make_thc, which compares it with the value saved in an existing THC file.
+// Value of the option "isdf_pivot_symmetry" (by default that of "thc_symmetry", itself false by default). When true, the
+// options it requires default to the values it requires: ecut_center = "q", use_fft_kR = true, and
+// pivot_selection = "orbit_closed" unless a pivot_file gives the pivots.
+inline bool read_isdf_pivot_symmetry(ptree const& pt)
+{
+  return io::get_value_with_default<bool>(pt,"isdf_pivot_symmetry",io::get_value_with_default<bool>(pt,"thc_symmetry",false));
+}
+
+// Value of the option "pivot_selection" ("cholesky" by default, see read_isdf_pivot_symmetry). Used by the thc constructor and
+// by thc_reader_t.
+inline std::string read_pivot_selection(ptree const& pt)
+{
+  const bool closed = read_isdf_pivot_symmetry(pt) and io::get_value_with_default<std::string>(pt,"pivot_file","") == "";
+  return io::get_value_with_default<std::string>(pt,"pivot_selection",closed ? "orbit_closed" : "cholesky");
+}
+
+// Value of the option "ecut_center" ("origin" by default, "q" with isdf_pivot_symmetry), lower-cased and
+// validated. Used by the thc constructor and by make_thc, which compares it with the value saved in an existing THC file.
 inline std::string read_ecut_center(ptree const& pt)
 {
-  auto c = io::get_value_with_default<std::string>(pt,"ecut_center","origin");
+  auto c = io::get_value_with_default<std::string>(pt,"ecut_center",read_isdf_pivot_symmetry(pt) ? "q" : "origin");
   io::tolower(c);
   utils::check(c == "origin" or c == "q", "thc: Invalid ecut_center: '{}'. Valid values: 'origin', 'q'.", c);
   return c;

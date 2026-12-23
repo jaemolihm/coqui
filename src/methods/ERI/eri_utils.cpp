@@ -93,8 +93,9 @@ auto make_thc(std::shared_ptr<mf::MF> mf, ptree const& pt) -> thc_reader_t {
   }
 
   // ecut_center is a property of the file's Coulomb matrix, so an explicit request that differs from the saved one is
-  // rejected, while an absent key takes the file's value (thc_reader_t::read logs a non-default value).
-  if (not build_eri and io::check_child_exists(pt,"ecut_center")) {
+  // rejected, while an absent key takes the file's value (thc_reader_t::read logs a non-default value). isdf_pivot_symmetry
+  // requests "q".
+  if (not build_eri and (io::check_child_exists(pt,"ecut_center") or read_isdf_pivot_symmetry(pt))) {
     auto requested = read_ecut_center(pt);
     std::string saved = "origin";   // a file without the dataset was built with the origin-centred sphere
     {
@@ -105,7 +106,7 @@ auto make_thc(std::shared_ptr<mf::MF> mf, ptree const& pt) -> thc_reader_t {
     utils::check(requested == saved,
                  "Error in make_thc: ecut_center = '{}' was requested but the existing THC file ({}) was built "
                  "with ecut_center = '{}'. Reusing it would silently keep the other Coulomb sphere. Delete the "
-                 "file, or pass source = \"compute\", to rebuild; or omit ecut_center to use the file's.",
+                 "file, or pass source = \"compute\", to rebuild; or omit ecut_center and isdf_pivot_symmetry to use the file's.",
                  requested, save, saved);
   }
 

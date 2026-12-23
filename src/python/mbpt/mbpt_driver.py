@@ -245,7 +245,10 @@ def run_gw(params, h_int,
             correlated subspace.
         - ``dump_w_to_h5`` *(bool, optional, default ``False``)* — if ``True``,
           saves the screened interaction W to the checkpoint file.
-        - ``pivot_permutation`` *(bool, optional, default ``False``)* — opt-in fast symmetry
+        - ``thc_symmetry`` *(bool, optional, default ``False``)* — use the space-group symmetry
+          among the THC points, on top of the reduction of the k and q meshes to the IBZ: sets the default of
+          ``pivot_permutation`` to ``True``. Needs a THC made with ``thc_symmetry=True``.
+        - ``pivot_permutation`` *(bool, optional, default ``thc_symmetry``)* — opt-in fast symmetry
           path of Pi, W and the self-energy (``screen_type="rpa"``, THC pivots closed under the space group
           and listed orbit by orbit). Pi and Sigma lift G at the IBZ k-points only, W is solved in the irrep
           blocks of the little group of each IBZ q, and only one of the pivot blocks (o, o') and (o', o) is
