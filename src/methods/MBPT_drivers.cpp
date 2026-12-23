@@ -115,9 +115,12 @@ inline void dump_W_to_h5(MBState& mb_state, const std::string& output) {
  * @param prefix - [INPUT] stem of the ground-state checkpoint. Nothing is done if it is `output`: ft was read from that file
  * @param output - [INPUT] stem of the output file, which must exist
  * @param ft     - [INPUT] grid of the ground state
+ * @param replaces_results - [INPUT] the run deletes the results the file holds before it writes its own (run_phonon_calc).
+ *   Results without a grid are then accepted, and the grid is recorded by a second call after they are deleted
  */
 template<typename mpi_context_t>
-static void record_lr_grid(mpi_context_t& mpi, std::string const& prefix, std::string const& output, imag_axes_ft::IAFT const& ft) {
+static void record_lr_grid(mpi_context_t& mpi, std::string const& prefix, std::string const& output, imag_axes_ft::IAFT const& ft,
+                           bool replaces_results = false) {
   if (output == prefix) return;
   const std::string filename = output + ".mbpt.h5";
   const std::string advice = "Use a new output file.";
@@ -138,7 +141,7 @@ static void record_lr_grid(mpi_context_t& mpi, std::string const& prefix, std::s
                        and same(old.wn_mesh_b(), ft.wn_mesh_b()),
                    "Linear response: output {} holds data on another imaginary-axis grid than the ground state {}.mbpt.h5. {}",
                    filename, prefix, advice);
-    } else {
+    } else if (not(has_results and replaces_results)) {
       utils::check(not has_results or ft.dlr_nodes() != "value_based",
                    "Linear response: output {} holds results of an older version without their imaginary-axis grid. {}", filename, advice);
       h5::file file(filename, 'a');
@@ -2127,7 +2130,8 @@ run_phonon_calc(eri_t &eri, ptree const& pt, nda::array<double, 1> const& q_vec)
              "GW0 on scGW or Hartree on HF run, but are not that derivative.", method, prefix, with_efield);
 
   // 2. The output describes this run only: drop the result groups any earlier LR run left in it, once its grid is accepted
-  record_lr_grid(*mpi, prefix, output, imag_axes_ft::read_iaft(prefix + ".mbpt.h5", false));
+  const imag_axes_ft::IAFT ft(imag_axes_ft::read_iaft(prefix + ".mbpt.h5", false));
+  record_lr_grid(*mpi, prefix, output, ft, /*replaces_results=*/true);
   if (mpi->comm.root()) {
     h5::file file(output + ".mbpt.h5", 'a');
     h5::group root_grp(file);
@@ -2138,6 +2142,7 @@ run_phonon_calc(eri_t &eri, ptree const& pt, nda::array<double, 1> const& q_vec)
       }
   }
   mpi->comm.barrier();
+  record_lr_grid(*mpi, prefix, output, ft);
 
   // 3. g (ns, 3 n_atom, nk, nb, nb) on the root, as the stack (3 n_atom, ns, nk, nb, nb) of either branch (ns = 1)
   auto g_skij = orbitals::bare_eph_vertex(*mf, q_vec);
