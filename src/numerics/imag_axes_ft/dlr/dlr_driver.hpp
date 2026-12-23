@@ -55,14 +55,19 @@ namespace imag_axes_ft {
     public:
       DLR() = default;
 
-      DLR(double beta_, double wmax_, std::string prec_ = "high", bool print_meta_log = false):
-          beta(beta_), wmax(wmax_), prec(prec_) {
+      // dlr_nodes: how the tau and Matsubara nodes are selected, "value_based" (select_tau_nodes, select_matsubara_nodes) or
+      // "cppdlr" (the nodes of cppdlr, needed to read checkpoints written on them; at some lambda its Matsubara nodes make
+      // the scGW loop unstable and its tau nodes enlarge the truncation error).
+      DLR(double beta_, double wmax_, std::string prec_ = "high", bool print_meta_log = false,
+          std::string dlr_nodes_ = "value_based"):
+          beta(beta_), wmax(wmax_), prec(prec_), dlr_nodes(dlr_nodes_) {
         eps = eps_from_prec(prec);
         init(print_meta_log);
       }
 
-      DLR(double beta_, double wmax_, double eps_, bool print_meta_log = false):
-          beta(beta_), wmax(wmax_), prec("custom"), eps(eps_) {
+      DLR(double beta_, double wmax_, double eps_, bool print_meta_log = false,
+          std::string dlr_nodes_ = "value_based"):
+          beta(beta_), wmax(wmax_), prec("custom"), eps(eps_), dlr_nodes(dlr_nodes_) {
         utils::check(eps > 0.0,
           "imag_axes_ft::dlr::DLR: eps = {} must be positive.", eps);
         init(print_meta_log);
@@ -103,6 +108,7 @@ namespace imag_axes_ft {
         } else {
           app_log(level, "  Precision              = {} (i.e. eps = {})", prec, eps);
         }
+        app_log(level, "  Node selection         = {}", dlr_nodes);
         app_log(level, "  nt_f, nt_b, nw_f, nw_b = {}, {}, {}, {}\n", nt_f, nt_b, nw_f, nw_b);
       }
 
@@ -349,6 +355,203 @@ namespace imag_axes_ft {
       }
 
 
+      // Candidate Matsubara indices m > 0 in IR notation (fermion odd, boson even), m <= 2 max(lambda, 20) (the range of cppdlr):
+      // every index up to 120, then log-spaced ones (1700 from 1 to the top, 0.6% apart at lambda = 3e4).
+      std::vector<long> matsubara_candidates(imag_axes_ft::stats_e stats) const {
+        long top = 2 * std::max(static_cast<long>(std::ceil(lambda)), 20l);
+        long parity = (stats == imag_axes_ft::fermion) ? 1 : 0;
+        std::vector<long> m;
+        for (long i = 2 - parity; i <= std::min(120l, top); i += 2) m.push_back(i);
+        int n_log = 1700;
+        for (int i = 0; i < n_log; ++i) {
+          long x = static_cast<long>(std::exp(std::log(double(top)) * i / (n_log - 1)));
+          x = 2 * (x / 2) + parity;
+          if (x > 0 and x <= top) m.push_back(x);
+        }
+        std::sort(m.begin(), m.end());
+        m.erase(std::unique(m.begin(), m.end()), m.end());
+        return m;
+      }
+
+      /**
+       * Greedy choice of npair mirror pairs of nodes on which every function of the DLR span is well visible.
+       * Called by select_tau_nodes and select_matsubara_nodes. The selections of cppdlr do not cover this: they run the same
+       * pivoted Gram-Schmidt on the rows of cf2it and cf2if, i.e. they measure a function by its pole weights. The poles
+       * are nearly linearly dependent, and at some lambda the selected nodes miss one function of the span almost
+       * completely. Here a function is measured by its values.
+       *
+       * Y(k, :): maps the values on the tau nodes to the value at candidate k. Rows 2i, 2i + 1 are the two values of the
+       * mirror pair i; with `single` the last row is the self-mirrored candidate, which is always taken.
+       * q(k): quadrature weights of the norm ||g||^2 = sum_k q_k |Y(k, :) g|^2.
+       *   1. q^{1/2} Y = Q R
+       *   2. Y <- Y R^{-1}: the values of functions orthonormal in that norm
+       *   3. single: project the other rows on the complement of the last row
+       *   4. repeat: take the first pair i with n_i >= 0.999 max_j n_j, n_i = ||Y(2i, :)||^2 + ||Y(2i + 1, :)||^2, and project
+       *      the other rows on the complement of its two rows
+       * n_i of neighboring candidates at a maximum differ by ~1e-5, comparable to the rounding of Y at eps = 1e-13; the
+       * margin of 0.1% keeps the choice, and so the grid of a checkpoint, the same on different CPUs.
+       * Returns the pair indices i.
+       */
+      static std::vector<long> select_pairs(nda::matrix<double> Y, nda::vector<double> const &q, bool single, long npair) {
+        long nrow = Y.extent(0);
+        long r = Y.extent(1);
+        long nc = nrow / 2;
+        utils::check(nc >= npair, "imag_axes_ft::dlr::DLR: cannot select {} node pairs from {} candidates.", npair, nc);
+
+        // 1. q^{1/2} Y = Q R
+        auto A = nda::matrix<double, nda::F_layout>(nrow, r);
+        for (long k = 0; k < nrow; ++k)
+          for (long t = 0; t < r; ++t) A(k, t) = std::sqrt(q(k)) * Y(k, t);
+        nda::vector<double> tau_qr(r);
+        nda::lapack::geqrf(A, tau_qr);
+
+        // 2. Y <- Y R^{-1}
+        for (long k = 0; k < nrow; ++k)
+          for (long t = 0; t < r; ++t) {
+            double x = Y(k, t);
+            for (long l = 0; l < t; ++l) x -= Y(k, l) * A(l, t);
+            Y(k, t) = x / A(t, t);
+          }
+
+        // Project all rows of Y on the complement of row k; the basis Q is kept for the reorthogonalization of row k
+        std::vector<nda::vector<double>> Q;
+        auto project_out = [&](long k) {
+          auto x = nda::vector<double>(Y(k, nda::range::all));
+          for (int pass = 0; pass < 2; ++pass)
+            for (auto const &u : Q) {
+              double c = nda::blas::dot(u, x);
+              x -= c * u;
+            }
+          x /= std::sqrt(nda::blas::dot(x, x));
+          for (long j = 0; j < nrow; ++j) {
+            double c = 0.0;
+            for (long t = 0; t < r; ++t) c += Y(j, t) * x(t);
+            for (long t = 0; t < r; ++t) Y(j, t) -= c * x(t);
+          }
+          Q.push_back(x);
+        };
+        auto norm2 = [&](long k) {
+          double x = 0.0;
+          for (long t = 0; t < r; ++t) x += Y(k, t) * Y(k, t);
+          return x;
+        };
+
+        // 3., 4.
+        if (single) project_out(nrow - 1);
+        std::vector<long> pairs;
+        for (long p = 0; p < npair; ++p) {
+          auto norm = nda::vector<double>(nc);
+          for (long i = 0; i < nc; ++i) norm(i) = norm2(2 * i) + norm2(2 * i + 1);
+          double norm_max = nda::max_element(norm);
+          long best = 0;
+          while (norm(best) < 0.999 * norm_max) ++best;
+          utils::check(std::find(pairs.begin(), pairs.end(), best) == pairs.end(),
+                       "imag_axes_ft::dlr::DLR: a node pair was selected twice.");
+          pairs.push_back(best);
+          // the last fermionic Matsubara pair completes the odd rank r with one of its two rows
+          long first = 2 * best + (norm2(2 * best) >= norm2(2 * best + 1) ? 0 : 1);
+          project_out(first);
+          if (long(Q.size()) < r) project_out(4 * best + 1 - first);
+        }
+        return pairs;
+      }
+
+      // tau nodes: beta/2 and (r - 1)/2 pairs (tau, beta - tau), by select_pairs in the norm int |g(tau)|^2 dtau.
+      // Relative format in the order of cppdlr: t in (0, 1/2) ascending, 1/2, then the mirrors -t (= 1 - t) ascending.
+      nda::vector<double> select_tau_nodes() const {
+        long r = _it_ops.rank();
+        auto [t_fine, sqw] = cppdlr::build_it_fine(cppdlr::fineparams(lambda), cppdlr::SYM);
+        long nc = t_fine.size() / 2; // t_fine(nc) = 1/2, t_fine(2 nc - i) = -t_fine(i)
+        long nrow = 2 * nc + 1;
+
+        nda::array<double, 1> x(nrow); // [-1, 1] notation: x(2i) at t_i, x(2i + 1) at its mirror, last at beta/2
+        nda::vector<double> q(nrow);
+        for (long i = 0; i < nc; ++i) {
+          x(2 * i) = 2.0 * t_fine(i) - 1.0;
+          x(2 * i + 1) = -x(2 * i);
+          q(2 * i) = q(2 * i + 1) = sqw(i) * sqw(i);
+        }
+        x(nrow - 1) = 0.0;
+        q(nrow - 1) = 0.0;
+        auto Y = nda::matrix<double>(nda::real(construct_tau_interpolate_matrix(x)));
+
+        auto pairs = select_pairs(Y, q, true, (r - 1) / 2);
+        std::sort(pairs.begin(), pairs.end());
+        nda::vector<double> t(r);
+        t((r - 1) / 2) = 0.5;
+        for (long i = 0; i < (r - 1) / 2; ++i) {
+          t(i) = t_fine(pairs[i]);
+          t(r - 1 - i) = -t_fine(pairs[i]);
+        }
+        return t;
+      }
+
+      // Matsubara nodes (IR notation, ascending): r + 1 fermionic, r bosonic (with m = 0), as cppdlr, by select_pairs in
+      // the norm int |G(i w)|^2 d ln w (m = 0 with weight 1). The rows are Re and Im of B(m_i, :) (build_tau_to_w_rows).
+      // No weight in w: the same nodes serve Ttw_ff_w_weighted (G ~ 1/w) and Ttw_ff (general data).
+      nda::array<long, 1> select_matsubara_nodes(cppdlr::imfreq_ops const &if_ops, imag_axes_ft::stats_e stats) const {
+        long r = _it_ops.rank();
+        bool boson = (stats == imag_axes_ft::boson);
+        long npair = boson ? (r - 1) / 2 : (r + 1) / 2;
+        auto m = matsubara_candidates(stats);
+        long nc = m.size();
+
+        nda::array<long, 1> wn(nc + (boson ? 1 : 0));
+        for (long i = 0; i < nc; ++i) wn(i) = m[i];
+        if (boson) wn(nc) = 0;
+        auto B = build_tau_to_w_rows(if_ops, wn, stats);
+        long nrow = 2 * nc + (boson ? 1 : 0);
+        auto Y = nda::matrix<double>(nrow, r);
+        nda::vector<double> q(nrow);
+        for (long i = 0; i < nc; ++i) {
+          Y(2 * i, nda::range::all) = nda::real(B(i, nda::range::all));
+          Y(2 * i + 1, nda::range::all) = nda::imag(B(i, nda::range::all));
+          double dlnm = std::log(double(m[std::min(i + 1, nc - 1)]) / double(m[std::max(i - 1, 0l)]));
+          q(2 * i) = q(2 * i + 1) = 0.5 * dlnm;
+        }
+        if (boson) {
+          Y(nrow - 1, nda::range::all) = nda::real(B(nc, nda::range::all));
+          q(nrow - 1) = 1.0;
+        }
+
+        std::vector<long> nodes;
+        if (boson) nodes.push_back(0);
+        for (long i : select_pairs(Y, q, boson, npair)) {
+          nodes.push_back(m[i]);
+          nodes.push_back(-m[i]);
+        }
+        std::sort(nodes.begin(), nodes.end());
+        nda::array<long, 1> out(nodes.size());
+        for (long i = 0; i < long(nodes.size()); ++i) out(i) = nodes[i];
+        return out;
+      }
+
+      // _it_ops on the given nodes (relative format), same poles
+      cppdlr::imtime_ops imtime_ops_on_nodes(nda::vector<double> const &t) const {
+        auto rf = nda::vector<double>(_it_ops.get_rfnodes());
+        auto cf2it = cppdlr::build_k_it(nda::vector_const_view<double>(t), nda::vector_const_view<double>(rf));
+        auto lu = cf2it;
+        auto piv = nda::vector<int>(t.size());
+        nda::lapack::getrf(lu, piv);
+        return cppdlr::imtime_ops(lambda, rf, t, cf2it, lu, piv);
+      }
+
+      // if_ops on the given nodes (IR notation), same poles
+      cppdlr::imfreq_ops imfreq_ops_on_nodes(cppdlr::imfreq_ops const &if_ops, nda::array<long, 1> const &wn,
+                                             imag_axes_ft::stats_e stats) const {
+        long r = _it_ops.rank();
+        long nw = wn.size();
+        auto nodes = nda::vector<int>(nw);
+        auto cf2if = nda::matrix<ComplexType>(nw, r);
+        for (long i = 0; i < nw; ++i) {
+          nodes(i) = static_cast<int>((stats == imag_axes_ft::fermion) ? (wn(i) - 1) / 2 : wn(i) / 2);
+          cf2if(i, nda::range::all) = if_ops.build_evalvec(nodes(i));
+        }
+        // no LU factors of cf2if: the iw -> tau maps of this class are the fits Ttw_*
+        return cppdlr::imfreq_ops(lambda, if_ops.get_rfnodes(), if_ops.get_statistic(), nodes, cf2if,
+                                  nda::matrix<ComplexType>(0, 0), nda::vector<int>(0));
+      }
+
       // Tlt (r x r): DLR tau-node values g -> coefficients a_l = int_0^beta u_l(tau) g(tau) dtau of the modes u_l
       // that diagonalize the Lehmann kernel inside the DLR span (the DLR counterpart of the IR Tct, same ordering by
       // singular value). With X = W^{1/2} E_f = Q R (E_f: node values -> values on a fine tau grid, W: fine tau
@@ -433,6 +636,8 @@ namespace imag_axes_ft {
         utils::check(beta > 0.0, "Invalid value of beta, {}, in imag_axes_ft::dlr::DLR.", beta);
         utils::check(wmax > 0.0, "Invalid value of wmax, {}, in imag_axes_ft::dlr::DLR.", wmax);
         utils::check(eps > 0.0, "Invalid value of eps, {}, in imag_axes_ft::dlr::DLR.", eps);
+        utils::check(dlr_nodes == "value_based" or dlr_nodes == "cppdlr",
+                     "imag_axes_ft::dlr::DLR: dlr_nodes = {} is not acceptable. Acceptable list = \"value_based\", \"cppdlr\"", dlr_nodes);
 
         // Construct DLR basis by obtaining DLR real frequencies 
         auto dlr_rf = cppdlr::build_dlr_rf(lambda, eps, cppdlr::SYM);
@@ -444,6 +649,7 @@ namespace imag_axes_ft {
         "imag_axes_ft::dlr::DLR: size of DLR real frequency basis, {}, does not match the rank of DLR imaginary time object, {}", 
         dlr_rank, _it_ops.rank());
         // dlr imagianry time interpolation nodes. 
+        if (dlr_nodes == "value_based") _it_ops = imtime_ops_on_nodes(select_tau_nodes());
         // TODO keep only one set of nt and tau_mesh for both fermions and bosons
         nt_f = _it_ops.rank();
         nt_b = _it_ops.rank();
@@ -459,6 +665,11 @@ namespace imag_axes_ft {
         // get DLR imaginary frequency objects
         _if_ops_f = cppdlr::imfreq_ops(lambda, dlr_rf, cppdlr::Fermion, cppdlr::SYM);
         _if_ops_b = cppdlr::imfreq_ops(lambda, dlr_rf, cppdlr::Boson, cppdlr::SYM);
+
+        if (dlr_nodes == "value_based") {
+          _if_ops_f = imfreq_ops_on_nodes(_if_ops_f, select_matsubara_nodes(_if_ops_f, imag_axes_ft::fermion), imag_axes_ft::fermion);
+          _if_ops_b = imfreq_ops_on_nodes(_if_ops_b, select_matsubara_nodes(_if_ops_b, imag_axes_ft::boson), imag_axes_ft::boson);
+        }
 
         nw_f = _if_ops_f.get_ifnodes().size();
         nw_b = _if_ops_b.get_ifnodes().size();
@@ -510,6 +721,7 @@ namespace imag_axes_ft {
       std::string prec = "high";
       double eps = 0.0;
       double lambda = 0.0;
+      std::string dlr_nodes = "value_based"; // "value_based" or "cppdlr"
 
       cppdlr::imtime_ops _it_ops;
       cppdlr::imfreq_ops _if_ops_f;

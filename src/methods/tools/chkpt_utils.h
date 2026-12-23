@@ -239,6 +239,9 @@ namespace methods {
                std::optional<double> exchange_static_W_head,
                bool exclude_hartree_head);
 
+  /// Write the imaginary-axis grid ft to the new group "imaginary_fourier_transform" of an open checkpoint; imag_axes_ft::read_iaft reads it.
+  void write_iaft(h5::group grp, imag_axes_ft::IAFT const& ft);
+
   /// The "linear_response" group of an open checkpoint, or its "mode{imode}"
   /// subgroup, each created if absent.
   h5::group lr_group(h5::file& file, std::optional<long> imode = std::nullopt);
