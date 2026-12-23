@@ -22,7 +22,6 @@
 #ifndef COQUI_SCR_COULOMB_T_H
 #define COQUI_SCR_COULOMB_T_H
 
-#include <cstdlib>
 #include <map>
 #include <memory>
 #include <optional>
@@ -300,16 +299,14 @@ namespace solvers {
      */
     struct Pi_transform_paths_t {
       bool k_fft;  // G(k) -> G(R) legs by FFT; else gemm with sf_Rk and X_R_PQ staging
-      bool q_fft;  // Pi(R) -> Pi(q_ibz) by FFT on the full q mesh (first nqpts_ibz rows kept); else gemm with sf_qR
+      bool q_fft;  // Pi(R) -> Pi(q) by FFT on the full q mesh (no q reduction); else gemm with sf_qR
     };
 
     /**
      * Decide the transform path of the k legs and of the q leg independently.
      * Shared by eval_Pi_rpa_Rspace and the SCF memory report so the prediction
      * matches what is allocated. The k legs need MF->kpts() to be the full
-     * Gamma-centered MP mesh; the q leg needs nqpts_ibz == nkpts (no q reduction),
-     * or the temporary COQUI_JML_PI_QFFT switch, which takes FFT on the full q mesh
-     * and keeps the first nqpts_ibz rows (Qpts_ibz() is a prefix of Qpts()).
+     * Gamma-centered MP mesh; the q leg needs nqpts_ibz == nkpts (no q reduction).
      * @param kpts_cart - [INPUT] MF->kpts() in Cartesian coordinates
      * @param lattv     - [INPUT] lattice vectors as rows
      * @param kp_grid   - [INPUT] MP mesh dimensions
@@ -323,10 +320,8 @@ namespace solvers {
 #if defined(ENABLE_FFTW)
       const long nkpts = kpts_cart.shape(0);
       const bool fft_allowed = (nkpts != 1) && !utils::debug_gemm_ft();
-      // JML: temporary switch to time FFT + IBZ-row gather against gemm for the q leg
-      const bool q_fft_requested = (std::getenv("COQUI_JML_PI_QFFT") != nullptr);
       return {fft_allowed && math::fft::fft_kR_t::is_full_mp_mesh(kpts_cart, lattv, kp_grid),
-              fft_allowed && (nqpts_ibz == nkpts || q_fft_requested)};
+              fft_allowed && nqpts_ibz == nkpts};
 #else
       return {false, false};
 #endif
@@ -521,7 +516,7 @@ namespace solvers {
     scr_coulomb_fourier_t _scr_fourier;
 
     // Blocked-FFT engines for the spatial k<->R transform in eval_Pi_rpa_Rspace.
-    // Built lazily; _fft_k transforms the kpts-indexed G, _fft_q the Qpts-indexed Pi.
+    // Built lazily; _fft_k transforms the kpts-indexed G, _fft_q the Qpts_ibz-indexed Pi.
     // Used per leg as decided by Pi_transform_paths.
     std::optional<math::fft::fft_kR_t> _fft_k, _fft_q;
   public:
