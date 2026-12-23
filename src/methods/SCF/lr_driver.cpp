@@ -370,6 +370,11 @@ void lr_driver::lr_setup(
     _accel_hist_bytes_per_rank = double(inner_hist.n_vec) * (inner_hist.n_F * nF + inner_hist.n_Sigma * double(_nts) * nF) *
                                  sizeof(ComplexType) / double(_mpi->comm.size());
   }
+  // true if the irrep blocks keep a second copy of W_full(q), with one rank per matrix (with tr_pairing the copies of the
+  // representatives have the size listed for them; field stars have no copy)
+  const bool W_q_copy = K.sigma_G_dW && p.w_irrep_blocks && !p.field_stars && !p.tr_pairing && active_W(*W_ops,p) &&
+      solvers::lr_scr_coulomb_t::w_blocks_need_own_layout(_mpi->comm.size(), active_W(*W_ops,p)->global_shape()[0],
+                                                          active_W(*W_ops,p)->global_shape()[1], thc.Np());
   print_memory_estimate(thc.Np(), K.has_sigma(), K.sigma_G_dW, n_sigma_prev,
                         inner_hist, !p.precond_kernel.empty() && !borrow_delta_G,
                         p.fix_density && _lr_dyson.is_q_gamma(),
@@ -378,7 +383,7 @@ void lr_driver::lr_setup(
                         p.nmodes_dynamic_source,
                         p.tr_pairing && K.sigma_G_dW ? utils::make_tr_pair_map(_MF->kpts_crystal(), _lr_dyson.q_vec()).reps.size() : 0, packed_G_elements,
                         G_cols && active_W(*W_ops,p) && !p.embedding && !p.split_sigma_terms && K.sigma_dG_W
-                            ? active_W(*W_ops,p)->global_shape()[1] : _nkpts, W_ops, _n_resp);
+                            ? active_W(*W_ops,p)->global_shape()[1] : _nkpts, W_ops, _n_resp, W_q_copy);
   _Timer.stop("LR_DRIVER_PRESETUP");
 
   _Timer.start("LR_DRIVER_SETUP");
@@ -1345,7 +1350,7 @@ void lr_driver::print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
                                       long nmodes_dynamic_source,
                                       long n_tr_reps, long packed_G_elements, long response_slots,
                                       lr_W_operands const* operands,
-                                      long n_resp_k) {
+                                      long n_resp_k, bool W_q_copy) {
   // Dimensions of the large arrays.
   const long nt   = _nts;                          // # imaginary-time points (full grid)
   const long nw   = _dyson.FT()->nw_f();           // # fermionic Matsubara frequencies (G(iω))
@@ -1504,11 +1509,14 @@ void lr_driver::print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
     if (n_tr_reps > 0) {
       // tr_pairing: compact W_full(rep) and W_full(rep+Q) of the TR-pair representatives, next to the full W_full
       auto aux4r = [&](long n0) { return double(n0) * n_tr_reps * NP * NP; };
-      arrays.push_back({"_dW_rep_wqPQ (W(rep))", fmt::format("({},{},{},{})", nwbh, n_tr_reps, NP, NP), aux4r(nwbh), true, PERSIST});
+      arrays.push_back({"_dW_slots_wqPQ (W(rep))", fmt::format("({},{},{},{})", nwbh, n_tr_reps, NP, NP), aux4r(nwbh), true, PERSIST});
       if (!is_q_gamma())
         arrays.push_back({"_dW_full_qpQ (W(rep+Q))", fmt::format("({},{},{},{})", nwbh, n_tr_reps, NP, NP), aux4r(nwbh), true, PERSIST});
-    } else if (!is_q_gamma()) {
-      arrays.push_back({"_dW_full_qpQ (W(q+Q))", shp4a(nwbh), aux4(nwbh), true, PERSIST});
+    } else {
+      if (W_q_copy)
+        arrays.push_back({"_dW_slots_wqPQ (W(q), one rank per matrix)", shp4a(nwbh), aux4(nwbh), true, PERSIST});
+      if (!is_q_gamma())
+        arrays.push_back({"_dW_full_qpQ (W(q+Q))", shp4a(nwbh), aux4(nwbh), true, PERSIST});
     }
   }
 

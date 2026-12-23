@@ -594,8 +594,10 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
     w_irrep_blocks : bool, optional
         In full GW, apply equilibrium W in little-group blocks. Requires closed pivots and stored parent
         symmetry. Retains all ΔΠ blocks. Projecting W can change results if the inputs break symmetry.
-        Uses dense products for distributed pivot tiles and for individual W matrices whose relative
-        Frobenius projection error exceeds 1e-7. Default False.
+        The products need every W(iω, q) matrix on one rank. The q points of the Dyson (all, or one per pair with
+        tr_pairing) are split in q pools up to as many ranks as q points, and in frequency ranges up to nw times
+        that, with nw the number of bosonic frequencies of the half mesh. With more ranks all products are dense, as
+        they are for individual W matrices whose relative Frobenius projection error exceeds 1e-7. Default False.
     div_treatment : str or None, optional
         Divergence treatment for the ε⁻¹ head. Accepted only for
         unperturbed="mf_dft"; a hard error otherwise, since the LR run must reuse

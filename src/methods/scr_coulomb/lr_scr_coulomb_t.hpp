@@ -104,6 +104,11 @@ namespace solvers {
      *
      * With field stars (field_ibz) W_full is the compact field W, one q row per representative, and the Dyson runs on it.
      *
+     * With `blocks` (and no field stars) every rank needs whole matrices. If ft_buffer_dist of the q slots splits them over
+     * (P, Q) tiles, W_full(q) and W_full(q+Q) of the slots are copied to a layout with one rank per matrix: contiguous q
+     * pools for np <= n_slots, the frequency rectangles of the cache (blocks->frequency_W) for n_slots < np <= nw*n_slots.
+     * With more ranks than (iω, q) matrices the products stay dense.
+     *
      * @param dW_full_wqPQ - [IN] W_full(iω) on the q-dist distribution (scr_coulomb_fourier_t::ft_buffer_dist), not consumed;
      *                       with field stars in the frequency layout of `blocks`, it must be blocks->frequency_W
      * @param thc          - [IN] THC-ERI handler
@@ -114,6 +119,16 @@ namespace solvers {
     void build_W_full_operands(const dArr4D_concrete_t& dW_full_wqPQ, THC_ERI auto& thc, bool tr_pairing = false,
                                std::shared_ptr<lr_w_irrep_cache> blocks = {},
                                long ranks_per_node = 0);
+
+    /**
+     * Whether build_W_full_operands with irrep blocks (no field stars) copies the W(q) operands of the Dyson to its own
+     * layout: ft_buffer_dist of the n_slots q points splits the matrices over (P, Q) tiles, and there are at least as many
+     * (iω, q) matrices as ranks. Also read by the memory estimate of lr_driver.
+     */
+    static bool w_blocks_need_own_layout(long np, long nw, long n_slots, long NP) {
+      auto pgrid = scr_coulomb_fourier_t::ft_buffer_dist(np, {nw, n_slots, NP, NP}).first;
+      return pgrid[2] * pgrid[3] > 1 && np <= nw * n_slots;
+    }
 
     /**
      * LR W Dyson: ΔΠ(τ) → ΔW_c(τ), in-place.
@@ -248,11 +263,12 @@ namespace solvers {
     nda::array<ComplexType, 3> _W_full_borrowed;
     nda::array<ComplexType, 3> _W_full_qpQ_borrowed;
 
-    // TR pairing of the q points (tr_pairing): the pairs and the compact W_full(rep) operand. The compact
-    // W_full(rep+Q) is _dW_full_qpQ_wqPQ and the balance, borrowed rows and pool communicator are those of the
-    // compact layout.
+    // TR pairing of the q points (tr_pairing): the pairs. _dW_slots_wqPQ is the copy of W_full(q) on the q slots of the
+    // Dyson (the representatives, or all q) when it is not the caller's W_full (tr_pairing, or irrep blocks on q pools;
+    // on frequency rectangles it is blocks->frequency_W). The W_full(q+Q) of the slots is _dW_full_qpQ_wqPQ, and the
+    // balance, borrowed rows and pool communicator are those of this layout.
     std::optional<utils::tr_pair_map_t> _pairs;
-    std::optional<dArr4D_concrete_t> _dW_rep_wqPQ;
+    std::optional<dArr4D_concrete_t> _dW_slots_wqPQ;
     std::vector<long> _partners;               // q points that are not representatives, increasing
 
     /**
@@ -285,9 +301,9 @@ namespace solvers {
 
     void _init_kpq_map(THC_ERI auto& thc);
 
-    /// Rows `sel` of the q axis of W_full on the q-undivided layout (utils::lr_W_q_local_dist), as a (w, |sel|, P, Q)
-    /// array on the q-dist layout of |sel| q points (setup of tr_pairing)
-    dArr4D_concrete_t _select_q_rows(const dArr4D_concrete_t& dW_qloc_wqPQ, std::vector<long> const& sel);
+    /// Rows `sel` of the q axis of W_full on the q-undivided layout (utils::lr_W_q_local_dist) into dW_out, a
+    /// (w, |sel|, P, Q) array on any layout (setup of the compact operands of build_W_full_operands)
+    void _select_q_rows(const dArr4D_concrete_t& dW_qloc_wqPQ, std::vector<long> const& sel, dArr4D_concrete_t& dW_out);
 
     /// The Dyson ΔΠ(τ) → ΔW(τ) on the arrays given: the operands are the member caches built for dW_wqPQ's layout
     template<nda::MemoryArrayOfRank<4> local_Array_t, typename communicator_t, typename dW_full_t>

@@ -485,7 +485,7 @@ public:
                              long nmodes_dynamic_source = 0,
                              long n_tr_reps = 0, long packed_G_elements = -1, long response_slots = 0,
                              lr_W_operands const* operands = nullptr,
-                             long n_resp_k = 0);
+                             long n_resp_k = 0, bool W_q_copy = false);
 
   /**
    * Report (verbosity 2) the MPI distribution (proc-grid) each family of large

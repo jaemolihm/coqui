@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <numeric>
 #include <sys/mman.h>
 #include <tuple>
 #include <utility>
@@ -183,8 +184,8 @@ void lr_scr_coulomb_t::build_W_full_qpQ(
 }
 
 // Contract in lr_scr_coulomb_t.hpp.
-inline lr_scr_coulomb_t::dArr4D_concrete_t lr_scr_coulomb_t::_select_q_rows(
-    const dArr4D_concrete_t& dW_qloc_wqPQ, std::vector<long> const& sel) {
+inline void lr_scr_coulomb_t::_select_q_rows(
+    const dArr4D_concrete_t& dW_qloc_wqPQ, std::vector<long> const& sel, dArr4D_concrete_t& dW_out) {
   using math::nda::make_distributed_array;
   using local_t = nda::array<ComplexType, 4>;
   auto& comm = *dW_qloc_wqPQ.communicator();
@@ -192,20 +193,15 @@ inline lr_scr_coulomb_t::dArr4D_concrete_t lr_scr_coulomb_t::_select_q_rows(
   long nsel = sel.size();
 
   // 1. rows sel of the q axis of W_full(w, q, P, Q), local copy on the q-undivided layout
-  auto qloc_pgrid = dW_qloc_wqPQ.grid();
-  auto qloc_bsize = dW_qloc_wqPQ.block_size();
-  auto W_sel = make_distributed_array<local_t>(comm, qloc_pgrid, {nw, nsel, NP, NQ}, qloc_bsize);
+  auto W_sel = make_distributed_array<local_t>(comm, dW_qloc_wqPQ.grid(), {nw, nsel, NP, NQ}, dW_qloc_wqPQ.block_size());
   auto W_qloc_loc = dW_qloc_wqPQ.local();
   auto W_sel_loc = W_sel.local();
   for (long i = 0; i < nsel; ++i)
     W_sel_loc(nda::range::all, i, nda::range::all, nda::range::all) =
         W_qloc_loc(nda::range::all, sel[i], nda::range::all, nda::range::all);
 
-  // 2. q-dist layout of nsel q points
-  auto [q_pgrid, q_bsize] = scr_coulomb_fourier_t::ft_buffer_dist(comm.size(), {nw, nsel, NP, NP});
-  auto W_out = make_distributed_array<local_t>(comm, q_pgrid, {nw, nsel, NP, NQ}, q_bsize);
-  math::nda::redistribute(W_sel, W_out);
-  return W_out;
+  // 2. onto the layout of dW_out
+  math::nda::redistribute(W_sel, dW_out);
 }
 
 // Contract in lr_scr_coulomb_t.hpp.
@@ -228,34 +224,61 @@ void lr_scr_coulomb_t::build_W_full_operands(
         utils::check(blocks->frequency_W && std::addressof(*blocks->frequency_W) == &dW_full_wqPQ,
                      "build_W_full_operands: the field W is not the frequency layout of the block cache");
     }
-  } else if (tr_pairing) {
-    // Pairs {q, -(q+Q)}: W_full(rep) and W_full(rep+Q) on the q-dist layout of the representatives
-    using math::nda::make_distributed_array;
-    _Timer.start("LR_W_COMM_QPQ");
-    _init_kpq_map(thc);
-    _pairs.emplace(utils::make_tr_pair_map(thc.MF()->kpts_crystal(), _q_pert));
-    _partners = _pairs->partners;
-
-    // 1. W_full on a q-undivided layout, where every rank holds all q of its (w, P, Q) block; one redistribute
-    //    serves both row selections. The redistribute only reads its source; the const_cast is for its signature.
-    auto [nw, nq, NP, NQ] = dW_full_wqPQ.global_shape();
-    auto [qloc_pgrid, qloc_bsize] = utils::lr_W_q_local_dist(dW_full_wqPQ.communicator()->size(), nw, NP, _ranks_per_node);
-    auto W_qloc = make_distributed_array<nda::array<ComplexType, 4>>(*dW_full_wqPQ.communicator(), qloc_pgrid,
-                                                                     {nw, nq, NP, NQ}, qloc_bsize);
-    math::nda::redistribute(const_cast<dArr4D_concrete_t&>(dW_full_wqPQ), W_qloc);
-
-    // 2. W_full(rep) and W_full(rep+Q)
-    _dW_rep_wqPQ.emplace(_select_q_rows(W_qloc, _reps()));
-    dW_ops = &*_dW_rep_wqPQ;
-    if (not _is_q_gamma) {
-      std::vector<long> reps_pQ;
-      for (long r : _pairs->reps) reps_pQ.push_back(_kpq_map(r));
-      _dW_full_qpQ_wqPQ.emplace(_select_q_rows(W_qloc, reps_pQ));
-    }
-    _Timer.stop("LR_W_COMM_QPQ");
   } else {
-    // All q points, W_full(q) and W_full(q+Q)
-    build_W_full_qpQ(dW_full_wqPQ, thc);
+    using math::nda::make_distributed_array;
+    // Slots of the Dyson: all q points, or the representatives of the TR pairs {q, -(q+Q)}
+    if (tr_pairing) {
+      _pairs.emplace(utils::make_tr_pair_map(thc.MF()->kpts_crystal(), _q_pert));
+      _partners = _pairs->partners;
+    }
+    auto [nw, nq, NP, NQ] = dW_full_wqPQ.global_shape();
+    const long np = dW_full_wqPQ.communicator()->size();
+    const long n_slots = tr_pairing ? long(_reps().size()) : nq;
+    // true if the blocks need whole W(iω, q) matrices and ft_buffer_dist of the slots splits them over (P, Q) tiles
+    const bool whole = blocks && w_blocks_need_own_layout(np, nw, n_slots, NP);
+
+    if (not tr_pairing and not whole) {
+      // All q points on ft_buffer_dist: W_full(q) is the caller's, W_full(q+Q) is exchanged within the q pools
+      build_W_full_qpQ(dW_full_wqPQ, thc);
+    } else {
+      // Compact operands: W_full(q) and W_full(q+Q) of the slots q, on ft_buffer_dist of the slots (tr_pairing), or with
+      // one rank per matrix: q pools for np <= n_slots, else frequency rectangles of the block cache
+      _Timer.start("LR_W_COMM_QPQ");
+      _init_kpq_map(thc);
+      std::vector<long> slot_q = _reps(), slot_qpQ;
+      if (not tr_pairing) {
+        slot_q.resize(nq);
+        std::iota(slot_q.begin(), slot_q.end(), 0L);
+      }
+      if (not _is_q_gamma)
+        for (long q : slot_q) slot_qpQ.push_back(_kpq_map(q));
+      const bool frequency = whole && lr_w_irrep_cache::frequency_layout(np, nw, n_slots);
+
+      // 1. W_full on a q-undivided layout, where every rank holds all q of its (w, P, Q) block; one redistribute
+      //    serves both row selections. The redistribute only reads its source; the const_cast is for its signature.
+      auto [qloc_pgrid, qloc_bsize] = utils::lr_W_q_local_dist(np, nw, NP, _ranks_per_node);
+      auto W_qloc = make_distributed_array<nda::array<ComplexType, 4>>(*dW_full_wqPQ.communicator(), qloc_pgrid,
+                                                                       {nw, nq, NP, NQ}, qloc_bsize);
+      math::nda::redistribute(const_cast<dArr4D_concrete_t&>(dW_full_wqPQ), W_qloc);
+
+      // 2. W_full(slot) and W_full(slot+Q)
+      auto new_operand = [&]() -> dArr4D_concrete_t {
+        if (frequency)
+          return lr_w_irrep_cache::frequency_buffer(dW_full_wqPQ.communicator(), {nw, n_slots, NP, NQ}, thc, slot_q, slot_qpQ);
+        std::array<long, 4> pgrid = {1, np, 1, 1}, bsize = {1, 1, NP, NQ};
+        if (not whole) std::tie(pgrid, bsize) = scr_coulomb_fourier_t::ft_buffer_dist(np, {nw, n_slots, NP, NP});
+        return make_distributed_array<nda::array<ComplexType, 4>>(*dW_full_wqPQ.communicator(), pgrid,
+                                                                  {nw, n_slots, NP, NQ}, bsize);
+      };
+      dArr4D_concrete_t& W_slots = frequency ? blocks->frequency_W.emplace(new_operand()) : _dW_slots_wqPQ.emplace(new_operand());
+      _select_q_rows(W_qloc, slot_q, W_slots);
+      dW_ops = &W_slots;
+      if (not _is_q_gamma) _select_q_rows(W_qloc, slot_qpQ, _dW_full_qpQ_wqPQ.emplace(new_operand()));
+      if (whole)
+        app_log(2, "LR W blocks: one rank per matrix, {} x {} (iω, q) matrices on {} ranks in {}", nw, n_slots, np,
+                frequency ? "frequency rectangles" : "q pools");
+      _Timer.stop("LR_W_COMM_QPQ");
+    }
   }
   // LR_W_COMM_BALANCE times this setup only; the per-call ΔΠ lend and return are part of EVALUATE_LR_W
   _Timer.start("LR_W_COMM_BALANCE");
@@ -277,7 +300,9 @@ void lr_scr_coulomb_t::build_W_full_operands(
                    _W_full_borrowed, _W_full_qpQ_borrowed, _reps(), _kpq_map, _stars != nullptr);
     _Timer.stop("LR_W_BLOCK_SETUP");
   } else if (blocks) {
-    app_log(1, "LR W blocks: distributed pivot tiles require dense products");
+    app_log(1, "LR W blocks: distributed pivot tiles require dense products (a W matrix is split over several ranks: "
+               "{} ranks for {} (iω, q) matrices)", dW_ops->communicator()->size(),
+            dW_ops->global_shape()[0] * dW_ops->global_shape()[1]);
   }
 }
 
@@ -487,12 +512,16 @@ void lr_scr_coulomb_t::solve_lr_dyson_W(
     THC_ERI auto& thc,
     bool pi_masked)
 {
+  // W(q) operand of the Dyson: the caller's W_full, or the copy of build_W_full_operands (TR pairs, irrep blocks)
+  const bool frequency = _blocks && _blocks->frequency_W;  // true: W(q) is on the frequency rectangles of the block cache
+  auto const& dW_wqPQ = frequency ? *_blocks->frequency_W : _dW_slots_wqPQ ? *_dW_slots_wqPQ : dW_full_wqPQ;
+
   // Dyson on all q points, or on the representative slots of field_ibz (ΔΠ and W have the same slots)
   if (!_pairs) {
     utils::check(!pi_masked, "solve_lr_dyson_W: a masked ΔΠ needs the tr_pairing operands");
     utils::check(dW_full_wqPQ.global_shape()[1] == dDeltaPi_tqPQ.global_shape()[1],
                  "solve_lr_dyson_W: ΔΠ and W_full must have the same q slots");
-    _solve_lr_dyson_W_on(dDeltaPi_tqPQ, dW_full_wqPQ, thc);
+    _solve_lr_dyson_W_on(dDeltaPi_tqPQ, dW_wqPQ, thc);
     return;
   }
 
@@ -502,7 +531,7 @@ void lr_scr_coulomb_t::solve_lr_dyson_W(
   auto& comm = *dDeltaPi_tqPQ.communicator();
   auto [nt_g, nq_g, NP_g, NQ_g] = dDeltaPi_tqPQ.global_shape();
   long nr = _reps().size();
-  utils::check(_dW_rep_wqPQ.has_value() and dW_full_wqPQ.global_shape()[1] == nq_g,
+  utils::check((_dW_slots_wqPQ.has_value() or frequency) and dW_full_wqPQ.global_shape()[1] == nq_g,
                "solve_lr_dyson_W: tr_pairing operands not prepared (build_W_full_operands with tr_pairing)");
 
   utils::check_W_q_local_dist(dDeltaPi_tqPQ, "solve_lr_dyson_W (tr_pairing)");
@@ -527,7 +556,7 @@ void lr_scr_coulomb_t::solve_lr_dyson_W(
     _check_tr_pair_relation(dDeltaPi_rep, dDeltaPi_tqPQ);
     _Timer.stop("LR_W_TR_PAIR");
   }
-  _solve_lr_dyson_W_on(dDeltaPi_rep, *_dW_rep_wqPQ, thc);
+  _solve_lr_dyson_W_on(dDeltaPi_rep, dW_wqPQ, thc);
 
   // 3. ΔW(τ, reps[r]) = ΔW_rep(τ, r), ΔW(τ, -(q+Q)) = ΔW(τ, q)^T
   _Timer.start("LR_W_TR_PAIR");
@@ -840,11 +869,16 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
     _Timer.stop("LR_W_FREQ_ALLOC");
     math::nda::redistribute(dDeltaPi_wqPQ, local);
     _Timer.stop("LR_W_FREQ_COMM");
-    lr_dyson_W_in_place(local, W, W, *_balance, _W_full_borrowed, _W_full_borrowed, *_pool_comm);
-    // Frequency layout without a shared plane: the first product measures every rank, then matrices are lent between ranks
-    _Timer.start("LR_W_BLOCK_SETUP");
-    _blocks->share_blocks(thc, W, false);
-    _Timer.stop("LR_W_BLOCK_SETUP");
+    if (_is_q_gamma) {
+      lr_dyson_W_in_place(local, W, W, *_balance, _W_full_borrowed, _W_full_borrowed, *_pool_comm);
+      // Frequency layout without a shared plane: the first product measures every rank, then matrices are lent between ranks
+      _Timer.start("LR_W_BLOCK_SETUP");
+      _blocks->share_blocks(thc, W, false);
+      _Timer.stop("LR_W_BLOCK_SETUP");
+    } else {
+      // Two legs, W_full(q+Q) on the rectangles of W_full(q): the split by estimated cost stays (lending moves one leg only)
+      lr_dyson_W_in_place(local, W, *_dW_full_qpQ_wqPQ, *_balance, _W_full_borrowed, _W_full_qpQ_borrowed, *_pool_comm);
+    }
     _Timer.start("LR_W_FREQ_COMM");
     math::nda::redistribute(local, dDeltaPi_wqPQ);
     _Timer.stop("LR_W_FREQ_COMM");

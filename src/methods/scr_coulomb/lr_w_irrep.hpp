@@ -13,7 +13,8 @@ namespace methods::solvers {
 
 /// One entry per matrix in the exact order of lr_dyson_W_in_place, including
 /// the borrowed tail. One cache per lr_driver (a run_lr call with w_irrep_blocks, or one field phase); rows, bases and
-/// plane are filled during the ΔW solves, and on field runs frequency_W is pre-filled by assemble_field_W_from_parent_B3.
+/// plane are filled during the ΔW solves. frequency_W is filled before them: on field runs by
+/// assemble_field_W_from_parent_B3, else by lr_scr_coulomb_t::build_W_full_operands (more ranks than q slots).
 struct lr_w_irrep_cache {
   struct entry { lr_w_leg left, right; };
   std::vector<little_group_basis_t> bases;
@@ -21,7 +22,7 @@ struct lr_w_irrep_cache {
   std::vector<long> representatives;
   std::optional<wq_weighted_balance_t> schedule;
 
-  // At more ranks than field representatives, split each q into contiguous
+  // At more ranks than q slots of the Dyson, split each q into contiguous
   // frequency ranges. The FFT still uses its normal tiled layout. Only Dyson
   // and the block cache see these explicit, nonuniform rectangles.
   using matrices = memory::darray_t<nda::array<ComplexType,4>, mpi3::communicator>;
@@ -73,16 +74,17 @@ struct lr_w_irrep_cache {
   // The frequency layout serves nq representatives when every rank can own a (q, frequency range) rectangle
   static bool frequency_layout(long ranks, long nw, long nq) { return ranks > nq && ranks <= nw*nq; }
 
-  // Empty W_full(iω) of shape (nw, nq, n, m) on the frequency layout of the representatives reps, on comm
+  // Empty W_full(iω) of shape (nw, nq, n, m) on the frequency layout of the representatives reps, on comm.
+  // reps_pQ: q+Q of each representative, empty at Γ. With it a matrix has two legs and costs the mean of the two.
   static matrices frequency_buffer(mpi3::communicator* comm, std::array<long,4> const& shape, auto& thc,
-                                   std::vector<long> const& reps) {
+                                   std::vector<long> const& reps, std::vector<long> const& reps_pQ = {}) {
     auto [nw,nq,n,m] = shape;
     utils::check(nq == long(reps.size()), "LR W frequency layout: mismatched representatives");
     auto parent = mf::parent_symmetry_ops(*comm, *thc.MF());
     auto qpts = qpts_to_crystal(*thc.MF(),thc.MF()->Qpts());
     std::vector<double> cost(nq);
-    for (long j = 0; j < nq; ++j) {
-      auto x = qpts(reps[j],nda::range::all);
+    auto leg_cost = [&](long q) {
+      auto x = qpts(q,nda::range::all);
       // |H_x| and whether an operation maps x to -x (an antiunitary element of the magnetic little group, as in make_little_group_rep)
       long order = 0;
       bool has_anti = false;
@@ -100,8 +102,10 @@ struct lr_w_irrep_cache {
       // Empirically optimal on GaP 8^3: keeps 0 dense matrices lent and lowest peak/memory. |H_x| = 1 with an antiunitary element is a
       // real-block leg: its products are real GEMMs on the rows viewed as doubles, half the flops of a complex product (measured 3.24 s
       // against 6.33 s of a dense matrix in the first call).
-      cost[j] = order == 1 ? (has_anti ? 0.5 : 1.0) : (order == 2 ? 0.45 : 0.30);
-    }
+      return order == 1 ? (has_anti ? 0.5 : 1.0) : (order == 2 ? 0.45 : 0.30);
+    };
+    for (long j = 0; j < nq; ++j)
+      cost[j] = reps_pQ.empty() ? leg_cost(reps[j]) : 0.5*(leg_cost(reps[j]) + leg_cost(reps_pQ[j]));
     auto [q,lo,hi] = frequency_slice(nw,comm->size(),comm->rank(),cost);
     return matrices(comm, {long(comm->size()),1,1,1}, shape, {hi-lo,1,n,m},
                     {lo,q,0,0}, {1,1,n,m});
@@ -414,7 +418,7 @@ struct lr_w_irrep_cache {
     if (frequency_W) {
       for (long w = 0; w < W.local_shape()[0]; ++w) {
         auto matrix = W.local()(w,0,nda::ellipsis{});
-        append(physical(first), matrix, matrix);
+        append(physical(first), matrix, (Wp ? *Wp : W).local()(w,0,nda::ellipsis{}));
       }
     } else {
       std::vector<double> cost(W.global_shape()[1]);
