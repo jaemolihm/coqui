@@ -36,11 +36,12 @@ namespace imag_axes_ft {
 
   namespace {
 
+    constexpr double tau_tol = 1e-10; // two tau meshes (in [-1, 1]) are the same up to this difference
+
     constexpr std::string_view grid_mismatch_explanation =
       "The imaginary-axis grid is rebuilt from the checkpoint's metadata (beta, wmax,\n"
-      "prec/eps), so it reproduces the original only when the DLR/IR backend builds the same\n"
-      "grid between the code that wrote the checkpoint and the code reading it now. A\n"
-      "difference means the two disagree, typically because the basis library was updated in\n"
+      "prec/eps, dlr_nodes). A DLR grid is then moved to the stored nodes, which needs the same number of\n"
+      "nodes; an IR grid must reproduce the stored one. A difference means the two disagree, typically because the basis library was updated in\n"
       "between. Rebuild CoQui using the consistent DLR/IR backend or regenerate the checkpoint\n"
       "with the current build.";
 
@@ -126,6 +127,27 @@ namespace imag_axes_ft {
       app_log(4, "  {} matches.", label);
     }
 
+    /**
+     * Move the DLR grid ft, rebuilt from the metadata of a checkpoint, to the nodes stored there if they are others.
+     * Nothing is done for IR, for a file without all meshes, or if the numbers of nodes differ (other poles):
+     * validate_grid_against_checkpoint handles these.
+     */
+    void use_stored_dlr_nodes(h5::group const& iaft_grp, IAFT& ft, std::string const& scf_file) {
+      if (ft.basis() != dlr_basis or not iaft_grp.has_subgroup("tau_mesh") or not iaft_grp.has_subgroup("iwn_mesh")) return;
+      auto tau_grp = iaft_grp.open_group("tau_mesh");
+      auto iwn_grp = iaft_grp.open_group("iwn_mesh");
+      if (not tau_grp.has_dataset("fermion") or not iwn_grp.has_dataset("fermion") or not iwn_grp.has_dataset("boson")) return;
+      nda::array<double, 1> tau;
+      nda::array<long, 1> wn_f, wn_b;
+      nda::h5_read(tau_grp, "fermion", tau);
+      nda::h5_read(iwn_grp, "fermion", wn_f);
+      nda::h5_read(iwn_grp, "boson", wn_b);
+      if (tau.size() != ft.nt_f() or wn_f.size() != ft.nw_f() or wn_b.size() != ft.nw_b()) return;
+      if (nda::max_element(nda::abs(tau - ft.tau_mesh_f())) <= tau_tol and wn_f == ft.wn_mesh_f() and wn_b == ft.wn_mesh_b()) return;
+      app_log(1, " The DLR nodes of '{}' are not those that this build selects; the stored nodes are used.", scf_file);
+      ft.use_dlr_nodes(tau, wn_f, wn_b);
+    }
+
   } // anonymous namespace
 
   bool compare_mesh(std::string_view label, std::string const& scf_file,
@@ -143,8 +165,6 @@ namespace imag_axes_ft {
 
   void validate_grid_against_checkpoint(h5::group const& iaft_grp, IAFT const& ft,
                                         std::string const& scf_file) {
-    constexpr double tau_tol = 1e-10;
-
     bool const has_tau = iaft_grp.has_subgroup("tau_mesh");
     bool const has_iwn = iaft_grp.has_subgroup("iwn_mesh");
 
@@ -187,6 +207,7 @@ namespace imag_axes_ft {
     std::string basis;
     std::optional<std::string> prec;
     std::optional<double> eps;
+    std::string dlr_nodes = "cppdlr"; // checkpoints without this dataset are on the cppdlr nodes
 
     h5::file file(scf_file, 'r');
     h5::group grp(file);
@@ -220,6 +241,8 @@ namespace imag_axes_ft {
       wmax = lambda / beta;
     }
 
+    if (iaft_grp.has_dataset("dlr_nodes")) h5::h5_read(iaft_grp, "dlr_nodes", dlr_nodes);
+
     auto const basis_enum = string_to_basis_enum(basis);
     auto build_iaft = [&]() -> IAFT {
       if (basis_enum == dlr_basis) {
@@ -228,12 +251,12 @@ namespace imag_axes_ft {
 
         bool const build_with_eps = eps.has_value() && (!prec.has_value() || *prec == "custom");
         if (build_with_eps) {
-          return IAFT(beta, wmax, basis_enum, *eps, print_meta_log);
+          return IAFT(beta, wmax, basis_enum, *eps, print_meta_log, dlr_nodes);
         }
 
         utils::check(prec.has_value(),
           "iaft_utils.cpp::read_iaft: DLR checkpoint is missing required IAFT prec metadata.");
-        return IAFT(beta, wmax, basis_enum, *prec, print_meta_log);
+        return IAFT(beta, wmax, basis_enum, *prec, print_meta_log, dlr_nodes);
       }
 
       utils::check(prec.has_value(),
@@ -243,7 +266,8 @@ namespace imag_axes_ft {
 
     // Rebuild the grid from the checkpoint's metadata.
     auto ft = build_iaft();
-    // Validate that the rebuilt grid matches the one that the simulated data lives on. 
+    use_stored_dlr_nodes(iaft_grp, ft, scf_file);
+    // Validate that the grid matches the one that the simulated data lives on.
     validate_grid_against_checkpoint(iaft_grp, ft, scf_file);
     return ft;
   }

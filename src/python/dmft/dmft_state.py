@@ -66,44 +66,37 @@ def _mix_into(curr, prev, mixing_factor=0.7):
     return
 
 
-def save_impurity_results(solver_results, solver_chkpt, iteration=-1, impurity_index=-1):
+def _save_impurities(solver_chkpt, iaft=None, **impurities):
+    """
+    Append impurity data (the keywords of dmft_io.save_impurities) to solver_chkpt on the master rank, with the grid iaft if
+    given. If the file is on another grid, the ValueError of IAFT.save is raised on all ranks.
+    """
+    error = None
     if mpi.is_master_node():
         with HDFArchive(solver_chkpt, 'a') as ar:
-            if "dmft" not in ar.keys():
-                ar.create_group("dmft")
-            dmft_io.save_impurities(
-                ar["dmft"], solver_results = solver_results,
-                impurity_index = impurity_index, iteration = iteration
-            )
-    mpi.barrier()
+            try:
+                if iaft:
+                    iaft.save(ar)
+                if "dmft" not in ar.keys():
+                    ar.create_group("dmft")
+                dmft_io.save_impurities(ar["dmft"], **impurities)
+            except ValueError as e:
+                error = f"{solver_chkpt}: {e}"
+    error = mpi.bcast(error)
+    if error:
+        raise ValueError(error)
+
+
+def save_impurity_results(solver_results, solver_chkpt, iteration=-1, impurity_index=-1):
+    _save_impurities(solver_chkpt, solver_results=solver_results, impurity_index=impurity_index, iteration=iteration)
 
 
 def save_impurity_inputs(solver_inputs, solver_chkpt, iteration=-1, impurity_index=-1, *, iaft=None):
-    if mpi.is_master_node():
-        with HDFArchive(solver_chkpt, 'a') as ar:
-            if iaft:
-                iaft.save(ar)
-            if "dmft" not in ar.keys():
-                ar.create_group("dmft")
-            dmft_io.save_impurities(
-                ar["dmft"], solver_inputs = solver_inputs,
-                impurity_index = impurity_index, iteration = iteration
-            )
-    mpi.barrier()
+    _save_impurities(solver_chkpt, iaft, solver_inputs=solver_inputs, impurity_index=impurity_index, iteration=iteration)
 
 
 def save(solver_results, solver_inputs, solver_chkpt, iteration=-1, *, iaft=None):
-    if mpi.is_master_node():
-        with HDFArchive(solver_chkpt, 'a') as ar:
-            if iaft:
-                iaft.save(ar)
-            if "dmft" not in ar.keys():
-                ar.create_group("dmft")
-            dmft_io.save_impurities(
-                ar["dmft"], solver_results = solver_results,
-                solver_inputs = solver_inputs, iteration = iteration
-            )
-    mpi.barrier()
+    _save_impurities(solver_chkpt, iaft, solver_results=solver_results, solver_inputs=solver_inputs, iteration=iteration)
 
 
 class DMFTState(object):
@@ -203,6 +196,22 @@ class DMFTState(object):
 
         # TODO for "each" impurity, load the previous results if existing, otherwise initialize to empty
         self.iteration = dmft_io.update_impurity_results_from_chkpt(self.solver_results, solver_chkpt) + 1
+
+        # Sigma_iw_data and Pi_iw_data are on the Matsubara nodes of solver_chkpt, which have to be those of self.iaft.
+        # The array sizes do not show it: all selections of the DLR nodes give the same numbers of nodes.
+        with HDFArchive(solver_chkpt, 'r') as ar:
+            has_grid = 'imaginary_fourier_transform' in ar
+        if not has_grid:
+            app_log(1, f"[WARNING] {solver_chkpt} stores no imaginary-axis grid: the Matsubara nodes of the impurity results "
+                       "could not be compared with those of the GW checkpoint. A DLR file of an older CoQui version needs a GW "
+                       "checkpoint with \"dlr_nodes\": \"cppdlr\".")
+        iaft_solver = IAFT.from_coqui_chkpt(solver_chkpt, verbose=False) if has_grid else self.iaft
+        for stats in ('f', 'b'):
+            if not np.array_equal(iaft_solver.wn_mesh(stats), self.iaft.wn_mesh(stats)):
+                raise ValueError(
+                    f"DMFTState.load: the impurity results in {solver_chkpt} are on other Matsubara nodes ({stats}) than the "
+                    f"GW checkpoint. Use a new impurity checkpoint, or the GW checkpoint that belongs to it "
+                    f"(\"dlr_nodes\": \"cppdlr\" for a file that stores no dlr_nodes).")
 
         # check dimensions of loaded impurity results
         nw_b_half = self.iaft.nw_b//2 if self.iaft.nw_b%2==0 else self.iaft.nw_b//2 + 1

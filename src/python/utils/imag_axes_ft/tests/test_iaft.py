@@ -320,10 +320,76 @@ def test_iaft_mesh_roundtrip_through_checkpoint(basis):
         assert restored == iaft
 
 
+# from_coqui_chkpt and the C++ read_iaft of a DLR checkpoint vs the grid it was written on: the stored dlr_nodes selects
+# the tau and Matsubara nodes, and a checkpoint without it is on the cppdlr nodes.
+@pytest.mark.parametrize("dlr_nodes, stored", [("value_based", True), ("cppdlr", True), ("cppdlr", False)])
+def test_dlr_nodes_roundtrip_through_checkpoint(dlr_nodes, stored):
+    from coqui._lib.iaft_module import read_iaft
+    args = dict(beta=1000.0, wmax=25.0, prec="medium", basis="dlr", verbose=False)
+    iaft = IAFT(**args, dlr_nodes=dlr_nodes)
+    other = IAFT(**args, dlr_nodes="cppdlr" if dlr_nodes == "value_based" else "value_based")
+    assert not np.array_equal(iaft.wn_mesh('f'), other.wn_mesh('f'))
+    assert np.abs(iaft.tau_mesh('f') - other.tau_mesh('f')).max() > 1.0
+    assert iaft != other
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        chkpt = os.path.join(tmpdir, "iaft_dlr_nodes.h5")
+        with HDFArchive(chkpt, 'w') as ar:
+            iaft.save(ar)
+            iaft.save(ar)  # same grid: accepted
+            with pytest.raises(ValueError, match="another imaginary-axis grid"):
+                other.save(ar)
+            assert ar['imaginary_fourier_transform']['dlr_nodes'] == dlr_nodes
+            if not stored:
+                del ar['imaginary_fourier_transform']['dlr_nodes']
+
+        assert IAFT.from_coqui_chkpt(chkpt, verbose=False) == iaft
+        cpp = read_iaft(chkpt, False)
+        np.testing.assert_array_equal(cpp.wn_mesh_f(), iaft.wn_mesh('f'))
+        np.testing.assert_array_equal(cpp.wn_mesh_b(), iaft.wn_mesh('b'))
+        np.testing.assert_array_equal(cpp.tau_mesh_f(), iaft.tau_mesh('f', rel_notation=True))
+
+
+# from_coqui_chkpt and the C++ read_iaft of a DLR checkpoint on nodes that its dlr_nodes label does not select (here the
+# cppdlr nodes labelled value_based, as from another CoQui version) vs the grid it was written on: same nodes, and the same
+# fermionic transforms between G(tau) and G(iw) of single poles. The bound 1e-7 is the DLR accuracy 1e-10 (medium) times the
+# noise amplification of these nodes (up to ~100). Saving to a new file and loading again keeps the nodes.
+def test_dlr_checkpoint_on_other_nodes():
+    from coqui._lib.iaft_module import read_iaft
+    args = dict(beta=1000.0, wmax=24.0, prec="medium", basis="dlr", verbose=False)
+    iaft, default = IAFT(**args, dlr_nodes="cppdlr"), IAFT(**args)
+    assert iaft != default
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        chkpt, copy = os.path.join(tmpdir, "other_nodes.h5"), os.path.join(tmpdir, "copy.h5")
+        with HDFArchive(chkpt, 'w') as ar:
+            iaft.save(ar)
+            ar['imaginary_fourier_transform']['dlr_nodes'] = "value_based"
+        restored = IAFT.from_coqui_chkpt(chkpt, verbose=False)
+        with HDFArchive(copy, 'w') as ar:
+            restored.save(ar)
+        cpp = read_iaft(chkpt, False)
+        for ft in (restored, IAFT.from_coqui_chkpt(copy, verbose=False)):
+            assert ft == iaft
+            assert ft != default
+    np.testing.assert_array_equal(cpp.wn_mesh_f(), iaft.wn_mesh('f'))
+    np.testing.assert_array_equal(cpp.wn_mesh_b(), iaft.wn_mesh('b'))
+    np.testing.assert_allclose(cpp.tau_mesh_f(), iaft.tau_mesh('f', rel_notation=True), rtol=0, atol=1e-15)
+
+    poles = np.array([-20.0, -3.0, -0.1, 0.002, 0.5, 7.0])
+    w = 1j * np.pi / iaft.beta * iaft.wn_mesh('f')
+    G_w = 1.0 / (w[:, None] - poles)
+    tau = iaft.tau_mesh('f')[:, None]
+    # -exp(-tau x) / (1 + exp(-beta x)), written without overflow for x < 0
+    G_t = -np.exp(np.where(poles > 0, -tau * poles, (iaft.beta - tau) * poles)) / (1.0 + np.exp(-iaft.beta * np.abs(poles)))
+    for ft in (iaft, restored):
+        assert np.linalg.norm(ft.tau_to_w(G_t.astype(complex), 'f') - G_w) < 1e-7 * np.linalg.norm(G_w)
+        assert np.linalg.norm(ft.w_to_tau(G_w, 'f') - G_t) < 1e-7 * np.linalg.norm(G_t)
+
+
 def test_from_coqui_chkpt_rejects_mismatched_grid():
-    """A checkpoint whose stored mesh disagrees with the grid rebuilt from its own
-    scalar metadata cannot be reinterpreted on that grid, so the load must fail loudly
-    instead of silently handing back an IAFT on the wrong nodes."""
+    """A checkpoint whose stored mesh has another number of nodes than the DLR grid of its own scalar metadata, or as many
+    nodes that are not mirror symmetric, is on no DLR grid of these poles: the load must raise."""
     with tempfile.TemporaryDirectory() as tmpdir:
         chkpt = os.path.join(tmpdir, "iaft_bad_mesh.h5")
         with HDFArchive(chkpt, 'w') as ar:
@@ -339,6 +405,15 @@ def test_from_coqui_chkpt_rejects_mismatched_grid():
 
         with pytest.raises(ValueError, match="tau_mesh"):
             IAFT.from_coqui_chkpt(chkpt, verbose=False)
+
+        shifted = os.path.join(tmpdir, "iaft_shifted_mesh.h5")
+        with HDFArchive(shifted, 'w') as ar:
+            IAFT(beta=5.0, wmax=10.0, prec="high", basis="dlr", verbose=False).save(ar)
+            tau = ar['imaginary_fourier_transform']['tau_mesh']['fermion']
+            tau[1] += 1e-6
+            ar['imaginary_fourier_transform']['tau_mesh']['fermion'] = tau
+        with pytest.raises(ValueError, match="tau_mesh"):
+            IAFT.from_coqui_chkpt(shifted, verbose=False)
 
 
 def test_from_coqui_chkpt_without_meshes_still_loads():

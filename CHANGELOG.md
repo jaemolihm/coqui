@@ -18,6 +18,8 @@
 - `run_lr`, `run_chi` and `run_lr_gw_edmft` linearize about the exact Dyson `G(iw)` (`unperturbed="mf_dft"`: the analytic MO `G(iw)`) instead of `tau_to_w(G(tau))`, so that they are the derivative of the ground-state map; applies to DLR and IR. LR results change by ~1e-9 - 1e-8 in `Delta G` and `Delta Dm`, and more in `Delta mu` of insulators.
 - More stable DLR mesh construction: `cppdlr` pin bumped from `f6bd6ab` to `7a0f60c`. (#51)
 - IAFT mesh compatibility checking when reading a checkpoint. (#51)
+- A DLR checkpoint is read on the nodes stored in it if their number is the same, also if this version would select others.
+- W files, impurity checkpoints and linear-response outputs store their imaginary-axis nodes, and files on different nodes are rejected when they are combined.
 
 ### Fixed
 
@@ -28,6 +30,7 @@
 
 ### Default Value Updates
 
+- DLR nodes: the tau and Matsubara nodes are selected by the values of the functions (`iaft = {"dlr_nodes": "value_based"}`) instead of the pole coefficients (`"cppdlr"`). This fixes scGW divergence at some values of `wmax`. The poles and the number of nodes are the same. Checkpoints without `dlr_nodes` are read on the `cppdlr` nodes; a linear-response output written before this change can be extended only from such a ground state.
 - Default imaginary-axis window: `wmax = 1.5 * [(emax - emin) + max(emax - ef, ef - emin)]`, sized for the `Sigma = G*W` convolution, instead of `wmax = 1.5 * max(emax - ef, ef - emin)`. (#56)
 
 ## CoQui v0.4.0 [2026-09-21]

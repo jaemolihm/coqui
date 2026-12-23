@@ -145,7 +145,8 @@ namespace imag_axes_ft {
   }
 
   /**
-   * Reconstruct IAFT object from the metadata in CoQui checkpoint file. 
+   * Reconstruct IAFT object from the metadata in CoQui checkpoint file. A DLR grid is put on the nodes stored in the file,
+   * also if this build would select others.
    * @return IAFT
    */
   IAFT read_iaft(std::string scf_file, bool print_meta_log = true);
@@ -183,9 +184,8 @@ namespace imag_axes_ft {
    * Verify that the tau/iwn meshes stored in a checkpoint match those of the IAFT
    * rebuilt from the same checkpoint's metadata, and abort if they do not.
    *
-   * A rebuild from (beta, wmax, prec|eps) reproduces the original grid only if the
-   * DLR/IR backend builds it the same way in the writing and reading builds, so this
-   * catches any basis-library change that alters the grid. 
+   * read_iaft moves a DLR grid to the stored nodes before this check, so for DLR it fails if the numbers of nodes differ
+   * (other poles). An IR grid is rebuilt from (beta, wmax, prec) and has to reproduce the stored one.
    *
    * @param iaft_grp - the checkpoint's "imaginary_fourier_transform" group
    * @param ft       - IAFT rebuilt from that group's scalar metadata

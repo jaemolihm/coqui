@@ -439,19 +439,19 @@ def test_impurity_mu_resolve_uses_stored_value(tmp_path):
 LR_METHODS = ("Hartree", "HF", "HSEX", "GW0", "GW0_file", "GW")
 LR_Q = {"q0": (0.0, 0.0, 0.0), "q1": (0.25, 0.0, 0.0)}
 # The references are np = 1 solves converged to tol = 1e-13 (the test's 1e-10 lands within 1e-11 of them). They
-# depend on the DLR grid: they are those of cppdlr 7a0f60c (cppdlr f6bd6ab differs by ~1e-9 at q0 and up to 2e-6
-# relative at q1).
+# depend on the DLR grid: they are those of the default dlr_nodes ("value_based"). Between grids, ("q1", "GW") varies by
+# 4e-6 and the other values by 1e-10.
 LR_REF = {
-    ("q0", "Hartree"): (1.070176354223493, 3.872862523032440),
-    ("q0", "HF"): (1.361608625076144, 4.927527126051464),
-    ("q0", "HSEX"): (1.174732178269491, 4.264864905394354),
-    ("q0", "GW0"): (1.324067851334970, 4.791980130300074),
-    ("q0", "GW"): (1.351445166030098, 4.947668504661141),
-    ("q1", "Hartree"): (None, 5.676292692311771),
-    ("q1", "HF"): (None, 5.920503262449584),
-    ("q1", "HSEX"): (None, 5.913910231009422),
-    ("q1", "GW0"): (None, 5.922730387520320),
-    ("q1", "GW"): (None, 6.009907824914611),
+    ("q0", "Hartree"): (1.070176354224701, 3.872862523023880),
+    ("q0", "HF"): (1.361608625078099, 4.927527126042087),
+    ("q0", "HSEX"): (1.174732178270917, 4.264864905385126),
+    ("q0", "GW0"): (1.324067851337285, 4.791980130291632),
+    ("q0", "GW"): (1.351445166031787, 4.947668504651733),
+    ("q1", "Hartree"): (None, 5.676292692313987),
+    ("q1", "HF"): (None, 5.920503262451676),
+    ("q1", "HSEX"): (None, 5.913910231011653),
+    ("q1", "GW0"): (None, 5.922730387522080),
+    ("q1", "GW"): (None, 6.009909121652554),
 }
 LR_W_FILE_TOL = 1e-12
 
@@ -511,6 +511,10 @@ def run_lr_chi(mpi, gs, method, q, dH0, tag):
                       gs["thc"], np.asarray(q), dH0 if mpi.root() else None,
                       fix_density=False, max_iter=100, tol=1e-10, iter_alg={"alg": "GCR"}, **w_kw)
     mpi.barrier()
+    # the output file records the imaginary-axis grid of the ground state
+    from coqui.utils.imag_axes_ft import IAFT
+    assert (IAFT.from_coqui_chkpt(f"{out}.mbpt.h5", verbose=False)
+            == IAFT.from_coqui_chkpt(f"{gs['prefix']}.mbpt.h5", verbose=False))
     with h5py.File(f"{out}.mbpt.h5", "r") as f:
         ddm = read_complex(f["linear_response/DeltaDm_skij"])
     with h5py.File(f"{gs['prefix']}.mbpt.h5", "r") as f:
@@ -554,6 +558,44 @@ def test_hubbard_lr_ladder(mpi, hubbard_lr_gs, qtag):
         if qtag == "q0":
             assert abs(dn - ref_dn) < 1e-9, (method, dn, ref_dn)
         assert abs(np.linalg.norm(ddm) - ref_norm) < 1e-9, (method, np.linalg.norm(ddm), ref_norm)
+
+
+@pytest.mark.parametrize("file_on_other_nodes", ["output", "W"])
+def test_hubbard_lr_rejects_other_nodes(mpi, hubbard_lr_gs, file_on_other_nodes):
+    """run_lr stops when its output file or its W file is on other DLR nodes than the ground state. The files have the
+    right shapes: only the stored meshes tell them apart."""
+    msg = None
+    if mpi.root():
+        prefix, out, w_file = hubbard_lr_gs["prefix"], "hubbard_lr_nodes", "hubbard_lr_nodes_W.h5"
+        shutil.copy(hubbard_lr_gs["w_file"], w_file)
+        # 1. An output file without a grid, or with the grid of the cppdlr nodes; a W file with shifted tau nodes
+        with h5py.File(f"{out}.mbpt.h5", "w") as f, h5py.File(w_file, "a") as f_w:
+            if file_on_other_nodes == "output":
+                from coqui.utils.imag_axes_ft import IAFT
+                IAFT(beta=hubbard_lr_gs["common"]["beta"], **hubbard_lr_gs["common"]["iaft"], dlr_nodes="cppdlr").save(f)
+            else:
+                f_w["tau_mesh"][1] += 1e-3
+        # 2. utils::check aborts via MPI_Abort instead of raising, so run_lr runs in its own process
+        runner = textwrap.dedent(f"""
+            from mpi4py import MPI
+            import numpy as np, coqui
+            mpi = coqui.MpiHandler()
+            mf = coqui.make_mf(mpi, {{"prefix": "{prefix}", "outdir": "./"}}, "model")
+            thc = coqui.make_thc_coulomb(mf, {{"save": "hubbard_lr_thc.h5", "storage": "incore"}})
+            coqui.mbpt.run_lr({{"prefix": "./{prefix}", "output": "{out}", "h0_source": "checkpoint"}}, thc, np.zeros(3),
+                              np.ones((1, 16, 1, 1), dtype=complex), method="GW0", screened_interaction_file="{w_file}")
+        """)
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("OMPI_", "PMIX_", "PMI_"))}
+        proc = subprocess.run(["mpirun", "-np", "1", sys.executable, "-c", runner], env=env,
+                              capture_output=True, text=True, timeout=600)
+        log = proc.stdout + proc.stderr
+        expected = {"output": f"output {out}.mbpt.h5 holds data on another imaginary-axis grid", "W": "is on other tau nodes"}[file_on_other_nodes]
+        if proc.returncode == 0 or expected not in log:
+            msg = log[-3000:]
+        os.remove(f"{out}.mbpt.h5")
+        os.remove(w_file)
+    msg = MPI.COMM_WORLD.bcast(msg, root=0)
+    assert msg is None, msg
 
 
 def test_hubbard_lr_gw_fd(mpi, hubbard_lr_gs):

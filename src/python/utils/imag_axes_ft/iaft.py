@@ -26,13 +26,14 @@ from .iaft_sparse_ir import _IAFTIRAdapter
 try:
     from coqui._lib.iaft_module import IAFT as IAFTCpp
     from coqui._lib.iaft_module import build_g_tau_ref, build_g_iw_ref
-    from coqui._lib.iaft_module import string_to_basis_enum
+    from coqui._lib.iaft_module import string_to_basis_enum, read_iaft
     _IAFT_CPP_IMPORT_ERROR = None
 except ImportError as exc:
     IAFTCpp = None
     build_g_tau_ref = None
     build_g_iw_ref = None
     string_to_basis_enum = None
+    read_iaft = None
     _IAFT_CPP_IMPORT_ERROR = exc
 
 """
@@ -118,7 +119,8 @@ class _IAFTCppAdapter(object):
     nt_b, nw_b : int
         Number of bosonic tau / Matsubara sampling points.
     """
-    def __init__(self, beta: float, wmax: float, *, prec=None, eps=None, verbose: bool=True, basis: str="dlr"):
+    def __init__(self, beta: float, wmax: float, *, prec=None, eps=None, verbose: bool=True, basis: str="dlr",
+                 dlr_nodes: str="value_based"):
         """
         :param beta: float
             Inverse temperature (a.u.)
@@ -132,6 +134,8 @@ class _IAFTCppAdapter(object):
             Print metadata (currently unused; kept for API compatibility)
         :param basis: str
             C++ backend basis, one of {"dlr", "ir"}
+        :param dlr_nodes: str
+            Selection of the DLR tau and Matsubara nodes, one of {"value_based", "cppdlr"}
         """
 
         if IAFTCpp is None or string_to_basis_enum is None:
@@ -150,15 +154,20 @@ class _IAFTCppAdapter(object):
         if build_with_eps:
             self._iaft_cpp = IAFTCpp(
                 self.beta, self.wmax, string_to_basis_enum(self.basis),
-                float(eps), verbose
+                float(eps), verbose, dlr_nodes
             )
         else:
             _validate_prec_string(prec)
             self._iaft_cpp = IAFTCpp(
                 self.beta, self.wmax, string_to_basis_enum(self.basis),
-                prec, verbose
+                prec, verbose, dlr_nodes
             )
 
+        self.dlr_nodes = dlr_nodes
+        self._cache_backend_attributes()
+
+    def _cache_backend_attributes(self):
+        """Read the accuracy labels and the meshes from ``self._iaft_cpp``."""
         self.prec = self._iaft_cpp.prec()
         self.eps = self._iaft_cpp.eps()
 
@@ -237,6 +246,8 @@ class _IAFTCppAdapter(object):
         h5_grp['imaginary_fourier_transform']['prec'] = self.prec
         h5_grp['imaginary_fourier_transform']['eps'] = self.eps
         h5_grp['imaginary_fourier_transform']['basis'] = self.basis
+        if self.basis == 'dlr':
+            h5_grp['imaginary_fourier_transform']['dlr_nodes'] = self.dlr_nodes
 
         iaft_grp = h5_grp['imaginary_fourier_transform']
         iaft_grp.create_group('tau_mesh')
@@ -257,7 +268,8 @@ class _IAFTCppAdapter(object):
             self.wmax == other.wmax and
             self.lmbda == other.lmbda and
             self.eps == other.eps and
-            self.basis == other.basis
+            self.basis == other.basis and
+            _mesh_difference(self, _iaft_meshes(other)) is None
         )
 
     def tau_mesh(self, stats: str, rel_notation: bool=False):
@@ -571,14 +583,55 @@ def _read_chkpt_meshes(iaft_grp):
     return meshes
 
 
+def _iaft_meshes(iaft):
+    """The meshes of `iaft`, with the keys and conventions of :func:`_read_chkpt_meshes`."""
+    return {
+        'tau_mesh (fermion)': np.asarray(iaft.tau_mesh('f', rel_notation=True)),
+        'tau_mesh (boson)':   np.asarray(iaft.tau_mesh('b', rel_notation=True)),
+        'iwn_mesh (fermion)': np.asarray(iaft.wn_mesh('f')),
+        'iwn_mesh (boson)':   np.asarray(iaft.wn_mesh('b')),
+    }
+
+
+def _mesh_difference(iaft, stored_meshes):
+    """
+    First difference between the meshes of a file (:func:`_read_chkpt_meshes`) and those of `iaft`, as a sentence.
+    None if they agree: to 1e-10 for the tau meshes, exactly for the integer Matsubara meshes.
+    """
+    meshes = _iaft_meshes(iaft)
+    for label, stored in stored_meshes.items():
+        new = meshes[label]
+        if stored.shape != new.shape:
+            return f"{label} has {stored.shape[0]} nodes in the file and {new.shape[0]} nodes in this grid."
+        diff = np.abs(stored.astype(float) - new.astype(float))
+        if np.any(diff > (0.0 if label.startswith('iwn_mesh') else 1e-10)):
+            idx = int(np.argmax(diff))
+            return f"{label} differs at index {idx}: the file has {stored[idx]}, this grid has {new[idx]}."
+    return None
+
+
+def _are_dlr_nodes(stored_meshes, iaft):
+    """
+    Whether a DLR grid with the poles of `iaft` can be put on the meshes of a file: all present, as many nodes as in `iaft`,
+    ascending, mirror symmetric, one tau mesh in [-1, 1], fermionic (bosonic) indices odd (even). The C++ reader aborts otherwise.
+    """
+    meshes = _iaft_meshes(iaft)
+    if stored_meshes.keys() != meshes.keys() or any(v.shape != meshes[k].shape for k, v in stored_meshes.items()):
+        return False
+    nodes = list(stored_meshes.values())
+    return (all(np.all(np.diff(x) > 0) and np.all(np.abs(x + x[::-1]) <= 1e-12) for x in nodes)
+            and np.array_equal(stored_meshes['tau_mesh (fermion)'], stored_meshes['tau_mesh (boson)'])
+            and np.abs(stored_meshes['tau_mesh (fermion)']).max() <= 1.0
+            and np.all(stored_meshes['iwn_mesh (fermion)'] % 2 == 1) and np.all(stored_meshes['iwn_mesh (boson)'] % 2 == 0))
+
+
 def _validate_grid_against_checkpoint(iaft, stored_meshes, chkpt_h5):
     """
     Check that an IAFT rebuilt from a checkpoint's metadata lands on the same
     imaginary-axis grid the stored data actually lives on.
 
-    A grid rebuilt from (beta, wmax, prec|eps) only reproduces the original if the
-    DLR/IR backend builds it the same way in the writing and reading builds, so this
-    catches any basis-library change that alters the grid. 
+    :meth:`IAFT.from_coqui_chkpt` puts a DLR grid on the stored nodes, unless their number differs or they are no DLR nodes.
+    An IR grid is rebuilt from (beta, wmax, prec|eps) and has to reproduce the stored one.
 
     :raise ValueError: if any stored mesh disagrees with the rebuilt one.
     """
@@ -588,36 +641,16 @@ def _validate_grid_against_checkpoint(iaft, stored_meshes, chkpt_h5):
                    "could not be verified against the one rebuilt from its metadata.")
         return
 
-    rebuilt = {
-        'tau_mesh (fermion)': np.asarray(iaft.tau_mesh('f', rel_notation=True)),
-        'tau_mesh (boson)':   np.asarray(iaft.tau_mesh('b', rel_notation=True)),
-        'iwn_mesh (fermion)': np.asarray(iaft.wn_mesh('f')),
-        'iwn_mesh (boson)':   np.asarray(iaft.wn_mesh('b')),
-    }
-
     explanation = (
-        f"The imaginary-axis grid is rebuilt from the checkpoint's metadata (beta, wmax, prec/eps),\n"
-        "so it reproduces the original only when the DLR/IR backend builds the same grid between \n"
-        "the code that wrote the checkpoint and the code reading it now. A difference means the two"
-        "disagree, typically because the basis library was updated in between. \n"
+        "The imaginary-axis grid is rebuilt from the checkpoint's metadata (beta, wmax, prec/eps, dlr_nodes). A DLR grid is\n"
+        "then moved to the stored nodes, which needs the same number of nodes; an IR grid must reproduce the stored one.\n"
+        "A difference means that the code that wrote the checkpoint and the code reading it now disagree, typically because the basis library was updated in between. \n"
         "Rebuild CoQui using the consistent DLR/IR backend or regenerate the checkpoint with the \n"
         "current build.")
 
-    for label, stored in stored_meshes.items():
-        new = rebuilt[label]
-        # size first
-        if stored.shape != new.shape:
-            raise ValueError(
-                f"{label} has {stored.shape[0]} nodes in the checkpoint, but rebuilding "
-                f"the grid gives {new.shape[0]} nodes. {explanation}")
-        # 1e-10 for tau mesh, 0 for iwn mesh (i.e. integers)
-        tol = 0.0 if label.startswith('iwn_mesh') else 1e-10
-        diff = np.abs(stored.astype(float) - new.astype(float))
-        if np.any(diff > tol):
-            idx = int(np.argmax(diff))
-            raise ValueError(
-                f"{label} differs at index {idx}: the checkpoint has {stored[idx]}, the "
-                f"rebuilt grid has {new[idx]}. {explanation}")
+    difference = _mesh_difference(iaft, stored_meshes)
+    if difference:
+        raise ValueError(f"{difference} {explanation}")
 
 
 class IAFT(object):
@@ -741,7 +774,7 @@ class IAFT(object):
     >>> Gt_interp = ft.tau_interpolate(Gt, tau_pts, 'fermion')  # shape (50, 3, 3)
     """
     def __init__(self, beta: float, wmax: float, *, prec=None, eps=None,
-                 verbose: bool=True, basis: str="dlr"):
+                 verbose: bool=True, basis: str="dlr", dlr_nodes: str="value_based"):
         """
         Initialize IAFT with the specified basis backend.
 
@@ -757,6 +790,9 @@ class IAFT(object):
             Print basis metadata on initialization. Default True.
         :param basis: {'dlr', 'ir'}
             Backend basis. Default ``'dlr'`` (C++ cppdlr).
+        :param dlr_nodes: {'value_based', 'cppdlr'}
+            Selection of the DLR tau and Matsubara nodes (not used by IR). ``'cppdlr'`` gives the nodes of
+            checkpoints that do not store ``dlr_nodes``.
         :raises ValueError: if basis is not ``'dlr'`` or ``'ir'``,
             or if precision arguments are inconsistent.
         :raises ImportError: if the required backend library is not available.
@@ -774,7 +810,8 @@ class IAFT(object):
                 )
             self._impl = _IAFTIRAdapter(beta, wmax, prec=prec, eps=eps, verbose=verbose)
         else:  # basis == "dlr"
-            self._impl = _IAFTCppAdapter(beta, wmax, prec=prec, eps=eps, verbose=verbose, basis="dlr")
+            self._impl = _IAFTCppAdapter(beta, wmax, prec=prec, eps=eps, verbose=verbose, basis="dlr",
+                                         dlr_nodes=dlr_nodes)
 
         self.basis = basis
 
@@ -849,7 +886,8 @@ class IAFT(object):
         """
         Reconstruct an IAFT instance from a CoQuí HDF5 checkpoint file.
 
-        Reads the ``'imaginary_fourier_transform'`` group written by :meth:`save`.
+        Reads the ``'imaginary_fourier_transform'`` group written by :meth:`save`. A DLR grid is put on the nodes
+        stored in the file, also if this build would select others.
         Defaults to the IR basis when the checkpoint does not record a basis field
         (backward compatibility with older checkpoints).
 
@@ -877,11 +915,16 @@ class IAFT(object):
                 wmax = ir_lambda / beta
             # Prefer basis metadata; fall back to source for backward compatibility.
             basis = iaft_grp['basis'] if 'basis' in iaft_grp else (iaft_grp['source'] if 'source' in iaft_grp else "ir")
+            # checkpoints without this dataset are on the cppdlr nodes
+            dlr_nodes = iaft_grp['dlr_nodes'] if 'dlr_nodes' in iaft_grp else "cppdlr"
             stored_meshes = _read_chkpt_meshes(iaft_grp)
 
-        iaft = cls(beta, wmax, prec=prec, eps=eps, verbose=verbose, basis=basis)
-        # The grid above was rebuilt from the scalars only; confirm it is the grid the
-        # stored data actually lives on before handing it back.
+        iaft = cls(beta, wmax, prec=prec, eps=eps, verbose=verbose, basis=basis, dlr_nodes=dlr_nodes)
+        # Nodes of a version with another selection, or of another CPU: the C++ reader puts the DLR grid on the stored nodes
+        if basis == "dlr" and _mesh_difference(iaft, stored_meshes) and _are_dlr_nodes(stored_meshes, iaft):
+            iaft._impl._iaft_cpp = read_iaft(chkpt_h5, False)
+            iaft._impl._cache_backend_attributes()
+        # Confirm that the grid is the one that the stored data lives on.
         _validate_grid_against_checkpoint(iaft, stored_meshes, chkpt_h5)
         return iaft
 
@@ -890,13 +933,19 @@ class IAFT(object):
         Save IAFT parameters to an HDF5 group under the key
         ``'imaginary_fourier_transform'``.
 
-        Stores ``beta``, ``wmax``, ``prec``, ``eps``, and ``basis`` so that the
-        instance can be reconstructed with :meth:`from_coqui_chkpt`. No-op if
-        the key already exists in the group.
+        Stores ``beta``, ``wmax``, ``prec``, ``eps``, ``basis`` and (DLR) ``dlr_nodes`` so that the
+        instance can be reconstructed with :meth:`from_coqui_chkpt`. If the key
+        already exists, nothing is written and the stored grid has to be this one.
 
         :param h5_grp: h5py/HDFArchive group
             Target HDF5 group to write into.
+        :raise ValueError: if the group already holds another imaginary-axis grid.
         """
+        if 'imaginary_fourier_transform' in h5_grp:
+            difference = _mesh_difference(self, _read_chkpt_meshes(h5_grp['imaginary_fourier_transform']))
+            if difference:
+                raise ValueError(f"IAFT.save: the file already holds data on another imaginary-axis grid. {difference} Use a new "
+                                 "file, or the grid of that file (IAFT.from_coqui_chkpt).")
         self._impl.save(h5_grp)
 
     def __str__(self):

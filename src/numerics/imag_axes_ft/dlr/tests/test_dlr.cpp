@@ -366,8 +366,8 @@ namespace bdft_tests {
   // Node Dyson G = w_to_tau_w_weighted[(iw - h - tau_to_w Sigma)^{-1}] on the DLR grid vs the exact G(tau) of a gapped
   // 2-orbital model whose Sigma(iw) = sum_p V_p V_p^H / (iw - xi_p) comes from bath poles inside wmax. The exact G
   // is the system block of the resolvent of the embedding Hamiltonian [[h, V], [V^H, diag(xi)]] and Sigma(tau) is
-  // exact on the nodes. Relative L2 error of the |omega|-weighted fit < 2e-11 (measured 2.6e-12); the orthogonal fit
-  // (w_to_tau) is > 1e-10 on this grid (measured 3.5e-10), which is why the Dyson path uses the weighted one.
+  // exact on the nodes. Relative L2 error of the |omega|-weighted fit < 2e-11 (measured 8.3e-13); the orthogonal fit
+  // (w_to_tau) is at least 10 times worse (measured 4.9e-11), which is why the Dyson path uses the weighted one.
   TEST_CASE("dlr_node_dyson_vs_exact", "[iaft][dlr]") {
     double beta = 1000.0, wmax = 30.0;
     imag_axes_ft::dlr::DLR dlr(beta, wmax, "high", false);
@@ -448,7 +448,85 @@ namespace bdft_tests {
     double err_w = rel_err(Gt_w), err_o = rel_err(Gt_o);
     app_log(2, "dlr node Dyson vs exact: weighted {}, orthogonal {}", err_w, err_o);
     REQUIRE(err_w < 2e-11);
-    REQUIRE(err_o > 1e-10);
+    REQUIRE(err_o > 10 * err_w);
+  }
+
+  // Noise amplification of the iw -> tau fits between the Matsubara nodes, max_m sum_j w(m) |(B T)(m, j)| / w(j) with B
+  // the exact tau -> i w_m map at m up to 2 beta wmax, vs a bound: < 10 on the default nodes (measured 3.8 to 5.8) for
+  // the weighted fit (w = |m|), the plain fermionic and the bosonic fit (w = 1). At these wmax the scGW loop of GaP
+  // does not converge on the cppdlr nodes, where at least one of the three is > 30.
+  TEST_CASE("dlr_nodes_amplification", "[iaft][dlr]") {
+    double beta = 1000.0;
+    auto amplification = [&](imag_axes_ft::dlr::DLR const &dlr, imag_axes_ft::stats_e stats, bool weighted) {
+      bool fermion = (stats == imag_axes_ft::fermion);
+      long const n_out = 400;
+      nda::array<long, 1> wn(n_out);
+      for (long i = 0; i < n_out; ++i)
+        wn(i) = 2 * (static_cast<long>(std::pow(2.0 * dlr.lambda, double(i) / (n_out - 1))) / 2) + (fermion ? 1 : 0);
+      auto const &mesh = fermion ? dlr.wn_mesh_f : dlr.wn_mesh_b;
+      // B T of the plain fit; B T_w = (B T) (Twt T_w) for the weighted one, as T Twt = 1
+      nda::matrix<ComplexType> BT = dlr.construct_w_interpolate_matrix(wn, stats, false);
+      if (weighted) {
+        nda::matrix<ComplexType> B = BT * dlr.Twt_ff;
+        BT = B * dlr.Ttw_ff_w_weighted;
+      }
+      double a = 0.0;
+      for (long i = 0; i < n_out; ++i) {
+        double x = 0.0;
+        for (long j = 0; j < mesh.size(); ++j) x += std::abs(BT(i, j)) * (weighted ? std::abs(double(wn(i)) / double(mesh(j))) : 1.0);
+        a = std::max(a, x);
+      }
+      return a;
+    };
+    for (double wmax : {25.0, 27.5, 30.5, 31.0}) {
+      double worst[2];
+      int i = 0;
+      for (std::string dlr_nodes : {"value_based", "cppdlr"}) {
+        imag_axes_ft::dlr::DLR dlr(beta, wmax, "medium", false, dlr_nodes);
+        REQUIRE(dlr.nw_f == dlr.nt_f + 1);
+        REQUIRE(dlr.nw_b == dlr.nt_b);
+        double g = amplification(dlr, imag_axes_ft::fermion, true), f = amplification(dlr, imag_axes_ft::fermion, false);
+        double b = amplification(dlr, imag_axes_ft::boson, false);
+        app_log(2, "dlr amplification wmax = {} {}: G {}, fermion {}, boson {}", wmax, dlr_nodes, g, f, b);
+        worst[i++] = std::max({g, f, b});
+      }
+      REQUIRE(worst[0] < 10.0);
+      REQUIRE(worst[1] > 30.0);
+    }
+    // other lambda = beta wmax (1 to 1e5) and accuracies, default nodes
+    for (double wmax : {0.001, 0.02, 1.0, 100.0})
+      for (std::string prec : {"low", "medium", "high"}) {
+        imag_axes_ft::dlr::DLR dlr(beta, wmax, prec);
+        REQUIRE(amplification(dlr, imag_axes_ft::fermion, true) < 10.0);
+        REQUIRE(amplification(dlr, imag_axes_ft::fermion, false) < 10.0);
+        REQUIRE(amplification(dlr, imag_axes_ft::boson, false) < 10.0);
+      }
+  }
+
+  // DLR truncation error of single poles: leakage max(|a_{r-1}|, |a_{r-2}|) / |a_0| of the modes a = Tlt g for
+  // g(tau) = e^{-w tau} / (1 + e^{-beta w}), 0.01 <= w <= 7 << wmax, vs a bound: < 2e-8 on the default nodes, > 5e-8 on the cppdlr
+  // tau nodes at wmax = 30.5, where they give a total energy error of 3e-6 Ha in scGW of GaP.
+  TEST_CASE("dlr_nodes_pole_leakage", "[iaft][dlr]") {
+    double beta = 1000.0;
+    auto leakage = [&](double wmax, std::string dlr_nodes) {
+      imag_axes_ft::dlr::DLR dlr(beta, wmax, "medium", false, dlr_nodes);
+      long r = dlr.nt_f;
+      double leak = 0.0;
+      for (int k = 0; k < 300; ++k) {
+        double om = 0.01 * std::pow(700.0, k / 299.0);
+        nda::vector<ComplexType> g(r);
+        for (long t = 0; t < r; ++t) {
+          double t_rel = dlr._it_ops.get_itnodes(t);
+          g(t) = std::exp(-om * beta * (t_rel >= 0 ? t_rel : 1.0 + t_rel)) / (1.0 + std::exp(-beta * om));
+        }
+        nda::vector<ComplexType> a = dlr.Tlt * g;
+        leak = std::max(leak, std::max(std::abs(a(r - 1)), std::abs(a(r - 2))) / std::abs(a(0)));
+      }
+      app_log(2, "dlr pole leakage wmax = {} {}: {}", wmax, dlr_nodes, leak);
+      return leak;
+    };
+    for (double wmax : {25.0, 28.3, 30.0, 30.5, 42.5}) REQUIRE(leakage(wmax, "value_based") < 2e-8);
+    REQUIRE(leakage(30.5, "cppdlr") > 5e-8);
   }
 
   // DLR Ttw * X(iw) for a noisy but paired X(iw) (Dyson-like G with a non-DLR-representable Sigma noise of

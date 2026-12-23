@@ -141,6 +141,9 @@ def run_hf(params, h_int, h_int_exchange=None):
             representation).
           - ``eps`` *(float, optional)* — explicit accuracy target; alternative to
             ``prec``.
+          - ``dlr_nodes`` *(str, optional, default ``"value_based"``)* — selection of the DLR
+            tau and Matsubara nodes. ``"cppdlr"`` takes those of the cppdlr library, on which
+            the scGW loop is unstable at some ``wmax``.
 
         - ``iter_alg`` *(dict, optional)* — SCF mixing algorithm settings:
 
