@@ -238,7 +238,7 @@ namespace imag_axes_ft {
         return defect;
       }
 
-      // B(i, :) = beta * cf2if(wn_i, :) * cf2it^{-1}, the tau -> iw matrix at wn_mesh (IR notation): Twt (init()) and
+      // B(i, :) = beta * cf2if(wn_i, :) * cf2it^{-1}, the tau -> iw matrix at wn_mesh (IR notation): Twt and
       // B_out of construct_w_interpolate_matrix. Each row is solved alone (solve_cf2it_row) at wn and at -wn, and
       // projected onto the two relations of the exact matrix:
       //   (a) B(-wn, :) = conj B(wn, :) (cf2if(-wn) = conj cf2if(wn), cf2it real):
@@ -363,8 +363,9 @@ namespace imag_axes_ft {
         long parity = (stats == imag_axes_ft::fermion) ? 1 : 0;
         std::vector<long> m;
         for (long i = 2 - parity; i <= std::min(120l, top); i += 2) m.push_back(i);
+        m.push_back(top - parity); // not left to the rounding of exp(log(top)) below
         int n_log = 1700;
-        for (int i = 0; i < n_log; ++i) {
+        for (int i = 0; i < n_log - 1; ++i) {
           long x = static_cast<long>(std::exp(std::log(double(top)) * i / (n_log - 1)));
           x = 2 * (x / 2) + parity;
           if (x > 0 and x <= top) m.push_back(x);

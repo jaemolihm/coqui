@@ -613,14 +613,15 @@ def _mesh_difference(iaft, stored_meshes):
 def _are_dlr_nodes(stored_meshes, iaft):
     """
     Whether a DLR grid with the poles of `iaft` can be put on the meshes of a file: all present, as many nodes as in `iaft`,
-    ascending, mirror symmetric, tau in [-1, 1], fermionic (bosonic) indices odd (even). The C++ reader aborts otherwise.
+    ascending, mirror symmetric, one tau mesh in [-1, 1], fermionic (bosonic) indices odd (even). The C++ reader aborts otherwise.
     """
     meshes = _iaft_meshes(iaft)
     if stored_meshes.keys() != meshes.keys() or any(v.shape != meshes[k].shape for k, v in stored_meshes.items()):
         return False
     nodes = list(stored_meshes.values())
     return (all(np.all(np.diff(x) > 0) and np.all(np.abs(x + x[::-1]) <= 1e-12) for x in nodes)
-            and all(np.abs(stored_meshes[f'tau_mesh ({s})']).max() <= 1.0 for s in ('fermion', 'boson'))
+            and np.array_equal(stored_meshes['tau_mesh (fermion)'], stored_meshes['tau_mesh (boson)'])
+            and np.abs(stored_meshes['tau_mesh (fermion)']).max() <= 1.0
             and np.all(stored_meshes['iwn_mesh (fermion)'] % 2 == 1) and np.all(stored_meshes['iwn_mesh (boson)'] % 2 == 0))
 
 
@@ -923,8 +924,7 @@ class IAFT(object):
         if basis == "dlr" and _mesh_difference(iaft, stored_meshes) and _are_dlr_nodes(stored_meshes, iaft):
             iaft._impl._iaft_cpp = read_iaft(chkpt_h5, False)
             iaft._impl._cache_backend_attributes()
-        # The grid above was rebuilt from the scalars only; confirm it is the grid the
-        # stored data actually lives on before handing it back.
+        # Confirm that the grid is the one that the stored data lives on.
         _validate_grid_against_checkpoint(iaft, stored_meshes, chkpt_h5)
         return iaft
 
