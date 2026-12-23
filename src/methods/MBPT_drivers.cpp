@@ -115,9 +115,12 @@ inline void dump_W_to_h5(MBState& mb_state, const std::string& output) {
  * @param prefix - [INPUT] stem of the ground-state checkpoint. Nothing is done if it is `output`: ft was read from that file
  * @param output - [INPUT] stem of the output file, which must exist
  * @param ft     - [INPUT] grid of the ground state
+ * @param replaces_results - [INPUT] the run deletes the results the file holds before it writes its own (run_phonon_calc).
+ *   Results without a grid are then accepted, and the grid is recorded by a second call after they are deleted
  */
 template<typename mpi_context_t>
-static void record_lr_grid(mpi_context_t& mpi, std::string const& prefix, std::string const& output, imag_axes_ft::IAFT const& ft) {
+static void record_lr_grid(mpi_context_t& mpi, std::string const& prefix, std::string const& output, imag_axes_ft::IAFT const& ft,
+                           bool replaces_results = false) {
   if (output == prefix) return;
   const std::string filename = output + ".mbpt.h5";
   const std::string advice = "Use a new output file.";
@@ -138,7 +141,7 @@ static void record_lr_grid(mpi_context_t& mpi, std::string const& prefix, std::s
                        and same(old.wn_mesh_b(), ft.wn_mesh_b()),
                    "Linear response: output {} holds data on another imaginary-axis grid than the ground state {}.mbpt.h5. {}",
                    filename, prefix, advice);
-    } else {
+    } else if (not(has_results and replaces_results)) {
       utils::check(not has_results or ft.dlr_nodes() != "value_based",
                    "Linear response: output {} holds results of an older version without their imaginary-axis grid. {}", filename, advice);
       h5::file file(filename, 'a');
@@ -1631,7 +1634,7 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   // Read IAFT from checkpoint
   imag_axes_ft::IAFT ft(imag_axes_ft::read_iaft(input_file, false));
 
-  record_lr_grid(*mpi, prefix, output, ft);
+  record_lr_grid(*mpi, prefix, output, ft, /*replaces_results=*/replace_lr_results);
 
   // Dyson solver and the unperturbed F, Σ, μ, G(τ), Dm, G(iω)
   auto state = load_lr_unperturbed_state(*mpi, *mf, ft, h0_source, prefix, input_grp, input_iter, unperturbed,
@@ -2046,7 +2049,10 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
 
     // Write results. A single-perturbation run keeps writing into
     // "linear_response/" so its checkpoint layout is unchanged.
-    if (replace_lr_results and m == 0) drop_lr_result_groups(*mpi, output);
+    if (replace_lr_results and m == 0) {
+      drop_lr_result_groups(*mpi, output);
+      record_lr_grid(*mpi, prefix, output, ft);
+    }
     lr_init_timer.start("LR_DUMP");
     // ε⁻¹(iν=0) for an HSEX run, absent otherwise. dump_lr keys the whole HSEX
     // provenance block off whether this is engaged.
@@ -2248,7 +2254,8 @@ run_phonon_calc(eri_t &eri, ptree const& pt, nda::array<double, 1> const& q_vec)
              "GW0 on scGW or Hartree on HF run, but are not that derivative.", method, prefix, with_efield);
 
   // Reject an output on another imaginary-axis grid before the vertex is built
-  record_lr_grid(*mpi, prefix, output, imag_axes_ft::read_iaft(prefix + ".mbpt.h5", false));
+  const imag_axes_ft::IAFT ft(imag_axes_ft::read_iaft(prefix + ".mbpt.h5", false));
+  record_lr_grid(*mpi, prefix, output, ft, /*replaces_results=*/true);
 
   // 2. g (ns, 3 n_atom, nk, nb, nb) on the root, as the stack (3 n_atom, ns, nk, nb, nb) of either branch (ns = 1)
   auto g_skij = orbitals::bare_eph_vertex(*mf, q_vec);
@@ -2290,7 +2297,10 @@ run_phonon_calc(eri_t &eri, ptree const& pt, nda::array<double, 1> const& q_vec)
                        sArray_4D_t const& sDeltaF_skij, sArray_5D_t const* pDeltaSigma,
                        lr_efield_solve_labels const& labels) {
     app_log(1, "  phonon mode {} (atom {}, direction {}): {} iterations", m, m / 3, m % 3, niter);
-    if (!results_dropped) drop_lr_result_groups(*mpi, output);
+    if (!results_dropped) {
+      drop_lr_result_groups(*mpi, output);
+      record_lr_grid(*mpi, prefix, output, ft);
+    }
     results_dropped = true;
     const sArray_5D_t* no_DeltaSigma2 = nullptr;  // no split-term ΔΣ
     const sArray_4D_t* no_DeltaVcorr = nullptr;   // no IBC correction
