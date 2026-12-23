@@ -181,7 +181,8 @@ def run_lr_gw_edmft(h_int, embedding, *, proj_info=None, params: dict, q_vec, De
     out_file = output + ".mbpt.h5"
     work_prefix = output + "_work"
     if root:
-        h5py.File(out_file, "w").close()
+        with HDFArchive(out_file, "w") as ar:
+            iaft.save(ar)
     comm.Barrier()
     chkpt_prefix = f"{outdir}/{prefix}"
     run_kw = dict(kernel_kw, gw_mode="full", recompute_W=True, fix_density=fix_density,

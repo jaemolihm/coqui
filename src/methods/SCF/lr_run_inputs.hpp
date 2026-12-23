@@ -229,6 +229,8 @@ auto load_W_and_eps_inv_head(
   auto dW_qtPQ = math::nda::make_distributed_array<local_Array_4D_t>(
       mpi.comm, qt_pgrid, {nkpts, nt_half, NP, NP}, qt_bsize);
 
+  imag_axes_ft::IAFT ft(imag_axes_ft::read_iaft(input_file, false));
+
   // Each rank reads only its local (q,t,P,Q) slab via the distributed h5_read.
   // A "root reads full + broadcast" pattern OOMs at scale: full W for nkpts=512,
   // NP=204 is ~30 GB per rank (×2 with broadcast staging), well over per-node RAM
@@ -249,6 +251,20 @@ auto load_W_and_eps_inv_head(
                  "different THC decomposition; regenerate it (or re-run GW) "
                  "with the current THC before calling run_lr.",
                  w_file, ds_np_a, ds_np_b, NP);
+    // W has to be on the tau nodes of the checkpoint. The shape does not show it: the two choices of dlr_nodes give the
+    // same number of nodes. A W file without tau_mesh was written on the cppdlr (or IR) nodes.
+    if (not grp.has_dataset("tau_mesh")) {
+      utils::check(ft.dlr_nodes() != "value_based", "load_W_and_eps_inv_head: {} stores no tau_mesh, so its W_qtPQ cannot be "
+                   "checked against the value_based tau nodes of the checkpoint {}. Regenerate it, or if it is on these nodes add "
+                   "the dataset tau_mesh = imaginary_fourier_transform/tau_mesh/fermion of the checkpoint.", w_file, input_file);
+    } else {
+      nda::array<double, 1> tau_W;
+      nda::h5_read(grp, "tau_mesh", tau_W);
+      auto tau = ft.tau_mesh_f();
+      utils::check(tau_W.size() == tau.size() and nda::max_element(nda::abs(tau_W - tau)) <= 1e-10,
+                   "load_W_and_eps_inv_head: W_qtPQ in {} is on other tau nodes than the checkpoint {}. "
+                   "Regenerate it with the run that wrote the checkpoint.", w_file, input_file);
+    }
     math::nda::h5_read(grp, "W_qtPQ", dW_qtPQ);
   }
   mpi.comm.barrier();
@@ -257,7 +273,6 @@ auto load_W_and_eps_inv_head(
 
   // Recompute eps_inv_head from the loaded W_c
   // We don't read eps_inv_head from input_file to make sure it is consistent with W_c
-  imag_axes_ft::IAFT ft(imag_axes_ft::read_iaft(input_file, false));
   auto dW_tqPQ = utils::transpose_axes_01(dW_qtPQ, mpi.comm);
   dW_qtPQ.reset();
   auto [eps_inv_head_q, eps_inv_head] =

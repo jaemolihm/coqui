@@ -96,12 +96,56 @@ inline void dump_W_to_h5(MBState& mb_state, const std::string& output) {
   if (mb_state.mpi->comm.root()) {
     h5::file file(w_path, 'w');
     h5::group grp(file);
+    nda::h5_write(grp, "tau_mesh", mb_state.ft->tau_mesh_f(), false); // checked by load_W_and_eps_inv_head
     math::nda::h5_write(grp, "W_qtPQ", W_qtPQ);
   } else {
     h5::group grp;
     math::nda::h5_write(grp, "W_qtPQ", W_qtPQ);
   }
   W_qtPQ.reset();
+}
+
+/**
+ * Record the imaginary-axis grid of a linear-response run in its output file, before the solve (collective).
+ *
+ * The output holds arrays on the grid of the ground state, and two DLR grids with different nodes have the same shapes.
+ * So the program aborts if the file has data on another grid, or linear-response results without a grid (files of older
+ * versions, on the cppdlr nodes) while ft has value_based nodes. Called by run_lr_calc and run_phonon_calc.
+ *
+ * @param prefix - [INPUT] stem of the ground-state checkpoint. Nothing is done if it is `output`: ft was read from that file
+ * @param output - [INPUT] stem of the output file, which must exist
+ * @param ft     - [INPUT] grid of the ground state
+ */
+template<typename mpi_context_t>
+static void record_lr_grid(mpi_context_t& mpi, std::string const& prefix, std::string const& output, imag_axes_ft::IAFT const& ft) {
+  if (output == prefix) return;
+  const std::string filename = output + ".mbpt.h5";
+  const std::string advice = "Use a new output file.";
+  mpi.comm.barrier();  // the ranks may still have the ground state open, and it can be the same file under another name
+  if (mpi.comm.root()) {
+    utils::check(std::filesystem::exists(filename), "Linear response: output {} must exist (the results are appended to it).", filename);
+    bool has_grid = false, has_results = false;
+    {
+      h5::file file(filename, 'r');
+      h5::group grp(file);
+      has_grid = grp.has_subgroup("imaginary_fourier_transform");
+      has_results = grp.has_subgroup("linear_response");
+    }
+    if (has_grid) {
+      auto old = imag_axes_ft::read_iaft(filename, false);
+      auto same = [](auto const& a, auto const& b) { return a.size() == b.size() and std::equal(a.begin(), a.end(), b.begin()); };
+      utils::check(old.beta() == ft.beta() and same(old.tau_mesh_f(), ft.tau_mesh_f()) and same(old.wn_mesh_f(), ft.wn_mesh_f())
+                       and same(old.wn_mesh_b(), ft.wn_mesh_b()),
+                   "Linear response: output {} holds data on another imaginary-axis grid than the ground state {}.mbpt.h5. {}",
+                   filename, prefix, advice);
+    } else {
+      utils::check(not has_results or ft.dlr_nodes() != "value_based",
+                   "Linear response: output {} holds results of an older version without their imaginary-axis grid. {}", filename, advice);
+      h5::file file(filename, 'a');
+      chkpt::write_iaft(h5::group(file), ft);
+    }
+  }
+  mpi.comm.barrier();
 }
 
 /**
@@ -1587,6 +1631,8 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   // Read IAFT from checkpoint
   imag_axes_ft::IAFT ft(imag_axes_ft::read_iaft(input_file, false));
 
+  record_lr_grid(*mpi, prefix, output, ft);
+
   // Dyson solver and the unperturbed F, Σ, μ, G(τ), Dm, G(iω)
   auto state = load_lr_unperturbed_state(*mpi, *mf, ft, h0_source, prefix, input_grp, input_iter, unperturbed,
                                          lr_init_timer);
@@ -2184,6 +2230,7 @@ run_phonon_calc(eri_t &eri, ptree const& pt, nda::array<double, 1> const& q_vec)
                "or on disk with mean_field.unfold_mf and post_proc.unfold_checkpoint.", mf->nkpts_ibz(), mf->nkpts());
   utils::check(std::filesystem::exists(output + ".mbpt.h5"),
                "run_phonon_calc: output {}.mbpt.h5 must exist (the per-mode results are appended to it).", output);
+  utils::check(std::filesystem::exists(prefix + ".mbpt.h5"), "run_phonon_calc: checkpoint {}.mbpt.h5 does not exist.", prefix);
   if (with_efield) {
     utils::check(q_vec(0) == 0.0 && q_vec(1) == 0.0 && q_vec(2) == 0.0,
                  "run_phonon_calc: efield = true needs q = 0, got ({}, {}, {}).", q_vec(0), q_vec(1), q_vec(2));
@@ -2199,6 +2246,9 @@ run_phonon_calc(eri_t &eri, ptree const& pt, nda::array<double, 1> const& q_vec)
   app_log(1, "run_phonon_calc: method '{}' on checkpoint '{}', efield = {}. The phonon block is the exact derivative "
              "of the checkpoint's ground-state map only for none on a bare-G0 checkpoint, HF on HF and GW on scGW; "
              "GW0 on scGW or Hartree on HF run, but are not that derivative.", method, prefix, with_efield);
+
+  // Reject an output on another imaginary-axis grid before the vertex is built
+  record_lr_grid(*mpi, prefix, output, imag_axes_ft::read_iaft(prefix + ".mbpt.h5", false));
 
   // 2. g (ns, 3 n_atom, nk, nb, nb) on the root, as the stack (3 n_atom, ns, nk, nb, nb) of either branch (ns = 1)
   auto g_skij = orbitals::bare_eph_vertex(*mf, q_vec);

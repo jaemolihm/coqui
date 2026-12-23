@@ -32,6 +32,24 @@
 namespace methods {
   namespace chkpt {
 
+void write_iaft(h5::group grp, imag_axes_ft::IAFT const& ft) {
+  auto iaft_grp = grp.create_group("imaginary_fourier_transform");
+  std::string iaft_basis = imag_axes_ft::basis_enum_to_string(ft.basis());
+  h5::h5_write(iaft_grp, "basis", iaft_basis);
+  h5::h5_write(iaft_grp, "prec", ft.prec());
+  h5::h5_write(iaft_grp, "eps", ft.eps());
+  if (ft.basis() == imag_axes_ft::dlr_basis) h5::h5_write(iaft_grp, "dlr_nodes", ft.dlr_nodes());
+  h5::h5_write(iaft_grp, "beta", ft.beta());
+  h5::h5_write(iaft_grp, "wmax", ft.wmax());
+  h5::h5_write(iaft_grp, "lambda", ft.lambda());
+  auto tau_grp = iaft_grp.create_group("tau_mesh");
+  nda::h5_write(tau_grp, "fermion", ft.tau_mesh(), false);
+  nda::h5_write(tau_grp, "boson", ft.tau_mesh_b(), false);
+  auto iwn_grp = iaft_grp.create_group("iwn_mesh");
+  nda::h5_write(iwn_grp, "fermion", ft.wn_mesh(), false);
+  nda::h5_write(iwn_grp, "boson", ft.wn_mesh_b(), false);
+}
+
 template<typename communicator_t>
 void write_metadata(communicator_t &comm, const mf::MF &mf, const imag_axes_ft::IAFT &ft,
                      const sArray_t<Array_view_4D_t> &sH0_skij,
@@ -68,20 +86,7 @@ void write_metadata(communicator_t &comm, const mf::MF &mf, const imag_axes_ft::
     auto mf_grp = grp.create_group("mean_field");
     nda::h5_write(mf_grp, "eigvals", mf.eigval(), false);
 
-    auto iaft_grp = grp.create_group("imaginary_fourier_transform");
-    std::string iaft_basis = imag_axes_ft::basis_enum_to_string(ft.basis());
-    h5::h5_write(iaft_grp, "basis", iaft_basis);
-    h5::h5_write(iaft_grp, "prec", ft.prec());
-    h5::h5_write(iaft_grp, "eps", ft.eps());
-    h5::h5_write(iaft_grp, "beta", ft.beta());
-    h5::h5_write(iaft_grp, "wmax", ft.wmax());
-    h5::h5_write(iaft_grp, "lambda", ft.lambda());
-    auto tau_grp = iaft_grp.create_group("tau_mesh");
-    nda::h5_write(tau_grp, "fermion", ft.tau_mesh(), false);
-    nda::h5_write(tau_grp, "boson", ft.tau_mesh_b(), false);
-    auto iwn_grp = iaft_grp.create_group("iwn_mesh");
-    nda::h5_write(iwn_grp, "fermion", ft.wn_mesh(), false);
-    nda::h5_write(iwn_grp, "boson", ft.wn_mesh_b(), false);
+    write_iaft(grp, ft);
   }
   comm.barrier();
 }
