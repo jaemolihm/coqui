@@ -108,8 +108,8 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
         mean field, both made with ``thc_symmetry=True``, it recomputes W and chooses the path, which is logged: ``field_ibz``
         where it is available (cubic point group, see its conditions below), else the full-BZ view of ``h_int`` in memory with
         the three field directions. Explicit ``field_ibz`` and ``recompute_W`` win. ``field_ibz`` for GW needs a
-        point-group invariant response head, e.g. ``response_div_treatment="gygi_closed"``, and aborts without it. No effect on
-        a full-BZ ``h_int``.
+        point-group invariant response head, e.g. ``response_div_treatment="gygi_closed"``, and aborts without it;
+        ``field_ibz=False`` selects the view.
 
     field_ibz : bool or None
         The symmetry path of cubic crystals (default None: chosen by ``thc_symmetry``, else off). With it, ``h_int`` and the mean field are the symmetry-reduced (IBZ)
@@ -161,6 +161,9 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
         raise ValueError(f"run_lr_efield: method must be one of {_METHODS}, got {method!r}.")
     if "prefix" not in params:
         raise ValueError("run_lr_efield: params must contain 'prefix'.")
+    for name in ("thc_symmetry", "field_ibz", "recompute_W"):
+        if name in params:
+            raise ValueError(f"run_lr_efield: pass {name} as a keyword argument, not in params.")
     if screened_interaction_file is not None and recompute_W:
         raise ValueError("run_lr_efield: screened_interaction_file and recompute_W are mutually exclusive.")
 

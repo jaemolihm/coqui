@@ -117,7 +117,7 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
     if recompute_W and screened_interaction_file is not None:
         raise ValueError("run_phonon: screened_interaction_file and recompute_W are mutually exclusive.")
     if thc_symmetry:
-        h_int = _full_bz_h_int(h_int)
+        h_int = _full_bz_h_int(h_int, "run_phonon")
     # thc_symmetry sets the options that are not given; the two ΔW options exist for the full kernel outside the efield phases
     blocks = thc_symmetry and method == "GW" and not efield
     tr_pairing = blocks if tr_pairing is None else tr_pairing

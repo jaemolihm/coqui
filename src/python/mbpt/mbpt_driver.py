@@ -87,6 +87,9 @@ def run_hf(params, h_int, h_int_exchange=None):
           with ``fix_density=True`` on such a ground state.
         - ``mu_tolerance`` *(float, optional, default ``1e-9``)* — tolerance for the
           chemical potential search.
+        - ``thc_symmetry`` *(bool, optional, default ``False``)* — evaluate the exchange at the IBZ k-points
+          with the permutation of the THC points under the space group, on top of the reduction of the k and q
+          meshes to the IBZ. Needs a THC made with ``thc_symmetry=True``.
         - ``div_treatment`` *(str, optional, default ``"gygi"``)* — treatment of the
           Coulomb kernel divergence at q→0. Common choices:
 
@@ -426,9 +429,12 @@ def run_qpgw(params, h_int,
               h_int_hf = h_int_hf, h_int_hartree = h_int_hartree, h_int_exchange = h_int_exchange,
               projector_info = None, local_polarizabilities = None)
 
-def _full_bz_h_int(h_int):
-    """h_int, or its in-memory full-BZ view if its mean field is symmetry-reduced (thc_symmetry of run_lr and run_phonon)"""
-    return h_int.full_bz_view(h_int.mf().full_bz_view()) if h_int.nkpts_ibz() < h_int.nkpts() else h_int
+def _full_bz_h_int(h_int, caller):
+    """The in-memory full-BZ view of a symmetry-reduced h_int (thc_symmetry of run_lr and run_phonon, named by caller)"""
+    if h_int.nkpts_ibz() == h_int.nkpts():
+        raise ValueError(f"{caller}: thc_symmetry needs the THC of the symmetry-reduced mean field (nkpts_ibz < nkpts), not its "
+                         "full-BZ view or an unfolded one.")
+    return h_int.full_bz_view(h_int.mf().full_bz_view())
 
 
 def run_lr(params, h_int, q_vec, DeltaH0_skij,
@@ -604,7 +610,7 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
         Use the symmetry among the THC points (default False): pass the THC and ground state of a symmetry-reduced (IBZ)
         mean field, both made with thc_symmetry=True; ΔH0 and the outputs are on the full BZ (mf.full_bz_view()).
         h_int is replaced by its full-BZ view in memory, recompute_W is on and, with gw_mode="full" (method="GW"), tr_pairing
-        and w_irrep_blocks too. An option given explicitly wins: a ΔH0 that is not time-reversal even needs tr_pairing=False.
+        and w_irrep_blocks too (tr_pairing not with DeltaH_mwskij or nspin = 2). An option given explicitly wins: a ΔH0 that is not time-reversal even needs tr_pairing=False.
         A view does not take DeltaX, DeltaV_qPQ or a local projection.
     w_irrep_blocks : bool, optional
         In full GW, apply equilibrium W in little-group blocks. Requires closed pivots and stored parent
@@ -827,15 +833,16 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
             DeltaH_mwskij = DeltaH_mwskij[None]
     else:
         DeltaH_mwskij = None
-    source_error = MPI.COMM_WORLD.bcast(source_error, root=0)
+    source_error, has_dynamic_source = MPI.COMM_WORLD.bcast((source_error, DeltaH_mwskij is not None), root=0)
     if source_error is not None:
         raise ValueError(source_error)
 
     if thc_symmetry:
-        h_int = _full_bz_h_int(h_int)
+        h_int = _full_bz_h_int(h_int, "run_lr")
     # thc_symmetry sets the options that are not given; the two ΔW options exist for the full kernel only
     full_kernel = (gw_mode == "full") if method is None else (method == "GW")
-    tr_pairing = (thc_symmetry and full_kernel) if tr_pairing is None else tr_pairing
+    if tr_pairing is None:  # tr_pairing takes neither a dynamic source nor nspin = 2
+        tr_pairing = thc_symmetry and full_kernel and not has_dynamic_source and h_int.nspin() == 1
     w_irrep_blocks = (thc_symmetry and full_kernel) if w_irrep_blocks is None else w_irrep_blocks
     recompute_W = (thc_symmetry and screened_interaction_file is None) if recompute_W is None else recompute_W
     if recompute_W and screened_interaction_file is not None:

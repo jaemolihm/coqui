@@ -713,7 +713,7 @@ void write_efield_results(std::string const& out_file, efield_results const& res
 /**
  * Why the input cannot take the field_ibz path, or "" if it can.
  *
- * Called by run_lr_efield_calc at entry with field_ibz, before any work, so that an input outside the path aborts with one
+ * Called by run_lr_efield_calc at entry, with thc_symmetry to choose the path and with field_ibz before any work, so that an input outside the path aborts with one
  * reason instead of falling back to a dense path or failing inside a kernel. Covers the conditions of the call and of the
  * mean-field/THC data that can be read without building anything; the cubic point group, time-reversal reduction,
  * metallic head and star-covariance conditions are checked at their points of use in run_lr_efield_calc, also before any
@@ -779,9 +779,11 @@ inline std::string field_ibz_ineligible_reason(mf::MF const& mf, thc_reader_t& t
  *                   bare ionic vertex g contracted with ΔDm after each G^E_α solve. Writes Z_el, Z_star
  *                   (n_atom, 3, 3), Z_sum_rule (3, 3) = Σ_κ Z*, Z_el_imag_max. Needs nspin = 1 and the
  *                   vloc_radial/z_valence data of the mean-field h5 (those of Python compute_bare_eph_vertex).
- *   thc_symmetry    false; if true and the mean field is symmetry-reduced, recompute_W defaults to true and, unless field_ibz is
- *                   given, the path is chosen here: field_ibz if its conditions on the call, the mean field, the THC and the point
- *                   group hold, else the in-memory full-BZ view of the input with the three field directions (the reason is logged).
+ *   thc_symmetry    false; true needs the symmetry-reduced mean field and THC. recompute_W then defaults to true and, unless field_ibz
+ *                   is given, the path is chosen here: field_ibz if field_ibz_ineligible_reason and point_group_ineligible_reason
+ *                   give no reason against it, else the in-memory full-BZ view of the input with the three field directions (the reason
+ *                   is logged). The other conditions of field_ibz (invariant response head, reduction with time reversal, closed pivot
+ *                   blocks for the rank grid) abort as with an explicit field_ibz; field_ibz = false selects the view.
  *   field_ibz       false; the field_ibz path itself. If true, h_int and the mean field are the symmetry-reduced (IBZ) ones, built
  *                   with closed pivots (the point group is that of the mean field), and the run is chosen to use their symmetry: only the field
  *                   along ẑ is solved (four solves instead of eight: A1, v_z, Σ'', G^E_z) and the x and y directions follow
@@ -851,7 +853,10 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   auto tol = io::get_value_with_default<double>(pt, "tol", 1e-8);
   auto reuse_W = io::get_value_with_default<bool>(pt, "reuse_W", false);
   // true: use the symmetry among the THC points of a symmetry-reduced input
-  const bool thc_symmetry = io::get_value_with_default<bool>(pt, "thc_symmetry", false) && orig_mf->nkpts_ibz() < orig_mf->nkpts();
+  const bool thc_symmetry = io::get_value_with_default<bool>(pt, "thc_symmetry", false);
+  utils::check(!thc_symmetry || orig_mf->nkpts_ibz() < orig_mf->nkpts(),
+               "run_lr_efield_calc: thc_symmetry needs the THC of the symmetry-reduced mean field (nkpts_ibz < nkpts), not its full-BZ "
+               "view or an unfolded one; nkpts_ibz = nkpts = {}.", orig_mf->nkpts());
   auto recompute_W = io::get_value_with_default<bool>(pt, "recompute_W", thc_symmetry);
   auto screened_interaction_file = io::get_value_with_default<std::string>(pt, "screened_interaction_file", "");
   auto response_div_treatment = io::get_value_with_default<std::string>(pt, "response_div_treatment", "");
@@ -953,7 +958,8 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
                             div.find("gygi_smallest_q") == std::string::npos && div.find("gygi_extrplt") == std::string::npos;
     utils::check(div == "ignore_g0" || (div.find("2d") == std::string::npos && (closed_fit || div == "gygi_average")),
                  "run_lr_efield_calc: field_ibz needs a point-group invariant response head, but its div_treatment is '{}'; "
-                 "use the '_closed' suffix (e.g. 'gygi_closed'), 'gygi_average' or 'ignore_g0'.", div);
+                 "set response_div_treatment to a value with the '_closed' suffix (e.g. 'gygi_closed'), 'gygi_average' or 'ignore_g0', or pass "
+                 "field_ibz = false to solve the three field directions.", div);
   };
   if (!response_div_treatment.empty()) {
     utils::check(kernel_a.sigma_G_dW,

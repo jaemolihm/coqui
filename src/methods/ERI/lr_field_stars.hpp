@@ -84,7 +84,7 @@ struct field_stars {
       utils::check(s >= 0 && s < rep.size(), "field_ibz: seed representative {} out of range [0, {})", s, rep.size());
       utils::check(rep(s) < 0,
                    "field_ibz needs a mean field and q points reduced with the parent group and time reversal: the IBZ points {} and {} "
-                   "lie in one star (a mean field made without time reversal, or with no_q_sym).", rep(s), s);
+                   "lie in one star (a mean field made without time reversal, or with no_q_sym). Pass field_ibz = false.", rep(s), s);
       add_star(int(s));
     }
     for (int i = 0; i < rep.size(); ++i) {

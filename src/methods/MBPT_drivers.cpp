@@ -207,7 +207,7 @@ std::string restart_div_treatment(mpi_context_t& mpi, ptree const& pt, const std
 /// Abort a ground-state solver on a full_bz_view mean field, which only the linear-response drivers expand.
 static void reject_full_bz_view(mf::MF const& mf, std::string const& solver_type) {
   utils::check(not mf.is_parent_unfold_view(),
-               "mbpt: solver {} on a full_bz_view mean field; a view is for linear response only (run_lr, run_phonon). Run "
+               "mbpt: solver {} on a full_bz_view mean field; a view is for linear response only (run_lr, run_phonon, run_lr_efield). Run "
                "the ground state on the symmetry-reduced or unfolded set.", solver_type);
 }
 
