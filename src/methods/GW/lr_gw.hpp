@@ -297,12 +297,11 @@ namespace methods {
       // Cached per-run setup for _eval_sigma_Rspace, built lazily on the first
       // call by _setup_workspace and reused across SCF iterations (comm split +
       // node split inside make_mpi_context are collective; shm windows are
-      // expensive to recreate). The work buffers _dG_skPQ, _dSigma_skPQ,
-      // _W2_tau_RPQ, _ft_buffer and the Y and C arrays of _a2p are kept with field
-      // stars only; otherwise each _eval_sigma_Rspace allocates and frees them. The τ-dist is fixed for
+      // expensive to recreate). The work buffer _dG_skPQ and the Y and C arrays
+      // of _a2p are kept with field stars only; otherwise each
+      // _eval_sigma_Rspace allocates and frees them. The τ-dist is fixed for
       // the solver's lifetime. The guard is keyed on the (do_term1, do_term2)
-      // combination, not a bare bool: the term2-only buffers (_fft_q, _W2_tau_RPQ,
-      // _sf_qR) are built only when do_term2 is set, so reusing a workspace built
+      // combination, not a bare bool: the term2-only buffers (_fft_q, _sf_qR) are built only when do_term2 is set, so reusing a workspace built
       // for a different term combination would dereference an empty optional.
       // _setup_workspace aborts loudly if asked to reuse under different flags.
       // Member order matters: the darray buffers store a pointer to _tau_comm,
@@ -320,7 +319,7 @@ namespace methods {
       std::optional<std::array<long, 2>> _sigma_node_t_range;
       std::optional<math::shm::shared_array<nda::array_view<ComplexType,3>>> _field_slab;
       std::optional<math::shm::shared_array<nda::array_view<ComplexType,3>>> _w_slab;
-      std::optional<dArr_loc_4D_t> _dG_skPQ, _dSigma_skPQ;
+      std::optional<dArr_loc_4D_t> _dG_skPQ;
       std::optional<sArr_2D_t> _sf_Rk, _sf_kR, _sf_qR;
       // Blocked-FFT k<->R transforms; COQUI_DEBUG_GEMM_FT=1 leaves these
       // empty and uses the gemm path (coefficient matrices above) instead.
@@ -332,8 +331,6 @@ namespace methods {
       nda::array<ComplexType, 3> _tr_sewing_kij;
       std::vector<char> _tr_sewing_identity;   // T_k = 1 to a relative 1e-13, per k
       utils::tr_pair_map_t _tr_pairs;      // pairs {k, -k-q_pert}
-      nda::matrix<ComplexType> _ft_buffer;
-      nda::array<ComplexType, 3> _W2_tau_RPQ;
       // Aux→Primary projection of the (P,Q) tile (built at the first τ), and the row groups of the tile it contracts
       std::optional<solvers::thc_solver_comm::two_stage_a2p_t> _a2p;
       std::vector<pivot_pair_mask_t::a2p_group_t> _a2p_groups;
@@ -348,11 +345,11 @@ namespace methods {
       /**
        * Build the cached per-run workspace (tau subcommunicator, shm windows,
        * FT coefficients / FFT objects) on the first call. PQ grid/block and
-       * t_origin are read from dW_ref (term1: t,R,P,Q layout; term2: q,t,P,Q layout).
+       * t_origin are read from dW_ref (term1: t,R,P,Q layout; term2: t,q,P,Q layout).
        */
       void _setup_workspace(thc_reader_t& thc, dArr_4D_t const& dW_ref,
                             bool do_term1, bool do_term2,
-                            long ns, long nk_ibz, bool borrow_lift);
+                            long ns, long n_resp);
 
       /**
        * R-space convolution workhorse: ΔΣ = -ΔG⊙W - G⊙ΔW.

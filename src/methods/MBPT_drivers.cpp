@@ -1980,7 +1980,7 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   std::vector<lr_mode_source> modes;
   for (long m = 0; m < nmodes; ++m) {
     modes.push_back({.DeltaH0 = sDeltaH0_mskij.local()(m, nda::ellipsis{})});
-    if (has_dynamic_source) modes.back().DeltaH.emplace(opt_sDeltaH_mwskij->local()(m, nda::ellipsis{}));
+    if (has_dynamic_source) modes.back().DeltaH.emplace<1>(opt_sDeltaH_mwskij->local()(m, nda::ellipsis{}));
   }
 
   lr_params p;
@@ -2005,7 +2005,7 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   p.hessian_nmodes = hessian ? nmodes : 0;
   p.nmodes_dynamic_source = count_dynamic_modes(modes);
   // Mode 0's ΔH(iω) for lr_setup, which reads only its presence; set to mode m's in the mode loop
-  if (modes[0].DeltaH) p.DeltaH_wskij.emplace(*modes[0].DeltaH);
+  if (has_dynamic_source) p.DeltaH_wskij.emplace(std::get<1>(modes[0].DeltaH));
   p.precond_kernel   = precond_kernel;
   p.precond_hsex     = precond_hsex;
   p.precond_tol      = precond_tol;
@@ -2035,7 +2035,7 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
       app_log(1, "\n===== perturbation mode {} of {} =====", m + 1, nmodes);
 
     // Mode m's slices of the node-shared stacks
-    if (modes[m].DeltaH) p.DeltaH_wskij.emplace(*modes[m].DeltaH);
+    if (has_dynamic_source) p.DeltaH_wskij.emplace(std::get<1>(modes[m].DeltaH));
     auto [niter, Delta_mu] = driver.lr_solve_one(
         sDeltaG_tskij, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma,
         modes[m].DeltaH0, thc, p,

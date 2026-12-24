@@ -198,12 +198,6 @@ public:
                           const ibz_G_map_t* ibz_map = nullptr) {
     _cached_G_wskij = G_wskij;
     _ibz_G_map = ibz_map;
-    if (G_wskij) {
-      const long expected_nk = _ibz_G_map ? _ibz_G_map->nk_ibz : _nkpts_ibz;
-      utils::check(G_wskij->shape()[2] == expected_nk,
-                   "lr_dyson::set_cached_G_omega: G_wskij nk={} != expected {}",
-                   G_wskij->shape()[2], expected_nk);
-    }
     // Drop the Δμ response of the previous G(iω)
     _dN_dmu_cached = false;
     _cached_dN_dmu = 0.0;

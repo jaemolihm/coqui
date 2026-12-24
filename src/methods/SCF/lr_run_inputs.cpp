@@ -116,7 +116,7 @@ lr_unperturbed_state load_lr_unperturbed_state(utils::mpi_context_t<mpi3::commun
     ibz.opt_sG_tskij.reset();
     auto sSigma_tskij = expand(ibz.sSigma_tskij);
     init_timer.stop("LR_INIT_UPDATE_G");
-    app_log(2, "load_lr_unperturbed_state: expanded the IBZ state in memory ({} -> {} k points)", parent.nkpts_ibz(),
+    app_log(2, "load_lr_unperturbed_state: expanded the IBZ state in memory, G(iω) stays on the IBZ ({} -> {} k points)", parent.nkpts_ibz(),
             mf.nkpts());
     utils::memlog("load_lr_unperturbed_state: after expansion to the full BZ");
     return lr_unperturbed_state{std::move(dyson), std::move(sF_skij), std::move(sDm_skij), std::move(opt_sG_tskij),

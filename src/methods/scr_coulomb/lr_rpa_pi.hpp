@@ -161,9 +161,8 @@ namespace methods {
       // _setup_workspace and reused across SCF iterations (comm split is
       // collective; shm windows are expensive to recreate). The τ-dist is fixed
       // for the solver's lifetime, so a plain _setup_done guard suffices. The
-      // work buffers (_dDeltaG_skPQ, _fft_out, _DeltaPi_RPQ) are not part of it:
-      // without field stars they are allocated and freed by each
-      // evaluate_lr_Pi. Member order matters: the darray buffer stores a pointer
+      // work buffer _dDeltaG_skPQ is not part of it: without field stars it is
+      // allocated and freed by each evaluate_lr_Pi. Member order matters: the darray buffer stores a pointer
       // to _t_intra_comm, so the communicator must outlive (= be declared
       // before) it.
       using sArr_2D_t = math::shm::shared_array<nda::array_view<ComplexType, 2>>;
@@ -178,8 +177,6 @@ namespace methods {
       std::optional<math::fft::fft_kR_t> _fft_k, _fft_q;
       nda::array<ComplexType, 1> _phase_ipR;
       std::optional<dArr_4D_t> _dDeltaG_skPQ;
-      nda::matrix<ComplexType> _fft_out;
-      nda::array<ComplexType, 3> _DeltaPi_RPQ;
 
       /// Initialize _kpq_map from THC's mean-field k-points (lazy, once)
       void _init_kpq_map(thc_reader_t& thc);

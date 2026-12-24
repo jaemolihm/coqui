@@ -72,8 +72,6 @@ namespace methods {
                                       dArr_4D_t const& dDeltaPi_tqPQ, long ns,
                                       bool compact_DeltaG) {
       if (_setup_done) return;
-      using local_Array_4D_t = nda::array<ComplexType, 4>;
-      using math::nda::make_distributed_array;
 
       auto mpi = thc.mpi();
       auto MF = thc.MF();
@@ -84,7 +82,6 @@ namespace methods {
       auto [nt_loc, nq_loc, NP_loc, NQ_loc] = dDeltaPi_tqPQ.local_shape();
       long Np = dDeltaPi_tqPQ.global_shape()[2];
       auto tau_pgrid = dDeltaPi_tqPQ.grid();
-      auto tau_bsize = dDeltaPi_tqPQ.block_size();
       long np_P = tau_pgrid[2], np_Q = tau_pgrid[3];
 
       // k<->R transforms: blocked FFT by default; COQUI_DEBUG_GEMM_FT=1
@@ -223,7 +220,6 @@ namespace methods {
                                DeltaG_tskij.shape(2) < nkpts);
       utils::check(G_tskij.shape(0) == DeltaG_tskij.shape(0) &&
                    G_tskij.shape(1) == DeltaG_tskij.shape(1) &&
-                   (G_tskij.shape(2) == DeltaG_tskij.shape(2) || compact_dG || G_tskij.shape(2) <= nkpts) &&
                    G_tskij.shape(3) == DeltaG_tskij.shape(3) &&
                    G_tskij.shape(4) == DeltaG_tskij.shape(4),
                    "lr_rpa_pi::evaluate_lr_Pi: G and DeltaG shape mismatch. G=({},{},{},{},{}), DeltaG=({},{},{},{},{})",
@@ -253,21 +249,23 @@ namespace methods {
       // out of the kernel for readability.
       _setup_workspace(thc, dDeltaPi_tqPQ, ns, compact_dG);
 
-      // Work buffers. Without field stars (no _spatial) they live for this call only: each is nkpts·Np² per τ pool.
+      // Work buffers, each nkpts·Np² per τ pool. Without field stars (no _spatial) they live for this call only.
       if (!_dDeltaG_skPQ) {   // true in every call without field stars, in the first call with them
         // Aux-basis buffer for the ΔG factor (lr_thc_comm). The unperturbed G
         // factor is supplied precomputed via the G^R cache, so no G buffer here.
         _dDeltaG_skPQ.emplace(make_distributed_array<local_Array_4D_t>(
             *_t_intra_comm, {1, 1, tau_pgrid[2], tau_pgrid[3]}, {ns, nkpts, Np, Np},
             {1, 1, tau_bsize[2], tau_bsize[3]}));
-        // Out-of-place FT buffer (term 1 uses it for ΔG^R, term 2 for ΔG^{-R};
-        // the two terms run sequentially, so one buffer suffices).
-        if (!_spatial) {
-          _fft_out.resize(nkpts, NP_loc*NQ_loc);
-          _DeltaPi_RPQ.resize(nkpts, NP_loc, NQ_loc);
-          // tr_pairing: the entries outside the active blocks stay zero (only the active runs are written)
-          if (_pair_mask) _DeltaPi_RPQ = ComplexType(0.0);
-        }
+      }
+      // Out-of-place FT buffer (term 1 uses it for ΔG^R, term 2 for ΔG^{-R}; the two terms run sequentially, so one
+      // buffer suffices) and ΔΠ^R
+      nda::matrix<ComplexType> fft_out;
+      nda::array<ComplexType, 3> DeltaPi_RPQ;
+      if (!_spatial) {
+        fft_out.resize(nkpts, NP_loc*NQ_loc);
+        DeltaPi_RPQ.resize(nkpts, NP_loc, NQ_loc);
+        // tr_pairing: the entries outside the active blocks stay zero (only the active runs are written)
+        if (_pair_mask) DeltaPi_RPQ = ComplexType(0.0);
       }
 
       // Local aliases so the loop body below reads as before
@@ -276,8 +274,6 @@ namespace methods {
       auto& f_minus_Rk = _f_minus_Rk;
       auto& phase_ipR = _phase_ipR;
       auto& dDeltaG_skPQ = *_dDeltaG_skPQ;
-      auto& fft_out = _fft_out;
-      auto& DeltaPi_RPQ = _DeltaPi_RPQ;
       _Timer.stop("PI_LR_ALLOC");
 
       auto DeltaG_skPQ_loc = dDeltaG_skPQ.local();
@@ -517,13 +513,9 @@ namespace methods {
         }
       } // it
 
-      // Without field stars: free the work buffers before the W solve. With them they are kept, and Σ borrows the ΔG
-      // buffer (field_lift_scratch).
-      if (!_spatial) {
-        _dDeltaG_skPQ.reset();
-        _fft_out.resize(0, 0);
-        _DeltaPi_RPQ.resize(0, 0, 0);
-      }
+      // Without field stars: free the ΔG buffer before the W solve. With them it is kept, and Σ borrows it
+      // (field_lift_scratch).
+      if (!_spatial) _dDeltaG_skPQ.reset();
 
       _Timer.stop("EVALUATE_LR_PI");
 

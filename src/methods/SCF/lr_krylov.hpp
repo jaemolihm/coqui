@@ -298,15 +298,14 @@ public:
       ++_kicks;
       _y() = _x + rn * _W[slot(_n - 1)];
     } else if (precond) {
-      // Next probe x + M⁻¹ r
-      if (_z.size() != n) _z = Vec1D(n);
+      // Next probe x + M⁻¹ r, M⁻¹ r written into _y (its probe is already in the basis)
       if (_w.size() > 0) {
         Vec1D r_plain = _r;
         unscale(r_plain);
-        (*precond)(r_plain, _z);
-        scale(_z);
-      } else (*precond)(_r, _z);
-      _y() = _x + _z;
+        (*precond)(r_plain, _y);
+        scale(_y);
+      } else (*precond)(_r, _y);
+      _y() += _x;
     } else {
       // Next probe x + r
       _y() = _x + _r;
@@ -363,8 +362,8 @@ private:
   std::vector<Vec1D> _Z, _W;   // this rank's slices of z_i and w_i = A z_i
   Vec1D _x, _r;
   // Per-step scratch, kept across calls: g(y), then r(y), then w; y, then z,
-  // then the next probe; the preconditioned residual M⁻¹ r.
-  Vec1D _g, _y, _z;
+  // then M⁻¹ r and the next probe.
+  Vec1D _g, _y;
 
   size_t slot(size_t i) const { return (_head + i) % _Z.size(); }
 

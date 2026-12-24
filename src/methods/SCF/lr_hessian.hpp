@@ -28,6 +28,7 @@
 #include <span>
 #include <string>
 #include <vector>
+#include <variant>
 
 #include "nda/nda.hpp"
 #include "utilities/mpi_context.h"
@@ -40,23 +41,25 @@
 namespace methods {
 
 /**
- * The one-body sources of one perturbation mode: a static ΔH0 and/or a dynamic ΔH(iω), as zero-copy views of the
- * caller's node-shared stacks (std::nullopt: absent). A mode may carry both. The caller builds one record per mode and
+ * The one-body sources of one perturbation mode: a static ΔH0 (a view of the caller's node-shared stack, or
+ * std::nullopt) and/or a dynamic ΔH(iω) (none, a view, or a shared array filled before use). A mode may carry both. The caller builds one record per mode and
  * hands the same record to the mode's original lr_solve_one (ΔH0 argument, lr_params::DeltaH_wskij) and to
  * lr_hessian_t::evaluate, so the original and the improved solves use the same operands. Which of ΔH0 / ΔH is set must
  * be the same on every rank: evaluate gates collective traces (trace_matsubara) on it.
  */
 struct lr_mode_source {
   opt_const_view_4D_t DeltaH0;  ///< static source (ns, n_resp, nb, nb) on the slots of the solve: the IBZ, or with field stars the representatives
-  opt_const_view_5D_t DeltaH;   ///< dynamic source ΔH(iω) (nw, ns, nk, nb, nb)
-  /// Set: the hessian holds this mode's ΔH(iω) in its striped store (store_source) and DeltaH is a view of this
-  /// node-shared array, which several modes share and gather_source fills before each use
-  math::shm::shared_array<nda::array_view<ComplexType, 5>>* sDeltaH_gather = nullptr;
+  /// Dynamic source ΔH(iω) (nw, ns, nk, nb, nb): none, the caller's view, or a node-shared array shared by several modes,
+  /// for which the hessian keeps this mode's ΔH(iω) (store_source) and fills it before each use (source_of_mode)
+  std::variant<std::monostate, nda::array_const_view<ComplexType, 5>,
+               math::shm::shared_array<nda::array_view<ComplexType, 5>>*> DeltaH;
+
+  bool has_dynamic() const { return DeltaH.index() != 0; }
 };
 
 /// The number of mode records that carry a dynamic source ΔH(iω).
 inline long count_dynamic_modes(std::span<const lr_mode_source> modes) {
-  return std::count_if(modes.begin(), modes.end(), [](auto const& m) { return m.DeltaH.has_value(); });
+  return std::count_if(modes.begin(), modes.end(), [](auto const& m) { return m.has_dynamic(); });
 }
 
 /**
@@ -264,7 +267,7 @@ void write_lr_hessian(std::string const& file, lr_hessian_result_t const& r, nda
  *
  * The constructor sizes the stores, `store_mode` copies one mode out of the caller's
  * mode loop, `evaluate` computes everything, and `print_timers` reports. A caller
- * whose modes share one array for ΔH(iω) also uses `store_source` / `gather_source`.
+ * whose modes share one array for ΔH(iω) also uses `store_source` / `source_of_mode`.
  * Everything else is private vocabulary — packing, the two traces, the shm rebuild.
  */
 class lr_hessian_t {
@@ -293,8 +296,8 @@ public:
    * @param plain_only  - [INPUT] set by run_lr(hessian="plain"): compute `hessian_plain`
    *                      only, for a run whose ΔF/ΔΣ are not K of the returned ΔDm/ΔG
    *                      (an order-n run, max_iter = n at tol = 0). It reads ΔH0 and ΔDm,
-   *                      so no ΔF/ΔΣ/ΔG is stored, no ω store is allocated and
-   *                      `evaluate` runs no extra Dyson solve; the other matrices of
+   *                      so no ΔF/ΔΣ is stored, ΔG and ΔH(iω) only with a
+   *                      dynamic source, and `evaluate` runs no extra Dyson solve; the other matrices of
    *                      the result stay empty. `has_sigma` is then irrelevant.
    */
   lr_hessian_t(std::shared_ptr<mpi_context_t> mpi,
@@ -332,7 +335,7 @@ public:
    *        node-shared array only for the mode in use.
    *
    * Called by run_lr_efield_calc for each field direction before its solves; evaluate reads the slice as the left
-   * operand of mode p (lr_mode_source::sDeltaH_gather). Needs a hessian built with a dynamic source.
+   * operand of mode p. Needs a hessian built with a dynamic source.
    *
    * @param p            - [INPUT] mode index in [0, nmodes)
    * @param DeltaH_wskij - [INPUT] node-shared ΔH_p(iω) (nw, ns, nk, nb, nb), complete on every node
@@ -340,15 +343,17 @@ public:
   void store_source(long p, nda::array_const_view<ComplexType, 5> DeltaH_wskij);
 
   /**
-   * @brief Fill the node-shared array with the ΔH_p(iω) kept by store_source.
+   * @brief The ΔH(iω) mode `p` is to be solved with: the caller's view, or the node-shared array of a gathered source
+   *        filled with the ΔH_p(iω) kept by store_source.
    *
-   * Called by run_lr_efield_calc before the solve of mode p and by evaluate before the extra Dyson solve of column p:
-   * the modes share one array. Collective on mpi->comm; `sDeltaH_wskij` must have no reader during the call.
+   * Called by run_lr_efield_calc before the solve of mode p and by evaluate before the extra Dyson solve of column p.
+   * Collective on mpi->comm for a gathered source, whose array must have no reader during the call.
    *
-   * @param p             - [INPUT] mode index in [0, nmodes), stored before
-   * @param sDeltaH_wskij - [OUTPUT] ΔH_p(iω) (nw, ns, nk, nb, nb), overwritten on every node
+   * @param p    - [INPUT] mode index in [0, nmodes); a gathered source must have been stored
+   * @param mode - [IN/OUT] mode p's record; the node-shared array of a gathered source is overwritten on every node
+   * @return the view of ΔH_p(iω) (nw, ns, nk, nb, nb), std::nullopt for a mode without a dynamic source
    */
-  void gather_source(long p, sArray_t<Array_view_5D_t>& sDeltaH_wskij);
+  opt_const_view_5D_t source_of_mode(long p, lr_mode_source const& mode);
 
   /**
    * @brief Evaluate the hessian: the plain estimator for every mode pair, and the stationary one for the first
@@ -389,8 +394,8 @@ public:
    * @param sDeltaF    - [OUT] scratch for the rebuilt raw ΔF_p
    * @param sDeltaSigma- [OUT] scratch for the rebuilt raw ΔΣ_p; null if Σ-free
    * @param sDeltaG    - [OUT] scratch for ΔG'_p; null if Σ-free and no source
-   * @param modes      - [INPUT] size nmodes; mode m's source record (lr_mode_source): its ΔH0 view and its
-   *                     ΔH(iω) view, node-shared, std::nullopt for an absent one. ΔH0 is handed to the extra
+   * @param modes      - [INPUT] size nmodes; mode m's source record (lr_mode_source): its ΔH0 view (std::nullopt:
+   *                     absent) and its ΔH(iω) (none, a view, or a shared array filled before use). ΔH0 is handed to the extra
    *                     solve of mode m and packed as the left operand of mode m; ΔH(iω) likewise (a mode
    *                     without it skips its Tr_ω(ΔH_m, ·) terms and its extra solve takes none). The hessian
    *                     was built with a dynamic source iff at least one record has a ΔH(iω); the presence
@@ -442,7 +447,7 @@ private:
    * @brief Write this rank's element slice of every row of `rows` into the node-shared array `sOut` (nrows rows of
    *        _nF elements) and complete every node's copy.
    *
-   * Called by rebuild_raw_kernel (ΔΣ(τ)) and gather_source (ΔH(iω)). Collective on mpi->comm; `sOut` must have no
+   * Called by rebuild_raw_kernel (ΔΣ(τ)) and source_of_mode (ΔH(iω)). Collective on mpi->comm; `sOut` must have no
    * reader during the call.
    *
    * @param rows - [INPUT] (nrows, _nloc), this rank's slice of each row

@@ -244,21 +244,28 @@ void lr_hessian_t::store_mode(long p,
 
 void lr_hessian_t::store_source(long p, nda::array_const_view<ComplexType, 5> DeltaH_wskij) {
   utils::check(_has_dynamic_source, "lr_hessian_t::store_source: the hessian was built without a dynamic source.");
+  utils::check(p >= 0 && p < _nmodes, "lr_hessian_t::store_source: mode {} is not in [0, {}).", p, _nmodes);
   _Timer.start("LR_HESS_STORE");
   _Hw[p] = pack_omega(DeltaH_wskij);
   _Timer.stop("LR_HESS_STORE");
 }
 
 
-void lr_hessian_t::gather_source(long p, sArray_t<Array_view_5D_t>& sDeltaH_wskij) {
-  auto loc = sDeltaH_wskij.local();
-  utils::check(loc.size() == _nw * _nF && _Hw[p].shape(0) == _nw,
-               "lr_hessian_t::gather_source: the destination has {} elements (expected nw*ns*nk*nb*nb = {}) or mode {} "
-               "has no stored source.", loc.size(), _nw * _nF, p);
+opt_const_view_5D_t lr_hessian_t::source_of_mode(long p, lr_mode_source const& mode) {
+  // the caller's view, or no source
+  if (auto const* view = std::get_if<1>(&mode.DeltaH)) return *view;
+  auto const* gathered = std::get_if<2>(&mode.DeltaH);
+  if (!gathered) return std::nullopt;
+  // gathered: fill the node-shared array from this rank's stored slice
+  auto loc = (*gathered)->local();
+  utils::check(p >= 0 && p < long(_Hw.size()) && _Hw[p].shape(0) == _nw && loc.size() == _nw * _nF,
+               "lr_hessian_t::source_of_mode: mode {} has no stored source, or the destination has {} elements "
+               "(expected nw*ns*nk*nb*nb = {}).", p, loc.size(), _nw * _nF);
   _Timer.start("LR_HESS_REBUILD");
-  complete_rows_in_shm(_Hw[p], sDeltaH_wskij);
+  complete_rows_in_shm(_Hw[p], **gathered);
   _mpi->comm.barrier();
   _Timer.stop("LR_HESS_REBUILD");
+  return loc;
 }
 
 
@@ -377,10 +384,10 @@ lr_hessian_result_t lr_hessian_t::evaluate(
     else
       _dH0[l] = nda::zeros<ComplexType>(_nloc);   // ΔH0 = 0
     // a mode without ΔH(iω) skips its Tr_ω(ΔH_l, ·) terms; a gathered source is in _Hw already (store_source)
-    if (modes[l].sDeltaH_gather)
+    if (auto const* view = std::get_if<1>(&modes[l].DeltaH))
+      _Hw[l] = pack_omega(*view);
+    else if (modes[l].has_dynamic())
       utils::check(_Hw[l].shape(0) == _nw, "lr_hessian_t::evaluate: the source of mode {} was not stored.", l);
-    else if (modes[l].DeltaH)
-      _Hw[l] = pack_omega(*modes[l].DeltaH);
   }
 
   // 2. The plain estimator, every column p: Tr(ΔH0_λ, ΔDm_p) [+ Tr_ω(ΔH_λ, ΔG_p)] from the stores, no Dyson solve.
@@ -389,7 +396,7 @@ lr_hessian_result_t lr_hessian_t::evaluate(
   for (long p = 0; p < _nmodes; ++p)
     for (long l = 0; l < _nmodes; ++l) {
       _plain_stat(l, p) += trace_static_local(_dH0[l], _dDm[p]);
-      if (modes[l].DeltaH) _plain_dyn(l, p) += trace_matsubara(_Hw[l], _Gw[p]);
+      if (modes[l].has_dynamic()) _plain_dyn(l, p) += trace_matsubara(_Hw[l], _Gw[p]);
     }
   _mpi->comm.all_reduce_in_place_n(_plain_stat.data(), _nmodes * _nmodes, std::plus<>{});
   _Timer.stop("LR_HESS_CONTRACT");
@@ -430,14 +437,13 @@ lr_hessian_result_t lr_hessian_t::evaluate(
   //
   // trace_matsubara is COLLECTIVE, so every rank must reach the loops with the
   // same bounds. _nmodes, n, _has_sigma and _has_dynamic_source are identical on every rank, and so is the presence
-  // pattern of modes[l].DeltaH that gates the Tr_ω(ΔH_l, ·) terms (the lr_mode_source contract), so they do.
+  // pattern of modes[l].has_dynamic() that gates the Tr_ω(ΔH_l, ·) terms (the lr_mode_source contract), so they do.
 
   // 3. For every stationary column p < n: the extra Dyson solve and the other three terms
   for (long p = 0; p < n; ++p) {
 
-    // 3.1 Mode p's sources; std::nullopt when there is no such source
+    // 3.1 Mode p's static source; std::nullopt when there is none
     const opt_const_view_4D_t DeltaH0_skij_p = modes[p].DeltaH0;
-    const opt_const_view_5D_t DeltaH_wskij_p = modes[p].DeltaH;
 
     // 3.2 Mode p's ΔF/ΔΣ = K(ΔDm_p, ΔG_p) out of the stores and back into shm, which is
     // the form the Dyson solver takes its right-hand side in.
@@ -446,7 +452,7 @@ lr_hessian_result_t lr_hessian_t::evaluate(
     // 3.3 ΔX'_p = D[ΔH0_p + ΔF_p + ΔΣ_p], the one extra solve the stationary form
     // costs. ΔG(τ) is replicated only when the Matsubara term needs it — that
     // replication is the most expensive single step in LR.
-    if (modes[p].sDeltaH_gather) gather_source(p, *modes[p].sDeltaH_gather);
+    const opt_const_view_5D_t DeltaH_wskij_p = source_of_mode(p, modes[p]);
     _Timer.start("LR_HESS_DYSON");
     r.Delta_mu_improved(p) =
         dyson.solve_lr_dyson(sDeltaDm, DeltaH0_skij_p, sDeltaF, sDeltaSigma, fix_density,
@@ -469,7 +475,7 @@ lr_hessian_result_t lr_hessian_t::evaluate(
         _M_dyn(l, p)  += trace_matsubara(_Sw[l], _Gw[p]);
         _Mp_dyn(l, p) += trace_matsubara(_Sw[l], Gw_prime);
       }
-      if (modes[l].DeltaH) _static_prime_dyn(l, p) += trace_matsubara(_Hw[l], Gw_prime);
+      if (modes[l].has_dynamic()) _static_prime_dyn(l, p) += trace_matsubara(_Hw[l], Gw_prime);
     }
     _Timer.stop("LR_HESS_CONTRACT");
     _mpi->comm.barrier();

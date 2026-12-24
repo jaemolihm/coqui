@@ -245,10 +245,7 @@ namespace methods {
     // =========================================================================
     void lr_gw::_setup_workspace(thc_reader_t& thc, dArr_4D_t const& dW_ref,
                                   bool do_term1, bool do_term2,
-                                  long ns, long nk_ibz, bool borrow_lift) {
-      using local_Array_4D_t = memory::array<HOST_MEMORY, ComplexType, 4>;
-      using math::nda::make_distributed_array;
-
+                                  long ns, long n_resp) {
       auto mpi = thc.mpi();
       auto MF = thc.MF();
 
@@ -256,27 +253,23 @@ namespace methods {
       // term2: t,q,P,Q) put τ on axis 0 and the lattice axis on axis 1.
       auto gshape = dW_ref.global_shape();
       auto grid   = dW_ref.grid();
-      auto bsize  = dW_ref.block_size();
       auto lshape = dW_ref.local_shape();
       auto origin = dW_ref.origin();
       if (do_term1 && _stars) {
         auto const& tile = *_stars->packed_W;
         grid = tile.grid;
-        bsize = tile.block;
         origin = tile.origin;
         lshape = tile.shape;
         gshape[2] = gshape[3] = thc.Np();
       }
-      long NP = gshape[2], NQ = gshape[3];
+      long NP = gshape[2];
       long NP_loc = lshape[2], NQ_loc = lshape[3];
-      long np_P = grid[2], np_Q = grid[3];
-      long P_bs = bsize[2], Q_bs = bsize[3];
       long nkpts   = gshape[1];
       long t_origin = dW_ref.origin()[0];
 
       // The k axis of ΔΣ is the whole BZ, or the compact field representatives when _stars is active.
-      utils::check(nk_ibz == nkpts || (_stars && nk_ibz == long(_stars->k.representatives.size())),
-                   "lr_gw::_setup_workspace: nk_ibz={} != nkpts={}", nk_ibz, nkpts);
+      utils::check(n_resp == nkpts || (_stars && n_resp == long(_stars->k.representatives.size())),
+                   "lr_gw::_setup_workspace: n_resp={} != nkpts={}", n_resp, nkpts);
 
       if (_setup_done) {
         // The cached workspace is specific to the term combination it was built
@@ -357,7 +350,7 @@ namespace methods {
         auto& local_team = _tau_mpi->node_comm;
         const long nr = _stars->k.representatives.size(), width = local_team.size();
         const long pool = _tau_mpi->comm.size(), batches = (nr + width - 1) / width;
-        const bool compact_in = (nk_ibz == nr);
+        const bool compact_in = (n_resp == nr);
         int eligible = (compact_in || width == pool || 2 * batches * pool <= nkpts) ? 1 : 0;
         MPI_Allreduce(MPI_IN_PLACE, &eligible, 1, MPI_INT, MPI_MIN, mpi->comm.get());
         if (eligible) {
@@ -469,7 +462,7 @@ namespace methods {
       auto& G_ref = do_term1 ? *DeltaG_tskij : *G_tskij;
       auto ns = G_ref.shape(1);
       auto nt = G_ref.shape(0);
-      auto nk_ibz = do_term1 ? DeltaG_tskij->shape(2) : sDeltaSigma_tskij.shape()[2];
+      auto n_resp = do_term1 ? DeltaG_tskij->shape(2) : sDeltaSigma_tskij.shape()[2];
 
       // Extract tau distribution and array dimensions from whichever W is available.
       // Term 1: dW_tRPQ     has (t,R,P,Q) layout, pgrid (tpools,1,np_P,np_Q).
@@ -523,8 +516,11 @@ namespace methods {
       // The former are built once and cached across SCF iterations (comm/node
       // splits are collective; shm windows are expensive to recreate).
       _Timer.start("SIGMA_ALLOC");
-      _setup_workspace(thc, dW_ref, do_term1, do_term2, ns, nk_ibz, lift != nullptr);
-      // Aux-basis work arrays: without field stars they are freed after the τ loop, with them they are kept
+      _setup_workspace(thc, dW_ref, do_term1, do_term2, ns, n_resp);
+      // Aux-basis work arrays of this call; the ΔG buffer is a member, kept with field stars
+      std::optional<dArr_loc_4D_t> dSigma_own;
+      nda::array<ComplexType, 3> W2_tau_RPQ;
+      nda::matrix<ComplexType> ft_buffer;
       {
         using local_Array_4D_t = memory::array<HOST_MEMORY, ComplexType, 4>;
         using math::nda::make_distributed_array;
@@ -538,11 +534,11 @@ namespace methods {
         if (do_term1 && !lift && !_dG_skPQ) _dG_skPQ.emplace(make_buffer());
         // The field FFT gathers all ΔG inputs into independent packed columns.
         // Its inverse can write Σ into the now unused local ΔG tile, including in X.
-        if ((!_spatial || !do_term1) && !_dSigma_skPQ) _dSigma_skPQ.emplace(make_buffer());
+        if (!_spatial || !do_term1) dSigma_own.emplace(make_buffer());
         // W2 tau-slice buffer (term 2 only; term 1 uses a contiguous view)
         // Compact field ΔW transforms directly into the pair workspace.
-        if (do_term2 && !lift) _W2_tau_RPQ.resize(nkpts, NP_loc, NQ_loc);
-        if (nkpts != 1 && utils::debug_gemm_ft()) _ft_buffer.resize(nkpts, NP_loc * NQ_loc);
+        if (do_term2 && !lift) W2_tau_RPQ.resize(nkpts, NP_loc, NQ_loc);
+        if (nkpts != 1 && utils::debug_gemm_ft()) ft_buffer.resize(nkpts, NP_loc * NQ_loc);
       }
       if (lift) {
         int relation = MPI_UNEQUAL;
@@ -575,14 +571,12 @@ namespace methods {
         backward->check(t_origin, nt_loc, ns, nkpts, origin[2], NP_loc, origin[3], NQ_loc, _spatial);
       }
       utils::check(!do_term2 || dDeltaW_tqPQ->global_shape()[1] != nkpts ||
-                   _W2_tau_RPQ.shape() == std::array<long,3>{nkpts,NP_loc,NQ_loc},
+                   W2_tau_RPQ.shape() == std::array<long,3>{nkpts,NP_loc,NQ_loc},
                    "missing dense ΔW scratch");
       // Local aliases so the loop body below reads as before.
       // The Σ buffer is accumulated in R-space (dSigma_sRPQ) and FT'd in place
       // to k-space (aliased dSigma_skPQ) before aux_to_primary.
-      auto& dSigma_sRPQ = (_spatial && do_term1) ? *lift : *_dSigma_skPQ;
-      auto& ft_buffer = _ft_buffer;
-      auto& W2_tau_RPQ = _W2_tau_RPQ;
+      auto& dSigma_sRPQ = (_spatial && do_term1) ? *lift : *dSigma_own;
       // gemm-path coefficients; engaged only when the FFT optionals are empty
       auto& opt_sf_Rk = _sf_Rk;
       auto& opt_sf_kR = _sf_kR;
@@ -824,12 +818,9 @@ namespace methods {
         } // pass
       } // it_local
 
-      // Without field stars: free the aux-basis work buffers, so that they are not alive during the next Π and W solve
+      // Without field stars: free the ΔG buffer and the projection arrays before the next Π and W solve
       if (!_spatial) {
         _dG_skPQ.reset();
-        _dSigma_skPQ.reset();
-        _W2_tau_RPQ.resize(0, 0, 0);
-        _ft_buffer.resize(0, 0);
         if (_a2p) _a2p->release_buffers();
       }
 

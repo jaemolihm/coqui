@@ -1043,8 +1043,8 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   { auto released = std::move(state.sF_skij); }  // free F of the ground state: dead after stars->check
   // IBZ compaction of equilibrium sG_wskij (rotated orbital gauge: G(k) = G(k_ibz) or G(k_ibz)^T).
   // On field_ibz the state was loaded on orig_mf, else on a full-BZ view state carries the map (none without a view).
-  const std::optional<ibz_G_map_t> ibz_G_map = field_ibz ? std::optional(make_ibz_G_map(*orig_mf))
-                                                         : std::move(state.ibz_G_map);
+  if (field_ibz) state.ibz_G_map.emplace(make_ibz_G_map(*orig_mf));
+  ibz_G_map_t const* const ibz_G_map = state.ibz_G_map ? &*state.ibz_G_map : nullptr;
   lap("2.4 IBZ map of G(iw)");
   const long nk_resp = stars ? long(stars->k.representatives.size()) : nk;
   nda::array<double, 1> k_weight_resp(nk_resp);
@@ -1209,7 +1209,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
                          lr_field_stars const* phase_stars, std::shared_ptr<solvers::lr_w_irrep_cache> const& phase_blocks) {
     lr_params p;
     if (phase_stars) p.field_stars = phase_stars;
-    if (ibz_G_map) p.ibz_G_map = &*ibz_G_map;
+    p.ibz_G_map = ibz_G_map;
     if (kernel.sigma_G_dW) p.w_irrep_blocks = phase_blocks;
     p.hf_U_cache = &hf_U_cache;
     fill_lr_kernel_params(p, kernel, W, iter_params, max_iter, tol, /*fix_density=*/false, /*save_DeltaG=*/false);
@@ -1224,7 +1224,6 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   std::optional<sArray_5D_t> opt_sB_sc, opt_sSigma2_sc;  // B(iω), Σ''(iω) on the sc_stars slots
   std::optional<sArray_5D_t> opt_sB_wskij, opt_sSigma2_wskij;  // the same on the slots of the stars of the z-subgroup
   std::vector<std::optional<sArray_5D_t>> opt_sv_wskij(n_field);  // v of each solved field direction
-  std::vector<sArray_5D_t const*> sv_ptrs;  // pointers to the v above, filled after phase X step 5.1
 
   // The A1 and Σ'' solves read W_c(iν=0) from W_scalar_ops with field_ibz
   std::optional<dWc0_loan_t> dWc0_loan;
@@ -1264,7 +1263,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     driver.lr_setup(sG_wskij, thc, W_ops_sc, p);
     // 4a.1 The source 2 B G B
     opt_sSigma2_sc.emplace(make_5D(nw, nk_sc));
-    build_sigma2_lr_source(*mpi, sG_wskij, *opt_sB_sc, *opt_sSigma2_sc, sc_stars, ibz_G_map ? &*ibz_G_map : nullptr);
+    build_sigma2_lr_source(*mpi, sG_wskij, *opt_sB_sc, *opt_sSigma2_sc, sc_stars, ibz_G_map);
     p.DeltaH_wskij.emplace(opt_sSigma2_sc->local());
     if (sc_stars && nk_sc == nk) sc_stars->check(mpi->comm, opt_sSigma2_sc->local(), false, "2 B G B");
     // 4a.2 Σ'' = ΔF + ΔΣ(iω) of the solve with ΔH0 = 0
@@ -1351,11 +1350,12 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
       lr_total_one_body_perturbation_w(*mpi, ft, v0_h0, sDeltaF_skij, pDeltaSigma, *opt_sv_wskij[ia]);
     }
     opt_sv0_skxij.reset();  // free v0_α immediately after Phase X step 5.1
+    std::vector<sArray_5D_t const*> sv_ptrs;  // the v of the solved directions
     for (auto& opt_sv : opt_sv_wskij) sv_ptrs.push_back(&*opt_sv);
     // 5.2 Terms 2 and 3, then Σ'' is not needed any more
     res.trace_terms = contract_efield_terms(*mpi, ft, sG_wskij, *opt_sB_wskij, sv_ptrs, *opt_sSigma2_wskij, k_weight_resp,
                                             spin_factor, volume, stars ? &*stars : nullptr,
-                                            ibz_G_map ? &*ibz_G_map : nullptr);
+                                            ibz_G_map);
     opt_sSigma2_wskij.reset();
     mpi->comm.barrier();
   }
@@ -1363,28 +1363,27 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   lap("5 phase X solve and terms 2, 3");
   const long n_extra = with_extra ? extra->DeltaH0_mskij->shape()[0] : 0;  // extra modes of the A2 hessian batch
   const long n_modes = n_field + n_extra;                                  // modes 0..n_field-1: fields, n_field + m: extra modes
-  // 6. V^E_α = -(i/2)(v_α G B - B G v_α). The hessian keeps the three directions as striped slices; one node-shared array
-  // holds the direction in use, gathered once for its solve and once for the hessian evaluation
-  lr_hessian_t hessian(mpi, ft, k_weight_resp, spin_factor, n_modes, has_sigma, ns, nk_resp, nb, /*plain_only=*/false,
-                       /*has_dynamic_source=*/true);
-  sArray_5D_t sVE_wskij = make_5D(nw, nk_resp);
-  for (long ia = 0; ia < n_field; ++ia) {
-    build_efield_lr_source(*mpi, sG_wskij, *opt_sB_wskij, *opt_sv_wskij[ia], sVE_wskij, stars ? &*stars : nullptr,
-                           ibz_G_map ? &*ibz_G_map : nullptr);
-    if (ia == 0 && stars && nk_resp == nk) stars->check(mpi->comm, sVE_wskij.local(), true, "electric source");
-    hessian.store_source(ia, sVE_wskij.local());
-    opt_sv_wskij[ia].reset();  // then B and v are not needed any more
-  }
-  opt_sB_wskij.reset();
-
-  lap("6 V^E");
-  // 7. Phase A2: G^E_α with K_a and the source V^E_α, with the stationary hessian over the three modes
-  decltype(nda::range::all) all;
   nda::array<ComplexType, 3> Z_el_kab;
   if (born_charges) Z_el_kab = nda::zeros<ComplexType>(Z_ion.size(), n_dirs, n_dirs);
   lr_efield_output out;
   out.niter_extra = nda::zeros<long>(n_extra);
   {
+    // 6. V^E_α = -(i/2)(v_α G B - B G v_α). The hessian keeps the three directions as striped slices; one node-shared array
+    // holds the direction in use, gathered once for its solve and once for the hessian evaluation
+    lr_hessian_t hessian(mpi, ft, k_weight_resp, spin_factor, n_modes, has_sigma, ns, nk_resp, nb, /*plain_only=*/false,
+                         /*has_dynamic_source=*/true);
+    sArray_5D_t sVE_wskij = make_5D(nw, nk_resp);
+    for (long ia = 0; ia < n_field; ++ia) {
+      build_efield_lr_source(*mpi, sG_wskij, *opt_sB_wskij, *opt_sv_wskij[ia], sVE_wskij, stars ? &*stars : nullptr,
+                             ibz_G_map);
+      if (ia == 0 && stars && nk_resp == nk) stars->check(mpi->comm, sVE_wskij.local(), true, "electric source");
+      hessian.store_source(ia, sVE_wskij.local());
+      opt_sv_wskij[ia].reset();  // then B and v are not needed any more
+    }
+    opt_sB_wskij.reset();
+
+    lap("6 V^E");
+    // 7. Phase A2: G^E_α with K_a and the source V^E_α, with the stationary hessian over the three modes
     // Bare ionic vertex g, spin 0 (born_charges needs nspin = 1): the operand of Z_el, read on the root only; the
     // complex Z^el (n_atom, 3, 3) is filled by the A2 solves
     field_stars const* vertex_stars = stars ? &stars->k : nullptr;
@@ -1404,15 +1403,12 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     // One source record per mode, used by the mode's solve and by the hessian: field a has ΔH = V^E_a, extra mode m
     // ΔH0 = slice m of the stack
     std::vector<lr_mode_source> modes(n_modes);
-    for (long ia = 0; ia < n_field; ++ia) {
-      modes[ia].DeltaH.emplace(sVE_wskij.local());
-      modes[ia].sDeltaH_gather = &sVE_wskij;
-    }
+    for (long ia = 0; ia < n_field; ++ia) modes[ia].DeltaH = &sVE_wskij;
     for (long m = 0; m < n_extra; ++m)
       modes[n_field + m].DeltaH0.emplace(extra->DeltaH0_mskij->local()(m, nda::ellipsis{}));
     lr_driver driver(gs_dyson, q_vec);
     // lr_driver::lr_setup reads only the presence of the dynamic source, here mode 0's
-    auto p = make_params(kernel_a, modes[0].DeltaH, stars ? &*stars : nullptr, blocks);
+    auto p = make_params(kernel_a, sVE_wskij.local(), stars ? &*stars : nullptr, blocks);
     p.vector_source = true;
     p.hessian_nmodes = n_modes;
     p.nmodes_dynamic_source = count_dynamic_modes(modes);
@@ -1424,8 +1420,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     const auto S_norm_sk = norm_S_sk(sS_skij, stars ? &*stars : nullptr);
     // The solve of mode m with the sources of modes[m]; returns its iteration count
     auto solve_mode = [&](long m) {
-      if (modes[m].sDeltaH_gather) hessian.gather_source(m, *modes[m].sDeltaH_gather);
-      if (modes[m].DeltaH) p.DeltaH_wskij.emplace(*modes[m].DeltaH);
+      if (auto DeltaH = hessian.source_of_mode(m, modes[m])) p.DeltaH_wskij.emplace(*DeltaH);
       else p.DeltaH_wskij.reset();
       return std::get<0>(driver.lr_solve_one(sDeltaG_tskij, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma,
                                              modes[m].DeltaH0, thc, p));

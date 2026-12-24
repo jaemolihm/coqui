@@ -508,7 +508,6 @@ namespace methods {
           long n_batch = (nk + nk_batch_max - 1) / nk_batch_max;
           // 2. this rank's chunk of every batch and the counts of the Y reduce
           int np_row = _P_row_comm.size();
-          long len_max = 0, nk_loc_max = 0;
           for (long ib = 0; ib < n_batch; ++ib) {
             auto [b0, b1] = itertools::chunk_range(0, nk, n_batch, ib);
             batch_t b{b0, b1, 0, 0, std::vector<int>(np_row)};
@@ -517,15 +516,13 @@ namespace methods {
               b.counts[p] = int((ke - kb) * ns * NP_loc * nbnd);
               if (p == _P_row_comm.rank()) { b.k0 = b0 + kb; b.nk_loc = ke - kb; }
             }
-            len_max = std::max(len_max, b1 - b0);
-            nk_loc_max = std::max(nk_loc_max, b.nk_loc);
+            _len_max = std::max(_len_max, b1 - b0);
+            _nk_loc_max = std::max(_nk_loc_max, b.nk_loc);
             _batches.push_back(std::move(b));
           }
-          _len_max = len_max;
-          _nk_loc_max = nk_loc_max;
-          utils::check(len_max * ns * NP_loc * nbnd <= long(std::numeric_limits<int>::max()),
+          utils::check(_len_max * ns * NP_loc * nbnd <= long(std::numeric_limits<int>::max()),
                        "thc_solver_comm::two_stage_a2p_t: Y has {} elements, more than the 2^31-1 of an MPI count",
-                       len_max * ns * NP_loc * nbnd);
+                       _len_max * ns * NP_loc * nbnd);
         }
 
         /// Free the work arrays Y and C (the next project allocates them again); communicators and batches are kept
@@ -617,7 +614,7 @@ namespace methods {
         mpi3::communicator _P_row_comm;                  // ranks of t_intra_comm of one grid row: their Sigma_PQ X(Q) are summed
         mpi3::shared_communicator _Q_column_node_comm;   // node ranks of t_intra_comm of one grid column: their C_P are summed
         long _P_origin, _Q_origin, _NP_loc, _ns, _nbnd;
-        long _len_max, _nk_loc_max;                      // k rows of Y (longest batch) and of C (largest chunk of this rank)
+        long _len_max = 0, _nk_loc_max = 0;              // k rows of Y (longest batch) and of C (largest chunk of this rank)
         a2p_k_list_t _k;
         std::vector<batch_t> _batches;
         nda::array<ComplexType, 4> _Y_ksPb;              // (k of the batch, s, P_loc, b): sum_{runs} Sigma_PQ X(Q run,:) before / after the Q-row sum
