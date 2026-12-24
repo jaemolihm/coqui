@@ -173,7 +173,7 @@ namespace methods {
     /// Build a zero-copy full-BZ view wrapping an already-loaded in-core IBZ `parent_thc`.
     /// Delegates X() directly to `parent_thc` without duplicating _X_shm or _dZ, materializes
     /// full-BZ head vectors once, and rotates Z(q) / dZ(...) on demand via exact unwrapped q-routes.
-    static thc_reader_t make_parent_unfold_view(std::shared_ptr<mf::MF> full_mf, thc_reader_t const& parent_thc) {
+    static thc_reader_t make_parent_unfold_view(std::shared_ptr<mf::MF> full_mf, thc_reader_t& parent_thc) {
       utils::check(parent_thc._initialized, "thc_reader_t::make_parent_unfold_view: parent_thc not initialized");
       utils::check(parent_thc.dZ_incore(), "thc_reader_t::make_parent_unfold_view: parent_thc must be incore");
       utils::check(full_mf->nkpts() == full_mf->nkpts_ibz() && full_mf->nqpts() == full_mf->nqpts_ibz(),
@@ -1325,6 +1325,13 @@ namespace methods {
     const std::string thc_X_type() const { return _X_type; }
     // True when the Coulomb matrix _dZ is held in memory (incore), so a redistribute
     // in dZ() reuses resident data rather than re-reading from disk.
+    /// The THC of the symmetry-reduced mean field behind a full-BZ view (make_parent_unfold_view). The view does not own
+    /// it: whoever built the view keeps it alive as long as the view (ThcCoulomb.full_bz_view holds a shared_ptr).
+    thc_reader_t& parent_thc() const {
+      utils::check(_parent_view.has_value(), "thc_reader_t::parent_thc: this THC is not a full-BZ view.");
+      return *_parent_view->parent;
+    }
+
     bool dZ_incore() const { return _parent_view ? _parent_view->parent->dZ_incore() : (_storage == eri_storage_e::incore); }
     void release_dZ_cache() const { _dZ_cache.dZ.reset(); }
     std::string filename() const { return _eri_file; }
@@ -1501,7 +1508,7 @@ namespace methods {
     mutable std::optional<pivot_symmetry_t> _pivot_symmetry;
 
     struct parent_unfold_data_t {
-      thc_reader_t const* parent = nullptr;
+      thc_reader_t* parent = nullptr;
       nda::array<long, 1> q_to_ibz;
       nda::array<int, 1> q_sign;
       nda::array<long, 2> u_q;
@@ -1524,7 +1531,7 @@ namespace methods {
     std::optional<parent_unfold_data_t> _parent_view;
 
     // Private constructor for make_parent_unfold_view (zero copy of _X_shm / _dZ).
-    thc_reader_t(std::shared_ptr<mf::MF> full_mf, thc_reader_t const& parent_thc)
+    thc_reader_t(std::shared_ptr<mf::MF> full_mf, thc_reader_t& parent_thc)
       : _MF(std::move(full_mf)), _mpi(_MF->mpi()),
         _MEM_EVAL(parent_thc._MEM_EVAL),
         _initialized(true),

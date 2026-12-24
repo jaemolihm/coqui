@@ -191,6 +191,38 @@ lr_unperturbed_state load_lr_unperturbed_state(utils::mpi_context_t<mpi3::commun
                               std::move(sSigma_tskij), std::move(sG_wskij), mu};
 }
 
+lr_unperturbed_state load_lr_ibz_state(utils::mpi_context_t<mpi3::communicator>& mpi, mf::MF& view_mf,
+                                       imag_axes_ft::IAFT& ft, std::string const& h0_source, std::string const& prefix,
+                                       std::string const& input_grp, long input_iter, utils::TimerManager& init_timer) {
+  utils::check(view_mf.is_parent_unfold_view(), "load_lr_ibz_state: the mean field must be a full-BZ view of its IBZ parent.");
+  auto& parent = *view_mf.parent_mf();
+  // 1. F, Sigma, mu from the checkpoint and G, Dm from the Dyson equation, all on the IBZ
+  auto state = load_lr_unperturbed_state(mpi, parent, ft, h0_source, prefix, input_grp, input_iter, "checkpoint",
+                                         init_timer);
+  // 2. H0 and S on every k of the view, for the Dyson solves of the response
+  init_timer.start("LR_INIT_UPDATE_G");
+  auto sH0_full = expand_ibz_to_full_bz(mpi, parent, state.dyson.sH0_skij());
+  auto sS_full = expand_ibz_to_full_bz(mpi, parent, state.dyson.sS_skij());
+  state.dyson = simple_dyson(&view_mf, &ft, std::move(sH0_full), std::move(sS_full));
+  init_timer.stop("LR_INIT_UPDATE_G");
+  // 3. k -> IBZ map of G(iw)
+  state.ibz_G_map.emplace(make_ibz_G_map(parent));
+  return state;
+}
+
+std::optional<math::shm::shared_array<Array_view_4D_t>> slice_at_representatives(
+    utils::mpi_context_t<mpi3::communicator>& mpi, nda::array_const_view<ComplexType, 4> full, response_stars const* stars) {
+  if (!stars) return std::nullopt;
+  const long ns = full.extent(0), nr = stars->k.representatives.size();
+  // 1. Each node rank copies its strided share of the (s, slot) matrices
+  auto slice = math::shm::make_shared_array<Array_view_4D_t>(mpi, {ns, nr, full.extent(2), full.extent(3)}, /*striped=*/true);
+  slice.node_sync();
+  for (long i = mpi.node_comm.rank(); i < ns * nr; i += mpi.node_comm.size())
+    slice.local()(i / nr, i % nr, nda::ellipsis{}) = full(i / nr, stars->k.representatives[i % nr], nda::ellipsis{});
+  slice.node_sync();
+  return slice;
+}
+
 lr_W_inputs load_lr_W(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_t& thc, imag_axes_ft::IAFT const& ft,
                       std::string const& input_file, std::string const& input_grp, ptree const& pt,
                       lr_W_needs const& needs, bool recompute_W, bool reuse_W,

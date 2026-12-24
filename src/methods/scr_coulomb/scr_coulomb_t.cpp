@@ -61,13 +61,17 @@ namespace solvers {
     return "";
   }
 
+  bool scr_coulomb_t::closed_blocks_fit_grid(long nproc, long n_closed_blocks) {
+    auto [pgrid, bsize] = Pi_tau_perm_proc_grid(nproc);
+    return n_closed_blocks >= std::max(pgrid[2], pgrid[3]);
+  }
+
   void scr_coulomb_t::check_closed_blocks_fit_grid(long nproc, long n_closed_blocks) {
     auto [pgrid, bsize] = Pi_tau_perm_proc_grid(nproc);
-    long n_axis = std::max(pgrid[2], pgrid[3]);
-    utils::check(n_closed_blocks >= n_axis,
+    utils::check(closed_blocks_fit_grid(nproc, n_closed_blocks),
                  "pivot_permutation: the THC has {} closed pivot blocks, but the (P, Q) grid of {} ranks is {} x {} and needs at least {} blocks per axis. "
                  "Use a rank count whose most-square grid has at most {} ranks per axis.",
-                 n_closed_blocks, nproc, pgrid[2], pgrid[3], n_axis, n_closed_blocks);
+                 n_closed_blocks, nproc, pgrid[2], pgrid[3], std::max(pgrid[2], pgrid[3]), n_closed_blocks);
   }
 
   bool scr_coulomb_t::fits_in_node_memory(utils::mpi_context_t<mpi3::communicator>& mpi, double cache_bytes_per_rank,

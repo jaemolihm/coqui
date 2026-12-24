@@ -119,6 +119,10 @@ namespace solvers {
      */
     static std::string pivot_permutation_ineligibility(mf::MF const& mf, bool dZ_incore, bool dump_w_to_h5);
 
+    /// Whether the closed pivot blocks can be cut into the chunks of the (P, Q) grid of nproc ranks, see
+    /// check_closed_blocks_fit_grid; for callers that choose another path instead of aborting.
+    static bool closed_blocks_fit_grid(long nproc, long n_closed_blocks);
+
     /**
      * Aborts if the closed pivot blocks cannot be cut into the chunks of the (P, Q) grid of nproc ranks (Pi_tau_perm_proc_grid): each axis needs at
      * least as many blocks as ranks along it (pivot_block_cuts). Called before any work by the GW driver and by the LR parent W when

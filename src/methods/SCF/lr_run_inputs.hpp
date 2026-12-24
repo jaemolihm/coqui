@@ -457,7 +457,7 @@ struct lr_unperturbed_state {
  * The map from the full-BZ k points of the parent_unfold_view of `parent` to the IBZ of `parent`: in the rotated orbital
  * basis of the view G(k) = G(kp_to_ibz(k)), transposed at the k points of kp_trev (time-reversal images).
  *
- * Called by load_lr_unperturbed_state on a view and by run_lr_efield_calc (field_ibz), for an unperturbed G kept on the
+ * Called by load_lr_unperturbed_state on a view and by load_lr_ibz_state, for an unperturbed G kept on the
  * IBZ. Logs the number of time-reversal images.
  */
 inline ibz_G_map_t make_ibz_G_map(mf::MF const& parent) {
@@ -476,7 +476,7 @@ inline ibz_G_map_t make_ibz_G_map(mf::MF const& parent) {
  * of kp_trev (the rule of H0, S, F, Dm, G(τ) and Σ(τ)). `sA_ibz` is (..., nkpts_ibz, nbnd, nbnd); the result is
  * (..., nkpts, nbnd, nbnd), striped. Collective over the node; each rank copies its share of the (leading index, k) blocks.
  *
- * Called by load_lr_unperturbed_state on a view and by run_lr_efield_calc (field_ibz) for H0 and S, so that no
+ * Called by load_lr_unperturbed_state on a view and by load_lr_ibz_state for H0 and S, so that no
  * unfolded file is written.
  */
 template<typename array_view_t>
@@ -526,6 +526,29 @@ lr_unperturbed_state load_lr_unperturbed_state(utils::mpi_context_t<mpi3::commun
                                                std::string const& prefix, std::string const& input_grp,
                                                long input_iter, std::string const& unperturbed,
                                                utils::TimerManager& init_timer);
+
+/**
+ * The unperturbed state of a run on response stars: the checkpoint of the symmetry-reduced parent of `view_mf`, with G, Σ,
+ * F and Dm left on the IBZ (ibz_G_map is set) and only H0 and S expanded, so dyson lives on every k of `view_mf`.
+ *
+ * Called by run_lr_efield_calc (field_ibz), whose solves read the unperturbed G at the star representatives only: the
+ * full-BZ state of load_lr_unperturbed_state on a view would allocate G(iω), G(τ) and Σ(τ) on every k. The timers are
+ * those of load_lr_unperturbed_state; the expansion of H0 and S counts in LR_INIT_UPDATE_G.
+ */
+lr_unperturbed_state load_lr_ibz_state(utils::mpi_context_t<mpi3::communicator>& mpi, mf::MF& view_mf,
+                                       imag_axes_ft::IAFT& ft, std::string const& h0_source, std::string const& prefix,
+                                       std::string const& input_grp, long input_iter, utils::TimerManager& init_timer);
+
+/**
+ * The slice of a node-replicated (ns, nk, nb, nb) array at the star representatives, node-shared (ns, n_slot, nb, nb).
+ *
+ * Called by run_lr_efield_calc for S (phase A1) and v0_α (phase X), the ΔH0 of lr_solve_one, which takes ΔH0 on the slots
+ * of ΔF (the layout of ΔG(τ)) while S and v0_α are computed on every k. Collective on the global communicator.
+ *
+ * @return the slice; std::nullopt without stars (the array is already on its slots)
+ */
+std::optional<math::shm::shared_array<Array_view_4D_t>> slice_at_representatives(
+    utils::mpi_context_t<mpi3::communicator>& mpi, nda::array_const_view<ComplexType, 4> full, response_stars const* stars);
 
 /**
  * Which processed screened-interaction operands (lr_W_operands) an LR run reads; derived by the caller from the

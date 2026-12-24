@@ -400,28 +400,6 @@ nda::array<double, 2> norm_S_sk(sArray_t<Array_view_4D_t> const& sS_skij, respon
 }
 
 /**
- * The slice of a node-replicated (ns, nk, nb, nb) array at the star representatives, node-shared (ns, n_slot, nb, nb).
- *
- * Called by run_lr_efield_calc for S (phase A1) and v0_α (phase X), the ΔH0 of lr_solve_one, which takes ΔH0 on the slots
- * of ΔF (the layout of ΔG(τ)) while S and v0_α are computed on every k. Collective on the global communicator.
- *
- * @return the slice; std::nullopt without stars (the array is already on its slots)
- */
-std::optional<sArray_t<Array_view_4D_t>> slice_at_representatives(utils::mpi_context_t<mpi3::communicator>& mpi,
-                                                                  nda::array_const_view<ComplexType, 4> full,
-                                                                  response_stars const* stars) {
-  if (!stars) return std::nullopt;
-  const long ns = full.extent(0), nr = stars->k.representatives.size();
-  // 1. Each node rank copies its strided share of the (s, slot) matrices
-  auto slice = math::shm::make_shared_array<Array_view_4D_t>(mpi, {ns, nr, full.extent(2), full.extent(3)}, /*striped=*/true);
-  slice.node_sync();
-  for (long i = mpi.node_comm.rank(); i < ns * nr; i += mpi.node_comm.size())
-    slice.local()(i / nr, i % nr, nda::ellipsis{}) = full(i / nr, stars->k.representatives[i % nr], nda::ellipsis{});
-  slice.node_sync();
-  return slice;
-}
-
-/**
  * Adds the field direction `a` to the electronic Born charges, Z^el_{κ,aβ} = -Σ_k w_k spin Tr[g^k_{κβ} δρ^{E,k}_a]
  * (note efield_lr.tex, eq:ZE: Z^el = -Ω <δ_{κβ}H0, G^E_a>, static δH0 so the pairing is a density-matrix trace).
  *
@@ -991,16 +969,11 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
 
   lap("1.2 checks, parent view and MF/THC setup");
   // 2. Unperturbed state: Dyson solver, G(iω), G(τ), Σ(τ), μ; the ground-state diagnostics
-  // On field_ibz, load directly on *orig_mf (IBZ) so full-BZ 5D G(iw)/G(tau)/Sigma(tau) are never allocated!
-  auto state = load_lr_unperturbed_state(*mpi, field_ibz ? *orig_mf : *mf, ft, h0_source, prefix,
-                                         input_grp, input_iter, "checkpoint", init_timer);
-  std::optional<simple_dyson> full_dyson_owner;
-  if (field_ibz) {
-    auto sH0_full = expand_ibz_to_full_bz(*mpi, *orig_mf, state.dyson.sH0_skij());
-    auto sS_full = expand_ibz_to_full_bz(*mpi, *orig_mf, state.dyson.sS_skij());
-    full_dyson_owner.emplace(mf.get(), &ft, std::move(sH0_full), std::move(sS_full));
-  }
-  auto& gs_dyson = field_ibz ? *full_dyson_owner : state.dyson;
+  // On field_ibz, G, Sigma, F and Dm stay on the IBZ so full-BZ 5D G(iw)/G(tau)/Sigma(tau) are never allocated!
+  auto state = field_ibz ? load_lr_ibz_state(*mpi, *mf, ft, h0_source, prefix, input_grp, input_iter, init_timer)
+                         : load_lr_unperturbed_state(*mpi, *mf, ft, h0_source, prefix, input_grp, input_iter,
+                                                     "checkpoint", init_timer);
+  auto& gs_dyson = state.dyson;
   auto& sG_wskij = state.sG_wskij;
   auto const& sS_skij = gs_dyson.sS_skij();
   app_log(2, "run_lr_efield_calc: LR_INIT timers (s): Dyson {:.3f}, read SCF {:.3f}, update G {:.3f}", init_timer.elapsed("LR_INIT_DYSON"),
@@ -1032,8 +1005,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   }
   { auto released = std::move(state.sF_skij); }  // free F of the ground state: dead after check_stars
   // IBZ compaction of equilibrium sG_wskij (rotated orbital gauge: G(k) = G(k_ibz) or G(k_ibz)^T).
-  // On field_ibz the state was loaded on orig_mf, else on a full-BZ view state carries the map (none without a view).
-  if (field_ibz) state.ibz_G_map.emplace(make_ibz_G_map(*orig_mf));
+  // On field_ibz and on a full-BZ view state carries the map (none without a view).
   ibz_G_map_t const* const ibz_G_map = state.ibz_G_map ? &*state.ibz_G_map : nullptr;
   lap("2.4 IBZ map of G(iw)");
   const long nk_resp = stars ? long(stars->k.representatives.size()) : nk;
