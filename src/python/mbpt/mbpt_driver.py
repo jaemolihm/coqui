@@ -459,7 +459,7 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
            hessian="none",
            *, projector_info=None, local_polarizabilities=None, lr_impurity_response=None,
            reuse_W=False, exclude_hartree_head=False, DeltaH_mwskij=None, tr_pairing=None,
-           w_irrep_blocks=None, thc_symmetry=False):
+           w_irrep_blocks=None, thc_symmetry=False, response_div_treatment=None):
     """
     Run unified linear response calculation.
 
@@ -628,6 +628,17 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
         unperturbed="mf_dft"; a hard error otherwise, since the LR run must reuse
         the ground-state treatment, read from "scf/div_treatment" and
         "scf/hf_div_treatment" in the checkpoint.
+    response_div_treatment : str or None, optional
+        Divergence treatment of the response head only: Δε⁻¹ in the ΔW rung, which enters the G·ΔW term of ΔΣ at
+        q = 0 (no effect at q != 0). None (default): that of the ground state, so that ΔΣ is the derivative of the
+        ground-state Σ. The equilibrium head of W_c always has the ground-state treatment. Requires gw_mode="full"; a
+        "_metal" value needs a "_metal" ground state, which takes no other value but "ignore_g0".
+        For a perturbation that is not totally symmetric the head is zero by symmetry, but the fit directions of plain
+        "gygi" are not closed under the point group on a hexagonal, face-centered or body-centered lattice (cubic,
+        tetragonal or orthorhombic), nor in general are the q points of "gygi_smallest_q" and "gygi_extrplt": ΔΣ then
+        has a spurious head term, which "gygi_closed" removes. On a non-cubic lattice "gygi_closed" also changes the
+        head of a totally symmetric perturbation, whose ΔΣ is then not the derivative of a ground state made with plain
+        "gygi"; make the ground state with "gygi_closed" there.
     save_DeltaG : bool, optional
         Write DeltaG_tskij to the checkpoint (default False). It is the largest
         LR dataset; pass True for post-processing that reads it (IBC, finite-difference
@@ -900,6 +911,8 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
     lr_params["w_irrep_blocks"] = bool(w_irrep_blocks)
     if div_treatment is not None:
         lr_params["div_treatment"] = str(div_treatment)
+    if response_div_treatment is not None:
+        lr_params["response_div_treatment"] = str(response_div_treatment)
     # LR output volume (read by C++ dump_lr). By default DeltaG_tskij is not written and nothing is trimmed.
     lr_params["save_DeltaG"] = bool(save_DeltaG)
     if nbnd_save is not None:

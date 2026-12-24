@@ -854,7 +854,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
                "view or an unfolded one; nkpts_ibz = nkpts = {}.", orig_mf->nkpts());
   auto recompute_W = io::get_value_with_default<bool>(pt, "recompute_W", thc_symmetry);
   auto screened_interaction_file = io::get_value_with_default<std::string>(pt, "screened_interaction_file", "");
-  auto response_div_treatment = io::get_value_with_default<std::string>(pt, "response_div_treatment", "");
+  auto response_div_treatment = io::tolower_copy(io::get_value_with_default<std::string>(pt, "response_div_treatment", ""));
   auto born_charges = io::get_value_with_default<bool>(pt, "born_charges", false);
   const bool with_extra = extra.has_value();  // true only if called by run_phonon_calc (efield = True)
   auto field_ibz = io::get_value_with_default<bool>(pt, "field_ibz", false);
@@ -943,8 +943,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   // The head Δε⁻¹ enters only through the ΔW rung (sigma_G_dW, GW); the head of a z field is the rotation of that of an x field only
   // if it is invariant under the point group, which field_ibz needs.
   auto check_response_head = [&](std::string const& div) {
-    utils::check(div == "ignore_g0" || div.starts_with("gygi"),
-                 "run_lr_efield_calc: unknown response_div_treatment '{}' (use 'ignore_g0' or a 'gygi' variant).", div);
+    solvers::div_utils::check_response_div_treatment(div, "run_lr_efield_calc");
     utils::check(div.find("metal") == std::string::npos,
                  "run_lr_efield_calc: the div_treatment '{}' selects the metallic branch, which is not supported, ε∞ needs the "
                  "gapped treatment (note sec:largeDN).", div);

@@ -1320,6 +1320,10 @@ std::optional<double> read_fixed_mu(mpi_context_t& mpi,
  *                          this call's ground state, THC and projector
  *   translate_home_cell    translate the local projector to the home cell (default false;
  *                          read only when the local projection is requested)
+ *   response_div_treatment div_treatment of the head of the response Δε⁻¹ (ΔW rung, in the G·ΔW term of ΔΣ; used at q = 0
+ *                          only). Default: that of the ground state, which gives the derivative of the ground-state map. The
+ *                          equilibrium head (W_c) always has the ground-state treatment. Needs gw_mode = "full"; "_metal"
+ *                          iff the ground state is, or "ignore_g0"
  *   iter_alg.{alg, mixing, max_subsp_size, diis_warmup}
  *                          "GCR" (default; "DIIS" with qp_static_sigma), "DIIS" or
  *                          "damping"; mixing 1.0; subspace 10 (GCR: 0 = chosen by
@@ -1424,6 +1428,14 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   utils::check(!exclude_hartree_head || total_kernel.hartree,
                "run_lr_calc: exclude_hartree_head = true requires the Hartree rung "
                "(include_hartree = true, or a method alias with Hartree).");
+
+  // Head of the response Δε⁻¹ in the ΔW rung; empty: the div_treatment of the ground state
+  auto response_div_treatment = io::tolower_copy(io::get_value_with_default<std::string>(pt, "response_div_treatment", ""));
+  if (!response_div_treatment.empty()) {
+    utils::check(total_kernel.sigma_G_dW,
+                 "run_lr_calc: response_div_treatment '{}' applies to the ΔW rung and requires gw_mode='full'.", response_div_treatment);
+    solvers::div_utils::check_response_div_treatment(response_div_treatment, "run_lr_calc");
+  }
 
   // Aux-basis (THC) Fock matrices F_PQ / ΔF_PQ, consumed only by the DeltaX/IBC
   // ΔΔF curvature post-processors in Python. Opt-in, because they are
@@ -1817,6 +1829,17 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
                      unperturbed, &sG_tskij, gw_edmft ? &(*opt_mb_local) : nullptr, lr_init_timer);
   auto& div_treatment = W.div_treatment;
   auto& hf_div_treatment = W.hf_div_treatment;
+  if (!response_div_treatment.empty()) {
+    // A "_metal" ground state sets ε⁻¹(q=0, iν=0) to a constant, whose derivative is 0: the response head is 0 there too ("_metal" or
+    // "ignore_g0"). Without it the derivative of the fitted head is kept.
+    auto is_metal = [](std::string const& div) { return div.find("metal") != std::string::npos; };
+    utils::check(response_div_treatment == "ignore_g0" || is_metal(response_div_treatment) == is_metal(div_treatment),
+                 "run_lr_calc: response_div_treatment '{}' and the div_treatment '{}' of the ground state must both be '_metal' "
+                 "variants or both not.", response_div_treatment, div_treatment);
+    W.response_div_treatment = response_div_treatment;
+    app_log(2, "run_lr_calc: response div_treatment '{}', used at q = 0 only (equilibrium head: '{}' of the ground state)",
+            response_div_treatment, div_treatment);
+  }
 
   // Ground-state local factors of the double counting, on run_lr's own G and W as the ground state's
   // downfold_local_gf / downfold_coulomb: G^loc hermitized in τ with the imaginary part dropped, W^loc and V^loc

@@ -38,7 +38,7 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
                precond_method="none", precond_tol=None, precond_max_iter=None,
                reuse_W=False, recompute_W=None, screened_interaction_file=None,
                save_DeltaG=False, nbnd_save=None, tr_pairing=None,
-               w_irrep_blocks=None, thc_symmetry=False):
+               w_irrep_blocks=None, thc_symmetry=False, response_div_treatment=None):
     r"""
     Phonon linear response at wavevector q: the 3 n_atom bare phonon perturbations solved in one batch.
 
@@ -97,6 +97,9 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
         (IBZ) mean field, both made with ``thc_symmetry=True``. ``h_int`` is replaced by its full-BZ view in memory,
         ``recompute_W`` is on and, for method "GW" with ``efield=False``, ``tr_pairing`` and ``w_irrep_blocks``
         too. An option given explicitly wins.
+    response_div_treatment : str or None
+        Divergence treatment of the response head Δε⁻¹ at q = 0, for method "GW" (default None: that of the ground state).
+        See run_lr, and run_lr_efield for ``efield=True``.
     max_iter, tol, fix_density, iter_alg, precond_method, precond_tol, precond_max_iter, reuse_W, recompute_W,
     screened_interaction_file, save_DeltaG, nbnd_save, tr_pairing, w_irrep_blocks
         Forwarded to run_lr; see run_lr. ``tr_pairing`` (ΔW on the TR-pair representatives, ΔΠ and ΔΣ on half of the pivot pairs) needs ``efield=False``.
@@ -144,6 +147,8 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
         phonon_params["w_irrep_blocks"] = bool(w_irrep_blocks)
     if screened_interaction_file is not None:
         phonon_params["screened_interaction_file"] = str(screened_interaction_file)
+    if response_div_treatment is not None:
+        phonon_params["response_div_treatment"] = str(response_div_treatment)
     if precond_tol is not None:
         phonon_params["precond_tol"] = float(precond_tol)
     if precond_max_iter is not None:

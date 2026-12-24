@@ -371,7 +371,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt,
  *
  * @param pt - [INPUT] the run_lr keys (prefix, output, method, lr_hessian, max_iter, tol, fix_density, iter_alg.*,
  *             precond_*, reuse_W, recompute_W, screened_interaction_file, save_DeltaG, nbnd_save, input_type,
- *             input_iter, h0_source) and "efield" (false). With efield: fix_density must be false, precond_method
+ *             input_iter, h0_source, response_div_treatment) and "efield" (false). With efield: fix_density must be false, precond_method
  *             "none", precond_tol and precond_max_iter unset (the driver chooses the preconditioner), and q_vec = 0.
  * @return per phonon mode (3 n_atom) (number of iterations, Δμ), as run_lr_calc (Δμ = 0 with efield)
  */

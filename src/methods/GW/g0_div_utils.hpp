@@ -22,6 +22,7 @@
 #ifndef COQUI_G0_DIV_UTILS_HPP
 #define COQUI_G0_DIV_UTILS_HPP
 
+#include <regex>
 #include <set>
 
 #include "mpi3/communicator.hpp"
@@ -47,6 +48,22 @@ namespace methods {
      * Utility functions for GW divergence treatments
      */
     struct div_utils {
+
+      /**
+       * Aborts unless `response_div` is a treatment of the response head Δε⁻¹ that extrapolate_eps_inv_q0 carries out as named:
+       *   "ignore_g0", "gygi_smallest_q", "gygi_average" or "gygi_extrplt" (each gygi one also with "_2d"), or
+       *   "gygi" (polynomial fit) with any of the suffixes "_closed", "_metal", "_2d", "_order_<N>".
+       *
+       * Called at the entry of run_lr_calc and run_lr_efield_calc on the option response_div_treatment. extrapolate_eps_inv_q0
+       * looks for the tokens anywhere in the name and ignores the rest, so it would run a misspelled "gygi_close" as plain "gygi",
+       * and it sees the name only in the first ΔW of the solve.
+       */
+      static void check_response_div_treatment(std::string const& response_div, std::string const& caller) {
+        static const std::regex names("ignore_g0|gygi_(smallest_q|average|extrplt)(_2d)?|gygi(_closed|_metal|_2d|_order_[0-9]+)*");
+        utils::check(std::regex_match(response_div, names),
+                     "{}: unknown response_div_treatment '{}'. Use 'ignore_g0', 'gygi_smallest_q', 'gygi_average', 'gygi_extrplt', or 'gygi' "
+                     "with any of the suffixes '_closed', '_metal', '_2d', '_order_<N>'.", caller, response_div);
+      }
 
       template<nda::ArrayOfRank<2> Array_q_t>
       static auto filter_qpts(Array_q_t &&Qpts, double threshold, int order, bool two_dim=false) {
