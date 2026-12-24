@@ -34,6 +34,8 @@
 #include "numerics/distributed_array/nda.hpp"
 #include "numerics/fft/fft_kR.hpp"
 #include "methods/ERI/detail/concepts.hpp"
+#include "methods/ERI/lr_field_stars.hpp"
+#include "methods/HF/thc_solver_comm.hpp"
 #include "methods/SCF/lr_ibc.hpp"
 #include "utilities/lr_utils.hpp"
 
@@ -61,8 +63,37 @@ namespace solvers {
  * The LR Exchange term is:
  *   ΔK_ij(k) = -Σ_k' V(k-k'+q) · ΔDm_ij(k')
  */
+struct lr_hf_U_cache {
+  nda::array<ComplexType, 2> Vq_PQ;
+  bool Vq_ready = false;
+  nda::array<ComplexType, 3> U_bare_RPQ;
+  bool U_bare_ready = false;
+  nda::array<ComplexType, 3> U_hsex_RPQ;
+  bool U_hsex_ready = false;
+};
+
+/// Field-lift workspace of lr_hf: the pair maps of the local (P,Q) tile and the node-shared slab of the representative lift. One driver
+/// phase owns one, shared by its two lr_hf objects (operator, preconditioner), which evaluate one after the other and have the same
+/// symmetry stars and tile; each evaluation consumes the lifted pairs before it returns.
+struct lr_hf_field_cache {
+  std::optional<lr_field_pairs> spatial;
+  std::optional<math::shm::shared_array<nda::array_view<ComplexType, 3>>> field_slab;
+  lr_field_stars const* stars = nullptr;   // stars and tile (P_origin, NP_loc, Q_origin, NQ_loc) that `spatial` was built for
+  std::array<long, 4> tile{};
+  std::optional<thc_solver_comm::two_stage_a2p_t> a2p;   // Aux->Primary of the compact ΔF_PQ tile at the representatives
+};
+
 class lr_hf {
 public:
+  void set_field_stars(lr_field_stars const* stars, bool vector, bool tr_odd = false) {
+    _stars = stars;
+    _vector = vector;
+    _tr_odd = tr_odd;
+  }
+  void set_shared_U_cache(lr_hf_U_cache* cache) { _shared_U = cache; }
+  /// Optional: share the field-lift workspace with another lr_hf of the same stars and tile (see lr_hf_field_cache). Not owned.
+  void set_shared_field_cache(lr_hf_field_cache* cache) { _shared_field = cache; }
+
   using mpi_context_t = utils::mpi_context_t<mpi3::communicator>;
   template<nda::Array Array_base_t>
   using sArray_t = math::shm::shared_array<Array_base_t>;
@@ -201,18 +232,31 @@ public:
     app_log(level, "{0}  - Z fetch (U(q)):             {1:8.3f} sec  {2:4d} calls", indent, sec("Z_FETCH"), cnt("Z_FETCH"));
     app_log(level, "{0}  - Primary->Aux:               {1:8.3f} sec  {2:4d} calls", indent, sec("PRIM_TO_AUX"), cnt("PRIM_TO_AUX"));
     app_log(level, "{0}  - U(q)->U(R) FT:              {1:8.3f} sec  {2:4d} calls", indent, sec("UQ_TO_UR"), cnt("UQ_TO_UR"));
+    app_log(level, "{0}  - Pair orbit maps:            {1:8.3f} sec  {2:4d} calls", indent, sec("PAIR_ORBITS"), cnt("PAIR_ORBITS"));
     app_log(level, "{0}  - Coulomb (J):                {1:8.3f} sec  {2:4d} calls", indent, sec("COULOMB"), cnt("COULOMB"));
     app_log(level, "{0}  - Exchange (K):               {1:8.3f} sec  {2:4d} calls", indent, sec("EXCHANGE"), cnt("EXCHANGE"));
     app_log(level, "{0}  - k<->R FT (within the above):{1:8.3f} sec  {2:4d} calls", indent, sec("FT_R"), cnt("FT_R"));
     app_log(level, "{0}  - Aux->Primary:               {1:8.3f} sec  {2:4d} calls", indent, sec("AUX_TO_PRIM"), cnt("AUX_TO_PRIM"));
-    app_log(level, "{0}    - Alloc (scratch):          {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_A2P_ALLOC"), cnt("SIGMA_A2P_ALLOC"));
-    app_log(level, "{0}    - GEMM:                     {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_A2P_GEMM"), cnt("SIGMA_A2P_GEMM"));
-    app_log(level, "{0}    - node reduce-scatter+add:  {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_A2P_REDUCE"), cnt("SIGMA_A2P_REDUCE"));
+    // The Aux->Primary sub-clocks of the field lift (A2P_*) and of the dense path (SIGMA_A2P_*): a group is printed if its path ran
+    if (cnt("A2P_Y_GEMM") > 0) {
+      app_log(level, "{0}    - Y = ΔF_PQ X(Q):           {1:8.3f} sec  {2:4d} calls", indent, sec("A2P_Y_GEMM"), cnt("A2P_Y_GEMM"));
+      app_log(level, "{0}    - Y reduce over the P row:  {1:8.3f} sec  {2:4d} calls", indent, sec("A2P_Y_REDUCE"), cnt("A2P_Y_REDUCE"));
+      app_log(level, "{0}    - C = X(P)^† Y:             {1:8.3f} sec  {2:4d} calls", indent, sec("A2P_C_GEMM"), cnt("A2P_C_GEMM"));
+      app_log(level, "{0}    - C node reduce-scatter+add:{1:8.3f} sec  {2:4d} calls", indent, sec("A2P_C_REDUCE"), cnt("A2P_C_REDUCE"));
+    }
+    if (cnt("SIGMA_A2P_GEMM") > 0) {
+      app_log(level, "{0}    - GEMM:                     {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_A2P_GEMM"), cnt("SIGMA_A2P_GEMM"));
+      app_log(level, "{0}    - node reduce-scatter+add:  {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_A2P_REDUCE"), cnt("SIGMA_A2P_REDUCE"));
+    }
     app_log(level, "{0}  - Final reduce (ΔF):          {1:8.3f} sec  {2:4d} calls", indent, sec("FINAL_REDUCE"), cnt("FINAL_REDUCE"));
     app_log(level, "{0}  - Madelung correction:        {1:8.3f} sec  {2:4d} calls", indent, sec("MADELUNG"), cnt("MADELUNG"));
   }
 
 private:
+  lr_field_stars const* _stars = nullptr;
+  bool _vector = false;
+  bool _tr_odd = false;
+  lr_hf_field_cache* _shared_field = nullptr;   // field-lift workspace shared with the other lr_hf of the driver, required with field stars; non-owning
   std::shared_ptr<mpi_context_t> _mpi;
   const mf::MF* _MF;
 
@@ -257,6 +301,7 @@ private:
   nda::array<ComplexType, 2> _Vxc_q_PQ;   // Vxc(q)_PQ tile at _q_ibz_idx
   bool _U_RPQ_cached = false;
   nda::array<ComplexType, 3> _U_RPQ;      // U(R)_PQ, exchange channel
+  lr_hf_U_cache* _shared_U = nullptr;     // Optional cross-phase U(R)/V(q) cache (non-owning, zero copy)
 
   /// Fill `Uq_PQ` with the direct-channel kernel V(q) (+ Vxc(q) when compute_xc,
   /// with the G = 0 term of V removed when exclude_hartree_head) on the

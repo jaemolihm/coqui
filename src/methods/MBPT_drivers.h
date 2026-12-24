@@ -275,6 +275,8 @@ struct lr_local_inputs {
  *                            Gloc_tsIab, Wloc_tabcd (chemistry order) and Vloc_abcd, and the kernel
  *                            (gw_mode fixed_W or full) includes the linearized double counting; DeltaSigma_dc_tsIab and
  *                            DeltaSigma_imp_tsIab (nt, ns, 1, n, n) are then written per mode too.
+ * @param replace_lr_results - [INPUT] true (run_phonon_calc): the linear_response/ and linear_response_efield/ groups
+ *                            of earlier runs are deleted from the output right before the first result is written.
  * Every other option is read from `pt`; the key list is on the definition in MBPT_drivers.cpp.
  * @return Per-perturbation (number of iterations, final Δμ), each of length nmodes
  */
@@ -287,7 +289,8 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
                                      std::optional<nda::array<ComplexType, 4>> const& DeltaX_right_root = std::nullopt,
                                      std::optional<nda::array<ComplexType, 3>> const& DeltaV_qPQ_root = std::nullopt,
                                      const lr_local_inputs* local = nullptr,
-                                     std::optional<nda::array<ComplexType, 6>> const& DeltaH_mwskij_root = std::nullopt);
+                                     std::optional<nda::array<ComplexType, 6>> const& DeltaH_mwskij_root = std::nullopt,
+                                     bool replace_lr_results = false);
 
 /// Drop the W operands and eps^-1 heads kept by run_lr_calc or run_lr_efield_calc with reuse_W = true. No-op if none is kept.
 void release_lr_W_cache();
@@ -340,7 +343,7 @@ struct lr_efield_output {
  *                 modes are solved in phase A2 and handed to extra->on_solve (see lr_extra_static_modes)
  * @param bare_vertex_mkij - [INPUT] std::nullopt: with born_charges, Z_E contracts a bare vertex that the driver computes
  *                 itself (orbitals::bare_eph_vertex). Set (requires born_charges; every rank must pass it): that vertex,
- *                 spin 0, (3 n_atom, nk, nb, nb), read on the global root only
+ *                 spin 0, (3 n_atom, nk, nb, nb), read on the global root only; not with field_ibz
  * @return the hessian of all modes, the extra-mode iteration counts, Z_ion and Z_el (see lr_efield_output)
  */
 template<typename eri_t>
@@ -361,9 +364,10 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt,
  * The block is the phonon x phonon electronic part of the force constants only: no ionic, ⟨∂²V_ion⟩ or LO-TO term.
  * It is the exact derivative of the checkpoint's ground-state map only for method none on a bare-G0 checkpoint, HF on
  * HF and GW on scGW; other pairs (GW0 on scGW, Hartree on HF) run and are logged.
- * Requires nspin = 1, npol = 1 and a full-BZ mean field with the radial pseudopotential data of the bare vertex.
+ * Requires nspin = 1, npol = 1 and a full-BZ mean field (a full_bz_view is one) with the radial pseudopotential data of the bare vertex.
  * `output` must be an existing .mbpt.h5; its linear_response/ and linear_response_efield/ groups (of any earlier run_lr,
- * run_lr_efield or run_phonon) are deleted after the input checks, before the solves.
+ * run_lr_efield or run_phonon) are deleted right before this run writes its first result: a rejected or aborted run
+ * leaves the file as it was.
  *
  * @param pt - [INPUT] the run_lr keys (prefix, output, method, lr_hessian, max_iter, tol, fix_density, iter_alg.*,
  *             precond_*, reuse_W, recompute_W, screened_interaction_file, save_DeltaG, nbnd_save, input_type,

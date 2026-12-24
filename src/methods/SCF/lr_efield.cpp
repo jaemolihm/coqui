@@ -33,11 +33,14 @@
 #include "IO/app_loggers.h"
 #include "IO/ptree/ptree_utilities.hpp"
 #include "mean_field/MF.hpp"
+#include "mean_field/symmetry/unfold_bz.h"
 #include "methods/ERI/mb_eri_context.h"
 #include "methods/SCF/lr_driver.hpp"
+#include "methods/ERI/lr_field_stars.hpp"
 #include "methods/SCF/born_charge_form.hpp"
 #include "methods/SCF/lr_hessian.hpp"
 #include "methods/SCF/lr_run_inputs.hpp"
+#include "methods/SCF/lr_field_W.hpp"
 #include "methods/SCF/lr_dyson.hpp"
 #include "methods/SCF/simple_dyson.h"
 #include "methods/MBPT_drivers.h"
@@ -77,53 +80,85 @@ inline ComplexType trace_of_product(nda::matrix_const_view<ComplexType> A, nda::
   return t;
 }
 
-/// Terms 2 and 3 of chi2, (3, 3) complex, unsymmetrized, with the 1/4 and 1/Ω applied.
+/**
+ * Lends the static W_c(iν=0) operand (HSEX preconditioner) of `owner` to `borrower` for the lifetime of the object and
+ * returns it at the end. Used by run_lr_efield_calc: the A1 and Σ'' solves on the parent-group stars read their W operands
+ * from `borrower`, whose W^R columns are a subset of the owner's, while W_c(iν=0)(q, P, Q) is independent of the stars
+ * and is built once, in `owner`.
+ */
+struct dWc0_loan_t {
+  lr_W_operands& owner;
+  lr_W_operands& borrower;
+  dWc0_loan_t(lr_W_operands& owner_, lr_W_operands& borrower_) : owner(owner_), borrower(borrower_) {
+    borrower.dWc0_qPQ = std::move(owner.dWc0_qPQ);
+    owner.dWc0_qPQ.reset();
+  }
+  dWc0_loan_t(dWc0_loan_t const&) = delete;
+  dWc0_loan_t& operator=(dWc0_loan_t const&) = delete;
+  ~dWc0_loan_t() {
+    owner.dWc0_qPQ = std::move(borrower.dWc0_qPQ);
+    borrower.dWc0_qPQ.reset();
+  }
+};
+
+/// Terms 2 and 3 of chi2, (n_field, n_field) complex, unsymmetrized, with the 1/4 and 1/Ω applied.
 struct efield_trace_terms {
   nda::array<ComplexType, 2> chi2_vGpvGp;  ///< 1/4 Tr[v_a G' v_b G'] / Ω
   nda::array<ComplexType, 2> chi2_Sigma2;  ///< 1/4 Tr[Σ'' G v_a G v_b G] / Ω
 };
 
+inline void load_G_w(matrix_t& G, auto const& G_loc, ibz_G_map_t const* ibz_map, long n, long is, long ik) {
+  decltype(nda::range::all) all;
+  if (ibz_map) {
+    const long ik_ibz = ibz_map->kp_to_ibz(ik);
+    if (ibz_map->kp_trev(ik)) G = nda::transpose(G_loc(n, is, ik_ibz, all, all));
+    else G = G_loc(n, is, ik_ibz, all, all);
+  } else {
+    G = G_loc(n, is, ik, all, all);
+  }
+}
+
 /**
  * The effective field sources V^E_α(iω), α = x, y, z:  V^E_α = -(i/2)(v_α G B - B G v_α).
  *
- * Called by run_lr_efield_calc once, after phases A1 and X, as the dynamic source ΔH(iω) of the three G^E_α
- * solves of phase A2. Built from G, B and v of the same grid, so V^E(-iω) = V^E(iω)† holds by construction, which
- * a dynamic source of run_lr needs.
+ * Called by run_lr_efield_calc once per solved field direction, after phases A1 and X, to build the dynamic source
+ * ΔH(iω) of that direction's G^E_α solve of phase A2. Built from G, B and v of the same grid, so
+ * V^E(-iω) = V^E(iω)† holds by construction, which a dynamic source of run_lr needs.
  *
  * @param sG_wskij     - [INPUT] unperturbed G(iω)
  * @param sB_wskij     - [INPUT] B(iω) = S - Σ'
- * @param sv_wskij     - [INPUT] v_α(iω), α = 0..2 (the total one-body term of the v solves)
- * @param sVE_xwskij   - [OUTPUT] V^E (3, nw_f, ns, nk, nb, nb), overwritten
+ * @param sv_wskij     - [INPUT] v_α(iω) of the direction (the total one-body term of its v solve)
+ * @param sVE_wskij    - [OUTPUT] V^E_α (nw_f, ns, nk, nb, nb), overwritten
  *
  * Collective on the node communicator; every node fills its own copy.
  */
 void build_efield_lr_source(utils::mpi_context_t<mpi3::communicator>& mpi,
                             sArray_t<Array_view_5D_t> const& sG_wskij, sArray_t<Array_view_5D_t> const& sB_wskij,
-                            std::array<sArray_t<Array_view_5D_t> const*, n_dirs> sv_wskij,
-                            sArray_t<Array_view_6D_t>& sVE_xwskij) {
+                            sArray_t<Array_view_5D_t> const& sv_wskij,
+                            sArray_t<Array_view_5D_t>& sVE_wskij,
+                            lr_field_stars const* stars = nullptr,
+                            ibz_G_map_t const* ibz_map = nullptr) {
   decltype(nda::range::all) all;
-  const auto shp = sG_wskij.shape();
-  const long nw = shp[0], ns = shp[1], nk = shp[2], nb = shp[3];
-  utils::check(sVE_xwskij.shape() == std::array<long, 6>{n_dirs, nw, ns, nk, nb, nb},
-               "build_efield_lr_source: V^E must have the shape (3, nw_f, ns, nk, nb, nb) of G(iw).");
+  const auto shp = sB_wskij.shape();
+  const long nw = shp[0], ns = shp[1], nk_resp = shp[2], nb = shp[3];
+  utils::check(sVE_wskij.shape() == sB_wskij.shape(), "build_efield_lr_source: V^E must have the shape of B(iw).");
   const ComplexType minus_i_half(0.0, -0.5);
-  sVE_xwskij.node_sync();
+  sVE_wskij.node_sync();
   matrix_t G(nb, nb), B(nb, nb), v(nb, nb), GB(nb, nb), BG(nb, nb), VE(nb, nb);
-  for (long nsk = mpi.node_comm.rank(); nsk < nw * ns * nk; nsk += mpi.node_comm.size()) {
-    long n = nsk / (ns * nk), is = (nsk / nk) % ns, ik = nsk % nk;
-    G = sG_wskij.local()(n, is, ik, all, all);
-    B = sB_wskij.local()(n, is, ik, all, all);
+  for (long nsk = mpi.node_comm.rank(); nsk < nw * ns * nk_resp; nsk += mpi.node_comm.size()) {
+    long n = nsk / (ns * nk_resp), is = (nsk / nk_resp) % ns, slot = nsk % nk_resp;
+    long ik = stars ? stars->k.representatives[slot] : slot;
+    load_G_w(G, sG_wskij.local(), ibz_map, n, is, ik);
+    B = sB_wskij.local()(n, is, slot, all, all);
     // 1. GB = G·B, BG = B·G
     GB = G * B;
     BG = B * G;
     // 2. V^E_α = -(i/2)(v_α·GB - BG·v_α)
-    for (long a = 0; a < n_dirs; ++a) {
-      v = sv_wskij[a]->local()(n, is, ik, all, all);
-      VE = minus_i_half * (v * GB - BG * v);
-      sVE_xwskij.local()(a, n, is, ik, all, all) = VE;
-    }
+    v = sv_wskij.local()(n, is, slot, all, all);
+    VE = minus_i_half * (v * GB - BG * v);
+    sVE_wskij.local()(n, is, slot, all, all) = VE;
   }
-  sVE_xwskij.node_sync();
+  sVE_wskij.node_sync();
 }
 
 /**
@@ -133,30 +168,33 @@ void build_efield_lr_source(utils::mpi_context_t<mpi3::communicator>& mpi,
  * so the dynamic source of that solve is 2 B G B, while Σ'' itself is the ΔF + ΔΣ the kernel returns.
  *
  * @param sG_wskij      - [INPUT] unperturbed G(iω) (nw_f, ns, nk, nb, nb)
- * @param sB_wskij      - [INPUT] B(iω) = S - Σ', same shape
- * @param sDeltaH_wskij - [OUTPUT] 2 B G B (nw_f, ns, nk, nb, nb), the dynamic source of the Σ'' solve, overwritten
+ * @param sB_wskij      - [INPUT] B(iω) = S - Σ', (nw_f, ns, nk_resp, nb, nb)
+ * @param sDeltaH_wskij - [OUTPUT] 2 B G B (nw_f, ns, nk_resp, nb, nb), the dynamic source of the Σ'' solve, overwritten
  *
  * Collective on the node communicator.
  */
 void build_sigma2_lr_source(utils::mpi_context_t<mpi3::communicator>& mpi,
                             sArray_t<Array_view_5D_t> const& sG_wskij, sArray_t<Array_view_5D_t> const& sB_wskij,
-                            sArray_t<Array_view_5D_t>& sDeltaH_wskij) {
+                            sArray_t<Array_view_5D_t>& sDeltaH_wskij,
+                            lr_field_stars const* stars = nullptr,
+                            ibz_G_map_t const* ibz_map = nullptr) {
   decltype(nda::range::all) all;
-  const auto shp = sG_wskij.shape();
-  const long nw = shp[0], ns = shp[1], nk = shp[2], nb = shp[3];
-  utils::check(sB_wskij.shape() == sG_wskij.shape() and sDeltaH_wskij.shape() == sG_wskij.shape(),
-               "build_sigma2_lr_source: B(iw) and the source 2BGB must have the shape (nw_f, ns, nk, nb, nb) "
-               "of G(iw).");
+  const auto shp = sB_wskij.shape();
+  const long nw = shp[0], ns = shp[1], nk_resp = shp[2], nb = shp[3];
+  utils::check(sDeltaH_wskij.shape() == sB_wskij.shape(),
+               "build_sigma2_lr_source: the source 2BGB must have the shape (nw_f, ns, nk_resp, nb, nb) "
+               "of B(iw).");
   sDeltaH_wskij.node_sync();
   matrix_t G(nb, nb), B(nb, nb), BG(nb, nb), BGB(nb, nb);
-  for (long nsk = mpi.node_comm.rank(); nsk < nw * ns * nk; nsk += mpi.node_comm.size()) {
-    long n = nsk / (ns * nk), is = (nsk / nk) % ns, ik = nsk % nk;
-    G = sG_wskij.local()(n, is, ik, all, all);
-    B = sB_wskij.local()(n, is, ik, all, all);
+  for (long nsk = mpi.node_comm.rank(); nsk < nw * ns * nk_resp; nsk += mpi.node_comm.size()) {
+    long n = nsk / (ns * nk_resp), is = (nsk / nk_resp) % ns, slot = nsk % nk_resp;
+    long ik = stars ? stars->k.representatives[slot] : slot;
+    load_G_w(G, sG_wskij.local(), ibz_map, n, is, ik);
+    B = sB_wskij.local()(n, is, slot, all, all);
     // 1. 2 B G B
     BG = B * G;
     BGB = 2.0 * (BG * B);
-    sDeltaH_wskij.local()(n, is, ik, all, all) = BGB;
+    sDeltaH_wskij.local()(n, is, slot, all, all) = BGB;
   }
   sDeltaH_wskij.node_sync();
 }
@@ -174,7 +212,7 @@ void build_sigma2_lr_source(utils::mpi_context_t<mpi3::communicator>& mpi,
  * @param FT           - [INPUT] IAFT of the run
  * @param sG_wskij    - [INPUT] unperturbed G(iω)
  * @param sB_wskij    - [INPUT] B(iω) = S - Σ'
- * @param sv_wskij    - [INPUT] v_α(iω), α = 0..2
+ * @param sv_wskij    - [INPUT] v_α(iω) of the solved field directions
  * @param sSigma2_wskij - [INPUT] Σ''(iω)
  * @param k_weight    - [INPUT] w_k over the IBZ (= the full BZ here), summing to 1
  * @param spin_factor - [INPUT] 2 for ns = 1, npol = 1, else 1
@@ -186,32 +224,36 @@ efield_trace_terms contract_efield_terms(utils::mpi_context_t<mpi3::communicator
                                          imag_axes_ft::IAFT const& FT,
                                          sArray_t<Array_view_5D_t> const& sG_wskij,
                                          sArray_t<Array_view_5D_t> const& sB_wskij,
-                                         std::array<sArray_t<Array_view_5D_t> const*, n_dirs> sv_wskij,
+                                         std::vector<sArray_t<Array_view_5D_t> const*> const& sv_wskij,
                                          sArray_t<Array_view_5D_t> const& sSigma2_wskij,
-                                         nda::array<double, 1> const& k_weight, double spin_factor,
-                                         double volume) {
+                                         nda::array<double, 1> const& k_weight_resp, double spin_factor,
+                                         double volume,
+                                         lr_field_stars const* stars = nullptr,
+                                         ibz_G_map_t const* ibz_map = nullptr) {
   decltype(nda::range::all) all;
-  const auto shp = sG_wskij.shape();
-  const long nw = shp[0], ns = shp[1], nk = shp[2], nb = shp[3];
+  const auto shp = sB_wskij.shape();
+  const long nw = shp[0], ns = shp[1], nk_resp = shp[2], nb = shp[3];
   // trace_vGpvGp_wab(n, a, b), trace_Sigma2_wab(n, a, b): the (iω_n) trace of each term, summed over this rank's (s,k)
-  nda::array<ComplexType, 3> trace_vGpvGp_wab(nw, n_dirs, n_dirs), trace_Sigma2_wab(nw, n_dirs, n_dirs);
+  const long n_field = sv_wskij.size();
+  nda::array<ComplexType, 3> trace_vGpvGp_wab(nw, n_field, n_field), trace_Sigma2_wab(nw, n_field, n_field);
   trace_vGpvGp_wab() = 0.0;
   trace_Sigma2_wab() = 0.0;
   matrix_t G(nb, nb), B(nb, nb), Sigma2(nb, nb), GB(nb, nb), Gp(nb, nb), GSigma2(nb, nb), GSigma2G(nb, nb);
-  std::array<matrix_t, n_dirs> v, vGp, GSigma2Gv, Gv;
-  for (long a = 0; a < n_dirs; ++a) {
+  std::vector<matrix_t> v(n_field), vGp(n_field), GSigma2Gv(n_field), Gv(n_field);
+  for (long a = 0; a < n_field; ++a) {
     v[a] = matrix_t(nb, nb);
     vGp[a] = matrix_t(nb, nb);
     GSigma2Gv[a] = matrix_t(nb, nb);
     Gv[a] = matrix_t(nb, nb);
   }
-  auto [nsk0, nsk1] = itertools::chunk_range(0, nw * ns * nk, long(mpi.comm.size()), long(mpi.comm.rank()));
+  auto [nsk0, nsk1] = itertools::chunk_range(0, nw * ns * nk_resp, long(mpi.comm.size()), long(mpi.comm.rank()));
   for (long nsk = nsk0; nsk < nsk1; ++nsk) {
-    long n = nsk / (ns * nk), is = (nsk / nk) % ns, ik = nsk % nk;
-    const double w = spin_factor * k_weight(ik);
-    G = sG_wskij.local()(n, is, ik, all, all);
-    B = sB_wskij.local()(n, is, ik, all, all);
-    Sigma2 = sSigma2_wskij.local()(n, is, ik, all, all);
+    long n = nsk / (ns * nk_resp), is = (nsk / nk_resp) % ns, slot = nsk % nk_resp;
+    long ik = stars ? stars->k.representatives[slot] : slot;
+    const double w = spin_factor * k_weight_resp(slot);
+    load_G_w(G, sG_wskij.local(), ibz_map, n, is, ik);
+    B = sB_wskij.local()(n, is, slot, all, all);
+    Sigma2 = sSigma2_wskij.local()(n, is, slot, all, all);
     // 1. G' = -G B G
     GB = G * B;
     Gp = -1.0 * (GB * G);
@@ -220,14 +262,14 @@ efield_trace_terms contract_efield_terms(utils::mpi_context_t<mpi3::communicator
     //    trace_Sigma2_wab += w tr[GSigma2Gv_a Gv_b] = w tr[Σ'' G v_a G v_b G]
     GSigma2 = G * Sigma2;
     GSigma2G = GSigma2 * G;
-    for (long a = 0; a < n_dirs; ++a) {
-      v[a] = sv_wskij[a]->local()(n, is, ik, all, all);
+    for (long a = 0; a < n_field; ++a) {
+      v[a] = sv_wskij[a]->local()(n, is, slot, all, all);
       vGp[a] = v[a] * Gp;
       GSigma2Gv[a] = GSigma2G * v[a];
       Gv[a] = G * v[a];
     }
-    for (long a = 0; a < n_dirs; ++a)
-      for (long b = 0; b < n_dirs; ++b) {
+    for (long a = 0; a < n_field; ++a)
+      for (long b = 0; b < n_field; ++b) {
         trace_vGpvGp_wab(n, a, b) += w * trace_of_product(vGp[a], vGp[b]);
         trace_Sigma2_wab(n, a, b) += w * trace_of_product(GSigma2Gv[a], Gv[b]);
       }
@@ -236,10 +278,10 @@ efield_trace_terms contract_efield_terms(utils::mpi_context_t<mpi3::communicator
   mpi.comm.all_reduce_in_place_n(trace_vGpvGp_wab.data(), trace_vGpvGp_wab.size(), std::plus<>{});
   mpi.comm.all_reduce_in_place_n(trace_Sigma2_wab.data(), trace_Sigma2_wab.size(), std::plus<>{});
   // 5. term = (1/(4Ω)) (1/β) Σ_n trace(iω_n)
-  efield_trace_terms terms{nda::array<ComplexType, 2>(n_dirs, n_dirs), nda::array<ComplexType, 2>(n_dirs, n_dirs)};
+  efield_trace_terms terms{nda::array<ComplexType, 2>(n_field, n_field), nda::array<ComplexType, 2>(n_field, n_field)};
   nda::array<ComplexType, 2> trace_w(nw, 1);
-  for (long a = 0; a < n_dirs; ++a)
-    for (long b = 0; b < n_dirs; ++b) {
+  for (long a = 0; a < n_field; ++a)
+    for (long b = 0; b < n_field; ++b) {
       trace_w(all, 0) = trace_vGpvGp_wab(all, a, b);
       terms.chi2_vGpvGp(a, b) = imag_axes_ft::matsubara_sum(FT, trace_w, imag_axes_ft::fermion, /*w_weighted=*/true) / (4.0 * volume);
       trace_w(all, 0) = trace_Sigma2_wab(all, a, b);
@@ -277,25 +319,27 @@ double max_trace_G_half_beta(imag_axes_ft::IAFT const& FT, sArray_t<Array_view_5
   return max_tr;
 }
 
-// utils::striped_norm (element_partition.hpp) is not reused: it takes a pre-sliced pair (a, b) and returns √‖a‖², while
-// this needs ‖A‖² of a whole node-shared window.
 /**
  * Σ_ij |A_ij|² of a node-shared array, striped over the global communicator.
  *
- * Called by run_lr_efield_calc for ‖Σ_GS(τ)‖² (is the ground-state self-energy zero), ‖S‖² and ‖ΔDm‖². Every node holds
- * the full array, so each rank sums one contiguous chunk of the flattened array and the partial sums are reduced.
+ * Called by run_lr_efield_calc for ‖Σ_GS(τ)‖² (is the ground-state self-energy zero), ‖S‖² and ‖ΔDm‖² (with `stars`, the
+ * full-BZ norm of the ΔDm on the representatives, utils::striped_norm_slots). Every node holds the full array, so each rank
+ * takes one contiguous chunk of the flattened array and the partial sums are reduced.
  *
  * Collective on the global communicator; every rank returns the same value.
  */
 template<typename sArray_type>
-double striped_norm2(utils::mpi_context_t<mpi3::communicator>& mpi, sArray_type const& sA) {
-  // 1. This rank's contiguous chunk of the flattened array
-  ComplexType const* data = sA.local().data();
+double striped_norm2(utils::mpi_context_t<mpi3::communicator>& mpi, sArray_type const& sA,
+                     lr_field_stars const* stars = nullptr) {
   auto [i0, i1] = itertools::chunk_range(0, long(sA.local().size()), long(mpi.comm.size()), long(mpi.comm.rank()));
-  double norm2 = 0.0;
-  for (long i = i0; i < i1; ++i) norm2 += std::norm(data[i]);
-  // 2. Sum over the ranks
-  return mpi.comm.all_reduce_value(norm2);
+  nda::array_const_view<ComplexType, 1> chunk(std::array<long, 1>{i1 - i0}, sA.local().data() + i0);
+  const long nb2 = sA.local().extent(sA.local().rank - 2) * sA.local().extent(sA.local().rank - 1);
+  const std::vector<double> weight = stars ? stars->k.slot_weight() : std::vector<double>{};
+  utils::check(!stars or sA.local().extent(sA.local().rank - 3) == long(weight.size()),
+               "striped_norm2: the slot axis ({}) is not the representatives of the stars ({}).",
+               sA.local().extent(sA.local().rank - 3), weight.size());
+  const double norm = utils::striped_norm_slots(mpi.comm, chunk, chunk, false, i0, nb2, weight).first;
+  return norm * norm;
 }
 
 /**
@@ -312,35 +356,68 @@ double striped_norm2(utils::mpi_context_t<mpi3::communicator>& mpi, sArray_type 
  * Collective on the global communicator; every rank returns the same value.
  */
 double B_minus_S_relative_norm(utils::mpi_context_t<mpi3::communicator>& mpi, sArray_t<Array_view_5D_t> const& sB_wskij,
-                               sArray_t<Array_view_4D_t> const& sS_skij, double S_norm2) {
+                               sArray_t<Array_view_4D_t> const& sS_skij, double S_norm2,
+                               lr_field_stars const* stars = nullptr) {
   const auto shp = sB_wskij.shape();
-  const long nw = shp[0], ns = shp[1], nk = shp[2], nb = shp[3];
+  const long nw = shp[0], ns = shp[1], nk_resp = shp[2], nb = shp[3];
   // 1. ‖B - S‖² over (n, s, k, ij), the flattened (n, s, k) striped over the global communicator
   double B_minus_S_norm2 = 0.0;
-  auto [nsk0, nsk1] = itertools::chunk_range(0, nw * ns * nk, long(mpi.comm.size()), long(mpi.comm.rank()));
+  auto [nsk0, nsk1] = itertools::chunk_range(0, nw * ns * nk_resp, long(mpi.comm.size()), long(mpi.comm.rank()));
   for (long nsk = nsk0; nsk < nsk1; ++nsk) {
-    long n = nsk / (ns * nk), is = (nsk / nk) % ns, ik = nsk % nk;
+    long n = nsk / (ns * nk_resp), is = (nsk / nk_resp) % ns, slot = nsk % nk_resp;
+    long ik = stars ? stars->k.representatives[slot] : slot;
+    double w2 = 1.0;
+    if (stars) {
+      const double w = stars->k.weight[ik];
+      w2 = w * w;
+    }
+    double loc2 = 0.0;
     for (long i = 0; i < nb; ++i)
       for (long j = 0; j < nb; ++j)
-        B_minus_S_norm2 += std::norm(sB_wskij.local()(n, is, ik, i, j) - sS_skij.local()(is, ik, i, j));
+        loc2 += std::norm(sB_wskij.local()(n, is, slot, i, j) - sS_skij.local()(is, ik, i, j));
+    B_minus_S_norm2 += w2 * loc2;
   }
   B_minus_S_norm2 = mpi.comm.all_reduce_value(B_minus_S_norm2);
   // 2. √(‖B - S‖² / (nw ‖S‖²))
   return std::sqrt(B_minus_S_norm2 / (double(nw) * S_norm2));
 }
 
-nda::array<double, 2> norm_S_sk(sArray_t<Array_view_4D_t> const& sS_skij) {
+nda::array<double, 2> norm_S_sk(sArray_t<Array_view_4D_t> const& sS_skij, lr_field_stars const* stars = nullptr) {
   const auto shp = sS_skij.shape();
-  const long ns = shp[0], nk = shp[1], nb = shp[2];
+  const long ns = shp[0], nb = shp[2];
+  const long nk = stars ? long(stars->k.representatives.size()) : shp[1];   // with stars: the slots of the representatives
   nda::array<double, 2> S_norm_sk(ns, nk);
   for (long is = 0; is < ns; ++is)
-    for (long ik = 0; ik < nk; ++ik) {
+    for (long slot = 0; slot < nk; ++slot) {
+      const long ik = stars ? stars->k.representatives[slot] : slot;
       double norm2 = 0.0;
       for (long i = 0; i < nb; ++i)
         for (long j = 0; j < nb; ++j) norm2 += std::norm(sS_skij.local()(is, ik, i, j));
-      S_norm_sk(is, ik) = std::sqrt(norm2);
+      S_norm_sk(is, slot) = std::sqrt(norm2);
     }
   return S_norm_sk;
+}
+
+/**
+ * The slice of a node-replicated (ns, nk, nb, nb) array at the star representatives, node-shared (ns, n_slot, nb, nb).
+ *
+ * Called by run_lr_efield_calc for S (phase A1) and v0_α (phase X), the ΔH0 of lr_solve_one, which takes ΔH0 on the slots
+ * of ΔF (the layout of ΔG(τ)) while S and v0_α are computed on every k. Collective on the global communicator.
+ *
+ * @return the slice; std::nullopt without stars (the array is already on its slots)
+ */
+std::optional<sArray_t<Array_view_4D_t>> slice_at_representatives(utils::mpi_context_t<mpi3::communicator>& mpi,
+                                                                  nda::array_const_view<ComplexType, 4> full,
+                                                                  lr_field_stars const* stars) {
+  if (!stars) return std::nullopt;
+  const long ns = full.extent(0), nr = stars->k.representatives.size();
+  // 1. Each node rank copies its strided share of the (s, slot) matrices
+  auto slice = math::shm::make_shared_array<Array_view_4D_t>(mpi, {ns, nr, full.extent(2), full.extent(3)}, /*striped=*/true);
+  slice.node_sync();
+  for (long i = mpi.node_comm.rank(); i < ns * nr; i += mpi.node_comm.size())
+    slice.local()(i / nr, i % nr, nda::ellipsis{}) = full(i / nr, stars->k.representatives[i % nr], nda::ellipsis{});
+  slice.node_sync();
+  return slice;
 }
 
 /**
@@ -352,32 +429,42 @@ nda::array<double, 2> norm_S_sk(sArray_t<Array_view_4D_t> const& sS_skij) {
  * so the contraction is a root-only loop over (mode, k) with no communication.
  * g^k[m, n] = <φ_m|∂V/∂u|φ_n> and ΔDm^k[n, m] pair as Σ_mn g_mn ΔDm_nm.
  *
- *   1. For each mode = 3κ + β: t = Σ_k w_k Σ_mn g(mode,k,m,n) ΔDm(0,k,n,m)
- *   2. Z^el(κ, a, β) = -spin_factor t
+ *   1. For each mode m = 3κ + β and each k of g: t(m, k) = Σ_ij g(m,k,i,j) ΔDm(0,k,j,i)
+ *   2. Σ_k w_k t over the full BZ: directly, or from the star representatives (sum_vertex_trace_over_stars)
+ *   3. Z^el(κ, a, β) = -spin_factor Σ_k w_k t
  *
- * @param g_mkij         - [INPUT] bare vertex (3 n_atom, nk, nb, nb) of spin 0, a view of the root's copy of g
- * @param sDeltaDm_skij  - [INPUT] ΔDm (ns = 1, nk, nb, nb) of the G^E_a solve
+ * @param g_mkij         - [INPUT] bare vertex (3 n_atom, nk, nb, nb) of spin 0, a view of the root's copy of g; with
+ *                         `stars` its k axis is stars->representatives
+ * @param sDeltaDm_skij  - [INPUT] ΔDm (ns = 1, nk of g, nb, nb) of the G^E_a solve, on the k of g (with `stars`, its slots)
  * @param k_weight       - [INPUT] k-point weights w_k (nk)
+ * @param stars          - [INPUT] k stars of a z field (a = 2), or null: g holds every k
+ * @param z_sym          - [INPUT] R and atom maps of the operations of `stars`; not read without `stars`
  * @param spin_factor    - [INPUT] 2 for spin-unpolarized, non-spinor; 1 otherwise
  * @param a              - [INPUT] field direction of the solve
  * @param Z_el_kab       - [OUTPUT] (n_atom, 3, 3) complex, index (κ, a, β); direction a is set on the root
  */
 void add_born_charge_direction(nda::array_const_view<ComplexType, 4> g_mkij,
                                sArray_t<Array_view_4D_t> const& sDeltaDm_skij, nda::array<double, 1> const& k_weight,
-                               double spin_factor, long a, nda::array<ComplexType, 3>& Z_el_kab) {
-  const long nk = g_mkij.extent(1);
-  const long n_atom = Z_el_kab.extent(0);
+                               field_stars const* stars, field_symmetry_t const& z_sym, double spin_factor, long a,
+                               nda::array<ComplexType, 3>& Z_el_kab) {
+  const long n_modes = g_mkij.extent(0), nk_g = g_mkij.extent(1);
   auto dm = sDeltaDm_skij.local();
   decltype(nda::range::all) all;
-  for (long kappa = 0; kappa < n_atom; ++kappa)
-    for (long b = 0; b < 3; ++b) {
-      // 1. t = Σ_k w_k Σ_mn g_mn ΔDm_nm
-      ComplexType t = 0.0;
-      for (long ik = 0; ik < nk; ++ik)
-        t += k_weight(ik) * trace_of_product(g_mkij(3 * kappa + b, ik, all, all), dm(0, ik, all, all));
-      // 2. Z^el = -spin t
-      Z_el_kab(kappa, a, b) = -spin_factor * t;
-    }
+  // 1. t = Σ_ij g_ij ΔDm_ji at each k of g
+  nda::array<ComplexType, 2> t_mk(n_modes, nk_g);
+  for (long m = 0; m < n_modes; ++m)
+    for (long j = 0; j < nk_g; ++j)
+      t_mk(m, j) = trace_of_product(g_mkij(m, j, all, all), dm(0, j, all, all));
+  // 2. Σ_k w_k t
+  nda::array<ComplexType, 1> t_sum = nda::zeros<ComplexType>(n_modes);
+  if (stars)
+    t_sum = sum_vertex_trace_over_stars(t_mk, *stars, z_sym, k_weight);
+  else
+    for (long m = 0; m < n_modes; ++m)
+      for (long ik = 0; ik < nk_g; ++ik) t_sum(m) += k_weight(ik) * t_mk(m, ik);
+  // 3. Z^el = -spin Σ_k w_k t
+  for (long kappa = 0; kappa < Z_el_kab.extent(0); ++kappa)
+    for (long b = 0; b < 3; ++b) Z_el_kab(kappa, a, b) = -spin_factor * t_sum(3 * kappa + b);
 }
 
 /**
@@ -391,9 +478,9 @@ void add_born_charge_direction(nda::array_const_view<ComplexType, 4> g_mkij,
  *   3. result = |ΔN| / (spin_factor dm_scale)
  *
  * @param dN           - [INPUT] ΔN of the solve (driver.dyson().compute_lr_Nelec(ΔDm))
- * @param sDeltaDm_skij- [INPUT] ΔDm (ns, nk, nb, nb)
- * @param S_norm_sk    - [INPUT] norm_S_sk
- * @param k_weight     - [INPUT] k-point weights w_k (nk)
+ * @param sDeltaDm_skij- [INPUT] ΔDm (ns, nk_resp, nb, nb)
+ * @param S_norm_sk    - [INPUT] norm_S_sk (ns, nk_resp)
+ * @param k_weight     - [INPUT] k-point weights w_k (nk_resp); with stars the weights of the slots, star size included
  * @param spin_factor  - [INPUT] 2 for spin-unpolarized, non-spinor; 1 otherwise
  */
 double trace_GE_relative(ComplexType dN, sArray_t<Array_view_4D_t> const& sDeltaDm_skij,
@@ -415,6 +502,135 @@ double trace_GE_relative(ComplexType dN, sArray_t<Array_view_4D_t> const& sDelta
   return std::abs(dN) / (spin_factor * dm_scale);
 }
 
+/**
+ * Why ε∞ of this point group does not follow from the field along ẑ alone, or "" if it does. The operations of the group must
+ *   1. act irreducibly on vectors, so that the only rank-2 tensor invariant under the group is proportional to the identity
+ *      (the group average of a test matrix T equals tr(T)/3 times the identity): ε∞ is then isotropic, and
+ *   2. map ẑ to each of ±x̂, ±ŷ, ±ẑ at least once.
+ *
+ * Called by make_field_symmetry and by run_lr_efield_calc, which with thc_symmetry chooses between field_ibz and the full-BZ view.
+ */
+std::string point_group_ineligible_reason(mf::parent_symmetry_t const& ps) {
+  // 1. (1/|G|) Σ_g R T R^T = tr(T)/3 on a test matrix T
+  const long nsym = ps.R_cart.extent(0);
+  nda::array<double, 2> T = {{1.0, 0.3, -0.7}, {0.2, 2.0, 0.5}, {-0.4, 0.9, 3.0}};
+  nda::array<double, 2> T_avg = nda::zeros<double>(3, 3);
+  for (long i = 0; i < nsym; ++i)
+    for (int a = 0; a < 3; ++a)
+      for (int b = 0; b < 3; ++b)
+        for (int c = 0; c < 3; ++c)
+          for (int d = 0; d < 3; ++d) T_avg(a, b) += ps.R_cart(i, a, c) * T(c, d) * ps.R_cart(i, b, d) / double(nsym);
+  const double trace_third = (T(0, 0) + T(1, 1) + T(2, 2)) / 3.0;
+  double dev = 0.0;
+  for (int a = 0; a < 3; ++a)
+    for (int b = 0; b < 3; ++b) dev = std::max(dev, std::abs(T_avg(a, b) - (a == b ? trace_third : 0.0)));
+  if (dev >= 1e-6)
+    return fmt::format("it needs a point group that acts irreducibly on vectors (cubic), so that ε∞ is isotropic; the group average "
+                       "of a test tensor deviates from the isotropic one by {:.2e}", dev);
+  // 2. R ẑ = ± e_axis for every axis
+  for (int axis = 0; axis < 3; ++axis) {
+    bool found = false;
+    for (long i = 0; i < nsym; ++i) found = found || std::abs(std::abs(ps.R_cart(i, axis, 2)) - 1.0) <= 1e-8;
+    if (!found)
+      return "it needs operations that map ẑ to ±x̂, ±ŷ and ±ẑ; the point group of the mean field has none for at least one axis";
+  }
+  return "";
+}
+
+/**
+ * Point-group data of the mean field for field_ibz: the operations with R ẑ = ±e_axis and, if with_atoms, their atom maps.
+ *
+ * Called by run_lr_efield_calc before any solve, with the point group of the symmetry-reduced mean field
+ * (mf::parent_symmetry_from_mf). Aborts if point_group_ineligible_reason gives a reason and, with_atoms, unless every used
+ * operation maps each atom to an atom (R r_κ = r_κ' + lattice vector).
+ */
+field_symmetry_t make_field_symmetry(mf::parent_symmetry_t const& ps, mf::MF const& mf, bool with_atoms) {
+  const double tol = 1e-8;
+  // 1. The point group (all operations without fractional translation, see field_ibz_ineligible_reason)
+  const std::string reason = point_group_ineligible_reason(ps);
+  utils::check(reason.empty(), "run_lr_efield_calc: field_ibz is not available for this crystal: {}.", reason);
+  const long nsym = ps.R_cart.extent(0);
+  // 2. The operations with R ẑ = ± e_axis
+  field_symmetry_t sym;
+  for (long i = 0; i < nsym; ++i) {
+    nda::array<double, 2> R(ps.R_cart(i, nda::ellipsis{}));
+    int axis = 0;
+    for (int a = 1; a < 3; ++a)
+      if (std::abs(R(a, 2)) > std::abs(R(axis, 2))) axis = a;
+    if (std::abs(std::abs(R(axis, 2)) - 1.0) > tol) continue;
+    sym.op.push_back(i);
+    sym.R.push_back(R);
+    sym.axis.push_back(axis);
+  }
+  // 3. Atom maps: the atom at R r_κ, found modulo the lattice
+  if (with_atoms) {
+    const long n_atom = mf.number_of_atoms();
+    nda::array<double, 2> pos(mf.atomic_positions());
+    nda::matrix<double> latt_inv(3, 3);
+    latt_inv = mf.lattv();
+    nda::inverse3_in_place(latt_inv);  // r = Σ_i f_i a_i  <=>  f = r A^{-1}, A(i, :) = a_i
+    for (auto const& R : sym.R) {
+      std::vector<long> map(n_atom, -1);
+      for (long kappa = 0; kappa < n_atom; ++kappa) {
+        std::array<double, 3> r_rot = {0.0, 0.0, 0.0};
+        for (int a = 0; a < 3; ++a)
+          for (int b = 0; b < 3; ++b) r_rot[a] += R(a, b) * pos(kappa, b);
+        for (long k2 = 0; k2 < n_atom && map[kappa] < 0; ++k2) {
+          if (mf.atomic_id(k2) != mf.atomic_id(kappa)) continue;
+          double miss = 0.0;
+          for (int i = 0; i < 3; ++i) {
+            double f = 0.0;
+            for (int a = 0; a < 3; ++a) f += (r_rot[a] - pos(k2, a)) * latt_inv(a, i);
+            miss = std::max(miss, std::abs(f - std::round(f)));
+          }
+          if (miss < 1e-5) map[kappa] = k2;
+        }
+        utils::check(map[kappa] >= 0,
+                     "run_lr_efield_calc: field_ibz: an operation of the point group does not map atom {} to an atom.", kappa);
+      }
+      sym.atom_map.push_back(map);
+    }
+  }
+  return sym;
+}
+
+/**
+ * Born charges of the three field directions from the one of ẑ, with the operations of make_field_symmetry:
+ *   Z(g κ, e_axis, β') = sign Σ_β R(β', β) Z(κ, ẑ, β),  averaged over the operations with the same axis.
+ *
+ * Called by run_lr_efield_calc with field_ibz, on the root, after the ẑ solve; the row (κ, 2, :) of Z_el_kab is
+ * the input and the whole of it is overwritten.
+ *
+ * Returns the symmetrization residual of the ẑ rows, r = ‖Z_z - A_H(Z_z)‖ / ‖Z_el‖, with Z_z(κ, β) the input rows,
+ * A_H the average over the operations with axis ẑ (the group H) of Z_z(κ, β) → sign Σ_β R(β', β) Z_z(κ, β) at the atom
+ * g κ, and Z_el the output. It is zero for a ẑ row that is covariant under H, as the exact response is.
+ */
+double born_charges_from_z(field_symmetry_t const& sym, nda::array<ComplexType, 3>& Z_el_kab) {
+  const long n_atom = Z_el_kab.extent(0);
+  nda::array<ComplexType, 3> Z_z(Z_el_kab);
+  Z_el_kab() = 0.0;
+  std::array<long, 3> count = {0, 0, 0};
+  for (size_t i = 0; i < sym.R.size(); ++i) {
+    count[sym.axis[i]] += 1;
+    const double sign = sym.R[i](sym.axis[i], 2) > 0.0 ? 1.0 : -1.0;
+    for (long kappa = 0; kappa < n_atom; ++kappa)
+      for (int b2 = 0; b2 < 3; ++b2)
+        for (int b = 0; b < 3; ++b)
+          Z_el_kab(sym.atom_map[i][kappa], sym.axis[i], b2) += sign * sym.R[i](b2, b) * Z_z(kappa, 2, b);
+  }
+  for (long kappa = 0; kappa < n_atom; ++kappa)
+    for (int a = 0; a < 3; ++a)
+      for (int b = 0; b < 3; ++b) Z_el_kab(kappa, a, b) /= double(count[a]);
+  // The averaged ẑ rows A_H(Z_z) are the output rows (κ, 2, :)
+  double dev2 = 0.0, nrm2 = 0.0;
+  for (long kappa = 0; kappa < n_atom; ++kappa)
+    for (int b = 0; b < 3; ++b) dev2 += std::norm(Z_z(kappa, 2, b) - Z_el_kab(kappa, 2, b));
+  for (long kappa = 0; kappa < n_atom; ++kappa)
+    for (int a = 0; a < 3; ++a)
+      for (int b = 0; b < 3; ++b) nrm2 += std::norm(Z_el_kab(kappa, a, b));
+  return std::sqrt(dev2 / nrm2);
+}
+
 /// Warning level of the run_lr_efield_calc diagnostics (trace_G_half_beta, |κ̄| 4π/|ε∞ - 1|, trace_GE_rel, herm_M): a
 /// relative size at which the neglected or violated property would show in ε∞; chosen for the warnings, not derived.
 /// trace_G_half_beta is an amplitude, the square root of the thermal occupation, so its 1e-6 is an occupation of ~1e-12.
@@ -432,10 +648,14 @@ struct efield_results {
   double eps_inf_imag_max = 0.0, trace_G_half_beta = 0.0, kappa_bar = 0.0, DeltaDm_Gp_rel = 0.0, B_minus_S_rel = 0.0,
          dkappa_dmu = 0.0;
   nda::array<double, 1> trace_GE_rel = nda::zeros<double>(n_dirs);
-  nda::array<long, 1> niter = nda::zeros<long>(8);  ///< [A1, v_x, v_y, v_z, Σ'', G^E_x, G^E_y, G^E_z]
+  /// [A1, v_x, v_y, v_z, Σ'', G^E_x, G^E_y, G^E_z]; 0 for a direction not solved (field_ibz)
+  nda::array<long, 1> niter = nda::zeros<long>(8);
+  /// only the z field was solved (field_ibz), the other directions follow by the point group; the h5 attribute is "field_from_z"
+  bool field_from_z = false;
   // Born charges, written only if born_charges is set
   born_charge_form Z_E;    ///< Z_el, Z_star, Z_sum_rule: Z^el = -Re H_plain[(κβ), a], field solves contracted with g
   double Z_el_imag_max = 0.0;  ///< max |Im Z^el| of the complex trace of Z_E
+  double Z_z_sym_rel = 0.0;    ///< field_ibz: ‖Z_z - A_H(Z_z)‖ / ‖Z_el‖ of the ẑ rows before born_charges_from_z (see there)
 };
 
 /**
@@ -474,18 +694,48 @@ void write_efield_results(std::string const& out_file, efield_results const& res
   if (res.Z_E.el.size() > 0) {
     write_born_charge_form(grp, "", res.Z_E);
     h5::h5_write(grp, "Z_el_imag_max", res.Z_el_imag_max);
+    if (res.field_from_z) h5::h5_write(grp, "Z_z_sym_rel", res.Z_z_sym_rel);
   }
   // 3. The run's settings
   h5::h5_write_attribute(grp, "method", res.method);
   h5::h5_write_attribute(grp, "precond_method", res.precond_method);
   h5::h5_write_attribute(grp, "tol", res.tol);
+  h5::h5_write_attribute(grp, "field_from_z", long(res.field_from_z));
   app_log(2, "  - linear_response_efield/ written to {}", out_file);
 }
 
 } // namespace
 
 /**
- * Electronic dielectric tensor ε∞ from eight Q = 0 LR solves on one ground state (note efield_lr.tex, eq:chi2work):
+ * Why the input cannot take the field_ibz path, or "" if it can.
+ *
+ * Called by run_lr_efield_calc at entry, with thc_symmetry to choose the path and with field_ibz before any work, so that an input outside the path aborts with one
+ * reason instead of falling back to a dense path or failing inside a kernel. Covers the conditions of the call and of the
+ * mean-field/THC data that can be read without building anything; the cubic point group, time-reversal reduction,
+ * metallic head and star-covariance conditions are checked at their points of use in run_lr_efield_calc, also before any
+ * solve.
+ */
+inline std::string field_ibz_ineligible_reason(mf::MF const& mf, thc_reader_t& thc, std::string const& method, bool recompute_W,
+                                               bool reuse_W, bool with_extra, std::string const& iter_alg) {
+  // 1. the call: extra phonon modes, method, the W of the field solves, accelerator
+  if (with_extra) return "run_phonon (efield = True) adds extra modes, which the z-field stars do not carry";
+  if (method != "GW0" && method != "GW")
+    return fmt::format("method '{}' has no screened interaction; field_ibz needs method GW0 or GW", method);
+  if (!recompute_W || reuse_W)
+    return "the field W is solved from G(tau) on the parent IBZ q points; it needs recompute_W = true and reuse_W = false";
+  if (iter_alg != "GCR") return fmt::format("iter_alg '{}': field_ibz needs the GCR accelerator", iter_alg);
+  // 2. the mean field and the THC
+  if (mf.nspin() != 1 || mf.npol() != 1) return "spin-polarized or noncollinear mean field; field_ibz needs nspin = npol = 1";
+  if (mf.is_augmented()) return "augmented basis";
+  if (!thc.dZ_incore()) return "the THC Coulomb kernel is not in core (storage = incore)";
+  for (auto const& op : mf.symm_list())
+    if (std::abs(op.ft(0)) + std::abs(op.ft(1)) + std::abs(op.ft(2)) >= 1e-12)
+      return "the symmetry operations of the mean field have fractional translations (symmorphic operations only)";
+  return "";
+}
+
+/**
+ * Electronic dielectric tensor ε∞ from eight Q = 0 LR solves (four with field_ibz) on one ground state (note efield_lr.tex, eq:chi2work):
  *
  *   ε∞_ab = δ_ab - 4π Re χ̄⁽²⁾_ab,
  *   χ̄⁽²⁾_ab = <G^E_a, V^E_b> + 1/4 Tr[v_a G' v_b G'] + 1/4 Tr[Σ'' G v_a G v_b G]   (symmetrized in ab),
@@ -525,6 +775,30 @@ void write_efield_results(std::string const& out_file, efield_results const& res
  *                   bare ionic vertex g contracted with ΔDm after each G^E_α solve. Writes Z_el, Z_star
  *                   (n_atom, 3, 3), Z_sum_rule (3, 3) = Σ_κ Z*, Z_el_imag_max. Needs nspin = 1 and the
  *                   vloc_radial/z_valence data of the mean-field h5 (those of Python compute_bare_eph_vertex).
+ *   thc_symmetry    false; true needs the symmetry-reduced mean field and THC. recompute_W then defaults to true and, unless field_ibz
+ *                   is given, the path is chosen here: field_ibz if field_ibz_ineligible_reason and point_group_ineligible_reason
+ *                   give no reason against it, else the in-memory full-BZ view of the input with the three field directions (the reason
+ *                   is logged). The other conditions of field_ibz (invariant response head, reduction with time reversal, closed pivot
+ *                   blocks for the rank grid) abort as with an explicit field_ibz; field_ibz = false selects the view.
+ *   field_ibz       false; the field_ibz path itself. If true, h_int and the mean field are the symmetry-reduced (IBZ) ones, built
+ *                   with closed pivots (the point group is that of the mean field), and the run is chosen to use their symmetry: only the field
+ *                   along ẑ is solved (four solves instead of eight: A1, v_z, Σ'', G^E_z) and the x and y directions follow
+ *                   from the point group of the mean field (ε∞ and every field tensor is the isotropic t_zz δ_ab, the Born
+ *                   charge of the field e_axis is that of ẑ rotated by the operations with R ẑ = ±e_axis, atoms mapped);
+ *                   the solves run on the stars of the spatial subgroup (A1 and Σ'': of the parent group) extended by time
+ *                   reversal; the equilibrium W is solved on the parent IBZ q points and, for GW, kept in little-group
+ *                   irrep blocks; the forward ΔG of the Π leg is reused by Σ and the W transforms share one node window
+ *                   if the layout allows and the memory of the node holds them (lr_driver, lr_scr_coulomb_t). Valid for a
+ *                   point group that acts irreducibly on vectors (cubic) and for a response head that is invariant under it
+ *                   (div_treatment with the "_closed" suffix, or "gygi_average" or "ignore_g0"; checked for GW, the only method that
+ *                   reads the response head). The error against the dense (full-BZ, eight-solve) run is the asymmetry of the LR
+ *                   operator under the point group (THC fit). Needs method GW0 or GW, recompute_W = true, reuse_W = false, GCR, a
+ *                   mean field reduced with time reversal and symmorphic operations, nspin = npol = 1, a non-augmented basis, an
+ *                   in-core THC and no extra phonon modes; an input that fails one of them aborts with the reason before any solve.
+ *                   The ε∞ off-diagonal elements are exactly zero, the diagnostics herm_* are those of the 1 x 1 block, niter
+ *                   and trace_GE_rel are zero for the directions not solved; the attribute field_from_z (only z solved) is written.
+ *   response_div_treatment  unset; the div_treatment of the head of the response Δε⁻¹ (ΔW rung and the ΔΣ term that multiplies G),
+ *                   overriding that of the checkpoint. The equilibrium head (W_c in ΔG·W_c, HSEX) always uses the checkpoint's.
  * The kernel, hessian, fix_density and preconditioner keys of run_lr are driven here and rejected if given.
  *
  * Extra static modes (`extra` set). Phase A2 also solves the n_extra modes of the stack extra->DeltaH0_mskij, in the same
@@ -540,19 +814,27 @@ void write_efield_results(std::string const& out_file, efield_results const& res
  *   - Phase A2 runs at fixed μ (no fix_density), as the field solves do.
  * The returned lr_efield_output also carries Z_ion and the field form Z^el when born_charges is set.
  *
- * Requires a full-BZ, npol = 1 mean field with the velocity matrix v0 (pw2coqui add_velocity), and a ground state
- * whose self-energy is that of `method` (Σ = 0 for none/Hartree/HF, the GW Σ for GW0 and GW).
+ * Requires a full-BZ, npol = 1 mean field (a full_bz_view is one: the IBZ checkpoint is expanded in memory, W recomputed)
+ * with the velocity matrix v0 (pw2coqui add_velocity), and a ground state whose self-energy is that of `method` (Σ = 0 for none/Hartree/HF, the GW Σ for GW0 and GW).
  *
  * @return the hessian of all modes, the extra-mode iteration counts, Z_ion and Z^el of the field solves
  */
 template<typename eri_t>
 lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<lr_extra_static_modes> const& extra,
                                     std::optional<nda::array_const_view<ComplexType, 4>> const& bare_vertex_mkij) {
-  auto& thc = eri.corr_eri->get();
-  auto mf = thc.MF();
-  auto& mpi = thc.mpi();
+  auto& orig_thc = eri.corr_eri->get();
+  auto orig_mf = orig_thc.MF();
+  auto& mpi = orig_thc.mpi();
+  using sArray_4D_t = math::shm::shared_array<Array_view_4D_t>;
   using sArray_5D_t = math::shm::shared_array<Array_view_5D_t>;
-  using sArray_6D_t = math::shm::shared_array<Array_view_6D_t>;
+
+  // Wall time of each stage, logged at its end (root rank): the stage laps partition the run between here and the write
+  double lap_start = MPI_Wtime();
+  auto lap = [&](char const* stage) {
+    const double now = MPI_Wtime();
+    app_log(2, "run_lr_efield_calc timer: {:<52s} {:9.3f} s", stage, now - lap_start);
+    lap_start = now;
+  };
 
   // 1. Parse the input and check it before anything is built
   std::string err = std::string("run_lr_efield_calc - Incorrect input - ");
@@ -565,10 +847,28 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   auto max_iter = io::get_value_with_default<int>(pt, "max_iter", 50);
   auto tol = io::get_value_with_default<double>(pt, "tol", 1e-8);
   auto reuse_W = io::get_value_with_default<bool>(pt, "reuse_W", false);
-  auto recompute_W = io::get_value_with_default<bool>(pt, "recompute_W", false);
+  // true: use the symmetry among the THC points of a symmetry-reduced input
+  const bool thc_symmetry = io::get_value_with_default<bool>(pt, "thc_symmetry", false);
+  utils::check(!thc_symmetry || orig_mf->nkpts_ibz() < orig_mf->nkpts(),
+               "run_lr_efield_calc: thc_symmetry needs the THC of the symmetry-reduced mean field (nkpts_ibz < nkpts), not its full-BZ "
+               "view or an unfolded one; nkpts_ibz = nkpts = {}.", orig_mf->nkpts());
+  auto recompute_W = io::get_value_with_default<bool>(pt, "recompute_W", thc_symmetry);
   auto screened_interaction_file = io::get_value_with_default<std::string>(pt, "screened_interaction_file", "");
+  auto response_div_treatment = io::get_value_with_default<std::string>(pt, "response_div_treatment", "");
   auto born_charges = io::get_value_with_default<bool>(pt, "born_charges", false);
   const bool with_extra = extra.has_value();  // true only if called by run_phonon_calc (efield = True)
+  auto field_ibz = io::get_value_with_default<bool>(pt, "field_ibz", false);
+  if (thc_symmetry && !io::check_child_exists(pt, "field_ibz")) {
+    std::string reason = field_ibz_ineligible_reason(*orig_mf, orig_thc, method, recompute_W, reuse_W, with_extra,
+                                                     read_lr_iter_params(pt, /*qp_static_sigma=*/false).alg);
+    if (reason.empty()) reason = point_group_ineligible_reason(mf::parent_symmetry_from_mf(*orig_mf));
+    field_ibz = reason.empty();
+    if (field_ibz) app_log(1, "thc_symmetry: field_ibz, only the field along z is solved.");
+    else app_log(1, "thc_symmetry: field_ibz is not available ({}); the three field directions are solved on the full-BZ view.", reason);
+  }
+  // field_ibz fixes the rest of its path: the field along ẑ only, stars extended by time reversal, and for GW the
+  // equilibrium W in little-group irrep blocks (w_blocks)
+  const bool w_blocks = field_ibz && method == "GW";  // true: irrep-block W cache, whose ΔW rung only GW has
   utils::check(tol >= 0.0, "run_lr_efield_calc: tol must be >= 0, got {}.", tol);
   utils::check(max_iter >= 1, "run_lr_efield_calc: max_iter must be >= 1, got {}.", max_iter);
   utils::check(method == "none" || method == "Hartree" || method == "HF" || method == "GW0" || method == "GW",
@@ -579,11 +879,43 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     utils::check(!io::check_child_exists(pt, key),
                  "run_lr_efield_calc: '{}' is set by the driver (method fixes the kernel, fix_density is off, "
                  "the hessian is always evaluated); remove it.", key);
+  // Options of earlier versions, which field_ibz now chooses itself
+  for (auto key : {"field_from_z", "field_time_reversal", "w_irrep_blocks", "field_shared_w", "field_forward_cache_gib",
+                   "field_symmetry_diagnostics", "parent_h_int"})
+    utils::check(!io::check_child_exists(pt, key),
+                 "run_lr_efield_calc: '{}' was removed; field_ibz=True selects the symmetry-reduced path and chooses its settings.", key);
   utils::check(io::get_value_with_default<std::string>(pt, "unperturbed", "checkpoint") == "checkpoint",
                "run_lr_efield_calc: unperturbed must be 'checkpoint'.");
+
+  // field_ibz takes the symmetry-reduced mean field and THC (nkpts_ibz < nkpts) and builds the unfold-free Γ parent view;
+  // the full-BZ input without field_ibz is the dense reference
+  utils::check(!field_ibz || orig_mf->nkpts_ibz() < orig_mf->nkpts(),
+               "run_lr_efield_calc: field_ibz needs a symmetry-reduced mean field and THC (nkpts_ibz < nkpts), but nkpts_ibz = nkpts = {}. "
+               "Use the IBZ mean field and its THC, or run without field_ibz on the full-BZ input.", orig_mf->nkpts());
+  std::shared_ptr<mf::MF> full_mf_owner;
+  std::optional<thc_reader_t> full_thc_owner;
+  lap("1.1 input parse");
+  if (field_ibz) {
+    const std::string reason = field_ibz_ineligible_reason(*orig_mf, orig_thc, method, recompute_W, reuse_W, with_extra,
+                                                           read_lr_iter_params(pt, /*qp_static_sigma=*/false).alg);
+    utils::check(reason.empty(), "run_lr_efield_calc: field_ibz is not available for this input: {}.", reason);
+    solvers::scr_coulomb_t::check_closed_blocks_fit_grid(mpi->comm.size(), orig_thc.pivot_symmetry().block_start.size());   // before any work: the parent W tiles are cut at closed blocks
+    utils::check(!bare_vertex_mkij.has_value(), "run_lr_efield_calc: bare_vertex_mkij (every k) is not available with field_ibz.");
+  }
+  if (field_ibz || thc_symmetry) {
+    if (born_charges) mf::check_full_bz_projectors(*orig_mf);
+    mf::check_unfoldable(*orig_mf, "run_lr_efield_calc");
+    full_mf_owner = std::make_shared<mf::MF>(mf::bdft::bdft_readonly(orig_mf));
+    full_thc_owner.emplace(thc_reader_t::make_parent_unfold_view(full_mf_owner, orig_thc));
+    app_log(2, "run_lr_efield_calc: unfold-free Γ parent view active ({} IBZ -> {} full k/q, zero unfolded HDF5 files)",
+            orig_mf->nkpts_ibz(), orig_mf->nkpts());
+  }
+  auto mf = full_mf_owner ? full_mf_owner : orig_mf;
+  thc_reader_t& thc = full_thc_owner ? *full_thc_owner : orig_thc;
   utils::check(mf->nkpts() == mf->nkpts_ibz(),
-               "run_lr_efield_calc: the mean field is symmetry-reduced (nkpts_ibz = {} < nkpts = {}). Unfold it to "
-               "the full BZ first (mean_field.unfold_mf and post_proc.unfold_checkpoint).", mf->nkpts_ibz(), mf->nkpts());
+               "run_lr_efield_calc: the mean field is symmetry-reduced (nkpts_ibz = {} < nkpts = {}). Pass "
+               "thc_symmetry = true, or h_int.full_bz_view(mean_field.full_bz_view()) with recompute_W = true, or unfold "
+               "on disk (mean_field.unfold_mf and post_proc.unfold_checkpoint).", mf->nkpts_ibz(), mf->nkpts());
   utils::check(mf->npol() == 1, "run_lr_efield_calc: npol = {} is not supported, only npol = 1.", mf->npol());
   utils::check(mf->has_v0(),
                "run_lr_efield_calc: the mean field has no velocity matrix Orbitals/v0_skxij. Regenerate it with "
@@ -591,8 +923,46 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
                "IBZ h5 and copy Orbitals/v0_skxij into that file before unfolding.");
   std::string input_file = prefix + ".mbpt.h5";
   utils::check(std::filesystem::exists(input_file), "run_lr_efield_calc: Input checkpoint {} does not exist!", input_file);
-  utils::check(!read_hf_div_treatment(*mpi, input_file, input_grp).ends_with("_metal"),
-               "run_lr_efield_calc: a '*_metal' hf_div_treatment is not supported, ε∞ needs the gapped treatment.");
+  // "metal" anywhere in the name selects the metallic branch of the head fit (extrapolate_eps_inv_q0), e.g. gygi_closed_metal_order_4
+  const auto hf_div_saved = read_hf_div_treatment(*mpi, input_file, input_grp);
+  utils::check(hf_div_saved.find("metal") == std::string::npos,
+               "run_lr_efield_calc: the hf_div_treatment '{}' selects the metallic branch, which is not supported, ε∞ needs the "
+               "gapped treatment.", hf_div_saved);
+  const lr_kernel_spec kernel_a = kernel_spec_from_method(method);
+  lr_kernel_spec kernel_x = kernel_a;  // K^X: the Q → 0 limit of χ̄ takes no Hartree rung and no ΔW rung (fixed W)
+  kernel_x.hartree = false;
+  kernel_x.sigma_G_dW = false;
+  const bool has_sigma = kernel_a.has_sigma();
+  // A full_bz_view input expands the IBZ checkpoint in memory (load_lr_unperturbed_state), but not a stored W
+  utils::check(recompute_W || !has_sigma || !mf->is_parent_unfold_view() || field_ibz,
+               "run_lr_efield_calc: a stored W has the IBZ q points of the ground state and cannot be read on a full_bz_view "
+               "mean field; pass recompute_W=True.");
+
+  // The response head Δε⁻¹ (ΔW rung, G·ΔW) takes the override response_div_treatment if given, else the div_treatment of the checkpoint
+  // (read after the ground state is checked, see "equilibrium head" below). The checks of the override come first, before any setup.
+  // The head Δε⁻¹ enters only through the ΔW rung (sigma_G_dW, GW); the head of a z field is the rotation of that of an x field only
+  // if it is invariant under the point group, which field_ibz needs.
+  auto check_response_head = [&](std::string const& div) {
+    utils::check(div == "ignore_g0" || div.starts_with("gygi"),
+                 "run_lr_efield_calc: unknown response_div_treatment '{}' (use 'ignore_g0' or a 'gygi' variant).", div);
+    utils::check(div.find("metal") == std::string::npos,
+                 "run_lr_efield_calc: the div_treatment '{}' selects the metallic branch, which is not supported, ε∞ needs the "
+                 "gapped treatment (note sec:largeDN).", div);
+    if (!field_ibz) return;
+    const bool closed_fit = div.starts_with("gygi_") && div.find("_closed") != std::string::npos &&
+                            div.find("gygi_smallest_q") == std::string::npos && div.find("gygi_extrplt") == std::string::npos;
+    utils::check(div == "ignore_g0" || (div.find("2d") == std::string::npos && (closed_fit || div == "gygi_average")),
+                 "run_lr_efield_calc: field_ibz needs a point-group invariant response head, but its div_treatment is '{}'; "
+                 "set response_div_treatment to a value with the '_closed' suffix (e.g. 'gygi_closed'), 'gygi_average' or 'ignore_g0', or pass "
+                 "field_ibz = false to solve the three field directions.", div);
+  };
+  if (!response_div_treatment.empty()) {
+    utils::check(kernel_a.sigma_G_dW,
+                 "run_lr_efield_calc: response_div_treatment '{}' applies to the ΔW rung, which method '{}' does not have (method = 'GW' "
+                 "only).", response_div_treatment, method);
+    check_response_head(response_div_treatment);
+  }
+
 
   utils::check(!born_charges || mf->nspin() == 1,
                "run_lr_efield_calc: born_charges needs nspin = 1 (bare e-ph vertex), got {}.", mf->nspin());
@@ -614,11 +984,16 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
                  mf->nspin(), mf->nkpts_ibz(), mf->nbnd(), mf->nbnd());
   }
 
-  const lr_kernel_spec kernel_a = kernel_spec_from_method(method);
-  lr_kernel_spec kernel_x = kernel_a;  // K^X: the Q → 0 limit of χ̄ takes no Hartree rung and no ΔW rung (fixed W)
-  kernel_x.hartree = false;
-  kernel_x.sigma_G_dW = false;
-  const bool has_sigma = kernel_a.has_sigma();
+  // Field directions that are solved: x, y, z, or z only (field_ibz: the others follow from the point group)
+  const std::vector<long> field_dirs = field_ibz ? std::vector<long>{2} : std::vector<long>{0, 1, 2};
+  const long n_field = field_dirs.size();
+  // Point-group operations of field_ibz, checked before any solve
+  std::optional<field_symmetry_t> field_sym;
+  mf::parent_symmetry_t parent_group;
+  if (field_ibz) {
+    parent_group = mf::parent_symmetry_from_mf(*orig_mf);
+    field_sym = make_field_symmetry(parent_group, *mf, born_charges);
+  }
 
   utils::TimerManager init_timer;
   for (auto& timer : {"LR_INIT_DYSON", "LR_INIT_READ_SCF", "LR_INIT_UPDATE_G", "LR_INIT_LOAD_W"}) init_timer.add(timer);
@@ -630,13 +1005,60 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   nda::array<double, 1> q_vec = {0.0, 0.0, 0.0};
   const double U_MB = double(nw) * ns * nk * nb * nb * 16.0 / 1e6;
 
+  lap("1.2 checks, parent view and MF/THC setup");
   // 2. Unperturbed state: Dyson solver, G(iω), G(τ), Σ(τ), μ; the ground-state diagnostics
-  auto state = load_lr_unperturbed_state(*mpi, *mf, ft, h0_source, prefix, input_grp, input_iter, "checkpoint",
-                                         init_timer);
-  auto& gs_dyson = state.dyson;
+  // On field_ibz, load directly on *orig_mf (IBZ) so full-BZ 5D G(iw)/G(tau)/Sigma(tau) are never allocated!
+  auto state = load_lr_unperturbed_state(*mpi, field_ibz ? *orig_mf : *mf, ft, h0_source, prefix,
+                                         input_grp, input_iter, "checkpoint", init_timer);
+  std::optional<simple_dyson> full_dyson_owner;
+  if (field_ibz) {
+    auto sH0_full = expand_ibz_to_full_bz(*mpi, *orig_mf, state.dyson.sH0_skij());
+    auto sS_full = expand_ibz_to_full_bz(*mpi, *orig_mf, state.dyson.sS_skij());
+    full_dyson_owner.emplace(mf.get(), &ft, std::move(sH0_full), std::move(sS_full));
+  }
+  auto& gs_dyson = field_ibz ? *full_dyson_owner : state.dyson;
   auto& sG_wskij = state.sG_wskij;
   auto const& sS_skij = gs_dyson.sS_skij();
+  app_log(2, "run_lr_efield_calc: LR_INIT timers (s): Dyson {:.3f}, read SCF {:.3f}, update G {:.3f}", init_timer.elapsed("LR_INIT_DYSON"),
+          init_timer.elapsed("LR_INIT_READ_SCF"), init_timer.elapsed("LR_INIT_UPDATE_G"));
+  lap("2.1 unperturbed state");
+  std::optional<lr_field_stars> stars;
+  field_symmetry_t z_sym;  // the operations of the stars, R ẑ = ±ẑ
+  if (field_ibz) {
+    auto parent = mf::parent_symmetry_ops(parent_group, *mf);
+    std::vector<utils::symm_op> ops;
+    std::vector<double> characters;
+    for (size_t i = 0; i < field_sym->R.size(); ++i) {
+      if (field_sym->axis[i] != 2) continue;
+      ops.push_back(parent[field_sym->op[i]]);
+      characters.push_back(std::copysign(1.0, field_sym->R[i](2, 2)));
+      z_sym.R.push_back(field_sym->R[i]);
+      if (born_charges) z_sym.atom_map.push_back(field_sym->atom_map[i]);
+    }
+    stars.emplace(mpi->comm, thc, ops, characters);
+    lap("2.2 z-subgroup stars");
+    stars->check(mpi->comm, sS_skij.local(), false, "S");
+    lap("2.3 symmetry check S");
+  }
+  { auto released = std::move(state.sF_skij); }  // free F of the ground state: dead after stars->check
+  // IBZ compaction of equilibrium sG_wskij (rotated orbital gauge: G(k) = G(k_ibz) or G(k_ibz)^T).
+  // On field_ibz the state was loaded on orig_mf, else on a full-BZ view state carries the map (none without a view).
+  if (field_ibz) state.ibz_G_map.emplace(make_ibz_G_map(*orig_mf));
+  ibz_G_map_t const* const ibz_G_map = state.ibz_G_map ? &*state.ibz_G_map : nullptr;
+  lap("2.4 IBZ map of G(iw)");
+  const long nk_resp = stars ? long(stars->k.representatives.size()) : nk;
+  nda::array<double, 1> k_weight_resp(nk_resp);
+  if (stars) {
+    for (long slot = 0; slot < nk_resp; ++slot) {
+      const long ik = stars->k.representatives[slot];
+      const double w = stars->k.weight[ik];
+      k_weight_resp(slot) = k_weight(ik) * w * w;
+    }
+  } else {
+    k_weight_resp = k_weight;
+  }
   efield_results res;
+  res.field_from_z = field_ibz;
   res.method = method;
   res.tol = tol;
   res.trace_G_half_beta = max_trace_G_half_beta(ft, *state.opt_sG_tskij);
@@ -646,7 +1068,18 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
                "run_lr_efield_calc: method '{}' needs a ground state {} a self-energy, but the checkpoint {} {}.",
                method, has_sigma ? "with" : "without", input_file,
                has_sigma_gs ? "carries one (use method = 'GW0' or 'GW')" : "has Σ = 0 (use method = 'HF' or lower)");
-  app_log(2, "run_lr_efield_calc: method {}, K_a = {{{}}}, K^X = {{{}}}; U = {:.2f} MB, efield arrays ≈ 7U per node "
+  // The equilibrium head (ε⁻¹ of W_c, in ΔG·W_c and HSEX) always takes the div_treatment of the checkpoint, read only if the
+  // kernel has a W rung since an HF ground state stores none; the response head is the override if given (checked at entry).
+  const std::string equilibrium_div = has_sigma ? read_div_treatment(*mpi, input_file, input_grp) : std::string();
+  const std::string response_div = response_div_treatment.empty() ? equilibrium_div : response_div_treatment;
+  if (!response_div_treatment.empty())
+    app_log(2, "run_lr_efield_calc: response div_treatment '{}' (equilibrium head: '{}' of the checkpoint)", response_div,
+            equilibrium_div);
+  if (has_sigma) utils::check(equilibrium_div.find("metal") == std::string::npos,
+                              "run_lr_efield_calc: the div_treatment '{}' selects the metallic branch, which is not supported, ε∞ needs the "
+                              "gapped treatment (note sec:largeDN).", equilibrium_div);
+  if (response_div_treatment.empty() && kernel_a.sigma_G_dW) check_response_head(equilibrium_div);
+  app_log(2, "run_lr_efield_calc: method {}, K_a = {{{}}}, K^X = {{{}}}; U = {:.2f} MB, efield arrays ≈ 5U per node "
              "(W: the operands shared by the phases, also the W cache with reuse_W; "
              "lr_driver::lr_setup prints the solver's memory estimate)",
           method, kernel_a.to_string(), kernel_x.to_string(), U_MB);
@@ -659,36 +1092,126 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   if (has_sigma && !use_precond)
     app_log(2, "  - iter_alg DIIS takes no preconditioner: the HSEX preconditioner is dropped");
   const lr_W_needs W_needs{.W_tRPQ = has_sigma, .W_full = kernel_a.sigma_G_dW, .Wc0 = has_sigma && use_precond};
-  auto W = load_lr_W(*mpi, thc, ft, input_file, input_grp, pt, W_needs, recompute_W, reuse_W,
+  // field_ibz builds the field W from the parent-IBZ B3 solve; its prerequisites are checked before any work
+  if (field_ibz)
+    utils::check(W_needs.Wc0 && !utils::debug_gemm_ft() && mf->nkpts() > 1 &&
+                     (ft.nt_b()+1)/2 == (ft.nw_b()+1)/2 && (ft.nt_f()+1)/2 == (ft.nt_b()+1)/2,
+                 "run_lr_efield_calc: field_ibz needs the parent B3 field W, but a prerequisite fails: "
+                 "W_needs.Wc0 {}, COQUI_DEBUG_GEMM_FT unset {}, nkpts > 1 {}, IAFT half grids equal {} "
+                 "(true required for each).", W_needs.Wc0, !utils::debug_gemm_ft(), mf->nkpts() > 1,
+                 (ft.nt_b()+1)/2 == (ft.nw_b()+1)/2 && (ft.nt_f()+1)/2 == (ft.nt_b()+1)/2);
+  // Stars of the parent group (T_d for GaP) and time reversal, seeded with the parent IBZ k and q: the stars of the parent B3 assembly
+  // and of the A1 and Σ'' solves, whose sources S, B(iω) and 2 B G B are invariant under the parent group. The v_z and A2 solves run
+  // on the stars of the z-subgroup, since v and V^E are z-vectors.
+  std::optional<lr_field_stars> scalar_stars;
+  lap("2.5 ground-state checks, kernels");
+  if (field_ibz) {
+    auto parent_ops = mf::parent_symmetry_ops(parent_group, *mf);
+    std::vector<long> seed_k(orig_mf->nkpts_ibz()), seed_q(orig_mf->nqpts_ibz());
+    std::iota(seed_k.begin(), seed_k.end(), 0L);
+    std::iota(seed_q.begin(), seed_q.end(), 0L);
+    scalar_stars.emplace(mpi->comm, thc, parent_ops, std::vector<double>(parent_ops.size(), 1.0), seed_k, seed_q);
+    scalar_stars->check(mpi->comm, sS_skij.local(), false, "S (parent stars)");
+    app_log(2, "field_ibz: A1 and Σ'' solves on the parent-group stars ({} / {} k representatives, {} for the z-subgroup)",
+            scalar_stars->k.representatives.size(), nk, stars->k.representatives.size());
+  }
+  lap("2.6 parent-group stars");
+  // W block caches of the A2 solve (blocks) and of the A1 solve (blocks_sc), GW only. The parent B3 assembly writes W_full(iω)
+  // into their frequency layout.
+  std::shared_ptr<solvers::lr_w_irrep_cache> blocks, blocks_sc;
+  if (w_blocks) {
+    blocks = std::make_shared<solvers::lr_w_irrep_cache>();
+    blocks_sc = std::make_shared<solvers::lr_w_irrep_cache>();
+  }
+  lr_W_inputs W;
+  lr_W_operands W_scalar_ops;  // W operands of the parent-group stars of the A1 and Σ'' solves (field_ibz)
+  if (field_ibz) {
+    // Using the field W of the parent-IBZ B3 solve (assembled below, no load_lr_W)
+    W.ops = std::make_shared<lr_W_operands>();
+    W.div_treatment = equilibrium_div;
+    W.hf_div_treatment = read_hf_div_treatment(*mpi,input_file,input_grp);
+  } else W = load_lr_W(*mpi, thc, ft, input_file, input_grp, pt, W_needs, recompute_W, reuse_W,
                      screened_interaction_file, "checkpoint", &*state.opt_sG_tskij, nullptr, init_timer);
-  utils::check(!W.div_treatment.ends_with("_metal"),
-               "run_lr_efield_calc: a '*_metal' div_treatment ('{}') is not supported, ε∞ needs the gapped "
-               "treatment (note sec:largeDN).", W.div_treatment);
-  state.opt_sG_tskij.reset();
+  W.response_div_treatment = response_div;  // the equilibrium head is W.div_treatment, that of the checkpoint
+  if (!field_ibz) state.opt_sG_tskij.reset();
   build_lr_W_operands(*mpi, thc, ft, W_needs, W);
+  if (stars) {
+    // Test the actual auxiliary matrices, including every stabilizer at Γ.
+    auto check_aux = [&](std::string const& name, auto visit) {
+      auto const& piv = stars->piv;
+      double norms[2]{};
+      visit([&](long idx, auto const& src, auto const& dst) {
+        if (stars->q.operation[idx] == 0 && !stars->q.anti[idx]) return;
+        for (long a = 0; a < dst.extent(0); ++a)
+          for (long b = 0; b < dst.extent(1); ++b) {
+            auto image = piv.q_phase(idx,a) * std::conj(piv.q_phase(idx,b))
+                         * (stars->q.anti[idx] ? src(piv.q_perm(idx,b),piv.q_perm(idx,a))
+                                               : src(piv.q_perm(idx,a),piv.q_perm(idx,b)));
+            norms[0] += std::norm(image - dst(a,b));
+            norms[1] += std::norm(dst(a,b));
+          }
+      });
+      mpi->comm.all_reduce_in_place_n(norms, 2, std::plus<>{});
+      double err = std::sqrt(norms[0] / std::max(norms[1], 1e-300));
+      app_log(2, "field_ibz: {} relative L2 {:.3e}", name, err);
+      utils::check(err < 1e-7, "field_ibz: {} violates {} (relative L2 {:.3e})", name,
+                   "spatial or time-reversal symmetry", err);
+    };
+    init_timer.start("LR_INIT_LOAD_W");
+    auto chi = thc.basis_bar_head();
+    check_aux("Wc(iw)", [&](auto compare) {
+      assemble_field_W_from_parent_B3(
+          *mpi, orig_thc, ft, state.opt_sG_tskij->local(), *scalar_stars, *stars, *mf, thc, W,
+          [&](long q_full) { return chi(q_full, nda::range::all); },
+          compare, field_ibz ? &W_scalar_ops : nullptr, blocks.get(), blocks_sc.get(), W_needs.W_full);
+    });
+    state.opt_sG_tskij.reset();
+    init_timer.stop("LR_INIT_LOAD_W");
+  }
 
-  // 3. v0_α into a node-shared (ns, nk, 3, nb, nb) array, read once per node
-  auto sv0_skxij = math::shm::make_shared_array<nda::array_view<ComplexType, 5>>(*mpi, {ns, nk, n_dirs, nb, nb});
-  if (mpi->node_comm.root()) mf->read_v0(sv0_skxij.local());
-  sv0_skxij.node_sync();
+  app_log(2, "run_lr_efield_calc: LR_INIT_LOAD_W {:.3f} s", init_timer.elapsed("LR_INIT_LOAD_W"));
+  lap("2a W operands (field W assembly: B3 solve, packing, bare Z) and aux checks");
+  // 3. v0_α into a node-shared (ns, nk, 3, nb, nb) array, read once per node; released right after Phase X step 5.1
+  std::optional<sArray_5D_t> opt_sv0_skxij;
+  opt_sv0_skxij.emplace(math::shm::make_shared_array<nda::array_view<ComplexType, 5>>(*mpi, {ns, nk, n_dirs, nb, nb}, /*striped=*/true));
+  if (mpi->node_comm.root()) mf->read_v0(opt_sv0_skxij->local());
+  opt_sv0_skxij->node_sync();
   mpi->comm.barrier();
+  lap("3.1 v0 alloc and read");
 
-  // Arrays shared by every phase
-  auto sDeltaG_tskij = math::shm::make_shared_array<Array_view_5D_t>(*mpi, {nt, ns, nk, nb, nb});
-  auto sDeltaDm_skij = math::shm::make_shared_array<Array_view_4D_t>(*mpi, {ns, nk, nb, nb});
-  auto sDeltaF_skij = math::shm::make_shared_array<Array_view_4D_t>(*mpi, {ns, nk, nb, nb});
-  // Dynamic source 2 B G B of the Σ'' solve of phase X
-  auto sDeltaH_wskij = math::shm::make_shared_array<Array_view_5D_t>(*mpi, {nw, ns, nk, nb, nb});
-  std::optional<sArray_5D_t> opt_sDeltaSigma;
-  if (has_sigma) opt_sDeltaSigma.emplace(math::shm::make_shared_array<Array_view_5D_t>(*mpi, {nt, ns, nk, nb, nb}));
+  // Arrays of the phases. The response arrays (ΔDm, ΔF, ΔG(τ), ΔΣ(τ)) are compacted to the representatives of the star set of
+  // the phase: the A1 and Σ'' solves run on the stars sc_stars (the parent-group stars with field_ibz, else the stars of the
+  // z-subgroup), the v_z and A2 solves on the stars of the z-subgroup.
+  lr_field_stars const* sc_stars = field_ibz ? &*scalar_stars : stars ? &*stars : nullptr;
+  const long nk_sc = sc_stars ? long(sc_stars->k.representatives.size()) : nk;
+  auto make_5D = [&](long n_w, long n_k) { return math::shm::make_shared_array<Array_view_5D_t>(*mpi, {n_w, ns, n_k, nb, nb}, /*striped=*/true); };
+  auto make_4D = [&](long n_k) { return math::shm::make_shared_array<Array_view_4D_t>(*mpi, {ns, n_k, nb, nb}, /*striped=*/true); };
+  // ΔDm, ΔF, ΔG(τ) and ΔΣ(τ) of the A1 and Σ'' solves, on the sc_stars slots
+  std::optional<sArray_4D_t> opt_sDeltaDm, opt_sDeltaF;
+  std::optional<sArray_5D_t> opt_sDeltaG, opt_sDeltaSigma;
+  opt_sDeltaDm.emplace(make_4D(nk_sc));
+  opt_sDeltaF.emplace(make_4D(nk_sc));
+  opt_sDeltaG.emplace(make_5D(nt, nk_sc));
+  if (has_sigma) opt_sDeltaSigma.emplace(make_5D(nt, nk_sc));
   auto* pDeltaSigma = opt_sDeltaSigma ? &(*opt_sDeltaSigma) : nullptr;
 
   // The lr_params of one phase; `DeltaH_wskij_source` is a view of its dynamic source (std::nullopt: none), which must
   // stay valid while p is used.
-  // W.ops must outlive the lr_driver that p is given to.
+  // W.ops and W_scalar_ops must outlive the lr_driver that p is given to.
   // exclude_hartree_head stays false: at Q = 0 the THC Coulomb has no G = 0 term, so V is already V̄ (lr_hf::build_Uq_PQ).
-  auto make_params = [&](lr_kernel_spec const& kernel, opt_const_view_5D_t DeltaH_wskij_source) {
+  // A1 and A2 evaluate ΔW; Σ'' and v_z do not. With field_ibz, A1 and A2 read W_full from the frequency layout of their block
+  // cache (blocks_sc, blocks), which the parent B3 assembly filled, or from their W operands when that layout does not apply
+  // (W_scalar_ops for A1, W.ops for A2); the dense run has no block cache (blocks and blocks_sc are null) and both phases read W_full from the shared W.ops.
+  solvers::lr_hf_U_cache hf_U_cache;
+  lr_W_operands* W_ops_sc = field_ibz ? &W_scalar_ops : W.ops.get();  // W operands of the A1 and Σ'' solves
+  // The lr_params of a phase on the star set `phase_stars` and the W block cache `phase_blocks`
+  auto make_params = [&](lr_kernel_spec const& kernel, opt_const_view_5D_t DeltaH_wskij_source,
+                         lr_field_stars const* phase_stars, std::shared_ptr<solvers::lr_w_irrep_cache> const& phase_blocks) {
     lr_params p;
+    if (phase_stars) p.field_stars = phase_stars;
+    p.ibz_G_map = ibz_G_map;
+    if (kernel.sigma_G_dW) p.w_irrep_blocks = phase_blocks;
+    p.hf_U_cache = &hf_U_cache;
     fill_lr_kernel_params(p, kernel, W, iter_params, max_iter, tol, /*fix_density=*/false, /*save_DeltaG=*/false);
     if (DeltaH_wskij_source) p.DeltaH_wskij.emplace(*DeltaH_wskij_source);
     if (kernel.has_sigma() && use_precond) {  // HSEX preconditioner, whose K_pc has the Hartree rung only if the kernel has it
@@ -698,126 +1221,223 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     return p;
   };
 
-  std::optional<sArray_5D_t> opt_sB_wskij, opt_sSigma2_wskij;
-  std::array<std::optional<sArray_5D_t>, n_dirs> opt_sv_wskij;
+  std::optional<sArray_5D_t> opt_sB_sc, opt_sSigma2_sc;  // B(iω), Σ''(iω) on the sc_stars slots
+  std::optional<sArray_5D_t> opt_sB_wskij, opt_sSigma2_wskij;  // the same on the slots of the stars of the z-subgroup
+  std::vector<std::optional<sArray_5D_t>> opt_sv_wskij(n_field);  // v of each solved field direction
 
-  // 4. Phase A1: G' and B = S + ΔF + ΔΣ(iω), from the response to ΔH0 = S
+  // The A1 and Σ'' solves read W_c(iν=0) from W_scalar_ops with field_ibz
+  std::optional<dWc0_loan_t> dWc0_loan;
+  if (field_ibz) dWc0_loan.emplace(*W.ops, W_scalar_ops);
+
+  lap("3.2 response arrays, frequency cache setup");
+  // 4. Phase A1 on the sc_stars: G' and B = S + ΔF + ΔΣ(iω), from the response to ΔH0 = S
   {
     lr_driver driver(gs_dyson, q_vec);
-    auto p = make_params(kernel_a, /*DeltaH_wskij_source=*/std::nullopt);
-    driver.lr_setup(sG_wskij, thc, W.ops.get(), p);
-    // 4.1 ΔH0 = S solve, ΔF and ΔΣ(τ) of its final Dyson pass
-    res.niter(0) = std::get<0>(driver.lr_solve_one(sDeltaG_tskij, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma,
-                                                   sS_skij.local(), thc, p));
+    auto p = make_params(kernel_a, /*DeltaH_wskij_source=*/std::nullopt, sc_stars, blocks_sc);
+    driver.lr_setup(sG_wskij, thc, W_ops_sc, p);
+    // 4.1 ΔH0 = S solve, ΔF and ΔΣ of its final Dyson pass
+    auto sS_slots = slice_at_representatives(*mpi, sS_skij.local(), sc_stars);
+    opt_const_view_4D_t S_h0 = sS_skij.local();  // ΔH0 = S on the slots of the solve
+    if (sS_slots) S_h0.emplace(sS_slots->local());
+    res.niter(0) = std::get<0>(driver.lr_solve_one(*opt_sDeltaG, *opt_sDeltaDm, *opt_sDeltaF, pDeltaSigma,
+                                                   S_h0, thc, p));
     // 4.2 B(iω) = S + ΔF + τ->ω ΔΣ(τ)
-    opt_sB_wskij.emplace(math::shm::make_shared_array<Array_view_5D_t>(*mpi, {nw, ns, nk, nb, nb}));
-    lr_total_one_body_perturbation_w(*mpi, ft, sS_skij.local(), sDeltaF_skij, pDeltaSigma, *opt_sB_wskij);
+    opt_sB_sc.emplace(make_5D(nw, nk_sc));
+    lr_total_one_body_perturbation_w(*mpi, ft, S_h0, *opt_sDeltaF, pDeltaSigma, *opt_sB_sc);
     // 4.3 κ̄ = ΔN[G']/Ω = -ΔN[ΔG]/Ω (G' = -ΔG);  ‖ΔDm‖/‖S‖;  ‖B - S‖/‖S‖ over (iω, s, k).
     //     κ̄ is real: S = S† and every source obeys ΔH(-iω) = ΔH(iω)†, so ΔDm = ΔDm† and Tr[S ΔDm] is real
-    res.kappa_bar = -driver.dyson().compute_lr_Nelec(sDeltaDm_skij).real() / volume;
+    res.kappa_bar = -driver.dyson().compute_lr_Nelec(*opt_sDeltaDm).real() / volume;
     const double S_norm2 = striped_norm2(*mpi, sS_skij);
-    res.DeltaDm_Gp_rel = std::sqrt(striped_norm2(*mpi, sDeltaDm_skij) / S_norm2);
-    res.B_minus_S_rel = B_minus_S_relative_norm(*mpi, *opt_sB_wskij, sS_skij, S_norm2);
+    res.DeltaDm_Gp_rel = std::sqrt(striped_norm2(*mpi, *opt_sDeltaDm, sc_stars) / S_norm2);
+    res.B_minus_S_rel = B_minus_S_relative_norm(*mpi, *opt_sB_sc, sS_skij, S_norm2, sc_stars);
+    mpi->comm.barrier();
+  }
+  // Σ'' (kernel_x, no ΔW rung) reads no W block cache: free the A1 one
+  blocks_sc.reset();
+
+  lap("4 phase A1 solve");
+  // 4a. Phase Σ'' on the sc_stars: Σ'' = ΔF + ΔΣ(iω) of the solve with ΔH0 = 0 and the source 2 B G B, with K^X
+  {
+    lr_driver driver(gs_dyson, q_vec);
+    auto p = make_params(kernel_x, /*DeltaH_wskij_source=*/std::nullopt, sc_stars, nullptr);
+    driver.lr_setup(sG_wskij, thc, W_ops_sc, p);
+    // 4a.1 The source 2 B G B
+    opt_sSigma2_sc.emplace(make_5D(nw, nk_sc));
+    build_sigma2_lr_source(*mpi, sG_wskij, *opt_sB_sc, *opt_sSigma2_sc, sc_stars, ibz_G_map);
+    p.DeltaH_wskij.emplace(opt_sSigma2_sc->local());
+    if (sc_stars && nk_sc == nk) sc_stars->check(mpi->comm, opt_sSigma2_sc->local(), false, "2 B G B");
+    // 4a.2 Σ'' = ΔF + ΔΣ(iω) of the solve with ΔH0 = 0
+    res.niter(4) = std::get<0>(driver.lr_solve_one(*opt_sDeltaG, *opt_sDeltaDm, *opt_sDeltaF, pDeltaSigma,
+                                                   /*DeltaH0_skij=*/std::nullopt, thc, p));
+    // The solve has finished reading 2 B G B. Drop the view before overwriting the source with Σ''(iω).
+    p.DeltaH_wskij.reset();
+    lr_total_one_body_perturbation_w(*mpi, ft, /*DeltaH0_skij=*/std::nullopt, *opt_sDeltaF, pDeltaSigma,
+                                     *opt_sSigma2_sc);
+    res.dkappa_dmu = driver.dyson().compute_lr_Nelec(*opt_sDeltaDm).real() / volume;
     mpi->comm.barrier();
   }
 
-  // 5. Phase X: v_α (ΔH0 = v0_α) and Σ'' (source 2 B G B) with K^X, then terms 2 and 3
+  lap("4a phase Σ'' solve");
+  // 4b. Hand B(iω) and Σ''(iω) to the stars of the z-subgroup, which the v_z and A2 solves run on
+  // Rotate the compact array `from` of the parent-group stars into `to`, the one of the z-subgroup stars
+  // Rank-0 time of the allocation, expand_to and free of the two arrays
+  double t_reseat[3] = {0, 0, 0}, t_mark = MPI_Wtime();
+  auto reseat_phase = [&](int i) { const double now = MPI_Wtime(); t_reseat[i] += now - t_mark; t_mark = now; };
+  auto reseat = [&](std::optional<sArray_5D_t>& from, std::optional<sArray_5D_t>& to) {
+    if (field_ibz) {
+      t_mark = MPI_Wtime();
+      to.emplace(make_5D(nw, nk_resp));
+      reseat_phase(0);
+      scalar_stars->expand_to(*mpi, stars->k, *from, *to);
+      reseat_phase(1);
+      from.reset();
+      reseat_phase(2);
+    } else {
+      to = std::move(from);
+    }
+  };
+  reseat(opt_sB_sc, opt_sB_wskij);
+  reseat(opt_sSigma2_sc, opt_sSigma2_wskij);
+  app_log(2, "run_lr_efield_calc: 4b B, Sigma'' hand-over (rank 0): alloc {:.3f}, expand_to {:.3f}, free {:.3f} s",
+          t_reseat[0], t_reseat[1], t_reseat[2]);
+  lap("4b.1 B, Sigma'' hand-over");
+  if (field_ibz) {
+    // Every operand of the parent-group stars is dead: W_c(iν=0) goes back to W.ops, the A2 phase builds its own
+    // G^R pair, W block cache and W frequency cache on the columns of the z-subgroup stars
+    dWc0_loan.reset();
+    W_scalar_ops.dW_tRPQ.reset();
+    W_scalar_ops.dW_full_wqPQ.reset();
+    scalar_stars.reset();
+  }
+  lap("4b.2 free parent-star operands");
+  // ΔG(τ), ΔΣ(τ), ΔDm and ΔF of the v_z and A2 solves, on the slots of the stars of the z-subgroup
+  if (field_ibz) {
+    // The parent-star arrays are dead: freed before the z-subgroup ones are allocated
+    opt_sDeltaDm.reset();
+    opt_sDeltaF.reset();
+    opt_sDeltaG.reset();
+    opt_sDeltaSigma.reset();
+    opt_sDeltaDm.emplace(make_4D(nk_resp));
+    opt_sDeltaF.emplace(make_4D(nk_resp));
+    opt_sDeltaG.emplace(make_5D(nt, nk_resp));
+    if (has_sigma) opt_sDeltaSigma.emplace(make_5D(nt, nk_resp));
+  }
+  auto& sDeltaDm_skij = *opt_sDeltaDm;
+  auto& sDeltaF_skij = *opt_sDeltaF;
+  auto& sDeltaG_tskij = *opt_sDeltaG;
+  pDeltaSigma = opt_sDeltaSigma ? &(*opt_sDeltaSigma) : nullptr;
+
+  lap("4b.3 response arrays of the z-subgroup stars");
+  // 5. Phase X: v_α (ΔH0 = v0_α) with K^X, then terms 2 and 3
   {
     lr_driver driver(gs_dyson, q_vec);
-    auto p = make_params(kernel_x, /*DeltaH_wskij_source=*/std::nullopt);
+    auto p = make_params(kernel_x, /*DeltaH_wskij_source=*/std::nullopt, stars ? &*stars : nullptr, nullptr);
     driver.lr_setup(sG_wskij, thc, W.ops.get(), p);
     decltype(nda::range::all) all;
-    // 5.1 v_α = ΔH0 + ΔF + ΔΣ(iω) of the solve with ΔH0 = v0_α and no dynamic source
-    for (long a = 0; a < n_dirs; ++a) {
-      auto v0_a = sv0_skxij.local()(all, all, a, all, all);
+    // 5.1 v_α = ΔH0 + ΔF + ΔΣ(iω) of the solve with ΔH0 = v0_α and no dynamic source, for the solved directions
+    for (long ia = 0; ia < n_field; ++ia) {
+      const long a = field_dirs[ia];
+      auto v0_a = opt_sv0_skxij->local()(all, all, a, all, all);
+      p.vector_source = true;
+      p.tr_odd = true;
+      if (stars) stars->check(mpi->comm, v0_a, true, "v_z", true);
+      auto sv0_slots = slice_at_representatives(*mpi, v0_a, stars ? &*stars : nullptr);
+      opt_const_view_4D_t v0_h0 = v0_a;  // ΔH0 = v0_α on the slots of the solve
+      if (sv0_slots) v0_h0.emplace(sv0_slots->local());
       res.niter(1 + a) = std::get<0>(driver.lr_solve_one(sDeltaG_tskij, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma,
-                                                         v0_a, thc, p));
-      opt_sv_wskij[a].emplace(math::shm::make_shared_array<Array_view_5D_t>(*mpi, {nw, ns, nk, nb, nb}));
-      lr_total_one_body_perturbation_w(*mpi, ft, v0_a, sDeltaF_skij, pDeltaSigma, *opt_sv_wskij[a]);
+                                                         v0_h0, thc, p));
+      opt_sv_wskij[ia].emplace(make_5D(nw, nk_resp));
+      lr_total_one_body_perturbation_w(*mpi, ft, v0_h0, sDeltaF_skij, pDeltaSigma, *opt_sv_wskij[ia]);
     }
-    // 5.2 Σ'' = ΔF + ΔΣ(iω) of the solve with ΔH0 = 0 and the source 2 B G B
-    build_sigma2_lr_source(*mpi, sG_wskij, *opt_sB_wskij, sDeltaH_wskij);
-    p.DeltaH_wskij.emplace(sDeltaH_wskij.local());
-    res.niter(4) = std::get<0>(driver.lr_solve_one(sDeltaG_tskij, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma,
-                                                   /*DeltaH0_skij=*/std::nullopt, thc, p));
-    opt_sSigma2_wskij.emplace(math::shm::make_shared_array<Array_view_5D_t>(*mpi, {nw, ns, nk, nb, nb}));
-    lr_total_one_body_perturbation_w(*mpi, ft, /*DeltaH0_skij=*/std::nullopt, sDeltaF_skij, pDeltaSigma,
-                                     *opt_sSigma2_wskij);
-    res.dkappa_dmu = driver.dyson().compute_lr_Nelec(sDeltaDm_skij).real() / volume;
-    // 5.3 Terms 2 and 3, then Σ'' is not needed any more
-    res.trace_terms = contract_efield_terms(*mpi, ft, sG_wskij, *opt_sB_wskij,
-                                        {&*opt_sv_wskij[0], &*opt_sv_wskij[1], &*opt_sv_wskij[2]},
-                                        *opt_sSigma2_wskij, k_weight, spin_factor, volume);
+    opt_sv0_skxij.reset();  // free v0_α immediately after Phase X step 5.1
+    std::vector<sArray_5D_t const*> sv_ptrs;  // the v of the solved directions
+    for (auto& opt_sv : opt_sv_wskij) sv_ptrs.push_back(&*opt_sv);
+    // 5.2 Terms 2 and 3, then Σ'' is not needed any more
+    res.trace_terms = contract_efield_terms(*mpi, ft, sG_wskij, *opt_sB_wskij, sv_ptrs, *opt_sSigma2_wskij, k_weight_resp,
+                                            spin_factor, volume, stars ? &*stars : nullptr,
+                                            ibz_G_map);
     opt_sSigma2_wskij.reset();
     mpi->comm.barrier();
   }
 
-  // 6. V^E_α = -(i/2)(v_α G B - B G v_α), node-shared and kept through A2; then B and v are not needed any more
-  sArray_6D_t sVE_xwskij = math::shm::make_shared_array<Array_view_6D_t>(*mpi, {n_dirs, nw, ns, nk, nb, nb});
-  build_efield_lr_source(*mpi, sG_wskij, *opt_sB_wskij, {&*opt_sv_wskij[0], &*opt_sv_wskij[1], &*opt_sv_wskij[2]},
-                         sVE_xwskij);
-  opt_sB_wskij.reset();
-  for (auto& opt_sv : opt_sv_wskij) opt_sv.reset();
-
-  // 7. Phase A2: G^E_α with K_a and the source V^E_α, with the stationary hessian over the three modes
-  // Bare ionic vertex g, spin 0 (born_charges needs nspin = 1): the operand of Z_el, read on the root only; the
-  // complex Z^el (n_atom, 3, 3) is filled by the A2 solves
-  decltype(nda::range::all) all;
+  lap("5 phase X solve and terms 2, 3");
+  const long n_extra = with_extra ? extra->DeltaH0_mskij->shape()[0] : 0;  // extra modes of the A2 hessian batch
+  const long n_modes = n_field + n_extra;                                  // modes 0..n_field-1: fields, n_field + m: extra modes
   nda::array<ComplexType, 3> Z_el_kab;
   if (born_charges) Z_el_kab = nda::zeros<ComplexType>(Z_ion.size(), n_dirs, n_dirs);
-  const long n_extra = with_extra ? extra->DeltaH0_mskij->shape()[0] : 0;  // extra modes of the A2 hessian batch
-  const long n_modes = n_dirs + n_extra;                                    // modes 0..2: fields, 3 + m: extra modes
   lr_efield_output out;
   out.niter_extra = nda::zeros<long>(n_extra);
   {
-    std::optional<nda::array_const_view<ComplexType, 4>> opt_g_mkij;  // root only, (3 n_atom, nk, nb, nb)
-    nda::array<ComplexType, 5> g_root_skij;                            // root only, (ns, 3 n_atom, nk, nb, nb)
+    // 6. V^E_α = -(i/2)(v_α G B - B G v_α). The hessian keeps the three directions as striped slices; one node-shared array
+    // holds the direction in use, gathered once for its solve and once for the hessian evaluation
+    lr_hessian_t hessian(mpi, ft, k_weight_resp, spin_factor, n_modes, has_sigma, ns, nk_resp, nb, /*plain_only=*/false,
+                         /*has_dynamic_source=*/true);
+    sArray_5D_t sVE_wskij = make_5D(nw, nk_resp);
+    for (long ia = 0; ia < n_field; ++ia) {
+      build_efield_lr_source(*mpi, sG_wskij, *opt_sB_wskij, *opt_sv_wskij[ia], sVE_wskij, stars ? &*stars : nullptr,
+                             ibz_G_map);
+      if (ia == 0 && stars && nk_resp == nk) stars->check(mpi->comm, sVE_wskij.local(), true, "electric source");
+      hessian.store_source(ia, sVE_wskij.local());
+      opt_sv_wskij[ia].reset();  // then B and v are not needed any more
+    }
+    opt_sB_wskij.reset();
+
+    lap("6 V^E");
+    // 7. Phase A2: G^E_α with K_a and the source V^E_α, with the stationary hessian over the three modes
+    // Bare ionic vertex g, spin 0 (born_charges needs nspin = 1): the operand of Z_el, read on the root only; the
+    // complex Z^el (n_atom, 3, 3) is filled by the A2 solves
+    field_stars const* vertex_stars = stars ? &stars->k : nullptr;
+    std::optional<nda::array_const_view<ComplexType, 4>> opt_g_mkij;  // root only, (3 n_atom, k of the vertex, nb, nb)
+    nda::array<ComplexType, 5> g_root_skij;                            // root only, (ns, 3 n_atom, k of the vertex, nb, nb)
     if (born_charges) {
       if (bare_vertex_mkij) {
         // Using the caller's vertex
         if (mpi->comm.root()) opt_g_mkij.emplace(*bare_vertex_mkij);
       } else {
         // Computing the vertex
-        g_root_skij = orbitals::bare_eph_vertex(*mf, q_vec);
+        g_root_skij = orbitals::bare_eph_vertex(*mf, q_vec, vertex_stars ? vertex_stars->representatives : std::vector<long>{});
         if (mpi->comm.root()) opt_g_mkij.emplace(g_root_skij(0, nda::ellipsis{}));
       }
     }
+    lap("7.1 bare e-ph vertex");
     // One source record per mode, used by the mode's solve and by the hessian: field a has ΔH = V^E_a, extra mode m
     // ΔH0 = slice m of the stack
     std::vector<lr_mode_source> modes(n_modes);
-    for (long a = 0; a < n_dirs; ++a) modes[a].DeltaH.emplace(sVE_xwskij.local()(a, all, all, all, all, all));
+    for (long ia = 0; ia < n_field; ++ia) modes[ia].DeltaH = &sVE_wskij;
     for (long m = 0; m < n_extra; ++m)
-      modes[n_dirs + m].DeltaH0.emplace(extra->DeltaH0_mskij->local()(m, nda::ellipsis{}));
+      modes[n_field + m].DeltaH0.emplace(extra->DeltaH0_mskij->local()(m, nda::ellipsis{}));
     lr_driver driver(gs_dyson, q_vec);
     // lr_driver::lr_setup reads only the presence of the dynamic source, here mode 0's
-    auto p = make_params(kernel_a, modes[0].DeltaH);
+    auto p = make_params(kernel_a, sVE_wskij.local(), stars ? &*stars : nullptr, blocks);
+    p.vector_source = true;
     p.hessian_nmodes = n_modes;
     p.nmodes_dynamic_source = count_dynamic_modes(modes);
+    p.dynamic_source_gathered = true;  // the field modes share sVE_wskij, the extra modes have no ΔH(iω)
     p.hessian_stationary = true;
     // The hessian stores ΔG of every mode; an extra-mode solve of a Σ-free kernel has no dynamic source to trigger it
     p.save_DeltaG = with_extra;
     driver.lr_setup(sG_wskij, thc, W.ops.get(), p);
-    lr_hessian_t hessian(mpi, ft, k_weight, spin_factor, n_modes, has_sigma, ns, nk, nb, /*plain_only=*/false,
-                         /*has_dynamic_source=*/true);
-    const auto S_norm_sk = norm_S_sk(sS_skij);
+    const auto S_norm_sk = norm_S_sk(sS_skij, stars ? &*stars : nullptr);
     // The solve of mode m with the sources of modes[m]; returns its iteration count
     auto solve_mode = [&](long m) {
-      if (modes[m].DeltaH) p.DeltaH_wskij.emplace(*modes[m].DeltaH);
+      if (auto DeltaH = hessian.source_of_mode(m, modes[m])) p.DeltaH_wskij.emplace(*DeltaH);
       else p.DeltaH_wskij.reset();
       return std::get<0>(driver.lr_solve_one(sDeltaG_tskij, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma,
                                              modes[m].DeltaH0, thc, p));
     };
-    for (long a = 0; a < n_dirs; ++a) {
+    for (long ia = 0; ia < n_field; ++ia) {
+      const long a = field_dirs[ia];
       // 7.1 The source is V^E_a, ΔH0 = 0
-      res.niter(5 + a) = solve_mode(a);
+      res.niter(5 + a) = solve_mode(ia);
       // 7.2 trace_GE_rel = |ΔN_a| / (spin Σ_{s,k} w_k ‖S_k‖ ‖ΔDm_a,k‖), the Cauchy-Schwarz scale of ΔN = Tr[S ΔDm]
       res.trace_GE_rel(a) = trace_GE_relative(driver.dyson().compute_lr_Nelec(sDeltaDm_skij), sDeltaDm_skij, S_norm_sk,
-                                              k_weight, spin_factor);
+                                              k_weight_resp, spin_factor);
       // 7.3 Z^el for the field direction a from δρ^E_a = ΔDm
       if (born_charges && mpi->comm.root())
-        add_born_charge_direction(*opt_g_mkij, sDeltaDm_skij, k_weight, spin_factor, a, Z_el_kab);
+        add_born_charge_direction(*opt_g_mkij, sDeltaDm_skij, k_weight, vertex_stars, z_sym, spin_factor, a,
+                                  Z_el_kab);
       // 7.4 Store the mode for the hessian
-      hessian.store_mode(a, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma, &sDeltaG_tskij);
+      hessian.store_mode(ia, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma, &sDeltaG_tskij);
       mpi->comm.barrier();
     }
     const lr_efield_solve_labels labels{.hartree = kernel_a.hartree,
@@ -826,16 +1446,16 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
                                         .precond_method = precond_name != "none" ? precond_name : std::string()};
     // 7.5 Extra modes 3 + m: static source ΔH0 = slice m, no ΔH(iω); no fix_density, as for the fields
     for (long m = 0; m < n_extra; ++m) {
-      out.niter_extra(m) = solve_mode(n_dirs + m);
+      out.niter_extra(m) = solve_mode(n_field + m);
       extra->on_solve(m, out.niter_extra(m), sDeltaG_tskij, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma, labels);
-      hessian.store_mode(n_dirs + m, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma, &sDeltaG_tskij);
+      hessian.store_mode(n_field + m, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma, &sDeltaG_tskij);
       mpi->comm.barrier();
     }
     // 7.6 H_plain from the stored modes; H_sym for the field columns, which ε∞ reads, and for the extra
     //     columns too if they are stationary
     res.hess = hessian.evaluate(driver.dyson(), sDeltaDm_skij, sDeltaF_skij, pDeltaSigma, &sDeltaG_tskij, modes,
                                 /*fix_density=*/false,
-                                /*n_stationary_columns=*/with_extra && extra->stationary_hessian ? n_modes : n_dirs);
+                                /*n_stationary_columns=*/with_extra && extra->stationary_hessian ? n_modes : n_field);
     hessian.print_timers();
     mpi->comm.barrier();
   }
@@ -846,34 +1466,49 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   // The herm_* results are those of the 3 x 3 field block, so that they do not depend on the extra modes (evaluate
   // measures the leading n x n block, all modes with stationary extra columns; those values are in the hessian log)
   {
-    const auto field = nda::range(n_dirs);
+    const auto field = nda::range(n_field);
     out.hess = res.hess;  // the returned hessian keeps evaluate's values
     res.hess.herm_plain = herm_dev(res.hess.hessian_plain(field, field));
     res.hess.herm_sym = herm_dev(res.hess.hessian_sym(field, field));
     res.hess.herm_M = herm_dev(res.hess.M(field, field));
   }
 
-  // 8. χ̄⁽²⁾ = ½(T + Tᵀ), T = term 1 + term 2 + term 3; ε∞ = δ - 4π Re χ̄⁽²⁾
-  nda::array<ComplexType, 2> T(n_dirs, n_dirs);
+  lap("7.2 phase A2 solve and stationary hessian");
+  // 8. χ̄⁽²⁾ = ½(T + Tᵀ), T = term 1 + term 2 + term 3; ε∞ = δ - 4π Re χ̄⁽²⁾, from the (n_field, n_field) solved block
   auto& eps_inf = res.eps_inf;
-  auto& chi2 = res.chi2;
-  auto& chi2_GE_sym = res.chi2_GE_sym;
-  auto& chi2_GE_plain = res.chi2_GE_plain;
-  for (long a = 0; a < n_dirs; ++a)
-    for (long b = 0; b < n_dirs; ++b) {
-      chi2_GE_sym(a, b) = res.hess.hessian_sym(b, a) / volume;      // <G^E_a, V^E_b> = H[b, a] / Ω
-      chi2_GE_plain(a, b) = res.hess.hessian_plain(b, a) / volume;
-      T(a, b) = chi2_GE_sym(a, b) + res.trace_terms.chi2_vGpvGp(a, b) + res.trace_terms.chi2_Sigma2(a, b);
+  // 8.1 The (3, 3) tensor of a solved block: the block itself, or with field_ibz (zz only) the isotropic
+  //     t_zz δ_ab (make_field_symmetry)
+  auto expand = [&](nda::array<ComplexType, 2> const& block) {
+    nda::array<ComplexType, 2> tensor = nda::zeros<ComplexType>(n_dirs, n_dirs);
+    for (long a = 0; a < n_dirs; ++a)
+      for (long b = 0; b < n_dirs; ++b) tensor(a, b) = field_ibz ? (a == b ? block(0, 0) : ComplexType(0.0)) : block(a, b);
+    return tensor;
+  };
+  // 8.2 Term 1 = <G^E_a, V^E_b> = H[b, a] / Ω, and T
+  nda::array<ComplexType, 2> GE_sym(n_field, n_field), GE_plain(n_field, n_field), T(n_field, n_field), chi2_block(n_field, n_field);
+  for (long a = 0; a < n_field; ++a)
+    for (long b = 0; b < n_field; ++b) {
+      GE_sym(a, b) = res.hess.hessian_sym(b, a) / volume;
+      GE_plain(a, b) = res.hess.hessian_plain(b, a) / volume;
+      T(a, b) = GE_sym(a, b) + res.trace_terms.chi2_vGpvGp(a, b) + res.trace_terms.chi2_Sigma2(a, b);
     }
+  for (long a = 0; a < n_field; ++a)
+    for (long b = 0; b < n_field; ++b) chi2_block(a, b) = 0.5 * (T(a, b) + T(b, a));
+  // 8.3 The (3, 3) results
+  res.chi2_GE_sym = expand(GE_sym);
+  res.chi2_GE_plain = expand(GE_plain);
+  res.trace_terms = efield_trace_terms{expand(res.trace_terms.chi2_vGpvGp), expand(res.trace_terms.chi2_Sigma2)};
+  res.chi2 = expand(chi2_block);
   for (long a = 0; a < n_dirs; ++a)
     for (long b = 0; b < n_dirs; ++b) {
-      chi2(a, b) = 0.5 * (T(a, b) + T(b, a));
-      eps_inf(a, b) = (a == b ? 1.0 : 0.0) - 4.0 * M_PI * chi2(a, b).real();
-      res.eps_inf_imag_max = std::max(res.eps_inf_imag_max, 4.0 * M_PI * std::abs(chi2(a, b).imag()));
+      eps_inf(a, b) = (a == b ? 1.0 : 0.0) - 4.0 * M_PI * res.chi2(a, b).real();
+      res.eps_inf_imag_max = std::max(res.eps_inf_imag_max, 4.0 * M_PI * std::abs(res.chi2(a, b).imag()));
     }
 
   // 8b. Z_E: Z^el(κ, α, β) = Re Z_el_kab(κ, α, β); the sum rule Σ_κ Z*_κ = 0 is a diagnostic
   if (born_charges) {
+    // With field_ibz only the ẑ row of Z_el_kab was solved (root): the x and y rows follow by the point group
+    if (field_ibz && mpi->comm.root()) res.Z_z_sym_rel = born_charges_from_z(*field_sym, Z_el_kab);
     nda::array<double, 3> Z_el = nda::zeros<double>(Z_ion.size(), n_dirs, n_dirs);
     for (long kappa = 0; kappa < Z_ion.size(); ++kappa)
       for (long a = 0; a < n_dirs; ++a)
@@ -886,6 +1521,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     out.Z_el = res.Z_E.el;
   }
 
+  lap("8 tensors and Z_E");
   // 9. Diagnostics (note sec:diagnostics): one root-rank warning per failed check
   // |κ̄| 4π / |ε∞_xx - 1|; infinite for a vanishing ε∞_xx - 1 unless κ̄ = 0 too
   const double eps_xx_minus_1 = std::abs(eps_inf(0, 0) - 1.0);
@@ -915,13 +1551,19 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   app_log(1, "\n  ε∞ (xx, yy, zz) = {:.6f}  {:.6f}  {:.6f}", eps_inf(0, 0), eps_inf(1, 1), eps_inf(2, 2));
   if (born_charges && mpi->comm.root()) {  // Z_el_kab is filled on the root only
     log_born_charge_stars("Z*", res.Z_E);
-    app_log(1, "  sum rule max|Σ_κ Z*| = {:.2e}, max|Im Z^el| = {:.2e}", max_abs_sum_rule(res.Z_E), res.Z_el_imag_max);
+    if (field_ibz)  // Z_z_sym_rel is the check of the atom maps, the only one on a crystal without a dense reference
+      app_log(1, "  sum rule max|Σ_κ Z*| = {:.2e}, max|Im Z^el| = {:.2e}, Z_z_sym_rel = {:.2e}", max_abs_sum_rule(res.Z_E),
+              res.Z_el_imag_max, res.Z_z_sym_rel);
+    else
+      app_log(1, "  sum rule max|Σ_κ Z*| = {:.2e}, max|Im Z^el| = {:.2e}", max_abs_sum_rule(res.Z_E), res.Z_el_imag_max);
   }
 
+  lap("9 diagnostics and log");
   // 10. The root writes linear_response_efield/
   res.precond_method = precond_name;
   if (mpi->comm.root()) write_efield_results(output + ".mbpt.h5", res);
   mpi->comm.barrier();
+  lap("10 write");
   return out;
 }
 

@@ -32,12 +32,361 @@
 #include "mean_field/distributed_orbital_readers.hpp"
 #include "grids/g_grids.hpp"
 #include "numerics/shared_array/nda.hpp"
+#if defined(ENABLE_SLATE)
+#include "blas.hh"
+#endif
 
 // include auxiliary routines
 #include "methods/ERI/thc_aux.icc"
 
 namespace methods
 {
+
+/*
+ * Orbitals of the IBZ k-points on the real-space partition ir_r_set (partition_irreducible_r_grid: whole orbits of the
+ * space group per rank), scaled by Znorm and by the per-band fit weights: (nspins*nkpts_ibz*a_range.size(), nnr)
+ * distributed over r, rank p owning the points ir_r_set[p]. Called by the pivot searches that work on the r partition
+ * (chol_metric_impl_ibz, orbit_closed_pivots): orbital read, FFT to the mesh, redistribution. The weights are divided back
+ * out of the returned collocation matrix by the caller.
+ */
+template<MEMORY_SPACE MEM>
+auto thc::weighted_orbitals_on_r_partition(std::vector<nda::array<long,1>> const& ir_r_set,
+                                           nda::range a_range, ComplexType Znorm)
+{
+  using local_CArray_t = memory::array<MEM,ComplexType,2>;
+  decltype(nda::range::all) all;
+  long nspins = mf->nspin_in_basis();
+  long nkpts_ibz = mf->nkpts_ibz();
+  auto& ir_rgrid = ir_r_set[mpi->comm.rank()];
+  app_log(2, "  - reading & distributing orbitals to FFT grid...");
+  Timer.start("DistOrbs");
+  long r0 = std::accumulate(ir_r_set.begin(), ir_r_set.begin()+mpi->comm.rank(), long(0),
+          [&] (auto const& a, auto const& b) { return a + b.size(); });
+  auto distPsia = memory::darray_t<local_CArray_t,mpi3::communicator>(std::addressof(mpi->comm),{1,mpi->comm.size()},
+       {nspins*nkpts_ibz*a_range.size(),rho_g.nnr()},{nspins*nkpts_ibz*a_range.size(),ir_rgrid.size()},
+       {0,r0},{1,1});  
+
+  if( not mf->has_wfc_grid() or mf->fft_grid_dim() == rho_g.mesh() )
+  {  
+    auto dPsia = mf::read_distributed_orbital_set<local_CArray_t>(*mf,mpi->comm,'r',{mpi->comm.size(),1},
+				       nda::range(0,nspins),nda::range(0,nkpts_ibz),a_range,{1,1}); 
+    auto dPloc = dPsia.local();
+    nda::tensor::scale(Znorm, dPloc);
+    {
+      local_CArray_t T = dPloc;
+      long ir = 0;
+      for( auto& v : ir_r_set )
+        for( auto i : v )
+          dPloc(all,ir++) = T(all,i); 
+    }
+    math::nda::redistribute(dPsia,distPsia);  
+  } else {
+    auto wfc_to_rho = swfc_to_rho.local();
+    auto dPsia = mf::read_distributed_orbital_set<local_CArray_t>(*mf,mpi->comm,'w',{mpi->comm.size(),1},
+                                     nda::range(0,nspins),nda::range(0,nkpts_ibz),a_range,{1,1});
+    auto dPsir = memory::darray_t<local_CArray_t,boost::mpi3::communicator>(
+             std::addressof(mpi->comm),{mpi->comm.size(),1},{dPsia.global_shape()[0],rho_g.nnr()},{dPsia.local_shape()[0],rho_g.nnr()},
+             dPsia.origin(),{1,1});
+    auto psir = dPsir.local();
+    auto P4d = nda::reshape(psir,
+          std::array<long,4>{psir.extent(0),rho_g.mesh(0),rho_g.mesh(1),rho_g.mesh(2)});
+    math::nda::fft<true> F(P4d,math::fft::FFT_MEASURE);
+    psir() = ComplexType(0.0);
+    if constexpr (MEM==HOST_MEMORY) {
+      nda::copy_select(true,1,wfc_to_rho,ComplexType(1.0),dPsia.local(),ComplexType(0.0),psir);
+    } else { 
+      auto wfc_to_rho_dev = memory::to_memory_space<MEM>(wfc_to_rho);
+      nda::copy_select(true,1,wfc_to_rho_dev,ComplexType(1.0),dPsia.local(),ComplexType(0.0),psir);
+    }
+    F.backward(P4d);
+    nda::tensor::scale(Znorm, psir);
+    {
+      local_CArray_t T = psir;
+      long ir = 0;
+      for( auto& v : ir_r_set )
+        for( auto i : v )
+          psir(all,ir++) = T(all,i);
+    }
+    math::nda::redistribute(dPsir,distPsia);
+  }
+  Timer.stop("DistOrbs");
+
+  nda::range r_range = distPsia.local_range(1);
+  auto Psia = nda::reshape(distPsia.local(),shape_t<4>{nspins,nkpts_ibz,a_range.size(),r_range.size()});
+  if(has_band_weights) {
+    // fold the per-band fit weights into the orbitals: the pivoted Cholesky then
+    // acts on the weighted pair-density metric. The weights are divided back out
+    // of the returned collocation matrix by the caller. A band weight is symmetry
+    // invariant (eigval is symmetry-expanded at read time), so weighting the IBZ
+    // orbitals once here is equivalent to weighting every star member, and the
+    // IBZ k index addresses the full-BZ table directly (the IBZ is the leading
+    // block of the k list).
+    for( auto is : itertools::range(nspins) )
+      for( auto k : itertools::range(nkpts_ibz) )
+        for( auto a : itertools::range(a_range.size()) ) {
+          double w = band_weight(is,k,a_range.first()+a);
+          if(w != 1.0)
+            nda::tensor::scale(ComplexType(w), Psia(is,k,a,nda::range::all));
+        }
+  }
+  return distPsia;
+}
+
+/*
+ * Pivots closed under the space group, orbit by orbit (pivot_selection = "orbit_closed"). Called by thc::interpolating_points,
+ * which then builds the collocation matrices on the list (interpolating_basis). Each step takes the whole orbit O of the
+ * point with the largest residual D, evaluates only the metric rows of O (orbits are rank-local in the r partition), and
+ * runs the in-order Cholesky of O. Returns the points orbit by orbit (orbits by their smallest grid index, members
+ * increasing). Host memory, npol = 1, q = 0, a_range = b_range.
+ *
+ * With Psi_ka(r) the weighted orbitals of the IBZ k (Znorm included), W_k the number of full-BZ k that map to k, and the
+ * tail the bands a >= a_tail(k):
+ *   P(p,r)  = sum_a conj(Psi_ka(p)) Psi_ka(r),  A(p,r) = sum_{s,k} W_k [ |P(p,r)|^2 - |P_tail(p,r)|^2 ]   (p in O)
+ *   M(r0,r) = 1/|G| sum_h A(h r0, h r),  M(g r0, g r) = M(r0, r)      (r0 = first member of O)
+ *   D(r)    = M(r,r) - sum_v R_v(r)^2,  S(p,r) = M(p,r) - sum_v R_v(p) R_v(r)
+ * Member u of O, in increasing grid index, gets R(u,r) = [S(u,r) - sum_{v in O, v<u, kept} R_v(u) R_v(r)] / sqrt(D(u)) if
+ * D(u) > thresh, else it is a pivot without a vector. The loop stops when max D <= thresh. M is averaged over the whole
+ * group, so it is invariant under it also when the band window cuts a degenerate set.
+ */
+nda::array<long,1> thc::orbit_closed_pivots(nda::range a_range)
+{
+  decltype(nda::range::all) all;
+  utils::check(thresh > 1e-14, "Error in thc::orbit_closed_pivots: pivot_selection = orbit_closed needs thresh > 1e-14 "
+               "(got {}).", thresh);
+  utils::check(mf->npol_in_basis() == 1, "Error in thc::orbit_closed_pivots: npol>1 not implemented.");
+  utils::check(not has_band_weights or a_range.last() <= band_weight.extent(2),
+               "Error in thc::orbit_closed_pivots: orbital range exceeds the band-weight table.");
+  Timer.start("IntPts");
+
+  long nspins = mf->nspin_in_basis();
+  long nkpts = mf->nkpts();
+  long nkpts_ibz = mf->nkpts_ibz();
+  long na = a_range.size();
+  auto symm_list = mf->symm_list();
+  long nG = symm_list.size();
+  RealType n_eff = effective_band_count(a_range);
+  ComplexType Znorm = ComplexType(1.0)/std::sqrt(std::sqrt(RealType(n_eff*n_eff*nspins*nkpts)));
+
+  // bands >= a_tail(k) form the tail subtracted from the metric (exclude_unprotected_pairs); empty otherwise
+  auto const a_tail = unprot_tail_offsets(a_range, "thc::orbit_closed_pivots");
+
+  // 1. W_k = number of full-BZ k-points in the star of the IBZ k, time-reversal partners included
+  auto kp_to_ibz = mf->kp_to_ibz();
+  nda::array<RealType,1> Wk = nda::array<RealType,1>::zeros({nkpts_ibz});
+  for(long k=0; k<nkpts; ++k) Wk(kp_to_ibz(k)) += 1.0;
+
+  // 2. r partition in whole orbits and the image of every local point under every operation, as a local index
+  auto ir_r_set = utils::partition_irreducible_r_grid(mpi->comm,rho_g.mesh(),symm_list,nda::array<long,1>());
+  auto& ir_rgrid = ir_r_set[mpi->comm.rank()];
+  long nr = ir_rgrid.size();
+  long nr_max = 0;
+  for(auto& v : ir_r_set) nr_max = std::max<long>(nr_max,v.size());
+  nda::array<long,2> img(nG,nr);
+  for(long h=0; h<nG; ++h) {
+    img(h,all) = ir_rgrid();
+    utils::transform_r(symm_list[h],nda::array<long,1>::zeros({3}),rho_g.mesh(),img(h,all));
+    for(auto& v : img(h,all)) {
+      auto it = std::lower_bound(ir_rgrid.begin(),ir_rgrid.end(),v);
+      utils::check(it != ir_rgrid.end() and *it == v,"Error: Problems with IR partition.");
+      v = std::distance(ir_rgrid.begin(),it);
+    }
+  }
+
+  // memory per node, counted from the arrays. Orbital read: the planewave branch of weighted_orbitals_on_r_partition holds
+  // dPsir and distPsia, and redistribute_alltoallv adds send and receive staging of min(local block, per-rank cap) each
+  // (redistribute_chunk_cap_bytes). Search: the orbitals, the arrays of one orbit of at most nG members (Pc, RO, Pp, Pt, A, S)
+  // and the capacity 6*na of R
+  const double gb = double(mpi->node_comm.size())/(1024.0*1024.0*1024.0);
+  const double psi_gb = double(nspins*nkpts_ibz*na)*double(nr_max)*sizeof(ComplexType)*gb;
+  const double stage_gb = std::min(double(nspins*nkpts_ibz*na)*double(nr_max)*sizeof(ComplexType),
+                                   double(math::nda::redistribute_chunk_cap_bytes()))*gb;
+  const double orbit_gb = (double(nspins*nkpts_ibz*na)*sizeof(ComplexType) + double(6*na)*sizeof(RealType) +
+                           double(nr_max)*(2*sizeof(ComplexType) + 2*sizeof(RealType)))*double(nG)*gb;
+  const double R_gb = double(6*na)*double(nr_max)*sizeof(RealType)*gb;
+  const double read_gb = 2.0*psi_gb + 2.0*stage_gb;
+  const double need_gb = std::max(read_gb, psi_gb+orbit_gb+R_gb);
+  app_log(1," - Estimated memory of the orbit-closed pivot search, per node: {:.1f} GB (orbital read {:.1f} = 2 x {:.1f} + "
+            "2 x {:.1f} staging; search {:.1f} + one-orbit arrays {:.1f} + {} Cholesky vectors {:.1f})",
+          need_gb, read_gb, psi_gb, stage_gb, psi_gb, orbit_gb, 6*na, R_gb);
+  if( mpi->comm.root() and need_gb > memory_frac*double(utils::freemem())/1024.0 )
+    app_warning("  The orbit-closed pivot search needs about {:.1f} GB per node, more than {}% of the {:.1f} GB "
+                "available now.", need_gb, memory_frac*100, double(utils::freemem())/1024.0);
+
+  auto distPsia = weighted_orbitals_on_r_partition<HOST_MEMORY>(ir_r_set,a_range,Znorm);
+  auto Psia = nda::reshape(distPsia.local(),shape_t<4>{nspins,nkpts_ibz,na,nr});
+
+  // 3. D(r) = M(r,r) = 1/|G| sum_h A0(h r),  A0(r) = sum_{s,k} W_k [ (sum_a |Psi(r)|^2)^2 - (sum_{a>=a_tail(k)} |Psi(r)|^2)^2 ]
+  nda::array<RealType,1> D(nr,0.0);
+  {
+    nda::array<RealType,1> A0(nr,0.0);
+    for(long is=0; is<nspins; ++is)
+      for(long k=0; k<nkpts_ibz; ++k)
+        for(long r=0; r<nr; ++r) {
+          RealType pt = 0.0, pp = 0.0;
+          for(long a=0; a<na; ++a) {
+            RealType n2 = std::norm(Psia(is,k,a,r));
+            (a < a_tail(k) ? pp : pt) += n2;
+          }
+          A0(r) += Wk(k)*(pp*pp + 2.0*pp*pt);
+        }
+    for(long h=0; h<nG; ++h)
+      for(long r=0; r<nr; ++r) D(r) += A0(img(h,r))/RealType(nG);
+  }
+
+  /**************************************************************************/
+  /* one orbit per step                                                      */
+  /**************************************************************************/
+  long nmax = 6*na;     // capacity of R, doubled when full
+  nda::array<RealType,2> R(nmax,nr);
+  long nchol = 0, ndeficient = 0;
+  std::vector<std::vector<long>> orbits;
+  nda::array<std::pair<RealType,int>,1> gmax(1);
+  nda::array<RealType,1> lmax(1);
+  RealType max_D = 0.0;
+  app_log(2, "  - selecting orbit-closed interpolating points (thresh={:.2e})", thresh);
+  Timer.start("IpIter");
+  while(true) {
+
+    // 1. largest residual over the ranks, and the rank that owns it
+    Timer.start("oc_COMM");
+    long l_arg = std::distance(D.begin(),std::max_element(D.begin(),D.end()));
+    lmax(0) = D(l_arg);
+    utils::find_distributed_maximum(mpi->comm,lmax,gmax);
+    Timer.stop("oc_COMM");
+    max_D = gmax(0).first;
+    utils::check(std::isfinite(max_D), "Error in thc::orbit_closed_pivots: invalid residual {}.", max_D);
+    if(max_D <= thresh) break;
+    int owner = gmax(0).second;
+
+    // 2. the owner broadcasts the orbit O of that point: header = (m, position in O of h r0 for every operation h,
+    //    members), conj(Psi) on O and the vectors R on O. r0 is the first member.
+    Timer.start("oc_COMM");
+    nda::array<long,1> header(1+nG+nG,0);
+    std::vector<long> O_loc;
+    if(mpi->comm.rank() == owner) {
+      for(long h=0; h<nG; ++h) O_loc.push_back(img(h,l_arg));
+      std::sort(O_loc.begin(),O_loc.end());
+      O_loc.erase(std::unique(O_loc.begin(),O_loc.end()),O_loc.end());
+      header(0) = O_loc.size();
+      for(long h=0; h<nG; ++h)
+        header(1+h) = std::distance(O_loc.begin(),std::lower_bound(O_loc.begin(),O_loc.end(),img(h,O_loc[0])));
+      for(long i=0; i<long(O_loc.size()); ++i) header(1+nG+i) = ir_rgrid(O_loc[i]);
+    }
+    mpi->comm.broadcast_n(header.data(),header.size(),owner);
+    long m = header(0);
+    nda::array<ComplexType,4> Pc(nspins,nkpts_ibz,na,m);
+    nda::array<RealType,2> RO(nchol,m);
+    if(mpi->comm.rank() == owner) {
+      for(long i=0; i<m; ++i) {
+        Pc(all,all,all,i) = nda::conj(Psia(all,all,all,O_loc[i]));
+        for(long c=0; c<nchol; ++c) RO(c,i) = R(c,O_loc[i]);
+      }
+    }
+    mpi->comm.broadcast_n(Pc.data(),Pc.size(),owner);
+    mpi->comm.broadcast_n(RO.data(),RO.size(),owner);
+    Timer.stop("oc_COMM");
+
+    // 3. rows A(p,r) of the metric on the orbit, p in O, r local
+    Timer.start("oc_rows");
+    auto A = nda::array<RealType,2>::zeros({m,nr});
+    {
+      nda::array<ComplexType,2> Pp(m,nr), Pt(m,nr);
+      for(long is=0; is<nspins; ++is)
+        for(long k=0; k<nkpts_ibz; ++k) {
+          Pp() = ComplexType(0.0);
+          Pt() = ComplexType(0.0);
+          long const t = a_tail(k);
+          if(t > 0)
+            nda::blas::gemm(nda::transpose(Pc(is,k,nda::range(0,t),all)),Psia(is,k,nda::range(0,t),all),Pp);
+          if(t < na)
+            nda::blas::gemm(nda::transpose(Pc(is,k,nda::range(t,na),all)),Psia(is,k,nda::range(t,na),all),Pt);
+          for(long i=0; i<m; ++i)
+            for(long r=0; r<nr; ++r)
+              A(i,r) += Wk(k)*(std::norm(Pp(i,r)) + 2.0*std::real(std::conj(Pp(i,r))*Pt(i,r)));
+        }
+    }
+    Timer.stop("oc_rows");
+
+    // 4. M(r0,r) = 1/|G| sum_h A(h r0, h r) and M(g r0, g r) = M(r0,r) for the members g r0
+    Timer.start("oc_avg");
+    nda::array<RealType,1> col(nr,0.0);
+    for(long h=0; h<nG; ++h)
+      for(long r=0; r<nr; ++r) col(r) += A(header(1+h),img(h,r))/RealType(nG);
+    nda::array<RealType,2> S(m,nr);
+    {
+      std::vector<bool> done(m,false);
+      for(long h=0; h<nG; ++h) {
+        long i = header(1+h);
+        if(done[i]) continue;
+        done[i] = true;
+        for(long r=0; r<nr; ++r) S(i,img(h,r)) = col(r);
+      }
+    }
+    Timer.stop("oc_avg");
+
+    // 5. S(p,r) = M(p,r) - sum_v R_v(p) R_v(r), then the owner factorizes S(p,u) over the members in order
+    Timer.start("oc_chol");
+    if(nchol > 0)
+      nda::blas::gemm(RealType(-1.0),nda::transpose(RO),R(nda::range(0,nchol),all),RealType(1.0),S);
+    nda::array<int,1> piv(m+1,0);
+    auto Lmat = nda::array<RealType,2>::zeros({m,m});
+    if(mpi->comm.rank() == owner) {
+      nda::matrix<ComplexType,nda::C_layout> Smm(m,m);
+      for(long i=0; i<m; ++i)
+        for(long j=0; j<m; ++j) Smm(i,j) = S(i,O_loc[j]);
+      auto W = utils::chol<false,nda::matrix<ComplexType,nda::C_layout>>(Smm,piv,thresh);
+      for(long i=0; i<piv(m); ++i)
+        for(long j=0; j<piv(m); ++j) Lmat(i,j) = std::real(W(i,j));
+    }
+    mpi->comm.broadcast_n(piv.data(),m+1,owner);
+    mpi->comm.broadcast_n(Lmat.data(),Lmat.size(),owner);
+    long nc = piv(m);
+
+    // 6. R_c(r) = [S(kept_c,r) - sum_{c'<c} L(c,c') R_c'(r)] / L(c,c), D -= R_c^2; the other members are pivots only
+    if(nchol+nc > nmax) {
+      nmax = std::max(nchol+nc,2*nmax);
+      nda::array<RealType,2> R_(nmax,nr);
+      R_(nda::range(0,nchol),all) = R(nda::range(0,nchol),all);
+      R = std::move(R_);
+    }
+    for(long c=0; c<nc; ++c) {
+      utils::check(std::isfinite(Lmat(c,c)) and Lmat(c,c) > 0.0, "Error in thc::orbit_closed_pivots: invalid pivot {}.", Lmat(c,c));
+      for(long r=0; r<nr; ++r) {
+        RealType v = S(piv(c),r);
+        for(long cc=0; cc<c; ++cc) v -= Lmat(c,cc)*R(nchol+cc,r);
+        R(nchol+c,r) = v/Lmat(c,c);
+        D(r) -= R(nchol+c,r)*R(nchol+c,r);
+      }
+    }
+    nchol += nc;
+    ndeficient += m-nc;
+    // the orbit is finished: its members cannot be selected again, whatever their residual is
+    if(mpi->comm.rank() == owner)
+      for(long l : O_loc) D(l) = 0.0;
+    Timer.stop("oc_chol");
+
+    orbits.emplace_back(header.begin()+1+nG,header.begin()+1+nG+m);
+    app_log(3,"  orbit {}: {} members, {} vectors, max|D| before = {:.3e}", orbits.size(), m, nc, max_D);
+  }
+  Timer.stop("IpIter");
+
+  // 7. orbits ordered by their smallest grid index
+  std::sort(orbits.begin(),orbits.end(),[](auto const& a, auto const& b) { return a.front() < b.front(); });
+  long Np = 0;
+  for(auto& o : orbits) Np += o.size();
+  nda::array<long,1> pivots(Np);
+  {
+    long n = 0;
+    for(auto& o : orbits) for(auto p : o) pivots(n++) = p;
+  }
+  Timer.stop("IntPts");
+  app_log(1,"  - orbit-closed pivots: {} points in {} orbits ({} Cholesky vectors, {} members without a vector), final "
+            "max D = {:.3e}, thresh = {:.2e}", Np, orbits.size(), nchol, ndeficient, max_D, thresh);
+  app_log(1,"    times: orbitals {:.2f} s, loop {:.2f} s (communication {:.2f}, rows {:.2f}, average {:.2f}, Cholesky {:.2f})",
+          Timer.elapsed("DistOrbs"), Timer.elapsed("IpIter"), Timer.elapsed("oc_COMM"), Timer.elapsed("oc_rows"),
+          Timer.elapsed("oc_avg"), Timer.elapsed("oc_chol"));
+  return pivots;
+}
 
 template<MEMORY_SPACE MEM, bool Ipts_only, bool return_Ruv>
 auto thc::chol_metric_impl_ibz(int iq, int nIpts, nda::range a_range, nda::range b_range, int block_size)
@@ -77,7 +426,7 @@ auto thc::chol_metric_impl_ibz(int iq, int nIpts, nda::range a_range, nda::range
 
   // Research diagnostic (exclude_unprotected_pairs): subtract M_aug from the pivot
   // metric (M_keep = M_full - M_aug), where M_aug is the same construction
-  // restricted to the unprotected band tail [unprot_band_start, nbnd). The Diag
+  // restricted to the unprotected band tail [N_P(k), nbnd) of each k. The Diag
   // and Tab blocks below then run twice, over all bands (+1) and over the tail
   // (-1); the band restriction is applied before each square, so the subtracted
   // term is |rho_tail|^2 and not (rho_full - rho_tail)^2. The per-band weights
@@ -86,19 +435,12 @@ auto thc::chol_metric_impl_ibz(int iq, int nIpts, nda::range a_range, nda::range
   // semidefiniteness; the 1e-14 residual floor in the pivot loop below guards
   // against pathological cases.
   const bool apf_active = exclude_unprotected_pairs;
-  long a0_aug = 0;
-  if(apf_active) {
-    utils::check(unprot_band_start >= 0,
-                 "Error in chol_metric_impl_ibz: unprot_band_start not set for exclude_unprotected_pairs.");
-    // The range must straddle the tail start: below it there is nothing to subtract,
-    // and above it the sub-range would be empty, silently turning the exclusion into
-    // a no-op instead of an error.
-    utils::check(a_range.first() <= unprot_band_start and unprot_band_start < a_range.last(),
-                 "Error in chol_metric_impl_ibz: exclude_unprotected_pairs requires an orbital "
-                 "range [{}, {}) containing the unprotected tail start ({}).",
-                 a_range.first(), a_range.last(), unprot_band_start);
-    a0_aug = unprot_band_start - a_range.first();
-  }
+  auto const a0_aug = unprot_tail_offsets(a_range, "thc::chol_metric_impl_ibz");
+  if constexpr (MEM != HOST_MEMORY)
+    utils::check(not apf_active or *std::min_element(a0_aug.begin(), a0_aug.end()) ==
+                                   *std::max_element(a0_aug.begin(), a0_aug.end()),
+                 "Error in chol_metric_impl_ibz: exclude_unprotected_pairs with a k-dependent protected band count "
+                 "(keep_multiplets) is only implemented on the host.");
 
   // setting up pointer to appropriate communicator here, to simplify code below 
   auto& local_comm = utils::get_dev_comm<MEM>(*mpi);
@@ -176,56 +518,8 @@ auto thc::chol_metric_impl_ibz(int iq, int nIpts, nda::range a_range, nda::range
     }
   }
   auto Sr_to_r = memory::to_memory_space<MEM>(Sr_to_r_h());
-  
 
-  app_log(2, "  - reading & distributing orbitals to FFT grid...");
-  Timer.start("DistOrbs");
-  long r0 = std::accumulate(ir_r_set.begin(), ir_r_set.begin()+mpi->comm.rank(), long(0),
-          [&] (auto const& a, auto const& b) { return a + b.size(); });
-  auto distPsia = memory::darray_t<local_CArray_t,mpi3::communicator>(std::addressof(mpi->comm),{1,mpi->comm.size()},
-       {nspins*nkpts_ibz*a_range.size(),rho_g.nnr()},{nspins*nkpts_ibz*a_range.size(),ir_rgrid.size()},
-       {0,r0},{1,1});  
-
-  if( not mf->has_wfc_grid() or mf->fft_grid_dim() == rho_g.mesh() )
-  {  
-    auto dPsia = mf::read_distributed_orbital_set<local_CArray_t>(*mf,mpi->comm,'r',{mpi->comm.size(),1},
-				       nda::range(0,nspins),nda::range(0,nkpts_ibz),a_range,{1,1}); 
-    auto dPloc = dPsia.local();
-    nda::tensor::scale(Znorm, dPloc);
-    local_CArray_t T = dPloc;
-    long ir = 0;
-    for( auto& v : ir_r_set )
-      for( auto i : v )
-        dPloc(all,ir++) = T(all,i); 
-    math::nda::redistribute(dPsia,distPsia);  
-  } else {
-    auto wfc_to_rho = swfc_to_rho.local();
-    auto dPsia = mf::read_distributed_orbital_set<local_CArray_t>(*mf,mpi->comm,'w',{mpi->comm.size(),1},
-                                     nda::range(0,nspins),nda::range(0,nkpts_ibz),a_range,{1,1});
-    auto dPsir = memory::darray_t<local_CArray_t,boost::mpi3::communicator>(
-             std::addressof(mpi->comm),{mpi->comm.size(),1},{dPsia.global_shape()[0],rho_g.nnr()},{dPsia.local_shape()[0],rho_g.nnr()},
-             dPsia.origin(),{1,1});
-    auto psir = dPsir.local();
-    auto P4d = nda::reshape(psir,
-          std::array<long,4>{psir.extent(0),rho_g.mesh(0),rho_g.mesh(1),rho_g.mesh(2)});
-    math::nda::fft<true> F(P4d,math::fft::FFT_MEASURE);
-    psir() = ComplexType(0.0);
-    if constexpr (MEM==HOST_MEMORY) {
-      nda::copy_select(true,1,wfc_to_rho,ComplexType(1.0),dPsia.local(),ComplexType(0.0),psir);
-    } else { 
-      auto wfc_to_rho_dev = memory::to_memory_space<MEM>(wfc_to_rho);
-      nda::copy_select(true,1,wfc_to_rho_dev,ComplexType(1.0),dPsia.local(),ComplexType(0.0),psir);
-    }
-    F.backward(P4d);
-    nda::tensor::scale(Znorm, psir);
-    local_CArray_t T = psir;
-    long ir = 0;
-    for( auto& v : ir_r_set )
-      for( auto i : v )
-        psir(all,ir++) = T(all,i);
-    math::nda::redistribute(dPsir,distPsia);
-  }
-  Timer.stop("DistOrbs");
+  auto distPsia = weighted_orbitals_on_r_partition<MEM>(ir_r_set,a_range,Znorm);
 
   // when thresh = 0.0, set block_size to 1 until a more robust algorithm is found.
   if(thresh == 0.0 and block_size>1) {
@@ -243,23 +537,6 @@ auto thc::chol_metric_impl_ibz(int iq, int nIpts, nda::range a_range, nda::range
   // 4D views into local sector of Psi
   auto Psia = nda::reshape(distPsia.local(),shape_t<4>{nspins,nkpts_ibz,a_range.size(),r_range.size()});
 
-  if(has_band_weights) {
-    // fold the per-band fit weights into the orbitals: the pivoted Cholesky then
-    // acts on the weighted pair-density metric. The weights are divided back out
-    // of the returned collocation matrix below. A band weight is symmetry
-    // invariant (eigval is symmetry-expanded at read time), so weighting the IBZ
-    // orbitals once here is equivalent to weighting every star member, and the
-    // IBZ k index addresses the full-BZ table directly (the IBZ is the leading
-    // block of the k list).
-    for( auto is : itertools::range(nspins) )
-      for( auto k : itertools::range(nkpts_ibz) )
-        for( auto a : itertools::range(a_range.size()) ) {
-          double w = band_weight(is,k,a_range.first()+a);
-          if(w != 1.0)
-            nda::tensor::scale(ComplexType(w), Psia(is,k,a,nda::range::all));
-        }
-  }
-
   /*********************************************
                  Diagonal/Residual 
   *********************************************/
@@ -273,13 +550,14 @@ auto thc::chol_metric_impl_ibz(int iq, int nIpts, nda::range a_range, nda::range
   memory::array<MEM,ComplexType,1> Diag(r_range.size(),0.0);
   if constexpr (MEM==HOST_MEMORY) {
     memory::array<MEM,ComplexType,1> Tr(r_range.size(),0.0);
-    // one accumulation pass over the band sub-range [a_lo, na), with sign
-    // sgn: pass 1 is (0, +1) and, when exclude_unprotected_pairs is active,
-    // pass 2 is (a0_aug, -1).
-    auto diag_pass = [&](long a_lo, RealType sgn) {
-      nda::range a_rng(a_lo, a_range.size());
+    // one accumulation pass over all bands or over the tail [a0_aug(k), na), with sign
+    // sgn: pass 1 is (false, +1) and, when exclude_unprotected_pairs is active,
+    // pass 2 is (true, -1).
+    auto diag_pass = [&](bool tail, RealType sgn) {
       for( auto ispin : itertools::range(nspins) ) {
         for( auto k : itertools::range(nkpts_ibz) ) {
+          nda::range a_rng(tail ? a0_aug(k) : 0, a_range.size());
+          if( a_rng.size() == 0 ) continue;
           RealType scl = sgn*( trev_pair(k) >= 0 ? 2.0 : 1.0 );
           for( auto r : itertools::range(r_range.size()) ) {
             auto Lrr = nda::blas::dotc(Psia(ispin,k,a_rng,r),Psia(ispin,k,a_rng,r));
@@ -295,8 +573,8 @@ auto thc::chol_metric_impl_ibz(int iq, int nIpts, nda::range a_range, nda::range
         }
       }
     };
-    diag_pass(0, 1.0);
-    if( apf_active ) diag_pass(a0_aug, -1.0);
+    diag_pass(false, 1.0);
+    if( apf_active ) diag_pass(true, -1.0);
   } else {
     // is it worth using all this memory to speed up the contraction???
     // consider batching over kpoints
@@ -322,7 +600,7 @@ auto thc::chol_metric_impl_ibz(int iq, int nIpts, nda::range a_range, nda::range
       }
     };
     diag_pass(0, ComplexType(1.0));
-    if( apf_active ) diag_pass(a0_aug, ComplexType(-1.0));
+    if( apf_active ) diag_pass(a0_aug(0), ComplexType(-1.0));
   }
   // find index and value of maximum element  
   utils::max_element_multi(Diag,lmax_res_val(nda::range(0,block_size)),
@@ -465,15 +743,16 @@ auto thc::chol_metric_impl_ibz(int iq, int nIpts, nda::range a_range, nda::range
     if constexpr (MEM==HOST_MEMORY) {
       // MAM: could dispatch with batched gemm, but nda implementation is not ideal,
       //      e.g. how to transpose the A/B matrices meaningfully?
-      // one [gemm -> conj(L)*L -> Tab] pass over the band sub-range [a_lo, na),
-      // with sign sgn: pass 1 is (0, +1) and, when exclude_unprotected_pairs is
-      // active, pass 2 is (a0_aug, -1). Lr is fully rewritten by the gemm, so
-      // both passes share it.
-      auto tab_pass = [&](long a_lo, RealType sgn) {
-      nda::range a_rng(a_lo, a_range.size());
+      // one [gemm -> conj(L)*L -> Tab] pass over all bands or over the tail [a0_aug(k), na),
+      // with sign sgn: pass 1 is (false, +1) and, when exclude_unprotected_pairs is
+      // active, pass 2 is (true, -1). Lr is rewritten by the gemm for every k that is
+      // read below, so both passes share it.
+      auto tab_pass = [&](bool tail, RealType sgn) {
       Timer.start("ip_chol_gemm");
       for( auto is : itertools::range(nspins) ) {
         for( auto k : itertools::range(nkpts_ibz) ) {
+          nda::range a_rng(tail ? a0_aug(k) : 0, a_range.size());
+          if( a_rng.size() == 0 ) continue;
           nda::blas::gemm(nda::transpose(Paki4d(is,k,a_rng,all)),
                           Psia(is,k,a_rng,all),Lr(is,k,all,all));
         }
@@ -484,6 +763,7 @@ auto thc::chol_metric_impl_ibz(int iq, int nIpts, nda::range a_range, nda::range
       {
         for( auto ispin : itertools::range(nspins) )
           for( auto ik : itertools::range(nkpts_ibz) ) {
+            if( tail and a0_aug(ik) == a_range.size() ) continue;
             {
               RealType scl = sgn*( trev_pair(ik)>=0 ? 2.0 : 1.0 );
               auto L_ = L5D(ispin,ik,all,0,all);
@@ -502,8 +782,8 @@ auto thc::chol_metric_impl_ibz(int iq, int nIpts, nda::range a_range, nda::range
       }
       Timer.stop("ip_chol_hadd");
       };
-      tab_pass(0, 1.0);
-      if( apf_active ) tab_pass(a0_aug, -1.0);
+      tab_pass(false, 1.0);
+      if( apf_active ) tab_pass(true, -1.0);
     } else {
       auto tab_pass = [&](long a_lo, ComplexType sgn) {
       auto Paki4d_ = Paki4d(all,all,nda::range(a_lo,a_range.size()),all);
@@ -533,7 +813,7 @@ auto thc::chol_metric_impl_ibz(int iq, int nIpts, nda::range a_range, nda::range
       Timer.stop("ip_chol_hadd");
       };
       tab_pass(0, ComplexType(1.0));
-      if( apf_active ) tab_pass(a0_aug, ComplexType(-1.0));
+      if( apf_active ) tab_pass(a0_aug(0), ComplexType(-1.0));
     }
 
     // orthonormalize cholesky vector
@@ -916,7 +1196,7 @@ auto thc::chol_metric_impl(int iq, int nIpts, nda::range a_range, nda::range b_r
 
   // Research diagnostic (exclude_unprotected_pairs): subtract M_aug from the pivot
   // metric (M_keep = M_full - M_aug), where M_aug is the same metric construction
-  // restricted to the unprotected band tail [unprot_band_start, nbnd). Everything
+  // restricted to the unprotected band tail [N_P(k), nbnd) of each k (a at k, b at k-q). Everything
   // below is gated on apf_active so the default (exclude_unprotected_pairs ==
   // false) path is byte-identical. The per-band weights are already folded into
   // Psia/Psib, so the tail restriction automatically carries w_a*w_b; do not
@@ -925,26 +1205,15 @@ auto thc::chol_metric_impl(int iq, int nIpts, nda::range a_range, nda::range b_r
   // guards against pathological cases.
   const bool apf_active = exclude_unprotected_pairs;
   const RealType apf_w = RealType(-1.0);
-  long a0_aug = 0, b0_aug = 0;
-  if(apf_active) {
-    utils::check(C_skai==nullptr,
-                 "Error in chol_metric_impl: exclude_unprotected_pairs not supported with rotated orbitals (C_skai).");
-    utils::check(unprot_band_start >= 0,
-                 "Error in chol_metric_impl: unprot_band_start not set for exclude_unprotected_pairs.");
-    // Both ranges must straddle the tail start: below it there is nothing to subtract,
-    // and above it the sub-range would be empty, silently turning the exclusion into a
-    // no-op instead of an error.
-    utils::check(a_range.first() <= unprot_band_start and unprot_band_start < a_range.last(),
-                 "Error in chol_metric_impl: exclude_unprotected_pairs requires an orbital range "
-                 "[{}, {}) containing the unprotected tail start ({}).",
-                 a_range.first(), a_range.last(), unprot_band_start);
-    utils::check(b_range.first() <= unprot_band_start and unprot_band_start < b_range.last(),
-                 "Error in chol_metric_impl: exclude_unprotected_pairs requires an orbital range "
-                 "[{}, {}) containing the unprotected tail start ({}).",
-                 b_range.first(), b_range.last(), unprot_band_start);
-    a0_aug = unprot_band_start - a_range.first();
-    b0_aug = unprot_band_start - b_range.first();
-  }
+  utils::check(not apf_active or C_skai==nullptr,
+               "Error in chol_metric_impl: exclude_unprotected_pairs not supported with rotated orbitals (C_skai).");
+  auto const a0_aug = unprot_tail_offsets(a_range, "thc::chol_metric_impl");
+  auto const b0_aug = unprot_tail_offsets(b_range, "thc::chol_metric_impl");
+  if constexpr (MEM != HOST_MEMORY)
+    utils::check(not apf_active or *std::min_element(a0_aug.begin(), a0_aug.end()) ==
+                                   *std::max_element(a0_aug.begin(), a0_aug.end()),
+                 "Error in chol_metric_impl: exclude_unprotected_pairs with a k-dependent protected band count "
+                 "(keep_multiplets) is only implemented on the host.");
 
   // processor grid for accumulating collation matrix. Redistribution to requested grid at the end
   long nkpool = utils::find_proc_grid_max_npools(mpi->comm.size(),nkpts,distr_tol);
@@ -1148,14 +1417,14 @@ auto thc::chol_metric_impl(int iq, int nIpts, nda::range a_range, nda::range b_r
               auto Rrr = nda::blas::dotc(Psib(is,kb,all,p,r),Psib(is,kb,all,p,r));
               Diag(r) += std::conj(Lrr) * Rrr;
             }
-            if( apf_active ) {
-              auto Lrr_a = nda::blas::dotc(Psia(is,ka,nda::range(a0_aug,a_range.size()),p,r),
-                                           Psia(is,ka,nda::range(a0_aug,a_range.size()),p,r));
+            if( apf_active and a0_aug(ka) < a_range.size() and b0_aug(kb) < b_range.size() ) {
+              auto Lrr_a = nda::blas::dotc(Psia(is,ka,nda::range(a0_aug(ka),a_range.size()),p,r),
+                                           Psia(is,ka,nda::range(a0_aug(ka),a_range.size()),p,r));
               if( single_psi ) {
                 Diag(r) += apf_w * std::conj(Lrr_a) * Lrr_a;
               } else {
-                auto Rrr_a = nda::blas::dotc(Psib(is,kb,nda::range(b0_aug,b_range.size()),p,r),
-                                             Psib(is,kb,nda::range(b0_aug,b_range.size()),p,r));
+                auto Rrr_a = nda::blas::dotc(Psib(is,kb,nda::range(b0_aug(kb),b_range.size()),p,r),
+                                             Psib(is,kb,nda::range(b0_aug(kb),b_range.size()),p,r));
                 Diag(r) += apf_w * std::conj(Lrr_a) * Rrr_a;
               }
             }
@@ -1192,7 +1461,7 @@ auto thc::chol_metric_impl(int iq, int nIpts, nda::range a_range, nda::range b_r
       }
     }
     if( apf_active ) {
-      auto Psia_aug = Psia(all,all,nda::range(a0_aug,a_range.size()),all,all);
+      auto Psia_aug = Psia(all,all,nda::range(a0_aug(0),a_range.size()),all,all);
       memory::device_array<ComplexType,4> Lr_a(nspins,nkpts,npol,r_range.size());
       nda::tensor::contract(nda::conj(Psia_aug),"skapr",Psia_aug,"skapr",Lr_a,"skpr");
       if(single_psi) {
@@ -1203,7 +1472,7 @@ auto thc::chol_metric_impl(int iq, int nIpts, nda::range a_range, nda::range b_r
                                                        Lr_a(is,k,p,all),"r",
                                     ComplexType(1.0),Diag,"r");
       } else {
-        auto Psib_aug = Psib(all,all,nda::range(b0_aug,b_range.size()),all,all);
+        auto Psib_aug = Psib(all,all,nda::range(b0_aug(0),b_range.size()),all,all);
         memory::device_array<ComplexType,4> Rr_a(nspins,nkpts,npol,r_range.size());
         nda::tensor::contract(nda::conj(Psib_aug),"skbpr",Psib_aug,"skbpr",Rr_a,"skpr");
         for( auto is : itertools::range(nspins) )
@@ -1406,19 +1675,26 @@ auto thc::chol_metric_impl(int iq, int nIpts, nda::range a_range, nda::range b_r
     // The band restriction is applied to both gemm factors *before* the square,
     // so this subtracts |rho_tail|^2, not (rho_full - rho_tail)^2.
     if( apf_active ) {
-      nda::range a_aug(a0_aug, a_range.size());
-      nda::range b_aug(b0_aug, b_range.size());
       if constexpr (MEM==HOST_MEMORY) {
         for( auto is : itertools::range(nspins) ) {
           for( auto k : itertools::range(nkpts) ) {
             long ka = k;
             long kb = mf->qk_to_k2(iq, ka);
+            nda::range a_aug(a0_aug(ka), a_range.size());
+            nda::range b_aug(b0_aug(kb), b_range.size());
             for( auto p : itertools::range(npol) ) {
-              nda::blas::gemm(nda::transpose(Paki5d(is,ka,a_aug,p,all)),
-                              Psia(is,ka,a_aug,p,all),Lr_a(is,ka,p,all,all));
-              if(not single_psi)
-                nda::blas::gemm(nda::transpose(Pbki5d(is,kb,b_aug,p,all)),
-                                Psib(is,kb,b_aug,p,all),Rr_a(is,kb,p,all,all));
+              if( a_aug.size() > 0 )
+                nda::blas::gemm(nda::transpose(Paki5d(is,ka,a_aug,p,all)),
+                                Psia(is,ka,a_aug,p,all),Lr_a(is,ka,p,all,all));
+              else
+                Lr_a(is,ka,p,all,all) = ComplexType(0.0);
+              if(not single_psi) {
+                if( b_aug.size() > 0 )
+                  nda::blas::gemm(nda::transpose(Pbki5d(is,kb,b_aug,p,all)),
+                                  Psib(is,kb,b_aug,p,all),Rr_a(is,kb,p,all,all));
+                else
+                  Rr_a(is,kb,p,all,all) = ComplexType(0.0);
+              }
             }
           }
         }
@@ -1435,6 +1711,8 @@ auto thc::chol_metric_impl(int iq, int nIpts, nda::range a_range, nda::range b_r
               Tab(ib,r) += ComplexType(apf_w)*nda::blas::dotc(La3D(all,ib,r),Ra3D(all,ib,r));
         }
       } else {
+        nda::range a_aug(a0_aug(0), a_range.size());
+        nda::range b_aug(b0_aug(0), b_range.size());
         auto Paki5d_aug = Paki5d(all,all,a_aug,all,all);
         auto Psia_aug = Psia(all,all,a_aug,all,all);
         if(single_psi) {
@@ -1836,10 +2114,10 @@ void thc::build_Vxc_quv(DArr_t const& Z_quG,
                 "thc::build_Vxc_quv: Z_quG must be host- or unified-resident.");
   long nqpts_ibz = mf->nqpts_ibz();
   long nIpts = Z_quG.global_shape()[1];
-  long nG = rho_g.size();
+  long nG = coul_slots.size();
   utils::check(Z_quG.global_shape()[2] == nG,
                "thc::build_Vxc_quv: the interpolating vectors are not in G-space "
-               "(shape(2) = {}, rho_g.size() = {}). Vxc requires a mean field with "
+               "(shape(2) = {}, G axis = {}). Vxc requires a mean field with "
                "orbitals on an FFT grid.", Z_quG.global_shape()[2], nG);
   // The kernel fields carry no spin index (QE dgradcorr, nspin = 1), and the
   // interpolating vectors are spin-summed, so there is nothing to pair a
@@ -1882,12 +2160,17 @@ void thc::build_Vxc_quv(DArr_t const& Z_quG,
     for( auto [iu,u] : itertools::enumerate(u_rng) )
       for( auto [ig,g] : itertools::enumerate(g_rng) )
         zeta_uG(u,g) = Zq(iu,ig);
-    q_comm.all_reduce_in_place_n(zeta_uG.data(), zeta_uG.size(), std::plus<>{});
+    // in messages below the MPI int count limit (nIpts*nG can exceed it)
+    for( long shift=0; shift<zeta_uG.size(); shift+=1000000000L )
+      q_comm.all_reduce_in_place_n(zeta_uG.data()+shift, std::min(1000000000L,zeta_uG.size()-shift), std::plus<>{});
 
     nda::stack_array<double,3> q_cart;
     for( int a=0; a<3; ++a ) q_cart(a) = Q(q,a);
 
-    auto Vxc_q = compute_Vxc_for_q(xc, rho_g, zeta_uG, q_cart, mf->volume(),
+    // G label of each column of zeta_uG: the slot of rho_g (dk = 0), or its alias in |G - Q|^2 <= 2 ecut
+    auto [miller,gcart,in_sphere] = coulomb_sphere_labels(q_cart);
+
+    auto Vxc_q = compute_Vxc_for_q(xc, miller, gcart, in_sphere, zeta_uG, q_cart, mf->volume(),
                                    vxc_block_size, q_comm);
 
     auto Vloc = dVxc.local();
@@ -1898,6 +2181,52 @@ void thc::build_Vxc_quv(DArr_t const& Z_quG,
   Timer.stop("VXC");
   app_log(1, "  Vxc(q,u,v) done: {0:.3f} sec\n", Timer.elapsed("VXC"));
 }
+
+namespace thc_gram
+{
+
+/**
+ * S = A A^H summed over the ranks of a pool, exactly Hermitian, for one rank's columns A (n x m, row-major).
+ *
+ * Called by thc::intvec_impl on its owned G columns of Z(q) (u whole on every rank), once per q for S and once for V.
+ * Each rank forms the lower triangle of A A^H (herk, half of the zgemm flops), the lower triangles are summed over
+ * the pool by one all_reduce, and the upper triangle is then set to the conjugate transpose of the lower one with a
+ * real diagonal. The mirror comes after the reduce so that S is exactly Hermitian: the reduced sum has no (i,j) / (j,i)
+ * pair whose reduction orders could differ. Without SLATE (no blaspp) the local product is a full zgemm and the mirror
+ * overwrites its upper triangle. Host memory only.
+ */
+void pool_gram(nda::MemoryArrayOfRank<2> auto const& A, nda::MemoryArrayOfRank<2> auto&& S,
+               mpi3::communicator& pool_comm)
+{
+  long n = A.extent(0), m = A.extent(1);
+  utils::check(A.indexmap().strides()[1] == 1 and S.indexmap().strides()[1] == 1,
+               "thc_gram::pool_gram: the last stride of A and S must be 1.");
+
+  // 1. Local lower triangle of A A^H on the owned columns
+  S() = ComplexType(0.0);
+  if(m > 0) {
+#if defined(ENABLE_SLATE)
+    blas::herk(blas::Layout::RowMajor, blas::Uplo::Lower, blas::Op::NoTrans, n, m, 1.0,
+               A.data(), A.indexmap().strides()[0], 0.0, S.data(), S.indexmap().strides()[0]);
+#else
+    nda::blas::gemm(ComplexType(1.0), A, nda::dagger(A), ComplexType(0.0), S);
+#endif
+  }
+
+  // 2. Sum over the pool
+  pool_comm.all_reduce_in_place_n(S.data(), S.size(), std::plus<>{});
+
+  // 3. S(i,j) = conj(S(j,i)) for i < j, real diagonal
+  constexpr long tile = 64;
+  for(long ii=0; ii<n; ii+=tile)
+    for(long jj=0; jj<=ii; jj+=tile)
+      for(long i=ii; i<std::min(ii+tile,n); ++i)
+        for(long j=jj; j<std::min(jj+tile,n); ++j)
+          if(j < i) S(j,i) = std::conj(S(i,j));
+  for(long i=0; i<n; ++i) S(i,i) = ComplexType(S(i,i).real(), 0.0);
+}
+
+} // thc_gram
 
 // MAM: Given C_skai, the only modification needed, in addition to implementing the version with
 // a separate Xb, is to pass as Xa: transpose(C_skai) * Xa, which will lead to the appropriate Tkur.
@@ -1911,17 +2240,21 @@ auto thc::intvec_impl(nda::MemoryArrayOfRank<1> auto const& IPts,
                       bool return_Sinv_Ivec, 
                       nda::range a_range, nda::range b_range, std::array<long, 3> pgrid3D)
 {
+  // The fit, the Gram products and the dual head below are serial host LAPACK/BLAS calls
+  if constexpr (MEM != HOST_MEMORY) {
+    utils::check(false, "thc::intvec_impl: not supported on device memory (serial host LAPACK/BLAS); use host memory.");
+    // Unreachable (utils::check aborts); a value of the host path's return type keeps the call sites compiling
+    if constexpr (return_coul_matrix)
+      return std::tuple<_darray_t_<MEM,3>, memory::array<MEM,ComplexType,2>, memory::array<MEM,ComplexType,2>,
+                        std::optional<_darray_t_<MEM,3>>>{};
+    else
+      return _darray_t_<MEM,3>{};
+  } else {
   Timer.start("IntVecs");
-  using local_Array_t = memory::array<MEM,ComplexType,3>;
-  // MAM: temporary HACK until I figure out why slate::lu_solve seg faults with device memory
-  using local_uArray_t = std::conditional_t<MEM==HOST_MEMORY, memory::host_array<ComplexType,3>,
-          						  memory::unified_array<ComplexType,3>>; 
   app_log(1,"*********************************************************************");
   app_log(1,"  ISDF - fitting interpolating vectors to pair densities ");
   app_log(1,"*********************************************************************");
   using math::nda::make_distributed_array; 
-  using math::nda::transpose;
-  using math::nda::dagger;
   decltype(nda::range::all) all;
 
   auto Q  = mf->Qpts();
@@ -1929,6 +2262,7 @@ auto thc::intvec_impl(nda::MemoryArrayOfRank<1> auto const& IPts,
   long nIpts = IPts.shape()[0];
   long nqpts_ibz = mf->nqpts_ibz(); 
   long nnr = rho_g.nnr(); 
+  detail::check_npts_vs_pw(nIpts, npw_min, ecut, mf->has_wfc_grid());
 
   {
     auto IPts_h = nda::to_host(IPts());
@@ -1942,10 +2276,14 @@ auto thc::intvec_impl(nda::MemoryArrayOfRank<1> auto const& IPts,
   {
     pgrid3D[0] = utils::find_proc_grid_max_npools(mpi->comm.size(),nqpts_ibz,distr_tol);
     long np = mpi->comm.size() / pgrid3D[0]; 
-    // MAM: in case of irregular grids, e.g. (uxr:17x1), which axis should be larger???
-    pgrid3D[1] = utils::find_proc_grid_min_diff(np,1,1);
-    pgrid3D[2] = np/pgrid3D[1]; 
+    // u is whole on every rank and G is split inside each q pool: the fit and the Gram products below are serial
+    // LAPACK/BLAS calls on the owned G columns, summed over the pool
+    pgrid3D[1] = 1;
+    pgrid3D[2] = np;
   }
+  utils::check(pgrid3D[1] == 1, "thc::intvec_impl: the processor grid ({},{},{}) splits the interpolating points u; "
+               "the fit and the Gram products need u whole on every rank (pgrid[1] == 1).",
+               pgrid3D[0], pgrid3D[1], pgrid3D[2]);
 
   utils::check(mpi->comm.size()==(pgrid3D[0]*pgrid3D[1]*pgrid3D[2]),
                "Error: Inconsistent processor grid: ({},{},{}) with number of MPI tasks:{}",
@@ -1954,6 +2292,20 @@ auto thc::intvec_impl(nda::MemoryArrayOfRank<1> auto const& IPts,
   app_log(1, " - Number of interpolating points: {}", nIpts);
   app_log(1, " - Number of q-points in IBZ: {}",nqpts_ibz);
   app_log(2, " - Processor grid: ({},{},{})",pgrid3D[0],pgrid3D[1],pgrid3D[2]);
+  {
+    // Solve stage, replicated on every rank on top of the distributed Z, C and I: the Np x Np matrix gram_uv and, for the
+    // owned G columns, the right-hand side B and its column-major copy of the serial lu_solve (the head column is one
+    // more column of B)
+    const long ng_loc_max = (coul_slots.size() + pgrid3D[2] - 1) / pgrid3D[2];
+    const double solve_gb = (double(nIpts)*double(nIpts) + 2.0*double(nIpts)*double(ng_loc_max+1)) *
+                            double(mpi->node_comm.size()) * sizeof(ComplexType) / (1024.0*1024.0*1024.0);
+    app_log(1, " - Estimated memory of the solve stage (Np x Np matrix and right-hand sides of every rank), per node: {:.1f} GB",
+            solve_gb);
+    const double free_gb = double(utils::freemem()) / 1024.0;
+    if( mpi->comm.root() and solve_gb > memory_frac*free_gb )
+      app_warning("  The solve stage needs about {:.1f} GB per node, more than {}% of the {:.1f} GB available now.",
+                  solve_gb, memory_frac*100, free_gb);
+  }
 
   /* 
    * std::optional<_darray_t_<MEM,3>> I(q,u,G) = (S)^{-1}(q,u,v) * IVec(q,v,G), "inverse" interpolating vector 
@@ -1965,7 +2317,13 @@ auto thc::intvec_impl(nda::MemoryArrayOfRank<1> auto const& IPts,
 
   utils::memory_report(4, "thc::get_ZquG_Cquv");
   // Z_quG: quG array with appropriate distribution slate
-  auto [Z_quG, C_quv] = get_ZquG_Cquv<MEM>(IPts,Xa,Xb,a_range,b_range,pgrid3D);
+  // pivot permutation maps for isdf_pivot_symmetry (aborts if the pivots are not closed under the space group)
+  std::optional<pivot_symmetry_t> ps;
+  if(isdf_pivot_symmetry) {
+    nda::array<long,1> pivots(nda::to_host(IPts()));
+    ps = make_pivot_symmetry(*mf,pivots,rho_g.mesh(),&mpi->node_comm);
+  }
+  auto [Z_quG, C_quv] = get_ZquG_Cquv<MEM>(IPts,Xa,Xb,a_range,b_range,pgrid3D,ps ? std::addressof(*ps) : nullptr);
 
   auto block_size = Z_quG.block_size();
   utils::check(C_quv.grid() == Z_quG.grid()  and
@@ -1976,40 +2334,71 @@ auto thc::intvec_impl(nda::MemoryArrayOfRank<1> auto const& IPts,
                C_quv.block_size()[2] == block_size[1],
                "Error: Block size mismatch. Oh oh...");
 
-  // MAM: leave option for round-robin serial solves!  
   Timer.start("LSSolve");
-  // ls-solve IVecs = ls_solve( (C^H*C), (C^H*Z) )
-  // conjugate and use transposed (e.g. in column-major)
-  using lArray_t = std::conditional_t<MEM==HOST_MEMORY, memory::host_array<ComplexType,2>,
-                                      memory::unified_array<ComplexType,2>>;
-  {
-    mpi3::communicator q_intra_comm = mpi->comm.split(C_quv.origin()[0],mpi->comm.rank());   
-    for( auto [iq,q] : itertools::enumerate(Z_quG.local_range(0)) ) { 
+  // u is whole on every rank: the q pool assembles C(q) from the owned columns by one all_reduce, and each rank solves
+  // C(q) zeta = Z(q) for its owned G columns with the serial branch of lu_solve / least_squares_solve
+  using lArray_t = memory::host_array<ComplexType,2>;
+  mpi3::communicator q_intra_comm = mpi->comm.split(C_quv.origin()[0],mpi->comm.rank());
+  mpi3::communicator self_comm = mpi->comm.split(mpi->comm.rank(),0);
+  const long ng_loc = Z_quG.local_shape()[2];
+  // The pool all_reduce of gram_uv (LS_assemble, pool_gram) counts Np^2 elements as an int
+  utils::check(nIpts*nIpts < std::numeric_limits<int>::max(), "thc::intvec_impl: Np^2 = {} exceeds the int32 "
+               "count limit of the pool all_reduce.", nIpts*nIpts);
+  lArray_t gram_uv(nIpts,nIpts);   // C(q), then S(q), then V(q) of the q being processed
+  // A X = B on this rank alone (serial branch of lu_solve / least_squares_solve), B (nIpts x ncol) is overwritten by X
+  auto solve_on_rank = [&](lArray_t& A, auto& B, long ncol) {
+    memory::darray_view_t<lArray_t,mpi3::communicator> Aview(std::addressof(self_comm),
+              {1,1}, {nIpts,nIpts}, {0,0}, {nIpts,nIpts}, A);
+    memory::darray_view_t<lArray_t,mpi3::communicator> Bview(std::addressof(self_comm),
+              {1,1}, {nIpts,ncol}, {0,0}, {nIpts,ncol}, B);
+    if (use_least_squares) {
+      long info = math::nda::slate_ops::least_squares_solve<true>(Aview,Bview);
+      utils::check(info==0,"  thc::evaluate::least_squares_solve returned info={}.",info);
+    } else {
+      long info = math::nda::slate_ops::lu_solve<true>(Aview,Bview);
+      utils::check(info==0,"  thc::evaluate::lu_solve returned info={}.",info);
+    }
+  };
+  for( auto [iq,q] : itertools::enumerate(Z_quG.local_range(0)) ) {
 
-      // this should be a standalone function, for slicing distributed arrays
-      auto C2D = C_quv.local()(iq,all,all);
-      auto Z2D = Z_quG.local()(iq,all,all);
-      memory::darray_view_t<lArray_t,mpi3::communicator> Ciq(std::addressof(q_intra_comm),
-                {pgrid3D[1],pgrid3D[2]}, {nIpts,nIpts}, {C_quv.origin()[1], C_quv.origin()[2]},
-                {block_size[1],block_size[1]}, C2D);
-      memory::darray_view_t<lArray_t,mpi3::communicator> Ziq(std::addressof(q_intra_comm),
-                {pgrid3D[1],pgrid3D[2]}, {nIpts,Z_quG.global_shape()[2]}, 
-                {Z_quG.origin()[1], Z_quG.origin()[2]},
-                {block_size[1],block_size[2]}, Z2D);
+    // 1. C(q) ζ(q) = Z(q), ζ(q,u,G) on the owned G columns: C(q) on every rank of the pool (owned columns in place,
+    //    zeros elsewhere, summed over the pool)
+    Timer.start("LS_assemble");
+    gram_uv() = ComplexType(0.0);
+    gram_uv(all,C_quv.local_range(2)) = C_quv.local()(iq,all,all);
+    q_intra_comm.all_reduce_in_place_n(gram_uv.data(), gram_uv.size(), std::plus<>{});
+    Timer.stop("LS_assemble");
 
-      if (use_least_squares) {
-        long info = math::nda::slate_ops::least_squares_solve<true>(Ciq,Ziq);
-        utils::check(info==0,"  thc::evaluate::least_squares_solve returned info={}.",info);
-      } else { 
-        long info = math::nda::slate_ops::lu_solve<true>(Ciq,Ziq);
-        utils::check(info==0,"  thc::evaluate::lu_solve returned info={}.",info);
-      }
-    } 
+    // 2. Solve for ζ(q) on the owned columns, Z(q) is overwritten
+    if(ng_loc == 0) continue;
+    auto Z2D = Z_quG.local()(iq,all,all);
+    Timer.start("LS_solve");
+    solve_on_rank(gram_uv, Z2D, ng_loc);
+    Timer.stop("LS_solve");
   }
   Timer.stop("LSSolve");
   Timer.stop("IntVecs"); 
 
   if constexpr (return_coul_matrix) {
+
+    // 3. ζ(q,u,g) *= [slot g in S_q] under ecut_center = "q": S = ζ ζ^H, the head vectors, I(q,u,G) and the Coulomb
+    // matrix below then all sum over S_q = {G : |G - Q|^2 <= 2 ecut} (the fit itself is column by column in G).
+    // The G = 0 slot is in every S_q, so the head vectors keep their meaning.
+    if(ecut_center == "q") {
+      auto gv_to_fft_ = rho_g.gv_to_fft();
+      long g0_ = std::distance(gv_to_fft_.begin(), std::find(gv_to_fft_.begin(), gv_to_fft_.end(), 0));
+      memory::unified_array<ComplexType,1> mask(coul_slots.size());
+      for( auto [iq,q] : itertools::enumerate(Z_quG.local_range(0)) ) {
+        auto [miller,gcart,in_sphere] = coulomb_sphere_labels(Q(q,all));
+        utils::check(in_sphere(g0_), "thc::intvec_impl: the G = 0 slot is outside the sphere |G - Q|^2 <= 2 ecut "
+                                     "at iq = {}: |Q| is larger than the cutoff radius.", q);
+        for( long g=0; g<coul_slots.size(); ++g ) mask(g) = (in_sphere(g) ? ComplexType(1.0) : ComplexType(0.0));
+        auto Zl = Z_quG.local();
+        for( auto iu : nda::range(Z_quG.local_shape()[1]) )
+          for( auto [ig, g] : itertools::enumerate(Z_quG.local_range(2)) )
+            Zl(iq, iu, ig) *= mask(g);
+      }
+    }
 
     // Semilocal xc kernel, contracted against the interpolating vectors while
     // Z_quG still holds them unweighted. Deliberately a separate object from
@@ -2018,58 +2407,13 @@ auto thc::intvec_impl(nda::MemoryArrayOfRank<1> auto const& IPts,
     if(vxc_file != "")
       build_Vxc_quv(Z_quG, pgrid3D, block_size);
 
-    // First compute the inverse of overlap matrices
+    // The overlap matrix S(q) = ζ ζ^H, the dual head and S^-1 ζ on the owned G columns
     Timer.start("ZBAR");
-    math::nda::slate_ops::multiply(Z_quG, dagger(Z_quG), C_quv);
-    {
-      std::vector<std::pair<long,long> > diag_idx;
-      for (auto [iu, u] : itertools::enumerate(C_quv.local_range(1))) {
-        for (auto [iv, v] : itertools::enumerate(C_quv.local_range(2))) {
-          if (u == v) diag_idx.push_back({iu, iv});
-        }
-      }
-      mpi3::communicator q_intra_comm = mpi->comm.split(C_quv.origin()[0], mpi->comm.rank());
-      Timer.start("ALLOC");
-      auto buffer = make_distributed_array<lArray_t>(q_intra_comm, {pgrid3D[1], pgrid3D[2]},
-                                                     {nIpts,nIpts},{block_size[1],block_size[1]});
-      Timer.stop("ALLOC");
-      auto buf_loc = buffer.local();
-      for (auto [iq, q]: itertools::enumerate(C_quv.local_range(0))) {
-        buf_loc() = ComplexType(0.0);
-        for (auto idx: diag_idx) {
-          buf_loc(idx.first, idx.second) = ComplexType(1.0);
-        }
-        auto C2D = C_quv.local()(iq, all, all);
-
-        memory::darray_view_t <lArray_t, mpi3::communicator> Ciq(std::addressof(q_intra_comm),
-                  {pgrid3D[1], pgrid3D[2]}, {nIpts, nIpts}, {C_quv.origin()[1], C_quv.origin()[2]},
-                  {block_size[1], block_size[1]}, C2D);
-
-        if(use_least_squares) {
-          long info = math::nda::slate_ops::least_squares_solve<true>(Ciq,buffer);
-          utils::check(info==0,"  thc::evaluate::least_squares_solve returned info={}.",info);
-        } else {
-          long info = math::nda::slate_ops::lu_solve<true>(Ciq,buffer);
-          utils::check(info==0,"  thc::evaluate::lu_solve returned info={}.",info);
-        }
-        C2D = buf_loc;
-      }
-    }
-
-    if( return_Sinv_Ivec ) {
-      // construct IquG
-      Timer.start("ALLOC");
-      IquG = make_distributed_array<local_uArray_t>(mpi->comm,pgrid3D,Z_quG.global_shape(),
-                  Z_quG.block_size());  
-      Timer.stop("ALLOC");
-      math::nda::slate_ops::multiply(C_quv, Z_quG, *IquG);
-    }    
-
     auto Zloc = Z_quG.local();
 
-    // Store Chi^{q}_{u}(G=0) and \bar(Chi)^{q}_{u}(G=0)
-    // \bar(Chi)^{q}_{v} = (S^{q})^{-1}_{uv} Chi^{q}_{u}
-    // Note: <Chi^q_u | \bar(Chi)^q_v > = delta_uv
+    // 4. Head vector chi_u(q,G=0) = conj(zeta_u(q,G=0)) of every q, on every rank (the rank owning the G = 0 column
+    // of a pool fills it)
+    Timer.start("ZBAR_head");
     auto gv_to_fft = rho_g.gv_to_fft();
     auto g_it = std::find(gv_to_fft.begin(), gv_to_fft.end(),0);
     auto g0_idx = std::distance(gv_to_fft.begin(), g_it);
@@ -2088,54 +2432,138 @@ auto thc::intvec_impl(nda::MemoryArrayOfRank<1> auto const& IPts,
       }
     }
     Z_quG.communicator()->all_reduce_in_place_n(Z_qu.data(), Z_qu.size(), std::plus<>{});
+    Timer.stop("ZBAR_head");
 
-    Timer.start("ALLOC");
-    memory::array<MEM,ComplexType, 2> Zbar_qu(nqpts_ibz, nIpts);
-    memory::array<MEM,ComplexType, 2> S_inv_uv(C_quv.local_shape()[1], C_quv.local_shape()[2]);
-    Timer.stop("ALLOC");
-    for (auto [iq, q]: itertools::enumerate(Z_quG.local_range(0))) {
-      nda::tensor::assign(nda::conj(C_quv.local()(iq, all, all)),S_inv_uv);
-      auto Zbar_u = Zbar_qu(q, C_quv.local_range(1));
-      auto Z_v = Z_qu(q, C_quv.local_range(2));
-      nda::blas::gemv(ComplexType(1.0), S_inv_uv, Z_v, ComplexType(0.0), Zbar_u);
+    if( return_Sinv_Ivec ) {
+      Timer.start("ALLOC_post");
+      IquG = make_distributed_array<memory::host_array<ComplexType,3>>(mpi->comm,pgrid3D,Z_quG.global_shape(),
+                  Z_quG.block_size());  
+      Timer.stop("ALLOC_post");
     }
-    mpi->comm.all_reduce_in_place_n(Zbar_qu.data(), Zbar_qu.size(), std::plus<>{});
+
+    Timer.start("ALLOC_post");
+    nda::array<ComplexType, 2> Zbar_h(nqpts_ibz, nIpts);   // host copy, summed over the world below
+    Zbar_h() = 0.0;
+    Timer.stop("ALLOC_post");
+    // isdf_pivot_symmetry: the symmetry error of the orbitals and the round-off of C(q) and Z(q) are amplified in ζ(q) by the
+    // ill-conditioned solve. The average over the little group of q (with time reversal) removes them from the head vectors
+    // (step 6) and from V(q) (step 8). Aborts if it changes one of them by more than max_asymmetry (relative L2) or by NaN.
+    constexpr double max_asymmetry = 1e-3;
+    std::array<double,3> change = {0.0,0.0,0.0};   // largest change of V, chi and Zbar over the IBZ q
+    long n_asymmetric = 0;                          // number of changes that are not <= max_asymmetry
+    auto record_change = [&](int i, double c) {
+      change[i] = std::max(change[i], c);
+      if(not (c <= max_asymmetry)) ++n_asymmetric;
+    };
+    std::vector<utils::symm_op> symm_list;
+    nda::array<double, 2> q_crys;
+    nda::array<ComplexType, 2> chi_h;   // averaged chi, summed over the world below
+    if(ps) {
+      symm_list = mf->symm_list();
+      q_crys = qpts_to_crystal(*mf, mf->Qpts_ibz());
+      chi_h = nda::zeros<ComplexType>(nqpts_ibz, nIpts);
+    }
+    // Per q of the pool:
+    //   5. S(q,u,v) = sum_G ζ(q,u,G) conj(ζ(q,v,G)), summed over the pool, exactly Hermitian;
+    //   6. S [I | x] = [ζ | ζ(G=0)] for the owned columns I = S^-1 ζ (only if return_Sinv_Ivec) and, on one rank of
+    //      the pool per q, the dual head Zbar = conj(x), with ζ(G=0) = conj(chi). isdf_pivot_symmetry: ζ(G=0) and x averaged
+    //      over the operations that map q to q or -q without a reciprocal lattice vector (the others map G = 0 to another G)
+    const long pool_size = q_intra_comm.size(), pool_rank = q_intra_comm.rank();
+    for (auto [iq, q]: itertools::enumerate(Z_quG.local_range(0))) {
+      Timer.start("ZBAR_gram");
+      thc_gram::pool_gram(Zloc(iq,all,all), gram_uv, q_intra_comm);
+      Timer.stop("ZBAR_gram");
+
+      Timer.start("ZBAR_solve");
+      // Every rank of the pool holds S(q); the dual head of the iq-th local q is solved on rank iq % pool_size only
+      const bool head_owner = (iq % pool_size == pool_rank);
+      const long ncol_I = (return_Sinv_Ivec ? ng_loc : 0), ncol = ncol_I + (head_owner ? 1 : 0);
+      if (ncol > 0) {
+        lArray_t B(nIpts, ncol);
+        if (ncol_I > 0) B(all, nda::range(ncol_I)) = Zloc(iq,all,all);
+        if (head_owner) {
+          for (long iu = 0; iu < nIpts; ++iu) B(iu, ncol_I) = std::conj(ComplexType(Z_qu(q,iu)));
+        }
+        solve_on_rank(gram_uv, B, ncol);
+        if (ncol_I > 0) IquG->local()(iq,all,all) = B(all, nda::range(ncol_I));
+        if (head_owner) {
+          nda::array<ComplexType, 1> x(nIpts);
+          x() = B(all, ncol_I);
+          if (ps) {
+            auto rep = make_little_group_rep(*ps, symm_list, q_crys(q,all), false);
+            nda::array<ComplexType, 1> zeta0(nIpts);
+            for (long iu = 0; iu < nIpts; ++iu) zeta0(iu) = std::conj(ComplexType(Z_qu(q,iu)));
+            record_change(1, average_little_group_vector(rep, zeta0));
+            record_change(2, average_little_group_vector(rep, x));
+            for (long iu = 0; iu < nIpts; ++iu) chi_h(q,iu) = std::conj(zeta0(iu));
+          }
+          for (long iu = 0; iu < nIpts; ++iu) Zbar_h(q,iu) = std::conj(x(iu));
+        }
+      }
+      Timer.stop("ZBAR_solve");
+    }
+    Timer.start("ZBAR_head");
+    mpi->comm.all_reduce_in_place_n(Zbar_h.data(), Zbar_h.size(), std::plus<>{});
+    if(ps) {
+      mpi->comm.all_reduce_in_place_n(chi_h.data(), chi_h.size(), std::plus<>{});
+      Z_qu = chi_h;
+    }
+    Timer.start("ALLOC_post");
+    memory::array<MEM,ComplexType, 2> Zbar_qu(nqpts_ibz, nIpts);
+    Timer.stop("ALLOC_post");
+    Zbar_qu = Zbar_h;
+    Timer.stop("ZBAR_head");
     Timer.stop("ZBAR");
     Timer.start("VCoul");
-    Timer.start("ALLOC");
+    Timer.start("ALLOC_post");
     nda::array<RealType,1> v_zero = {0.0,0.0,0.0};
-    memory::unified_array<ComplexType,1> sqrtVg(rho_g.size());
-    Timer.stop("ALLOC");
-    // multiply Coulomb potential
+    memory::unified_array<ComplexType,1> sqrtVg(coul_slots.size());
+    Timer.stop("ALLOC_post");
+    // 7. Z̃(q,u,g) = sqrt(v(|G_q - Q|)) ζ(q,u,g) (G_q = G for "origin"), the Coulomb potential
     for( auto [iq,q] : itertools::enumerate(Z_quG.local_range(0)) ) {
-      vG.evaluate(sqrtVg,mf->lattv(),rho_g.g_vectors(),v_zero,Q(q,all));
-      for( auto& v: sqrtVg ) v = std::sqrt(v);
-      if constexpr (MEM==HOST_MEMORY) {
-        for( auto iu : nda::range(Z_quG.local_shape()[1]) )
-          for( auto [ig, g] : itertools::enumerate(Z_quG.local_range(2)) ) {
-            Zloc(iq, iu, ig) *= sqrtVg(g);
-          }
+      if(ecut_center == "q") {
+        // Using the labels G_q of the slots in S_q: sqrtVg(g) = sqrt(v(|G_q - Q|))
+        auto [miller,gcart,in_sphere] = coulomb_sphere_labels(Q(q,all));
+        memory::unified_array<RealType,2> gv_q(coul_slots.size(),3);
+        for( long g=0; g<coul_slots.size(); ++g )
+          for( int a=0; a<3; ++a ) gv_q(g,a) = gcart(g,a);
+        vG.evaluate(sqrtVg,mf->lattv(),gv_q,v_zero,Q(q,all));
       } else {
-        nda::tensor::elementwise(ComplexType(1.0),sqrtVg(Z_quG.local_range(2)),"g",
-                                 ComplexType(1.0),Zloc(iq,all,all),"ug",nda::tensor::op::MUL);
+        // Using rho_g.g_vectors()
+        vG.evaluate(sqrtVg,mf->lattv(),rho_g.g_vectors(),v_zero,Q(q,all));
+      }
+      for( auto& v: sqrtVg ) v = std::sqrt(v);
+      for( auto iu : nda::range(Z_quG.local_shape()[1]) )
+        for( auto [ig, g] : itertools::enumerate(Z_quG.local_range(2)) ) {
+          Zloc(iq, iu, ig) *= sqrtVg(g);
+        }
+    }
+    // 8. V(q,u,v) = sum_G Z̃(q,u,G) conj(Z̃(q,v,G)) / (Omega Nk), summed over the pool, the own v columns kept;
+    //    isdf_pivot_symmetry: averaged over the magnetic little group of q
+    for( auto [iq,q] : itertools::enumerate(Z_quG.local_range(0)) ) {
+      thc_gram::pool_gram(Zloc(iq,all,all), gram_uv, q_intra_comm);
+      if(ps) {
+        auto rep = make_little_group_rep(*ps, symm_list, q_crys(q,all));
+        auto [diff, norm] = average_little_group_columns(rep, gram_uv, C_quv.local_range(2), C_quv.local()(iq,all,all));
+        std::array<double,2> sums = {diff, norm};
+        q_intra_comm.all_reduce_in_place_n(sums.data(), 2, std::plus<>{});
+        record_change(0, std::sqrt(sums[0]/sums[1]));
+      } else {
+        C_quv.local()(iq,all,all) = gram_uv(all,C_quv.local_range(2));
       }
     }
-    math::nda::slate_ops::multiply(Z_quG,dagger(Z_quG),C_quv);
+    if(ps) {
+      mpi->comm.all_reduce_in_place_n(change.data(), 3, mpi3::max<>{});
+      mpi->comm.all_reduce_in_place_n(&n_asymmetric, 1, std::plus<>{});
+      app_log(2, "  Little-group average of the ISDF fit: largest relative change of V(q) {:.1e}, chi {:.1e}, Zbar {:.1e}",
+              change[0], change[1], change[2]);
+      utils::check(n_asymmetric == 0, "thc::intvec_impl: the ISDF fit does not have the symmetry of the little group of q: "
+                   "relative change by the average of V(q) {:.1e}, chi {:.1e}, Zbar {:.1e} (limit {:.0e}; or NaN).",
+                   change[0], change[1], change[2], max_asymmetry);
+    }
     nda::tensor::scale(ComplexType(1.0)/mf->volume()/mf->nkpts(), C_quv.local());
     Timer.stop("VCoul");
-    if constexpr (MEM==DEVICE_MEMORY) {
-      Timer.start("ALLOC");
-      math::nda::distributed_array<local_Array_t,mpi3::communicator> C_quv_(
-          std::addressof(mpi->comm),C_quv.grid(),C_quv.global_shape(),C_quv.local_shape(),
-          C_quv.origin(),C_quv.block_size());
-      Timer.stop("ALLOC");
-      C_quv_.local() = C_quv.local();	
-      return std::make_tuple(std::move(C_quv_), std::move(Z_qu), std::move(Zbar_qu), 
-                             std::move(IquG));
-    } else {
-      return std::make_tuple(std::move(C_quv), std::move(Z_qu), std::move(Zbar_qu),
-                             std::move(IquG));
-    }
+    return std::make_tuple(std::move(C_quv), std::move(Z_qu), std::move(Zbar_qu), std::move(IquG));
 
   } else {
 
@@ -2143,6 +2571,7 @@ auto thc::intvec_impl(nda::MemoryArrayOfRank<1> auto const& IPts,
     return Z_quG;
 
   } // constexpr (return_coul_matrix) 
+  } // MEM == HOST_MEMORY
 
 }
 
@@ -2165,6 +2594,7 @@ auto thc::intvec_impl(int iq, nda::MemoryArrayOfRank<1> auto const& IPts,
 
   auto Q  = mf->Qpts()(iq,all);
   long nIpts = IPts.shape()[0];
+  detail::check_npts_vs_pw(nIpts, npw_min, ecut, mf->has_wfc_grid());
   long nspins = mf->nspin_in_basis();
   long npol = mf->npol_in_basis();
   long nkpts = mf->nkpts();

@@ -47,28 +47,30 @@ namespace bdft_tests
 using utils::VALUE_EQUAL;
 using utils::ARRAY_EQUAL;
 
+// generate_dmatrix<true> (sparse, every entry of a degenerate block stored) vs generate_dmatrix<false> (dense), both with
+// row normalization, on qe_lih222_sym, qe_lih223_sym and qe_si333_sym: the symmetry map is identical and
+// ||D_sparse - D_dense||_F <= 1e-13 for every D.
 TEST_CASE("qe_dmat", "[mean_field_qe]")
 {
- // auto [outdir,prefix] = utils::utest_filename("qe_lih222_sym");
   auto& mpi = utils::make_unit_test_mpi_context();
-  auto [outdir,prefix] = utils::utest_filename(mf::qe_source);
-  mf::qe::qe_readonly mf(mpi, outdir,prefix);
+  for (std::string fixture : {"qe_lih222_sym", "qe_lih223_sym", "qe_si333_sym"}) {
+    auto [outdir,prefix] = utils::utest_filename(fixture);
+    mf::qe::qe_readonly mf(mpi, outdir,prefix);
 
-  auto bz = mf.bz();
-  auto slist = utils::find_inverse_symmetry(bz.qsymms,bz.symm_list);
-  
-  auto [sk,dm] = utils::generate_dmatrix<false>(mf, bz.symm_list, slist);
-  auto [sk_s,dm_s] = utils::generate_dmatrix<true>(mf, bz.symm_list, slist);
-  REQUIRE( nda::sum(sk-sk_s) == 0 );
-  REQUIRE( dm.shape()[0] == dm_s.size() );
-  for(int i=0; i<dm.shape()[0]; ++i)
-  {
-    // lazy
-    auto Acsr = math::sparse::to_mat(dm_s[i]);
-    auto d = nda::frobenius_norm(Acsr-dm.local()(i,nda::ellipsis{}));
-    REQUIRE(d < 1e-6); 
+    auto bz = mf.bz();
+    auto slist = utils::find_inverse_symmetry(bz.qsymms,bz.symm_list);
+
+    auto [sk,dm] = utils::generate_dmatrix<false>(mf, bz.symm_list, slist);
+    auto [sk_s,dm_s] = utils::generate_dmatrix<true>(mf, bz.symm_list, slist);
+    REQUIRE( sk == sk_s );
+    REQUIRE( dm.shape()[0] == dm_s.size() );
+    for(int i=0; i<dm.shape()[0]; ++i)
+    {
+      auto Acsr = math::sparse::to_mat(dm_s[i]);
+      auto d = nda::frobenius_norm(Acsr-dm.local()(i,nda::ellipsis{}));
+      REQUIRE(d <= 1e-13);
+    }
   }
-
 }
 
 template<MEMORY_SPACE MEM>

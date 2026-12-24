@@ -87,6 +87,9 @@ def run_hf(params, h_int, h_int_exchange=None):
           with ``fix_density=True`` on such a ground state.
         - ``mu_tolerance`` *(float, optional, default ``1e-9``)* — tolerance for the
           chemical potential search.
+        - ``thc_symmetry`` *(bool, optional, default ``False``)* — evaluate the exchange at the IBZ k-points
+          with the permutation of the THC points under the space group, on top of the reduction of the k and q
+          meshes to the IBZ. Needs a THC made with ``thc_symmetry=True``.
         - ``div_treatment`` *(str, optional, default ``"gygi"``)* — treatment of the
           Coulomb kernel divergence at q→0. Common choices:
 
@@ -104,6 +107,14 @@ def run_hf(params, h_int, h_int_exchange=None):
           - ``"_2d"`` — restricts the extrapolation to the xy-plane; use for 2D
             materials.
           - ``"_metal"`` — enforces ε⁻¹(q=0, ω=0) → 0; use for metallic systems.
+          - ``"_closed"`` — fits along the symmetry-closed set of directions, the orbit of
+            ±b₁, ±b₂, ±b₃ under the lattice and q-mesh point group (face-centered cubic adds
+            ±(b₁+b₂+b₃), body-centered cubic gives the 12 ⟨110⟩, hexagonal adds ±(b₁-b₂) for b₁, b₂ at 60° (QE ibrav 4); simple
+            cubic, tetragonal and orthorhombic are unchanged), instead of the three crystal
+            axes alone. The extrapolated head is then invariant under the point group, as the head
+            of a response to a symmetry-breaking perturbation (``run_lr``, ``run_lr_efield``) must
+            be. A ``run_lr`` on a ground state reads the treatment from its checkpoint, so the
+            ground state and the response use the same directions. Not the default.
 
         - ``hf_div_treatment`` *(str, optional, default ``"gygi"``)* — divergence
           treatment for the HF exchange Madelung term. Only ``"gygi"`` and
@@ -141,6 +152,9 @@ def run_hf(params, h_int, h_int_exchange=None):
             representation).
           - ``eps`` *(float, optional)* — explicit accuracy target; alternative to
             ``prec``.
+          - ``dlr_nodes`` *(str, optional, default ``"value_based"``)* — selection of the DLR
+            tau and Matsubara nodes. ``"cppdlr"`` takes those of the cppdlr library, on which
+            the scGW loop is unstable at some ``wmax``.
 
         - ``iter_alg`` *(dict, optional)* — SCF mixing algorithm settings:
 
@@ -237,6 +251,19 @@ def run_gw(params, h_int,
             correlated subspace.
         - ``dump_w_to_h5`` *(bool, optional, default ``False``)* — if ``True``,
           saves the screened interaction W to the checkpoint file.
+        - ``thc_symmetry`` *(bool, optional, default ``False``)* — use the space-group symmetry
+          among the THC points, on top of the reduction of the k and q meshes to the IBZ: sets the default of
+          ``pivot_permutation`` to ``True``. Needs a THC made with ``thc_symmetry=True``.
+        - ``pivot_permutation`` *(bool, optional, default ``thc_symmetry``)* — opt-in fast symmetry
+          path of Pi, W and the self-energy (``screen_type="rpa"``, THC pivots closed under the space group
+          and listed orbit by orbit). Pi and Sigma lift G at the IBZ k-points only, W is solved in the irrep
+          blocks of the little group of each IBZ q, and only one of the pivot blocks (o, o') and (o', o) is
+          computed. It replaces the former ``w_irrep_blocks``, ``unordered_pair_orbits``,
+          ``real_pair_orbits``, ``cache_G_R_reps`` and ``W_ranks_per_matrix`` options, which now abort.
+          When the run is not eligible (nspin or npol is not 1, ``dump_w_to_h5``, the THC Coulomb kernel not
+          in core) the GW step runs the dense path and the reason is logged. The run aborts if the THC has
+          fewer closed pivot blocks than ranks along an axis of the (P, Q) grid (the HF exchange also needs them):
+          use a rank count whose most-square grid has at most that many ranks per axis.
 
     h_int : ThcCoulomb or CholCoulomb
         Primary Coulomb interaction object, used for both the polarizability and
@@ -405,6 +432,14 @@ def run_qpgw(params, h_int,
               h_int_hf = h_int_hf, h_int_hartree = h_int_hartree, h_int_exchange = h_int_exchange,
               projector_info = None, local_polarizabilities = None)
 
+def _full_bz_h_int(h_int, caller):
+    """The in-memory full-BZ view of a symmetry-reduced h_int (thc_symmetry of run_lr and run_phonon, named by caller)"""
+    if h_int.nkpts_ibz() == h_int.nkpts():
+        raise ValueError(f"{caller}: thc_symmetry needs the THC of the symmetry-reduced mean field (nkpts_ibz < nkpts), not its "
+                         "full-BZ view or an unfolded one.")
+    return h_int.full_bz_view(h_int.mf().full_bz_view())
+
+
 def run_lr(params, h_int, q_vec, DeltaH0_skij,
            include_hartree=True, include_exchange=True,
            gw_mode="none",
@@ -412,18 +447,19 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
            DeltaX_left=None, DeltaX_right=None,
            DeltaV_qPQ=None,
            screened_interaction_file=None,
-           recompute_W=False,
+           recompute_W=None,
            unperturbed="checkpoint",
            split_sigma_terms=False,
            div_treatment=None,
-           save_DeltaG=True,
+           save_DeltaG=False,
            nbnd_save=None,
            method=None,
            precond_method="none",
            precond_tol=None, precond_max_iter=None,
            hessian="none",
            *, projector_info=None, local_polarizabilities=None, lr_impurity_response=None,
-           reuse_W=False, exclude_hartree_head=False, DeltaH_mwskij=None):
+           reuse_W=False, exclude_hartree_head=False, DeltaH_mwskij=None, tr_pairing=None,
+           w_irrep_blocks=None, thc_symmetry=False):
     """
     Run unified linear response calculation.
 
@@ -456,7 +492,11 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
           converged DeltaDm, so a run that does not do IBC should leave this off.
           npol > 1 is not supported for the _PQ output.
     h_int : ThcCoulomb
-        THC ERI handler
+        THC ERI handler. With a symmetry-reduced ground state pass the in-memory view
+        ``h_int.full_bz_view(mf.full_bz_view())``: the IBZ checkpoint is expanded to the full BZ in memory and no
+        unfolded h5 file is written. On a view ``recompute_W=True`` is required whenever W is read (a GW kernel or
+        HSEX), and ``unperturbed="mf_dft"``, ``include_xc``, ``qp_static_sigma``, the local projection (embedding)
+        and ``DeltaX``/``DeltaV_qPQ`` are rejected. A view serves linear response only.
     q_vec : array-like
         Perturbation wavevector in crystal coordinates, shape (3,)
     DeltaH0_skij : np.ndarray or None
@@ -533,8 +573,9 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
         If True, recompute W on the fly from the checkpoint Green's function
         (RPA: Π = eval_Pi_qdep(G), W_c = dyson_W_from_Pi_tau(Π)) instead of
         reading it from disk. Guarantees W is consistent with the currently-
-        loaded THC. Standard GW (RPA) only; requires the no-symmetry (full-q)
-        ground state. Default False.
+        loaded THC. Standard GW (RPA) only; requires a full-BZ ``h_int``
+        (no-symmetry ground state, or a full_bz_view of a symmetry-reduced
+        one, which has no other source of W). Default: thc_symmetry.
     unperturbed : str, optional
         Unperturbed reference (default "checkpoint"):
         - "checkpoint": interacting G rebuilt from the checkpoint F+Σ (scGW LR)
@@ -559,15 +600,38 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
         DeltaSigma_tskij = term 1 (dG0·W_c0), DeltaSigma_term2_tskij = term 2
         (G0·dW0). Requires gw_mode="full", max_iter=1 and mixing >= 1. See
         run_lr_g0w0.
+    tr_pairing : bool, optional
+        For a time-reversal-even static perturbation on a full-BZ ground state, solve ΔW for one member
+        of each pair {q, −(q+Q)} and reconstruct its partner by transposition. Evaluate each of ΔΠ and ΔΣ on
+        half of the pivot pairs and use the same transpose relation to complete them.
+        The code checks the sewing relation for ΔG at two τ points. THC fitting errors can break this
+        symmetry, especially at time-reversal-invariant momenta (TRIM), and cause differences from
+        dense results; these depend on the number of ranks, since the halves are cut at the pivot blocks of the ranks.
+        Requires gw_mode="full", nspin = npol = 1, no DeltaX_left/DeltaX_right,
+        no dynamic source and no local projection. Defaults to thc_symmetry with gw_mode="full".
+    thc_symmetry : bool, optional
+        Use the symmetry among the THC points (default False): pass the THC and ground state of a symmetry-reduced (IBZ)
+        mean field, both made with thc_symmetry=True; ΔH0 and the outputs are on the full BZ (mf.full_bz_view()).
+        h_int is replaced by its full-BZ view in memory, recompute_W is on and, with gw_mode="full" (method="GW"), tr_pairing
+        and w_irrep_blocks too (tr_pairing not with DeltaH_mwskij or nspin = 2). An option given explicitly wins: a ΔH0 that is not time-reversal even needs tr_pairing=False.
+        A view does not take DeltaX, DeltaV_qPQ or a local projection.
+    w_irrep_blocks : bool, optional
+        In full GW, apply equilibrium W in little-group blocks. Requires closed pivots and stored parent
+        symmetry. Retains all ΔΠ blocks. Projecting W can change results if the inputs break symmetry.
+        The products need every W(iω, q) matrix on one rank. The q points of the Dyson (all, or one per pair with
+        tr_pairing) are split in q pools up to as many ranks as q points, and in frequency ranges up to nw times
+        that, with nw the number of bosonic frequencies of the half mesh. With more ranks all products are dense, as
+        they are for individual W matrices whose relative Frobenius projection error exceeds 1e-7. Default:
+        thc_symmetry with gw_mode="full".
     div_treatment : str or None, optional
         Divergence treatment for the ε⁻¹ head. Accepted only for
         unperturbed="mf_dft"; a hard error otherwise, since the LR run must reuse
         the ground-state treatment, read from "scf/div_treatment" and
         "scf/hf_div_treatment" in the checkpoint.
     save_DeltaG : bool, optional
-        Write DeltaG_tskij to the checkpoint (default True). It is the largest
-        LR dataset and nothing downstream reads it back, so a phonon sweep can
-        turn it off.
+        Write DeltaG_tskij to the checkpoint (default False). It is the largest
+        LR dataset; pass True for post-processing that reads it (IBC, finite-difference
+        comparisons).
     hessian : {"none", "plain", "symmetric"}, optional
         Free-energy hessian (default "none"; a bool raises TypeError).
         "plain" writes the plain contraction ``hessian`` (linear in ΔDm; its
@@ -772,10 +836,18 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
             DeltaH_mwskij = DeltaH_mwskij[None]
     else:
         DeltaH_mwskij = None
-    source_error = MPI.COMM_WORLD.bcast(source_error, root=0)
+    source_error, has_dynamic_source = MPI.COMM_WORLD.bcast((source_error, DeltaH_mwskij is not None), root=0)
     if source_error is not None:
         raise ValueError(source_error)
 
+    if thc_symmetry:
+        h_int = _full_bz_h_int(h_int, "run_lr")
+    # thc_symmetry sets the options that are not given; the two ΔW options exist for the full kernel only
+    full_kernel = (gw_mode == "full") if method is None else (method == "GW")
+    if tr_pairing is None:  # tr_pairing takes neither a dynamic source nor nspin = 2
+        tr_pairing = thc_symmetry and full_kernel and not has_dynamic_source and h_int.nspin() == 1
+    w_irrep_blocks = (thc_symmetry and full_kernel) if w_irrep_blocks is None else w_irrep_blocks
+    recompute_W = (thc_symmetry and screened_interaction_file is None) if recompute_W is None else recompute_W
     if recompute_W and screened_interaction_file is not None:
         raise ValueError(
             "run_lr: screened_interaction_file and recompute_W are mutually "
@@ -824,9 +896,11 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
     # Unperturbed reference and split-term output (one-shot G0W0@DFT).
     lr_params["unperturbed"] = str(unperturbed)
     lr_params["split_sigma_terms"] = bool(split_sigma_terms)
+    lr_params["tr_pairing"] = bool(tr_pairing)
+    lr_params["w_irrep_blocks"] = bool(w_irrep_blocks)
     if div_treatment is not None:
         lr_params["div_treatment"] = str(div_treatment)
-    # LR output volume (read by C++ dump_lr). Defaults keep the checkpoint as-is.
+    # LR output volume (read by C++ dump_lr). By default DeltaG_tskij is not written and nothing is trimmed.
     lr_params["save_DeltaG"] = bool(save_DeltaG)
     if nbnd_save is not None:
         lr_params["nbnd_save"] = int(nbnd_save)
@@ -876,7 +950,7 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
     return niter, delta_mu
 
 def run_lr_g0w0(params, h_int, q_vec, DeltaH0_skij, div_treatment=None,
-                save_DeltaG=True, nbnd_save=None):
+                save_DeltaG=False, nbnd_save=None):
     """
     One-shot G0W0@DFT electron-phonon linear response.
 
@@ -901,8 +975,8 @@ def run_lr_g0w0(params, h_int, q_vec, DeltaH0_skij, div_treatment=None,
         DeltaSigma_GdW_tskij = the G0·dW0 piece, broken out separately
         DeltaF_skij          = exchange ΔK (= -dG0·v, the v part of dG0·W0)
         DeltaG_tskij         = G0·(ΔH0 + ΔF + ΔΣ)·G0, the Dyson response to the
-                               one-shot ΔF/ΔΣ (save_DeltaG=True); DeltaDm_skij
-                               is its density matrix
+                               one-shot ΔF/ΔΣ (written only with save_DeltaG=True);
+                               DeltaDm_skij is its density matrix
     so dG0·W_c0 = DeltaSigma_tskij - DeltaSigma_GdW_tskij, and the full
     dG0·W0 = DeltaF_skij + (DeltaSigma_tskij - DeltaSigma_GdW_tskij). No output
     holds dG0 = G0·ΔH0·G0 itself.
@@ -914,7 +988,8 @@ def run_lr_g0w0(params, h_int, q_vec, DeltaH0_skij, div_treatment=None,
         The checkpoint is used only for the IAFT grid + metadata; G0 is rebuilt
         from the mean field.
     h_int : ThcCoulomb
-        THC ERI handler. Requires the no-symmetry (full-q) ground state.
+        THC ERI handler. Requires the no-symmetry (full-q) ground state; a
+        full_bz_view is rejected.
     q_vec : array-like
         Perturbation wavevector in crystal coordinates, shape (3,).
     DeltaH0_skij : np.ndarray or None
@@ -930,9 +1005,8 @@ def run_lr_g0w0(params, h_int, q_vec, DeltaH0_skij, div_treatment=None,
         and a mean-field checkpoint carries no ground-state value to inherit.
         Use "gygi_metal" for metals; see run_lr's ``div_treatment`` entry.
     save_DeltaG : bool, optional
-        Write DeltaG_tskij to the checkpoint (default True). A one-shot G0W0
-        sweep reads only ΔΣ / ΔF back, so turning it off keeps the largest
-        dataset off disk for the duration of the run.
+        Write DeltaG_tskij, the largest LR dataset, to the checkpoint (default
+        False). The call returns no ΔG, so pass True to have it on disk.
     nbnd_save : int or None, optional
         Keep only the leading nbnd_save x nbnd_save band block of the
         imaginary-time arrays. See run_lr for the full description.
@@ -982,7 +1056,8 @@ def run_lr_qpgw(params, h_int, q_vec, DeltaH0_skij,
         prefix/output/input_type/input_iter (see run_lr). Must point at a
         converged qpGW checkpoint.
     h_int : ThcCoulomb
-        THC ERI handler. Requires the no-symmetry (full-q) ground state.
+        THC ERI handler. Requires the no-symmetry (full-q) ground state; a
+        full_bz_view is rejected.
     q_vec : array-like
         Perturbation wavevector in crystal coordinates, shape (3,).
     DeltaH0_skij : np.ndarray or None
@@ -1106,9 +1181,10 @@ def lr_qp_approx(h_int, prefix, DeltaSigma_tskij, MO_skia, E_ska, mu,
     DeltaSigma_tskij : np.ndarray
         Dynamic ΔΣ_k(τ), shape (nt, ns, nk, nb, nb), complex.
     MO_skia : np.ndarray
-        Frozen QP MO coefficients C, shape (ns, nk, nb, nb), complex.
+        Frozen QP MO coefficients C, shape (ns, nk, nb, nb), complex. Must be on h_int's
+        mean-field bands and k grid.
     E_ska : np.ndarray
-        Frozen QP energies ε, shape (ns, nk, nb), complex.
+        Frozen QP energies ε, shape (ns, nk, nb), complex. Same bands and k grid as MO_skia.
     mu : float
         Frozen chemical potential.
     kpq_map : np.ndarray
@@ -1185,6 +1261,8 @@ def run_lr_gw_sigma_DeltaG(params, h_int, q_pert, DeltaG_tskij, div_corr=True):
     params : dict
         Parameters including:
         - prefix: Input checkpoint prefix (reads {prefix}.mbpt.h5)
+        - tr_pairing: bool, default False. Compute ΔΣ on half of the pivot pairs and complete it by time reversal;
+          valid only for a time-reversal-even ΔG, which is checked (the call aborts otherwise).
     h_int : ThcCoulomb
         THC ERI handler
     q_pert : array-like
@@ -1371,6 +1449,8 @@ def run_lr_gw_W(params, h_int, q_pert, DeltaPi_tqPQ):
     params : dict
         Parameters including:
         - prefix: Input checkpoint prefix (reads {prefix}.mbpt.h5)
+        - tr_pairing: bool, default False. Evaluate ΔW on the representatives of the pairs {q, -(q+Q)} only; see
+          run_lr. The ΔΠ parity check covers only pairs whose second member is reconstructed.
     h_int : ThcCoulomb
         THC ERI handler
     q_pert : array-like
@@ -1448,6 +1528,8 @@ def run_lr_gw_sigma_DeltaW(params, h_int, q_pert, G_tskij, DeltaW_qtPQ, div_corr
     params : dict
         Parameters including:
         - prefix: Input checkpoint prefix (reads {prefix}.mbpt.h5)
+        - tr_pairing: bool, default False. Compute ΔΣ on half of the pivot pairs and complete it by time reversal;
+          valid only for a ΔW that is time-reversal even (computed with tr_pairing); not checked.
     h_int : ThcCoulomb
         THC ERI handler
     q_pert : array-like

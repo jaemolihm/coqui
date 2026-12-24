@@ -219,22 +219,20 @@ inline auto dyson_tau_proc_grid(long nproc, long nkpts_ibz)
   return std::array<long, 5>{1, 1, nkpools, np_i, np_j};
 }
 
-// check_leakage gates the IAFT leakage diagnostic (small but non-negligible cost).
+// check_leakage gates the IAFT leakage diagnostic (small but non-negligible cost). staging: see redistribute_staging_t.
 template<math::shm::SharedArray sArr_t>
 auto distributed_tau_to_w(mpi3::communicator& comm,
                           const sArr_t& X_tau_shm,
                           const imag_axes_ft::IAFT& FT,
                           std::array<long, 5> w_grid, std::array<long, 5> w_bsize={0},
-                          bool check_leakage = true)
+                          bool check_leakage = true,
+                          math::nda::redistribute_staging_t<ComplexType>* staging = nullptr)
   requires( ::nda::get_rank<std::decay_t<sArr_t>> == 5 ) {
   decltype(nda::range::all) all;
   using math::nda::make_distributed_array;
   using Array_5D_t = nda::array<ComplexType, 5>;
   auto [nts, ns, nkpts, nbnd, _] = X_tau_shm.shape();
   auto nw = FT.nw_f();
-
-  if (check_leakage and nda::sum(X_tau_shm.local()) != ComplexType(0.0))
-    FT.check_leakage(X_tau_shm, imag_axes_ft::fermion, "self-energy");
 
   auto t_pgrid = dyson_tau_proc_grid(comm.size(), nkpts);
 
@@ -249,16 +247,25 @@ auto distributed_tau_to_w(mpi3::communicator& comm,
     nda::array<ComplexType, 5> X_t_sub(nts, ns, nk_loc, ni_loc, nj_loc);
     X_t_sub = X_tau_shm.local()(all, all, k_rng, i_rng, j_rng);
 
+    // Leakage of this rank's (k,i,j) slab; check_leakage takes the max over comm. Skipped when X is exactly zero
+    // on all ranks (static self-energy).
+    int is_nonzero = check_leakage and nda::sum(X_t_sub) != ComplexType(0.0);   // true if this slab is nonzero
+    comm.all_reduce_in_place_n(&is_nonzero, 1, mpi3::max<>{});
+    if (is_nonzero) FT.check_leakage(X_t_sub, imag_axes_ft::fermion, std::addressof(comm), "self-energy");
+
     auto X_w_loc = dX_wskij.local();
     FT.tau_to_w(X_t_sub, X_w_loc, imag_axes_ft::fermion);
   }
 
   auto dX_wskij_out = make_distributed_array<Array_5D_t>(
       comm, w_grid, {nw, ns, nkpts, nbnd, nbnd}, w_bsize);
-  math::nda::redistribute(dX_wskij, dX_wskij_out);
+  math::nda::redistribute(dX_wskij, dX_wskij_out, ComplexType(1.0), ComplexType(0.0), staging);
   return dX_wskij_out;
 }
 
+/**
+ * A_ij <- (A_ij + A_ij^dagger)/2 over the last two axes of A_ij.
+ */
 template<nda::MemoryArray Array_t>
 void hermitize_in_tau(Array_t &&A_ij, std::string name="") {
   constexpr int rank = ::nda::get_rank<Array_t>;
@@ -272,17 +279,38 @@ void hermitize_in_tau(Array_t &&A_ij, std::string name="") {
   long dim0 = std::accumulate(A_ij.shape().begin(), A_ij.shape().end()-2, 1, std::multiplies<>{});
   auto A_Iij = nda::reshape(A_ij, std::array<long,3>{dim0,nbnd,nbnd});
   nda::array<value_type, 2> buffer(nbnd, nbnd);
-  for (size_t I=0; I<dim0; ++I) {
+  for (long I=0; I<dim0; ++I) {
     buffer = ( A_Iij(I,nda::ellipsis{}) + nda::conj(nda::transpose(A_Iij(I,nda::ellipsis{}))) ) * 0.5;
     A_Iij(I,nda::ellipsis{}) = buffer;
   }
+}
+
+/**
+ * hermitize_in_tau of a node-shared array, with the matrices split between the ranks of node_comm (every rank of the
+ * node calls it). Called by scf_loop for F, K, Sigma, Dm and G; the matrices are independent, so the result is
+ * bitwise that of the serial call.
+ */
+template<typename sArray>
+void hermitize_in_tau_node_parallel(mpi3::shared_communicator &node_comm, sArray &sA, std::string name="") {
+  auto shape = sA.shape();
+  long dim0 = 1;
+  for (size_t i = 0; i + 2 < shape.size(); ++i) dim0 *= shape[i];
+  long nbnd = shape[shape.size()-1];
+  // 1. This rank's slice [I_begin, I_end) of the leading-axes-flattened matrices
+  auto [I_begin, I_end] = itertools::chunk_range(0, dim0, long(node_comm.size()), long(node_comm.rank()));
+  auto A_Iij = nda::reshape(sA.local(), std::array<long,3>{dim0, nbnd, nbnd});
+  sA.win().fence();
+  // 2. A <- (A + A^dagger)/2 on the slice
+  hermitize_in_tau(A_Iij(nda::range(I_begin, I_end), nda::ellipsis{}), name);
+  sA.win().fence();
 }
 
 auto get_mf_MOs(utils::mpi_context_t<mpi3::communicator> &context, mf::MF &mf)
   -> std::tuple<sArray_t<Array_view_4D_t>, sArray_t<Array_view_3D_t> >;
 
 void update_MOs(sArray_t<Array_view_4D_t> &sMO_skij, sArray_t<Array_view_3D_t> &sE_ski,
-                const sArray_t<Array_view_4D_t> &sF_skij, const sArray_t<Array_view_4D_t> &sS_skij);
+                const sArray_t<Array_view_4D_t> &sF_skij, const sArray_t<Array_view_4D_t> &sS_skij,
+                nda::array_const_view<int, 1> nbnd_k);
 
 void update_Dm(sArray_t<Array_view_4D_t> &sDm_skij,
                const sArray_t<Array_view_4D_t> &sMO_skij, const sArray_t<Array_view_3D_t> &sE_ski,
@@ -321,13 +349,15 @@ double compute_Nelec(double mu, const mf::MF &mf, const sArray_t<Array_view_3D_t
  * @param mu            - [INPUT] chemical potential
  * @param FT            - [INPUT] Fourier transform driver on imaginary axes
  * @param qp_params    - [INPUT] setups for quasiparticle eqn
+ * @param nbnd_k        - [INPUT] active band count per k of the tensors (nkpts,); padded bands (a >= nbnd_k(k)) are skipped and keep their input E (0 from update_MOs)
  */
 void solve_qp_eqn(sArray_t<Array_view_3D_t> &sE_ska,
                   const sArray_t<Array_view_5D_t> &sSigma_tskij,
                   const sArray_t<Array_view_4D_t> &sVhf_skij,
                   const sArray_t<Array_view_4D_t> &sMO_skia,
                   double mu,
-                  const imag_axes_ft::IAFT &FT, qp_params_t &qp_params);
+                  const imag_axes_ft::IAFT &FT, qp_params_t &qp_params,
+                  nda::array_const_view<int, 1> nbnd_k);
 
 /**
  * Given a dynamic self-energy in the primary basis, return the static approximation (Phys. Rev. Lett. 96, 226402 (2006)) of it
@@ -342,12 +372,14 @@ void solve_qp_eqn(sArray_t<Array_view_3D_t> &sE_ska,
  * @param mu           - [INPUT] chemical potential
  * @param FT           - [INPUT] Fourier transform driver on imaginary axes
  * @param qp_params   - [INPUT] setups for quasi-paritcle eqn, including mode "qp_energy" or mode "fermi"
+ * @param nbnd_k       - [INPUT] active band count per k of the tensors (nkpts,); the MO matrix is inverted on the active bands [0, nbnd_k(k)) only
  * @return static approximation to the dynamic self-energy in the primary basis
  */
 auto qp_approx(const sArray_t<Array_view_5D_t> &sSigma_tskij,
                const sArray_t<Array_view_4D_t> &sMO_skia,
                const sArray_t<Array_view_3D_t> &sE_ska, double mu,
-               const imag_axes_ft::IAFT &FT, qp_params_t &qp_params)
+               const imag_axes_ft::IAFT &FT, qp_params_t &qp_params,
+               nda::array_const_view<int, 1> nbnd_k)
   -> sArray_t<Array_view_4D_t>;
 
 /**
@@ -377,13 +409,15 @@ auto qp_approx(const sArray_t<Array_view_5D_t> &sSigma_tskij,
  * @param q_is_gamma        - [INPUT] whether q ≈ 0 (enables Hermitization)
  * @param FT                - [INPUT] imaginary-axes Fourier transform driver
  * @param qp_params         - [INPUT] AC/off-diagonal parameters (frozen qpGW run)
+ * @param nbnd_k            - [INPUT] active band count per k of the tensors (nkpts,); row a of ΔV(k) is active below nbnd_k(kpq_map(k)), column b below nbnd_k(k)
  * @return static ΔV_QPGW(k) in the primary basis, (ns, nkpts, nb, nb)
  */
 auto lr_qp_approx(const sArray_t<Array_view_5D_t> &sDeltaSigma_tskij,
                   const sArray_t<Array_view_4D_t> &sMO_skia,
                   const sArray_t<Array_view_3D_t> &sE_ska, double mu,
                   const nda::array<int, 1> &kpq_map, bool q_is_gamma,
-                  const imag_axes_ft::IAFT &FT, const qp_params_t &qp_params)
+                  const imag_axes_ft::IAFT &FT, const qp_params_t &qp_params,
+                  nda::array_const_view<int, 1> nbnd_k)
   -> sArray_t<Array_view_4D_t>;
 
 /**
@@ -493,10 +527,11 @@ double update_mu(double old_mu, dyson_type& dyson, const mf::MF &mf,
  * Compute the total number of electrons as a function of mu and spectra
  * @param mu - [INPUT] chemical potential
  * @param spectra - [INPUT] eigenvalues of F + Sigma(iwn)
- * @return - Nelec
+ * @param comm - [INPUT] the Matsubara sum is striped over its ranks (collective: every rank calls with the same mu)
+ * @return - Nelec, the value of rank 0 of comm on every rank
  */
 double compute_Nelec(double mu, const nda::array<ComplexType, 4> &spectra,
-                     const mf::MF &mf, const imag_axes_ft::IAFT &FT);
+                     const mf::MF &mf, const imag_axes_ft::IAFT &FT, mpi3::communicator &comm);
 
 /**
  * Mixing (damping or DIIS) of the effective quasiparticle Hamiltonian Heff of one qp-SCF

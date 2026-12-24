@@ -26,7 +26,7 @@ namespace solvers {
 
   lr_scr_coulomb_t::lr_scr_coulomb_t(const imag_axes_ft::IAFT* ft,
                                      nda::array<double, 1> q_pert)
-    : _Timer(), _scr_fourier(ft), _q_pert(std::move(q_pert)) {
+    : _Timer(), _ft(ft), _scr_fourier(ft), _q_pert(std::move(q_pert)) {
 
     utils::check(_q_pert.size() == 3,
                  "lr_scr_coulomb_t: q_pert must have size 3, got {}",
@@ -35,7 +35,10 @@ namespace solvers {
 
     for (auto& v: {"SOLVE_LR_DYSON_W", "EVALUATE_LR_W",
                     "LR_W_FT_TAU_TO_W", "LR_W_FT_W_TO_TAU",
-                    "LR_W_COMM_QPQ"}) {
+                    "LR_W_COMM_QPQ", "LR_W_COMM_BALANCE", "LR_W_TR_PAIR",
+                    "LR_W_TR_TRANSPOSE", "LR_W_TR_REDIST",
+                    "LR_W_FREQ_COMM", "LR_W_FREQ_ALLOC", "LR_W_BLOCK_SETUP", "LR_W_BASIS", "LR_W_BLOCK_MULT",
+                    "LR_W_FT_STAGE", "LR_W_FT_TRANSFORM"}) {
       _Timer.add(v);
     }
   }

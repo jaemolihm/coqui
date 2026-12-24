@@ -23,6 +23,8 @@
 #define COQUI_UNFOLD_BZ_H
 
 #include <array>
+#include <optional>
+#include <vector>
 #include "mpi3/communicator.hpp"
 #include "nda/nda.hpp"
 #include "nda/h5.hpp"
@@ -32,6 +34,7 @@
 
 #include "IO/app_loggers.h"
 #include "utilities/mpi_context.h"
+#include "utilities/symmetry.hpp"
 #include "mean_field/MF.hpp"
 
 /** Utilities for Brillioun zone unfolding **/
@@ -119,10 +122,60 @@ namespace mf {
    * projectors are the group copied from the pw2coqui h5 of its parent when the basis was written.
    * Called by Python mean_field.unfold_mf (Mf.unfold_mf); the file is the mean field of post_proc.unfold_checkpoint.
    *
+   * With store_parent_symmetry the file also carries the point-group operations of mf (group ParentSymmetry/:
+   * Cartesian rotations R_cart (nsym, 3, 3), acting on cartesian k and r as x -> R x, and the fractional
+   * translations ft (nsym, 3) in crystal coordinates), which the identity-only symmetry of the unfolded mean field
+   * has dropped; read_parent_symmetry returns them (the little-group W blocks of run_lr / run_phonon with w_irrep_blocks read them). The other datasets are the same as without it.
+   *
    * @param mf       - [INPUT] mean-field instance with nkpts_ibz < nkpts
    * @param filename - [INPUT] name of the output h5 file; load it with make_mf(..., "bdft")
+   * @param store_parent_symmetry - [INPUT] also write the ParentSymmetry/ group (default: not written)
    */
-  void unfold_mf(MF &mf, std::string filename);
+  void unfold_mf(MF &mf, std::string filename, bool store_parent_symmetry=false);
+
+  /// Abort unless `mf` can be taken to the full BZ: symmetry-reduced, nbnd_aux = 0, npol = 1 (no spinor rotation is
+  /// applied), and Orbitals/H_KS_skij if augmented. Shared by unfold_mf and the in-memory view Mf.full_bz_view;
+  /// `caller` starts the message.
+  void check_unfoldable(MF const& mf, std::string const& caller);
+
+  /// Point group of the symmetry-reduced mean field that an unfolded mean field was written from (unfold_mf with
+  /// store_parent_symmetry): operation i maps cartesian x to R_cart[i] x; ft(i, :) is System/BZ/Symmetries/s{i}/ft as stored (the only consumer uses the operations with ft = 0).
+  struct parent_symmetry_t {
+    nda::array<double,3> R_cart;  ///< Cartesian rotations (nsym, 3, 3)
+    nda::array<double,2> ft;                   ///< fractional translations (nsym, 3), crystal coordinates
+  };
+
+  /**
+   * Read the ParentSymmetry/ group of the unfolded mean-field file `filename` (written by unfold_mf with
+   * store_parent_symmetry). Called by broadcast_parent_symmetry (w_irrep_blocks), on the root rank only; returns std::nullopt if the
+   * file has no such group.
+   */
+  std::optional<parent_symmetry_t> read_parent_symmetry(std::string const& filename);
+
+  /// Collective read for symmetry-aware calculations on an unfolded mesh.
+  parent_symmetry_t broadcast_parent_symmetry(boost::mpi3::communicator& comm, MF const& mf);
+
+  /// All parent operations in file order, expressed in the crystal basis.
+  std::vector<utils::symm_op> parent_symmetry_ops(parent_symmetry_t const& ps, MF const& mf);
+  std::vector<utils::symm_op> parent_symmetry_ops(boost::mpi3::communicator& comm, MF const& mf);
+
+  /// Build an identity-only full-BZ bz_symm preserving exact k-point order of `parent`.
+  bz_symm make_identity_bz_symm(MF const& parent);
+
+  /// Kohn-Sham matrix of an augmented `parent` at every k, H_full (nspin, nkpts, nb, nb) with nb <= parent.nbnd():
+  /// H_KS(k) = H_KS(kp_to_ibz(k)), conjugated at time-reversal k (the orbital gauge of the unfolded basis). Returns the
+  /// stored band count. The calling rank performs the h5 read. Used by unfold_mf and by the parent_unfold_view reader.
+  long unfold_hks_matrix(MF const& parent, nda::array_view<ComplexType, 4> H_full);
+
+  /// Rotate IBZ velocity matrix v0 of `parent` into full-BZ `v0_full` (nspin, nkpts, 3, nbnd, nbnd).
+  void rotate_v0_to_full_bz(MF const& parent, nda::array_view<ComplexType, 5> v0_full);
+
+  /// Build parent_symmetry_t (R_cart, ft) in memory from `parent` without HDF5 ParentSymmetry.
+  parent_symmetry_t parent_symmetry_from_mf(MF const& parent);
+
+  /// Verify Hamiltonian/<pp_type>/fullbz exists in `mf`'s HDF5 file and return pp_type.
+  std::string check_full_bz_projectors(MF const& mf);
+
 } // mf
 
 

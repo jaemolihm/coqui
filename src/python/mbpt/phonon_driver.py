@@ -28,6 +28,7 @@ import json
 import numpy as np
 
 from .efield_driver import read_efield_results
+from .mbpt_driver import _full_bz_h_int
 
 _METHODS = ("none", "Hartree", "HF", "GW0", "GW")
 
@@ -35,8 +36,9 @@ _METHODS = ("none", "Hartree", "HF", "GW0", "GW")
 def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
                max_iter=50, tol=1e-8, fix_density=False, iter_alg=None,
                precond_method="none", precond_tol=None, precond_max_iter=None,
-               reuse_W=False, recompute_W=False, screened_interaction_file=None,
-               save_DeltaG=True, nbnd_save=None):
+               reuse_W=False, recompute_W=None, screened_interaction_file=None,
+               save_DeltaG=False, nbnd_save=None, tr_pairing=None,
+               w_irrep_blocks=None, thc_symmetry=False):
     r"""
     Phonon linear response at wavevector q: the 3 n_atom bare phonon perturbations solved in one batch.
 
@@ -47,7 +49,8 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
     and breaks the acoustic sum rule; the production route is the augmented basis.
 
     Output (``<output>.mbpt.h5``, which must exist), the same for either ``efield``. The groups ``linear_response/``
-    and ``linear_response_efield/`` of any earlier run_lr, run_lr_efield or run_phonon call are deleted first, so
+    and ``linear_response_efield/`` of any earlier run_lr, run_lr_efield or run_phonon call are deleted right before
+    the first result is written (a rejected or aborted run leaves the file as it was), so
     the file holds this run's results only (the default output is the ground-state checkpoint: pass ``output`` to
     keep earlier results):
 
@@ -66,6 +69,9 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
     h_int : ThcCoulomb
         THC Coulomb integrals of a full-BZ, nspin = 1, npol = 1 mean field with the radial pseudopotential data of the
         bare vertex (``vloc_radial``, ``z_valence``). With ``efield`` also the velocity matrix ``Orbitals/v0_skxij``.
+        With a symmetry-reduced ground state pass the in-memory view
+        ``h_int.full_bz_view(mf.full_bz_view())`` with ``recompute_W=True`` (required whenever W is read: a GW kernel
+        or HSEX); no unfolded h5 file is written. See run_lr for the restrictions of a view.
     q_vec : array_like (3,)
         Phonon wavevector in crystal coordinates; must be 0 with ``efield``.
     method : {"none", "Hartree", "HF", "GW0", "GW", "HSEX"}
@@ -86,9 +92,14 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
     hessian : {"none", "plain", "symmetric"}
         Phonon-block datasets to write, as run_lr's ``hessian``. "symmetric" costs one extra Dyson solve per phonon
         mode; "none" and "plain" cost none (with ``efield``, the three field modes always get theirs).
+    thc_symmetry : bool
+        Use the symmetry among the THC points (default False), as run_lr: pass the THC and ground state of a symmetry-reduced
+        (IBZ) mean field, both made with ``thc_symmetry=True``. ``h_int`` is replaced by its full-BZ view in memory,
+        ``recompute_W`` is on and, for method "GW" with ``efield=False``, ``tr_pairing`` and ``w_irrep_blocks``
+        too. An option given explicitly wins.
     max_iter, tol, fix_density, iter_alg, precond_method, precond_tol, precond_max_iter, reuse_W, recompute_W,
-    screened_interaction_file, save_DeltaG, nbnd_save
-        Forwarded to run_lr; see run_lr.
+    screened_interaction_file, save_DeltaG, nbnd_save, tr_pairing, w_irrep_blocks
+        Forwarded to run_lr; see run_lr. ``tr_pairing`` (ΔW on the TR-pair representatives, ΔΠ and ΔΣ on half of the pivot pairs) needs ``efield=False``.
 
     Returns
     -------
@@ -105,6 +116,18 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
         raise ValueError(f"run_phonon: hessian must be one of 'none', 'plain', 'symmetric', got {hessian!r}.")
     if recompute_W and screened_interaction_file is not None:
         raise ValueError("run_phonon: screened_interaction_file and recompute_W are mutually exclusive.")
+    if thc_symmetry:
+        h_int = _full_bz_h_int(h_int, "run_phonon")
+    # thc_symmetry sets the options that are not given; the two ΔW options exist for the full kernel outside the efield phases
+    blocks = thc_symmetry and method == "GW" and not efield
+    tr_pairing = blocks if tr_pairing is None else tr_pairing
+    w_irrep_blocks = blocks if w_irrep_blocks is None else w_irrep_blocks
+    recompute_W = (thc_symmetry and screened_interaction_file is None) if recompute_W is None else recompute_W
+    if w_irrep_blocks and efield:
+        raise ValueError("run_phonon: w_irrep_blocks is not available with efield=True (the efield phases do not forward it; "
+                         "run_lr_efield with field_ibz=True applies W blocks itself).")
+    if tr_pairing and efield:
+        raise ValueError("run_phonon: tr_pairing is not available with efield=True (the efield phases do not forward it).")
     from coqui._lib.mbpt_module import run_phonon as run_phonon_cpp
 
     iter_alg = dict(iter_alg or {})
@@ -116,7 +139,9 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
     phonon_params.update(method=str(method), efield=bool(efield), lr_hessian=hessian, max_iter=int(max_iter),
                          tol=float(tol), fix_density=bool(fix_density), iter_alg=iter_alg,
                          precond_method=str(precond_method), reuse_W=bool(reuse_W), recompute_W=bool(recompute_W),
-                         save_DeltaG=bool(save_DeltaG))
+                         save_DeltaG=bool(save_DeltaG), tr_pairing=bool(tr_pairing))
+    if not efield:  # run_lr_efield_calc rejects the key (w_irrep_blocks with efield is rejected above)
+        phonon_params["w_irrep_blocks"] = bool(w_irrep_blocks)
     if screened_interaction_file is not None:
         phonon_params["screened_interaction_file"] = str(screened_interaction_file)
     if precond_tol is not None:

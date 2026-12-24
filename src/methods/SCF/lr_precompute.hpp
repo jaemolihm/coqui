@@ -29,12 +29,15 @@
 #include "nda/blas.hpp"
 #include "numerics/gemm_guard.hpp"
 #include "numerics/distributed_array/nda.hpp"
+#include "numerics/fft/fft_kR.hpp"
 #include "numerics/imag_axes_ft/IAFT.hpp"
 #include "numerics/shared_array/nda.hpp"
 #include "utilities/kpoint_utils.hpp"
 #include "utilities/lr_utils.hpp"
 #include "utilities/mpi_context.h"
 #include "methods/ERI/detail/concepts.hpp"
+#include "methods/ERI/thc_dZ_layout.hpp"
+#include "methods/ERI/lr_field_stars.hpp"
 #include "methods/HF/thc_solver_comm.hpp"
 #include "mean_field/MF.hpp"
 
@@ -60,20 +63,20 @@ auto lr_precompute_G_tau(utils::mpi_context_t<mpi3::communicator>& mpi,
   using Array_view_5D_t = nda::array_view<ComplexType, 5>;
   auto [nw, ns, nk, nb, nb2] = sG_wskij.shape();
   long nt = FT.nt_f();
-  auto sG_tskij = math::shm::make_shared_array<Array_view_5D_t>(mpi, {nt, ns, nk, nb, nb});
+  auto sG_tskij = math::shm::make_shared_array<Array_view_5D_t>(mpi, {nt, ns, nk, nb, nb}, /*striped=*/true);
 
   auto G_w_loc = sG_wskij.local();
   auto G_t_loc = sG_tskij.local();
   nda::array<ComplexType, 3> G_w_buf(nw, nb, nb), G_t_buf(nt, nb, nb);
   // Each rank of a node fits its share of the (s, k) slabs into the node's shared G(τ); no inter-node communication
-  sG_tskij.win().fence();
+  sG_tskij.node_sync();
   for (long sk = mpi.node_comm.rank(); sk < ns * nk; sk += mpi.node_comm.size()) {
     long is = sk / nk, ik = sk % nk;
     G_w_buf = G_w_loc(all, is, ik, all, all);
     FT.w_to_tau_w_weighted(G_w_buf, G_t_buf, imag_axes_ft::fermion);
     G_t_loc(all, is, ik, all, all) = G_t_buf;
   }
-  sG_tskij.win().fence();
+  sG_tskij.node_sync();
   mpi.comm.barrier();
   return sG_tskij;
 }
@@ -111,6 +114,20 @@ auto lr_precompute_W_tRPQ(memory::darray_t<Array_4D_t, communicator_t>& dW_tqPQ_
   app_log(2, "lr_precompute_W_tRPQ: in-place q->R transform on W");
   app_log(2, "  global: ({}, {}, {}, {}), local: ({}, {}, {}, {})",
           nt_half, nkpts, NP, NQ, nt_loc, nk_loc, NP_loc, NQ_loc);
+
+  // W(t, R, c) = (1/nk) Σ_q e^{-i q·R} W(t, q, c) for each local τ slice, c the local (P, Q) columns: an FFT on a full
+  // Γ-centred q mesh (unless COQUI_DEBUG_GEMM_FT), else the gemm with f_qR of utils::k_to_R_coefficients (the same
+  // convention, fft_kR.hpp)
+  if (!utils::debug_gemm_ft() && math::fft::fft_kR_t::is_full_mp_mesh(MF->Qpts(), MF->lattv(), MF->kp_grid())) {
+    math::fft::fft_kR_t fft(MF->Qpts(), MF->lattv(), MF->kp_grid());
+    for (long it_local = 0; it_local < nt_loc; ++it_local) {
+      auto W_2D = nda::reshape(dW_tqPQ.local()(it_local, nda::ellipsis{}), std::array<long, 2>{nkpts, NP_loc * NQ_loc});
+      fft.k_to_R(W_2D, W_2D);  // in place: k_to_R reads a whole column block before it writes it
+    }
+    mpi->comm.barrier();
+    app_log(2, "lr_precompute_W_tRPQ: done (FFT)");
+    return dW_tqPQ;
+  }
 
   // Compute f_qR Fourier coefficients
   using sArray_2D_t = math::shm::shared_array<nda::array_view<ComplexType, 2>>;
@@ -209,9 +226,9 @@ auto lr_precompute_Wc_static(memory::darray_t<Array_4D_t, communicator_t> const&
  *
  * Called by build_lr_W_operands (gw_mode = full) and lr_gw_W_calc. It must run after every consumer of the
  * correlation-only W_c (the ν = 0 slice and the τ copy), since Z is added in place. The Q ≠ Γ (q+Q) operand is built
- * from the result by lr_scr_coulomb_t::build_W_full_qpQ.
+ * from the result by lr_scr_coulomb_t::build_W_full_operands.
  *
- * @param dW_c_wqPQ - [IN/OUT] W_c(iω) on entry, W_full(iω) on exit; q-dist distribution (utils::lr_W_tau_local_dist)
+ * @param dW_c_wqPQ - [IN/OUT] W_c(iω) on entry, W_full(iω) on exit; q-dist distribution (scr_coulomb_fourier_t::ft_buffer_dist)
  * @param thc       - [IN] THC-ERI handler (supplies Z(q))
  */
 template<nda::MemoryArray Array_4D_t, typename communicator_t>
@@ -240,21 +257,28 @@ void lr_precompute_W_full(memory::darray_t<Array_4D_t, communicator_t>& dW_c_wqP
                   ? q_origin / std::max(nq_loc, 1L)
                   : (q_origin - nqpts % w_pgrid[1]) / std::max(nq_loc, 1L);
 
-  // 2. W_full(w, q) = W_c(w, q) + Z(q)
+  // 2. W_full(w, q) = W_c(w, q) + Z(q), with Z(q) of all local q from one redistribute when the w axis is
+  //    undivided and Z is in core (dZ_on_wqPQ_layout), else from thc.Z per q
+  auto dZ_qPQ = dZ_on_wqPQ_layout(dW_c_wqPQ, thc);
   auto W_c_loc = dW_c_wqPQ.local();
   for (long iq_loc = 0; iq_loc < nq_loc; ++iq_loc) {
     long iq = q_origin + iq_loc;
-    auto Z_PQ = thc.Z(iq, P_rng, Q_rng, qpool_id, w_pgrid[1], q_intra_comm);
+    nda::array<ComplexType, 2> Z_PQ;
+    if (dZ_qPQ)
+      Z_PQ = dZ_qPQ->local()(iq_loc, nda::ellipsis{});
+    else
+      Z_PQ = thc.Z(iq, P_rng, Q_rng, qpool_id, w_pgrid[1], q_intra_comm);
     for (long iw = 0; iw < nw_loc; ++iw) {
       W_c_loc(iw, iq_loc, nda::range::all, nda::range::all) += Z_PQ;
     }
   }
   // 3. Prevent dead block in thc.Z() when q-tiles are uneven (some ranks have fewer local q-points). Same idiom as
   //    scr_coulomb_t::dyson_W_in_place.
-  for (long iq_loc = nq_loc; iq_loc < nq_loc_max; ++iq_loc) {
-    auto Z_PQ = thc.Z(0L, P_rng, Q_rng, qpool_id, w_pgrid[1], q_intra_comm);
-    (void)Z_PQ;
-  }
+  if (!dZ_qPQ)
+    for (long iq_loc = nq_loc; iq_loc < nq_loc_max; ++iq_loc) {
+      auto Z_PQ = thc.Z(0L, P_rng, Q_rng, qpool_id, w_pgrid[1], q_intra_comm);
+      (void)Z_PQ;
+    }
 
   app_log(2, "  lr_precompute_W_full:");
   app_log(2, "    - q-dist pgrid: ({}, {}, {}, {})", w_pgrid[0], w_pgrid[1], w_pgrid[2], w_pgrid[3]);
@@ -283,14 +307,14 @@ void lr_precompute_W_full(memory::darray_t<Array_4D_t, communicator_t>& dW_c_wqP
  *
  * @param G_tskij - [INPUT] Unperturbed G(τ), (nt_f, ns, nkpts_ibz, nbnd, nbnd)
  * @param thc     - [INPUT] THC-ERI handler
- * @return pair (dG_tsRPQ, dG_mtau_tsRPQ), global shape (nt_half, ns, nkpts, NP, NP),
- *         pgrid {tpools, 1, 1, np_P, np_Q}
+ * @param ibz_map - [INPUT] set if G_tskij is on the IBZ of the parent of a full-BZ view (make_ibz_G_map); else the
+ *                  k map of thc's mean field
+ * @return Two local caches distributed like the τ and pivot axes of W.
  */
 template<THC_ERI THC_t>
 auto lr_precompute_G_R_pair(const nda::array_view<ComplexType, 5>& G_tskij,
-                            THC_t& thc) {
+                            THC_t& thc, ibz_G_map_t const* ibz_map = nullptr) {
   using local_Array_4D_t = nda::array<ComplexType, 4>;
-  using local_Array_5D_t = nda::array<ComplexType, 5>;
   using math::nda::make_distributed_array;
   decltype(nda::range::all) all;
 
@@ -302,22 +326,16 @@ auto lr_precompute_G_R_pair(const nda::array_view<ComplexType, 5>& G_tskij,
   long Np = thc.Np();
   long nt_half = (nt_f % 2 == 0) ? nt_f / 2 : nt_f / 2 + 1;
 
-  auto [tau_pgrid, tau_bsize] = utils::lr_W_q_local_dist(mpi->comm.size(), nt_half, Np);
+  auto [tau_pgrid, tau_bsize] = utils::lr_W_q_local_dist(mpi->comm.size(), nt_half, Np, mpi->ranks_per_node);
   auto [tpools, q_dummy, np_P, np_Q] = tau_pgrid;
 
   app_log(2, "lr_precompute_G_R_pair: caching G^R(τ) / G^R(β−τ) in aux basis");
   app_log(2, "  global: ({}, {}, {}, {}, {}) x2, pgrid: ({}, 1, 1, {}, {})",
           nt_half, ns, nkpts, Np, Np, tpools, np_P, np_Q);
 
-  auto dG_tsRPQ = make_distributed_array<local_Array_5D_t>(
-      mpi->comm, {tpools, 1, 1, np_P, np_Q}, {nt_half, ns, nkpts, Np, Np},
-      {1, 1, 1, tau_bsize[2], tau_bsize[3]});
-  auto dG_mtau_tsRPQ = make_distributed_array<local_Array_5D_t>(
-      mpi->comm, {tpools, 1, 1, np_P, np_Q}, {nt_half, ns, nkpts, Np, Np},
-      {1, 1, 1, tau_bsize[2], tau_bsize[3]});
-
-  long t_origin = dG_tsRPQ.origin()[0];
-  auto [nt_loc, ns_loc, nk_loc, NP_loc, NQ_loc] = dG_tsRPQ.local_shape();
+  // The τ block size is one and the two pivot axes vary fastest.
+  auto [t_origin,t_end] = itertools::chunk_range(0L, nt_half, tpools, long(mpi->comm.rank()) / (np_P*np_Q));
+  long nt_loc = t_end - t_origin;
 
   // Work buffer in the same PQ tiling, built on the t-intra subgroup
   mpi3::communicator t_intra_comm = mpi->comm.split(t_origin, mpi->comm.rank());
@@ -334,7 +352,20 @@ auto lr_precompute_G_R_pair(const nda::array_view<ComplexType, 5>& G_tskij,
     utils::k_to_R_coefficients(mpi->comm, nda::range(nkpts), MF->kpts(), MF->lattv(), MF->kp_grid(), sf_Rk);
   auto f_Rk = sf_Rk.local();
 
-  nda::matrix<ComplexType> ft_out(nkpts, NP_loc * NQ_loc);
+  auto [ns_loc,nk_loc,NP_loc,NQ_loc] = dG_skPQ.local_shape();
+  auto origin = dG_skPQ.origin();
+  long nc = NP_loc*NQ_loc;
+  auto make_cache = [&] {
+    return lr_G_R_cache{nda::array<ComplexType,4>(nt_loc,ns,nkpts,nc),
+                        t_origin,origin[2],origin[3],NP_loc,NQ_loc,std::nullopt};
+  };
+  auto dG_tsRPQ = make_cache(), dG_mtau_tsRPQ = make_cache();
+  nda::matrix<ComplexType> ft_out(nkpts,nc);
+
+  // primary_to_aux reads G(k) = G(k_ibz) with the given k map, transposed at the time-reversal images
+  auto to_aux = [&](long idx, auto const& kp_to_ibz, auto const& kp_trev) {
+    solvers::thc_solver_comm::primary_to_aux(0, 0, G_tskij(idx, nda::ellipsis{}), dG_skPQ, thc, kp_to_ibz, kp_trev);
+  };
 
   for (long it = 0; it < nt_loc; ++it) {
     long it_g = t_origin + it;
@@ -342,20 +373,19 @@ auto lr_precompute_G_R_pair(const nda::array_view<ComplexType, 5>& G_tskij,
       long idx = (pass == 0) ? it_g : nt_f - 1 - it_g;
       auto& target = (pass == 0) ? dG_tsRPQ : dG_mtau_tsRPQ;
 
-      solvers::thc_solver_comm::primary_to_aux(0, 0, G_tskij(idx, nda::ellipsis{}),
-                                               dG_skPQ, thc, MF->kp_to_ibz(), MF->kp_trev());
+      if (ibz_map) to_aux(idx, ibz_map->kp_to_ibz, ibz_map->kp_trev);
+      else         to_aux(idx, MF->kp_to_ibz(), MF->kp_trev());
 
       auto G_skPQ_loc = dG_skPQ.local();
-      if (nkpts != 1) {
-        for (long is = 0; is < ns; ++is) {
-          auto G_2D = nda::reshape(G_skPQ_loc(is, nda::ellipsis{}),
-                                   std::array<long, 2>{nkpts, NP_loc * NQ_loc});
+      for (long is = 0; is < ns; ++is) {
+        auto G_2D = nda::reshape(G_skPQ_loc(is, nda::ellipsis{}),
+                                 std::array<long, 2>{nkpts, NP_loc * NQ_loc});
+        if (nkpts != 1) {
           math::detail::gemm_guarded(f_Rk, G_2D, ft_out);
-          target.local()(it, is, all, all, all) =
-              nda::reshape(ft_out, std::array<long, 3>{nkpts, NP_loc, NQ_loc});
+        } else {
+          ft_out() = G_2D;
         }
-      } else {
-        target.local()(it, nda::ellipsis{}) = G_skPQ_loc;
+        target.values(it,is,all,all) = ft_out;
       }
     }
   }

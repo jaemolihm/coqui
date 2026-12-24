@@ -22,6 +22,12 @@
 #ifndef COQUI_SCR_COULOMB_T_H
 #define COQUI_SCR_COULOMB_T_H
 
+#include <map>
+#include <memory>
+#include <optional>
+#include <vector>
+
+#include <functional>
 #include "configuration.hpp"
 #include "nda/nda.hpp"
 #include "nda/h5.hpp"
@@ -41,6 +47,9 @@
 #include "numerics/imag_axes_ft/iaft_utils.hpp"
 #include "methods/mb_state/mb_state.hpp"
 #include "methods/ERI/detail/concepts.hpp"
+#include "methods/ERI/little_group_basis.hpp"
+#include "methods/scr_coulomb/wq_weighted_balance.hpp"
+#include "methods/ERI/pivot_symmetry.hpp"
 
 namespace methods {
 namespace solvers {
@@ -84,10 +93,55 @@ namespace solvers {
     using shape_t = std::array<long,N>;
 
   public:
+    /**
+     * @param pivot_permutation - opt-in (screen_type "rpa" only; the driver runs the dense path unless pivot_permutation_ineligibility is empty): the
+     *                            fast symmetry path. The tau axis of Pi and W is whole on every rank (Pi_tau_perm_proc_grid), and their (P, Q)
+     *                            tiles are cut at closed pivot blocks (Pi_tau_orbit_block). Pi (eval_Pi_rpa_perm) lifts G at the IBZ k-points
+     *                            only (stage 1 of the lift once per node), runs the k<->R FFTs on one pair per orbit of the space group and
+     *                            unpacks the other pairs (pivot_symmetry_t, pair_orbit_maps_t). The pair orbits are unordered (Pi and W(tau)
+     *                            are Hermitian in the pivot basis, so only one of the blocks (o, o') and (o', o) of closed pivot blocks is
+     *                            computed: pair_orbit_selection_t), the R-space arrays are real (time reversal; the k <-> R transforms are
+     *                            real transforms of the half spectrum), and W is solved in the irrep blocks of the magnetic little group of
+     *                            each IBZ q with the tau <-> omega transforms on the irrep-block entries (dyson_W_tau_irreps); W(tau) then
+     *                            holds the selected block pairs only. Pi keeps G(tau) and G(beta-tau) in R space for gw_t's self-energy of
+     *                            the same G (MBState::G_R_reps) when that cache fits in the memory of every node (fits_in_node_memory).
+     */
     scr_coulomb_t(
         const imag_axes_ft::IAFT *ft,
         std::string screen_type,
-      std::string div = "gygi");
+        std::string div = "gygi",
+        bool pivot_permutation = false);
+
+    /**
+     * Why the fast symmetry path (pivot_permutation) cannot take this run; empty if it can. Called by the driver, which then runs
+     * the dense path (pivot_permutation off for Pi and Sigma) and logs the reason. The conditions are those of the tau-side irrep-block
+     * W Dyson step and of the unordered, real pair orbits: nspin = npol = 1, no dump_w_to_h5, THC Coulomb kernel in core.
+     */
+    static std::string pivot_permutation_ineligibility(mf::MF const& mf, bool dZ_incore, bool dump_w_to_h5);
+
+    /**
+     * Aborts if the closed pivot blocks cannot be cut into the chunks of the (P, Q) grid of nproc ranks (Pi_tau_perm_proc_grid): each axis needs at
+     * least as many blocks as ranks along it (pivot_block_cuts). Called before any work by the GW driver and by the LR parent W when
+     * pivot_permutation is on: the HF exchange and the LR parent W have no dense fallback.
+     * @param n_closed_blocks - number of closed pivot blocks (pivot_symmetry_t::block_start.size())
+     */
+    static void check_closed_blocks_fit_grid(long nproc, long n_closed_blocks);
+
+    /**
+     * Whether a cache (by default the cache of G(tau), G(beta-tau) in R space, MBState::G_R_reps) fits in the memory of every node: the
+     * cache plus the other arrays alive with it (Pi, the W tiles and block stores, the lift buffers) take at most the free memory
+     * (MemAvailable) of the node. Collective over mpi.comm; every rank gets the same answer and the log shows both numbers. Called by
+     * eval_Pi_rpa_perm for G_R_reps, and by the LR field kernels for the forward dG^R leg of Pi and the shared W arena.
+     * @param cache_bytes_per_rank - bytes of the cache on this rank
+     * @param other_bytes_per_rank - bytes of those other arrays on this rank
+     * @param what - name of the cache in the log line
+     * @param otherwise - what happens if it does not fit, in the log line
+     * @param shm_bytes_per_rank - bytes of the cache that live in /dev/shm (shared arrays); the node must also have this much free
+     *                             tmpfs space (statvfs), since a shortage there aborts in striped_shm_t instead of falling back
+     */
+    static bool fits_in_node_memory(utils::mpi_context_t<mpi3::communicator>& mpi, double cache_bytes_per_rank, double other_bytes_per_rank,
+                                    std::string const& what = "G_R_reps cache", std::string const& otherwise = "the self-energy lifts G again",
+                                    double shm_bytes_per_rank = 0.0);
 
     scr_coulomb_t(scr_coulomb_t const&) = default;
     scr_coulomb_t(scr_coulomb_t &&) = default;
@@ -110,7 +164,7 @@ namespace solvers {
      * @param dPi_tqPQ_pos - [INPUT] Polarization function with particle-hole symmetry
      * @param thc          - [INPUT] THC ERI
      * @param reset_input  - [INPUT] free the memory of dPi_tqPQ_pos
-     * @param w_pgrid      - [OPTIONAL] processor grid for W(iw)
+     * @param w_pgrid      - [OPTIONAL] processor grid for W(iw); default W_omega_balanced_proc_grid
      * @param w_bsize      - [OPTIONAL] block size for W(iw)
      * @return - Screened interaction W in the THC product basis
      */
@@ -120,6 +174,11 @@ namespace solvers {
                              std::array<long, 4> w_pgrid = {0, 0, 0, 0},
                              std::array<long, 4> w_bsize = {0, 0, 0, 0})
     -> memory::darray_t<local_Array_t, mpi3::communicator>;
+
+    /// Square (P, Q) block size of W(iω): at least one full block per task, at most 1024
+    static long W_omega_PQ_block_size(long Np, long np_P, long np_Q) {
+      return std::max(std::min({(long)1024, Np / np_P, Np / np_Q}), 1L);
+    }
 
     static auto W_omega_proc_grid(long nproc, long nqpts_ibz, long nw_b, long Np)
     -> std::tuple<std::array<long, 4>, std::array<long, 4>> {
@@ -147,15 +206,43 @@ namespace solvers {
       // Setup square block size: make sure block sizes produce at least one full block per task
       std::array<long, 4> w_bsize;
       w_bsize.fill(1);
-      w_bsize[2] = std::min( {(long)1024, Np/w_pgrid[2], Np/w_pgrid[3]});
+      w_bsize[2] = W_omega_PQ_block_size(Np, w_pgrid[2], w_pgrid[3]);
       w_bsize[3] = w_bsize[2];
 
       return std::make_tuple(w_pgrid, w_bsize);
     }
 
     /**
+     * Processor grid and block size of W(iω) for the Dyson step of dyson_W_from_Pi_tau: the (P, Q) grid and block size
+     * of W_omega_proc_grid, i.e. the same SLATE grid for every matrix, with the ω axis undivided and all remaining
+     * ranks on the q axis, (1, nproc / (np_P np_Q), np_P, np_Q). The q pools can outnumber the q points (the
+     * pools beyond the last q hold no matrix); dyson_W_in_place then balances the (ω, q) matrices over all pools
+     * (wq_tail_balance_t) and takes Z(q) from one redistribute (dZ_on_wqPQ_layout), both of which need the undivided ω axis.
+     * Out-of-core Z has no such redistribute: dyson_W_from_Pi_tau then keeps W_omega_proc_grid.
+     * Every matrix is computed on a grid of np_P np_Q ranks with the same block size, so the result equals that of
+     * W_omega_proc_grid. With ranks_per_matrix > 0 the (P, Q) grid has that many ranks instead (the irrep-block solves use 1).
+     * @return {pgrid, bsize} over the (w, q, P, Q) axes.
+     */
+    static auto W_omega_balanced_proc_grid(long nproc, long nqpts_ibz, long nw_b, long Np, long ranks_per_matrix = 0)
+    -> std::tuple<std::array<long, 4>, std::array<long, 4>> {
+      utils::check(ranks_per_matrix >= 0, "W_omega_balanced_proc_grid: ranks_per_matrix = {} < 0", ranks_per_matrix);
+      auto [pgrid, bsize] = W_omega_proc_grid(nproc, nqpts_ibz, nw_b, Np);
+      if (ranks_per_matrix > 0) {
+        // Own number of ranks per matrix: a (P, Q) grid of ranks_per_matrix ranks, with the block size rule of W_omega_proc_grid
+        utils::check(nproc % ranks_per_matrix == 0, "W_omega_balanced_proc_grid: nproc = {} is not a multiple of "
+                     "ranks_per_matrix = {}", nproc, ranks_per_matrix);
+        pgrid[2] = utils::find_proc_grid_min_diff(ranks_per_matrix, 1, 1);
+        pgrid[3] = ranks_per_matrix / pgrid[2];
+        bsize[2] = W_omega_PQ_block_size(Np, pgrid[2], pgrid[3]);
+        bsize[3] = bsize[2];
+      }
+      long np_PQ = pgrid[2] * pgrid[3];
+      return std::make_tuple(std::array<long, 4>{1, nproc / np_PQ, pgrid[2], pgrid[3]}, bsize);
+    }
+
+    /**
      * Processor grid and block size for the τ-side auxiliary arrays: Π(t,q,P,Q) as
-     * allocated in eval_Pi_rpa_Rspace, and by inheritance W(τ) (same grid) and the
+     * allocated in eval_Pi_rpa_Rspace (pivot_permutation: Pi_tau_perm_proc_grid), and by inheritance W(τ) (same grid) and the
      * (q,t) transpose W(q,t,P,Q) (axes 0↔1 swapped). The whole τ-side family, plus
      * the t-pool sub-communicator size np_P*np_Q, comes from here, so the SCF
      * memory/distribution report predicts exactly what the allocator builds.
@@ -178,17 +265,65 @@ namespace solvers {
     }
 
     /**
-     * Does eval_Pi_rpa_Rspace take the blocked-FFT k<->R path? The FFT needs the
-     * full Gamma-centered MP mesh, hence nqpts_ibz == nkpts. The dense-gemm
-     * fallback stages through X_R_PQ; the FFT path transforms in place. Shared
-     * with the SCF memory report so its prediction matches what is allocated.
+     * Processor grid and block size of the tau-side arrays of pivot_permutation: the tau axis is whole on every rank (one tau pool), the
+     * (P, Q) grid covers all ranks. Used by eval_Pi_rpa_perm, the eligibility check of pivot_permutation and the SCF memory report.
+     * @return {pgrid, bsize} over the (t, q, P, Q) axes.
      */
-    static bool Pi_use_fft([[maybe_unused]] long nkpts,
-                           [[maybe_unused]] long nqpts_ibz) {
+    static auto Pi_tau_perm_proc_grid(long nproc)
+    -> std::tuple<std::array<long, 4>, std::array<long, 4>> {
+      long np_P = utils::find_proc_grid_min_diff(nproc, 1, 1);
+      return std::make_tuple(std::array<long, 4>{1, 1, np_P, nproc / np_P}, std::array<long, 4>{1, 1, 1, 1});
+    }
+
+    /**
+     * (origin, local shape) over the (t, q, P, Q) axes of rank `rank` on the tau-side grid t_pgrid (Pi_tau_perm_proc_grid)
+     * when the P and Q axes are cut at P_cuts and Q_cuts (pivot_block_cuts) instead of evenly: the orbit-aligned
+     * layout of pivot_permutation, under which every pivot permutation is rank-local. Ranks are ordered as in
+     * make_distributed_array for C-order arrays (Q fastest, then P, then t); the t axis is chunked as there
+     * (block size 1) and q is whole. Called by eval_Pi_rpa_perm.
+     */
+    static auto Pi_tau_orbit_block(long rank, std::array<long, 4> t_pgrid, std::array<long, 4> gshape,
+                                   std::vector<long> const& P_cuts, std::vector<long> const& Q_cuts)
+    -> std::pair<std::array<long, 4>, std::array<long, 4>> {
+      utils::check(t_pgrid[1] == 1, "Pi_tau_orbit_block: q axis must be undivided (pgrid[1] = {})", t_pgrid[1]);
+      long it = rank / (t_pgrid[3] * t_pgrid[2]);
+      auto [t0, t1] = itertools::chunk_range(0, gshape[0], t_pgrid[0], it);
+      auto [P0, NP, Q0, NQ] = pivot_orbit_block(rank, t_pgrid[2], t_pgrid[3], P_cuts, Q_cuts);
+      std::array<long, 4> origin = {t0, 0, P0, Q0};
+      std::array<long, 4> lshape = {t1 - t0, gshape[1], NP, NQ};
+      return {origin, lshape};
+    }
+
+    /**
+     * Transform path of each leg of eval_Pi_rpa_Rspace (blocked FFT or dense gemm).
+     */
+    struct Pi_transform_paths_t {
+      bool k_fft;  // G(k) -> G(R) legs by FFT; else gemm with sf_Rk and X_R_PQ staging
+      bool q_fft;  // Pi(R) -> Pi(q) by FFT on the full q mesh (no q reduction); else gemm with sf_qR
+    };
+
+    /**
+     * Decide the transform path of the k legs and of the q leg independently.
+     * Shared by eval_Pi_rpa_Rspace and the SCF memory report so the prediction
+     * matches what is allocated. The k legs need MF->kpts() to be the full
+     * Gamma-centered MP mesh; the q leg needs nqpts_ibz == nkpts (no q reduction).
+     * @param kpts_cart - [INPUT] MF->kpts() in Cartesian coordinates
+     * @param lattv     - [INPUT] lattice vectors as rows
+     * @param kp_grid   - [INPUT] MP mesh dimensions
+     * @param nqpts_ibz - [INPUT] number of irreducible q-points
+     */
+    static Pi_transform_paths_t Pi_transform_paths(
+        [[maybe_unused]] ::nda::ArrayOfRank<2> auto const& kpts_cart,
+        [[maybe_unused]] ::nda::ArrayOfRank<2> auto const& lattv,
+        [[maybe_unused]] ::nda::ArrayOfRank<1> auto const& kp_grid,
+        [[maybe_unused]] long nqpts_ibz) {
 #if defined(ENABLE_FFTW)
-      return (nkpts != 1) && (nqpts_ibz == nkpts) && !utils::debug_gemm_ft();
+      const long nkpts = kpts_cart.shape(0);
+      const bool fft_allowed = (nkpts != 1) && !utils::debug_gemm_ft();
+      return {fft_allowed && math::fft::fft_kR_t::is_full_mp_mesh(kpts_cart, lattv, kp_grid),
+              fft_allowed && nqpts_ibz == nkpts};
 #else
-      return false;
+      return {false, false};
 #endif
     }
 
@@ -200,6 +335,34 @@ namespace solvers {
     template<nda::MemoryArray Array_4D_t, typename communicator_t>
     void dyson_W_in_place(memory::darray_t<Array_4D_t, communicator_t> &dPi_wqPQ,
                           THC_ERI auto &thc);
+
+    /**
+     * Evaluate W(tau) from Pi(tau) with the irrep-block Dyson step and the tau <-> omega transforms on the irrep blocks (pivot_permutation):
+     * every rank transforms its (P, Q) tile of Pi(t, q) to the entries of the irrep blocks it owns (the tile lies in closed pivot blocks, so
+     * the transform is rank-local), Fourier transforms only those entries, sends them to the rank that solves the matrix (w, q)
+     * (wq_weighted_balance_t), and gets the blocks of W back to expand its tile of W(t, q). Needs the tau axis whole on every rank
+     * (t_pgrid[0] == 1) and the orbit-aligned (P, Q) layout of pivot_permutation. Called by dyson_W_from_Pi_tau.
+     * @param dPi_tqPQ    - [INPUT/OUTPUT] polarizability on the orbit-aligned layout: (nt, nqpts_ibz, Np, Np); reset if reset_input
+     * @param thc         - [INPUT] THC ERI object
+     * @param reset_input - [INPUT] free Pi(tau) once its blocks are extracted
+     * @return W(tau) on the layout of Pi(tau)
+     */
+    template<nda::MemoryArray Array_4D_t, typename communicator_t>
+    auto dyson_W_tau_irreps(memory::darray_t<Array_4D_t, communicator_t> &dPi_tqPQ,
+                            THC_ERI auto &thc, bool reset_input)
+    -> memory::darray_t<Array_4D_t, mpi3::communicator>;
+
+    // Optional W_c(iω) sink invoked once per solved (q_ibz, iw) matrix in
+    // dyson_W_tau_irreps.
+    using w_omega_sink_t = std::function<void(long, long, nda::array_const_view<ComplexType, 2>)>;
+    void set_w_omega_sink(w_omega_sink_t sink) { _w_omega_sink = std::move(sink); }
+
+    /// The block pairs of the pivot index whose entries of the W(tau) returned by dyson_W_from_Pi_tau are computed (the others are zero:
+    /// they are the conjugate transpose of the transposed pair); null before the first tau-side Dyson step. Called by the LR parent
+    /// W assembly (assemble_field_W_from_parent_B3), which reads every pair.
+    pair_orbit_selection_t const* w_tau_pair_selection() const {
+      return (_w_tile_cache and _w_tile_cache->selection) ? std::addressof(*_w_tile_cache->selection) : nullptr;
+    }
 
     /**
      * Evaluate q-dependent polarization function
@@ -247,7 +410,8 @@ namespace solvers {
     auto w_to_tau(memory::darray_t<local_Array_t, communicator_t> &dW_wqPQ_pos,
                   std::array<long, 4> t_pgrid_out,
                   std::array<long, 4> t_bsize_out = {},
-                  bool reset_input = false)
+                  bool reset_input = false,
+                  std::optional<std::pair<std::array<long, 4>, std::array<long, 4>>> t_block_out = std::nullopt)
     -> memory::darray_t<local_Array_t, mpi3::communicator>;
 
     template<typename comm_t>
@@ -257,6 +421,7 @@ namespace solvers {
                            comm_t &comm, mf::MF &mf);
 
   private:
+    w_omega_sink_t _w_omega_sink;
     /**
      * Evaluate polarization function by computing the convolution on the R space
      * @param G_tskij - [INPUT] Green's function in a primary basis on shared memory:
@@ -265,6 +430,22 @@ namespace solvers {
      * @return - Polarization function in k space: (nts, nqpts_ibz, Np, Np)
      */
     auto eval_Pi_rpa_Rspace(const nda::MemoryArrayOfRank<5> auto &G_tskij, THC_ERI auto &thc)
+    -> memory::darray_t<memory::array<HOST_MEMORY, ComplexType, 4>, mpi3::communicator>;
+
+    /**
+     * Evaluate polarization function by computing the convolution on the R space of one representative pivot pair
+     * per orbit of the space group, then unpacking Pi(q_ibz) of every pair (pivot_permutation; see
+     * eval_Pi_rpa_perm in rpa_pi.icc). The Pi_transform_paths and utils::debug_gemm_ft() options of
+     * eval_Pi_rpa_Rspace are not read: the k <-> R transforms are always the strided mesh-ordered FFTs.
+     * @param G_tskij - [INPUT] Green's function in a primary basis on shared memory:
+     *                   (nts, ns , nkpts_ibz, nbnd, nbnd)
+     * @param thc      - [INPUT] THC-ERI instance
+     * @param G_R_reps - [OUTPUT] if not null: reset, then G(tau) and G(beta-tau) of the representatives in R space (MBState::G_R_reps)
+     *                   if fits_in_node_memory
+     * @return - Polarization function in k space on the orbit-aligned layout: (nts, nqpts_ibz, Np, Np)
+     */
+    auto eval_Pi_rpa_perm(const nda::MemoryArrayOfRank<5> auto &G_tskij, THC_ERI auto &thc,
+                          std::optional<MBState::G_R_reps_t> *G_R_reps = nullptr)
     -> memory::darray_t<memory::array<HOST_MEMORY, ComplexType, 4>, mpi3::communicator>;
 
     /**
@@ -301,15 +482,42 @@ namespace solvers {
     std::string _screen_type = "";
 
     std::string _div_treatment;
+    bool _pivot_permutation = false;
     utils::TimerManager _Timer;
+    double _W_irrep_t_solve = 0.0;   // seconds of this rank in the irrep block solves
+
+    /// Bases of the little groups and the node-shared Z blocks of every IBZ q, built by build_w_irrep_cache
+    struct w_irrep_cache_t {
+      std::vector<little_group_basis_t> basis;             // per IBZ q
+      std::vector<long> z_offset;                          // per IBZ q: offset of its blocks in sZ_blocks
+      std::vector<double> cost;                            // per IBZ q: block cost in units of one dense matrix
+      std::optional<sArray_t<nda::array_view<ComplexType, 1>>> sZ_blocks;   // Z_i of every q, node-shared
+    };
+    /// Entries of the irrep blocks of every q split over the (P, Q) tiles of the tau layout, and the matrices this rank solves
+    /// (dyson_W_tau_irreps); valid for the tile geometry it was built for
+    struct w_tile_cache_t {
+      std::vector<std::array<long, 4>> tiles;                  // (P0, NP, Q0, NQ) of every rank
+      std::vector<std::vector<long>> len;                      // [q][tile]: entries of q of the tile
+      std::vector<long> q_off;                                 // offset of q in the entries of this rank's tile; the last is the total
+      std::vector<std::vector<int>> own_pos;                   // [q]: positions of the entries of this rank's tile
+      std::map<long, std::vector<std::vector<int>>> solved_pos;   // [q solved here][tile]: positions of its entries
+      std::shared_ptr<wq_weighted_balance_t> balance;          // who solves which (w, q)
+      std::vector<long> solved;                                // ids (q nw + w) of the matrices solved here
+      std::vector<long> slot_off;                              // offset of each solved matrix in its store; the last is the total
+      std::optional<pair_orbit_selection_t> selection;         // unordered pair orbits: the selected block pairs of the tile layout
+    };
+    std::shared_ptr<w_tile_cache_t> _w_tile_cache;
+    std::shared_ptr<w_irrep_cache_t> _w_irrep_cache;       // shared between copies of this object
+    /// w_pgrid, w_bsize: the (w, q, P, Q) layout of one rank per matrix, on which the Z blocks of the q are computed
+    void build_w_irrep_cache(std::array<long, 4> w_pgrid, std::array<long, 4> w_bsize, THC_ERI auto &thc);
 
     // Distributed bosonic τ↔ω FT engine. The public tau_to_w / w_to_tau
     // delegate to this; it owns the FT timers and the leak-check gate.
     scr_coulomb_fourier_t _scr_fourier;
 
     // Blocked-FFT engines for the spatial k<->R transform in eval_Pi_rpa_Rspace.
-    // Built lazily; _fft_k transforms the kpts-indexed G, _fft_q the Qpts-indexed Pi.
-    // Used when COQUI_DEBUG_GEMM_FT is unset and the q-mesh is symmetry-unreduced.
+    // Built lazily; _fft_k transforms the kpts-indexed G, _fft_q the Qpts_ibz-indexed Pi.
+    // Used per leg as decided by Pi_transform_paths.
     std::optional<math::fft::fft_kR_t> _fft_k, _fft_q;
   public:
     utils::TimerManager& timer() { return _Timer; }
@@ -323,6 +531,7 @@ namespace solvers {
     void print_timers(int level = 2);
 
     std::string div_treatment() const { return _div_treatment; }
+    bool pivot_permutation() const { return _pivot_permutation; }
     std::string& screen_type() { return _screen_type; };
     std::string screen_type() const { return _screen_type; };
 

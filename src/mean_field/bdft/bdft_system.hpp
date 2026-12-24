@@ -38,6 +38,7 @@
 #include "utilities/concepts.hpp"
 
 #include "mean_field/mf_source.hpp"
+#include "mean_field/active_bands.hpp"
 #include "mean_field/symmetry/bz_symmetry.hpp"
 
 namespace mf {
@@ -49,13 +50,14 @@ namespace mf {
       public:
 
       bdft_system(std::shared_ptr<utils::mpi_context_t<mpi3::communicator>> mpi_,
-                  std::string outdir_, std::string prefix_, int _nbnd) :
+                  std::string outdir_, std::string prefix_, int _nbnd,
+                  bool keep_multiplets = false) :
       mpi(std::move(mpi_)), outdir(outdir_), prefix(prefix_), filename(outdir_ + "/" + prefix_ + ".h5")
       {
         utils::check(_nbnd!=0, "Error in bdft_system: nbnd==0.");
         utils::check(std::filesystem::exists(filename),
 		     " Error in bdft_system: filename: {} does not exist.",filename);
-        initialize_from_h5(_nbnd);
+        initialize_from_h5(_nbnd, keep_multiplets);
       }
 
       template<class MF>
@@ -133,8 +135,24 @@ namespace mf {
       // basis info
       // # of primary single-particle basis
       int nbnd = 0;
+      // primary bands stored in the file read (>= nbnd); 0 if not read from one
+      int nbnd_file = 0;
       // # of auxiliary single-particle basis
       int nbnd_aux = 0;
+      // active band count per k-point (<= nbnd, constant on each symmetry star);
+      // slots [nbnd_k(ik), nbnd) are zero-padded decoupled bands.
+      nda::array<int, 1> nbnd_k;
+      // the mean field was determined with keep_multiplets: no band cut may split a degenerate multiplet.
+      // Recorded in the h5 (written only when true), so reading the file never cuts again.
+      bool keep_multiplets = false;
+      // augmented basis built with keep_multiplets: number of original bands per k-point, M(k); the active
+      // slots are [originals M(k) | augmentation, nbnd_k(k) - M(k)]. Empty otherwise.
+      nda::array<int, 1> nbnd_orig_k;
+      // and the nbnd_mf that basis was built with (M(k) >= nbnd_mf); -1 otherwise
+      int augmented_nbnd_mf = -1;
+      // set by initialize_from_h5 when this read determines the mean field (keep_multiplets on a file that
+      // does not record it, or a smaller nbnd): the readonly constructor then runs the unitarity-based drop
+      bool scan_multiplets = false;
       // orbitals are stored on fft grid or not
       bool orb_on_fft_grid = true;
       // plane-wave cutoff for charge density
@@ -174,8 +192,9 @@ namespace mf {
       std::string augment_type = "";
       // per-band THC fit weights of the augmented basis over the full BZ,
       // (nspin, nkpts, nbnd): min(s,1) for augmentation states (s = residual
-      // singular value of the dtau_step-scaled raw state), 1 for the original
-      // bands. Sized only when augmented; empty otherwise.
+      // singular value of the dtau_step-scaled raw state; with keep_multiplets
+      // its mean over the multiplet of s), 1 for the original bands and a tiny
+      // positive value on zero-padded slots. Sized only when augmented; empty otherwise.
       nda::array<double, 3> aug_band_weight;
       // true when the augmented h5 carries the full Kohn-Sham matrix
       // Orbitals/H_KS_skij over the IBZ. The dataset's presence is the flag; the
@@ -243,6 +262,10 @@ namespace mf {
         if(nbnd_aux>0) nda::h5_write(ogrp, "eigval_aux", eigval_aux, false);
         if(nbnd_aux>0) nda::h5_write(ogrp, "aux_weight", aux_weight, false);
         nda::h5_write(ogrp, "occ", occ, false);
+        if(has_padded_bands()) nda::h5_write(ogrp, "nbnd_k", nbnd_k, false);
+        if(keep_multiplets) h5::h5_write_attribute(ogrp, "keep_multiplets", int(1));
+        if(nbnd_orig_k.size() > 0) nda::h5_write(ogrp, "nbnd_orig_k", nbnd_orig_k, false);
+        if(augmented_nbnd_mf > 0) h5::h5_write_attribute(ogrp, "augmented_nbnd_mf", augmented_nbnd_mf);
         if(augmented) {
           if(aug_band_weight.size() > 0) {
             nda::h5_write(ogrp, "augmented_band_weights", aug_band_weight, false);
@@ -254,8 +277,17 @@ namespace mf {
         }
       }
 
+      // True when some k-point has an active band count nbnd_k(ik) below nbnd.
+      bool has_padded_bands() const { return mf::has_padded_bands(nbnd_k, nbnd); }
+
+      // Apply per-IBZ-k active band counts: see mf::set_nbnd_k.
+      void set_nbnd_k(nda::array<int, 1> const& nbnd_k_ibz)
+      {
+        nbnd_k = mf::set_nbnd_k(nbnd_k_ibz, _symm.kp_to_ibz, nbnd, eigval, occ);
+      }
+
       private:
-      void initialize_from_h5(int _nbnd = -1)
+      void initialize_from_h5(int _nbnd = -1, bool keep_requested = false)
       {
         using nda::range;
         decltype(nda::range::all) all;
@@ -342,12 +374,32 @@ namespace mf {
         }
         h5::h5_read_attribute(ogrp, "number_of_bands", nbnd);
         utils::check(_nbnd!=0, "Error in bdft_system: nbnd==0.");
+        nbnd_file = nbnd;
         if(_nbnd > 0) {
           utils::check(_nbnd <= nbnd, 
                        "Error in initialize_from_h5: nbnd:{} nbnd in h5:{}",_nbnd,nbnd);
           nbnd = _nbnd;
         }
-          
+
+        // Whether the mean field keeps degenerate multiplets whole: recorded in the file, or requested now.
+        // The bands are cut here only if this read determines them: a file that does not record the flag, or a
+        // smaller nbnd. An augmented basis is determined when it is created and is never cut again.
+        bool const file_records_flag = H5Aexists(h5::hid_t(ogrp), "keep_multiplets") > 0;
+        if(augmented) {
+          utils::check(not keep_requested or file_records_flag,
+                       "bdft_system: keep_multiplets on an augmented basis created without it; rebuild the "
+                       "augmented file from a mean field opened with keep_multiplets.");
+          utils::check(not file_records_flag or nbnd == nbnd_file,
+                       "bdft_system: nbnd = {} < {} on an augmented basis created with keep_multiplets; its "
+                       "bands cannot be cut again. Rebuild it from a base with the wanted bands.", nbnd, nbnd_file);
+        }
+        keep_multiplets = file_records_flag or keep_requested;
+        scan_multiplets = keep_multiplets and not augmented and (not file_records_flag or nbnd < nbnd_file);
+        utils::check(not scan_multiplets or npol == 1,
+                     "bdft_system: keep_multiplets is not supported for npol > 1 files.");
+        utils::check(not scan_multiplets or nspin == 1,
+                     "bdft_system: keep_multiplets is not supported for nspin = 2 files "
+                     "(the degenerate groups and the symmetry rotation are built from spin 0 only).");
 // MAM: add attribute check to nda
 //        if(ogrp.has_key("number_of_aux_bands")) 
 //          h5::h5_read_attribute(ogrp, "number_of_aux_bands", nbnd_aux);
@@ -361,6 +413,22 @@ namespace mf {
         // MAM: should this be size nspin_in_basis?
         //      In any case, if nspin_in_basis!=nspin, the basis can't be MO
         //      so occ and eigval are not meaningful anyway
+        // Active band counts stored in the file (zero-padded bands carry eigenvalue 0): the multiplet scan below must
+        // not read them as levels.
+        nda::array<int, 1> nbnd_k_ibz(nkpts_ibz, nbnd);
+        nda::array<int, 1> nbnd_active_file;
+        bool has_file_nbnd_k = ogrp.has_dataset("nbnd_k");
+        if(has_file_nbnd_k) {
+          nda::array<int, 1> nk_file;
+          nda::h5_read(grp, "Orbitals/nbnd_k", nk_file);
+          utils::check(nk_file.extent(0) == nkpts or nk_file.extent(0) == nkpts_ibz,
+                       "Error with Orbitals/nbnd_k: size {} (expected {} or {}).",
+                       nk_file.extent(0), nkpts, nkpts_ibz);
+          nbnd_active_file = nda::array<int, 1>(nk_file(nda::range(nkpts_ibz)));
+          for(int ik = 0; ik < nkpts_ibz; ++ik)
+            nbnd_k_ibz(ik) = std::min(nbnd, nk_file(ik));
+        }
+
         eigval = nda::array<double, 3>(nspin, nkpts, npol*nbnd);
         eigval_aux = nda::array<double, 3>(nspin, nkpts, npol*nbnd_aux);
         aux_weight = nda::array<double, 3>(nspin, nkpts, npol*nbnd_aux);
@@ -371,6 +439,9 @@ namespace mf {
           utils::check( e_.extent(0) == nspin and
                         e_.extent(1) >= nkpts_ibz and e_.extent(2) >= nbnd,
                         "Error with eigval: Incorrect dimensions in h5.");
+          if(scan_multiplets) {
+            nbnd_k_ibz = mf::nbnd_k_from_eigvals(e_, nkpts_ibz, nbnd, nbnd_active_file);
+          }
           eigval(all,range(nkpts_ibz),all) = e_(range(nspin),range(nkpts_ibz),range(nbnd)); 
           nda::h5_read(grp, "Orbitals/occ", e_);
           utils::check( e_.extent(0) == nspin and
@@ -383,6 +454,17 @@ namespace mf {
             occ(all,ik,all)    = occ(all,ik_ibz,all);
           }
         }
+        nbnd_k = nda::array<int, 1>(nkpts, nbnd);
+        if(has_file_nbnd_k or scan_multiplets)
+          set_nbnd_k(nbnd_k_ibz);
+        if(ogrp.has_dataset("nbnd_orig_k")) {
+          nda::h5_read(grp, "Orbitals/nbnd_orig_k", nbnd_orig_k);
+          utils::check(nbnd_orig_k.extent(0) == nkpts, "Error with Orbitals/nbnd_orig_k: size {} (expected {}).",
+                       nbnd_orig_k.extent(0), nkpts);
+        }
+
+        if(H5Aexists(h5::hid_t(ogrp), "augmented_nbnd_mf") > 0)
+          h5::h5_read_attribute(ogrp, "augmented_nbnd_mf", augmented_nbnd_mf);
 
         has_v0 = ogrp.has_dataset("v0_skxij");
 
@@ -456,6 +538,10 @@ namespace mf {
         eigval_aux = mf.eigval_aux(); 
         aux_weight = mf.aux_weight(); 
         occ        = mf.occ();
+        nbnd_k     = mf.nbnd_k();
+        keep_multiplets = mf.keep_multiplets();
+        nbnd_orig_k = mf.nbnd_orig_k();
+        augmented_nbnd_mf = mf.augmented_nbnd_mf();
 
       }
 

@@ -192,12 +192,13 @@ template <>
 inline constexpr auto c2py::tp_name<_c2py_cls_1> = "iaft_module.IAFT";
 static const auto _c2py_init_1 = c2py::dispatcher_c_kw_t{
     c2py::c_constructor<_c2py_cls_1, double, double, imag_axes_ft::basis_e,
-                        std::string, bool>("beta", "wmax", "basis",
-                                           "prec"_a = "medium",
-                                           "print_meta_log"_a = false),
+                        std::string, bool, std::string>(
+        "beta", "wmax", "basis", "prec"_a = "medium",
+        "print_meta_log"_a = false, "dlr_nodes"_a = "value_based"),
     c2py::c_constructor<_c2py_cls_1, double, double, imag_axes_ft::basis_e,
-                        double, bool>("beta", "wmax", "basis", "eps",
-                                      "print_meta_log"_a = false)};
+                        double, bool, std::string>(
+        "beta", "wmax", "basis", "eps", "print_meta_log"_a = false,
+        "dlr_nodes"_a = "value_based")};
 template <>
 constexpr initproc c2py::tp_init<_c2py_cls_1> =
     c2py::pyfkw_constructor<_c2py_init_1>;

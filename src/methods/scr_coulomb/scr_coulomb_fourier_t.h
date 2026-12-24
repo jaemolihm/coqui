@@ -71,7 +71,11 @@ namespace solvers {
      * a full aux grid — the whole (τ/ω, q, P, Q) array in the ft_buffer_dist
      * layout, so ~1/nproc of it per rank — because the local IAFT kernel consumes
      * the entire τ/ω axis at once. A buffer is skipped when the caller's
-     * distribution already matches ft_buffer_dist.
+     * distribution already matches ft_buffer_dist. When the τ-side array (input
+     * of tau_to_w, output of w_to_tau) has its τ axis undivided (grid[0] == 1)
+     * and the ω-side array is not on ft_buffer_dist (the ground-state IBZ W layout
+     * with ω pools), the local FT runs on the τ-side array's own distribution
+     * instead: one redistribute per transform instead of two.
      *
      * check_leakage runs the IAFT leakage diagnostic on the τ-side array. It is a
      * caller-supplied flag rather than something decided here, matching
@@ -88,12 +92,17 @@ namespace solvers {
                   bool check_leakage = true)
     -> memory::darray_t<local_Array_t, mpi3::communicator>;
 
+    /**
+     * t_block_out: optional (origin, local shape) of the τ-side output on t_pgrid_out (the orbit-aligned layout of
+     * pivot_permutation, scr_coulomb_t::Pi_tau_orbit_block); default: the chunk layout of (t_pgrid_out, t_bsize_out).
+     */
     template<nda::MemoryArrayOfRank<4> local_Array_t, typename communicator_t>
     auto w_to_tau(memory::darray_t<local_Array_t, communicator_t> &dW_wqPQ_pos,
                   std::array<long, 4> t_pgrid_out,
                   std::array<long, 4> t_bsize_out = {},
                   bool reset_input = false,
-                  bool check_leakage = true)
+                  bool check_leakage = true,
+                  std::optional<std::pair<std::array<long, 4>, std::array<long, 4>>> t_block_out = std::nullopt)
     -> memory::darray_t<local_Array_t, mpi3::communicator>;
 
     /**
@@ -103,13 +112,15 @@ namespace solvers {
      * skips the matching redistribute) and build W_full(iω) to match.
      * Only gshape[1..3] (q, P, Q) are read; τ/ω extent is irrelevant.
      *
-     * On the LR path this is *the* distribution every W(iω) is carried on, which
+     * On the LR path this is *the* distribution every W(iω) is carried on (except
+     * the operands of the irrep blocks, lr_scr_coulomb_t::build_W_full_operands), which
      * is an invariant rather than any one producer's preference: it is what makes
      * both transforms fuse — tau_to_w writes straight into W(iω) and w_to_tau
      * reads straight out of it, one global redistribute each instead of two — at
      * the price of the ω-side W Dyson running as a SLATE SUMMA on the (P, Q)
-     * subgrid instead of a rank-local gemm. solve_lr_dyson_W asserts it, since
-     * losing it costs ~24% of the LR-GW run and is otherwise silent.
+     * subgrid instead of a rank-local gemm. Nothing checks it at runtime: a
+     * W(iω) off this layout still gives the right result but silently pays one extra
+     * global redistribute per transform (~24% of the LR-GW run).
      *
      * The returned (P, Q) block is square, and that is load-bearing rather than
      * cosmetic: the fused branches of tau_to_w / w_to_tau compare block size as

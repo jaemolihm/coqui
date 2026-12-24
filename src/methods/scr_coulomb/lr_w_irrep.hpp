@@ -1,0 +1,470 @@
+#ifndef COQUI_LR_W_IRREP_HPP
+#define COQUI_LR_W_IRREP_HPP
+
+#include <climits>
+#include <map>
+#include <numeric>
+#include "numerics/shared_array/nda.hpp"
+#include "methods/ERI/lr_w_leg.hpp"
+#include "mean_field/symmetry/unfold_bz.h"
+#include "methods/scr_coulomb/wq_weighted_balance.hpp"
+
+namespace methods::solvers {
+
+/// One entry per matrix in the exact order of lr_dyson_W_in_place, including
+/// the borrowed tail. One cache per lr_driver (a run_lr call with w_irrep_blocks, or one field phase); rows, bases and
+/// plane are filled during the ΔW solves. frequency_W is filled before them: on field runs by
+/// assemble_field_W_from_parent_B3, else by lr_scr_coulomb_t::build_W_full_operands (more ranks than q slots).
+struct lr_w_irrep_cache {
+  struct entry { lr_w_leg left, right; };
+  std::vector<little_group_basis_t> bases;
+  std::vector<entry> rows;
+  std::vector<long> representatives;
+  std::optional<wq_weighted_balance_t> schedule;
+
+  // At more ranks than q slots of the Dyson, split each q into contiguous
+  // frequency ranges. The FFT still uses its normal tiled layout. Only Dyson
+  // and the block cache see these explicit, nonuniform rectangles.
+  using matrices = memory::darray_t<nda::array<ComplexType,4>, mpi3::communicator>;
+  std::optional<matrices> frequency_W;
+  std::optional<math::shm::shared_array<nda::array_view<ComplexType,4>>> plane;
+  std::optional<bool> shared_plane_fits;  ///< memory decision of the shared W arena, taken once per cache (lr_scr_coulomb_t::_solve_lr_dyson_W_on)
+
+  /// The frequency rectangle {q, lo, hi} of `rank`: one contiguous ω range of one physical q.
+  ///
+  /// Called by frequency_buffer (and the unit tests). The number of owners of each q is chosen by cost (the
+  /// round-robin upper bound on matrices per rank is kept, no range is empty); the owners of one q are then
+  /// consecutive ranks, q-major. The q-dist buffer that feeds this layout (`ft_buffer_dist`) gives consecutive
+  /// q to consecutive ranks, so with block rank placement the exchange between the two stays mostly inside a
+  /// node; a round-robin owner map (q = rank mod nq) spreads it over a few node pairs.
+  static std::array<long,3> frequency_slice(long nw, long ranks, long rank, std::vector<double> const& cost) {
+    long nq = cost.size();
+    utils::check(nq > 0 && ranks > nq && ranks <= nw*nq && rank >= 0 && rank < ranks, "Invalid LR W frequency layout");
+    auto rows = [nw](long owners) { return (nw + owners - 1) / owners; };
+    long cap = rows(ranks/nq), minimum = rows(cap);
+    // 1. owners[q] = minimum, then each further rank splits the most expensive remaining rectangle
+    //    max_q cost[q]·⌈nw/owners[q]⌉, ties to the lowest q.
+    std::vector<long> owners(nq, minimum);
+    for (long r = nq * minimum; r < ranks; ++r) {
+      long best = -1;
+      for (long j = 0; j < nq; ++j)
+        if (owners[j] < nw && (best < 0 || cost[j]*rows(owners[j]) > cost[best]*rows(owners[best])))
+          best = j;
+      ++owners[best];
+    }
+    // 2. peak = max_q cost[q]·⌈nw/owners[q]⌉; keep the round-robin counts owners[q] = ⌊(ranks−1−q)/nq⌋ + 1
+    //    unless step 1 lowers the peak.
+    double old_peak = 0., peak = 0.;
+    for (long j = 0; j < nq; ++j) {
+      old_peak = std::max(old_peak, cost[j]*rows((ranks-1-j)/nq + 1));
+      peak = std::max(peak, cost[j]*rows(owners[j]));
+    }
+    if (peak >= old_peak)
+      for (long j = 0; j < nq; ++j) owners[j] = (ranks-1-j)/nq + 1;
+    else if (rank == 0)
+      app_log(2, "LR W frequency balance: estimated peak {:.2f} -> {:.2f}, at most {} matrices/rank", old_peak, peak, cap);
+    // 3. q-major ranks: q owns ranks [Σ_{j<q} owners[j], Σ_{j≤q} owners[j]), part = rank − Σ_{j<q} owners[j].
+    long q = 0, part = rank;
+    while (part >= owners[q]) part -= owners[q++];
+    auto [lo,hi] = itertools::chunk_range(0L,nw,owners[q],part);
+    utils::check(hi > lo && hi-lo <= cap, "Invalid bounded W frequency range");
+    return {q,lo,hi};
+  }
+
+  // The frequency layout serves nq representatives when every rank can own a (q, frequency range) rectangle
+  static bool frequency_layout(long ranks, long nw, long nq) { return ranks > nq && ranks <= nw*nq; }
+
+  // Empty W_full(iω) of shape (nw, nq, n, m) on the frequency layout of the representatives reps, on comm.
+  // reps_pQ: q+Q of each representative, empty at Γ. With it a matrix has two legs and costs the mean of the two.
+  static matrices frequency_buffer(mpi3::communicator* comm, std::array<long,4> const& shape, auto& thc,
+                                   std::vector<long> const& reps, std::vector<long> const& reps_pQ = {}) {
+    auto [nw,nq,n,m] = shape;
+    utils::check(nq == long(reps.size()), "LR W frequency layout: mismatched representatives");
+    auto parent = mf::parent_symmetry_ops(*comm, *thc.MF());
+    auto qpts = qpts_to_crystal(*thc.MF(),thc.MF()->Qpts());
+    std::vector<double> cost(nq);
+    auto leg_cost = [&](long q) {
+      auto x = qpts(q,nda::range::all);
+      // |H_x| and whether an operation maps x to -x (an antiunitary element of the magnetic little group, as in make_little_group_rep)
+      long order = 0;
+      bool has_anti = false;
+      for (auto const& op : parent) {
+        bool fixed = true, flipped = true;
+        for (int a = 0; a < 3; ++a) {
+          double y = op.R(0,a)*x(0) + op.R(1,a)*x(1) + op.R(2,a)*x(2);
+          if (std::abs(y - x(a) - std::round(y - x(a))) > 1e-6) fixed = false;
+          if (std::abs(y + x(a) - std::round(y + x(a))) > 1e-6) flipped = false;
+        }
+        if (fixed) ++order;
+        if (flipped) has_anti = true;
+      }
+      utils::check(order > 0, "LR W frequency layout: missing identity");
+      // Empirically optimal on GaP 8^3: keeps 0 dense matrices lent and lowest peak/memory. |H_x| = 1 with an antiunitary element is a
+      // real-block leg: its products are real GEMMs on the rows viewed as doubles, half the flops of a complex product (measured 3.24 s
+      // against 6.33 s of a dense matrix in the first call).
+      return order == 1 ? (has_anti ? 0.5 : 1.0) : (order == 2 ? 0.45 : 0.30);
+    };
+    for (long j = 0; j < nq; ++j)
+      cost[j] = reps_pQ.empty() ? leg_cost(reps[j]) : 0.5*(leg_cost(reps[j]) + leg_cost(reps_pQ[j]));
+    auto [q,lo,hi] = frequency_slice(nw,comm->size(),comm->rank(),cost);
+    return matrices(comm, {long(comm->size()),1,1,1}, shape, {hi-lo,1,n,m},
+                    {lo,q,0,0}, {1,1,n,m});
+  }
+
+  auto basis_lookup(auto& thc, auto& comm) {
+    auto parent = mf::parent_symmetry_ops(comm, *thc.MF());
+    long n = thc.Np();
+    pivot_symmetry_t ps;
+    ps.pivots = nda::array<long,1>(thc.ri());
+    ps.mesh = nda::array<long,1>(thc.rho_g().mesh());
+    std::vector<std::pair<long,long>> sorted(n);
+    for (long p = 0; p < n; ++p) sorted[p] = {ps.pivots(p),p};
+    std::sort(sorted.begin(),sorted.end());
+    ps.op_perm = nda::array<long,2>(parent.size(),n);
+    for (long g = 0; g < long(parent.size()); ++g) {
+      utils::check(std::abs(parent[g].ft(0)) + std::abs(parent[g].ft(1)) + std::abs(parent[g].ft(2)) < 1e-9, "LR W blocks require symmorphic operations");
+      ps.op_perm(g,nda::range::all) = methods::detail::pivot_images_closed(parent[g],ps.pivots,ps.mesh,sorted);
+    }
+    auto qpts = qpts_to_crystal(*thc.MF(),thc.MF()->Qpts());
+    // The second lookup must preserve the basis pointers in existing rows.
+    if (bases.empty()) bases.resize(qpts.extent(0));
+    utils::check(long(bases.size()) == qpts.extent(0), "LR W basis count changed");
+    return [this,ps=std::move(ps),parent=std::move(parent),qpts=std::move(qpts)](long q) -> little_group_basis_t const& {
+      if (bases[q].Np == 0) bases[q] = make_little_group_basis(ps,parent,qpts(q,nda::range::all));
+      return bases[q];
+    };
+  }
+
+  // Lending of the (iω, q) matrices of ranks that the first call found slow (see lend_checked). A matrix is named by its id, the
+  // q-major position q*nw + iω of the global list of matrices, not by the physical q label.
+  long kept = -1;                         ///< matrices of this rank solved by itself (rows[0..kept-1]); -1 until lend_checked has run
+
+  /// One lent matrix: the donor keeps its ΔΠ row `id - (id of its first row)` and gets the result back from the receiver
+  struct loan { long donor, receiver, id; };
+  std::vector<loan> loans;                ///< every lent matrix of all ranks, identical on every rank, in the order the legs were sent
+  std::vector<long> guest_loan;           ///< index in `loans` of each guest of this rank, matching rows[kept + i]
+
+  /// Time in seconds that this rank needed for its matrices in the first product (set by lr_dyson_W_in_place): the load that
+  /// lend_checked balances.
+  double sample = 0;
+  long max_node_bytes = 8L << 30;         ///< per node: lent legs and, separately, guest ΔΠ buffers
+  double internode_margin = 0.3;          ///< s: another node receives a matrix only if its lightest rank is this much lighter than the lightest rank of the donor's node
+  double predicted_ratio = 1;             ///< max/mean over the ranks of the load predicted after lending
+  bool imbalance_reported = false;        ///< true once lr_dyson_W_in_place has logged a measured max/mean above the prediction
+
+  void share_blocks(auto& thc, auto const& W, bool shared_plane) {
+    if (kept>=0) return;
+    lend_checked(W,basis_lookup(thc,*W.communicator()),shared_plane);
+  }
+
+  /// Chooses, from the measured time `sample` of every rank, which matrices (the last rows of the heaviest ranks) other ranks solve,
+  /// and sends the legs of those matrices to their guest ranks. Collective; called once, after the first product of the W legs.
+  ///
+  /// The heaviest donor gives one matrix to the lightest rank of its own node; another node receives it only if its lightest
+  /// rank is lighter by `internode_margin`. A node receives at most `max_node_bytes` of legs and of guest ΔΠ buffers.
+  /// The assignment is computed from the allgathered samples, so every rank finds the same loans.
+  /// `shared_plane`: the ΔΠ rows are in one shared array of the node (guests read and write them in place), otherwise
+  /// `solve_lent` sends them to the guest ranks. `node_of`: node id of every rank, empty to take it from the shared-memory split of the communicator.
+  void lend_checked(auto const& W, auto&& basis, bool shared_plane, std::vector<long> node_of = {}) {
+    auto physical = [&](long j) { return representatives.empty() ? j : representatives[j]; };
+    auto& comm=*W.communicator();
+    const long ranks=comm.size(), me=comm.rank(), nw=W.global_shape()[0];
+    const long id=W.origin()[1]*nw+W.origin()[0];
+    utils::check(!rows.empty() && long(rows.size())==W.local_shape()[0], "LR W owner extent changed");
+    // 1 if every matrix of this rank has a projected right leg; a dense matrix is lent as a whole matrix
+    long projected_rank = std::all_of(rows.begin(),rows.end(),[](auto const& e){ return e.right.basis!=nullptr; }) ? 1 : 0;
+    const long dense_mat_bytes = W.global_shape()[2] * W.global_shape()[3] * long(sizeof(ComplexType));
+    // bytes of the leg of one matrix of this rank (all its matrices belong to one q)
+    auto const& leg0 = rows.front().right;
+    long leg_bytes = projected_rank ? long(sizeof(ComplexType)*leg0.blocks.size() + sizeof(double)*leg0.real_blocks.size()) : dense_mat_bytes;
+    long info[4]={id,long(rows.size()),projected_rank,leg_bytes};
+    std::vector<std::array<long,4>> all(ranks);
+    MPI_Allgather(info,4,MPI_LONG,all.data(),4,MPI_LONG,comm.get());
+    if (node_of.empty()) {
+      // node id of a rank = the lowest rank of its node
+      MPI_Comm node_comm;
+      MPI_Comm_split_type(comm.get(),MPI_COMM_TYPE_SHARED,int(me),MPI_INFO_NULL,&node_comm);
+      long first = me;
+      MPI_Allreduce(MPI_IN_PLACE,&first,1,MPI_LONG,MPI_MIN,node_comm);
+      MPI_Comm_free(&node_comm);
+      node_of.resize(ranks);
+      MPI_Allgather(&first,1,MPI_LONG,node_of.data(),1,MPI_LONG,comm.get());
+    }
+    utils::check(long(node_of.size())==ranks,"LR W lending: node id of every rank needed");
+    // One observation per rank. Ownership will be fixed for all later applications,
+    // including the second electric-field driver using this same cache.
+    std::vector<double> load(ranks);
+    MPI_Allgather(&sample,1,MPI_DOUBLE,load.data(),1,MPI_DOUBLE,comm.get());
+    const auto initial = load;
+    const double before=*std::max_element(load.begin(),load.end()), mean=std::accumulate(load.begin(),load.end(),0.)/ranks;
+    kept=long(rows.size());
+    std::vector<loan> moves;
+    // Every rank runs the same deterministic loop over the allgathered (all, load): the heaviest eligible donor gives
+    // its last matrix to a receiver chosen as described above. A rank is never both donor and receiver, so
+    // rows[0..kept-1] remain strictly original and rows[kept..] strictly guests.
+    std::map<long,long> leg_node_bytes, dP_node_bytes;   // received per node while choosing
+    std::vector<long> rem(ranks);
+    for (long r = 0; r < ranks; ++r) rem[r] = all[r][1];
+    std::vector<bool> donated(ranks, false), received(ranks, false);
+    while (true) {
+      long r_max = -1;
+      for (long r = 0; r < ranks; ++r) {
+        if (received[r] || rem[r] <= 1 || initial[r] <= 0) continue;
+        if (r_max < 0 || load[r] > load[r_max]) r_max = r;
+      }
+      if (r_max < 0) break;
+      const double unit = initial[r_max] / all[r_max][1];
+      // lightest eligible rank of the donor's node (near) and of all nodes (far)
+      long near = -1, far = -1;
+      for (long p = 0; p < ranks; ++p) {
+        if (p == r_max || donated[p]) continue;
+        if (leg_node_bytes[node_of[p]] + all[r_max][3] > max_node_bytes ||
+            (!shared_plane && dP_node_bytes[node_of[p]] + dense_mat_bytes > max_node_bytes)) continue;
+        if (far < 0 || load[p] < load[far]) far = p;
+        if (node_of[p] == node_of[r_max] && (near < 0 || load[p] < load[near])) near = p;
+      }
+      // Another node only if it is clearly less loaded
+      const long peer = (near >= 0 && load[near] <= load[far] + internode_margin) ? near : far;
+      if (peer < 0) break;
+      const double new_peak = std::max(load[r_max] - unit, load[peer] + unit);
+      if (new_peak >= load[r_max] - 1e-3) break;
+      const long slot = all[r_max][0] + (rem[r_max] - 1);
+      moves.push_back({r_max, peer, slot});
+      load[r_max] -= unit;
+      load[peer] += unit;
+      --rem[r_max];
+      donated[r_max] = true;
+      received[peer] = true;
+      leg_node_bytes[node_of[peer]] += all[r_max][3];
+      dP_node_bytes[node_of[peer]] += dense_mat_bytes;
+    }
+
+    // A degenerate irrep can have more than one valid column gauge. Check every array used by lr_w_leg::apply before
+    // trusting another rank's coefficients. Finish the exchange even after finding a mismatch. A donor with a mismatch
+    // with any of its receivers keeps all its matrices; the other donors lend as planned.
+    std::vector<int> bad_donor(ranks,0);
+    std::vector<bool> checked(ranks);
+    for (auto [r,peer,slot]:moves) {
+      if (!all[r][2]) continue;
+      if (me!=r && me!=peer) continue;
+      long other=me==r ? peer : r;
+      if (checked[other]) continue;  // Each donor has exactly one q.
+      checked[other]=true;
+      auto const& b=me==r ? *rows.front().right.basis : basis(physical(slot/nw));
+      auto verify=[&]<typename T>(std::vector<T> const& v) {
+        if (me==r) {
+          utils::check(v.size()<=INT_MAX/sizeof(T),"LR W basis exceeds MPI count");
+          MPI_Send(v.data(),int(v.size()*sizeof(T)),MPI_BYTE,peer,0,comm.get());
+        } else {
+          MPI_Status status;
+          MPI_Probe(r,0,comm.get(),&status);
+          int bytes;
+          MPI_Get_count(&status,MPI_BYTE,&bytes);
+          utils::check(bytes>=0 && bytes%sizeof(T)==0,"Invalid LR W basis extent");
+          std::vector<T> incoming(bytes/sizeof(T));
+          MPI_Recv(incoming.data(),bytes,MPI_BYTE,r,0,comm.get(),MPI_STATUS_IGNORE);
+          if (incoming!=v) bad_donor[r]=1;
+        }
+      };
+      verify(b.col_ptr);
+      verify(b.row);
+      verify(b.val);
+      verify(b.irrep_dim);
+      verify(b.irrep_mult);
+      verify(b.col0);
+      verify(b.z_block_offset);
+      verify(b.irrep_kind);
+    }
+    MPI_Allreduce(MPI_IN_PLACE,bad_donor.data(),int(ranks),MPI_INT,MPI_MAX,comm.get());
+    for (long r = 0; r < ranks; ++r)
+      if (bad_donor[r]) app_log(2,"LR W basis mismatch: rank {} (q {}) keeps its matrices", r, physical(all[r][0]/nw));
+    std::erase_if(moves,[&](loan const& l){ return bad_donor[l.donor]; });
+    // what the receivers get, and the loads after lending, from the loans that remain
+    leg_node_bytes.clear();
+    dP_node_bytes.clear();
+    long internode = 0;
+    load = initial;
+    for (auto const& l : moves) {
+      leg_node_bytes[node_of[l.receiver]] += all[l.donor][3];
+      dP_node_bytes[node_of[l.receiver]] += dense_mat_bytes;
+      internode += node_of[l.receiver] != node_of[l.donor];
+      load[l.donor] -= initial[l.donor] / all[l.donor][1];
+      load[l.receiver] += initial[l.donor] / all[l.donor][1];
+    }
+    predicted_ratio = *std::max_element(load.begin(),load.end())/mean;
+    long n_projected = 0, n_dense = 0;
+    loans = std::move(moves);
+    for (long k = 0; k < long(loans.size()); ++k) {
+      auto [r,peer,slot] = loans[k];
+      if (!all[r][2]) {
+        ++n_dense;
+        const long n2 = W.global_shape()[2] * W.global_shape()[3];
+        utils::check(n2 <= INT_MAX, "LR W dense matrix exceeds MPI count");
+        if (me == r) {
+          auto mat = W.local()(kept - 1, 0, nda::ellipsis{});
+          MPI_Send(mat.data(), int(n2), MPI_CXX_DOUBLE_COMPLEX, peer, 1, comm.get());
+          rows.pop_back();
+          --kept;
+        } else if (me == peer) {
+          auto& leg = rows.emplace_back().right;
+          leg.dense_W.resize(W.global_shape()[2], W.global_shape()[3]);
+          MPI_Recv(leg.dense_W.data(), int(n2), MPI_CXX_DOUBLE_COMPLEX, r, 1, comm.get(), MPI_STATUS_IGNORE);
+          guest_loan.push_back(k);
+        }
+        continue;
+      }
+      ++n_projected;
+      if (me==r) {
+        auto& leg=rows.back().right;
+        utils::check(leg.blocks.size()<=INT_MAX && leg.real_blocks.size()<=INT_MAX,"LR W projected block exceeds MPI count");
+        MPI_Send(leg.blocks.data(),int(leg.blocks.size()),MPI_CXX_DOUBLE_COMPLEX,peer,0,comm.get());
+        MPI_Send(leg.real_blocks.data(),int(leg.real_blocks.size()),MPI_DOUBLE,peer,2,comm.get());
+        rows.pop_back();
+        --kept;
+      } else if (me==peer) {
+        auto& leg=rows.emplace_back().right;
+        leg.basis=&basis(physical(slot/nw));
+        leg.allocate_blocks(*leg.basis);
+        utils::check(leg.blocks.size()<=INT_MAX && leg.real_blocks.size()<=INT_MAX,"LR W projected block exceeds MPI count");
+        MPI_Recv(leg.blocks.data(),int(leg.blocks.size()),MPI_CXX_DOUBLE_COMPLEX,r,0,comm.get(),MPI_STATUS_IGNORE);
+        MPI_Recv(leg.real_blocks.data(),int(leg.real_blocks.size()),MPI_DOUBLE,r,2,comm.get(),MPI_STATUS_IGNORE);
+        guest_loan.push_back(k);
+      }
+    }
+    auto gib = [](auto bytes) { return double(bytes)/(1L<<30); };
+    long legs_total = 0, dP_total = 0, legs_node_max = 0, dP_node_max = 0;
+    for (auto const& [node,bytes] : leg_node_bytes) { legs_total += bytes; legs_node_max = std::max(legs_node_max,bytes); }
+    for (auto const& [node,bytes] : dP_node_bytes) { dP_total += bytes; dP_node_max = std::max(dP_node_max,bytes); }
+    app_log(2,"LR W lending: {} projected + {} dense matrices lent, {} of them to another node; legs {:.2f} GiB (at most {:.2f} per node), "
+              "guest ΔΠ {:.2f} GiB per call ({}, at most {:.2f} per node); max/mean over the ranks measured {:.3f} -> predicted {:.3f}",
+            n_projected, n_dense, internode, gib(legs_total), gib(legs_node_max), gib(dP_total),
+            shared_plane ? "in the shared plane, no transfer" : "sent and returned every call", gib(dP_node_max),
+            before/mean, predicted_ratio);
+  }
+
+  /// Solves the matrices of this rank and of the loans: `own(iw)` for each kept row iw (the lent rows of a donor are not visited),
+  /// `solve_guest(i, matrix)` for each guest i with its ΔΠ matrix (NP x NQ) updated in place.
+  /// With `shared` (the ΔΠ matrices of the whole node, ordered by id) guests work in place there. Otherwise `DP` is the first of the ΔΠ rows
+  /// of this rank (contiguous, NP x NQ each, the first row has id `id_first`): the rows of lent matrices are sent to the guest rank before
+  /// the kept products, and the guest results come back into the same rows. The sends and receives are nonblocking and complete
+  /// in the waits, so they proceed during the kept products only as far as the MPI library progresses them there.
+  /// Called by lr_dyson_W_in_place for every product after share_blocks.
+  template<typename Own, typename Guest>
+  void solve_lent(mpi3::communicator& comm, ComplexType* DP, long id_first, ComplexType* shared, long NP, long NQ, Own&& own, Guest&& solve_guest) {
+    const long me = comm.rank(), n2 = NP*NQ;
+    // The messages of one (donor, receiver) pair have the same tag and match in loan order (MPI does not overtake messages of one
+    // pair and tag): the receiver posts its receives and sends its results in guest order, the donor its sends and receives in loan order.
+    constexpr int tag = 11;
+    nda::array<ComplexType,2> buffer;   // guest ΔΠ matrices, guest order
+    std::vector<MPI_Request> sends, receives;
+    // 1. Guests receive their matrices, donors send theirs
+    if (!shared) {
+      utils::check(n2 <= INT_MAX,"LR W lending: matrix exceeds the MPI count");
+      buffer.resize(guest_loan.size(),n2);
+      for (long i = 0; i < long(guest_loan.size()); ++i)
+        MPI_Irecv(buffer.data()+i*n2,int(n2),MPI_CXX_DOUBLE_COMPLEX,int(loans[guest_loan[i]].donor),tag,comm.get(),&receives.emplace_back());
+      for (auto const& l : loans)
+        if (l.donor == me)
+          MPI_Isend(DP+(l.id-id_first)*n2,int(n2),MPI_CXX_DOUBLE_COMPLEX,int(l.receiver),tag,comm.get(),&sends.emplace_back());
+    }
+    // 2. Kept rows
+    for (long iw = 0; iw < kept; ++iw) own(iw);
+    // 3. Guests, each returned as soon as it is solved
+    MPI_Waitall(int(receives.size()),receives.data(),MPI_STATUSES_IGNORE);
+    std::vector<MPI_Request> returns;
+    for (long i = 0; i < long(guest_loan.size()); ++i) {
+      auto const& l = loans[guest_loan[i]];
+      ComplexType* data = shared ? shared+l.id*n2 : buffer.data()+i*n2;
+      solve_guest(i, nda::array_view<ComplexType,2>({NP,NQ},data));
+      if (!shared)
+        MPI_Isend(data,int(n2),MPI_CXX_DOUBLE_COMPLEX,int(l.donor),tag,comm.get(),&returns.emplace_back());
+    }
+    // 4. Donors take their results back into the rows they sent
+    if (!shared) {
+      MPI_Waitall(int(sends.size()),sends.data(),MPI_STATUSES_IGNORE);
+      receives.clear();
+      for (auto const& l : loans)
+        if (l.donor == me)
+          MPI_Irecv(DP+(l.id-id_first)*n2,int(n2),MPI_CXX_DOUBLE_COMPLEX,int(l.receiver),tag,comm.get(),&receives.emplace_back());
+      MPI_Waitall(int(receives.size()),receives.data(),MPI_STATUSES_IGNORE);
+      MPI_Waitall(int(returns.size()),returns.data(),MPI_STATUSES_IGNORE);
+    }
+  }
+
+  void build(auto& thc, auto const& W, auto const* Wp, auto& Wb, auto& Wpb,
+             std::vector<long> const& reps, auto const& kpq, bool field_stars) {
+    representatives = reps;
+    auto& comm = *W.communicator();
+    auto basis=basis_lookup(thc,comm);
+    long n=thc.Np();
+    std::vector<ComplexType> tmp;
+    nda::array<ComplexType,2> projected(n,n);
+    double worst = 0;
+    long rejected = 0;
+    auto setup = [&](lr_w_leg& leg, long q, auto const& Wq, long uses) {
+      double error = leg.setup(basis(q), Wq, tmp, projected);
+      worst = std::max(worst,error);
+      if (error > 1e-7) rejected += uses;
+    };
+    auto append = [&](long q, auto const& right, auto const& left) {
+      auto& row = rows.emplace_back();
+      setup(row.right, q, right, Wp ? 1 : 2);
+      if (Wp) setup(row.left, kpq(q), left, 1);
+    };
+    auto physical = [&](long j) { return reps.empty() ? j : reps[j]; };
+    // Only an owner constructs its local bases. The schedule needs just one
+    // scalar cost per compact row, shared by all frequencies of that row.
+    long first = W.origin()[1];
+    if (frequency_W) {
+      for (long w = 0; w < W.local_shape()[0]; ++w) {
+        auto matrix = W.local()(w,0,nda::ellipsis{});
+        append(physical(first), matrix, (Wp ? *Wp : W).local()(w,0,nda::ellipsis{}));
+      }
+    } else {
+      std::vector<double> cost(W.global_shape()[1]);
+      auto leg_cost = [&](long q) {
+        // On field stars the transform cost offsets smaller GEMMs. Keep equal work per representative.
+        if (field_stars) return 1.0;
+        auto const& b = basis(q);
+        if (b.trivial()) return 1.0;
+        // Block products: dim*mult^2/n^2 of the dense flops, halved for a real block (a real GEMM on the rows viewed as doubles)
+        double ratio = 0;
+        for (long i = 0; i < b.n_irrep(); ++i)
+          ratio += (b.irrep_kind[i] == lg_real ? 0.5 : 1.0)*double(b.irrep_dim[i])*b.irrep_mult[i]*b.irrep_mult[i]/(n*n);
+        // Charge basis transforms a quarter of the ideal savings in the two products.
+        return 0.25 + 0.75*ratio;
+      };
+      for (long j = first; j < first + W.local_shape()[1]; ++j) {
+        long q = physical(j);
+        cost[j] = leg_cost(q);
+        if (Wp) cost[j] = 0.5*(cost[j]+leg_cost(kpq(q)));
+      }
+      MPI_Allreduce(MPI_IN_PLACE,cost.data(),cost.size(),MPI_DOUBLE,MPI_SUM,comm.get());
+      auto& plan = schedule.emplace(W,cost);
+      plan.lend(W.local(), Wb);
+      if (Wp) plan.lend(Wp->local(), Wpb);
+      for (long id : plan.own()) {
+        long w = plan.w_of(id), j = plan.local_q(id);
+        append(physical(plan.item(id).q),W.local()(w,j,nda::ellipsis{}),(Wp ? *Wp : W).local()(w,j,nda::ellipsis{}));
+      }
+      for (long row = 0; row < long(plan.borrowed().size()); ++row) {
+        long q = physical(plan.item(plan.borrowed()[row]).q);
+        append(q,Wb(row,nda::ellipsis{}),(Wp ? Wpb : Wb)(row,nda::ellipsis{}));
+      }
+      app_log(2, "LR W block balance: estimated max/mean {:.3f}, max borrowed {}, {} costs",
+              plan.load_max()/plan.load_mean(), plan.n_borrowed_max(), field_stars ? "uniform" : "irrep");
+    }
+    long counts[4] = {0,2*long(rows.size()),0,rejected};
+    for (auto const& r : rows) {
+      counts[0] += (r.right.basis != nullptr) + ((Wp ? r.left : r.right).basis != nullptr);
+      counts[2] += sizeof(ComplexType)*(r.left.blocks.size() + r.right.blocks.size()) + sizeof(double)*(r.left.real_blocks.size() + r.right.real_blocks.size());
+    }
+    MPI_Allreduce(MPI_IN_PLACE,counts,4,MPI_LONG,MPI_SUM,comm.get());
+    MPI_Allreduce(MPI_IN_PLACE,&worst,1,MPI_DOUBLE,MPI_MAX,comm.get());
+    app_log(2, "LR W maximum projection defect {:.3e}, {} legs above 1e-7 use dense W",worst,counts[3]);
+    app_log(2, "LR W blocks: {} of {} product legs, {:.3f} GB total cached blocks",
+            counts[0],counts[1],counts[2]*1e-9);
+  }
+};
+} // namespace methods::solvers
+#endif

@@ -28,6 +28,7 @@
 #include <span>
 #include <string>
 #include <vector>
+#include <variant>
 
 #include "nda/nda.hpp"
 #include "utilities/mpi_context.h"
@@ -40,20 +41,25 @@
 namespace methods {
 
 /**
- * The one-body sources of one perturbation mode: a static ΔH0 and/or a dynamic ΔH(iω), as zero-copy views of the
- * caller's node-shared stacks (std::nullopt: absent). A mode may carry both. The caller builds one record per mode and
+ * The one-body sources of one perturbation mode: a static ΔH0 (a view of the caller's node-shared stack, or
+ * std::nullopt) and/or a dynamic ΔH(iω) (none, a view, or a shared array filled before use). A mode may carry both. The caller builds one record per mode and
  * hands the same record to the mode's original lr_solve_one (ΔH0 argument, lr_params::DeltaH_wskij) and to
  * lr_hessian_t::evaluate, so the original and the improved solves use the same operands. Which of ΔH0 / ΔH is set must
  * be the same on every rank: evaluate gates collective traces (trace_matsubara) on it.
  */
 struct lr_mode_source {
-  opt_const_view_4D_t DeltaH0;  ///< static source (ns, nk, nb, nb)
-  opt_const_view_5D_t DeltaH;   ///< dynamic source ΔH(iω) (nw, ns, nk, nb, nb)
+  opt_const_view_4D_t DeltaH0;  ///< static source (ns, n_resp, nb, nb) on the slots of the solve: the IBZ, or with field stars the representatives
+  /// Dynamic source ΔH(iω) (nw, ns, nk, nb, nb): none, the caller's view, or a node-shared array shared by several modes,
+  /// for which the hessian keeps this mode's ΔH(iω) (store_source) and fills it before each use (source_of_mode)
+  std::variant<std::monostate, nda::array_const_view<ComplexType, 5>,
+               math::shm::shared_array<nda::array_view<ComplexType, 5>>*> DeltaH;
+
+  bool has_dynamic() const { return DeltaH.index() != 0; }
 };
 
-/// The number of mode records that carry a dynamic source ΔH(iω): the ΔH(iω) slices the caller's node-shared stack holds.
+/// The number of mode records that carry a dynamic source ΔH(iω).
 inline long count_dynamic_modes(std::span<const lr_mode_source> modes) {
-  return std::count_if(modes.begin(), modes.end(), [](auto const& m) { return m.DeltaH.has_value(); });
+  return std::count_if(modes.begin(), modes.end(), [](auto const& m) { return m.has_dynamic(); });
 }
 
 /**
@@ -192,9 +198,9 @@ void write_lr_hessian(std::string const& file, lr_hessian_result_t const& r, nda
  * [A^{q}(k)]† — so both operands are read at the SAME stored index k and there is
  * no shift to apply.
  *
- * The k-sum itself is the driver's IBZ convention, not something this contraction
- * establishes: everything is carried on nkpts_ibz with the unperturbed k_weight,
- * and w_k is the weight of k. At finite q the little group of q is smaller than
+ * The k-sum itself is the driver's convention, not something this contraction
+ * establishes: everything is carried on the slots of the solves (the IBZ, or with field
+ * stars the representatives with the weight k_weight × star size), and w_k is the weight of k. At finite q the little group of q is smaller than
  * the full point group, so that reduction is the driver's assumption to justify
  * (compute_lr_Nelec makes the same one). Here it only fixes where the weights go:
  * into the right operand, once, at store time.
@@ -259,10 +265,10 @@ void write_lr_hessian(std::string const& file, lr_hessian_result_t const& r, nda
  *
  * ## 8. Entry points
  *
- * Four, and no more: the constructor sizes the stores, `store_mode` copies one
- * mode out of the caller's mode loop, `evaluate` computes everything, and
- * `print_timers` reports. Everything else is private vocabulary — packing, the two
- * traces, the shm rebuild.
+ * The constructor sizes the stores, `store_mode` copies one mode out of the caller's
+ * mode loop, `evaluate` computes everything, and `print_timers` reports. A caller
+ * whose modes share one array for ΔH(iω) also uses `store_source` / `source_of_mode`.
+ * Everything else is private vocabulary — packing, the two traces, the shm rebuild.
  */
 class lr_hessian_t {
 public:
@@ -280,7 +286,8 @@ public:
    * @param spin_factor - [INPUT] 2 for a spin-unpolarized scalar run, 1 otherwise
    * @param nmodes      - [INPUT] perturbations solved in this batch
    * @param has_sigma   - [INPUT] the kernel carries a dynamic ΔΣ, so `Tr_ω` is live
-   * @param ns, nk_ibz, nbnd - [INPUT] band-array dimensions
+   * @param ns, nk_resp, nbnd - [INPUT] band-array dimensions; nk_resp is the number of slots of the solves (the IBZ,
+   *                      or with field stars the star representatives)
    * @param has_dynamic_source  - [INPUT] some solve carries a dynamic one-body source ΔH(iω): the left
    *                      operand of the plain and static' terms gains Tr_ω(ΔH_λ, ΔG_p) and
    *                      Tr_ω(ΔH_λ, ΔG'_p), the ΔH(iω) store is kept (it is used only by the contraction;
@@ -289,15 +296,15 @@ public:
    * @param plain_only  - [INPUT] set by run_lr(hessian="plain"): compute `hessian_plain`
    *                      only, for a run whose ΔF/ΔΣ are not K of the returned ΔDm/ΔG
    *                      (an order-n run, max_iter = n at tol = 0). It reads ΔH0 and ΔDm,
-   *                      so no ΔF/ΔΣ/ΔG is stored, no ω store is allocated and
-   *                      `evaluate` runs no extra Dyson solve; the other matrices of
+   *                      so no ΔF/ΔΣ is stored, ΔG and ΔH(iω) only with a
+   *                      dynamic source, and `evaluate` runs no extra Dyson solve; the other matrices of
    *                      the result stay empty. `has_sigma` is then irrelevant.
    */
   lr_hessian_t(std::shared_ptr<mpi_context_t> mpi,
                         imag_axes_ft::IAFT const& FT,
                         nda::array<double, 1> const& k_weight,
                         double spin_factor, long nmodes, bool has_sigma,
-                        long ns, long nk_ibz, long nbnd, bool plain_only = false,
+                        long ns, long nk_resp, long nbnd, bool plain_only = false,
                         bool has_dynamic_source = false);
 
   lr_hessian_t(lr_hessian_t const&) = delete;
@@ -322,6 +329,31 @@ public:
                   sArray_t<Array_view_4D_t> const& sDeltaF,
                   sArray_t<Array_view_5D_t> const* sDeltaSigma,
                   sArray_t<Array_view_5D_t> const* sDeltaG);
+
+  /**
+   * @brief Keep mode `p`'s dynamic source ΔH_p(iω) as this rank's slice of its elements, so that the caller needs the
+   *        node-shared array only for the mode in use.
+   *
+   * Called by run_lr_efield_calc for each field direction before its solves; evaluate reads the slice as the left
+   * operand of mode p. Needs a hessian built with a dynamic source.
+   *
+   * @param p            - [INPUT] mode index in [0, nmodes)
+   * @param DeltaH_wskij - [INPUT] node-shared ΔH_p(iω) (nw, ns, nk, nb, nb), complete on every node
+   */
+  void store_source(long p, nda::array_const_view<ComplexType, 5> DeltaH_wskij);
+
+  /**
+   * @brief The ΔH(iω) mode `p` is to be solved with: the caller's view, or the node-shared array of a gathered source
+   *        filled with the ΔH_p(iω) kept by store_source.
+   *
+   * Called by run_lr_efield_calc before the solve of mode p and by evaluate before the extra Dyson solve of column p.
+   * Collective on mpi->comm for a gathered source, whose array must have no reader during the call.
+   *
+   * @param p    - [INPUT] mode index in [0, nmodes); a gathered source must have been stored
+   * @param mode - [IN/OUT] mode p's record; the node-shared array of a gathered source is overwritten on every node
+   * @return the view of ΔH_p(iω) (nw, ns, nk, nb, nb), std::nullopt for a mode without a dynamic source
+   */
+  opt_const_view_5D_t source_of_mode(long p, lr_mode_source const& mode);
 
   /**
    * @brief Evaluate the hessian: the plain estimator for every mode pair, and the stationary one for the first
@@ -351,7 +383,8 @@ public:
    * last checkpoint dump has run: ΔF/ΔΣ are overwritten with the rebuilt raw
    * values, ΔDm/ΔG with the extra solve's output, and none of it is persisted.
    *
-   * The ΔH0 and ΔH(iω) left operands are packed from the per-mode views here.
+   * The ΔH0 and ΔH(iω) left operands are packed from the per-mode views here; a ΔH(iω) kept by store_source is taken
+   * from that store, and gathered into the mode's shared array before the mode's extra solve.
    *
    * Collective on mpi->comm; single-shot (the accumulators are reduced in place),
    * and every rank returns the same matrices.
@@ -361,8 +394,8 @@ public:
    * @param sDeltaF    - [OUT] scratch for the rebuilt raw ΔF_p
    * @param sDeltaSigma- [OUT] scratch for the rebuilt raw ΔΣ_p; null if Σ-free
    * @param sDeltaG    - [OUT] scratch for ΔG'_p; null if Σ-free and no source
-   * @param modes      - [INPUT] size nmodes; mode m's source record (lr_mode_source): its ΔH0 view and its
-   *                     ΔH(iω) view, node-shared, std::nullopt for an absent one. ΔH0 is handed to the extra
+   * @param modes      - [INPUT] size nmodes; mode m's source record (lr_mode_source): its ΔH0 view (std::nullopt:
+   *                     absent) and its ΔH(iω) (none, a view, or a shared array filled before use). ΔH0 is handed to the extra
    *                     solve of mode m and packed as the left operand of mode m; ΔH(iω) likewise (a mode
    *                     without it skips its Tr_ω(ΔH_m, ·) terms and its extra solve takes none). The hessian
    *                     was built with a dynamic source iff at least one record has a ΔH(iω); the presence
@@ -396,8 +429,9 @@ private:
    * one completion collective per τ point; the τ axis is never split, which is why
    * the partition runs over the (s,k,i,j) elements only.
    *
-   * COST NOTE. That is `nt` internode allgathervs per stationary column (~100 at production),
-   * serialized on the node root, where a single ΔΣ-wide completion was budgeted.
+   * COST NOTE. That is `nt` internode allgathervs per stationary column (~100 at production)
+   * (each node rank moving its own slices for nodes of equal size, the node root the node's run for unequal nodes),
+   * where a single ΔΣ-wide completion was budgeted.
    * The total bytes are the same and it is a no-op on one node
    * (`complete_node_slices` returns immediately for n_nodes <= 1), so nothing below
    * np ~ 100 on a single node measures it at all: read `LR_HESS_REBUILD` from a
@@ -408,6 +442,18 @@ private:
   void rebuild_raw_kernel(long p,
                           sArray_t<Array_view_4D_t>& sDeltaF_out,
                           sArray_t<Array_view_5D_t>* sDeltaSigma_out);
+
+  /**
+   * @brief Write this rank's element slice of every row of `rows` into the node-shared array `sOut` (nrows rows of
+   *        _nF elements) and complete every node's copy.
+   *
+   * Called by rebuild_raw_kernel (ΔΣ(τ)) and source_of_mode (ΔH(iω)). Collective on mpi->comm; `sOut` must have no
+   * reader during the call.
+   *
+   * @param rows - [INPUT] (nrows, _nloc), this rank's slice of each row
+   * @param sOut - [OUTPUT] overwritten on every node
+   */
+  void complete_rows_in_shm(nda::array<ComplexType, 2> const& rows, sArray_t<Array_view_5D_t>& sOut) const;
 
   /// Σ_e w_e conj(a_e) b_e over this rank's elements, `b` already weighted.
   ComplexType trace_static_local(nda::array<ComplexType, 1> const& a,

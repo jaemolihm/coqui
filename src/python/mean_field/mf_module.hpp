@@ -68,6 +68,14 @@ namespace coqui_py {
     Mf& operator=(Mf const&) = default;
     Mf& operator=(Mf &&) = default;
 
+    /// In-memory full-BZ view of this symmetry-reduced mean field: the orbitals at every k are rotated from the IBZ on
+    /// demand, nothing is written to disk. The view keeps this mean field alive. Pair it with
+    /// ThcCoulomb.full_bz_view for run_lr / run_phonon from the IBZ ground-state checkpoint.
+    Mf full_bz_view() const {
+      mf::check_unfoldable(*_mf, "Mf.full_bz_view");
+      return Mf(std::make_shared<mf::MF>(mf::bdft::bdft_readonly(_mf)));
+    }
+
     bool operator==(const Mf& other) const {
       return _mf == other._mf;
     }
@@ -83,6 +91,11 @@ namespace coqui_py {
 
     auto nelec() const { return _mf->nelec(); }
     auto nbnd() const { return _mf->nbnd(); }
+    /// Number of bands per k-point (nkpts,) that holds the first n bands without splitting a multiplet: n at every k
+    /// without keep_multiplets; with it the smallest eigenvalue gap >= n (of the active bands; of the original bands
+    /// of an augmented basis). This is N_P(k) of make_thc_coulomb(nbnd_protected=n) and M(k) of
+    /// augment_mf_dpsi(nbnd_mf=n); its maximum is the smallest nbnd_save that cuts no protected multiplet.
+    nda::array<int, 1> closed_nbnd_k(long n) const { return _mf->closed_nbnd_k(n); }
     auto nspin() const { return _mf->nspin(); }
     auto npol() const { return _mf->npol(); }
 
@@ -154,11 +167,11 @@ namespace coqui_py {
     }
 
     /**
-     * @brief Write the unfolded mean field of this symmetry-reduced mean-field system to the bdft h5 file filename.
-     * See mf::unfold_mf.
+     * @brief Write the unfolded mean field of this symmetry-reduced mean-field system to the bdft h5 file filename,
+     * with its point group (ParentSymmetry/) if store_parent_symmetry. See mf::unfold_mf.
      */
-    void unfold_mf(const std::string& filename) const {
-      mf::unfold_mf(*_mf, filename);
+    void unfold_mf(const std::string& filename, bool store_parent_symmetry) const {
+      mf::unfold_mf(*_mf, filename, store_parent_symmetry);
     }
 
     /**
@@ -166,10 +179,11 @@ namespace coqui_py {
      *
      * Appends orthonormalized DFPT response wavefunctions (δψ) read from
      * {deltapsi_dir}/deltapsi_iq{iq}_mode{m}_ik{k}.hdf5, using the first R(k)
-     * bands of each mode at source k for every phonon iq in iq_list (R(k) = nbnd_aug
-     * if nbnd_aug_break_degeneracy, else extended to the next gap of the base eigenvalues). δψ(n,k)
+     * bands of each mode at source k for every phonon iq in iq_list (R(k): see
+     * orbitals::add_augmentation_dpsi). With keep_multiplets on this mean field no band cut
+     * of the basis splits a degenerate multiplet. δψ(n,k)
      * carries momentum k+q and is deposited on the 'w' grid at k+q. The buffer
-     * bands m ∈ [M, nbnd) are added back using the screened vertex g_scr and
+     * bands m ∈ [M(k+q), N) (N: band count of the elph.x run) are added back using the screened vertex g_scr and
      * eigenvalues read (and converted Ry→Ha) from
      * {elph_dir}/elph_bare.iq{iq}.h5 (also the source of q). Requires npol==1
      * (an IBZ mean field only with Gamma-only iq_list and all modes). See orbitals::add_augmentation_dpsi.
@@ -184,24 +198,22 @@ namespace coqui_py {
      *                          (empty → all modes 1..nmodes)
      * @param nbnd_aug          δψ bands used per mode (R; -1 → all in file)
      * @param nbnd_mf           original bands kept M (<=0 or >nbnd → keep all
-     *                          nbnd; buffer fills [M, nbnd))
+     *                          nbnd)
      * @param smearing_deltapsi buffer denominator smearing σ (Ha)
      * @param epstol        dimensionless singular-value cutoff (thresholds s,
      *                      the residual amplitude of the dtau_step-scaled state)
      * @param dtau_step     displacement step (bohr) scaling the raw δψ states
-     * @param nbnd_aug_break_degeneracy  true: R(k) = nbnd_aug at every k; false: R(k) extended so
-     *                      that [0, R(k)) holds whole degenerate multiplets (tolerance 1e-4 Ha)
      */
     Mf augment_basis_deltapsi(const std::string& prefix, const std::string& outdir,
                           const std::string& deltapsi_dir, const std::string& elph_dir,
                           const std::vector<long>& iq_list, long nmodes,
                           const std::vector<long>& mode_list,
                           long nbnd_aug, long nbnd_mf, double smearing_deltapsi,
-                          double epstol, double dtau_step, bool nbnd_aug_break_degeneracy) const {
+                          double epstol, double dtau_step) const {
       std::string fn = outdir + "/" + prefix + ".h5";
       auto new_mf = orbitals::add_augmentation_dpsi<HOST_MEMORY>(
           *_mf, fn, deltapsi_dir, elph_dir, iq_list, nmodes, mode_list,
-          nbnd_aug, nbnd_mf, smearing_deltapsi, epstol, dtau_step, nbnd_aug_break_degeneracy);
+          nbnd_aug, nbnd_mf, smearing_deltapsi, epstol, dtau_step);
       return Mf(std::make_shared<mf::MF>(std::move(new_mf)));
     }
 
@@ -216,6 +228,8 @@ namespace coqui_py {
     std::tuple<nda::array<ComplexType, 5>, nda::array<ComplexType, 3>,
                nda::array<int, 1>, nda::array<int, 1>, nda::array<int, 1>>
     eph_projector_overlaps() const {
+      utils::check(not _mf->is_parent_unfold_view(),
+                   "Mf.eph_projector_overlaps: not available on a full_bz_view mean field.");
       hamilt::pseudopot pp(*_mf);
       nda::array<ComplexType, 5> P;
       pp.eph_projector_overlaps(*_mf, P);
@@ -229,7 +243,7 @@ namespace coqui_py {
     /// on every other rank. npol=1, full-BZ k-grid.
     nda::array<ComplexType, 5> eph_vertex_nonlocal(
         nda::array_const_view<double, 1> q_cryst) const {
-      hamilt::pseudopot pp(*_mf);
+      hamilt::pseudopot pp(pseudopot_mf());
       return pp.eph_vertex_nonlocal(*_mf, q_cryst);
     }
 
@@ -265,7 +279,7 @@ namespace coqui_py {
     /// empty on every other rank. npol=1, full-BZ k-grid. Use together with a local
     /// part (e.g. eph_vertex_local on a d^2V_loc field at q=0) to assemble g2.
     nda::array<ComplexType, 7> eph_vertex_nonlocal_d2() const {
-      hamilt::pseudopot pp(*_mf);
+      hamilt::pseudopot pp(pseudopot_mf());
       return pp.eph_vertex_nonlocal_d2(*_mf);
     }
 
@@ -281,7 +295,7 @@ namespace coqui_py {
     /// "g2_bare"/"d2H0_bare" quantity QE stores at q=Gamma. Returned full on the
     /// MPI root and empty on every other rank. npol=1, full-BZ k-grid.
     nda::array<ComplexType, 7> compute_bare_eph_vertex_d2() const {
-      hamilt::pseudopot pp(*_mf);
+      hamilt::pseudopot pp(pseudopot_mf());
       // nonlocal part, compact atom-diagonal (nspin,nat,3,3,nk,nb,nb); root only
       auto g2 = pp.eph_vertex_nonlocal_d2(*_mf);
       // local part: 6*nat symmetric-pair d2V fields, evaluated at q=0
@@ -323,6 +337,14 @@ namespace coqui_py {
 
     C2PY_IGNORE
     auto get_mf() const { return _mf; }
+
+    /// Mean field whose file holds the pseudopotential: the symmetry-reduced parent of a full_bz_view, else this one.
+    C2PY_IGNORE
+    mf::MF& pseudopot_mf() const {
+      if (not _mf->is_parent_unfold_view()) return *_mf;
+      mf::check_full_bz_projectors(*_mf->parent_mf());
+      return *_mf->parent_mf();
+    }
 
     friend std::ostream& operator<<(std::ostream& out, const Mf& handler) {
       out << "CoQuí mean-field state\n"

@@ -75,7 +75,7 @@ namespace methods {
  *
  * The iterate is (ΔF, ΔΣ(τ)), ΔΣ empty for a Σ-free kernel; every vector here
  * is this rank's slice of the concatenation [ΔF; ΔΣ]. The inner product is
- * Re Σ conj(a) b over it, unweighted, the same combined product the
+ * Re Σ conj(a) b over it (weighted per slot of field stars, see set_star_weights), the same combined product the
  * B-matrix of iter_scf::diis_mixer uses: with fix_density at q = Γ the map is
  * ℝ-linear only, and the real inner product is what keeps GCR exact there.
  * The map must be affine for w = A z and the recycled pairs to hold, which rules
@@ -98,6 +98,20 @@ public:
 
   explicit lr_gcr(size_t max_basis) : _cap(max_basis) {
     utils::check(_cap >= 1, "lr_gcr: the basis capacity must be >= 1.");
+  }
+
+  /// Weight the inner product of ΔF and ΔΣ on the slots of field stars: slot j counts weights[j]^2 times, the number of
+  /// k of its star in the full BZ (weights[j] = sqrt of the star size). Every vector of the basis holds the entries of
+  /// this rank's slices scaled by weights[j], so the plain real inner product is the full-BZ one.
+  void set_star_weights(iter_scf::hist_vec_layout const& layout, std::vector<double> const& weights, long nb2) {
+    for (double w : weights) utils::check(w > 0, "lr_gcr::set_star_weights: the weight {} of a slot must be positive.", w);
+    _w = nda::array<double, 1>(layout.F_len() + layout.S_len());
+    auto fill = [&](auto slice, long offset) {
+      auto [first, end] = slice;
+      for (long i = first; i < end; ++i) _w(offset + i - first) = weights[(i / nb2) % weights.size()];
+    };
+    fill(layout.F_startend(), 0);
+    fill(layout.S_startend(), layout.F_len());
   }
 
   /// A step with η below this redirects the next probe along the newest image.
@@ -140,7 +154,7 @@ public:
    * The iterate is given as two arguments, each a full array (F_inout, S_inout), and the probe as this
    * rank's slices of both. S_inout may be empty (a ΔF-only iterate, `layout.S_size_total() == 0`). Internally the two
    * slices are concatenated into one vector [F; S], and every inner product is
-   * Re⟨F, F'⟩ + Re⟨S, S'⟩, unweighted.
+   * Re⟨F, F'⟩ + Re⟨S, S'⟩, weighted per slot if set_star_weights was called.
    *
    * @param layout       - [INPUT]  slicing of the flattened F and S across ranks
    * @param F_inout   - [IN/OUT] the full ΔF (pass .local()); g(y) on entry, and
@@ -163,19 +177,22 @@ public:
                  "lr_gcr: probe slices ({}, {}) != partition slices ({}, {})",
                  probe_vec.F.size(), probe_vec.S.size(), layout.F_len(), layout.S_len());
     const long n = layout.F_len() + layout.S_len();
+    utils::check(_w.size() == 0 or _w.size() == n, "lr_gcr: the star weights ({}) do not match the partition slices ({}).", _w.size(), n);
     auto F_range = layout.F_range();
     auto S_range = layout.S_range();
     auto F_slice = layout.F_view_slice(F_inout);
 
     // _g <- g(y), _y <- y, both as [F; S]. Sized once per (layout of) solve.
     if (_g.size() != n) { _g = Vec1D(n); _y = Vec1D(n); }
+    const bool has_S = layout.S_size_total() > 0;
     _g(F_range) = F_slice;
     _y(F_range) = probe_vec.F;
-    if (layout.S_size_total() > 0) {
+    if (has_S) {
       _g(S_range) = layout.S_view_slice(S_inout);
       _y(S_range) = probe_vec.S;
     }
-
+    scale(_g);
+    scale(_y);
     _g -= _y;                             // r(y) = g(y) − y
     const bool probe_was_kick = _kick;
     bool kick = false, extended = false;
@@ -281,20 +298,56 @@ public:
       ++_kicks;
       _y() = _x + rn * _W[slot(_n - 1)];
     } else if (precond) {
-      // Next probe x + M⁻¹ r
-      if (_z.size() != n) _z = Vec1D(n);
-      (*precond)(_r, _z);
-      _y() = _x + _z;
+      // Next probe x + M⁻¹ r, M⁻¹ r written into _y (its probe is already in the basis)
+      if (_w.size() > 0) {
+        Vec1D r_plain = _r;
+        unscale(r_plain);
+        (*precond)(r_plain, _y);
+        scale(_y);
+      } else (*precond)(_r, _y);
+      _y() += _x;
     } else {
       // Next probe x + r
       _y() = _x + _r;
     }
-    F_slice = _y(F_range);
-    if (layout.S_size_total() > 0) layout.S_view_slice(S_inout) = _y(S_range);
+    store_vec(layout, _y, F_inout, S_inout);
     return rn;
   }
 
+  /**
+   * @brief Overwrite (F_inout, S_inout) with g(x) = x + r, the image of the iterate under the LR map.
+   *
+   * The affine map gives g(x) = x + r(x), and r is the residual of x held by the last step. Called after a step that
+   * returned `converged`, whose output is x, to obtain the (ΔF, ΔΣ) that is K of the response to x without evaluating
+   * the kernel. r equals the true residual g(x) − x up to the round-off of the recursive updates. The arguments are
+   * those of step; the caller completes the shared slices and expands the star images afterwards, as after a step.
+   */
+  template<typename FView, typename SView>
+  void image_of_iterate(iter_scf::hist_vec_layout const& layout, FView F_inout, SView S_inout) {
+    utils::check(_have_rhs and _x.size() == _r.size(),
+                 "lr_gcr::image_of_iterate: no iterate (call after a step)");
+    // 1. g(x) = x + r on this rank's slices of [F; S]
+    _y() = _x + _r;
+    // 2. Back to the F and S arrays
+    store_vec(layout, _y, F_inout, S_inout);
+  }
+
 private:
+  // Per-element weight of [F; S] on this rank's slices (empty: unweighted)
+  nda::array<double, 1> _w;
+  void scale(Vec1D& v) const { for (long i = 0; i < _w.size(); ++i) v(i) *= _w(i); }
+  void unscale(Vec1D& v) const { for (long i = 0; i < _w.size(); ++i) v(i) /= _w(i); }
+
+  // This rank's slices of vec = [F; S] (weighted if star weights are set) into the full arrays F_inout, S_inout.
+  template<typename FView, typename SView>
+  void store_vec(iter_scf::hist_vec_layout const& layout, Vec1D const& vec, FView F_inout, SView S_inout) const {
+    Vec1D plain;
+    if (_w.size() > 0) { plain = vec; unscale(plain); }
+    Vec1D const& v = (_w.size() > 0) ? plain : vec;
+    layout.F_view_slice(F_inout) = v(layout.F_range());
+    if (layout.S_size_total() > 0) layout.S_view_slice(S_inout) = v(layout.S_range());
+  }
+
   size_t _cap;
   size_t _n = 0;       // live basis pairs
   size_t _head = 0;    // ring origin
@@ -309,8 +362,8 @@ private:
   std::vector<Vec1D> _Z, _W;   // this rank's slices of z_i and w_i = A z_i
   Vec1D _x, _r;
   // Per-step scratch, kept across calls: g(y), then r(y), then w; y, then z,
-  // then the next probe; the preconditioned residual M⁻¹ r.
-  Vec1D _g, _y, _z;
+  // then M⁻¹ r and the next probe.
+  Vec1D _g, _y;
 
   size_t slot(size_t i) const { return (_head + i) % _Z.size(); }
 

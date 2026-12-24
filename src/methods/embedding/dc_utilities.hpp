@@ -381,7 +381,7 @@ auto eval_Pi_rpa_dc(MPI_Context_t &mpi,
   auto Pi_tabcd = sPi_tabcd.local();
   int node_rank = mpi.node_comm.rank();
   int node_size = mpi.node_comm.size();
-  sPi_tabcd.win().fence();
+  sPi_tabcd.node_sync();
   if (!density_only) {
     for (size_t it = 0, idx = 0; it < nts_half; ++it) {
       size_t itt = nts - it - 1;
@@ -405,7 +405,7 @@ auto eval_Pi_rpa_dc(MPI_Context_t &mpi,
       }
     }
   }
-  sPi_tabcd.win().fence();
+  sPi_tabcd.node_sync();
 
   long nw_half = (ft.nw_b()%2==0)? ft.nw_b()/2 : ft.nw_b()/2+1;
   auto sPi_wabcd = math::shm::make_shared_array<Array_view_5D_t>(

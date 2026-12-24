@@ -31,10 +31,12 @@
 #include "mean_field/MF.hpp"
 #include "numerics/imag_axes_ft/IAFT.hpp"
 #include "methods/SCF/simple_dyson.h"
+#include "methods/ERI/lr_field_stars.hpp"
 #include "utilities/lr_utils.hpp"
 #include "utilities/proc_grid_partition.hpp"
 
 namespace methods {
+struct lr_field_stars;
 
 /**
  * @brief Processor grid and block size for the ω-side band-basis LR Dyson arrays
@@ -174,6 +176,12 @@ public:
 
   ~lr_dyson() {}
 
+  void set_field_stars(lr_field_stars const* stars, bool vector, bool tr_odd) {
+    _tr_odd = tr_odd;
+    _stars = stars;
+    _vector = vector;
+  }
+
   /**
    * @brief Set the unperturbed G(iω) the LR Dyson equation linearizes about, and build what depends on it
    *
@@ -186,8 +194,10 @@ public:
    *                            simple_dyson::solve_dyson, or the analytic MO G(iω) of update_G_omega, not tau_to_w(G(τ))
    * @param with_dmu_response - [INPUT] build the Δμ response (fix_density at q = 0 only; aborts for q ≠ 0)
    */
-  void set_cached_G_omega(const sArray_t<Array_view_5D_t>* G_wskij, bool with_dmu_response) {
+  void set_cached_G_omega(const sArray_t<Array_view_5D_t>* G_wskij, bool with_dmu_response,
+                          const ibz_G_map_t* ibz_map = nullptr) {
     _cached_G_wskij = G_wskij;
+    _ibz_G_map = ibz_map;
     // Drop the Δμ response of the previous G(iω)
     _dN_dmu_cached = false;
     _cached_dN_dmu = 0.0;
@@ -276,8 +286,9 @@ public:
    * q=Γ the Δμ closed form of solve_lr_dyson follows, shifting ΔDm alone.
    *
    * Leaves no ΔG(τ) behind: materialize_DeltaG_tau() after this throws.
-   * Each rank computes whole (s, k) blocks over all ω from the node-replicated
-   * G(iω); the nodes' blocks are combined by one internode sum. Collective on comm.
+   * The (block, ω) pairs of the (s, k) blocks are dealt out to the ranks in contiguous runs, computed from the
+   * node-replicated G(iω); the partial sums of a block cut between ranks are added in rank order, and the nodes'
+   * blocks are combined by one internode sum. Collective on comm.
    *
    * `DeltaH0_skij` (std::nullopt: ΔH0 = 0) and `DeltaH_wskij` are views of node-replicated data.
    * `DeltaH_wskij`, when given, is a dynamic source ΔH(iω): X(iω) = X + ΔH(iω) inside the ω loop
@@ -336,8 +347,8 @@ public:
     app_log(level, "{0}  - Gather ΔG(τ):               {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("LR_DYSON_GATHER"), _Timer.number_of_calls("LR_DYSON_GATHER"));
     app_log(level, "{0}      - set_zero:               {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("GATHER_SHM_ZERO"), _Timer.number_of_calls("GATHER_SHM_ZERO"));
     app_log(level, "{0}      - local assign:           {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("GATHER_SHM_ASSIGN"), _Timer.number_of_calls("GATHER_SHM_ASSIGN"));
-    app_log(level, "{0}      - pre-reduce barrier (skew):          {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("GATHER_SHM_SKEW"), _Timer.number_of_calls("GATHER_SHM_SKEW"));
-    app_log(level, "{0}      - internode all_reduce:   {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("GATHER_SHM_REDUCE"), _Timer.number_of_calls("GATHER_SHM_REDUCE"));
+    app_log(level, "{0}      - barrier before the exchange (skew):  {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("GATHER_SHM_SKEW"), _Timer.number_of_calls("GATHER_SHM_SKEW"));
+    app_log(level, "{0}      - internode exchange:     {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("GATHER_SHM_INTERNODE"), _Timer.number_of_calls("GATHER_SHM_INTERNODE"));
     app_log(level, "{0}      - trailing barrier:       {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("GATHER_SHM_BARRIER"), _Timer.number_of_calls("GATHER_SHM_BARRIER"));
     print_gather_bandwidth(level, indent);
     app_log(level, "{0}  - Compute ΔDm (incl. gather): {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("LR_DYSON_DM"), _Timer.number_of_calls("LR_DYSON_DM"));
@@ -347,35 +358,38 @@ public:
     app_log(level, "{0}  - Misc (barrier/reset):       {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("LR_DYSON_MISC"), _Timer.number_of_calls("LR_DYSON_MISC"));
   }
 
-  /// Rate implied by the internode all_reduce of ΔG(τ). An allreduce of a V-byte
-  /// buffer over n nodes puts ~2V(n-1)/n bytes per node on the wire, not V, so that
-  /// is what the rate below is computed from and what is comparable to the fabric's
-  /// per-node bandwidth: if it already sits near line rate there is no headroom left
-  /// in the reduction itself, and the remaining Gather cost is elsewhere.
+  /// Rate implied by the internode exchange of ΔG(τ) in gather_to_shm. For nodes of equal size
+  /// it allgathers the tiles, so a node puts ~V(n-1)/n bytes on the wire for a V-byte
+  /// array on n nodes (the all_reduce fallback, which zeroes first, puts twice that; the printout says which ran). That is what the rate below is
+  /// computed from and what is comparable to the fabric's per-node bandwidth: if it already sits
+  /// near line rate there is no headroom left in the exchange itself, and the remaining Gather
+  /// cost is elsewhere.
   ///
-  /// The second rate adds the trailing barrier. The reduction is split into
-  /// per-chunk allreduces issued in parallel by the ranks of a node, and they do
+  /// The second rate adds the trailing barrier. The exchange is split into
+  /// per-rank allgathers issued in parallel by the ranks of a node, and they do
   /// not finish together, so that barrier is part of the transfer's critical path
-  /// and the (reduce + barrier) rate is the honest end-to-end number; the reduce-
+  /// and the (exchange + barrier) rate is the honest end-to-end number; the exchange-
   /// only rate overstates the fabric.
   inline void print_gather_bandwidth(int level, const std::string& indent) {
-    int ncalls = _Timer.number_of_calls("GATHER_SHM_REDUCE");
+    int ncalls = _Timer.number_of_calls("GATHER_SHM_INTERNODE");
     if (ncalls == 0 or _gather_bytes == 0) return;
-    double t = _Timer.elapsed("GATHER_SHM_REDUCE") / double(ncalls);
+    double t = _Timer.elapsed("GATHER_SHM_INTERNODE") / double(ncalls);
     double t_e2e = t + _Timer.elapsed("GATHER_SHM_BARRIER") / double(ncalls);
     double V_MB = double(_gather_bytes) / (1024.0 * 1024.0);
     long nnodes = _context->internode_comm.size();
     if (nnodes < 2 or t <= 0.0) {
-      app_log(level, "{0}      [V = {1:.1f} MB/node, {2:.4f} sec/reduce, {3} node(s)]",
+      app_log(level, "{0}      [V = {1:.1f} MB/node, {2:.4f} sec/exchange, {3} node(s)]",
               indent, V_MB, t, nnodes);
       return;
     }
-    double wire = 2.0 * double(_gather_bytes) * double(nnodes - 1) / double(nnodes);
-    app_log(level, "{0}      [V = {1:.1f} MB/node, {2:.4f} sec/reduce, {3} nodes "
+    // the tile allgather (no set_zero) sends (N-1)/N V per node, the all_reduce fallback twice that
+    const bool allgather = _Timer.number_of_calls("GATHER_SHM_ZERO") == 0;
+    double wire = (allgather ? 1.0 : 2.0) * double(_gather_bytes) * double(nnodes - 1) / double(nnodes);
+    app_log(level, "{0}      [V = {1:.1f} MB/node, {2:.4f} sec/exchange, {3} nodes, {5} "
                    "-> {4:.2f} GB/s/node on the wire]",
-            indent, V_MB, t, nnodes, wire / t / 1.0e9);
+            indent, V_MB, t, nnodes, wire / t / 1.0e9, allgather ? "tile allgather" : "all_reduce");
     if (t_e2e > 0.0)
-      app_log(level, "{0}      [reduce + trailing barrier: {1:.4f} sec "
+      app_log(level, "{0}      [exchange + trailing barrier: {1:.4f} sec "
                      "-> {2:.2f} GB/s/node end to end]",
               indent, t_e2e, wire / t_e2e / 1.0e9);
   }
@@ -386,6 +400,9 @@ public:
   bool is_q_gamma() const { return _is_q_gamma; }
 
 private:
+  lr_field_stars const* _stars = nullptr;
+  bool _vector = false, _tr_odd = false;
+  long n_resp() const;
   /**
    * @brief Build the Δμ response of the LR solution from the cached G(iω) (q=0 only)
    *
@@ -456,11 +473,19 @@ private:
   // Cached G(iω) in shared memory — set via set_cached_G_omega().
   // Non-owning pointer; caller (run_lr_calc) owns the array.
   const sArray_t<Array_view_5D_t>* _cached_G_wskij = nullptr;
+  const ibz_G_map_t* _ibz_G_map = nullptr;
 
   // ΔG(τ) of the last solve, still distributed, awaiting a consumer.
   // Empty once materialize_DeltaG_tau() has replicated it, and reset at the top
   // of every solve so a solve never inherits the previous one's array.
   std::optional<dArray_5D_t> _dDeltaG_tau_buffer;
+
+  // Pack/unpack buffers of the ΔΣ(τ)->ΔΣ(iω) and ΔG(iω) redistributes, kept between solves (see redistribute_staging_t).
+  math::nda::redistribute_staging_t<ComplexType> _redistribute_staging;
+
+  // Private partial ΔDm blocks of the node's ranks in solve_lr_dyson_dm_only, 2 slots per node rank (the blocks cut by the
+  // boundary of the rank's run of (block, ω) pairs)
+  std::optional<math::shm::shared_array<nda::array_view<ComplexType, 3>>> _dm_only_parts;
 
   // Δμ response of the LR solution. Δμ enters the RHS only through the −Δμ·S
   // term, so ΔG is affine in it:
@@ -496,6 +521,9 @@ private:
  * Called by run_lr_efield_calc after each solve whose ΔF and ΔΣ(τ) are those of the final Dyson pass: B of phase A1
  * (ΔH0 = S), v_α of phase X (ΔH0 = v0_α) and, without ΔH0 and without the source, Σ'' of phase X. The two
  * node-shared ΔF, ΔΣ(τ) are what lr_solve_one leaves in its output arrays; nothing else turns them into iω arrays.
+ *
+ * nk is the number of slots of the solve (the IBZ, or with field stars the star representatives): ΔH0, ΔF, ΔΣ(τ) and H(iω)
+ * all have it.
  *
  * @param DeltaH0_skij     - [INPUT] view of node-replicated ΔH0 (ns, nk, nb, nb); std::nullopt: zero
  * @param sDeltaF_skij     - [INPUT] ΔF (ns, nk, nb, nb)

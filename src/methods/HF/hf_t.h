@@ -22,6 +22,8 @@
 #ifndef COQUI_HF_T_H
 #define COQUI_HF_T_H
 
+#include <optional>
+
 #include "mpi3/communicator.hpp"
 #include "nda/nda.hpp"
 #include "numerics/distributed_array/nda.hpp"
@@ -31,6 +33,7 @@
 #include "utilities/Timer.hpp"
 
 #include "mean_field/MF.hpp"
+#include "numerics/fft/fft_kR.hpp"
 #include "methods/ERI/detail/concepts.hpp"
 
 namespace methods {
@@ -58,7 +61,13 @@ namespace methods {
       using shape_t = std::array<long,N>;
 
     public:
-      hf_t(std::string div = "gygi");
+      /**
+       * @param div               - divergence treatment of the exchange ("gygi" or "ignore_g0")
+       * @param pivot_permutation - opt-in: on an IBZ THC with pivots closed under the space group, evaluate the
+       *                            exchange of the IBZ k-points on pair orbits (thc_hf_Xqindep_perm) instead of
+       *                            summing the symmetry groups (thc_hf_Xqindep_wsymm); see MBPT_drivers.cpp
+       */
+      hf_t(std::string div = "gygi", bool pivot_permutation = false);
 
       ~hf_t() = default;
 
@@ -124,6 +133,10 @@ namespace methods {
 
     private:
       std::string _div_treatment;
+      bool _pivot_permutation = false;
+      // Built lazily on first use by thc_hf_Xqindep_perm; _fft_k transforms the kpts-indexed density matrix,
+      // _fft_q the Qpts-indexed Coulomb matrix.
+      std::optional<math::fft::fft_kR_t> _fft_k, _fft_q;
 
       utils::TimerManager _Timer;
 
@@ -166,6 +179,18 @@ namespace methods {
                                 sArray_t<AF_t> &sF_skij, THC_ERI auto &thc,
                                 const nda::MemoryArrayOfRank<4> auto &S_skij,
                                 bool compute_hartree=true, bool compute_exchange=true);
+
+      /**
+       * THC-HF for q-independent interpolating points with pivots closed under the space group
+       * (pivot_permutation): same F as thc_hf_Xqindep_wsymm up to the little-group asymmetry of the THC data.
+       * Contract: Dm_skij and F_skij live on the IBZ k-points, the pivots are closed under the space group and listed
+       * orbit by orbit, npol == 1, nqpts == nkpts > 1.
+       */
+      template<nda::MemoryArray AF_t>
+      void thc_hf_Xqindep_perm(const nda::MemoryArrayOfRank<4> auto &Dm_skij,
+                               sArray_t<AF_t> &sF_skij, THC_ERI auto &thc,
+                               const nda::MemoryArrayOfRank<4> auto &S_skij,
+                               bool compute_hartree=true, bool compute_exchange=true);
 
     };
   }

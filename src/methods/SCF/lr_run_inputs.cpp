@@ -47,7 +47,7 @@ std::shared_ptr<lr_W_operands> W_cache;
  * that same communicator object, which must stay alive.
  */
 std::string lr_W_cache_mismatch(lr_W_operands const& ops, lr_W_needs const& needs, imag_axes_ft::IAFT const& ft,
-                                thc_reader_t& thc, long comm_size, long n_imp) {
+                                thc_reader_t& thc, long comm_size, long ranks_per_node, long n_imp) {
   // 1. Every needed operand is present
   if (needs.W_tRPQ && !ops.dW_tRPQ) return "kept W lacks W_tRPQ";
   if (needs.W_full && !ops.dW_full_wqPQ) return "kept W lacks W_full";
@@ -57,7 +57,7 @@ std::string lr_W_cache_mismatch(lr_W_operands const& ops, lr_W_needs const& need
   long nkpts = thc.MF()->nkpts(), Np = thc.Np();
   long nt_half = (ft.nt_b() + 1) / 2, nw_half = (ft.nw_b() + 1) / 2;  // PH-symmetric halves of the bosonic axes
   // τ tiling of dW_tRPQ from the fermionic axis, τ length from the bosonic one, as in the build
-  auto [tq_pgrid, tq_bsize] = utils::lr_W_tRPQ_dist(comm_size, ft.nt_f(), Np);
+  auto [tq_pgrid, tq_bsize] = utils::lr_W_tRPQ_dist(comm_size, ft.nt_f(), Np, ranks_per_node);
   const bool shapes_match =
       (!ops.dW_tRPQ || (ops.dW_tRPQ->global_shape() == std::array<long, 4>{nt_half, nkpts, Np, Np} &&
                         ops.dW_tRPQ->grid() == tq_pgrid)) &&
@@ -96,6 +96,33 @@ lr_unperturbed_state load_lr_unperturbed_state(utils::mpi_context_t<mpi3::commun
                                                std::string const& h0_source, std::string const& prefix,
                                                std::string const& input_grp, long input_iter,
                                                std::string const& unperturbed, utils::TimerManager& init_timer) {
+  if (mf.is_parent_unfold_view()) {
+    // 0. A full-BZ view: load on the IBZ parent, then expand each array and release the IBZ one
+    auto& parent = *mf.parent_mf();
+    auto ibz = load_lr_unperturbed_state(mpi, parent, ft, h0_source, prefix, input_grp, input_iter, unperturbed,
+                                         init_timer);
+    auto expand = [&](auto& sA) {
+      auto sA_full = expand_ibz_to_full_bz(mpi, parent, sA);
+      { auto released = std::move(sA); }
+      return sA_full;
+    };
+    init_timer.start("LR_INIT_UPDATE_G");
+    simple_dyson dyson(&mf, &ft, expand_ibz_to_full_bz(mpi, parent, ibz.dyson.sH0_skij()),
+                       expand_ibz_to_full_bz(mpi, parent, ibz.dyson.sS_skij()));
+    auto sF_skij = expand(ibz.sF_skij);
+    auto sDm_skij = expand(ibz.sDm_skij);
+    std::optional<math::shm::shared_array<Array_view_5D_t>> opt_sG_tskij;
+    opt_sG_tskij.emplace(expand(*ibz.opt_sG_tskij));
+    ibz.opt_sG_tskij.reset();
+    auto sSigma_tskij = expand(ibz.sSigma_tskij);
+    init_timer.stop("LR_INIT_UPDATE_G");
+    app_log(2, "load_lr_unperturbed_state: expanded the IBZ state in memory, G(iω) stays on the IBZ ({} -> {} k points)", parent.nkpts_ibz(),
+            mf.nkpts());
+    utils::memlog("load_lr_unperturbed_state: after expansion to the full BZ");
+    return lr_unperturbed_state{std::move(dyson), std::move(sF_skij), std::move(sDm_skij), std::move(opt_sG_tskij),
+                                std::move(sSigma_tskij), std::move(ibz.sG_wskij), ibz.mu, make_ibz_G_map(parent)};
+  }
+
   // 1. Dyson solver with the requested H0 source
   utils::check(h0_source == "compute" || h0_source == "checkpoint",
                "load_lr_unperturbed_state: h0_source must be 'compute' or 'checkpoint', got '{}'", h0_source);
@@ -105,22 +132,23 @@ lr_unperturbed_state load_lr_unperturbed_state(utils::mpi_context_t<mpi3::commun
 
   utils::memlog("load_lr_unperturbed_state: after simple_dyson ctor");
 
-  // 2. Shared arrays of the unperturbed state
+  // 2. Shared arrays of the unperturbed state; the large ones are striped (first touch in parallel over files, no MPI
+  //    window: synchronise with node_sync())
   auto sF_skij = math::shm::make_shared_array<Array_view_4D_t>(
       mpi, {mf.nspin(), mf.nkpts_ibz(), mf.nbnd(), mf.nbnd()});
   auto sDm_skij = math::shm::make_shared_array<Array_view_4D_t>(
       mpi, {mf.nspin(), mf.nkpts_ibz(), mf.nbnd(), mf.nbnd()});
   std::optional<math::shm::shared_array<Array_view_5D_t>> opt_sG_tskij;
   opt_sG_tskij.emplace(math::shm::make_shared_array<Array_view_5D_t>(
-      mpi, {ft.nt_f(), mf.nspin(), mf.nkpts_ibz(), mf.nbnd(), mf.nbnd()}));
+      mpi, {ft.nt_f(), mf.nspin(), mf.nkpts_ibz(), mf.nbnd(), mf.nbnd()}, /*striped=*/true));
   auto& sG_tskij = *opt_sG_tskij;
   auto sSigma_tskij = math::shm::make_shared_array<Array_view_5D_t>(
-      mpi, {ft.nt_f(), mf.nspin(), mf.nkpts_ibz(), mf.nbnd(), mf.nbnd()});
+      mpi, {ft.nt_f(), mf.nspin(), mf.nkpts_ibz(), mf.nbnd(), mf.nbnd()}, /*striped=*/true);
 
   utils::memlog("load_lr_unperturbed_state: after sF/sDm/sG/sSigma alloc");
 
   auto sG_wskij = math::shm::make_shared_array<Array_view_5D_t>(
-      mpi, {ft.nw_f(), mf.nspin(), mf.nkpts_ibz(), mf.nbnd(), mf.nbnd()});
+      mpi, {ft.nw_f(), mf.nspin(), mf.nkpts_ibz(), mf.nbnd(), mf.nbnd()}, /*striped=*/true);
   utils::memlog("load_lr_unperturbed_state: after sG_wskij alloc");
 
   // 3. G(τ), Dm, G(iω)
@@ -143,6 +171,7 @@ lr_unperturbed_state load_lr_unperturbed_state(utils::mpi_context_t<mpi3::commun
   } else {
     // Read F and Sigma from checkpoint
     init_timer.start("LR_INIT_READ_SCF");
+    chkpt::check_nbnd_k(mpi.comm, mf, prefix);
     chkpt::read_scf(mpi.node_comm, sF_skij, sSigma_tskij, mu,
                     prefix, input_grp, input_iter);
     mpi.comm.barrier();
@@ -205,7 +234,7 @@ lr_W_inputs load_lr_W(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_
     bool reuse_W_done = false;
     if (reuse_W) {
       const bool kept = (W_cache != nullptr);
-      std::string mismatch = kept ? lr_W_cache_mismatch(*W_cache, needs, ft, thc, mpi.comm.size(), n_imp) : "";
+      std::string mismatch = kept ? lr_W_cache_mismatch(*W_cache, needs, ft, thc, mpi.comm.size(), mpi.ranks_per_node, n_imp) : "";
       int usable = (kept && mismatch.empty()) ? 1 : 0;
       mpi.comm.all_reduce_in_place_n(&usable, 1, std::plus<>{});
       reuse_W_done = (usable == mpi.comm.size());  // reuse is done only if the kept operands serve this call on all ranks
@@ -261,7 +290,7 @@ void build_lr_W_operands(utils::mpi_context_t<mpi3::communicator>& mpi, thc_read
   auto& ops = *W.ops;
   auto& dWc_wqPQ = *W.opt_dWc_wqPQ;
   utils::TimerManager timer;
-  for (auto& v : {"W_TAU", "W_TRPQ", "WC0"}) timer.add(v);
+  for (auto& v : {"W_TAU", "W_FULL", "W_TRPQ", "WC0"}) timer.add(v);
   utils::memlog("build_lr_W_operands: before");
 
   // 1. W_c(iν=0) for HSEX, taken from the correlation-only W_c (before Z is added in place below)
@@ -279,16 +308,18 @@ void build_lr_W_operands(utils::mpi_context_t<mpi3::communicator>& mpi, thc_read
     //    shares: a W_c on a different tiling makes the fused ΔΣ pairing abort). The ω array survives it only when the
     //    ΔW Dyson needs it as W_full; otherwise the FT releases it before allocating the output.
     timer.start("W_TAU");
-    auto [tq_pgrid, tq_bsize] = utils::lr_W_tRPQ_dist(mpi.comm.size(), ft.nt_f(), thc.Np());
+    auto [tq_pgrid, tq_bsize] = utils::lr_W_tRPQ_dist(mpi.comm.size(), ft.nt_f(), thc.Np(), mpi.ranks_per_node);
     solvers::scr_coulomb_fourier_t setup_ft(&ft);
     auto dW_tqPQ = setup_ft.w_to_tau(dWc_wqPQ, tq_pgrid, tq_bsize, /*reset_input=*/!needs.W_full,
                                      __app_verbosity__ >= 3);
     // 3. W_full(iω) = W_c(iω) + Z(q) in place, only after the τ copy and the ν = 0 slice have been taken
+    timer.stop("W_TAU");
     if (needs.W_full) {
+      timer.start("W_FULL");
       lr_precompute_W_full(dWc_wqPQ, thc);
       ops.dW_full_wqPQ.emplace(std::move(dWc_wqPQ));
+      timer.stop("W_FULL");
     }
-    timer.stop("W_TAU");
 
     // 4. q→R in place on the τ copy: W_c(t,R,P,Q)
     timer.start("W_TRPQ");
@@ -298,8 +329,9 @@ void build_lr_W_operands(utils::mpi_context_t<mpi3::communicator>& mpi, thc_read
 
   // 5. The raw W_c(iω) is consumed: moved into W_full, released by the ω→τ transform, or only a source of the ν = 0 slice
   W.opt_dWc_wqPQ.reset();
-  app_log(2, "  build_lr_W_operands: ω→τ (+ W_full(iω)) {:.3f} sec, W_tRPQ {:.3f} sec, W_c(iν=0) {:.3f} sec",
-          timer.elapsed("W_TAU"), timer.elapsed("W_TRPQ"), timer.elapsed("WC0"));
+  app_log(2, "  build_lr_W_operands: ω→τ {:.3f} sec, W_full(iω) = W_c + Z {:.3f} sec, W_tRPQ {:.3f} sec, "
+          "W_c(iν=0) {:.3f} sec", timer.elapsed("W_TAU"), timer.elapsed("W_FULL"), timer.elapsed("W_TRPQ"),
+          timer.elapsed("WC0"));
   utils::memlog("build_lr_W_operands: after");
 }
 
@@ -316,6 +348,7 @@ void fill_lr_kernel_params(lr_params& p, lr_kernel_spec const& kernel, lr_W_inpu
   p.eps_inv_head     = W.ops ? &W.ops->eps_inv_head : nullptr;
   p.eps_inv_head_w   = W.ops ? &W.ops->eps_inv_head_w : nullptr;
   p.div_treatment    = W.div_treatment;
+  p.response_div_treatment = W.response_div_treatment;
   p.hf_div_treatment = W.hf_div_treatment;
 }
 

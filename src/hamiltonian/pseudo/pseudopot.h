@@ -213,9 +213,18 @@ class pseudopot
    * Spin-independent (replicated over spin). The k-loop is split across ranks
    * and gathered to the root: returned full on the root and empty on every other
    * rank. Requires npol=1 and a full-BZ k-grid (nkpts == nkpts_ibz).
+   * k_list holds the k points of the k axis of g_nl; empty: all k points.
    */
   template<typename MF_t>
-  auto eph_vertex_nonlocal(MF_t& mf, nda::array_const_view<double,1> q_cryst)
+  auto eph_vertex_nonlocal(MF_t& mf, nda::array_const_view<double,1> q_cryst, std::vector<long> const& k_list = {})
+    -> nda::array<ComplexType,5>;
+
+  /// eph_vertex_nonlocal for a parent_unfold_view mf (eph_vertex_nonlocal forwards to it): same g_nl, same phase
+  /// convention (the projectors of the k + q mesh point, no umklapp phase), with the projector overlaps built per k from
+  /// Hamiltonian/<pp_type>/fullbz of the symmetry-reduced parent h5 file and the orbitals of the view. At the k points
+  /// of k_list (the k axis of the result; empty: all k points).
+  template<typename MF_t>
+  auto eph_vertex_nonlocal_from_fullbz(MF_t& mf, nda::array_const_view<double,1> q_cryst, std::vector<long> const& k_list = {})
     -> nda::array<ComplexType,5>;
 
   /**
@@ -248,7 +257,11 @@ class pseudopot
    *
    * with vloc_sp(|q+G|) reconstructed from the per-species radial local
    * pseudopotential (h5 group "vloc_radial", written by pw2coqui) via the
-   * erf-compensated Simpson radial FT (QE vloc_of_g/setlocq). Returns
+   * erf-compensated Simpson radial FT (QE vloc_of_g/setlocq).
+   * eph_vertex_local multiplies dV(r) by conj(psi_{k+q}) psi_k, whose components q+G fill a sphere centred at
+   * q+G = 0. A point of the FFT grid stands for all G = m + t.N, so G is the one with the smallest |q+G|
+   * (grids::sphere_labels makes the same choice for the Coulomb matrix, but aborts when two G are in its sphere).
+   * The result is then the same at q and q + G0 up to e^{-i G0.r}. Returns
    * (nmodes, nnr) in **Hartree** (the UPF vloc is Rydberg; converted here),
    * C order (ix*NY+iy)*NZ+iz — the layout eph_vertex_local expects.
    */
@@ -394,6 +407,28 @@ class pseudopot
   void build_projector_k2g(MF_t& mf, h5::group& grp,
                            nda::array_const_view<int,1> npw,
                            nda::array_view<long,2> k2g);
+
+  // The projector overlaps of the orbitals psi (nb, ngm) at one k, with the projectors of group grp at its k-point
+  // index ik_grp: P0(mu, a) = <beta_mu|psi_a>, P1(d, mu, a) = <beta_mu|(k+G)_d psi_a> and, if P2.extent(0) > 0,
+  // P2(p, mu, a) = <beta_mu|(k+G)_i(k+G)_j psi_a> (six symmetric pairs). kcart: k in Cartesian 1/bohr; k2g_k: projector
+  // Miller index -> 'w' grid index. Shared by eph_projector_overlaps and fullbz_overlaps_at_k.
+  void projector_overlaps_at_k(h5::group& grp, long ik_grp, int npw_k, nda::array_const_view<long,1> k2g_k, int npwx,
+                               nda::array_const_view<double,1> kcart, nda::array_const_view<int,2> mill_w,
+                               nda::array_const_view<double,2> recv, auto const& psi, auto&& P0, auto&& P1, auto&& P2);
+
+  // projector_overlaps_at_k at the full-BZ k point k of a parent_unfold_view mf (npol = 1, spin 0): orbitals of the view,
+  // projectors of the group fb_grp = Hamiltonian/<pp_type>/fullbz of the parent h5 file, whose k point may differ from
+  // k by a reciprocal lattice vector G0. Used by eph_vertex_nonlocal_from_fullbz and eph_vertex_nonlocal_d2.
+  template<typename MF_t>
+  void fullbz_overlaps_at_k(MF_t& mf, h5::group& fb_grp, long k, auto&& P0, auto&& P1, auto&& P2);
+
+  // The nonlocal e-ph vertex g_nl(nspin, 3 n_atom, nk, nb, nb) at q (crystal), m at k+q and n at k, on the root (empty
+  // on the other ranks; collective), for the k points of k_list (empty: all). overlaps_at_k(k, P0, P1) fills
+  // P0(mu, a) = <beta_mu|phi_a,k> and P1(d, mu, a) = <beta_mu|(k+G)_d phi_a,k> of spin 0. Shared by eph_vertex_nonlocal
+  // (overlaps of all k computed first) and eph_vertex_nonlocal_from_fullbz (computed per k on a view).
+  template<typename MF_t, typename overlaps_t>
+  auto assemble_nonlocal_vertex(MF_t& mf, nda::array_const_view<double,1> q_cryst, std::vector<long> const& k_list,
+                                overlaps_t&& overlaps_at_k) -> nda::array<ComplexType,5>;
 
   // Read projector `ib` at IBZ k-point `k` ("projector_k{k}"), scatter its
   // conjugate onto the truncated 'w' grid via k2g_k, returning vkb(ngm). `buff`

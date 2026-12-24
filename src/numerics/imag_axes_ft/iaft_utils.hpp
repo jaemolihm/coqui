@@ -183,7 +183,7 @@ namespace imag_axes_ft {
    * Verify that the tau/iwn meshes stored in a checkpoint match those of the IAFT
    * rebuilt from the same checkpoint's metadata, and abort if they do not.
    *
-   * A rebuild from (beta, wmax, prec|eps) reproduces the original grid only if the
+   * A rebuild from (beta, wmax, prec|eps, dlr_nodes) reproduces the original grid only if the
    * DLR/IR backend builds it the same way in the writing and reading builds, so this
    * catches any basis-library change that alters the grid. 
    *

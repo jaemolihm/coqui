@@ -96,12 +96,60 @@ inline void dump_W_to_h5(MBState& mb_state, const std::string& output) {
   if (mb_state.mpi->comm.root()) {
     h5::file file(w_path, 'w');
     h5::group grp(file);
+    nda::h5_write(grp, "tau_mesh", mb_state.ft->tau_mesh_f(), false); // checked by load_W_and_eps_inv_head
     math::nda::h5_write(grp, "W_qtPQ", W_qtPQ);
   } else {
     h5::group grp;
     math::nda::h5_write(grp, "W_qtPQ", W_qtPQ);
   }
   W_qtPQ.reset();
+}
+
+/**
+ * Record the imaginary-axis grid of a linear-response run in its output file, before the solve (collective).
+ *
+ * The output holds arrays on the grid of the ground state, and two DLR grids with different nodes have the same shapes.
+ * So the program aborts if the file has data on another grid, or linear-response results without a grid (files of older
+ * versions, on the cppdlr nodes) while ft has value_based nodes. Called by run_lr_calc and run_phonon_calc.
+ *
+ * @param prefix - [INPUT] stem of the ground-state checkpoint. Nothing is done if it is `output`: ft was read from that file
+ * @param output - [INPUT] stem of the output file, which must exist
+ * @param ft     - [INPUT] grid of the ground state
+ * @param replaces_results - [INPUT] the run will delete the results the file holds (run_phonon_calc). The call then only
+ *   checks: results without a grid are accepted, data on another grid is not (the grid may also describe other groups of
+ *   the file). A second call after the deletion records the grid
+ */
+template<typename mpi_context_t>
+static void record_lr_grid(mpi_context_t& mpi, std::string const& prefix, std::string const& output, imag_axes_ft::IAFT const& ft,
+                           bool replaces_results = false) {
+  if (output == prefix) return;
+  const std::string filename = output + ".mbpt.h5";
+  const std::string advice = "Use a new output file.";
+  mpi.comm.barrier();  // the ranks may still have the ground state open, and it can be the same file under another name
+  if (mpi.comm.root()) {
+    utils::check(std::filesystem::exists(filename), "Linear response: output {} must exist (the results are appended to it).", filename);
+    bool has_grid = false, has_results = false;
+    {
+      h5::file file(filename, 'r');
+      h5::group grp(file);
+      has_grid = grp.has_subgroup("imaginary_fourier_transform");
+      has_results = grp.has_subgroup("linear_response");
+    }
+    if (has_grid) {
+      auto old = imag_axes_ft::read_iaft(filename, false);
+      auto same = [](auto const& a, auto const& b) { return a.size() == b.size() and std::equal(a.begin(), a.end(), b.begin()); };
+      utils::check(old.beta() == ft.beta() and same(old.tau_mesh_f(), ft.tau_mesh_f()) and same(old.wn_mesh_f(), ft.wn_mesh_f())
+                       and same(old.wn_mesh_b(), ft.wn_mesh_b()),
+                   "Linear response: output {} holds data on another imaginary-axis grid than the ground state {}.mbpt.h5. {}",
+                   filename, prefix, advice);
+    } else if (not replaces_results) {
+      utils::check(not has_results or ft.dlr_nodes() != "value_based",
+                   "Linear response: output {} holds results of an older version without their imaginary-axis grid. {}", filename, advice);
+      h5::file file(filename, 'a');
+      chkpt::write_iaft(h5::group(file), ft);
+    }
+  }
+  mpi.comm.barrier();
 }
 
 /**
@@ -204,6 +252,34 @@ std::string restart_div_treatment(mpi_context_t& mpi, ptree const& pt, const std
   return *stored;
 }
 
+/// Abort a ground-state solver on a full_bz_view mean field, which only the linear-response drivers expand.
+static void reject_full_bz_view(mf::MF const& mf, std::string const& solver_type) {
+  utils::check(not mf.is_parent_unfold_view(),
+               "mbpt: solver {} on a full_bz_view mean field; a view is for linear response only (run_lr, run_phonon, run_lr_efield). Run "
+               "the ground state on the symmetry-reduced or unfolded set.", solver_type);
+}
+
+/**
+ * Deletes the groups linear_response/ and linear_response_efield/ that earlier run_lr, run_lr_efield or run_phonon
+ * calls left in `output`.mbpt.h5 (collective; the root writes).
+ *
+ * Called for run_phonon only, right before its first result is written (by run_lr_calc, or by the per-solve callback
+ * with efield), so that a rejected or aborted run leaves the file as it was.
+ */
+template<typename mpi_context_t>
+static void drop_lr_result_groups(mpi_context_t& mpi, std::string const& output) {
+  if (mpi.comm.root()) {
+    h5::file file(output + ".mbpt.h5", 'a');
+    h5::group root_grp(file);
+    for (std::string name : {"linear_response", "linear_response_efield"})
+      if (root_grp.has_subgroup(name)) {
+        H5Ldelete(h5::hid_t(root_grp), name.c_str(), H5P_DEFAULT);
+        app_log(1, "run_phonon_calc: removed {}/ of an earlier run from {}.mbpt.h5", name, output);
+      }
+  }
+  mpi.comm.barrier();
+}
+
 /**
  * Many-body perturbation calculations from a given mean-field and ERI objects with arguments in property tree.
  * Optional arguments (with default values):
@@ -222,6 +298,34 @@ std::string restart_div_treatment(mpi_context_t& mpi, ptree const& pt, const std
  *  - prefix: "bdft.mbpt" Prefix used when output is not provided.
  *  - restart: "false" Restart from a previous bdft.scf calculation. div_treatment and hf_div_treatment are taken from
  *             the checkpoint when it stores them; a value that would run differently is an error.
+ *  - thc_symmetry: "false" Default of pivot_permutation; the same key turns on the symmetry of the THC points in the THC build.
+ *  - pivot_permutation: thc_symmetry. Opt-in (gw, IBZ THC, screen_type "rpa"): Pi and the self-energy lift G at the IBZ
+ *             k-points only and permute it to the full BZ, and the self-energy sums the full-BZ q at the IBZ k-points
+ *             with W permuted from the IBZ q, all on a (P, Q) layout cut at pivot orbits so that every permutation is
+ *             rank-local. The HF exchange of the IBZ k-points is evaluated the same way, with Z in place of W and the
+ *             density matrix in place of G (also for solver "hf"). Requires THC pivots closed under the space group
+ *             and listed orbit by orbit (pivot_selection = "orbit_closed", a pivot_file, or relabel_thc_orbits.py for an
+ *             existing THC file); aborts otherwise.
+ *             For solver gw (screen_type "rpa") the switch also selects the fast path of Pi, W and Sigma: the W Dyson step of every IBZ q
+ *             is solved in the irrep blocks of the magnetic little group of q (its unitary and antiunitary elements; W is then
+ *             symmetric, it differs from the dense solve by the little-group asymmetry of Pi and Z; HF exchange keeps the unsymmetrized Z),
+ *             Pi, W(tau) and Sigma are Hermitian in the pivot pair so only one of the blocks (o, o') and (o', o) of closed pivot blocks
+ *             is computed (unordered pair orbits), the k <-> R transforms of the representative pairs are real transforms of the half
+ *             spectrum (time reversal), the lift of G is formed once per node, and Pi keeps G in R space for the self-energy when that
+ *             cache and the other arrays alive with it fit in the free memory of every node (logged with the numbers). Changes results at round-off and at
+ *             the little-group asymmetry of the THC data. The fast path needs nspin = npol = 1, no dump_w_to_h5 and the THC Coulomb kernel in
+ *             core; when one of these fails the GW step runs the dense path (the reason is logged) and only the HF exchange uses the
+ *             permutation. Aborts with screen_type other than "rpa", and if the THC has fewer closed pivot blocks than ranks along an
+ *             axis of the (P, Q) grid (use a rank count whose most-square grid has at most that many ranks per axis).
+ *             Before the pair orbits, the density matrix and Z of the IBZ points are projected onto the pair law of their
+ *             little group (project_little_group), as are G(k_ibz) in Pi and Sigma and W(q_ibz) in Sigma. For npol = 1 (any
+ *             nspin: without spin-orbit coupling every spin block is real) the little group is the magnetic one (its
+ *             antiunitary elements g T with R_g^T x = -x mod G, the time-reversal law of the stored matrices); otherwise
+ *             the unitary one. The magnetic projection was
+ *             gated on a q-centred THC only; with an origin-centred THC its law at the TRIM is not measured.
+ *             The Hartree term uses Dm and Z unprojected. The flag acts on every THC
+ *             the HF step evaluates (the correlation THC, and hf_eri / hartree_eri / exchange_eri when given, which then
+ *             must be closed too) and on solvers "rpa" and "gf2".
  *  - t_prescreen_thresh: "0.0" Threshold for prescreening in time (GF2 only for now)
  */
 template<typename eri_t>
@@ -232,6 +336,7 @@ void mbpt(std::string solver_type, eri_t &eri, ptree const& pt)
   if (mpi->comm.size()%mpi->node_comm.size()!=0) {
     APP_ABORT("MBPT: number of processors on each node should be the same.");
   }
+  reject_full_bz_view(*mf, solver_type);
   // "mu" (fixed chemical potential) is applied by the Dyson solve of these solvers only
   if (solver_type != "hf" and solver_type != "gw" and solver_type != "rpa" and solver_type != "gf2")
     reject_fixed_mu(pt, "solver " + solver_type + " (supported: hf, gw, rpa, gf2)");
@@ -298,7 +403,15 @@ void mbpt(std::string solver_type, eri_t &eri, ptree const& pt)
   std::unique_ptr<iter_scf::iter_scf_t> iter_solver;
 
   using namespace solvers;
-  hf_t hf(hf_div_treatment);
+  auto pivot_permutation = io::get_value_with_default<bool>(pt, "pivot_permutation",
+                                                            io::get_value_with_default<bool>(pt, "thc_symmetry", false));
+  if (pivot_permutation) {
+    // The HF exchange and the GW fast path cut the (P, Q) grid at closed pivot blocks (no dense fallback for this)
+    if constexpr (requires { eri.corr_eri->get().pivot_symmetry(); })
+      scr_coulomb_t::check_closed_blocks_fit_grid(mpi->comm.size(), eri.corr_eri->get().pivot_symmetry().block_start.size());
+    else utils::check(false, "pivot_permutation needs a THC ERI (closed pivot blocks).");
+  }
+  hf_t hf(hf_div_treatment, pivot_permutation);
   if(solver_type == "rpa") {
 
     simple_dyson dyson = make_dyson_with_h0_source(h0_source, mf.get(), &ft, output, mu_tol, mu_update_alg);
@@ -334,15 +447,31 @@ void mbpt(std::string solver_type, eri_t &eri, ptree const& pt)
     } else {
       iter_solver = nullptr;
     }
-    solvers::scr_coulomb_t scr_eri(&ft, screen_type, div_treatment);
-    solvers::gw_t gw(&ft, div_treatment, output);
+    auto dump_w_to_h5 = io::get_value_with_default<bool>(pt, "dump_w_to_h5", false);
+    // Options of the former separate switches of the fast symmetry path: pivot_permutation alone selects it now
+    for (std::string name : {"w_irrep_blocks", "unordered_pair_orbits", "real_pair_orbits", "cache_G_R_reps", "W_ranks_per_matrix"})
+      utils::check(not pt.get_child_optional(name),
+                   "The option \"{}\" of the GW solver has been removed; the fast symmetry path of Pi, W and Sigma is selected by "
+                   "\"pivot_permutation\" alone.", name);
+    // pivot_permutation selects the fast path of Pi, W and Sigma where it can run, else the dense path (the HF exchange keeps the permutation)
+    bool gw_pivot_permutation = false;   // true if Pi, W and Sigma use the fast symmetry path
+    if (pivot_permutation) {
+      utils::check(screen_type == "rpa", "pivot_permutation requires screen_type = \"rpa\" (got \"{}\").", screen_type);
+      bool dZ_incore = false;   // true if the THC Coulomb kernel of the correlated THC is in core (a Cholesky ERI has none)
+      if constexpr (requires { eri.corr_eri->get().dZ_incore(); }) dZ_incore = eri.corr_eri->get().dZ_incore();
+      auto why_not = scr_coulomb_t::pivot_permutation_ineligibility(*mf, dZ_incore, dump_w_to_h5);
+      gw_pivot_permutation = why_not.empty();
+      if (gw_pivot_permutation) app_log(1, "pivot_permutation: Pi, W and Sigma use the fast symmetry path.");
+      else app_log(1, "pivot_permutation: {}; Pi, W and Sigma use the dense path (the HF exchange keeps the permutation).", why_not);
+    }
+    solvers::scr_coulomb_t scr_eri(&ft, screen_type, div_treatment, gw_pivot_permutation);
+    solvers::gw_t gw(&ft, div_treatment, output, gw_pivot_permutation);
     if (screen_type.substr(0,8)=="gw_edmft") {
 
       auto wannier_file = io::get_value<std::string>(pt,"wannier_file",err+"wannier_file");
       auto trans_home_cell = io::get_value_with_default<bool>(pt,"translate_home_cell",false);
 
       MBState mb_state(ft, output, mf, wannier_file, trans_home_cell);
-      auto dump_w_to_h5 = io::get_value_with_default<bool>(pt,"dump_w_to_h5", false);
       scf_loop(mb_state, dyson, eri, ft, mb_solver_t(&hf, &gw, &scr_eri),
                iter_solver.get(), niter, restart, conv_thr, const_mu,
                greens_func_source, greens_func_iteration, 
@@ -355,7 +484,6 @@ void mbpt(std::string solver_type, eri_t &eri, ptree const& pt)
     } else {
 
       MBState mb_state(mpi, ft, output);
-      auto dump_w_to_h5 = io::get_value_with_default<bool>(pt,"dump_w_to_h5", false);
       scf_loop(mb_state, dyson, eri, ft, mb_solver_t(&hf, &gw, &scr_eri),
                iter_solver.get(), niter, restart, conv_thr, const_mu,
                greens_func_source, greens_func_iteration, 
@@ -502,6 +630,7 @@ void mbpt(std::string solver_type, eri_t &eri, ptree const& pt,
   if (mpi->comm.size()%mpi->node_comm.size()!=0) {
     APP_ABORT("MBPT: number of processors on each node should be the same.");
   }
+  reject_full_bz_view(*mf, solver_type);
   std::string err = std::string("mbpt - Incorrect input - ");
   auto div_treatment = io::get_value_with_default<std::string>(pt, "div_treatment", "gygi");
   auto hf_div_treatment = io::get_value_with_default<std::string>(pt, "hf_div_treatment", "gygi");
@@ -1207,7 +1336,8 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
                                      std::optional<nda::array<ComplexType, 4>> const& DeltaX_right_root,
                                      std::optional<nda::array<ComplexType, 3>> const& DeltaV_qPQ_root,
                                      const lr_local_inputs* local,
-                                     std::optional<nda::array<ComplexType, 6>> const& DeltaH_mwskij_root) {
+                                     std::optional<nda::array<ComplexType, 6>> const& DeltaH_mwskij_root,
+                                     bool replace_lr_results) {
   auto mf = eri.corr_eri->get().MF();
   auto& mpi = eri.corr_eri->get().mpi();
 
@@ -1236,6 +1366,8 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
                "run_lr_calc: unperturbed must be 'checkpoint' or 'mf_dft', got '{}'", unperturbed);
   // One-shot G0W0: store the two ΔΣ terms (dG0·W0, G0·dW0) separately.
   auto split_sigma_terms = io::get_value_with_default<bool>(pt, "split_sigma_terms", false);
+  // ΔW on the representatives of the TR pairs {q, -(q+Q)} (TR-even static perturbations)
+  auto tr_pairing = io::get_value_with_default<bool>(pt, "tr_pairing", false);
   auto max_iter = io::get_value_with_default<int>(pt, "max_iter", 50);
   auto tol = io::get_value_with_default<double>(pt, "tol", 1e-8);
   utils::check(tol >= 0.0, "run_lr_calc: tol must be >= 0, got {}.", tol);
@@ -1311,14 +1443,14 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   const bool hessian = (hessian_mode != "none");
   const bool hessian_stationary = (hessian_mode == "symmetric");
 
-  // LR output volume. Defaults reproduce the previous checkpoint byte for byte.
-  //   save_DeltaG — write DeltaG_tskij at all. It is the biggest LR dataset and
-  //     nothing reads it back, so a phonon sweep can drop it.
+  // LR output volume.
+  //   save_DeltaG — write DeltaG_tskij (default false). It is the biggest LR dataset; only the
+  //     IBC/finite-difference post-processing reads it back.
   //   nbnd_save   — keep only the leading nbnd_save x nbnd_save band block of the
   //     imaginary-time arrays. The result is a protected-band block, not a
   //     full-basis object; each trimmed dataset says so via an "nbnd_save"
   //     attribute. Absent = no trim.
-  auto save_DeltaG = io::get_value_with_default<bool>(pt, "save_DeltaG", true);
+  auto save_DeltaG = io::get_value_with_default<bool>(pt, "save_DeltaG", false);
   std::optional<long> nbnd_save;
   if (io::check_exists<long>(pt, "nbnd_save")) {
     nbnd_save = io::get_value<long>(pt, "nbnd_save");
@@ -1336,6 +1468,9 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
                  "(gw_mode != none): f_xc and ΔΣ_GW both carry the correlation "
                  "response, so the two together double-count it. include_xc works only "
                  "in the Hartree mode.");
+    utils::check(not mf->is_parent_unfold_view(),
+                 "run_lr_calc: include_xc = true is not supported on a full_bz_view (the view carries no xc kernel); "
+                 "use an unfolded full-BZ mean field and its THC.");
     utils::check(eri.corr_eri->get().has_Vxc(),
                  "run_lr_calc: include_xc = true but the THC integrals carry no "
                  "xc-kernel matrix. Rebuild the THC with 'Vxc_file' set (deleting "
@@ -1444,6 +1579,19 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   utils::check(std::filesystem::exists(input_file),
                "run_lr_calc: Input checkpoint {} does not exist!", input_file);
 
+  // A full_bz_view mean field reads the IBZ checkpoint and expands it in memory (load_lr_unperturbed_state); the
+  // inputs below have no such expansion
+  if (mf->is_parent_unfold_view()) {
+    utils::check(unperturbed == "checkpoint", "run_lr_calc: unperturbed = 'mf_dft' is not supported on a full_bz_view.");
+    utils::check(!qp_static_sigma, "run_lr_calc: qp_static_sigma is not supported on a full_bz_view.");
+    utils::check(local == nullptr,
+                 "run_lr_calc: the local projection (embedding) is not supported on a full_bz_view.");
+    utils::check(!has_pert_arrays, "run_lr_calc: DeltaX (IBC) and DeltaV_qPQ are not supported on a full_bz_view.");
+    utils::check(recompute_W or not (total_kernel.has_sigma() or exchange_static_W or precond_hsex),
+                 "run_lr_calc: a stored W has the IBZ q points of the ground state and cannot be read on a full_bz_view "
+                 "mean field; pass recompute_W=True.");
+  }
+
   utils::memlog("run_lr_calc: entry");
 
   // fix_density imposes dN = 0 on a ground state that searched for the number of electrons
@@ -1487,6 +1635,8 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   // Read IAFT from checkpoint
   imag_axes_ft::IAFT ft(imag_axes_ft::read_iaft(input_file, false));
 
+  record_lr_grid(*mpi, prefix, output, ft, /*replaces_results=*/replace_lr_results);
+
   // Dyson solver and the unperturbed F, Σ, μ, G(τ), Dm, G(iω)
   auto state = load_lr_unperturbed_state(*mpi, *mf, ft, h0_source, prefix, input_grp, input_iter, unperturbed,
                                          lr_init_timer);
@@ -1509,6 +1659,7 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
         *mpi, {mf->nspin(), mf->nkpts_ibz(), mf->nbnd(), mf->nbnd()}));
     opt_sE_qp.emplace(math::shm::make_shared_array<nda::array_view<ComplexType, 3>>(
         *mpi, {mf->nspin(), mf->nkpts_ibz(), mf->nbnd()}));
+    chkpt::check_nbnd_k(mpi->comm, *mf, prefix);
     chkpt::read_qp_MOs(mpi->node_comm, opt_sMO_qp.value(), opt_sE_qp.value(),
                        prefix, input_grp, input_iter);
     mpi->comm.barrier();
@@ -1591,6 +1742,13 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   if (include_gw_sigma) {
     opt_sDeltaSigma.emplace(math::shm::make_shared_array<Array_view_5D_t>(
         *mpi, {ft.nt_f(), mf->nspin(), mf->nkpts_ibz(), mf->nbnd(), mf->nbnd()}));
+  }
+  if (tr_pairing) {
+    utils::check(total_kernel.sigma_G_dW, "run_lr_calc: tr_pairing acts on the ΔW rung and requires gw_mode='full'.");
+    utils::check(mf->nspin() == 1 && mf->npol() == 1,
+                 "run_lr_calc: tr_pairing requires nspin = npol = 1 (nspin={}, npol={}).", mf->nspin(), mf->npol());
+    utils::check(!local, "run_lr_calc: tr_pairing does not support the local projection (embedding sources are not TR-even).");
+    utils::check(!has_dynamic_source, "run_lr_calc: tr_pairing does not support a dynamic source ΔH(iω).");
   }
   // Split-term output (one-shot G0W0): array for the G0·dW0 piece; the total
   // ΔΣ (= dG0·W_c0 + G0·dW0) stays in sDeltaSigma_tskij.
@@ -1774,6 +1932,9 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   auto* pDeltaSigma2 = opt_sDeltaSigma2 ? &(*opt_sDeltaSigma2) : nullptr;
   auto* pDeltaX_left = opt_sDeltaX_left ? &(*opt_sDeltaX_left) : nullptr;
   auto* pDeltaX_right = opt_sDeltaX_right ? &(*opt_sDeltaX_right) : nullptr;
+  utils::check(!tr_pairing || !(pDeltaX_left || pDeltaX_right),
+               "run_lr_calc: tr_pairing does not support DeltaX_left/DeltaX_right: the IBC ΔX terms are not guaranteed "
+               "to be TR-consistent.");
   // Bind a view to the DeltaV shared window (lifetime tied to opt_sDeltaV_qPQ).
   std::optional<Array_view_3D_t> dv_view;
   if (opt_sDeltaV_qPQ) dv_view.emplace(opt_sDeltaV_qPQ->local());
@@ -1819,7 +1980,7 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   std::vector<lr_mode_source> modes;
   for (long m = 0; m < nmodes; ++m) {
     modes.push_back({.DeltaH0 = sDeltaH0_mskij.local()(m, nda::ellipsis{})});
-    if (has_dynamic_source) modes.back().DeltaH.emplace(opt_sDeltaH_mwskij->local()(m, nda::ellipsis{}));
+    if (has_dynamic_source) modes.back().DeltaH.emplace<1>(opt_sDeltaH_mwskij->local()(m, nda::ellipsis{}));
   }
 
   lr_params p;
@@ -1834,11 +1995,17 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   p.qp_static        = pQpStatic;
   p.embedding        = opt_embedding ? &(*opt_embedding) : nullptr;
   p.split_sigma_terms = (pDeltaSigma2 != nullptr);
+  p.tr_pairing       = tr_pairing;
+  if (state.ibz_G_map) p.ibz_G_map = &*state.ibz_G_map;  // on a full-BZ view G(iω) is that of the IBZ
+  if (io::get_value_with_default<bool>(pt, "w_irrep_blocks", false)) {
+    utils::check(p.kernel.sigma_G_dW, "LR W blocks require gw_mode=full");
+    p.w_irrep_blocks = std::make_shared<solvers::lr_w_irrep_cache>();
+  }
   p.keep_F_PQ        = output_aux_fock;
   p.hessian_nmodes = hessian ? nmodes : 0;
   p.nmodes_dynamic_source = count_dynamic_modes(modes);
   // Mode 0's ΔH(iω) for lr_setup, which reads only its presence; set to mode m's in the mode loop
-  if (modes[0].DeltaH) p.DeltaH_wskij.emplace(*modes[0].DeltaH);
+  if (has_dynamic_source) p.DeltaH_wskij.emplace(std::get<1>(modes[0].DeltaH));
   p.precond_kernel   = precond_kernel;
   p.precond_hsex     = precond_hsex;
   p.precond_tol      = precond_tol;
@@ -1868,7 +2035,7 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
       app_log(1, "\n===== perturbation mode {} of {} =====", m + 1, nmodes);
 
     // Mode m's slices of the node-shared stacks
-    if (modes[m].DeltaH) p.DeltaH_wskij.emplace(*modes[m].DeltaH);
+    if (has_dynamic_source) p.DeltaH_wskij.emplace(std::get<1>(modes[m].DeltaH));
     auto [niter, Delta_mu] = driver.lr_solve_one(
         sDeltaG_tskij, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma,
         modes[m].DeltaH0, thc, p,
@@ -1884,6 +2051,10 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
 
     // Write results. A single-perturbation run keeps writing into
     // "linear_response/" so its checkpoint layout is unchanged.
+    if (replace_lr_results and m == 0) {
+      drop_lr_result_groups(*mpi, output);
+      record_lr_grid(*mpi, prefix, output, ft);
+    }
     lr_init_timer.start("LR_DUMP");
     // ε⁻¹(iν=0) for an HSEX run, absent otherwise. dump_lr keys the whole HSEX
     // provenance block off whether this is engaged.
@@ -1903,7 +2074,9 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
     mpi->comm.barrier();
     lr_init_timer.stop("LR_DUMP");
 
-    // Local responses: δG^loc of the returned ΔG(τ) and δW^loc of the last kernel evaluation.
+    // Local responses: δG^loc of the returned ΔG(τ) and δW^loc of the last kernel evaluation. With the embedding the
+    // stationary hessian (lr_hessian="symmetric") makes a final kernel evaluation at the returned iterate (lr_driver), so both are at the
+    // returned ΔG. With the default lr_hessian, δW^loc is that of the last kernel evaluation of the solve, off the returned ΔG by about the GCR residual.
     // The projection is collective; only the root writes.
     if (opt_embedding) {
       auto const& emb = *opt_embedding;
@@ -2026,7 +2199,8 @@ template std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_calc
     std::optional<nda::array<ComplexType, 4>> const&,
     std::optional<nda::array<ComplexType, 3>> const&,
     const lr_local_inputs*,
-    std::optional<nda::array<ComplexType, 6>> const&);
+    std::optional<nda::array<ComplexType, 6>> const&,
+    bool);
 
 
 /**
@@ -2060,9 +2234,11 @@ run_phonon_calc(eri_t &eri, ptree const& pt, nda::array<double, 1> const& q_vec)
                mf->nspin(), mf->npol());
   utils::check(mf->nkpts() == mf->nkpts_ibz(),
                "run_phonon_calc: the mean field is symmetry-reduced (nkpts_ibz = {} < nkpts = {}). Unfold it to the "
-               "full BZ first (mean_field.unfold_mf and post_proc.unfold_checkpoint).", mf->nkpts_ibz(), mf->nkpts());
+               "full BZ first: in memory with mean_field.full_bz_view() and h_int.full_bz_view() (recompute_W = true), "
+               "or on disk with mean_field.unfold_mf and post_proc.unfold_checkpoint.", mf->nkpts_ibz(), mf->nkpts());
   utils::check(std::filesystem::exists(output + ".mbpt.h5"),
                "run_phonon_calc: output {}.mbpt.h5 must exist (the per-mode results are appended to it).", output);
+  utils::check(std::filesystem::exists(prefix + ".mbpt.h5"), "run_phonon_calc: checkpoint {}.mbpt.h5 does not exist.", prefix);
   if (with_efield) {
     utils::check(q_vec(0) == 0.0 && q_vec(1) == 0.0 && q_vec(2) == 0.0,
                  "run_phonon_calc: efield = true needs q = 0, got ({}, {}, {}).", q_vec(0), q_vec(1), q_vec(2));
@@ -2079,19 +2255,11 @@ run_phonon_calc(eri_t &eri, ptree const& pt, nda::array<double, 1> const& q_vec)
              "of the checkpoint's ground-state map only for none on a bare-G0 checkpoint, HF on HF and GW on scGW; "
              "GW0 on scGW or Hartree on HF run, but are not that derivative.", method, prefix, with_efield);
 
-  // 2. The output describes this run only: drop the result groups any earlier LR run left in it
-  if (mpi->comm.root()) {
-    h5::file file(output + ".mbpt.h5", 'a');
-    h5::group root_grp(file);
-    for (std::string name : {"linear_response", "linear_response_efield"})
-      if (root_grp.has_subgroup(name)) {
-        H5Ldelete(h5::hid_t(root_grp), name.c_str(), H5P_DEFAULT);
-        app_log(1, "run_phonon_calc: removed {}/ of an earlier run from {}.mbpt.h5", name, output);
-      }
-  }
-  mpi->comm.barrier();
+  // Reject an output on another imaginary-axis grid before the vertex is built
+  const imag_axes_ft::IAFT ft(imag_axes_ft::read_iaft(prefix + ".mbpt.h5", false));
+  record_lr_grid(*mpi, prefix, output, ft, /*replaces_results=*/true);
 
-  // 3. g (ns, 3 n_atom, nk, nb, nb) on the root, as the stack (3 n_atom, ns, nk, nb, nb) of either branch (ns = 1)
+  // 2. g (ns, 3 n_atom, nk, nb, nb) on the root, as the stack (3 n_atom, ns, nk, nb, nb) of either branch (ns = 1)
   auto g_skij = orbitals::bare_eph_vertex(*mf, q_vec);
   std::optional<nda::array<ComplexType, 5>> g_mskij;
   if (mpi->comm.root()) {
@@ -2100,16 +2268,19 @@ run_phonon_calc(eri_t &eri, ptree const& pt, nda::array<double, 1> const& q_vec)
     g_mskij = nda::reshape(std::move(g_skij), shape_mskij);
   }
 
-  // 4. efield = false: the stack is the ΔH0 of run_lr_calc
-  if (!with_efield) return run_lr_calc(eri, pt, q_vec, g_mskij);
+  // 3. efield = false: the stack is the ΔH0 of run_lr_calc. The output describes this run only, so both branches drop the
+  //    result groups of earlier LR runs right before their first write
+  if (!with_efield)
+    return run_lr_calc(eri, pt, q_vec, g_mskij, std::nullopt, std::nullopt, std::nullopt, nullptr, std::nullopt,
+                       /*replace_lr_results=*/true);
 
-  // 5. efield = true: the stack is the extra static modes of the run_lr_efield_calc phases (the phonon modes 3 + 3κ + β)
+  // 4. efield = true: the stack is the extra static modes of the run_lr_efield_calc phases (the phonon modes 3 + 3κ + β)
   //    The efield run drives the kernel, the hessian, fix_density and the preconditioner itself, and rejects those keys
   ptree pt_efield(pt);
   for (auto key : {"fix_density", "lr_hessian", "precond_method", "efield"})
     if (io::check_child_exists(pt_efield, key)) pt_efield.erase(key);
   pt_efield.put("born_charges", true);  // Z_E and Z_ion (Z_ph, Z_sym need Z_κ; Z_E is checked against H_plain below)
-  const bool save_DeltaG = io::get_value_with_default<bool>(pt, "save_DeltaG", true);
+  const bool save_DeltaG = io::get_value_with_default<bool>(pt, "save_DeltaG", false);
   std::optional<long> nbnd_save;
   if (io::check_exists<long>(pt, "nbnd_save")) nbnd_save = io::get_value<long>(pt, "nbnd_save");
   auto sg_mskij = math::shm::make_shared_from_root_input<ComplexType, 5>(*mpi, g_mskij);
@@ -2117,16 +2288,22 @@ run_phonon_calc(eri_t &eri, ptree const& pt, nda::array<double, 1> const& q_vec)
   const bool phonon_block_stationary = hessian == "symmetric";  // true: the phonon columns of the hessian are stationary
   const long n_modes = sg_mskij.shape()[0];                     // 3 n_atom
 
-  // 5.1 Each phonon solve to linear_response/mode{m+1}, as run_lr (Δμ = 0: no fix_density)
+  // 4.1 Each phonon solve to linear_response/mode{m+1}, as run_lr (Δμ = 0: no fix_density)
   lr_extra_static_modes extra;
   extra.DeltaH0_mskij = &sg_mskij;
   extra.stationary_hessian = phonon_block_stationary;
   using sArray_5D_t = math::shm::shared_array<nda::array_view<ComplexType, 5>>;
   using sArray_4D_t = math::shm::shared_array<nda::array_view<ComplexType, 4>>;
+  bool results_dropped = false;  // true once the groups of earlier runs are deleted, at the first solve
   extra.on_solve = [&](long m, long niter, sArray_5D_t const& sDeltaG_tskij, sArray_4D_t const& sDeltaDm_skij,
                        sArray_4D_t const& sDeltaF_skij, sArray_5D_t const* pDeltaSigma,
                        lr_efield_solve_labels const& labels) {
     app_log(1, "  phonon mode {} (atom {}, direction {}): {} iterations", m, m / 3, m % 3, niter);
+    if (!results_dropped) {
+      drop_lr_result_groups(*mpi, output);
+      record_lr_grid(*mpi, prefix, output, ft);
+    }
+    results_dropped = true;
     const sArray_5D_t* no_DeltaSigma2 = nullptr;  // no split-term ΔΣ
     const sArray_4D_t* no_DeltaVcorr = nullptr;   // no IBC correction
     chkpt::dump_lr(mpi->comm, output + ".mbpt.h5", q_vec, sDeltaG_tskij, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma,
@@ -2140,7 +2317,7 @@ run_phonon_calc(eri_t &eri, ptree const& pt, nda::array<double, 1> const& q_vec)
   std::optional<nda::array_const_view<ComplexType, 4>> bare_vertex_mkij(sg_mskij.local()(all, 0, nda::ellipsis{}));
   auto out = run_lr_efield_calc(eri, pt_efield, extra, bare_vertex_mkij);
 
-  // 5.2 On the root (out.Z_el is filled there only): the phonon x phonon block of the hessian as run_lr writes it, and
+  // 4.2 On the root (out.Z_el is filled there only): the phonon x phonon block of the hessian as run_lr writes it, and
   //     Z_ph^el(κ, a, β) = -Re H_plain[a, 3+3κ+β], Z_sym^el(κ, a, β) = -Re H_sym[3+3κ+β, a] (the hessian omits the 1/Ω
   //     of the pairing, as Z_el); Z_E = -Re H_plain[3+3κ+β, a] is checked against Z_el
   if (mpi->comm.root()) {
@@ -2166,7 +2343,7 @@ run_phonon_calc(eri_t &eri, ptree const& pt, nda::array<double, 1> const& q_vec)
     const auto Z_ph = make_born_charge_form(std::move(Z_ph_el), out.Z_ion);
     const auto Z_sym = make_born_charge_form(std::move(Z_sym_el), out.Z_ion);
 
-    // 5.3 The two forms, next to Z_el, in linear_response_efield/ of run_lr_efield_calc, and their log lines
+    // 4.3 The two forms, next to Z_el, in linear_response_efield/ of run_lr_efield_calc, and their log lines
     {
       h5::file file(output + ".mbpt.h5", 'a');
       h5::group root_grp(file);
@@ -2287,6 +2464,7 @@ nda::array<ComplexType, 5> lr_gw_sigma_DeltaG_calc(
   auto sS_skij = math::shm::make_shared_array<Array_view_4D_t>(
       *mpi, {ns, nkpts_ibz, nbnd, nbnd});
   if (div_corr) {
+    chkpt::check_nbnd_k(mpi->comm, *mf, prefix);
     chkpt::read_ovlp(mpi->node_comm, prefix, sS_skij);
   }
 
@@ -2294,7 +2472,7 @@ nda::array<ComplexType, 5> lr_gw_sigma_DeltaG_calc(
   auto dW_tRPQ = lr_precompute_W_tRPQ(dW_tqPQ, thc);
 
   // Create lr_gw solver and compute ΔΣ
-  solvers::lr_gw lr(q_pert, div_treatment);
+  solvers::lr_gw lr(q_pert, div_treatment, io::get_value_with_default<bool>(pt, "tr_pairing", false));
 
   auto sDeltaSigma_tskij = math::shm::make_shared_array<Array_view_5D_t>(
       *mpi, {nt, ns, nkpts_ibz, nbnd, nbnd});
@@ -2353,6 +2531,7 @@ nda::array<ComplexType, 5> gw_evaluate_sigma_calc(
   // Read overlap matrix from checkpoint for divergence correction
   auto sS_skij = math::shm::make_shared_array<Array_view_4D_t>(
       *mpi, {ns, nkpts_ibz, nbnd, nbnd});
+  chkpt::check_nbnd_k(mpi->comm, *mf, prefix);
   chkpt::read_ovlp(mpi->node_comm, prefix, sS_skij);
 
   solvers::gw_t gw(&ft, div_treatment);
@@ -2666,7 +2845,7 @@ nda::array<ComplexType, 4> lr_gw_W_calc(
   (void)div_treatment;
 
   // Convert ΔΠ shared-memory window → distributed array (τ-dist)
-  auto [pi_pgrid, pi_bsize] = utils::lr_W_q_local_dist(mpi->comm.size(), nt_half, NP);
+  auto [pi_pgrid, pi_bsize] = utils::lr_W_q_local_dist(mpi->comm.size(), nt_half, NP, mpi->ranks_per_node);
   auto dDeltaPi_tqPQ = math::nda::make_distributed_array<local_Array_4D_t>(
       mpi->comm, pi_pgrid, {nt_half, nkpts, NP, NP}, pi_bsize);
   scatter_from_shm(*mpi, sDeltaPi_tqPQ_in.local(), dDeltaPi_tqPQ);
@@ -2675,7 +2854,10 @@ nda::array<ComplexType, 4> lr_gw_W_calc(
   solvers::lr_scr_coulomb_t lr_scr(&ft, q_pert);
   // W_c has no correlation-only consumer here, so += Z right away, in place.
   lr_precompute_W_full(dW_wqPQ, thc);
-  lr_scr.build_W_full_qpQ(dW_wqPQ, thc);
+  auto tr_pairing = io::get_value_with_default<bool>(pt, "tr_pairing", false);
+  utils::check(!tr_pairing || (mf->nspin() == 1 && mf->npol() == 1),
+               "lr_gw_W_calc: tr_pairing requires nspin = npol = 1.");
+  lr_scr.build_W_full_operands(dW_wqPQ, thc, tr_pairing, {}, mpi->ranks_per_node);
   lr_scr.solve_lr_dyson_W(dDeltaPi_tqPQ, dW_wqPQ, thc);
   // dDeltaPi_tqPQ now contains ΔW_c(τ)
   mpi->comm.barrier();
@@ -2793,7 +2975,7 @@ nda::array<ComplexType, 5> lr_gw_sigma_DeltaW_calc(
 
   // Scatter into a distributed array in the τ-dist (t,q,P,Q) layout the Σ
   // evaluator consumes, transposing the (q,t) input on the fly.
-  auto [tq_pgrid_dw, tq_bsize_dw] = utils::lr_W_q_local_dist(mpi->comm.size(), nt_half_dw, NP);
+  auto [tq_pgrid_dw, tq_bsize_dw] = utils::lr_W_q_local_dist(mpi->comm.size(), nt_half_dw, NP, mpi->ranks_per_node);
   using local_Array_4D_t = nda::array<ComplexType, 4>;
   auto dDeltaW_tqPQ = math::nda::make_distributed_array<local_Array_4D_t>(
       mpi->comm, tq_pgrid_dw,
@@ -2807,12 +2989,13 @@ nda::array<ComplexType, 5> lr_gw_sigma_DeltaW_calc(
   auto sS_skij = math::shm::make_shared_array<Array_view_4D_t>(
       *mpi, {ns, nkpts_ibz, nbnd, nbnd});
   if (div_corr) {
+    chkpt::check_nbnd_k(mpi->comm, *mf, prefix);
     chkpt::read_ovlp(mpi->node_comm, prefix, sS_skij);
   }
 
   // Compute ΔΣ = -G ⊙ ΔW using lr_gw::evaluate_sigma_DeltaW
   app_log(1, "\n  lr_gw_sigma_DeltaW_calc: Computing -G ⊙ ΔW...");
-  solvers::lr_gw lr(q_pert, div_treatment);
+  solvers::lr_gw lr(q_pert, div_treatment, io::get_value_with_default<bool>(pt, "tr_pairing", false));
 
   auto sDeltaSigma_tskij = math::shm::make_shared_array<Array_view_5D_t>(
       *mpi, {nt, ns, nkpts_ibz, nbnd, nbnd});
@@ -2960,6 +3143,7 @@ nda::array<ComplexType, 5> gw_evaluate_sigma_with_W_calc(
   // Read overlap matrix from checkpoint for divergence correction
   auto sS_skij = math::shm::make_shared_array<Array_view_4D_t>(
       *mpi, {ns, nkpts_ibz, nbnd, nbnd});
+  chkpt::check_nbnd_k(mpi->comm, *mf, prefix);
   chkpt::read_ovlp(mpi->node_comm, prefix, sS_skij);
 
   // Use standard gw_t code path

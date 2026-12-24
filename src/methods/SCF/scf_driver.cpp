@@ -107,6 +107,7 @@ auto scf_loop(MBState &mb_state, dyson_type &dyson, eri_t &mb_eri, const imag_ax
     // already computed instead of recomputing the identical one inside set_fock.
     hamilt::set_fock(*mf, dyson.PSP(), sF_skij, true, &dyson.sH0_skij());
   } else {
+    chkpt::check_nbnd_k(mpi->comm, *mf, mb_state.coqui_prefix);
     input_iter = chkpt::read_scf(mpi->node_comm, sF_skij, sSigma_tskij, mu,
                                  mb_state.coqui_prefix, input_grp, input_iter);
     app_log(1, "  Status of the restarted run = {}",
@@ -216,11 +217,9 @@ auto scf_loop(MBState &mb_state, dyson_type &dyson, eri_t &mb_eri, const imag_ax
       mpi->comm.barrier();
     }
 
-    if (mpi->node_comm.root()) {
-      hermitize_in_tau(sF_skij.local(), "Fock matrix");
-      if (dump_exchange) hermitize_in_tau(sK_skij.value().local(), "exchange matrix");
-      hermitize_in_tau(sSigma_tskij.local(), "dynamic self-energy");
-    }
+    hermitize_in_tau_node_parallel(mpi->node_comm, sF_skij, "Fock matrix");
+    if (dump_exchange) hermitize_in_tau_node_parallel(mpi->node_comm, sK_skij.value(), "exchange matrix");
+    hermitize_in_tau_node_parallel(mpi->node_comm, sSigma_tskij, "dynamic self-energy");
     mpi->comm.barrier();
     Timer.stop("MBPT_SOLVERS");
 
@@ -243,10 +242,8 @@ auto scf_loop(MBState &mb_state, dyson_type &dyson, eri_t &mb_eri, const imag_ax
     // whether to update mu depends on const_mu
     update_G(dyson, *mf, FT, sDm_skij, sG_tskij, sF_skij, sSigma_tskij, mu, const_mu);
     Timer.start("DYSON_HERMITIZE");
-    if (mpi->node_comm.root()) {
-      hermitize_in_tau(sDm_skij.local(), "density matrix");
-      hermitize_in_tau(sG_tskij.local(), "Green's function");
-    }
+    hermitize_in_tau_node_parallel(mpi->node_comm, sDm_skij, "density matrix");
+    hermitize_in_tau_node_parallel(mpi->node_comm, sG_tskij, "Green's function");
     mpi->comm.barrier();
     Timer.stop("DYSON_HERMITIZE");
     Timer.stop("DYSON");
@@ -257,6 +254,10 @@ auto scf_loop(MBState &mb_state, dyson_type &dyson, eri_t &mb_eri, const imag_ax
     auto k_weight = mf->k_weight();
     auto [e_1e, e_hf] = eval_hf_energy(sDm_skij, sF_skij, dyson.sH0_skij(), k_weight, false);
     double e_corr = (mb_solver.corr != nullptr)? eval_corr_energy(mpi->comm, FT, sG_tskij, sSigma_tskij, k_weight) : 0.0;
+    // Every rank takes the energies of rank 0, so that converged() and is_last agree on all ranks
+    std::array<double, 3> e_all = {e_1e, e_hf, e_corr};
+    mpi->comm.broadcast_n(e_all.data(), e_all.size(), 0);
+    e_1e = e_all[0]; e_hf = e_all[1]; e_corr = e_all[2];
     energies_diff = {e_1e - energies[0], e_hf - energies[1], e_corr - energies[2]};
     energies = {e_1e, e_hf, e_corr, e_1e+e_hf+e_corr};
     Timer.stop("ENERGY");
@@ -431,6 +432,7 @@ double qp_scf_loop(
   if (!restart) {
     hamilt::set_fock(*mf, psp.get(), sHeff_skij, false);
   } else {
+    chkpt::check_nbnd_k(mpi->comm, *mf, mb_state.coqui_prefix);
     init_it = chkpt::read_qpscf(mpi->node_comm, sHeff_skij, mu, mb_state.coqui_prefix);
   }
   
@@ -451,7 +453,7 @@ double qp_scf_loop(
 
   // Obtains MO coefficients and energies from the given mean-field object
   Timer.start("CANONICALIZATION");
-  update_MOs(sMO_skia, sE_ska, sHeff_skij, sS_skij);
+  update_MOs(sMO_skia, sE_ska, sHeff_skij, sS_skij, mf->nbnd_k_ibz());
   mu = update_mu(mu, *mf, sE_ska, FT.beta(), qp_params.mu_tolerance, qp_params.mu_update_alg);
   update_Dm(sDm_skij, sMO_skia, sE_ska, mu, FT.beta());
   Timer.stop("CANONICALIZATION");
@@ -530,7 +532,7 @@ double qp_scf_loop(
     Timer.start("CANONICALIZATION");
     if (qp_params.qp_scf_mode != "evscf") {
       // update MO_skia and E_ska
-      update_MOs(sMO_skia, sE_ska, sHeff_skij, sS_skij);
+      update_MOs(sMO_skia, sE_ska, sHeff_skij, sS_skij, mf->nbnd_k_ibz());
     }
     mu = update_mu(mu, *mf, sE_ska, FT.beta(), qp_params.mu_tolerance, qp_params.mu_update_alg);
     update_Dm(sDm_skij, sMO_skia, sE_ska, mu, FT.beta());

@@ -36,6 +36,8 @@
 #include "numerics/imag_axes_ft/IAFT.hpp"
 #include "methods/ERI/detail/concepts.hpp"
 #include "methods/SCF/lr_ibc.hpp"
+#include "methods/HF/pivot_pair_mask.hpp"
+#include "methods/ERI/lr_field_stars.hpp"
 
 namespace methods {
 
@@ -65,11 +67,30 @@ namespace methods {
      */
     class lr_rpa_pi {
     public:
+      void set_field_stars(lr_field_stars const* stars, bool vector, bool tr_odd = false) {
+        _stars = stars;
+        _vector = vector;
+        _tr_odd = tr_odd;
+      }
+
+      // Borrow only after evaluate_lr_Pi returns. The next Π evaluation overwrites the whole tile.
+      dArr_4D_t& field_lift_scratch() {
+        utils::check(_spatial && _dDeltaG_skPQ, "field lift requires a completed spatial Π");
+        return *_dDeltaG_skPQ;
+      }
+
       template<int N>
       using shape_t = std::array<long, N>;
 
     public:
-      lr_rpa_pi(nda::array<double, 1> const& q_pert);
+      /**
+       * @param q_pert     - [IN] perturbation wavevector (crystal coordinates)
+       * @param tr_pairing - [IN] compute ΔΠ on half of the pivot pairs (P,Q) only (pivot_pair_mask_t, L = 4 pieces per
+       *   tile interval): the returned ΔΠ(τ,q) holds M ⊙ ΔΠ(τ,q) (zero on the other entries), and
+       *   ΔΠ(q) = M ⊙ ΔΠ(q) + (M ⊙ ΔΠ(-(q+Q)))^T for a time-reversal-even ΔG. The caller completes it
+       *   (lr_scr_coulomb_t::solve_lr_dyson_W with pi_masked = true). Needs nspin = npol = 1, no IBC ΔX, FFT k<->R.
+       */
+      lr_rpa_pi(nda::array<double, 1> const& q_pert, bool tr_pairing = false);
 
       ~lr_rpa_pi() {}
 
@@ -97,9 +118,10 @@ namespace methods {
           const nda::array_view<ComplexType, 5>& G_tskij,
           const nda::array_view<ComplexType, 5>& DeltaG_tskij,
           thc_reader_t& thc,
-          const dArr_5D_t& dG_tsRPQ,
-          const dArr_5D_t& dG_mtau_tsRPQ,
-          const lr_ibc_DeltaX* ibc = nullptr);
+          const lr_G_R_cache& dG_tsRPQ,
+          const lr_G_R_cache& dG_mtau_tsRPQ,
+          const lr_ibc_DeltaX* ibc = nullptr, long field_slots = 0, lr_G_R_cache* forward = nullptr,
+          lr_G_R_cache* backward = nullptr);
 
     /// Print the LR Pi timer block (header + total + subclocks) at log level `level`.
     inline void print_timers(int level = 2) {
@@ -115,28 +137,39 @@ namespace methods {
     inline void print_subclocks(int level, const std::string& indent) {
       app_log(level, "{0}  - Alloc:                      {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("PI_LR_ALLOC"), _Timer.number_of_calls("PI_LR_ALLOC"));
       app_log(level, "{0}  - Primary->Aux:               {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("PI_LR_PRIM_TO_AUX"), _Timer.number_of_calls("PI_LR_PRIM_TO_AUX"));
-      app_log(level, "{0}  - Trev unfold + phase:        {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("PI_LR_TREV_PHASE"), _Timer.number_of_calls("PI_LR_TREV_PHASE"));
       app_log(level, "{0}  - FT (k<->R):                 {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("PI_LR_FT_R"), _Timer.number_of_calls("PI_LR_FT_R"));
       app_log(level, "{0}  - Hadamard product:           {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("PI_LR_HADPROD"), _Timer.number_of_calls("PI_LR_HADPROD"));
-      app_log(level, "{0}  - Scale (sp_factor):          {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("PI_LR_SCALE"), _Timer.number_of_calls("PI_LR_SCALE"));
+      app_log(level, "{0}    - P2A ZGEMM lift:           {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("P2A_GEMM"), _Timer.number_of_calls("P2A_GEMM"));
+      app_log(level, "{0}    - P2A node syncs:           {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("P2A_SYNC"), _Timer.number_of_calls("P2A_SYNC"));
+      app_log(level, "{0}    - P2A slab gather:          {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("P2A_GATHER"), _Timer.number_of_calls("P2A_GATHER"));
+      app_log(level, "{0}    - FT pure FFT (k<->R):      {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("FIELD_FFT"), _Timer.number_of_calls("FIELD_FFT"));
+      app_log(level, "{0}    - FT dense unpack (inverse):{1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("FIELD_UNPACK"), _Timer.number_of_calls("FIELD_UNPACK"));
     }
 
     private:
+      lr_field_stars const* _stars = nullptr;
+      bool _vector = false, _tr_odd = false;
+      std::optional<lr_field_pairs> _spatial;
       nda::array<double, 1> _q_pert;
+      bool _tr_pairing = false;
+      std::optional<pivot_pair_mask_t> _pair_mask;   // active (P,Q) blocks of this rank's tile (tr_pairing)
       bool _kpq_map_initialized = false;
       nda::array<int, 1> _kpq_map;   // k → k+q_pert mapping (full BZ); identity for q_pert=0
       utils::TimerManager _Timer;
 
       // Cached per-run setup, built lazily on the first evaluate_lr_Pi call by
       // _setup_workspace and reused across SCF iterations (comm split is
-      // collective; shm windows and distributed buffers are expensive to
-      // recreate). The τ-dist is fixed for the solver's lifetime, so a plain
-      // _setup_done guard suffices. Member order matters: the darray buffers
-      // store a pointer to _t_intra_comm, so the communicator must outlive
-      // (= be declared before) them.
+      // collective; shm windows are expensive to recreate). The τ-dist is fixed
+      // for the solver's lifetime, so a plain _setup_done guard suffices. The
+      // work buffer _dDeltaG_skPQ is not part of it: without field stars it is
+      // allocated and freed by each evaluate_lr_Pi. Member order matters: the darray buffer stores a pointer
+      // to _t_intra_comm, so the communicator must outlive (= be declared
+      // before) it.
       using sArr_2D_t = math::shm::shared_array<nda::array_view<ComplexType, 2>>;
       bool _setup_done = false;
       std::optional<mpi3::communicator> _t_intra_comm;
+      std::optional<utils::mpi_context_t<mpi3::communicator>> _tau_mpi;
+      std::optional<math::shm::shared_array<nda::array_view<ComplexType,3>>> _field_slab;
       std::optional<sArr_2D_t> _sf_Rk, _sf_qR;
       nda::matrix<ComplexType> _f_minus_Rk;
       // Blocked-FFT k<->R transforms; COQUI_DEBUG_GEMM_FT=1 leaves these
@@ -144,17 +177,16 @@ namespace methods {
       std::optional<math::fft::fft_kR_t> _fft_k, _fft_q;
       nda::array<ComplexType, 1> _phase_ipR;
       std::optional<dArr_4D_t> _dDeltaG_skPQ;
-      nda::matrix<ComplexType> _fft_out;
-      nda::array<ComplexType, 3> _DeltaPi_RPQ;
 
       /// Initialize _kpq_map from THC's mean-field k-points (lazy, once)
       void _init_kpq_map(thc_reader_t& thc);
 
       /// Build the cached per-run workspace (comm split, FT-coefficient windows,
-      /// FFT objects, phase array, distributed buffers) on the first call.
+      /// FFT objects, phase array) on the first call.
       /// τ-dist parameters are read from dDeltaPi_tqPQ; no-op once built.
       void _setup_workspace(thc_reader_t& thc,
-                            dArr_4D_t const& dDeltaPi_tqPQ, long ns);
+                            dArr_4D_t const& dDeltaPi_tqPQ, long ns,
+                            bool compact_DeltaG = false);
 
     }; // lr_rpa_pi
   } // solvers

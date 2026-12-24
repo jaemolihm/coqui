@@ -31,9 +31,13 @@
 
 #include "utilities/mpi_context.h"
 #include "utilities/Timer.hpp"
+#include "utilities/kpoint_utils.hpp"
 
 #include "mean_field/MF.hpp"
 #include "methods/ERI/detail/concepts.hpp"
+#include "methods/HF/pivot_pair_mask.hpp"
+#include "methods/HF/thc_solver_comm.hpp"
+#include "methods/ERI/lr_field_stars.hpp"
 #include "methods/SCF/lr_ibc.hpp"
 
 namespace methods {
@@ -74,11 +78,27 @@ namespace methods {
      */
     class lr_gw {
     public:
+      void set_field_stars(lr_field_stars const* stars, bool vector, bool tr_odd = false) {
+        _stars = stars;
+        _vector = vector;
+        _tr_odd = tr_odd;
+      }
+      void set_ibz_G_map(ibz_G_map_t const* ibz_map) { _ibz_G_map = ibz_map; }
+
       template<int N>
       using shape_t = std::array<long, N>;
 
     public:
-      lr_gw(nda::array<double, 1> const& q_pert, std::string div = "gygi");
+      /**
+       * @param tr_pairing - [INPUT] compute ΔΣ on half of the pivot pairs (P,Q) (pivot_pair_mask_t, L = 4 pieces per
+       *   tile interval) and recover the rest from the time-reversal relation
+       *   ΔΣ^aux(k)^T = ΔΣ^aux(-k-q_pert) after the node reduction (_recover_pair_masked_sigma). Valid only for a
+       *   time-reversal-even perturbation of a non-magnetic nspin = npol = 1 system on a full-BZ mesh, without
+       *   DeltaX (IBC) terms. The ΔG of term 1 is checked for this symmetry; the ΔW of term 2 is not, and must be
+       *   the one computed with the same tr_pairing.
+       */
+      lr_gw(nda::array<double, 1> const& q_pert, std::string div = "gygi", bool tr_pairing = false,
+            std::string div_response = "");
 
       ~lr_gw() {}
 
@@ -109,6 +129,7 @@ namespace methods {
        * @param eps_inv_head      - [INPUT] ε⁻¹−1 head of W, for the term-1 correction
        * @param delta_eps_inv_head - [INPUT] Δ(ε⁻¹) head of ΔW, for the term-2
        *   correction. Applied only at q_pert = 0.
+       * @param lift - optional scratch from the preceding field Π, borrowed for this call only.
        */
       void evaluate_sigma(
           sArrv_5D_t& sDeltaSigma_tskij,
@@ -117,12 +138,14 @@ namespace methods {
           const nda::array_view<ComplexType, 5>& G_tskij,
           dArr_4D_t& dDeltaW_tqPQ,
           thc_reader_t& thc,
-          const dArr_5D_t& dG_tsRPQ,
-          const dArr_5D_t& dG_mtau_tsRPQ,
+          const lr_G_R_cache& dG_tsRPQ,
+          const lr_G_R_cache& dG_mtau_tsRPQ,
           const lr_ibc_DeltaX* ibc = nullptr,
           const nda::array_view<ComplexType, 4>* S_skij = nullptr,
           const nda::array<ComplexType, 1>* eps_inv_head = nullptr,
-          const nda::array<ComplexType, 1>* delta_eps_inv_head = nullptr);
+          const nda::array<ComplexType, 1>* delta_eps_inv_head = nullptr,
+          dArr_4D_t* lift = nullptr, const lr_G_R_cache* forward = nullptr,
+          const lr_G_R_cache* backward = nullptr);
 
       /**
        * Term 1 only: ΔΣ = -ΔG ⊙ W_c (R-space)
@@ -168,8 +191,8 @@ namespace methods {
           const nda::array_view<ComplexType, 5>& G_tskij,
           dArr_4D_t& dDeltaW_tqPQ,
           thc_reader_t& thc,
-          const dArr_5D_t& dG_tsRPQ,
-          const dArr_5D_t& dG_mtau_tsRPQ,
+          const lr_G_R_cache& dG_tsRPQ,
+          const lr_G_R_cache& dG_mtau_tsRPQ,
           const nda::array_view<ComplexType, 4>* S_skij = nullptr,
           const nda::array<ComplexType, 1>* delta_eps_inv_head = nullptr);
 
@@ -241,28 +264,44 @@ namespace methods {
       app_log(level, "{0}  - Primary->Aux:               {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_PRIM_TO_AUX"), cnt("SIGMA_PRIM_TO_AUX"));
       app_log(level, "{0}  - FT (k<->R):                 {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_FT_R"), cnt("SIGMA_FT_R"));
       app_log(level, "{0}  - Hadamard product:           {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_HADPROD_R"), cnt("SIGMA_HADPROD_R"));
+      app_log(level, "{0}    - P2A ZGEMM lift:           {1:8.3f} sec  {2:4d} calls", indent, sec("P2A_GEMM"), cnt("P2A_GEMM"));
+      app_log(level, "{0}    - P2A node syncs:           {1:8.3f} sec  {2:4d} calls", indent, sec("P2A_SYNC"), cnt("P2A_SYNC"));
+      app_log(level, "{0}    - P2A slab gather:          {1:8.3f} sec  {2:4d} calls", indent, sec("P2A_GATHER"), cnt("P2A_GATHER"));
+      app_log(level, "{0}    - FT pure FFT (k<->R):      {1:8.3f} sec  {2:4d} calls", indent, sec("FIELD_FFT"), cnt("FIELD_FFT"));
+      app_log(level, "{0}    - FT dense unpack (inverse):{1:8.3f} sec  {2:4d} calls", indent, sec("FIELD_UNPACK"), cnt("FIELD_UNPACK"));
+      app_log(level, "{0}    - FT dW slab sync/copy:     {1:8.3f} sec  {2:4d} calls", indent, sec("FIELD_W_SLAB"), cnt("FIELD_W_SLAB"));
+      app_log(level, "{0}    - FT dW q->R gather:        {1:8.3f} sec  {2:4d} calls", indent, sec("FIELD_W_GATHER"), cnt("FIELD_W_GATHER"));
       app_log(level, "{0}  - Aux->Primary:               {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_AUX_TO_PRIM"), cnt("SIGMA_AUX_TO_PRIM"));
-      app_log(level, "{0}    - Alloc (scratch):          {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_A2P_ALLOC"), cnt("SIGMA_A2P_ALLOC"));
-      app_log(level, "{0}    - GEMM:                     {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_A2P_GEMM"), cnt("SIGMA_A2P_GEMM"));
+      app_log(level, "{0}    - GEMM (contract Q):        {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_A2P_GEMM"), cnt("SIGMA_A2P_GEMM"));
+      app_log(level, "{0}    - reduce-scatter over P row:{1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_A2P_YREDUCE"), cnt("SIGMA_A2P_YREDUCE"));
+      app_log(level, "{0}    - GEMM (contract P):        {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_A2P_GEMM_P"), cnt("SIGMA_A2P_GEMM_P"));
       app_log(level, "{0}    - node reduce-scatter+add:  {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_A2P_REDUCE"), cnt("SIGMA_A2P_REDUCE"));
       app_log(level, "{0}  - Final reduce (ΔΣ):          {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_FINAL_REDUCE"), cnt("SIGMA_FINAL_REDUCE"));
+      app_log(level, "{0}    - of which wait for the slowest pool: {1:8.3f} sec", indent, sec("SIGMA_FINAL_WAIT"));
+      app_log(level, "{0}  - Pair recovery (ΔΣ):        {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_PAIR_RECOVER"), cnt("SIGMA_PAIR_RECOVER"));
       app_log(level, "{0}  - Div correction:             {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_DIV_CORR"), cnt("SIGMA_DIV_CORR"));
     }
 
     private:
+      lr_field_stars const* _stars = nullptr;
+      ibz_G_map_t const* _ibz_G_map = nullptr;
+      bool _vector = false, _tr_odd = false;
+      std::optional<lr_field_pairs> _spatial;
       nda::array<double, 1> _q_pert;
-      std::string _div_treatment;     // "ignore_g0" or a "gygi" variant
+      std::string _div_treatment;     // "ignore_g0" or a "gygi" variant; the equilibrium head of ΔΣ term 1 (ΔG with W_c)
+      std::string _div_response;      // the response head Δε⁻¹ of ΔΣ term 2 (G with ΔW)
       bool _kpq_map_initialized = false;
       nda::array<int, 1> _kpq_map;   // k → k+q_pert mapping (full BZ); identity for q_pert=0
       utils::TimerManager _Timer;
 
       // Cached per-run setup for _eval_sigma_Rspace, built lazily on the first
       // call by _setup_workspace and reused across SCF iterations (comm split +
-      // node split inside make_mpi_context are collective; shm windows and
-      // distributed buffers are expensive to recreate). The τ-dist is fixed for
+      // node split inside make_mpi_context are collective; shm windows are
+      // expensive to recreate). The work buffer _dG_skPQ and the Y and C arrays
+      // of _a2p are kept with field stars only; otherwise each
+      // _eval_sigma_Rspace allocates and frees them. The τ-dist is fixed for
       // the solver's lifetime. The guard is keyed on the (do_term1, do_term2)
-      // combination, not a bare bool: the term2-only buffers (_fft_q, _W2_tau_RPQ,
-      // _sf_qR) are built only when do_term2 is set, so reusing a workspace built
+      // combination, not a bare bool: the term2-only buffers (_fft_q, _sf_qR) are built only when do_term2 is set, so reusing a workspace built
       // for a different term combination would dereference an empty optional.
       // _setup_workspace aborts loudly if asked to reuse under different flags.
       // Member order matters: the darray buffers store a pointer to _tau_comm,
@@ -274,28 +313,43 @@ namespace methods {
       bool _setup_term1 = false, _setup_term2 = false;
       std::optional<mpi3::communicator> _tau_comm;
       std::optional<utils::mpi_context_t<mpi3::communicator>> _tau_mpi;
-      std::optional<dArr_loc_4D_t> _dG_skPQ, _dSigma_skPQ;
+      // Set if every τ pool is inside one node, the nodes have equal sizes and the τ points of a node are one range [first, last)
+      // of the W τ grid (the range of this rank's node): the node's ΔΣ slabs are then complete once its pools have finished, and
+      // _complete_sigma_over_nodes gathers them instead of summing the arrays
+      std::optional<std::array<long, 2>> _sigma_node_t_range;
+      std::optional<math::shm::shared_array<nda::array_view<ComplexType,3>>> _field_slab;
+      std::optional<math::shm::shared_array<nda::array_view<ComplexType,3>>> _w_slab;
+      std::optional<dArr_loc_4D_t> _dG_skPQ;
       std::optional<sArr_2D_t> _sf_Rk, _sf_kR, _sf_qR;
       // Blocked-FFT k<->R transforms; COQUI_DEBUG_GEMM_FT=1 leaves these
       // empty and uses the gemm path (coefficient matrices above) instead.
       std::optional<math::fft::fft_kR_t> _fft_k, _fft_q;
-      nda::matrix<ComplexType> _ft_buffer;
-      nda::array<ComplexType, 3> _W2_tau_RPQ;
-      // Aux→Primary partial, one (nbnd, nbnd) block per (s,k).
-      nda::array<ComplexType, 3> _A2P_buf_iab;
+      // tr_pairing: the active (P,Q) blocks of this rank's tile (built by _setup_workspace) and, per k, the
+      // sewing X(-k) = conj(X(k)) T_k and the pairs {k, -k-q_pert} (both built by _setup_workspace)
+      bool _tr_pairing = false;
+      std::optional<pivot_pair_mask_t> _pair_mask;
+      nda::array<ComplexType, 3> _tr_sewing_kij;
+      std::vector<char> _tr_sewing_identity;   // T_k = 1 to a relative 1e-13, per k
+      utils::tr_pair_map_t _tr_pairs;      // pairs {k, -k-q_pert}
+      // Aux→Primary projection of the (P,Q) tile (built at the first τ), and the row groups of the tile it contracts
+      std::optional<solvers::thc_solver_comm::two_stage_a2p_t> _a2p;
+      std::vector<pivot_pair_mask_t::a2p_group_t> _a2p_groups;
+
+      /// Build _a2p and _a2p_groups at the first τ of _eval_sigma_Rspace (collective on _tau_comm; see the definition).
+      void _init_a2p(thc_reader_t& thc, long np_Q, long P_origin, long Q_origin, long NP_loc, long NQ_loc, long nkpts,
+                     sArrv_5D_t const& sDeltaSigma_tskij);
 
       /// Initialize _kpq_map from THC's mean-field k-points (lazy, once)
       void _init_kpq_map(thc_reader_t& thc);
 
       /**
-       * Build the cached per-run workspace (tau subcommunicator, work arrays,
-       * shm windows, FT coefficients / FFT objects) on the first call; no-op
-       * once built. PQ grid/block and t_origin are read from dW_ref (term1:
-       * t,R,P,Q layout; term2: q,t,P,Q layout).
+       * Build the cached per-run workspace (tau subcommunicator, shm windows,
+       * FT coefficients / FFT objects) on the first call. PQ grid/block and
+       * t_origin are read from dW_ref (term1: t,R,P,Q layout; term2: t,q,P,Q layout).
        */
       void _setup_workspace(thc_reader_t& thc, dArr_4D_t const& dW_ref,
                             bool do_term1, bool do_term2,
-                            long ns, long nk_ibz);
+                            long ns, long n_resp);
 
       /**
        * R-space convolution workhorse: ΔΣ = -ΔG⊙W - G⊙ΔW.
@@ -323,8 +377,43 @@ namespace methods {
           const nda::array_view<ComplexType, 5>* G_tskij,
           dArr_4D_t* dDeltaW_tqPQ,
           const lr_ibc_DeltaX* ibc = nullptr,
-          const dArr_5D_t* dG_tsRPQ = nullptr,
-          const dArr_5D_t* dG_mtau_tsRPQ = nullptr);
+          const lr_G_R_cache* dG_tsRPQ = nullptr,
+          const lr_G_R_cache* dG_mtau_tsRPQ = nullptr,
+          dArr_4D_t* lift = nullptr, const lr_G_R_cache* forward = nullptr,
+          const lr_G_R_cache* backward = nullptr);
+
+      /**
+       * Build the sewing matrices T_k of X(-k) = conj(X(k)) T_k (X the THC collocation matrix, least squares over
+       * the pivots; T_k = 1 where the equality holds exactly) and the k maps of the TR pairing. Called once by
+       * _setup_workspace when tr_pairing is set. Aborts if the fit residual exceeds 1e-8 (relative L2), i.e. if
+       * the band window cuts a degenerate multiplet differently at k and -k.
+       */
+      void _init_tr_sewing(thc_reader_t& thc);
+
+      /**
+       * Abort unless ΔG(k) = conj(T_{k+q}) ΔG(-k-q)^T T_k^T (relative L2 < 1e-4) on two τ slices: the tr_pairing
+       * recovery of ΔΣ is valid only for a time-reversal-even ΔG. Called by _eval_sigma_Rspace for term 1 when
+       * tr_pairing is set, so the component drivers, which take an arbitrary ΔG, cannot return a silently
+       * symmetrized ΔΣ.
+       */
+      void _check_tr_even_DeltaG(const nda::array_view<ComplexType, 5>& DeltaG_tskij);
+
+      /**
+       * Recover the full band-space ΔΣ from the pair-masked one, in place on the node-replicated array (after the
+       * node all_reduce): with A(k) = X(k+q)† [M ⊙ ΔΣ^aux(k)] X(k) the masked projection,
+       *   ΔΣ(k) = A(k) + conj(T_{k+q}) A(-k-q)^T T_k^T   (T_k of _init_tr_sewing; = A(k) + A(-k-q)^T for T = 1).
+       * Split over the node's ranks by (τ, s, pair {k, -k-q}); every node does all of ΔΣ.
+       */
+      void _recover_pair_masked_sigma(sArrv_5D_t& sDeltaSigma_tskij);
+
+      /**
+       * Complete the node-replicated ΔΣ(τ) after every τ pool of a node wrote its slabs (only if _sigma_node_t_range is set): the node holds the
+       * forward slabs it_out = [t0, t1) of the first half of the W grid and the reflected slabs nt-1-it_out of those below nt/2, all
+       * finished and disjoint from the other nodes' slabs. Rank r of the node allgathers its chunk of these two element ranges with
+       * rank r of the other nodes (allgatherv_ranges_in_place), which moves half of what summing the arrays does.
+       * Called by every rank at the end of _eval_sigma_Rspace; collective on the internode communicators.
+       */
+      void _complete_sigma_over_nodes(sArrv_5D_t& sDeltaSigma_tskij);
 
       /**
        * LR-aware divergence correction: ΔΣ^div = factor · S(k+q) · ΔG · S(k)
@@ -339,7 +428,8 @@ namespace methods {
           const nda::array_view<ComplexType, 5>& DeltaG_tskij,
           const nda::array_view<ComplexType, 4>& S_skij,
           thc_reader_t& thc,
-          const nda::array<ComplexType, 1>& eps_inv_head);
+          const nda::array<ComplexType, 1>& eps_inv_head,
+          bool is_unpert_G = false);
 
     }; // lr_gw
   } // solvers

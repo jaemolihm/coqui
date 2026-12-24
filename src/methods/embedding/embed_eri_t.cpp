@@ -834,14 +834,14 @@ namespace methods {
       app_log(1, "  - Mixing for the current iteration: {}\n", mixing[0]);
       utils::check(mb_state.sPi_dc_wabcd->shape() == sPi_dc_wabcd_new.shape(),
                    "Error in downfold_2e: shape of Pi_dc given in MBState is different from the newly evaluated one.");
-      sPi_dc_wabcd_new.win().fence();
+      sPi_dc_wabcd_new.node_sync();
       if (mpi->node_comm.root()) {
         auto Pi_dc = mb_state.sPi_dc_wabcd.value().local();
         auto Pi_dc_new = sPi_dc_wabcd_new.local();
         Pi_dc_new *= mixing[0];
         Pi_dc_new += (1 - mixing[0]) * Pi_dc;
       }
-      sPi_dc_wabcd_new.win().fence();
+      sPi_dc_wabcd_new.node_sync();
 
     } else if (not mb_state.sPi_dc_wabcd and mixing[0] < 1.0) {
       app_log(1, "  - dc_pi_mixing < 1.0 while no Pi_dc is found in MBState. Ignoring mixing.\n");
@@ -1567,7 +1567,7 @@ namespace methods {
 
     int node_rank = sPi_imp_pb_wabcd.node_comm()->rank();
     int node_size = sPi_imp_pb_wabcd.node_comm()->size();
-    sPi_imp_pb_wabcd.win().fence();
+    sPi_imp_pb_wabcd.node_sync();
     if (node_rank < nw_half) {
       nda::matrix <ComplexType> tmp(nImpOrbs2, nImpOrbs2);
       nda::matrix <ComplexType> Wfull(nImpOrbs2, nImpOrbs2);
@@ -1584,7 +1584,7 @@ namespace methods {
         Pi_ab_cd(w, nda::ellipsis{}) -= V_ab_cd;
       }
     }
-    sPi_imp_pb_wabcd.win().fence();
+    sPi_imp_pb_wabcd.node_sync();
   }
 
   template<THC_ERI thc_t, nda::ArrayOfRank<5> B_t>

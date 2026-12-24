@@ -126,6 +126,15 @@ namespace g0_div_utils_tests {
     CHECK(diff2 < 1e-11);
   }
 
+  TEST_CASE("gygi_head_boundary_sort_order", "[methods_gw][div_utils]") {
+    // Near-boundary images share the original axis fit's 0.5 key. An image at +1 is positive only.
+    cubic_q4_t g;
+    nda::array<double, 2> q = {{0.5000007 * two_pi, 0, 0}, {-0.5 * two_pi, 0, 0}, {two_pi, 0, 0}};
+    auto lists = div_utils::find_n_closest_per_direction(q, g.lattv, 3);
+    CHECK(lists[0] == std::vector<int>({0, 1, 2}));
+    CHECK(lists[1] == std::vector<int>({0, 1}));
+  }
+
   TEST_CASE("gygi_head_boundary_point_both_sides", "[methods_gw][div_utils]") {
     // div_utils::find_n_closest_per_direction on the full 4x4x4 grid vs the expected axis lists:
     // +bi and -bi both hold {0.25, 0.5} (the zone-boundary point is in both lists: eps_inv_00(-q) = eps_inv_00(q), |-q|^2 = |q|^2).
@@ -232,6 +241,129 @@ namespace g0_div_utils_tests {
     CHECK(std::abs(head(0) - ComplexType(sum / n)) < 1e-12);
     CHECK(std::abs(head(1) - head(0) - ComplexType(1.0, 0.5)) < 1e-12);
     }
+  }
+
+  // Full-BZ q mesh of a lattice: cartesian q = sum_j c_j b_j, c_j = i_j / N_j for i_j in (-N_j/2, N_j/2], with the
+  // reciprocal vectors b_j = 2 pi (a_k x a_l) / V of the rows a_j of lattv.
+  struct lattice_mesh_t {
+    nda::array<double, 2> lattv, B, Q_bz;
+    lattice_mesh_t(nda::array<double, 2> const& a, std::array<int, 3> N) : lattv(a), B(3, 3) {
+      auto cross = [&](int i, int j, int d) {
+        return a(i, (d+1)%3) * a(j, (d+2)%3) - a(i, (d+2)%3) * a(j, (d+1)%3);
+      };
+      double vol = 0.0;
+      for (int d = 0; d < 3; ++d) vol += a(0, d) * cross(1, 2, d);
+      for (int i = 0; i < 3; ++i) for (int d = 0; d < 3; ++d) B(i, d) = two_pi * cross((i+1)%3, (i+2)%3, d) / vol;
+      std::vector<std::array<double, 3>> c;
+      for (int i = -N[0]/2 + 1; i <= N[0]/2; ++i) for (int j = -N[1]/2 + 1; j <= N[1]/2; ++j)
+        for (int k = -N[2]/2 + 1; k <= N[2]/2; ++k) c.push_back({double(i)/N[0], double(j)/N[1], double(k)/N[2]});
+      Q_bz = nda::array<double, 2>(c.size(), 3);
+      for (size_t n = 0; n < c.size(); ++n)
+        for (int d = 0; d < 3; ++d) Q_bz(n, d) = c[n][0]*B(0, d) + c[n][1]*B(1, d) + c[n][2]*B(2, d);
+    }
+  };
+
+  TEST_CASE("gygi_head_closed_direction_sets", "[methods_gw][div_utils]") {
+    // div_utils::head_fit_directions(closed=true) vs the expected number of directions per lattice
+    // (6 axes where they are already invariant; fcc adds +-(1,1,1) -> 8; bcc the 12 <110>; hexagonal +-(1,-1,0) -> 8;
+    // 4x4x2 tetragonal and 4x4x2 orthorhombic stay at 6), and closed=false vs the six signed axes.
+    double s3 = std::sqrt(3.0);
+    std::vector<std::tuple<std::string, nda::array<double, 2>, std::array<int, 3>, size_t>> cases = {
+      {"sc",   nda::array<double, 2>{{1,0,0},{0,1,0},{0,0,1}},             {4,4,4}, 6},
+      {"fcc",  nda::array<double, 2>{{0,.5,.5},{.5,0,.5},{.5,.5,0}},       {4,4,4}, 8},
+      {"bcc",  nda::array<double, 2>{{-.5,.5,.5},{.5,-.5,.5},{.5,.5,-.5}}, {4,4,4}, 12},
+      {"hex",  nda::array<double, 2>{{1,0,0},{-.5,s3/2,0},{0,0,1.6}},      {4,4,4}, 8},
+      {"tet",  nda::array<double, 2>{{1,0,0},{0,1,0},{0,0,1.5}},           {4,4,2}, 6},
+      {"orth", nda::array<double, 2>{{1,0,0},{0,1.3,0},{0,0,1.7}},         {4,4,2}, 6},
+    };
+    for (auto& [name, a, N, ndir] : cases) {
+      lattice_mesh_t g(a, N);
+      auto closed = div_utils::head_fit_directions(g.Q_bz, g.lattv, true);
+      auto axes = div_utils::head_fit_directions(g.Q_bz, g.lattv, false);
+      INFO(name << ": " << closed.size() << " closed directions");
+      CHECK(closed.size() == ndir);
+      if (name == "hex") {
+        // The 60-degree reciprocal basis makes b1 - b2 the third in-plane axis.
+        CHECK(std::find(closed.begin(), closed.end(), std::array<int, 3>{1, -1, 0}) != closed.end());
+      }
+      CHECK(axes.size() == 6);
+      // every signed axis is in the closed set, and the set is invariant under n -> -n
+      for (auto const& n : axes) CHECK(std::find(closed.begin(), closed.end(), n) != closed.end());
+      for (auto const& n : closed) {
+        std::array<int, 3> m = {-n[0], -n[1], -n[2]};
+        CHECK(std::find(closed.begin(), closed.end(), m) != closed.end());
+      }
+    }
+    // fcc: the closed set contains +-(1,1,1)
+    lattice_mesh_t fcc(nda::array<double, 2>{{0,.5,.5},{.5,0,.5},{.5,.5,0}}, {4,4,4});
+    auto d = div_utils::head_fit_directions(fcc.Q_bz, fcc.lattv, true);
+    CHECK(std::find(d.begin(), d.end(), std::array<int, 3>{1, 1, 1}) != d.end());
+    CHECK(std::find(d.begin(), d.end(), std::array<int, 3>{-1, -1, -1}) != d.end());
+  }
+
+  TEST_CASE("gygi_head_closed_cubic_invariance", "[methods_gw][div_utils]") {
+    // div_utils::head_fit_directions(closed=true) vs the 48 cubic operations (signed permutations of x,y,z) applied to
+    // the cartesian vectors sum_i n_i b_i of the directions of fcc, bcc and sc: every image is in the set.
+    std::vector<nda::array<double, 2>> lattices = {
+      nda::array<double, 2>{{0,.5,.5},{.5,0,.5},{.5,.5,0}},
+      nda::array<double, 2>{{-.5,.5,.5},{.5,-.5,.5},{.5,.5,-.5}},
+      nda::array<double, 2>{{1,0,0},{0,1,0},{0,0,1}}};
+    for (auto const& a : lattices) {
+      lattice_mesh_t g(a, {4,4,4});
+      auto dirs = div_utils::head_fit_directions(g.Q_bz, g.lattv, true);
+      auto cart = [&](std::array<int, 3> const& n) {
+        std::array<double, 3> v;
+        for (int d = 0; d < 3; ++d) v[d] = n[0]*g.B(0, d) + n[1]*g.B(1, d) + n[2]*g.B(2, d);
+        return v;
+      };
+      int perm[3] = {0, 1, 2};
+      long nmiss = 0;
+      do {
+        for (int sx : {1, -1}) for (int sy : {1, -1}) for (int sz : {1, -1}) {
+          double sgn[3] = {double(sx), double(sy), double(sz)};
+          for (auto const& n : dirs) {
+            auto v = cart(n);
+            std::array<double, 3> w = {sgn[0]*v[perm[0]], sgn[1]*v[perm[1]], sgn[2]*v[perm[2]]};
+            bool found = false;
+            for (auto const& m : dirs) {
+              auto u = cart(m);
+              if (std::abs(u[0]-w[0]) + std::abs(u[1]-w[1]) + std::abs(u[2]-w[2]) < 1e-9) found = true;
+            }
+            if (not found) ++nmiss;
+          }
+        }
+      } while (std::next_permutation(perm, perm + 3));
+      INFO(dirs.size() << " directions, " << nmiss << " images outside the set");
+      CHECK(nmiss == 0);
+    }
+  }
+
+  TEST_CASE("gygi_head_closed_t2_response", "[methods_gw][div_utils]") {
+    // div_utils::extrapolate_gygi_q0 on the fcc 4x4x4 mesh for a T2 head, eps(q) = a + c (qx qy/|q|^2)(1 + 0.3|q|^2),
+    // the form of the change of the head under a T2 perturbation (the field or a Gamma phonon): vs its q=0 value a.
+    // The six signed axes are three of the four <111> lines, qx qy/|q|^2 = -1/3, -1/3, +1/3 on them, so the average
+    // is a - c/9; the closed set holds all four lines and gives a. The old number is checked first.
+    lattice_mesh_t g(nda::array<double, 2>{{0,.5,.5},{.5,0,.5},{.5,.5,0}}, {4,4,4});
+    long nq = g.Q_bz.shape(0);
+    double c = 0.7;
+    nda::array<ComplexType, 2> eps(3, nq);
+    nda::array<int, 1> identity(nq);
+    for (long iq = 0; iq < nq; ++iq) {
+      identity(iq) = iq;
+      double q2 = g.Q_bz(iq,0)*g.Q_bz(iq,0) + g.Q_bz(iq,1)*g.Q_bz(iq,1) + g.Q_bz(iq,2)*g.Q_bz(iq,2);
+      for (int w = 0; w < 3; ++w) {
+        double t2 = (q2 > 1e-12) ? g.Q_bz(iq,0)*g.Q_bz(iq,1)/q2 : 0.0;
+        eps(w, iq) = ComplexType(-0.8 + 0.1*w, 0.05*w) + c * t2 * (1.0 + 0.3*q2) + 0.2 * q2;
+      }
+    }
+    nda::array<ComplexType, 1> exact(3);
+    for (int w = 0; w < 3; ++w) exact(w) = ComplexType(-0.8 + 0.1*w, 0.05*w);
+    auto head_axes   = div_utils::extrapolate_gygi_q0(eps, g.Q_bz, g.lattv, identity, 10, false);
+    auto head_closed = div_utils::extrapolate_gygi_q0(eps, g.Q_bz, g.lattv, identity, 10, false, true);
+    INFO("|axes - exact| = " << nda::norm(head_axes - exact) << " (c/9 sqrt(3) = " << c/9.0*std::sqrt(3.0)
+         << "), |closed - exact| = " << nda::norm(head_closed - exact));
+    CHECK(std::abs(nda::norm(head_axes - exact) - c/9.0*std::sqrt(3.0)) < 1e-11);
+    CHECK(nda::norm(head_closed - exact) < 1e-11);
   }
 
 } // g0_div_utils_tests

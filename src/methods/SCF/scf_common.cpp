@@ -38,26 +38,33 @@
 namespace methods {
 
 double compute_Nelec(double mu, const nda::array<ComplexType, 4> &spectra,
-                     const mf::MF &mf, const imag_axes_ft::IAFT &FT) {
+                     const mf::MF &mf, const imag_axes_ft::IAFT &FT, mpi3::communicator &comm) {
   auto [_nw, _ns, nkpts, _nbnd] = spectra.shape();
   nda::array<ComplexType, 2> Xw(_nw, _ns);
+  Xw() = 0.0;
   nda::array<ComplexType, 2> Xt(FT.nt_f(), _ns);
   nda::array<ComplexType, 1> nelecs(_ns);
   auto k_weight = mf.k_weight();
   double scl = (_ns == 1 and mf.npol() == 1 ? -2.0 : -1.0); 
 
-  for (size_t n = 0; n < _nw; ++n) {
+  // 1. Xw(n, s) = sum_{k, b < nbnd_k(k)} w_k / (iw_n + mu - e_{nskb}); the frequencies are striped over comm, each rank
+  //    holds zero rows elsewhere and the sum over ranks completes Xw (adding exact zeros)
+  auto [n_begin, n_end] = itertools::chunk_range(0, long(_nw), long(comm.size()), long(comm.rank()));
+  for (long n = n_begin; n < n_end; ++n) {
     long wn = FT.wn_mesh()(n);
     ComplexType omega_mu = FT.omega(wn) + mu;
     for (size_t is = 0; is < _ns; ++is) {
       for (size_t ik = 0; ik < nkpts; ++ik) {
-        for (size_t ib = 0; ib < _nbnd; ++ib) {
+        size_t nb_k = mf.nbnd_k(ik);
+        for (size_t ib = 0; ib < nb_k; ++ib) {
           Xw(n, is) += k_weight(ik) / (omega_mu - spectra(n, is, ik, ib));
         }
       }
     }
   }
 
+  comm.all_reduce_in_place_n(Xw.data(), Xw.size(), std::plus<>{});
+  // 2. Xw -> Xt -> n_elec
   FT.w_to_tau_w_weighted(Xw, Xt, imag_axes_ft::fermion);
   FT.tau_to_beta(Xt, nelecs);
 
@@ -66,7 +73,11 @@ double compute_Nelec(double mu, const nda::array<ComplexType, 4> &spectra,
     app_log(1, "[WARNING] nelec.imag()/nelec_target = {}", nelec.imag() / mf.nelec());
   }
 
-  return nelec.real();
+  // 3. The mu search branches on the result and the reduce above is collective: every rank must take the same branches,
+  //    so every rank returns the value of rank 0
+  double nelec_root = nelec.real();
+  comm.broadcast_n(&nelec_root, 1, 0);
+  return nelec_root;
 }
 
 template<typename X_t, nda::ArrayOfRank<1> Array1D>
@@ -199,15 +210,20 @@ auto eval_thermodynamic_properties(comm_t& comm, dyson_type &dyson,
     for (size_t sk = rank; sk < ns * nkpts_ibz; sk += size) {
       size_t is = sk / nkpts_ibz;
       size_t ik = sk % nkpts_ibz;
+      size_t nb_k = MF->nbnd_k(ik);
+      // eigenvalues of the active block [0, nb_k): S is singular on the padding
+      auto active = nda::range(nb_k);
+      auto F_active = F(active, active);
+      auto S_active = S_ij(active, active);
       if (F_has_H0) {
-        F = sF_skij.local()(is, ik, all, all);
+        F_active = sF_skij.local()(is, ik, active, active);
       } else {
-        F = sF_skij.local()(is, ik, all, all) + dyson.sH0_skij().local()(is, ik, all, all);
+        F_active = sF_skij.local()(is, ik, active, active) + dyson.sH0_skij().local()(is, ik, active, active);
       }
-      S_ij = dyson.sS_skij().local()(is, ik, all, all);
-      auto eigenvalues = nda::linalg::eigenvalues(F, S_ij);
+      S_active = dyson.sS_skij().local()(is, ik, active, active);
+      auto eigenvalues = nda::linalg::eigenvalues(F_active, S_active);
       ComplexType buffer(0.0, 0.0);
-      for (size_t ibnd = 0; ibnd < nbnd; ++ibnd) {
+      for (size_t ibnd = 0; ibnd < nb_k; ++ibnd) {
         if (eigenvalues(ibnd) - mu > 0) {
           buffer += std::log(1.0 + std::exp(-beta * (eigenvalues(ibnd) - mu)));
         } else {
@@ -266,6 +282,8 @@ auto eval_thermodynamic_properties(comm_t& comm, dyson_type &dyson,
       }
       // calculate G_0 \Sigma by solving G_0^{-1} X = \Sigma
       G0_inv = omega_mu * dyson.sS_skij().local()(is, ik, all, all) - F;
+      // unit diagonal on the padded block [nb_k, nbnd) keeps G0_inv non-singular
+      for (size_t i = MF->nbnd_k(ik); i < nbnd; ++i) G0_inv(i, i) = ComplexType(1.0);
       // nda tensor branch requires F_layout. 
       G0_Sigma_w_F_layout = Sigma_w_ij;
       nda::lapack::getrf(G0_inv, ipiv);
@@ -328,7 +346,7 @@ auto eval_thermodynamic_properties(comm_t& comm, dyson_type &dyson,
   // evaluate n_electron on-the-fly here. 
   nda::array<ComplexType, 4> spectra(FT->nw_f(), MF->nspin(), MF->nkpts_ibz(), MF->nbnd());
   dyson.compute_eigenspectra(sF_skij, sSigma_tskij, spectra);
-  double n_electron = compute_Nelec(mu, spectra, *MF, *FT);
+  double n_electron = compute_Nelec(mu, spectra, *MF, *FT, dyson.mpi()->comm);
   double helmholtz_free_energy = grand_potential.real() + mu * n_electron;
   double entropy = (elec_energies[3] - helmholtz_free_energy) * beta;
 
@@ -386,10 +404,10 @@ double update_mu_bisection(double old_mu, dyson_type& dyson, const mf::MF &mf,
   dyson.Timer().stop("EIGENSPECTRA");
   detail::log_augmented_spectrum(mf, FpSigma_spectra);
   auto eval_f = [&](double mu) {
-    return compute_Nelec(mu, FpSigma_spectra, mf, FT) - nel_target;
+    return compute_Nelec(mu, FpSigma_spectra, mf, FT, dyson.mpi()->comm) - nel_target;
   };
 
-  double nel_old = compute_Nelec(old_mu, FpSigma_spectra, mf, FT);
+  double nel_old = compute_Nelec(old_mu, FpSigma_spectra, mf, FT, dyson.mpi()->comm);
   app_log(2, "Initial chemical potential (mu) = {}, nelec = {}", old_mu, nel_old);
 
   auto [mu, f_mu] = detail::update_mu_bisection_impl(old_mu, dyson.mu_tol(), delta, eval_f);
@@ -415,7 +433,7 @@ double update_mu_midpoint(double old_mu, dyson_type& dyson, const mf::MF &mf,
   detail::log_augmented_spectrum(mf, FpSigma_spectra);
 
   auto eval_f = [&](double mu) {
-    return compute_Nelec(mu, FpSigma_spectra, mf, FT) - nel_target;
+    return compute_Nelec(mu, FpSigma_spectra, mf, FT, dyson.mpi()->comm) - nel_target;
   };
 
   double f_old = eval_f(old_mu);
@@ -443,7 +461,7 @@ double update_mu(double old_mu, dyson_type& dyson, const mf::MF &mf,
     nda::array<ComplexType, 4> FpSigma_spectra(FT.nw_f(), mf.nspin(), mf.nkpts_ibz(), mf.nbnd());
     dyson.compute_eigenspectra(F, Sigma, FpSigma_spectra);
     app_log(1, "Chemical potential fixed (mu) = {} a.u.", mu);
-    app_log(1, "Number of electrons per unit cell = {}", compute_Nelec(mu, FpSigma_spectra, mf, FT));
+    app_log(1, "Number of electrons per unit cell = {}", compute_Nelec(mu, FpSigma_spectra, mf, FT, dyson.mpi()->comm));
     return mu;
   }
   if (dyson.mu_update_alg() == "bisection") {
@@ -495,9 +513,9 @@ auto mix_step(utils::mpi_context_t<comm_t> &context, iter_scf::mixing_state& mix
   if (not mix_state.has_prev) read_prev_state_from_checkpoint(mix_state, h5_prefix, datasets, iteration);
   // Mix this rank's slices in place, after every rank's writes to the windows are visible
   std::array<double, 2> conv;
-  sF_skij.win().fence();
+  sF_skij.node_sync();
   if (sSigma_tskij) { // F and Sigma
-    sSigma_tskij->win().fence();
+    sSigma_tskij->node_sync();
     conv = mix_state.step(context.comm, sF_skij.local(), sSigma_tskij->local(), residual_vec);
   } else { // F only
     conv = mix_state.step(context.comm, sF_skij.local(), residual_vec);
@@ -532,28 +550,29 @@ void init_mixing_state(utils::mpi_context_t<comm_t> &context, iter_scf::iter_scf
 
 // The DIIS residual of the Dyson SCF, the commutator C_t = [G, G_0^{-1} - Sigma] in tau
 // (iter_scf::dyson_commutator), for the trial (F, Sigma) and the G, mu of the previous
-// iteration. Called by solve_iterative at every DIIS step that stores an entry. All ranks
-// compute it, striped over (s,k), into a node-shared window: the (s,k) partition is disjoint,
-// so each rank writes distinct blocks (no intra-node reduce) and only the internode sum + a
-// fence are needed to complete it.
+// iteration. Called by solve_iterative at every DIIS step that stores an entry. Every node
+// computes the whole commutator into its own node-shared window, striped over (s,k) across the
+// ranks of the node (distinct blocks per rank, no reduce): G, F, Sigma are the same on every
+// node, so no internode sum is needed, only a fence. The node-local residual pays off when
+// ns*nk <= node size, since then every (s,k) block is computed by a distinct rank of each node.
 template<typename MPI_Context_t, typename X_t, typename Xt_t>
 auto compute_dyson_commutator_residual(MPI_Context_t &context, const imag_axes_ft::IAFT *FT,
                             const Xt_t& sG_tskij, X_t &sF_skij, Xt_t &sSigma_tskij, double mu,
                             const X_t& sS_skij, const X_t& sH0_skij) {
-  // Zeroed node-shared output
+  // 1. Zeroed node-shared output
   auto [nt, ns, nk, nao, nao2] = sSigma_tskij.shape();
   auto sC_t = math::shm::make_shared_array<Array_view_5D_t>(
       context.comm, context.internode_comm, context.node_comm, {nt, ns, nk, nao, nao2});
-  sC_t.win().fence();
+  sC_t.node_sync();
+  // 2. C_t of every (s,k), striped over the ranks of this node
   iter_scf::dyson_commutator(
-      context.comm, sC_t.local(), FT,
+      context.node_comm, sC_t.local(), FT,
       sG_tskij.local(), sF_skij.local(), sSigma_tskij.local(), mu,
       sS_skij.local(), sH0_skij.local());
-  // Complete the window: fence, then sum the per-node windows
-  iter_scf::diis_timers::com_dist_reduce.start();
-  sC_t.win().fence();
-  sC_t.all_reduce(); // combine per-node windows across nodes (no-op on 1 node)
-  iter_scf::diis_timers::com_dist_reduce.stop();
+  // 3. Complete the window
+  iter_scf::diis_timers::com_dist_fence.start();
+  sC_t.node_sync();
+  iter_scf::diis_timers::com_dist_fence.stop();
   return sC_t;
 }
 
@@ -592,10 +611,13 @@ auto solve_iterative(utils::mpi_context_t<comm_t> &context, iter_scf::iter_scf_t
                                    [](auto a, auto b) { return std::abs(a) < std::abs(b); });
       conv_F =  std::abs((*Fmax_iter));
     }
-    context.node_comm.broadcast_n(&conv_F, 1, 0);
     auto Sigma_max_iter = max_element(sSigma_tskij.local().data(), sSigma_tskij.local().data()+sSigma_tskij.local().size(),
                                       [](auto a, auto b) { return std::abs(a) < std::abs(b); });
     conv_Sigma =  std::abs((*Sigma_max_iter));
+    // The convergence decisions of the caller (loop exit, final checkpoint) must agree on every rank: take the maximum over
+    // all ranks, as the mixing of later iterations does (conv_F is nonzero on the node roots only)
+    context.comm.all_reduce_in_place_n(&conv_F, 1, boost::mpi3::max<>{});
+    context.comm.all_reduce_in_place_n(&conv_Sigma, 1, boost::mpi3::max<>{});
     // Every rank captures its slices of the iteration-1 state. No mixing is applied
     // at iteration 1, so this state is also the accepted previous state of the
     // first mixing.
@@ -675,12 +697,12 @@ auto read_greens_function(MPI_Context_t &context, mf::MF *mf,
   auto iter_grp = h5::group(file).open_group(scf_grp+"/iter"+std::to_string(scf_iter));
   if (iter_grp.has_dataset("G_tskij")) {
     // it's a Dyson type calculation -> read Green's function
-    sG_tskij.win().fence();
+    sG_tskij.node_sync();
     if (context.node_comm.root()) {
       auto Gloc = sG_tskij.local();
       nda::h5_read(iter_grp, "G_tskij", Gloc);
     }
-    sG_tskij.win().fence();
+    sG_tskij.node_sync();
   } else if (iter_grp.has_dataset("F_skij")) {
     // Dyson checkpoint with G omitted: chkpt_slim writes G only on the final
     // iteration, so a run killed mid-loop leaves intermediate groups G-less.
@@ -697,14 +719,14 @@ auto read_greens_function(MPI_Context_t &context, mf::MF *mf,
         context.comm, context.internode_comm, context.node_comm, {ns, nkpts_ibz, nbnd});
     double mu;
 
-    sMO_skia.win().fence();
+    sMO_skia.node_sync();
     if (context.node_comm.root()) {
       auto MO_loc = sMO_skia.local();
       auto E_loc = sE_ska.local();
       nda::h5_read(iter_grp, "MO_skia", MO_loc);
       nda::h5_read(iter_grp, "E_ska", E_loc);
     }
-    sMO_skia.win().fence();
+    sMO_skia.node_sync();
     h5::h5_read(iter_grp, "mu", mu);
 
     update_G(sG_tskij, sMO_skia, sE_ska, mu, ft);

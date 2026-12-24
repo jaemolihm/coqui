@@ -55,6 +55,73 @@ def make_thc_coulomb(mf, params):
           cutoff for evaluating Coulomb matrix elements. For backends without a
           wavefunction grid (e.g. PySCF, model), the default falls back to
           ``0.4 * mf.ecutrho()``.
+        - ``ecut_center`` *(str, optional, default ``"origin"``)* — centre of the
+          plane-wave sphere that the Coulomb matrix sums over,
+          ``V(q)_uv = 1/(Omega N_k) sum_{G in S_q} zeta_u(G) v(G - Q) conj(zeta_v(G))``.
+          ``"origin"``: ``S_q = {G : |G|^2 <= 2 ecut}`` for every q.
+          ``"q"``: ``S_q = {G : |G - Q|^2 <= 2 ecut}``, which keeps the umklapp elements
+          of the little group of Q exact (the origin-centred sphere breaks them at
+          zone-boundary q); the overlap, the head vectors and the inverse
+          interpolating vectors are restricted to ``S_q`` too. Every slot of the FFT
+          mesh stands for the alias of G that lies in ``S_q``; if ``ecut`` is not
+          below the alias-free limit of the mesh, the mesh is enlarged (logged), and
+          a ``pivot_file`` must come from the same mesh. ``"q"`` changes V at every
+          ``q != 0`` at the size of the ``ecut`` convergence at the sphere edge, is
+          recorded in ``save`` (dataset ``ecut_center``, written only for ``"q"``),
+          and is not available with ``cd_dir`` or ``run_isdf``;
+          ``lr_thc`` ``compute_delta_V`` rejects such a file. When ``save`` exists,
+          an explicit ``ecut_center`` that differs from the file's is an error, and an
+          omitted one takes the file's value. With ``Vxc_file`` and ``"q"``, the
+          kernel mesh must hold the spheres S_q (labels up to one index beyond the THC
+          box, and the enlarged mesh if any).
+        - ``use_fft_kR`` *(bool, optional, default ``False``)* — compute the k -> R
+          and R -> q Fourier transforms of the ISDF interpolating-vector build by
+          FFT (full-mesh complex FFT; the time-reversal partners of the computed
+          k-points are filled by conjugation, two real columns per FFT) instead of
+          dense matrix products. The result is the same up to round-off. Requires
+          the k-points to be the unshifted full Monkhorst-Pack mesh and host memory
+          with orbitals on an FFT grid (aborts otherwise); not stored in ``save``.
+          The transforms treat the pair density as Hermitian over the k mesh, which
+          needs three conditions, checked by the build (``use_fft_kR=False`` has none):
+          (1) every k-point without a time-reversal partner in the mean field is a
+          time-reversal invariant momentum (reduced coordinates 0 or 1/2), so a mean
+          field without time-reversal pairs (``noinv = true``, unfolded or read-only)
+          works only on an all-invariant mesh such as 2x2x2; (2) ``npol = 1``;
+          (3) the pair density is real at those k-points: the band windows
+          (``a_range``, ``b_range``, ``nbnd_protected`` and its tail) must close every
+          degenerate set there and the bands must be converged. The build aborts if
+          max|Im T|/max|T| over those k-points, taken for each of the two legs of the
+          pair density, exceeds 1e-6 (the largest ratio is logged at verbosity 2).
+        - ``thc_symmetry`` *(bool, optional, default ``False``)* — use the space-group
+          symmetry among the THC points, on top of the reduction of the k and q meshes to
+          the IBZ: sets the default of ``isdf_pivot_symmetry`` to ``True``. Pass it to
+          ``run_gw`` too. It selects other THC points and another Coulomb sphere, so results
+          change within the ``thresh`` and ``ecut`` convergence.
+        - ``isdf_pivot_symmetry`` *(bool, optional, default ``thc_symmetry``)* — in the ISDF
+          interpolating-vector build, compute the collocation-matrix transform at the
+          irreducible k-points only and obtain the other k-points by the permutation
+          of the pivots under the space group, and average V(q) and its head vectors
+          over the little group of q including time reversal. The result differs by the
+          symmetry error of the orbitals and of the fit (logged at verbosity 2); aborts
+          above 1e-3. A file read back is used as stored, not averaged.
+          Sets the defaults of the options it needs: ``pivot_selection="orbit_closed"``
+          (unless ``pivot_file`` is given), ``ecut_center="q"`` and ``use_fft_kR=True``;
+          an explicit other value aborts.
+          Requires pivots closed under the space group (``pivot_selection="orbit_closed"``
+          or a closed ``pivot_file``, listed orbit by orbit if there is more than one
+          node or block),
+          ``ecut_center="q"``, ``use_fft_kR=True`` with more than one k-point, orbitals
+          on an FFT grid, one spinor component and host memory (aborts otherwise);
+          aborts if the collocation matrices do not obey the permutation relation. Not
+          stored in ``save``.
+        - ``pivot_selection`` *(str, optional, default ``"cholesky"``)* — ISDF pivot
+          search. ``"orbit_closed"`` takes whole orbits of the space group in each
+          step, so the pivots are closed under the group and listed orbit by orbit, as
+          ``isdf_pivot_symmetry`` needs: one call selects the pivots and builds with
+          it. A member of an orbit whose residual is not above ``thresh`` stays a pivot
+          without a Cholesky vector. It gives more points than ``"cholesky"`` at the
+          same ``thresh``, and aborts with ``nIpts``, ``pivot_file``, a mean field
+          with only the identity as symmetry, ``npol = 2`` and device memory.
         - ``storage`` *(str, optional, default ``"incore"``)* — how integrals are
           stored after construction. ``"incore"`` keeps them in memory;
           ``"outcore"`` reads them from the HDF5 file on demand.
@@ -105,20 +172,33 @@ def make_thc_coulomb(mf, params):
           rather than treated as ``mu = 0`` — and an ``N_P`` leaving at least one
           unoccupied band protected, since the reference band is ``N_P-1`` and
           ``E(N_P-1) - mu`` must be positive.
-          ``nbnd_protected == nbnd`` is accepted as an explicit no-op: the
+          ``nbnd_protected == nbnd`` (also with padded k-points: every active band of
+          every k is protected) is accepted as an explicit no-op: the
           unprotected tail is empty, so no weights are built and
           ``exclude_unprotected_pairs`` is forced off, giving a run identical to
           plain THC while the preconditions are still checked (a dry run).
           Passing ``exclude_unprotected_pairs=True`` explicitly in that case is an
           error rather than a silent no-op.
+          On a mean field with ``keep_multiplets`` the protected set holds whole
+          multiplets per k: ``N_P(k)`` is the first eigenvalue gap at or above
+          ``nbnd_protected`` among the active bands (among the ``M(k)`` originals of
+          an augmented basis, which are stored in it), so ``N_P(k) >= nbnd_protected``;
+          it is ``mf.closed_nbnd_k(nbnd_protected)``, an error if some k has fewer
+          bands. ``exclude_unprotected_pairs`` (below) then drops the pairs of band
+          ``a`` at k and ``b`` at k' with ``a >= N_P(k)`` and ``b >= N_P(k')``
+          (a k-dependent ``N_P(k)`` needs the CPU build). When ``N_P(k)`` or ``M(k)``
+          differ between k-points they are stored in the ``save`` file, and reading
+          it with parameters giving other counts is an error.
         - ``nbnd_orig`` *(int, optional, default ``-1``)* — number of original
           (non-augmentation) bands of an augmented mean field, i.e. where the
-          augmentation block starts in the ``[originals | augmentation]`` basis.
-          Required together with ``nbnd_protected`` on an augmented mean field and
-          rejected otherwise: the block boundary cannot be inferred from the mean
-          field. It is the split point of the two weightings above — energy
-          weights cover ``[nbnd_protected, nbnd_orig)``, augmentation singular
-          values ``[nbnd_orig, nbnd)``.
+          augmentation block starts in the ``[originals | augmentation]`` basis;
+          rejected on an ordinary mean field. It is the split point of the two
+          weightings above — energy weights cover ``[nbnd_protected, nbnd_orig)``,
+          augmentation singular values ``[nbnd_orig, nbnd)``. Required with
+          ``nbnd_protected`` on an augmented basis built without
+          ``keep_multiplets``. With ``keep_multiplets`` the basis stores the
+          originals ``M(k)``, so it is optional; if given it must equal the
+          ``nbnd_mf`` of the augmentation.
         - ``exclude_unprotected_pairs`` *(bool, optional, default ``True`` when
           ``nbnd_protected > 0``)* — research diagnostic. When ``True``, drop
           the unprotected-unprotected pair densities
@@ -126,7 +206,7 @@ def make_thc_coulomb(mf, params):
           metric AND the interpolating-vector / Coulomb-matrix (zeta) fit; the
           returned collocation and the pair densities in the ERIs are unchanged,
           so it only changes which pairs the fit prioritizes. The unprotected set
-          is the band tail ``[nbnd_protected, nbnd)`` (so ``nbnd_protected`` is
+          is the band tail ``[nbnd_protected, nbnd)`` of each k (so ``nbnd_protected`` is
           required, and on an augmented mean field the augmentation states count
           as unprotected). The zeta-fit part is implemented on the host/CPU
           backend only (a GPU run with ``True`` errors).
@@ -201,6 +281,9 @@ def make_thc_pivots(mf, params):
           Use the same value in the subsequent ``make_thc_coulomb`` call.
         - ``save`` *(str, optional, default ``"thc_pivots.h5"``)* — output HDF5
           file (``Np``, ``interpolating_points``, ``ecut``, ``fft_grid``).
+        - ``pivot_selection`` *(str, optional, default ``"cholesky"``)* — as in
+          ``make_thc_coulomb``. With ``"orbit_closed"`` the file lists closed pivots
+          orbit by orbit; ``nIpts`` must not be set.
         - ``X_orbital_range`` / ``Y_orbital_range`` *(optional)* — orbital
           ranges of the pair densities used in the pivot search.
         - ``band_weights`` *(bool, optional, default ``True``)* — as in
@@ -334,8 +417,8 @@ def run_isdf(mf, params):
           memory; typical range: 1–12.
         - ``matrix_block_size`` *(int, optional, default ``1024``)* — block size
           for distributed array operations.
-        - ``memory_frac`` *(float, optional, default ``0.75``)* — fraction of
-          available node memory to budget for intermediate arrays.
+        - ``memory_frac`` *(float, optional, default ``0.75``)* — fraction in
+          (0, 1] of available node memory to budget for intermediate arrays.
 
     Examples
     --------

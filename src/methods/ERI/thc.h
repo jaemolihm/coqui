@@ -42,6 +42,7 @@
 #include "itertools/itertools.hpp"
 #include "nda/nda.hpp"
 #include "numerics/fft/nda.hpp"
+#include "numerics/fft/fft_kR.hpp"
 #include "numerics/distributed_array/nda.hpp"
 #include "numerics/distributed_array/h5.hpp"
 #include "numerics/shared_array/nda.hpp"
@@ -51,11 +52,99 @@
 namespace methods
 {
 
+struct pivot_symmetry_t;
+
 /*
  * MAM: Fix problem that requires nqpool to exactly partition Qpts, this is unneccesary 
  */ 
 
 namespace mpi3 = boost::mpi3;
+
+// Value of the option "isdf_pivot_symmetry" (by default that of "thc_symmetry", itself false by default). When true, the
+// options it requires default to the values it requires: ecut_center = "q", use_fft_kR = true, and
+// pivot_selection = "orbit_closed" unless a pivot_file gives the pivots.
+inline bool read_isdf_pivot_symmetry(ptree const& pt)
+{
+  return io::get_value_with_default<bool>(pt,"isdf_pivot_symmetry",io::get_value_with_default<bool>(pt,"thc_symmetry",false));
+}
+
+// Value of the option "pivot_selection" ("cholesky" by default, see read_isdf_pivot_symmetry). Used by the thc constructor and
+// by thc_reader_t.
+inline std::string read_pivot_selection(ptree const& pt)
+{
+  const bool closed = read_isdf_pivot_symmetry(pt) and io::get_value_with_default<std::string>(pt,"pivot_file","") == "";
+  return io::get_value_with_default<std::string>(pt,"pivot_selection",closed ? "orbit_closed" : "cholesky");
+}
+
+// Value of the option "ecut_center" ("origin" by default, "q" with isdf_pivot_symmetry), lower-cased and
+// validated. Used by the thc constructor and by make_thc, which compares it with the value saved in an existing THC file.
+inline std::string read_ecut_center(ptree const& pt)
+{
+  auto c = io::get_value_with_default<std::string>(pt,"ecut_center",read_isdf_pivot_symmetry(pt) ? "q" : "origin");
+  io::tolower(c);
+  utils::check(c == "origin" or c == "q", "thc: Invalid ecut_center: '{}'. Valid values: 'origin', 'q'.", c);
+  return c;
+}
+
+// Per-k band counts of the protected-band options (see thc_band_counts).
+struct thc_band_counts_t
+{
+  nda::array<int,1> M_k;         // originals per k of an augmented basis (augmented only)
+  nda::array<int,1> N_P_k;       // protected bands per k (nbnd_protected > 0 only)
+  nda::array<int,1> original_k;  // M_k if it differs between k-points and the basis keeps multiplets, else empty
+  nda::array<int,1> protected_k; // N_P_k if it differs between k-points, else empty
+  bool all_protected = false;    // nbnd_protected > 0 covers every active band of every k
+};
+
+thc_band_counts_t thc_band_counts(mf::MF& mf, ptree const& pt);
+
+// Number of consecutive grid points r whose Z(q,u,r) a rank stages before it stores them into Zqur, in the ISDF build with
+// isdf_pivot_symmetry (see isdf_shm_model)
+inline constexpr long isdf_r_stage = 32;
+
+// Per-node shared-memory model of the ISDF build get_ZquG_Cquv_fft_shared_memory, in elements of ComplexType. The
+// work buffers Tkur, TRur and (Xb) the third buffer hold nrow_* rows, each of nI*nnr elements per pivot block of nI
+// pivots per node. Without sym:
+//  - Tkur: T(k) of the explicit k and, over the same columns, Z(q) of the IBZ q;
+//  - TRur: the G->r FFT output and then the r->G output of the IBZ q; the gemm path (not fft_on) also stores T(R), Z(R)
+//    in it (nkpts rows);
+//  - Xb: T_b(k) of the second leg (fft_on; both legs are in k at the fused k->R, |T|^2, R->q) or Z(R) (gemm).
+// With sym (fft_on only) no buffer has more than R = max(nk_ibz, nq_ibz) rows: the buffers hold U(k_ibz), its transpose
+// U^T(k_ibz,r,u) of each leg and Z(q) of the IBZ q in turn (Tkur: G->r input, U_a^T, r->G output; TRur: U_a, then U_b^T
+// with Xb, else Z(q); Xb: U_b, then Z(q)), see get_ZquG_Cquv_fft_shared_memory.
+// per_pivot = elements per pivot of one node: sXkau (nnodes * nb_max * explicit k, one per leg: both legs are held for
+// all passes of a block; sym: none), sTkug_u + sPsi_blk (~2x each, conservative; sym: sTkug_u only) and the three
+// buffers. fixed = scratch of the fft_kR_t of every rank (default_block rows of nkpts, and for the Xb leg a second one of
+// ceil(default_block/2) rows: the packed rows of a tile),
+// independent of nI; sym: also the IBZ X of all pivots (nk_ibz * nIpts * nb_max per leg), the Psi g-block replica at its
+// largest (nspins * nk_ibz * nb_max * npol * ng) and the staging of Z of every rank (nq_ibz * default_block *
+// isdf_r_stage).
+// nI_per_node = floor((memory - fixed)/per_pivot).
+struct isdf_shm_model_t
+{
+  long nrow_Tkur, nrow_TRur, nrow_Tb;
+  double per_pivot, fixed;
+};
+inline isdf_shm_model_t isdf_shm_model(long nkpts, long nkpts_trev_pairs, long nkpts_ibz, long nqpts_ibz,
+                                                    long nnodes, long nb_max, long ng, long nnr, bool sym,
+                                                    bool fft_on, bool has_Xb, long node_size, long nIpts,
+                                                    long nspins, long npol)
+{
+  isdf_shm_model_t m;
+  const long nk_expl = nkpts-nkpts_trev_pairs;
+  const long nrow_ibz = std::max(nkpts_ibz,nqpts_ibz);
+  m.nrow_Tkur = sym ? nrow_ibz : std::max(nk_expl,nqpts_ibz);
+  m.nrow_TRur = sym ? nrow_ibz : (fft_on ? std::max(nk_expl,nqpts_ibz) : nkpts);
+  m.nrow_Tb = has_Xb ? (sym ? nrow_ibz : (fft_on ? nk_expl : nkpts)) : 0;
+  const double nlegs = has_Xb ? 2.0 : 1.0;
+  m.per_pivot = (sym ? 0.0 : double(nk_expl)*nb_max*nnodes*nlegs) +
+                (sym ? 2.0*nkpts_ibz : 4.0*nk_expl)*ng +
+                double(m.nrow_Tkur+m.nrow_TRur+m.nrow_Tb)*nnr;
+  m.fixed = (fft_on ? (math::fft::fft_kR_t::default_block + (has_Xb ? (math::fft::fft_kR_t::default_block+1)/2 : 0))*nkpts*node_size : 0.0) +
+            (sym ? double(nkpts_ibz)*nIpts*nb_max*nlegs + double(nspins)*nkpts_ibz*nb_max*npol*ng +
+                   double(nqpts_ibz)*math::fft::fft_kR_t::default_block*isdf_r_stage*node_size : 0.0);
+  return m;
+}
 
 class thc
 {
@@ -77,7 +166,7 @@ class thc
    *  - chol_block_size: "8", Block size in cholesky decomposition.
    *  - r_blk: "1", Number of iterations used to process real space grid in real space algorithm.  
    *  - distr_tol: "0.2". Controls the processor grid. Larger values lead to more processors in k/Q grid axis.
-   *  - memory_frac: "0.75". fraction of available memory in a node used to estimate memory requirements/utilization. 
+   *  - memory_frac: "0.75". fraction (0, 1] of available memory in a node used to estimate memory requirements/utilization.
    */
   thc(mf::MF *mf_,
       mpi_context_t& mpi_,
@@ -94,6 +183,15 @@ class thc
   void print_metadata();
 
   auto get_ecut() const { return ecut; }
+  // "origin": V(q) sums over the sphere |G|^2 <= 2 ecut (rho_g); "q": over |G - Q|^2 <= 2 ecut
+  std::string const& get_ecut_center() const { return ecut_center; }
+  // N_P(k) and M(k) when they differ between k-points, empty otherwise
+  nda::array<int,1> const& get_protected_bands_k() const { return protected_bands_k; }
+  nda::array<int,1> const& get_original_bands_k() const { return original_bands_k; }
+  // true: k->R and R->q of the ISDF build by FFT (math::fft::fft_kR_t); false: dense gemm
+  bool get_use_fft_kR() const { return use_fft_kR; }
+  // true: the ISDF build computes T(k) at the IBZ k only and rotates it into the other k (needs pivots closed under the space group)
+  bool get_isdf_pivot_symmetry() const { return isdf_pivot_symmetry; }
   auto const& get_fft_mesh() const { return rho_g.mesh(); }
   // Semilocal xc-kernel matrix Vxc(q,u,v), built during evaluate() when
   // Vxc_file is set. Same shape/distribution as the Coulomb matrix, but a
@@ -183,10 +281,11 @@ class thc
    * @param return_Sinv_Ivec - [INPUT] return inverse of overlap matrix for \zeta^{q}_mu(r)
    * @param a_range - [INPUT] range of orbital "a"
    * @param b_range - [INPUT] range of orbital "b"
-   * @param pgrid3D - [INPUT] processor grid
+   * @param pgrid3D - [INPUT] processor grid (q pools, u, G); pgrid3D[1] must be 1: u is whole on every rank and G is
+   *                  split inside each q pool
    * @return A tuple containing:
    *         - V_{\mu,\nu}: Distributed array with Coulomb matrix in the basis of interpolating vectors.
-   *                        dims: (nqpts_ibz, nIpts, nIpts), distributed along nIpts rows only.
+   *                        dims: (nqpts_ibz, nIpts, nIpts), distributed along q and the columns v; u (rows) is whole.
    *         -
    */
   template<MEMORY_SPACE MEM = HOST_MEMORY, typename Tensor_t = _darray_t_<MEM,4>>
@@ -262,7 +361,7 @@ class thc
   *
   * Returns Vuv(q,u,v), where:
   *  - Vuv: Distributed array with the coulomb matrix, Vuv = sum_n I(q,u,n)*conj(I(q,v,n))
-  *    -> dims: [nqpts_ibz,nIpts, nIpts], distributed along rows only.
+  *    -> dims: [nqpts_ibz,nIpts, nIpts], distributed along q and the columns v; u (rows) is whole.
   */
  /*
   template<MEMORY_SPACE MEM = HOST_MEMORY>
@@ -291,6 +390,10 @@ class thc
               Tensor_t const& Xb,
               std::array<long, 3> pgrid3D = {0,0,0});
 
+  /**
+   * Interpolating vectors Z(q,u,G) only, without the Coulomb matrix (see intvec_impl with return_coul_matrix = false).
+   * pgrid3D (q pools, u, G): pgrid3D[1] must be 1; Z is distributed along q and G, u (rows) is whole.
+   */
   template<MEMORY_SPACE MEM = HOST_MEMORY, typename Tensor_t = _darray_t_<MEM,4>>
   auto evaluate_isdf_only(memory::array<MEM,long,1> const& ri,
                           Tensor_t const& Xa,
@@ -346,11 +449,39 @@ class thc
   // pw cutoff for density grid  
   double ecut = 0.0;
 
+  // centre of the plane-wave sphere summed in V(q): "origin" or "q"
+  std::string ecut_center = "origin";
+
+  // k->R and R->q transforms of the ISDF build (get_ZquG_Cquv_fft_shared_memory) by FFT instead of gemm
+  bool use_fft_kR = false;
+
+  // pivot-permutation symmetry of the ISDF build (get_ZquG_Cquv_fft_shared_memory): T(k) only at the IBZ k
+  bool isdf_pivot_symmetry = false;
+
+  // pivot search: "cholesky" (chol_metric_impl_ibz) or "orbit_closed" (orbit_closed_pivots: whole orbits of the space group)
+  std::string pivot_selection = "cholesky";
+
   // truncated density grid
   grids::truncated_g_grid rho_g; 
 
   // maps from the wfc truncated grid to full fft grid of rho_g  
   math::shm::shared_array<nda::array_view<long,1>> swfc_to_rho;
+
+  // FFT slots of the G axis of the interpolating vectors Z(q,u,G): rho_g.gv_to_fft() for "origin"; for "q" the
+  // union over the IBZ q of the slots of the spheres |G - Q|^2 <= 2 ecut, rho_g.gv_to_fft() first
+  memory::unified_array<long,1> coul_slots;
+  // smallest number of G in a sphere S_q over the IBZ q ("q"), else rho_g.size(); bounds the rank of the fit
+  long npw_min = 0;
+
+  // Labels of the columns coul_slots in the Coulomb sphere of q: (Miller (n,3), G cartesian (n,3), in_sphere (n)).
+  // Called by intvec_impl (mask, v(|G - Q|)), build_Vxc_quv (xc kernel) and the constructor (npw_min) so that all see
+  // the same sphere: |G - Q|^2 <= 2 ecut for "q", the slots of rho_g (dk = 0) for "origin".
+  auto coulomb_sphere_labels(nda::ArrayOfRank<1> auto const& Qvec) const
+  {
+    nda::array<double,1> dk(3);
+    for(int a=0; a<3; ++a) dk(a) = (ecut_center == "q" ? -Qvec(a) : 0.0);
+    return grids::sphere_labels(coul_slots,rho_g.mesh(),mf->recv(),rho_g.ecut(),dk);
+  }
 
   // object that evaluates potential, v[G,Q]
   pots::potential_t vG;  
@@ -381,10 +512,17 @@ class thc
   // Research diagnostic: when true, drop the unprotected-unprotected pair
   // densities (M_keep = M_full - M_aug) from the pivot-point-selection metric
   // and the host zeta-fit. The unprotected set is the band tail
-  // [unprot_band_start, nbnd), independent of any band weights. Default false
+  // [N_P(k), nbnd) of each k, independent of any band weights. Default false
   // leaves both paths byte-identical.
   bool exclude_unprotected_pairs = false;
-  long unprot_band_start = -1;
+  nda::array<long,1> unprot_band_start;   // N_P(k) of every k (set when exclude_unprotected_pairs is on)
+
+  // N_P(k) of the protected bands and M(k) of the originals of an augmented basis, set only when they differ between
+  // k-points. thc_reader_t stores them in the THC file and compares them on reading.
+  nda::array<int,1> protected_bands_k;
+  nda::array<int,1> original_bands_k;
+
+  nda::array<long,1> unprot_tail_offsets(nda::range r, std::string const& where) const;
 
   // Semilocal xc-kernel matrix. An empty path (the default) disables the whole
   // path and leaves the Coulomb-only behavior byte-identical. When set, the
@@ -433,14 +571,15 @@ class thc
    * @param return_Sinv_Ivec - [INPUT] return inverse of overlap matrix for \zeta^{q}_mu(r)
    * @param a_range - [INPUT] range of orbital "a"
    * @param b_range - [INPUT] range of orbital "b"
-   * @param pgrid3D - [INPUT] processor grid
+   * @param pgrid3D - [INPUT] processor grid (q pools, u, G); pgrid3D[1] must be 1: u is whole on every rank and G is
+   *                  split inside each q pool
    * @return A tuple containing:
    *         if return_coul_matrix == False:
    *           - Z_quG: Distributed array with interpolating vectors. Depending
    *             dims: (nqpts_ibz, nIpts, nG if (mf->orb_on_fft_grid()) else nr)
    *         else:
    *           - V_{\mu,\nu}: Distributed array with Coulomb matrix in the basis of interpolating vectors.
-   *             dims: (nqpts_ibz, nIpts, nIpts), distributed along nIpts rows only.
+   *             dims: (nqpts_ibz, nIpts, nIpts), distributed along q and the columns v; u (rows) is whole.
    *           - \zeta^{q}_{\mu}(G=0):
    *           - \tilde{\zeta}^{q}_{\mu}(G=0):
    */
@@ -619,6 +758,8 @@ class thc
    * @param a_range - [INPUT] range of orbital "a"
    * @param b_range - [INPUT] range of orbital "b"
    * @param pgrid   - [INPUT] processor grid for ZquG and Cquv
+   * @param ps      - [INPUT] pivot permutation maps (isdf_pivot_symmetry), or nullptr: T(k) at every explicit k.
+   *                          Only the host path with orbitals on an FFT grid accepts it.
    * @return A tuple containing:
    *         - Z^{q}_u(r) or Z^{q}_u(G): Distributed array with interpolating vectors.
    *           dims: (nqpts_ibz, nIpts, nG if (mf->orb_on_fft_grid()) else nr)
@@ -629,7 +770,8 @@ class thc
                      Tensor_t const& Xa,
                      Tensor2_t const* Xb,
                      nda::range a_range, nda::range b_range,
-                     std::array<long, 3> pgrid); 
+                     std::array<long, 3> pgrid,
+                     pivot_symmetry_t const* ps = nullptr); 
 
   /**
    * Compute the following quantities on a real-space grid:
@@ -658,7 +800,8 @@ class thc
                      Tensor2_t const* Xb,
                      nda::range a_range, nda::range b_range,
                      std::array<long, 3> pgrid,   
-                     std::array<long, 3> block_size);
+                     std::array<long, 3> block_size,
+                     pivot_symmetry_t const* ps = nullptr);
 
   /**
    * Compute the following quantities on the plane-wave basis using FFT:
@@ -685,6 +828,14 @@ class thc
   template<MEMORY_SPACE MEM = HOST_MEMORY, bool Ipts_only, bool return_Ruv, typename Tensor_t>
   auto chol_metric_impl(int iq, int nmax, nda::range a_range, nda::range b_range, int block_size, 
                         Tensor_t const* C_skai);
+
+  // Pivots closed under the space group, listed orbit by orbit (pivot_selection = "orbit_closed"); host memory.
+  nda::array<long,1> orbit_closed_pivots(nda::range a_range);
+
+  // IBZ orbitals weighted by Znorm and the band weights on the r partition ir_r_set (whole orbits per rank).
+  template<MEMORY_SPACE MEM>
+  auto weighted_orbitals_on_r_partition(std::vector<nda::array<long,1>> const& ir_r_set,
+                                        nda::range a_range, ComplexType Znorm);
 
   /**
    * [symmetry-adapted version]

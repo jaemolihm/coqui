@@ -39,6 +39,8 @@ dca_dyson::dca_dyson(utils::mpi_context_t<mpi3::communicator> &context, mf::MF *
     _Timer() {
   utils::check(_MF->nkpts() == _MF->nkpts_ibz(), 
                "dca_dyson: Symmetry not yet implemented.");
+  utils::check(not _MF->has_padded_bands() and not dca_mf.has_padded_bands(),
+               "dca_dyson: not supported with keep_multiplets (k-dependent active band count)");
   if (_context.comm.size()% _context.node_comm.size()!=0) {
     APP_ABORT("DCA: number of processors on each node should be the same.");
   }

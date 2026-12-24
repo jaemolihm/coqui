@@ -79,6 +79,11 @@ static auto const fun_9 = c2py::dispatcher_f_kw_t{
 static auto const fun_10 = c2py::dispatcher_f_kw_t{c2py::cmethod(
     [](coqui_py::Mf const &self) { return self.nbnd(); }, "self")};
 
+// closed_nbnd_k
+static auto const fun_36 = c2py::dispatcher_f_kw_t{c2py::cmethod(
+    [](coqui_py::Mf const &self, long n) { return self.closed_nbnd_k(n); },
+    "self", "n")};
+
 // nelec
 static auto const fun_11 = c2py::dispatcher_f_kw_t{c2py::cmethod(
     [](coqui_py::Mf const &self) { return self.nelec(); }, "self")};
@@ -176,15 +181,15 @@ static auto const fun_29 = c2py::dispatcher_f_kw_t{c2py::cmethod(
        const std::string &elph_dir, const std::vector<long> &iq_list,
        long nmodes, const std::vector<long> &mode_list, long nbnd_aug,
        long nbnd_mf, double smearing_deltapsi, double epstol,
-       double dtau_step, bool nbnd_aug_break_degeneracy) {
+       double dtau_step) {
       return self.augment_basis_deltapsi(prefix, outdir, deltapsi_dir, elph_dir,
                                      iq_list, nmodes, mode_list, nbnd_aug,
                                      nbnd_mf, smearing_deltapsi, epstol,
-                                     dtau_step, nbnd_aug_break_degeneracy);
+                                     dtau_step);
     },
     "self", "prefix", "outdir", "deltapsi_dir", "elph_dir", "iq_list", "nmodes",
     "mode_list", "nbnd_aug", "nbnd_mf", "smearing_deltapsi", "epstol",
-    "dtau_step", "nbnd_aug_break_degeneracy")};
+    "dtau_step")};
 
 // compute_bare_eph_vertex
 static auto const fun_30 = c2py::dispatcher_f_kw_t{c2py::cmethod(
@@ -209,10 +214,11 @@ static auto const fun_32 = c2py::dispatcher_f_kw_t{c2py::cmethod(
 
 // unfold_mf
 static auto const fun_35 = c2py::dispatcher_f_kw_t{c2py::cmethod(
-    [](coqui_py::Mf const &self, const std::string &filename) {
-      return self.unfold_mf(filename);
+    [](coqui_py::Mf const &self, const std::string &filename,
+       bool store_parent_symmetry) {
+      return self.unfold_mf(filename, store_parent_symmetry);
     },
-    "self", "filename")};
+    "self", "filename", "store_parent_symmetry")};
 
 // volume
 static auto const fun_33 = c2py::dispatcher_f_kw_t{c2py::cmethod(
@@ -226,6 +232,12 @@ static auto const fun_34 = c2py::dispatcher_f_kw_t{c2py::cmethod(
     },
     "self", "q_cryst", "G_mill")};
 
+// full_bz_view
+static auto const fun_mf_full_bz_view = c2py::dispatcher_f_kw_t{c2py::cmethod(
+    [](coqui_py::Mf const &self) { return self.full_bz_view(); }, "self")};
+
+static const auto doc_mf_full_bz_view = fun_mf_full_bz_view.doc(
+    R"DOC(In-memory full-BZ view of a symmetry-reduced mean field (no file is written).)DOC");
 static const auto doc_d_0 = fun_0.doc(R"DOC()DOC");
 static const auto doc_d_1 = fun_1.doc(R"DOC()DOC");
 static const auto doc_d_2 = fun_2.doc(R"DOC()DOC");
@@ -262,6 +274,7 @@ static const auto doc_d_32 = fun_32.doc(R"DOC()DOC");
 static const auto doc_d_33 = fun_33.doc(R"DOC()DOC");
 static const auto doc_d_34 = fun_34.doc(R"DOC()DOC");
 static const auto doc_d_35 = fun_35.doc(R"DOC()DOC");
+static const auto doc_d_36 = fun_36.doc(R"DOC()DOC");
 
 // ----- Method table ----
 template <>
@@ -288,6 +301,8 @@ PyMethodDef c2py::tp_methods<coqui_py::Mf>[] = {
      doc_d_9.c_str()},
     {"nbnd", (PyCFunction)c2py::pyfkw<fun_10>, METH_VARARGS | METH_KEYWORDS,
      doc_d_10.c_str()},
+    {"closed_nbnd_k", (PyCFunction)c2py::pyfkw<fun_36>,
+     METH_VARARGS | METH_KEYWORDS, doc_d_36.c_str()},
     {"nelec", (PyCFunction)c2py::pyfkw<fun_11>, METH_VARARGS | METH_KEYWORDS,
      doc_d_11.c_str()},
     {"volume", (PyCFunction)c2py::pyfkw<fun_33>, METH_VARARGS | METH_KEYWORDS,
@@ -328,6 +343,8 @@ PyMethodDef c2py::tp_methods<coqui_py::Mf>[] = {
      METH_VARARGS | METH_KEYWORDS, doc_d_28.c_str()},
     {"compute_bare_eph_vertex", (PyCFunction)c2py::pyfkw<fun_30>,
      METH_VARARGS | METH_KEYWORDS, doc_d_30.c_str()},
+    {"full_bz_view", (PyCFunction)c2py::pyfkw<fun_mf_full_bz_view>,
+     METH_VARARGS | METH_KEYWORDS, doc_mf_full_bz_view.c_str()},
     {"compute_bare_eph_vertex_d2", (PyCFunction)c2py::pyfkw<fun_31>,
      METH_VARARGS | METH_KEYWORDS, doc_d_31.c_str()},
     {"eph_vertex_nonlocal_d2", (PyCFunction)c2py::pyfkw<fun_32>,

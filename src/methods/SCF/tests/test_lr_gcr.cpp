@@ -336,4 +336,85 @@ TEST_CASE("lr_gcr_kick_skew", "[methods_scf]") {
   }
 }
 
+// GCR with slot weights sqrt(m_j) on 3 slots (nb2 = 1, ΔF 3 entries, ΔΣ 2 tau x 3 slots) against GCR without weights on the
+// expanded problem where slot j is repeated m_j = {2, 1, 3} times, for the same diagonal affine map and a preconditioner
+// that couples the slots (so scaling the vectors without unscaling them before the preconditioner is detected): the residual norm and the iterate agree at every step (the weight is the star size, the sqrt of which
+// scales the entries).
+TEST_CASE("lr_gcr_slot_weights", "[methods_scf]") {
+  auto world = mpi3::environment::get_world_instance();
+  utils::part_map pmap;
+  pmap.nparts = world.size();
+  pmap.part_idx = world.rank();
+  const std::vector<long> mult = {2, 1, 3};
+  const std::vector<long> slot_of = {0, 0, 1, 2, 2, 2};  // slot of each entry of the expanded problem
+  const long nc = 3, ne = 6, nt = 2;
+  const iter_scf::hist_vec_layout layout_c(pmap, nc, nt * nc), layout_e(pmap, ne, nt * ne);
+  methods::lr_gcr weighted(8), expanded(8);
+  weighted.set_star_weights(layout_c, {std::sqrt(2.), 1., std::sqrt(3.)}, 1);
+  // The preconditioner couples the slots, so it is not invariant under the weights: z = diag r + 0.1 (sum of r over the slots, each
+  // slot once), separately for ΔF and for each tau row of ΔΣ, on the unweighted values. In the expanded problem the slot sum is
+  // sum_e r_e / m(slot of e).
+  auto make_pc = [&](iter_scf::hist_vec_layout const& layout, long n_ent, std::vector<double> const& inv_mult) {
+    return precond_t([&, n_ent](auto const& r, auto& z) {
+      auto [f0, f1] = layout.F_startend();
+      auto [s0, s1] = layout.S_startend();
+      nda::array<ComplexType, 1> rg(n_ent + nt * n_ent);
+      rg = 0.0;
+      rg(nda::range(f0, f1)) = r(layout.F_range());
+      rg(nda::range(n_ent + s0, n_ent + s1)) = r(layout.S_range());
+      world.all_reduce_in_place_n(rg.data(), rg.size(), std::plus<>{});
+      ComplexType sF = 0.0;
+      std::vector<ComplexType> sS(nt, 0.0);
+      for (long e = 0; e < n_ent; ++e) {
+        sF += inv_mult[e] * rg(e);
+        for (long t = 0; t < nt; ++t) sS[t] += inv_mult[e] * rg(n_ent + t * n_ent + e);
+      }
+      for (long i = 0; i < f1 - f0; ++i) z(layout.F_range())(i) = 0.75 * r(layout.F_range())(i) + 0.1 * sF;
+      for (long i = 0; i < s1 - s0; ++i) z(layout.S_range())(i) = 1.25 * r(layout.S_range())(i) + 0.1 * sS[(s0 + i) / n_ent];
+    });
+  };
+  std::vector<double> inv_c = {1., 1., 1.}, inv_e(ne);
+  for (long e = 0; e < ne; ++e) inv_e[e] = 1.0 / mult[slot_of[e]];
+  precond_t pc_c = make_pc(layout_c, nc, inv_c);
+  precond_t pc_e = make_pc(layout_e, ne, inv_e);
+  // g_j(x) = b_j + 0.04 (j + 1) x_j on the entry (kind, tau, slot j)
+  auto rhs = [](long kind, long t, long j) { return ComplexType(std::cos(1.3 * (j + 1) + t + 2 * kind), 0.2 * (j + 1) - 0.1 * t); };
+  nda::array<ComplexType, 1> xc(nc + nt * nc), xe(ne + nt * ne);
+  xc = 0.0;
+  xe = 0.0;
+  // One step: evaluates g at the probe x (this rank's slices), steps, returns (‖r‖, probe for the next step on all ranks)
+  auto probe = [&](methods::lr_gcr& gcr, auto const& layout, long n_ent, auto const& slot, auto const& x, auto const& pc) {
+    nda::array<ComplexType, 4> F(1, 1, n_ent, 1);
+    nda::array<ComplexType, 5> S(nt, 1, 1, n_ent, 1);
+    auto [f0, f1] = layout.F_startend();
+    auto [s0, s1] = layout.S_startend();
+    iter_scf::hist_vec prev{x(nda::range(f0, f1)), x(nda::range(n_ent + s0, n_ent + s1))};
+    for (long e = 0; e < n_ent; ++e) F.data()[e] = rhs(0, 0, slot(e)) + 0.04 * (slot(e) + 1) * x(e);
+    for (long t = 0; t < nt; ++t)
+      for (long e = 0; e < n_ent; ++e)
+        S.data()[t * n_ent + e] = rhs(1, t, slot(e)) + 0.04 * (slot(e) + 1) * x(n_ent + t * n_ent + e);
+    bool done = false;
+    double norm = gcr.step(world, layout, F(), S(), prev, 1e-13, done, &pc);
+    nda::array<ComplexType, 1> y(n_ent + nt * n_ent);
+    y = 0.;
+    y(nda::range(f0, f1)) = layout.F_view_slice(F);
+    y(nda::range(n_ent + s0, n_ent + s1)) = layout.S_view_slice(S);
+    world.all_reduce_in_place_n(y.data(), y.size(), std::plus<>{});
+    return std::pair{norm, y};
+  };
+  for (int step = 0; step < 5; ++step) {
+    auto [n_c, yc] = probe(weighted, layout_c, nc, [](long e) { return e; }, xc, pc_c);
+    auto [n_e, ye] = probe(expanded, layout_e, ne, [&](long e) { return slot_of[e]; }, xe, pc_e);
+    REQUIRE(std::abs(n_c - n_e) < 1e-12);
+    // the expanded iterate repeats each slot of the compact one
+    double diff = 0.0;
+    for (long e = 0; e < ne; ++e) diff += std::norm(ye(e) - yc(slot_of[e]));
+    for (long t = 0; t < nt; ++t)
+      for (long e = 0; e < ne; ++e) diff += std::norm(ye(ne + t * ne + e) - yc(nc + t * nc + slot_of[e]));
+    REQUIRE(std::sqrt(diff) < 1e-12);
+    xc = yc;
+    xe = ye;
+  }
+}
+
 } // namespace bdft_tests

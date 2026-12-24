@@ -15,6 +15,7 @@
 #include "numerics/imag_axes_ft/iaft_utils.hpp"
 #include "methods/ERI/detail/concepts.hpp"
 #include "methods/HF/thc_solver_comm.hpp"
+#include "methods/ERI/pivot_symmetry.hpp"
 
 namespace methods {
 namespace solvers {
@@ -60,31 +61,34 @@ namespace solvers {
 
     _Timer.start("PI_ALLOC_R");
     auto dPi_tqPQ = make_distributed_array<local_Array_4D_t>(
-        mpi->comm, t_pgrid, {nt_half, nqpts_ibz, Np, Np}, t_bsize);
+        mpi->comm, t_pgrid, {long(nt_half), nqpts_ibz, Np, Np}, t_bsize);
     auto [t_origin, q_origin, P_origin, Q_origin] = dPi_tqPQ.origin();
     auto [nt_loc, nq_loc, NP_loc, NQ_loc] = dPi_tqPQ.local_shape();
 
-    const bool use_fft = scr_coulomb_t::Pi_use_fft(nkpts, nqpts_ibz);
-    if (use_fft && !_fft_k) {
+    // Transform path of the k legs and of the q leg
+    const auto paths = scr_coulomb_t::Pi_transform_paths(MF->kpts(), MF->lattv(), MF->kp_grid(), nqpts_ibz);
+    if (paths.k_fft && !_fft_k)
       _fft_k.emplace(MF->kpts(), MF->lattv(), MF->kp_grid());
+    if (paths.q_fft && !_fft_q)
       _fft_q.emplace(MF->Qpts_ibz(), MF->lattv(), MF->kp_grid());
-    }
     if (nkpts != 1) {
       static bool pi_ft_path_logged = false;
       if (!pi_ft_path_logged) {
-        app_log(2, "  RPA Pi k<->R transform: {}", use_fft ? "FFT" : "gemm");
+        app_log(2, "  RPA Pi k<->R transform: k->R legs {}, R->q leg {}",
+                paths.k_fft ? "FFT" : "gemm", paths.q_fft ? "FFT" : "gemm");
         pi_ft_path_logged = true;
       }
     }
 
-    // Fourier transform matrices between k-space and R-space (dense-gemm path only)
-    math::shm::shared_array<nda::array_view<ComplexType,2>> sf_Rk(*mpi, {nkpts,nkpts});
-    math::shm::shared_array<nda::array_view<ComplexType,2>> sf_qR(*mpi,{nqpts_ibz,nkpts});
-    auto f_Rk = sf_Rk.local();
-    auto f_qR = sf_qR.local();
-    if (!use_fft) {
-      utils::k_to_R_coefficients(mpi->comm, nda::range(nkpts), MF->kpts(), MF->lattv(), MF->kp_grid(), sf_Rk);
-      utils::R_to_k_coefficients(mpi->comm, nda::range(nkpts), MF->Qpts_ibz(), MF->lattv(), MF->kp_grid(), sf_qR);
+    // Fourier transform matrices between k-space and R-space (dense-gemm legs only)
+    std::optional<math::shm::shared_array<nda::array_view<ComplexType,2>>> sf_Rk, sf_qR;
+    if (nkpts != 1 && !paths.k_fft) {
+      sf_Rk.emplace(*mpi, std::array<long,2>{long(nkpts),long(nkpts)});
+      utils::k_to_R_coefficients(mpi->comm, nda::range(nkpts), MF->kpts(), MF->lattv(), MF->kp_grid(), *sf_Rk);
+    }
+    if (nkpts != 1 && !paths.q_fft) {
+      sf_qR.emplace(*mpi, std::array<long,2>{long(nqpts_ibz),long(nkpts)});
+      utils::R_to_k_coefficients(mpi->comm, nda::range(nkpts), MF->Qpts_ibz(), MF->lattv(), MF->kp_grid(), *sf_qR);
     }
 
     // Setup t_intra_comm
@@ -96,12 +100,21 @@ namespace solvers {
         t_intra_comm, {1, 1, np_P, np_Q}, {ns, nkpts, Np, Np});
     auto dGn_sRPQ = make_distributed_array<local_Array_4D_t>(
         t_intra_comm, {1, 1, np_P, np_Q}, {ns, nkpts, Np, Np});
-    auto dbuf_skPQ  = make_distributed_array<local_Array_4D_t>(
-        t_intra_comm, {1, 1, np_P, np_Q}, {ns, nkpts_no_trev, Np, Np});
-    // gemm-path staging only: nda zero-fills on construction, so allocating this
+    // Row of k-point ik in dGp_sRPQ / dGn_sRPQ: its lexicographic mesh slot on the k FFT path (no permutation
+    // inside the FFT), ik on the gemm path.
+    std::vector<long> k_row(nkpts);
+    for (long ik = 0; ik < long(nkpts); ++ik) k_row[ik] = paths.k_fft ? _fft_k->mesh_slot(ik) : ik;
+    // The time-reversal images (kp_trev) are the last nkpts - nkpts_no_trev k-points, and their partners
+    // kp_trev_pair(k) are among the first nkpts_no_trev
+    for (long ik = 0; ik < long(nkpts); ++ik) {
+      utils::check(bool(kp_trev(ik)) == (ik >= nkpts_no_trev), "eval_Pi_rpa_Rspace: time-reversal images are not the last k-points");
+      utils::check(!kp_trev(ik) or kp_trev_pair(ik) < nkpts_no_trev, "eval_Pi_rpa_Rspace: kp_trev_pair is an image");
+    }
+    const std::span<const long> lift_row(k_row.data(), nkpts_no_trev);
+    // gemm k-leg staging only: nda zero-fills on construction, so allocating this
     // on the FFT path would fault in pages that are never read.
     nda::matrix<ComplexType> X_R_PQ;
-    if (!use_fft) X_R_PQ = nda::matrix<ComplexType>(nkpts, NP_loc*NQ_loc);
+    if (nkpts != 1 && !paths.k_fft) X_R_PQ = nda::matrix<ComplexType>(nkpts, NP_loc*NQ_loc);
     utils::check(dGp_sRPQ.local_shape()[2] == NP_loc, "dGp_sRPQ.local_shape[2] != NP_loc");
     utils::check(dGp_sRPQ.local_shape()[3] == NQ_loc, "dGp_sRPQ.local_shape[3] != NQ_loc");
     _Timer.stop("PI_ALLOC_R");
@@ -109,32 +122,28 @@ namespace solvers {
     auto Pi_tqPQ_loc  = dPi_tqPQ.local();
     auto Gp_sRPQ_loc  = dGp_sRPQ.local();
     auto Gn_sRPQ_loc  = dGn_sRPQ.local();
-    auto buf_skPQ_loc = dbuf_skPQ.local();
-
-    auto had_prod2 = nda::map([](ComplexType x, ComplexType y) { return (x * y); });
+    // G(k) of one tau on the (s,k,P,Q) layout: primary_to_aux lifts the first nkpts_no_trev k-points into rows
+    // k_row[k] of dGx_sRPQ; the images are then filled in place as G(k) = conj(G(kp_trev_pair(k))).
+    auto fill_trev_images = [&](auto&& Gx_loc) {
+      for (long ik = nkpts_no_trev; ik < long(nkpts); ++ik)
+        Gx_loc(all,k_row[ik],all,all) = nda::conj(Gx_loc(all,k_row[kp_trev_pair(ik)],all,all));
+    };
 
     for (size_t it=0; it<nt_loc; it++) {
       // setup Gp
       _Timer.start("PI_PRIM_TO_AUX");
-      thc_solver_comm::primary_to_aux(0, 0, G_tskij(it+t_origin,nda::ellipsis{}), dbuf_skPQ, thc, MF->kp_to_ibz(), MF->kp_trev());
-      //thc_solver_comm::setup_G_thc(it+t_origin, G_tskij, dbuf_skPQ, thc, false,  MF->kp_to_ibz(), MF->kp_trev());
+      thc_solver_comm::primary_to_aux(0, 0, G_tskij(it+t_origin,nda::ellipsis{}), dGp_sRPQ, thc, MF->kp_to_ibz(), MF->kp_trev(), lift_row);
+      fill_trev_images(Gp_sRPQ_loc);
       _Timer.stop("PI_PRIM_TO_AUX");
-      for (size_t ik=0; ik<nkpts; ++ik) {
-        if (kp_trev(ik)) {
-          Gp_sRPQ_loc(all,ik,all,all) = nda::conj(buf_skPQ_loc(all,kp_trev_pair(ik),all,all));
-        } else {
-          Gp_sRPQ_loc(all,ik,all,all) = buf_skPQ_loc(all,ik,all,all);
-        }
-      }
       if (nkpts!=1) {
         _Timer.start("PI_FT_R");
         for (size_t is=0; is<ns; ++is) {
           auto GpR_2D = nda::reshape(Gp_sRPQ_loc(is, nda::ellipsis{}),
                                      shape_t<2>{nkpts, NP_loc * NQ_loc});
-          if (use_fft) {
-            _fft_k->k_to_R(GpR_2D, GpR_2D);
+          if (paths.k_fft) {
+            _fft_k->k_to_R_mesh_ordered(GpR_2D);
           } else {
-            math::detail::gemm_guarded(f_Rk, GpR_2D, X_R_PQ);
+            math::detail::gemm_guarded(sf_Rk->local(), GpR_2D, X_R_PQ);
             GpR_2D = X_R_PQ;
           }
         }
@@ -144,44 +153,43 @@ namespace solvers {
       // setup Gn
       _Timer.start("PI_PRIM_TO_AUX");
       thc_solver_comm::primary_to_aux(0, 0, G_tskij(G_tskij.shape(0)-it-t_origin-1,nda::ellipsis{}),
-                                      dbuf_skPQ, thc, MF->kp_to_ibz(), MF->kp_trev());
-      //thc_solver_comm::setup_G_thc(it+t_origin, G_tskij, dbuf_skPQ, thc, true, MF->kp_to_ibz(), MF->kp_trev()); // G_PQ(t)
+                                      dGn_sRPQ, thc, MF->kp_to_ibz(), MF->kp_trev(), lift_row);
+      fill_trev_images(Gn_sRPQ_loc);
       _Timer.stop("PI_PRIM_TO_AUX");
-      for (size_t ik=0; ik<nkpts; ++ik) {
-        if (kp_trev(ik)) {
-          Gn_sRPQ_loc(all,ik,all,all) = nda::conj(buf_skPQ_loc(all,kp_trev_pair(ik),all,all));
-        } else {
-          Gn_sRPQ_loc(all,ik,all,all) = buf_skPQ_loc(all,ik,all,all);
-        }
-      }
       if (nkpts!=1) {
         _Timer.start("PI_FT_R");
         for (size_t is=0; is<ns; ++is) {
           auto GnR_2D = nda::reshape(Gn_sRPQ_loc(is, nda::ellipsis{}),
                                      shape_t<2>{nkpts, NP_loc * NQ_loc});
-          if (use_fft) {
-            _fft_k->k_to_R(GnR_2D, GnR_2D);
+          if (paths.k_fft) {
+            _fft_k->k_to_R_mesh_ordered(GnR_2D);
           } else {
-            math::detail::gemm_guarded(f_Rk, GnR_2D, X_R_PQ);
+            math::detail::gemm_guarded(sf_Rk->local(), GnR_2D, X_R_PQ);
             GnR_2D = X_R_PQ;
           }
         }
         _Timer.stop("PI_FT_R");
       }
 
-      // Hadamard product
+      // Hadamard product: GG_R(k) = scale * sum_s Gp_R(s,k) conj(Gn_R(s,k)), written over Gp_R(s=0), with
+      // scale = sp_factor on the gemm path and sp_factor / nk^2 on the FFT path (the k->R FFTs are left
+      // unnormalized: each carries a factor nk). Written out instead of math::had_sum, which scales each term before
+      // summing, (p0*f) + (p1*f), where this loop computes (p0 + p1)*f: the bits differ for ns = 2.
       _Timer.start("PI_HADPROD_R");
       auto GG_RPQ = Gp_sRPQ_loc(0, nda::ellipsis{});
-      auto Gn_RPQ = Gn_sRPQ_loc(0, nda::ellipsis{});
-      auto Gp_RPQ = Gp_sRPQ_loc(0, nda::ellipsis{});
-      // MAM: reusing memory
-      GG_RPQ = had_prod2(Gp_RPQ, nda::conj(Gn_RPQ));
-      for (long s = 1; s < ns; ++s) {
-        auto Gp_RPQ_s = Gp_sRPQ_loc(s,nda::ellipsis{});
-        auto Gn_RPQ_s = Gn_sRPQ_loc(s,nda::ellipsis{});
-        GG_RPQ += had_prod2(Gp_RPQ_s, nda::conj(Gn_RPQ_s));
+      {
+        const double scale = paths.k_fft ? sp_factor / (double(nkpts) * double(nkpts)) : sp_factor;
+        const long nR_PQ = nkpts * NP_loc * NQ_loc;
+        const long s_stride = nR_PQ;   // Gp_sRPQ_loc, Gn_sRPQ_loc are contiguous in (s, k, P, Q)
+        ComplexType* gg = Gp_sRPQ_loc.data();
+        const ComplexType* gn = Gn_sRPQ_loc.data();
+        for (long i = 0; i < nR_PQ; ++i) {
+          ComplexType acc = gg[i] * std::conj(gn[i]);
+          for (long s = 1; s < long(ns); ++s)
+            acc += gg[s * s_stride + i] * std::conj(gn[s * s_stride + i]);
+          gg[i] = acc * scale;
+        }
       }
-      GG_RPQ *= sp_factor;
       _Timer.stop("PI_HADPROD_R");
 
       if (nkpts != 1) {
@@ -190,17 +198,237 @@ namespace solvers {
         auto Piq_2D = nda::reshape(Pi_tqPQ_loc(it,nda::ellipsis{}),
                                    shape_t<2>{nqpts_ibz, NP_loc*NQ_loc});
         auto GGR_2D = nda::reshape(GG_RPQ, shape_t<2>{nkpts, NP_loc*NQ_loc});
-        if (use_fft) {
-          _fft_q->R_to_k(GGR_2D, Piq_2D);
+        if (paths.q_fft) {
+          // Using FFT on the full q mesh (nqpts_ibz == nkpts)
+          // (GG_RPQ is not used after this point)
+          _fft_q->R_to_k_clobber(GGR_2D, Piq_2D);
         } else {
-          math::detail::gemm_guarded(f_qR, GGR_2D, Piq_2D);
+          // Using gemm onto the IBZ q-points
+          math::detail::gemm_guarded(sf_qR->local(), GGR_2D, Piq_2D);
         }
         _Timer.stop("PI_FT_R");
       } else {
         Pi_tqPQ_loc(it,nda::ellipsis{}) = GG_RPQ;
       }
     } // it
+    _Timer.start("PI_BARRIER_R");
     dPi_tqPQ.communicator()->barrier();
+    _Timer.stop("PI_BARRIER_R");
+    _Timer.stop("EVALUATE_PI_R");
+    return dPi_tqPQ;
+  }
+
+  /**
+   * RPA polarization function Pi(tau, q_ibz) in the THC auxiliary basis with the pivot-pair symmetry of
+   * pivot_permutation: the k <-> R FFTs and the Hadamard product of eval_Pi_rpa_Rspace run on one representative
+   * pair (P0, Q0) per orbit {(pi_g P, pi_g Q)} of the local (P, Q) block (pair_orbit_maps_t), at all k and q of the
+   * mesh, and Pi(q_ibz) of every pair is unpacked from the representatives (unpack_pair_orbits).
+   *   1. G(k)_c of the representatives from G lifted at the IBZ k only and projected onto the pair law of the little group
+   *      of k_ibz (project_little_group), by permute_pivot_pairs
+   *   2. G_R = sum_k e^{-ikR} G(k) for tau and beta-tau (FFT), Pi_R = sp/nk^2 sum_s Gp_R conj(Gn_R)
+   *   3. Pi(q)_c = sum_R e^{iqR} Pi_R at every q (in-place FFT), Pi(q_ibz)_{PQ} for every pair by unpack_pair_orbits
+   * The tau axis is whole on every rank (Pi_tau_perm_proc_grid): the R-space values of the representatives are real. G(k) is permuted to the rows
+   * of the half spectrum (half_spectrum_rows), step 2 is the c2r transform fft_kR_t::half_to_real into real arrays, Pi_R = sp/nk^2 sum_s Gp_R Gn_R
+   * is real, and step 3 is the r2c transform fft_kR_t::real_to_half read through real_to_half_read_rows. Only the orbits in the selected block
+   * pairs of pair_orbit_selection_t (unordered pair orbits) are computed, and Pi is unpacked in those block pairs only (the unselected block
+   * pairs of the tile are not written: their content is undefined and no consumer reads it).
+   * If G_R_reps is not null, it is reset first, and the real G_R of step 2 of every local tau (before the Hadamard product) is copied into it, for
+   * the self-energy of the same G (gw_t::eval_Sigma_all_perm; MBState::G_R_reps), when the cache and the other arrays alive with it fit in the
+   * free memory of every node (fits_in_node_memory).
+   * Called by scr_coulomb_t::eval_Pi_qdep / eval_Pi (screen_type "rpa") instead of eval_Pi_rpa_Rspace when
+   * _pivot_permutation. It needs THC pivots closed under the space group, the full Gamma-centered k mesh (FFT) and
+   * more than one k-point. P and Q are cut at closed pivot blocks (orbit-aligned layout, Pi_tau_orbit_block), which
+   * makes every permutation rank-local; W(tau) inherits this layout.
+   */
+  auto scr_coulomb_t::eval_Pi_rpa_perm(
+      const nda::MemoryArrayOfRank<5> auto &G_tskij,
+      THC_ERI auto &thc,
+      std::optional<MBState::G_R_reps_t> *G_R_reps)
+  -> memory::darray_t<memory::array<HOST_MEMORY, ComplexType, 4>, mpi3::communicator>
+  {
+    using local_Array_4D_t = nda::array<ComplexType, 4>;
+    decltype(nda::range::all) all;
+
+    _Timer.start("EVALUATE_PI_R");
+    // A cache left by another G must not be read by the Sigma of this one
+    if (G_R_reps) G_R_reps->reset();
+
+    auto mpi = thc.mpi();
+    auto MF = thc.MF();
+
+    size_t nkpts = MF->nkpts();
+    size_t nqpts_ibz = MF->nqpts_ibz();
+    size_t nkpts_ibz = MF->nkpts_ibz();
+    auto kp_trev = MF->kp_trev();
+    auto kp_trev_pair = MF->kp_trev_pair();
+    auto kp_to_ibz = MF->kp_to_ibz();
+
+    size_t nt_f  = G_tskij.shape(0);
+    size_t ns    = G_tskij.shape(1);
+    size_t Np    = thc.Np();
+    size_t nt_half = (nt_f % 2 == 0)? nt_f / 2 : nt_f / 2 + 1;
+    double sp_factor = (ns == 2)? -1.0 : -2.0;
+
+    auto [t_pgrid, t_bsize] = scr_coulomb_t::Pi_tau_perm_proc_grid(mpi->comm.size());
+    long np_P = t_pgrid[2];
+    long np_Q = t_pgrid[3];
+
+    app_log(2, "  Evaluation of the RPA polarization function (pivot permutation):\n"
+               "    - processor grid for Pi: (t, q, P, Q) = ({}, {}, {}, {})\n",
+               1, 1, np_P, np_Q);
+
+    // 1. P and Q cut at closed pivot blocks (orbit-aligned layout), so that every pivot permutation is rank-local
+    auto const& ps = thc.pivot_symmetry();
+    auto P_cuts = pivot_block_cuts(ps.block_start, Np, np_P);
+    auto Q_cuts = pivot_block_cuts(ps.block_start, Np, np_Q);
+    auto [orbit_origin, orbit_shape] = scr_coulomb_t::Pi_tau_orbit_block(
+        mpi->comm.rank(), t_pgrid, {long(nt_half), long(nqpts_ibz), long(Np), long(Np)}, P_cuts, Q_cuts);
+    {
+      // chunk sizes and the largest one, for the log
+      auto chunk_sizes = [](std::vector<long> const& cuts, long& largest) {
+        std::string str;
+        largest = 0;
+        for (size_t j = 0; j + 1 < cuts.size(); ++j) {
+          largest = std::max(largest, cuts[j + 1] - cuts[j]);
+          str += fmt::format(" {}", cuts[j + 1] - cuts[j]);
+        }
+        return str;
+      };
+      long max_P, max_Q;
+      std::string P_str = chunk_sizes(P_cuts, max_P), Q_str = chunk_sizes(Q_cuts, max_Q);
+      app_log(2, "    - orbit-aligned (P, Q) layout ({} closed pivot blocks): P chunk sizes{}, Q chunk sizes{}, "
+                 "max/mean block size {:.3f}\n", ps.block_start.size(), P_str, Q_str,
+              double(max_P) * double(max_Q) * double(np_P) * double(np_Q) / (double(Np) * double(Np)));
+    }
+
+    _Timer.start("PI_ALLOC_R");
+    auto dPi_tqPQ = memory::darray_t<local_Array_4D_t, mpi3::communicator>(
+        std::addressof(mpi->comm), t_pgrid, {long(nt_half), long(nqpts_ibz), long(Np), long(Np)},
+        orbit_shape, orbit_origin, t_bsize);
+    auto [t_origin, q_origin, P_origin, Q_origin] = dPi_tqPQ.origin();
+    auto [nt_loc, nq_loc, NP_loc, NQ_loc] = dPi_tqPQ.local_shape();
+
+    // 2. k <-> R transforms by FFT on the full k mesh
+    utils::check(nkpts != 1 and math::fft::fft_kR_t::is_full_mp_mesh(MF->kpts(), MF->lattv(), MF->kp_grid()),
+                 "scr_coulomb_t::eval_Pi_rpa_perm: needs more than one k-point on the full Gamma-centered mesh (FFT)");
+    if (!_fft_k)
+      _fft_k.emplace(MF->kpts(), MF->lattv(), MF->kp_grid());
+    // row of k-point ik in the representative arrays: its lexicographic mesh slot
+    std::vector<long> k_row(nkpts);
+    for (long ik = 0; ik < long(nkpts); ++ik) k_row[ik] = _fft_k->mesh_slot(ik);
+
+    // 3. pair orbits of the local block (Pi at the IBZ q), and the maps of G at the IBZ k to every k
+    auto symm_list = MF->symm_list();
+    nda::array<double, 2> q_ibz_crys = qpts_to_crystal(*MF, MF->Qpts_ibz());
+    // Unordered pair orbits: Pi(q, tau) is Hermitian in (P, Q), so only one of the block pairs (o, o') and (o', o) is computed
+    auto const sel = make_pair_orbit_selection(ps, P_cuts, Q_cuts);
+    auto orbits = make_pair_orbit_maps(ps, symm_list, q_ibz_crys, MF->kp_grid(), P_origin, NP_loc, Q_origin, NQ_loc, std::addressof(sel));
+    long nrep = orbits.reps.size();
+    _Timer.start("PI_PROJECT_SETUP");
+    auto projector_k = make_little_group_projector(ps, symm_list, nda::array<double, 2>(MF->kpts_crystal_ibz()), P_origin, NP_loc, Q_origin, NQ_loc,
+                                                    MF->npol() == 1);   // magnetic little group when the stored matrices of a time-reversal image are the conjugates of their partners (npol = 1, any nspin)
+    _Timer.stop("PI_PROJECT_SETUP");
+    app_log(2, "    - projection tables: {:.1f} MB on rank 0", projector_k.bytes() / 1e6);
+    log_pair_orbit_counts(mpi->comm, nrep);
+    for (long ik = 0; ik < long(nkpts_ibz); ++ik)
+      utils::check(kp_to_ibz(ik) == ik and not kp_trev(ik),
+                   "scr_coulomb_t::eval_Pi_rpa_perm: IBZ k-point {} is not its own IBZ image", ik);
+    auto k_maps = make_local_pivot_maps(ps.k_perm, ps.k_phase, kp_trev, P_origin, NP_loc, Q_origin, NQ_loc);
+    std::vector<pivot_row_t> perm_rows;
+    for (long ik = 0; ik < long(nkpts); ++ik) {
+      long kk = kp_trev(ik) ? kp_trev_pair(ik) : ik;
+      utils::check(not kp_trev(kk), "scr_coulomb_t::eval_Pi_rpa_perm: the partner of trev k {} is a trev k", ik);
+      perm_rows.push_back({kk, kp_to_ibz(kk), k_row[ik], bool(kp_trev(ik))});
+    }
+
+    // Real R space: G(R) of the representatives is real, so G(k) is permuted to the rows of the half spectrum only and the transforms are
+    // real ones
+    auto half_rows = half_spectrum_rows(perm_rows, *_fft_k);
+    auto half_read_rows = _fft_k->real_to_half_read_rows();
+    // (nkpts_half, nrep): G(k) of the half spectrum before the c2r transform, Pi of the half spectrum after the r2c one
+    nda::array<ComplexType, 2> G_half(_fft_k->nkpts_half(), nrep);
+
+    // 4. IBZ lift of one tau (nkpts_ibz, NP, NQ) and the real representative arrays (ns, nk mesh rows, nrep) of G(tau), G(beta-tau)
+    auto dbuf_skPQ = memory::darray_t<local_Array_4D_t, mpi3::communicator>(
+        std::addressof(mpi->comm), {1, 1, np_P, np_Q}, {long(ns), long(nkpts_ibz), long(Np), long(Np)},
+        {long(ns), long(nkpts_ibz), NP_loc, NQ_loc}, {0, 0, P_origin, Q_origin}, {1, 1, 1, 1});
+    nda::array<double, 3> Gp_real(ns, nkpts, nrep), Gn_real;
+    // G(tau), G(beta-tau) of the representatives kept for the self-energy: only when the cache of the local taus fits in the node memory
+    // The other arrays alive with the cache: Pi, W and the two entry stores and two exchange buffers of dyson_W_tau_irreps, each at most
+    // about half a tile (one orientation of every block pair), 4 tiles in all, and 2 IBZ lift buffers
+    const double other_bytes = double(sizeof(ComplexType)) * (4.0 * double(dPi_tqPQ.local().size()) + 2.0 * double(dbuf_skPQ.local().size()));
+    if (G_R_reps and not scr_coulomb_t::fits_in_node_memory(
+          *mpi, double(nt_loc) * 2.0 * double(ns) * double(nkpts) * double(nrep) * sizeof(double), other_bytes))
+      G_R_reps = nullptr;
+    if (not G_R_reps) Gn_real = nda::array<double, 3>(ns, nkpts, nrep);   // with the cache, G(beta-tau) is written into it
+    if (G_R_reps)
+      G_R_reps->emplace(MBState::G_R_reps_t{nda::array<double, 5>(nt_loc, 2, ns, nkpts, nrep), orbits.reps});
+    _Timer.stop("PI_ALLOC_R");
+
+    auto Pi_tqPQ_loc  = dPi_tqPQ.local();
+    auto row_groups = sel.row_groups(P_origin, NP_loc, Q_origin, NQ_loc);   // closed-block rows with their selected column runs
+    // Stage 1 of the lift, X O, is formed once per node (split over its ranks) instead of by every rank of a P row
+    thc_solver_comm::node_lift_t node_lift(mpi->node_comm, P_origin, NP_loc, long(ns), long(nkpts_ibz), long(MF->nbnd()));
+    app_log(2, "    - node-shared lift buffers: {:.3f} GB per node", node_lift.bytes() / 1e9);
+    // G(k) of the representatives of one tau, written to the real R-space array G_rep: IBZ lift (stage 2 on the selected block pairs only),
+    // projected onto the pair law of the little group of k_ibz (the pair orbits assume it), permuted to the half spectrum of k, c2r FFT to R
+    auto setup_G_R = [&](auto const& G_skij, auto&& G_rep) {
+      _Timer.start("PI_PRIM_TO_AUX");
+      node_lift.lift(G_skij, dbuf_skPQ, thc, MF->kp_to_ibz(), MF->kp_trev(), row_groups, _Timer, "PI_LIFT_STAGE1", "PI_LIFT_SYNC");
+      _Timer.stop("PI_PRIM_TO_AUX");
+      _Timer.start("PI_PROJECT");
+      auto buf_loc = dbuf_skPQ.local();
+      for (size_t is = 0; is < ns; ++is)
+        project_little_group(buf_loc(is, nda::ellipsis{}), projector_k, std::addressof(orbits.selected));
+      _Timer.stop("PI_PROJECT");
+      for (size_t is = 0; is < ns; ++is) {
+        _Timer.start("PI_UNPACK");
+        permute_pivot_pairs(buf_loc(is, nda::ellipsis{}), G_half, k_maps, orbits, half_rows);
+        _Timer.stop("PI_UNPACK");
+        _Timer.start("PI_FT_R");
+        _fft_k->half_to_real(G_half, G_rep(is, all, all));
+        _Timer.stop("PI_FT_R");
+      }
+    };
+
+    for (size_t it=0; it<nt_loc; it++) {
+      // G(tau) and G(beta-tau) real; G(beta-tau) goes straight into the cache if there is one
+      setup_G_R(G_tskij(it+t_origin,nda::ellipsis{}), Gp_real);
+      auto Gn_view = G_R_reps ? G_R_reps->value().G_real(it, 1, nda::ellipsis{}) : nda::array_view<double, 3>(Gn_real);
+      setup_G_R(G_tskij(G_tskij.shape(0)-it-t_origin-1,nda::ellipsis{}), Gn_view);
+      if (G_R_reps) {
+        _Timer.start("PI_CACHE_G_R");
+        G_R_reps->value().G_real(it, 0, nda::ellipsis{}) = Gp_real;
+        _Timer.stop("PI_CACHE_G_R");
+      }
+
+      // Hadamard product: GG_R(k) = sp_factor/nk^2 * sum_s Gp_R(s,k) Gn_R(s,k) (real), written over Gp_R(s=0)
+      _Timer.start("PI_HADPROD_R");
+      {
+        const double scale = sp_factor / (double(nkpts) * double(nkpts));
+        const long nR_rep = nkpts * nrep;
+        double* gg = Gp_real.data();
+        const double* gn = Gn_view.data();
+        for (long i = 0; i < nR_rep; ++i) {
+          double acc = gg[i] * gn[i];
+          for (long s = 1; s < long(ns); ++s)
+            acc += gg[s * nR_rep + i] * gn[s * nR_rep + i];
+          gg[i] = acc * scale;
+        }
+      }
+      _Timer.stop("PI_HADPROD_R");
+
+      // r2c transform to the half spectrum, then Pi(q_ibz) of every pair from the representatives
+      _Timer.start("PI_FT_R");
+      _fft_k->real_to_half(Gp_real(0, all, all), G_half);
+      _Timer.stop("PI_FT_R");
+      _Timer.start("PI_UNPACK_ORBITS");
+      unpack_pair_orbits(G_half, Pi_tqPQ_loc(it, nda::ellipsis{}), orbits, &half_read_rows);
+      _Timer.stop("PI_UNPACK_ORBITS");
+    } // it
+    _Timer.start("PI_BARRIER_R");
+    dPi_tqPQ.communicator()->barrier();
+    _Timer.stop("PI_BARRIER_R");
     _Timer.stop("EVALUATE_PI_R");
     return dPi_tqPQ;
   }

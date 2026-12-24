@@ -64,8 +64,18 @@ namespace methods {
       using shape_t = std::array<long,N>;
 
     public:
+      /**
+       * @param pivot_permutation - opt-in: evaluate the IBZ THC-GW self-energy with the fast symmetry kernel (eval_Sigma_all_perm);
+       *                            requires THC pivots closed under the space group and W from scr_coulomb_t(pivot_permutation)
+       *                            (scr_coulomb_t::pivot_permutation_ineligibility): W is symmetric under the magnetic
+       *                            little group of its q (eval_Sigma_all_perm does not project W(q_ibz) again), W(tau) and the pair
+       *                            orbits hold the selected block pairs of pair_orbit_selection_t only (the unselected half of
+       *                            Sigma_aux is added as the conjugate transpose of the selected half in the projection onto the
+       *                            primary basis), and the R-space values of the representatives are real (real half-spectrum
+       *                            transforms and Hadamard product, real G_R_reps cache)
+       */
       gw_t(const imag_axes_ft::IAFT *ft, std::string div = "gygi",
-           std::string output = "coqui");
+           std::string output = "coqui", bool pivot_permutation = false);
 
       ~gw_t() {}
 
@@ -93,13 +103,17 @@ namespace methods {
        * @param sSigma_tskij - [OUTPUT] Self-energy in primary basis: (nts, ns, nkpts_ibz, nbnd, nbnd)
        * @param thc          - [INPUT] THC ERI object
        * @param alg          - "R": convolution on R space; "k": convolution on k space
+       * @param G_R_reps     - [INPUT/OUTPUT] "perm" only: G in R space on the representatives written by
+       *                       scr_coulomb_t::eval_Pi_rpa_perm for this G (MBState::G_R_reps), used in place of the
+       *                       lift, permutation and k -> R FFT of G if it holds a value, and released
        */
       template<nda::MemoryArray Array_5D_t, nda::MemoryArray Array_4D_t, typename communicator_t>
       void eval_Sigma_all(const nda::MemoryArrayOfRank<5> auto &G_tskij,
                           memory::darray_t<Array_4D_t, communicator_t> &dW_tqPQ,
                           sArray_t<Array_5D_t> &sSigma_tskij,
                           THC_ERI auto &thc,
-                          std::string alg = "R");
+                          std::string alg = "R",
+                          std::optional<MBState::G_R_reps_t> *G_R_reps = nullptr);
 
 
       // external functions of Chol-GW
@@ -180,7 +194,8 @@ namespace methods {
                           sArray_t<Array_view_5D_t> &sSigma_tskij,
                           const nda::MemoryArrayOfRank<4> auto &S_skij,
                           THC_ERI auto &thc, dArray_4D_t &dW_tqPQ,
-                          const nda::MemoryArrayOfRank<1> auto &eps_inv_head);
+                          const nda::MemoryArrayOfRank<1> auto &eps_inv_head,
+                          std::optional<MBState::G_R_reps_t> *G_R_reps = nullptr);
 
       /**
        * transform self-energy from a THC auxiliary basis to a primary basis
@@ -223,12 +238,27 @@ namespace methods {
                                  sArray_t<Array_5D_t> &sSigma_tskij,
                                  THC_ERI auto &thc,
                                  bool minus_t);
+      /**
+       * Evaluate GW self-energy at the IBZ k-points with the sum over all full-BZ q-points as an R-space
+       * convolution on one representative pivot pair per orbit of the space group, G(k) and W(q) obtained from the
+       * IBZ G and W by the pivot permutation and phase (pivot_symmetry_t) and Sigma_aux(k_ibz) of every pair unpacked
+       * from the representatives (pair_orbit_maps_t), for both tau and beta-tau of every local tau. Replaces the
+       * symmetry-group loop and the per-operation rotation of eval_Sigma_all_kspace; requires THC pivots closed
+       * under the space group. With G_R_reps holding a value (Pi of the same G, scr_coulomb_t when Pi cached it),
+       * the G of the representatives in R space is taken from it, overwritten, and G_R_reps is reset.
+       */
+      template<nda::MemoryArray Array_5D_t, nda::MemoryArray Array_4D_t, typename communicator_t>
+      void eval_Sigma_all_perm(const nda::MemoryArrayOfRank<5> auto &G_tskij,
+                                      const memory::darray_t<Array_4D_t, communicator_t> &dW_tqPQ,
+                                      sArray_t<Array_5D_t> &sSigma_tskij,
+                                      THC_ERI auto &thc,
+                                      std::optional<MBState::G_R_reps_t> *G_R_reps = nullptr);
       // details of eval_Sigma_all_kspace
       template<nda::MemoryArray Array_4D_t, typename communicator_t>
       void eval_Sigma_all_k_impl(long it, const memory::darray_t<Array_4D_t, communicator_t> &dG_skPQ,
                                  const memory::darray_t<Array_4D_t, communicator_t> &dW_tqPQ,
-                                 memory::darray_t<Array_4D_t, communicator_t> &dSigma_skPQ,
-                                 THC_ERI auto &thc, long isym);
+                                 nda::array<ComplexType, 5> &Sigma_aux_isskPQ,
+                                 THC_ERI auto &thc);
 
       double thc_rpa_Xqindep(const nda::MemoryArrayOfRank<5> auto &G_tskij, THC_ERI auto &thc);
 
@@ -255,6 +285,9 @@ namespace methods {
 
       std::string _div_treatment = "ignore_g0";
 
+      // evaluate the IBZ self-energy with the pivot permutation kernel (closed THC pivots)
+      bool _pivot_permutation = false;
+
       // current iteration in SCF. Modified externally.
       long _iter = 0;
       std::string _output = "coqui";
@@ -269,6 +302,7 @@ namespace methods {
       long& iter() { return _iter; }
       std::string& output() { return _output; }
       std::string& div_treatment() { return _div_treatment; }
+      bool pivot_permutation() const { return _pivot_permutation; }
 
     };
   } // solvers

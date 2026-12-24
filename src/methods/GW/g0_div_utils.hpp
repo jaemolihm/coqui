@@ -37,6 +37,8 @@
 
 #include "numerics/imag_axes_ft/IAFT.hpp"
 #include "methods/ERI/detail/concepts.hpp"
+#include "methods/ERI/lr_field_stars.hpp"
+#include "methods/ERI/pivot_symmetry.hpp"
 #include "mean_field/MF.hpp"
 
 namespace methods {
@@ -97,6 +99,14 @@ namespace methods {
         auto Qpts = mf.Qpts();
         auto qp_to_ibz = mf.qp_to_ibz();
         utils::check(nqpts_ibz == mf.nqpts_ibz(), "extrapolate_eps_inv_q0: eps_inv_wq must have nqpts_ibz columns");
+
+        // The "closed" token acts only in the polynomial fit of plain "gygi"
+        utils::check(div_treatment.find("closed") == std::string::npos or
+                       (div_treatment.find("gygi_extrplt") == std::string::npos and
+                        div_treatment.find("gygi_average") == std::string::npos and
+                        div_treatment.find("gygi_smallest_q") == std::string::npos),
+                     "extrapolate_eps_inv_q0: the 'closed' suffix applies only to the polynomial fit 'gygi', got '{}'",
+                     div_treatment);
 
         if (div_treatment.find("gygi_extrplt") != std::string::npos) {
           nda::array<ComplexType, 1> Q_abs(mf.nqpts());
@@ -181,14 +191,22 @@ namespace methods {
             }
           }
 
-          if (two_dimension)
+          if (div_treatment.find("closed") != std::string::npos)
+            app_log(3, "\n Polynomial extrapolate head of the inverse of the dielectric function as O(q^2) along the symmetry-closed set of directions.");
+          else if (two_dimension)
             app_log(3, "\n Polynomial extrapolate head of the inverse of the dielectric function as O(q^2) along +/-b1, and +/-b2 directions."); 
           else
             app_log(3, "\n Polynomial extrapolate head of the inverse of the dielectric function as O(q^2) along +/-b1, +/-b2, and +/-b3 directions."); 
           app_log(4, "   - Maximum polynomial fit order: {}", fit_order);
           app_log(4, "   - Maximum number of q-points used for fit per direction: {}", fit_order+1);
 
-          eps_inv_q0_w = extrapolate_gygi_q0(eps_inv_wq, Qpts, mf.lattv(), qp_to_ibz, fit_order, two_dimension);
+          // "closed" token (e.g. "gygi_closed"): fit along the symmetry-closed direction set (see head_fit_directions)
+          bool closed_directions = div_treatment.find("closed") != std::string::npos;
+          if (closed_directions)
+            app_log(3, "   - Fit directions: orbit of +/-b_i under the lattice and k-mesh holohedry (\"closed\")");
+
+          eps_inv_q0_w = extrapolate_gygi_q0(eps_inv_wq, Qpts, mf.lattv(), qp_to_ibz, fit_order, two_dimension,
+                                             closed_directions);
 
           if (div_treatment.find("metal") != std::string::npos) {
             app_log(3, "\n Enforcing the static limit of the inverse dielectric function to 0 for metallic systems{}.\n",
@@ -208,7 +226,8 @@ namespace methods {
 
       /**
        * Extrapolate the head of the inverse dielectric function to q=0 as a polynomial in |q|^2 along each
-       * of the directions +b1, -b1, +b2, -b2, (+b3, -b3), and average the extrapolated values over the directions
+       * fit direction (the signed crystal axes +b1, -b1, +b2, -b2, (+b3, -b3), or their symmetry-closed orbit,
+       * see head_fit_directions), and average the extrapolated values over the directions
        * that have at least one q-point. Called by extrapolate_eps_inv_q0 for the "gygi" treatment.
        * @param eps_inv_wq - [INPUT] inverse dielectric function, shape [niw, ncols]
        * @param Qpts       - [INPUT] q-points in which the directions are searched, cartesian, shape [nq, 3].
@@ -217,28 +236,29 @@ namespace methods {
        * @param q_to_col   - [INPUT] column of eps_inv_wq that holds the value at Qpts(iq), shape [nq]
        *                     (qp_to_ibz of the mean-field object)
        * @param fit_order  - [INPUT] maximum polynomial order, reduced to (number of points - 1) in each direction
-       * @param two_dim    - [INPUT] skip the b3 directions
+       * @param two_dim    - [INPUT] skip the directions with a b3 component
+       * @param closed_directions - [INPUT] use the symmetry-closed direction set (default: the signed axes)
        * @return head at q=0, shape [niw]
        */
       template<nda::ArrayOfRank<2> Array_eps_t, nda::ArrayOfRank<2> Array_q_t, nda::ArrayOfRank<2> Array_latt_t,
                nda::ArrayOfRank<1> Array_map_t>
       static auto extrapolate_gygi_q0(const Array_eps_t &eps_inv_wq, const Array_q_t &Qpts,
                                       const Array_latt_t &lattv, const Array_map_t &q_to_col,
-                                      int fit_order, bool two_dim)
+                                      int fit_order, bool two_dim, bool closed_directions=false)
       -> nda::array<ComplexType, 1> {
 
         long niw = eps_inv_wq.shape(0);
         nda::array<ComplexType, 1> eps_inv_q0_w(niw);
         eps_inv_q0_w() = 0.0;
 
-        // Search the points along each direction on the given q list
-        auto closest_indices = find_n_closest_per_direction(Qpts, lattv, fit_order+1);
+        // 1. Fit directions and the points closest to the origin along each
+        auto directions = head_fit_directions(Qpts, lattv, closed_directions);
+        auto closest_indices = find_n_closest_per_direction(Qpts, lattv, fit_order+1, directions);
 
         int dim = 0;
-        constexpr std::array<const char *, 6> direction_labels = {"+b1", "-b1", "+b2", "-b2", "+b3", "-b3"};
-        for (int dir = 0; dir < 6; ++dir) {
+        for (size_t dir = 0; dir < directions.size(); ++dir) {
 
-          if (two_dim and dir >= 4) continue; // skip b3 directions for 2D materials
+          if (two_dim and directions[dir][2] != 0) continue; // skip b3 directions for 2D materials
 
           nda::array<ComplexType, 1> Q_filtered(closest_indices[dir].size());
           nda::array<ComplexType, 2> eps_inv_filtered(niw, closest_indices[dir].size());
@@ -253,8 +273,10 @@ namespace methods {
             continue; // no point found along this direction, skip extrapolation
           }
 
-          app_log(3, "\n  Found {} points along {} direction for extrapolation.", closest_indices[dir].size(), direction_labels[dir]);
+          app_log(3, "\n  Found {} points along the ({},{},{}) direction for extrapolation.", closest_indices[dir].size(),
+                  directions[dir][0], directions[dir][1], directions[dir][2]);
 
+          // 2. Value at q=0 of the polynomial in |q|^2, summed over the directions
           for (int n = 0; n < niw; ++n) {
             eps_inv_q0_w(n) += extrapolate_to_q0(
               Q_filtered, eps_inv_filtered(n, nda::range::all),
@@ -279,16 +301,19 @@ namespace methods {
        * @param thc - [INPUT] THC-ERI
        * @param mf - [INPUT] mean-field object
        * @param is_lr - [INPUT] dW_tqPQ is a linear response ΔW (see extrapolate_eps_inv_q0)
+       * @param selection - [INPUT] if not null, dW_tqPQ holds the selected block pairs of the unordered pair orbits only (see eval_eps_inv_q)
        * @return - inverse of symmetric dielectric function at finite q and q = 0
        */
       template<nda::MemoryArrayOfRank<4> Array_w_t, THC_ERI thc_t, typename communicator_t>
       static auto eps_inv_head_t(memory::darray_t<Array_w_t, communicator_t> &dW_tqPQ, thc_t &thc,
                                  mf::MF &mf, const imag_axes_ft::IAFT *ft,
-                                 std::string div_treatment="gygi", bool is_lr=false)
+                                 std::string div_treatment="gygi", bool is_lr=false,
+                                 lr_field_stars const* stars=nullptr, bool vector=false,
+                                 pair_orbit_selection_t const* selection=nullptr)
       -> std::tuple<nda::array<ComplexType, 2>, nda::array<ComplexType, 1> > {
 
         // Compute the head (i.e. G=G'=0 component) of the inverse dielectric function at finite q
-        auto eps_inv_t = eval_eps_inv_q(dW_tqPQ, thc, mf);
+        auto eps_inv_t = eval_eps_inv_q(dW_tqPQ, thc, mf, stars, vector, selection);
         auto [nts, nqpts_ibz] = eps_inv_t.shape();
 
         if (thc.MF()->nqpts_ibz() == 1 and div_treatment != "ignore_g0") {
@@ -357,19 +382,25 @@ namespace methods {
        *                             (x can be time τ or Matsubara frequency iω)
        * @param thc        - [INPUT] THC-ERI instance
        * @param mf         - [INPUT] mean-field instance
+       * @param selection  - [INPUT] if not null, dW_xqPQ is Hermitian in (P, Q) and holds the selected block pairs of the unordered pair
+       *                             orbits only (the rest of the tile is zero). The head sum_PQ chi_P W_PQ conj(chi_Q) of a Hermitian W
+       *                             is real, and the unselected block pairs add the conjugate of the selected ones, so
+       *                             head = 2 Re(sum over the tile) - Re(sum over the diagonal blocks), the diagonal blocks being
+       *                             stored whole (weights 1 for the selected off-diagonal block pairs, 1/2 for the diagonal blocks).
        * @return - head of inverse dielectric function with shape [nx, nqpts_ibz],
        *           indexed as eps_inv_x(x_idx, q_idx)
        */
       template<nda::MemoryArrayOfRank<4> Array_w_t, THC_ERI thc_t, typename communicator_t>
       static auto eval_eps_inv_q(memory::darray_t<Array_w_t, communicator_t> &dW_xqPQ,
-                                 thc_t &thc, mf::MF &mf) {
+                                 thc_t &thc, mf::MF &mf, lr_field_stars const* stars=nullptr, bool vector=false,
+                                 pair_orbit_selection_t const* selection = nullptr) {
         auto [nx_loc, nq_loc, NP_loc, NQ_loc] = dW_xqPQ.local_shape();
         auto x_rng = dW_xqPQ.local_range(0);
-        auto qpt_rng = dW_xqPQ.local_range(1);
         auto P_rng = dW_xqPQ.local_range(2);
         auto Q_rng = dW_xqPQ.local_range(3);
         auto [nx, nqpts_ibz, NP, NQ] = dW_xqPQ.global_shape();
 
+        if (stars) nqpts_ibz = stars->q.rep.size();
         nda::array<ComplexType, 2> eps_inv_x(nx, nqpts_ibz);
         eps_inv_x() = 0.0;
         nda::array<ComplexType, 1> Chi_bar_Q_conj(NQ_loc);
@@ -377,17 +408,42 @@ namespace methods {
         const double fpi = 4.0*3.14159265358979323846;
         auto Chi_bar_qu = thc.basis_bar_head();
         auto Wloc = dW_xqPQ.local();
-        for (auto [iq, q] : itertools::enumerate(qpt_rng)) {
-
+        std::vector<std::array<long, 4>> diag_blocks;   // diagonal blocks (o, o) of the tile, with the unordered pair orbits
+        if (selection) diag_blocks = selection->local_diagonal_blocks(P_rng.first(), NP_loc, Q_rng.first(), NQ_loc);
+        // On the compact field layout, rotate each physical q's two
+        // contraction vectors instead of expanding the Np × Np matrix.
+        nda::array<ComplexType,1> rotated(stars ? NP : 0);
+        for (long iq = 0; iq < (stars ? nqpts_ibz : nq_loc); ++iq) {
+          long q = stars ? iq : dW_xqPQ.origin()[1] + iq;
+          long slot = stars ? stars->q.slot[q] : iq;
           auto qpts = mf.Qpts_ibz(q);
           double q_abs2 = qpts(0)*qpts(0) + qpts(1)*qpts(1) + qpts(2)*qpts(2);
 
-          Chi_bar_Q_conj = nda::conj(Chi_bar_qu(q, Q_rng));
           double factor = (q_abs2 / fpi) * mf.volume();
-          for (auto [ix, x_idx] : itertools::enumerate(x_rng)) {
-            math::detail::gemv_guarded(Wloc(ix, iq, nda::ellipsis{}), Chi_bar_Q_conj, buffer_P);
-            eps_inv_x(x_idx, q) += factor * nda::blas::dot(Chi_bar_qu(q, P_rng), buffer_P);
-          }
+          auto contract = [&](auto const& chi) {
+            Chi_bar_Q_conj = nda::conj(chi(Q_rng));
+            for (auto [ix, x_idx] : itertools::enumerate(x_rng)) {
+              math::detail::gemv_guarded(Wloc(ix, slot, nda::ellipsis{}), Chi_bar_Q_conj, buffer_P);
+              ComplexType head = nda::blas::dot(chi(P_rng), buffer_P);
+              if (selection) {
+                // Unordered pair orbits: 2 Re(selected off-diagonal + whole diagonal blocks) - Re(whole diagonal blocks)
+                ComplexType diag = 0.0;
+                for (auto [p0, nP, q0, nQ] : diag_blocks)
+                  for (long a = 0; a < nP; ++a)
+                    for (long c = 0; c < nQ; ++c) diag += chi(P_rng.first() + p0 + a) * Wloc(ix, slot, p0 + a, q0 + c) * Chi_bar_Q_conj(q0 + c);
+                head = 2.0 * head.real() - diag.real();
+              }
+              eps_inv_x(x_idx, q) += factor * head;
+            }
+          };
+          if (stars) {
+            if (vector) factor *= stars->q.sign[q];
+            for (long p = 0; p < NP; ++p) {
+              auto v = Chi_bar_qu(q,p)*stars->piv.q_phase(q,p);
+              rotated(stars->piv.q_perm(q,p)) = stars->q.anti[q] ? std::conj(v) : v;
+            }
+            contract(rotated);
+          } else contract(Chi_bar_qu(q,nda::range::all));
         }
         dW_xqPQ.communicator()->all_reduce_in_place_n(eps_inv_x.data(), eps_inv_x.size(), std::plus<>{});
 
@@ -442,77 +498,163 @@ namespace methods {
       }
 
       /**
-       * Find up to n closest points to origin along each signed crystal axis (+-b1, +-b2, +-b3).
-       * Qpts are the stored full-BZ images; their crystal coordinates can lie outside (-0.5, 0.5].
-       * A zone-boundary point (coordinate +-0.5) is put in both the + and - list of its axis.
-       * @param Qpts      - [INPUT] array of q-points (shape: [nqpts, 3])
-       * @param lattv     - [INPUT] lattice vectors (shape: [3, 3])
-       * @param n         - [INPUT] number of closest points (at maximum) to return per direction
-       * @param tolerance - [INPUT] threshold to consider a coordinate as zero (default: 1e-10)
-       * @return array of 6 vectors containing indices for +b1, -b1, +b2, -b2, +b3, -b3 directions respectively
+       * Crystal coordinates c of cartesian q-points, q = sum_j c_j b_j  (c = lattv . q / 2 pi).
+       * @param Qpts  - [INPUT] cartesian q-points (shape: [nqpts, 3])
+       * @param lattv - [INPUT] lattice vectors (shape: [3, 3])
        */
       template<nda::ArrayOfRank<2> Array_2D_t, nda::ArrayOfRank<2> Array_2D_latt_t>
-      static std::array<std::vector<int>, 6> find_n_closest_per_direction(
-        Array_2D_t &&Qpts, Array_2D_latt_t &&lattv, int n, double tolerance=1e-10) {
+      static nda::array<double, 2> crystal_coordinates(Array_2D_t &&Qpts, Array_2D_latt_t &&lattv) {
+        nda::array<double, 2> Qpts_crys(Qpts.shape(0), 3);
+        for (int iq = 0; iq < Qpts.shape(0); ++iq) {
+          double tpiinv = 1.0 / (2.0 * 3.14159265358979);
+          nda::blas::gemv(tpiinv, lattv, Qpts(iq,nda::range::all), 0.0, Qpts_crys(iq,nda::range::all));
+        }
+        return Qpts_crys;
+      }
+
+      /**
+       * Signed crystal directions n (integer vectors, entries -1, 0, 1) along which the head is fitted to q=0.
+       * closed=false: the six signed axes +b1, -b1, +b2, -b2, +b3, -b3 (the original fit).
+       * closed=true: the orbit of these axes under the integer matrices M (entries -1, 0, 1, which holds for the holohedry of a reduced cell) that are isometries of the
+       * reciprocal lattice, M^T g M = g with g_ab = b_a . b_b, and map the q mesh onto itself, M_ab != 0 => N_b | N_a
+       * (N_a = mesh divisions along b_a, read off the crystal coordinates of Qpts). Where the axes are already invariant
+       * (simple cubic, tetragonal, orthorhombic) the set is unchanged; face-centered cubic adds +-(1,1,1), body-centered
+       * cubic gives the 12 <110> directions, hexagonal adds +-(1,-1,0) when b1, b2 are at 60 degrees (QE ibrav 4). Averaging the extrapolated head over a
+       * closed set makes it invariant under the point group of the lattice, as the head of a perturbed
+       * response (a T2 field or Gamma phonon) must be.
+       * Called by extrapolate_gygi_q0; needs the full-BZ q list.
+       * @param Qpts   - [INPUT] cartesian q-points (shape: [nqpts, 3])
+       * @param lattv  - [INPUT] lattice vectors (shape: [3, 3])
+       * @param closed - [INPUT] closed orbit instead of the six axes
+       */
+      template<nda::ArrayOfRank<2> Array_2D_t, nda::ArrayOfRank<2> Array_2D_latt_t>
+      static std::vector<std::array<int, 3>> head_fit_directions(Array_2D_t &&Qpts, Array_2D_latt_t &&lattv,
+                                                                  bool closed) {
+        std::vector<std::array<int, 3>> axes;
+        for (int a = 0; a < 3; ++a)
+          for (int sgn : {1, -1}) {
+            std::array<int, 3> n = {0, 0, 0};
+            n[a] = sgn;
+            axes.push_back(n);
+          }
+        if (not closed or Qpts.shape(0) == 1) return axes;
+
+        // 1. Reciprocal metric g_ab = b_a . b_b, b_a = 2 pi (a_b x a_c) / V
+        double b[3][3], vol;
+        auto a_row = [&](int i, int d) { return lattv(i, d); };
+        auto cross = [&](int i, int j, int d) {
+          int d1 = (d + 1) % 3, d2 = (d + 2) % 3;
+          return a_row(i, d1) * a_row(j, d2) - a_row(i, d2) * a_row(j, d1);
+        };
+        vol = 0.0;
+        for (int d = 0; d < 3; ++d) vol += a_row(0, d) * cross(1, 2, d);
+        for (int i = 0; i < 3; ++i)
+          for (int d = 0; d < 3; ++d)
+            b[i][d] = 2.0 * 3.14159265358979 * cross((i + 1) % 3, (i + 2) % 3, d) / vol;
+        double g[3][3], gmax = 0.0;
+        for (int i = 0; i < 3; ++i)
+          for (int j = 0; j < 3; ++j) {
+            g[i][j] = b[i][0]*b[j][0] + b[i][1]*b[j][1] + b[i][2]*b[j][2];
+            gmax = std::max(gmax, std::abs(g[i][j]));
+          }
+
+        // 2. Mesh divisions N_a: smallest N such that N c_a is an integer for every q
+        auto Qpts_crys = crystal_coordinates(Qpts, lattv);
+        int N[3];
+        for (int a = 0; a < 3; ++a) {
+          N[a] = 1;
+          for (int n = 1; n <= 256; ++n) {
+            bool ok = true;
+            for (int iq = 0; iq < Qpts_crys.shape(0) and ok; ++iq)
+              ok = std::abs(n * Qpts_crys(iq, a) - std::round(n * Qpts_crys(iq, a))) < 1e-6;
+            if (ok) { N[a] = n; break; }
+          }
+        }
+
+        // 3. Orbit {M n} of the axes under the mesh-preserving isometries M
+        std::set<std::array<int, 3>> orbit;
+        int M[3][3];
+        for (int code = 0; code < 19683; ++code) { // 3^9 matrices with entries -1, 0, 1
+          int c = code;
+          for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j) { M[i][j] = c % 3 - 1; c /= 3; }
+          bool ok = true;
+          for (int i = 0; i < 3 and ok; ++i)
+            for (int j = 0; j < 3 and ok; ++j)
+              if (M[i][j] != 0 and N[i] % N[j] != 0) ok = false;
+          // M^T g M = g
+          for (int i = 0; i < 3 and ok; ++i)
+            for (int j = 0; j < 3 and ok; ++j) {
+              double mgm = 0.0;
+              for (int k = 0; k < 3; ++k)
+                for (int l = 0; l < 3; ++l) mgm += M[k][i] * g[k][l] * M[l][j];
+              if (std::abs(mgm - g[i][j]) > 1e-8 * gmax) ok = false;
+            }
+          if (not ok) continue;
+          for (auto &n : axes) {
+            std::array<int, 3> Mn = {0, 0, 0};
+            for (int i = 0; i < 3; ++i)
+              for (int j = 0; j < 3; ++j) Mn[i] += M[i][j] * n[j];
+            orbit.insert(Mn);
+          }
+        }
+        return std::vector<std::array<int, 3>>(orbit.begin(), orbit.end());
+      }
+
+      /**
+       * Find up to n closest points to origin along each signed crystal direction (default: the axes
+       * +-b1, +-b2, +-b3). The points on the direction n are those with crystal coordinates t n, t > 0.
+       * Qpts are the stored full-BZ images; their crystal coordinates can lie outside (-0.5, 0.5].
+       * A zone-boundary point (c = ±n/2) is put in the list of n and of -n:
+       * eps_inv_00(-q) = eps_inv_00(q) (time reversal), |-q|^2 = |q|^2.
+       * @param Qpts       - [INPUT] array of q-points (shape: [nqpts, 3])
+       * @param lattv      - [INPUT] lattice vectors (shape: [3, 3])
+       * @param n          - [INPUT] number of closest points (at maximum) to return per direction
+       * @param directions - [INPUT] signed integer crystal directions (see head_fit_directions)
+       * @param tolerance  - [INPUT] threshold to consider a coordinate as zero (default: 1e-10)
+       * @return for each direction (in the order of directions) the indices of its closest points
+       */
+      template<nda::ArrayOfRank<2> Array_2D_t, nda::ArrayOfRank<2> Array_2D_latt_t>
+      static std::vector<std::vector<int>> find_n_closest_per_direction(
+        Array_2D_t &&Qpts, Array_2D_latt_t &&lattv, int n,
+        std::vector<std::array<int, 3>> const& directions = {{1,0,0}, {-1,0,0}, {0,1,0}, {0,-1,0}, {0,0,1}, {0,0,-1}},
+        double tolerance=1e-10) {
 
         utils::check(n > 0, "g0_div_utils.hpp::find_n_closest_per_direction: n must be positive");
 
-        if (Qpts.shape(0) == 1) return {{{0}, {0}, {0}, {0}, {0}, {0}}};
-        
+        if (Qpts.shape(0) == 1) return std::vector<std::vector<int>>(directions.size(), std::vector<int>{0});
+
         // Convert to crystal coordinates using the lattice vectors
-        nda::array<double, 2> Qpts_crys(Qpts.shape(0), 3);
-        for (int iq = 0; iq < Qpts.shape(0); ++iq) {
-          double tpiinv = 1.0 / (2.0 * 3.14159265358979); 
-          nda::blas::gemv(tpiinv, lattv, Qpts(iq,nda::range::all), 0.0, Qpts_crys(iq,nda::range::all));
-        }
-        
-        std::array<std::vector<int>, 6> result_indices;
-        
-        // For each Cartesian axis, collect the closest points on the positive and negative sides separately.
-        for (int dir = 0; dir < 3; ++dir) {
-          std::vector<std::pair<double, int>> positive_coord_idx_pairs;
-          std::vector<std::pair<double, int>> negative_coord_idx_pairs;
-          
+        auto Qpts_crys = crystal_coordinates(Qpts, lattv);
+
+        std::vector<std::vector<int>> result_indices(directions.size());
+
+        for (size_t idir = 0; idir < directions.size(); ++idir) {
+          auto const& dvec = directions[idir];
+          double nn = dvec[0]*dvec[0] + dvec[1]*dvec[1] + dvec[2]*dvec[2];
+          std::vector<std::pair<double, int>> coord_idx_pairs;
+
           for (int i = 0; i < Qpts_crys.shape(0); ++i) {
-            double coord = Qpts_crys(i, dir);
-            
-            // Check if other dimensions are zero
-            bool other_dims_zero = true;
-            for (int other_dir = 0; other_dir < 3; ++other_dir) {
-              if (other_dir != dir && std::abs(Qpts_crys(i, other_dir)) > tolerance) {
-                other_dims_zero = false;
-                break;
-              }
-            }
-            
-            if (!other_dims_zero) continue;
+            // t: the coordinate along n; the point is on the line if c = t n
+            double t = (Qpts_crys(i, 0)*dvec[0] + Qpts_crys(i, 1)*dvec[1] + Qpts_crys(i, 2)*dvec[2]) / nn;
+            bool on_line = true;
+            for (int d = 0; d < 3; ++d)
+              if (std::abs(Qpts_crys(i, d) - t * dvec[d]) > tolerance) on_line = false;
+            if (not on_line) continue;
 
-            // A zone-boundary point (coordinate +-0.5) also stands for -q:
-            //   eps_inv_00(-q) = eps_inv_00(q) (time reversal), |-q|^2 = |q|^2
-            if (std::abs(std::abs(coord) - 0.5) < 1e-6) {
-              positive_coord_idx_pairs.push_back({0.5, i});
-              negative_coord_idx_pairs.push_back({0.5, i});
-            } else if (coord > tolerance) {
-              positive_coord_idx_pairs.push_back({coord, i});
-            } else if (coord < -tolerance) {
-              negative_coord_idx_pairs.push_back({std::abs(coord), i});
-            }
-          }
-          
-          std::sort(positive_coord_idx_pairs.begin(), positive_coord_idx_pairs.end());
-          std::sort(negative_coord_idx_pairs.begin(), negative_coord_idx_pairs.end());
-
-          int positive_count = std::min(n, static_cast<int>(positive_coord_idx_pairs.size()));
-          for (int j = 0; j < positive_count; ++j) {
-            result_indices[2 * dir].push_back(positive_coord_idx_pairs[j].second);
+            // All directions are primitive with entries 0, ±1. The boundary image t = ±1/2
+            // represents both signs. Use the same tie-breaking key as the original axis fit.
+            if (std::abs(std::abs(t) - 0.5) < 1e-6)
+              coord_idx_pairs.push_back({0.5, i});
+            else if (t > tolerance)
+              coord_idx_pairs.push_back({t, i});
           }
 
-          int negative_count = std::min(n, static_cast<int>(negative_coord_idx_pairs.size()));
-          for (int j = 0; j < negative_count; ++j) {
-            result_indices[2 * dir + 1].push_back(negative_coord_idx_pairs[j].second);
-          }
+          std::sort(coord_idx_pairs.begin(), coord_idx_pairs.end());
+          int count = std::min(n, static_cast<int>(coord_idx_pairs.size()));
+          for (int j = 0; j < count; ++j) result_indices[idir].push_back(coord_idx_pairs[j].second);
         }
-        
+
         return result_indices;
       }
 

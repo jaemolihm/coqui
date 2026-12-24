@@ -13,6 +13,7 @@
 
 #include "mean_field/MF.hpp"
 #include "methods/ERI/detail/concepts.hpp"
+#include "methods/ERI/thc_dZ_layout.hpp"
 #include "methods/HF/thc_solver_comm.hpp"
 
 namespace methods {
@@ -127,9 +128,14 @@ namespace methods {
       auto Pi_PQ_loc = dPi_PQ.local();
       auto Z_PQ_loc = dZ_PQ.local();
       auto A_loc = dA_PQ.local();
+      // Z(q) blocks of all local q on the (q, P, Q) layout of Pi, from one redistribute (nullopt: per-q thc.Z)
+      auto dZ_qPQ = dZ_on_wqPQ_layout(dPi_wqPQ, thc);
       for (long iq_loc = 0; iq_loc < nq_loc; ++iq_loc) {
         long iq = q_origin + iq_loc;
-        Z_PQ_loc = thc.Z(iq, P_rng, Q_rng, qpool_id, pgrid[1], q_intra_comm);
+        if (dZ_qPQ)
+          Z_PQ_loc = dZ_qPQ->local()(iq_loc, nda::ellipsis{});
+        else
+          Z_PQ_loc = thc.Z(iq, P_rng, Q_rng, qpool_id, pgrid[1], q_intra_comm);
         long q_weight = std::count(thc.MF()->qp_to_ibz().begin(), thc.MF()->qp_to_ibz().end(),iq);
 
         for (long n = 0; n < nw_loc; ++n) {
@@ -165,8 +171,9 @@ namespace methods {
         }
       }
       // prevent dead block in thc.Z() in case nq_loc is not the same for all processors
-      for (long iq_loc = nq_loc; iq_loc < nq_loc_max; ++iq_loc)
-        Z_PQ_loc = thc.Z(0, P_rng, Q_rng, qpool_id, pgrid[1], q_intra_comm);
+      if (!dZ_qPQ)
+        for (long iq_loc = nq_loc; iq_loc < nq_loc_max; ++iq_loc)
+          Z_PQ_loc = thc.Z(0, P_rng, Q_rng, qpool_id, pgrid[1], q_intra_comm);
 
       dPi_wqPQ.communicator()->all_reduce_in_place_n(e_rpa_w.data(), e_rpa_w.size(), std::plus<>{});
       _ft->w_to_tau(e_rpa_w, e_rpa_t, imag_axes_ft::boson);

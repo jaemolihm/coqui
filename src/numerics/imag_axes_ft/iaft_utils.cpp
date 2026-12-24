@@ -38,7 +38,7 @@ namespace imag_axes_ft {
 
     constexpr std::string_view grid_mismatch_explanation =
       "The imaginary-axis grid is rebuilt from the checkpoint's metadata (beta, wmax,\n"
-      "prec/eps), so it reproduces the original only when the DLR/IR backend builds the same\n"
+      "prec/eps, dlr_nodes), so it reproduces the original only when the DLR/IR backend builds the same\n"
       "grid between the code that wrote the checkpoint and the code reading it now. A\n"
       "difference means the two disagree, typically because the basis library was updated in\n"
       "between. Rebuild CoQui using the consistent DLR/IR backend or regenerate the checkpoint\n"
@@ -187,6 +187,7 @@ namespace imag_axes_ft {
     std::string basis;
     std::optional<std::string> prec;
     std::optional<double> eps;
+    std::string dlr_nodes = "cppdlr"; // checkpoints without this dataset are on the cppdlr nodes
 
     h5::file file(scf_file, 'r');
     h5::group grp(file);
@@ -220,6 +221,8 @@ namespace imag_axes_ft {
       wmax = lambda / beta;
     }
 
+    if (iaft_grp.has_dataset("dlr_nodes")) h5::h5_read(iaft_grp, "dlr_nodes", dlr_nodes);
+
     auto const basis_enum = string_to_basis_enum(basis);
     auto build_iaft = [&]() -> IAFT {
       if (basis_enum == dlr_basis) {
@@ -228,12 +231,12 @@ namespace imag_axes_ft {
 
         bool const build_with_eps = eps.has_value() && (!prec.has_value() || *prec == "custom");
         if (build_with_eps) {
-          return IAFT(beta, wmax, basis_enum, *eps, print_meta_log);
+          return IAFT(beta, wmax, basis_enum, *eps, print_meta_log, dlr_nodes);
         }
 
         utils::check(prec.has_value(),
           "iaft_utils.cpp::read_iaft: DLR checkpoint is missing required IAFT prec metadata.");
-        return IAFT(beta, wmax, basis_enum, *prec, print_meta_log);
+        return IAFT(beta, wmax, basis_enum, *prec, print_meta_log, dlr_nodes);
       }
 
       utils::check(prec.has_value(),

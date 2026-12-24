@@ -111,7 +111,29 @@ namespace {
       ComplexType omega_mu = _FT->omega(wn) + mu;
       X_loc = omega_mu * S(s+s_org,k+k_org,i_rng,j_rng) - H0(s+s_org,k+k_org,i_rng,j_rng)
               - F(s+s_org,k+k_org,i_rng,j_rng) - Sigma_w_loc(n,s,k,nda::ellipsis{});
+      long nb_k = _MF->nbnd_k(k + k_org);
+      if (nb_k < _nbnd) {
+        // Place I on the decoupled padding block [nb_k, _nbnd) so X is non-singular
+        // for distributed SLATE inversion, then mask G back to 0 on padding.
+        for (long i = 0; i < ni_loc; ++i) {
+          long gi = i + i_org;
+          for (long j = 0; j < nj_loc; ++j) {
+            long gj = j + j_org;
+            if (gi >= nb_k or gj >= nb_k)
+              X_loc(i, j) = (gi == gj) ? ComplexType(1.0) : ComplexType(0.0);
+          }
+        }
+      }
       math::nda::slate_ops::inverse(dX);
+      if (nb_k < _nbnd) {
+        for (long i = 0; i < ni_loc; ++i) {
+          long gi = i + i_org;
+          for (long j = 0; j < nj_loc; ++j) {
+            long gj = j + j_org;
+            if (gi >= nb_k or gj >= nb_k) X_loc(i, j) = ComplexType(0.0);
+          }
+        }
+      }
       G_w_loc(n,s,k,nda::ellipsis{}) = X_loc;
     }
     _Timer.stop("DYSON_LOOP");
@@ -177,9 +199,10 @@ namespace {
     using math::shm::make_shared_array;
     
     spectra() = 0.0;
+    // Scratch for the (frequency, spin, k) loops below, allocated once; the loops use its leading nb_k x nb_k blocks
     nda::matrix<ComplexType> Sigmaw_ij(_nbnd, _nbnd);
     nda::matrix<ComplexType> FpSigma(_nbnd, _nbnd);
-    auto& SFS = Sigmaw_ij;
+    nda::matrix<ComplexType> SFS(_nbnd, _nbnd);
     auto sS_inv = make_shared_array<Array_view_4D_t>(*_context, {_ns, _nkpts_ibz, _nbnd, _nbnd});
     auto Sigma_tskij = _Sigma_shm.local();
     auto S  = _sS_skij.local();
@@ -193,8 +216,12 @@ namespace {
     for (size_t sk = node_rank; sk < _ns*_nkpts_ibz; sk+=node_size) {
       size_t is = sk / _nkpts_ibz;
       size_t ik = sk % _nkpts_ibz;
-      nda::matrix_const_view<ComplexType> S_ij = S(is, ik, nda::ellipsis{});
-      S_inv(is, ik, nda::ellipsis{}) = nda::inverse(S_ij);
+      long nb_k = _MF->nbnd_k(ik);
+      // inverse of the active block [0, nb_k): S is singular on the padding, S_inv is zero there
+      nda::range active(nb_k);
+      S_inv(is, ik, nda::ellipsis{}) = ComplexType(0.0);
+      nda::matrix_const_view<ComplexType> S_active = S(is, ik, active, active);
+      S_inv(is, ik, active, active) = nda::inverse(S_active);
     }
     sS_inv.win().fence();
 
@@ -207,16 +234,21 @@ namespace {
       for (size_t sk = _context->comm.rank(); sk < _ns*_nkpts_ibz; sk += _context->comm.size()) {
         auto is = sk / _nkpts_ibz;
         auto ik = sk % _nkpts_ibz;
+        long nb_k = _MF->nbnd_k(ik);
 
-        FpSigma = H0(is, ik, nda::ellipsis{}) + F(is, ik, nda::ellipsis{});
-        math::detail::gemm_guarded(ComplexType(1.0), S_inv(is, ik, nda::ellipsis{}), FpSigma, ComplexType(0.0), SFS);
-        auto eigvals = nda::linalg::geigenvalues(SFS);
+        // Active block [0, nb_k) only (all bands when nb_k == nbnd); the padded spectra stay zero
+        nda::range active(nb_k);
+        auto FpSigma_active = FpSigma(active, active);
+        auto SFS_active = SFS(active, active);
+        FpSigma_active = H0(is, ik, active, active) + F(is, ik, active, active);
+        math::detail::gemm_guarded(ComplexType(1.0), S_inv(is, ik, active, active), FpSigma_active, ComplexType(0.0), SFS_active);
+        auto eigvals = nda::linalg::geigenvalues(SFS_active);
 
         for (size_t n_neg = 0; n_neg < nw_half; ++n_neg) {
           auto n_pos = _nw - n_neg - 1;
-          spectra(n_pos, is, ik, nda::range::all) = eigvals;
+          spectra(n_pos, is, ik, active) = eigvals;
           if (n_neg != n_pos)
-            spectra(n_neg, is, ik, nda::range::all) = nda::conj(eigvals);
+            spectra(n_neg, is, ik, active) = nda::conj(eigvals);
         }
       }
       _context->comm.all_reduce_in_place_n(spectra.data(), spectra.size(), std::plus<>{});
@@ -233,20 +265,24 @@ namespace {
       auto n_pos = _nw - n_neg - 1;
       auto is = (nsk / _nkpts_ibz) % _ns;
       auto ik = nsk % _nkpts_ibz;
+      long nb_k = _MF->nbnd_k(ik);
 
       auto Sigma_tij = nda::make_regular(Sigma_tskij(nda::range::all, is, ik, nda::ellipsis{}));
       _FT->tau_to_w(Sigma_tij, Sigmaw_ij, imag_axes_ft::fermion, n_pos);
 
-      FpSigma = H0(is, ik, nda::ellipsis{}) + F(is, ik, nda::ellipsis{}) + Sigmaw_ij;
-
-      math::detail::gemm_guarded(ComplexType(1.0), S_inv(is, ik, nda::ellipsis{}), FpSigma, ComplexType(0.0), SFS);
+      // Active block [0, nb_k) only (all bands when nb_k == nbnd); the padded spectra stay zero
+      nda::range active(nb_k);
+      auto FpSigma_active = FpSigma(active, active);
+      auto SFS_active = SFS(active, active);
+      FpSigma_active = H0(is, ik, active, active) + F(is, ik, active, active) + Sigmaw_ij(active, active);
+      math::detail::gemm_guarded(ComplexType(1.0), S_inv(is, ik, active, active), FpSigma_active, ComplexType(0.0), SFS_active);
 
       // Matsubara quantities are not Hermitian!
-      spectra(n_pos, is, ik, nda::range::all) = nda::linalg::geigenvalues(SFS);
+      spectra(n_pos, is, ik, active) = nda::linalg::geigenvalues(SFS_active);
 
       // exploit eigvals(M(-iw)) = conj(eigvals(M(iw)))
       if (n_neg != n_pos) {
-        spectra(n_neg, is, ik, nda::range::all) = nda::conj(spectra(n_pos, is, ik, nda::range::all));
+        spectra(n_neg, is, ik, active) = nda::conj(spectra(n_pos, is, ik, active));
       }
     }
     _context->comm.all_reduce_in_place_n(spectra.data(), spectra.size(), std::plus<>{});

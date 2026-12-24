@@ -35,6 +35,7 @@
 #include "numerics/shared_array/detail/concepts.hpp"
 
 #include "methods/ERI/detail/concepts.hpp"
+#include "methods/HF/pivot_pair_mask.hpp"
 #include "methods/SCF/lr_ibc.hpp"
 
 namespace methods {
@@ -83,6 +84,9 @@ namespace methods {
        * @param kpq_map    - [INPUT] full BZ k → full BZ k+q mapping (nkpts,)
        * @param ibc        - [INPUT] optional IBC correction data (DeltaX arrays + unperturbed quantities)
        * @param O_unpert   - [INPUT] optional unperturbed quantity in primary basis (ns, nk_ibz, nb, nb)
+       * @param mask       - [INPUT] optional pivot-pair mask of this rank's (P,Q) tile: only its active
+       *                     blocks of O_PQ are computed (the others keep their previous contents); not
+       *                     combined with ibc
        *
        * When ibc and O_unpert are both non-null, adds correction terms (either one null
        * skips them):
@@ -98,16 +102,16 @@ namespace methods {
                                  nda::ArrayOfRank<1> auto const& kp_trev,
                                  nda::ArrayOfRank<1> auto const& kpq_map,
                                  const lr_ibc_DeltaX* ibc = nullptr,
-                                 const O_unpert_4D_t* O_unpert = nullptr) {
+                                 const O_unpert_4D_t* O_unpert = nullptr,
+                                 const pivot_pair_mask_t* mask = nullptr) {
         _primary_to_aux_impl<false>(ip, iq, O_Iab, O_IPQ, thc, kp_to_ibz, kp_trev, kpq_map,
-                                    ibc, O_unpert);
+                                    ibc, O_unpert, mask);
       }
 
       /**
-       * LR aux→primary (rank-4 distributed → shared window):
-       *   O_Iab[offset + ·] += scl · X(k+q)† · O_PQ(k) · X(k)
-       * for every (s,k), into the ns·nkpts·nbnd² contiguous window elements starting at
-       * flat `offset` (0 for a (s,k,a,b) window, a τ slab of a (t,s,k,a,b) one).
+       * LR aux→primary (rank-4 distributed → shared (s,k,a,b) window):
+       *   O_Iab += scl · X(k+q)† · O_PQ(k) · X(k)
+       * for every (s,k).
        *
        * Each rank contracts its (P,Q) tile into a full (s,k,a,b) partial; the partials
        * are summed over `node_comm` with shm::reduce_scatter_add, each of its ranks
@@ -115,9 +119,8 @@ namespace methods {
        * nodes and does not synchronize the window: the stripes are disjoint, so a group
        * of these calls races with nothing.
        *
-       * `node_comm` is the node split of O_IPQ's communicator: O_Iab.node_comm() when
-       * O_IPQ lives on the window's communicator (lr_hf), the τ pool's node split when it
-       * lives on a pool (lr_gw, one τ slab per pool).
+       * `node_comm` is the node split of O_IPQ's communicator (O_Iab.node_comm() for lr_hf).
+       * The linear-response Σ and the field-lift Fock matrix project with thc_solver_comm::two_stage_a2p_t instead.
        *
        * Caller's side of the contract:
        *   - zero O_Iab before the first call of a group (this accumulates with +=,
@@ -134,33 +137,27 @@ namespace methods {
        * @param O_IPQ     - [INPUT] tensor in auxiliary basis (ns, nkpts_ibz, NP, NP),
        *                    (s,k) undivided
        * @param O_Iab     - [OUTPUT] window whose last two axes are (nbnd, nbnd), accumulated
-       * @param offset    - [INPUT] flat window offset of the (s,k,a,b) block
        * @param node_comm - [INPUT] node split of O_IPQ's communicator
        * @param thc       - [INPUT] THC-ERI handler
        * @param kp_map    - [INPUT] IBZ k → full BZ k mapping, i.e. ks_to_k(0) (nkpts_ibz,)
        * @param kpq_map   - [INPUT] full BZ k → full BZ k+q mapping (nkpts,)
-       * @param Timer     - [INPUT] optional sub-clock manager: SIGMA_A2P_ALLOC for the
-       *                    scratch, SIGMA_A2P_GEMM for the local contraction and
-       *                    SIGMA_A2P_REDUCE for the reduce-scatter and stripe add.
-       * @param O_buf     - [INPUT/OUTPUT] optional caller-owned (ns·nkpts, nbnd, nbnd)
-       *                    scratch, resized on shape mismatch; allocated per call if null.
+       * @param Timer     - [INPUT] optional sub-clock manager: SIGMA_A2P_GEMM for the local
+       *                    contraction and SIGMA_A2P_REDUCE for the reduce-scatter and stripe add.
        */
       template<nda::MemoryArray AF_t, nda::MemoryArray Array_aux_t, typename communicator_t>
       static void aux_to_primary(int ip, int iq,
                                  ComplexType scl,
                                  const memory::darray_t<Array_aux_t, communicator_t>& O_IPQ,
                                  sArray_t<AF_t>& O_Iab,
-                                 long offset,
                                  mpi3::shared_communicator& node_comm,
                                  THC_ERI auto& thc,
                                  nda::ArrayOfRank<1> auto const& kp_map,
                                  nda::ArrayOfRank<1> auto const& kpq_map,
-                                 utils::TimerManager* Timer = nullptr,
-                                 nda::array<ComplexType, 3>* O_buf = nullptr) {
+                                 utils::TimerManager* Timer = nullptr) {
         static_assert(nda::get_rank<Array_aux_t> == 4,
                       "lr_thc_comm::aux_to_primary: aux rank must be 4");
-        constexpr int R = nda::get_rank<AF_t>;
-        static_assert(R >= 4, "lr_thc_comm::aux_to_primary: primary rank must be >= 4");
+        static_assert(nda::get_rank<AF_t> == 4, "lr_thc_comm::aux_to_primary: primary rank must be 4");
+        constexpr int R = 4;
 
         auto pgrid = O_IPQ.grid();
         long ns = O_IPQ.global_shape()[0];
@@ -184,19 +181,12 @@ namespace methods {
                      "lr_thc_comm::aux_to_primary: node_comm does not partition the aux "
                      "array's communicator ({} of {} ranks)", covered, gcomm.size());
 
-        nda::array<ComplexType, 3> O_buf_own;
-        if (Timer) Timer->start("SIGMA_A2P_ALLOC");
-        if (O_buf == nullptr) O_buf = &O_buf_own;
-        if (O_buf->shape() != shape_t<3>{ns * nkpts, nbnd, nbnd})
-          O_buf->resize(ns * nkpts, nbnd, nbnd);
-        if (Timer) Timer->stop("SIGMA_A2P_ALLOC");
-
+        nda::array<ComplexType, 3> O_buf;
         _aux_to_primary_gemm(ip, iq, O_IPQ.local(), nbnd, thc, kp_map, kpq_map,
-                             org[1], org[2], org[3], Timer, *O_buf);
+                             org[1], org[2], org[3], Timer, O_buf);
 
         if (Timer) Timer->start("SIGMA_A2P_REDUCE");
-        math::shm::reduce_scatter_add(O_Iab, node_comm, O_buf->data(), offset,
-                                      long(O_buf->size()), scl);
+        math::shm::reduce_scatter_add(O_Iab, node_comm, O_buf.data(), 0, long(O_buf.size()), scl);
         if (Timer) Timer->stop("SIGMA_A2P_REDUCE");
       }
 
@@ -340,7 +330,8 @@ namespace methods {
        *
        * Uses the identity: [O_PQ]^T = conj( X_R @ O^H @ X_L^H )
        * where X_L = X(k+q) and X_R = X(k) in the standard transform.
-       * Caller passes the original O (not O^H). Returns [O_PQ]^T directly.
+       * Caller passes the original O (not O^H). Returns [O_PQ]^T directly. With a pivot-pair mask only its active
+       * blocks of the output [O_PQ]^T are computed (as primary_to_aux).
        */
       template<nda::MemoryArray Array_primary_t, nda::MemoryArray Array_aux_t, typename communicator_t,
                typename O_unpert_4D_t = nda::array<ComplexType, 4>>
@@ -352,9 +343,10 @@ namespace methods {
                                  nda::ArrayOfRank<1> auto const& kp_trev,
                                  nda::ArrayOfRank<1> auto const& kpq_map,
                                  const lr_ibc_DeltaX* ibc = nullptr,
-                                 const O_unpert_4D_t* O_unpert = nullptr) {
+                                 const O_unpert_4D_t* O_unpert = nullptr,
+                                 const pivot_pair_mask_t* mask = nullptr) {
         _primary_to_aux_impl<true>(ip, iq, O_Iab, O_IPQ, thc, kp_to_ibz, kp_trev, kpq_map,
-                                   ibc, O_unpert);
+                                   ibc, O_unpert, mask);
       }
 
     private:
@@ -384,7 +376,8 @@ namespace methods {
                                        nda::ArrayOfRank<1> auto const& kp_trev,
                                        nda::ArrayOfRank<1> auto const& kpq_map,
                                        const lr_ibc_DeltaX* ibc,
-                                       const O_unpert_4D_t* O_unpert) {
+                                       const O_unpert_4D_t* O_unpert,
+                                       const pivot_pair_mask_t* mask) {
         static_assert(nda::get_rank<Array_primary_t> == 4,
                       "lr_thc_comm::primary_to_aux: rank must be 4");
         constexpr const char* fn = transposed ? "primary_to_aux_transposed" : "primary_to_aux";
@@ -405,6 +398,9 @@ namespace methods {
         utils::check(NP_loc+P_offset <= thc.Np(), "lr_thc_comm::{}: NP_loc+P_offset > thc.Np()", fn);
         utils::check(NQ_loc+Q_offset <= thc.Np(), "lr_thc_comm::{}: NQ_loc+Q_offset > thc.Np()", fn);
         bool has_deltax = ibc && O_unpert;
+        utils::check(!mask || (!has_deltax && mask->NP_loc == NP_loc && mask->NQ_loc == NQ_loc &&
+                               mask->P_origin == P_offset && mask->Q_origin == Q_offset),
+                     "lr_thc_comm::{}: the pivot-pair mask must match the local tile (extent and global origin) and excludes DeltaX", fn);
         if (has_deltax) {
           utils::check(nkpts_ibz == nkpts,
                        "lr_thc_comm::{}: DeltaX correction requires full BZ grid (nkpts_ibz={} != nkpts={})",
@@ -438,8 +434,19 @@ namespace methods {
               left_times(O_skab(s, kp_map(k), all, all));
             }
 
-            // Osk_PQ = Ask_Pb * conj(Xsk_Qb)
-            math::detail::gemm_guarded(Ask_Pb, nda::dagger(Xsk_Pa_r(O_Q_rng, all)), O_PQ);
+            if (mask) {
+              // Osk_PQ = Ask_Pb * conj(Xsk_Qb) on the active blocks only
+              for (auto const& g : mask->groups)
+                for (auto const& b : g.blocks) {
+                  auto block = O_PQ(nda::range(g.P0, g.P1), nda::range(b.Q0, b.Q1));
+                  math::detail::gemm_guarded(Ask_Pb(nda::range(g.P0, g.P1), all),
+                                             nda::dagger(Xsk_Pa_r(nda::range(Q_offset + b.Q0, Q_offset + b.Q1), all)), block);
+                  if constexpr (transposed) block = nda::conj(block);
+                }
+            } else {
+              // Osk_PQ = Ask_Pb * conj(Xsk_Qb)
+              math::detail::gemm_guarded(Ask_Pb, nda::dagger(Xsk_Pa_r(O_Q_rng, all)), O_PQ);
+            }
 
             if (has_deltax) {
               auto DX_q  = ibc->DeltaX(s, k, all, all);         // δ^q X(k), stored at index k
@@ -469,8 +476,10 @@ namespace methods {
           }
         }
 
-        // Conjugate output (applies to both standard and DeltaX terms)
-        if constexpr (transposed) O_skPQ = nda::conj(O_skPQ);
+        // The masked path conjugates only the blocks it wrote. Inactive entries can be uninitialized.
+        if constexpr (transposed) {
+          if (!mask) O_skPQ = nda::conj(O_skPQ);
+        }
       }
 
       /**
@@ -524,7 +533,6 @@ namespace methods {
         const bool q_first = (NP_loc <= NQ_loc);
         nda::array<ComplexType, 2> Ask_buf(q_first ? NP_loc : nbnd,
                                            q_first ? nbnd : NQ_loc);
-
         // Caller-owned buffer holding local (t,s,k) slices of O_iab. It needs no
         // zeroing: the loop below closes every (i,·,·) block with a 3-argument gemm,
         // i.e. β = 0, so the whole buffer is assigned before it is read.
