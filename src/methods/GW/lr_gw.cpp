@@ -1123,7 +1123,9 @@ namespace methods {
           size_t ik = _stars ? _stars->k.representatives[slot] : slot;
 
           size_t it_pos = (it < nt_half) ? it : nts - it - 1;
-          RealType factor = -1.0 * MF->madelung() * eps_inv_head(it_pos).real();
+          // Δε⁻¹ of a non-Hermitian source is complex (term 2); the equilibrium head of term 1 is real up to round-off
+          const ComplexType head = is_unpert_G ? eps_inv_head(it_pos) : ComplexType(eps_inv_head(it_pos).real());
+          const ComplexType factor = -1.0 * MF->madelung() * head;
 
           auto Sigma_ij = Sigma_loc(it, is, compact_sigma ? slot : ik, nda::ellipsis{});
           auto S_kq = S_skij(is, _kpq_map(ik), all, all);  // S at k+q
@@ -1138,7 +1140,7 @@ namespace methods {
             auto DeltaG_ab = DeltaG_tskij(it, is, compact_G ? slot : ik, nda::ellipsis{});
             nda::blas::gemm(S_kq, DeltaG_ab, buffer_ib);
           }
-          nda::blas::gemm(ComplexType(factor), buffer_ib, S_k, ComplexType(1.0), Sigma_ij);
+          nda::blas::gemm(factor, buffer_ib, S_k, ComplexType(1.0), Sigma_ij);
         }
         sDeltaSigma_tskij.node_sync();
         sDeltaSigma_tskij.communicator()->barrier();
