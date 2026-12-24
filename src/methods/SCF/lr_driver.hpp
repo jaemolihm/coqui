@@ -295,10 +295,13 @@ struct lr_params {
   /// A count rather than a flag because print_memory_estimate sizes the ω stores
   /// from it. See lr_hessian.hpp for the functional and its conventions.
   long hessian_nmodes = 0;
-  /// count_dynamic_modes of the caller's mode records: the number of ΔH(iω) slices of the caller's node-shared stack.
-  /// Sizes the "ΔH(iω) caller stack" line of the memory report and, with a hessian, its striped ΔH(iω) store;
+  /// count_dynamic_modes of the caller's mode records, the number of modes with a ΔH(iω). Sizes the node-shared ΔH(iω)
+  /// line of the memory report (see dynamic_source_gathered) and, with a hessian, its striped ΔH(iω) store;
   /// > 0 iff DeltaH_wskij is set at lr_setup (checked there; a phase that sets its source after lr_setup keeps 0).
   long nmodes_dynamic_source = 0;
+  /// true: the caller keeps the ΔH(iω) of the modes in the hessian's striped store and holds one node-shared slice,
+  /// refilled per mode (lr_mode_source::sDeltaH_gather); else the caller holds all of them. Read by the memory report.
+  bool dynamic_source_gathered = false;
 
   bool has_deltax() const { return sDeltaX_left && sDeltaX_right; }
   bool has_dynamic_source() const { return DeltaH_wskij.has_value(); }
@@ -478,8 +481,10 @@ public:
    * optional caches are not listed). Without it the Π and Σ work buffers are listed in their steps.
    * `n_U_RPQ` is the number of U(R)_PQ arrays held by the lr_hf objects.
    * `q_node_factor` is the busiest node's share of a q-distributed array relative to an even split over the nodes.
+   * `nk_G` is the number of k points of the unperturbed G (the IBZ with lr_params::ibz_G_map), `source_gathered` is
+   * lr_params::dynamic_source_gathered.
    */
-  void print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
+  void print_memory_estimate(long NP, bool any_Sigma, bool needs_dW, long nk_G, bool source_gathered,
                              long n_sigma_prev = 0,
                              lr_hist_t inner_hist = {},
                              bool need_Delta_mu = false,

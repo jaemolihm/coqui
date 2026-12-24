@@ -1416,6 +1416,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     p.vector_source = true;
     p.hessian_nmodes = n_modes;
     p.nmodes_dynamic_source = count_dynamic_modes(modes);
+    p.dynamic_source_gathered = true;  // the field modes share sVE_wskij, the extra modes have no ΔH(iω)
     p.hessian_stationary = true;
     // The hessian stores ΔG of every mode; an extra-mode solve of a Σ-free kernel has no dynamic source to trigger it
     p.save_DeltaG = with_extra;

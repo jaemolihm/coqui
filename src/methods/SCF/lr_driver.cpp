@@ -393,7 +393,8 @@ void lr_driver::lr_setup(
   const bool bare_U = (op_X && !p.exchange_static_W) || (pc_X && !p.precond_hsex);
   const bool hsex_U = (op_X && p.exchange_static_W) || (pc_X && p.precond_hsex);
   const int n_U_RPQ = p.hf_U_cache ? int(bare_U) + int(hsex_U) : int(op_X) + int(pc_X);
-  print_memory_estimate(thc.Np(), K.has_sigma(), K.sigma_G_dW, n_sigma_prev,
+  print_memory_estimate(thc.Np(), K.has_sigma(), K.sigma_G_dW, /*nk_G=*/sG_wskij.shape()[2], p.dynamic_source_gathered,
+                        n_sigma_prev,
                         inner_hist, p.fix_density && _lr_dyson.is_q_gamma(),
                         p.exchange_static_W || p.precond_hsex,
                         p.hessian_stationary ? p.hessian_nmodes : 0,
@@ -1360,7 +1361,7 @@ std::tuple<int, ComplexType> lr_driver::lr_solve_one(
 }
 
 
-void lr_driver::print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
+void lr_driver::print_memory_estimate(long NP, bool any_Sigma, bool needs_dW, long nk_G, bool source_gathered,
                                       long n_sigma_prev,
                                       lr_hist_t inner_hist,
                                       bool need_Delta_mu,
@@ -1412,23 +1413,26 @@ void lr_driver::print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
   auto aux4   = [&](long n0) { return double(n0) * nq * NP * NP; };        // (n0,nq,NP,NP)
   auto aux5   = [&](long n0) { return double(n0) * ns * nq * NP * NP; };   // (n0,ns,nq,NP,NP)
 
-  auto shp5b = [&](long n0) { return fmt::format("({},{},{},{},{})", n0, ns, nki, nb, nb); };
+  auto G5     = [&](long n0) { return double(n0) * ns * nk_G * nb * nb; };  // (n0,ns,nk_G,nb,nb)
+  auto shpG   = [&](long n0) { return fmt::format("({},{},{},{},{})", n0, ns, nk_G, nb, nb); };
   auto shp5r = [&](long n0) { return fmt::format("({},{},{},{},{})", n0, ns, nkr, nb, nb); };
   auto shp4a = [&](long n0) { return fmt::format("({},{},{},{})", n0, nq, NP, NP); };
   auto shp5a = [&](long n0) { return fmt::format("({},{},{},{},{})", n0, ns, nq, NP, NP); };
 
   // --- Persistent, shared (replicated per node), band basis ~ nk·nt·nb² ---
   if (_sG_tskij.has_value())
-    arrays.push_back({"sG_tskij",     shp5b(nt), band5(nt), false, PERSIST});
+    arrays.push_back({"sG_tskij",     shpG(nt), G5(nt), false, PERSIST});
   arrays.push_back({"sDeltaG_tskij",  shp5r(nt), resp5(nt), false, PERSIST});
-  arrays.push_back({"sG_wskij",       shp5b(nw), band5(nw), false, PERSIST});
+  arrays.push_back({"sG_wskij",       shpG(nw), G5(nw), false, PERSIST});
   if (any_Sigma) {
     arrays.push_back({"sDeltaSigma_tskij", shp5r(nt), resp5(nt), false, PERSIST});
   }
-  // The caller's node-shared ΔH(iω) stack, one slice per mode record that carries a dynamic source.
+  // The caller's node-shared ΔH(iω): one slice per mode record that carries a dynamic source, or with a gathered source
+  // the one slice refilled per mode.
   if (nmodes_dynamic_source > 0) {
-    arrays.push_back({"ΔH(iω) caller stack", fmt::format("{}x{}", nmodes_dynamic_source, shp5r(nw)),
-                      double(nmodes_dynamic_source) * resp5(nw), false, PERSIST});
+    const long n_held = source_gathered ? 1 : nmodes_dynamic_source;
+    arrays.push_back({source_gathered ? "ΔH(iω) gathered" : "ΔH(iω) caller stack",
+                      fmt::format("{}x{}", n_held, shp5r(nw)), double(n_held) * resp5(nw), false, PERSIST});
   }
 
   // --- Persistent, striped over the global comm (each rank keeps one element
@@ -1452,7 +1456,8 @@ void lr_driver::print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
   push_hist(inner_hist, _gcr ? "GCR basis" : "DIIS history");
 
   // Stationary hessian estimator: the ω stores ΔΣ_λ(iω) and ΔG_p(iω), filled after each mode's solve, so that the
-  // solves hold those of the previous modes. The evaluation holds all of them, the ΔH(iω) stores and ΔG'(iω).
+  // solves hold those of the previous modes. The evaluation holds all of them, the ΔH(iω) stores and ΔG'(iω). A
+  // gathered source is stored before the solves, so its stores are held by the solves too.
   if (hessian_nmodes > 0 && (any_Sigma || nmodes_dynamic_source > 0)) {
     const long n_w = any_Sigma ? 2 : 1;   // ΔΣ and ΔG, or ΔG alone
     const std::string stored = any_Sigma ? "(ΔΣ,ΔG)" : "(ΔG)";
@@ -1464,7 +1469,7 @@ void lr_driver::print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
     arrays.push_back({"ΔG'(iω) (hessian)", shp5r(nw), resp5(nw), true, T_HESS});
     if (nmodes_dynamic_source > 0)
       arrays.push_back({"hessian ω stores (ΔH)", fmt::format("{}x{}", nmodes_dynamic_source, shp5r(nw)),
-                        double(nmodes_dynamic_source) * resp5(nw), true, T_HESS});
+                        double(nmodes_dynamic_source) * resp5(nw), true, source_gathered ? PERSIST : T_HESS});
   }
 
   // --- Persistent, distributed, band basis ---
@@ -1585,12 +1590,6 @@ void lr_driver::print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
                       (Y + C) * _mpi->comm.size(), true, field_stars ? PERSIST : T_SIGMA});
   }
 
-  // Outside the listed arrays, per rank: Python, libraries, MPI, the send/receive buffers of the redistributes and the
-  // tile/τ imbalance. Empirical, fitted on one run with nk=864 and 96 ranks per node
-  const long ranks_per_node = (_mpi->comm.size() + n_nodes - 1) / n_nodes;
-  constexpr double residual_GB_per_rank = 1.0;
-  const double residual_GB = residual_GB_per_rank * double(ranks_per_node);
-
   // Persistent totals and the busiest node's share of each step
   double shared_GB = 0.0, dist_GB = 0.0, dist_per_node_GB = 0.0;   // persistent
   std::array<double, N_LIFE> step_GB{};                            // per node
@@ -1605,7 +1604,7 @@ void lr_driver::print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
   }
   if (hessian_nmodes > 0) step_GB[T_HESS] += step_GB[T_DYSON];   // the evaluation runs Dyson solves
   const long peak_step = std::max_element(step_GB.begin(), step_GB.end()) - step_GB.begin();
-  const double total_per_node_GB = shared_GB + dist_per_node_GB + residual_GB;
+  const double total_per_node_GB = shared_GB + dist_per_node_GB;
   const double peak_per_node_GB = total_per_node_GB + step_GB[peak_step];
 
   // Level-2 breakdown (printed before the level-1 totals).
@@ -1621,10 +1620,6 @@ void lr_driver::print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
           shared_GB, n_nodes);
   app_log(2, "    persistent distributed: {:9.3f} GB/node  (busiest of {} node(s); {:.3f} GB in total)",
           dist_per_node_GB, n_nodes, dist_GB);
-  app_log(2, "    per-rank residual:      {:9.3f} GB/node  (empirical {:.1f} GB x {} ranks: Python, libraries, MPI, "
-             "redistribute buffers, tile/τ imbalance)", residual_GB, residual_GB_per_rank, ranks_per_node);
-  if (field_stars)
-    app_log(2, "    (field stars: optional caches not included)");
   for (int i = PERSIST + 1; i < N_LIFE; ++i)
     if (step_GB[i] > 0.0)
       app_log(2, "    + {}{:9.3f} GB/node{}", pad(std::string(life_str[i]) + ":", 22), step_GB[i],
@@ -1637,6 +1632,12 @@ void lr_driver::print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
 
   app_log(1, "  Estimated LR memory (persistent): {:.3f} GB/node", total_per_node_GB);
   app_log(1, "  Estimated LR memory (peak):       {:.3f} GB/node", peak_per_node_GB);
+  // Outside the listed arrays, per rank; the range is that of measured runs (0.2 to 1.2 GB per rank)
+  const long ranks_per_node = (_mpi->comm.size() + n_nodes - 1) / n_nodes;
+  app_log(1, "  Peak with the unlisted memory included:  {:.1f} to {:.1f} GB/node (0.2 to 1.2 GB per rank in measured runs: "
+             "Python, libraries, MPI, aux-array redistribute buffers, imbalance{})",
+          peak_per_node_GB + 0.2 * ranks_per_node, peak_per_node_GB + 1.2 * ranks_per_node,
+          field_stars ? "; optional field-star caches excluded" : "");
   app_log(2, "");
 }
 
