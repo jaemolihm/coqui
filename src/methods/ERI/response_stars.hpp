@@ -296,6 +296,21 @@ struct response_stars {
     nda::blas::gemm(ComplexType(1), tmp, u_right, ComplexType(0), dst);
   }
 
+  /// The inverse of rotate: src = χ u_left dst u_right†, or its transpose for an antiunitary member (or stabilizer) i, on
+  /// the active bands. It takes a matrix at the member back to the representative. Called by source_overlaps and
+  /// partner_source (SCF/lr_partners.cpp), which need the sources rotated to the representatives.
+  void rotate_back(long i, star_character const& character, auto const& at_member, auto&& at_rep, auto& tmp) const {
+    auto u_right = sewing_right.local()(i, nda::ellipsis{});
+    auto u_left = sewing_left ? sewing_left->local()(i, nda::ellipsis{}) : u_right;
+    // 1. A = factor^* u_left at_member u_right†  (|factor| = 1, u unitary on the active bands)
+    nda::blas::gemm(std::conj(factor(i, character)), u_left, at_member, ComplexType(0), tmp);
+    nda::blas::gemm(ComplexType(1), tmp, nda::dagger(u_right), ComplexType(0), at_rep);
+    // 2. antiunitary i: at_rep = A^T
+    if (k.anti[i])
+      for (long a = 0; a < at_rep.extent(0); ++a)
+        for (long b = 0; b < a; ++b) std::swap(at_rep(a, b), at_rep(b, a));
+  }
+
   /// Fill every representative slot of the star set `to` from the compact array `src` of this star set, where this
   /// set is the larger group (`to`'s group is a subgroup, both on the same mesh):
   ///   dst(l, s) = src(l, slot of i) if i is a representative of this set, else  g_i · src(l, slot of rep(i)),

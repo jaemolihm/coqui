@@ -1,0 +1,160 @@
+/**
+ * ==========================================================================
+ * CoQuí: Correlated Quantum ínterface
+ *
+ * Copyright (c) 2022-2026 Simons Foundation & The CoQuí developer team
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ * ==========================================================================
+ */
+
+#ifndef COQUI_LR_PARTNERS_HPP
+#define COQUI_LR_PARTNERS_HPP
+
+#include <array>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "configuration.hpp"
+#include "mean_field/symmetry/irrep_partners.hpp"
+#include "methods/ERI/response_stars.hpp"
+#include "methods/ERI/thc_reader_t.hpp"
+#include "methods/SCF/lr_driver.hpp"
+
+/**
+ * Linear response on irrep partners: from the static sources ΔV_m of a run to the few partner sources that are solved,
+ * each on the stars of its own subgroup H, and from their responses back to the user modes. The group theory is
+ * mean_field/symmetry/irrep_partners.hpp; here D(S) comes from the sources on the k mesh, and the sources live on stars.
+ */
+namespace methods {
+
+/// The irrep partners of the sources of one run, built by find_lr_partners.
+struct lr_partner_set {
+  /// stars of the candidate operations: those of the parent group that keep Q and map the k mesh onto itself
+  std::unique_ptr<response_stars> group;
+  /// one entry per irrep in the span of the sources; `subgroup` and `coset` index group->operations
+  std::vector<mf::irrep_partners_t> irreps;
+  /// ΔV(-k-Q) = η ΔV(k)^T: +1 or -1; 0 if the sources have no common η, then `irreps` is empty
+  int eta = 0;
+  /// largest residual r(S) = ‖S E - E D(S)‖ / ‖E‖ of the operations in use
+  double max_defect = 0.0;
+
+  /// H of an irrep, in the order of its characters: the operations of the stars its partners are solved on
+  std::vector<utils::symm_op> subgroup_operations(long irrep) const {
+    std::vector<utils::symm_op> ops;
+    for (long g : irreps[irrep].subgroup) ops.push_back(group->operations[g]);
+    return ops;
+  }
+  /// The law (χ, η) of the partners of an irrep on stars of subgroup_operations(irrep)
+  star_character character(long irrep) const { return {irreps[irrep].chi, eta}; }
+};
+
+/// The operations of `ops`, in their order, that keep Q (SQ = Q + G) and map every point of the mesh `kpts_crys`
+/// (crystal coordinates) onto the mesh. Called by find_lr_partners and partner_path_ineligible_reason.
+std::vector<utils::symm_op> mesh_operations(nda::array<double, 2> const& kpts_crys,
+                                            std::vector<utils::symm_op> const& ops, std::array<double, 3> const& Q);
+
+/// Overlaps of the sources with their images under the operations of stars, built by source_overlaps.
+struct lr_source_overlaps {
+  /// (n_g + 1, n_mode, n_mode): M(g) = <ΔV_m|S_g ΔV_n> for the operations of the stars, M(n_g) = <ΔV_m|Θ ΔV_n> with
+  /// Θ: ΔV(k) -> ΔV(-k-Q)^T
+  nda::array<ComplexType, 3> M;
+  /// per operation S of the stars: number of mesh points with Sk = k plus the number with -Sk - Q = k
+  std::vector<long> n_fixed;
+};
+
+/**
+ * Overlaps <ΔV_m|e ΔV_n> over the mesh for every e in G × {1, Θ}, G the operations of `stars` (operation 0 the identity),
+ * from the frame tensor over the representatives k0 of the stars,
+ *   Ṽ_m(h; k0) = h⁻¹[ΔV_m(h k0)],  h in G × {1, Θ},
+ *   <ΔV_m|e ΔV_n> = Σ_k0 1/|stab(k0)| Σ_h <Ṽ_m(e∘h; k0), Ṽ_n(h; k0)>.
+ * Every h is g_i∘s with g_i the operation of the member i = h k0 and s in the stabilizer of k0, so h⁻¹ = s⁻¹ g_i⁻¹ takes
+ * only the sewing the stars hold (rotate_back), and every image under G follows from one rotation of each source matrix.
+ * `DeltaH0_mskij` = (mode, s, k, nb, nb) on every k. Called by find_lr_partners. Collective on mpi.comm, the
+ * representatives are distributed over its ranks.
+ */
+lr_source_overlaps source_overlaps(utils::mpi_context_t<mpi3::communicator>& mpi, response_stars const& stars,
+                                   nda::array_const_view<ComplexType, 5> DeltaH0_mskij);
+
+/**
+ * The irrep partners of the sources `DeltaH0_mskij` = (mode, s, k, nb, nb), node-shared and given on every k, under the
+ * operations of `group`.
+ *
+ * With G the operations of `group` and Θ: ΔV(k) -> ΔV(-k-Q)^T, the overlaps <ΔV_m|e ΔV_n> of every e in G × {1, Θ} are
+ * sums over the representatives of `group` of the sources rotated back to them. From these: D(S) in an orthonormal basis
+ * of the span, η from D(Θ), and r(S). Operations with r(S) >= 1e-4 are not used (logged), so that a source that breaks a
+ * symmetry is solved without it. The global root then runs mf::find_irrep_partners and broadcasts.
+ *
+ * Collective on mpi.comm.
+ */
+lr_partner_set find_lr_partners(utils::mpi_context_t<mpi3::communicator>& mpi, std::unique_ptr<response_stars> group,
+                                nda::array_const_view<ComplexType, 5> DeltaH0_mskij);
+
+/**
+ * find_lr_partners for a run on the full-BZ view `thc`: the stars of the operations of `parent_ops` that pass
+ * mesh_operations, at Q = 0 with the IBZ k and q points of the parent mean field as representatives (as the W solve on the
+ * parent IBZ needs them). Called by the linear-response drivers. Collective on mpi.comm.
+ */
+lr_partner_set find_lr_partners(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_t& thc,
+                                std::vector<utils::symm_op> const& parent_ops, std::array<double, 3> const& Q,
+                                nda::array_const_view<ComplexType, 5> DeltaH0_mskij);
+
+/**
+ * The source of the first partner of copy `alpha` of `irrep`, φ_α = Σ_n partner(α, n) ΔV_n, on the representatives of
+ * `H_stars` (stars of set.subgroup_operations(irrep)): every representative takes the average over its star of the members
+ * rotated back to it, then over its little group (project_little_group), with set.character(irrep). The average over the
+ * whole star removes the part of the source that breaks the symmetry, so that its error enters the response only at second
+ * order in the hessian; the matrix at the representative alone would enter at first order.
+ *
+ * Called by the linear-response drivers for the ΔH0 of one solve. Collective on the node communicator; every node fills its
+ * own copy of sOut_skij = (s, slot, nb, nb).
+ */
+void partner_source(utils::mpi_context_t<mpi3::communicator>& mpi, lr_partner_set const& set, long irrep, long alpha,
+                    response_stars const& H_stars, nda::array_const_view<ComplexType, 5> DeltaH0_mskij,
+                    math::shm::shared_array<Array_view_4D_t>& sOut_skij);
+
+/**
+ * A G-invariant sesquilinear form of the user modes (a hessian <ΔV_m|ΔX_n>) from its values between the first partners,
+ * blocks[irrep](α, β) = <φ_α|ΔX_β>:  H_mn = Σ_irreps Σ_αβi C(α,i,m)^* blocks(α, β) C(β,i,n). Different irreps do not
+ * couple. Called by the linear-response drivers after the last solve.
+ */
+nda::array<ComplexType, 2> rebuild_form(lr_partner_set const& set, std::vector<nda::array<ComplexType, 2>> const& blocks);
+
+/// The settings of a run that decide whether the partner path can take it.
+struct lr_partner_options {
+  lr_kernel_spec kernel;            ///< the kernel of the method
+  bool exchange_static_W = false;   ///< method HSEX
+  std::string iter_alg = "GCR";
+  std::string unperturbed = "checkpoint";
+  bool recompute_W = false, reuse_W = false;
+  bool dynamic_source = false, embedding = false, ibc_or_DeltaV = false, qp_static_sigma = false,
+       split_sigma_terms = false, include_xc = false, exclude_hartree_head = false;
+};
+
+/**
+ * Why a run cannot take the partner path, as far as the mean field, the THC and the options show it, or "" if it can.
+ * Not covered, since it needs the sources: a common η (lr_partner_set::eta), and η = -1 with a ΔW rung.
+ *
+ * Called by the linear-response drivers before any work, to choose the path or to abort with the reason. Collective (the
+ * pivot symmetry of the THC is built on first use).
+ *
+ * @param thc - [INPUT] the THC of the run; its mean field must be a full-BZ view for the partner path
+ * @param Q   - [INPUT] wavevector of the sources, crystal coordinates
+ */
+std::string partner_path_ineligible_reason(thc_reader_t& thc, std::array<double, 3> const& Q,
+                                           lr_partner_options const& options);
+
+}  // namespace methods
+
+#endif

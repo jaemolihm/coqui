@@ -41,6 +41,7 @@
 #include "numerics/fft/nda.hpp"
 #include "numerics/fft/fft_kR.hpp"
 #include "methods/tests/test_common.hpp"
+#include "methods/ERI/tests/star_mock.hpp"
 
 namespace bdft_tests {
 using namespace methods;
@@ -102,30 +103,6 @@ TEST_CASE("pair_orbit_maps_c4", "[pivot_symmetry]") {
       for (long h = 0; h < nsym; ++h)
         REQUIRE(rP * Np + rQ <= ps.op_perm(h, P) * Np + ps.op_perm(h, Q));
     }
-}
-
-// C4v group of the square lattice in crystal coordinates (C4^k and C4^k times the mirror swapping the two axes), no translation.
-static std::vector<utils::symm_op> c4v_symm_list() {
-  std::vector<utils::symm_op> symm_list(8);
-  double R1[3][3] = {{0, -1, 0}, {1, 0, 0}, {0, 0, 1}}, Mx[3][3] = {{0, 1, 0}, {1, 0, 0}, {0, 0, 1}};
-  double Rk[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
-  for (long k = 0; k < 4; ++k) {
-    double RM[3][3];
-    for (int a = 0; a < 3; ++a)
-      for (int b = 0; b < 3; ++b) RM[a][b] = Rk[a][0] * Mx[0][b] + Rk[a][1] * Mx[1][b] + Rk[a][2] * Mx[2][b];
-    for (int a = 0; a < 3; ++a)
-      for (int b = 0; b < 3; ++b) {
-        symm_list[k].R(a, b) = Rk[a][b]; symm_list[k].Rinv(a, b) = Rk[b][a];
-        symm_list[4 + k].R(a, b) = RM[a][b]; symm_list[4 + k].Rinv(a, b) = RM[b][a];
-      }
-    symm_list[k].ft = 0.0; symm_list[4 + k].ft = 0.0;
-    double next[3][3];
-    for (int a = 0; a < 3; ++a)
-      for (int b = 0; b < 3; ++b) next[a][b] = R1[a][0] * Rk[0][b] + R1[a][1] * Rk[1][b] + R1[a][2] * Rk[2][b];
-    for (int a = 0; a < 3; ++a)
-      for (int b = 0; b < 3; ++b) Rk[a][b] = next[a][b];
-  }
-  return symm_list;
 }
 
 // The n x n mesh of pivots (a, b, 0) with the permutation pi_g(P) = index of Rinv_g r_P of every operation of symm_list.
@@ -288,51 +265,6 @@ TEST_CASE("mesh_stars_compact_W", "[pivot_symmetry]") {
 // The orbitals X(k) are random unitary (nbnd = Np), so M(k) = X(k+Q)^† A(k) X(k) and every sewing fit is exact.
 
 // Mean field and THC with the members that response_stars, response_pairs and lift_response_pairs read
-struct star_mock_mf {
-  nda::array<double, 2> kpts;       // crystal
-  nda::array<long, 1> grid;
-  long nb;
-  long nbnd() const { return nb; }
-  long nbnd_k(long) const { return nb; }
-  long nspin() const { return 1; }
-  long nkpts() const { return kpts.extent(0); }
-  nda::array<double, 2> const& kpts_crystal() const { return kpts; }
-  nda::array<double, 2> const& Qpts() const { return kpts; }
-  nda::array<long, 1> const& kp_grid() const { return grid; }
-};
-// found by argument-dependent lookup: the mock q points are crystal already
-static nda::array<double, 2> qpts_to_crystal(star_mock_mf const&, nda::array<double, 2> const& q) { return q; }
-
-struct star_mock_grid {
-  nda::array<long, 1> m;
-  nda::array<long, 1> const& mesh() const { return m; }
-};
-struct star_mock_thc {
-  decltype(utils::make_unit_test_mpi_context()) context;
-  std::shared_ptr<star_mock_mf> mf;
-  mutable nda::array<ComplexType, 3> orb;   // (nk, Np, nb)
-  nda::array<long, 1> points;
-  star_mock_grid g;
-  auto& mpi() const { return context; }
-  auto& MF() const { return mf; }
-  long Np() const { return points.size(); }
-  nda::array<long, 1> const& ri() const { return points; }
-  star_mock_grid const& rho_g() const { return g; }
-  nda::array_view<ComplexType, 2> X(long, long, long k) const { return orb(k, nda::ellipsis{}); }
-};
-
-// C3 group of the hexagonal lattice in crystal coordinates
-static std::vector<utils::symm_op> c3_symm_list() {
-  std::vector<utils::symm_op> ops(3);
-  double R[3][3][3] = {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}, {{0, -1, 0}, {1, -1, 0}, {0, 0, 1}}, {{-1, 1, 0}, {-1, 0, 0}, {0, 0, 1}}};
-  for (int g = 0; g < 3; ++g) {
-    for (int a = 0; a < 3; ++a)
-      for (int b = 0; b < 3; ++b) { ops[g].R(a, b) = R[g][a][b]; ops[g].Rinv(a, b) = R[(3 - g) % 3][a][b]; }
-    ops[g].ft = 0.0;
-  }
-  return ops;
-}
-
 struct star_case {
   star_mock_thc thc;
   std::vector<utils::symm_op> ops;
@@ -341,24 +273,6 @@ struct star_case {
   nda::array<ComplexType, 3> A;   // (k, P, Q) dense kernel
   nda::array<ComplexType, 3> M;   // (k, n, m) its band matrices
 };
-
-// random n x n unitary (modified Gram-Schmidt)
-static nda::array<ComplexType, 2> random_unitary(long n, std::mt19937& gen) {
-  std::normal_distribution<double> dist;
-  nda::array<ComplexType, 2> u(n, n);
-  for (auto& x : u) x = ComplexType(dist(gen), dist(gen));
-  for (long j = 0; j < n; ++j) {
-    for (long i = 0; i < j; ++i) {
-      ComplexType o = 0.0;
-      for (long r = 0; r < n; ++r) o += std::conj(u(r, i)) * u(r, j);
-      for (long r = 0; r < n; ++r) u(r, j) -= o * u(r, i);
-    }
-    double norm = 0.0;
-    for (long r = 0; r < n; ++r) norm += std::norm(u(r, j));
-    for (long r = 0; r < n; ++r) u(r, j) /= std::sqrt(norm);
-  }
-  return u;
-}
 
 // chi(ops[g]) = exp(2 pi i j g / |H|) for the cyclic group ops = {S^g}
 static star_case make_star_case(std::vector<utils::symm_op> const& ops, long n, std::array<double, 3> const& Q, long j, int eta) {
@@ -509,6 +423,28 @@ TEST_CASE("response_stars_star_law", "[pivot_symmetry]") {
   REQUIRE(worst_member < 1e-12);
   REQUIRE(worst_keep < 1e-12);
   REQUIRE(worst_idem < 1e-12);
+}
+
+// Compare rotate_back(rotate(X)) with the random band matrix X on every member and stabilizer of the k stars: rotate_back
+// inverts rotate for complex characters, eta = ±1, transpose members and, at Q != 0, the two different sewing matrices.
+TEST_CASE("response_stars_rotate_back", "[pivot_symmetry]") {
+  double worst = 0;
+  for_star_cases([&](star_case& c, std::string const&) {
+    response_stars stars(c.thc.context->comm, c.thc, c.ops, c.Q);
+    const long nb = c.thc.Np();
+    std::mt19937 gen(5);
+    std::normal_distribution<double> dist;
+    nda::array<ComplexType, 2> x(nb, nb), member(nb, nb), back(nb, nb), tmp(nb, nb);
+    for (long i = 0; i < long(stars.k.target.size()); ++i) {
+      for (auto& v : x) v = ComplexType(dist(gen), dist(gen));
+      stars.rotate(i, c.character, x, member, tmp);
+      stars.rotate_back(i, c.character, member, back, tmp);
+      back -= x;
+      worst = std::max(worst, nda::frobenius_norm(back) / nda::frobenius_norm(x));
+    }
+  });
+  app_log(1, "response_stars_rotate_back: worst {:.3e}", worst);
+  REQUIRE(worst < 1e-12);
 }
 
 // Compare, on a (P,Q) tile that does not start at pivot 0: lift_response_pairs from the band matrices on the representatives
