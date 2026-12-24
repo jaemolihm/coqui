@@ -334,7 +334,7 @@ namespace methods {
         if (_field_slab && !ibc) {
           auto first_view = first();
           lift_response_pairs(*_field_slab, *_stars, *_spatial, *_fft_k, thc, DeltaG_tskij(it_global, nda::ellipsis{}),
-                              first_view, P_origin, Q_origin, _vector, _tr_odd, false, nullptr, nullptr, nullptr, &probe);
+                              first_view, P_origin, Q_origin, _character, false, nullptr, nullptr, nullptr, &probe);
         } else {
           utils::check(!compact_dG, "lr_rpa_pi: compact DeltaG requires field representative lift");
           lr_thc_comm::primary_to_aux(0, 0, DeltaG_tskij(it_global, nda::ellipsis{}),
@@ -408,7 +408,7 @@ namespace methods {
         auto G_beta = unpert_G_slice(ibc, it_beta_minus);
         if (_field_slab && !ibc)
           lift_response_pairs(*_field_slab, *_stars, *_spatial, *_fft_k, thc, DeltaG_tskij(it_beta_minus, nda::ellipsis{}),
-                              _spatial->second, P_origin, Q_origin, _vector, _tr_odd, true, nullptr, nullptr, nullptr, &probe);
+                              _spatial->second, P_origin, Q_origin, _character, true, nullptr, nullptr, nullptr, &probe);
         else {
           utils::check(!compact_dG, "lr_rpa_pi: compact DeltaG requires field representative lift");
           lr_thc_comm::primary_to_aux_transposed(0, 0, DeltaG_tskij(it_beta_minus, nda::ellipsis{}),
@@ -443,7 +443,7 @@ namespace methods {
             }
           _Timer.stop("PI_LR_HADPROD");
           _Timer.start("PI_LR_FT_R");
-          pairs.inverse(*_fft_q, DeltaPi_tqPQ_loc(it,nda::ellipsis{}), _vector, packed, &probe);
+          pairs.inverse(*_fft_q, DeltaPi_tqPQ_loc(it,nda::ellipsis{}), _character, packed, &probe);
           _Timer.stop("PI_LR_FT_R");
           continue;
         }

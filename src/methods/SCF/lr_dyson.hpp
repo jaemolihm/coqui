@@ -176,10 +176,10 @@ public:
 
   ~lr_dyson() {}
 
-  void set_stars(response_stars const* stars, bool vector, bool tr_odd) {
-    _tr_odd = tr_odd;
+  /// Response stars of the solve and the law of its perturbation on them (nullptr: no stars, `character` unused)
+  void set_stars(response_stars const* stars, star_character const& character) {
     _stars = stars;
-    _vector = vector;
+    _character = character;
   }
 
   /**
@@ -401,7 +401,7 @@ public:
 
 private:
   response_stars const* _stars = nullptr;
-  bool _vector = false, _tr_odd = false;
+  star_character _character;
   long n_resp() const;
   /**
    * @brief Build the Δμ response of the LR solution from the cached G(iω) (q=0 only)

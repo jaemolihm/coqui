@@ -1023,23 +1023,29 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   lap("2.1 unperturbed state");
   std::optional<response_stars> stars;
   field_symmetry_t z_sym;  // the operations of the stars, R ẑ = ±ẑ
+  star_character z_vector;  // χ(S) = (S ẑ)_z of a z-vector on the operations of the stars, η = 1
+  // ||g a - a|| / ||a|| of a full-BZ array on the k stars must be round-off
+  auto check_stars = [&](response_stars const& star, auto const& a, star_character const& character, std::string const& label) {
+    const double err = star.defect(mpi->comm, a, character);
+    app_log(2, "field_ibz: {} relative L2 {:.3e}", label, err);
+    utils::check(err < 1e-8, "field_ibz: {} violates spatial or time-reversal symmetry (relative L2 {:.3e})", label, err);
+  };
   if (field_ibz) {
     auto parent = mf::parent_symmetry_ops(parent_group, *mf);
     std::vector<utils::symm_op> ops;
-    std::vector<double> characters;
     for (size_t i = 0; i < field_sym->R.size(); ++i) {
       if (field_sym->axis[i] != 2) continue;
       ops.push_back(parent[field_sym->op[i]]);
-      characters.push_back(std::copysign(1.0, field_sym->R[i](2, 2)));
+      z_vector.chi.push_back(std::copysign(1.0, field_sym->R[i](2, 2)));
       z_sym.R.push_back(field_sym->R[i]);
       if (born_charges) z_sym.atom_map.push_back(field_sym->atom_map[i]);
     }
-    stars.emplace(mpi->comm, thc, ops, characters);
+    stars.emplace(mpi->comm, thc, ops, std::array<double, 3>{0.0, 0.0, 0.0});
     lap("2.2 z-subgroup stars");
-    stars->check(mpi->comm, sS_skij.local(), false, "S");
+    check_stars(*stars, sS_skij.local(), stars->invariant_character(), "S");
     lap("2.3 symmetry check S");
   }
-  { auto released = std::move(state.sF_skij); }  // free F of the ground state: dead after stars->check
+  { auto released = std::move(state.sF_skij); }  // free F of the ground state: dead after check_stars
   // IBZ compaction of equilibrium sG_wskij (rotated orbital gauge: G(k) = G(k_ibz) or G(k_ibz)^T).
   // On field_ibz the state was loaded on orig_mf, else on a full-BZ view state carries the map (none without a view).
   if (field_ibz) state.ibz_G_map.emplace(make_ibz_G_map(*orig_mf));
@@ -1109,8 +1115,8 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     std::vector<long> seed_k(orig_mf->nkpts_ibz()), seed_q(orig_mf->nqpts_ibz());
     std::iota(seed_k.begin(), seed_k.end(), 0L);
     std::iota(seed_q.begin(), seed_q.end(), 0L);
-    scalar_stars.emplace(mpi->comm, thc, parent_ops, std::vector<double>(parent_ops.size(), 1.0), seed_k, seed_q);
-    scalar_stars->check(mpi->comm, sS_skij.local(), false, "S (parent stars)");
+    scalar_stars.emplace(mpi->comm, thc, parent_ops, std::array<double, 3>{0.0, 0.0, 0.0}, seed_k, seed_q);
+    check_stars(*scalar_stars, sS_skij.local(), scalar_stars->invariant_character(), "S (parent stars)");
     app_log(2, "field_ibz: A1 and Σ'' solves on the parent-group stars ({} / {} k representatives, {} for the z-subgroup)",
             scalar_stars->k.representatives.size(), nk, stars->k.representatives.size());
   }
@@ -1207,7 +1213,10 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   auto make_params = [&](lr_kernel_spec const& kernel, opt_const_view_5D_t DeltaH_wskij_source,
                          response_stars const* phase_stars, std::shared_ptr<solvers::lr_w_irrep_cache> const& phase_blocks) {
     lr_params p;
-    if (phase_stars) p.stars = phase_stars;
+    if (phase_stars) {
+      p.stars = phase_stars;
+      p.character = phase_stars->invariant_character();  // the v_z and A2 solves set theirs
+    }
     p.ibz_G_map = ibz_G_map;
     if (kernel.sigma_G_dW) p.w_irrep_blocks = phase_blocks;
     p.hf_U_cache = &hf_U_cache;
@@ -1264,7 +1273,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     opt_sSigma2_sc.emplace(make_5D(nw, nk_sc));
     build_sigma2_lr_source(*mpi, sG_wskij, *opt_sB_sc, *opt_sSigma2_sc, sc_stars, ibz_G_map);
     p.DeltaH_wskij.emplace(opt_sSigma2_sc->local());
-    if (sc_stars && nk_sc == nk) sc_stars->check(mpi->comm, opt_sSigma2_sc->local(), false, "2 B G B");
+    if (sc_stars && nk_sc == nk) check_stars(*sc_stars, opt_sSigma2_sc->local(), p.character, "2 B G B");
     // 4a.2 Σ'' = ΔF + ΔΣ(iω) of the solve with ΔH0 = 0
     res.niter(4) = std::get<0>(driver.lr_solve_one(*opt_sDeltaG, *opt_sDeltaDm, *opt_sDeltaF, pDeltaSigma,
                                                    /*DeltaH0_skij=*/std::nullopt, thc, p));
@@ -1337,9 +1346,11 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     for (long ia = 0; ia < n_field; ++ia) {
       const long a = field_dirs[ia];
       auto v0_a = opt_sv0_skxij->local()(all, all, a, all, all);
-      p.vector_source = true;
-      p.tr_odd = true;
-      if (stars) stars->check(mpi->comm, v0_a, true, "v_z", true);
+      // v is a z-vector and odd under time reversal
+      if (stars) {
+        p.character = {z_vector.chi, /*eta=*/-1};
+        check_stars(*stars, v0_a, p.character, "v_z");
+      }
       auto sv0_slots = slice_at_representatives(*mpi, v0_a, stars ? &*stars : nullptr);
       opt_const_view_4D_t v0_h0 = v0_a;  // ΔH0 = v0_α on the slots of the solve
       if (sv0_slots) v0_h0.emplace(sv0_slots->local());
@@ -1375,7 +1386,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     for (long ia = 0; ia < n_field; ++ia) {
       build_efield_lr_source(*mpi, sG_wskij, *opt_sB_wskij, *opt_sv_wskij[ia], sVE_wskij, stars ? &*stars : nullptr,
                              ibz_G_map);
-      if (ia == 0 && stars && nk_resp == nk) stars->check(mpi->comm, sVE_wskij.local(), true, "electric source");
+      if (ia == 0 && stars && nk_resp == nk) check_stars(*stars, sVE_wskij.local(), z_vector, "electric source");
       hessian.store_source(ia, sVE_wskij.local());
       opt_sv_wskij[ia].reset();  // then B and v are not needed any more
     }
@@ -1408,7 +1419,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     lr_driver driver(gs_dyson, q_vec);
     // lr_driver::lr_setup reads only the presence of the dynamic source, here mode 0's
     auto p = make_params(kernel_a, sVE_wskij.local(), stars ? &*stars : nullptr, blocks);
-    p.vector_source = true;
+    if (stars) p.character = z_vector;  // the electric response is a z-vector, even under time reversal
     p.hessian_nmodes = n_modes;
     p.nmodes_dynamic_source = count_dynamic_modes(modes);
     p.dynamic_source_gathered = true;  // the field modes share sVE_wskij, the extra modes have no ΔH(iω)

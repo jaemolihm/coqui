@@ -33,6 +33,7 @@
 #include "numerics/imag_axes_ft/IAFT.hpp"
 #include "numerics/shared_array/nda.hpp"
 #include "methods/SCF/simple_dyson.h"
+#include "methods/ERI/response_stars.hpp"
 #include "methods/SCF/lr_dyson.hpp"
 #include "numerics/iter_scf/mixing.hpp"
 #include "methods/SCF/lr_krylov.hpp"
@@ -199,8 +200,7 @@ using lr_G_R_pair_t = std::pair<lr_G_R_cache, lr_G_R_cache>;
 struct lr_params {
   response_stars const* stars = nullptr;        ///< Γ only; owned by the field driver
   ibz_G_map_t const* ibz_G_map = nullptr;  ///< Optional IBZ compaction map for equilibrium sG_wskij / _sG_tskij
-  bool tr_odd = false;  ///< Only the velocity changes sign under time reversal.
-  bool vector_source = false;  ///< true for v_z and the electric response, false for S and Σ″
+  star_character character;                     ///< law of the perturbation of the solve on `stars`; unused without stars
   std::shared_ptr<solvers::lr_w_irrep_cache> w_irrep_blocks;
   solvers::lr_hf_U_cache* hf_U_cache = nullptr;  ///< Optional shared U(R)/V(q) cache across phases
   using sArray_4D_t = math::shm::shared_array<nda::array_view<ComplexType, 4>>;

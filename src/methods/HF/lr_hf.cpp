@@ -624,7 +624,7 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
           auto& pairs = *field->spatial;
           _Timer.start("PRIM_TO_AUX");
           lift_response_pairs(*field->field_slab, *_stars, pairs, *_fft_k, thc, sDeltaDm_skij.local(),
-                              pairs.first, P_origin, Q_origin, _vector, _tr_odd, /*transposed=*/false,
+                              pairs.first, P_origin, Q_origin, _character, /*transposed=*/false,
                               /*ibz_map=*/nullptr, compute_hartree ? &diag_P : nullptr,
                               compute_hartree ? &DeltaDm_QQ : nullptr);
           _Timer.stop("PRIM_TO_AUX");
@@ -638,7 +638,7 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
               pairs.first(r,j) = scale * pairs.first(r,j) * U_RPQ_loc.data()[r*NP_loc*NQ_loc + pairs.cols[j]];
           _Timer.start("FT_R");
           // packed: ΔF_PQ at the representatives, in slot order
-          pairs.inverse(*_fft_k, dDeltaF_skPQ.local()(0,nda::ellipsis{}), _vector, /*packed=*/true);
+          pairs.inverse(*_fft_k, dDeltaF_skPQ.local()(0,nda::ellipsis{}), _character, /*packed=*/true);
           _Timer.stop("FT_R");
           _Timer.stop("EXCHANGE");
           if (compute_hartree) {

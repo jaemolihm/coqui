@@ -170,7 +170,7 @@ namespace solvers {
     // takes their weights (dyson_W_tau_irreps has set the selection of the tile cache)
     pair_orbit_selection_t const* sel = w_tau_pair_selection();
     auto [eps_inv_head_q, eps_inv_head] =
-        div_utils::eps_inv_head_t(dW_tqPQ, thc, *thc.MF(), _ft, _div_treatment, false, nullptr, false, sel);
+        div_utils::eps_inv_head_t(dW_tqPQ, thc, *thc.MF(), _ft, _div_treatment, false, nullptr, sel);
     mb_state.eps_inv_head = eps_inv_head;
 
     mb_state.dW_tqPQ.emplace(std::move(dW_tqPQ));

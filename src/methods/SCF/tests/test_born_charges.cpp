@@ -69,22 +69,20 @@ TEST_CASE("born_charge_star_sum", "[born_charges]") {
     auto group = mf::parent_symmetry_from_mf(mf_sym);
     auto group_ops = mf::parent_symmetry_ops(group, mf);
     std::vector<utils::symm_op> ops;
-    std::vector<double> characters;
     field_symmetry_t z_sym;
     for (long g = 0; g < long(group_ops.size()); ++g) {
       nda::array<double, 2> R(group.R_cart(g, all, all));
       if (std::abs(std::abs(R(2, 2)) - 1.0) > 1e-8) continue;
       ops.push_back(group_ops[g]);
-      characters.push_back(std::copysign(1.0, R(2, 2)));
       z_sym.R.push_back(R);
       z_sym.atom_map.push_back({0, 1});
     }
-    mesh_stars stars(nda::array<double, 2>(mf.kpts_crystal()), ops, characters, time_reversal);
+    mesh_stars stars(nda::array<double, 2>(mf.kpts_crystal()), ops, {0.0, 0.0, 0.0}, {}, time_reversal);
     const long nk = mf.nkpts(), nr = stars.representatives.size();
     REQUIRE(nr < nk);
     // Seeded with its own representatives (one seed per star, as the IBZ points of a symmetry-reduced parent), the stars are the same
     // (a seed in an already seeded star aborts, see mesh_stars::add_star)
-    mesh_stars seeded(nda::array<double, 2>(mf.kpts_crystal()), ops, characters, time_reversal, stars.representatives);
+    mesh_stars seeded(nda::array<double, 2>(mf.kpts_crystal()), ops, {0.0, 0.0, 0.0}, stars.representatives, time_reversal);
     REQUIRE(seeded.representatives == stars.representatives);
 
     // 2. The vertex at every k and at the representatives

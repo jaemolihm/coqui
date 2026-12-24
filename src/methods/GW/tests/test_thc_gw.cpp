@@ -294,7 +294,7 @@ namespace bdft_tests {
       }
     }
     auto dense = methods::solvers::div_utils::eval_eps_inv_q(dW, thc, *mf);
-    auto weighted = methods::solvers::div_utils::eval_eps_inv_q(dW_half, thc, *mf, nullptr, false, &sel);
+    auto weighted = methods::solvers::div_utils::eval_eps_inv_q(dW_half, thc, *mf, nullptr, &sel);
     auto unweighted = methods::solvers::div_utils::eval_eps_inv_q(dW_half, thc, *mf);
     double scale = nda::frobenius_norm(dense);
     double d_weighted = nda::frobenius_norm(weighted - dense) / scale;
@@ -309,7 +309,7 @@ namespace bdft_tests {
 
   // response_stars::project_little_group on random matrices M(τ, s, k_rep, i, j) vs the invariance in the pivot basis that the pair-orbit
   // unpacking assumes: A = X M X†, A(P,Q) = χ_g phase_P conj(phase_Q) A(gP,gQ) for every g of the little group of k_rep (transposed, with
-  // the sign of a TR-odd source, for g with time reversal). The pivot maps are independent of the band matrices that the average uses.
+  // η, for g with time reversal). The pivot maps are independent of the band matrices that the average uses.
   // Negative control: the defect of the random matrices is O(1). A second call, on the invariant matrices plus 1e-10 noise, removes a share
   // of the size of the noise. The limit 1e-12 is round-off (measured 1e-14). Runs on one rank with the closed THC pivots of qe_si333_sym.
   TEST_CASE("project_little_group_response_stars_qe", "[methods][thc][gw][qe][pivot_permutation]") {
@@ -326,18 +326,18 @@ namespace bdft_tests {
     // 1. The operations without fractional translation (24, T_d) with χ_g = det R, a one-dimensional representation
     auto ops = mf::parent_symmetry_ops(mf::parent_symmetry_from_mf(*mf_ibz), *mf);
     std::erase_if(ops, [](auto const& o) { return nda::max_element(nda::abs(o.ft)) > 1e-8; });
-    std::vector<double> characters;
+    std::vector<ComplexType> det, one(ops.size(), 1.0);
     for (auto const& o : ops) {
       auto const& R = o.R;
-      characters.push_back(R(0,0)*(R(1,1)*R(2,2) - R(1,2)*R(2,1)) - R(0,1)*(R(1,0)*R(2,2) - R(1,2)*R(2,0)) +
+      det.push_back(R(0,0)*(R(1,1)*R(2,2) - R(1,2)*R(2,1)) - R(0,1)*(R(1,0)*R(2,2) - R(1,2)*R(2,0)) +
                            R(0,2)*(R(1,0)*R(2,1) - R(1,1)*R(2,0)));
     }
-    response_stars stars(mpi->comm, thc, ops, characters);
+    response_stars stars(mpi->comm, thc, ops, {0.0, 0.0, 0.0});
     const long nrep = stars.k.representatives.size(), nb = mf->nbnd(), NP = thc.Np(), nt = 2;
     REQUIRE(stars.k.target.size() > stars.k.rep.size());
 
     // 2. ||A - g A|| / ||A|| over the little groups
-    auto defect = [&](auto const& M, bool vector, bool tr_odd) {
+    auto defect = [&](auto const& M, star_character const& c) {
       double num = 0.0, den = 0.0;
       nda::array<ComplexType, 2> A(NP, NP), XM(NP, nb);
       for (long i = stars.k.rep.size(); i < long(stars.k.target.size()); ++i) for (long it = 0; it < nt; ++it) {
@@ -345,7 +345,7 @@ namespace bdft_tests {
         nda::array<ComplexType, 2> X(thc.X(0, 0, ik)), Mk(M(it, 0, stars.k.slot[ik], nda::ellipsis{}));
         nda::blas::gemm(ComplexType(1), X, Mk, ComplexType(0), XM);
         nda::blas::gemm(ComplexType(1), XM, nda::dagger(X), ComplexType(0), A);
-        const double sign = (vector ? stars.k.sign[i] : 1.0) * (tr_odd && stars.k.anti[i] ? -1.0 : 1.0);
+        const ComplexType sign = std::conj(c.chi[stars.k.operation[i]]) * double(stars.k.anti[i] ? c.eta : 1);
         for (long P = 0; P < NP; ++P) for (long Q = 0; Q < NP; ++Q) {
           const long gP = stars.piv.k_perm(i, P), gQ = stars.piv.k_perm(i, Q);
           ComplexType image = sign * stars.piv.k_phase(i, P) * std::conj(stars.piv.k_phase(i, Q)) * (stars.k.anti[i] ? A(gQ, gP) : A(gP, gQ));
@@ -356,21 +356,22 @@ namespace bdft_tests {
       return std::sqrt(num / den);
     };
 
-    // 3. Scalar and vector sources, even and odd under time reversal
+    // 3. χ = 1 and χ = det R, η = ±1
     using view_5d_t = nda::array_view<ComplexType, 5>;
     auto sM = math::shm::make_shared_array<view_5d_t>(*mpi, {nt, 1, nrep, nb, nb});
     std::srand(7);
     auto random = [] { return ComplexType(std::rand() / double(RAND_MAX) - 0.5, std::rand() / double(RAND_MAX) - 0.5); };
-    for (bool vector : {false, true}) for (bool tr_odd : {false, true}) {
+    for (auto const* chi : {&one, &det}) for (int eta : {1, -1}) {
+      const star_character c{*chi, eta};
       auto M = sM.local();
       for (auto& x : M) x = random();
-      const double before = defect(M, vector, tr_odd);
-      const double removed = stars.project_little_group(*mpi, sM, vector, tr_odd);
-      const double after = defect(M, vector, tr_odd);
+      const double before = defect(M, c);
+      const double removed = stars.project_little_group(*mpi, sM, c);
+      const double after = defect(M, c);
       for (auto& x : M) x += 1e-10 * random();
-      const double removed_noise = stars.project_little_group(*mpi, sM, vector, tr_odd);
-      app_log(2, "project_little_group_response_stars: vector {}, tr_odd {}: defect {:.3e} -> {:.3e}, removed {:.3e}, then {:.3e}",
-              vector, tr_odd, before, after, removed, removed_noise);
+      const double removed_noise = stars.project_little_group(*mpi, sM, c);
+      app_log(2, "project_little_group_response_stars: chi = det {}, eta {}: defect {:.3e} -> {:.3e}, removed {:.3e}, then {:.3e}",
+              chi == &det, eta, before, after, removed, removed_noise);
       REQUIRE(before > 1e-1);
       REQUIRE(removed > 1e-1);
       REQUIRE(after < 1e-12);

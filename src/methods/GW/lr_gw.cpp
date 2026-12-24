@@ -221,6 +221,8 @@ namespace methods {
         const nda::array_view<ComplexType, 4>& S_skij,
         thc_reader_t& thc,
         const nda::array<ComplexType, 1>& delta_eps_inv_head) {
+      // an empty head: Δh is zero by symmetry (response stars, non-invariant perturbation) or not treated (ignore_g0)
+      if (delta_eps_inv_head.size() == 0) return;
       utils::check(utils::is_q_gamma(_q_pert),
                    "apply_div_correction_G: term 2 is only valid at q_pert=0, "
                    "but q_pert = ({}, {}, {})", _q_pert(0), _q_pert(1), _q_pert(2));
@@ -628,13 +630,16 @@ namespace methods {
                 const long slot = (trank + s) % nslots;
                 auto const* matrix = src(slot, nda::ellipsis{}).data();
                 for (long i : pairs.q_members[slot]) {
-                  const double sign = _vector ? q.sign[i] : 1.0;
-                  auto const& list = pairs.q_lifts[2 * q.op(i) + (q.anti[i] ? 1 : 0)];
+                  // ΔW(Sq)_PQ = χ* e^{iQ·L_P} φ_P φ*_Q ΔW(q)_{πP πQ};  ΔW(-Sq-Q)_PQ = η χ* φ*_P e^{iQ·L_Q} φ_Q ΔW(q)_{πQ πP}
+                  const bool anti = q.anti[i];
+                  const long op = q.op(i);
+                  const ComplexType factor = std::conj(_character.chi[op]) * double(anti ? _character.eta : 1);
+                  auto const& list = pairs.q_lifts[2 * op + (anti ? 1 : 0)];
                   if (list.empty()) continue;
                   auto const* phase = piv.q_phase(i, nda::range::all).data();
                   auto* row = pairs.second(_fft_q->mesh_slot(i), nda::range::all).data();
                   for (auto const& e : list)
-                    row[e.column] = sign * phase[e.p] * std::conj(phase[e.q]) * matrix[e.offset];
+                    row[e.column] = factor * phase[e.p] * std::conj(phase[e.q]) * _stars->phase_Q(op, anti ? e.q : e.p) * matrix[e.offset];
                 }
               }
               probe.stop("FIELD_W_GATHER");
@@ -711,7 +716,7 @@ namespace methods {
             auto G_tau = unpert_G_slice(ibc, it_g);
             if (_field_slab && !ibc)
               lift_response_pairs(*_field_slab, *_stars, *_spatial, *_fft_k, thc, DeltaG_slice,
-                                  _spatial->first, origin[2], origin[3], _vector, _tr_odd, false, nullptr, nullptr, nullptr, &probe);
+                                  _spatial->first, origin[2], origin[3], _character, false, nullptr, nullptr, nullptr, &probe);
             else {
               utils::check(DeltaG_slice.shape(1) == nkpts,
                            "lr_gw: compact DeltaG requires field representative lift");
@@ -796,7 +801,7 @@ namespace methods {
             auto Sigma_3D = nda::reshape(dSigma_sRPQ.local(), shape_t<3>{ns, nkpts, NP_loc * NQ_loc});
             for (long s = 0; s < ns; ++s) {
               if (_fft_k) {
-                if (_spatial) _spatial->inverse(*_fft_k, dSigma_sRPQ.local()(s,nda::ellipsis{}), _vector, false, &probe);
+                if (_spatial) _spatial->inverse(*_fft_k, dSigma_sRPQ.local()(s,nda::ellipsis{}), _character, false, &probe);
                 else if (_pair_mask) _fft_k->R_to_k(Sigma_3D(s, nda::ellipsis{}), Sigma_3D(s, nda::ellipsis{}), _pair_mask->runs);
                 else            _fft_k->R_to_k(Sigma_3D(s, nda::ellipsis{}), Sigma_3D(s, nda::ellipsis{}));
               } else {

@@ -78,10 +78,10 @@ namespace methods {
      */
     class lr_gw {
     public:
-      void set_stars(response_stars const* stars, bool vector, bool tr_odd = false) {
+      /// Response stars of the solve and the law of its perturbation on them (nullptr: no stars, `character` unused)
+      void set_stars(response_stars const* stars, star_character const& character) {
         _stars = stars;
-        _vector = vector;
-        _tr_odd = tr_odd;
+        _character = character;
       }
       void set_ibz_G_map(ibz_G_map_t const* ibz_map) { _ibz_G_map = ibz_map; }
 
@@ -285,7 +285,7 @@ namespace methods {
     private:
       response_stars const* _stars = nullptr;
       ibz_G_map_t const* _ibz_G_map = nullptr;
-      bool _vector = false, _tr_odd = false;
+      star_character _character;
       std::optional<response_pairs> _spatial;
       nda::array<double, 1> _q_pert;
       std::string _div_treatment;     // "ignore_g0" or a "gygi" variant; the equilibrium head of ΔΣ term 1 (ΔG with W_c)

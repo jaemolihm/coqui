@@ -24,6 +24,7 @@
 
 #include <chrono>
 #include <iostream>
+#include <numbers>
 #include <random>
 #include <set>
 
@@ -217,21 +218,21 @@ TEST_CASE("response_pairs_subgroup_columns", "[pivot_symmetry]") {
 }
 
 // Compare stars of a z-reflection with hand-enumerated fixed points and one
-// signed doublet. A fixed point counts once, including at the zone boundary.
+// doublet reached by the reflection. A fixed point counts once, including at the zone boundary.
 TEST_CASE("mesh_stars_reflection", "[pivot_symmetry]") {
   auto ops = c4_symm_list();
   ops.resize(2);
   ops[1] = ops[0];
   ops[1].R(2,2) = ops[1].Rinv(2,2) = -1;
   nda::array<double,2> pts = {{0.,0.,0.},{0.,0.,0.25},{0.,0.,0.50},{0.,0.,0.75}};
-  mesh_stars stars(pts, ops, {1.,-1.});
+  mesh_stars stars(pts, ops, {0., 0., 0.}, {}, false);
   REQUIRE(stars.representatives.size() == 3);
   REQUIRE(stars.target.size() == 6);
   REQUIRE(stars.target[4] == 0);
   REQUIRE(stars.target[5] == 2);
-  REQUIRE(stars.sign[4] == -1.);
+  REQUIRE(stars.operation[4] == 1);
   REQUIRE(stars.rep(3) == 1);
-  REQUIRE(stars.sign[3] == -1.);
+  REQUIRE(stars.op(3) == 1);
   REQUIRE(stars.weight[1] == std::sqrt(2.));
   REQUIRE(stars.weight[2] == 1.);
   REQUIRE(stars.weight[3] == 0.);
@@ -243,8 +244,8 @@ TEST_CASE("mesh_stars_time_reversal", "[pivot_symmetry]") {
   auto ops = c4_symm_list();
   ops.resize(1);
   nda::array<double,2> pts = {{0.,0.,0.},{0.,0.,0.25},{0.,0.,0.50},{0.,0.,0.75}};
-  mesh_stars spatial(pts, ops, {1.});
-  mesh_stars magnetic(pts, ops, {1.}, true);
+  mesh_stars spatial(pts, ops, {0., 0., 0.}, {}, false);
+  mesh_stars magnetic(pts, ops, {0., 0., 0.});
   REQUIRE(spatial.representatives.size() == 4);
   REQUIRE(magnetic.representatives.size() == 3);
   REQUIRE(magnetic.rep(3) == 1);
@@ -265,18 +266,316 @@ TEST_CASE("mesh_stars_compact_W", "[pivot_symmetry]") {
   ops[1] = ops[0];
   ops[1].R(2,2) = ops[1].Rinv(2,2) = -1;
   nda::array<double,2> pts = {{0.,0.,0.},{0.,0.,0.25},{0.,0.,0.75},{0.,0.,0.50}};
-  mesh_stars spatial(pts, ops, {1.,-1.});
+  mesh_stars spatial(pts, ops, {0., 0., 0.}, {}, false);
   ops.resize(1);
-  mesh_stars magnetic(pts, ops, {1.}, true);
+  mesh_stars magnetic(pts, ops, {0., 0., 0.});
   const std::vector<long> slots{0,1,1,2};
   REQUIRE(spatial.slot == slots);
   REQUIRE(magnetic.slot == slots);
-  REQUIRE(spatial.sign[2] == -1.);
+  REQUIRE(spatial.op(2) == 1);
   REQUIRE(magnetic.anti[2]);
   for (long i = 0; i < 4; ++i) {
     REQUIRE(spatial.representatives[spatial.slot[i]] == spatial.rep(i));
     REQUIRE(magnetic.representatives[magnetic.slot[i]] == magnetic.rep(i));
   }
+}
+
+// ---- Response stars at Q != 0 with complex characters -------------------------------------------------------------------
+// Synthetic kernels on the full n x n x 1 pivot grid of an n x n x 1 k mesh, built on real-space points without use of the
+// star law (docs prototype check_star_law_q.py):
+//   A(r+R, r'+R) = e^{iQ·R} A(r,r'),  A(S r, S r') = chi(S)^* A(r,r') for S in H (SQ = Q+G),  A(r,r') = eta A(r',r),
+//   A(k)_{PQ} = Σ_R e^{ik·R} A(r_P, r_Q+R) = [X(k+Q) M(k) X(k)^†]_{PQ}.
+// The orbitals X(k) are random unitary (nbnd = Np), so M(k) = X(k+Q)^† A(k) X(k) and every sewing fit is exact.
+
+// Mean field and THC with the members that response_stars, response_pairs and lift_response_pairs read
+struct star_mock_mf {
+  nda::array<double, 2> kpts;       // crystal
+  nda::array<long, 1> grid;
+  long nb;
+  long nbnd() const { return nb; }
+  long nbnd_k(long) const { return nb; }
+  long nspin() const { return 1; }
+  long nkpts() const { return kpts.extent(0); }
+  nda::array<double, 2> const& kpts_crystal() const { return kpts; }
+  nda::array<double, 2> const& Qpts() const { return kpts; }
+  nda::array<long, 1> const& kp_grid() const { return grid; }
+};
+// found by argument-dependent lookup: the mock q points are crystal already
+static nda::array<double, 2> qpts_to_crystal(star_mock_mf const&, nda::array<double, 2> const& q) { return q; }
+
+struct star_mock_grid {
+  nda::array<long, 1> m;
+  nda::array<long, 1> const& mesh() const { return m; }
+};
+struct star_mock_thc {
+  decltype(utils::make_unit_test_mpi_context()) context;
+  std::shared_ptr<star_mock_mf> mf;
+  mutable nda::array<ComplexType, 3> orb;   // (nk, Np, nb)
+  nda::array<long, 1> points;
+  star_mock_grid g;
+  auto& mpi() const { return context; }
+  auto& MF() const { return mf; }
+  long Np() const { return points.size(); }
+  nda::array<long, 1> const& ri() const { return points; }
+  star_mock_grid const& rho_g() const { return g; }
+  nda::array_view<ComplexType, 2> X(long, long, long k) const { return orb(k, nda::ellipsis{}); }
+};
+
+// C3 group of the hexagonal lattice in crystal coordinates
+static std::vector<utils::symm_op> c3_symm_list() {
+  std::vector<utils::symm_op> ops(3);
+  double R[3][3][3] = {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}, {{0, -1, 0}, {1, -1, 0}, {0, 0, 1}}, {{-1, 1, 0}, {-1, 0, 0}, {0, 0, 1}}};
+  for (int g = 0; g < 3; ++g) {
+    for (int a = 0; a < 3; ++a)
+      for (int b = 0; b < 3; ++b) { ops[g].R(a, b) = R[g][a][b]; ops[g].Rinv(a, b) = R[(3 - g) % 3][a][b]; }
+    ops[g].ft = 0.0;
+  }
+  return ops;
+}
+
+struct star_case {
+  star_mock_thc thc;
+  std::vector<utils::symm_op> ops;
+  std::array<double, 3> Q;
+  star_character character;
+  nda::array<ComplexType, 3> A;   // (k, P, Q) dense kernel
+  nda::array<ComplexType, 3> M;   // (k, n, m) its band matrices
+};
+
+// random n x n unitary (modified Gram-Schmidt)
+static nda::array<ComplexType, 2> random_unitary(long n, std::mt19937& gen) {
+  std::normal_distribution<double> dist;
+  nda::array<ComplexType, 2> u(n, n);
+  for (auto& x : u) x = ComplexType(dist(gen), dist(gen));
+  for (long j = 0; j < n; ++j) {
+    for (long i = 0; i < j; ++i) {
+      ComplexType o = 0.0;
+      for (long r = 0; r < n; ++r) o += std::conj(u(r, i)) * u(r, j);
+      for (long r = 0; r < n; ++r) u(r, j) -= o * u(r, i);
+    }
+    double norm = 0.0;
+    for (long r = 0; r < n; ++r) norm += std::norm(u(r, j));
+    for (long r = 0; r < n; ++r) u(r, j) /= std::sqrt(norm);
+  }
+  return u;
+}
+
+// chi(ops[g]) = exp(2 pi i j g / |H|) for the cyclic group ops = {S^g}
+static star_case make_star_case(std::vector<utils::symm_op> const& ops, long n, std::array<double, 3> const& Q, long j, int eta) {
+  const long np = n * n, nk = n * n, ng = ops.size();
+  const double tpi = 2.0 * std::numbers::pi;
+  std::mt19937 gen(11);
+  std::normal_distribution<double> dist;
+  auto mf = std::make_shared<star_mock_mf>();
+  mf->grid = nda::array<long, 1>{n, n, 1};
+  mf->nb = np;
+  mf->kpts = nda::array<double, 2>(nk, 3);
+  for (long k = 0; k < nk; ++k) {
+    mf->kpts(k, 0) = double(k / n) / n;
+    mf->kpts(k, 1) = double(k % n) / n;
+    mf->kpts(k, 2) = 0.0;
+  }
+  auto points = nda::array<long, 1>(np);
+  for (long P = 0; P < np; ++P) points(P) = P;
+  nda::array<ComplexType, 3> orb(nk, np, np);
+  for (long k = 0; k < nk; ++k) orb(k, nda::ellipsis{}) = random_unitary(np, gen);
+  star_case c{{utils::make_unit_test_mpi_context(), mf, orb, points, {mf->grid}}, ops, Q, {}, {}, {}};
+  c.character.eta = eta;
+  for (long g = 0; g < ng; ++g) c.character.chi.push_back(std::exp(ComplexType(0.0, tpi * double(j * g) / double(ng))));
+
+  // 1. periodic parts of the Bloch functions of momenta k+Q (u) and k (v)
+  nda::array<ComplexType, 2> u(nk, np), v(nk, np);
+  for (auto& x : u) x = ComplexType(dist(gen), dist(gen));
+  for (auto& x : v) x = ComplexType(dist(gen), dist(gen));
+  auto cell = [&](long a, long b) { return (((a % n) + n) % n) * n + (((b % n) + n) % n); };
+  auto psi = [&](nda::array<ComplexType, 2> const& f, long k, std::array<double, 3> const& shift, std::array<long, 2> x) {
+    const double phase = tpi * ((c.thc.mf->kpts(k, 0) + shift[0]) * double(x[0]) + (c.thc.mf->kpts(k, 1) + shift[1]) * double(x[1])) / double(n);
+    return std::exp(ComplexType(0.0, phase)) * f(k, cell(x[0], x[1]));
+  };
+  // grid point S x, S = ops[g] acting on crystal coordinates
+  auto rotate = [&](long g, std::array<long, 2> x) {
+    auto const& R = ops[g].R;
+    return std::array<long, 2>{std::lround(R(0, 0) * x[0] + R(0, 1) * x[1]), std::lround(R(1, 0) * x[0] + R(1, 1) * x[1])};
+  };
+  // Σ_k psi_{k+Q}(x) psi_k(y)^*
+  auto A0 = [&](std::array<long, 2> x, std::array<long, 2> y) {
+    ComplexType s = 0.0;
+    for (long k = 0; k < nk; ++k) s += psi(u, k, Q, x) * std::conj(psi(v, k, {0., 0., 0.}, y));
+    return s;
+  };
+  // 2. A(r_P, r_Q' + R) as the group average, then A(k) = Σ_R e^{ik·R} A(R)
+  c.A = nda::array<ComplexType, 3>::zeros({nk, np, np});
+  for (long P = 0; P < np; ++P)
+    for (long Qp = 0; Qp < np; ++Qp)
+      for (long R = 0; R < nk; ++R) {
+        const std::array<long, 2> x{P / n, P % n}, y{Qp / n + n * (R / n), Qp % n + n * (R % n)};
+        ComplexType a = 0.0;
+        for (long g = 0; g < ng; ++g)
+          a += c.character.chi[g] * (A0(rotate(g, x), rotate(g, y)) + double(eta) * A0(rotate(g, y), rotate(g, x)));
+        a /= double(ng);
+        for (long k = 0; k < nk; ++k)
+          c.A(k, P, Qp) += std::exp(ComplexType(0.0, tpi * (c.thc.mf->kpts(k, 0) * double(R / n) + c.thc.mf->kpts(k, 1) * double(R % n)))) * a;
+      }
+  // 3. M(k) = X(k+Q)^† A(k) X(k)
+  c.M = nda::array<ComplexType, 3>(nk, np, np);
+  nda::array<long, 1> kpq(nk);
+  utils::calculate_kpq_map(c.thc.mf->kpts, nda::array<double, 1>{Q[0], Q[1], Q[2]}, kpq);
+  nda::array<ComplexType, 2> tmp(np, np);
+  for (long k = 0; k < nk; ++k) {
+    nda::blas::gemm(ComplexType(1), c.A(k, nda::ellipsis{}), c.thc.orb(k, nda::ellipsis{}), ComplexType(0), tmp);
+    nda::blas::gemm(ComplexType(1), nda::dagger(c.thc.orb(kpq(k), nda::ellipsis{})), tmp, ComplexType(0), c.M(k, nda::ellipsis{}));
+  }
+  return c;
+}
+
+// The (group, mesh, Q, chi, eta) cases: C4 at Q = 0 and M = (1/2,1/2) (SQ = Q+G), C3 at Q = 0 and K = (1/3,1/3); every
+// character (complex ones included) and eta = ±1. At M and K, G != 0 and e^{iQ·L_P} != 1 for some (S, P).
+static void for_star_cases(auto const& f) {
+  struct mesh_case { std::vector<utils::symm_op> ops; long n; std::array<double, 3> Q; };
+  for (auto const& m : {mesh_case{c4_symm_list(), 4, {0., 0., 0.}}, mesh_case{c4_symm_list(), 4, {0.5, 0.5, 0.}},
+                        mesh_case{c3_symm_list(), 3, {0., 0., 0.}}, mesh_case{c3_symm_list(), 3, {1. / 3., 1. / 3., 0.}}})
+    for (long j = 0; j < long(m.ops.size()); ++j)
+      for (int eta : {1, -1}) {
+        auto c = make_star_case(m.ops, m.n, m.Q, j, eta);
+        const std::string name = "|H| " + std::to_string(m.ops.size()) + " Q " + std::to_string(m.Q[0]) + " j " + std::to_string(j) +
+                                 " eta " + std::to_string(eta);
+        f(c, name);
+      }
+}
+
+// Compare the members of the stars at Q != 0 with their defining map: k_i = k_rep Rinv (unitary) or -k_rep Rinv - Q
+// (transpose member) modulo G; the star sizes add up to the mesh and every (op, transpose) with k_i = k is listed once.
+TEST_CASE("mesh_stars_finite_Q", "[pivot_symmetry]") {
+  auto ops = c3_symm_list();
+  nda::array<double, 2> pts(9, 3);
+  for (long k = 0; k < 9; ++k) { pts(k, 0) = double(k / 3) / 3; pts(k, 1) = double(k % 3) / 3; pts(k, 2) = 0; }
+  const std::array<double, 3> Q{1. / 3., 1. / 3., 0.};
+  mesh_stars stars(pts, ops, Q);
+  auto maps = [&](long from, long g, bool anti, long to) {
+    for (int a = 0; a < 3; ++a) {
+      double y = 0;
+      for (int b = 0; b < 3; ++b) y += pts(from, b) * ops[g].Rinv(b, a);
+      if (anti) y = -y - Q[a];
+      if (std::abs(y - pts(to, a) - std::round(y - pts(to, a))) > 1e-8) return false;
+    }
+    return true;
+  };
+  for (long i = 0; i < long(stars.target.size()); ++i)
+    REQUIRE(maps(stars.rep(stars.target[i]), stars.operation[i], stars.anti[i], stars.target[i]));
+  double total = 0;
+  for (long k : stars.representatives) {
+    total += stars.weight[k] * stars.weight[k];
+    long nstab = 0, nlisted = 0;
+    for (long g = 0; g < 3; ++g)
+      for (bool anti : {false, true}) nstab += maps(k, g, anti, k);
+    for (long i = 9; i < long(stars.target.size()); ++i) nlisted += (stars.target[i] == k);
+    REQUIRE(nlisted == nstab - 1);
+  }
+  REQUIRE(std::abs(total - 9) < 1e-12);
+}
+
+// Compare response_stars::rotate (left and right sewing, through defect) with the band matrices M(k) of the dense kernel on
+// every member and stabilizer, and project_little_group: it leaves M on the representatives unchanged and turns random
+// matrices into invariant ones (defect of the projection of its own output).
+TEST_CASE("response_stars_star_law", "[pivot_symmetry]") {
+  double worst_member = 0, worst_keep = 0, worst_idem = 0;
+  for_star_cases([&](star_case& c, std::string const& name) {
+    auto& mpi = *c.thc.context;
+    response_stars stars(mpi.comm, c.thc, c.ops, c.Q);
+    const long nk = stars.k.rep.size(), nr = stars.k.representatives.size(), nb = c.thc.Np();
+    nda::array<ComplexType, 4> full(1, nk, nb, nb);
+    full(0, nda::ellipsis{}) = c.M;
+    const double d = stars.defect(mpi.comm, full, c.character);
+    auto slots = math::shm::make_shared_array<nda::array_view<ComplexType, 3>>(mpi, {nr, nb, nb});
+    if (mpi.node_comm.root())
+      for (long s = 0; s < nr; ++s) slots.local()(s, nda::ellipsis{}) = c.M(stars.k.representatives[s], nda::ellipsis{});
+    slots.node_sync();
+    const double keep = stars.project_little_group(mpi, slots, c.character);
+    slots.node_sync();
+    if (mpi.node_comm.root()) {
+      std::mt19937 gen(3);
+      std::normal_distribution<double> dist;
+      for (auto& x : slots.local()) x = ComplexType(dist(gen), dist(gen));
+    }
+    slots.node_sync();
+    stars.project_little_group(mpi, slots, c.character);
+    const double idem = stars.project_little_group(mpi, slots, c.character);
+    app_log(2, "response_stars_star_law {}: members {:.3e}, projection of M {:.3e}, of a projected random {:.3e}", name, d, keep, idem);
+    worst_member = std::max(worst_member, d);
+    worst_keep = std::max(worst_keep, keep);
+    worst_idem = std::max(worst_idem, idem);
+  });
+  app_log(1, "response_stars_star_law: worst members {:.3e}, projection {:.3e}, idempotency {:.3e}", worst_member, worst_keep, worst_idem);
+  REQUIRE(worst_member < 1e-12);
+  REQUIRE(worst_keep < 1e-12);
+  REQUIRE(worst_idem < 1e-12);
+}
+
+// Compare, on a (P,Q) tile that does not start at pivot 0: lift_response_pairs from the band matrices on the representatives
+// with the dense kernel A(k) at the pair columns of every k (and its accumulated diagonal with 2/nk Σ_k A(k)_PP), and
+// response_pairs::inverse from the dense kernel at the pair columns with the full tile of A at the representatives.
+TEST_CASE("response_pairs_star_law", "[pivot_symmetry]") {
+  double worst_lift = 0, worst_diag = 0, worst_inverse = 0;
+  for_star_cases([&](star_case& c, std::string const& name) {
+    auto& mpi = *c.thc.context;
+    response_stars stars(mpi.comm, c.thc, c.ops, c.Q);
+    const long nk = stars.k.rep.size(), nr = stars.k.representatives.size(), np = c.thc.Np(), n = c.thc.mf->grid(0);
+    const long p0 = 2, nP = np - 2, q0 = 1, nQ = np - 3;
+    nda::array<double, 2> lattv = {{1., 0., 0.}, {0., 1., 0.}, {0., 0., 1.}};
+    nda::array<double, 2> kcart = (2.0 * std::numbers::pi) * c.thc.mf->kpts;
+    math::fft::fft_kR_t fft(kcart, lattv, c.thc.mf->grid);
+    response_pairs pairs(stars, *c.thc.mf, false, fft, p0, nP, q0, nQ);
+    const long nc = pairs.cols.size();
+    REQUIRE(nk == n * n);
+    // 1. lift of M on the representatives
+    nda::array<ComplexType, 4> input(1, nr, np, np);
+    for (long s = 0; s < nr; ++s) input(0, s, nda::ellipsis{}) = c.M(stars.k.representatives[s], nda::ellipsis{});
+    math::shm::shared_array<nda::array_view<ComplexType, 3>> slab(std::addressof(mpi.node_comm),
+        std::array<long, 3>{std::min(nr, long(mpi.node_comm.size())), np, np}, false, true);
+    nda::array<ComplexType, 2> out(nk, nc);
+    std::vector<long> diag_P;
+    for (long P = 0; P < np; ++P) diag_P.push_back(P);
+    nda::array<ComplexType, 1> diag = nda::array<ComplexType, 1>::zeros({np});
+    lift_response_pairs(slab, stars, pairs, fft, c.thc, input, out, p0, q0, c.character, /*transposed=*/false, nullptr, &diag_P, &diag);
+    double num = 0, den = 0, num_d = 0, den_d = 0;
+    for (long k = 0; k < nk; ++k)
+      for (long j = 0; j < nc; ++j) {
+        const ComplexType ref = c.A(k, p0 + pairs.cols[j] / nQ, q0 + pairs.cols[j] % nQ);
+        num += std::norm(out(fft.mesh_slot(k), j) - ref);
+        den += std::norm(ref);
+      }
+    // the kernel trace over k vanishes for a character that is not invariant: the error is relative to ‖A‖
+    for (long P = 0; P < np; ++P) {
+      ComplexType ref = 0.0;
+      for (long k = 0; k < nk; ++k) ref += 2.0 * c.A(k, P, P) / double(nk);
+      num_d += std::norm(diag(P) - ref);
+    }
+    for (auto const& x : c.A) den_d += std::norm(x);
+    // 2. inverse: pairs.first holds A(R) at the pair columns
+    for (long k = 0; k < nk; ++k)
+      for (long j = 0; j < nc; ++j) pairs.first(fft.mesh_slot(k), j) = c.A(k, p0 + pairs.cols[j] / nQ, q0 + pairs.cols[j] % nQ);
+    fft.k_to_R_mesh_ordered(pairs.first);
+    pairs.first *= 1.0 / double(nk);
+    nda::array<ComplexType, 2> tile(nr, nP * nQ);
+    pairs.inverse(fft, tile, c.character, /*packed=*/true);
+    double num_i = 0, den_i = 0;
+    for (long s = 0; s < nr; ++s)
+      for (long p = 0; p < nP; ++p)
+        for (long q = 0; q < nQ; ++q) {
+          const ComplexType ref = c.A(stars.k.representatives[s], p0 + p, q0 + q);
+          num_i += std::norm(tile(s, p * nQ + q) - ref);
+          den_i += std::norm(ref);
+        }
+    const double lift = std::sqrt(num / den), dg = std::sqrt(num_d / den_d), inv = std::sqrt(num_i / den_i);
+    app_log(2, "response_pairs_star_law {}: {} / {} columns, lift {:.3e}, diagonal {:.3e}, inverse {:.3e}", name, nc, nP * nQ, lift, dg, inv);
+    worst_lift = std::max(worst_lift, lift);
+    worst_diag = std::max(worst_diag, dg);
+    worst_inverse = std::max(worst_inverse, inv);
+  });
+  app_log(1, "response_pairs_star_law: worst lift {:.3e}, diagonal {:.3e}, inverse {:.3e}", worst_lift, worst_diag, worst_inverse);
+  REQUIRE(worst_lift < 1e-12);
+  REQUIRE(worst_diag < 1e-12);
+  REQUIRE(worst_inverse < 1e-12);
 }
 
 // Reference projection onto the pair law of the little group of every point x (the sum over H_x, one pass per operation):

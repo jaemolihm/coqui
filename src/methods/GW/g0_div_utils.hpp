@@ -325,12 +325,12 @@ namespace methods {
       static auto eps_inv_head_t(memory::darray_t<Array_w_t, communicator_t> &dW_tqPQ, thc_t &thc,
                                  mf::MF &mf, const imag_axes_ft::IAFT *ft,
                                  std::string div_treatment="gygi", bool is_lr=false,
-                                 response_stars const* stars=nullptr, bool vector=false,
+                                 response_stars const* stars=nullptr,
                                  pair_orbit_selection_t const* selection=nullptr)
       -> std::tuple<nda::array<ComplexType, 2>, nda::array<ComplexType, 1> > {
 
         // Compute the head (i.e. G=G'=0 component) of the inverse dielectric function at finite q
-        auto eps_inv_t = eval_eps_inv_q(dW_tqPQ, thc, mf, stars, vector, selection);
+        auto eps_inv_t = eval_eps_inv_q(dW_tqPQ, thc, mf, stars, selection);
         auto [nts, nqpts_ibz] = eps_inv_t.shape();
 
         if (thc.MF()->nqpts_ibz() == 1 and div_treatment != "ignore_g0") {
@@ -409,7 +409,7 @@ namespace methods {
        */
       template<nda::MemoryArrayOfRank<4> Array_w_t, THC_ERI thc_t, typename communicator_t>
       static auto eval_eps_inv_q(memory::darray_t<Array_w_t, communicator_t> &dW_xqPQ,
-                                 thc_t &thc, mf::MF &mf, response_stars const* stars=nullptr, bool vector=false,
+                                 thc_t &thc, mf::MF &mf, response_stars const* stars=nullptr,
                                  pair_orbit_selection_t const* selection = nullptr) {
         auto [nx_loc, nq_loc, NP_loc, NQ_loc] = dW_xqPQ.local_shape();
         auto x_rng = dW_xqPQ.local_range(0);
@@ -454,7 +454,6 @@ namespace methods {
             }
           };
           if (stars) {
-            if (vector) factor *= stars->q.sign[q];
             for (long p = 0; p < NP; ++p) {
               auto v = Chi_bar_qu(q,p)*stars->piv.q_phase(q,p);
               rotated(stars->piv.q_perm(q,p)) = stars->q.anti[q] ? std::conj(v) : v;

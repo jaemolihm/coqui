@@ -85,10 +85,10 @@ struct lr_hf_field_cache {
 
 class lr_hf {
 public:
-  void set_stars(response_stars const* stars, bool vector, bool tr_odd = false) {
+  /// Response stars of the solve and the law of its perturbation on them (nullptr: no stars, `character` unused)
+  void set_stars(response_stars const* stars, star_character const& character) {
     _stars = stars;
-    _vector = vector;
-    _tr_odd = tr_odd;
+    _character = character;
   }
   void set_shared_U_cache(lr_hf_U_cache* cache) { _shared_U = cache; }
   /// Optional: share the field-lift workspace with another lr_hf of the same stars and tile (see lr_hf_field_cache). Not owned.
@@ -254,8 +254,7 @@ public:
 
 private:
   response_stars const* _stars = nullptr;
-  bool _vector = false;
-  bool _tr_odd = false;
+  star_character _character;
   lr_hf_field_cache* _shared_field = nullptr;   // field-lift workspace shared with the other lr_hf of the driver, required with response stars; non-owning
   std::shared_ptr<mpi_context_t> _mpi;
   const mf::MF* _MF;

@@ -67,10 +67,10 @@ namespace methods {
      */
     class lr_rpa_pi {
     public:
-      void set_stars(response_stars const* stars, bool vector, bool tr_odd = false) {
+      /// Response stars of the solve and the law of its perturbation on them (nullptr: no stars, `character` unused)
+      void set_stars(response_stars const* stars, star_character const& character) {
         _stars = stars;
-        _vector = vector;
-        _tr_odd = tr_odd;
+        _character = character;
       }
 
       // Borrow only after evaluate_lr_Pi returns. The next Π evaluation overwrites the whole tile.
@@ -148,7 +148,7 @@ namespace methods {
 
     private:
       response_stars const* _stars = nullptr;
-      bool _vector = false, _tr_odd = false;
+      star_character _character;
       std::optional<response_pairs> _spatial;
       nda::array<double, 1> _q_pert;
       bool _tr_pairing = false;

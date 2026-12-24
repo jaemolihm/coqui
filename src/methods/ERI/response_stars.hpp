@@ -11,6 +11,7 @@
 #include "numerics/shared_array/nda.hpp"
 #include "numerics/nda_functions.hpp"
 #include "nda/lapack.hpp"
+#include "utilities/lr_utils.hpp"
 
 namespace methods {
 
@@ -22,12 +23,25 @@ struct ibz_G_map_t {
   long nk_ibz = 0;
 };
 
-/// Mapping from a representative to each member of a spatial or magnetic star.
-/// Antiunitary operations transpose the band matrix and reverse the velocity sign.
+/**
+ * Law of one perturbation on the response stars: S ΔV = χ(S) ΔV for the spatial operations, ΔV(-k-Q) = η ΔV(k)^T.
+ * A response ΔA of that perturbation then obeys ΔA(Sk) = χ* u^L† ΔA(k) u^R and ΔA(-Sk-Q) = η χ* u^L† ΔA(k)^T u^R.
+ */
+struct star_character {
+  std::vector<ComplexType> chi;   // χ(S) for response_stars::operations
+  int eta = 1;                    // η = ±1
+  /// χ ≡ 1 and η = 1: the only case with Δμ and a response head Δh
+  bool invariant() const {
+    return eta == 1 && std::all_of(chi.begin(), chi.end(), [](ComplexType c) { return std::abs(c - 1.0) < 1e-12; });
+  }
+};
+
+/// Mapping from a representative to each member of a star of mesh points k under the spatial operations (k -> Sk) and,
+/// with `time_reversal`, the transpose members k -> -Sk-Q (antiunitary).
 struct mesh_stars {
   nda::array<int, 1> rep, op;
   std::vector<long> representatives, slot;
-  std::vector<double> weight, sign;
+  std::vector<double> weight;
   // First one mapping per mesh point, then all nontrivial stabilizers of
   // each representative. Their products cover the whole group action.
   std::vector<long> target, operation;
@@ -40,10 +54,9 @@ struct mesh_stars {
     return w;
   }
 
-  mesh_stars(nda::array<double, 2> const& pts, std::vector<utils::symm_op> const& ops,
-              std::vector<double> const& characters, bool time_reversal = false,
-              std::vector<long> const& seed_reps = {})
-      : rep(pts.extent(0)), op(pts.extent(0)), weight(rep.size()), sign(rep.size()) {
+  mesh_stars(nda::array<double, 2> const& pts, std::vector<utils::symm_op> const& ops, std::array<double, 3> const& Q,
+             std::vector<long> const& seed_reps = {}, bool time_reversal = true)
+      : rep(pts.extent(0)), op(pts.extent(0)), weight(rep.size()) {
     slot.resize(rep.size());
     target.resize(rep.size());
     operation.resize(rep.size());
@@ -57,7 +70,7 @@ struct mesh_stars {
         double y[3]{};
         for (int a = 0; a < 3; ++a)
           for (int b = 0; b < 3; ++b) y[a] += pts(i, b) * ops[g].Rinv(b, a);
-        if (tr) for (double& x : y) x = -x;
+        if (tr) for (int a = 0; a < 3; ++a) y[a] = -y[a] - Q[a];
         auto j = utils::find_kpoint(pts, y[0], y[1], y[2], 1e-8);
         utils::check(j >= 0, "field_ibz: operation {} takes point {} off the mesh", g, i);
         utils::check(rep(j) < 0 || rep(j) == i, "field_ibz: parent operations do not form disjoint stars");
@@ -65,7 +78,6 @@ struct mesh_stars {
           anti.push_back(tr);
           target.push_back(i);
           operation.push_back(g);
-          sign.push_back(characters[g]);
         }
         if (rep(j) >= 0) continue;
         anti[j] = tr;
@@ -74,7 +86,6 @@ struct mesh_stars {
         rep(j) = i;
         slot[j] = representatives.size() - 1;
         op(j) = g;
-        sign[j] = characters[g];
         weight[i] += 1;
       }
       utils::check(rep(i) == i && op(i) == 0, "field_ibz: expected identity first");
@@ -94,25 +105,36 @@ struct mesh_stars {
   }
 };
 
-/// Stars of the k and q meshes under the spatial operations and time reversal.
+/**
+ * Stars of the k and q meshes for a perturbation of wavevector Q (crystal coordinates) under the operations of a group H
+ * that keep Q (SQ = Q + G) and under the transpose k -> -k-Q: geometry of (Q, H) only, the law of one perturbation is a
+ * star_character. A response ΔA(k) has the left leg at k+Q and the right leg at k (ΔA(q): q+Q and q).
+ */
 struct response_stars {
   // Physical pivot tile behind the packed equilibrium W(t,R,column) cache.
   struct W_tile { std::array<long,4> grid, block, origin, shape; };
   std::optional<W_tile> packed_W;
+  std::array<double,3> Q;
   mesh_stars k, q;
-  math::shm::shared_array<nda::array_view<ComplexType,3>> sewing;
-  pivot_symmetry_t piv;
   std::vector<utils::symm_op> operations;
-  std::vector<double> characters;
+  pivot_symmetry_t piv;
+  nda::array<long,1> kpq;                    // index of k+Q for every k of the mesh
+  nda::array<ComplexType,2> phase_Q;         // (g, P) e^{iQ·L_P(g)}, L_P the lattice vector of S⁻¹ r_P = r_π(P) + L_P; ones at Q = 0
+  // u of every member (and stabilizer) of the k stars: X(i) = (S X(k)) u_right and X(i+Q) = (S X(k+Q)) u_left
+  math::shm::shared_array<nda::array_view<ComplexType,3>> sewing_right;
+  std::optional<math::shm::shared_array<nda::array_view<ComplexType,3>>> sewing_left;   // at Q != 0 only, else u_left = u_right
 
-  response_stars(auto& comm, auto& thc, std::vector<utils::symm_op> const& ops,
-                 std::vector<double> const& characters,
+  response_stars(auto& comm, auto& thc, std::vector<utils::symm_op> const& ops, std::array<double,3> const& Q_,
                  std::vector<long> const& seed_k_reps = {}, std::vector<long> const& seed_q_reps = {})
-      : k(nda::array<double, 2>(thc.MF()->kpts_crystal()), ops, characters, /*time_reversal=*/true, seed_k_reps),
-        q(qpts_to_crystal(*thc.MF(), thc.MF()->Qpts()), ops, characters, /*time_reversal=*/true, seed_q_reps),
-        sewing(*thc.mpi(), {long(k.target.size()),long(thc.MF()->nbnd()),long(thc.MF()->nbnd())}) {
+      : Q(Q_),
+        k(nda::array<double, 2>(thc.MF()->kpts_crystal()), ops, Q, seed_k_reps),
+        q(qpts_to_crystal(*thc.MF(), thc.MF()->Qpts()), ops, Q, seed_q_reps),
+        sewing_right(*thc.mpi(), {long(k.target.size()),long(thc.MF()->nbnd()),long(thc.MF()->nbnd())}) {
     operations = ops;
-    this->characters = characters;
+    const bool at_gamma = utils::is_q_gamma(nda::array<double,1>{Q[0], Q[1], Q[2]});
+    if (!at_gamma) sewing_left.emplace(*thc.mpi(), sewing_right.shape());
+    kpq = nda::array<long,1>(k.rep.size());
+    utils::calculate_kpq_map(nda::array<double, 2>(thc.MF()->kpts_crystal()), nda::array<double,1>{Q[0], Q[1], Q[2]}, kpq);
     // A tile-local orbit is well defined only for a group. A list with
     // missing compositions could otherwise reference an uncomputed pair.
     for (auto const& a : ops)
@@ -149,8 +171,8 @@ struct response_stars {
       for (long a = 0; a < n; ++a) {
         long i = star.target[a];
         points(a,nda::range::all) = pts(i,nda::range::all);
-        // For Θg use the unitary phase at -k and conjugate the whole lifted X.
-        if (star.anti[a]) points(a,nda::range::all) *= -1.;
+        // For Θg (member i = -Sk-Q) use the unitary phase at Sk = -(i+Q) and conjugate the whole lifted X.
+        if (star.anti[a]) for (int c = 0; c < 3; ++c) points(a,c) = -points(a,c) - Q[c];
         rep(a) = star.rep(i);
         op(a) = star.operation[a];
       }
@@ -164,50 +186,78 @@ struct response_stars {
     };
     maps(nda::array<double, 2>(thc.MF()->kpts_crystal()), k, piv.k_perm, piv.k_phase, "k");
     maps(qpts_to_crystal(*thc.MF(), thc.MF()->Qpts()), q, piv.q_perm, piv.q_phase, "q");
-    // X_member = diag(phase) perm(X_rep) U, hence M_member = character U† M_rep U.
-    // The initially zeroed shared window has one global writer per action.
-    // Complete all writes before inter-node reduction or any subsequent read.
-    for (long aidx = comm.rank(); aidx < sewing.shape()[0]; aidx += comm.size()) {
-      long i = k.target[aidx];
-      auto u = sewing.local()(aidx, nda::ellipsis{});
-      // 0. the identity member: u = 1 on the active bands, zero on the padded rows and columns (keep_multiplets)
-      if (k.operation[aidx] == 0 && !k.anti[aidx]) {
-        for (long b = 0; b < thc.MF()->nbnd_k(i); ++b) u(b, b) = 1.0;
-        continue;
+    // phase_Q(g,P) = e^{iy·r_P} / e^{iQ·r_π(P)}, y = Rinv_g^T Q = Q + G: the pivot phases at the single point Q
+    // (aborts if an operation does not keep Q)
+    {
+      const long ng = ops.size();
+      nda::array<double,2> points(ng, 3);
+      nda::array<int,1> rows(ng);
+      nda::array<bool,1> skip(ng);
+      skip = false;
+      for (long g = 0; g < ng; ++g) {
+        rows(g) = g;
+        for (int c = 0; c < 3; ++c) points(g,c) = Q[c];
       }
-      // 1. a = diag(phase) perm(X_rep), conjugated for an antiunitary member
-      auto xr = thc.X(0, 0, k.rep(i));
-      nda::array<ComplexType, 2> a(np, nb), xm(thc.X(0, 0, i));
-      for (long p = 0; p < np; ++p)
-        for (long b = 0; b < nb; ++b) {
-          auto x = xr(piv.k_perm(aidx,p), b);
-          a(p,b) = piv.k_phase(aidx,p) * (k.anti[aidx] ? std::conj(x) : x);
-        }
-      // 2. u = argmin ||a u - X_member||_F by least squares (minimum-norm solution)
-      nda::matrix<ComplexType, nda::F_layout> fit(a), rhs(xm);
-      nda::array<double, 1> s(nb);
-      int rank = 0;
-      auto info = nda::lapack::gelss(fit, rhs, s, -1.0, rank);
-      // 3. a has rank nbnd_k(k): the columns b >= nbnd_k(k) of a and X_member are zero (keep_multiplets), so the minimum-norm
-      //    u is zero on the padded rows and columns. The member and its representative have one active band count because
-      //    mf::set_nbnd_k copies the IBZ count to every k of the star and the response stars are subsets of the stars.
-      const long nb_act = thc.MF()->nbnd_k(i);
-      utils::check(nb_act == thc.MF()->nbnd_k(k.rep(i)), "field_ibz: k={} and its representative differ in active band count", i);
-      utils::check(info == 0 && rank == nb_act, "field_ibz: rank deficient collocation matrix at k={}: rank {}, active bands {}",
-                   i, rank, nb_act);
-      u = rhs(nda::range(0, nb), nda::range::all);
-      nda::array<ComplexType, 2> res(np, nb), unit(nb, nb);
-      nda::blas::gemm(ComplexType(1), a, u, ComplexType(0), res);
-      res -= xm;
-      nda::blas::gemm(ComplexType(1), nda::dagger(u), u, ComplexType(0), unit);
-      for (long b = 0; b < nb_act; ++b) unit(b,b) -= 1.0;
-      auto err = nda::frobenius_norm(res) / nda::frobenius_norm(xm);
-      auto dev = nda::frobenius_norm(unit) / std::sqrt(double(nb_act));
-      utils::check(err < 1e-8 && dev < 1e-8, "field_ibz: k={} sewing fit {:.3e}, unitarity {:.3e}", i, err, dev);
+      nda::array<long,2> perm_Q(ng, np);
+      phase_Q = nda::array<ComplexType,2>(ng, np);
+      detail::fill_pivot_maps(points, rows, rows, skip, ops, piv.pivots, piv.mesh, sorted, perm_Q, phase_Q, "Q");
     }
-    sewing.all_reduce_parallel();
+    // Sewing of the two legs. Unitary member i = Sk: X(i) = (S X(k)) u_right, X(i+Q) = (S X(k+Q)) u_left, with
+    // (S X(p)) = diag(φ) perm(X(p)), φ = k_phase at k, times phase_Q at k+Q. Antiunitary member i = -Sk-Q:
+    // X(i+Q) = (S X(k))* u_left, X(i) = (S X(k+Q))* u_right. Then M_member = χ* u_left† M_rep u_right (transposed M_rep
+    // and a factor η for Θ). The initially zeroed shared window has one global writer per action.
+    // Complete all writes before inter-node reduction or any subsequent read.
+    for (long aidx = comm.rank(); aidx < sewing_right.shape()[0]; aidx += comm.size()) {
+      const long i = k.target[aidx], rep = k.rep(i);
+      const bool anti = k.anti[aidx];
+      for (int side = 0; side < (sewing_left ? 2 : 1); ++side) {
+        const bool left = (side == 1);
+        const bool shifted = (left != anti);             // true: the rotated X is the one at k+Q
+        const long src = shifted ? kpq(rep) : rep, dst = left ? kpq(i) : i;
+        auto u = (left ? *sewing_left : sewing_right).local()(aidx, nda::ellipsis{});
+        // 0. the identity member: u = 1 on the active bands, zero on the padded rows and columns (keep_multiplets)
+        if (k.operation[aidx] == 0 && !anti) {
+          for (long b = 0; b < thc.MF()->nbnd_k(dst); ++b) u(b, b) = 1.0;
+          continue;
+        }
+        // 1. a = diag(phase) perm(X_src), conjugated for an antiunitary member
+        auto xr = thc.X(0, 0, src);
+        nda::array<ComplexType, 2> a(np, nb), xm(thc.X(0, 0, dst));
+        for (long p = 0; p < np; ++p) {
+          ComplexType phase = piv.k_phase(aidx,p);
+          if (shifted) phase *= anti ? std::conj(phase_Q(k.operation[aidx],p)) : phase_Q(k.operation[aidx],p);
+          for (long b = 0; b < nb; ++b) {
+            auto x = xr(piv.k_perm(aidx,p), b);
+            a(p,b) = phase * (anti ? std::conj(x) : x);
+          }
+        }
+        // 2. u = argmin ||a u - X_member||_F by least squares (minimum-norm solution)
+        nda::matrix<ComplexType, nda::F_layout> fit(a), rhs(xm);
+        nda::array<double, 1> s(nb);
+        int rank = 0;
+        auto info = nda::lapack::gelss(fit, rhs, s, -1.0, rank);
+        // 3. a has rank nbnd_k(src): the columns b >= nbnd_k(src) of a and X_member are zero (keep_multiplets), so the
+        //    minimum-norm u is zero on the padded rows and columns. The member and its source have one active band count
+        //    because mf::set_nbnd_k copies the IBZ count to every k of the star and the response stars are subsets of the stars.
+        const long nb_act = thc.MF()->nbnd_k(dst);
+        utils::check(nb_act == thc.MF()->nbnd_k(src), "field_ibz: k={} and its source differ in active band count", dst);
+        utils::check(info == 0 && rank == nb_act, "field_ibz: rank deficient collocation matrix at k={}: rank {}, active bands {}",
+                     dst, rank, nb_act);
+        u = rhs(nda::range(0, nb), nda::range::all);
+        nda::array<ComplexType, 2> res(np, nb), unit(nb, nb);
+        nda::blas::gemm(ComplexType(1), a, u, ComplexType(0), res);
+        res -= xm;
+        nda::blas::gemm(ComplexType(1), nda::dagger(u), u, ComplexType(0), unit);
+        for (long b = 0; b < nb_act; ++b) unit(b,b) -= 1.0;
+        auto err = nda::frobenius_norm(res) / nda::frobenius_norm(xm);
+        auto dev = nda::frobenius_norm(unit) / std::sqrt(double(nb_act));
+        utils::check(err < 1e-8 && dev < 1e-8, "field_ibz: k={} sewing fit {:.3e}, unitarity {:.3e}", dst, err, dev);
+      }
+    }
+    sewing_right.all_reduce_parallel();
+    if (sewing_left) sewing_left->all_reduce_parallel();
     app_log(2,"field_ibz: shared sewing {} actions, {:.6f} GiB/node",k.target.size(),
-            double(k.target.size())*nb*nb*sizeof(ComplexType)/(1L<<30));
+            double(k.target.size())*nb*nb*sizeof(ComplexType)*(sewing_left ? 2 : 1)/(1L<<30));
   }
 
   // The source tile must contain every image used by the direct Σ gather.
@@ -227,15 +277,22 @@ struct response_stars {
     return ok != 0;
   }
 
-  void rotate(long i, bool vector, bool tr_odd, auto const& src, auto&& dst, auto& tmp) const {
-    auto u = sewing.local()(i, nda::ellipsis{});
-    ComplexType factor = vector ? k.sign[i] : 1.;
-    if (k.anti[i]) {
-      // At fixed τ or iω, TR acts by transpose, not elementwise conjugation.
-      if (tr_odd) factor = -factor;
-      nda::blas::gemm(factor, nda::dagger(u), nda::transpose(src), ComplexType(0), tmp);
-    } else nda::blas::gemm(factor, nda::dagger(u), src, ComplexType(0), tmp);
-    nda::blas::gemm(ComplexType(1), tmp, u, ComplexType(0), dst);
+  star_character invariant_character() const { return {std::vector<ComplexType>(operations.size(), 1.0), 1}; }
+
+  /// Factor of the member (or stabilizer) i of the k stars: χ(S)*, times η for an antiunitary one
+  ComplexType factor(long i, star_character const& c) const {
+    return std::conj(c.chi[k.operation[i]]) * double(k.anti[i] ? c.eta : 1);
+  }
+
+  /// dst = χ* u_left† src u_right, or η χ* u_left† src^T u_right for an antiunitary member i (at fixed τ or iω the
+  /// transpose acts as such, not as an elementwise conjugation).
+  void rotate(long i, star_character const& character, auto const& src, auto&& dst, auto& tmp) const {
+    auto u_right = sewing_right.local()(i, nda::ellipsis{});
+    auto u_left = sewing_left ? sewing_left->local()(i, nda::ellipsis{}) : u_right;
+    const ComplexType f = factor(i, character);
+    if (k.anti[i]) nda::blas::gemm(f, nda::dagger(u_left), nda::transpose(src), ComplexType(0), tmp);
+    else nda::blas::gemm(f, nda::dagger(u_left), src, ComplexType(0), tmp);
+    nda::blas::gemm(ComplexType(1), tmp, u_right, ComplexType(0), dst);
   }
 
   /// Fill every representative slot of the star set `to` from the compact array `src` of this star set, where this
@@ -244,10 +301,11 @@ struct response_stars {
   /// with i the representative of slot s of `to` and g_i the operation that takes rep(i) to i (rotate). Leading axes
   /// l (iω, spin, ...) are shared. src is (L, nk_this, nb, nb) and dst is (L, nk_to, nb, nb), both node-shared; the
   /// leading extents are flattened. Called by lr_efield after the A1 and Σ'' solves on the T_d stars, to hand B(iω)
-  /// and Σ''(iω) to the v_z and A2 phases that run on the stars of the z-subgroup. The matrices are scalar (not
-  /// z-vectors) and even under time reversal, as B and Σ'' are.
+  /// and Σ''(iω) to the v_z and A2 phases that run on the stars of the z-subgroup. The matrices are invariant
+  /// (star_character with χ ≡ 1, η = 1), as B and Σ'' are.
   void expand_to(auto& mpi, mesh_stars const& to, auto const& src, auto& dst) const {
-    const long nb = sewing.shape()[1], nk_src = k.representatives.size(), nk_dst = to.representatives.size();
+    const long nb = sewing_right.shape()[1], nk_src = k.representatives.size(), nk_dst = to.representatives.size();
+    const auto character = invariant_character();
     // 1. Flatten the leading axes: (L * nk, nb, nb)
     auto a = nda::reshape(src.local(), std::array<long, 3>{src.local().size()/(nb*nb), nb, nb});
     auto b = nda::reshape(dst.local(), std::array<long, 3>{dst.local().size()/(nb*nb), nb, nb});
@@ -260,21 +318,21 @@ struct response_stars {
       const long l = j / nk_dst, i = to.representatives[j % nk_dst];
       auto from = a(l * nk_src + k.slot[i], nda::ellipsis{});
       if (k.rep(i) == i) b(j, nda::ellipsis{}) = from;
-      else rotate(i, /*vector=*/false, /*tr_odd=*/false, from, b(j, nda::ellipsis{}), tmp);
+      else rotate(i, character, from, b(j, nda::ellipsis{}), tmp);
     }
     dst.node_sync();
   }
 
   /// Average every representative slot of the compact response `a` over the little group G_k of its representative k
-  /// (operations and time reversal with g k = k), in place:
-  ///   a(l, s) <- 1/|G_k| sum_{g in G_k} g · a(l, s)   (rotate, with the characters of a z-vector and the sign of a TR-odd source).
+  /// (operations and transpose with g k = k), in place:
+  ///   a(l, s) <- 1/|G_k| sum_{g in G_k} g · a(l, s)   (rotate, with the character of the perturbation).
   /// Returns ||P a - a|| / ||a|| over all slots. a is (L, nk_slots, nb, nb), node-shared; the leading axes l (τ, spin) are flattened.
-  /// Called by lr_driver::apply_kernel on ΔF and ΔΣ. The response to an invariant source is invariant, so the part removed is numerical
+  /// Called by lr_driver::apply_kernel on ΔF and ΔΣ. The response obeys the law of its source, so the part removed is numerical
   /// error; lr_driver warns if it is large, since then a kernel term breaks the symmetry. The error must not reach the next iteration: the
-  /// lift to the star and the unpacking of the pivot pair orbits assume the invariance, and turn a part of ΔG that breaks it into a ΔG_PQ
+  /// lift to the star and the unpacking of the pivot pair orbits assume the law, and turn a part of ΔG that breaks it into a ΔG_PQ
   /// that is not of the form X M X†, which large cancelling V_PQ and W_PQ amplify.
-  double project_little_group(auto& mpi, auto& a, bool vector, bool tr_odd) const {
-    const long nb = sewing.shape()[1], nk = k.representatives.size();
+  double project_little_group(auto& mpi, auto& a, star_character const& character) const {
+    const long nb = sewing_right.shape()[1], nk = k.representatives.size();
     auto m = nda::reshape(a.local(), std::array<long, 3>{a.local().size()/(nb*nb), nb, nb});
     utils::check(m.extent(0) % nk == 0, "response_stars::project_little_group: {} matrices on {} slots", m.extent(0), nk);
     // 1. The nontrivial elements of G_k per slot: the entries of `target` after the mesh points
@@ -292,7 +350,7 @@ struct response_stars {
       if (group.empty()) continue;
       sum = mj;
       for (long i : group) {
-        rotate(i, vector, tr_odd, mj, rot, tmp);
+        rotate(i, character, mj, rot, tmp);
         sum += rot;
       }
       sum /= double(group.size() + 1);
@@ -305,8 +363,10 @@ struct response_stars {
     return norms[1] > 0.0 ? std::sqrt(norms[0] / norms[1]) : 0.0;
   }
 
-  void check(auto& comm, auto const& a, bool vector, std::string const& label, bool tr_odd = false) const {
-    const long nk = k.rep.size(), nb = sewing.shape()[1];
+  /// ||g a(k_rep) - a(i)|| / ||a|| over all members and stabilizers i of the k stars, for an array on every k of the mesh,
+  /// (s, k, nb, nb) or (l, s, k, nb, nb): how well `a` obeys the law of `character`. Collective on comm; the caller sets the limit.
+  double defect(auto& comm, auto const& a, star_character const& character) const {
+    const long nk = k.rep.size(), nb = sewing_right.shape()[1];
     nda::array<ComplexType, 2> tmp(nb,nb), rot(nb,nb);
     double norms[2]{};
     const long ncheck = k.target.size();
@@ -319,14 +379,12 @@ struct response_stars {
       auto rhs = block(i);
       norms[1] += std::pow(nda::frobenius_norm(rhs), 2);
       if (k.operation[idx] == 0 && !k.anti[idx]) continue;
-      rotate(idx, vector, tr_odd, block(k.rep(i)), rot, tmp);
+      rotate(idx, character, block(k.rep(i)), rot, tmp);
       rot -= rhs;
       norms[0] += std::pow(nda::frobenius_norm(rot), 2);
     }
     comm.all_reduce_in_place_n(norms, 2, std::plus<>{});
-    double err = std::sqrt(norms[0] / std::max(norms[1], 1e-300));
-    app_log(2, "field_ibz: {} relative L2 {:.3e}", label, err);
-    utils::check(err < 1e-8, "field_ibz: {} violates spatial or time-reversal symmetry (relative L2 {:.3e})", label, err);
+    return std::sqrt(norms[0] / std::max(norms[1], 1e-300));
   }
 };
 
@@ -335,7 +393,8 @@ struct response_stars {
 struct response_pairs {
   pair_orbit_maps_t map;
   std::vector<long> cols;
-  std::vector<double> sign;
+  long p_origin;                      // first pivot of the local P range (rows of stars.phase_Q)
+  nda::array<ComplexType,2> const& phase_Q;
   std::vector<long> const& output;
   // Accumulate each pair product into the consumed first leg, then transform it in place.
   nda::array<ComplexType,2> first, second;
@@ -399,12 +458,12 @@ struct response_pairs {
       }
   }
 
-  response_pairs(response_stars const& stars, mf::MF const& mf, bool polarization, auto const& fft,
+  response_pairs(response_stars const& stars, auto const& mf, bool polarization, auto const& fft,
                  long p0, long np, long q0, long nq)
       : map(make_pair_orbit_maps(stars.piv, stars.operations,
                    polarization ? qpts_to_crystal(mf, mf.Qpts()) : nda::array<double,2>(mf.kpts_crystal()),
                    mf.kp_grid(), p0, np, q0, nq, /*selection=*/nullptr, /*local_orbits=*/true)),
-        sign(stars.characters), output((polarization ? stars.q : stars.k).representatives) {
+        p_origin(p0), phase_Q(stars.phase_Q), output((polarization ? stars.q : stars.k).representatives) {
     (void)fft;
     const long nk = mf.nkpts(), n = map.reps.size();
     for (auto [p,q] : map.reps) cols.push_back(p * nq + q);
@@ -438,34 +497,38 @@ struct response_pairs {
 
   // Sum both terms before unpacking: each has exactly one perturbed leg,
   // so the spatial character multiplies the sum once, for both time parities.
-  void inverse(auto& fft, auto&& dst, bool vector, bool packed = false, field_probe_t const* probe = nullptr) {
+  // A(k)_PQ = χ(g)* e^{iQ·L_P(g)} θ_P θ*_Q A(R_g^T k)_{gP gQ} for the pair (P, Q) with representative (gP, gQ).
+  void inverse(auto& fft, auto&& dst, star_character const& character, bool packed = false, field_probe_t const* probe = nullptr) {
     if (cols.empty()) return;
     if (probe) probe->start("FIELD_FFT");
     fft.R_to_k_mesh_ordered(first, first.extent(1) % 256 == 0);
     if (probe) { probe->stop("FIELD_FFT"); probe->start("FIELD_UNPACK"); }
-    // Only the destination axis changes. Source slots, sign and phase
+    // Only the destination axis changes. Source slots, character and phase
     // remain indexed by the physical momentum, including antiunitary stars.
     // Group by spatial op g so src_row stays L2-resident and theta_P/Q L1-resident.
+    nda::array<ComplexType,1> row_P(map.pair_op.extent(0));   // χ(g)* e^{iQ·L_P(g)} θ_P
     for (long slot = 0; slot < long(output.size()); ++slot) {
       long i = output[slot];
       auto* dst_mat = dst(packed ? slot : i, nda::ellipsis{}).data();
       for (long g = 0; g < long(unpack_by_g.size()); ++g) {
         auto const& list = unpack_by_g[g];
         if (list.empty()) continue;
-        const double s = vector ? sign[g] : 1.0;
+        const ComplexType chi_conj = std::conj(character.chi[g]);
+        for (long p = 0; p < row_P.size(); ++p) row_P(p) = chi_conj * phase_Q(g, p_origin + p) * map.theta_P(g, i, p);
         auto const* src_row = first(map.src_slot(g, i), nda::range::all).data();
-        auto const* thP = map.theta_P(g, i, nda::range::all).data();
+        auto const* thP = row_P.data();
         auto const* thQ = map.theta_Q_conj(g, i, nda::range::all).data();
         for (auto const& e : list)
-          dst_mat[e.dst_pq] = s * thP[e.p] * thQ[e.q] * src_row[e.rep];
+          dst_mat[e.dst_pq] = thP[e.p] * thQ[e.q] * src_row[e.rep];
       }
     }
     if (probe) probe->stop("FIELD_UNPACK");
   }
 };
 
-/// At Γ, gather just the orbit columns needed by the local FFT from dense
-/// representative lifts. TR transposes the matrix, even for non-Hermitian G.
+/// Gather just the orbit columns needed by the local FFT from dense representative lifts X(k+Q) A(k) X(k)†, with the
+/// member law ΔA(Sk)_PQ = χ* e^{iQ·L_P} φ_P φ*_Q ΔA(k)_{πP πQ} and ΔA(-Sk-Q)_PQ = η χ* φ*_P e^{iQ·L_Q} φ_Q ΔA(k)_{πQ πP}
+/// (piv.k_phase holds φ for a unitary and φ* for an antiunitary member). An equilibrium input (`ibz_map`) needs Q = 0.
 /// Writes rows in lexicographic mesh order of `fft` for k_to_R_mesh_ordered / R_to_k_mesh_ordered.
 /// Optional `diag_P` + `diag_accum` accumulates (2/nk) * sum_k factor(k) * M(op_perm(op(k), P), op_perm(op(k), P))
 /// directly from the already-lifted representative matrices (for field-path LR_HF Coulomb J).
@@ -473,7 +536,7 @@ struct response_pairs {
 /// pair columns (P2A_GATHER).
 inline void lift_response_pairs(auto& slab, response_stars const& stars, response_pairs& pairs,
                                 auto const& fft, auto& thc, auto const& input, auto& output,
-                                long p0, long q0, bool vector, bool tr_odd, bool transposed,
+                                long p0, long q0, star_character const& character, bool transposed,
                                 ibz_G_map_t const* ibz_map = nullptr,
                                 std::vector<long> const* diag_P = nullptr,
                                 nda::array<ComplexType, 1>* diag_accum = nullptr,
@@ -486,6 +549,7 @@ inline void lift_response_pairs(auto& slab, response_stars const& stars, respons
   const long batch_cap = tile.extent(0);
   const bool compact = (input.extent(1) == nr && nr < k.rep.size());
   pairs.prepare_lift(stars,p0,q0,np);
+  utils::check(!ibz_map || !stars.sewing_left, "lift_response_pairs: the IBZ map of an equilibrium input needs Q = 0");
   nda::array<ComplexType,2> tmp(np, nb);
   const double diag_scale = (diag_P && diag_accum) ? (2.0 / double(k.rep.size())) : 0.0;
   for (long start = 0; start < nr; start += batch_cap) {
@@ -507,7 +571,8 @@ inline void lift_response_pairs(auto& slab, response_stars const& stars, respons
         const long r1 = std::min(np, r0 + (g1 - g));
         const long i = k.representatives[start + b];
         auto x = thc.X(0, 0, i);
-        auto x_sub = x(nda::range(r0, r1), nda::range::all);
+        auto x_left = thc.X(0, 0, stars.kpq(i));
+        auto x_sub = x_left(nda::range(r0, r1), nda::range::all);
         auto tmp_sub = tmp(nda::range(0, r1 - r0), nda::range::all);
         auto mat_sub = tile(b, nda::range(r0, r1), nda::range::all);
         if (ibz_map && input.extent(1) == ibz_map->nk_ibz) {
@@ -525,15 +590,16 @@ inline void lift_response_pairs(auto& slab, response_stars const& stars, respons
     } else if (team.rank() < batch_n && slot < nr) {
       const long i = k.representatives[slot];
       auto x = thc.X(0, 0, i);
+      auto x_left = thc.X(0, 0, stars.kpq(i));
       auto matrix = tile(team.rank(), nda::ellipsis{});
       if (ibz_map && input.extent(1) == ibz_map->nk_ibz) {
         const long ik_ibz = ibz_map->kp_to_ibz(i);
         if (ibz_map->kp_trev(i))
-          nda::blas::gemm(ComplexType(1), x, nda::transpose(input(0, ik_ibz, nda::ellipsis{})), ComplexType(0), tmp);
+          nda::blas::gemm(ComplexType(1), x_left, nda::transpose(input(0, ik_ibz, nda::ellipsis{})), ComplexType(0), tmp);
         else
-          nda::blas::gemm(ComplexType(1), x, input(0, ik_ibz, nda::ellipsis{}), ComplexType(0), tmp);
+          nda::blas::gemm(ComplexType(1), x_left, input(0, ik_ibz, nda::ellipsis{}), ComplexType(0), tmp);
       } else {
-        nda::blas::gemm(ComplexType(1), x, input(0, compact ? slot : i, nda::ellipsis{}), ComplexType(0), tmp);
+        nda::blas::gemm(ComplexType(1), x_left, input(0, compact ? slot : i, nda::ellipsis{}), ComplexType(0), tmp);
       }
       nda::blas::gemm(ComplexType(1), tmp, nda::dagger(x), ComplexType(0), matrix);
     }
@@ -547,22 +613,23 @@ inline void lift_response_pairs(auto& slab, response_stars const& stars, respons
       auto const* matrix = tile(src, nda::ellipsis{}).data();
       for (long i : pairs.members[start + src]) {
         const bool anti = k.anti[i];
-        const double factor = (vector ? k.sign[i] : 1.) * (anti && tr_odd ? -1. : 1.);
+        const ComplexType factor = stars.factor(i, character);
         const long op = k.op(i);
         if (diag_P && diag_accum && !diag_P->empty()) {
-          const double dfac = diag_scale * factor;
+          const ComplexType dfac = diag_scale * factor;
           for (long P : *diag_P) {
             const long u = piv.op_perm(op, P);
-            (*diag_accum)(P) += dfac * matrix[u * np + u];
+            (*diag_accum)(P) += dfac * stars.phase_Q(op, P) * matrix[u * np + u];
           }
         }
-        auto const& list = pairs.lifts[2 * op + (anti != transposed)];
+        const bool swap = (anti != transposed);   // true: the representative's (πQ, πP) entry
+        auto const& list = pairs.lifts[2 * op + swap];
         if (list.empty()) continue;
         auto const* phase = piv.k_phase(i, nda::range::all).data();
         auto* row = output(fft.mesh_slot(i), nda::range::all).data();
         for (auto const& e : list) {
           auto weight = transposed ? phase[e.q] * std::conj(phase[e.p]) : phase[e.p] * std::conj(phase[e.q]);
-          row[e.column] = factor * weight * matrix[e.offset];
+          row[e.column] = factor * weight * stars.phase_Q(op, swap ? e.q : e.p) * matrix[e.offset];
         }
       }
     }

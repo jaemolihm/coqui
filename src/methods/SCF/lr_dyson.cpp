@@ -556,17 +556,17 @@ ComplexType lr_dyson::compute_lr_Nelec(const DeltaDm_t& sDeltaDm_skij) {
   ComplexType DeltaN(0.0);
 
   // response stars: ΔDm holds the representatives, and the star of slot j contributes star_factor(j) k_weight(rep) Tr[S ΔDm](rep):
-  // star_factor is the sum over the members of the star of the sign with which the rotation takes the trace of the
+  // star_factor is the sum over the members of the star of the factor χ* (η for a transpose member) with which the rotation takes the trace of the
   // representative to theirs. This equals the sum over the star of w_k Tr[S(k) ΔDm(k)] if (1) S is invariant under the
   // operations of the star, so that Tr[S(k) ΔDm(k)] is the rotated trace of the representative, and (2) w_k is the same
   // for every member of a star.
   const long nresp = n_resp();
-  std::vector<double> star_factor(nresp, 1.0);
+  std::vector<ComplexType> star_factor(nresp, 1.0);
   if (_stars) {
     auto const& k = _stars->k;
-    star_factor.assign(nresp, 0.0);
+    star_factor.assign(nresp, ComplexType(0.0));
     for (long i = 0; i < k.rep.size(); ++i)
-      star_factor[k.slot[i]] += (_vector ? k.sign[i] : 1.0) * (k.anti[i] && _tr_odd ? -1.0 : 1.0);
+      star_factor[k.slot[i]] += _stars->factor(i, _character);   // Σ_members χ* η
   }
 
   // (s, k) is distributed over the whole communicator — ΔDm and S are both shared

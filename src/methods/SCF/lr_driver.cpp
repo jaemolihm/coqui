@@ -80,7 +80,7 @@ static lr_G_R_pair_t build_field_G_pair(
     auto lift = [&](long idx, lr_G_R_cache& cache) {
       auto out = cache.values(it,0,nda::ellipsis{});
       lift_response_pairs(slab, stars, pairs, fft, thc, G(idx,nda::ellipsis{}), out, p0,q0,
-                          /*vector=*/false, /*tr_odd=*/false, /*transposed=*/false, ibz_map);
+                          stars.invariant_character(), /*transposed=*/false, ibz_map);
       if (nc) {
         fft.k_to_R_mesh_ordered(out, nc % 256 == 0);
         out *= (1.0 / double(nk));
@@ -595,7 +595,7 @@ template<typename Array_t>
 void lr_driver::average_little_group(Array_t& a, const lr_params& p) {
   // field_ibz: remove the numerical error that breaks the little group of k from a kernel output (response_stars::project_little_group)
   if (p.stars)
-    _little_group_defect = std::max(_little_group_defect, p.stars->project_little_group(*_mpi, a, p.vector_source, p.tr_odd));
+    _little_group_defect = std::max(_little_group_defect, p.stars->project_little_group(*_mpi, a, p.character));
 }
 
 void lr_driver::apply_kernel_gw(
@@ -707,11 +707,12 @@ void lr_driver::apply_kernel_gw(
   // Extract Δeps_inv_head from ΔW for divergence correction term 2 (q_pert=0 only)
   nda::array<ComplexType, 1> delta_eps_inv_head;
   const std::string& response_div = p.response_div_treatment.empty() ? p.div_treatment : p.response_div_treatment;
-  if (response_div != "ignore_g0" && is_q_gamma()) {
+  // With response stars Δh = 0 by symmetry unless the perturbation is invariant: skipped then, and Σ gets no head term
+  if (response_div != "ignore_g0" && is_q_gamma() && (!p.stars || p.character.invariant())) {
     auto [delta_eps_inv_q, delta_head] =
         solvers::div_utils::eps_inv_head_t(
             dDeltaW_tqPQ, thc, *thc.MF(), _dyson.FT(), response_div, /*is_lr=*/true,
-            compact ? p.stars : nullptr, p.vector_source);
+            compact ? p.stars : nullptr);
     delta_eps_inv_head = std::move(delta_head);
   }
 
@@ -922,11 +923,11 @@ std::tuple<int, ComplexType> lr_driver::lr_solve_one(
     nda::array<ComplexType, 4>* DeltaF_PQ_out) {
 
   utils::check(_setup_done, "lr_driver::lr_solve_one: call lr_setup first.");
-  _lr_dyson.set_stars(p.stars, p.vector_source, p.tr_odd);
-  if (_lr_hf) _lr_hf->set_stars(p.stars, p.vector_source, p.tr_odd);
-  if (_lr_hf_pc) _lr_hf_pc->set_stars(p.stars, p.vector_source, p.tr_odd);
-  if (_lr_gw) _lr_gw->set_stars(p.stars, p.vector_source, p.tr_odd);
-  if (_lr_pi) _lr_pi->set_stars(p.stars, p.vector_source, p.tr_odd);
+  _lr_dyson.set_stars(p.stars, p.character);
+  if (_lr_hf) _lr_hf->set_stars(p.stars, p.character);
+  if (_lr_hf_pc) _lr_hf_pc->set_stars(p.stars, p.character);
+  if (_lr_gw) _lr_gw->set_stars(p.stars, p.character);
+  if (_lr_pi) _lr_pi->set_stars(p.stars, p.character);
   _DeltaWloc_tabcd.reset();
   const lr_kernel_spec& K = p.kernel;
   const opt_const_view_5D_t& DeltaH_wskij = p.DeltaH_wskij;  // std::nullopt: no dynamic source

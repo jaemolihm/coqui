@@ -119,7 +119,7 @@ struct field_symmetry_t {
  *
  * Called by add_born_charge_direction (lr_efield.cpp) with field_ibz, so that the bare vertex g is computed at the
  * representatives only. At an image k = ±S k_r (- for time reversal) the bands are φ_k = (S φ_kr) u, conjugated for
- * time reversal, with a unitary u (response_stars::sewing), and with χ = (S ẑ)_z = ±1
+ * time reversal, with a unitary u (response_stars::sewing_right), and with χ = (S ẑ)_z = ±1
  *   ΔDm(k) = χ u† ΔDm(k_r) u,   g_{Sκ,β}(k) = Σ_β' S_ββ' u† g_κβ'(k_r) u   (ΔDm and g transposed for time reversal,
  *   under which the electric response and the ionic potential are even; g is Hermitian at q = 0),
  * so u and the transpose drop out of the trace:
@@ -137,9 +137,9 @@ inline nda::array<ComplexType, 1> sum_vertex_trace_over_stars(nda::array_const_v
   const long n_atom = t_mr.extent(0) / 3;
   nda::array<ComplexType, 1> t_sum = nda::zeros<ComplexType>(t_mr.extent(0));
   for (long ik = 0; ik < stars.rep.size(); ++ik) {
-    // 1. k = ±S k_r with S = R of operation g and χ = stars.sign
+    // 1. k = ±S k_r with S = R of operation g and χ = (S ẑ)_z
     const long g = stars.op(ik), r = stars.slot[ik];
-    const double weight = k_weight(ik) * stars.sign[ik];
+    const double weight = k_weight(ik) * std::copysign(1.0, z_sym.R[g](2, 2));
     // 2. t_{Sκ,β}(k) = χ Σ_β' S_ββ' t_κβ'(k_r), added with w_k
     for (long kappa = 0; kappa < n_atom; ++kappa)
       for (int b = 0; b < 3; ++b)
