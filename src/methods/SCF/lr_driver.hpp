@@ -455,9 +455,7 @@ public:
    *
    * `inner_hist` is the DIIS history (or GCR basis) of the SCF loop. Each
    * subspace entry holds a trial AND a residual vector, so a depth-d history is
-   * 2d arrays striped over the global comm — at the default depth this dominates
-   * every other LR array at production sizes, which is why it is listed rather
-   * than left implicit.
+   * 2d ΔΣ-sized arrays striped over the global comm.
    *
    * `need_Delta_mu` marks the fix_density, q=Γ path — the only one that allocates
    * lr_dyson's Δμ response dG/dμ(τ), a second ΔG(τ)-sized distributed array.
@@ -472,6 +470,14 @@ public:
    * `nmodes_dynamic_source` is the number of ΔH(iω) slices of the caller's node-shared stack (0: no dynamic
    * source); it sizes the "ΔH(iω) caller stack" line and, with a hessian, the hessian's ΔH(iω) ω store (and
    * the ΔG ω store a Σ-free kernel does not otherwise keep).
+   *
+   * The printed peak is the persistent arrays plus the largest of the steps (Dyson, ΔΠ, W, ΔΣ, hessian evaluation),
+   * each with what is alive in it; an empirical per-rank residual (Python, libraries, MPI, redistribute buffers,
+   * imbalance) is added to both totals.
+   * `field_stars` marks a field_ibz run, which keeps its ΔG lift and Σ projection arrays (listed as persistent; its
+   * optional caches are not listed). Without it the Π and Σ work buffers are listed in their steps.
+   * `n_U_RPQ` is the number of U(R)_PQ arrays held by the lr_hf objects.
+   * `q_node_factor` is the busiest node's share of a q-distributed array relative to an even split over the nodes.
    */
   void print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
                              long n_sigma_prev = 0,
@@ -482,7 +488,8 @@ public:
                              long nmodes_dynamic_source = 0,
                              long n_tr_reps = 0, long packed_G_elements = -1, long response_slots = 0,
                              lr_W_operands const* operands = nullptr,
-                             long n_resp_k = 0, bool W_q_copy = false);
+                             long n_resp_k = 0, bool W_q_copy = false,
+                             bool field_stars = false, double q_node_factor = 1.0, int n_U_RPQ = 0);
 
   /**
    * Report (verbosity 2) the MPI distribution (proc-grid) each family of large

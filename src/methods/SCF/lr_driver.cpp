@@ -378,6 +378,21 @@ void lr_driver::lr_setup(
   const bool W_q_copy = K.sigma_G_dW && p.w_irrep_blocks && !p.field_stars && !p.tr_pairing && active_W(*W_ops,p) &&
       solvers::lr_scr_coulomb_t::w_blocks_need_own_layout(_mpi->comm.size(), active_W(*W_ops,p)->global_shape()[0],
                                                           active_W(*W_ops,p)->global_shape()[1]);
+  // Share of the busiest node in the q-distributed arrays, relative to an even split over the nodes (W_full's layout)
+  double q_node_factor = 1.0;
+  if (K.sigma_G_dW && W_ops && active_W(*W_ops,p)) {
+    auto const& W = *active_W(*W_ops,p);
+    const long local = W.local().size();
+    const long node = _mpi->node_comm.all_reduce_value(local, std::plus<>{});
+    const long largest = _mpi->comm.all_reduce_value(node, mpi3::max<>{});
+    const long total = _mpi->comm.all_reduce_value(local, std::plus<>{});
+    q_node_factor = double(largest) * _mpi->internode_comm.size() / double(total);
+  }
+  // U(R)_PQ arrays the lr_hf objects hold: one per exchange kernel (V or V + W_c(0)) with a shared cache, else one per lr_hf
+  const bool op_X = K.has_F() && K.exchange, pc_X = p.precond_kernel.has_F() && p.precond_kernel.exchange;
+  const bool bare_U = (op_X && !p.exchange_static_W) || (pc_X && !p.precond_hsex);
+  const bool hsex_U = (op_X && p.exchange_static_W) || (pc_X && p.precond_hsex);
+  const int n_U_RPQ = p.hf_U_cache ? int(bare_U) + int(hsex_U) : int(op_X) + int(pc_X);
   print_memory_estimate(thc.Np(), K.has_sigma(), K.sigma_G_dW, n_sigma_prev,
                         inner_hist, p.fix_density && _lr_dyson.is_q_gamma(),
                         p.exchange_static_W || p.precond_hsex,
@@ -385,7 +400,8 @@ void lr_driver::lr_setup(
                         p.nmodes_dynamic_source,
                         p.tr_pairing && K.sigma_G_dW ? utils::make_tr_pair_map(_MF->kpts_crystal(), _lr_dyson.q_vec()).reps.size() : 0, packed_G_elements,
                         G_cols && active_W(*W_ops,p) && !p.embedding && !p.split_sigma_terms && K.sigma_dG_W
-                            ? active_W(*W_ops,p)->global_shape()[1] : _nkpts, W_ops, _n_resp, W_q_copy);
+                            ? active_W(*W_ops,p)->global_shape()[1] : _nkpts, W_ops, _n_resp, W_q_copy,
+                        /*field_stars=*/p.field_stars != nullptr, q_node_factor, n_U_RPQ);
   _Timer.stop("LR_DRIVER_PRESETUP");
 
   _Timer.start("LR_DRIVER_SETUP");
@@ -1353,7 +1369,8 @@ void lr_driver::print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
                                       long nmodes_dynamic_source,
                                       long n_tr_reps, long packed_G_elements, long response_slots,
                                       lr_W_operands const* operands,
-                                      long n_resp_k, bool W_q_copy) {
+                                      long n_resp_k, bool W_q_copy,
+                                      bool field_stars, double q_node_factor, int n_U_RPQ) {
   // Dimensions of the large arrays.
   const long nt   = _nts;                          // # imaginary-time points (full grid)
   const long nw   = _dyson.FT()->nw_f();           // # fermionic Matsubara frequencies (G(iω))
@@ -1380,16 +1397,14 @@ void lr_driver::print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
     return s + std::string(n < w ? w - n : 0, ' ');
   };
 
-  // Lifetime of an array: resident for the whole run, or scratch allocated and
-  // freed within one iteration in either the Dyson or the ΔW/Σ phase.
-  enum life_t { PERSIST, T_DYSON, T_GWSIG };
-  auto life_str = [](life_t l) {
-    return (l == PERSIST) ? "persistent"
-         : (l == T_DYSON) ? "transient (Dyson)" : "transient (ΔW/Σ)";
-  };
+  // Lifetime of an array: resident for the whole run, or alive only in one step of an iteration (Dyson solve, ΔΠ, W
+  // solve, ΔΣ) or in the hessian evaluation that follows the solves.
+  enum life_t { PERSIST, T_DYSON, T_PI, T_W, T_SIGMA, T_HESS, N_LIFE };
+  const std::array<const char*, N_LIFE> life_str = {"persistent", "Dyson step", "ΔΠ step", "W step", "ΔΣ step",
+                                                    "hessian evaluation"};
 
-  // {name, shape string, # elements, is_distributed, lifetime}
-  struct entry_t { std::string name; std::string shape; double nelem; bool dist; life_t life; };
+  // {name, shape string, # elements, is_distributed, lifetime, is distributed over q}
+  struct entry_t { std::string name; std::string shape; double nelem; bool dist; life_t life; bool q_dist = false; };
   std::vector<entry_t> arrays;
 
   auto band5  = [&](long n0) { return double(n0) * ns * nki * nb * nb; };  // (n0,ns,nk_ibz,nb,nb)
@@ -1436,37 +1451,23 @@ void lr_driver::print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
   };
   push_hist(inner_hist, _gcr ? "GCR basis" : "DIIS history");
 
-  // Stationary hessian estimator. The ω stores — ΔΣ_λ(iω) and ΔG_p(iω) for every
-  // perturbation of the batch — are the largest thing the feature allocates and the
-  // only part that scales with the batch. Its extra Dyson solve reuses the mode
-  // loop's arrays, so it adds nothing else here.
-  if (hessian_nmodes > 0) {
-    if (any_Sigma) {
-      arrays.push_back({"hessian ω stores (ΔΣ+ΔG)",
-                        fmt::format("2x{}x{}", hessian_nmodes, shp5r(nw)),
-                        2.0 * double(hessian_nmodes) * resp5(nw), true, PERSIST});
-    }
-    // With a source, the ΔH(iω) and ΔG(iω) stores are kept for every kernel; the ΔG store is
-    // the one already listed above when the kernel has a Σ.
-    if (nmodes_dynamic_source > 0) {
-      arrays.push_back({"hessian ω stores (ΔH)",
-                        fmt::format("{}x{}", nmodes_dynamic_source, shp5r(nw)),
-                        double(nmodes_dynamic_source) * resp5(nw), true, PERSIST});
-      if (!any_Sigma) {
-        arrays.push_back({"hessian ω stores (ΔG)",
-                          fmt::format("{}x{}", hessian_nmodes, shp5r(nw)),
-                          double(hessian_nmodes) * resp5(nw), true, PERSIST});
-      }
-    }
+  // Stationary hessian estimator: the ω stores ΔΣ_λ(iω) and ΔG_p(iω), filled after each mode's solve, so that the
+  // solves hold those of the previous modes. The evaluation holds all of them, the ΔH(iω) stores and ΔG'(iω).
+  if (hessian_nmodes > 0 && (any_Sigma || nmodes_dynamic_source > 0)) {
+    const long n_w = any_Sigma ? 2 : 1;   // ΔΣ and ΔG, or ΔG alone
+    const std::string stored = any_Sigma ? "(ΔΣ,ΔG)" : "(ΔG)";
+    if (hessian_nmodes > 1)
+      arrays.push_back({"hessian ω stores " + stored, fmt::format("{}x{}x{}", n_w, hessian_nmodes - 1, shp5r(nw)),
+                        double(n_w * (hessian_nmodes - 1)) * resp5(nw), true, PERSIST});
+    arrays.push_back({"last ω store " + stored, fmt::format("{}x{}", n_w, shp5r(nw)),
+                      double(n_w) * resp5(nw), true, T_HESS});
+    arrays.push_back({"ΔG'(iω) (hessian)", shp5r(nw), resp5(nw), true, T_HESS});
+    if (nmodes_dynamic_source > 0)
+      arrays.push_back({"hessian ω stores (ΔH)", fmt::format("{}x{}", nmodes_dynamic_source, shp5r(nw)),
+                        double(nmodes_dynamic_source) * resp5(nw), true, T_HESS});
   }
 
   // --- Persistent, distributed, band basis ---
-  // ΔG(τ) as lr_dyson hands it over: distributed, and alive from the end of the
-  // solve until it is replicated into shared memory. It overlaps neither
-  // transient peak in practice — the next solve drops it before allocating
-  // anything, and the Dyson pass replicates it (materialize_DeltaG_tau) ahead of
-  // any ΔΠ/ΔW — so counting it as persistent is a deliberate over-estimate.
-  arrays.push_back({"ΔG(τ) pending (lr_dyson)", shp5r(nt), resp5(nt), true, PERSIST});
   // Pack and unpack buffers of the ΔG(iω)/ΔΣ(iω) redistributes, each at most the local block of ΔG(iω) (redistribute_staging_t),
   // kept for the life of lr_dyson
   arrays.push_back({"redistribute staging (lr_dyson)", shp5r(nw), 2 * resp5(nw), true, PERSIST});
@@ -1497,10 +1498,12 @@ void lr_driver::print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
     arrays.push_back({"dWc0_qPQ (HSEX)", fmt::format("({},{},{})", nq, NP, NP),
                       aux4(1), true, PERSIST});
   }
+  if (n_U_RPQ > 0)
+    arrays.push_back({"U(R)_PQ (lr_hf)", fmt::format("{}x({},{},{})", n_U_RPQ, nq, NP, NP), n_U_RPQ * aux4(1), true, PERSIST});
   if (needs_dW) {
     long slots = operands && operands->dW_full_wqPQ ? operands->dW_full_wqPQ->global_shape()[1] : (response_slots > 0 ? response_slots : nq);
     arrays.push_back({"dW_full_wqPQ", fmt::format("({},{},{},{})",nwbh,slots,NP,NP),
-                      double(nwbh)*slots*NP*NP, true, PERSIST});
+                      double(nwbh)*slots*NP*NP, true, PERSIST, true});
     auto G_shape = packed_G_elements >= 0 ? "(t,s,R,local columns)" : shp5a(nth);
     double G_size = packed_G_elements >= 0 ? double(packed_G_elements) : aux5(nth);
     arrays.push_back({"dG_tsRPQ",      G_shape, G_size, true, PERSIST});
@@ -1513,27 +1516,27 @@ void lr_driver::print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
         arrays.push_back({"_dW_full_qpQ (W(rep+Q))", fmt::format("({},{},{},{})", nwbh, n_tr_reps, NP, NP), aux4r(nwbh), true, PERSIST});
     } else {
       if (W_q_copy)
-        arrays.push_back({"_dW_slots_wqPQ (W(q), one rank per matrix)", shp4a(nwbh), aux4(nwbh), true, PERSIST});
+        arrays.push_back({"_dW_slots_wqPQ (W(q), one rank per matrix)", shp4a(nwbh), aux4(nwbh), true, PERSIST, true});
       if (!is_q_gamma())
-        arrays.push_back({"_dW_full_qpQ (W(q+Q))", shp4a(nwbh), aux4(nwbh), true, PERSIST});
+        arrays.push_back({"_dW_full_qpQ (W(q+Q))", shp4a(nwbh), aux4(nwbh), true, PERSIST, true});
     }
   }
 
-  // --- Per-iteration transients: scratch arrays (~ nk·nt·n²) allocated and
-  //     freed within one SCF iteration, on top of the persistent set.
-  //     Two mutually-exclusive phases:
-  //       Dyson : ΔG(iω)/ΔΣ(iω) inside lr_dyson (distributed band basis)
-  //       ΔW/Σ  : ΔΠ/ΔW(τ) + the FT staging buffers (needs_dW only)
-  //     lr_dyson runs before the Π/W/Σ steps and frees its scratch first, so the
-  //     two never coexist — the peak adds only the larger of the two phases.
+  // --- Per-iteration transients, alive in one step only.
+  //  Dyson : ΔG(iω)/ΔΣ(iω) and ΔG(τ) as lr_dyson hands it over, distributed until it is replicated into shared memory
+  //  ΔΠ    : ΔΠ(τ) and the Π work buffers
+  //  W     : two copies of ΔΠ/ΔW (the input of each transform is released before the next array is allocated)
+  //  ΔΣ    : ΔW(τ) and the Σ work buffers
   arrays.push_back({"ΔG(iω) (lr_dyson)", shp5r(nw), resp5(nw), true, T_DYSON});
   if (any_Sigma)
     arrays.push_back({"ΔΣ(iω) (lr_dyson)", shp5r(nw), resp5(nw), true, T_DYSON});
+  arrays.push_back({"ΔG(τ) pending (lr_dyson)", shp5r(nt), resp5(nt), true, T_DYSON});
   if (needs_dW) {
     const long rows = response_slots > 0 ? response_slots : nq;
     auto response_shape = [&](long n) { return fmt::format("({},{},{},{})", n, rows, NP, NP); };
     auto response_size = [&](long n) { return double(n) * rows * NP * NP; };
-    arrays.push_back({"ΔΠ/ΔW(τ)", response_shape(nth), response_size(nth), true, T_GWSIG});
+    arrays.push_back({"ΔΠ(τ)", response_shape(nth), response_size(nth), true, T_PI});
+    arrays.push_back({"ΔW(τ)", response_shape(nth), response_size(nth), true, T_SIGMA});
     if (n_tr_reps > 0) {
       // Full ΔΠ/ΔW and its compact representatives coexist. Completion of
       // ΔΠ needs a transpose and its destination, plus up to one send and
@@ -1542,45 +1545,68 @@ void lr_driver::print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
       // These buffers are gone before the FT, so count the larger phase.
       const double plane = double(n_tr_reps) * NP * NP;
       const auto shape = fmt::format("({},{},{},{})", nth, n_tr_reps, NP, NP);
-      arrays.push_back({"ΔΠ/ΔW reps (τ)", shape, nth * plane, true, T_GWSIG});
+      arrays.push_back({"ΔΠ/ΔW(τ)", response_shape(nth), response_size(nth), true, T_W});
+      arrays.push_back({"ΔΠ/ΔW reps (τ)", shape, nth * plane, true, T_W});
       // Square grids exchange the transposed tiles directly with their owners.
       auto [grid, block] = utils::lr_W_q_local_dist(_mpi->comm.size(), nth, NP, _mpi->ranks_per_node);
       const int n_buffers = grid[2] == grid[3] && block[2] == block[3] ? 2 : 4;
       const long pair_slices = n_buffers * nth;
       if (pair_slices >= nth + nwbh)
         arrays.push_back({"TR transpose + buffers", fmt::format("{}x{}", n_buffers, shape),
-                          pair_slices * plane, true, T_GWSIG});
+                          pair_slices * plane, true, T_W});
       else
         arrays.push_back({"FT buffers (τ, iω)", fmt::format("({}+{},{},{},{})", nth, nwbh, n_tr_reps, NP, NP),
-                          (nth + nwbh) * plane, true, T_GWSIG});
+                          (nth + nwbh) * plane, true, T_W});
     } else {
-      arrays.push_back({"FT buffer (τ)", response_shape(nth), response_size(nth), true, T_GWSIG});
-      arrays.push_back({"ΔΠ/ΔW(iω)", response_shape(nwbh), response_size(nwbh), true, T_GWSIG});
+      const long n_tw = std::max(nth, nwbh);
+      arrays.push_back({"ΔΠ/ΔW copies (τ, iω)", "2x" + response_shape(n_tw), 2 * response_size(n_tw), true, T_W, true});
     }
   }
+  // Π and Σ work buffers, nk·NP² arrays on each τ pool, and the Y and C arrays of the Σ projection to the band basis
+  // (two_stage_a2p_t) on each rank. Without field stars they are allocated and freed in their step. With field stars the
+  // ΔG lift of Π (of Σ without the ΔW rung) and the projection arrays are kept.
+  if (any_Sigma) {
+    auto [grid, block] = utils::lr_W_q_local_dist(_mpi->comm.size(), nth, NP, _mpi->ranks_per_node);
+    const long n_pools = grid[0];
+    auto push_workspaces = [&](const char* name, long n_arrays, life_t life) {
+      arrays.push_back({name, fmt::format("{}x({},{},{})x{} pools", n_arrays, nq, NP, NP, n_pools),
+                        double(n_arrays) * n_pools * aux4(1), true, life});
+    };
+    if (field_stars) {
+      push_workspaces("ΔG lift (kept)", ns, PERSIST);
+    } else {
+      if (needs_dW) push_workspaces("Π work buffers", ns + 2, T_PI);                        // ΔG, FT buffer, ΔΠ(R)
+      push_workspaces("Σ work buffers", needs_dW ? 2 * ns + 1 : 2 * ns, T_SIGMA);          // ΔG, ΔΣ, ΔW(R)
+    }
+    // Y: (k, s, P_loc, b), in batches that keep it within ns·nk·nb²; C: the k chunk (s, k, a, b) of the rank's P row
+    const long NP_loc = (NP + grid[2] - 1) / grid[2], nk_C = (nkr + grid[3] - 1) / grid[3];
+    const double Y = double(ns) * nkr * std::min(NP_loc, nb) * nb, C = double(ns) * nk_C * nb * nb;
+    arrays.push_back({"Σ projection Y, C (a2p)", fmt::format("({},{},{},{})+C x{} ranks", nkr, ns, NP_loc, nb, _mpi->comm.size()),
+                      (Y + C) * _mpi->comm.size(), true, field_stars ? PERSIST : T_SIGMA});
+  }
 
-  // Shared / distributed totals, per lifetime.
-  double shared_GB = 0.0, dist_GB = 0.0;          // persistent
-  double dy_sh = 0.0, dy_di = 0.0;                // transient, Dyson phase
-  double gw_sh = 0.0, gw_di = 0.0;                // transient, ΔW/Σ phase
+  // Outside the listed arrays, per rank: Python, libraries, MPI, the send/receive buffers of the redistributes and the
+  // tile/τ imbalance. Empirical, fitted on one run with nk=864 and 96 ranks per node
+  const long ranks_per_node = (_mpi->comm.size() + n_nodes - 1) / n_nodes;
+  constexpr double residual_GB_per_rank = 1.0;
+  const double residual_GB = residual_GB_per_rank * double(ranks_per_node);
+
+  // Persistent totals and the busiest node's share of each step
+  double shared_GB = 0.0, dist_GB = 0.0, dist_per_node_GB = 0.0;   // persistent
+  std::array<double, N_LIFE> step_GB{};                            // per node
   for (auto const& a : arrays) {
-    double g = gb(a.nelem);
-    switch (a.life) {
-      case PERSIST: (a.dist ? dist_GB : shared_GB) += g; break;
-      case T_DYSON: (a.dist ? dy_di   : dy_sh)     += g; break;
-      case T_GWSIG: (a.dist ? gw_di   : gw_sh)     += g; break;
-    }
+    const double g = gb(a.nelem);
+    const double g_node = a.dist ? g / n_nodes * (a.q_dist ? q_node_factor : 1.0) : g;
+    if (a.life == PERSIST) {
+      (a.dist ? dist_GB : shared_GB) += g;
+      if (a.dist) dist_per_node_GB += g_node;
+    } else
+      step_GB[a.life] += g_node;
   }
-  double dist_per_node_GB = dist_GB / n_nodes;
-  double total_per_node_GB = shared_GB + dist_per_node_GB;
-
-  double dy_per_node = dy_sh + dy_di / n_nodes;
-  double gw_per_node = gw_sh + gw_di / n_nodes;
-  bool dyson_dominates = dy_per_node >= gw_per_node;
-  double pk_sh        = dyson_dominates ? dy_sh : gw_sh;
-  double pk_di        = dyson_dominates ? dy_di : gw_di;
-  double pk_per_node  = dyson_dominates ? dy_per_node : gw_per_node;
-  double peak_per_node_GB = total_per_node_GB + pk_per_node;
+  if (hessian_nmodes > 0) step_GB[T_HESS] += step_GB[T_DYSON];   // the evaluation runs Dyson solves
+  const long peak_step = std::max_element(step_GB.begin(), step_GB.end()) - step_GB.begin();
+  const double total_per_node_GB = shared_GB + dist_per_node_GB + residual_GB;
+  const double peak_per_node_GB = total_per_node_GB + step_GB[peak_step];
 
   // Level-2 breakdown (printed before the level-1 totals).
   app_log(2, "\n  LR memory estimate (arrays ~ nk·nt·n², n ∈ {{nbnd={}, NP={}}})", nb, NP);
@@ -1589,17 +1615,25 @@ void lr_driver::print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
           pad("location", 14), "lifetime");
   for (auto const& a : arrays)
     app_log(2, "    {}{}{:>8.3f}   {}{}", pad(a.name, 26), pad(a.shape, 26), gb(a.nelem),
-            pad(a.dist ? "distributed" : "shared", 14), life_str(a.life));
+            pad(a.dist ? "distributed" : "shared", 14), life_str[a.life]);
   app_log(2, "  {}", std::string(94, '-'));
   app_log(2, "    persistent shared:      {:9.3f} GB/node  (replicated on each of {} node(s))",
           shared_GB, n_nodes);
-  app_log(2, "    persistent distributed: {:9.3f} GB/node  (x {} node(s) = {:.3f} GB)",
+  app_log(2, "    persistent distributed: {:9.3f} GB/node  (busiest of {} node(s); {:.3f} GB in total)",
           dist_per_node_GB, n_nodes, dist_GB);
-  app_log(2, "    peak transient:         {:9.3f} GB/node  (x {} node(s) = {:.3f} GB) [{} dominates]",
-          pk_di / n_nodes, n_nodes, pk_di, dyson_dominates ? "Dyson" : "ΔW/Σ");
-  if (pk_sh > 0.0)
-    app_log(2, "                            {:9.3f} GB/node  (replicated on each of {} node(s))",
-            pk_sh, n_nodes);
+  app_log(2, "    per-rank residual:      {:9.3f} GB/node  (empirical {:.1f} GB x {} ranks: Python, libraries, MPI, "
+             "redistribute buffers, tile/τ imbalance)", residual_GB, residual_GB_per_rank, ranks_per_node);
+  if (field_stars)
+    app_log(2, "    (field stars: optional caches not included)");
+  for (int i = PERSIST + 1; i < N_LIFE; ++i)
+    if (step_GB[i] > 0.0)
+      app_log(2, "    + {}{:9.3f} GB/node{}", pad(std::string(life_str[i]) + ":", 22), step_GB[i],
+              i == peak_step ? "  <- peak" : "");
+  if (inner_hist.n_vec > 0)
+    app_log(2, "    ({} vectors are allocated as the iteration proceeds: the row is the upper bound at capacity)",
+            _gcr ? "GCR" : "DIIS");
+  if (q_node_factor > 1.0)
+    app_log(2, "    (arrays distributed over q: busiest node holds {:.3f} of an even share)", q_node_factor);
 
   app_log(1, "  Estimated LR memory (persistent): {:.3f} GB/node", total_per_node_GB);
   app_log(1, "  Estimated LR memory (peak):       {:.3f} GB/node", peak_per_node_GB);
