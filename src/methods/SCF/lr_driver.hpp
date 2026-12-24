@@ -516,6 +516,11 @@ public:
   const std::optional<nda::array<ComplexType, 5>>& DeltaWloc() const { return _DeltaWloc_tabcd; }
 
 private:
+  /// Average a ΔF or ΔΣ kernel output over the little group of each k (field_ibz; no-op without field stars).
+  /// Called by apply_kernel and apply_kernel_gw inside the timer of the kernel that produced it.
+  template<typename Array_t>
+  void average_little_group(Array_t& a, const lr_params& p);
+
   /**
    * Apply one whole kernel — the operator's p.kernel or the preconditioner's
    * p.precond_kernel — to the supplied ΔDm / ΔG. Both branches are optional — a

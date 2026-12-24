@@ -581,6 +581,13 @@ void lr_driver::allocate_dG_R_caches(const lr_params& p, long field_slots, long 
   if (both) _backward_dG_R.emplace(new_cache());
 }
 
+template<typename Array_t>
+void lr_driver::average_little_group(Array_t& a, const lr_params& p) {
+  // field_ibz: remove the numerical error that breaks the little group of k from a kernel output (lr_field_stars::project_little_group)
+  if (p.field_stars)
+    _little_group_defect = std::max(_little_group_defect, p.field_stars->project_little_group(*_mpi, a, p.vector_source, p.tr_odd));
+}
+
 void lr_driver::apply_kernel_gw(
     sArray_t<Array_view_5D_t>& sSigma_tskij_out,
     const sArray_t<Array_view_5D_t>& sDeltaG_tskij,
@@ -612,6 +619,7 @@ void lr_driver::apply_kernel_gw(
       local_projection::upfold_accumulate(sSigma_tskij_out, dSigma_imp_tsIab, p.embedding->C_skIai, p.embedding->W_rng,
                                           &kpq_map, ComplexType(1.0));
     }
+    average_little_group(sSigma_tskij_out, p);
     _Timer.stop("LR_GW_SIGMA");
     _mpi->comm.barrier();
     return;
@@ -746,6 +754,7 @@ void lr_driver::apply_kernel_gw(
     local_projection::upfold_accumulate(sSigma_tskij_out, dSigma_imp_tsIab, p.embedding->C_skIai, p.embedding->W_rng,
                                         &kpq_map, ComplexType(1.0));
   }
+  average_little_group(sSigma_tskij_out, p);
   _mpi->comm.barrier();
   _Timer.stop("LR_GW_SIGMA");
 }
@@ -768,12 +777,6 @@ void lr_driver::apply_kernel(
     sArray_t<Array_view_5D_t>* sDeltaSigma_term2_tskij,
     nda::array<ComplexType, 4>* DeltaF_PQ_out) {
 
-  // field_ibz: remove the numerical error that breaks the little group of k from the kernel output (lr_field_stars::project_little_group)
-  auto average_little_group = [&](auto& a) {
-    if (p.field_stars)
-      _little_group_defect = std::max(_little_group_defect, p.field_stars->project_little_group(*_mpi, a, p.vector_source, p.tr_odd));
-  };
-
   // The operator alone takes the static inputs and the IBC correction.
   const lr_kernel_spec& terms = precond ? p.precond_kernel : p.kernel;
   if (terms.has_F()) {
@@ -789,7 +792,7 @@ void lr_driver::apply_kernel(
         !precond && p.include_xc,
         hsex ? &(*hsex) : nullptr,
         p.exclude_hartree_head);
-    average_little_group(sDeltaF_out);
+    average_little_group(sDeltaF_out, p);
     _Timer.stop("LR_HF");
     _mpi->comm.barrier();
   }
@@ -799,9 +802,6 @@ void lr_driver::apply_kernel(
     utils::check(pDeltaG_tskij != nullptr, "lr_driver::apply_kernel: Σ kernel requires ΔG(τ).");
     apply_kernel_gw(*pDeltaSigma_out, *pDeltaG_tskij, thc, p,
                     sDeltaSigma_term2_tskij);
-    _Timer.start("LR_GW_SIGMA");
-    average_little_group(*pDeltaSigma_out);
-    _Timer.stop("LR_GW_SIGMA");
   }
 }
 
