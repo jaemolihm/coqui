@@ -521,10 +521,17 @@ namespace methods {
             nk_loc_max = std::max(nk_loc_max, b.nk_loc);
             _batches.push_back(std::move(b));
           }
-          _Y_ksPb = nda::array<ComplexType, 4>(len_max, ns, NP_loc, nbnd);
-          utils::check(_Y_ksPb.size() <= long(std::numeric_limits<int>::max()),
-                       "thc_solver_comm::two_stage_a2p_t: Y has {} elements, more than the 2^31-1 of an MPI count", _Y_ksPb.size());
-          _C_skab = nda::array<ComplexType, 4>(ns, nk_loc_max, nbnd, nbnd);
+          _len_max = len_max;
+          _nk_loc_max = nk_loc_max;
+          utils::check(len_max * ns * NP_loc * nbnd <= long(std::numeric_limits<int>::max()),
+                       "thc_solver_comm::two_stage_a2p_t: Y has {} elements, more than the 2^31-1 of an MPI count",
+                       len_max * ns * NP_loc * nbnd);
+        }
+
+        /// Free the work arrays Y and C (the next project allocates them again); communicators and batches are kept
+        void release_buffers() {
+          _Y_ksPb = nda::array<ComplexType, 4>();
+          _C_skab = nda::array<ComplexType, 4>();
         }
 
         /**
@@ -556,6 +563,9 @@ namespace methods {
                        wshape[R - 1] == _nbnd and it_global >= 0 and it_global < nt_window,
                        "thc_solver_comm::two_stage_a2p_t::project: the window ({}, {}, {}, {}) is not (>{}, {}, {}, {}) in its last four axes",
                        wshape[R - 4], wshape[R - 3], wshape[R - 2], wshape[R - 1], it_global, _ns, _k.nk_out, _nbnd);
+          // work arrays: allocated here in the first call and after release_buffers
+          if (_Y_ksPb.size() == 0) _Y_ksPb = nda::array<ComplexType, 4>(_len_max, _ns, _NP_loc, _nbnd);
+          if (_C_skab.size() == 0) _C_skab = nda::array<ComplexType, 4>(_ns, _nk_loc_max, _nbnd, _nbnd);
           for (auto const& batch : _batches) {
             long len = batch.b1 - batch.b0;
             timer.start(name_stageA);
@@ -607,6 +617,7 @@ namespace methods {
         mpi3::communicator _P_row_comm;                  // ranks of t_intra_comm of one grid row: their Sigma_PQ X(Q) are summed
         mpi3::shared_communicator _Q_column_node_comm;   // node ranks of t_intra_comm of one grid column: their C_P are summed
         long _P_origin, _Q_origin, _NP_loc, _ns, _nbnd;
+        long _len_max, _nk_loc_max;                      // k rows of Y (longest batch) and of C (largest chunk of this rank)
         a2p_k_list_t _k;
         std::vector<batch_t> _batches;
         nda::array<ComplexType, 4> _Y_ksPb;              // (k of the batch, s, P_loc, b): sum_{runs} Sigma_PQ X(Q run,:) before / after the Q-row sum

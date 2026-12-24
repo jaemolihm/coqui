@@ -159,11 +159,13 @@ namespace methods {
 
       // Cached per-run setup, built lazily on the first evaluate_lr_Pi call by
       // _setup_workspace and reused across SCF iterations (comm split is
-      // collective; shm windows and distributed buffers are expensive to
-      // recreate). The τ-dist is fixed for the solver's lifetime, so a plain
-      // _setup_done guard suffices. Member order matters: the darray buffers
-      // store a pointer to _t_intra_comm, so the communicator must outlive
-      // (= be declared before) them.
+      // collective; shm windows are expensive to recreate). The τ-dist is fixed
+      // for the solver's lifetime, so a plain _setup_done guard suffices. The
+      // work buffers (_dDeltaG_skPQ, _fft_out, _DeltaPi_RPQ) are not part of it:
+      // without field stars they are allocated and freed by each
+      // evaluate_lr_Pi. Member order matters: the darray buffer stores a pointer
+      // to _t_intra_comm, so the communicator must outlive (= be declared
+      // before) it.
       using sArr_2D_t = math::shm::shared_array<nda::array_view<ComplexType, 2>>;
       bool _setup_done = false;
       std::optional<mpi3::communicator> _t_intra_comm;
@@ -183,7 +185,7 @@ namespace methods {
       void _init_kpq_map(thc_reader_t& thc);
 
       /// Build the cached per-run workspace (comm split, FT-coefficient windows,
-      /// FFT objects, phase array, distributed buffers) on the first call.
+      /// FFT objects, phase array) on the first call.
       /// τ-dist parameters are read from dDeltaPi_tqPQ; no-op once built.
       void _setup_workspace(thc_reader_t& thc,
                             dArr_4D_t const& dDeltaPi_tqPQ, long ns,

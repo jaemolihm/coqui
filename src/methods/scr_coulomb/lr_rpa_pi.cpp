@@ -125,18 +125,6 @@ namespace methods {
       _t_intra_comm.emplace(mpi->comm.split(t_origin, mpi->comm.rank()));
       utils::check(_t_intra_comm->size()==np_P*np_Q, "t_intra_comm.size() = {} != np_P*np_Q", _t_intra_comm->size());
 
-      // Aux-basis buffer for the ΔG factor (lr_thc_comm). The unperturbed G
-      // factor is supplied precomputed via the G^R cache, so no G buffer here.
-      _dDeltaG_skPQ.emplace(make_distributed_array<local_Array_4D_t>(
-          *_t_intra_comm, {1, 1, np_P, np_Q}, {ns, nkpts, Np, Np},
-          {1, 1, tau_bsize[2], tau_bsize[3]}));
-      // Out-of-place FT buffer (term 1 uses it for ΔG^R, term 2 for ΔG^{-R};
-      // the two terms run sequentially, so one buffer suffices).
-      if (!_stars || !_fft_q) {
-        _fft_out.resize(nkpts, NP_loc*NQ_loc);
-        _DeltaPi_RPQ.resize(nkpts, NP_loc, NQ_loc);
-      }
-
       if (_stars && _fft_q)
         _spatial.emplace(*_stars, *MF, true, *_fft_q, P_origin, NP_loc, Q_origin, NQ_loc);
       if (_spatial && utils::is_q_gamma(_q_pert) && !_tr_pairing && _stars->k.representatives.size() < size_t(nkpts)) {
@@ -163,9 +151,8 @@ namespace methods {
         std::vector<long> cuts(4 * _t_intra_comm->size());
         _t_intra_comm->all_gather_n(my_tile.data(), 4, cuts.data());
         const int L = 4;  // pieces per tile interval, as lr_gw
-        // 2. This rank's active sub-blocks; the entries outside them of ΔΠ_RPQ stay zero (only the active runs are written)
+        // 2. This rank's active sub-blocks
         _pair_mask.emplace(make_pivot_pair_mask(Np, P_origin, NP_loc, Q_origin, NQ_loc, cuts, L));
-        _DeltaPi_RPQ = ComplexType(0.0);
         app_log(3, "    tr_pairing: pair mask L = {}, {:.1f}% of the local (P,Q) tile active",
                 L, 100.0 * double(_pair_mask->n_active()) / std::max(1.0, double(NP_loc * NQ_loc)));
       }
@@ -261,10 +248,27 @@ namespace methods {
       auto [t_origin, q_origin, P_origin, Q_origin] = dDeltaPi_tqPQ.origin();
       auto [nt_loc, nq_loc, NP_loc, NQ_loc] = dDeltaPi_tqPQ.local_shape();
 
-      // One-time setup (comm split, shm FT-coefficient windows, phase array,
-      // work buffers), built lazily on the first call and reused across SCF
-      // iterations. Kept out of the kernel for readability.
+      // One-time setup (comm split, shm FT-coefficient windows, phase array),
+      // built lazily on the first call and reused across SCF iterations. Kept
+      // out of the kernel for readability.
       _setup_workspace(thc, dDeltaPi_tqPQ, ns, compact_dG);
+
+      // Work buffers. Without field stars (no _spatial) they live for this call only: each is nkpts·Np² per τ pool.
+      if (!_dDeltaG_skPQ) {   // true in every call without field stars, in the first call with them
+        // Aux-basis buffer for the ΔG factor (lr_thc_comm). The unperturbed G
+        // factor is supplied precomputed via the G^R cache, so no G buffer here.
+        _dDeltaG_skPQ.emplace(make_distributed_array<local_Array_4D_t>(
+            *_t_intra_comm, {1, 1, tau_pgrid[2], tau_pgrid[3]}, {ns, nkpts, Np, Np},
+            {1, 1, tau_bsize[2], tau_bsize[3]}));
+        // Out-of-place FT buffer (term 1 uses it for ΔG^R, term 2 for ΔG^{-R};
+        // the two terms run sequentially, so one buffer suffices).
+        if (!_spatial) {
+          _fft_out.resize(nkpts, NP_loc*NQ_loc);
+          _DeltaPi_RPQ.resize(nkpts, NP_loc, NQ_loc);
+          // tr_pairing: the entries outside the active blocks stay zero (only the active runs are written)
+          if (_pair_mask) _DeltaPi_RPQ = ComplexType(0.0);
+        }
+      }
 
       // Local aliases so the loop body below reads as before
       // gemm-path coefficients (_sf_Rk/_sf_qR/_f_minus_Rk) are dereferenced
@@ -512,6 +516,14 @@ namespace methods {
           DeltaPi_tqPQ_loc(it, nda::ellipsis{}) = DeltaPi_RPQ;
         }
       } // it
+
+      // Without field stars: free the work buffers before the W solve. With them they are kept, and Σ borrows the ΔG
+      // buffer (field_lift_scratch).
+      if (!_spatial) {
+        _dDeltaG_skPQ.reset();
+        _fft_out.resize(0, 0);
+        _DeltaPi_RPQ.resize(0, 0, 0);
+      }
 
       _Timer.stop("EVALUATE_LR_PI");
 

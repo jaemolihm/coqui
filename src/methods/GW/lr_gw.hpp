@@ -296,8 +296,10 @@ namespace methods {
 
       // Cached per-run setup for _eval_sigma_Rspace, built lazily on the first
       // call by _setup_workspace and reused across SCF iterations (comm split +
-      // node split inside make_mpi_context are collective; shm windows and
-      // distributed buffers are expensive to recreate). The τ-dist is fixed for
+      // node split inside make_mpi_context are collective; shm windows are
+      // expensive to recreate). The work buffers _dG_skPQ, _dSigma_skPQ,
+      // _W2_tau_RPQ, _ft_buffer and the Y and C arrays of _a2p are kept with field
+      // stars only; otherwise each _eval_sigma_Rspace allocates and frees them. The τ-dist is fixed for
       // the solver's lifetime. The guard is keyed on the (do_term1, do_term2)
       // combination, not a bare bool: the term2-only buffers (_fft_q, _W2_tau_RPQ,
       // _sf_qR) are built only when do_term2 is set, so reusing a workspace built
@@ -344,10 +346,9 @@ namespace methods {
       void _init_kpq_map(thc_reader_t& thc);
 
       /**
-       * Build the cached per-run workspace (tau subcommunicator, work arrays,
-       * shm windows, FT coefficients / FFT objects) on the first call; no-op
-       * once built. PQ grid/block and t_origin are read from dW_ref (term1:
-       * t,R,P,Q layout; term2: q,t,P,Q layout).
+       * Build the cached per-run workspace (tau subcommunicator, shm windows,
+       * FT coefficients / FFT objects) on the first call. PQ grid/block and
+       * t_origin are read from dW_ref (term1: t,R,P,Q layout; term2: q,t,P,Q layout).
        */
       void _setup_workspace(thc_reader_t& thc, dArr_4D_t const& dW_ref,
                             bool do_term1, bool do_term2,

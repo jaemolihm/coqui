@@ -238,23 +238,14 @@ namespace methods {
 
     // =========================================================================
     // _setup_workspace: build the cached per-run workspace on the first call
-    // (tau subcommunicator, work arrays, shm windows, FT coefficients / FFT
-    // objects). The τ-dist is fixed for the solver's lifetime, so a plain
-    // _setup_done guard suffices. PQ grid/block parameters are read from dW_ref.
+    // (tau subcommunicator, shm windows, FT coefficients / FFT objects). The
+    // τ-dist is fixed for the solver's lifetime, so a plain _setup_done guard
+    // suffices. PQ grid/block parameters are read from dW_ref. The aux-basis
+    // work buffers belong to _eval_sigma_Rspace.
     // =========================================================================
     void lr_gw::_setup_workspace(thc_reader_t& thc, dArr_4D_t const& dW_ref,
                                   bool do_term1, bool do_term2,
                                   long ns, long nk_ibz, bool borrow_lift) {
-      if (_setup_done) {
-        // The cached workspace is specific to the term combination it was built
-        // for (term2-only buffers are conditionally allocated); reusing it under
-        // different flags would deref an empty optional. Fail loudly instead.
-        utils::check(do_term1 == _setup_term1 && do_term2 == _setup_term2,
-                     "lr_gw::_setup_workspace: workspace built for (term1={}, term2={}) "
-                     "but reused with (term1={}, term2={})",
-                     _setup_term1, _setup_term2, do_term1, do_term2);
-        return;
-      }
       using local_Array_4D_t = memory::array<HOST_MEMORY, ComplexType, 4>;
       using math::nda::make_distributed_array;
 
@@ -287,6 +278,16 @@ namespace methods {
       utils::check(nk_ibz == nkpts || (_stars && nk_ibz == long(_stars->k.representatives.size())),
                    "lr_gw::_setup_workspace: nk_ibz={} != nkpts={}", nk_ibz, nkpts);
 
+      if (_setup_done) {
+        // The cached workspace is specific to the term combination it was built
+        // for (term2-only buffers are conditionally allocated); reusing it under
+        // different flags would deref an empty optional. Fail loudly instead.
+        utils::check(do_term1 == _setup_term1 && do_term2 == _setup_term2,
+                     "lr_gw::_setup_workspace: workspace built for (term1={}, term2={}) "
+                     "but reused with (term1={}, term2={})",
+                     _setup_term1, _setup_term2, do_term1, do_term2);
+        return;
+      }
       _tau_comm.emplace(mpi->comm.split(t_origin, mpi->comm.rank()));
       _tau_mpi.emplace(utils::make_mpi_context(*_tau_comm));
       {
@@ -316,27 +317,16 @@ namespace methods {
         }
       }
 
-      // The ΔG aux buffer is read by term 1 only.
-      if (do_term1 && !borrow_lift)
-        _dG_skPQ.emplace(make_distributed_array<local_Array_4D_t>(
-            *_tau_comm, {1, 1, np_P, np_Q}, {ns, nkpts, NP, NQ},
-            {1, 1, P_bs, Q_bs}));
-
       // Σ is undivided along (s,k) and lives on _tau_comm, so each τ slab of ΔΣ is written only by its pool: the
       // Aux→Primary projection adds its k chunks to the node-shared ΔΣ (_a2p). The end of _eval_sigma_Rspace gathers the
       // slabs of each node when every pool is inside a node (_sigma_node_t_range), else all_reduce_parallel sums a
       // pool's per-node partials.
-
-      // W2 tau-slice buffer (term 2 only; term 1 uses a contiguous view)
-      // Compact field ΔW transforms directly into the pair workspace.
-      if (do_term2 && !borrow_lift) _W2_tau_RPQ.resize(nkpts, NP_loc, NQ_loc);
 
       // k<->R transforms: blocked FFT by default; COQUI_DEBUG_GEMM_FT=1
       // selects the gemm path with explicit FT coefficients (kept for testing).
       _Timer.start("SIGMA_FT_COEFF");
       const bool use_gemm_ft = utils::debug_gemm_ft();
       if (nkpts != 1 && use_gemm_ft) {
-        _ft_buffer.resize(nkpts, NP_loc * NQ_loc);
         _sf_Rk.emplace(*_tau_mpi, std::array<long, 2>{nkpts, nkpts});
         _sf_kR.emplace(*_tau_mpi, std::array<long, 2>{nkpts, nkpts});
         utils::k_to_R_coefficients(*_tau_comm, nda::range(nkpts), MF->kpts(), MF->lattv(), MF->kp_grid(), *_sf_Rk);
@@ -361,12 +351,6 @@ namespace methods {
 
       if (_stars && _fft_k)
         _spatial.emplace(*_stars, *MF, false, *_fft_k, origin[2], NP_loc, origin[3], NQ_loc);
-      // The field FFT gathers all ΔG inputs into independent packed columns.
-      // Its inverse can write Σ into the now unused local ΔG tile, including in X.
-      if (!_spatial || !do_term1)
-        _dSigma_skPQ.emplace(make_distributed_array<local_Array_4D_t>(
-            *_tau_comm, {1, 1, np_P, np_Q}, {ns, nkpts, NP, NQ},
-            {1, 1, P_bs, Q_bs}));
       if (_spatial && do_term1 && utils::is_q_gamma(_q_pert) && !_tr_pairing && _stars->k.representatives.size() < size_t(nkpts)) {
         // A τ pool may span hosts. Each host independently forms complete batches
         // from its node-replicated ΔG, so the shared window needs no inter-host reduction.
@@ -535,12 +519,31 @@ namespace methods {
       app_log(3, "    nt_loc={}, nkpts={}, t_origin={}, NP_loc={}, NQ_loc={}",
               nt_loc, nkpts, t_origin, NP_loc, NQ_loc);
 
-      // === Steps 0+1: tau subcommunicator, work arrays, FT coefficients ===
-      // Built once and cached across SCF iterations (comm/node splits are
-      // collective; shm windows and distributed buffers are expensive to
-      // recreate). Kept out of the kernel for readability.
+      // === Steps 0+1: tau subcommunicator and FT coefficients, then the work arrays ===
+      // The former are built once and cached across SCF iterations (comm/node
+      // splits are collective; shm windows are expensive to recreate).
       _Timer.start("SIGMA_ALLOC");
       _setup_workspace(thc, dW_ref, do_term1, do_term2, ns, nk_ibz, lift != nullptr);
+      // Aux-basis work arrays: without field stars they are freed after the τ loop, with them they are kept
+      {
+        using local_Array_4D_t = memory::array<HOST_MEMORY, ComplexType, 4>;
+        using math::nda::make_distributed_array;
+        const auto grid = packed ? _stars->packed_W->grid : dW_ref.grid();
+        const auto bsize = packed ? _stars->packed_W->block : dW_ref.block_size();
+        auto make_buffer = [&]() {
+          return make_distributed_array<local_Array_4D_t>(*_tau_comm, {1, 1, grid[2], grid[3]}, {ns, nkpts, thc.Np(), thc.Np()},
+                                                          {1, 1, bsize[2], bsize[3]});
+        };
+        // The ΔG aux buffer is read by term 1 only.
+        if (do_term1 && !lift && !_dG_skPQ) _dG_skPQ.emplace(make_buffer());
+        // The field FFT gathers all ΔG inputs into independent packed columns.
+        // Its inverse can write Σ into the now unused local ΔG tile, including in X.
+        if ((!_spatial || !do_term1) && !_dSigma_skPQ) _dSigma_skPQ.emplace(make_buffer());
+        // W2 tau-slice buffer (term 2 only; term 1 uses a contiguous view)
+        // Compact field ΔW transforms directly into the pair workspace.
+        if (do_term2 && !lift) _W2_tau_RPQ.resize(nkpts, NP_loc, NQ_loc);
+        if (nkpts != 1 && utils::debug_gemm_ft()) _ft_buffer.resize(nkpts, NP_loc * NQ_loc);
+      }
       if (lift) {
         int relation = MPI_UNEQUAL;
         MPI_Comm_compare(lift->communicator()->get(), _tau_comm->get(), &relation);
@@ -820,6 +823,15 @@ namespace methods {
           _Timer.stop("SIGMA_AUX_TO_PRIM");
         } // pass
       } // it_local
+
+      // Without field stars: free the aux-basis work buffers, so that they are not alive during the next Π and W solve
+      if (!_spatial) {
+        _dG_skPQ.reset();
+        _dSigma_skPQ.reset();
+        _W2_tau_RPQ.resize(0, 0, 0);
+        _ft_buffer.resize(0, 0);
+        if (_a2p) _a2p->release_buffers();
+      }
 
       // Synchronize and distribute across all nodes
       _Timer.start("SIGMA_FINAL_REDUCE");
