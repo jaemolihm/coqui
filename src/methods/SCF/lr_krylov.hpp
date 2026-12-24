@@ -75,7 +75,7 @@ namespace methods {
  *
  * The iterate is (ΔF, ΔΣ(τ)), ΔΣ empty for a Σ-free kernel; every vector here
  * is this rank's slice of the concatenation [ΔF; ΔΣ]. The inner product is
- * Re Σ conj(a) b over it (weighted per slot of field stars, see set_star_weights), the same combined product the
+ * Re Σ conj(a) b over it (weighted per slot of response stars, see set_star_weights), the same combined product the
  * B-matrix of iter_scf::diis_mixer uses: with fix_density at q = Γ the map is
  * ℝ-linear only, and the real inner product is what keeps GCR exact there.
  * The map must be affine for w = A z and the recycled pairs to hold, which rules
@@ -100,7 +100,7 @@ public:
     utils::check(_cap >= 1, "lr_gcr: the basis capacity must be >= 1.");
   }
 
-  /// Weight the inner product of ΔF and ΔΣ on the slots of field stars: slot j counts weights[j]^2 times, the number of
+  /// Weight the inner product of ΔF and ΔΣ on the slots of response stars: slot j counts weights[j]^2 times, the number of
   /// k of its star in the full BZ (weights[j] = sqrt of the star size). Every vector of the basis holds the entries of
   /// this rank's slices scaled by weights[j], so the plain real inner product is the full-BZ one.
   void set_star_weights(iter_scf::hist_vec_layout const& layout, std::vector<double> const& weights, long nb2) {

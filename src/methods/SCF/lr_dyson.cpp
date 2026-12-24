@@ -23,7 +23,7 @@
 #include <cmath>
 
 #include "methods/SCF/lr_dyson.hpp"
-#include "methods/ERI/lr_field_stars.hpp"
+#include "methods/ERI/response_stars.hpp"
 #include "nda/nda.hpp"
 #include "nda/blas.hpp"
 #include "itertools/itertools.hpp"
@@ -555,7 +555,7 @@ ComplexType lr_dyson::compute_lr_Nelec(const DeltaDm_t& sDeltaDm_skij) {
 
   ComplexType DeltaN(0.0);
 
-  // Field stars: ΔDm holds the representatives, and the star of slot j contributes star_factor(j) k_weight(rep) Tr[S ΔDm](rep):
+  // response stars: ΔDm holds the representatives, and the star of slot j contributes star_factor(j) k_weight(rep) Tr[S ΔDm](rep):
   // star_factor is the sum over the members of the star of the sign with which the rotation takes the trace of the
   // representative to theirs. This equals the sum over the star of w_k Tr[S(k) ΔDm(k)] if (1) S is invariant under the
   // operations of the star, so that Tr[S(k) ΔDm(k)] is the rotated trace of the representative, and (2) w_k is the same

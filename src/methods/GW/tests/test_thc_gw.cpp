@@ -38,7 +38,7 @@
 
 #include "methods/ERI/mb_eri_context.h"
 #include "methods/ERI/eri_utils.hpp"
-#include "methods/ERI/lr_field_stars.hpp"
+#include "methods/ERI/response_stars.hpp"
 #include "methods/GW/g0_div_utils.hpp"
 #include "methods/HF/thc_solver_comm.hpp"
 #include "methods/HF/pivot_pair_mask.hpp"
@@ -307,14 +307,14 @@ namespace bdft_tests {
     mpi->comm.barrier();
   }
 
-  // lr_field_stars::project_little_group on random matrices M(τ, s, k_rep, i, j) vs the invariance in the pivot basis that the pair-orbit
+  // response_stars::project_little_group on random matrices M(τ, s, k_rep, i, j) vs the invariance in the pivot basis that the pair-orbit
   // unpacking assumes: A = X M X†, A(P,Q) = χ_g phase_P conj(phase_Q) A(gP,gQ) for every g of the little group of k_rep (transposed, with
   // the sign of a TR-odd source, for g with time reversal). The pivot maps are independent of the band matrices that the average uses.
   // Negative control: the defect of the random matrices is O(1). A second call, on the invariant matrices plus 1e-10 noise, removes a share
   // of the size of the noise. The limit 1e-12 is round-off (measured 1e-14). Runs on one rank with the closed THC pivots of qe_si333_sym.
-  TEST_CASE("project_little_group_field_stars_qe", "[methods][thc][gw][qe][pivot_permutation]") {
+  TEST_CASE("project_little_group_response_stars_qe", "[methods][thc][gw][qe][pivot_permutation]") {
     auto& mpi = utils::make_unit_test_mpi_context();
-    if (mpi->comm.size() != 1) { app_log(2, "project_little_group_field_stars_qe skipped: one rank only"); return; }
+    if (mpi->comm.size() != 1) { app_log(2, "project_little_group_response_stars_qe skipped: one rank only"); return; }
     auto mf_ibz = std::make_shared<mf::MF>(mf::default_MF(mpi, "qe_si333_sym"));
     std::string pivot_file = "pivots_closed_stars_si333.h5", pivot_seed = "pivots_seed_stars_si333.h5";
     write_closed_pivots(mpi, mf_ibz, 8, pivot_file, pivot_seed);
@@ -332,7 +332,7 @@ namespace bdft_tests {
       characters.push_back(R(0,0)*(R(1,1)*R(2,2) - R(1,2)*R(2,1)) - R(0,1)*(R(1,0)*R(2,2) - R(1,2)*R(2,0)) +
                            R(0,2)*(R(1,0)*R(2,1) - R(1,1)*R(2,0)));
     }
-    lr_field_stars stars(mpi->comm, thc, ops, characters);
+    response_stars stars(mpi->comm, thc, ops, characters);
     const long nrep = stars.k.representatives.size(), nb = mf->nbnd(), NP = thc.Np(), nt = 2;
     REQUIRE(stars.k.target.size() > stars.k.rep.size());
 
@@ -369,7 +369,7 @@ namespace bdft_tests {
       const double after = defect(M, vector, tr_odd);
       for (auto& x : M) x += 1e-10 * random();
       const double removed_noise = stars.project_little_group(*mpi, sM, vector, tr_odd);
-      app_log(2, "project_little_group_field_stars: vector {}, tr_odd {}: defect {:.3e} -> {:.3e}, removed {:.3e}, then {:.3e}",
+      app_log(2, "project_little_group_response_stars: vector {}, tr_odd {}: defect {:.3e} -> {:.3e}, removed {:.3e}, then {:.3e}",
               vector, tr_odd, before, after, removed, removed_noise);
       REQUIRE(before > 1e-1);
       REQUIRE(removed > 1e-1);

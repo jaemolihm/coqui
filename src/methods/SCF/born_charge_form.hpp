@@ -32,7 +32,7 @@
 #include <nda/nda.hpp>
 #include <nda/h5.hpp>
 
-#include "methods/ERI/lr_field_stars.hpp"
+#include "methods/ERI/response_stars.hpp"
 
 namespace methods {
 
@@ -119,7 +119,7 @@ struct field_symmetry_t {
  *
  * Called by add_born_charge_direction (lr_efield.cpp) with field_ibz, so that the bare vertex g is computed at the
  * representatives only. At an image k = ±S k_r (- for time reversal) the bands are φ_k = (S φ_kr) u, conjugated for
- * time reversal, with a unitary u (lr_field_stars::sewing), and with χ = (S ẑ)_z = ±1
+ * time reversal, with a unitary u (response_stars::sewing), and with χ = (S ẑ)_z = ±1
  *   ΔDm(k) = χ u† ΔDm(k_r) u,   g_{Sκ,β}(k) = Σ_β' S_ββ' u† g_κβ'(k_r) u   (ΔDm and g transposed for time reversal,
  *   under which the electric response and the ionic potential are even; g is Hermitian at q = 0),
  * so u and the transpose drop out of the trace:
@@ -132,7 +132,7 @@ struct field_symmetry_t {
  * @return Σ_k w_k t (3 n_atom)
  */
 inline nda::array<ComplexType, 1> sum_vertex_trace_over_stars(nda::array_const_view<ComplexType, 2> t_mr,
-                                                              field_stars const& stars, field_symmetry_t const& z_sym,
+                                                              mesh_stars const& stars, field_symmetry_t const& z_sym,
                                                               nda::array<double, 1> const& k_weight) {
   const long n_atom = t_mr.extent(0) / 3;
   nda::array<ComplexType, 1> t_sum = nda::zeros<ComplexType>(t_mr.extent(0));

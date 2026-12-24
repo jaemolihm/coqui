@@ -36,7 +36,7 @@
 #include "mean_field/symmetry/unfold_bz.h"
 #include "methods/ERI/mb_eri_context.h"
 #include "methods/SCF/lr_driver.hpp"
-#include "methods/ERI/lr_field_stars.hpp"
+#include "methods/ERI/response_stars.hpp"
 #include "methods/SCF/born_charge_form.hpp"
 #include "methods/SCF/lr_hessian.hpp"
 #include "methods/SCF/lr_run_inputs.hpp"
@@ -136,7 +136,7 @@ void build_efield_lr_source(utils::mpi_context_t<mpi3::communicator>& mpi,
                             sArray_t<Array_view_5D_t> const& sG_wskij, sArray_t<Array_view_5D_t> const& sB_wskij,
                             sArray_t<Array_view_5D_t> const& sv_wskij,
                             sArray_t<Array_view_5D_t>& sVE_wskij,
-                            lr_field_stars const* stars = nullptr,
+                            response_stars const* stars = nullptr,
                             ibz_G_map_t const* ibz_map = nullptr) {
   decltype(nda::range::all) all;
   const auto shp = sB_wskij.shape();
@@ -176,7 +176,7 @@ void build_efield_lr_source(utils::mpi_context_t<mpi3::communicator>& mpi,
 void build_sigma2_lr_source(utils::mpi_context_t<mpi3::communicator>& mpi,
                             sArray_t<Array_view_5D_t> const& sG_wskij, sArray_t<Array_view_5D_t> const& sB_wskij,
                             sArray_t<Array_view_5D_t>& sDeltaH_wskij,
-                            lr_field_stars const* stars = nullptr,
+                            response_stars const* stars = nullptr,
                             ibz_G_map_t const* ibz_map = nullptr) {
   decltype(nda::range::all) all;
   const auto shp = sB_wskij.shape();
@@ -228,7 +228,7 @@ efield_trace_terms contract_efield_terms(utils::mpi_context_t<mpi3::communicator
                                          sArray_t<Array_view_5D_t> const& sSigma2_wskij,
                                          nda::array<double, 1> const& k_weight_resp, double spin_factor,
                                          double volume,
-                                         lr_field_stars const* stars = nullptr,
+                                         response_stars const* stars = nullptr,
                                          ibz_G_map_t const* ibz_map = nullptr) {
   decltype(nda::range::all) all;
   const auto shp = sB_wskij.shape();
@@ -330,7 +330,7 @@ double max_trace_G_half_beta(imag_axes_ft::IAFT const& FT, sArray_t<Array_view_5
  */
 template<typename sArray_type>
 double striped_norm2(utils::mpi_context_t<mpi3::communicator>& mpi, sArray_type const& sA,
-                     lr_field_stars const* stars = nullptr) {
+                     response_stars const* stars = nullptr) {
   auto [i0, i1] = itertools::chunk_range(0, long(sA.local().size()), long(mpi.comm.size()), long(mpi.comm.rank()));
   nda::array_const_view<ComplexType, 1> chunk(std::array<long, 1>{i1 - i0}, sA.local().data() + i0);
   const long nb2 = sA.local().extent(sA.local().rank - 2) * sA.local().extent(sA.local().rank - 1);
@@ -357,7 +357,7 @@ double striped_norm2(utils::mpi_context_t<mpi3::communicator>& mpi, sArray_type 
  */
 double B_minus_S_relative_norm(utils::mpi_context_t<mpi3::communicator>& mpi, sArray_t<Array_view_5D_t> const& sB_wskij,
                                sArray_t<Array_view_4D_t> const& sS_skij, double S_norm2,
-                               lr_field_stars const* stars = nullptr) {
+                               response_stars const* stars = nullptr) {
   const auto shp = sB_wskij.shape();
   const long nw = shp[0], ns = shp[1], nk_resp = shp[2], nb = shp[3];
   // 1. ‖B - S‖² over (n, s, k, ij), the flattened (n, s, k) striped over the global communicator
@@ -382,7 +382,7 @@ double B_minus_S_relative_norm(utils::mpi_context_t<mpi3::communicator>& mpi, sA
   return std::sqrt(B_minus_S_norm2 / (double(nw) * S_norm2));
 }
 
-nda::array<double, 2> norm_S_sk(sArray_t<Array_view_4D_t> const& sS_skij, lr_field_stars const* stars = nullptr) {
+nda::array<double, 2> norm_S_sk(sArray_t<Array_view_4D_t> const& sS_skij, response_stars const* stars = nullptr) {
   const auto shp = sS_skij.shape();
   const long ns = shp[0], nb = shp[2];
   const long nk = stars ? long(stars->k.representatives.size()) : shp[1];   // with stars: the slots of the representatives
@@ -408,7 +408,7 @@ nda::array<double, 2> norm_S_sk(sArray_t<Array_view_4D_t> const& sS_skij, lr_fie
  */
 std::optional<sArray_t<Array_view_4D_t>> slice_at_representatives(utils::mpi_context_t<mpi3::communicator>& mpi,
                                                                   nda::array_const_view<ComplexType, 4> full,
-                                                                  lr_field_stars const* stars) {
+                                                                  response_stars const* stars) {
   if (!stars) return std::nullopt;
   const long ns = full.extent(0), nr = stars->k.representatives.size();
   // 1. Each node rank copies its strided share of the (s, slot) matrices
@@ -445,7 +445,7 @@ std::optional<sArray_t<Array_view_4D_t>> slice_at_representatives(utils::mpi_con
  */
 void add_born_charge_direction(nda::array_const_view<ComplexType, 4> g_mkij,
                                sArray_t<Array_view_4D_t> const& sDeltaDm_skij, nda::array<double, 1> const& k_weight,
-                               field_stars const* stars, field_symmetry_t const& z_sym, double spin_factor, long a,
+                               mesh_stars const* stars, field_symmetry_t const& z_sym, double spin_factor, long a,
                                nda::array<ComplexType, 3>& Z_el_kab) {
   const long n_modes = g_mkij.extent(0), nk_g = g_mkij.extent(1);
   auto dm = sDeltaDm_skij.local();
@@ -718,7 +718,7 @@ void write_efield_results(std::string const& out_file, efield_results const& res
 inline std::string field_ibz_ineligible_reason(mf::MF const& mf, thc_reader_t& thc, std::string const& method, bool recompute_W,
                                                bool reuse_W, bool with_extra, std::string const& iter_alg) {
   // 1. the call: extra phonon modes, method, the W of the field solves, accelerator
-  if (with_extra) return "run_phonon (efield = True) adds extra modes, which the z-field stars do not carry";
+  if (with_extra) return "run_phonon (efield = True) adds extra modes, which the z-response stars do not carry";
   if (method != "GW0" && method != "GW")
     return fmt::format("method '{}' has no screened interaction; field_ibz needs method GW0 or GW", method);
   if (!recompute_W || reuse_W)
@@ -1021,7 +1021,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   app_log(2, "run_lr_efield_calc: LR_INIT timers (s): Dyson {:.3f}, read SCF {:.3f}, update G {:.3f}", init_timer.elapsed("LR_INIT_DYSON"),
           init_timer.elapsed("LR_INIT_READ_SCF"), init_timer.elapsed("LR_INIT_UPDATE_G"));
   lap("2.1 unperturbed state");
-  std::optional<lr_field_stars> stars;
+  std::optional<response_stars> stars;
   field_symmetry_t z_sym;  // the operations of the stars, R ẑ = ±ẑ
   if (field_ibz) {
     auto parent = mf::parent_symmetry_ops(parent_group, *mf);
@@ -1102,7 +1102,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   // Stars of the parent group (T_d for GaP) and time reversal, seeded with the parent IBZ k and q: the stars of the parent B3 assembly
   // and of the A1 and Σ'' solves, whose sources S, B(iω) and 2 B G B are invariant under the parent group. The v_z and A2 solves run
   // on the stars of the z-subgroup, since v and V^E are z-vectors.
-  std::optional<lr_field_stars> scalar_stars;
+  std::optional<response_stars> scalar_stars;
   lap("2.5 ground-state checks, kernels");
   if (field_ibz) {
     auto parent_ops = mf::parent_symmetry_ops(parent_group, *mf);
@@ -1181,7 +1181,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   // Arrays of the phases. The response arrays (ΔDm, ΔF, ΔG(τ), ΔΣ(τ)) are compacted to the representatives of the star set of
   // the phase: the A1 and Σ'' solves run on the stars sc_stars (the parent-group stars with field_ibz, else the stars of the
   // z-subgroup), the v_z and A2 solves on the stars of the z-subgroup.
-  lr_field_stars const* sc_stars = field_ibz ? &*scalar_stars : stars ? &*stars : nullptr;
+  response_stars const* sc_stars = field_ibz ? &*scalar_stars : stars ? &*stars : nullptr;
   const long nk_sc = sc_stars ? long(sc_stars->k.representatives.size()) : nk;
   auto make_5D = [&](long n_w, long n_k) { return math::shm::make_shared_array<Array_view_5D_t>(*mpi, {n_w, ns, n_k, nb, nb}, /*striped=*/true); };
   auto make_4D = [&](long n_k) { return math::shm::make_shared_array<Array_view_4D_t>(*mpi, {ns, n_k, nb, nb}, /*striped=*/true); };
@@ -1205,9 +1205,9 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   lr_W_operands* W_ops_sc = field_ibz ? &W_scalar_ops : W.ops.get();  // W operands of the A1 and Σ'' solves
   // The lr_params of a phase on the star set `phase_stars` and the W block cache `phase_blocks`
   auto make_params = [&](lr_kernel_spec const& kernel, opt_const_view_5D_t DeltaH_wskij_source,
-                         lr_field_stars const* phase_stars, std::shared_ptr<solvers::lr_w_irrep_cache> const& phase_blocks) {
+                         response_stars const* phase_stars, std::shared_ptr<solvers::lr_w_irrep_cache> const& phase_blocks) {
     lr_params p;
-    if (phase_stars) p.field_stars = phase_stars;
+    if (phase_stars) p.stars = phase_stars;
     p.ibz_G_map = ibz_G_map;
     if (kernel.sigma_G_dW) p.w_irrep_blocks = phase_blocks;
     p.hf_U_cache = &hf_U_cache;
@@ -1385,7 +1385,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     // 7. Phase A2: G^E_α with K_a and the source V^E_α, with the stationary hessian over the three modes
     // Bare ionic vertex g, spin 0 (born_charges needs nspin = 1): the operand of Z_el, read on the root only; the
     // complex Z^el (n_atom, 3, 3) is filled by the A2 solves
-    field_stars const* vertex_stars = stars ? &stars->k : nullptr;
+    mesh_stars const* vertex_stars = stars ? &stars->k : nullptr;
     std::optional<nda::array_const_view<ComplexType, 4>> opt_g_mkij;  // root only, (3 n_atom, k of the vertex, nb, nb)
     nda::array<ComplexType, 5> g_root_skij;                            // root only, (ns, 3 n_atom, k of the vertex, nb, nb)
     if (born_charges) {

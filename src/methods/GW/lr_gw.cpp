@@ -517,7 +517,7 @@ namespace methods {
       // splits are collective; shm windows are expensive to recreate).
       _Timer.start("SIGMA_ALLOC");
       _setup_workspace(thc, dW_ref, do_term1, do_term2, ns, n_resp);
-      // Aux-basis work arrays of this call; the ΔG buffer is a member, kept with field stars
+      // Aux-basis work arrays of this call; the ΔG buffer is a member, kept with response stars
       std::optional<dArr_loc_4D_t> dSigma_own;
       nda::array<ComplexType, 3> W2_tau_RPQ;
       nda::matrix<ComplexType> ft_buffer;
@@ -710,8 +710,8 @@ namespace methods {
             // DeltaX correction: the unperturbed G(τ) view is O_unpert (no copy)
             auto G_tau = unpert_G_slice(ibc, it_g);
             if (_field_slab && !ibc)
-              lift_field_pairs(*_field_slab, *_stars, *_spatial, *_fft_k, thc, DeltaG_slice,
-                               _spatial->first, origin[2], origin[3], _vector, _tr_odd, false, nullptr, nullptr, nullptr, &probe);
+              lift_response_pairs(*_field_slab, *_stars, *_spatial, *_fft_k, thc, DeltaG_slice,
+                                  _spatial->first, origin[2], origin[3], _vector, _tr_odd, false, nullptr, nullptr, nullptr, &probe);
             else {
               utils::check(DeltaG_slice.shape(1) == nkpts,
                            "lr_gw: compact DeltaG requires field representative lift");
@@ -818,7 +818,7 @@ namespace methods {
         } // pass
       } // it_local
 
-      // Without field stars: free the ΔG buffer and the projection arrays before the next Π and W solve
+      // Without response stars: free the ΔG buffer and the projection arrays before the next Π and W solve
       if (!_spatial) {
         _dG_skPQ.reset();
         if (_a2p) _a2p->release_buffers();

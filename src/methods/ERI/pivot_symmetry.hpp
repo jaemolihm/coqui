@@ -100,7 +100,7 @@ inline std::pair<nda::array<long, 1>, long> pivot_images(utils::symm_op const& S
 
 /**
  * pivot_images of a set of pivots that must be closed: aborts with the number of images that are not pivots.
- * Called by make_pivot_symmetry once per symmetry operation, by fill_pivot_maps (thc_reader_t, parent-view constructor, lr_field_stars
+ * Called by make_pivot_symmetry once per symmetry operation, by fill_pivot_maps (thc_reader_t, parent-view constructor, response_stars
  * star pivot maps) and by lr_w_irrep_cache (irrep pivot permutations).
  */
 inline nda::array<long, 1> pivot_images_closed(utils::symm_op const& S,
@@ -122,7 +122,7 @@ inline nda::array<long, 1> pivot_images_closed(utils::symm_op const& S,
  * x_ibz onto pts(i) only up to an umklapp; G0 = 0 leaves the stored coordinate bit for bit. Aborts (naming `what`,
  * "k" or "q", the index and the operation) if the stored operation maps x_ibz onto pts(i) only up to a non-integer vector.
  * Only the rows row_first, row_first + row_step, ... are filled, so that the ranks of a node can fill a node-shared table together.
- * Called by make_pivot_symmetry for the k-points and for the q-points, and by lr_field_stars for its stars.
+ * Called by make_pivot_symmetry for the k-points and for the q-points, and by response_stars for its stars.
  * @param perm, phase - [OUTPUT] (n, Np) tables, allocated by the caller
  */
 inline void fill_pivot_maps(nda::array<double, 2> const& pts,

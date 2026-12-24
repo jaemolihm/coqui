@@ -79,12 +79,12 @@ TEST_CASE("born_charge_star_sum", "[born_charges]") {
       z_sym.R.push_back(R);
       z_sym.atom_map.push_back({0, 1});
     }
-    field_stars stars(nda::array<double, 2>(mf.kpts_crystal()), ops, characters, time_reversal);
+    mesh_stars stars(nda::array<double, 2>(mf.kpts_crystal()), ops, characters, time_reversal);
     const long nk = mf.nkpts(), nr = stars.representatives.size();
     REQUIRE(nr < nk);
     // Seeded with its own representatives (one seed per star, as the IBZ points of a symmetry-reduced parent), the stars are the same
-    // (a seed in an already seeded star aborts, see field_stars::add_star)
-    field_stars seeded(nda::array<double, 2>(mf.kpts_crystal()), ops, characters, time_reversal, stars.representatives);
+    // (a seed in an already seeded star aborts, see mesh_stars::add_star)
+    mesh_stars seeded(nda::array<double, 2>(mf.kpts_crystal()), ops, characters, time_reversal, stars.representatives);
     REQUIRE(seeded.representatives == stars.representatives);
 
     // 2. The vertex at every k and at the representatives

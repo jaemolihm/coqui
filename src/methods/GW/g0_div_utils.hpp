@@ -38,7 +38,7 @@
 
 #include "numerics/imag_axes_ft/IAFT.hpp"
 #include "methods/ERI/detail/concepts.hpp"
-#include "methods/ERI/lr_field_stars.hpp"
+#include "methods/ERI/response_stars.hpp"
 #include "methods/ERI/pivot_symmetry.hpp"
 #include "mean_field/MF.hpp"
 
@@ -325,7 +325,7 @@ namespace methods {
       static auto eps_inv_head_t(memory::darray_t<Array_w_t, communicator_t> &dW_tqPQ, thc_t &thc,
                                  mf::MF &mf, const imag_axes_ft::IAFT *ft,
                                  std::string div_treatment="gygi", bool is_lr=false,
-                                 lr_field_stars const* stars=nullptr, bool vector=false,
+                                 response_stars const* stars=nullptr, bool vector=false,
                                  pair_orbit_selection_t const* selection=nullptr)
       -> std::tuple<nda::array<ComplexType, 2>, nda::array<ComplexType, 1> > {
 
@@ -409,7 +409,7 @@ namespace methods {
        */
       template<nda::MemoryArrayOfRank<4> Array_w_t, THC_ERI thc_t, typename communicator_t>
       static auto eval_eps_inv_q(memory::darray_t<Array_w_t, communicator_t> &dW_xqPQ,
-                                 thc_t &thc, mf::MF &mf, lr_field_stars const* stars=nullptr, bool vector=false,
+                                 thc_t &thc, mf::MF &mf, response_stars const* stars=nullptr, bool vector=false,
                                  pair_orbit_selection_t const* selection = nullptr) {
         auto [nx_loc, nq_loc, NP_loc, NQ_loc] = dW_xqPQ.local_shape();
         auto x_rng = dW_xqPQ.local_range(0);

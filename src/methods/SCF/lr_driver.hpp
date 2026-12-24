@@ -47,7 +47,7 @@
 namespace methods {
 
 class thc_reader_t;
-struct lr_field_stars;
+struct response_stars;
 
 /**
  * The kernel components K = δ(ΔF + ΔΣ)/δΔG applied by the LR SCF loop.
@@ -197,7 +197,7 @@ using lr_G_R_pair_t = std::pair<lr_G_R_cache, lr_G_R_cache>;
  * field it was computed from.
  */
 struct lr_params {
-  lr_field_stars const* field_stars = nullptr;  ///< Γ only; owned by the field driver
+  response_stars const* stars = nullptr;        ///< Γ only; owned by the field driver
   ibz_G_map_t const* ibz_G_map = nullptr;  ///< Optional IBZ compaction map for equilibrium sG_wskij / _sG_tskij
   bool tr_odd = false;  ///< Only the velocity changes sign under time reversal.
   bool vector_source = false;  ///< true for v_z and the electric response, false for S and Σ″
@@ -420,8 +420,8 @@ public:
    *
    * `p.DeltaH_wskij`, when set, is a dynamic one-body source ΔH(iω); it is a constant of the affine map
    * ΔF, ΔΣ -> ΔDm, ΔG (see lr_params). ΔH0 (`DeltaH0_skij`, a view of node-replicated data;
-   * std::nullopt: ΔH0 = 0), ΔDm and ΔF are (ns, n_resp, nb, nb) on the slots of the solve: the IBZ, or with field stars the
-   * representatives p.field_stars->k.representatives (a ΔH0 computed on every k is sliced with slice_at_representatives).
+   * std::nullopt: ΔH0 = 0), ΔDm and ΔF are (ns, n_resp, nb, nb) on the slots of the solve: the IBZ, or with response stars the
+   * representatives p.stars->k.representatives (a ΔH0 computed on every k is sliced with slice_at_representatives).
    *
    * @return Tuple of (number of iterations, final Δμ)
    */
@@ -470,9 +470,9 @@ public:
    * The printed peak is the persistent arrays plus the largest of the steps (Dyson, ΔΠ, W, ΔΣ, hessian evaluation),
    * each with what is alive in it; a second line adds the range of the per-rank memory outside the listed arrays.
    * A field_ibz run keeps its ΔG lift and Σ projection arrays (listed as persistent; its optional caches are not
-   * listed). Without field stars the Π and Σ work buffers are listed in their steps.
+   * listed). Without response stars the Π and Σ work buffers are listed in their steps.
    *
-   * @param p        - [INPUT] the run: kernel, hessian, dynamic source, field stars
+   * @param p        - [INPUT] the run: kernel, hessian, dynamic source, response stars
    * @param operands - [INPUT] the caller's W arrays; a W_full held there is resident also if this kernel does not read it
    *                   (on field_ibz the one held in the field block cache is not listed in the Σ'' and v_z phases)
    * @param mem      - [INPUT] sizes lr_setup derives from the layouts
@@ -511,7 +511,7 @@ public:
   const std::optional<nda::array<ComplexType, 5>>& DeltaWloc() const { return _DeltaWloc_tabcd; }
 
 private:
-  /// Average a ΔF or ΔΣ kernel output over the little group of each k (field_ibz; no-op without field stars).
+  /// Average a ΔF or ΔΣ kernel output over the little group of each k (field_ibz; no-op without response stars).
   /// Called by apply_kernel and apply_kernel_gw inside the timer of the kernel that produced it.
   template<typename Array_t>
   void average_little_group(Array_t& a, const lr_params& p);
@@ -645,7 +645,7 @@ private:
   std::optional<lr_G_R_cache> _backward_dG_R;   ///< Π's transposed ΔG^R(β-τ), conjugate of Σ's backward leg for a Hermitian ΔG; only with _forward_dG_R
   bool _forward_dG_R_decided = false;
   double _accel_hist_bytes_per_rank = 0.0;   ///< the accelerator history (GCR basis or DIIS entries) per rank, striped over the global comm
-  double _little_group_defect = 0.0;   ///< largest share of ΔF, ΔΣ removed by lr_field_stars::project_little_group (field_ibz)
+  double _little_group_defect = 0.0;   ///< largest share of ΔF, ΔΣ removed by response_stars::project_little_group (field_ibz)
   double _backward_dG_R_max_defect = 0.0;   ///< largest relative ||ΔG - ΔG†|| of the phase over the calls that had _backward_dG_R
   long _backward_dG_R_calls_used = 0;   ///< number of those calls that passed the Hermiticity test
   std::optional<lr_ibc_DeltaX> _opt_ibc;
@@ -673,10 +673,10 @@ private:
   /// The same for ΔDm, which is not mixed (dyson_pass overwrites it): read only by the convergence norm ‖ΔDm - ΔDm_prev‖.
   nda::array<ComplexType, 1> _DeltaDm_prev;
 
-  // --- Field stars: ΔF, ΔDm and ΔH0 of the solve are on the slots of the star representatives (the layout of ΔG(τ), ΔΣ(τ)).
+  // --- response stars: ΔF, ΔDm and ΔH0 of the solve are on the slots of the star representatives (the layout of ΔG(τ), ΔΣ(τ)).
   /// sqrt of the star size of each slot (empty without stars): the full-BZ norms and GCR products of ΔF, ΔDm count slot j _slot_weight[j]^2 times
   std::vector<double> _slot_weight;
-  /// Number of k of ΔF, ΔDm, ΔH0, the slots (star representatives with field stars, else the IBZ), set by lr_setup
+  /// Number of k of ΔF, ΔDm, ΔH0, the slots (star representatives with response stars, else the IBZ), set by lr_setup
   long _n_resp = 0;
 
   /// δW^loc(τ) of the last kernel evaluation of the current lr_solve_one.

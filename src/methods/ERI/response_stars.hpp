@@ -1,5 +1,5 @@
-#ifndef COQUI_LR_FIELD_STARS_HPP
-#define COQUI_LR_FIELD_STARS_HPP
+#ifndef COQUI_RESPONSE_STARS_HPP
+#define COQUI_RESPONSE_STARS_HPP
 
 #include <algorithm>
 #include <array>
@@ -24,7 +24,7 @@ struct ibz_G_map_t {
 
 /// Mapping from a representative to each member of a spatial or magnetic star.
 /// Antiunitary operations transpose the band matrix and reverse the velocity sign.
-struct field_stars {
+struct mesh_stars {
   nda::array<int, 1> rep, op;
   std::vector<long> representatives, slot;
   std::vector<double> weight, sign;
@@ -40,7 +40,7 @@ struct field_stars {
     return w;
   }
 
-  field_stars(nda::array<double, 2> const& pts, std::vector<utils::symm_op> const& ops,
+  mesh_stars(nda::array<double, 2> const& pts, std::vector<utils::symm_op> const& ops,
               std::vector<double> const& characters, bool time_reversal = false,
               std::vector<long> const& seed_reps = {})
       : rep(pts.extent(0)), op(pts.extent(0)), weight(rep.size()), sign(rep.size()) {
@@ -95,17 +95,17 @@ struct field_stars {
 };
 
 /// Stars of the k and q meshes under the spatial operations and time reversal.
-struct lr_field_stars {
+struct response_stars {
   // Physical pivot tile behind the packed equilibrium W(t,R,column) cache.
   struct W_tile { std::array<long,4> grid, block, origin, shape; };
   std::optional<W_tile> packed_W;
-  field_stars k, q;
+  mesh_stars k, q;
   math::shm::shared_array<nda::array_view<ComplexType,3>> sewing;
   pivot_symmetry_t piv;
   std::vector<utils::symm_op> operations;
   std::vector<double> characters;
 
-  lr_field_stars(auto& comm, auto& thc, std::vector<utils::symm_op> const& ops,
+  response_stars(auto& comm, auto& thc, std::vector<utils::symm_op> const& ops,
                  std::vector<double> const& characters,
                  std::vector<long> const& seed_k_reps = {}, std::vector<long> const& seed_q_reps = {})
       : k(nda::array<double, 2>(thc.MF()->kpts_crystal()), ops, characters, /*time_reversal=*/true, seed_k_reps),
@@ -140,7 +140,7 @@ struct lr_field_stars {
     piv.op_perm.resize(ops.size(), np);
     for (long g = 0; g < long(ops.size()); ++g)
       piv.op_perm(g,nda::range::all) = detail::pivot_images_closed(ops[g], piv.pivots, piv.mesh, sorted);
-    auto maps = [&](auto const& pts, field_stars const& star, auto& perm, auto& phase, auto label) {
+    auto maps = [&](auto const& pts, mesh_stars const& star, auto& perm, auto& phase, auto label) {
       const long n = star.target.size();
       nda::array<double,2> points(n,3);
       nda::array<int,1> rep(n), op(n);
@@ -190,7 +190,7 @@ struct lr_field_stars {
       auto info = nda::lapack::gelss(fit, rhs, s, -1.0, rank);
       // 3. a has rank nbnd_k(k): the columns b >= nbnd_k(k) of a and X_member are zero (keep_multiplets), so the minimum-norm
       //    u is zero on the padded rows and columns. The member and its representative have one active band count because
-      //    mf::set_nbnd_k copies the IBZ count to every k of the star and the field stars are subsets of the stars.
+      //    mf::set_nbnd_k copies the IBZ count to every k of the star and the response stars are subsets of the stars.
       const long nb_act = thc.MF()->nbnd_k(i);
       utils::check(nb_act == thc.MF()->nbnd_k(k.rep(i)), "field_ibz: k={} and its representative differ in active band count", i);
       utils::check(info == 0 && rank == nb_act, "field_ibz: rank deficient collocation matrix at k={}: rank {}, active bands {}",
@@ -246,13 +246,13 @@ struct lr_field_stars {
   /// leading extents are flattened. Called by lr_efield after the A1 and Σ'' solves on the T_d stars, to hand B(iω)
   /// and Σ''(iω) to the v_z and A2 phases that run on the stars of the z-subgroup. The matrices are scalar (not
   /// z-vectors) and even under time reversal, as B and Σ'' are.
-  void expand_to(auto& mpi, field_stars const& to, auto const& src, auto& dst) const {
+  void expand_to(auto& mpi, mesh_stars const& to, auto const& src, auto& dst) const {
     const long nb = sewing.shape()[1], nk_src = k.representatives.size(), nk_dst = to.representatives.size();
     // 1. Flatten the leading axes: (L * nk, nb, nb)
     auto a = nda::reshape(src.local(), std::array<long, 3>{src.local().size()/(nb*nb), nb, nb});
     auto b = nda::reshape(dst.local(), std::array<long, 3>{dst.local().size()/(nb*nb), nb, nb});
     utils::check(a.extent(0) % nk_src == 0 && a.extent(0) / nk_src == b.extent(0) / nk_dst && b.extent(0) % nk_dst == 0,
-                 "lr_field_stars::expand_to: source ({} slots) and destination ({} slots) differ in their leading extents",
+                 "response_stars::expand_to: source ({} slots) and destination ({} slots) differ in their leading extents",
                  a.extent(0), b.extent(0));
     nda::array<ComplexType, 2> tmp(nb, nb);
     // 2. Each destination slot: copy at a representative of this set, else rotate its representative's matrix
@@ -276,7 +276,7 @@ struct lr_field_stars {
   double project_little_group(auto& mpi, auto& a, bool vector, bool tr_odd) const {
     const long nb = sewing.shape()[1], nk = k.representatives.size();
     auto m = nda::reshape(a.local(), std::array<long, 3>{a.local().size()/(nb*nb), nb, nb});
-    utils::check(m.extent(0) % nk == 0, "lr_field_stars::project_little_group: {} matrices on {} slots", m.extent(0), nk);
+    utils::check(m.extent(0) % nk == 0, "response_stars::project_little_group: {} matrices on {} slots", m.extent(0), nk);
     // 1. The nontrivial elements of G_k per slot: the entries of `target` after the mesh points
     std::vector<std::vector<long>> stabilizers(nk);
     for (long i = k.rep.size(); i < long(k.target.size()); ++i) stabilizers[k.slot[k.target[i]]].push_back(i);
@@ -332,7 +332,7 @@ struct lr_field_stars {
 
 /// S3 pivot orbits restricted to a rank's tile. A split orbit has one
 /// representative on every participating rank, so the unpack needs no MPI.
-struct lr_field_pairs {
+struct response_pairs {
   pair_orbit_maps_t map;
   std::vector<long> cols;
   std::vector<double> sign;
@@ -351,7 +351,7 @@ struct lr_field_pairs {
   std::vector<std::vector<unpack_entry>> unpack_by_g;
   std::array<long, 3> q_lift_layout{-1, -1, -1};
 
-  void prepare_lift(lr_field_stars const& stars, long p0, long q0, long np) {
+  void prepare_lift(response_stars const& stars, long p0, long q0, long np) {
     if (!lifts.empty()) return;
     auto const& k = stars.k;
     members.resize(k.representatives.size());
@@ -372,7 +372,7 @@ struct lr_field_pairs {
       }
   }
 
-  void prepare_q_lift(lr_field_stars const& stars, long p0, long q0, long a0, long b0, long nq_stride) {
+  void prepare_q_lift(response_stars const& stars, long p0, long q0, long a0, long b0, long nq_stride) {
     std::array<long, 3> layout{a0, b0, nq_stride};
     if (!q_lifts.empty()) {
       utils::check(q_lift_layout == layout, "prepare_q_lift: layout changed");
@@ -399,7 +399,7 @@ struct lr_field_pairs {
       }
   }
 
-  lr_field_pairs(lr_field_stars const& stars, mf::MF const& mf, bool polarization, auto const& fft,
+  response_pairs(response_stars const& stars, mf::MF const& mf, bool polarization, auto const& fft,
                  long p0, long np, long q0, long nq)
       : map(make_pair_orbit_maps(stars.piv, stars.operations,
                    polarization ? qpts_to_crystal(mf, mf.Qpts()) : nda::array<double,2>(mf.kpts_crystal()),
@@ -413,7 +413,7 @@ struct lr_field_pairs {
     second.resize(nk,n);
     const long ng = stars.operations.size();
     const long nP_loc = map.pair_op.extent(0), nQ_loc = map.pair_op.extent(1);
-    utils::check(nP_loc <= 65535 && nQ_loc <= 65535, "lr_field_pairs: tile extent exceeds uint16_t");
+    utils::check(nP_loc <= 65535 && nQ_loc <= 65535, "response_pairs: tile extent exceeds uint16_t");
     unpack_by_g.resize(ng);
     for (long p = 0; p < nP_loc; ++p)
       for (long q = 0; q < nQ_loc; ++q) {
@@ -471,13 +471,13 @@ struct lr_field_pairs {
 /// directly from the already-lifted representative matrices (for field-path LR_HF Coulomb J).
 /// Optional `probe` times the dense ZGEMM lift (P2A_GEMM), the node syncs around it (P2A_SYNC) and the gather into the
 /// pair columns (P2A_GATHER).
-inline void lift_field_pairs(auto& slab, lr_field_stars const& stars, lr_field_pairs& pairs,
-                             auto const& fft, auto& thc, auto const& input, auto& output,
-                             long p0, long q0, bool vector, bool tr_odd, bool transposed,
-                             ibz_G_map_t const* ibz_map = nullptr,
-                             std::vector<long> const* diag_P = nullptr,
-                             nda::array<ComplexType, 1>* diag_accum = nullptr,
-                             field_probe_t const* probe = nullptr) {
+inline void lift_response_pairs(auto& slab, response_stars const& stars, response_pairs& pairs,
+                                auto const& fft, auto& thc, auto const& input, auto& output,
+                                long p0, long q0, bool vector, bool tr_odd, bool transposed,
+                                ibz_G_map_t const* ibz_map = nullptr,
+                                std::vector<long> const* diag_P = nullptr,
+                                nda::array<ComplexType, 1>* diag_accum = nullptr,
+                                field_probe_t const* probe = nullptr) {
   auto& team = *slab.node_comm();
   auto tile = slab.local();
   auto const& k = stars.k;
@@ -580,7 +580,7 @@ struct lr_G_R_cache {
   std::optional<std::vector<long>> cols;
 
   void check(long t, long nt, long ns, long nr, long p, long nP, long q, long nQ,
-             std::optional<lr_field_pairs> const& spatial) const {
+             std::optional<response_pairs> const& spatial) const {
     long nc = cols ? long(cols->size()) : np*nq;
     utils::check(t0 == t && p0 == p && q0 == q && np == nP && nq == nQ &&
                  values.shape() == std::array<long,4>{nt,ns,nr,nc} &&

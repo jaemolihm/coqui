@@ -209,7 +209,7 @@ void lr_scr_coulomb_t::build_W_full_operands(
     const dArr4D_concrete_t& dW_full_wqPQ, THC_ERI auto& thc, bool tr_pairing,
     std::shared_ptr<lr_w_irrep_cache> blocks, long ranks_per_node) {
   _ranks_per_node = ranks_per_node;
-  // Operands of the Dyson: the full W_full, or the compact W_full(rep) of the TR pairs or of the field stars
+  // Operands of the Dyson: the full W_full, or the compact W_full(rep) of the TR pairs or of the response stars
   const dArr4D_concrete_t* dW_ops = &dW_full_wqPQ;
   if (_stars) {
     // field_ibz: W is the compact field W of the representatives
@@ -509,7 +509,7 @@ void lr_scr_coulomb_t::lr_dyson_W_in_place(
  *
  * Uses the W_full(iω) operands of build_W_full_operands. The FT functions handle the redistribute internally.
  * With tr_pairing the Dyson runs on the compact ΔΠ of the representatives and the partners are filled by transposition.
- * With field stars (field_ibz) ΔΠ and W_full are both on the representative slots and the Dyson runs on them directly.
+ * With response stars (field_ibz) ΔΠ and W_full are both on the representative slots and the Dyson runs on them directly.
  */
 template<nda::MemoryArrayOfRank<4> local_Array_t, typename communicator_t,
          typename dW_full_t>

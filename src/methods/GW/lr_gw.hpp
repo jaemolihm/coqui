@@ -37,7 +37,7 @@
 #include "methods/ERI/detail/concepts.hpp"
 #include "methods/HF/pivot_pair_mask.hpp"
 #include "methods/HF/thc_solver_comm.hpp"
-#include "methods/ERI/lr_field_stars.hpp"
+#include "methods/ERI/response_stars.hpp"
 #include "methods/SCF/lr_ibc.hpp"
 
 namespace methods {
@@ -78,7 +78,7 @@ namespace methods {
      */
     class lr_gw {
     public:
-      void set_field_stars(lr_field_stars const* stars, bool vector, bool tr_odd = false) {
+      void set_stars(response_stars const* stars, bool vector, bool tr_odd = false) {
         _stars = stars;
         _vector = vector;
         _tr_odd = tr_odd;
@@ -283,10 +283,10 @@ namespace methods {
     }
 
     private:
-      lr_field_stars const* _stars = nullptr;
+      response_stars const* _stars = nullptr;
       ibz_G_map_t const* _ibz_G_map = nullptr;
       bool _vector = false, _tr_odd = false;
-      std::optional<lr_field_pairs> _spatial;
+      std::optional<response_pairs> _spatial;
       nda::array<double, 1> _q_pert;
       std::string _div_treatment;     // "ignore_g0" or a "gygi" variant; the equilibrium head of ΔΣ term 1 (ΔG with W_c)
       std::string _div_response;      // the response head Δε⁻¹ of ΔΣ term 2 (G with ΔW)
@@ -298,7 +298,7 @@ namespace methods {
       // call by _setup_workspace and reused across SCF iterations (comm split +
       // node split inside make_mpi_context are collective; shm windows are
       // expensive to recreate). The work buffer _dG_skPQ and the Y and C arrays
-      // of _a2p are kept with field stars only; otherwise each
+      // of _a2p are kept with response stars only; otherwise each
       // _eval_sigma_Rspace allocates and frees them. The τ-dist is fixed for
       // the solver's lifetime. The guard is keyed on the (do_term1, do_term2)
       // combination, not a bare bool: the term2-only buffers (_fft_q, _sf_qR) are built only when do_term2 is set, so reusing a workspace built

@@ -249,8 +249,8 @@ namespace methods {
       // out of the kernel for readability.
       _setup_workspace(thc, dDeltaPi_tqPQ, ns, compact_dG);
 
-      // Work buffers, each nkpts·Np² per τ pool. Without field stars (no _spatial) they live for this call only.
-      if (!_dDeltaG_skPQ) {   // true in every call without field stars, in the first call with them
+      // Work buffers, each nkpts·Np² per τ pool. Without response stars (no _spatial) they live for this call only.
+      if (!_dDeltaG_skPQ) {   // true in every call without response stars, in the first call with them
         // Aux-basis buffer for the ΔG factor (lr_thc_comm). The unperturbed G
         // factor is supplied precomputed via the G^R cache, so no G buffer here.
         _dDeltaG_skPQ.emplace(make_distributed_array<local_Array_4D_t>(
@@ -333,8 +333,8 @@ namespace methods {
         };
         if (_field_slab && !ibc) {
           auto first_view = first();
-          lift_field_pairs(*_field_slab, *_stars, *_spatial, *_fft_k, thc, DeltaG_tskij(it_global, nda::ellipsis{}),
-                           first_view, P_origin, Q_origin, _vector, _tr_odd, false, nullptr, nullptr, nullptr, &probe);
+          lift_response_pairs(*_field_slab, *_stars, *_spatial, *_fft_k, thc, DeltaG_tskij(it_global, nda::ellipsis{}),
+                              first_view, P_origin, Q_origin, _vector, _tr_odd, false, nullptr, nullptr, nullptr, &probe);
         } else {
           utils::check(!compact_dG, "lr_rpa_pi: compact DeltaG requires field representative lift");
           lr_thc_comm::primary_to_aux(0, 0, DeltaG_tskij(it_global, nda::ellipsis{}),
@@ -407,8 +407,8 @@ namespace methods {
         _Timer.start("PI_LR_PRIM_TO_AUX");
         auto G_beta = unpert_G_slice(ibc, it_beta_minus);
         if (_field_slab && !ibc)
-          lift_field_pairs(*_field_slab, *_stars, *_spatial, *_fft_k, thc, DeltaG_tskij(it_beta_minus, nda::ellipsis{}),
-                           _spatial->second, P_origin, Q_origin, _vector, _tr_odd, true, nullptr, nullptr, nullptr, &probe);
+          lift_response_pairs(*_field_slab, *_stars, *_spatial, *_fft_k, thc, DeltaG_tskij(it_beta_minus, nda::ellipsis{}),
+                              _spatial->second, P_origin, Q_origin, _vector, _tr_odd, true, nullptr, nullptr, nullptr, &probe);
         else {
           utils::check(!compact_dG, "lr_rpa_pi: compact DeltaG requires field representative lift");
           lr_thc_comm::primary_to_aux_transposed(0, 0, DeltaG_tskij(it_beta_minus, nda::ellipsis{}),
@@ -513,7 +513,7 @@ namespace methods {
         }
       } // it
 
-      // Without field stars: free the ΔG buffer before the W solve. With them it is kept, and Σ borrows it
+      // Without response stars: free the ΔG buffer before the W solve. With them it is kept, and Σ borrows it
       // (field_lift_scratch).
       if (!_spatial) _dDeltaG_skPQ.reset();
 

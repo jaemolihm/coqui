@@ -33,7 +33,7 @@
 #include "mean_field/default_MF.hpp"
 #include "grids/g_grids.hpp"
 #include "methods/ERI/pivot_symmetry.hpp"
-#include "methods/ERI/lr_field_stars.hpp"
+#include "methods/ERI/response_stars.hpp"
 #include "utilities/test_common.hpp"
 #include "methods/ERI/little_group_basis.hpp"
 #include "methods/ERI/lr_w_leg.hpp"
@@ -150,7 +150,7 @@ static pivot_symmetry_t square_mesh_pivots(long n, std::vector<utils::symm_op> c
 
 // Compare split-tile representatives with a direct enumeration of the local
 // intersection of each C4 orbit. A non-square cut crosses many orbit boundaries.
-TEST_CASE("field_pairs_split_tile", "[pivot_symmetry]") {
+TEST_CASE("response_pairs_split_tile", "[pivot_symmetry]") {
   auto ops = c4_symm_list();
   auto ps = square_mesh_pivots(4, ops);
   nda::array<double,2> pts = {{0.25,0.,0.}, {0.5,0.25,0.}};
@@ -188,10 +188,10 @@ TEST_CASE("pair_orbit_phases_tile_equals_full_slice", "[pivot_symmetry]") {
 }
 
 // Compare select_pair_columns of the subgroup C4 -> the supergroup C4v with a direct gather on the non-square tile of
-// field_pairs_split_tile (points that are not TRIM): every C4v representative is a C4 representative (the C4v orbit
+// response_pairs_split_tile (points that are not TRIM): every C4v representative is a C4 representative (the C4v orbit
 // contains the C4 orbit, so its smallest key is the smallest key of its own C4 orbit), and the selected columns are the
 // C4 columns at the same pair, located through pair_rep of the C4 maps instead of the merge walk.
-TEST_CASE("field_pairs_subgroup_columns", "[pivot_symmetry]") {
+TEST_CASE("response_pairs_subgroup_columns", "[pivot_symmetry]") {
   auto c4 = c4_symm_list(), c4v = c4v_symm_list();
   auto ps_c4 = square_mesh_pivots(4, c4), ps_c4v = square_mesh_pivots(4, c4v);
   nda::array<double,2> pts = {{0.25,0.,0.}, {0.25,0.25,0.}};
@@ -218,13 +218,13 @@ TEST_CASE("field_pairs_subgroup_columns", "[pivot_symmetry]") {
 
 // Compare stars of a z-reflection with hand-enumerated fixed points and one
 // signed doublet. A fixed point counts once, including at the zone boundary.
-TEST_CASE("field_stars_reflection", "[pivot_symmetry]") {
+TEST_CASE("mesh_stars_reflection", "[pivot_symmetry]") {
   auto ops = c4_symm_list();
   ops.resize(2);
   ops[1] = ops[0];
   ops[1].R(2,2) = ops[1].Rinv(2,2) = -1;
   nda::array<double,2> pts = {{0.,0.,0.},{0.,0.,0.25},{0.,0.,0.50},{0.,0.,0.75}};
-  field_stars stars(pts, ops, {1.,-1.});
+  mesh_stars stars(pts, ops, {1.,-1.});
   REQUIRE(stars.representatives.size() == 3);
   REQUIRE(stars.target.size() == 6);
   REQUIRE(stars.target[4] == 0);
@@ -239,12 +239,12 @@ TEST_CASE("field_stars_reflection", "[pivot_symmetry]") {
 
 // Compare pure TR stars to explicit ±k pairs. Fixed points are counted once
 // but their antiunitary stabilizer is still checked, even for operation zero.
-TEST_CASE("field_stars_time_reversal", "[pivot_symmetry]") {
+TEST_CASE("mesh_stars_time_reversal", "[pivot_symmetry]") {
   auto ops = c4_symm_list();
   ops.resize(1);
   nda::array<double,2> pts = {{0.,0.,0.},{0.,0.,0.25},{0.,0.,0.50},{0.,0.,0.75}};
-  field_stars spatial(pts, ops, {1.});
-  field_stars magnetic(pts, ops, {1.}, true);
+  mesh_stars spatial(pts, ops, {1.});
+  mesh_stars magnetic(pts, ops, {1.}, true);
   REQUIRE(spatial.representatives.size() == 4);
   REQUIRE(magnetic.representatives.size() == 3);
   REQUIRE(magnetic.rep(3) == 1);
@@ -259,15 +259,15 @@ TEST_CASE("field_stars_time_reversal", "[pivot_symmetry]") {
 
 // Compare physical-to-compact q slots against a mesh in which the first
 // doublet precedes the final representative, for spatial and magnetic stars.
-TEST_CASE("field_stars_compact_W", "[pivot_symmetry]") {
+TEST_CASE("mesh_stars_compact_W", "[pivot_symmetry]") {
   auto ops = c4_symm_list();
   ops.resize(2);
   ops[1] = ops[0];
   ops[1].R(2,2) = ops[1].Rinv(2,2) = -1;
   nda::array<double,2> pts = {{0.,0.,0.},{0.,0.,0.25},{0.,0.,0.75},{0.,0.,0.50}};
-  field_stars spatial(pts, ops, {1.,-1.});
+  mesh_stars spatial(pts, ops, {1.,-1.});
   ops.resize(1);
-  field_stars magnetic(pts, ops, {1.}, true);
+  mesh_stars magnetic(pts, ops, {1.}, true);
   const std::vector<long> slots{0,1,1,2};
   REQUIRE(spatial.slot == slots);
   REQUIRE(magnetic.slot == slots);

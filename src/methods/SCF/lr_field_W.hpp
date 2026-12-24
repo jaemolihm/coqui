@@ -1,7 +1,7 @@
 #pragma once
 #include "methods/SCF/lr_run_inputs.hpp"
 #include "methods/SCF/lr_precompute.hpp"
-#include "methods/ERI/lr_field_stars.hpp"
+#include "methods/ERI/response_stars.hpp"
 #include "methods/scr_coulomb/lr_w_irrep.hpp"
 #include "methods/scr_coulomb/scr_coulomb_fourier_t.h"
 #include "numerics/distributed_array/slate_ops.hpp"
@@ -10,7 +10,7 @@ namespace methods {
 
 // Pack the same physical pivot pairs selected by Σ. The τ pools agree on
 // their concatenation order, so this is a regular partition of the packed axis.
-inline auto field_W_storage(auto& mpi, lr_field_stars& stars, auto& mf, long nh, long n) {
+inline auto field_W_storage(auto& mpi, response_stars& stars, auto& mf, long nh, long n) {
   long nk = mf.nkpts();
   auto [grid,block] = utils::lr_W_q_local_dist(mpi.comm.size(), nh, n, mpi.ranks_per_node);
   std::array<long,4> shape{nh,nk,n,n}, org{};
@@ -21,7 +21,7 @@ inline auto field_W_storage(auto& mpi, lr_field_stars& stars, auto& mf, long nh,
     shape[i] = ((rank % grid[i] + 1 == grid[i]) ? shape[i] : hi * block[i]) - org[i];
     rank /= grid[i];
   }
-  stars.packed_W.emplace(lr_field_stars::W_tile{grid,block,org,shape});
+  stars.packed_W.emplace(response_stars::W_tile{grid,block,org,shape});
   auto map = make_pair_orbit_maps(stars.piv, stars.operations, nda::array<double,2>(mf.kpts_crystal()),
                                  mf.kp_grid(), org[2], shape[2], org[3], shape[3], nullptr, true);
   auto pool = mpi.comm.split(org[0], mpi.comm.rank());
@@ -84,8 +84,8 @@ inline auto tiles(mpi3::communicator& comm, long first, long rows, long p0, long
 template<typename GetChi>
 inline void assemble_field_W_from_parent_B3(
     auto& mpi, thc_reader_t& parent_thc, imag_axes_ft::IAFT const& ft,
-    auto const& G_ibz_tau, lr_field_stars& parent_stars,
-    lr_field_stars& field_stars, mf::MF& full_mf, thc_reader_t& thc_for_fft,
+    auto const& G_ibz_tau, response_stars& parent_stars,
+    response_stars& sub_stars, mf::MF& full_mf, thc_reader_t& thc_for_fft,
     lr_W_inputs& input, GetChi&& get_chi_q, auto compare,
     lr_W_operands* parent_ops = nullptr, solvers::lr_w_irrep_cache* field_cache = nullptr,
     solvers::lr_w_irrep_cache* parent_cache = nullptr, bool with_W_full = true) {
@@ -95,7 +95,7 @@ inline void assemble_field_W_from_parent_B3(
   auto& ops = *input.ops;
   const long n = parent_thc.Np(), nk = full_mf.nkpts(), nh = (ft.nt_b() + 1) / 2;
   const long nq_p = parent_stars.q.representatives.size();
-  const long nr = field_stars.q.representatives.size();
+  const long nr = sub_stars.q.representatives.size();
   const long ranks = comm.size(), rank = comm.rank();
   utils::check(n <= INT_MAX / n, "field W parent B3: a matrix exceeds MPI count");
   double start = MPI_Wtime();
@@ -132,8 +132,8 @@ inline void assemble_field_W_from_parent_B3(
   std::vector<solved_mat_t> solved_omega;
   std::vector<int> seen(nq_p * nh, 0);
   std::vector<int> owner(nq_p * nh, 0);
-  auto [packed, cols] = field_W_storage(mpi, field_stars, full_mf, nh, n);
-  auto const& tile = *field_stars.packed_W;
+  auto [packed, cols] = field_W_storage(mpi, sub_stars, full_mf, nh, n);
+  auto const& tile = *sub_stars.packed_W;
 
   {
     solvers::scr_coulomb_t scr(&ft, "rpa", input.div_treatment, /*pivot_permutation=*/true);
@@ -331,7 +331,7 @@ inline void assemble_field_W_from_parent_B3(
   packed = lr_W_operands::dArr_4D_t{}; // free packed immediately
   lap("2a q -> R transform of W");
 
-  // Step 2b: W^R of the parent stars' operands on the same tile: a column subset of the field stars' W^R (the q -> R
+  // Step 2b: W^R of the parent stars' operands on the same tile: a column subset of the response stars' W^R (the q -> R
   // transform acts on each column separately), a rank-local copy
   if (parent_ops) {
     auto [packed_parent, cols_parent] = field_W_storage(mpi, parent_stars, full_mf, nh, n);
@@ -376,10 +376,10 @@ inline void assemble_field_W_from_parent_B3(
   // Step 4: Rank-local field-subgroup symmetry check on Wc(iw) (zero MPI, zero Z calls)
   {
     std::vector<std::vector<long>> field_actions_of_qp(nq_p);
-    for (long idx = 0; idx < long(field_stars.q.target.size()); ++idx) {
-      if (field_stars.q.operation[idx] == 0 && !field_stars.q.anti[idx]) continue;
-      const long q = field_stars.q.target[idx];
-      const long r = field_stars.q.rep(q);
+    for (long idx = 0; idx < long(sub_stars.q.target.size()); ++idx) {
+      if (sub_stars.q.operation[idx] == 0 && !sub_stars.q.anti[idx]) continue;
+      const long q = sub_stars.q.target[idx];
+      const long r = sub_stars.q.rep(q);
       const long qp = parent_stars.q.slot[q];
       utils::check(parent_stars.q.slot[r] == qp,
                    "field W parent B3: field star crosses parent star boundary (q={}, rep={})", q, r);
@@ -387,13 +387,13 @@ inline void assemble_field_W_from_parent_B3(
     }
     Matrix mat_r(n, n), mat_q(n, n);
     // Sample 3 representative frequencies {0, nh/2, nh-1}: Wc(iw) is already built
-    // by parent B3 and field_stars <= parent_stars, so checking all nh frequencies
+    // by parent B3 and sub_stars <= parent_stars, so checking all nh frequencies
     // repeats the exact same algebraic map check nh times.
     for (auto const& item : solved_omega) {
       if (item.iw != 0 && item.iw != nh / 2 && item.iw != nh - 1) continue;
       for (long idx : field_actions_of_qp[item.q_p]) {
-        const long q = field_stars.q.target[idx];
-        const long r = field_stars.q.rep(q);
+        const long q = sub_stars.q.target[idx];
+        const long r = sub_stars.q.rep(q);
         fill_image_parent(item.Wc, r, mat_r);
         fill_image_parent(item.Wc, q, mat_q);
         compare(idx, mat_r, mat_q);
@@ -436,7 +436,7 @@ inline void assemble_field_W_from_parent_B3(
 
   lap("5a static HSEX dWc0 (node-shared parent W)");
 
-  // Step 5b: Scatter the representative W(iω) of a star set in bounded frequency waves, for the field stars and, if
+  // Step 5b: Scatter the representative W(iω) of a star set in bounded frequency waves, for the response stars and, if
   // given, the parent stars' operands (whose representatives are the parent IBZ q, so every image is the identity).
   // The target is the frequency layout of `cache` (lr_w_irrep_cache::frequency_W, where lr_setup reads W_full) if the
   // cache is given and that layout applies, else the q-distributed dW_full_wqPQ of the operands.
@@ -444,7 +444,7 @@ inline void assemble_field_W_from_parent_B3(
   // The send and receive buffers are kept (their capacity) over all waves of both star sets, not built and page-faulted
   // in every wave
   field_W_detail::exchange msg(ranks);
-  auto scatter_full_W = [&](lr_field_stars const& stars_t, lr_W_operands& ops_t, lr_w_irrep_cache* cache)
+  auto scatter_full_W = [&](response_stars const& stars_t, lr_W_operands& ops_t, lr_w_irrep_cache* cache)
       -> lr_W_operands::dArr_4D_t& {
     const long nr_t = stars_t.q.representatives.size();
     const bool frequency = cache && lr_w_irrep_cache::frequency_layout(ranks, nh, nr_t);
@@ -539,7 +539,7 @@ inline void assemble_field_W_from_parent_B3(
   lr_W_operands::dArr_4D_t* field_full = nullptr;
   lr_W_operands::dArr_4D_t* parent_full = nullptr;
   if (with_W_full) {
-    field_full = &scatter_full_W(field_stars, ops, field_cache);
+    field_full = &scatter_full_W(sub_stars, ops, field_cache);
     parent_full = parent_ops ? &scatter_full_W(parent_stars, *parent_ops, parent_cache) : nullptr;
   }
   lap("5b scatter of W_full (field + parent stars)");
@@ -549,7 +549,7 @@ inline void assemble_field_W_from_parent_B3(
   solved_omega.shrink_to_fit();
 
   // Step 6: Add bare Z(q_rep) in place, for each star set
-  auto add_bare_Z = [&](lr_field_stars const& stars_t, lr_W_operands::dArr_4D_t& full) {
+  auto add_bare_Z = [&](response_stars const& stars_t, lr_W_operands::dArr_4D_t& full) {
     const long nw_loc = full.local_shape()[0], nq_loc = full.local_shape()[1];
     // 1. Z(q_rep)[P tile, Q tile] of the local representatives, one collective gather per parent IBZ q
     std::vector<long> q_list(nq_loc);
@@ -561,7 +561,7 @@ inline void assemble_field_W_from_parent_B3(
       for (long j = 0; j < nq_loc; ++j)
         full.local()(iw, j, nda::ellipsis{}) += Z_tiles(j, nda::ellipsis{});
   };
-  if (field_full) add_bare_Z(field_stars, *field_full);
+  if (field_full) add_bare_Z(sub_stars, *field_full);
   if (parent_full) add_bare_Z(parent_stars, *parent_full);
   lap("6 bare Z");
 

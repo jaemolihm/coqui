@@ -273,13 +273,13 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
   long npol = _MF->npol();
   long nkpts = _MF->nkpts();
   long nkpts_ibz = _MF->nkpts_ibz();
-  // With field stars (field_ibz) ΔDm and ΔF hold the field representatives only, in slot order of the stars
+  // With response stars (field_ibz) ΔDm and ΔF hold the field representatives only, in slot order of the stars
   const long nk_resp = _stars ? long(_stars->k.representatives.size()) : nkpts_ibz;
   utils::check(sDeltaDm_skij.shape()[1] == nk_resp, "Shape mismatch: sDeltaDm_skij");
   utils::check(sDeltaF_skij.shape()[1] == nk_resp, "Shape mismatch: sDeltaF_skij");
 
-  // With field stars ΔF is evaluated only at the field representatives, by the representative lift below (lift_field_pairs,
-  // lr_field_pairs, two_stage_a2p_t). That path is the only one that handles the stars, so
+  // With response stars ΔF is evaluated only at the field representatives, by the representative lift below (lift_response_pairs,
+  // response_pairs, two_stage_a2p_t). That path is the only one that handles the stars, so
   // refuse what it does not carry: the δV exchange and the IBC correction (dense, all k), the full ΔF_PQ output (ΔF_PQ at all k), q != Γ,
   // spin or noncollinear mean fields, the gemm k<->R transform and a Hartree-only kernel (which ignores the stars).
   const bool use_field_lift = (_stars != nullptr);   // true: the call is a field_ibz solve (lr_driver sets the stars of the phase)
@@ -623,10 +623,10 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
         if (use_field_lift) {
           auto& pairs = *field->spatial;
           _Timer.start("PRIM_TO_AUX");
-          lift_field_pairs(*field->field_slab, *_stars, pairs, *_fft_k, thc, sDeltaDm_skij.local(),
-                           pairs.first, P_origin, Q_origin, _vector, _tr_odd, /*transposed=*/false,
-                           /*ibz_map=*/nullptr, compute_hartree ? &diag_P : nullptr,
-                           compute_hartree ? &DeltaDm_QQ : nullptr);
+          lift_response_pairs(*field->field_slab, *_stars, pairs, *_fft_k, thc, sDeltaDm_skij.local(),
+                              pairs.first, P_origin, Q_origin, _vector, _tr_odd, /*transposed=*/false,
+                              /*ibz_map=*/nullptr, compute_hartree ? &diag_P : nullptr,
+                              compute_hartree ? &DeltaDm_QQ : nullptr);
           _Timer.stop("PRIM_TO_AUX");
           _Timer.start("EXCHANGE");
           _Timer.start("FT_R");
@@ -663,7 +663,7 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
             k_list.nk_out = long(_stars->k.representatives.size());
             a2p.emplace(_mpi->comm, np_Q, P_origin, Q_origin, NP_loc, ns, sDeltaF_skij.shape()[2], std::move(k_list));
           }
-          // the whole local tile is filled by lr_field_pairs::inverse: one row group with one run
+          // the whole local tile is filled by response_pairs::inverse: one row group with one run
           std::vector<pivot_pair_mask_t::a2p_group_t> tile_group{{0, NP_loc, {{0, NQ_loc}}}};
           a2p->project(dDeltaF_skPQ.local(), thc, tile_group, sDeltaF_skij, 0, _Timer,
                        "A2P_Y_GEMM", "A2P_Y_REDUCE", "A2P_C_GEMM", "A2P_C_REDUCE");
@@ -970,7 +970,7 @@ void lr_hf::LR_HF_K_correction(sArray_t<AF_t>& sDeltaF_skij,
   nda::matrix<ComplexType> buffer(nbnd, nbnd);
   auto DeltaF_loc = sDeltaF_skij.local();
   sDeltaF_skij.node_sync();
-  // ΔDm and ΔF are on the slots of the solve: the IBZ, or with field stars the star representatives
+  // ΔDm and ΔF are on the slots of the solve: the IBZ, or with response stars the star representatives
   for (long i = node_rank; i < ns * nk_resp; i += node_size) {
     long is = i / nk_resp, slot = i % nk_resp;
     long ik = _stars ? _stars->k.representatives[slot] : slot;

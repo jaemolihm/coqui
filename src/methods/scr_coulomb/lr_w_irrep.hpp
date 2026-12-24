@@ -392,7 +392,7 @@ struct lr_w_irrep_cache {
   }
 
   void build(auto& thc, auto const& W, auto const* Wp, auto& Wb, auto& Wpb,
-             std::vector<long> const& reps, auto const& kpq, bool field_stars) {
+             std::vector<long> const& reps, auto const& kpq, bool on_stars) {
     representatives = reps;
     auto& comm = *W.communicator();
     auto basis=basis_lookup(thc,comm);
@@ -423,8 +423,8 @@ struct lr_w_irrep_cache {
     } else {
       std::vector<double> cost(W.global_shape()[1]);
       auto leg_cost = [&](long q) {
-        // On field stars the transform cost offsets smaller GEMMs. Keep equal work per representative.
-        if (field_stars) return 1.0;
+        // On response stars the transform cost offsets smaller GEMMs. Keep equal work per representative.
+        if (on_stars) return 1.0;
         auto const& b = basis(q);
         if (b.trivial()) return 1.0;
         // Block products: dim*mult^2/n^2 of the dense flops, halved for a real block (a real GEMM on the rows viewed as doubles)
@@ -452,7 +452,7 @@ struct lr_w_irrep_cache {
         append(q,Wb(row,nda::ellipsis{}),(Wp ? Wpb : Wb)(row,nda::ellipsis{}));
       }
       app_log(2, "LR W block balance: estimated max/mean {:.3f}, max borrowed {}, {} costs",
-              plan.load_max()/plan.load_mean(), plan.n_borrowed_max(), field_stars ? "uniform" : "irrep");
+              plan.load_max()/plan.load_mean(), plan.n_borrowed_max(), on_stars ? "uniform" : "irrep");
     }
     long counts[4] = {0,2*long(rows.size()),0,rejected};
     for (auto const& r : rows) {

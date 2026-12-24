@@ -37,7 +37,7 @@
 #include "methods/ERI/detail/concepts.hpp"
 #include "methods/SCF/lr_ibc.hpp"
 #include "methods/HF/pivot_pair_mask.hpp"
-#include "methods/ERI/lr_field_stars.hpp"
+#include "methods/ERI/response_stars.hpp"
 
 namespace methods {
 
@@ -67,7 +67,7 @@ namespace methods {
      */
     class lr_rpa_pi {
     public:
-      void set_field_stars(lr_field_stars const* stars, bool vector, bool tr_odd = false) {
+      void set_stars(response_stars const* stars, bool vector, bool tr_odd = false) {
         _stars = stars;
         _vector = vector;
         _tr_odd = tr_odd;
@@ -147,9 +147,9 @@ namespace methods {
     }
 
     private:
-      lr_field_stars const* _stars = nullptr;
+      response_stars const* _stars = nullptr;
       bool _vector = false, _tr_odd = false;
-      std::optional<lr_field_pairs> _spatial;
+      std::optional<response_pairs> _spatial;
       nda::array<double, 1> _q_pert;
       bool _tr_pairing = false;
       std::optional<pivot_pair_mask_t> _pair_mask;   // active (P,Q) blocks of this rank's tile (tr_pairing)
@@ -161,7 +161,7 @@ namespace methods {
       // _setup_workspace and reused across SCF iterations (comm split is
       // collective; shm windows are expensive to recreate). The τ-dist is fixed
       // for the solver's lifetime, so a plain _setup_done guard suffices. The
-      // work buffer _dDeltaG_skPQ is not part of it: without field stars it is
+      // work buffer _dDeltaG_skPQ is not part of it: without response stars it is
       // allocated and freed by each evaluate_lr_Pi. Member order matters: the darray buffer stores a pointer
       // to _t_intra_comm, so the communicator must outlive (= be declared
       // before) it.

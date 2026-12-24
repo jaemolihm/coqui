@@ -39,7 +39,7 @@
 
 #include "numerics/imag_axes_ft/IAFT.hpp"
 #include "methods/ERI/detail/concepts.hpp"
-#include "methods/ERI/lr_field_stars.hpp"
+#include "methods/ERI/response_stars.hpp"
 #include "methods/scr_coulomb/lr_w_irrep.hpp"
 #include "methods/scr_coulomb/scr_coulomb_fourier_t.h"
 #include "methods/scr_coulomb/wq_tail_balance.hpp"
@@ -64,7 +64,7 @@ namespace solvers {
   class lr_scr_coulomb_t {
   public:
     long n_field_slots() const { return long(_reps().size()); }
-    void set_field_stars(lr_field_stars const& stars) { _stars = &stars; }
+    void set_stars(response_stars const& stars) { _stars = &stars; }
 
     // Concrete LR distributed-array type (host, mpi3); used by the W_full(q+Q)
     // member cache below.
@@ -102,15 +102,15 @@ namespace solvers {
      * representatives, and the balance and the lent rows are built on those. Valid for a TR-even static
      * perturbation (ΔΠ(-(q+Q)) = ΔΠ(q)^T) and W(-q) = W(q)^T.
      *
-     * With field stars (field_ibz) W_full is the compact field W, one q row per representative, and the Dyson runs on it.
+     * With response stars (field_ibz) W_full is the compact field W, one q row per representative, and the Dyson runs on it.
      *
-     * With `blocks` (and no field stars) every rank needs whole matrices. If ft_buffer_dist of the q slots splits them over
+     * With `blocks` (and no response stars) every rank needs whole matrices. If ft_buffer_dist of the q slots splits them over
      * (P, Q) tiles, W_full(q) and W_full(q+Q) of the slots are copied to a layout with one rank per matrix: contiguous q
      * pools for np <= n_slots, the frequency rectangles of the cache (blocks->frequency_W) for n_slots < np <= nw*n_slots.
      * With more ranks than (iω, q) matrices the products stay dense.
      *
      * @param dW_full_wqPQ - [IN] W_full(iω) on the q-dist distribution (scr_coulomb_fourier_t::ft_buffer_dist), not consumed;
-     *                       with field stars in the frequency layout of `blocks`, it must be blocks->frequency_W
+     *                       with response stars in the frequency layout of `blocks`, it must be blocks->frequency_W
      * @param thc          - [IN] THC-ERI handler
      * @param tr_pairing   - [IN] evaluate ΔW on the representatives of the TR pairs only
      * @param blocks       - [IN] a fresh cache, built here once (one cache per lr_driver)
@@ -121,7 +121,7 @@ namespace solvers {
                                long ranks_per_node = 0);
 
     /**
-     * Whether build_W_full_operands with irrep blocks (no field stars) copies the W(q) operands of the Dyson to its own
+     * Whether build_W_full_operands with irrep blocks (no response stars) copies the W(q) operands of the Dyson to its own
      * layout: ft_buffer_dist of the n_slots q points splits the matrices over (P, Q) tiles, and there are at least as many
      * (iω, q) matrices as ranks. Also read by the memory estimate of lr_driver.
      */
@@ -135,7 +135,7 @@ namespace solvers {
      * Input: dDeltaPi_tqPQ in q-local (τ-dist) distribution.
      * On output: dDeltaPi_tqPQ is overwritten with ΔW_c(τ) in q-local distribution.
      *
-     * With field stars, ΔΠ and W_full are both on the representative slots and the Dyson runs on them directly.
+     * With response stars, ΔΠ and W_full are both on the representative slots and the Dyson runs on them directly.
      * With tr_pairing (build_W_full_operands) the Dyson runs on the representatives of the pairs {q, -(q+Q)},
      * and ΔW(τ, -(q+Q)) = ΔW(τ, q)^T fills the other q points. Every call checks the pair relation of ΔΠ, or, when ΔΠ
      * comes masked (pi_masked), completes the representatives: ΔΠ(q) = M ⊙ ΔΠ(q) + (M ⊙ ΔΠ(-(q+Q)))^T.
@@ -233,7 +233,7 @@ namespace solvers {
   }
 
   private:
-    lr_field_stars const* _stars = nullptr;
+    response_stars const* _stars = nullptr;
     std::vector<long> const& _reps() const {
       static const std::vector<long> empty;
       return _stars ? _stars->q.representatives : (_pairs ? _pairs->reps : empty);

@@ -31,12 +31,12 @@
 #include "mean_field/MF.hpp"
 #include "numerics/imag_axes_ft/IAFT.hpp"
 #include "methods/SCF/simple_dyson.h"
-#include "methods/ERI/lr_field_stars.hpp"
+#include "methods/ERI/response_stars.hpp"
 #include "utilities/lr_utils.hpp"
 #include "utilities/proc_grid_partition.hpp"
 
 namespace methods {
-struct lr_field_stars;
+struct response_stars;
 
 /**
  * @brief Processor grid and block size for the ω-side band-basis LR Dyson arrays
@@ -176,7 +176,7 @@ public:
 
   ~lr_dyson() {}
 
-  void set_field_stars(lr_field_stars const* stars, bool vector, bool tr_odd) {
+  void set_stars(response_stars const* stars, bool vector, bool tr_odd) {
     _tr_odd = tr_odd;
     _stars = stars;
     _vector = vector;
@@ -400,7 +400,7 @@ public:
   bool is_q_gamma() const { return _is_q_gamma; }
 
 private:
-  lr_field_stars const* _stars = nullptr;
+  response_stars const* _stars = nullptr;
   bool _vector = false, _tr_odd = false;
   long n_resp() const;
   /**
@@ -522,7 +522,7 @@ private:
  * (ΔH0 = S), v_α of phase X (ΔH0 = v0_α) and, without ΔH0 and without the source, Σ'' of phase X. The two
  * node-shared ΔF, ΔΣ(τ) are what lr_solve_one leaves in its output arrays; nothing else turns them into iω arrays.
  *
- * nk is the number of slots of the solve (the IBZ, or with field stars the star representatives): ΔH0, ΔF, ΔΣ(τ) and H(iω)
+ * nk is the number of slots of the solve (the IBZ, or with response stars the star representatives): ΔH0, ΔF, ΔΣ(τ) and H(iω)
  * all have it.
  *
  * @param DeltaH0_skij     - [INPUT] view of node-replicated ΔH0 (ns, nk, nb, nb); std::nullopt: zero
