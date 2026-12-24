@@ -471,7 +471,7 @@ void lr_driver::lr_setup(
     utils::memlog("lr_driver::lr_setup: before G^R pair precompute");
     // Field solve (G_cols set): pair on the pivot columns of the star set; otherwise the dense pair
     _G_pair.emplace(G_cols ? build_field_G_pair(_sG_tskij->local(), thc, *p.field_stars, G_cols, p.ibz_G_map)
-                           : lr_precompute_G_R_pair(_sG_tskij->local(), thc));
+                           : lr_precompute_G_R_pair(_sG_tskij->local(), thc, p.ibz_G_map));
     utils::memlog("lr_driver::lr_setup: after G^R pair precompute");
     _Timer.stop("LR_DRIVER_SETUP_G_R");
   }

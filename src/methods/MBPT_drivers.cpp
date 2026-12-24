@@ -1996,6 +1996,7 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   p.embedding        = opt_embedding ? &(*opt_embedding) : nullptr;
   p.split_sigma_terms = (pDeltaSigma2 != nullptr);
   p.tr_pairing       = tr_pairing;
+  if (state.ibz_G_map) p.ibz_G_map = &*state.ibz_G_map;  // on a full-BZ view G(iω) is that of the IBZ
   if (io::get_value_with_default<bool>(pt, "w_irrep_blocks", false)) {
     utils::check(p.kernel.sigma_G_dW, "LR W blocks require gw_mode=full");
     p.w_irrep_blocks = std::make_shared<solvers::lr_w_irrep_cache>();

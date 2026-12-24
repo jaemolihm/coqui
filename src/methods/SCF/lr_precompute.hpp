@@ -307,11 +307,13 @@ void lr_precompute_W_full(memory::darray_t<Array_4D_t, communicator_t>& dW_c_wqP
  *
  * @param G_tskij - [INPUT] Unperturbed G(τ), (nt_f, ns, nkpts_ibz, nbnd, nbnd)
  * @param thc     - [INPUT] THC-ERI handler
+ * @param ibz_map - [INPUT] set if G_tskij is on the IBZ of the parent of a full-BZ view (make_ibz_G_map); else the
+ *                  k map of thc's mean field
  * @return Two local caches distributed like the τ and pivot axes of W.
  */
 template<THC_ERI THC_t>
 auto lr_precompute_G_R_pair(const nda::array_view<ComplexType, 5>& G_tskij,
-                            THC_t& thc) {
+                            THC_t& thc, ibz_G_map_t const* ibz_map = nullptr) {
   using local_Array_4D_t = nda::array<ComplexType, 4>;
   using math::nda::make_distributed_array;
   decltype(nda::range::all) all;
@@ -360,14 +362,19 @@ auto lr_precompute_G_R_pair(const nda::array_view<ComplexType, 5>& G_tskij,
   auto dG_tsRPQ = make_cache(), dG_mtau_tsRPQ = make_cache();
   nda::matrix<ComplexType> ft_out(nkpts,nc);
 
+  // primary_to_aux reads G(k) = G(k_ibz) with the given k map, transposed at the time-reversal images
+  auto to_aux = [&](long idx, auto const& kp_to_ibz, auto const& kp_trev) {
+    solvers::thc_solver_comm::primary_to_aux(0, 0, G_tskij(idx, nda::ellipsis{}), dG_skPQ, thc, kp_to_ibz, kp_trev);
+  };
+
   for (long it = 0; it < nt_loc; ++it) {
     long it_g = t_origin + it;
     for (int pass = 0; pass < 2; ++pass) {
       long idx = (pass == 0) ? it_g : nt_f - 1 - it_g;
       auto& target = (pass == 0) ? dG_tsRPQ : dG_mtau_tsRPQ;
 
-      solvers::thc_solver_comm::primary_to_aux(0, 0, G_tskij(idx, nda::ellipsis{}),
-                                               dG_skPQ, thc, MF->kp_to_ibz(), MF->kp_trev());
+      if (ibz_map) to_aux(idx, ibz_map->kp_to_ibz, ibz_map->kp_trev);
+      else         to_aux(idx, MF->kp_to_ibz(), MF->kp_trev());
 
       auto G_skPQ_loc = dG_skPQ.local();
       for (long is = 0; is < ns; ++is) {

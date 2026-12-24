@@ -1012,8 +1012,8 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
                                          input_grp, input_iter, "checkpoint", init_timer);
   std::optional<simple_dyson> full_dyson_owner;
   if (field_ibz) {
-    auto sH0_full = expand_ibz_to_full_bz(*mpi, *orig_mf, state.dyson.sH0_skij(), trev_rule::conjugate);
-    auto sS_full = expand_ibz_to_full_bz(*mpi, *orig_mf, state.dyson.sS_skij(), trev_rule::conjugate);
+    auto sH0_full = expand_ibz_to_full_bz(*mpi, *orig_mf, state.dyson.sH0_skij());
+    auto sS_full = expand_ibz_to_full_bz(*mpi, *orig_mf, state.dyson.sS_skij());
     full_dyson_owner.emplace(mf.get(), &ft, std::move(sH0_full), std::move(sS_full));
   }
   auto& gs_dyson = field_ibz ? *full_dyson_owner : state.dyson;
@@ -1042,16 +1042,9 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   }
   { auto released = std::move(state.sF_skij); }  // free F of the ground state: dead after stars->check
   // IBZ compaction of equilibrium sG_wskij (rotated orbital gauge: G(k) = G(k_ibz) or G(k_ibz)^T).
-  // On field_ibz, sG_wskij is already IBZ-sized and ibz_G_map comes directly from orig_mf.
-  std::optional<ibz_G_map_t> ibz_G_map;
-  if (field_ibz) {
-    ibz_G_map_t m;
-    m.nk_ibz = orig_mf->nkpts_ibz();
-    m.kp_to_ibz = nda::array<int, 1>(orig_mf->kp_to_ibz());
-    m.kp_trev = nda::array<bool, 1>(orig_mf->kp_trev());
-    ibz_G_map = std::move(m);
-    app_log(2, "field_ibz: using direct parent IBZ G(iw) ({} k, zero full-BZ allocation)", ibz_G_map->nk_ibz);
-  }
+  // On field_ibz the state was loaded on orig_mf, else on a full-BZ view state carries the map (none without a view).
+  const std::optional<ibz_G_map_t> ibz_G_map = field_ibz ? std::optional(make_ibz_G_map(*orig_mf))
+                                                         : std::move(state.ibz_G_map);
   lap("2.4 IBZ map of G(iw)");
   const long nk_resp = stars ? long(stars->k.representatives.size()) : nk;
   nda::array<double, 1> k_weight_resp(nk_resp);

@@ -446,22 +446,35 @@ struct lr_unperturbed_state {
   /// G(τ), read by the W recompute and the GW+EDMFT Gloc before lr_driver::lr_setup and released there
   std::optional<math::shm::shared_array<Array_view_5D_t>> opt_sG_tskij;
   math::shm::shared_array<Array_view_5D_t> sSigma_tskij;
-  /// Exact unperturbed G(iω) that lr_dyson linearizes about
+  /// Exact unperturbed G(iω) that lr_dyson linearizes about; with ibz_G_map on the IBZ k points only
   math::shm::shared_array<Array_view_5D_t> sG_wskij;
   double mu = 0.0;
-};
-
-/// How a one-particle quantity at a k point paired by time reversal follows from its IBZ representative
-enum class trev_rule {
-  conjugate,  ///< A(k) = A(k_ibz)*: H0, S, F, Dm, G(τ), Σ(τ)
-  transpose   ///< A(k) = A(k_ibz)^T: G(iω)
+  /// Set on a parent_unfold_view: sG_wskij is that of the IBZ parent; pass the map to lr_params::ibz_G_map
+  std::optional<ibz_G_map_t> ibz_G_map = std::nullopt;
 };
 
 /**
+ * The map from the full-BZ k points of the parent_unfold_view of `parent` to the IBZ of `parent`: in the rotated orbital
+ * basis of the view G(k) = G(kp_to_ibz(k)), transposed at the k points of kp_trev (time-reversal images).
+ *
+ * Called by load_lr_unperturbed_state on a view and by run_lr_efield_calc (field_ibz), for an unperturbed G kept on the
+ * IBZ. Logs the number of time-reversal images.
+ */
+inline ibz_G_map_t make_ibz_G_map(mf::MF const& parent) {
+  ibz_G_map_t map;
+  map.nk_ibz = parent.nkpts_ibz();
+  map.kp_to_ibz = nda::array<int, 1>(parent.kp_to_ibz());
+  map.kp_trev = nda::array<bool, 1>(parent.kp_trev());
+  app_log(2, "Unperturbed G on the {} IBZ k points: {} of {} full-BZ k points are time-reversal images", map.nk_ibz,
+          std::count(map.kp_trev.begin(), map.kp_trev.end(), true), map.kp_trev.size());
+  return map;
+}
+
+/**
  * Expands a node-shared one-particle quantity from the IBZ of `parent` to the full BZ in the gauge of its
- * parent_unfold_view: in the rotated orbital basis of the view A(k) = A(kp_to_ibz(k)), with `rule` at the k points
- * of kp_trev. `sA_ibz` is (..., nkpts_ibz, nbnd, nbnd); the result is (..., nkpts, nbnd, nbnd), striped. Collective
- * over the node; each rank copies its share of the (leading index, k) blocks.
+ * parent_unfold_view: in the rotated orbital basis of the view A(k) = A(kp_to_ibz(k)), conjugated at the k points
+ * of kp_trev (the rule of H0, S, F, Dm, G(τ) and Σ(τ)). `sA_ibz` is (..., nkpts_ibz, nbnd, nbnd); the result is
+ * (..., nkpts, nbnd, nbnd), striped. Collective over the node; each rank copies its share of the (leading index, k) blocks.
  *
  * Called by load_lr_unperturbed_state on a view and by run_lr_efield_calc (field_ibz) for H0 and S, so that no
  * unfolded file is written.
@@ -469,8 +482,7 @@ enum class trev_rule {
 template<typename array_view_t>
 math::shm::shared_array<array_view_t> expand_ibz_to_full_bz(utils::mpi_context_t<mpi3::communicator>& mpi,
                                                             mf::MF const& parent,
-                                                            math::shm::shared_array<array_view_t> const& sA_ibz,
-                                                            trev_rule rule) {
+                                                            math::shm::shared_array<array_view_t> const& sA_ibz) {
   constexpr int rank = math::shm::shared_array<array_view_t>::rank;
   auto A_ibz = sA_ibz.local();
   auto shape = A_ibz.shape();
@@ -489,12 +501,10 @@ math::shm::shared_array<array_view_t> expand_ibz_to_full_bz(utils::mpi_context_t
     const long il = i / nk, ik = i % nk;
     nda::array_const_view<ComplexType, 2> in({nb, nb}, A_ibz.data() + (il * nk_ibz + kp_to_ibz(ik)) * nb * nb);
     nda::array_view<ComplexType, 2> out({nb, nb}, A.data() + i * nb * nb);
-    if (not kp_trev(ik))
-      out = in;
-    else if (rule == trev_rule::conjugate)
+    if (kp_trev(ik))
       out = nda::conj(in);
     else
-      out = nda::transpose(in);
+      out = in;
   }
   sA.node_sync();
   return sA;
@@ -509,7 +519,7 @@ math::shm::shared_array<array_view_t> expand_ibz_to_full_bz(utils::mpi_context_t
  * LR_INIT_UPDATE_G of `init_timer` are the run's init table.
  *
  * On a parent_unfold_view `mf`, the state is loaded on the symmetry-reduced parent (whose checkpoint `prefix` is)
- * and expanded in memory to the full BZ of the view.
+ * and expanded in memory to the full BZ of the view, except G(iω), which stays on the IBZ with its map (ibz_G_map).
  */
 lr_unperturbed_state load_lr_unperturbed_state(utils::mpi_context_t<mpi3::communicator>& mpi, mf::MF& mf,
                                                imag_axes_ft::IAFT& ft, std::string const& h0_source,

@@ -101,27 +101,26 @@ lr_unperturbed_state load_lr_unperturbed_state(utils::mpi_context_t<mpi3::commun
     auto& parent = *mf.parent_mf();
     auto ibz = load_lr_unperturbed_state(mpi, parent, ft, h0_source, prefix, input_grp, input_iter, unperturbed,
                                          init_timer);
-    auto expand = [&](auto& sA, trev_rule rule) {
-      auto sA_full = expand_ibz_to_full_bz(mpi, parent, sA, rule);
+    auto expand = [&](auto& sA) {
+      auto sA_full = expand_ibz_to_full_bz(mpi, parent, sA);
       { auto released = std::move(sA); }
       return sA_full;
     };
     init_timer.start("LR_INIT_UPDATE_G");
-    simple_dyson dyson(&mf, &ft, expand_ibz_to_full_bz(mpi, parent, ibz.dyson.sH0_skij(), trev_rule::conjugate),
-                       expand_ibz_to_full_bz(mpi, parent, ibz.dyson.sS_skij(), trev_rule::conjugate));
-    auto sF_skij = expand(ibz.sF_skij, trev_rule::conjugate);
-    auto sDm_skij = expand(ibz.sDm_skij, trev_rule::conjugate);
+    simple_dyson dyson(&mf, &ft, expand_ibz_to_full_bz(mpi, parent, ibz.dyson.sH0_skij()),
+                       expand_ibz_to_full_bz(mpi, parent, ibz.dyson.sS_skij()));
+    auto sF_skij = expand(ibz.sF_skij);
+    auto sDm_skij = expand(ibz.sDm_skij);
     std::optional<math::shm::shared_array<Array_view_5D_t>> opt_sG_tskij;
-    opt_sG_tskij.emplace(expand(*ibz.opt_sG_tskij, trev_rule::conjugate));
+    opt_sG_tskij.emplace(expand(*ibz.opt_sG_tskij));
     ibz.opt_sG_tskij.reset();
-    auto sSigma_tskij = expand(ibz.sSigma_tskij, trev_rule::conjugate);
-    auto sG_wskij = expand(ibz.sG_wskij, trev_rule::transpose);
+    auto sSigma_tskij = expand(ibz.sSigma_tskij);
     init_timer.stop("LR_INIT_UPDATE_G");
     app_log(2, "load_lr_unperturbed_state: expanded the IBZ state in memory ({} -> {} k points)", parent.nkpts_ibz(),
             mf.nkpts());
     utils::memlog("load_lr_unperturbed_state: after expansion to the full BZ");
     return lr_unperturbed_state{std::move(dyson), std::move(sF_skij), std::move(sDm_skij), std::move(opt_sG_tskij),
-                                std::move(sSigma_tskij), std::move(sG_wskij), ibz.mu};
+                                std::move(sSigma_tskij), std::move(ibz.sG_wskij), ibz.mu, make_ibz_G_map(parent)};
   }
 
   // 1. Dyson solver with the requested H0 source
