@@ -44,6 +44,7 @@
 #include "methods/SCF/lr_driver.hpp"
 #include "methods/SCF/lr_hessian.hpp"
 #include "methods/SCF/lr_run_inputs.hpp"
+#include "methods/SCF/lr_partners.hpp"
 #include "methods/embedding/local_projection.hpp"
 #include "methods/embedding/permut_symm.hpp"
 #include "methods/SCF/lr_precompute.hpp"
@@ -1342,6 +1343,7 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
                                      const lr_local_inputs* local,
                                      std::optional<nda::array<ComplexType, 6>> const& DeltaH_mwskij_root,
                                      bool replace_lr_results) {
+  const double start = MPI_Wtime();
   auto mf = eri.corr_eri->get().MF();
   auto& mpi = eri.corr_eri->get().mpi();
 
@@ -1636,6 +1638,20 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
     }
   }
 
+  // perturbation_symmetry: one irrep partner per solve on the stars of its subgroup, W from the IBZ (run_lr_partners).
+  // A run that cannot take that path is rejected before anything is written.
+  const bool partner_path = io::get_value_with_default<bool>(pt, "perturbation_symmetry", false);  // true only if asked for
+  if (partner_path) {
+    const lr_partner_options partner_options{
+        .kernel = total_kernel, .exchange_static_W = exchange_static_W, .iter_alg = iter_params.alg, .unperturbed = unperturbed,
+        .recompute_W = recompute_W, .reuse_W = reuse_W, .dynamic_source = has_dynamic_source, .embedding = local != nullptr,
+        .ibc_or_DeltaV = has_pert_arrays != 0, .qp_static_sigma = qp_static_sigma, .split_sigma_terms = split_sigma_terms,
+        .include_xc = include_xc, .exclude_hartree_head = exclude_hartree_head};
+    const auto reason = partner_path_ineligible_reason(eri.corr_eri->get(), {q_vec(0), q_vec(1), q_vec(2)}, partner_options);
+    utils::check(reason.empty(), "run_lr_calc: perturbation_symmetry = true, but the run cannot take the irrep-partner path: {}.",
+                 reason);
+  }
+
   utils::TimerManager lr_init_timer;
   for (auto& v : {"LR_INIT", "LR_INIT_DYSON", "LR_INIT_READ_SCF",
                   "LR_INIT_UPDATE_G", "LR_INIT_LOAD_W", "LR_INIT_GS_LOCAL",
@@ -1648,6 +1664,41 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   imag_axes_ft::IAFT ft(imag_axes_ft::read_iaft(input_file, false));
 
   record_lr_grid(*mpi, prefix, output, ft, /*replaces_results=*/replace_lr_results);
+
+  if (partner_path) {
+    app_log(2, "run_lr_calc timer: {:<52s} {:9.3f} s", "input checks, read_iaft, output grid", MPI_Wtime() - start);
+    if (tr_pairing) app_log(1, "run_lr_calc: tr_pairing applies to the full-BZ view only; the transpose is part of the stars");
+    lr_params settings;
+    settings.kernel = total_kernel;
+    settings.precond_kernel = precond_kernel;
+    settings.precond_hsex = precond_hsex;
+    settings.precond_tol = precond_tol;
+    settings.precond_max_iter = precond_max_iter;
+    settings.iter_params = iter_params;
+    settings.max_iter = max_iter;
+    settings.tol = tol;
+    settings.fix_density = fix_density;
+    settings.hessian_stationary = hessian_stationary;
+    const lr_partner_run_options run_options{
+        .prefix = prefix, .input_grp = input_grp, .h0_source = h0_source, .input_iter = input_iter,
+        .response_div_treatment = response_div_treatment, .hessian = hessian,
+        .w_irrep_blocks = io::get_value_with_default<bool>(pt, "w_irrep_blocks", false)};
+    auto result = run_lr_partners(mpi, eri.corr_eri->get(), ft, settings, run_options, DeltaH0_mskij_root);
+    const double write_start = MPI_Wtime();
+    if (replace_lr_results) {
+      drop_lr_result_groups(*mpi, output);
+      record_lr_grid(*mpi, prefix, output, ft);
+    }
+    if (result.hessian and mpi->comm.root())
+      write_lr_hessian(output + ".mbpt.h5", *result.hessian, nda::range(result.niter.size()), hessian_stationary);
+    mpi->comm.barrier();
+    app_log(1, "run_lr_calc: perturbation_symmetry: the per-mode datasets (DeltaDm, DeltaF, DeltaSigma, DeltaG, niter) are "
+               "not written; {}", hessian ? "linear_response/ holds the hessian datasets" : "no hessian was asked for");
+    app_log(2, "run_lr_calc timer: {:<52s} {:9.3f} s", "write of the hessian", MPI_Wtime() - write_start);
+    app_log(2, "run_lr_calc timer: {:<52s} {:9.3f} s", "total", MPI_Wtime() - start);
+    utils::memlog("run_lr_calc: exit (irrep partners)");
+    return std::make_tuple(std::move(result.niter), std::move(result.Delta_mu));
+  }
 
   // Dyson solver and the unperturbed F, Σ, μ, G(τ), Dm, G(iω)
   auto state = load_lr_unperturbed_state(*mpi, *mf, ft, h0_source, prefix, input_grp, input_iter, unperturbed,
@@ -2238,6 +2289,7 @@ template std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_calc
 template<typename eri_t>
 std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
 run_phonon_calc(eri_t &eri, ptree const& pt, nda::array<double, 1> const& q_vec) {
+  const double start = MPI_Wtime();
   auto mf = eri.corr_eri->get().MF();
   auto& mpi = eri.corr_eri->get().mpi();
   const std::string err = "run_phonon_calc - Incorrect input - ";
@@ -2283,6 +2335,8 @@ run_phonon_calc(eri_t &eri, ptree const& pt, nda::array<double, 1> const& q_vec)
   record_lr_grid(*mpi, prefix, output, ft, /*replaces_results=*/true);
 
   // 2. g (ns, 3 n_atom, nk, nb, nb) on the root, as the stack (3 n_atom, ns, nk, nb, nb) of either branch (ns = 1)
+  const double vertex_start = MPI_Wtime();
+  app_log(2, "run_phonon_calc timer: {:<52s} {:9.3f} s", "input checks, read_iaft, output grid", vertex_start - start);
   auto g_skij = orbitals::bare_eph_vertex(*mf, q_vec);
   std::optional<nda::array<ComplexType, 5>> g_mskij;
   if (mpi->comm.root()) {
@@ -2293,9 +2347,15 @@ run_phonon_calc(eri_t &eri, ptree const& pt, nda::array<double, 1> const& q_vec)
 
   // 3. efield = false: the stack is the ΔH0 of run_lr_calc. The output describes this run only, so both branches drop the
   //    result groups of earlier LR runs right before their first write
-  if (!with_efield)
-    return run_lr_calc(eri, pt, q_vec, g_mskij, std::nullopt, std::nullopt, std::nullopt, nullptr, std::nullopt,
-                       /*replace_lr_results=*/true);
+  if (!with_efield) {
+    const double lr_start = MPI_Wtime();
+    app_log(2, "run_phonon_calc timer: {:<52s} {:9.3f} s", "bare e-ph vertex", lr_start - vertex_start);
+    auto result = run_lr_calc(eri, pt, q_vec, g_mskij, std::nullopt, std::nullopt, std::nullopt, nullptr, std::nullopt,
+                              /*replace_lr_results=*/true);
+    app_log(2, "run_phonon_calc timer: {:<52s} {:9.3f} s", "run_lr_calc", MPI_Wtime() - lr_start);
+    app_log(2, "run_phonon_calc timer: {:<52s} {:9.3f} s", "total", MPI_Wtime() - start);
+    return result;
+  }
 
   // 4. efield = true: the stack is the extra static modes of the run_lr_efield_calc phases (the phonon modes 3 + 3κ + β)
   //    The efield run drives the kernel, the hessian, fix_density and the preconditioner itself, and rejects those keys

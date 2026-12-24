@@ -459,7 +459,8 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
            hessian="none",
            *, projector_info=None, local_polarizabilities=None, lr_impurity_response=None,
            reuse_W=False, exclude_hartree_head=False, DeltaH_mwskij=None, tr_pairing=None,
-           w_irrep_blocks=None, thc_symmetry=False, response_div_treatment=None):
+           w_irrep_blocks=None, thc_symmetry=False, response_div_treatment=None,
+           perturbation_symmetry=None):
     """
     Run unified linear response calculation.
 
@@ -609,6 +610,12 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
         dense results; these depend on the number of ranks, since the halves are cut at the pivot blocks of the ranks.
         Requires gw_mode="full", nspin = npol = 1, no DeltaX_left/DeltaX_right,
         no dynamic source and no local projection. Defaults to thc_symmetry with gw_mode="full".
+    perturbation_symmetry : bool or None, optional
+        True: solve one partner per irrep of the sources on the k and q stars of its subgroup H, with W from the IBZ
+        (q = 0; HF, GW0, GW; iter_alg GCR; needs thc_symmetry=True). A run that cannot take that path aborts with the
+        reason. The hessian, niter and Delta_mu are returned per perturbation as usual, but the per-mode datasets are not
+        written; tr_pairing does not apply. fix_density is rejected for a totally symmetric source. False or None
+        (default): every perturbation is solved on the full-BZ view.
     thc_symmetry : bool, optional
         Use the symmetry among the THC points (default False): pass the THC and ground state of a symmetry-reduced (IBZ)
         mean field, both made with thc_symmetry=True; ΔH0 and the outputs are on the full BZ (mf.full_bz_view()).
@@ -851,12 +858,15 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
     if source_error is not None:
         raise ValueError(source_error)
 
+    if perturbation_symmetry and not thc_symmetry:
+        raise ValueError("run_lr: perturbation_symmetry=True needs thc_symmetry=True (the THC of the symmetry-reduced mean field).")
     if thc_symmetry:
         h_int = _full_bz_h_int(h_int, "run_lr")
     # thc_symmetry sets the options that are not given; the two ΔW options exist for the full kernel only
     full_kernel = (gw_mode == "full") if method is None else (method == "GW")
     if tr_pairing is None:  # tr_pairing takes neither a dynamic source nor nspin = 2
-        tr_pairing = thc_symmetry and full_kernel and not has_dynamic_source and h_int.nspin() == 1
+        tr_pairing = (thc_symmetry and full_kernel and not has_dynamic_source and h_int.nspin() == 1
+                      and not perturbation_symmetry)
     w_irrep_blocks = (thc_symmetry and full_kernel) if w_irrep_blocks is None else w_irrep_blocks
     recompute_W = (thc_symmetry and screened_interaction_file is None) if recompute_W is None else recompute_W
     if recompute_W and screened_interaction_file is not None:
@@ -909,6 +919,8 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
     lr_params["split_sigma_terms"] = bool(split_sigma_terms)
     lr_params["tr_pairing"] = bool(tr_pairing)
     lr_params["w_irrep_blocks"] = bool(w_irrep_blocks)
+    if perturbation_symmetry is not None:
+        lr_params["perturbation_symmetry"] = bool(perturbation_symmetry)
     if div_treatment is not None:
         lr_params["div_treatment"] = str(div_treatment)
     if response_div_treatment is not None:

@@ -73,6 +73,34 @@ inline auto tiles(mpi3::communicator& comm, long first, long rows, long p0, long
 
 } // namespace field_W_detail
 
+/**
+ * Runs `assemble(compare)` and aborts unless the auxiliary matrices it hands to `compare(idx, src, dst)` obey the law of the
+ * stars, dst = phase_q(idx) phase_q(idx)^* src[perm_q(idx), perm_q(idx)] (transposed for an antiunitary idx), to 1e-7.
+ *
+ * Called by run_lr_efield_calc and run_lr_partners around assemble_field_W_from_parent_B3, which compares W_c of every
+ * stabilizer and member of the representatives: the W operands of a star set are built from this law.
+ */
+template<typename Assemble>
+void check_field_W_symmetry(auto& mpi, response_stars const& stars, std::string const& name, Assemble&& assemble) {
+  auto const& piv = stars.piv;
+  double norms[2]{};
+  assemble([&](long idx, auto const& src, auto const& dst) {
+    if (stars.q.operation[idx] == 0 && !stars.q.anti[idx]) return;
+    for (long a = 0; a < dst.extent(0); ++a)
+      for (long b = 0; b < dst.extent(1); ++b) {
+        auto image = piv.q_phase(idx,a) * std::conj(piv.q_phase(idx,b))
+                     * (stars.q.anti[idx] ? src(piv.q_perm(idx,b),piv.q_perm(idx,a))
+                                          : src(piv.q_perm(idx,a),piv.q_perm(idx,b)));
+        norms[0] += std::norm(image - dst(a,b));
+        norms[1] += std::norm(dst(a,b));
+      }
+  });
+  mpi.comm.all_reduce_in_place_n(norms, 2, std::plus<>{});
+  double err = std::sqrt(norms[0] / std::max(norms[1], 1e-300));
+  app_log(2, "field_ibz: {} relative L2 {:.3e}", name, err);
+  utils::check(err < 1e-7, "field_ibz: {} violates spatial or time-reversal symmetry (relative L2 {:.3e})", name, err);
+}
+
 /// Equilibrium W of the unfold-free Γ parent path (field_ibz): the B3 solve on the parent IBZ q points, one bounded-memory,
 /// multi-node implementation.
 /// With `parent_ops`, the operands of the parent stars are filled too, from the same B3 solve (one Dyson solve, two

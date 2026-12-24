@@ -28,6 +28,8 @@
 #include "mean_field/MF.hpp"
 #include "mean_field/symmetry/unfold_bz.h"
 #include "methods/scr_coulomb/scr_coulomb_t.h"
+#include "methods/SCF/lr_field_W.hpp"
+#include "methods/SCF/lr_run_inputs.hpp"
 #include "nda/blas.hpp"
 #include "utilities/check.hpp"
 #include "utilities/kpoint_utils.hpp"
@@ -347,6 +349,243 @@ std::string partner_path_ineligible_reason(thc_reader_t& thc, std::array<double,
                        "use a k mesh with the symmetry of the point group (equal divisions)", ops.size(), n_star,
                        parent.nkpts_ibz());
   return "";
+}
+
+lr_partner_result run_lr_partners(std::shared_ptr<utils::mpi_context_t<mpi3::communicator>> const& mpi, thc_reader_t& thc,
+                                  imag_axes_ft::IAFT& ft, lr_params const& settings, lr_partner_run_options const& options,
+                                  std::optional<nda::array<ComplexType, 5>> const& DeltaH0_mskij_root) {
+  const double start = MPI_Wtime();
+  double lap_start = start, lapped = 0.0;
+  auto lap = [&](std::string const& step) {  // wall time since the previous lap, on rank 0
+    const double now = MPI_Wtime();
+    app_log(2, "run_lr_partners timer: {:<52s} {:9.3f} s", step, now - lap_start);
+    lapped += now - lap_start;
+    lap_start = now;
+  };
+
+  auto mf = thc.MF();
+  auto& parent = *mf->parent_mf();
+  auto const& kernel = settings.kernel;
+  const bool has_sigma = kernel.has_sigma();
+  const bool hessian = options.hessian, stationary = settings.hessian_stationary;
+  const std::string input_file = options.prefix + ".mbpt.h5";
+  const std::array<double, 3> Q = {0.0, 0.0, 0.0};
+  const nda::array<double, 1> q_vec = {0.0, 0.0, 0.0};
+  const long ns = mf->nspin(), nk = mf->nkpts(), nb = mf->nbnd();
+  if (has_sigma)
+    utils::check(!utils::debug_gemm_ft() && nk > 1 && (ft.nt_b() + 1) / 2 == (ft.nw_b() + 1) / 2 &&
+                     (ft.nt_f() + 1) / 2 == (ft.nt_b() + 1) / 2,
+                 "run_lr_partners: the W solve on the parent IBZ needs nkpts > 1, equal IAFT half grids and "
+                 "COQUI_DEBUG_GEMM_FT unset");
+
+  // 1. Unperturbed state: G, Σ, F on the IBZ
+  utils::TimerManager init_timer;
+  for (auto timer : {"LR_INIT_DYSON", "LR_INIT_READ_SCF", "LR_INIT_UPDATE_G", "LR_INIT_LOAD_W"}) init_timer.add(timer);
+  auto state = load_lr_ibz_state(*mpi, *mf, ft, options.h0_source, options.prefix, options.input_grp, options.input_iter,
+                                 init_timer);
+  { auto released = std::move(state.sF_skij); }
+  { auto released = std::move(state.sSigma_tskij); }
+  lap("1 unperturbed state on the IBZ");
+
+  // 2. The sources ΔV_m on every k, node-shared
+  long n_mode = 0;
+  if (mpi->comm.root()) {
+    utils::check(DeltaH0_mskij_root.has_value(), "run_lr_partners: DeltaH0_mskij must be provided on the MPI global root");
+    auto const& dh = *DeltaH0_mskij_root;
+    utils::check(dh.shape(0) > 0 && dh.shape(1) == ns && dh.shape(2) == nk && dh.shape(3) == nb && dh.shape(4) == nb,
+                 "run_lr_partners: DeltaH0_mskij shape mismatch: expected (nmodes,{},{},{},{}), got ({},{},{},{},{})", ns,
+                 nk, nb, nb, dh.shape(0), dh.shape(1), dh.shape(2), dh.shape(3), dh.shape(4));
+    n_mode = dh.shape(0);
+  }
+  mpi->comm.broadcast_n(&n_mode, 1, 0);
+  auto sDeltaH0 = math::shm::make_shared_from_root_input<ComplexType, 5>(*mpi, DeltaH0_mskij_root);
+  lap("2 sources on the full BZ");
+
+  // 3. Irreps, partners and their subgroups H
+  const auto parent_ops = mf::parent_symmetry_ops(mf::parent_symmetry_from_mf(parent), *mf);
+  auto set = find_lr_partners(*mpi, thc, parent_ops, Q, sDeltaH0.local());
+  utils::check(set.eta != 0, "run_lr_partners: perturbation_symmetry: the sources have no common transpose parity "
+                             "ΔV(-k) = ±ΔV(k)^T");
+  utils::check(!(set.eta < 0 && kernel.sigma_G_dW),
+               "run_lr_partners: perturbation_symmetry: sources odd under the transpose (eta = -1) with the ΔW rung");
+  const long n_irrep = set.irreps.size();
+  if (settings.fix_density)
+    for (long r = 0; r < n_irrep; ++r)
+      utils::check(!set.character(r).invariant(),
+                   "run_lr_partners: fix_density with perturbation_symmetry is not available yet for sources with a totally "
+                   "symmetric part (Δμ of the identity irrep): pass perturbation_symmetry=False or fix_density=False");
+  // the irreps with the same H, in the order of first appearance
+  std::vector<std::vector<long>> groups;
+  for (long r = 0; r < n_irrep; ++r) {
+    auto same_H = std::find_if(groups.begin(), groups.end(), [&](auto const& g) {
+      return set.irreps[g.front()].subgroup == set.irreps[r].subgroup;
+    });
+    if (same_H == groups.end())
+      groups.push_back({r});
+    else
+      same_H->push_back(r);
+  }
+  lap("3 partner finder (with the parent-group stars)");
+
+  // 4. What all H share: divergence treatments, U(R) cache
+  lr_W_inputs W_head;
+  W_head.hf_div_treatment = read_hf_div_treatment(*mpi, input_file, options.input_grp);
+  if (has_sigma) W_head.div_treatment = read_div_treatment(*mpi, input_file, options.input_grp);
+  if (!options.response_div_treatment.empty()) {
+    // as for the full-BZ solve: a "_metal" response head goes with a "_metal" ground state only
+    auto is_metal = [](std::string const& div) { return div.find("metal") != std::string::npos; };
+    utils::check(options.response_div_treatment == "ignore_g0" ||
+                     is_metal(options.response_div_treatment) == is_metal(W_head.div_treatment),
+                 "run_lr_partners: response_div_treatment '{}' and the div_treatment '{}' of the ground state must both be "
+                 "'_metal' variants or both not.", options.response_div_treatment, W_head.div_treatment);
+    W_head.response_div_treatment = options.response_div_treatment;
+  }
+  solvers::lr_hf_U_cache hf_U_cache;
+  const double spin_factor = (ns == 1 && mf->npol() == 1) ? 2.0 : 1.0;
+  const nda::array<double, 1> k_weight(mf->k_weight());
+  auto chi = thc.basis_bar_head();
+  ibz_G_map_t const* const ibz_G_map = state.ibz_G_map ? &*state.ibz_G_map : nullptr;
+
+  std::vector<long> niter_irrep_max(n_mode, 0);
+  std::vector<lr_hessian_result_t> blocks(n_irrep);
+  lap("4 ground-state div treatments");
+
+  // 5. One pass per distinct H: stars, W operands, driver, then the irreps with this H
+  for (long h = 0; h < long(groups.size()); ++h) {
+    auto const& irreps = groups[h];
+    const std::string tag = fmt::format("H{} ", h + 1);
+    {
+      response_stars stars(mpi->comm, thc, set.subgroup_operations(irreps.front()), Q);
+      const long n_slot = stars.k.representatives.size();
+      lap(tag + "stars");
+
+      // 5.1 W operands of these stars from the IBZ
+      lr_W_inputs W;
+      if (has_sigma) W.ops = std::make_shared<lr_W_operands>();
+      W.div_treatment = W_head.div_treatment;
+      W.response_div_treatment = W_head.response_div_treatment;
+      W.hf_div_treatment = W_head.hf_div_treatment;
+      std::shared_ptr<solvers::lr_w_irrep_cache> w_blocks;
+      if (options.w_irrep_blocks && kernel.sigma_G_dW) w_blocks = std::make_shared<solvers::lr_w_irrep_cache>();
+      if (has_sigma) {
+        check_field_W_symmetry(*mpi, stars, "Wc(iw)", [&](auto compare) {
+          assemble_field_W_from_parent_B3(
+              *mpi, thc.parent_thc(), ft, state.opt_sG_tskij->local(), *set.group, stars, *mf, thc, W,
+              [&](long q_full) { return chi(q_full, nda::range::all); }, compare, /*parent_ops=*/nullptr, w_blocks.get(),
+              /*parent_cache=*/nullptr, kernel.sigma_G_dW);
+        });
+      }
+      if (h + 1 == long(groups.size())) state.opt_sG_tskij.reset();
+      lap(tag + "W operands");
+
+      // 5.2 Response arrays on the slots, and the driver
+      auto make_5D = [&]() { return math::shm::make_shared_array<Array_view_5D_t>(*mpi, {ft.nt_f(), ns, n_slot, nb, nb}, /*striped=*/true); };
+      auto make_4D = [&]() { return math::shm::make_shared_array<Array_view_4D_t>(*mpi, {ns, n_slot, nb, nb}, /*striped=*/true); };
+      auto sDeltaG = make_5D();
+      auto sDeltaDm = make_4D();
+      auto sDeltaF = make_4D();
+      std::optional<math::shm::shared_array<Array_view_5D_t>> opt_sDeltaSigma;
+      if (has_sigma) opt_sDeltaSigma.emplace(make_5D());
+      auto* pDeltaSigma = opt_sDeltaSigma ? &*opt_sDeltaSigma : nullptr;
+
+      lr_driver driver(state.dyson, q_vec);
+      lr_params p = settings;
+      p.stars = &stars;
+      p.character = set.character(irreps.front());
+      p.ibz_G_map = ibz_G_map;
+      p.w_irrep_blocks = w_blocks;
+      p.hf_U_cache = &hf_U_cache;
+      // Δμ = 0: the sources of an irrep other than the identity have ΔN = 0, and the identity one is rejected above
+      fill_lr_kernel_params(p, settings.kernel, W, settings.iter_params, settings.max_iter, settings.tol,
+                            /*fix_density=*/false, /*save_DeltaG=*/false);
+      if (hessian)
+        for (long r : irreps) p.hessian_nmodes = std::max(p.hessian_nmodes, set.irreps[r].partner.extent(0));
+      driver.lr_setup(state.sG_wskij, thc, W.ops.get(), p);
+      lap(tag + "lr_setup");
+
+      nda::array<double, 1> k_weight_slot(n_slot);
+      for (long slot = 0; slot < n_slot; ++slot) {
+        const long ik = stars.k.representatives[slot];
+        k_weight_slot(slot) = k_weight(ik) * stars.k.weight[ik] * stars.k.weight[ik];
+      }
+
+      // 5.3 The partners of each irrep, and their hessian block <φ_α|ΔX_β>
+      for (long r : irreps) {
+        auto const& irrep = set.irreps[r];
+        const long n_copy = irrep.partner.extent(0);
+        p.character = set.character(r);
+        std::optional<lr_hessian_t> opt_hessian;
+        if (hessian)
+          opt_hessian.emplace(mpi, ft, k_weight_slot, spin_factor, n_copy, has_sigma, ns, n_slot, nb,
+                              /*plain_only=*/!stationary, /*has_dynamic_source=*/false);
+        std::vector<math::shm::shared_array<Array_view_4D_t>> sources;
+        sources.reserve(n_copy);
+        std::vector<lr_mode_source> modes;
+        for (long alpha = 0; alpha < n_copy; ++alpha) {
+          app_log(1, "\n===== irrep {} of {}, partner {} of {} =====", r + 1, n_irrep, alpha + 1, n_copy);
+          sources.emplace_back(make_4D());
+          partner_source(*mpi, set, r, alpha, stars, sDeltaH0.local(), sources.back());
+          modes.push_back({.DeltaH0 = sources.back().local()});
+          lap(fmt::format("{}irrep {} partner {} source", tag, r + 1, alpha + 1));
+          // the convergence bound: V_m = Σ C(α, i, m) T_i φ_α, so the residual of φ_α enters mode m times
+          // s = max_m ||C(α, :, m)||, and tol, which bounds the residual of a user mode, bounds that of φ_α by tol / s
+          double s = 0.0;
+          for (long m = 0; m < n_mode; ++m)
+            s = std::max(s, nda::frobenius_norm(nda::matrix<ComplexType>(irrep.C(alpha, nda::range::all, nda::range(m, m + 1)))));
+          p.tol = settings.tol / s;
+          app_log(1, "Irrep partners: tol of this partner = {:.2e} / {:.4e} = {:.2e}", settings.tol, s, p.tol);
+          const int niter = std::get<0>(driver.lr_solve_one(sDeltaG, sDeltaDm, sDeltaF, pDeltaSigma,
+                                                            modes.back().DeltaH0, thc, p));
+          // niter(m): the largest over the partners that enter mode m
+          for (long m = 0; m < n_mode; ++m)
+            if (nda::frobenius_norm(nda::matrix<ComplexType>(irrep.C(alpha, nda::range::all, nda::range(m, m + 1)))) > 1e-8)
+              niter_irrep_max[m] = std::max(niter_irrep_max[m], long(niter));
+          if (opt_hessian)
+            opt_hessian->store_mode(alpha, sDeltaDm, sDeltaF, pDeltaSigma, pDeltaSigma ? &sDeltaG : nullptr);
+          mpi->comm.barrier();
+          lap(fmt::format("{}irrep {} partner {} solve ({} iterations)", tag, r + 1, alpha + 1, niter));
+        }
+        if (opt_hessian) {
+          blocks[r] = opt_hessian->evaluate(driver.dyson(), sDeltaDm, sDeltaF, pDeltaSigma,
+                                            pDeltaSigma ? &sDeltaG : nullptr, modes, /*fix_density=*/false, n_copy);
+          opt_hessian->print_timers();
+          mpi->comm.barrier();
+          lap(fmt::format("{}irrep {} hessian", tag, r + 1));
+        }
+      }
+    }
+    lap(tag + "release of the arrays, W operands and driver");
+  }
+  thc.release_dZ_cache();
+
+  // 6. Back to the user modes: H_mn = Σ_irreps Σ_αβi C(α,i,m)^* h_αβ C(β,i,n)
+  lr_partner_result result{nda::array<long, 1>(n_mode), nda::zeros<ComplexType>(n_mode), std::nullopt};
+  for (long m = 0; m < n_mode; ++m) result.niter(m) = niter_irrep_max[m];
+  if (hessian) {
+    auto rebuild = [&](nda::array<ComplexType, 2> lr_hessian_result_t::* matrix) {
+      std::vector<nda::array<ComplexType, 2>> block;
+      for (auto const& b : blocks) block.push_back(b.*matrix);
+      return rebuild_form(set, block);
+    };
+    auto& H = result.hessian.emplace();
+    H.hessian_plain = rebuild(&lr_hessian_result_t::hessian_plain);
+    H.herm_plain = herm_dev(H.hessian_plain);
+    H.Delta_mu_improved = nda::zeros<ComplexType>(n_mode);
+    if (stationary) {
+      H.hessian_sym = rebuild(&lr_hessian_result_t::hessian_sym);
+      H.M = rebuild(&lr_hessian_result_t::M);
+      H.M_prime = rebuild(&lr_hessian_result_t::M_prime);
+      H.static_prime = rebuild(&lr_hessian_result_t::static_prime);
+      H.herm_sym = herm_dev(H.hessian_sym);
+      H.herm_M = herm_dev(H.M);
+      app_log(2, "Irrep partners: rebuilt hessian ({} x {}): ||H - H†||/||H|| = {:.2e} (plain), {:.2e} (stationary), {:.2e} (M)",
+              n_mode, n_mode, H.herm_plain, H.herm_sym, H.herm_M);
+    }
+  }
+  lap("6 rebuild of the hessian");
+  app_log(2, "run_lr_partners timer: {:<52s} {:9.3f} s, of which not attributed {:.3f} s", "total", MPI_Wtime() - start,
+          MPI_Wtime() - start - lapped);
+  return result;
 }
 
 }  // namespace methods

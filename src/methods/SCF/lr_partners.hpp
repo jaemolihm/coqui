@@ -31,6 +31,7 @@
 #include "methods/ERI/response_stars.hpp"
 #include "methods/ERI/thc_reader_t.hpp"
 #include "methods/SCF/lr_driver.hpp"
+#include "methods/SCF/lr_hessian.hpp"
 
 /**
  * Linear response on irrep partners: from the static sources ΔV_m of a run to the few partner sources that are solved,
@@ -154,6 +155,41 @@ struct lr_partner_options {
  */
 std::string partner_path_ineligible_reason(thc_reader_t& thc, std::array<double, 3> const& Q,
                                            lr_partner_options const& options);
+
+/// What run_lr_partners reads from a run, besides the solver settings of lr_params.
+struct lr_partner_run_options {
+  std::string prefix, input_grp, h0_source;  ///< the ground-state checkpoint, as run_lr
+  long input_iter = -1;
+  std::string response_div_treatment;        ///< empty: that of the ground state
+  bool hessian = false;                      ///< lr_hessian is not "none" (stationary: lr_params::hessian_stationary)
+  bool w_irrep_blocks = false;               ///< W blocks of the irreps of H in the ΔW Dyson equation
+};
+
+/// The results of run_lr_partners, per user mode; nothing is written to disk by it.
+struct lr_partner_result {
+  nda::array<long, 1> niter;                  ///< largest iteration count of the partners that enter the mode
+  nda::array<ComplexType, 1> Delta_mu;        ///< zero: fix_density is rejected for the identity irrep
+  std::optional<lr_hessian_result_t> hessian; ///< of the user modes, if asked for
+};
+
+/**
+ * The linear response at Q = 0 of the static sources ΔV_m on irrep partners (perturbation_symmetry): find_lr_partners,
+ * then for every distinct subgroup H the stars of H, the W operands on them from the parent IBZ q points and one
+ * lr_driver, on which partner_source and lr_solve_one solve one partner per copy of each irrep with this H. The hessian
+ * of the user modes is rebuild_form of the hessians <φ_α|ΔX_β> of the irreps.
+ *
+ * Called by run_lr_calc (and through it run_phonon_calc) after partner_path_ineligible_reason gave no reason. Kept apart
+ * from the mode loop of run_lr_calc, which solves every mode on the full-BZ view: state, W operands and response arrays
+ * differ. Aborts if the sources have no common transpose parity, if it is odd with the ΔW rung, or if settings.fix_density
+ * meets the identity irrep. Collective on mpi->comm.
+ *
+ * @param thc                - [INPUT] the THC of the full-BZ view
+ * @param settings           - [INPUT] kernel, preconditioner, iter_params, max_iter, tol, fix_density, hessian_stationary
+ * @param DeltaH0_mskij_root - [INPUT] (nmodes, ns, nk, nb, nb) on every k, root only
+ */
+lr_partner_result run_lr_partners(std::shared_ptr<utils::mpi_context_t<mpi3::communicator>> const& mpi, thc_reader_t& thc,
+                                  imag_axes_ft::IAFT& ft, lr_params const& settings, lr_partner_run_options const& options,
+                                  std::optional<nda::array<ComplexType, 5>> const& DeltaH0_mskij_root);
 
 }  // namespace methods
 

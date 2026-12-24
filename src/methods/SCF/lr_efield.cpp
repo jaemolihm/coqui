@@ -1098,30 +1098,9 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   if (!field_ibz) state.opt_sG_tskij.reset();
   build_lr_W_operands(*mpi, thc, ft, W_needs, W);
   if (stars) {
-    // Test the actual auxiliary matrices, including every stabilizer at Γ.
-    auto check_aux = [&](std::string const& name, auto visit) {
-      auto const& piv = stars->piv;
-      double norms[2]{};
-      visit([&](long idx, auto const& src, auto const& dst) {
-        if (stars->q.operation[idx] == 0 && !stars->q.anti[idx]) return;
-        for (long a = 0; a < dst.extent(0); ++a)
-          for (long b = 0; b < dst.extent(1); ++b) {
-            auto image = piv.q_phase(idx,a) * std::conj(piv.q_phase(idx,b))
-                         * (stars->q.anti[idx] ? src(piv.q_perm(idx,b),piv.q_perm(idx,a))
-                                               : src(piv.q_perm(idx,a),piv.q_perm(idx,b)));
-            norms[0] += std::norm(image - dst(a,b));
-            norms[1] += std::norm(dst(a,b));
-          }
-      });
-      mpi->comm.all_reduce_in_place_n(norms, 2, std::plus<>{});
-      double err = std::sqrt(norms[0] / std::max(norms[1], 1e-300));
-      app_log(2, "field_ibz: {} relative L2 {:.3e}", name, err);
-      utils::check(err < 1e-7, "field_ibz: {} violates {} (relative L2 {:.3e})", name,
-                   "spatial or time-reversal symmetry", err);
-    };
     init_timer.start("LR_INIT_LOAD_W");
     auto chi = thc.basis_bar_head();
-    check_aux("Wc(iw)", [&](auto compare) {
+    check_field_W_symmetry(*mpi, *stars, "Wc(iw)", [&](auto compare) {
       assemble_field_W_from_parent_B3(
           *mpi, orig_thc, ft, state.opt_sG_tskij->local(), *scalar_stars, *stars, *mf, thc, W,
           [&](long q_full) { return chi(q_full, nda::range::all); },
