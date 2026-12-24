@@ -5,6 +5,7 @@ set(TEST_ID mean_field)
 
 set( TEST_SRCS 
      test_mf.cpp 
+     test_irrep_partners.cpp
    )
 
 if(USE_DEVICE_COMPILER)

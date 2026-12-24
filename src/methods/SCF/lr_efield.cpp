@@ -33,6 +33,7 @@
 #include "IO/app_loggers.h"
 #include "IO/ptree/ptree_utilities.hpp"
 #include "mean_field/MF.hpp"
+#include "mean_field/symmetry/irrep_partners.hpp"
 #include "mean_field/symmetry/unfold_bz.h"
 #include "methods/ERI/mb_eri_context.h"
 #include "methods/SCF/lr_driver.hpp"
@@ -564,31 +565,15 @@ field_symmetry_t make_field_symmetry(mf::parent_symmetry_t const& ps, mf::MF con
   }
   // 3. Atom maps: the atom at R r_κ, found modulo the lattice
   if (with_atoms) {
-    const long n_atom = mf.number_of_atoms();
     nda::array<double, 2> pos(mf.atomic_positions());
-    nda::matrix<double> latt_inv(3, 3);
-    latt_inv = mf.lattv();
-    nda::inverse3_in_place(latt_inv);  // r = Σ_i f_i a_i  <=>  f = r A^{-1}, A(i, :) = a_i
+    nda::array<int, 1> ids(mf.atomic_id());
+    nda::array<double, 2> latt(mf.lattv());
     for (auto const& R : sym.R) {
-      std::vector<long> map(n_atom, -1);
-      for (long kappa = 0; kappa < n_atom; ++kappa) {
-        std::array<double, 3> r_rot = {0.0, 0.0, 0.0};
-        for (int a = 0; a < 3; ++a)
-          for (int b = 0; b < 3; ++b) r_rot[a] += R(a, b) * pos(kappa, b);
-        for (long k2 = 0; k2 < n_atom && map[kappa] < 0; ++k2) {
-          if (mf.atomic_id(k2) != mf.atomic_id(kappa)) continue;
-          double miss = 0.0;
-          for (int i = 0; i < 3; ++i) {
-            double f = 0.0;
-            for (int a = 0; a < 3; ++a) f += (r_rot[a] - pos(k2, a)) * latt_inv(a, i);
-            miss = std::max(miss, std::abs(f - std::round(f)));
-          }
-          if (miss < 1e-5) map[kappa] = k2;
-        }
+      auto map = mf::atom_map(R, pos, ids, latt);
+      for (long kappa = 0; kappa < long(map.size()); ++kappa)
         utils::check(map[kappa] >= 0,
                      "run_lr_efield_calc: field_ibz: an operation of the point group does not map atom {} to an atom.", kappa);
-      }
-      sym.atom_map.push_back(map);
+      sym.atom_map.push_back(std::move(map));
     }
   }
   return sym;
