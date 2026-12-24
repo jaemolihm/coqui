@@ -222,6 +222,10 @@ void lr_driver::lr_setup(
                "lr_driver::lr_setup: the GCR preconditioner kernel ({}) must be "
                "Σ-free.", p.precond_kernel.to_string());
 
+  // A preconditioned solve gathers the ΔΣ part of its residual in ΔG(τ), which only a Σ kernel rewrites in every Dyson pass
+  utils::check(p.precond_kernel.empty() || (K.has_sigma() && !qp),
+               "lr_driver::lr_setup: a preconditioner needs a kernel with a self-energy and no qp_static mode.");
+
   // Unperturbed G(τ) of the kernels: the weighted fit of the exact G(iω), the same map as solve_dyson's ω -> τ step.
   // Only needed by the ΔW rung (G^R pair, term-2 div corr) and DeltaX IBC; skipped in Phase X (GW0/HF/etc.).
   if (K.sigma_G_dW || p.has_deltax()) {
@@ -363,7 +367,6 @@ void lr_driver::lr_setup(
   _n_resp = p.field_stars ? long(p.field_stars->k.representatives.size()) : _nkpts_ibz;
   utils::check(!(p.field_stars && p.fix_density),
                "lr_driver::lr_setup: fix_density is not available with field stars (the Δμ response is on every k, ΔDm on the representatives).");
-  const bool borrow_delta_G = p.field_stars && p.precond_hsex && K.has_sigma();
   {
     // the history is striped over the global comm: n_vec vectors of n_F ΔF (s,k,b,b) and n_Sigma ΔΣ (t,s,k,b,b) over the response k
     const double nF = double(_ns) * _n_resp * _nbnd * _nbnd;
@@ -376,8 +379,7 @@ void lr_driver::lr_setup(
       solvers::lr_scr_coulomb_t::w_blocks_need_own_layout(_mpi->comm.size(), active_W(*W_ops,p)->global_shape()[0],
                                                           active_W(*W_ops,p)->global_shape()[1]);
   print_memory_estimate(thc.Np(), K.has_sigma(), K.sigma_G_dW, n_sigma_prev,
-                        inner_hist, !p.precond_kernel.empty() && !borrow_delta_G,
-                        p.fix_density && _lr_dyson.is_q_gamma(),
+                        inner_hist, p.fix_density && _lr_dyson.is_q_gamma(),
                         p.exchange_static_W || p.precond_hsex,
                         p.hessian_stationary ? p.hessian_nmodes : 0,
                         p.nmodes_dynamic_source,
@@ -496,17 +498,14 @@ void lr_driver::lr_setup(
         *_mpi, {_ns, _n_resp, _nbnd, _nbnd}, /*striped=*/true));
   }
   if (!p.precond_kernel.empty()) {
-    // Preconditioner: the gathered residual, the ΔDm of its ΔΣ part, and the
-    // inner iterate with its ΔDm.
+    // Preconditioner: the gathered ΔF residual, the ΔDm of the residual's ΔΣ part (which is gathered in the
+    // caller's ΔG(τ)), and the inner iterate with its ΔDm.
     auto make_F = [&]() { return math::shm::make_shared_array<Array_view_4D_t>(
         *_mpi, {_ns, _n_resp, _nbnd, _nbnd}, /*striped=*/true); };
     _sDeltaF_pc_r.emplace(make_F());
     _sDeltaF_pc_y.emplace(make_F());
     _sDeltaDm_pc.emplace(make_F());
     _sDeltaDm_pc_y.emplace(make_F());
-    if (!borrow_delta_G)
-      _sDeltaSigma_r.emplace(math::shm::make_shared_array<Array_view_5D_t>(
-          *_mpi, {_nts, _ns, _n_resp, _nbnd, _nbnd}, /*striped=*/true));
   }
   _Timer.stop("LR_DRIVER_SETUP_ALLOC");
 
@@ -993,14 +992,9 @@ std::tuple<int, ComplexType> lr_driver::lr_solve_one(
   if (!p.precond_kernel.empty())
     pc_fn = [&](auto const& r, auto& z) {
       _Timer.start("LR_PRECOND");
-      // In the field HSEX solve all ΔG readers finished in apply_kernel.
-      // This callback ends before the next Dyson pass rewrites ΔG, including
-      // the unconditional final pass and the subsequent Hessian evaluation.
-      if (!_sDeltaSigma_r)
-        utils::check(p.field_stars && p.precond_hsex && K.has_sigma() &&
-                     sDeltaG_tskij.shape() == std::array<long,5>{_nts,_ns,_n_resp,_nbnd,_nbnd},
-                     "Invalid field preconditioner ΔG scratch");
-      precond_apply(r, z, thc, p, _sDeltaSigma_r ? *_sDeltaSigma_r : sDeltaG_tskij);
+      // r_Σ is gathered in ΔG(τ): the kernel of this iteration has read ΔG(τ), and the next Dyson pass, including
+      // the final one after the loop, rewrites it before anything else reads it.
+      precond_apply(r, z, thc, p, sDeltaG_tskij);
       _Timer.stop("LR_PRECOND");
     };
 
@@ -1353,7 +1347,6 @@ std::tuple<int, ComplexType> lr_driver::lr_solve_one(
 void lr_driver::print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
                                       long n_sigma_prev,
                                       lr_hist_t inner_hist,
-                                      bool precond,
                                       bool need_Delta_mu,
                                       bool exchange_static_W,
                                       long hessian_nmodes,
@@ -1421,10 +1414,6 @@ void lr_driver::print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
   if (nmodes_dynamic_source > 0) {
     arrays.push_back({"ΔH(iω) caller stack", fmt::format("{}x{}", nmodes_dynamic_source, shp5r(nw)),
                       double(nmodes_dynamic_source) * resp5(nw), false, PERSIST});
-  }
-  // The preconditioner's gathered residual ΔΣ part.
-  if (precond) {
-    arrays.push_back({"r_Σ (preconditioner)", shp5r(nt), resp5(nt), false, PERSIST});
   }
 
   // --- Persistent, striped over the global comm (each rank keeps one element

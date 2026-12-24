@@ -399,7 +399,8 @@ public:
    * sDeltaG_tskij is the one exception: it holds the ΔG(τ) of the returned ΔDm
    * only if p.save_DeltaG or p.embedding is set, or p.hessian() with a dynamic source ΔH(iω)
    * (p.has_dynamic_source()): the hessian's Tr_ω(ΔH, ΔG) term and its ΔG store read it. A kernel with
-   * a Σ materializes it in every Dyson pass anyway.
+   * a Σ materializes it in every Dyson pass anyway, and a preconditioned run also gathers r_Σ in the array
+   * between those passes.
    *
    * `p.DeltaH_wskij`, when set, is a dynamic one-body source ΔH(iω); it is a constant of the affine map
    * ΔF, ΔΣ -> ΔDm, ΔG (see lr_params). ΔH0 (`DeltaH0_skij`, a view of node-replicated data;
@@ -458,9 +459,6 @@ public:
    * every other LR array at production sizes, which is why it is listed rather
    * than left implicit.
    *
-   * `precond` marks a preconditioned GCR run, which keeps one more ΔΣ-sized
-   * shared array (the gathered residual's ΔΣ part).
-   *
    * `need_Delta_mu` marks the fix_density, q=Γ path — the only one that allocates
    * lr_dyson's Δμ response dG/dμ(τ), a second ΔG(τ)-sized distributed array.
    *
@@ -478,7 +476,6 @@ public:
   void print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
                              long n_sigma_prev = 0,
                              lr_hist_t inner_hist = {},
-                             bool precond = false,
                              bool need_Delta_mu = false,
                              bool exchange_static_W = false,
                              long hessian_nmodes = 0,
@@ -574,6 +571,7 @@ private:
    *
    * Solves z_F = r_F + K_pc[Pχ(z_F, r_Σ)] for the ΔF part and passes ΔΣ through,
    * z_Σ = r_Σ: gather r, then precond_solve(r_F, &r_Σ, std::nullopt), then z = (r_F + y_F, r_Σ).
+   * r_S is scratch of the shape of ΔG(τ), overwritten by the gathered r_Σ (lr_solve_one passes ΔG(τ)).
    *
    * Collective on comm.
    */
@@ -688,10 +686,9 @@ private:
   /// δW^loc(τ) of the last kernel evaluation of the current lr_solve_one.
   std::optional<nda::array<ComplexType, 5>> _DeltaWloc_tabcd;
 
-  // --- Preconditioner buffers (preconditioned runs only): the gathered residual
-  //     (r_F, r_Σ), the ΔDm of r_Σ, the inner iterate y_F and its ΔDm.
+  // --- Preconditioner buffers (preconditioned runs only): r_F, the ΔDm of r_Σ, the inner iterate y_F and its
+  //     ΔDm. r_Σ itself is gathered in the caller's ΔG(τ).
   std::optional<sArray_t<Array_view_4D_t>> _sDeltaF_pc_r, _sDeltaF_pc_y;
-  std::optional<sArray_t<Array_view_5D_t>> _sDeltaSigma_r;
   std::optional<sArray_t<Array_view_4D_t>> _sDeltaDm_pc, _sDeltaDm_pc_y;
   /// Sweeps made by the last precond_apply, for the iteration log.
   int _pc_sweeps = 0;
