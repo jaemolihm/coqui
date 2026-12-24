@@ -179,6 +179,9 @@ namespace methods {
      *   8. ΔG^{-R} → e^{ip·R} [ΔG^{-R}]^T                    transpose + phase
      *   9. G^R(τ) · phase·[ΔG^{-R}]^T → ΔΠ^{(2),R}           Hadamard (G^R from cache, no conj)
      *
+     * With response stars (_spatial; Γ) ΔG obeys ΔG(-k) = η ΔG(k)^T, so term 2 is η G^R(τ) · ΔG^R(β-τ): ΔG(β-τ) takes
+     * the path of term 1 (no transpose, k→R), and Σ reads the same array as its backward leg.
+     *
      * Combine:
      *  10. sp_factor · (ΔΠ^{(1)} + ΔΠ^{(2)}) → ΔΠ^q          R→q Fourier transform
      *
@@ -334,7 +337,7 @@ namespace methods {
         if (_field_slab && !ibc) {
           auto first_view = first();
           lift_response_pairs(*_field_slab, *_stars, *_spatial, *_fft_k, thc, DeltaG_tskij(it_global, nda::ellipsis{}),
-                              first_view, P_origin, Q_origin, _character, false, nullptr, nullptr, nullptr, &probe);
+                              first_view, P_origin, Q_origin, _character, nullptr, nullptr, nullptr, &probe);
         } else {
           utils::check(!compact_dG, "lr_rpa_pi: compact DeltaG requires field representative lift");
           lr_thc_comm::primary_to_aux(0, 0, DeltaG_tskij(it_global, nda::ellipsis{}),
@@ -398,48 +401,49 @@ namespace methods {
 
         // ============================================
         // Term 2: ΔΠ^{(2),R} = G^R(τ) · e^{ip·R} [ΔG^{-R}(β-τ)]^T
-        // [ΔG_PQ]^T computed directly via primary_to_aux_transposed.
         // ============================================
 
-        // === Step 6: ΔG^k_{mn}(β-τ) → [ΔG^k_{PQ}]^T directly ===
-        //     Uses identity: [O_PQ]^T = conj(X_R @ O^H @ X_L^H)
-        //     Dagger and output conjugation are handled inside primary_to_aux_transposed.
-        _Timer.start("PI_LR_PRIM_TO_AUX");
         auto G_beta = unpert_G_slice(ibc, it_beta_minus);
-        if (_field_slab && !ibc)
-          lift_response_pairs(*_field_slab, *_stars, *_spatial, *_fft_k, thc, DeltaG_tskij(it_beta_minus, nda::ellipsis{}),
-                              _spatial->second, P_origin, Q_origin, _character, true, nullptr, nullptr, nullptr, &probe);
-        else {
-          utils::check(!compact_dG, "lr_rpa_pi: compact DeltaG requires field representative lift");
-          lr_thc_comm::primary_to_aux_transposed(0, 0, DeltaG_tskij(it_beta_minus, nda::ellipsis{}),
-                                                dDeltaG_skPQ, thc,
-                                                MF->kp_to_ibz(), MF->kp_trev(), _kpq_map,
-                                                ibc, G_beta ? &*G_beta : nullptr, mask);
-        }
-        _Timer.stop("PI_LR_PRIM_TO_AUX");
-
         if (_spatial) {
-          // Γ: exp(ip·R) = 1. The two ΔG lifts carry opposite Fourier signs.
+          // With response stars (Γ): e^{ip·R} = 1 and [ΔG^{-R}]^T = η ΔG^R, so ΔΠ^{(2),R} = η G^R(τ) · ΔG^R(β-τ)
           auto& pairs = *_spatial;
-          _Timer.start("PI_LR_FT_R");
-          auto dg = nda::reshape(DeltaG_skPQ_loc, shape_t<2>{nkpts, NP_loc * NQ_loc});
+          // 1. ΔG^R(β-τ), written into Σ's backward cache if that is kept
+          auto second = [&]() -> nda::array_view<ComplexType,2> {
+            if (backward) return backward->values(it,0,nda::ellipsis{});
+            return pairs.second();
+          };
+          _Timer.start("PI_LR_PRIM_TO_AUX");
           if (_field_slab && !ibc) {
+            auto second_view = second();
+            lift_response_pairs(*_field_slab, *_stars, pairs, *_fft_k, thc, DeltaG_tskij(it_beta_minus, nda::ellipsis{}),
+                                second_view, P_origin, Q_origin, _character, nullptr, nullptr, nullptr, &probe);
+          } else {
+            utils::check(!compact_dG, "lr_rpa_pi: compact DeltaG requires field representative lift");
+            lr_thc_comm::primary_to_aux(0, 0, DeltaG_tskij(it_beta_minus, nda::ellipsis{}),
+                                       dDeltaG_skPQ, thc,
+                                       MF->kp_to_ibz(), MF->kp_trev(), _kpq_map,
+                                       ibc, G_beta ? &*G_beta : nullptr, mask);
+          }
+          _Timer.stop("PI_LR_PRIM_TO_AUX");
+          _Timer.start("PI_LR_FT_R");
+          if (_field_slab && !ibc) {
+            auto v = second();
             probe.start("FIELD_FFT");
-            if (!_spatial->cols.empty()) _fft_k->R_to_k_mesh_ordered(_spatial->second, _spatial->second.extent(1) % 256 == 0);
+            if (!pairs.cols.empty()) _fft_k->k_to_R_mesh_ordered(v, v.extent(1) % 256 == 0);
             probe.stop("FIELD_FFT");
-            // Σ's ΔG^R(β-τ) is the complex conjugate of this array when ΔG(τ)† = ΔG(τ); stored conjugated, lr_gw reads it as is
-            if (backward) backward->values(it,0,nda::ellipsis{}) = nda::conj(_spatial->second);
-          } else pairs.transform(*_fft_k, dg, pairs.second, true);
+          } else pairs.transform(*_fft_k, nda::reshape(DeltaG_skPQ_loc, shape_t<2>{nkpts, NP_loc * NQ_loc}), pairs.second);
           _Timer.stop("PI_LR_FT_R");
+          // 2. ΔΠ^R = sp_factor / nk · [ΔG^R(τ) · conj(G^R(β-τ)) + η G^R(τ) · ΔG^R(β-τ)]
           _Timer.start("PI_LR_HADPROD");
           auto lhs = first();
+          auto rhs = second();
           auto gm = dG_mtau_tsRPQ.values(it,0,nda::ellipsis{}).data();
           auto gp = dG_tsRPQ.values(it,0,nda::ellipsis{}).data();
-          const double pi_scale = sp_factor / double(nkpts);
+          const double pi_scale = sp_factor / double(nkpts), eta = _character.eta;
           for (long r = 0; r < nkpts; ++r)
             for (long j = 0; j < long(pairs.cols.size()); ++j) {
               long c = r * long(pairs.cols.size()) + j;
-              pairs.first(r,j) = pi_scale * (lhs(r,j) * std::conj(gm[c]) + gp[c] * pairs.second(r,j));
+              pairs.first(r,j) = pi_scale * (lhs(r,j) * std::conj(gm[c]) + eta * gp[c] * rhs(r,j));
             }
           _Timer.stop("PI_LR_HADPROD");
           _Timer.start("PI_LR_FT_R");
@@ -447,6 +451,17 @@ namespace methods {
           _Timer.stop("PI_LR_FT_R");
           continue;
         }
+
+        // === Step 6: ΔG^k_{mn}(β-τ) → [ΔG^k_{PQ}]^T directly ===
+        //     Uses identity: [O_PQ]^T = conj(X_R @ O^H @ X_L^H)
+        //     Dagger and output conjugation are handled inside primary_to_aux_transposed.
+        _Timer.start("PI_LR_PRIM_TO_AUX");
+        utils::check(!compact_dG, "lr_rpa_pi: compact DeltaG requires field representative lift");
+        lr_thc_comm::primary_to_aux_transposed(0, 0, DeltaG_tskij(it_beta_minus, nda::ellipsis{}),
+                                              dDeltaG_skPQ, thc,
+                                              MF->kp_to_ibz(), MF->kp_trev(), _kpq_map,
+                                              ibc, G_beta ? &*G_beta : nullptr, mask);
+        _Timer.stop("PI_LR_PRIM_TO_AUX");
 
         // === Steps 7+8+9 fused: k→(-R) FT of ΔG + phase + Hadamard with cached G^R(τ) ===
         //     ΔΠ^{(2),R}(τ) += Σ_s G^R(s,τ) · e^{ip·R} [ΔG^{-R}(s,β-τ)]^T

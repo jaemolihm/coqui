@@ -80,7 +80,7 @@ static lr_G_R_pair_t build_field_G_pair(
     auto lift = [&](long idx, lr_G_R_cache& cache) {
       auto out = cache.values(it,0,nda::ellipsis{});
       lift_response_pairs(slab, stars, pairs, fft, thc, G(idx,nda::ellipsis{}), out, p0,q0,
-                          stars.invariant_character(), /*transposed=*/false, ibz_map);
+                          stars.invariant_character(), ibz_map);
       if (nc) {
         fft.k_to_R_mesh_ordered(out, nc % 256 == 0);
         out *= (1.0 / double(nk));
@@ -548,8 +548,8 @@ void lr_driver::lr_setup(
 
 /**
  * Allocate the forward and the backward ΔG^R caches of the field_ibz GW kernel if they fit in the memory of every node.
- * Called once per phase by apply_kernel_gw in its first call, before Π allocates its own buffers. Σ reads the forward leg,
- * and, for a Hermitian ΔG, the backward leg from the caches instead of lifting ΔG again. The decision counts the caches and every
+ * Called once per phase by apply_kernel_gw in its first call, before Π allocates its own buffers. Σ reads both legs from
+ * the caches instead of lifting ΔG again. The decision counts the caches and every
  * array that is allocated after it while they live (ΔΠ, the W solve, Π's dense lift and Π's and Σ's pair buffers and slabs, the
  * rest of the accelerator history), from the extents of this rank's tile, and logs the itemized sum once. Both legs if they fit,
  * else the forward leg alone, else none: Σ then recomputes what is not cached.
@@ -653,27 +653,9 @@ void lr_driver::apply_kernel_gw(
     _forward_dG_R_decided = true;
   }
   auto* forward = (forward_layout && _forward_dG_R) ? &*_forward_dG_R : nullptr;   // cached in this phase and valid for this call's layout
-  // Σ's backward leg ΔG^R(β-τ) is the conjugate of Π's transposed leg when ΔG is Hermitian, ΔG(τ)† = ΔG(τ) at the same τ (a Hermitian
-  // source at Q = 0, is_q_gamma, forward_layout). Measured in every call over all τ and k, striped over the ranks, with one all_reduce
-  lr_G_R_cache* backward = nullptr;   // set only if the leg is cached and ΔG of this call is Hermitian: Π stores it, Σ reads it
-  if (forward_layout && _backward_dG_R) {
-    auto const& dG = sDeltaG_tskij.local();
-    double defect[2] = {0.0, 0.0};   // ||ΔG - ΔG†||², ||ΔG||² over this rank's stripe of (τ,k)
-    const long nk_dG = dG.extent(2);
-    for (long tk = _mpi->comm.rank(); tk < dG.extent(0) * nk_dG; tk += _mpi->comm.size()) {
-      nda::matrix<ComplexType> a = dG(tk / nk_dG, 0, tk % nk_dG, nda::range::all, nda::range::all);
-      nda::matrix<ComplexType> d = a - nda::dagger(a);
-      defect[0] += std::pow(nda::frobenius_norm(d), 2);
-      defect[1] += std::pow(nda::frobenius_norm(a), 2);
-    }
-    _mpi->comm.all_reduce_in_place_n(defect, 2, std::plus<>{});
-    const double rel_defect = defect[1] > 0.0 ? std::sqrt(defect[0] / defect[1]) : 0.0;
-    _backward_dG_R_max_defect = std::max(_backward_dG_R_max_defect, rel_defect);
-    if (defect[1] > 0.0 && rel_defect < 1e-8) {   // true: Π also caches the backward leg and Σ reads its conjugate
-      backward = &*_backward_dG_R;
-      ++_backward_dG_R_calls_used;
-    }
-  }
+  // Σ's backward leg ΔG^R(β-τ), which Π's second term builds: Π stores it, Σ reads it
+  auto* backward = (forward_layout && _backward_dG_R) ? &*_backward_dG_R : nullptr;
+  if (backward) ++_backward_dG_R_calls_used;
   auto dDeltaPi_tqPQ = _lr_pi->evaluate_lr_Pi(
       _sG_tskij->local(), sDeltaG_tskij.local(), thc,
       _G_pair->first, _G_pair->second, ibc_ptr, field_slots, forward, backward);
@@ -1739,8 +1721,7 @@ void lr_driver::print_timers(solvers::lr_rpa_pi* pi_solver,
   app_log(2, "      - other (Total LR SCF - above): {0:8.3f} sec", _Timer.elapsed("LR_SCF") - listed);
   app_log(2, "");
   if (_backward_dG_R)
-    app_log(2, "field_ibz: backward dG^R from Pi used in {} kernel calls; largest ||dG - dG^dagger|| / ||dG|| = {:.3e}",
-            _backward_dG_R_calls_used, _backward_dG_R_max_defect);
+    app_log(2, "field_ibz: backward dG^R from Pi used in {} kernel calls", _backward_dG_R_calls_used);
   if (_little_group_defect > 0.0)
     app_log(2, "field_ibz: largest little-group-breaking share removed from dF, dSigma = {:.3e}", _little_group_defect);
   if (_little_group_defect > 1e-6)

@@ -536,7 +536,7 @@ TEST_CASE("response_pairs_star_law", "[pivot_symmetry]") {
     std::vector<long> diag_P;
     for (long P = 0; P < np; ++P) diag_P.push_back(P);
     nda::array<ComplexType, 1> diag = nda::array<ComplexType, 1>::zeros({np});
-    lift_response_pairs(slab, stars, pairs, fft, c.thc, input, out, p0, q0, c.character, /*transposed=*/false, nullptr, &diag_P, &diag);
+    lift_response_pairs(slab, stars, pairs, fft, c.thc, input, out, p0, q0, c.character, nullptr, &diag_P, &diag);
     double num = 0, den = 0, num_d = 0, den_d = 0;
     for (long k = 0; k < nk; ++k)
       for (long j = 0; j < nc; ++j) {

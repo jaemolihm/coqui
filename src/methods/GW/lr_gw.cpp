@@ -700,7 +700,7 @@ namespace methods {
           long it_out = minus_t ? (nt - 1 - it_w) : it_w;
 
           // Term 1: ΔG ⊙ W_c
-          // Π cached ΔG^R(τ) (forward) and, when ΔG is Hermitian, ΔG^R(β-τ) (backward)
+          // Π cached ΔG^R(τ) (forward) and ΔG^R(β-τ) (backward)
           const lr_G_R_cache* cached = minus_t ? backward : forward;
           const bool reuse = cached != nullptr;
           if (do_term1 && !reuse) {
@@ -716,7 +716,7 @@ namespace methods {
             auto G_tau = unpert_G_slice(ibc, it_g);
             if (_field_slab && !ibc)
               lift_response_pairs(*_field_slab, *_stars, *_spatial, *_fft_k, thc, DeltaG_slice,
-                                  _spatial->first, origin[2], origin[3], _character, false, nullptr, nullptr, nullptr, &probe);
+                                  _spatial->first, origin[2], origin[3], _character, nullptr, nullptr, nullptr, &probe);
             else {
               utils::check(DeltaG_slice.shape(1) == nkpts,
                            "lr_gw: compact DeltaG requires field representative lift");

@@ -484,15 +484,13 @@ struct response_pairs {
   }
 
   // Unnormalized mesh-ordered FFT (omits 1/nkpts; caller folds 1/nkpts into its Hadamard product).
-  void transform(auto& fft, auto const& src, auto& dst, bool minus = false) const {
+  void transform(auto& fft, auto const& src, auto& dst) const {
     if (cols.empty()) return;
     for (long k = 0; k < dst.extent(0); ++k) {
       long slot = fft.mesh_slot(k);
       for (long j = 0; j < dst.extent(1); ++j) dst(slot,j) = src(k,cols[j]);
     }
-    const bool pad = (dst.extent(1) % 256 == 0);
-    if (minus) fft.R_to_k_mesh_ordered(dst, pad);
-    else fft.k_to_R_mesh_ordered(dst, pad);
+    fft.k_to_R_mesh_ordered(dst, dst.extent(1) % 256 == 0);
   }
 
   // Sum both terms before unpacking: each has exactly one perturbed leg,
@@ -536,7 +534,7 @@ struct response_pairs {
 /// pair columns (P2A_GATHER).
 inline void lift_response_pairs(auto& slab, response_stars const& stars, response_pairs& pairs,
                                 auto const& fft, auto& thc, auto const& input, auto& output,
-                                long p0, long q0, star_character const& character, bool transposed,
+                                long p0, long q0, star_character const& character,
                                 ibz_G_map_t const* ibz_map = nullptr,
                                 std::vector<long> const* diag_P = nullptr,
                                 nda::array<ComplexType, 1>* diag_accum = nullptr,
@@ -622,14 +620,13 @@ inline void lift_response_pairs(auto& slab, response_stars const& stars, respons
             (*diag_accum)(P) += dfac * stars.phase_Q(op, P) * matrix[u * np + u];
           }
         }
-        const bool swap = (anti != transposed);   // true: the representative's (πQ, πP) entry
-        auto const& list = pairs.lifts[2 * op + swap];
+        auto const& list = pairs.lifts[2 * op + anti];   // anti: the representative's (πQ, πP) entry
         if (list.empty()) continue;
         auto const* phase = piv.k_phase(i, nda::range::all).data();
         auto* row = output(fft.mesh_slot(i), nda::range::all).data();
         for (auto const& e : list) {
-          auto weight = transposed ? phase[e.q] * std::conj(phase[e.p]) : phase[e.p] * std::conj(phase[e.q]);
-          row[e.column] = factor * weight * stars.phase_Q(op, swap ? e.q : e.p) * matrix[e.offset];
+          auto weight = phase[e.p] * std::conj(phase[e.q]);
+          row[e.column] = factor * weight * stars.phase_Q(op, anti ? e.q : e.p) * matrix[e.offset];
         }
       }
     }
