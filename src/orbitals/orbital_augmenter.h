@@ -37,9 +37,11 @@ namespace orbitals
 {
 
 // Two consecutive singular values s_i >= s_{i+1} of the augmentation residual are one multiplet when
-// (s_i - s_{i+1})/s_i < aug_multiplet_rel_gap_tol. Measured on delta-psi spectra (Si 2x2x2, diamond 4x4x4): splitting
-// inside multiplets <= 8.4e-8, smallest gap between distinct values 6.0e-5.
-constexpr double aug_multiplet_rel_gap_tol = 1e-5;
+// (s_i - s_{i+1})/s_i < aug_multiplet_rel_gap_tol. Measured splitting inside multiplets: <= 8.4e-8 for delta-psi states
+// (Si 2x2x2, diamond 4x4x4), <= 1.2e-5 with r psi states (GaP 4x4x4, Gamma only: QE's d beta/dk, used for v0_skxij and
+// for the r psi files, breaks the symmetry on the z axis). Distinct values can be closer than any tolerance (closest
+// seen: 2.2e-5) and are then treated as one multiplet, which keeps the basis closed; a split multiplet does not.
+constexpr double aug_multiplet_rel_gap_tol = 2e-5;
 // THC fit weight of a zero-padded slot (k-dependent augmentation count). Its orbital is zero, so only the positivity
 // check of thc needs it nonzero; being tiny it does not count in the effective band number of the THC metric.
 constexpr double padded_band_weight = 1e-12;

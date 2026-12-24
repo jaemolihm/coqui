@@ -629,18 +629,14 @@ mf::MF add_augmentation(mf::MF& mf, std::string fn,
 
 namespace {
 
-// Screened e-ph vertex + eigenvalues + q-vector for one phonon iq, read from
-// {elph_dir}/elph_bare.iq{iq}.h5. Everything is converted Ry→Ha on read. g_scr
-// (the large array) is held in a node-shared window — the global root reads and
-// decodes it, then it is broadcast once per node — so only one copy exists per
-// node rather than one per rank (the vertex is identical across ranks). The
-// small et_k/et_kq/xq are read on the root and broadcast to every rank.
+// Eigenvalues, k list and q-vector of the elph.x run of one phonon iq, read from {elph_dir}/elph_bare.iq{iq}.h5 on the
+// global root and broadcast to every rank. Energies are converted Ry→Ha on read.
 struct elph_bare_data_t {
-  math::shm::shared_array<nda::array_view<ComplexType,4>> g_scr;  // (nk,nmode,m,n) Ha
   nda::array<double,2>       et_k;   // (nk, N) Ha, e(n,k)
   nda::array<double,2>       et_kq;  // (nk, N) Ha, e(m,k+q)
   nda::array<double,2>       xk_cryst; // (nk, 3) k-points of the elph run, crystal coords
   nda::stack_array<double,3> xq;     // phonon wavevector, crystal coords
+  long                       nmodes; // modes of the vertex g_scr
 };
 
 elph_bare_data_t read_elph_bare(
@@ -650,38 +646,60 @@ elph_bare_data_t read_elph_bare(
   constexpr double Ry2Ha = 0.5;
   std::string path = elph_dir + "/elph_bare.iq" + std::to_string(iq) + ".h5";
 
-  // Dimensions (nk, nmode, N) from attributes: read on the global root and
-  // broadcast, so only one rank opens the file (avoids an N-rank open on
-  // shared filesystems), consistent with the et/xq broadcasts below.
   int nksqtot = 0, nmodes = 0, nbnd = 0;
+  nda::array<double,2> et_k, et_kq, xk_cryst;
+  nda::stack_array<double,3> xq;
   if(mpi_ctx.comm.root()) {
     h5::file f(path, 'r');
     h5::h5_read_attribute(f, "nksqtot", nksqtot);
     h5::h5_read_attribute(f, "nmodes",  nmodes);
     h5::h5_read_attribute(f, "nbnd",    nbnd);
+    nda::h5_read(f, "et_k",  et_k);   et_k()  *= Ry2Ha;
+    nda::h5_read(f, "et_kq", et_kq);  et_kq() *= Ry2Ha;
+    nda::h5_read(f, "xk_cryst", xk_cryst);
+    utils::check(xk_cryst.shape(0) == nksqtot and xk_cryst.shape(1) == 3,
+                 "read_elph_bare: xk_cryst shape ({}, {}) != ({}, 3).",
+                 xk_cryst.shape(0), xk_cryst.shape(1), nksqtot);
+    nda::array<double,1> xqr;
+    nda::h5_read(f, "xq_cryst", xqr);
+    utils::check(xqr.shape(0) == 3, "read_elph_bare: xq_cryst size {} != 3.", xqr.shape(0));
+    xq(0)=xqr(0); xq(1)=xqr(1); xq(2)=xqr(2);
   }
   mpi_ctx.comm.broadcast_n(&nksqtot, 1, 0);
   mpi_ctx.comm.broadcast_n(&nmodes,  1, 0);
   mpi_ctx.comm.broadcast_n(&nbnd,    1, 0);
-  long nk = nksqtot, nm = nmodes, Nb = nbnd;
+  if(not mpi_ctx.comm.root()) {
+    et_k  = nda::array<double,2>(nksqtot, nbnd);
+    et_kq = nda::array<double,2>(nksqtot, nbnd);
+    xk_cryst = nda::array<double,2>(nksqtot, 3);
+  }
+  mpi_ctx.comm.broadcast_n(et_k.data(),  et_k.size(),  0);
+  mpi_ctx.comm.broadcast_n(et_kq.data(), et_kq.size(), 0);
+  mpi_ctx.comm.broadcast_n(xk_cryst.data(), xk_cryst.size(), 0);
+  mpi_ctx.comm.broadcast_n(xq.data(),    3,            0);
+  return elph_bare_data_t{std::move(et_k), std::move(et_kq), std::move(xk_cryst), xq, long(nmodes)};
+}
 
-  auto g_scr = math::shm::make_shared_array<nda::array_view<ComplexType,4>>(
-      mpi_ctx, {nk, nm, Nb, Nb});
-  nda::array<double,2> et_k, et_kq, xk_cryst;
-  nda::stack_array<double,3> xq;
-
-  // Global root reads + decodes g_scr into its node's window and the small
-  // et/xq arrays; node roots then broadcast g_scr across nodes.
+/**
+ * Screened e-ph vertex g_scr(ik,mode,m,n) = ⟨ψ_{m,k+q}|dV_scr|ψ_{n,k}⟩ (Ha) of the elph.x run of one phonon iq,
+ * (nk, nmodes, N, N), for the δψ buffer sum of add_augmentation_dpsi. It is the large dataset of elph_bare.iq*.h5: one
+ * copy per node, read and decoded by the global root and broadcast once per node.
+ */
+auto read_elph_g_scr(utils::mpi_context_t<boost::mpi3::communicator,boost::mpi3::shared_communicator>& mpi_ctx,
+                     std::string const& elph_dir, long iq, long nk, long nm, long Nb)
+{
+  constexpr double Ry2Ha = 0.5;
+  auto g_scr = math::shm::make_shared_array<nda::array_view<ComplexType,4>>(mpi_ctx, {nk, nm, Nb, Nb});
   if(mpi_ctx.comm.root()) {
-    h5::file f(path, 'r');
+    h5::file f(elph_dir + "/elph_bare.iq" + std::to_string(iq) + ".h5", 'r');
     // QE stores g_scr as (nk, nmode, n, 2*m): 3rd axis = KET band n (at k),
     // interleaved last axis = BRA band m (at k+q). Swap the band axes on read
-    // (as qe_data.py does) so g_scr(ik,mode,m,n) = ⟨ψ_{m,k+q}|dV_scr|ψ_{n,k}⟩.
+    // (as qe_data.py does).
     nda::array<double,4> g_raw;
     nda::h5_read(f, "g_scr", g_raw);
     utils::check(g_raw.shape(0)==nk and g_raw.shape(1)==nm and g_raw.shape(2)==Nb
                  and g_raw.shape(3)==2*Nb,
-                 "read_elph_bare: g_scr shape mismatch with attributes.");
+                 "read_elph_g_scr: g_scr shape mismatch with attributes.");
     auto g = g_scr.local();
     for(long ik=0; ik<nk; ++ik)
       for(long im=0; im<nm; ++im)
@@ -689,34 +707,12 @@ elph_bare_data_t read_elph_bare(
           for(long n=0; n<Nb; ++n)    // ket band (k)
             g(ik,im,m,n) = Ry2Ha * ComplexType{g_raw(ik,im,n,2*m),
                                                 g_raw(ik,im,n,2*m+1)};
-
-    nda::h5_read(f, "et_k",  et_k);   et_k()  *= Ry2Ha;
-    nda::h5_read(f, "et_kq", et_kq);  et_kq() *= Ry2Ha;
-    nda::h5_read(f, "xk_cryst", xk_cryst);
-    utils::check(xk_cryst.shape(0) == nk and xk_cryst.shape(1) == 3,
-                 "read_elph_bare: xk_cryst shape ({}, {}) != ({}, 3).",
-                 xk_cryst.shape(0), xk_cryst.shape(1), nk);
-    nda::array<double,1> xqr;
-    nda::h5_read(f, "xq_cryst", xqr);
-    utils::check(xqr.shape(0) == 3, "read_elph_bare: xq_cryst size {} != 3.", xqr.shape(0));
-    xq(0)=xqr(0); xq(1)=xqr(1); xq(2)=xqr(2);
-  } else {
-    et_k  = nda::array<double,2>(nk, Nb);
-    et_kq = nda::array<double,2>(nk, Nb);
-    xk_cryst = nda::array<double,2>(nk, 3);
   }
-
-  // g_scr: one broadcast per node (node roots), then intra-node ranks share it.
+  // one broadcast per node (node roots), then intra-node ranks share it
   if(g_scr.node_comm()->root())
     g_scr.internode_comm()->broadcast_n(g_scr.local().data(), g_scr.size(), 0);
-  // et/xq are small: broadcast to every rank.
-  mpi_ctx.comm.broadcast_n(et_k.data(),  et_k.size(),  0);
-  mpi_ctx.comm.broadcast_n(et_kq.data(), et_kq.size(), 0);
-  mpi_ctx.comm.broadcast_n(xk_cryst.data(), xk_cryst.size(), 0);
-  mpi_ctx.comm.broadcast_n(xq.data(),    3,            0);
   mpi_ctx.comm.barrier();
-
-  return elph_bare_data_t{std::move(g_scr), std::move(et_k), std::move(et_kq), std::move(xk_cryst), xq};
+  return g_scr;
 }
 
 // The elph run must use the k list (and order) of the mean field, modulo G.
@@ -865,6 +861,41 @@ auto read_stored_v0(mf::MF& mf, long N_buf)
   return sv0;
 }
 
+// Source bands of one kind of response files (δψ or r ψ) of add_augmentation_dpsi: the first R_k of the R requested.
+struct source_window_t {
+  long R;                  // requested bands, at most those of the file; 0 = no states, no file is read
+  std::vector<long> R_k;   // bands used at each IBZ k
+  long R_max;              // largest R_k: row stride of the raw states of one channel
+};
+
+/**
+ * Source window [0, R(k)) of the bands in the files {prefix}_ik*.hdf5, whose first one sets the band count. nbnd_req < 0
+ * or above that count takes all of them. With keep_multiplets of mf the window holds whole multiplets: it is extended
+ * up to the next gap of the base eigenvalues and bounded by the nbnd_k(k) active bands; otherwise R(k) = R. Aborts if the
+ * file has fewer than R(k) bands. `kind` and `option` name the states and the input variable in that message.
+ */
+source_window_t source_window(mf::MF& mf, std::string const& prefix, long nbnd_req,
+                              std::string const& kind, std::string const& option)
+{
+  long nkpts_ibz = mf.nkpts_ibz();
+  if(nbnd_req == 0) return {0, std::vector<long>(size_t(nkpts_ibz), 0), 0};
+  long nbnd_file = methods::detail::read_Deltapsi_k(prefix, 0, mf.wfc_truncated_grid()->mesh()).nbnd;
+  long R = (nbnd_req < 0 or nbnd_req > nbnd_file) ? nbnd_file : nbnd_req;
+  std::vector<long> R_k(size_t(nkpts_ibz), R);
+  if(mf.keep_multiplets()) {
+    auto eig = mf.eigval();
+    for(long ik=0; ik<nkpts_ibz; ++ik) {
+      long nb_k = mf.nbnd_k(int(ik));
+      R_k[size_t(ik)] = utils::degenerate_gap_up(eig(0,ik,nda::range(nb_k)), std::min(R, nb_k));
+      utils::check(R_k[size_t(ik)] <= nbnd_file,
+                   "add_augmentation_dpsi: R(k) = {} at k index {} exceeds the {} bands of the {} files; lower {}.",
+                   R_k[size_t(ik)], ik, nbnd_file, kind, option);
+    }
+  }
+  long R_max = *std::max_element(R_k.begin(), R_k.end());
+  return {R, std::move(R_k), R_max};
+}
+
 } // anonymous namespace
 
 template<MEMORY_SPACE MEM>
@@ -940,61 +971,17 @@ mf::MF add_augmentation_dpsi(mf::MF& mf, std::string fn,
   utils::check(dtau_step > 0.0, "add_augmentation_dpsi: dtau_step must be > 0, got {}.", dtau_step);
   utils::check(dk_step > 0.0, "add_augmentation_dpsi: dk_step must be > 0, got {}.", dk_step);
 
-  // R = number of δψ bands used. -1 → all bands present in the first file;
-  // 0 → no δψ states (baseline: originals in augmented bdft format, no file read).
-  long R = nbnd_aug;
-  long nbnd_file = 0;   // bands in the first δψ file
-  if(nbnd_aug != 0) {
-    std::string dprefix = deltapsi_dir + "/deltapsi_iq" + std::to_string(iq_list[0]) + "_mode1";
-    nbnd_file = methods::detail::read_Deltapsi_k(dprefix, 0, mf.wfc_truncated_grid()->mesh()).nbnd;
-    if(R < 0 or R > nbnd_file) R = nbnd_file;
-  }
-  // 1. Source window [0, R(k)) of δψ bands. closed: it holds whole multiplets, extended up to the next gap of
-  //    the base eigenvalues and bounded by the nbnd_k(k) active bands; otherwise R(k) = R.
-  //    Rows n >= R(k) of the raw array stay exactly zero.
-  std::vector<long> R_k(size_t(nkpts_ibz), R);
-  if(R > 0 and closed) {
-    auto eig = mf.eigval();
-    for(long ik=0; ik<nkpts_ibz; ++ik) {
-      long nb_k = mf.nbnd_k(int(ik));
-      R_k[size_t(ik)] = utils::degenerate_gap_up(eig(0,ik,nda::range(nb_k)), std::min(R, nb_k));
-    }
-  }
-  // 2. The file must hold R(k) bands at every k (checked against the first file)
-  for(long ik=0; ik<nkpts_ibz; ++ik)
-    utils::check(R_k[size_t(ik)] <= nbnd_file,
-                 "add_augmentation_dpsi: R(k) = {} at k index {} exceeds bands in δψ file ({}); lower nbnd_aug.",
-                 R_k[size_t(ik)], ik, nbnd_file);
-  long R_max = *std::max_element(R_k.begin(), R_k.end());   // row stride of the raw array per (iq, mode)
+  // Source windows of the δψ and of the r ψ states. Rows n >= R(k) of the raw array stay exactly zero.
+  auto [R, R_k, R_max] = source_window(mf, deltapsi_dir + "/deltapsi_iq" + std::to_string(iq_list[0]) + "_mode1",
+                                       nbnd_aug, "δψ", "nbnd_aug");
+  auto [Rx, Rx_k, Rx_max] = source_window(mf, deltapsi_dir + "/rpsi_dir1", nbnd_aug_rpsi, "r ψ", "nbnd_aug_rpsi");
   long n_raw_per = nmodes_sel * nq;
   long n_dpsi = R_max * n_raw_per;
-
-  // Source window [0, Rx(k)) of the r ψ bands (rpsi_dir{a} files), with the same rules as R(k)
-  long Rx = nbnd_aug_rpsi;
-  long nbnd_file_rpsi = 0;   // bands in the first r ψ file
-  if(nbnd_aug_rpsi != 0) {
-    nbnd_file_rpsi = methods::detail::read_Deltapsi_k(deltapsi_dir + "/rpsi_dir1", 0,
-                                                      mf.wfc_truncated_grid()->mesh()).nbnd;
-    if(Rx < 0 or Rx > nbnd_file_rpsi) Rx = nbnd_file_rpsi;
-  }
-  std::vector<long> Rx_k(size_t(nkpts_ibz), Rx);
-  if(Rx > 0 and closed) {
-    auto eig = mf.eigval();
-    for(long ik=0; ik<nkpts_ibz; ++ik) {
-      long nb_k = mf.nbnd_k(int(ik));
-      Rx_k[size_t(ik)] = utils::degenerate_gap_up(eig(0,ik,nda::range(nb_k)), std::min(Rx, nb_k));
-    }
-  }
-  for(long ik=0; ik<nkpts_ibz; ++ik)
-    utils::check(Rx_k[size_t(ik)] <= nbnd_file_rpsi,
-                 "add_augmentation_dpsi: Rx(k) = {} at k index {} exceeds bands in the r ψ file ({}); lower "
-                 "nbnd_aug_rpsi.", Rx_k[size_t(ik)], ik, nbnd_file_rpsi);
-  long Rx_max = *std::max_element(Rx_k.begin(), Rx_k.end());   // row stride of the r ψ states per direction
   long n_raw = n_dpsi + 3*Rx_max;   // raw rows: [δψ | r ψ]
 
-  // 3. N_buf = the end of the buffer sum: the band count of the elph run, which δψ is orthogonalized against. The base
-  //    file must hold these bands; bands above are not read. Originals and δψ source bands are bands of that run.
-  //    Without augmentation states (R = Rx = 0) there is no buffer and only the originals are read.
+  // N_buf = the end of the buffer sum: the band count of the elph run, which δψ is orthogonalized against. The base
+  // file must hold these bands; bands above are not read. Originals and δψ source bands are bands of that run.
+  // Without augmentation states (R = Rx = 0) there is no buffer and only the originals are read.
   long N_buf = M_max;
   if(n_raw > 0) {
     N_buf = read_elph_nbnd(mpi, elph_dir, iq_list);
@@ -1111,15 +1098,13 @@ mf::MF add_augmentation_dpsi(mf::MF& mf, std::string fn,
   long g0       = raw_aug.local_range(3).first();
   long ng_loc   = raw_aug.local_range(3).size();
 
+  nda::array<double,2> et_k;   // e(n,k) of the elph run (the same for every iq), for the r ψ buffer sum
   for(long iq_idx=0; iq_idx<nq; ++iq_idx) {
     long iq = iq_list[iq_idx];
     auto ed = read_elph_bare(mpi, elph_dir, iq);
-    auto g_loc = ed.g_scr.local();   // node-shared g_scr(ik,mode,m,n), Ha
-    utils::check(g_loc.shape()[0] == nkpts_ibz,
-                 "add_augmentation_dpsi: elph nk {} != nkpts_ibz {}.", g_loc.shape()[0], nkpts_ibz);
     check_elph_kpoints(ed, kpts_cr);
-    utils::check(g_loc.shape()[1] >= nmodes,
-                 "add_augmentation_dpsi: elph nmode {} < nmodes {}.", g_loc.shape()[1], nmodes);
+    utils::check(ed.nmodes >= nmodes,
+                 "add_augmentation_dpsi: elph nmode {} < nmodes {}.", ed.nmodes, nmodes);
     utils::check(ed.et_k.shape(1) == N_buf and ed.et_kq.shape(1) == N_buf,
                  "add_augmentation_dpsi: et_k/et_kq of iq {} do not have the {} bands of the elph run.", iq, N_buf);
 
@@ -1130,13 +1115,17 @@ mf::MF add_augmentation_dpsi(mf::MF& mf, std::string fn,
                   and std::abs(qv(2) - std::round(qv(2))) < 1e-8),
                  "add_augmentation_dpsi: an IBZ mean field supports only q = Gamma; iq {} has "
                  "xq_cryst = ({}, {}, {}).", iq, qv(0), qv(1), qv(2));
+    if(iq_idx == 0) et_k = ed.et_k;
+    if(R_max == 0) continue;   // no δψ states: neither δψ files nor g_scr are read
+
+    auto sg_scr = read_elph_g_scr(mpi, elph_dir, iq, nkpts_ibz, ed.nmodes, N_buf);
+    auto g_loc = sg_scr.local();   // node-shared g_scr(ik,mode,m,n), Ha
     nda::array<int,1> kpq_map(nkpts_ibz);
     utils::calculate_kpq_map(kpts_cr, qv, kpq_map);
     // invert: deposit index j → source k (kpq_map(ik)=j)
     nda::array<int,1> inv_map(nkpts_ibz); inv_map() = -1;
     for(long ik=0; ik<nkpts_ibz; ++ik) inv_map(kpq_map(ik)) = int(ik);
 
-    long n_dpsi_modes = (R_max > 0) ? nmodes_sel : 0;   // no δψ file is read when R = 0
     for(long jl=0; jl<k_range.size(); ++jl) {
       long j  = k_range.first()+jl;               // deposit index (global)
       long ik = inv_map(j);                        // source k
@@ -1148,7 +1137,7 @@ mf::MF add_augmentation_dpsi(mf::MF& mf, std::string fn,
       for(int d=0; d<3; ++d)
         G0[d] = std::lround(kpts_cr(ik,d)+qv(d)-kpts_cr(j,d));
 
-      for(long im=0; im<n_dpsi_modes; ++im) {
+      for(long im=0; im<nmodes_sel; ++im) {
         long mode = modes[size_t(im)] - 1;           // 0-based mode index
         std::string dprefix = deltapsi_dir + "/deltapsi_iq" + std::to_string(iq)
                             + "_mode" + std::to_string(mode+1);
@@ -1189,11 +1178,6 @@ mf::MF add_augmentation_dpsi(mf::MF& mf, std::string fn,
   // x_{nα} the part of r_α ψ(n,k) orthogonal to the N_buf bands of the elph run (rpsi_dir{α} files), and the sum
   // <m|r_α|n> = i <m|v_α|n> / (e_n - e_m) over the bands above the kept originals.
   if(Rx_max > 0) {
-    // e(n,k) does not depend on q: take it (and check the k list) from the first iq
-    auto ed = read_elph_bare(mpi, elph_dir, iq_list[0]);
-    check_elph_kpoints(ed, kpts_cr);
-    utils::check(ed.et_k.shape(1) == N_buf,
-                 "add_augmentation_dpsi: et_k of iq {} does not have the {} bands of the elph run.", iq_list[0], N_buf);
     auto sv0 = read_stored_v0(mf, N_buf);
     auto v0 = sv0.local();   // (s,k,α,m,n)
     for(long jl=0; jl<k_range.size(); ++jl) {
@@ -1211,7 +1195,7 @@ mf::MF add_augmentation_dpsi(mf::MF& mf, std::string fn,
             add_scattered_band(xk.evc_raw, n, localrow, out);
             for(long m=M_k(ik); m<N_buf; ++m) {
               ComplexType coef = ComplexType(0.0, 1.0) * v0(is,ik,a,m,n)
-                                 * buffer_reg(ed.et_k(ik,n) - ed.et_k(ik,m), smearing);
+                                 * buffer_reg(et_k(ik,n) - et_k(ik,m), smearing);
               out += coef * all_loc(is_l, jl, m, all);
             }
           }
