@@ -174,6 +174,15 @@ mf::MF add_augmentation(mf::MF& mf, std::string fn,
 // elph xk_cryst is checked against it). An IBZ mf is accepted only if every iq is Γ and all
 // modes are used; the δψ at the other k of each star are those the bdft reader (get_orbital_set) produces by rotating
 // the IBZ basis, as for every orbital at a k outside the IBZ.
+//
+// r ψ states (nbnd_aug_rpsi = Rx != 0; 0 = off): for each IBZ k and Cartesian direction α, the first Rx(k) bands
+// (Rx(k) from Rx by the rule of R(k); -1 = all file bands) of {deltapsi_dir}/rpsi_dir{α}_ik{ik}.hdf5, which holds
+// x(n,α) = the part of r_α ψ(n,k) orthogonal to the N bands of the elph.x run (bohr), at the same k (no q shift):
+//   x(n,α) + Σ_{m=M(k)}^{N-1} ψ(m,k) i v0(α,m,n) reg(e(n,k) - e(m,k)),   v0(α,m,n) = <m|v_α|n>,
+// reg and smearing as above, N and e(n,k) from elph_bare.iq{iq_list[0]}.h5. v0 is Orbitals/v0_skxij of the base
+// file (all N bands, also those the mean field does not activate; an error if the file has none). The states are
+// scaled by dk_step (1/bohr) and orthonormalized and cut together with the δψ states, with the same epstol and
+// weights. nbnd_aug = 0 gives a basis augmented by r ψ only.
 template<MEMORY_SPACE MEM = HOST_MEMORY>
 mf::MF add_augmentation_dpsi(mf::MF& mf, std::string fn,
                              std::string deltapsi_dir, std::string elph_dir,
@@ -181,7 +190,8 @@ mf::MF add_augmentation_dpsi(mf::MF& mf, std::string fn,
                              std::vector<long> const& mode_list,
                              long nbnd_aug, long nbnd_mf,
                              double smearing, double epstol,
-                             double dtau_step = 0.1);
+                             double dtau_step = 0.1,
+                             long nbnd_aug_rpsi = 0, double dk_step = 0.1);
 
 /**
  * Orthonormalize an augmentation block against a fixed set of originals.
