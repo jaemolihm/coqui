@@ -167,7 +167,7 @@ inline void allgatherv_ranges_in_place(boost::mpi3::communicator& inter, Complex
 /**
  * @brief Complete the node-replicated array data[0, n) after every rank wrote only its own part_map slice.
  *        Called by every rank of the node, between the node syncs of complete_shared_slices and, directly, by
- *        lr_hessian_t::rebuild_raw_kernel; collective on the internode communicators.
+ *        lr_hessian_t::complete_rows_in_shm; collective on the internode communicators.
  *
  * Nodes of equal size: rank r of the node does an in-place allgatherv of its own slices over its internode communicator, which holds
  * rank r of every node, so all node ranks move data between the nodes at once. Nodes of unequal size: the internode communicator of
@@ -215,7 +215,7 @@ void complete_node_slices(MPI_Context_t& mpi, part_map const& pmap, ComplexType*
  * no node holds a private variant of the input.
  *
  * Used by the mixing (iter_scf::hist_vec_layout, scf_common.cpp and
- * lr_driver.cpp) and lr_hessian_t::rebuild_raw_kernel.
+ * lr_driver.cpp) and lr_hessian_t::complete_rows_in_shm.
  */
 template<typename MPI_Context_t, typename... sArr_t>
 void complete_shared_slices(MPI_Context_t& mpi, part_map const& pmap, sArr_t&... arrs) {

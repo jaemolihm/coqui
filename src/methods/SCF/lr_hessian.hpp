@@ -49,9 +49,12 @@ namespace methods {
 struct lr_mode_source {
   opt_const_view_4D_t DeltaH0;  ///< static source (ns, n_resp, nb, nb) on the slots of the solve: the IBZ, or with field stars the representatives
   opt_const_view_5D_t DeltaH;   ///< dynamic source ΔH(iω) (nw, ns, nk, nb, nb)
+  /// Set: the hessian holds this mode's ΔH(iω) in its striped store (store_source) and DeltaH is a view of this
+  /// node-shared array, which several modes share and gather_source fills before each use
+  math::shm::shared_array<nda::array_view<ComplexType, 5>>* sDeltaH_gather = nullptr;
 };
 
-/// The number of mode records that carry a dynamic source ΔH(iω): the ΔH(iω) slices the caller's node-shared stack holds.
+/// The number of mode records that carry a dynamic source ΔH(iω).
 inline long count_dynamic_modes(std::span<const lr_mode_source> modes) {
   return std::count_if(modes.begin(), modes.end(), [](auto const& m) { return m.DeltaH.has_value(); });
 }
@@ -259,10 +262,10 @@ void write_lr_hessian(std::string const& file, lr_hessian_result_t const& r, nda
  *
  * ## 8. Entry points
  *
- * Four, and no more: the constructor sizes the stores, `store_mode` copies one
- * mode out of the caller's mode loop, `evaluate` computes everything, and
- * `print_timers` reports. Everything else is private vocabulary — packing, the two
- * traces, the shm rebuild.
+ * The constructor sizes the stores, `store_mode` copies one mode out of the caller's
+ * mode loop, `evaluate` computes everything, and `print_timers` reports. A caller
+ * whose modes share one array for ΔH(iω) also uses `store_source` / `gather_source`.
+ * Everything else is private vocabulary — packing, the two traces, the shm rebuild.
  */
 class lr_hessian_t {
 public:
@@ -325,6 +328,29 @@ public:
                   sArray_t<Array_view_5D_t> const* sDeltaG);
 
   /**
+   * @brief Keep mode `p`'s dynamic source ΔH_p(iω) as this rank's slice of its elements, so that the caller needs the
+   *        node-shared array only for the mode in use.
+   *
+   * Called by run_lr_efield_calc for each field direction before its solves; evaluate reads the slice as the left
+   * operand of mode p (lr_mode_source::sDeltaH_gather). Needs a hessian built with a dynamic source.
+   *
+   * @param p            - [INPUT] mode index in [0, nmodes)
+   * @param DeltaH_wskij - [INPUT] node-shared ΔH_p(iω) (nw, ns, nk, nb, nb), complete on every node
+   */
+  void store_source(long p, nda::array_const_view<ComplexType, 5> DeltaH_wskij);
+
+  /**
+   * @brief Fill the node-shared array with the ΔH_p(iω) kept by store_source.
+   *
+   * Called by run_lr_efield_calc before the solve of mode p and by evaluate before the extra Dyson solve of column p:
+   * the modes share one array. Collective on mpi->comm; `sDeltaH_wskij` must have no reader during the call.
+   *
+   * @param p             - [INPUT] mode index in [0, nmodes), stored before
+   * @param sDeltaH_wskij - [OUTPUT] ΔH_p(iω) (nw, ns, nk, nb, nb), overwritten on every node
+   */
+  void gather_source(long p, sArray_t<Array_view_5D_t>& sDeltaH_wskij);
+
+  /**
    * @brief Evaluate the hessian: the plain estimator for every mode pair, and the stationary one for the first
    *        `n_stationary_columns` columns (for each, the extra Dyson equation is solved and contracted against
    *        every other mode).
@@ -352,7 +378,8 @@ public:
    * last checkpoint dump has run: ΔF/ΔΣ are overwritten with the rebuilt raw
    * values, ΔDm/ΔG with the extra solve's output, and none of it is persisted.
    *
-   * The ΔH0 and ΔH(iω) left operands are packed from the per-mode views here.
+   * The ΔH0 and ΔH(iω) left operands are packed from the per-mode views here; a ΔH(iω) kept by store_source is taken
+   * from that store, and gathered into the mode's shared array before the mode's extra solve.
    *
    * Collective on mpi->comm; single-shot (the accumulators are reduced in place),
    * and every rank returns the same matrices.
@@ -410,6 +437,18 @@ private:
   void rebuild_raw_kernel(long p,
                           sArray_t<Array_view_4D_t>& sDeltaF_out,
                           sArray_t<Array_view_5D_t>* sDeltaSigma_out);
+
+  /**
+   * @brief Write this rank's element slice of every row of `rows` into the node-shared array `sOut` (nrows rows of
+   *        _nF elements) and complete every node's copy.
+   *
+   * Called by rebuild_raw_kernel (ΔΣ(τ)) and gather_source (ΔH(iω)). Collective on mpi->comm; `sOut` must have no
+   * reader during the call.
+   *
+   * @param rows - [INPUT] (nrows, _nloc), this rank's slice of each row
+   * @param sOut - [OUTPUT] overwritten on every node
+   */
+  void complete_rows_in_shm(nda::array<ComplexType, 2> const& rows, sArray_t<Array_view_5D_t>& sOut) const;
 
   /// Σ_e w_e conj(a_e) b_e over this rank's elements, `b` already weighted.
   ComplexType trace_static_local(nda::array<ComplexType, 1> const& a,

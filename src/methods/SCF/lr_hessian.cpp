@@ -242,6 +242,41 @@ void lr_hessian_t::store_mode(long p,
 }
 
 
+void lr_hessian_t::store_source(long p, nda::array_const_view<ComplexType, 5> DeltaH_wskij) {
+  utils::check(_has_dynamic_source, "lr_hessian_t::store_source: the hessian was built without a dynamic source.");
+  _Timer.start("LR_HESS_STORE");
+  _Hw[p] = pack_omega(DeltaH_wskij);
+  _Timer.stop("LR_HESS_STORE");
+}
+
+
+void lr_hessian_t::gather_source(long p, sArray_t<Array_view_5D_t>& sDeltaH_wskij) {
+  auto loc = sDeltaH_wskij.local();
+  utils::check(loc.size() == _nw * _nF && _Hw[p].shape(0) == _nw,
+               "lr_hessian_t::gather_source: the destination has {} elements (expected nw*ns*nk*nb*nb = {}) or mode {} "
+               "has no stored source.", loc.size(), _nw * _nF, p);
+  _Timer.start("LR_HESS_REBUILD");
+  complete_rows_in_shm(_Hw[p], sDeltaH_wskij);
+  _mpi->comm.barrier();
+  _Timer.stop("LR_HESS_REBUILD");
+}
+
+
+void lr_hessian_t::complete_rows_in_shm(nda::array<ComplexType, 2> const& rows, sArray_t<Array_view_5D_t>& sOut) const {
+  // A rank's element slice is contiguous within a row (τ or ω point) rather than across the array: one completion per row
+  auto loc = sOut.local();
+  const long nrows = rows.shape(0);
+  auto flat = nda::reshape(loc, std::array<long, 1>{nrows * _nF});
+  if (_nloc > 0)
+    for (long r = 0; r < nrows; ++r)
+      flat(nda::range(r * _nF + _i0, r * _nF + _i1)) = rows(r, nda::range::all);
+  sOut.node_sync();
+  for (long r = 0; r < nrows; ++r)
+    utils::complete_node_slices(*_mpi, _pmap, loc.data() + r * _nF, _nF);
+  sOut.node_sync();
+}
+
+
 void lr_hessian_t::rebuild_raw_kernel(
     long p,
     sArray_t<Array_view_4D_t>& sDeltaF_out,
@@ -264,24 +299,13 @@ void lr_hessian_t::rebuild_raw_kernel(
   if (_has_sigma) {
     // ΔΣ(τ) comes back from this rank's own ω slab: w_to_tau contracts the
     // leading axis only and the partition never splits it, so the transform is
-    // rank-local. The completion runs once per τ point, because a rank's element
-    // slice is contiguous within a τ block rather than across the whole array.
+    // rank-local.
     nda::array<ComplexType, 2> buf_t(_nt, _nloc);
-    auto loc = sDeltaSigma_out->local();
-    utils::check(loc.size() == _nt * _nF,
+    utils::check(sDeltaSigma_out->local().size() == _nt * _nF,
                  "lr_hessian_t::rebuild_raw_kernel: ΔΣ destination has {} "
-                 "elements, expected {}.", loc.size(), _nt * _nF);
-    auto flat = nda::reshape(loc, std::array<long, 1>{_nt * _nF});
-    if (_nloc > 0) {
-      _FT->w_to_tau(_Sw[p], buf_t, imag_axes_ft::fermion);
-      for (long t = 0; t < _nt; ++t)
-        flat(nda::range(t * _nF + _i0, t * _nF + _i1)) = buf_t(t, nda::range::all);
-    }
-    sDeltaSigma_out->node_sync();
-    _mpi->node_comm.barrier();
-    for (long t = 0; t < _nt; ++t)
-      utils::complete_node_slices(*_mpi, _pmap, loc.data() + t * _nF, _nF);
-    sDeltaSigma_out->node_sync();
+                 "elements, expected {}.", sDeltaSigma_out->local().size(), _nt * _nF);
+    if (_nloc > 0) _FT->w_to_tau(_Sw[p], buf_t, imag_axes_ft::fermion);
+    complete_rows_in_shm(buf_t, *sDeltaSigma_out);
   }
 
   _mpi->comm.barrier();
@@ -352,7 +376,11 @@ lr_hessian_result_t lr_hessian_t::evaluate(
       _dH0[l] = pack_static(*modes[l].DeltaH0, /*weighted=*/false);
     else
       _dH0[l] = nda::zeros<ComplexType>(_nloc);   // ΔH0 = 0
-    if (modes[l].DeltaH) _Hw[l] = pack_omega(*modes[l].DeltaH);   // a mode without ΔH(iω) skips its Tr_ω(ΔH_l, ·) terms
+    // a mode without ΔH(iω) skips its Tr_ω(ΔH_l, ·) terms; a gathered source is in _Hw already (store_source)
+    if (modes[l].sDeltaH_gather)
+      utils::check(_Hw[l].shape(0) == _nw, "lr_hessian_t::evaluate: the source of mode {} was not stored.", l);
+    else if (modes[l].DeltaH)
+      _Hw[l] = pack_omega(*modes[l].DeltaH);
   }
 
   // 2. The plain estimator, every column p: Tr(ΔH0_λ, ΔDm_p) [+ Tr_ω(ΔH_λ, ΔG_p)] from the stores, no Dyson solve.
@@ -418,6 +446,7 @@ lr_hessian_result_t lr_hessian_t::evaluate(
     // 3.3 ΔX'_p = D[ΔH0_p + ΔF_p + ΔΣ_p], the one extra solve the stationary form
     // costs. ΔG(τ) is replicated only when the Matsubara term needs it — that
     // replication is the most expensive single step in LR.
+    if (modes[p].sDeltaH_gather) gather_source(p, *modes[p].sDeltaH_gather);
     _Timer.start("LR_HESS_DYSON");
     r.Delta_mu_improved(p) =
         dyson.solve_lr_dyson(sDeltaDm, DeltaH0_skij_p, sDeltaF, sDeltaSigma, fix_density,
