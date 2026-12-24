@@ -524,7 +524,7 @@ TEST_CASE("response_pairs_star_law", "[pivot_symmetry]") {
     nda::array<double, 2> lattv = {{1., 0., 0.}, {0., 1., 0.}, {0., 0., 1.}};
     nda::array<double, 2> kcart = (2.0 * std::numbers::pi) * c.thc.mf->kpts;
     math::fft::fft_kR_t fft(kcart, lattv, c.thc.mf->grid);
-    response_pairs pairs(stars, *c.thc.mf, false, fft, p0, nP, q0, nQ);
+    response_pairs pairs(stars, *c.thc.mf, false, p0, nP, q0, nQ);
     const long nc = pairs.cols.size();
     REQUIRE(nk == n * n);
     // 1. lift of M on the representatives

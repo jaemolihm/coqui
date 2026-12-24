@@ -593,7 +593,7 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
       const std::array<long, 4> tile{P_origin, NP_loc, Q_origin, NQ_loc};
       if (!field->spatial) {
         _Timer.start("PAIR_ORBITS");
-        field->spatial.emplace(*_stars, *_MF, false, *_fft_k, P_origin, NP_loc, Q_origin, NQ_loc);
+        field->spatial.emplace(*_stars, *_MF, false, P_origin, NP_loc, Q_origin, NQ_loc);
         field->stars = _stars;
         field->tile = tile;
         _Timer.stop("PAIR_ORBITS");

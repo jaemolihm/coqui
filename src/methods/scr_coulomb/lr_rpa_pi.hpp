@@ -99,7 +99,7 @@ namespace methods {
        *
        * Two terms per τ point (p = q_pert):
        *   Term 1: ΔG_{PQ}(R,τ)       · conj(G_{PQ}(R,β-τ))
-       *   Term 2: e^{ip·R} · G_{PQ}(R,τ) · ΔG_{QP}(-R,β-τ)
+       *   Term 2: e^{ip·R} · G_{PQ}(R,τ) · ΔG_{QP}(-R,β-τ);  with response stars (Γ): η · G_{PQ}(R,τ) · ΔG_{PQ}(R,β-τ)
        *
        * @param G_tskij      - [IN] Unperturbed G(τ), (nts, ns, nkpts_ibz, nbnd, nbnd).
        *                       Used only for dimensions / shape validation; the G

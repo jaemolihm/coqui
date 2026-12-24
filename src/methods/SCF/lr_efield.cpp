@@ -943,7 +943,6 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   // The head Δε⁻¹ enters only through the ΔW rung (sigma_G_dW, GW); the head of a z field is the rotation of that of an x field only
   // if it is invariant under the point group, which field_ibz needs.
   auto check_response_head = [&](std::string const& div) {
-    solvers::div_utils::check_response_div_treatment(div, "run_lr_efield_calc");
     utils::check(div.find("metal") == std::string::npos,
                  "run_lr_efield_calc: the div_treatment '{}' selects the metallic branch, which is not supported, ε∞ needs the "
                  "gapped treatment (note sec:largeDN).", div);
@@ -959,6 +958,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     utils::check(kernel_a.sigma_G_dW,
                  "run_lr_efield_calc: response_div_treatment '{}' applies to the ΔW rung, which method '{}' does not have (method = 'GW' "
                  "only).", response_div_treatment, method);
+    solvers::div_utils::check_response_div_treatment(response_div_treatment, "run_lr_efield_calc");
     check_response_head(response_div_treatment);
   }
 

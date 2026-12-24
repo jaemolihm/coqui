@@ -37,7 +37,8 @@ struct star_character {
 };
 
 /// Mapping from a representative to each member of a star of mesh points k under the spatial operations (k -> Sk) and,
-/// with `time_reversal`, the transpose members k -> -Sk-Q (antiunitary).
+/// with `time_reversal`, the transpose members k -> -Sk-Q (antiunitary). The LR stars always have them; the unit tests also
+/// build the spatial stars alone.
 struct mesh_stars {
   nda::array<int, 1> rep, op;
   std::vector<long> representatives, slot;
@@ -261,7 +262,7 @@ struct response_stars {
   }
 
   // The source tile must contain every image used by the direct Σ gather.
-  // A transpose can also exchange the two pivot axes on a magnetic star.
+  // A transpose member exchanges the two pivot axes.
   bool local_W(auto const& W) const {
     auto org = W.origin(), ext = W.local_shape();
     int ok = 1;
@@ -458,13 +459,11 @@ struct response_pairs {
       }
   }
 
-  response_pairs(response_stars const& stars, auto const& mf, bool polarization, auto const& fft,
-                 long p0, long np, long q0, long nq)
+  response_pairs(response_stars const& stars, auto const& mf, bool polarization, long p0, long np, long q0, long nq)
       : map(make_pair_orbit_maps(stars.piv, stars.operations,
                    polarization ? qpts_to_crystal(mf, mf.Qpts()) : nda::array<double,2>(mf.kpts_crystal()),
                    mf.kp_grid(), p0, np, q0, nq, /*selection=*/nullptr, /*local_orbits=*/true)),
         p_origin(p0), phase_Q(stars.phase_Q), output((polarization ? stars.q : stars.k).representatives) {
-    (void)fft;
     const long nk = mf.nkpts(), n = map.reps.size();
     for (auto [p,q] : map.reps) cols.push_back(p * nq + q);
     // Keep map.src_slot in native lexicographic mesh order to match R_to_k_mesh_ordered directly.

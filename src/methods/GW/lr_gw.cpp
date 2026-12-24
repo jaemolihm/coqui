@@ -221,8 +221,11 @@ namespace methods {
         const nda::array_view<ComplexType, 4>& S_skij,
         thc_reader_t& thc,
         const nda::array<ComplexType, 1>& delta_eps_inv_head) {
-      // an empty head: Δh is zero by symmetry (response stars, non-invariant perturbation) or not treated (ignore_g0)
-      if (delta_eps_inv_head.size() == 0) return;
+      if (delta_eps_inv_head.size() == 0) {
+        utils::check(_div_response == "ignore_g0" || (_stars && !_character.invariant()),
+                     "apply_div_correction_G: the response head is missing (div_treatment {})", _div_response);
+        return;   // Δh is not treated (ignore_g0) or zero by symmetry (response stars, non-invariant perturbation)
+      }
       utils::check(utils::is_q_gamma(_q_pert),
                    "apply_div_correction_G: term 2 is only valid at q_pert=0, "
                    "but q_pert = ({}, {}, {})", _q_pert(0), _q_pert(1), _q_pert(2));
@@ -345,7 +348,7 @@ namespace methods {
       _Timer.stop("SIGMA_FT_COEFF");
 
       if (_stars && _fft_k)
-        _spatial.emplace(*_stars, *MF, false, *_fft_k, origin[2], NP_loc, origin[3], NQ_loc);
+        _spatial.emplace(*_stars, *MF, false, origin[2], NP_loc, origin[3], NQ_loc);
       if (_spatial && do_term1 && utils::is_q_gamma(_q_pert) && !_tr_pairing && _stars->k.representatives.size() < size_t(nkpts)) {
         // A τ pool may span hosts. Each host independently forms complete batches
         // from its node-replicated ΔG, so the shared window needs no inter-host reduction.

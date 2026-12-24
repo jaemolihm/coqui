@@ -39,8 +39,7 @@
 
 namespace methods {
 
-// The equilibrium factors have unit character and even time reversal. Both
-// need k -> R (never k -> -R), with the same 1/nk convention as f_Rk.
+// G^R(τ) and G^R(β-τ) of the ground state on the pair orbits of the response stars: χ ≡ 1, η = 1, k -> R with the 1/nk convention of f_Rk.
 static lr_G_R_pair_t build_field_G_pair(
     nda::array_view<ComplexType,5> const& G, thc_reader_t& thc,
     response_stars const& stars, std::optional<std::vector<long>> const& cols,
@@ -65,7 +64,7 @@ static lr_G_R_pair_t build_field_G_pair(
   const long width = team.size();
 
   math::fft::fft_kR_t fft(mf->kpts(), mf->lattv(), mf->kp_grid());
-  response_pairs pairs(stars, *mf, false, fft, p0, np, q0, nq);
+  response_pairs pairs(stars, *mf, false, p0, np, q0, nq);
   utils::check(r0 == 0 && nk == mf->nkpts() && pairs.cols == *cols,
                "equilibrium G lift: inconsistent pivot tile or k mesh");
   const long nc = pairs.cols.size();
@@ -655,7 +654,6 @@ void lr_driver::apply_kernel_gw(
   auto* forward = (forward_layout && _forward_dG_R) ? &*_forward_dG_R : nullptr;   // cached in this phase and valid for this call's layout
   // Σ's backward leg ΔG^R(β-τ), which Π's second term builds: Π stores it, Σ reads it
   auto* backward = (forward_layout && _backward_dG_R) ? &*_backward_dG_R : nullptr;
-  if (backward) ++_backward_dG_R_calls_used;
   auto dDeltaPi_tqPQ = _lr_pi->evaluate_lr_Pi(
       _sG_tskij->local(), sDeltaG_tskij.local(), thc,
       _G_pair->first, _G_pair->second, ibc_ptr, field_slots, forward, backward);
@@ -905,6 +903,14 @@ std::tuple<int, ComplexType> lr_driver::lr_solve_one(
     nda::array<ComplexType, 4>* DeltaF_PQ_out) {
 
   utils::check(_setup_done, "lr_driver::lr_solve_one: call lr_setup first.");
+  if (p.stars) {
+    utils::check(p.character.chi.size() == p.stars->operations.size(),
+                 "lr_driver::lr_solve_one: {} characters for {} operations of the response stars.",
+                 p.character.chi.size(), p.stars->operations.size());
+    // ΔΠ(β-τ) = η ΔΠ(τ), and the ΔW solve stores half of the τ mesh as an even function
+    utils::check(p.character.eta == 1 || !p.kernel.sigma_G_dW,
+                 "lr_driver::lr_solve_one: a perturbation with ΔV(-k-Q) = -ΔV(k)^T has no star path for a kernel with a ΔW rung.");
+  }
   _lr_dyson.set_stars(p.stars, p.character);
   if (_lr_hf) _lr_hf->set_stars(p.stars, p.character);
   if (_lr_hf_pc) _lr_hf_pc->set_stars(p.stars, p.character);
@@ -1720,8 +1726,6 @@ void lr_driver::print_timers(solvers::lr_rpa_pi* pi_solver,
                         _Timer.elapsed("LR_CONVERGENCE");
   app_log(2, "      - other (Total LR SCF - above): {0:8.3f} sec", _Timer.elapsed("LR_SCF") - listed);
   app_log(2, "");
-  if (_backward_dG_R)
-    app_log(2, "field_ibz: backward dG^R from Pi used in {} kernel calls", _backward_dG_R_calls_used);
   if (_little_group_defect > 0.0)
     app_log(2, "field_ibz: largest little-group-breaking share removed from dF, dSigma = {:.3e}", _little_group_defect);
   if (_little_group_defect > 1e-6)

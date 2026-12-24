@@ -643,7 +643,6 @@ private:
   /// (one phase) if it fits in the node memory, empty otherwise (Σ recomputes it)
   std::optional<lr_G_R_cache> _forward_dG_R;
   std::optional<lr_G_R_cache> _backward_dG_R;   ///< ΔG^R(β-τ), Π's second leg and Σ's backward leg; only with _forward_dG_R
-  long _backward_dG_R_calls_used = 0;   ///< kernel calls in which Π stored the backward leg and Σ read it
   bool _forward_dG_R_decided = false;
   double _accel_hist_bytes_per_rank = 0.0;   ///< the accelerator history (GCR basis or DIIS entries) per rank, striped over the global comm
   double _little_group_defect = 0.0;   ///< largest share of ΔF, ΔΣ removed by response_stars::project_little_group (field_ibz)

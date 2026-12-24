@@ -76,6 +76,12 @@ add_test(NAME test_${TEST_ID}_exclude_pairs_np1
          COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 1 ${PROJECT_UNIT_TEST_DIR}/test_${TEST_ID} "thc_exclude_pairs_k_dependent"
          WORKING_DIRECTORY ${PROJECT_UNIT_TEST_DIR})
 
+# lift_response_pairs has one branch for full batches of representatives (as many as ranks) and one that splits the rows of a smaller batch.
+# The star law cases have at most 6 representatives: one rank runs the first branch, ${CTEST_NPROC} ranks the second
+add_test(NAME test_${TEST_ID}_star_law_np1
+         COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 1 ${PROJECT_UNIT_TEST_DIR}/test_${TEST_ID} "*_star_law"
+         WORKING_DIRECTORY ${PROJECT_UNIT_TEST_DIR})
+
 
 #set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR}/bin)
 

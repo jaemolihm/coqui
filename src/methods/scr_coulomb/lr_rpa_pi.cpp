@@ -123,7 +123,7 @@ namespace methods {
       utils::check(_t_intra_comm->size()==np_P*np_Q, "t_intra_comm.size() = {} != np_P*np_Q", _t_intra_comm->size());
 
       if (_stars && _fft_q)
-        _spatial.emplace(*_stars, *MF, true, *_fft_q, P_origin, NP_loc, Q_origin, NQ_loc);
+        _spatial.emplace(*_stars, *MF, true, P_origin, NP_loc, Q_origin, NQ_loc);
       if (_spatial && utils::is_q_gamma(_q_pert) && !_tr_pairing && _stars->k.representatives.size() < size_t(nkpts)) {
         _tau_mpi.emplace(utils::make_mpi_context(*_t_intra_comm));
         // A τ pool may span hosts. Each host independently forms complete batches
@@ -251,6 +251,8 @@ namespace methods {
       // built lazily on the first call and reused across SCF iterations. Kept
       // out of the kernel for readability.
       _setup_workspace(thc, dDeltaPi_tqPQ, ns, compact_dG);
+      utils::check(!_spatial || (_field_slab && !ibc),
+                   "lr_rpa_pi: response stars need fewer representatives than k-points, Q = 0, and no IBC ΔX or tr_pairing");
 
       // Work buffers, each nkpts·Np² per τ pool. Without response stars (no _spatial) they live for this call only.
       if (!_dDeltaG_skPQ) {   // true in every call without response stars, in the first call with them
@@ -308,11 +310,11 @@ namespace methods {
         c->check(t_origin, nt_loc, ns, nkpts, P_origin, NP_loc, Q_origin, NQ_loc, _spatial);
 
       if (forward) {
-        utils::check(packed && _field_slab && !ibc && ns == 1, "forward ΔG requires packed field Π");
+        utils::check(packed && _spatial && ns == 1, "forward ΔG requires packed field Π");
         forward->check(t_origin, nt_loc, ns, nkpts, P_origin, NP_loc, Q_origin, NQ_loc, _spatial);
       }
       if (backward) {
-        utils::check(packed && _field_slab && !ibc && ns == 1, "backward ΔG requires packed field Π");
+        utils::check(packed && _spatial && ns == 1, "backward ΔG requires packed field Π");
         backward->check(t_origin, nt_loc, ns, nkpts, P_origin, NP_loc, Q_origin, NQ_loc, _spatial);
       }
       // ============================================
@@ -334,7 +336,7 @@ namespace methods {
           if (forward) return forward->values(it,0,nda::ellipsis{});
           return _spatial->first();
         };
-        if (_field_slab && !ibc) {
+        if (_spatial) {
           auto first_view = first();
           lift_response_pairs(*_field_slab, *_stars, *_spatial, *_fft_k, thc, DeltaG_tskij(it_global, nda::ellipsis{}),
                               first_view, P_origin, Q_origin, _character, nullptr, nullptr, nullptr, &probe);
@@ -351,13 +353,10 @@ namespace methods {
         //     ΔΠ^{(1),R}_{PQ}(τ) = Σ_s ΔG^R(s,τ) · conj(G^R(s,β-τ))
         if (_spatial) {
           _Timer.start("PI_LR_FT_R");
-          auto dg = nda::reshape(DeltaG_skPQ_loc, shape_t<2>{nkpts, NP_loc * NQ_loc});
-          if (_field_slab && !ibc) {
-            auto v = first();
-            probe.start("FIELD_FFT");
-            if (!_spatial->cols.empty()) _fft_k->k_to_R_mesh_ordered(v, v.extent(1) % 256 == 0);
-            probe.stop("FIELD_FFT");
-          } else _spatial->transform(*_fft_k, dg, _spatial->first);
+          auto v = first();
+          probe.start("FIELD_FFT");
+          if (!_spatial->cols.empty()) _fft_k->k_to_R_mesh_ordered(v, v.extent(1) % 256 == 0);
+          probe.stop("FIELD_FFT");
           _Timer.stop("PI_LR_FT_R");
         } else if (nkpts != 1) {
           for (long is = 0; is < ns; ++is) {
@@ -403,7 +402,6 @@ namespace methods {
         // Term 2: ΔΠ^{(2),R} = G^R(τ) · e^{ip·R} [ΔG^{-R}(β-τ)]^T
         // ============================================
 
-        auto G_beta = unpert_G_slice(ibc, it_beta_minus);
         if (_spatial) {
           // With response stars (Γ): e^{ip·R} = 1 and [ΔG^{-R}]^T = η ΔG^R, so ΔΠ^{(2),R} = η G^R(τ) · ΔG^R(β-τ)
           auto& pairs = *_spatial;
@@ -413,30 +411,18 @@ namespace methods {
             return pairs.second();
           };
           _Timer.start("PI_LR_PRIM_TO_AUX");
-          if (_field_slab && !ibc) {
-            auto second_view = second();
-            lift_response_pairs(*_field_slab, *_stars, pairs, *_fft_k, thc, DeltaG_tskij(it_beta_minus, nda::ellipsis{}),
-                                second_view, P_origin, Q_origin, _character, nullptr, nullptr, nullptr, &probe);
-          } else {
-            utils::check(!compact_dG, "lr_rpa_pi: compact DeltaG requires field representative lift");
-            lr_thc_comm::primary_to_aux(0, 0, DeltaG_tskij(it_beta_minus, nda::ellipsis{}),
-                                       dDeltaG_skPQ, thc,
-                                       MF->kp_to_ibz(), MF->kp_trev(), _kpq_map,
-                                       ibc, G_beta ? &*G_beta : nullptr, mask);
-          }
+          auto rhs = second();
+          lift_response_pairs(*_field_slab, *_stars, pairs, *_fft_k, thc, DeltaG_tskij(it_beta_minus, nda::ellipsis{}),
+                              rhs, P_origin, Q_origin, _character, nullptr, nullptr, nullptr, &probe);
           _Timer.stop("PI_LR_PRIM_TO_AUX");
           _Timer.start("PI_LR_FT_R");
-          if (_field_slab && !ibc) {
-            auto v = second();
-            probe.start("FIELD_FFT");
-            if (!pairs.cols.empty()) _fft_k->k_to_R_mesh_ordered(v, v.extent(1) % 256 == 0);
-            probe.stop("FIELD_FFT");
-          } else pairs.transform(*_fft_k, nda::reshape(DeltaG_skPQ_loc, shape_t<2>{nkpts, NP_loc * NQ_loc}), pairs.second);
+          probe.start("FIELD_FFT");
+          if (!pairs.cols.empty()) _fft_k->k_to_R_mesh_ordered(rhs, rhs.extent(1) % 256 == 0);
+          probe.stop("FIELD_FFT");
           _Timer.stop("PI_LR_FT_R");
           // 2. ΔΠ^R = sp_factor / nk · [ΔG^R(τ) · conj(G^R(β-τ)) + η G^R(τ) · ΔG^R(β-τ)]
           _Timer.start("PI_LR_HADPROD");
           auto lhs = first();
-          auto rhs = second();
           auto gm = dG_mtau_tsRPQ.values(it,0,nda::ellipsis{}).data();
           auto gp = dG_tsRPQ.values(it,0,nda::ellipsis{}).data();
           const double pi_scale = sp_factor / double(nkpts), eta = _character.eta;
@@ -456,6 +442,7 @@ namespace methods {
         //     Uses identity: [O_PQ]^T = conj(X_R @ O^H @ X_L^H)
         //     Dagger and output conjugation are handled inside primary_to_aux_transposed.
         _Timer.start("PI_LR_PRIM_TO_AUX");
+        auto G_beta = unpert_G_slice(ibc, it_beta_minus);
         utils::check(!compact_dG, "lr_rpa_pi: compact DeltaG requires field representative lift");
         lr_thc_comm::primary_to_aux_transposed(0, 0, DeltaG_tskij(it_beta_minus, nda::ellipsis{}),
                                               dDeltaG_skPQ, thc,
