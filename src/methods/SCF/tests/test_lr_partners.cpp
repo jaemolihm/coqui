@@ -257,12 +257,17 @@ TEST_CASE("lr_partners_rebuild_form", "[lr_partners]") {
 
     const auto set = find_lr_partners(mpi, c.stars(g.ops), V);
     REQUIRE(set.eta == 1);
+    const auto n_fixed = source_overlaps(mpi, *c.stars(g.ops), V).n_fixed;
     std::vector<nda::array<ComplexType, 2>> blocks;
     for (long r = 0; r < long(set.irreps.size()); ++r) {
       auto const& p = set.irreps[r];
       for (long h : p.subgroup) REQUIRE(std::find(g.members.begin(), g.members.end(), h) != g.members.end());
       auto H_stars = c.stars(set.subgroup_operations(r));
       const long nr = H_stars->k.representatives.size(), n_copy = p.partner.extent(0);
+      // the representatives of H, the number the finder minimizes: (1/(2|H|)) Σ_{S in H} n_fixed(S)
+      long fixed = 0;
+      for (long h : p.subgroup) fixed += n_fixed[h];
+      REQUIRE(fixed == 2 * long(p.subgroup.size()) * nr);
       std::vector<nda::array<ComplexType, 3>> phi, X;
       for (long a = 0; a < n_copy; ++a) {
         auto slots = math::shm::make_shared_array<nda::array_view<ComplexType, 4>>(mpi, {1, nr, nb, nb});

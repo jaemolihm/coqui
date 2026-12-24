@@ -160,60 +160,39 @@ lr_partner_set find_lr_partners(utils::mpi_context_t<mpi3::communicator>& mpi, s
   const auto product = product_table(ops);
   // 1. <V_m|S V_n> and <V_m|Θ V_n> from the sources on the stars; operation 0 is the identity
   const auto overlaps = source_overlaps(mpi, *set.group, DeltaH0_mskij);
-  const nda::array<ComplexType, 2> O_mn = overlaps.M(0, nda::ellipsis{});
-  const nda::matrix<ComplexType> U = mf::orthonormal_modes(O_mn);
-  const long n = U.extent(1);
-  // D_nm(e) = <E_n|e E_m> = (U† M_e U)_nm
-  auto representation = [&](long e) {
-    const nda::matrix<ComplexType> M(overlaps.M(e, nda::ellipsis{}));
-    const nda::matrix<ComplexType> MU = M * U;
-    return nda::matrix<ComplexType>(nda::dagger(U) * MU);
-  };
-  // 2. residual r(S)² = 1 - Σ|D(S)|²/n, and the operations in use
-  std::vector<nda::matrix<ComplexType>> D;
-  std::vector<double> residual(n_g);
-  for (long g = 0; g < n_g; ++g) {
-    D.push_back(representation(g));
-    const double norm = nda::frobenius_norm(D.back());
-    residual[g] = std::sqrt(std::max(0.0, 1.0 - norm * norm / double(n)));
-  }
-  const auto kept = mf::closed_operations(residual, covariance_limit, product);
-  const long n_kept = kept.size();
-  double max_dropped = 0.0;
-  for (long g = 0; g < n_g; ++g) {
-    if (std::binary_search(kept.begin(), kept.end(), g)) set.max_defect = std::max(set.max_defect, residual[g]);
-    else max_dropped = std::max(max_dropped, residual[g]);
-  }
-  // 3. η from D(Θ) = η 1
-  const nda::matrix<ComplexType> D_transpose = representation(n_g);
+  // 2. η from ‖Θ ΔV_m - η ΔV_m‖² / ‖ΔV_m‖² = 2 - 2η Re<ΔV_m|Θ ΔV_m> / <ΔV_m|ΔV_m>, rms over the sources
+  const auto norm = mf::mode_norms(nda::matrix<ComplexType>(overlaps.M(0, nda::ellipsis{})));
+  const long n_nonzero = n_mode - std::count(norm.begin(), norm.end(), 0.0);
+  utils::check(n_nonzero > 0, "find_lr_partners: all sources vanish");
   for (int eta : {1, -1}) {
-    nda::matrix<ComplexType> miss = D_transpose;
-    for (long i = 0; i < n; ++i) miss(i, i) -= double(eta);
-    if (nda::frobenius_norm(miss) < covariance_limit * std::sqrt(double(n))) set.eta = eta;
+    double miss = 0.0;
+    for (long m = 0; m < n_mode; ++m)
+      if (norm[m] > 0.0) miss += 2.0 - 2.0 * double(eta) * overlaps.M(n_g, m, m).real() / (norm[m] * norm[m]);
+    if (miss < covariance_limit * covariance_limit * double(n_nonzero)) set.eta = eta;
   }
-  app_log(1, "Irrep partners: {} modes spanning {} dimensions; {} of {} operations in use, largest residual {:.2e}{}",
-          n_mode, n, n_kept, n_g, set.max_defect,
-          n_kept < n_g ? fmt::format(" ({} operations not used, residual up to {:.2e})", n_g - n_kept, max_dropped) : "");
   if (set.eta == 0) {
     app_log(1, "Irrep partners: the sources have no common transpose parity ΔV(-k-Q) = ±ΔV(k)^T");
     return set;
   }
-  // 4. the finder on the root, for the operations in use
+  // 3. the finder on the root, with the overlaps of the spatial operations
   if (mpi.comm.root()) {
-    nda::array<ComplexType, 3> D_gnm(n_kept, n, n);
-    nda::array<long, 2> product_kept(n_kept, n_kept);
-    std::vector<long> n_fixed(n_kept);
-    for (long a = 0; a < n_kept; ++a) {
-      D_gnm(a, nda::range::all, nda::range::all) = D[kept[a]];
-      n_fixed[a] = overlaps.n_fixed[kept[a]];
-      for (long b = 0; b < n_kept; ++b)
-        product_kept(a, b) = std::lower_bound(kept.begin(), kept.end(), product(kept[a], kept[b])) - kept.begin();
+    auto result = mf::find_irrep_partners(overlaps.M(nda::range(0, n_g), nda::range::all, nda::range::all), product,
+                                          overlaps.n_fixed, covariance_limit);
+    set.irreps = std::move(result.irreps);
+    double max_dropped = 0.0;
+    for (long g = 0; g < n_g; ++g) {
+      if (std::binary_search(result.operations.begin(), result.operations.end(), g))
+        set.max_defect = std::max(set.max_defect, result.residual[g]);
+      else
+        max_dropped = std::max(max_dropped, result.residual[g]);
     }
-    set.irreps = mf::find_irrep_partners(D_gnm, O_mn, product_kept, n_fixed);
-    // subgroup and coset index the operations of the stars
-    for (auto& p : set.irreps) {
-      for (auto& g : p.subgroup) g = kept[g];
-      for (auto& g : p.coset) g = kept[g];
+    long n = 0;
+    for (auto const& p : set.irreps) n += p.dim * p.partner.extent(0);
+    const long n_kept = result.operations.size();
+    app_log(1, "Irrep partners: {} modes spanning {} dimensions; {} of {} operations in use, largest residual {:.2e}{}",
+            n_mode, n, n_kept, n_g, set.max_defect,
+            n_kept < n_g ? fmt::format(" ({} operations not used, residual up to {:.2e})", n_g - n_kept, max_dropped) : "");
+    for (auto const& p : set.irreps) {
       long fixed = 0;
       for (long g : p.subgroup) fixed += overlaps.n_fixed[g];
       std::string chi;
@@ -235,6 +214,7 @@ lr_partner_set find_lr_partners(utils::mpi_context_t<mpi3::communicator>& mpi, s
     a.resize(shape);
     mpi.comm.broadcast_n(a.data(), a.size(), 0);
   };
+  mpi.comm.broadcast_n(&set.max_defect, 1, 0);
   long n_irrep = set.irreps.size();
   mpi.comm.broadcast_n(&n_irrep, 1, 0);
   set.irreps.resize(n_irrep);

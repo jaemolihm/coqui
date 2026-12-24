@@ -92,9 +92,9 @@ lr_source_overlaps source_overlaps(utils::mpi_context_t<mpi3::communicator>& mpi
  * operations of `group`.
  *
  * With G the operations of `group` and Θ: ΔV(k) -> ΔV(-k-Q)^T, the overlaps <ΔV_m|e ΔV_n> of every e in G × {1, Θ} are
- * sums over the representatives of `group` of the sources rotated back to them. From these: D(S) in an orthonormal basis
- * of the span, η from D(Θ), and r(S). Operations with r(S) >= 1e-4 are not used (logged), so that a source that breaks a
- * symmetry is solved without it. The global root then runs mf::find_irrep_partners and broadcasts.
+ * sums over the representatives of `group` of the sources rotated back to them. From these: η from <ΔV_m|Θ ΔV_m>, and
+ * with η set the global root runs mf::find_irrep_partners on <ΔV_m|S ΔV_n> and broadcasts. Operations with a residual
+ * r(S) >= 1e-4 are not used (logged), so that a source that breaks a symmetry is solved without it.
  *
  * Collective on mpi.comm.
  */

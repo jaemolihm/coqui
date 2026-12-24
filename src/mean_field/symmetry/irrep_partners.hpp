@@ -23,9 +23,11 @@
  * user mode and its response follow from them. Plain arrays only, no communication: the caller computes on one rank and
  * broadcasts the result.
  *
- * A group G is given by its product table, product(a, b) = index of the operation a∘b. The user modes V_m span a space
- * that G leaves invariant, with the orthonormal basis E = V U, U = orthonormal_modes(<V_m|V_n>), and
- *   S E_m = Σ_n E_n D_nm(S),   D_nm(S) = <E_n|S E_m>.
+ * A group G is given by its product table, product(a, b) = index of the operation a∘b. The input is
+ * S_gmn(g, m, n) = <V_m|S_g V_n> of the user modes V_m under the candidate operations S_g. With the orthonormal basis
+ * E = V U of their span (U from the overlap O = S_gmn of the identity),
+ *   D(S) = <E|S E> = U† S_gmn(S) U,
+ * and, for the operations that leave the span invariant, S E_m = Σ_n E_n D_nm(S).
  */
 #ifndef MEANFIELD_IRREP_PARTNERS_HPP
 #define MEANFIELD_IRREP_PARTNERS_HPP
@@ -35,8 +37,9 @@
 #include <cmath>
 #include <numeric>
 #include <optional>
-#include <random>
 #include <set>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #include <nda/nda.hpp>
@@ -58,11 +61,28 @@ namespace mf {
 struct irrep_partners_t {
   long dim = 0;                        ///< d
   std::vector<long> subgroup;          ///< elements of H (indices into G), ascending
-  std::vector<ComplexType> chi;        ///< χ(subgroup[h]), an exact root of unity
+  std::vector<ComplexType> chi;        ///< χ(subgroup[h]), a root of unity
   std::vector<long> coset;             ///< T_i (indices into G), i = 0..d-1
   nda::array<ComplexType, 2> partner;  ///< (α, n): φ_α = Σ_n partner(α, n) V_n
   nda::array<ComplexType, 3> C;        ///< (α, i, m): V_m = Σ_irreps Σ_αi C(α, i, m) T_i φ_α
 };
+
+/// What find_irrep_partners returns.
+struct irrep_partner_result_t {
+  std::vector<irrep_partners_t> irreps;  ///< `subgroup` and `coset` index the operations of the input
+  std::vector<long> operations;          ///< the operations in use, ascending: a subgroup
+  std::vector<double> residual;          ///< r(S) = ‖S E - E D(S)‖ / ‖E‖ of every operation of the input
+};
+
+/// |V_m| = sqrt(O_mm), and 0 for a vanishing mode: below 1e-12 of the largest norm a mode is rounding noise.
+/// Called by find_irrep_partners and, for the transpose parity of the same modes, by find_lr_partners.
+inline std::vector<double> mode_norms(nda::matrix<ComplexType> const& O) {
+  std::vector<double> norm(O.extent(0));
+  for (long m = 0; m < O.extent(0); ++m) norm[m] = std::sqrt(std::max(0.0, std::real(O(m, m))));
+  const double floor = 1e-12 * *std::max_element(norm.begin(), norm.end());
+  for (auto& x : norm) x = x > floor ? x : 0.0;
+  return norm;
+}
 
 namespace detail {
 
@@ -116,187 +136,168 @@ inline std::vector<std::vector<long>> subgroups(nda::array<long, 2> const& produ
 }
 
 /**
- * Orthonormal bases of irreducible subspaces of a unitary representation D (one matrix per element of a group), in the
- * order of the eigenvalues of a random invariant operator. The representation may carry an error up to the source
- * covariance limit (1e-4 relative).
- *
- * Called by find_irrep_partners for the group and for the restriction of an irrep to a subgroup.
- */
-inline std::vector<nda::matrix<ComplexType>> irreducible_blocks(std::vector<nda::matrix<ComplexType>> const& D) {
-  const long n = D[0].extent(0), n_op = long(D.size());
-  auto all = nda::range::all;
-  std::mt19937_64 gen(0x1eed5eedULL);
-  std::normal_distribution<double> normal(0.0, 1.0);
-  // a random draw can put two eigenvalues of different irreps within the cluster gap: the checks reject it, redraw
-  for (int attempt = 0; attempt < 20; ++attempt) {
-    // 1. X = (1/|G|) Σ_g D_g (A + A†) D_g† commutes with every D_g
-    nda::matrix<ComplexType> A(n, n), X(n, n);
-    for (long i = 0; i < n; ++i)
-      for (long j = 0; j < n; ++j) {
-        const double re = normal(gen), im = normal(gen);
-        A(i, j) = ComplexType(re, im);
-      }
-    nda::matrix<ComplexType> H = A + nda::dagger(A);
-    X() = ComplexType(0.0);
-    for (auto const& Dg : D) {
-      nda::matrix<ComplexType> DH = Dg * H;
-      X += DH * nda::dagger(Dg) / ComplexType(double(n_op));
-    }
-    nda::matrix<ComplexType> X_herm = (X + nda::dagger(X)) / ComplexType(2.0);
-    auto [w, v] = nda::linalg::eigenelements(X_herm);
-    // 2. eigenvalue clusters: cut at gaps above 1e-3 of the spectral scale, far above the splitting by the error of D
-    const double gap = 1e-3 * std::max(std::abs(w(0)), std::abs(w(n - 1)));
-    std::vector<nda::matrix<ComplexType>> blocks;
-    bool irreducible = true;
-    for (long begin = 0, i = 1; i <= n && irreducible; ++i) {
-      if (i < n && w(i) - w(i - 1) <= gap) continue;
-      nda::matrix<ComplexType> V = v(all, nda::range(begin, i));
-      begin = i;
-      // 3. each cluster is invariant, ‖(1 - V V†) D_g V‖ = 0, and irreducible, (1/|G|) Σ_g |tr V† D_g V|² = 1
-      double norm2 = 0.0;
-      for (auto const& Dg : D) {
-        nda::matrix<ComplexType> DV = Dg * V;
-        nda::matrix<ComplexType> d = nda::dagger(V) * DV;
-        nda::matrix<ComplexType> leak = DV - V * d;
-        irreducible = irreducible && nda::frobenius_norm(leak) < 1e-2;
-        norm2 += std::norm(nda::trace(d)) / double(n_op);
-      }
-      irreducible = irreducible && std::abs(norm2 - 1.0) < 0.1;
-      blocks.push_back(std::move(V));
-    }
-    if (irreducible) return blocks;
-  }
-  utils::check(false, "irrep_partners: D(S) does not decompose into irreducible blocks; is it a unitary representation?");
-  return {};
-}
-
-}  // namespace detail
-
-/**
  * Orthonormal basis of the span of the user modes: U (n_modes, n_basis) with E = V U and U† O U = 1, from the overlap
- * O_mn = <V_m|V_n>. Linearly dependent directions (eigenvalues of O below 1e-8 of the largest one) are dropped.
+ * O_mn = <V_m|V_n>. The basis is that of the normalized modes V_m / |V_m|, so that a mode of small norm counts as much
+ * as a large one; linearly dependent directions (eigenvalues of the normalized overlap below 1e-8 of the largest one)
+ * are dropped.
  *
- * Called by the caller of find_irrep_partners to build D(S) = <E|S E>, and by find_irrep_partners itself, which needs
- * the same basis.
+ * Called by find_irrep_partners.
  */
-inline nda::matrix<ComplexType> orthonormal_modes(nda::array<ComplexType, 2> const& O_mn) {
-  const long n = O_mn.extent(0);
-  nda::matrix<ComplexType> O(O_mn);
-  auto [w, v] = nda::linalg::eigenelements(O);
+inline nda::matrix<ComplexType> orthonormal_modes(nda::matrix<ComplexType> const& O) {
+  const long n = O.extent(0);
+  const auto norm = mode_norms(O);
+  nda::matrix<ComplexType> normalized(n, n);
+  for (long i = 0; i < n; ++i)
+    for (long j = 0; j < n; ++j)
+      normalized(i, j) = norm[i] > 0.0 && norm[j] > 0.0 ? O(i, j) / (norm[i] * norm[j]) : ComplexType(0.0);
+  auto [w, v] = nda::linalg::eigenelements(normalized);
   utils::check(w(n - 1) > 0.0, "irrep_partners: all modes vanish");
   long first = 0;
   while (w(first) <= 1e-8 * w(n - 1)) ++first;
   nda::matrix<ComplexType> U(n, n - first);
-  for (long j = first; j < n; ++j) U(nda::range::all, j - first) = v(nda::range::all, j) / ComplexType(std::sqrt(w(j)));
+  for (long i = 0; i < n; ++i)
+    for (long j = first; j < n; ++j) U(i, j - first) = norm[i] > 0.0 ? v(i, j) / (norm[i] * std::sqrt(w(j))) : ComplexType(0.0);
   return U;
 }
 
 /**
- * The operations under which the perturbations are covariant: those with residual r(S) < limit, reduced to a group.
+ * The operations under which the perturbations are covariant: the largest subgroup whose operations all have a residual
+ * r(S) < limit (E counts as covariant whatever its residual). Among subgroups of that size, the one with the smallest
+ * largest residual, then the first in the order of subgroups().
  *
- * Operations are dropped until the kept set is closed under the product table. The choice is made as follows: starting
- * from {E}, the operations below the limit are tried in the order of increasing residual (equal residuals: lower index
- * first), and one is taken if the group generated by it and the ones already kept has no operation at or above the limit.
- * E is always kept.
+ * Called by find_irrep_partners.
  *
- * Called by the caller of find_irrep_partners, which then restricts D(S), the product table and n_fixed to the result.
- *
- * @param residual - [INPUT] r(S) = ‖S E - E D(S)‖ / ‖E‖ of every operation
+ * @param residual - [INPUT] r(S) of every operation
  * @return the kept operations, ascending
  */
 inline std::vector<long> closed_operations(std::vector<double> const& residual, double limit,
                                            nda::array<long, 2> const& product) {
-  const long identity = detail::identity_element(product);
-  std::vector<long> order(residual.size());
-  std::iota(order.begin(), order.end(), 0L);
-  std::stable_sort(order.begin(), order.end(), [&](long a, long b) { return residual[a] < residual[b]; });
-  std::set<long> kept{identity};
-  for (long g : order) {
-    if (not(residual[g] < limit) or kept.count(g)) continue;
-    std::set<long> trial = kept;
-    trial.insert(g);
-    trial = detail::generated_subgroup(product, std::move(trial));
-    if (std::all_of(trial.begin(), trial.end(), [&](long h) { return h == identity or residual[h] < limit; }))
-      kept = std::move(trial);
+  const long identity = identity_element(product);
+  std::vector<long> best;
+  double best_residual = 0.0;
+  for (auto& H : subgroups(product)) {
+    double largest = 0.0;
+    bool covariant = true;
+    for (long h : H) {
+      if (h == identity) continue;
+      covariant = covariant && residual[h] < limit;
+      largest = std::max(largest, residual[h]);
+    }
+    if (covariant && (H.size() > best.size() || (H.size() == best.size() && largest < best_residual))) {
+      best = std::move(H);
+      best_residual = largest;
+    }
   }
-  return {kept.begin(), kept.end()};
+  return best;
 }
 
 /**
- * For every irrep in the span of the user modes: subgroup H, character χ, coset representatives, first partners of all
- * copies and the expansion of the user modes in the partners (see irrep_partners_t).
- *
- * Among all (H, χ) that induce the irrep, |H| = |G|/d, the one with the fewest k representatives is taken,
- * (1/(2|H|)) Σ_{S∈H} n_fixed(S) (Burnside's lemma for H × {1, transpose}). Ties: a real χ; then the candidate with the
- * first partner closest to one user mode, |<φ|V_m>| / ‖V_m‖ with φ in the partner space; then the highest mode index m.
- * With several copies, the first partners are the orthonormalized projections of user modes, the closest one first; with
- * one copy, <φ|V_m> is real and positive. Among equal χ, χ* of one subgroup the larger (imaginary, real) is taken.
- * The irreps are ordered by dimension, then by their characters, the identity irrep first. The random numbers have a
- * fixed seed, and the result does not depend on them.
- *
- * Called by the linear-response drivers (run_lr_calc, run_lr_efield_calc) on one rank, before any solve.
- *
- * @param D_gnm   - [INPUT] (n_ops, n_basis, n_basis), D_nm(S) = <E_n|S E_m> in the basis E = V orthonormal_modes(O_mn)
- * @param O_mn    - [INPUT] (n_modes, n_modes), <V_m|V_n> of the user modes
- * @param product - [INPUT] (n_ops, n_ops), index of the operation S_a∘S_b
- * @param n_fixed - [INPUT] per operation S: number of mesh points k with Sk = k plus the number with -Sk - Q = k
+ * All one-dimensional characters of the subgroup H, each aligned with H: every assignment of roots of unity to a
+ * generating set of H that is consistent with the product table. The order is fixed (first generator fastest, the
+ * exponent increasing).
  */
-inline std::vector<irrep_partners_t> find_irrep_partners(nda::array<ComplexType, 3> const& D_gnm,
-                                                         nda::array<ComplexType, 2> const& O_mn,
-                                                         nda::array<long, 2> const& product,
-                                                         std::vector<long> const& n_fixed) {
-  auto all = nda::range::all;
-  const long n_op = D_gnm.extent(0), n_mode = O_mn.extent(0);
-  const nda::matrix<ComplexType> U = orthonormal_modes(O_mn);
-  const long n = U.extent(1);
-  utils::check(D_gnm.extent(1) == n and D_gnm.extent(2) == n and product.extent(0) == n_op and product.extent(1) == n_op and
-                   long(n_fixed.size()) == n_op,
-               "irrep_partners: D(S) is {}x{}x{}, expected {}x{}x{}; product table {}x{}, n_fixed {}", D_gnm.extent(0),
-               D_gnm.extent(1), D_gnm.extent(2), n_op, n, n, product.extent(0), product.extent(1), n_fixed.size());
-  std::vector<nda::matrix<ComplexType>> D;
-  for (long g = 0; g < n_op; ++g) D.emplace_back(D_gnm(g, all, all));
-  for (long a = 0; a < n_op; ++a)
-    for (long b = 0; b < n_op; ++b) {
-      nda::matrix<ComplexType> miss = D[a] * D[b] - D[product(a, b)];
-      utils::check(nda::frobenius_norm(miss) < 1e-2,
-                   "irrep_partners: D(S) D(T) differs from D(ST) by {:.2e} for the operations {}, {}",
-                   nda::frobenius_norm(miss), a, b);
+inline std::vector<std::vector<ComplexType>> characters(nda::array<long, 2> const& product, std::vector<long> const& H) {
+  const long identity = identity_element(product);
+  std::vector<long> generators, orders;
+  std::set<long> generated = {identity};
+  for (long h : H)
+    if (not generated.count(h)) {
+      generators.push_back(h);
+      generated.insert(h);
+      generated = generated_subgroup(product, std::move(generated));
+      long order = 1;
+      for (long power = h; power != identity; power = product(power, h)) ++order;
+      orders.push_back(order);
     }
-  const long identity = detail::identity_element(product);
-  const auto all_subgroups = detail::subgroups(product);
-
-  // 1. user modes in the basis E: A_nm = <E_n|V_m> = (U† O)_nm
-  const nda::matrix<ComplexType> O(O_mn);
-  const nda::matrix<ComplexType> A = nda::dagger(U) * O;
-  std::vector<double> mode_norm(n_mode);
-  for (long m = 0; m < n_mode; ++m) mode_norm[m] = std::sqrt(std::max(0.0, std::real(O(m, m))));
-  const double max_norm = *std::max_element(mode_norm.begin(), mode_norm.end());
-
-  // 2. irreducible blocks of D; the copies of one irrep have equal characters
-  struct isotypic_t {
-    std::vector<ComplexType> character;  // tr D_irrep(g)
-    nda::matrix<ComplexType> V0;         // basis of one copy
-    long n_copy = 1;
-  };
-  std::vector<isotypic_t> irreps;
-  for (auto& V : detail::irreducible_blocks(D)) {
-    std::vector<ComplexType> character(n_op);
-    for (long g = 0; g < n_op; ++g) {
-      nda::matrix<ComplexType> DV = D[g] * V;
-      character[g] = nda::trace(nda::matrix<ComplexType>(nda::dagger(V) * DV));
+  std::vector<std::vector<ComplexType>> result;
+  std::vector<long> exponent(generators.size(), 0);
+  std::vector<ComplexType> chi(product.extent(0));
+  while (true) {
+    // χ along every word in the generators; consistent if two words for one element agree
+    std::vector<bool> set(product.extent(0), false);
+    std::vector<long> queue = {identity};
+    chi[identity] = 1.0;
+    set[identity] = true;
+    bool consistent = true;
+    for (size_t q = 0; q < queue.size(); ++q)
+      for (size_t i = 0; i < generators.size(); ++i) {
+        const long x = product(queue[q], generators[i]);
+        const ComplexType value = chi[queue[q]] * std::polar(1.0, 2.0 * M_PI * double(exponent[i]) / double(orders[i]));
+        if (set[x]) consistent = consistent && std::abs(chi[x] - value) < 1e-8;
+        else {
+          chi[x] = value;
+          set[x] = true;
+          queue.push_back(x);
+        }
+      }
+    if (consistent) {
+      result.emplace_back();
+      for (long h : H) result.back().push_back(chi[h]);
     }
-    // characters of different irreps differ by at least 1 at some element
-    auto same = std::find_if(irreps.begin(), irreps.end(), [&](isotypic_t const& irrep) {
-      for (long g = 0; g < n_op; ++g)
-        if (std::abs(irrep.character[g] - character[g]) > 0.1) return false;
-      return true;
-    });
-    if (same == irreps.end()) irreps.push_back({std::move(character), std::move(V)});
-    else ++same->n_copy;
+    size_t i = 0;
+    while (i < exponent.size() && ++exponent[i] == orders[i]) exponent[i++] = 0;
+    if (i == exponent.size()) return result;
   }
-  // order independent of the random numbers: by dimension, then by the characters, larger first (the identity irrep leads)
-  std::sort(irreps.begin(), irreps.end(), [&](isotypic_t const& a, isotypic_t const& b) {
-    if (a.V0.extent(1) != b.V0.extent(1)) return a.V0.extent(1) < b.V0.extent(1);
+}
+
+/// Character of the representation induced from (H, χ): ψ(g) = (1/|H|) Σ_{x : x⁻¹gx ∈ H} χ(x⁻¹gx).
+inline std::vector<ComplexType> induced_character(nda::array<long, 2> const& product, std::vector<long> const& H,
+                                                  std::vector<ComplexType> const& chi) {
+  const long n = product.extent(0), identity = identity_element(product);
+  std::vector<ComplexType> on_H(n, 0.0), out(n, 0.0);
+  for (size_t h = 0; h < H.size(); ++h) on_H[H[h]] = chi[h];
+  for (long x = 0; x < n; ++x) {
+    long inverse = 0;
+    while (product(x, inverse) != identity) ++inverse;
+    for (long g = 0; g < n; ++g) out[g] += on_H[product(inverse, product(g, x))] / double(H.size());
+  }
+  return out;
+}
+
+/// An irrep in the span of the user modes and the pairs (H, χ) that induce it.
+struct irrep_t {
+  std::vector<ComplexType> character;  ///< ψ(g)
+  long dim = 0, n_copy = 0;
+  std::vector<std::pair<std::vector<long>, std::vector<ComplexType>>> inducers;  ///< (H, χ), Ind χ = ψ
+};
+
+/**
+ * The irreps in the representation D with their multiplicities: the characters ψ = Ind χ over all subgroups H and
+ * one-dimensional characters χ that are irreducible, (1/|G|) Σ_g |ψ(g)|² = 1, and occur in D,
+ * n_copy = (1/|G|) Σ_g ψ(g)* tr D(g). Every irrep of a point group is induced in this way. Ordered by dimension, then by
+ * the characters, the identity irrep first.
+ *
+ * Called by find_irrep_partners.
+ */
+inline std::vector<irrep_t> monomial_irreps(std::vector<nda::matrix<ComplexType>> const& D, nda::array<long, 2> const& product) {
+  const long n_op = D.size(), n = D[0].extent(0);
+  std::vector<irrep_t> irreps;
+  for (auto const& H : subgroups(product)) {
+    const long d = n_op / long(H.size());
+    if (d > n) continue;
+    for (auto& chi : characters(product, H)) {
+      auto psi = induced_character(product, H, chi);
+      double norm2 = 0.0;
+      for (auto const& x : psi) norm2 += std::norm(x) / double(n_op);
+      if (std::abs(norm2 - 1.0) > 0.1) continue;  // reducible
+      // characters of different irreps differ by at least 1 at some element
+      auto same = std::find_if(irreps.begin(), irreps.end(), [&](irrep_t const& irrep) {
+        for (long g = 0; g < n_op; ++g)
+          if (std::abs(irrep.character[g] - psi[g]) > 0.1) return false;
+        return true;
+      });
+      if (same == irreps.end()) {
+        ComplexType n_copy = 0.0;
+        for (long g = 0; g < n_op; ++g) n_copy += std::conj(psi[g]) * nda::trace(D[g]) / double(n_op);
+        same = irreps.insert(irreps.end(), {std::move(psi), d, std::lround(n_copy.real()), {}});
+      }
+      same->inducers.emplace_back(H, std::move(chi));
+    }
+  }
+  irreps.erase(std::remove_if(irreps.begin(), irreps.end(), [](irrep_t const& irrep) { return irrep.n_copy <= 0; }),
+               irreps.end());
+  std::sort(irreps.begin(), irreps.end(), [&](irrep_t const& a, irrep_t const& b) {
+    if (a.dim != b.dim) return a.dim < b.dim;
     for (long g = 0; g < n_op; ++g) {
       const ComplexType diff = a.character[g] - b.character[g];
       if (std::abs(diff.real()) > 0.1) return diff.real() > 0;
@@ -304,137 +305,210 @@ inline std::vector<irrep_partners_t> find_irrep_partners(nda::array<ComplexType,
     }
     return false;
   });
+  long spanned = 0;
+  for (auto const& irrep : irreps) spanned += irrep.dim * irrep.n_copy;
+  utils::check(spanned == n, "irrep_partners: D(S) holds irreps of total dimension {}, expected {}; is it a unitary representation?",
+               spanned, n);
+  return irreps;
+}
 
-  std::vector<irrep_partners_t> out;
+/// The first partners of all copies of an irrep for one (H, χ).
+struct first_partners_t {
+  nda::matrix<ComplexType> phi;  ///< (n_basis, n_copy) in the basis E
+  double overlap = 0.0;          ///< |<φ_0|V_m>| / |V_m| of the first one, with its mode m
+  long mode = 0;
+};
+
+/**
+ * Orthonormalized projections of user modes onto the first-partner space (pivoted Gram-Schmidt): the closest mode first,
+ * ties to the highest mode index. With one copy, <φ|V_m> is real and positive.
+ *
+ * Called by find_irrep_partners for every candidate (H, χ).
+ *
+ * @param projected - [INPUT] (n_basis, n_modes), the user modes projected onto the first-partner space, in the basis E
+ * @param norm      - [INPUT] |V_m| (mode_norms), 0 for a vanishing mode
+ */
+inline first_partners_t first_partners(nda::matrix<ComplexType> projected, std::vector<double> const& norm, long n_copy) {
+  auto all = nda::range::all;
+  const long n = projected.extent(0), n_mode = projected.extent(1);
+  first_partners_t out{nda::matrix<ComplexType>(n, n_copy)};
+  for (long a = 0; a < n_copy; ++a) {
+    std::vector<double> overlap(n_mode, 0.0);
+    for (long m = 0; m < n_mode; ++m)
+      if (norm[m] > 0.0) overlap[m] = nda::norm(projected(all, m)) / norm[m];
+    const double largest = *std::max_element(overlap.begin(), overlap.end());
+    utils::check(largest > 1e-6, "irrep_partners: the user modes span only {} of the {} first partners", a, n_copy);
+    long m = n_mode - 1;
+    while (overlap[m] < (1.0 - 1e-3) * largest) --m;
+    nda::array<ComplexType, 1> phi = projected(all, m);
+    phi /= ComplexType(nda::norm(phi));
+    out.phi(all, a) = phi;
+    for (long m2 = 0; m2 < n_mode; ++m2) {
+      ComplexType proj = 0.0;
+      for (long i = 0; i < n; ++i) proj += std::conj(phi(i)) * projected(i, m2);
+      projected(all, m2) -= proj * phi;
+    }
+    if (a == 0) {
+      out.overlap = largest;
+      out.mode = m;
+    }
+  }
+  return out;
+}
+
+}  // namespace detail
+
+/**
+ * For every irrep in the span of the user modes: subgroup H, character χ, coset representatives, first partners of all
+ * copies and the expansion of the user modes in the partners (see irrep_partners_t).
+ *
+ * The operations in use are the largest subgroup G whose operations have a residual r(S) < residual_limit
+ * (detail::closed_operations), so that modes which break a symmetry are treated without it. Among all (H, χ) that induce
+ * an irrep, |H| = |G|/d, the one with the fewest k representatives is taken, (1/(2|H|)) Σ_{S∈H} n_fixed(S) (Burnside's
+ * lemma for H × {1, transpose}). Ties: a real χ; then an H that an earlier irrep of the result uses (every distinct H
+ * costs the caller a setup); then the candidate with the first partner closest to one user mode, |<φ|V_m>| / |V_m| with
+ * φ in the partner space; then the highest mode index m; then the first in the order of subgroups and characters.
+ * With several copies, the first partners are the orthonormalized projections of user modes, the closest one first; with
+ * one copy, <φ|V_m> is real and positive. The irreps are ordered by dimension, then by their characters, the identity
+ * irrep first.
+ *
+ * Called by find_lr_partners (methods/SCF/lr_partners.cpp) on one rank, before any solve.
+ *
+ * @param S_gmn   - [INPUT] (n_ops, n_modes, n_modes), <V_m|S_g V_n>; the identity gives the overlap <V_m|V_n>
+ * @param product - [INPUT] (n_ops, n_ops), index of the operation S_a∘S_b
+ * @param n_fixed - [INPUT] per operation S: number of mesh points k with Sk = k plus the number with -Sk - Q = k
+ */
+inline irrep_partner_result_t find_irrep_partners(nda::array_const_view<ComplexType, 3> S_gmn,
+                                                  nda::array<long, 2> const& product, std::vector<long> const& n_fixed,
+                                                  double residual_limit) {
+  auto all = nda::range::all;
+  const long n_g = S_gmn.extent(0), n_mode = S_gmn.extent(1);
+  utils::check(S_gmn.extent(2) == n_mode and product.extent(0) == n_g and product.extent(1) == n_g and
+                   long(n_fixed.size()) == n_g,
+               "irrep_partners: S_gmn is {}x{}x{}; product table {}x{}, n_fixed {}", n_g, n_mode, S_gmn.extent(2),
+               product.extent(0), product.extent(1), n_fixed.size());
+
+  // 1. basis E = V U from O, D(S) = U† S_gmn U and r(S)² = 1 - ‖D(S)‖²/n_basis
+  const nda::matrix<ComplexType> O(S_gmn(detail::identity_element(product), all, all));
+  const nda::matrix<ComplexType> U = detail::orthonormal_modes(O);
+  const long n = U.extent(1);
+  irrep_partner_result_t result;
+  std::vector<nda::matrix<ComplexType>> D_g;
+  for (long g = 0; g < n_g; ++g) {
+    const nda::matrix<ComplexType> M(S_gmn(g, all, all));
+    const nda::matrix<ComplexType> MU = M * U;
+    D_g.emplace_back(nda::dagger(U) * MU);
+    const double norm = nda::frobenius_norm(D_g.back());
+    result.residual.push_back(std::sqrt(std::max(0.0, 1.0 - norm * norm / double(n))));
+  }
+
+  // 2. the group G in use; from here on the operations are numbered within G
+  result.operations = detail::closed_operations(result.residual, residual_limit, product);
+  auto const& kept = result.operations;
+  const long n_op = kept.size();
+  std::vector<nda::matrix<ComplexType>> D;
+  nda::array<long, 2> table(n_op, n_op);
+  for (long a = 0; a < n_op; ++a) {
+    D.push_back(D_g[kept[a]]);
+    for (long b = 0; b < n_op; ++b)
+      table(a, b) = std::lower_bound(kept.begin(), kept.end(), product(kept[a], kept[b])) - kept.begin();
+  }
+  for (long a = 0; a < n_op; ++a)
+    for (long b = 0; b < n_op; ++b) {
+      nda::matrix<ComplexType> miss = D[a] * D[b] - D[table(a, b)];
+      utils::check(nda::frobenius_norm(miss) < 1e-2,
+                   "irrep_partners: D(S) D(T) differs from D(ST) by {:.2e} for the operations {}, {}",
+                   nda::frobenius_norm(miss), kept[a], kept[b]);
+    }
+  const long identity = detail::identity_element(table);
+
+  // 3. user modes in the basis E: A_nm = <E_n|V_m> = (U† O)_nm
+  const nda::matrix<ComplexType> A = nda::dagger(U) * O;
+  const auto mode_norm = mode_norms(O);
+
   long n_partner = 0;
-  for (auto const& irrep : irreps) {
-    nda::matrix<ComplexType> const& V0 = irrep.V0;
-    const long d = V0.extent(1), n_copy = irrep.n_copy;
-    // projector on all copies of the irrep, Π = (d/|G|) Σ_g tr D_irrep(g)* D(g); its error is that of D
+  for (auto const& irrep : detail::monomial_irreps(D, table)) {
+    const long d = irrep.dim, n_copy = irrep.n_copy;
+    // 4. projector on all copies of the irrep, Π = (d/|G|) Σ_g ψ(g)* D(g); its error is that of D
     nda::matrix<ComplexType> isotypic(n, n);
     isotypic() = ComplexType(0.0);
     for (long g = 0; g < n_op; ++g) isotypic += std::conj(irrep.character[g]) * D[g] * ComplexType(double(d) / double(n_op));
+    const nda::matrix<ComplexType> isotypic_modes = isotypic * A;
 
-    // 3. candidates (H, χ): |H| = |G|/d, χ a one-dimensional block of the irrep on H, fewest k representatives
+    // 5. the best (H, χ)
     struct candidate_t {
-      long n_rep = 0, mode = 0;
-      bool real = false;
-      double overlap = 0.0;
+      long n_rep = 0;
+      bool real = false, used = false;
       std::vector<long> subgroup;
       std::vector<ComplexType> chi;
-      nda::matrix<ComplexType> first;  // (n, n_copy): first partners in the basis E
+      detail::first_partners_t first;
     };
     std::optional<candidate_t> best;
-    for (auto const& H : all_subgroups) {
-      if (long(H.size()) * d != n_op) continue;
+    for (auto const& [H, chi] : irrep.inducers) {
       // k representatives = orbits of H × {1, transpose} = (1/(2|H|)) Σ_{S∈H} n_fixed(S)
       long fixed = 0;
-      for (long h : H) fixed += n_fixed[h];
+      for (long h : H) fixed += n_fixed[kept[h]];
       utils::check(fixed % (2 * long(H.size())) == 0, "irrep_partners: n_fixed does not give an integer orbit count");
-      const long n_rep = fixed / (2 * long(H.size()));
-      if (best and n_rep > best->n_rep) continue;
-      std::vector<nda::matrix<ComplexType>> D_H;
-      for (long h : H) {
-        nda::matrix<ComplexType> DV = D[h] * V0;
-        D_H.emplace_back(nda::dagger(V0) * DV);
+      candidate_t c;
+      c.n_rep = fixed / (2 * long(H.size()));
+      c.real = std::all_of(chi.begin(), chi.end(), [](ComplexType x) { return std::abs(x.imag()) < 1e-2; });
+      c.used = std::any_of(result.irreps.begin(), result.irreps.end(), [&](irrep_partners_t const& p) {
+        return std::equal(H.begin(), H.end(), p.subgroup.begin(), p.subgroup.end(),
+                          [&](long h, long g) { return kept[h] == g; });
+      });
+      if (best and std::tuple(c.n_rep, not c.real, not c.used) > std::tuple(best->n_rep, not best->real, not best->used))
+        continue;
+      c.subgroup = H;
+      c.chi = chi;
+      // P_χ = (1/|H|) Σ_{S∈H} χ(S)* D(S); P_χ on the isotypic space spans the first partners of all copies
+      nda::matrix<ComplexType> P(n, n);
+      P() = ComplexType(0.0);
+      for (long h = 0; h < long(H.size()); ++h) P += std::conj(chi[h]) * D[H[h]] / ComplexType(double(H.size()));
+      c.first = detail::first_partners(nda::matrix<ComplexType>(P * isotypic_modes), mode_norm, n_copy);
+      bool better = not best or
+          std::tuple(c.n_rep, not c.real, not c.used) < std::tuple(best->n_rep, not best->real, not best->used);
+      if (not better) {
+        if (std::abs(c.first.overlap - best->first.overlap) > 1e-3 * best->first.overlap)
+          better = c.first.overlap > best->first.overlap;
+        else
+          better = c.first.mode > best->first.mode;
       }
-      for (auto const& v : detail::irreducible_blocks(D_H)) {
-        if (v.extent(1) != 1) continue;
-        candidate_t c;
-        c.n_rep = n_rep;
-        c.subgroup = H;
-        c.real = true;
-        // χ(h) = v† D(h) v, rounded to the root of unity of the order of h
-        for (long h = 0; h < long(H.size()); ++h) {
-          nda::matrix<ComplexType> Dv = D_H[h] * v;
-          const ComplexType value = nda::matrix<ComplexType>(nda::dagger(v) * Dv)(0, 0);
-          long order = 1;
-          for (long power = H[h]; power != identity; power = product(power, H[h])) ++order;
-          const long exponent = (std::lround(std::arg(value) * double(order) / (2.0 * M_PI)) + order) % order;
-          ComplexType root = std::polar(1.0, 2.0 * M_PI * double(exponent) / double(order));
-          // exact 0, ±1/2, ±1 in real and imaginary part
-          auto exact = [](double x) { return std::abs(x - std::round(2.0 * x) / 2.0) < 1e-12 ? std::round(2.0 * x) / 2.0 : x; };
-          root = ComplexType(exact(root.real()), exact(root.imag()));
-          c.chi.push_back(root);
-          c.real = c.real and std::abs(root.imag()) < 1e-2;
-        }
-        // 4. P_χ = (1/|H|) Σ_{S∈H} χ(S)* D(S); P_χ on the isotypic space spans the first partners of all copies
-        nda::matrix<ComplexType> P(n, n);
-        P() = ComplexType(0.0);
-        for (long h = 0; h < long(H.size()); ++h) P += std::conj(c.chi[h]) * D[H[h]] / ComplexType(double(H.size()));
-        nda::matrix<ComplexType> residual = P * nda::matrix<ComplexType>(isotypic * A);
-        // pivoted Gram-Schmidt of the projected user modes: the closest one first, ties to the highest mode index
-        c.first = nda::matrix<ComplexType>(n, n_copy);
-        for (long a = 0; a < n_copy; ++a) {
-          std::vector<double> overlap(n_mode, 0.0);
-          for (long m = 0; m < n_mode; ++m)
-            if (mode_norm[m] > 1e-4 * max_norm) overlap[m] = nda::norm(residual(all, m)) / mode_norm[m];
-          const double largest = *std::max_element(overlap.begin(), overlap.end());
-          utils::check(largest > 1e-6, "irrep_partners: the user modes span only {} of the {} first partners", a, n_copy);
-          long m = n_mode - 1;
-          while (overlap[m] < (1.0 - 1e-3) * largest) --m;
-          nda::array<ComplexType, 1> phi = residual(all, m);
-          phi /= ComplexType(nda::norm(phi));
-          c.first(all, a) = phi;
-          for (long m2 = 0; m2 < n_mode; ++m2) {
-            ComplexType proj = 0.0;
-            for (long i = 0; i < n; ++i) proj += std::conj(phi(i)) * residual(i, m2);
-            residual(all, m2) -= proj * phi;
-          }
-          if (a == 0) {
-            c.overlap = largest;
-            c.mode = m;
-          }
-        }
-        // selection: fewest representatives, real χ, largest overlap, highest mode index
-        bool better = not best;
-        if (best) {
-          if (c.n_rep != best->n_rep) better = c.n_rep < best->n_rep;
-          else if (c.real != best->real) better = c.real;
-          else if (std::abs(c.overlap - best->overlap) > 1e-3 * best->overlap) better = c.overlap > best->overlap;
-          else if (c.mode != best->mode) better = c.mode > best->mode;
-          // two characters of one subgroup (χ, χ*): the larger one, independent of their order in the blocks
-          else if (c.subgroup == best->subgroup)
-            better = std::lexicographical_compare(best->chi.begin(), best->chi.end(), c.chi.begin(), c.chi.end(),
-                                                  [](ComplexType a, ComplexType b) {
-                                                    return std::make_pair(a.imag(), a.real()) < std::make_pair(b.imag(), b.real());
-                                                  });
-        }
-        if (better) best = std::move(c);
-      }
+      if (better) best = std::move(c);
     }
     utils::check(best.has_value(), "irrep_partners: an irrep of dimension {} is induced from no subgroup", d);
 
-    // 5. coset representatives T_i of H in G, T_0 = E
-    irrep_partners_t p;
-    p.dim = d;
-    p.subgroup = best->subgroup;
-    p.chi = best->chi;
+    // 6. coset representatives T_i of H in G, T_0 = E
+    std::vector<long> coset;
     std::set<long> covered;
     auto add_coset = [&](long g) {
       if (covered.count(g)) return;
-      p.coset.push_back(g);
-      for (long h : p.subgroup) covered.insert(product(g, h));
+      coset.push_back(g);
+      for (long h : best->subgroup) covered.insert(table(g, h));
     };
     add_coset(identity);
     for (long g = 0; g < n_op; ++g) add_coset(g);
-    utils::check(long(p.coset.size()) == d, "irrep_partners: {} cosets of a subgroup of index {}", p.coset.size(), d);
+    utils::check(long(coset.size()) == d, "irrep_partners: {} cosets of a subgroup of index {}", coset.size(), d);
 
-    // 6. partner(α, ·) = (U φ_α)^T and C(α, i, m) = <T_i φ_α|V_m> = [(D(T_i) φ_α)† A]_m
-    nda::matrix<ComplexType> coefficients = U * best->first;
+    // 7. partner(α, ·) = (U φ_α)^T and C(α, i, m) = <T_i φ_α|V_m> = [(D(T_i) φ_α)† A]_m
+    irrep_partners_t p;
+    p.dim = d;
+    p.chi = best->chi;
+    for (long h : best->subgroup) p.subgroup.push_back(kept[h]);
+    nda::matrix<ComplexType> coefficients = U * best->first.phi;
     p.partner = nda::array<ComplexType, 2>(n_copy, n_mode);
     for (long a = 0; a < n_copy; ++a) p.partner(a, all) = coefficients(all, a);
     p.C = nda::array<ComplexType, 3>(n_copy, d, n_mode);
     for (long i = 0; i < d; ++i) {
-      nda::matrix<ComplexType> phi_i = D[p.coset[i]] * best->first;
+      nda::matrix<ComplexType> phi_i = D[coset[i]] * best->first.phi;
       nda::matrix<ComplexType> C_i = nda::dagger(phi_i) * A;
       p.C(all, i, all) = C_i;
+      p.coset.push_back(kept[coset[i]]);
     }
     n_partner += d * n_copy;
-    out.push_back(std::move(p));
+    result.irreps.push_back(std::move(p));
   }
   utils::check(n_partner == n, "irrep_partners: {} partners for a span of dimension {}", n_partner, n);
-  return out;
+  return result;
 }
 
 /**

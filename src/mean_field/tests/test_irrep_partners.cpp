@@ -85,19 +85,16 @@ nda::array<long, 2> product_table(std::vector<real_t> const& ops) {
   return table;
 }
 
-// Images of every point of the Gamma-centred mesh under k -> R k and k -> -R k; latt has the lattice vectors as rows.
-struct mesh_images_t {
-  std::vector<std::vector<long>> rotated, reversed;
-  std::vector<long> n_fixed;
-};
-mesh_images_t mesh_images(std::vector<real_t> const& ops, std::array<long, 3> const& mesh, real_t const& latt) {
+// Per operation: number of points k of the Gamma-centred mesh with R k = k plus the number with -R k = k; latt has the
+// lattice vectors as rows.
+std::vector<long> mesh_fixed_points(std::vector<real_t> const& ops, std::array<long, 3> const& mesh, real_t const& latt) {
   const long nk = mesh[0] * mesh[1] * mesh[2];
   real_t recv = latt;
   nda::inverse3_in_place(recv);  // k_cart = recv f, f crystal coordinates; f = latt k_cart
-  mesh_images_t images;
+  std::vector<long> n_fixed;
   for (auto const& R : ops) {
-    std::vector<long> rotated(nk), reversed(nk);
     real_t M = latt * real_t(R * recv);
+    long fixed = 0;
     for (long k = 0; k < nk; ++k) {
       const std::array<long, 3> n = {k / (mesh[1] * mesh[2]), (k / mesh[2]) % mesh[1], k % mesh[2]};
       for (double sign : {1.0, -1.0}) {
@@ -109,95 +106,37 @@ mesh_images_t mesh_images(std::vector<real_t> const& ops, std::array<long, 3> co
           REQUIRE(std::abs(x - std::round(x)) < 1e-8);
           image = image * mesh[i] + ((std::lround(x) % mesh[i]) + mesh[i]) % mesh[i];
         }
-        (sign > 0 ? rotated : reversed)[k] = image;
+        fixed += (image == k);
       }
     }
-    long fixed = 0;
-    for (long k = 0; k < nk; ++k) fixed += (rotated[k] == k) + (reversed[k] == k);
-    images.rotated.push_back(rotated);
-    images.reversed.push_back(reversed);
-    images.n_fixed.push_back(fixed);
+    n_fixed.push_back(fixed);
   }
-  return images;
+  return n_fixed;
 }
 
-// Number of orbits of H x {1, transpose} on the mesh, counted explicitly.
-long orbit_count(mesh_images_t const& images, std::vector<long> const& H) {
-  const long nk = images.rotated[0].size();
-  std::vector<bool> seen(nk, false);
-  long count = 0;
-  for (long k = 0; k < nk; ++k) {
-    if (seen[k]) continue;
-    ++count;
-    std::vector<long> stack = {k};
-    seen[k] = true;
-    while (not stack.empty()) {
-      const long i = stack.back();
-      stack.pop_back();
-      for (long h : H)
-        for (long j : {images.rotated[h][i], images.reversed[h][i]})
-          if (not seen[j]) {
-            seen[j] = true;
-            stack.push_back(j);
-          }
-    }
-  }
-  return count;
-}
-
-// All one-dimensional characters of the subgroup H: every assignment of roots of unity to generators that is consistent.
-std::vector<std::map<long, ComplexType>> characters(nda::array<long, 2> const& product, std::vector<long> const& H) {
+// detail::characters(H) are |H / [H, H]| different homomorphisms of H, i.e. all its one-dimensional characters.
+void check_characters(nda::array<long, 2> const& product, std::vector<long> const& H) {
   const long e = mf::detail::identity_element(product);
-  std::vector<long> generators;
-  std::set<long> generated = {e};
-  for (long h : H)
-    if (not generated.count(h)) {
-      generators.push_back(h);
-      std::set<long> with = generated;
-      with.insert(h);
-      generated = mf::detail::generated_subgroup(product, with);
-    }
-  std::vector<std::map<long, ComplexType>> result;
-  std::vector<long> order, choice(generators.size(), 0);
-  for (long g : generators) {
-    long m = 1;
-    for (long p = g; p != e; p = product(p, g)) ++m;
-    order.push_back(m);
-  }
-  while (true) {
-    std::map<long, ComplexType> chi = {{e, 1.0}};
-    std::vector<long> queue = {e};
-    bool consistent = true;
-    for (size_t q = 0; q < queue.size(); ++q)
-      for (size_t i = 0; i < generators.size(); ++i) {
-        const long x = product(queue[q], generators[i]);
-        const ComplexType value = chi[queue[q]] * std::polar(1.0, 2.0 * M_PI * double(choice[i]) / double(order[i]));
-        if (chi.count(x)) consistent = consistent && std::abs(chi[x] - value) < 1e-8;
-        else {
-          chi[x] = value;
-          queue.push_back(x);
-        }
-      }
-    if (consistent) result.push_back(chi);
-    size_t i = 0;
-    while (i < choice.size() && ++choice[i] == order[i]) choice[i++] = 0;
-    if (i == choice.size()) return result;
-  }
-}
-
-// Character of the representation induced from (H, chi): (1/|H|) sum_{x: x^-1 g x in H} chi(x^-1 g x)
-std::vector<ComplexType> induced_character(nda::array<long, 2> const& product, std::map<long, ComplexType> const& chi) {
-  const long n = product.extent(0), e = mf::detail::identity_element(product);
-  std::vector<ComplexType> out(n, 0.0);
-  for (long x = 0; x < n; ++x) {
-    long inverse = 0;
-    while (product(x, inverse) != e) ++inverse;
-    for (long g = 0; g < n; ++g) {
-      auto it = chi.find(product(inverse, product(g, x)));
-      if (it != chi.end()) out[g] += it->second / double(chi.size());
+  std::vector<long> inverse(product.extent(0));
+  for (long a : H)
+    for (long b : H)
+      if (product(a, b) == e) inverse[a] = b;
+  std::set<long> commutators;
+  for (long a : H)
+    for (long b : H) commutators.insert(product(product(a, b), product(inverse[a], inverse[b])));
+  const auto all_chi = mf::detail::characters(product, H);
+  REQUIRE(all_chi.size() * mf::detail::generated_subgroup(product, commutators).size() == H.size());
+  for (size_t x = 0; x < all_chi.size(); ++x) {
+    std::map<long, ComplexType> chi;
+    for (size_t h = 0; h < H.size(); ++h) chi[H[h]] = all_chi[x][h];
+    for (long a : H)
+      for (long b : H) REQUIRE(std::abs(chi[product(a, b)] - chi[a] * chi[b]) < 1e-12);
+    for (size_t y = 0; y < x; ++y) {
+      double miss = 0.0;
+      for (size_t h = 0; h < H.size(); ++h) miss = std::max(miss, std::abs(all_chi[x][h] - all_chi[y][h]));
+      REQUIRE(miss > 0.5);
     }
   }
-  return out;
 }
 
 matrix_t random_matrix(std::mt19937& gen, long n, long m) {
@@ -211,26 +150,23 @@ matrix_t random_matrix(std::mt19937& gen, long n, long m) {
   return A;
 }
 
-// User modes V (columns, in a space with the unitary representation D0) and the finder's inputs O and D.
+// User modes V (columns, in a space with the unitary representation D0) and the finder's input <V_m|D0(S) V_n>.
 struct modes_t {
   matrix_t V;
-  nda::array<ComplexType, 2> O;
-  nda::array<ComplexType, 3> D;
+  nda::array<ComplexType, 3> S;
 };
 modes_t make_modes(std::vector<matrix_t> const& D0, matrix_t const& V) {
-  modes_t modes{V, nda::array<ComplexType, 2>(matrix_t(nda::dagger(V) * V)), {}};
-  matrix_t U = mf::orthonormal_modes(modes.O);
-  matrix_t E = V * U;
-  modes.D = nda::array<ComplexType, 3>(long(D0.size()), U.extent(1), U.extent(1));
+  modes_t modes{V, nda::array<ComplexType, 3>(long(D0.size()), V.extent(1), V.extent(1))};
   for (long g = 0; g < long(D0.size()); ++g) {
-    matrix_t DE = D0[g] * E;
-    modes.D(g, all, all) = matrix_t(nda::dagger(E) * DE);
+    matrix_t DV = D0[g] * V;
+    modes.S(g, all, all) = matrix_t(nda::dagger(V) * DV);
   }
   return modes;
 }
 
+// mode and row are per user mode (column of V, row of the hessian), relative to that mode, whatever its norm
 struct errors_t {
-  double orthonormal = 0, span = 0, character = 0, hessian = 0, response = 0;
+  double orthonormal = 0, span = 0, character = 0, hessian = 0, response = 0, mode = 0, row = 0;
 };
 
 /*
@@ -278,22 +214,33 @@ void check_partners(std::vector<mf::irrep_partners_t> const& irreps, std::vector
   worst.span = std::max(worst.span, nda::frobenius_norm(matrix_t(V_rebuilt - V)) / nda::frobenius_norm(V));
   worst.hessian = std::max(worst.hessian, nda::frobenius_norm(matrix_t(H_rebuilt - H)) / nda::frobenius_norm(H));
   worst.response = std::max(worst.response, nda::frobenius_norm(matrix_t(response - XV)) / nda::frobenius_norm(XV));
+  for (long m = 0; m < n_mode; ++m) {
+    const double size = nda::norm(V(all, m));
+    if (size < 1e-12 * nda::frobenius_norm(V)) continue;  // a vanishing mode
+    worst.mode = std::max(worst.mode, nda::norm(nda::array<ComplexType, 1>(V_rebuilt(all, m) - V(all, m))) / size);
+    worst.row = std::max(worst.row, nda::norm(nda::array<ComplexType, 1>(H_rebuilt(m, all) - H(m, all))) /
+                                        nda::norm(nda::array<ComplexType, 1>(H(m, all))));
+  }
 }
 
 /*
- * Compare each (H, chi, T) with an exhaustive search over all subgroups of the right order and all their characters:
- * (H, chi) induces the character of its partners, H has the fewest mesh orbits among all pairs that induce it (Burnside
- * count = explicit orbit count), and chi is real if one of the cheapest pairs has a real character.
+ * Compare each (H, chi, T) with all subgroups of the right order and all their characters: (H, chi) induces the character
+ * of its partners, H has the fewest k representatives (Burnside) among all pairs that induce it, and chi is real if one of
+ * the cheapest pairs has a real character.
  */
 void check_selection(std::vector<mf::irrep_partners_t> const& irreps, nda::array<long, 2> const& product,
-                     mesh_images_t const& images, std::vector<matrix_t> const& D0, matrix_t const& V) {
+                     std::vector<long> const& n_fixed, std::vector<matrix_t> const& D0, matrix_t const& V) {
   auto real = [](auto const& chi) {
-    return std::all_of(chi.begin(), chi.end(), [](auto const& c) { return std::abs(c.second.imag()) < 1e-8; });
+    return std::all_of(chi.begin(), chi.end(), [](ComplexType c) { return std::abs(c.imag()) < 1e-8; });
+  };
+  auto n_rep = [&](std::vector<long> const& H) {
+    long fixed = 0;
+    for (long h : H) fixed += n_fixed[h];
+    REQUIRE(fixed % (2 * long(H.size())) == 0);
+    return fixed / (2 * long(H.size()));
   };
   for (auto const& p : irreps) {
-    std::map<long, ComplexType> chosen;
-    for (size_t h = 0; h < p.subgroup.size(); ++h) chosen[p.subgroup[h]] = p.chi[h];
-    const auto character = induced_character(product, chosen);
+    const auto character = mf::detail::induced_character(product, p.subgroup, p.chi);
     matrix_t first = V * matrix_t(nda::transpose(matrix_t(p.partner)));
     for (size_t g = 0; g < D0.size(); ++g) {
       ComplexType trace = 0.0;
@@ -303,17 +250,13 @@ void check_selection(std::vector<mf::irrep_partners_t> const& irreps, nda::array
       }
       REQUIRE(std::abs(trace - character[g]) < 1e-8);
     }
-    long fixed = 0;
-    for (long h : p.subgroup) fixed += images.n_fixed[h];
-    const long count = orbit_count(images, p.subgroup);
-    REQUIRE(fixed == 2 * long(p.subgroup.size()) * count);
     long cheapest = -1;
     bool cheapest_real = false;
     for (auto const& H : mf::detail::subgroups(product)) {
       if (H.size() != p.subgroup.size()) continue;
-      const long cost = orbit_count(images, H);
-      for (auto const& chi : characters(product, H)) {
-        const auto other = induced_character(product, chi);
+      const long cost = n_rep(H);
+      for (auto const& chi : mf::detail::characters(product, H)) {
+        const auto other = mf::detail::induced_character(product, H, chi);
         double miss = 0.0;
         for (size_t g = 0; g < D0.size(); ++g) miss = std::max(miss, std::abs(other[g] - character[g]));
         if (miss > 1e-6) continue;
@@ -324,8 +267,8 @@ void check_selection(std::vector<mf::irrep_partners_t> const& irreps, nda::array
           cheapest_real = cheapest_real || real(chi);
       }
     }
-    REQUIRE(count == cheapest);
-    REQUIRE(real(chosen) == cheapest_real);
+    REQUIRE(n_rep(p.subgroup) == cheapest);
+    REQUIRE(real(p.chi) == cheapest_real);
   }
 }
 
@@ -338,19 +281,71 @@ double compare_partners(std::vector<mf::irrep_partners_t> const& a, std::vector<
     REQUIRE(a[r].partner.extent(0) == b[r].partner.extent(0));
     REQUIRE(a[r].subgroup == b[r].subgroup);
     REQUIRE(a[r].coset == b[r].coset);
-    for (size_t h = 0; h < a[r].chi.size(); ++h) REQUIRE(a[r].chi[h] == b[r].chi[h]);
+    for (size_t h = 0; h < a[r].chi.size(); ++h) REQUIRE(std::abs(a[r].chi[h] - b[r].chi[h]) < 1e-12);
     worst = std::max(worst, nda::frobenius_norm(matrix_t(a[r].partner - b[r].partner)) /
                                 nda::frobenius_norm(matrix_t(a[r].partner)));
   }
   return worst;
 }
 
+// The finder with the residual limit of the source covariance, for exactly covariant modes: all operations are in use.
+std::vector<mf::irrep_partners_t> find_partners(nda::array<ComplexType, 3> const& S, nda::array<long, 2> const& product,
+                                                std::vector<long> const& n_fixed, double limit = 1e-4) {
+  auto result = mf::find_irrep_partners(S, product, n_fixed, limit);
+  REQUIRE(long(result.operations.size()) == S.extent(0));
+  return result.irreps;
+}
+
+// The vector representation on n_copy sets of x, y, z.
+std::vector<matrix_t> vector_representation(std::vector<real_t> const& ops, long n_copy) {
+  std::vector<matrix_t> D0;
+  for (auto const& R : ops) {
+    matrix_t D(3 * n_copy, 3 * n_copy);
+    D() = 0.0;
+    for (long c = 0; c < n_copy; ++c)
+      for (long i = 0; i < 3; ++i)
+        for (long j = 0; j < 3; ++j) D(3 * c + i, 3 * c + j) = R(i, j);
+    D0.push_back(D);
+  }
+  return D0;
+}
+
+// T_d: the operations of O_h that keep the tetrahedron, det R = product of the signs of the permutation matrix
+std::vector<real_t> tetrahedral_operations() {
+  std::vector<real_t> td;
+  for (auto const& R : cubic_operations()) {
+    double sign = 1.0;
+    for (int i = 0; i < 3; ++i)
+      for (int j = 0; j < 3; ++j)
+        if (R(i, j) != 0.0) sign *= R(i, j);
+    if (sign > 0) td.push_back(R);
+  }
+  return td;
+}
+
+// D_g = the permutation of G on itself (the regular representation) plus two vector representations
+std::vector<matrix_t> mixed_representation(std::vector<real_t> const& ops, nda::array<long, 2> const& product) {
+  const long n_op = ops.size(), dim = 6 + n_op;
+  std::vector<matrix_t> D0;
+  for (long g = 0; g < n_op; ++g) {
+    matrix_t D(dim, dim);
+    D() = 0.0;
+    for (long i = 0; i < 3; ++i)
+      for (long j = 0; j < 3; ++j) D(i, j) = D(3 + i, 3 + j) = ops[g](i, j);
+    for (long y = 0; y < n_op; ++y) D(6 + product(g, y), 6 + y) = 1.0;
+    D0.push_back(D);
+  }
+  return D0;
+}
+
 }  // namespace
 
-// All 32 point groups (subgroups of O_h and D_6h, one per class). User modes: random combinations, more than the span,
-// of two vector representations and the regular one. The finder's partners are compared with these representations
-// (check_partners) and its (H, chi) with an exhaustive search (check_selection). Then D(S) with noise of size 1e-6 and
-// 5e-5 (the source covariance limit is 1e-4) gives the same irreps, H, chi and T, and partners within 100 x noise.
+// All 32 point groups (subgroups of O_h and D_6h, one per class; 98 and 54 subgroups). User modes: random combinations,
+// more than the span, of two vector representations and the regular one. The finder's partners are compared with these
+// representations (check_partners) and its (H, chi) with all pairs of the right order (check_selection), for the cubic
+// groups also on a 2^3 mesh, where real and complex chi tie in the number of k representatives. Then D(S) with noise of
+// size 1e-6 and 5e-5 (the source covariance limit is 1e-4) gives the same irreps, H, chi and T, and partners within
+// 100 x noise; the residual limit is raised there, as random noise in D(S) is not the leak of a non-covariant source.
 TEST_CASE("irrep_partners_point_groups", "[irrep_partners]") {
   std::mt19937 gen(11);
   std::set<std::vector<std::pair<long, long>>> seen;
@@ -365,6 +360,8 @@ TEST_CASE("irrep_partners_point_groups", "[irrep_partners]") {
   };
   const family_t cubic{cubic_operations(), {4, 4, 4}, {{1., 0., 0.}, {0., 1., 0.}, {0., 0., 1.}}};
   const family_t hexagonal{hexagonal_operations(), {3, 3, 2}, {{1., 0., 0.}, {-.5, std::sqrt(3.) / 2, 0.}, {0., 0., 1.6}}};
+  REQUIRE(mf::detail::subgroups(product_table(cubic.ops)).size() == 98);
+  REQUIRE(mf::detail::subgroups(product_table(hexagonal.ops)).size() == 54);
   for (auto const& family : {cubic, hexagonal}) {
     for (auto const& group : mf::detail::subgroups(product_table(family.ops))) {
       // one group of every (trace, determinant) content
@@ -382,33 +379,37 @@ TEST_CASE("irrep_partners_point_groups", "[irrep_partners]") {
 
       const long n_op = ops.size(), dim = 6 + n_op;
       const auto product = product_table(ops);
-      std::vector<matrix_t> D0;
-      for (long g = 0; g < n_op; ++g) {
-        matrix_t D(dim, dim);
-        D() = 0.0;
-        for (long i = 0; i < 3; ++i)
-          for (long j = 0; j < 3; ++j) D(i, j) = D(3 + i, 3 + j) = ops[g](i, j);
-        for (long y = 0; y < n_op; ++y) D(6 + product(g, y), 6 + y) = 1.0;
-        D0.push_back(D);
-      }
-      const auto images = mesh_images(ops, family.mesh, family.latt);
-      auto modes = make_modes(D0, random_matrix(gen, dim, dim + 2));
-      const auto irreps = mf::find_irrep_partners(modes.D, modes.O, product, images.n_fixed);
+      for (auto const& H : mf::detail::subgroups(product)) check_characters(product, H);
+      const auto D0 = mixed_representation(ops, product);
+      const auto n_fixed = mesh_fixed_points(ops, family.mesh, family.latt);
+      const auto modes = make_modes(D0, random_matrix(gen, dim, dim + 2));
+      const auto irreps = find_partners(modes.S, product, n_fixed);
 
       check_partners(irreps, D0, modes.V, gen, worst);
-      check_selection(irreps, product, images, D0, modes.V);
+      check_selection(irreps, product, n_fixed, D0, modes.V);
+      if (family.mesh[2] == 4) {
+        const auto n_fixed_2 = mesh_fixed_points(ops, {2, 2, 2}, family.latt);
+        const auto irreps_2 = find_partners(modes.S, product, n_fixed_2);
+        check_partners(irreps_2, D0, modes.V, gen, worst);
+        check_selection(irreps_2, product, n_fixed_2, D0, modes.V);
+      }
       for (auto const& p : irreps) {
         ++n_irrep;
         n_multi += p.partner.extent(0) > 1;
         n_complex += std::any_of(p.chi.begin(), p.chi.end(), [](ComplexType c) { return std::abs(c.imag()) > 1e-8; });
       }
+      // noise in D(S) = U^+ S U, i.e. A^+ noise A in S, A = E^+ V the modes in the basis E
+      const matrix_t O(modes.S(mf::detail::identity_element(product), all, all));
+      const matrix_t A = nda::dagger(mf::detail::orthonormal_modes(O)) * O;
       for (auto& [noise, partner_error] : noisy_partner) {
-        auto D = modes.D;
+        auto S = modes.S;
         for (long g = 0; g < n_op; ++g) {
-          matrix_t delta = random_matrix(gen, D.extent(1), D.extent(2));
-          D(g, all, all) += delta * ComplexType(noise * std::sqrt(double(D.extent(1))) / nda::frobenius_norm(delta));
+          if (g == mf::detail::identity_element(product)) continue;  // the overlap of the modes: a Gram matrix, exact
+          matrix_t delta = random_matrix(gen, A.extent(0), A.extent(0));
+          delta *= ComplexType(noise * std::sqrt(double(A.extent(0))) / nda::frobenius_norm(delta));
+          S(g, all, all) += matrix_t(nda::dagger(A) * matrix_t(delta * A));
         }
-        partner_error = std::max(partner_error, compare_partners(irreps, mf::find_irrep_partners(D, modes.O, product, images.n_fixed)));
+        partner_error = std::max(partner_error, compare_partners(irreps, find_partners(S, product, n_fixed, 0.1)));
       }
     }
   }
@@ -432,26 +433,15 @@ TEST_CASE("irrep_partners_point_groups", "[irrep_partners]") {
 TEST_CASE("irrep_partners_vector", "[irrep_partners]") {
   const auto cubic = cubic_operations();
   const real_t latt = {{1., 0., 0.}, {0., 1., 0.}, {0., 0., 1.}};
-  matrix_t identity(3, 3);
-  identity() = 0.0;
-  for (int i = 0; i < 3; ++i) identity(i, i) = 1.0;
   auto run = [&](std::vector<real_t> const& ops, double noise) {
-    std::vector<matrix_t> D0;
-    for (auto const& R : ops) D0.emplace_back(matrix_t(R));
-    auto modes = make_modes(D0, identity);
+    // the modes x, y, z: S_gmn = D(S)
+    nda::array<ComplexType, 3> S(long(ops.size()), 3, 3);
     std::mt19937 gen(3);
-    for (long g = 0; g < long(ops.size()); ++g) modes.D(g, all, all) += ComplexType(noise) * random_matrix(gen, 3, 3);
-    return mf::find_irrep_partners(modes.D, modes.O, product_table(ops), mesh_images(ops, {4, 4, 4}, latt).n_fixed);
+    for (long g = 0; g < long(ops.size()); ++g)
+      S(g, all, all) = matrix_t(ops[g]) + ComplexType(noise) * random_matrix(gen, 3, 3);
+    return find_partners(S, product_table(ops), mesh_fixed_points(ops, {4, 4, 4}, latt), noise > 0 ? 0.1 : 1e-4);
   };
-  // T_d: the operations of O_h that keep the tetrahedron, det R = product of the signs of the permutation matrix
-  std::vector<real_t> td;
-  for (auto const& R : cubic) {
-    double sign = 1.0;
-    for (int i = 0; i < 3; ++i)
-      for (int j = 0; j < 3; ++j)
-        if (R(i, j) != 0.0) sign *= R(i, j);
-    if (sign > 0) td.push_back(R);
-  }
+  const auto td = tetrahedral_operations();
   REQUIRE(td.size() == 24);
   for (auto const& ops : {cubic, td}) {
     for (double noise : {0.0, 1e-6}) {
@@ -460,7 +450,7 @@ TEST_CASE("irrep_partners_vector", "[irrep_partners]") {
       auto const& p = irreps[0];
       REQUIRE(p.dim == 3);
       REQUIRE(3 * p.subgroup.size() == ops.size());
-      for (size_t h = 0; h < p.subgroup.size(); ++h) REQUIRE(p.chi[h] == ComplexType(ops[p.subgroup[h]](2, 2)));
+      for (size_t h = 0; h < p.subgroup.size(); ++h) REQUIRE(std::abs(p.chi[h] - ops[p.subgroup[h]](2, 2)) < 1e-12);
       REQUIRE(std::abs(p.partner(0, 0)) < 1e-5);
       REQUIRE(std::abs(p.partner(0, 1)) < 1e-5);
       REQUIRE(std::abs(p.partner(0, 2) - 1.0) < 1e-5);
@@ -483,10 +473,102 @@ TEST_CASE("irrep_partners_vector", "[irrep_partners]") {
   REQUIRE(imaginary == std::set<long>{-1, 0, 1});
 }
 
-// The operation filter against hand-made expectations: an operation above the limit forces out others that generate it,
-// the kept set is closed and maximal, the smaller residual wins a conflict and E is always kept.
+// Two atoms in T_d (two vector representations) with the modes of the second atom scaled by 1e-5, then with each of them
+// given twice, then with a zero mode and one at the rounding level (1e-14) added. The span is 6-dimensional in all cases
+// and every user mode and hessian row, the small ones too, is rebuilt to round-off relative to itself (check_partners).
+TEST_CASE("irrep_partners_unequal_modes", "[irrep_partners]") {
+  const auto ops = tetrahedral_operations();
+  const auto product = product_table(ops);
+  const auto n_fixed = mesh_fixed_points(ops, {4, 4, 4}, real_t{{1., 0., 0.}, {0., 1., 0.}, {0., 0., 1.}});
+  const auto D0 = vector_representation(ops, 2);
+  std::mt19937 gen(7);
+  errors_t worst;
+  for (long n_mode : {6, 9, 11}) {
+    matrix_t V(6, n_mode);
+    V() = 0.0;
+    for (long i = 0; i < 3; ++i) {
+      V(i, i) = 1.0;
+      V(3 + i, 3 + i) = 1e-5;
+      if (n_mode > 6) V(3 + i, 6 + i) = 1e-5;
+    }
+    if (n_mode > 9) V(0, 10) = 1e-14;  // column 9 is zero
+    const auto modes = make_modes(D0, V);
+    const auto irreps = find_partners(modes.S, product, n_fixed);
+    REQUIRE(irreps.size() == 1);
+    REQUIRE(irreps[0].partner.extent(0) == 2);
+    check_partners(irreps, D0, V, gen, worst);
+  }
+  WARN("unequal modes: orthonormal " << worst.orthonormal << ", per mode " << worst.mode << ", hessian row " << worst.row
+                                     << ", character " << worst.character);
+  REQUIRE(worst.orthonormal < 1e-10);
+  REQUIRE(worst.character < 1e-10);
+  REQUIRE(worst.mode < 1e-10);
+  REQUIRE(worst.row < 1e-10);
+}
+
+// User modes that span a proper subspace: the images of one random vector under O_h in the space of the regular and two
+// vector representations (54-dimensional). Their span holds every irrep with as many copies as its dimension (48 in
+// total), and the partners rebuild the modes, hessian and response (check_partners, check_selection).
+TEST_CASE("irrep_partners_subspace", "[irrep_partners]") {
+  const auto ops = cubic_operations();
+  const auto product = product_table(ops);
+  const auto n_fixed = mesh_fixed_points(ops, {4, 4, 4}, real_t{{1., 0., 0.}, {0., 1., 0.}, {0., 0., 1.}});
+  const auto D0 = mixed_representation(ops, product);
+  std::mt19937 gen(13);
+  const matrix_t v = random_matrix(gen, D0[0].extent(0), 1);
+  matrix_t V(v.extent(0), long(ops.size()));
+  for (long g = 0; g < long(ops.size()); ++g) V(all, g) = matrix_t(D0[g] * v)(all, 0);
+  const auto modes = make_modes(D0, V);
+  const auto irreps = find_partners(modes.S, product, n_fixed);
+  long dim = 0;
+  for (auto const& p : irreps) {
+    REQUIRE(p.partner.extent(0) == p.dim);
+    dim += p.dim * p.partner.extent(0);
+  }
+  REQUIRE(irreps.size() == 10);
+  REQUIRE(dim == 48);
+  errors_t worst;
+  check_partners(irreps, D0, V, gen, worst);
+  check_selection(irreps, product, n_fixed, D0, V);
+  WARN("subspace: orthonormal " << worst.orthonormal << ", per mode " << worst.mode << ", hessian " << worst.hessian
+                                << ", response " << worst.response);
+  REQUIRE(worst.orthonormal < 1e-10);
+  REQUIRE(worst.mode < 1e-10);
+  REQUIRE(worst.hessian < 1e-10);
+  REQUIRE(worst.response < 1e-10);
+}
+
+// Many modes: 3 n_atom = 120 displacement-like modes (40 copies of x, y, z) of D2h, D4h and of 40 atoms in T_d, given as
+// random combinations; the decomposition has the multiplicities of the vector representation and rebuilds every mode.
+TEST_CASE("irrep_partners_many_modes", "[irrep_partners]") {
+  const auto cubic = cubic_operations();
+  std::vector<real_t> d2h, d4h;
+  for (auto const& R : cubic) {
+    if (std::abs(R(0, 0)) == 1.0 && std::abs(R(1, 1)) == 1.0) d2h.push_back(R);
+    if (std::abs(R(2, 2)) == 1.0) d4h.push_back(R);
+  }
+  std::mt19937 gen(19);
+  errors_t worst;
+  for (auto const& ops : {d2h, d4h, tetrahedral_operations()}) {
+    const auto product = product_table(ops);
+    const auto D0 = vector_representation(ops, 40);
+    const auto modes = make_modes(D0, random_matrix(gen, 120, 120));
+    const auto irreps = find_partners(modes.S, product, mesh_fixed_points(ops, {4, 4, 4}, real_t{{1., 0., 0.}, {0., 1., 0.}, {0., 0., 1.}}));
+    for (auto const& p : irreps) REQUIRE(p.partner.extent(0) == 40);
+    check_partners(irreps, D0, modes.V, gen, worst);
+  }
+  WARN("120 modes: orthonormal " << worst.orthonormal << ", per mode " << worst.mode << ", hessian " << worst.hessian);
+  REQUIRE(worst.orthonormal < 1e-9);
+  REQUIRE(worst.mode < 1e-9);
+  REQUIRE(worst.hessian < 1e-9);
+}
+
+// The operation filter against hand-made expectations: the largest subgroup below the limit is kept, among equal ones the
+// one with the smaller largest residual, then the first; E is always kept. The last case is a valid group of 24
+// operations (T_d or O) next to one operation outside it with a smaller residual.
 TEST_CASE("irrep_partners_closed_operations", "[irrep_partners]") {
   using ops_t = std::vector<long>;
+  using mf::detail::closed_operations;
   // C4 = {E, C4, C2, C4^3}: without C4^3 also C4 has to go
   nda::array<long, 2> c4(4, 4), c2v(4, 4);
   for (long a = 0; a < 4; ++a)
@@ -494,37 +576,81 @@ TEST_CASE("irrep_partners_closed_operations", "[irrep_partners]") {
       c4(a, b) = (a + b) % 4;
       c2v(a, b) = a ^ b;  // C2v = {E, C2, s, s'} = Z2 x Z2
     }
-  REQUIRE(mf::closed_operations({0, 0, 0, 0}, 1e-4, c4) == ops_t{0, 1, 2, 3});
-  REQUIRE(mf::closed_operations({0, 0, 0, 1}, 1e-4, c4) == ops_t{0, 2});
-  REQUIRE(mf::closed_operations({1, 0, 0, 0}, 1e-4, c4) == ops_t{0, 1, 2, 3});
-  // C2 and s pass, their product s' does not: one of the two is kept, the one with the smaller residual, then lower index
-  REQUIRE(mf::closed_operations({0, 3e-6, 1e-6, 1e-3}, 1e-4, c2v) == ops_t{0, 2});
-  REQUIRE(mf::closed_operations({0, 1e-6, 3e-6, 1e-3}, 1e-4, c2v) == ops_t{0, 1});
-  REQUIRE(mf::closed_operations({0, 1e-6, 1e-6, 1e-3}, 1e-4, c2v) == ops_t{0, 1});
-  // O_h with one three-fold axis above the limit
+  REQUIRE(closed_operations({0, 0, 0, 0}, 1e-4, c4) == ops_t{0, 1, 2, 3});
+  REQUIRE(closed_operations({0, 0, 0, 1}, 1e-4, c4) == ops_t{0, 2});
+  REQUIRE(closed_operations({1, 0, 0, 0}, 1e-4, c4) == ops_t{0, 1, 2, 3});
+  // C2 and s pass, their product s' does not: one of the two is kept, the one with the smaller residual, then the first
+  REQUIRE(closed_operations({0, 3e-6, 1e-6, 1e-3}, 1e-4, c2v) == ops_t{0, 2});
+  REQUIRE(closed_operations({0, 1e-6, 3e-6, 1e-3}, 1e-4, c2v) == ops_t{0, 1});
+  REQUIRE(closed_operations({0, 1e-6, 1e-6, 1e-3}, 1e-4, c2v) == ops_t{0, 1});
   const auto ops = cubic_operations();
   const auto product = product_table(ops);
   const long identity = mf::detail::identity_element(product);
+  // O_h with one three-fold axis above the limit: the 16 operations of a D4h
   long c3 = 0;
   while (not(c3 != identity and product(c3, product(c3, c3)) == identity)) ++c3;
   std::vector<double> residual(ops.size(), 1e-12);
   residual[c3] = 1.0;
-  const auto kept = mf::closed_operations(residual, 1e-4, product);
+  const auto kept = closed_operations(residual, 1e-4, product);
   const std::set<long> K(kept.begin(), kept.end());
   REQUIRE(not K.count(c3));
   REQUIRE(mf::detail::generated_subgroup(product, K) == K);
-  REQUIRE(K.size() < ops.size() - 1);
-  for (long g = 0; g < long(ops.size()); ++g) {
-    if (K.count(g) or g == c3) continue;
-    std::set<long> with = K;
-    with.insert(g);
-    REQUIRE(mf::detail::generated_subgroup(product, with).count(c3));
+  REQUIRE(K.size() == 16);
+  // every group of 24 operations against every operation outside it
+  long n_group = 0;
+  for (auto const& H : mf::detail::subgroups(product)) {
+    if (H.size() != 24) continue;
+    ++n_group;
+    for (long g = 0; g < long(ops.size()); ++g) {
+      if (std::binary_search(H.begin(), H.end(), g)) continue;
+      std::vector<double> r(ops.size(), 1.5e-4);
+      for (long h : H) r[h] = 0.9e-4;
+      r[g] = 0.8e-4;
+      REQUIRE(closed_operations(r, 1e-4, product) == H);
+    }
+  }
+  REQUIRE(n_group == 3);
+}
+
+// The finder drops the operations the modes break and returns the others in the numbering of the input: the modes x, y, z
+// with S_gmn of the operations of O_h that do not keep the z axis replaced by zero (residual 1). The 16 operations of
+// D4h remain, with x, y (d = 2) and z (d = 1) as irreps, and subgroup and coset index the 48 input operations.
+TEST_CASE("irrep_partners_dropped_operations", "[irrep_partners]") {
+  const auto ops = cubic_operations();
+  nda::array<ComplexType, 3> S(48, 3, 3);
+  S() = 0.0;
+  std::vector<long> d4h;
+  for (long g = 0; g < 48; ++g)
+    if (std::abs(ops[g](2, 2)) == 1.0) {
+      d4h.push_back(g);
+      S(g, all, all) = matrix_t(ops[g]);
+    }
+  const auto n_fixed = mesh_fixed_points(ops, {4, 4, 4}, real_t{{1., 0., 0.}, {0., 1., 0.}, {0., 0., 1.}});
+  const auto result = mf::find_irrep_partners(S, product_table(ops), n_fixed, 1e-4);
+  REQUIRE(result.operations == d4h);
+  for (long g = 0; g < 48; ++g) REQUIRE(std::abs(result.residual[g] - (std::abs(ops[g](2, 2)) == 1.0 ? 0.0 : 1.0)) < 1e-7);
+  REQUIRE(result.irreps.size() == 2);
+  for (auto const& p : result.irreps) {
+    REQUIRE(p.dim * long(p.subgroup.size()) == 16);
+    for (long g : p.subgroup) REQUIRE(std::binary_search(d4h.begin(), d4h.end(), g));
+    for (long g : p.coset) REQUIRE(std::binary_search(d4h.begin(), d4h.end(), g));
   }
 }
 
+// atom_map compares species: zincblende with the origin at a bond centre, where the inversion exchanges the two sites.
+// It maps no atom onto an atom of its species (-1); with one species it exchanges the two atoms.
+TEST_CASE("irrep_partners_atom_map_species", "[irrep_partners]") {
+  const double a = 10.0;
+  nda::array<double, 2> latt = {{0, a / 2, a / 2}, {a / 2, 0, a / 2}, {a / 2, a / 2, 0}};
+  nda::array<double, 2> pos = {{-a / 8, -a / 8, -a / 8}, {a / 8, a / 8, a / 8}};
+  const nda::array<double, 2> inversion = {{-1., 0., 0.}, {0., -1., 0.}, {0., 0., -1.}};
+  REQUIRE(mf::atom_map(inversion, pos, nda::array<int, 1>{0, 1}, latt) == std::vector<long>{-1, -1});
+  REQUIRE(mf::atom_map(inversion, pos, nda::array<int, 1>{0, 0}, latt) == std::vector<long>{1, 0});
+}
+
 // Cubic AlF3 (Al at the origin, F on the three face normals) at Gamma: D^ph(S) D^ph(T) = D^ph(ST) and D^ph is orthogonal
-// for the 48 operations of O_h, which permute the F atoms. The finder then gives three copies of T1u and one T2u, and
-// its partners rebuild the displacement modes and an invariant hessian (check_partners, check_selection).
+// for the 48 operations of O_h, which permute the F atoms. The finder then gives three copies of T1u and one T2u on one
+// subgroup H, and its partners rebuild the displacement modes and an invariant hessian (check_partners, check_selection).
 TEST_CASE("irrep_partners_displacement_AlF3", "[irrep_partners]") {
   const double a = 6.8;
   const auto ops = cubic_operations();
@@ -564,15 +690,16 @@ TEST_CASE("irrep_partners_displacement_AlF3", "[irrep_partners]") {
   identity() = 0.0;
   for (long i = 0; i < 12; ++i) identity(i, i) = 1.0;
   const auto modes = make_modes(D0, identity);
-  const auto images = mesh_images(ops, {4, 4, 4}, real_t{{1., 0., 0.}, {0., 1., 0.}, {0., 0., 1.}});
-  const auto irreps = mf::find_irrep_partners(modes.D, modes.O, product, images.n_fixed);
+  const auto n_fixed = mesh_fixed_points(ops, {4, 4, 4}, real_t{{1., 0., 0.}, {0., 1., 0.}, {0., 0., 1.}});
+  const auto irreps = find_partners(modes.S, product, n_fixed);
   std::multiset<std::pair<long, long>> content;
   for (auto const& p : irreps) content.insert({p.dim, p.partner.extent(0)});
   REQUIRE(content == std::multiset<std::pair<long, long>>{{3, 1}, {3, 3}});
+  REQUIRE(irreps[0].subgroup == irreps[1].subgroup);
   std::mt19937 gen(5);
   errors_t worst;
   check_partners(irreps, D0, identity, gen, worst);
-  check_selection(irreps, product, images, D0, identity);
+  check_selection(irreps, product, n_fixed, D0, identity);
   WARN("AlF3: D(S)D(T) - D(ST) " << worst_law << ", orthonormal " << worst.orthonormal << ", span " << worst.span
                                  << ", character " << worst.character << ", hessian " << worst.hessian << ", response "
                                  << worst.response);
