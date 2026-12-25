@@ -689,7 +689,6 @@ inline std::string field_ibz_ineligible_reason(mf::MF const& mf, thc_reader_t& t
   if (iter_alg != "GCR") return fmt::format("iter_alg '{}': field_ibz needs the GCR accelerator", iter_alg);
   // 2. the mean field and the THC
   if (mf.nspin() != 1 || mf.npol() != 1) return "spin-polarized or noncollinear mean field; field_ibz needs nspin = npol = 1";
-  if (mf.is_augmented()) return "augmented basis";
   if (!thc.dZ_incore()) return "the THC Coulomb kernel is not in core (storage = incore)";
   for (auto const& op : mf.symm_list())
     if (std::abs(op.ft(0)) + std::abs(op.ft(1)) + std::abs(op.ft(2)) >= 1e-12)
@@ -756,7 +755,7 @@ inline std::string field_ibz_ineligible_reason(mf::MF const& mf, thc_reader_t& t
  *                   (div_treatment with the "_closed" suffix, or "gygi_average" or "ignore_g0"; checked for GW, the only method that
  *                   reads the response head). The error against the dense (full-BZ, eight-solve) run is the asymmetry of the LR
  *                   operator under the point group (THC fit). Needs method GW0 or GW, recompute_W = true, reuse_W = false, GCR, a
- *                   mean field reduced with time reversal and symmorphic operations, nspin = npol = 1, a non-augmented basis, an
+ *                   mean field reduced with time reversal and symmorphic operations, nspin = npol = 1, an
  *                   in-core THC and no extra phonon modes; an input that fails one of them aborts with the reason before any solve.
  *                   The ε∞ off-diagonal elements are exactly zero, the diagnostics herm_* are those of the 1 x 1 block, niter
  *                   and trace_GE_rel are zero for the directions not solved; the attribute field_from_z (only z solved) is written.
