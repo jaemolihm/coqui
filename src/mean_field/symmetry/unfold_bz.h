@@ -167,7 +167,14 @@ namespace mf {
   /// stored band count. The calling rank performs the h5 read. Used by unfold_mf and by the parent_unfold_view reader.
   long unfold_hks_matrix(MF const& parent, nda::array_view<ComplexType, 4> H_full);
 
-  /// Rotate IBZ velocity matrix v0 of `parent` into full-BZ `v0_full` (nspin, nkpts, 3, nbnd, nbnd).
+  /**
+   * Velocity matrix v(k) = <m|-i[r_x,H0]|n> of the IBZ mean field `parent` at every full-BZ k, into
+   * v0_full (nspin, nkpts, 3, nbnd, nbnd). The orbital at k' = S k is the orbital at k_ibz with its plane-wave
+   * coefficients moved from G to G' (conjugated at a time-reversal k'), so (k'+G')_cart = R (k+G)_cart gives
+   *   v(k') = R v(k_ibz),   v(k') = -R conj(v(k_ibz)) at a time-reversal k'.
+   * Called by unfold_mf, so that the unfolded file carries the v0 that run_lr_efield reads, and by the
+   * full-BZ view reader (bdft_readonly::read_v0_from_parent).
+   */
   void rotate_v0_to_full_bz(MF const& parent, nda::array_view<ComplexType, 5> v0_full);
 
   /// Build parent_symmetry_t (R_cart, ft) in memory from `parent` without HDF5 ParentSymmetry.
