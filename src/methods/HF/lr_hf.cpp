@@ -649,7 +649,7 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
           _Timer.start("AUX_TO_PRIM");
           // Two-stage projection (as the LR Σ): Y(P,b;k) = Σ_Q ΔF_PQ(k) X(Q,b;k) summed over the Q blocks of the P row, then
           // ΔF_ab(k+q,k) = X(P,a;k+q)^† Y(P,b;k) summed over the P blocks of the node, at the representatives only.
-          // One batch of k-points (no Y budget): Y holds |reps| NP_loc nbnd elements per rank, 55 MB at 163 representatives,
+          // Y holds |reps| NP_loc nbnd elements per rank, 55 MB at 163 representatives,
           // 1479 pivots on 96 ranks (tile 124 x 185) and 170 bands, and is built once and reused by every call.
           auto& a2p = field->a2p;
           if (!a2p) {

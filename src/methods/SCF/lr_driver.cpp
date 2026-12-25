@@ -626,13 +626,9 @@ void lr_driver::apply_kernel_gw(
   gw_solver.defer_sigma_gather(!p.embedding && !p.split_sigma_terms);
   // The little-group average of ΔΣ on the τ this node holds, then the gather over the nodes
   auto average_and_complete_sigma = [&]() {
-    std::optional<std::vector<long>> lead;
-    if (gw_solver.sigma_gather_deferred()) {
-      // the leading axes of ΔΣ are (τ, spin)
-      lead.emplace();
-      for (long it : gw_solver.sigma_tau_points(_nts))
-        for (long s = 0; s < _ns; ++s) lead->push_back(it * _ns + s);
-    }
+    std::vector<long> lead;   // the leading axes of ΔΣ are (τ, spin)
+    for (long it : gw_solver.sigma_tau_points(_nts))
+      for (long s = 0; s < _ns; ++s) lead.push_back(it * _ns + s);
     _Timer.start("LR_GW_SIGMA_LITTLE_GROUP");
     average_little_group(sSigma_tskij_out, p, lead);
     _Timer.stop("LR_GW_SIGMA_LITTLE_GROUP");
@@ -769,7 +765,7 @@ void lr_driver::apply_kernel_gw(
         _sG_tskij->local(), dDeltaW_tqPQ, thc,
         _G_pair->first, _G_pair->second, ibc_ptr,
         &S_loc, p.eps_inv_head, &delta_eps_inv_head,
-        compact ? std::addressof(_lr_pi->field_lift_scratch()) : nullptr, forward, backward, dW_node);
+        forward, backward, dW_node);
   }
   // up_Σ(δΣ_imp - δΣ_dc[δG^loc, δW^loc])
   if (dc) {
@@ -1583,8 +1579,8 @@ void lr_driver::print_memory_estimate(lr_params const& p, lr_W_operands const* o
     }
   }
   // Π and Σ work buffers, nk·NP² arrays on each τ pool, and the Y and C arrays of the Σ projection to the band basis
-  // (two_stage_a2p_t) on each rank. Without response stars they are allocated and freed in their step. With response stars the
-  // ΔG lift of Π (of Σ without the ΔW rung), the projection arrays and the pair buffers are kept.
+  // (two_stage_a2p_t) on each rank. Without response stars they are allocated and freed in their step. With response stars Σ's
+  // ΔΣ_PQ buffer, the projection arrays and the pair buffers are kept.
   if (any_Sigma) {
     auto [grid, block] = utils::lr_W_q_local_dist(_mpi->comm.size(), nth, NP, _mpi->ranks_per_node);
     const long n_pools = grid[0];
@@ -1592,7 +1588,7 @@ void lr_driver::print_memory_estimate(lr_params const& p, lr_W_operands const* o
       arrays.push_back({name, fmt::format("{}x({},{},{})x{} pools", n_arrays, nq, NP, NP, n_pools),
                         double(n_arrays) * n_pools * aux4(1), true, life});
     };
-    if (on_stars) {   // ΔΣ at the representatives, lent by Π
+    if (on_stars) {   // Σ's ΔΣ at the representatives
       arrays.push_back({"ΔΣ_PQ (kept)", fmt::format("{}x({},{},{})x{} pools", ns, _n_resp, NP, NP, n_pools),
                         double(ns) * n_pools * _n_resp * NP * NP, true, PERSIST});
     } else {

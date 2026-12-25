@@ -2165,11 +2165,6 @@ namespace methods {
         }
         sSigma_tskij.node_sync();
         _Timer.stop("EVALUATE_SIGMA_EXC_NP");
-/*
-        sSigma_tskij.node_sync();
-        sSigma_tskij.all_reduce();
-        sSigma_tskij.node_sync();
-*/
 
     }
 
@@ -2215,11 +2210,6 @@ namespace methods {
         }
         sSigma_tskij.node_sync();
         _Timer.stop("EVALUATE_SIGMA_EXC_NP");
-/*
-        sSigma_tskij.node_sync();
-        sSigma_tskij.all_reduce();
-        sSigma_tskij.node_sync();
-*/
 
     }
 

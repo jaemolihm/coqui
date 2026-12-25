@@ -248,16 +248,12 @@ namespace methods {
       utils::check(!_spatial || (_field_slab && !ibc),
                    "lr_rpa_pi: response stars need Q = 0 and no IBC ΔX or tr_pairing");
 
-      // Work buffers, each nkpts·Np² per τ pool. Without response stars (no _spatial) they live for this call only.
-      if (!_dDeltaG_skPQ) {   // true in every call without response stars, in the first call with them
-        // Aux-basis buffer for the ΔG factor (lr_thc_comm). The unperturbed G
-        // factor is supplied precomputed via the G^R cache, so no G buffer here.
-        // With response stars Π does not use it: Σ takes it for ΔΣ at the representatives (field_lift_scratch)
-        const long n_aux_k = _spatial ? long(_stars->k.representatives.size()) : nkpts;
-        _dDeltaG_skPQ.emplace(make_distributed_array<local_Array_4D_t>(
-            *_t_intra_comm, {1, 1, tau_pgrid[2], tau_pgrid[3]}, {ns, n_aux_k, Np, Np},
-            {1, 1, tau_bsize[2], tau_bsize[3]}));
-      }
+      // Aux-basis buffer for the ΔG factor (lr_thc_comm), nkpts·Np² per τ pool; with response stars the ΔG factors live in the pair buffers.
+      // The unperturbed G factor is supplied precomputed via the G^R cache, so no G buffer here.
+      std::optional<dArr_4D_t> dDeltaG_skPQ;
+      if (!_spatial)
+        dDeltaG_skPQ.emplace(make_distributed_array<local_Array_4D_t>(
+            *_t_intra_comm, {1, 1, tau_pgrid[2], tau_pgrid[3]}, {ns, nkpts, Np, Np}, {1, 1, tau_bsize[2], tau_bsize[3]}));
       // Out-of-place FT buffer (term 1 uses it for ΔG^R, term 2 for ΔG^{-R}; the two terms run sequentially, so one
       // buffer suffices) and ΔΠ^R
       nda::matrix<ComplexType> fft_out;
@@ -274,10 +270,10 @@ namespace methods {
       // lazily inside the gemm branches; empty in FFT mode
       auto& f_minus_Rk = _f_minus_Rk;
       auto& phase_ipR = _phase_ipR;
-      auto& dDeltaG_skPQ = *_dDeltaG_skPQ;
       _Timer.stop("PI_LR_ALLOC");
 
-      auto DeltaG_skPQ_loc = dDeltaG_skPQ.local();
+      // empty with response stars, whose branches do not read it
+      auto DeltaG_skPQ_loc = dDeltaG_skPQ ? dDeltaG_skPQ->local() : nda::array_view<ComplexType, 4>{};
       auto DeltaPi_tqPQ_loc  = dDeltaPi_tqPQ.local();
       utils::check(!_tr_pairing || ibc == nullptr, "lr_rpa_pi: tr_pairing does not support the IBC ΔX terms");
       // Sub-timers of the field kernels
@@ -340,7 +336,7 @@ namespace methods {
         } else {
           utils::check(!compact_dG, "lr_rpa_pi: compact DeltaG requires field representative lift");
           lr_thc_comm::primary_to_aux(0, 0, DeltaG_tskij(it_global, nda::ellipsis{}),
-                                     dDeltaG_skPQ, thc,
+                                     *dDeltaG_skPQ, thc,
                                      MF->kp_to_ibz(), MF->kp_trev(), _kpq_map,
                                      ibc, G_tau ? &*G_tau : nullptr, mask);
         }
@@ -442,7 +438,7 @@ namespace methods {
         auto G_beta = unpert_G_slice(ibc, it_beta_minus);
         utils::check(!compact_dG, "lr_rpa_pi: compact DeltaG requires field representative lift");
         lr_thc_comm::primary_to_aux_transposed(0, 0, DeltaG_tskij(it_beta_minus, nda::ellipsis{}),
-                                              dDeltaG_skPQ, thc,
+                                              *dDeltaG_skPQ, thc,
                                               MF->kp_to_ibz(), MF->kp_trev(), _kpq_map,
                                               ibc, G_beta ? &*G_beta : nullptr, mask);
         _Timer.stop("PI_LR_PRIM_TO_AUX");
@@ -512,10 +508,6 @@ namespace methods {
         }
       } // it
       _Timer.stop("PI_LR_TAU_LOOP");
-
-      // Without response stars: free the ΔG buffer before the W solve. With them it is kept, and Σ borrows it
-      // (field_lift_scratch).
-      if (!_spatial) _dDeltaG_skPQ.reset();
 
       _Timer.stop("EVALUATE_LR_PI");
 

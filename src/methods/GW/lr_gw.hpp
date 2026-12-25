@@ -130,7 +130,6 @@ namespace methods {
        * @param eps_inv_head      - [INPUT] ε⁻¹−1 head of W, for the term-1 correction
        * @param delta_eps_inv_head - [INPUT] Δ(ε⁻¹) head of ΔW, for the term-2
        *   correction. Applied only at q_pert = 0.
-       * @param lift - optional scratch from the preceding field Π, borrowed for this call only.
        */
       void evaluate_sigma(
           sArrv_5D_t& sDeltaSigma_tskij,
@@ -145,7 +144,7 @@ namespace methods {
           const nda::array_view<ComplexType, 4>* S_skij = nullptr,
           const nda::array<ComplexType, 1>* eps_inv_head = nullptr,
           const nda::array<ComplexType, 1>* delta_eps_inv_head = nullptr,
-          dArr_4D_t* lift = nullptr, const lr_G_R_cache* forward = nullptr,
+          const lr_G_R_cache* forward = nullptr,
           const lr_G_R_cache* backward = nullptr, std::optional<lr_node_W> dW_node = {});
 
       /**
@@ -235,7 +234,10 @@ namespace methods {
 
     /// Completes a deferred ΔΣ over the nodes (no-op if nothing was deferred). Collective.
     void complete_sigma(sArrv_5D_t& sDeltaSigma_tskij) {
-      if (_defer_gather and _sigma_node_t_range) _complete_sigma_over_nodes(sDeltaSigma_tskij);
+      if (!sigma_gather_deferred()) return;
+      _Timer.start("SIGMA_FINAL_REDUCE");
+      _complete_sigma_over_nodes(sDeltaSigma_tskij);
+      _Timer.stop("SIGMA_FINAL_REDUCE");
     }
     /// true: ΔΣ of the last evaluation holds only sigma_tau_points until complete_sigma
     bool sigma_gather_deferred() const { return _defer_gather and _sigma_node_t_range.has_value(); }
@@ -330,7 +332,7 @@ namespace methods {
       // Cached per-run setup for _eval_sigma_Rspace, built lazily on the first
       // call by _setup_workspace and reused across SCF iterations (comm split +
       // node split inside make_mpi_context are collective; shm windows are
-      // expensive to recreate). The work buffer _dG_skPQ and the Y and C arrays
+      // expensive to recreate). The work buffers _dG_skPQ, _dSigma_skPQ and the Y and C arrays
       // of _a2p are kept with response stars only; otherwise each
       // _eval_sigma_Rspace allocates and frees them. The τ-dist is fixed for
       // the solver's lifetime. The guard is keyed on the (do_term1, do_term2)
@@ -354,7 +356,8 @@ namespace methods {
       std::optional<math::shm::shared_array<nda::array_view<ComplexType,3>>> _field_slab;
       std::optional<math::shm::shared_array<nda::array_view<ComplexType,3>>> _w_slab;
       std::optional<bool> _dW_tile_is_local;   // response_stars::local_W of the ΔW tiles; unset until the first call that needs it
-      std::optional<dArr_loc_4D_t> _dG_skPQ;
+      std::optional<dArr_loc_4D_t> _dG_skPQ;      // ΔG^{aux}(s,k,P,Q) of term 1, only without response stars
+      std::optional<dArr_loc_4D_t> _dSigma_skPQ;   // ΔΣ^{aux}(s,k,P,Q); with response stars on the representative slots of k
       std::optional<sArr_2D_t> _sf_Rk, _sf_kR, _sf_qR;
       // Blocked-FFT k<->R transforms; COQUI_DEBUG_GEMM_FT=1 leaves these
       // empty and uses the gemm path (coefficient matrices above) instead.
@@ -414,7 +417,7 @@ namespace methods {
           const lr_ibc_DeltaX* ibc = nullptr,
           const lr_G_R_cache* dG_tsRPQ = nullptr,
           const lr_G_R_cache* dG_mtau_tsRPQ = nullptr,
-          dArr_4D_t* lift = nullptr, const lr_G_R_cache* forward = nullptr,
+          const lr_G_R_cache* forward = nullptr,
           const lr_G_R_cache* backward = nullptr, std::optional<lr_node_W> dW_node = {});
 
       /**

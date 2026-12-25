@@ -333,8 +333,8 @@ struct response_stars {
   /// error; lr_driver warns if it is large, since then a kernel term breaks the symmetry. The error must not reach the next iteration: the
   /// lift to the star and the unpacking of the pivot pair orbits assume the law, and turn a part of ΔG that breaks it into a ΔG_PQ
   /// that is not of the form X M X†, which large cancelling V_PQ and W_PQ amplify.
-  /// `lead`: the leading indices l to process, if the node holds only those (ΔΣ before lr_gw::complete_sigma); every node is then called with its
-  /// own disjoint list and the returned ratio is over all nodes.
+  /// `lead`: the leading indices l to process (default: all), for a node that holds only those (ΔΣ before lr_gw::complete_sigma).
+  /// Collective on all nodes; the returned ratio sums the norms of the nodes (equal on every node if each holds all of `a`).
   double project_little_group(auto& mpi, auto& a, star_character const& character,
                               std::optional<std::vector<long>> const& lead = std::nullopt) const {
     const long nb = sewing_right.shape()[1], nk = k.representatives.size();
@@ -367,7 +367,7 @@ struct response_stars {
     }
     a.node_sync();
     mpi.node_comm.all_reduce_in_place_n(norms, 2, std::plus<>{});
-    if (lead) mpi.internode_comm.all_reduce_in_place_n(norms, 2, std::plus<>{});   // the nodes hold disjoint τ
+    mpi.internode_comm.all_reduce_in_place_n(norms, 2, std::plus<>{});
     return norms[1] > 0.0 ? std::sqrt(norms[0] / norms[1]) : 0.0;
   }
 

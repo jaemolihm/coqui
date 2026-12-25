@@ -260,8 +260,8 @@ long read_scf(mpi3::shared_communicator node_comm,
                    std::tuple{nda::range(t0, t1), nda::range::all, nda::range::all, nda::range::all, nda::range::all});
     }
   }
+  F.node_sync();
   Sigma.node_sync();
-  node_comm.barrier();
   return iter;
 }
 

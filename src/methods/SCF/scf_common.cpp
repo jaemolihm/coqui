@@ -556,7 +556,7 @@ void init_mixing_state(utils::mpi_context_t<comm_t> &context, iter_scf::iter_scf
 // iteration. Called by solve_iterative at every DIIS step that stores an entry. Every node
 // computes the whole commutator into its own node-shared window, striped over (s,k) across the
 // ranks of the node (distinct blocks per rank, no reduce): G, F, Sigma are the same on every
-// node, so no internode sum is needed, only a fence. The node-local residual pays off when
+// node, so no internode sum is needed, only a node_sync. The node-local residual pays off when
 // ns*nk <= node size, since then every (s,k) block is computed by a distinct rank of each node.
 template<typename MPI_Context_t, typename X_t, typename Xt_t>
 auto compute_dyson_commutator_residual(MPI_Context_t &context, const imag_axes_ft::IAFT *FT,

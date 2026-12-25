@@ -472,7 +472,7 @@ public:
    * each with what is alive in it. The line "Peak with the unlisted memory included" is the memory in use on the node at
    * this point (measured, so with THC, the arrays of the caller and the processes) plus the listed arrays that are
    * allocated later; it is compared with what the node allows, and a warning is printed if it does not fit.
-   * With response stars the ΔG lift, the pair buffers and the Σ projection arrays are kept (listed as persistent, as the
+   * With response stars Σ's ΔΣ_PQ buffer, the pair buffers and the Σ projection arrays are kept (listed as persistent, as the
    * optional ΔG^R caches); without them the Π and Σ work buffers are listed in their steps.
    *
    * @param p        - [INPUT] the run: kernel, hessian, dynamic source, response stars
