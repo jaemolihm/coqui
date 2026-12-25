@@ -228,7 +228,8 @@ namespace methods {
    *   v(q+G)); written as "exclude_hartree_head" next to include_hartree.
    * @param save_response  - [INPUT] false: the response arrays DeltaDm_skij, DeltaF_skij, DeltaSigma_tskij,
    *   DeltaSigma_GdW_tskij and DeltaVcorr_skij are not written, and not read from the arguments; everything else,
-   *   DeltaG_tskij under save_DeltaG included, is.
+   *   DeltaG_tskij under save_DeltaG included, is. The response arrays and DeltaG_tskij that an earlier run wrote into the
+   *   group are deleted in either case.
    */
   template<typename communicator_t, typename G_t, typename Dm_t, typename F_t, typename Sigma_t>
   void dump_lr(communicator_t& comm,

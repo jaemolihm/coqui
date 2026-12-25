@@ -490,23 +490,26 @@ void write_partner_modes(utils::mpi_context_t<mpi3::communicator>& mpi,
     const bool has_sigma = kernel.has_sigma(), has_G = options.save_DeltaG;
     const long nbs = options.nbnd_save.value_or(nb);
 
-    // 1. One buffer per dataset, reused by all modes. Without a τ dataset the 5D buffer is only the unread ΔG argument of
-    //    dump_lr, and its pages are never touched
+    // 1. One buffer per dataset that is written, reused by all modes. dump_lr takes the arrays it does not write too but
+    //    does not read them: they have one element, or one τ point (the constructor allocates all pages of a buffer)
+    const bool write_sigma = has_sigma && options.save_response;
     auto make_4D = [&]() {
-      return math::shm::shared_array<Array_view_4D_t>(std::addressof(mpi.node_comm), {ns, nk, nb, nb}, false, true);
+      std::array<long, 4> shape{1, 1, 1, 1};
+      if (options.save_response) shape = {ns, nk, nb, nb};
+      return math::shm::shared_array<Array_view_4D_t>(std::addressof(mpi.node_comm), shape, false, true);
     };
     auto make_5D = [&](long n_tau) {
       return math::shm::shared_array<Array_view_5D_t>(std::addressof(mpi.node_comm), {n_tau, ns, nk, nbs, nbs}, false, true);
     };
     auto sDm = make_4D();
     auto sF = make_4D();
-    auto sTau = make_5D(has_sigma || has_G ? nt : 1);
+    auto sTau = make_5D(write_sigma || has_G ? nt : 1);
     std::optional<math::shm::shared_array<Array_view_5D_t>> sG;
-    if (has_sigma && has_G) sG.emplace(make_5D(nt));
+    if (write_sigma && has_G) sG.emplace(make_5D(nt));
     auto* pSigma = has_sigma ? &sTau : nullptr;
     auto& sDeltaG = sG ? *sG : sTau;
-    const double buffer_GiB = double((2 * sDm.size() + ((has_sigma ? 1 : 0) + (has_G ? 1 : 0)) * sTau.size()) *
-                                     sizeof(ComplexType)) / double(1L << 30);
+    const double buffer_GiB = double((sDm.size() + sF.size() + sTau.size() + (sG ? sG->size() : 0)) * sizeof(ComplexType)) /
+                              double(1L << 30);
     app_log(2, "run_lr_partners: output buffer of one mode {:.3f} GiB on the root's node ({} of {} bands of ΔΣ, ΔG kept)",
             buffer_GiB, nbs, nb);
 
@@ -670,7 +673,13 @@ std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
   utils::check(!(set.eta < 0 && kernel.sigma_G_dW),
                "run_lr_partners: perturbation_symmetry: sources odd under the transpose (eta = -1) with the ΔW rung");
   const long n_irrep = set.irreps.size();
-  const auto groups = set.irreps_by_subgroup();
+  // the H with the most k representatives comes last: the W builder is released at the last pack, before the response
+  // arrays of that H are allocated
+  auto groups = set.irreps_by_subgroup();
+  const nda::array<double, 2> kpts(mf->kpts_crystal());
+  std::ranges::stable_sort(groups, {}, [&](auto const& g) {
+    return mesh_stars(kpts, set.subgroup_operations(g.front()), Q).representatives.size();
+  });
   lap("3 partner finder (with the parent-group stars)");
 
   // 4. What all H share: divergence treatments, U(R) cache

@@ -803,6 +803,11 @@ void dump_lr(communicator_t& comm,
       }
     };
 
+    // the arrays of an earlier run into the same file, also those this run does not write
+    for (auto name : {"DeltaG_tskij", "DeltaDm_skij", "DeltaF_skij", "DeltaSigma_tskij", "DeltaSigma_GdW_tskij",
+                      "DeltaVcorr_skij"})
+      if (lr_grp.has_dataset(name)) H5Ldelete(h5::hid_t(lr_grp), name, H5P_DEFAULT);
+
     nda::h5_write(lr_grp, "q_vec", q_vec, false);
     if (save_DeltaG) write_tskij("DeltaG_tskij", sDeltaG_tskij.local());
     if (save_response) nda::h5_write(lr_grp, "DeltaDm_skij", sDeltaDm_skij.local(), false);

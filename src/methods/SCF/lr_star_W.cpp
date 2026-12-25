@@ -174,7 +174,7 @@ star_W_builder::star_W_builder(utils::mpi_context_t<mpi3::communicator>& mpi, th
     node.all_gather_n(&n_mine, 1, counts.data());
     const long offset = std::accumulate(counts.begin(), counts.begin() + node.rank(), 0L);
     const long total = std::accumulate(counts.begin(), counts.end(), 0L);
-    _Wc.emplace(math::shm::make_shared_array<nda::array_view<ComplexType, 3>>(mpi, {std::max(1L, total), n, n}));
+    _Wc.emplace(math::shm::make_shared_array<nda::array_view<ComplexType, 3>>(mpi, {std::max(1L, total), n, n}, /*striped=*/true));
     _position.assign(nq_p * nh, 0);
     for (long i = 0; i < n_mine; ++i) {
       auto& [key, mat] = solved[i];
