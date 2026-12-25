@@ -252,8 +252,10 @@ namespace methods {
       if (!_dDeltaG_skPQ) {   // true in every call without response stars, in the first call with them
         // Aux-basis buffer for the ΔG factor (lr_thc_comm). The unperturbed G
         // factor is supplied precomputed via the G^R cache, so no G buffer here.
+        // With response stars Π does not use it: Σ takes it for ΔΣ at the representatives (field_lift_scratch)
+        const long n_aux_k = _spatial ? long(_stars->k.representatives.size()) : nkpts;
         _dDeltaG_skPQ.emplace(make_distributed_array<local_Array_4D_t>(
-            *_t_intra_comm, {1, 1, tau_pgrid[2], tau_pgrid[3]}, {ns, nkpts, Np, Np},
+            *_t_intra_comm, {1, 1, tau_pgrid[2], tau_pgrid[3]}, {ns, n_aux_k, Np, Np},
             {1, 1, tau_bsize[2], tau_bsize[3]}));
       }
       // Out-of-place FT buffer (term 1 uses it for ΔG^R, term 2 for ΔG^{-R}; the two terms run sequentially, so one

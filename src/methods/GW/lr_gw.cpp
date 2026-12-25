@@ -384,9 +384,10 @@ namespace methods {
       if (_stars) reps = _stars->k.representatives;
       else for (long k = 0; k < nkpts; ++k) reps.push_back(k);
       solvers::thc_solver_comm::a2p_k_list_t k_list;
-      for (long k : reps) {
+      for (long j = 0; j < long(reps.size()); ++j) {
+        const long k = reps[j];
         utils::check(k >= 0 and k < nkpts, "lr_gw::_init_a2p: invalid representative {}", k);
-        k_list.k_aux.push_back(k);
+        k_list.k_aux.push_back(_spatial ? j : k);   // with response stars ΔΣ_PQ is in slot order
         k_list.k_right.push_back(kp_map(k));
         k_list.k_left.push_back(_kpq_map(kp_map(k)));
       }
@@ -404,8 +405,7 @@ namespace methods {
       } else {
         _a2p_groups = {{0, NP_loc, {{0, NQ_loc}}}};
       }
-      // 4. Y of a batch of k-points holds at most the (s,k,a,b) partial of the whole list
-      _a2p.emplace(*_tau_comm, np_Q, P_origin, Q_origin, NP_loc, ns, MF->nbnd(), std::move(k_list), ns * long(reps.size()) * MF->nbnd() * MF->nbnd());
+      _a2p.emplace(*_tau_comm, np_Q, P_origin, Q_origin, NP_loc, ns, MF->nbnd(), std::move(k_list));
     }
 
     // =========================================================================
@@ -502,6 +502,8 @@ namespace methods {
       // splits are collective; shm windows are expensive to recreate).
       _Timer.start("SIGMA_ALLOC");
       _setup_workspace(thc, dW_ref, do_term1, do_term2, ns, n_resp);
+      // k extent of the aux-basis Σ: the representatives of the response stars, or all k points
+      const long n_aux_k = _spatial ? long(_stars->k.representatives.size()) : nkpts;
       // Aux-basis work arrays of this call; the ΔG buffer is a member, kept with response stars
       std::optional<dArr_loc_4D_t> dSigma_own;
       nda::array<ComplexType, 3> W2_tau_RPQ;
@@ -511,8 +513,9 @@ namespace methods {
         using math::nda::make_distributed_array;
         const auto grid = packed ? _stars->packed_W->grid : dW_ref.grid();
         const auto bsize = packed ? _stars->packed_W->block : dW_ref.block_size();
+        // k axis: with response stars the representative slots, else all k points
         auto make_buffer = [&]() {
-          return make_distributed_array<local_Array_4D_t>(*_tau_comm, {1, 1, grid[2], grid[3]}, {ns, nkpts, thc.Np(), thc.Np()},
+          return make_distributed_array<local_Array_4D_t>(*_tau_comm, {1, 1, grid[2], grid[3]}, {ns, n_aux_k, thc.Np(), thc.Np()},
                                                           {1, 1, bsize[2], bsize[3]});
         };
         // The ΔG aux buffer is read by term 1 only.
@@ -530,8 +533,8 @@ namespace methods {
         MPI_Comm_compare(lift->communicator()->get(), _tau_comm->get(), &relation);
         utils::check(_spatial && do_term1 && do_term2 && !_dG_skPQ &&
                      (relation == MPI_IDENT || relation == MPI_CONGRUENT) &&
-                     lift->global_shape() == shape_t<4>{ns,nkpts,thc.Np(),thc.Np()} &&
-                     lift->local_shape() == shape_t<4>{ns,nkpts,NP_loc,NQ_loc} &&
+                     lift->global_shape() == shape_t<4>{ns,n_aux_k,thc.Np(),thc.Np()} &&
+                     lift->local_shape() == shape_t<4>{ns,n_aux_k,NP_loc,NQ_loc} &&
                      lift->origin() == shape_t<4>{0,0,origin[2],origin[3]},
                      "lr_gw: incompatible Π lift workspace");
       } else if (do_term1) {
@@ -712,7 +715,7 @@ namespace methods {
 
             if (nkpts != 1) {
               _Timer.start("SIGMA_FT_R");
-              auto G_3D = nda::reshape(dG_skPQ.local(), shape_t<3>{ns, nkpts, NP_loc * NQ_loc});
+              auto G_3D = nda::reshape(dG_skPQ.local(), shape_t<3>{ns, n_aux_k, NP_loc * NQ_loc});
               for (long s = 0; s < ns; ++s) {
                 if (_fft_k) {
                   if (_spatial) {
@@ -782,10 +785,10 @@ namespace methods {
           // --- R→k FFT on accumulated Sigma (once); R-space → k-space alias ---
           if (nkpts != 1) {
             _Timer.start("SIGMA_FT_R");
-            auto Sigma_3D = nda::reshape(dSigma_sRPQ.local(), shape_t<3>{ns, nkpts, NP_loc * NQ_loc});
+            auto Sigma_3D = nda::reshape(dSigma_sRPQ.local(), shape_t<3>{ns, n_aux_k, NP_loc * NQ_loc});
             for (long s = 0; s < ns; ++s) {
               if (_fft_k) {
-                if (_spatial) _spatial->inverse(*_fft_k, dSigma_sRPQ.local()(s,nda::ellipsis{}), _character, false, &probe);
+                if (_spatial) _spatial->inverse(*_fft_k, dSigma_sRPQ.local()(s,nda::ellipsis{}), _character, /*packed=*/true, &probe);
                 else if (_pair_mask) _fft_k->R_to_k(Sigma_3D(s, nda::ellipsis{}), Sigma_3D(s, nda::ellipsis{}), _pair_mask->runs);
                 else            _fft_k->R_to_k(Sigma_3D(s, nda::ellipsis{}), Sigma_3D(s, nda::ellipsis{}));
               } else {

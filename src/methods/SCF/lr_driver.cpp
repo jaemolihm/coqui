@@ -370,11 +370,11 @@ void lr_driver::lr_setup(
                                  sizeof(ComplexType) / double(_mpi->comm.size());
   }
   if (K.has_sigma()) {
-    // Y: (k, s, P_loc, b), in batches that keep it within ns·nk·nb²; C: the k chunk (s, k, a, b) of the rank's P row.
+    // Y: (k, s, P_loc, b); C: the k chunk (s, k, a, b) of the rank's P row.
     // The last P tile takes the remainder
     const auto grid = std::get<0>(utils::lr_W_q_local_dist(_mpi->comm.size(), (_nts + 1) / 2, thc.Np(), _mpi->ranks_per_node));
     const long NP_loc = thc.Np() - (grid[2] - 1) * (thc.Np() / grid[2]), nk_C = (_n_resp + grid[3] - 1) / grid[3];
-    _a2p_bytes_per_rank = double(_ns) * _nbnd * (_n_resp * std::min(NP_loc, long(_nbnd)) + nk_C * _nbnd) * sizeof(ComplexType);
+    _a2p_bytes_per_rank = double(_ns) * _nbnd * (_n_resp * NP_loc + nk_C * _nbnd) * sizeof(ComplexType);
   }
   lr_memory_sizes mem;
   mem.NP = thc.Np();
@@ -1592,8 +1592,9 @@ void lr_driver::print_memory_estimate(lr_params const& p, lr_W_operands const* o
       arrays.push_back({name, fmt::format("{}x({},{},{})x{} pools", n_arrays, nq, NP, NP, n_pools),
                         double(n_arrays) * n_pools * aux4(1), true, life});
     };
-    if (on_stars) {
-      push_workspaces("ΔG lift (kept)", ns, PERSIST);
+    if (on_stars) {   // ΔΣ at the representatives, lent by Π
+      arrays.push_back({"ΔΣ_PQ (kept)", fmt::format("{}x({},{},{})x{} pools", ns, _n_resp, NP, NP, n_pools),
+                        double(ns) * n_pools * _n_resp * NP * NP, true, PERSIST});
     } else {
       if (needs_dW) push_workspaces("Π work buffers", ns + 2, T_PI);                        // ΔG, FT buffer, ΔΠ(R)
       push_workspaces("Σ work buffers", needs_dW ? 2 * ns + 1 : 2 * ns, T_SIGMA);          // ΔG, ΔΣ, ΔW(R)
