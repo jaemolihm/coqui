@@ -101,56 +101,6 @@ inline double max_abs_sum_rule(born_charge_form const& form) {
 }
 
 /**
- * The point-group operations that let run_lr_efield_calc solve the field along z only (field_ibz).
- *
- * An operation g with the Cartesian rotation R maps the response to a field along ẑ to the response to R ẑ. The
- * operations used are those that map ẑ to ±x̂, ±ŷ or ±ẑ (R ẑ = sign e_axis); the Born charge of the field e_axis
- * follows from that of ẑ by Z_{g(κ)}(e_axis, β') = sign Σ_β R(β', β) Z_κ(ẑ, β).
- */
-struct field_symmetry_t {
-  std::vector<long> op;                     ///< index of each used operation in the parent group
-  std::vector<nda::array<double, 2>> R;     ///< R of each used operation, (3, 3)
-  std::vector<long> axis;                   ///< R ẑ = sign e_axis
-  std::vector<std::vector<long>> atom_map;  ///< atom_map[i][κ] = atom at R r_κ, filled if the atoms are mapped
-};
-
-/**
- * Σ_k w_k t_κβ(k) over the full BZ from t_κβ(k_r) = Tr[g_κβ(k_r) ΔDm(k_r)] at the star representatives k_r, for the
- * response ΔDm to a field along ẑ.
- *
- * Called by add_born_charge_direction (lr_efield.cpp) with field_ibz, so that the bare vertex g is computed at the
- * representatives only. At an image k = ±S k_r (- for time reversal) the bands are φ_k = (S φ_kr) u, conjugated for
- * time reversal, with a unitary u (response_stars::sewing_right), and with χ = (S ẑ)_z = ±1
- *   ΔDm(k) = χ u† ΔDm(k_r) u,   g_{Sκ,β}(k) = Σ_β' S_ββ' u† g_κβ'(k_r) u   (ΔDm and g transposed for time reversal,
- *   under which the electric response and the ionic potential are even; g is Hermitian at q = 0),
- * so u and the transpose drop out of the trace:
- *   t_{Sκ,β}(k) = χ Σ_β' S_ββ' t_κβ'(k_r).
- *
- * @param t_mr     - [INPUT] t (3 n_atom, number of representatives), mode m = 3κ + β
- * @param stars    - [INPUT] k stars of the operations z_sym, with or without time reversal
- * @param z_sym    - [INPUT] R and atom maps of the operations of `stars`, in their order
- * @param k_weight - [INPUT] weights w_k of the full-BZ k points (nk)
- * @return Σ_k w_k t (3 n_atom)
- */
-inline nda::array<ComplexType, 1> sum_vertex_trace_over_stars(nda::array_const_view<ComplexType, 2> t_mr,
-                                                              mesh_stars const& stars, field_symmetry_t const& z_sym,
-                                                              nda::array<double, 1> const& k_weight) {
-  const long n_atom = t_mr.extent(0) / 3;
-  nda::array<ComplexType, 1> t_sum = nda::zeros<ComplexType>(t_mr.extent(0));
-  for (long ik = 0; ik < stars.rep.size(); ++ik) {
-    // 1. k = ±S k_r with S = R of operation g and χ = (S ẑ)_z
-    const long g = stars.operation[ik], r = stars.slot[ik];
-    const double weight = k_weight(ik) * std::copysign(1.0, z_sym.R[g](2, 2));
-    // 2. t_{Sκ,β}(k) = χ Σ_β' S_ββ' t_κβ'(k_r), added with w_k
-    for (long kappa = 0; kappa < n_atom; ++kappa)
-      for (int b = 0; b < 3; ++b)
-        for (int b2 = 0; b2 < 3; ++b2)
-          t_sum(3 * z_sym.atom_map[g][kappa] + b) += weight * z_sym.R[g](b, b2) * t_mr(3 * kappa + b2, r);
-  }
-  return t_sum;
-}
-
-/**
  * The electronic Born charges of one copy α of an irrep, from the response of its first partner,
  *   Z^el_{κβ,a} -= spin Σ_i C(α, i, a) [D^ph(T_i) P_χ t_α]_{κβ},   P_χ = 1/|H| Σ_{S in H} χ(S)* D^ph(S),
  *   t_{nα} = Σ_slot w tr[g_n ΔDm_α],  n = 3κ + β,

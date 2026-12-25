@@ -375,8 +375,9 @@ public:
    *
    * The solvers and buffers built here are shaped by `p` — which solvers exist
    * (kernel, split_sigma_terms, qp_static), the previous-iterate sizes, the DIIS
-   * capacity — so every lr_solve_one must be handed the same `p`, except `p.DeltaH_wskij`, which the caller sets to the
-   * current mode's source (or std::nullopt) before each lr_solve_one. `W_ops` is only read (it may be shared by
+   * capacity — so every lr_solve_one must be handed the same `p`, except what a solve reads by itself: `p.DeltaH_wskij`
+   * (the current mode's source or std::nullopt), `p.character`, `p.tol`, `p.fix_density`, and the hessian settings
+   * (`hessian_nmodes`, `hessian_stationary`, `nmodes_dynamic_source`, `dynamic_source_gathered`, `save_DeltaG`). `W_ops` is only read (it may be shared by
    * several drivers) and must outlive the driver; it must hold the operands `p` needs (dW_tRPQ for a Σ,
    * dW_full_wqPQ for the ΔW rung, dWc0_qPQ for HSEX) and may be null if `p` needs none.
    *
@@ -477,7 +478,7 @@ public:
    *
    * @param p        - [INPUT] the run: kernel, hessian, dynamic source, response stars
    * @param operands - [INPUT] the caller's W arrays; a W_full held there is resident also if this kernel does not read it
-   *                   (on field_ibz the one held in the field block cache is not listed in the Σ'' and v_z phases)
+   *                   (on field_ibz the one held in the field block cache is not listed in the Σ'' phase and phase X)
    * @param mem      - [INPUT] sizes lr_setup derives from the layouts
    */
   void print_memory_estimate(lr_params const& p, lr_W_operands const* operands, lr_memory_sizes const& mem);

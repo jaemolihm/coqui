@@ -58,10 +58,9 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
         ``input_iter``, ``h0_source``, as run_lr.
     h_int : ThcCoulomb
         THC Coulomb integrals of a full-BZ, npol = 1 mean field that carries ``Orbitals/v0_skxij`` (with
-        ``field_ibz``: of its symmetry-reduced counterpart). With a symmetry-reduced ground state of any crystal system pass
-        the in-memory view ``h_int.full_bz_view(mf.full_bz_view())`` with ``recompute_W=True`` (required for GW0 and GW): the
-        IBZ checkpoint is expanded in memory and no unfolded h5 file is written; the three field directions are solved on
-        the full BZ.
+        ``field_ibz``: of its symmetry-reduced counterpart). With a symmetry-reduced ground state the in-memory view
+        ``h_int.full_bz_view(mf.full_bz_view())`` with ``recompute_W=True`` (required for GW0 and GW) solves the three
+        field directions on the full BZ: the IBZ checkpoint is expanded in memory and no unfolded h5 file is written.
     method : {"none", "Hartree", "HF", "GW0", "GW"}
         Kernel ladder rung. The ground state must have the self-energy of the rung: Sigma = 0 for
         none/Hartree/HF, the GW Sigma for GW0 and GW (checked in C++). "GW" is the full kernel
@@ -99,40 +98,30 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
     response_div_treatment : str or None
         Divergence treatment of the response head only (Δε⁻¹ in the ΔW rung of GW, and the head term of ΔΣ that
         multiplies G). The equilibrium head (ε⁻¹ of W_c, in ΔG W_c and the HSEX preconditioner) always uses the
-        ``div_treatment`` of the checkpoint. With ``field_ibz`` the response value must be point-group invariant
-        (see ``field_ibz``); a ``metal`` treatment is rejected for either head. None (default): the response head
-        uses the checkpoint value, and the result is that of a run without the option.
+        ``div_treatment`` of the checkpoint. A ``metal`` treatment is rejected for either head. None (default): the
+        response head uses the checkpoint value, and the result is that of a run without the option.
 
     thc_symmetry : bool
         Use the symmetry among the THC points (default False). With the THC and ground state of a symmetry-reduced (IBZ)
-        mean field, both made with ``thc_symmetry=True``, it recomputes W and chooses the path, which is logged: ``field_ibz``
-        where it is available (cubic point group, see its conditions below), else the full-BZ view of ``h_int`` in memory with
-        the three field directions. Explicit ``field_ibz`` and ``recompute_W`` win. ``field_ibz`` for GW needs a
-        point-group invariant response head, e.g. ``response_div_treatment="gygi_closed"``, and aborts without it;
-        ``field_ibz=False`` selects the view.
+        mean field, both made with ``thc_symmetry=True``, it recomputes W and chooses the path, which is logged: the
+        partner path of ``field_ibz`` where it is available, else the full-BZ view of ``h_int`` in memory with the three
+        field directions. Explicit ``field_ibz`` and ``recompute_W`` win.
 
     field_ibz : bool or None
-        The symmetry path of cubic crystals (default None: chosen by ``thc_symmetry``, else off). With it, ``h_int`` and the mean field are the symmetry-reduced (IBZ)
-        ones, made with closed pivots (the point group is that of the mean field), and the run uses their
-        symmetry; the full-BZ input without ``field_ibz`` is the dense reference (eight solves). What it selects:
-
-        * only the field along z is solved (four solves instead of eight): ``eps_inf`` and the other (3, 3) tensors are
-          the isotropic zz value times delta_ab, and the Born charges of the x, y fields are those of z rotated by the
-          operations that map z to +-x, +-y (averaged over them, atoms mapped);
-        * the solves run on the stars of the spatial subgroup extended by time reversal (the A1 and Sigma'' solves on
-          the stars of the whole parent group);
-        * the equilibrium W is solved on the parent IBZ q points and, for GW, kept in little-group irrep blocks;
-        * the forward dG of the Pi leg is reused by Sigma, and the W transforms share the memory of each node (both: full GW),
-          each only if it fits in the free memory of the node and below the memory limit of the job, else
-          the distributed or recomputing path runs; the decision is the same on all ranks and logged with the numbers.
+        Use the point group of the mean field for the field (default None: chosen by ``thc_symmetry``, else off). With it,
+        ``h_int`` and the mean field are the symmetry-reduced (IBZ) ones, made with closed pivots; the full-BZ input
+        without ``field_ibz`` is the dense reference. The velocity matrix is split into irrep partners of the point group
+        (for any crystal without fractional translations): one complex field per irrep copy is solved on the k stars of
+        the subgroup of its irrep extended by time reversal, and the (3, 3) tensors follow from the values between the
+        copies. The invariant solves (B and Sigma'') run on the stars of the whole group. The equilibrium W is solved on
+        the parent IBZ q points and, for GW, kept in little-group irrep blocks. The point group is the one the velocity
+        matrix obeys; operations it breaks are dropped, and a run with none left uses every k, with the reason logged.
 
         The error against the dense run is the asymmetry of the LR operator under the point group, set by the THC fit.
-        Requires method GW0 or GW, ``recompute_W=True``, ``reuse_W=False``, the GCR accelerator, nspin = npol = 1,
-        symmorphic operations, a mean field reduced with time reversal, an in-core THC with closed
-        pivots, a cubic point group and, for GW, a response head that is invariant under it (``div_treatment`` of the
-        checkpoint, or ``response_div_treatment``, with the ``_closed`` suffix, or ``gygi_average`` or ``ignore_g0``).
-        An input that does not qualify aborts before any
-        solve with the reason. Not available in ``run_phonon(efield=True)``.
+        Available for method HF, GW0 or GW with the GCR accelerator, ``recompute_W=True`` and ``reuse_W=False`` (GW0, GW),
+        nspin = npol = 1, a symmorphic point group, a mean field reduced with time reversal, an in-core THC with closed
+        pivots and equal divisions where the point group needs them. ``field_ibz=True`` with an input that does not
+        qualify aborts before any solve with the reason. Not available in ``run_phonon(efield=True)``.
 
     removed_options
         ``field_from_z``, ``field_time_reversal``, ``w_irrep_blocks``, ``field_shared_w``, ``field_forward_cache_gib``,
@@ -148,9 +137,9 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
         ``kappa_bar``, ``dkappa_dmu``, ``DeltaDm_Gp_rel``, ``B_minus_S_rel``, ``trace_GE_rel`` (3,), ``niter`` (8,); and
         ``method``, ``tol``, ``precond_method`` ("HSEX" or "none"). With ``born_charges``:
         ``Z_el``, ``Z_star`` (n_atom, 3, 3), ``Z_sum_rule`` (3, 3) = sum over atoms of Z_star (zero for the exact Z*), and
-        ``Z_el_imag_max`` (max |Im| of the complex trace), and with ``field_ibz`` also ``Z_z_sym_rel`` =
-        ‖Z_z - A_H(Z_z)‖ / ‖Z_el‖, the deviation of the ẑ rows of Z_el from their average over the operations with
-        R ẑ = ±ẑ.
+        ``Z_el_imag_max`` (max |Im| of the complex trace), and on the partner path also ``Z_sym_defect``, the largest
+        deviation of the vertex traces of a partner from their symmetry law (the check of the atom maps). ``niter`` is
+        [A1, v_x, v_y, v_z, Sigma'', G_x, G_y, G_z]: for a direction, the largest count of the partners that enter it.
 
     Notes
     -----
