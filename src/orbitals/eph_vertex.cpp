@@ -69,80 +69,90 @@ auto eph_vertex_local(mf::MF& mf,
 
   // Memory: the full vertex (nspin,nmodes,nk,nbnd,nbnd) is large. Rather than
   // building it on every rank (all_reduce) — which replicates it np times and
-  // OOMs at high ranks-per-node — each rank computes only its contiguous k-block
-  // into a small local buffer, then blocks are gathered to the root. The result
-  // is returned full on the root and empty on every other rank (only the root
-  // consumes it downstream).
+  // OOMs at high ranks-per-node — each rank computes only its contiguous block of
+  // (k, mode) pairs into a small local buffer, then blocks are gathered to the root.
+  // Pairs rather than k points are split, since there are often more ranks than k.
+  // The result is returned full on the root and empty on every other rank (only the
+  // root consumes it downstream).
   int rank = comm.rank(), np = comm.size();
-  auto [k0, k1] = itertools::chunk_range(0, nk, np, rank);
-  int nk_loc = k1 - k0;
+  const long npairs = long(nk)*nmodes;            // pair = ik_local*nmodes + mode
+  auto [p0, p1] = itertools::chunk_range(0, npairs, long(np), long(rank));
+  const long npairs_loc = p1 - p0;
 
-  auto gloc = nda::array<ComplexType,5>::zeros(
-      std::array<long,5>{nspin, nmodes, nk_loc, nbnd, nbnd});
+  auto gloc = nda::array<ComplexType,4>::zeros(
+      std::array<long,4>{nspin, npairs_loc, nbnd, nbnd});
 
   nda::array<ComplexType,2> psik(nbnd,nnr), psikq(nbnd,nnr), psikq_conj(nbnd,nnr), B(nbnd,nnr);
   nda::array<ComplexType,1> phase(nnr), weight(nnr);
   double t_start = MPI_Wtime();
 
   for(int is=0; is<nspin; ++is) {
-    for(int ikl=0; ikl<nk_loc; ++ikl) {
-      int ik = k_list.empty() ? k0 + ikl : k_list[k0 + ikl];
-      int ikpq = kpq_map(ik);
-      // umklapp reciprocal-lattice vector: k+q = kpq + G0 (integer crystal coords)
-      int G0[3];
-      for(int d=0; d<3; ++d)
-        G0[d] = int(std::lround(kpts_crys(ik,d) + q_cryst(d) - kpts_crys(ikpq,d)));
-      // phase(r) = exp(2πi G0·frac),  frac = (ix/NX, iy/NY, iz/NZ)
-      for(int ix=0; ix<NX; ++ix)
-        for(int iy=0; iy<NY; ++iy)
-          for(int iz=0; iz<NZ; ++iz) {
-            double ph = 2.0*M_PI*( double(G0[0])*ix/NX
-                                 + double(G0[1])*iy/NY
-                                 + double(G0[2])*iz/NZ );
-            phase((long(ix)*NY+iy)*NZ+iz) = ComplexType(std::cos(ph), std::sin(ph));
-          }
-      mf.get_orbital_set('r', is, ik,   range(0,nbnd), psik);
-      // A diagonal crystal-momentum transfer needs only one orbital read
-      // and inverse FFT. Keep the umklapp phase for reciprocal shifts.
-      if (ikpq == ik) {
-        psikq_conj = nda::conj(psik);
-      } else {
-        mf.get_orbital_set('r', is, ikpq, range(0,nbnd), psikq);
-        psikq_conj = nda::conj(psikq);
+    long ik_read = -1;   // k (position in the list) whose orbitals and phase are in the buffers
+    for(long ipl=0; ipl<npairs_loc; ++ipl) {
+      const long ikl = (p0 + ipl) / nmodes;
+      const int mode = int((p0 + ipl) % nmodes);
+      if (ikl != ik_read) {
+        ik_read = ikl;
+        int ik = k_list.empty() ? int(ikl) : int(k_list[ikl]);
+        int ikpq = kpq_map(ik);
+        // umklapp reciprocal-lattice vector: k+q = kpq + G0 (integer crystal coords)
+        int G0[3];
+        for(int d=0; d<3; ++d)
+          G0[d] = int(std::lround(kpts_crys(ik,d) + q_cryst(d) - kpts_crys(ikpq,d)));
+        // phase(r) = exp(2πi G0·frac),  frac = (ix/NX, iy/NY, iz/NZ)
+        for(int ix=0; ix<NX; ++ix)
+          for(int iy=0; iy<NY; ++iy)
+            for(int iz=0; iz<NZ; ++iz) {
+              double ph = 2.0*M_PI*( double(G0[0])*ix/NX
+                                   + double(G0[1])*iy/NY
+                                   + double(G0[2])*iz/NZ );
+              phase((long(ix)*NY+iy)*NZ+iz) = ComplexType(std::cos(ph), std::sin(ph));
+            }
+        mf.get_orbital_set('r', is, ik,   range(0,nbnd), psik);
+        // A diagonal crystal-momentum transfer needs only one orbital read
+        // and inverse FFT. Keep the umklapp phase for reciprocal shifts.
+        if (ikpq == ik) {
+          psikq_conj = nda::conj(psik);
+        } else {
+          mf.get_orbital_set('r', is, ikpq, range(0,nbnd), psikq);
+          psikq_conj = nda::conj(psikq);
+        }
       }
-      for(int mode=0; mode<nmodes; ++mode) {
-        // Weight a contiguous row of the C-order orbital matrix at a time.
-        for(long r=0; r<nnr; ++r) weight(r) = phase(r)*dV(mode,r);
-        for(int n=0; n<nbnd; ++n)
-          for(long r=0; r<nnr; ++r) B(n,r) = weight(r)*psik(n,r);
-        // g(is,mode,ik,m,n) = (1/nnr) Σ_r conj(u_{m,kpq}(r)) e^{iG0r} dV(r) u_{n,k}(r)
-        nda::blas::gemm(ComplexType(1.0/double(nnr)), psikq_conj, nda::transpose(B),
-                        ComplexType(0.0), gloc(is,mode,ikl,all,all));
-      }
+      // Weight a contiguous row of the C-order orbital matrix at a time.
+      for(long r=0; r<nnr; ++r) weight(r) = phase(r)*dV(mode,r);
+      for(int n=0; n<nbnd; ++n)
+        for(long r=0; r<nnr; ++r) B(n,r) = weight(r)*psik(n,r);
+      // g(is,mode,ik,m,n) = (1/nnr) Σ_r conj(u_{m,kpq}(r)) e^{iG0r} dV(r) u_{n,k}(r)
+      nda::blas::gemm(ComplexType(1.0/double(nnr)), psikq_conj, nda::transpose(B),
+                      ComplexType(0.0), gloc(is,ipl,all,all));
     }
   }
 
   double t_compute = MPI_Wtime() - t_start;
-  // Gather the per-rank k-blocks onto the root. Returned full on root, empty
+  // Gather the per-rank blocks onto the root. Returned full on root, empty
   // elsewhere.
   nda::array<ComplexType,5> g;
   if(comm.root()) {
     g = nda::array<ComplexType,5>::zeros(
         std::array<long,5>{nspin, nmodes, nk, nbnd, nbnd});
-    if(nk_loc > 0) g(all,all,range(k0,k1),all,all) = gloc;
+    auto place = [&](auto const& block, long first) {
+      for(int is=0; is<nspin; ++is)
+        for(long ipl=0; ipl<block.extent(1); ++ipl)
+          g(is, (first+ipl) % nmodes, (first+ipl) / nmodes, all, all) = block(is, ipl, all, all);
+    };
+    place(gloc, p0);
     for(int p=1; p<np; ++p) {
-      auto [pk0, pk1] = itertools::chunk_range(0, nk, np, p);
-      int pnk = pk1 - pk0;
-      if(pnk == 0) continue;
-      nda::array<ComplexType,5> tmp(nspin, nmodes, pnk, nbnd, nbnd);
+      auto [pp0, pp1] = itertools::chunk_range(0, npairs, long(np), long(p));
+      if(pp1 == pp0) continue;
+      nda::array<ComplexType,4> tmp(nspin, pp1 - pp0, nbnd, nbnd);
       comm.receive_n(tmp.data(), tmp.size(), p, 0);
-      g(all,all,range(pk0,pk1),all,all) = tmp;
+      place(tmp, pp0);
     }
-  } else if(nk_loc > 0) {
+  } else if(npairs_loc > 0) {
     comm.send_n(gloc.data(), gloc.size(), 0, 0);
   }
-  app_log(2, "eph_vertex_local (rank 0): {} k of {}, compute {:.3f} s, gather to root {:.3f} s",
-          nk_loc, nk, t_compute, MPI_Wtime() - t_start - t_compute);
+  app_log(2, "eph_vertex_local (rank 0): {} of {} (k, mode) pairs, compute {:.3f} s, gather to root {:.3f} s",
+          npairs_loc, npairs, t_compute, MPI_Wtime() - t_start - t_compute);
   return g;
 }
 
