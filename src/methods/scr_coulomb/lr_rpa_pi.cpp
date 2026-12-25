@@ -173,8 +173,9 @@ namespace methods {
      *   8. ΔG^{-R} → e^{ip·R} [ΔG^{-R}]^T                    transpose + phase
      *   9. G^R(τ) · phase·[ΔG^{-R}]^T → ΔΠ^{(2),R}           Hadamard (G^R from cache, no conj)
      *
-     * With response stars (_spatial; Γ) ΔG obeys ΔG(-k) = η ΔG(k)^T, so term 2 is η G^R(τ) · ΔG^R(β-τ): ΔG(β-τ) takes
-     * the path of term 1 (no transpose, k→R), and Σ reads the same array as its backward leg.
+     * With response stars (_spatial) ΔG obeys ΔG(-k-Q) = η ΔG(k)^T, so e^{iQ·R}[ΔG^{-R}]^T = η ΔG^R and term 2 is
+     * η G^R(τ) · ΔG^R(β-τ): ΔG(β-τ) takes the path of term 1 (no transpose, k→R), and Σ reads the same
+     * array as its backward leg.
      *
      * Combine:
      *  10. sp_factor · (ΔΠ^{(1)} + ΔΠ^{(2)}) → ΔΠ^q          R→q Fourier transform
@@ -396,7 +397,7 @@ namespace methods {
         // ============================================
 
         if (_spatial) {
-          // With response stars (Γ): e^{ip·R} = 1 and [ΔG^{-R}]^T = η ΔG^R, so ΔΠ^{(2),R} = η G^R(τ) · ΔG^R(β-τ)
+          // With response stars: e^{iQ·R}[ΔG^{-R}]^T = η ΔG^R, so ΔΠ^{(2),R} = η G^R(τ) · ΔG^R(β-τ)
           auto& pairs = *_spatial;
           // 1. ΔG^R(β-τ), written into Σ's backward cache if that is kept
           auto second = [&]() -> nda::array_view<ComplexType,2> {

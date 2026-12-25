@@ -278,7 +278,7 @@ namespace solvers {
     nda::array<int, 1> _kpq_map;       // iq → iq+q_pert (full BZ); only built for Q≠Γ
 
     // q-shifted W_full(q+Q) for the Q≠Γ Dyson. Built once during setup and reused during
-    // LR iterations. Empty for Q=Γ (the operand is then W_full itself).
+    // LR iterations. Empty for Q=Γ (the operand is then W_full itself) and with response stars (the caller's, _W_qpQ).
     std::optional<dArr4D_concrete_t> _dW_full_qpQ_wqPQ;
     /// The W_full(q+Q) operand of the Dyson at Q != 0: _dW_full_qpQ_wqPQ, or with response stars the caller's
     const dArr4D_concrete_t* _W_qpQ = nullptr;

@@ -457,7 +457,8 @@ void lr_driver::lr_setup(
   if (K.sigma_G_dW) {  // the kernel has the ΔW rung: it needs W_full
     utils::check(active_W(*W_ops,p).has_value(),
                  "lr_driver::lr_setup: the kernel has the ΔW rung but lr_W_operands has no dW_full_wqPQ.");
-    // The Q≠Γ Dyson operand W_full(q+Q) (a copy of W_full(q) permuted by q → q+Q) and the borrowed W_full rows
+    // The Q≠Γ Dyson operand W_full(q+Q) and the borrowed W_full rows. With response stars W(q+Q) is the caller's
+    // (star_W_builder::pack), else it is built here as W_full(q) permuted by q → q+Q
     _Timer.start("LR_DRIVER_SETUP_W");
     _lr_scr->build_W_full_operands(*active_W(*_W_ops,p), thc, p.tr_pairing, p.w_irrep_blocks,
                                   _mpi->ranks_per_node,
@@ -555,7 +556,7 @@ void lr_driver::lr_setup(
 
 
 /**
- * Allocate the forward and the backward ΔG^R caches of the field_ibz GW kernel if they fit in the memory of every node.
+ * Allocate the forward and the backward ΔG^R caches of the GW kernel on response stars if they fit in the memory of every node.
  * Called once per phase by apply_kernel_gw in its first call, before Π allocates its own buffers. Σ reads both legs from
  * the caches instead of lifting ΔG again. The decision counts the caches and every array that is allocated after it while
  * they live (ΔΠ, the W solve, Σ's ΔΣ_PQ buffer and Π's and Σ's pair buffers and slabs, Σ's gather of ΔW and projection to the
@@ -578,7 +579,7 @@ void lr_driver::allocate_dG_R_caches(const lr_params& p, long field_slots, long 
   const double bytes_W = planes ? (blocks->omega_plane ? 0.0 : (one_host ? 1.0 : 2.0) * bytes_dPi) : 2.0 * bytes_dPi;
   // W lending (lr_w_irrep_cache::lend_checked): at most max_node_bytes of received legs per node (a dense loan also allocates its dense W with the
   // node planes), and, without the node planes, as many of guest ΔΠ buffers
-  const bool lending = blocks && blocks->frequency_W;
+  const bool lending = blocks && blocks->frequency_W && is_q_gamma();   // true: blocks are shared, at Q = 0 only
   const double bytes_lend = lending ? double(blocks->max_node_bytes) / double(_mpi->node_comm.size()) * (planes ? 1.0 : 2.0) : 0.0;
   const double bytes_Sigma_PQ = double(_ns) * _n_resp * g.np * g.nq * B;   // ΔΣ_PQ(s, representatives, P, Q)
   const double bytes_pairs = 2.0 * 2.0 * nR * ncols * B;   // first and second of the pair buffers of Π and of Σ

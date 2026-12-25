@@ -106,13 +106,14 @@ struct lr_w_irrep_cache {
   /// View of the frequency layout on the node communicator: global shape (nw, |Q_b|, n, m) with the position of q in
   /// node_q[b] as q index, on the rectangle and the data of W. Called by the node-plane W solve, where all of the
   /// products and the lending stay inside a node.
-  auto on_node(matrices& W, utils::mpi_context_t<mpi3::communicator>& mpi) const {
+  auto on_node(matrices const& W, utils::mpi_context_t<mpi3::communicator>& mpi) const {
     auto const& list = node_q.at(mpi.internode_comm.rank());
     auto [lo,q,p0,r0] = W.origin();
     auto [nw,nq,n,m] = W.global_shape();
     auto it = std::find(list.begin(), list.end(), q);
     utils::check(it != list.end(), "LR W node layout: q slot {} is not owned by this node", q);
-    nda::array_view<ComplexType,4> local(W.local_shape(), W.local().data());
+    // the view type is mutable, its users only read through it
+    nda::array_view<ComplexType,4> local(W.local_shape(), const_cast<ComplexType*>(W.local().data()));
     return memory::darray_view_t<nda::array<ComplexType,4>,mpi3::communicator>(
         std::addressof(static_cast<mpi3::communicator&>(mpi.node_comm)), {long(mpi.node_comm.size()),1,1,1},
         {nw,long(list.size()),n,m}, {lo,long(it - list.begin()),p0,r0}, W.block_size(), local);

@@ -133,6 +133,24 @@ std::vector<utils::symm_op> mesh_operations(nda::array<double, 2> const& kpts_cr
   return out;
 }
 
+/**
+ * The difference of two k mesh points that Q is within 1e-6 of (the tolerance of the full-BZ solve), in the same
+ * reciprocal cell as Q, or nothing if Q is not on the mesh. The stars compare k points to 1e-8, so a Q typed with a few
+ * digits must be replaced before they are built. Called by partner_path_ineligible_reason and run_lr_partners.
+ */
+static std::optional<std::array<double, 3>> mesh_difference(nda::array<double, 2> const& kpts_crys,
+                                                            std::array<double, 3> const& Q) {
+  const long j = utils::find_kpoint(kpts_crys, kpts_crys(0, 0) + Q[0], kpts_crys(0, 1) + Q[1], kpts_crys(0, 2) + Q[2]);
+  if (j < 0) return std::nullopt;
+  std::array<double, 3> out{};
+  for (int a = 0; a < 3; ++a) {
+    // Q = k_j - k_0 + G + residual
+    const double d = kpts_crys(0, a) + Q[a] - kpts_crys(j, a);
+    out[a] = Q[a] - (d - std::round(d));
+  }
+  return out;
+}
+
 lr_partner_set find_lr_partners(utils::mpi_context_t<mpi3::communicator>& mpi, std::unique_ptr<response_stars> group,
                                 nda::array_const_view<ComplexType, 5> DeltaH0_mskij) {
   lr_partner_set set;
@@ -486,7 +504,7 @@ struct lr_partner_irrep_output_t {
  * global root, which holds the partner responses. Collective on mpi.node_comm.
  * Without save_response only DeltaG_tskij (save_DeltaG) is rotated, and dump_lr writes the scalars and attributes.
  *
- * @param q_vec    - [INPUT] Q in crystal coordinates, written by dump_lr
+ * @param q_vec    - [INPUT] Q of the caller in crystal coordinates, written by dump_lr
  * @param settings - [INPUT] its kernel gives the include_* and gw_mode labels of dump_lr; save_DeltaG
  * @param options  - [INPUT] output, precond_method (the label dump_lr writes), nbnd_save, save_response
  * @param shape    - [INPUT] {ns, nk, nb, nt} of the per-mode datasets
@@ -606,8 +624,7 @@ std::string partner_path_ineligible_reason(thc_reader_t& thc, std::array<double,
   // 5. k+Q must be a mesh point, and the stars at Q = 0 of the operations that keep the mesh must be the IBZ of the mean
   // field (parent_response_stars)
   const nda::array<double, 2> kpts(mf.kpts_crystal());
-  if (utils::find_kpoint(kpts, kpts(0, 0) + Q[0], kpts(0, 1) + Q[1], kpts(0, 2) + Q[2], 1e-8) < 0)
-    return "q is not a difference of k mesh points";
+  if (!mesh_difference(kpts, Q)) return "q is not a difference of k mesh points";
   const std::array<double, 3> gamma{0.0, 0.0, 0.0};
   const auto ops = mesh_operations(kpts, mf::parent_symmetry_ops(mf::parent_symmetry_from_mf(parent), mf), gamma);
   const long n_star = mesh_stars(kpts, ops, gamma).representatives.size();
@@ -620,7 +637,7 @@ std::string partner_path_ineligible_reason(thc_reader_t& thc, std::array<double,
 
 std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
     std::shared_ptr<utils::mpi_context_t<mpi3::communicator>> const& mpi, thc_reader_t& thc, imag_axes_ft::IAFT& ft,
-    std::array<double, 3> const& Q, lr_params const& settings, lr_partner_options const& options,
+    std::array<double, 3> const& Q_input, lr_params const& settings, lr_partner_options const& options,
     std::optional<nda::array<ComplexType, 5>> const& DeltaH0_mskij_root) {
   const double start = MPI_Wtime();
   double lap_start = start, lapped = 0.0;
@@ -633,6 +650,11 @@ std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
 
   auto mf = thc.MF();
   auto& parent = *mf->parent_mf();
+  const nda::array<double, 2> kpts(mf->kpts_crystal());
+  // Q as the exact difference of mesh points
+  const auto on_mesh = mesh_difference(kpts, Q_input);
+  utils::check(on_mesh.has_value(), "run_lr_partners: q is not a difference of k mesh points");
+  const std::array<double, 3> Q = *on_mesh;
   auto const& kernel = settings.kernel;
   const bool has_sigma = kernel.has_sigma();
   const bool hessian = options.hessian, stationary = settings.hessian_stationary;
@@ -688,7 +710,6 @@ std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
   // the H with the most k representatives comes last: the W builder is released at the last pack, before the response
   // arrays of that H are allocated
   auto groups = set.irreps_by_subgroup();
-  const nda::array<double, 2> kpts(mf->kpts_crystal());
   std::ranges::stable_sort(groups, {}, [&](auto const& g) {
     return mesh_stars(kpts, set.subgroup_operations(g.front()), Q).representatives.size();
   });
@@ -904,7 +925,8 @@ std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
   // 7. The per-mode datasets and the hessian of the user modes
   if (options.replace_lr_results) chkpt::drop_lr_result_groups(mpi->comm, options.output, ft);
   if (output_node)
-    write_partner_modes(*mpi, q_vec, irrep_outputs, niter_mode, Delta_mu_mode, settings, options, {ns, nk, nb, ft.nt_f()});
+    // the output records the q of the caller, as the full-BZ solve does
+    write_partner_modes(*mpi, {Q_input[0], Q_input[1], Q_input[2]}, irrep_outputs, niter_mode, Delta_mu_mode, settings, options, {ns, nk, nb, ft.nt_f()});
   if (H_mode and mpi->comm.root()) write_lr_hessian(options.output + ".mbpt.h5", *H_mode, nda::range(n_mode), stationary);
   mpi->comm.barrier();
   lap("7 per-mode output and hessian");

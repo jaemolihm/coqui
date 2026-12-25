@@ -313,12 +313,8 @@ void star_W_builder::pack(response_stars& stars, solvers::lr_w_irrep_cache* cach
   // W_full is read at q and at q+Q, for q the representatives of the stars
   const bool at_gamma = !stars.sewing_left.has_value();  // true: q+Q = q, one operand
   std::vector<long> q_slots = stars.q.representatives, qpQ_slots;
-  if (!at_gamma) {
-    auto const qpts = qpts_to_crystal(mf, mf.Qpts());
-    nda::array<long, 1> qpq(qpts.extent(0));
-    utils::calculate_kpq_map(qpts, nda::array<double, 1>{stars.Q[0], stars.Q[1], stars.Q[2]}, qpq);
-    for (long q : q_slots) qpQ_slots.push_back(qpq(q));
-  }
+  if (!at_gamma)  // the q mesh has the order of the k mesh
+    for (long q : q_slots) qpQ_slots.push_back(stars.kpq(q));
 
   // Step 1: assemble the packed Wc(tau, q_full, col) from the distributed dW_tau
   auto [packed, cols] = star_W_storage(mpi, stars, mf, nh, n);
@@ -490,7 +486,7 @@ void star_W_builder::pack(response_stars& stars, solvers::lr_w_irrep_cache* cach
   // Step 3: scatter the representative W(iω) of the stars in bounded frequency waves. The target is the frequency layout
   // of `cache` (lr_w_irrep_cache::frequency_W, where lr_setup reads W_full) if the cache is given and that layout
   // applies, else the q-distributed ops.dW_full_wqPQ.
-  lr_W_operands::dArr_4D_t *full = nullptr, *full_qpQ = nullptr;
+  lr_W_operands::dArr_4D_t *full = nullptr;
   if (_with_W_full) {
     using solvers::lr_w_irrep_cache;
     const bool frequency = cache && lr_w_irrep_cache::frequency_layout(ranks, nh, nr);
@@ -509,9 +505,9 @@ void star_W_builder::pack(response_stars& stars, solvers::lr_w_irrep_cache* cach
     }
     scatter_W_full(q_slots, *full);
     if (!at_gamma) {  // the second operand, on the layout of the first
-      full_qpQ = &ops.dW_full_qpQ_wqPQ.emplace(full->communicator(), full->grid(), full->global_shape(), full->local_shape(),
-                                               full->origin(), full->block_size());
-      scatter_W_full(qpQ_slots, *full_qpQ);
+      ops.dW_full_qpQ_wqPQ.emplace(full->communicator(), full->grid(), full->global_shape(), full->local_shape(),
+                                   full->origin(), full->block_size());
+      scatter_W_full(qpQ_slots, *ops.dW_full_qpQ_wqPQ);
     }
     app_log(2, "response stars: W_full of {} reps{} on the {} layout", nr, at_gamma ? "" : " (q and q+Q)",
             frequency ? "frequency" : "q-distributed");
@@ -520,7 +516,7 @@ void star_W_builder::pack(response_stars& stars, solvers::lr_w_irrep_cache* cach
 
   // Step 4: add bare Z(q_rep) in place
   if (full) add_bare_Z(q_slots, *full);
-  if (full_qpQ) add_bare_Z(qpQ_slots, *full_qpQ);
+  if (ops.dW_full_qpQ_wqPQ) add_bare_Z(qpQ_slots, *ops.dW_full_qpQ_wqPQ);
   lap("4 bare Z");
 
   app_log(2, "response stars: parent B3 equilibrium W complete in {:.3f} s, {} parent -> {} star reps, HSEX ε⁻¹(iν=0) = {:.9f}",

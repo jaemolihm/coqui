@@ -278,6 +278,7 @@ void add_partner_response(partner_rotation_t const& rotation, mf::irrep_partners
  *
  * @param thc                - [INPUT] the THC of the full-BZ view
  * @param Q                  - [INPUT] wavevector of the sources in crystal coordinates, a difference of k mesh points
+ *                             within 1e-6; the exact difference is used
  * @param settings           - [INPUT] kernel, preconditioner, iter_params, max_iter, tol, fix_density, hessian_stationary,
  *                             save_DeltaG (the per-mode output has ΔG)
  * @param DeltaH0_mskij_root - [INPUT] (nmodes, ns, nk, nb, nb) on every k, root only

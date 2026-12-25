@@ -212,7 +212,7 @@ void lr_scr_coulomb_t::build_W_full_operands(
   // Operands of the Dyson: the full W_full, or the compact W_full(rep) of the TR pairs or of the response stars
   const dArr4D_concrete_t* dW_ops = &dW_full_wqPQ;
   if (_stars) {
-    // field_ibz: W is the compact field W of the representatives
+    // Response stars: W is the compact field W of the representatives
     utils::check(dW_full_wqPQ.global_shape()[1] == long(_stars->q.representatives.size()) && !tr_pairing,
                  "response stars: need the compact field W (one row per representative) without TR pairing");
     utils::check(_is_q_gamma || (dW_full_qpQ_wqPQ && dW_full_qpQ_wqPQ->global_shape() == dW_full_wqPQ.global_shape() &&
@@ -517,7 +517,7 @@ void lr_scr_coulomb_t::lr_dyson_W_in_place(
  *
  * Uses the W_full(iω) operands of build_W_full_operands. The FT functions handle the redistribute internally.
  * With tr_pairing the Dyson runs on the compact ΔΠ of the representatives and the partners are filled by transposition.
- * With response stars (field_ibz) ΔΠ and W_full are both on the representative slots and the Dyson runs on them directly.
+ * With response stars ΔΠ and W_full are both on the representative slots and the Dyson runs on them directly.
  */
 template<nda::MemoryArrayOfRank<4> local_Array_t, typename communicator_t,
          typename dW_full_t>
@@ -532,7 +532,7 @@ void lr_scr_coulomb_t::solve_lr_dyson_W(
   const bool frequency = _blocks && _blocks->frequency_W;  // true: W(q) is on the frequency rectangles of the block cache
   auto const& dW_wqPQ = frequency ? *_blocks->frequency_W : _dW_slots_wqPQ ? *_dW_slots_wqPQ : dW_full_wqPQ;
 
-  // Dyson on all q points, or on the representative slots of field_ibz (ΔΠ and W have the same slots)
+  // Dyson on all q points, or on the representative slots of the response stars (ΔΠ and W have the same slots)
   if (!_pairs) {
     utils::check(!pi_masked, "solve_lr_dyson_W: a masked ΔΠ needs the tr_pairing operands");
     utils::check(dW_full_wqPQ.global_shape()[1] == dDeltaPi_tqPQ.global_shape()[1],
@@ -895,8 +895,7 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
     } else {
       // Two legs, W_full(q+Q) on the rectangles of W_full(q): the split by estimated cost stays (lending moves one leg only)
       utils::check(_W_qpQ, "solve_lr_dyson_W: W_full(q+Q) operand not prepared");
-      // on_node only reads; the const_cast is for its signature
-      auto W_qpQ_node = _blocks->on_node(const_cast<dArr4D_concrete_t&>(*_W_qpQ), mpi);
+      auto W_qpQ_node = _blocks->on_node(*_W_qpQ, mpi);
       lr_dyson_W_in_place(view,W_node,W_qpQ_node,*_balance,_W_full_borrowed,_W_full_qpQ_borrowed,*_pool_comm);
     }
     _Timer.start("LR_W_FT_W_TO_TAU");
