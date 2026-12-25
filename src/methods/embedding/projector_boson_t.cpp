@@ -77,7 +77,8 @@ namespace methods {
     auto [ns, nkpts, nImps, nImpOrbs, nOrbs_W] = C_skIai.shape();
     auto nqpts = _MF->nqpts();
     auto qsymms = _MF->qsymms();
-    // the product of the collocation at two k-points mixes their D, whose phases differ with fractional translations
+    // the product of the collocation at two k-points mixes their D, whose phases differ with fractional translations.
+    // projector_t aborts for nkpts != nkpts_ibz; q can be reduced while every k is listed (k mesh without Gamma).
     if (qsymms.size() > 1) utils::check_no_translation(_MF->symm_list(), "projector_boson_t");
 
     auto sB_qIPab = math::shm::make_shared_array<Array_view_5D_t>(

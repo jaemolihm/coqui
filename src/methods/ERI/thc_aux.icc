@@ -1559,7 +1559,6 @@ auto thc::get_ZquG_Cquv_fft(nda::MemoryArrayOfRank<1> auto const& IPts,
       if( mpi->node_comm.rank() != i%mpi->node_comm.size() ) continue;
       auto wfc_to_rho_sym = swfc_to_rho_sym.local()(i,all);
       wfc_to_rho_sym() = wfc_to_rho();
-      // MAM: the kpt provided is irrelevant for now
       utils::transform_k2g(false,symm_list[ksymms(i+1)],Gs,rho_g.mesh(),
                            wfc_to_rho_sym);
     }
@@ -2295,7 +2294,6 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
       }
       auto wfc_to_rho_sym = swfc_to_rho_sym.local()(i,all);
       wfc_to_rho_sym() = wfc_to_rho();
-      // MAM: the kpt provided is irrelevant for now
       utils::transform_k2g(false,symm_list[ksymms(i+1)],Gs,rho_g.mesh(),
                            wfc_to_rho_sym);
       if( g_phase and utils::has_translation(symm_list[ksymms(i+1)]) ) {
