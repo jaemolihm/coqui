@@ -127,11 +127,12 @@ inline proc_mem_t read_proc_mem() {
 }
 
 /**
- * Bytes that this job can still allocate on the node: {free memory of the node, room below its memory limit}.
+ * Bytes that this process can still allocate on the node: {free memory of the node, room below the memory limit}.
  *
  * The first is MemAvailable. The second is the smallest room of the memory cgroups (v2) that hold this process, infinity
- * without a limit: Slurm sets memory.max of the job (MaxRAMPercent of the RAM) and kills the job above it, while MemAvailable
- * knows nothing of it. Room = memory.max - memory.current + page cache of files, which the kernel drops before it kills.
+ * without a limit (a run outside a job scheduler or container, or a system without cgroup v2). Slurm sets such a limit on
+ * the job (MaxRAMPercent of the RAM) and kills it above, while MemAvailable knows nothing of it.
+ * Room = memory.max - memory.current + page cache of files, which the kernel drops before it kills.
  * Called by scr_coulomb_t::fits_in_node_memory.
  */
 inline std::array<double, 2> node_memory_left() {
@@ -139,17 +140,21 @@ inline std::array<double, 2> node_memory_left() {
   // 1. The cgroup of this process: the line "0::/path" of /proc/self/cgroup
   std::string line, path;
   for (std::ifstream f("/proc/self/cgroup"); std::getline(f, line);)
-    if (line.rfind("0::", 0) == 0) path = line.substr(3);
-  // 2. The smallest room of it and of its parents
-  for (; path.size() > 1; path.erase(path.rfind('/'))) {
+    if (line.rfind("0::/", 0) == 0) path = line.substr(3);
+  // 2. The smallest room of it and of its parents up to the mount point, which holds the limit of a container. A file that
+  //    is missing or holds "max" sets no limit
+  while (true) {
     const std::string dir = "/sys/fs/cgroup" + path;
     double limit = 0.0, used = 0.0;
-    if (not (std::ifstream(dir + "/memory.max") >> limit) or not (std::ifstream(dir + "/memory.current") >> used)) continue;   // "max": no limit
-    std::string key;
-    double bytes = 0.0;
-    for (std::ifstream f(dir + "/memory.stat"); f >> key >> bytes;)
-      if (key == "inactive_file" or key == "active_file") used -= bytes;
-    left[1] = std::min(left[1], limit - used);
+    if (std::ifstream(dir + "/memory.max") >> limit and std::ifstream(dir + "/memory.current") >> used) {
+      std::string key;
+      double bytes = 0.0;
+      for (std::ifstream f(dir + "/memory.stat"); f >> key >> bytes;)
+        if (key == "inactive_file" or key == "active_file") used -= bytes;
+      left[1] = std::min(left[1], limit - used);
+    }
+    if (path.empty()) break;
+    path.erase(path.rfind('/'));
   }
   return left;
 }

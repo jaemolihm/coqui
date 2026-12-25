@@ -95,8 +95,9 @@ namespace solvers {
     int fits = (bytes_node[0] + bytes_node[1] <= avail_node && bytes_node[2] <= free_node[2]) ? 1 : 0;   // true if every node has room
     mpi.comm.all_reduce_in_place_n(&fits, 1, boost::mpi3::min<>{});
     app_log(2, "    - {}: {:.1f} GB on this node ({:.1f} GB in /dev/shm, {:.1f} GB free there), {:.1f} GB for the other arrays alive with it, "
-               "{:.1f} GB free memory, {:.1f} GB below the memory limit of the job (rank 0's node): {}",
-            what, bytes_node[0] / 1e9, bytes_node[2] / 1e9, free_node[2] / 1e9, bytes_node[1] / 1e9, free_node[0] / 1e9, free_node[1] / 1e9, fits ? "cached" : fmt::format("not cached ({})", otherwise));
+               "{:.1f} GB free memory, {} (rank 0's node): {}",
+            what, bytes_node[0] / 1e9, bytes_node[2] / 1e9, free_node[2] / 1e9, bytes_node[1] / 1e9, free_node[0] / 1e9,
+            std::isfinite(free_node[1]) ? fmt::format("{:.1f} GB below the memory limit of the job", free_node[1] / 1e9) : "no memory limit", fits ? "cached" : fmt::format("not cached ({})", otherwise));
     return fits == 1;
   }
 
