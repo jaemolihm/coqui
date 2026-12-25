@@ -135,7 +135,7 @@ namespace solvers {
      * Whether a cache (by default the cache of G(tau), G(beta-tau) in R space, MBState::G_R_reps) fits in the memory of every node: the
      * cache plus the other arrays alive with it (Pi, the W tiles and block stores, the lift buffers) take at most the free memory
      * (MemAvailable) of the node. Collective over mpi.comm; every rank gets the same answer and the log shows both numbers. Called by
-     * eval_Pi_rpa_perm for G_R_reps, and by the LR field kernels for the forward dG^R leg of Pi and the shared W arena.
+     * eval_Pi_rpa_perm for G_R_reps, and by the LR field kernels for the forward dG^R leg of Pi and the node planes of the W solve.
      * @param cache_bytes_per_rank - bytes of the cache on this rank
      * @param other_bytes_per_rank - bytes of those other arrays on this rank
      * @param what - name of the cache in the log line

@@ -153,14 +153,20 @@ namespace solvers {
         const dW_full_t& dW_full_wqPQ,
         THC_ERI auto& thc,
         bool pi_masked = false,
-        bool keep_in_plane = false);
+        bool fill_tiles = true);
 
-    /// ΔW(q slot, τ − t0, P, Q) on the node-shared τ plane of this node, and t0: set if the last solve_lr_dyson_W was
-    /// called with keep_in_plane and solved on the node planes; dDeltaPi_tqPQ was then not overwritten with ΔW
-    std::optional<std::pair<nda::array_const_view<ComplexType,4>, long>> plane_dW() const {
+    /// ΔW on the node-shared τ plane of this node: set if the last solve_lr_dyson_W solved on the node planes and Σ takes
+    /// its representatives from them. dDeltaPi_tqPQ then holds ΔW as well only if that solve had fill_tiles.
+    std::optional<lr_node_W> plane_dW() const {
       if (!_plane_dW_t0) return std::nullopt;
-      auto const& plane = _blocks->tau_plane ? *_blocks->tau_plane : *_blocks->plane;
-      return std::pair{nda::array_const_view<ComplexType,4>(plane.local()), *_plane_dW_t0};
+      auto const& plane = _blocks->tau_plane ? *_blocks->tau_plane : *_blocks->omega_plane;
+      return lr_node_W{nda::array_const_view<ComplexType,4>(plane.local()), *_plane_dW_t0};
+    }
+
+    /// Time of each rank in the W products (lr_dyson_W_in_place) over all solves, with the hosts. Collective over comm.
+    void print_pool_times(boost::mpi3::communicator& comm) {
+      if (_Timer.number_of_calls("EVALUATE_LR_W") > 0)
+        utils::log_pool_times(comm, "LR W products", _Timer.elapsed("EVALUATE_LR_W"));
     }
 
     /**
@@ -229,8 +235,11 @@ namespace solvers {
               _Timer.elapsed("LR_W_BASIS"), _Timer.elapsed("LR_W_BLOCK_MULT"));
     }
     app_log(level, "{0}  - LR W FT (τ→ω):              {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("LR_W_FT_TAU_TO_W"), _Timer.number_of_calls("LR_W_FT_TAU_TO_W"));
-    app_log(level, "{0}    - shared plane stage copies: {1:8.3f} sec, shared FT gemms: {2:8.3f} sec (with node syncs)", indent,
+    app_log(level, "{0}    - node planes: stage copies {1:8.3f} sec, FT gemms {2:8.3f} sec (with node syncs)", indent,
             _Timer.elapsed("LR_W_FT_STAGE"), _Timer.elapsed("LR_W_FT_TRANSFORM"));
+    if (_Timer.number_of_calls("LR_W_NODE_WAIT") > 0)
+      app_log(level, "{}    - wait for the slowest node before the backward exchange: {:8.3f} sec", indent,
+              _Timer.elapsed("LR_W_NODE_WAIT"));
     if (_Timer.number_of_calls("LR_W_NODE_EXCHANGE") > 0)
       app_log(level, "{}    - exchange of the planes between the nodes: {:8.3f} sec  {:4d} calls, {:.2f} GiB left this node, {:.2f} GB/s",
               indent, _Timer.elapsed("LR_W_NODE_EXCHANGE"), _Timer.number_of_calls("LR_W_NODE_EXCHANGE"),
@@ -272,7 +281,7 @@ namespace solvers {
     std::optional<wq_tail_balance_t> _balance;
     std::optional<mpi3::communicator> _pool_comm;
     long _ranks_per_node = 0;          // mpi_context_t::ranks_per_node of the LR communicator (build_W_full_operands)
-    std::optional<long> _plane_dW_t0;  // set iff ΔW of the last solve is on the τ plane only; its first τ (plane_dW)
+    std::optional<long> _plane_dW_t0;  // set iff ΔW of the last solve is read from the τ plane; its first τ (plane_dW)
     double _exchange_bytes = 0;        // bytes of the planes that left this node (LR_W_NODE_EXCHANGE), over all solves
     nda::array<ComplexType, 3> _W_full_borrowed;
     nda::array<ComplexType, 3> _W_full_qpQ_borrowed;
@@ -322,7 +331,7 @@ namespace solvers {
     /// The Dyson ΔΠ(τ) → ΔW(τ) on the arrays given: the operands are the member caches built for dW_wqPQ's layout
     template<nda::MemoryArrayOfRank<4> local_Array_t, typename communicator_t, typename dW_full_t>
     void _solve_lr_dyson_W_on(memory::darray_t<local_Array_t, communicator_t>& dDeltaPi_tqPQ,
-                              const dW_full_t& dW_wqPQ, THC_ERI auto& thc, bool keep_in_plane = false);
+                              const dW_full_t& dW_wqPQ, THC_ERI auto& thc, bool fill_tiles = true);
 
   }; // lr_scr_coulomb_t
 

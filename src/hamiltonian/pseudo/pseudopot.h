@@ -264,6 +264,7 @@ class pseudopot
    * The result is then the same at q and q + G0 up to e^{-i G0.r}. Returns
    * (nmodes, nnr) in **Hartree** (the UPF vloc is Rydberg; converted here),
    * C order (ix*NY+iy)*NZ+iz — the layout eph_vertex_local expects.
+   * Collective over mf.mpi()->comm: the ranks share the G points.
    */
   template<typename MF_t>
   auto build_dvloc_ion(MF_t& mf, nda::array_const_view<double,1> q_cryst)
@@ -280,6 +281,7 @@ class pseudopot
    * Uses the same per-species radial local pseudopotential (h5 "vloc_radial")
    * and radial FT (vloc_of_g) as build_dvloc_ion. Returns (6·nat, nnr) in
    * Hartree, C order (ix*NY+iy)*NZ+iz — the layout eph_vertex_local expects.
+   * Collective over mf.mpi()->comm: the ranks share the G points.
    */
   template<typename MF_t>
   auto build_d2vloc_ion(MF_t& mf)

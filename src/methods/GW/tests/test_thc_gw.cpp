@@ -32,6 +32,7 @@
 #include "methods/tests/test_common.hpp"
 #include "methods/tests/closed_pivots.hpp"
 #include "utilities/mpi_context.h"
+#include "utilities/lr_utils.hpp"
 #include "utilities/proc_meminfo.hpp"
 #include "mean_field/default_MF.hpp"
 #include "mean_field/symmetry/unfold_bz.h"
@@ -90,8 +91,12 @@ namespace bdft_tests {
     auto& world = utils::make_unit_test_mpi_context()->comm;
     const long nq = 7, nt = 9, n = 5;
     std::vector<double> cost = {0.4, 1.0, 0.625, 1.0, 0.4, 0.625, 1.0};
-    for (long nodes : {2L, 4L}) {
-      if (world.size() % nodes != 0) { WARN("node plane exchange: rank count not divisible by " << nodes); continue; }
+    // every node count up to 4 that divides the ranks; all ranks as one node each if none does
+    std::vector<long> node_counts;
+    for (long nodes = 2; nodes <= 4; ++nodes)
+      if (world.size() % nodes == 0) node_counts.push_back(nodes);
+    if (node_counts.empty()) node_counts.push_back(world.size());
+    for (long nodes : node_counts) {
       // 1. assignment: every q on one node, at most ceil(nq/nodes) per node, ascending
       auto node_q = cache::assign_q_to_nodes(cost, nodes);
       std::vector<int> seen(nq, 0);
@@ -137,6 +142,65 @@ namespace bdft_tests {
           for (long P = 0; P < n; ++P)
             for (long Q = 0; Q < n; ++Q) error += std::abs(tau.local()(q, t, P, Q) - value(q, t0 + t, P, Q));
       REQUIRE(error == 0.);
+    }
+  }
+
+  TEST_CASE("lr_w_node_frequency_ownership", "[methods][thc][gw]") {
+    // frequency_ownership (the layout of frequency_buffer) against exact coverage of every (q, ω): with ranks_per_node > 0 and
+    // |Q_b| < ranks_per_node <= nw |Q_b| the ranks of node b cover all ω of the q of node_q[b]; with ranks_per_node = 0 or
+    // too many q per node the node lists are empty and the rectangles are those of frequency_slice over all ranks.
+    using cache = solvers::lr_w_irrep_cache;
+    auto check = [](long nw, long nq, long nodes, long rpn, bool per_node) {
+      const long ranks = nodes*rpn;
+      std::vector<double> cost(nq);
+      for (long j = 0; j < nq; ++j) cost[j] = (j % 3 == 0) ? 0.4 : (j % 3 == 1 ? 0.625 : 1.);
+      std::vector<int> seen(nw*nq, 0);
+      for (long r = 0; r < ranks; ++r) {
+        auto [slice, node_q] = cache::frequency_ownership(nw, cost, ranks, r, per_node ? rpn : 0);
+        auto [q,lo,hi] = slice;
+        for (long w = lo; w < hi; ++w) ++seen[q*nw + w];
+        if (per_node && rpn > (nq + nodes - 1)/nodes) {
+          REQUIRE(long(node_q.size()) == nodes);
+          auto const& list = node_q[r / rpn];
+          REQUIRE(std::find(list.begin(), list.end(), q) != list.end());
+        } else {
+          REQUIRE(node_q.empty());
+          REQUIRE(slice == cache::frequency_slice(nw, ranks, r, cost));
+        }
+      }
+      REQUIRE(std::all_of(seen.begin(), seen.end(), [](int count) { return count == 1; }));
+    };
+    check(19, 6, 2, 8, true);
+    check(19, 13, 4, 8, true);
+    check(19, 13, 4, 8, false);
+    check(19, 13, 2, 7, true);   // 7 q on a node of 7 ranks: all ranks split all q
+  }
+
+  TEST_CASE("lr_w_node_tau_range", "[methods][thc][gw]") {
+    // node_tau_range against the union of the tiles built here: nodes of consecutive ranks with τ pools inside them; empty if
+    // a pool spans nodes, if a node's pools are not one range, or if the node sizes differ.
+    auto& world = utils::make_unit_test_mpi_context()->comm;
+    if (world.size() < 4 || world.size() % 2 != 0) { WARN("node τ range needs an even number of at least 4 ranks"); return; }
+    const long size = world.size(), rank = world.rank();
+    auto context = [&](long color) {
+      auto node_comm = world.split_shared().split(int(color), int(rank));
+      auto internode_comm = world.split(node_comm.rank(), int(rank));
+      return utils::mpi_context_t<mpi3::communicator>(mpi3::communicator(world), std::move(node_comm), std::move(internode_comm));
+    };
+    {
+      const long rpn = size/2, node = rank/rpn;
+      auto mpi = context(node);
+      // two ranks per pool share a τ tile of 3 points (one rank per pool if a node has an odd number of ranks)
+      const long width = rpn % 2 == 0 ? 2 : 1, pool = rank/width;
+      auto range = utils::node_tau_range(mpi, 3*pool, 3, true);
+      REQUIRE(range.has_value());
+      REQUIRE(((*range)[0] == 3*node*(rpn/width) && (*range)[1] == 3*(node + 1)*(rpn/width)));
+      REQUIRE_FALSE(utils::node_tau_range(mpi, 3*pool, 3, false).has_value());
+      REQUIRE_FALSE(utils::node_tau_range(mpi, 6*rank, 3, true).has_value());   // gaps between the tiles of a node
+    }
+    {
+      auto mpi = context(rank == 0 ? 0 : 1);   // nodes of 1 and size-1 ranks
+      REQUIRE_FALSE(utils::node_tau_range(mpi, rank, 1, true).has_value());
     }
   }
 

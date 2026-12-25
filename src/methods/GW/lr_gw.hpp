@@ -38,6 +38,7 @@
 #include "methods/HF/pivot_pair_mask.hpp"
 #include "methods/HF/thc_solver_comm.hpp"
 #include "methods/ERI/response_stars.hpp"
+#include "methods/scr_coulomb/lr_w_irrep.hpp"
 #include "methods/SCF/lr_ibc.hpp"
 
 namespace methods {
@@ -50,12 +51,6 @@ namespace methods {
     using sArrv_5D_t = math::shm::shared_array<nda::array_view<ComplexType, 5>>;
     using dArr_4D_t = memory::darray_t<nda::array<ComplexType, 4>, mpi3::communicator>;
     using dArr_5D_t = memory::darray_t<nda::array<ComplexType, 5>, mpi3::communicator>;
-
-  /// ΔW of a node on the response stars, read by lr_gw::evaluate_sigma instead of the local tiles of dDeltaW_tqPQ
-  struct lr_node_W {
-    nda::array_const_view<ComplexType,4> q_t_PQ;   ///< (q slot, τ − t0, P, Q), node-shared
-    long t0;                                       ///< first τ of the node
-  };
 
     /**
      * Linear response GW self-energy: ΔΣ = -ΔG ⊙ W_c - G ⊙ ΔW.

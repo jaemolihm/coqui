@@ -38,7 +38,7 @@ namespace solvers {
                     "LR_W_COMM_QPQ", "LR_W_COMM_BALANCE", "LR_W_TR_PAIR",
                     "LR_W_TR_TRANSPOSE", "LR_W_TR_REDIST",
                     "LR_W_FREQ_COMM", "LR_W_FREQ_ALLOC", "LR_W_BLOCK_SETUP", "LR_W_BASIS", "LR_W_BLOCK_MULT",
-                    "LR_W_FT_STAGE", "LR_W_FT_TRANSFORM", "LR_W_NODE_EXCHANGE"}) {
+                    "LR_W_FT_STAGE", "LR_W_FT_TRANSFORM", "LR_W_NODE_EXCHANGE", "LR_W_NODE_WAIT"}) {
       _Timer.add(v);
     }
   }

@@ -482,8 +482,14 @@ inline void assemble_field_W_from_parent_B3(
       utils::check(W.local_shape()[0] == nh, "field W parent B3: split frequency axis");
       return W;
     };
+    // true: the W solve of this layout runs on the node planes, which needs equal block-placed nodes, every τ pool
+    // inside a node and no leakage diagnostics
+    const long rpn = mpi.ranks_per_node;
+    const bool node_planes = rpn > 0 && __app_verbosity__ < 3 &&
+        rpn % (ranks / std::get<0>(utils::lr_W_q_local_dist(ranks, nh, n, rpn))[0]) == 0;
     auto& full = frequency
-        ? cache->frequency_W.emplace(cache->frequency_buffer(mpi, {nh, nr_t, n, n}, thc_for_fft, stars_t.q.representatives))
+        ? cache->frequency_W.emplace(cache->frequency_buffer(mpi, {nh, nr_t, n, n}, thc_for_fft, stars_t.q.representatives,
+                                                             {}, node_planes))
         : make_q_dist();
     {
       using namespace field_W_detail;

@@ -441,7 +441,7 @@ void lr_scr_coulomb_t::lr_dyson_W_in_place(
                  W_full_loc(iw, iq, nda::ellipsis{}));
   };
   if (_blocks && _blocks->kept>=0) {
-    // Lent matrices: guests solve in the shared plane of the node, or on ΔΠ rows sent to them (lr_w_irrep_cache::solve_lent)
+    // Lent matrices: guests solve in the ω plane of the node, or on ΔΠ rows sent to them (lr_w_irrep_cache::solve_lent)
     utils::check(nq_loc==1 && _is_q_gamma && !weighted && !balance.active() && (shared || DeltaPi_loc.indexmap().is_contiguous()),
                  "LR W: lent matrices require whole frequency rows of one q at Q = Γ");
     _blocks->solve_lent(comm, DeltaPi_loc.data(), origin[1]*nw_g + origin[0], shared, NP_loc, NQ_loc,
@@ -518,7 +518,7 @@ void lr_scr_coulomb_t::solve_lr_dyson_W(
     const dW_full_t& dW_full_wqPQ,
     THC_ERI auto& thc,
     bool pi_masked,
-    bool keep_in_plane)
+    bool fill_tiles)
 {
   // W(q) operand of the Dyson: the caller's W_full, or the copy of build_W_full_operands (TR pairs, irrep blocks)
   const bool frequency = _blocks && _blocks->frequency_W;  // true: W(q) is on the frequency rectangles of the block cache
@@ -529,7 +529,7 @@ void lr_scr_coulomb_t::solve_lr_dyson_W(
     utils::check(!pi_masked, "solve_lr_dyson_W: a masked ΔΠ needs the tr_pairing operands");
     utils::check(dW_full_wqPQ.global_shape()[1] == dDeltaPi_tqPQ.global_shape()[1],
                  "solve_lr_dyson_W: ΔΠ and W_full must have the same q slots");
-    _solve_lr_dyson_W_on(dDeltaPi_tqPQ, dW_wqPQ, thc, keep_in_plane);
+    _solve_lr_dyson_W_on(dDeltaPi_tqPQ, dW_wqPQ, thc, fill_tiles);
     return;
   }
 
@@ -726,10 +726,11 @@ template<nda::MemoryArrayOfRank<4> local_Array_t, typename communicator_t,
 void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
     memory::darray_t<local_Array_t, communicator_t>& dDeltaPi_tqPQ,
     const dW_full_t& dW_full_wqPQ,
-    THC_ERI auto& thc, bool keep_in_plane)
+    THC_ERI auto& thc, bool fill_tiles)
 {
   _Timer.start("SOLVE_LR_DYSON_W");
   _init_kpq_map(thc);
+  _plane_dW_t0.reset();
 
   // Leakage diagnostics inside the FT are verbosity-gated on the LR path: two
   // gemms plus two collectives per transform, on the per-iteration path.
@@ -762,7 +763,7 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
   // one node the τ plane is the ω plane. The q-major order makes each owner's complete matrices contiguous.
   // Keep the standard path for the distributed leakage diagnostics.
   // The planes are used for the field layout of full GW if they fit in the free memory and the free /dev/shm of every
-  // node; another arena of memory is reserved for the arrays alive with them (W products, Σ workspace, GCR history), not itemized
+  // node; as much memory again is reserved for the arrays alive with them (W products, Σ workspace, GCR history), not itemized
   const bool requested = _stars && _blocks;  // true: field kernels with irrep-block W (full GW)
   const bool planes_layout = requested && !chk_leak && _is_q_gamma && _blocks->frequency_W && !_blocks->node_q.empty() &&
       nt_half == dW_full_wqPQ.global_shape()[0] &&
@@ -771,22 +772,22 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
   if (planes_layout)
     node_t = utils::node_tau_range(*thc.mpi(), dDeltaPi_tqPQ.origin()[0], dDeltaPi_tqPQ.local_shape()[0],
                                    _ranks_per_node % (nproc / dDeltaPi_tqPQ.grid()[0]) == 0);  // true: a τ pool is inside a node
-  if (node_t && !_blocks->shared_plane_fits) {  // the decision is taken once, since the planes lower the free memory
+  if (node_t && !_blocks->node_planes_fit) {  // the decision is taken once, since the planes lower the free memory
     auto const& mpi = *thc.mpi();
     const long nq_node = _blocks->node_q[mpi.internode_comm.rank()].size(), nq = dDeltaPi_tqPQ.global_shape()[1];
     // bytes of the two planes of this node, per rank; one plane on one node
     const double plane_bytes = double(sizeof(ComplexType))*NP*NP*(double(nq_node)*nt_half +
         (mpi.internode_comm.size() > 1 ? double(nq)*((*node_t)[1] - (*node_t)[0]) : 0.0)) / double(mpi.node_comm.size());
     const double dPi_bytes = double(sizeof(ComplexType))*nt_half*nq*NP*NP / double(nproc);
-    _blocks->shared_plane_fits = scr_coulomb_t::fits_in_node_memory(*thc.mpi(), plane_bytes, dPi_bytes,
-                                                                    "response stars: shared W arena", "distributed FT", plane_bytes);
+    _blocks->node_planes_fit = scr_coulomb_t::fits_in_node_memory(*thc.mpi(), plane_bytes, dPi_bytes,
+                                                                  "response stars: node planes", "distributed FT", plane_bytes);
   }
-  const bool use_shared = node_t && *_blocks->shared_plane_fits;  // the planes fit in the free memory of every node
-  if (requested && !use_shared) {
-    utils::check(!_blocks || !_blocks->plane, "Cannot switch LR W layouts after sharing projected blocks");
-    app_log(2,"response stars: shared W arena unavailable for this layout, memory or leakage diagnostics, using distributed FT");
+  const bool use_planes = node_t && *_blocks->node_planes_fit;  // the planes fit in the free memory of every node
+  if (requested && !use_planes) {
+    utils::check(!_blocks || !_blocks->omega_plane, "Cannot switch LR W layouts after sharing projected blocks");
+    app_log(2,"response stars: node planes unavailable for this layout, memory or leakage diagnostics, using distributed FT");
   }
-  if (use_shared) {
+  if (use_planes) {
     auto& mpi = *thc.mpi();
     auto& W = *_blocks->frequency_W;
     const long nodes = mpi.internode_comm.size(), node = mpi.internode_comm.rank();
@@ -798,9 +799,8 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
     const auto [num,one,rows,cols] = W.local_shape();
     utils::check(dDeltaPi_tqPQ.global_shape() == W.global_shape() && W.global_shape()[2] == NP && W.global_shape()[3] == NP &&
                  one==1 && p0==0 && r0==0 && rows==n && cols==n &&
-                 num>0 && lo>=0 && lo+num<=nw && std::find(node_q.begin(), node_q.end(), q) != node_q.end() &&
-                 _balance && _pool_comm && !_balance->active() && !_blocks->schedule,
-                 "Shared LR W requires whole frequency-owner matrices");
+                 num>0 && lo>=0 && lo+num<=nw && _balance && _pool_comm && !_balance->active() && !_blocks->schedule,
+                 "LR W node planes require whole frequency-owner matrices");
     std::vector<std::array<long, 2>> tau_ranges(nodes);   // τ range of every node, for the exchange
     MPI_Allgather(node_t->data(), 2, MPI_LONG, tau_ranges.data(), 2, MPI_LONG, mpi.internode_comm.get());
     _Timer.start("LR_W_FT_TAU_TO_W");
@@ -812,20 +812,20 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
       auto [begin,end]=itertools::chunk_range(0L,size/block,grid,coord);
       long last=coord+1==grid ? size : end*block;
       utils::check(dDeltaPi_tqPQ.origin()[a]==begin*block && dDeltaPi_tqPQ.local_shape()[a]==last-begin*block,
-                   "Shared LR W requires the complete regular field partition");
+                   "LR W node planes require the complete regular field partition");
       owner/=grid;
     }
-    if (!_blocks->plane) {
+    if (!_blocks->omega_plane) {
       // Striped /dev/shm backing: the pages are allocated in parallel over files at the construction (where MADV_POPULATE_WRITE exists)
-      _blocks->plane.emplace(mpi,std::array<long,4>{nq_node,nw,n,n},false,true);
+      _blocks->omega_plane.emplace(mpi,std::array<long,4>{nq_node,nw,n,n},false,true);
       if (nodes > 1) _blocks->tau_plane.emplace(mpi,std::array<long,4>{nq,nt_node,n,n},false,true);
       const double bytes = double(sizeof(ComplexType))*n*n*(double(nq_node)*nw + (nodes > 1 ? double(nq)*nt_node : 0.0));
-      app_log(2,"response stars: shared W arena {} bytes ({:.3f} GiB) on this node retained through X",long(bytes),bytes/(1L<<30));
+      app_log(2,"response stars: node planes {} bytes ({:.3f} GiB) on this node retained through X",long(bytes),bytes/(1L<<30));
     }
-    auto& plane = *_blocks->plane;                                         // ω plane (q position, ω, n, n)
+    auto& plane = *_blocks->omega_plane;                                   // ω plane (q position, ω, n, n)
     auto& tau_plane = nodes > 1 ? *_blocks->tau_plane : plane;             // τ plane (q slot, τ - t0, n, n)
     utils::check(plane.shape()==std::array<long,4>{nq_node,nw,n,n} && tau_plane.shape()==std::array<long,4>{nq,nt_node,n,n},
-                 "Shared LR W changed shape across iterations");
+                 "LR W node planes changed shape across iterations");
     // ΔΠ tiles -> τ plane (forward), or τ plane -> ΔW tiles
     auto stage = [&](bool forward) {
       _Timer.start("LR_W_FT_STAGE");
@@ -856,7 +856,7 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
       constexpr long width = 1024;
       const long slabs = (n*n+width-1)/width;
       auto T = forward ? _ft->Twt_bb_PHsym() : _ft->Ttw_bb_PHsym();
-      utils::check(T.extent(0) == nw && T.extent(1) == nw, "Shared LR W FT matrix size mismatch");
+      utils::check(T.extent(0) == nw && T.extent(1) == nw, "LR W node planes: FT matrix size mismatch");
       nda::array<ComplexType,2> dst(nw, width);
       for (long i=rank; i<nq_node*slabs; i+=ranks) {
         const long a=i%slabs*width, count=std::min(width,n*n-a);
@@ -879,25 +879,25 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
     nda::array_view<ComplexType,4> local(W.local_shape(),&plane.local()(W_node.origin()[1],lo,0,0));
     memory::darray_view_t<nda::array<ComplexType,4>,mpi3::communicator> view(
         W_node.communicator(),W_node.grid(),W_node.global_shape(),W_node.origin(),W_node.block_size(),local);
-    if (_blocks->kept < 0) {   // true in the first solve: the lending looks up the physical q of a matrix by its position
-      std::vector<long> physical;
-      for (long slot : node_q)
-        physical.push_back(_blocks->representatives.empty() ? slot : _blocks->representatives[slot]);
-      _blocks->representatives = std::move(physical);
-    }
     lr_dyson_W_in_place(view,W_node,W_node,*_balance,_W_full_borrowed,_W_full_borrowed,*_pool_comm,plane.local().data());
     _Timer.start("LR_W_BLOCK_SETUP");
-    _blocks->share_blocks(thc,W_node,true);
+    _blocks->share_blocks(thc,W_node,true,node_q);
     _Timer.stop("LR_W_BLOCK_SETUP");
     _Timer.start("LR_W_FT_W_TO_TAU");
     plane.node_sync();
     transform(false);
+    if (nodes > 1) {  // the wait for the slowest node, outside the exchange timer
+      _Timer.start("LR_W_NODE_WAIT");
+      mpi.comm.barrier();
+      _Timer.stop("LR_W_NODE_WAIT");
+    }
     exchange(false);
-    // ΔW stays in the τ plane (read by Σ) if the caller has no other reader and Σ takes its representatives from the plane
-    if (keep_in_plane && nq != thc.MF()->nkpts()) _plane_dW_t0 = t0;
-    else stage(false);
+    // Σ reads ΔW from the τ plane if it takes its representatives from it; the tiles are filled for other readers
+    const bool sigma_reads_plane = nq != thc.MF()->nkpts();
+    if (sigma_reads_plane) _plane_dW_t0 = t0;
+    if (fill_tiles || !sigma_reads_plane) stage(false);
     _Timer.stop("LR_W_FT_W_TO_TAU");
-    app_log(2,"LR W shared transforms: {} q x {} frequencies, {} nodes of {} ranks",nq,nw,nodes,ranks);
+    app_log(2,"LR W node planes: {} q x {} frequencies, {} nodes of {} ranks",nq,nw,nodes,ranks);
     _Timer.stop("SOLVE_LR_DYSON_W");
     return;
   }
@@ -925,7 +925,7 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
     _Timer.stop("LR_W_FREQ_COMM");
     if (_is_q_gamma) {
       lr_dyson_W_in_place(local, W, W, *_balance, _W_full_borrowed, _W_full_borrowed, *_pool_comm);
-      // Frequency layout without a shared plane: the first product measures every rank, then matrices are lent between ranks
+      // Frequency layout without node planes: the first product measures every rank, then matrices are lent between ranks
       _Timer.start("LR_W_BLOCK_SETUP");
       _blocks->share_blocks(thc, W, false);
       _Timer.stop("LR_W_BLOCK_SETUP");
