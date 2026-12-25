@@ -1646,7 +1646,7 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
         .kernel = total_kernel, .exchange_static_W = exchange_static_W, .iter_alg = iter_params.alg, .unperturbed = unperturbed,
         .recompute_W = recompute_W, .reuse_W = reuse_W, .dynamic_source = has_dynamic_source, .embedding = local != nullptr,
         .ibc_or_DeltaV = has_pert_arrays != 0, .qp_static_sigma = qp_static_sigma, .split_sigma_terms = split_sigma_terms,
-        .include_xc = include_xc, .exclude_hartree_head = exclude_hartree_head};
+        .include_xc = include_xc, .exclude_hartree_head = exclude_hartree_head, .output_aux_fock = output_aux_fock};
     const auto reason = partner_path_ineligible_reason(eri.corr_eri->get(), {q_vec(0), q_vec(1), q_vec(2)}, partner_options);
     utils::check(reason.empty(), "run_lr_calc: perturbation_symmetry = true, but the run cannot take the irrep-partner path: {}.",
                  reason);
@@ -1682,19 +1682,21 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
     const lr_partner_run_options run_options{
         .prefix = prefix, .input_grp = input_grp, .h0_source = h0_source, .input_iter = input_iter,
         .response_div_treatment = response_div_treatment, .hessian = hessian,
-        .w_irrep_blocks = io::get_value_with_default<bool>(pt, "w_irrep_blocks", false)};
+        .w_irrep_blocks = io::get_value_with_default<bool>(pt, "w_irrep_blocks", false), .save_DeltaG = save_DeltaG};
+    utils::check(!nbnd_save or (*nbnd_save >= 0 and *nbnd_save <= mf->nbnd()), "run_lr_calc: nbnd_save must be in [0, {}]",
+                 mf->nbnd());
     auto result = run_lr_partners(mpi, eri.corr_eri->get(), ft, settings, run_options, DeltaH0_mskij_root);
     const double write_start = MPI_Wtime();
     if (replace_lr_results) {
       drop_lr_result_groups(*mpi, output);
       record_lr_grid(*mpi, prefix, output, ft);
     }
+    write_partner_modes(*mpi, result, output + ".mbpt.h5", q_vec, total_kernel,
+                        precond_method != "none" ? precond_method : std::string(), nbnd_save);
     if (result.hessian and mpi->comm.root())
       write_lr_hessian(output + ".mbpt.h5", *result.hessian, nda::range(result.niter.size()), hessian_stationary);
     mpi->comm.barrier();
-    app_log(1, "run_lr_calc: perturbation_symmetry: the per-mode datasets (DeltaDm, DeltaF, DeltaSigma, DeltaG, niter) are "
-               "not written; {}", hessian ? "linear_response/ holds the hessian datasets" : "no hessian was asked for");
-    app_log(2, "run_lr_calc timer: {:<52s} {:9.3f} s", "write of the hessian", MPI_Wtime() - write_start);
+    app_log(2, "run_lr_calc timer: {:<52s} {:9.3f} s", "per-mode output and hessian", MPI_Wtime() - write_start);
     app_log(2, "run_lr_calc timer: {:<52s} {:9.3f} s", "total", MPI_Wtime() - start);
     utils::memlog("run_lr_calc: exit (irrep partners)");
     return std::make_tuple(std::move(result.niter), std::move(result.Delta_mu));

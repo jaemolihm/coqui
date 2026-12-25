@@ -101,7 +101,7 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
         Divergence treatment of the response head Δε⁻¹ at q = 0, for method "GW" (default None: that of the ground state).
         See run_lr, and run_lr_efield for ``efield=True``.
     perturbation_symmetry : bool or None
-        As run_lr (needs thc_symmetry=True; not with efield=True). With True the per-mode datasets are not written.
+        As run_lr (needs thc_symmetry=True; not with efield=True).
     max_iter, tol, fix_density, iter_alg, precond_method, precond_tol, precond_max_iter, reuse_W, recompute_W,
     screened_interaction_file, save_DeltaG, nbnd_save, tr_pairing, w_irrep_blocks
         Forwarded to run_lr; see run_lr. ``tr_pairing`` (ΔW on the TR-pair representatives, ΔΠ and ΔΣ on half of the pivot pairs) needs ``efield=False``.

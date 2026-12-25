@@ -613,8 +613,8 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
     perturbation_symmetry : bool or None, optional
         True: solve one partner per irrep of the sources on the k and q stars of its subgroup H, with W from the IBZ
         (q = 0; HF, GW0, GW; iter_alg GCR; needs thc_symmetry=True). A run that cannot take that path aborts with the
-        reason. The hessian, niter and Delta_mu are returned per perturbation as usual, but the per-mode datasets are not
-        written; tr_pairing does not apply. fix_density is rejected for a totally symmetric source. False or None
+        reason. The output is that of the full-BZ solve, the per-mode datasets rotated from the partners; output_aux_fock
+        is rejected; tr_pairing does not apply. fix_density is rejected for a totally symmetric source. False or None
         (default): every perturbation is solved on the full-BZ view.
     thc_symmetry : bool, optional
         Use the symmetry among the THC points (default False): pass the THC and ground state of a symmetry-reduced (IBZ)

@@ -30,6 +30,7 @@
 #include "methods/scr_coulomb/scr_coulomb_t.h"
 #include "methods/SCF/lr_field_W.hpp"
 #include "methods/SCF/lr_run_inputs.hpp"
+#include "methods/tools/chkpt_utils.h"
 #include "nda/blas.hpp"
 #include "utilities/check.hpp"
 #include "utilities/kpoint_utils.hpp"
@@ -308,6 +309,168 @@ nda::array<ComplexType, 2> rebuild_form(lr_partner_set const& set, std::vector<n
   return nda::array<ComplexType, 2>(H);
 }
 
+partner_rotation_t make_partner_rotation(lr_partner_set const& set, long irrep, response_stars const& H_stars,
+                                         boost::mpi3::shared_communicator& node_comm) {
+  auto const& G = *set.group;
+  auto const& irr = set.irreps[irrep];
+  auto const& k = G.k;
+  const auto product = product_table(G.operations);
+  const long n_g = G.operations.size(), n_h = 2 * n_g, nk = k.rep.size(), nr = k.representatives.size();
+  const long d = irr.coset.size(), nb = G.sewing_right.shape()[1];
+  utils::check(!G.sewing_left && H_stars.operations.size() == irr.subgroup.size() && H_stars.k.rep.size() == nk,
+               "make_partner_rotation: needs Q = 0 and the stars of the subgroup of irrep {}", irrep);
+  partner_rotation_t rot{math::shm::shared_array<Array_view_4D_t>(std::addressof(node_comm), {d, nk, nb, nb}, false, true),
+                         nda::array<long, 2>(d, nk), nda::array<bool, 2>(d, nk), nda::array<ComplexType, 2>(d, nk)};
+  const auto character = set.character(irrep);
+  // element h = (g, θ) of G x {1, Θ} has the index g + θ n_g; a∘b applies b first
+  auto compose = [&](long a, long b) { return product(a % n_g, b % n_g) + ((a / n_g) ^ (b / n_g)) * n_g; };
+  auto element = [&](long i) { return k.operation[i] + (k.anti[i] ? n_g : 0); };
+  auto u_G = G.sewing_right.local();
+  auto u_H = H_stars.sewing_right.local();
+  auto U = rot.U_iknn.local();
+  nda::array<ComplexType, 2> u_e(nb, nb), u_s(nb, nb), u_T(nb, nb);
+  rot.U_iknn.node_sync();
+  for (long r = 0; r < nr; ++r) {
+    const long k0 = k.representatives[r];
+    // 1. members m and stabilizers s of k0 (k0 itself is the identity one): every element e = m∘s once
+    std::vector<long> members, stabilizer{k0};
+    for (long i = 0; i < nk; ++i)
+      if (k.slot[i] == r) members.push_back(i);
+    for (long i = nk; i < long(k.target.size()); ++i)
+      if (k.target[i] == k0) stabilizer.push_back(i);
+    std::vector<std::pair<long, long>> split(n_h, {-1, -1});
+    for (long m : members)
+      for (long s : stabilizer) split[compose(element(m), element(s))] = {m, s};
+    // 2. T maps the member a of the star to the member m with T∘a = m∘s
+    for (long i = 0; i < d; ++i)
+      for (long a : members) {
+        const long e = compose(irr.coset[i], element(a));
+        const auto [m, s] = split[e];
+        utils::check(m >= 0, "make_partner_rotation: a star misses a group element");
+        rot.slot(i, m) = H_stars.k.slot[a];
+        rot.anti(i, m) = H_stars.k.anti[a];
+        rot.factor(i, m) = H_stars.factor(a, character);
+        if ((i * nk + m) % node_comm.size() != node_comm.rank()) continue;
+        // 3. u_e = u_s u_m (conj(u_s) for an antiunitary m), and u_e = u_a u_T(a -> m) since T is unitary
+        u_s = u_G(s, nda::ellipsis{});
+        if (k.anti[m])
+          for (auto& x : u_s) x = std::conj(x);
+        nda::blas::gemm(ComplexType(1), u_s, u_G(m, nda::ellipsis{}), ComplexType(0), u_e);
+        nda::blas::gemm(ComplexType(1), nda::dagger(u_G(a, nda::ellipsis{})), u_e, ComplexType(0), u_T);
+        // 4. U = u_H(slot -> a) u_T(a -> m)
+        nda::blas::gemm(ComplexType(1), u_H(a, nda::ellipsis{}), u_T, ComplexType(0), U(i, m, nda::ellipsis{}));
+      }
+  }
+  rot.U_iknn.node_sync();
+  return rot;
+}
+
+void add_partner_response(partner_rotation_t const& rotation, mf::irrep_partners_t const& irrep, long alpha, long m,
+                          boost::mpi3::shared_communicator& node_comm, nda::array_const_view<ComplexType, 4> A_slots,
+                          nda::array_view<ComplexType, 4> A_mode) {
+  auto all = nda::range::all;
+  auto U = rotation.U_iknn.local();
+  const long d = U.extent(0), nk = U.extent(1), nb = U.extent(2), nbs = A_mode.extent(3);
+  utils::check(A_mode.extent(0) == A_slots.extent(0) && A_mode.extent(1) == nk && A_slots.extent(3) == nb &&
+                   A_mode.extent(2) == nbs && nbs <= nb,
+               "add_partner_response: inconsistent shapes of the slots and of the mode array");
+  if (nbs == 0) return;
+  double C_max = 0.0;
+  for (auto const& c : irrep.C) C_max = std::max(C_max, std::abs(c));
+  auto slots = nda::reshape(A_slots, std::array<long, 3>{A_slots.extent(0), A_slots.extent(1) * nb * nb, 1});
+  auto mode = nda::reshape(A_mode, std::array<long, 3>{A_mode.extent(0), nk, nbs * nbs});
+  nda::array<ComplexType, 2> tmp(nb, nbs);
+  for (long j = node_comm.rank(); j < A_slots.extent(0) * nk; j += node_comm.size()) {
+    const long l = j / nk, kp = j % nk;
+    nda::array_view<ComplexType, 2> out(std::array<long, 2>{nbs, nbs}, &mode(l, kp, 0));
+    for (long i = 0; i < d; ++i) {
+      const ComplexType C = irrep.C(alpha, i, m);
+      if (std::abs(C) <= 1e-12 * C_max) continue;
+      nda::array_const_view<ComplexType, 2> A0(std::array<long, 2>{nb, nb},
+                                               &slots(l, rotation.slot(i, kp) * nb * nb, 0));
+      auto V = U(i, kp, all, nda::range(0, nbs));
+      // 1. tmp = A0 V (A0^T V for an antiunitary member), 2. out += C factor V† tmp
+      if (rotation.anti(i, kp)) nda::blas::gemm(ComplexType(1), nda::transpose(A0), V, ComplexType(0), tmp);
+      else nda::blas::gemm(ComplexType(1), A0, V, ComplexType(0), tmp);
+      nda::blas::gemm(C * rotation.factor(i, kp), nda::dagger(V), tmp, ComplexType(1), out);
+    }
+  }
+}
+
+void write_partner_modes(utils::mpi_context_t<mpi3::communicator>& mpi, lr_partner_result const& result,
+                         std::string const& file, nda::array<double, 1> const& q_vec, lr_kernel_spec const& kernel,
+                         std::string const& precond_method, std::optional<long> nbnd_save) {
+  double t_rotate = 0.0, t_write = 0.0;
+  // only the node of the global root holds the partner responses; the root is rank 0 of its node communicator
+  if (!result.irrep_outputs.empty()) {
+    mpi3::communicator& node = mpi.node_comm;
+    utils::check(!mpi.comm.root() || node.root(), "write_partner_modes: the global root is not the root of its node");
+    auto const& first = result.irrep_outputs.front();
+    auto const& response = first.partners.front();
+    const long n_mode = result.niter.size(), nk = first.rotation.U_iknn.shape()[1], nb = first.rotation.U_iknn.shape()[2];
+    const long ns = response.DeltaDm_skij.shape()[0];
+    const bool has_sigma = response.DeltaSigma_tskij.has_value(), has_G = response.DeltaG_tskij.has_value();
+    const long nt = has_sigma ? response.DeltaSigma_tskij->shape()[0] : has_G ? response.DeltaG_tskij->shape()[0] : 0;
+    const long nbs = nbnd_save.value_or(nb);
+
+    // 1. One buffer per dataset, reused by all modes. Without a τ dataset the 5D buffer is only the unread ΔG argument of
+    //    dump_lr, and its pages are never touched
+    auto make_4D = [&]() {
+      return math::shm::shared_array<Array_view_4D_t>(std::addressof(mpi.node_comm), {ns, nk, nb, nb}, false, true);
+    };
+    auto make_5D = [&](long n_tau) {
+      return math::shm::shared_array<Array_view_5D_t>(std::addressof(mpi.node_comm), {n_tau, ns, nk, nbs, nbs}, false, true);
+    };
+    auto sDm = make_4D();
+    auto sF = make_4D();
+    auto sTau = make_5D(has_sigma || has_G ? nt : 1);
+    std::optional<math::shm::shared_array<Array_view_5D_t>> sG;
+    if (has_sigma && has_G) sG.emplace(make_5D(nt));
+    auto* pSigma = has_sigma ? &sTau : nullptr;
+    auto& sDeltaG = sG ? *sG : sTau;
+    const double buffer_GiB = double((2 * sDm.size() + ((has_sigma ? 1 : 0) + (has_G ? 1 : 0)) * sTau.size()) *
+                                     sizeof(ComplexType)) / double(1L << 30);
+    app_log(2, "run_lr_partners: output buffer of one mode {:.3f} GiB on the root's node ({} of {} bands of ΔΣ, ΔG kept)",
+            buffer_GiB, nbs, nb);
+
+    // 2. A_m(k') = Σ_irreps Σ_αi C(α,i,m) (T_i ΔA_α)(k'), then dump_lr of mode m
+    auto flat = [](auto&& A) {  // (lead..., n_k, nb, nb) -> (lead, n_k, nb, nb)
+      auto const s = A.shape();
+      constexpr int R = std::decay_t<decltype(A)>::rank;
+      long nl = 1;
+      for (int i = 0; i + 3 < R; ++i) nl *= s[i];
+      return nda::reshape(A, std::array<long, 4>{nl, s[R - 3], s[R - 2], s[R - 1]});
+    };
+    for (long m = 0; m < n_mode; ++m) {
+      double t0 = MPI_Wtime();
+      auto rotate = [&](auto& sA_mode, auto member) {
+        sA_mode.set_zero();
+        for (auto const& irr : result.irrep_outputs)
+          for (long alpha = 0; alpha < long(irr.partners.size()); ++alpha)
+            add_partner_response(irr.rotation, irr.irrep, alpha, m, mpi.node_comm, flat(member(irr.partners[alpha]).local()),
+                                 flat(sA_mode.local()));
+        sA_mode.node_sync();
+      };
+      rotate(sDm, [](auto const& r) -> auto const& { return r.DeltaDm_skij; });
+      rotate(sF, [](auto const& r) -> auto const& { return r.DeltaF_skij; });
+      if (has_sigma) rotate(sTau, [](auto const& r) -> auto const& { return *r.DeltaSigma_tskij; });
+      if (has_G) rotate(sDeltaG, [](auto const& r) -> auto const& { return *r.DeltaG_tskij; });
+      t_rotate += MPI_Wtime() - t0;
+      t0 = MPI_Wtime();
+      decltype(&sTau) no_Sigma2 = nullptr;
+      decltype(&sDm) no_Vcorr = nullptr;
+      chkpt::dump_lr(node, file, q_vec, sDeltaG, sDm, sF, pSigma, result.Delta_mu(m), int(result.niter(m)), kernel.hartree,
+                     kernel.exchange, no_Sigma2, no_Vcorr, n_mode > 1 ? std::optional<long>(m + 1) : std::nullopt, has_G,
+                     nbnd_save, kernel.sigma_G_dW ? "full" : kernel.sigma_dG_W ? "fixed_W" : "none", precond_method,
+                     std::nullopt, /*exclude_hartree_head=*/false);
+      t_write += MPI_Wtime() - t0;
+    }
+  }
+  mpi.comm.barrier();
+  app_log(2, "run_lr_partners timer: {:<52s} {:9.3f} s", "7 rotate", t_rotate);
+  app_log(2, "run_lr_partners timer: {:<52s} {:9.3f} s", "7 write", t_write);
+}
+
 std::string partner_path_ineligible_reason(thc_reader_t& thc, std::array<double, 3> const& Q,
                                            lr_partner_options const& options) {
   auto const& mf = *thc.MF();
@@ -334,6 +497,7 @@ std::string partner_path_ineligible_reason(thc_reader_t& thc, std::array<double,
   if (options.split_sigma_terms) return "split_sigma_terms";
   if (options.include_xc) return "include_xc";
   if (options.exclude_hartree_head) return "exclude_hartree_head";
+  if (options.output_aux_fock) return "output_aux_fock (the aux-basis Fock matrices are not formed on the stars)";
   if (options.unperturbed != "checkpoint") return "unperturbed is not 'checkpoint'";
   // 4. the THC pivot blocks and the rank grid
   const long n_blocks = thc.parent_thc().pivot_symmetry().block_start.size();
@@ -448,6 +612,12 @@ lr_partner_result run_lr_partners(std::shared_ptr<utils::mpi_context_t<mpi3::com
 
   std::vector<long> niter_irrep_max(n_mode, 0);
   std::vector<lr_hessian_result_t> blocks(n_irrep);
+  // The partner responses of the per-mode output are kept on the node of the global root, which writes them
+  int roots_on_node = mpi->comm.root() ? 1 : 0;
+  mpi->node_comm.all_reduce_in_place_n(&roots_on_node, 1, std::plus<>{});
+  const bool output_node = roots_on_node > 0;  // true on the ranks of the node of the global root
+  std::vector<lr_partner_irrep_output_t> irrep_outputs;
+  double kept_bytes = 0.0;
   lap("4 ground-state div treatments");
 
   // 5. One pass per distinct H: stars, W operands, driver, then the irreps with this H
@@ -497,7 +667,7 @@ lr_partner_result run_lr_partners(std::shared_ptr<utils::mpi_context_t<mpi3::com
       p.hf_U_cache = &hf_U_cache;
       // Δμ = 0: the sources of an irrep other than the identity have ΔN = 0, and the identity one is rejected above
       fill_lr_kernel_params(p, settings.kernel, W, settings.iter_params, settings.max_iter, settings.tol,
-                            /*fix_density=*/false, /*save_DeltaG=*/false);
+                            /*fix_density=*/false, options.save_DeltaG);
       if (hessian)
         for (long r : irreps) p.hessian_nmodes = std::max(p.hessian_nmodes, set.irreps[r].partner.extent(0));
       driver.lr_setup(state.sG_wskij, thc, W.ops.get(), p);
@@ -521,6 +691,22 @@ lr_partner_result run_lr_partners(std::shared_ptr<utils::mpi_context_t<mpi3::com
         std::vector<math::shm::shared_array<Array_view_4D_t>> sources;
         sources.reserve(n_copy);
         std::vector<lr_mode_source> modes;
+        if (output_node) {
+          irrep_outputs.push_back({irrep, make_partner_rotation(set, r, stars, mpi->node_comm), {}});
+          kept_bytes += double(irrep_outputs.back().rotation.U_iknn.size() * sizeof(ComplexType));
+        }
+        lap(fmt::format("{}irrep {} rotation tables", tag, r + 1));
+        // a node-shared copy of a response on the slots
+        auto keep = [&](auto const& sA) {
+          using array_t = std::decay_t<decltype(sA)>;
+          array_t out(std::addressof(mpi->node_comm), sA.shape(), /*zero_init=*/false, /*striped=*/true);
+          out.node_sync();
+          const auto [first, last] = itertools::chunk_range(0, sA.size(), mpi->node_comm.size(), mpi->node_comm.rank());
+          std::copy(sA.local().data() + first, sA.local().data() + last, out.local().data() + first);
+          out.node_sync();
+          kept_bytes += double(sA.size() * sizeof(ComplexType));
+          return out;
+        };
         for (long alpha = 0; alpha < n_copy; ++alpha) {
           app_log(1, "\n===== irrep {} of {}, partner {} of {} =====", r + 1, n_irrep, alpha + 1, n_copy);
           sources.emplace_back(make_4D());
@@ -542,6 +728,13 @@ lr_partner_result run_lr_partners(std::shared_ptr<utils::mpi_context_t<mpi3::com
               niter_irrep_max[m] = std::max(niter_irrep_max[m], long(niter));
           if (opt_hessian)
             opt_hessian->store_mode(alpha, sDeltaDm, sDeltaF, pDeltaSigma, pDeltaSigma ? &sDeltaG : nullptr);
+          // before the hessian, which takes the response arrays as scratch
+          if (output_node) {
+            lr_partner_response_t kept{keep(sDeltaDm), keep(sDeltaF), std::nullopt, std::nullopt};
+            if (pDeltaSigma) kept.DeltaSigma_tskij.emplace(keep(*pDeltaSigma));
+            if (options.save_DeltaG) kept.DeltaG_tskij.emplace(keep(sDeltaG));
+            irrep_outputs.back().partners.push_back(std::move(kept));
+          }
           mpi->comm.barrier();
           lap(fmt::format("{}irrep {} partner {} solve ({} iterations)", tag, r + 1, alpha + 1, niter));
         }
@@ -557,9 +750,11 @@ lr_partner_result run_lr_partners(std::shared_ptr<utils::mpi_context_t<mpi3::com
     lap(tag + "release of the arrays, W operands and driver");
   }
   thc.release_dZ_cache();
+  app_log(2, "run_lr_partners: partner responses and rotation tables kept on the root's node: {:.3f} GiB",
+          kept_bytes / double(1L << 30));
 
   // 6. Back to the user modes: H_mn = Σ_irreps Σ_αβi C(α,i,m)^* h_αβ C(β,i,n)
-  lr_partner_result result{nda::array<long, 1>(n_mode), nda::zeros<ComplexType>(n_mode), std::nullopt};
+  lr_partner_result result{nda::array<long, 1>(n_mode), nda::zeros<ComplexType>(n_mode), std::nullopt, std::move(irrep_outputs)};
   for (long m = 0; m < n_mode; ++m) result.niter(m) = niter_irrep_max[m];
   if (hessian) {
     auto rebuild = [&](nda::array<ComplexType, 2> lr_hessian_result_t::* matrix) {

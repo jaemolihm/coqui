@@ -140,7 +140,7 @@ struct lr_partner_options {
   std::string unperturbed = "checkpoint";
   bool recompute_W = false, reuse_W = false;
   bool dynamic_source = false, embedding = false, ibc_or_DeltaV = false, qp_static_sigma = false,
-       split_sigma_terms = false, include_xc = false, exclude_hartree_head = false;
+       split_sigma_terms = false, include_xc = false, exclude_hartree_head = false, output_aux_fock = false;
 };
 
 /**
@@ -163,6 +163,56 @@ struct lr_partner_run_options {
   std::string response_div_treatment;        ///< empty: that of the ground state
   bool hessian = false;                      ///< lr_hessian is not "none" (stationary: lr_params::hessian_stationary)
   bool w_irrep_blocks = false;               ///< W blocks of the irreps of H in the ΔW Dyson equation
+  bool save_DeltaG = false;                  ///< keep ΔG(τ) of the partners for the per-mode output
+};
+
+/**
+ * T_i · (representative of H -> k') for the coset representatives T_i of one irrep and every k' of the mesh: with
+ * k = T_i⁻¹ k' a member of an H star, A0 the matrix of a response of a first partner at the slot of that star and
+ * U = u_H(slot -> k) u_{T_i}(k -> k'),
+ *   (T_i ΔA)(k') = factor · U† A0 U,   with A0^T for A0 if anti,   factor = χ* (η χ* if anti) of the H member.
+ * Built by make_partner_rotation, read by add_partner_response.
+ */
+struct partner_rotation_t {
+  math::shm::shared_array<Array_view_4D_t> U_iknn;  ///< (i, k', nb, nb), node-shared
+  nda::array<long, 2> slot;                         ///< (i, k'): slot of the H star of k
+  nda::array<bool, 2> anti;                         ///< (i, k')
+  nda::array<ComplexType, 2> factor;                ///< (i, k')
+};
+
+/**
+ * The rotation tables of one irrep, from the sewing of the stars of set.group (T_i, k -> k') and of its subgroup H
+ * (slot -> k), at Q = 0. Called by run_lr_partners while the stars of H exist; the tables outlive them. Collective on
+ * node_comm, the communicator that fills and holds U.
+ */
+partner_rotation_t make_partner_rotation(lr_partner_set const& set, long irrep, response_stars const& H_stars,
+                                         boost::mpi3::shared_communicator& node_comm);
+
+/**
+ * The part of copy `alpha` of `irrep` in the response of user mode m, added to A_mode:
+ *   A_mode(l, k') += Σ_i C(alpha, i, m) (T_i ΔA_alpha)(k'),   terms with C = 0 skipped,
+ * from the response ΔA_alpha = A_slots on the slots of H. l runs over the leading axes (τ, spin), flattened. A_mode keeps
+ * the leading nbs x nbs band block of the result, nbs = A_mode.extent(3): U†(nbs x nb) A0(nb x nb) U(nb x nbs). The bands
+ * of A0 are not cut first, since U mixes the bands of a block that is not closed at k.
+ *
+ * Called for every partner of a mode by write_partner_modes. Every rank of node_comm, on which A_mode is shared, adds its
+ * own (l, k') and does so for every call with the same shape; the caller zeroes A_mode before and synchronizes after.
+ */
+void add_partner_response(partner_rotation_t const& rotation, mf::irrep_partners_t const& irrep, long alpha, long m,
+                          boost::mpi3::shared_communicator& node_comm, nda::array_const_view<ComplexType, 4> A_slots,
+                          nda::array_view<ComplexType, 4> A_mode);
+
+/// The response of one first partner on the slots of its H, node-shared on the node of the global root.
+struct lr_partner_response_t {
+  math::shm::shared_array<Array_view_4D_t> DeltaDm_skij, DeltaF_skij;
+  std::optional<math::shm::shared_array<Array_view_5D_t>> DeltaSigma_tskij, DeltaG_tskij;  ///< Σ kernel; save_DeltaG
+};
+
+/// What the per-mode output needs of one irrep.
+struct lr_partner_irrep_output_t {
+  mf::irrep_partners_t irrep;
+  partner_rotation_t rotation;
+  std::vector<lr_partner_response_t> partners;  ///< one per copy α
 };
 
 /// The results of run_lr_partners, per user mode; nothing is written to disk by it.
@@ -170,7 +220,22 @@ struct lr_partner_result {
   nda::array<long, 1> niter;                  ///< largest iteration count of the partners that enter the mode
   nda::array<ComplexType, 1> Delta_mu;        ///< zero: fix_density is rejected for the identity irrep
   std::optional<lr_hessian_result_t> hessian; ///< of the user modes, if asked for
+  std::vector<lr_partner_irrep_output_t> irrep_outputs;  ///< for write_partner_modes; empty on other nodes than the root's
 };
+
+/**
+ * The per-mode datasets of a run_lr_partners result, in the layout of the full-BZ solve: "linear_response/mode{m}/" (or
+ * "linear_response/" for a single mode) of `file`, which must exist, with ΔDm, ΔF on all bands, ΔΣ(τ) and ΔG(τ) (if kept)
+ * trimmed to nbnd_save, niter and Δμ. Every mode is rotated into one node-shared buffer per dataset by the ranks of the
+ * global root's node (add_partner_response) and written by the root; no data moves between nodes. Called by run_lr_calc
+ * after run_lr_partners, once earlier results are dropped. Collective on mpi.comm.
+ *
+ * @param kernel          - [INPUT] the kernel of the run, for the include_* and gw_mode labels of dump_lr
+ * @param precond_method  - [INPUT] the label dump_lr writes; empty: none
+ */
+void write_partner_modes(utils::mpi_context_t<mpi3::communicator>& mpi, lr_partner_result const& result,
+                         std::string const& file, nda::array<double, 1> const& q_vec, lr_kernel_spec const& kernel,
+                         std::string const& precond_method, std::optional<long> nbnd_save);
 
 /**
  * The linear response at Q = 0 of the static sources ΔV_m on irrep partners (perturbation_symmetry): find_lr_partners,

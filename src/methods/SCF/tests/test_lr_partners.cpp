@@ -316,4 +316,81 @@ TEST_CASE("lr_partners_rebuild_form", "[lr_partners]") {
   REQUIRE(worst_form < 1e-12);
 }
 
+// Compare the response of every user mode from add_partner_response on the slots of H with the rotation of the full-BZ
+// arrays followed by the trim, A_m(k') = Σ_αi C(α,i,m) (T_i A_α)(k') cut to nbs x nbs. The partner responses A_α are the
+// bands of random kernels averaged over H with the characters (h B = χ(h) B), so T_i A_α is the image of the kernel under
+// T_i on the lattice and no sewing enters the reference. The sewing matrices of the mock are random unitaries that mix all
+// bands, so nbs is inside a mixed block at every k. C4v with H = C4, χ = i^h (complex, d = 2), C3 with H = {E} and H = C3
+// (complex χ; the mesh has no inversion, so both sewings use transpose members), η = ±1, two copies, one C(α,i,m) = 0.
+TEST_CASE("lr_partners_add_partner_response", "[lr_partners]") {
+  struct group_case { std::vector<utils::symm_op> ops; long n; std::vector<long> H, coset; long chi_power; };
+  const ComplexType I(0.0, 1.0), w3 = std::exp(ComplexType(0.0, 2.0 * std::numbers::pi / 3.0));
+  double worst = 0, worst_law = 0;
+  for (auto const& g : {group_case{c4v_symm_list(), 4, {0, 1, 2, 3}, {0, 4}, 1}, group_case{c3_symm_list(), 3, {0}, {0, 1, 2}, 0},
+                        group_case{c3_symm_list(), 3, {0, 1, 2}, {0}, 1}})
+    for (int eta : {1, -1}) {
+      source_case c(g.ops, g.n);
+      auto& mpi = *c.thc.context;
+      const long nk = g.n * g.n, nb = nk, d = g.coset.size(), nh = g.H.size(), n_copy = 2, n_mode = 2, nl = 2;
+      mf::irrep_partners_t irrep;
+      irrep.dim = d;
+      irrep.subgroup = g.H;
+      irrep.coset = g.coset;
+      for (long h = 0; h < nh; ++h) irrep.chi.push_back(g.chi_power ? std::pow(nh == 4 ? I : w3, double(h)) : 1.0);
+      std::normal_distribution<double> dist;
+      irrep.C = nda::array<ComplexType, 3>(n_copy, d, n_mode);
+      for (auto& x : irrep.C) x = ComplexType(dist(c.gen), dist(c.gen));
+      irrep.C(1, d - 1, 0) = 0.0;
+      lr_partner_set set;
+      set.group = c.stars(g.ops);
+      set.irreps = {irrep};
+      set.eta = eta;
+      auto H_stars = c.stars(set.subgroup_operations(0));
+      const long nr = H_stars->k.representatives.size();
+
+      // B(α, l): kernels with h B = χ(h) B
+      std::vector<nda::array<ComplexType, 3>> B;
+      for (long a = 0; a < n_copy * nl; ++a) {
+        const auto B0 = c.random_kernel(eta);
+        nda::array<ComplexType, 3> sum = nda::array<ComplexType, 3>::zeros(B0.shape());
+        for (long h = 0; h < nh; ++h) sum += std::conj(irrep.chi[h]) * c.rotated(B0, g.H[h]);
+        B.push_back(sum);
+      }
+      auto rot = make_partner_rotation(set, 0, *H_stars, mpi.node_comm);
+      std::vector<nda::array<ComplexType, 4>> slots;
+      for (long a = 0; a < n_copy; ++a) {
+        slots.emplace_back(nl, nr, nb, nb);
+        for (long l = 0; l < nl; ++l) {
+          nda::array<ComplexType, 4> full(1, nk, nb, nb);
+          full(0, nda::ellipsis{}) = c.bands(B[a * nl + l]);
+          worst_law = std::max(worst_law, H_stars->defect(mpi.comm, full, set.character(0)));
+          for (long s = 0; s < nr; ++s) slots[a](l, s, nda::ellipsis{}) = full(0, H_stars->k.representatives[s], nda::ellipsis{});
+        }
+      }
+      for (long nbs : {nb / 2 + 1, nb})
+        for (long m = 0; m < n_mode; ++m) {
+          auto sOut = math::shm::make_shared_array<nda::array_view<ComplexType, 4>>(mpi, {nl, nk, nbs, nbs});
+          for (long a = 0; a < n_copy; ++a)
+            add_partner_response(rot, irrep, a, m, mpi.node_comm, slots[a], sOut.local());
+          sOut.node_sync();
+          auto kept = nda::range(0, nbs);
+          double num = 0, den = 0;
+          for (long l = 0; l < nl; ++l) {
+            nda::array<ComplexType, 3> ref = nda::array<ComplexType, 3>::zeros({nk, nb, nb});
+            for (long a = 0; a < n_copy; ++a)
+              for (long i = 0; i < d; ++i) ref += irrep.C(a, i, m) * c.bands(c.rotated(B[a * nl + l], g.coset[i]));
+            for (long k = 0; k < nk; ++k) {
+              nda::array<ComplexType, 2> miss = sOut.local()(l, k, nda::ellipsis{}) - ref(k, kept, kept);
+              num += std::pow(nda::frobenius_norm(miss), 2);
+              den += std::pow(nda::frobenius_norm(nda::make_regular(ref(k, kept, kept))), 2);
+            }
+          }
+          worst = std::max(worst, std::sqrt(num / den));
+        }
+    }
+  app_log(1, "lr_partners_add_partner_response: worst {:.3e}, law of the slots {:.3e}", worst, worst_law);
+  REQUIRE(worst_law < 1e-12);
+  REQUIRE(worst < 1e-12);
+}
+
 }  // namespace bdft_tests

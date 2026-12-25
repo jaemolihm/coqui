@@ -771,17 +771,17 @@ void dump_lr(communicator_t& comm,
     auto lr_grp = lr_group(file, imode);
 
     // Write an imaginary-time array, trimmed to the leading nbnd_save x nbnd_save
-    // band block when asked. A trimmed dataset is the protected-band block of the
-    // quantity, not the full-basis object, so it is stamped with the band count
-    // it was cut to; untrimmed datasets carry no attribute.
+    // band block when asked (an array of that extent is that block already). A trimmed
+    // dataset is the protected-band block of the quantity, not the full-basis object, so
+    // it is stamped with the band count it was cut to; untrimmed datasets carry no attribute.
     auto write_tskij = [&](std::string const& name, auto const& A) {
       if (nbnd_save) {
         long nb = A.shape(3);
         utils::check(*nbnd_save >= 0 and *nbnd_save <= nb,
                      "dump_lr: nbnd_save must be in [0, {}], got {}", nb, *nbnd_save);
         auto rng = nda::range(0, *nbnd_save);
-        nda::h5_write(lr_grp, name,
-                      nda::make_regular(A(nda::ellipsis{}, rng, rng)), false);
+        if (*nbnd_save == nb) nda::h5_write(lr_grp, name, A, false);
+        else nda::h5_write(lr_grp, name, nda::make_regular(A(nda::ellipsis{}, rng, rng)), false);
         h5::h5_write_attribute(lr_grp.open_dataset(name), "nbnd_save", *nbnd_save);
       } else {
         nda::h5_write(lr_grp, name, A, false);
