@@ -52,7 +52,7 @@ namespace methods {
         _Timer() {
 
       for (auto& v: {"EVALUATE_LR_PI", "PI_LR_ALLOC", "PI_LR_PRIM_TO_AUX",
-                      "PI_LR_FT_R", "PI_LR_HADPROD"}) {
+                      "PI_LR_FT_R", "PI_LR_HADPROD", "PI_LR_TAU_LOOP"}) {
         _Timer.add(v);
       }
       for (auto v : field_subtimer_names) _Timer.add(v);
@@ -320,6 +320,7 @@ namespace methods {
       // ============================================
       // Main loop over τ
       // ============================================
+      _Timer.start("PI_LR_TAU_LOOP");
       for (long it = 0; it < nt_loc; ++it) {
         long it_global = it + t_origin;
         long it_beta_minus = nt_f - it_global - 1;
@@ -514,6 +515,7 @@ namespace methods {
           DeltaPi_tqPQ_loc(it, nda::ellipsis{}) = DeltaPi_RPQ;
         }
       } // it
+      _Timer.stop("PI_LR_TAU_LOOP");
 
       // Without response stars: free the ΔG buffer before the W solve. With them it is kept, and Σ borrows it
       // (field_lift_scratch).

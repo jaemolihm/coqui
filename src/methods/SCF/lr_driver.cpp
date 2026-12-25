@@ -128,7 +128,7 @@ lr_driver::lr_driver(simple_dyson& dyson, nda::array<double, 1> const& q_vec)
                   "LR_DRIVER_PRESETUP", "LR_DRIVER_SETUP_G_TAU", "LR_DRIVER_SETUP_W", "LR_DRIVER_SETUP_G_R",
                   "LR_DRIVER_SETUP_DELTAMU", "LR_DRIVER_SETUP_ALLOC", "LR_DRIVER_SETUP_IBC", "LR_RESET",
                   "LR_DYSON", "LR_HF", "LR_GW_SIGMA",
-                   "LR_GW_PI", "LR_GW_W", "LR_QPGW_STATIC",
+                   "LR_GW_PI", "LR_GW_PI_WAIT", "LR_GW_W", "LR_QPGW_STATIC",
                    "LR_ITER_ALG", "LR_PRECOND", "LR_PRECOND_START", "LR_SAVE", "LR_CONVERGENCE",
                    "LR_FINAL_KERNEL"}) {
     _Timer.add(v);
@@ -665,7 +665,9 @@ void lr_driver::apply_kernel_gw(
     nda::array<ComplexType, 5> dPi_imp_tabcd = p.embedding->Pi_imp_tabcd - dPi_dc_tabcd;
     local_projection::upfold_pi_block(dPi_imp_tabcd, p.embedding->B_qIPab, dDeltaPi_tqPQ, &kpq_map, true);
   }
+  _Timer.start("LR_GW_PI_WAIT");   // the wait for the slowest τ pool
   _mpi->comm.barrier();
+  _Timer.stop("LR_GW_PI_WAIT");
   _Timer.stop("LR_GW_PI");
 
   // Step 3c-3d: ΔW_c(τ) via solve_lr_dyson_W (in-place, uses cached W_full)
@@ -1700,6 +1702,8 @@ void lr_driver::print_timers(solvers::lr_rpa_pi* pi_solver,
     solvers::lr_hf::print_subclocks_all(2, sub_indent, {_lr_hf.get(), _lr_hf_pc.get()});
   app_log(2, "      - LR GW Pi (total):       {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_GW_PI"), _Timer.number_of_calls("LR_GW_PI"));
   if (pi_solver) pi_solver->print_subclocks(2, sub_indent);
+  app_log(2, "{0}  - wait for the slowest pool:  {1:8.3f} sec  {2:4d} calls", sub_indent, _Timer.elapsed("LR_GW_PI_WAIT"),
+          _Timer.number_of_calls("LR_GW_PI_WAIT"));
   app_log(2, "      - LR GW W (total):        {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_GW_W"), _Timer.number_of_calls("LR_GW_W"));
   if (scr_solver) scr_solver->print_subclocks(2, sub_indent);
   app_log(2, "      - LR GW Sigma (total):    {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_GW_SIGMA"), _Timer.number_of_calls("LR_GW_SIGMA"));
@@ -1725,6 +1729,9 @@ void lr_driver::print_timers(solvers::lr_rpa_pi* pi_solver,
                         _Timer.elapsed("LR_CONVERGENCE");
   app_log(2, "      - other (Total LR SCF - above): {0:8.3f} sec", _Timer.elapsed("LR_SCF") - listed);
   app_log(2, "");
+  // Times of the τ pools and their hosts
+  if (pi_solver) pi_solver->print_pool_times(_mpi->comm);
+  if (gw_solver or gw_solver_term2) solvers::lr_gw::print_pool_times(_mpi->comm, {gw_solver, gw_solver_term2});
   if (_little_group_defect > 0.0)
     app_log(2, "response stars: largest little-group-breaking share removed from dF, dSigma = {:.3e}", _little_group_defect);
   if (_little_group_defect > 1e-6)

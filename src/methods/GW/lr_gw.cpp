@@ -68,7 +68,7 @@ namespace methods {
                       "SIGMA_FINAL_REDUCE", "SIGMA_FINAL_WAIT", "SIGMA_PAIR_RECOVER",
                       "SIGMA_DIV_CORR",
                       "SIGMA_A2P_GEMM", "SIGMA_A2P_YREDUCE", "SIGMA_A2P_GEMM_P",
-                      "SIGMA_A2P_REDUCE"}) {
+                      "SIGMA_A2P_REDUCE", "SIGMA_A2P_WAIT", "SIGMA_POOL_LOOP"}) {
         _Timer.add(v);
       }
       for (auto v : field_subtimer_names) _Timer.add(v);
@@ -444,6 +444,7 @@ namespace methods {
         const lr_G_R_cache* dG_mtau_tsRPQ, dArr_4D_t* lift, const lr_G_R_cache* forward,
         const lr_G_R_cache* backward) {
       _Timer.start("EVALUATE_SIGMA_R");
+      _Timer.start("SIGMA_POOL_LOOP");   // up to the wait for the other τ pools
 
       bool do_term1 = (DeltaG_tskij != nullptr);
       bool do_term2 = (G_tskij != nullptr);
@@ -809,7 +810,7 @@ namespace methods {
           _Timer.start("SIGMA_AUX_TO_PRIM");
           if (!_a2p) _init_a2p(thc, dSigma_skPQ.grid()[3], dSigma_skPQ.origin()[2], dSigma_skPQ.origin()[3], NP_loc, NQ_loc, nkpts, sDeltaSigma_tskij);
           _a2p->project(dSigma_skPQ.local(), thc, _a2p_groups, sDeltaSigma_tskij, it_out, _Timer,
-                        "SIGMA_A2P_GEMM", "SIGMA_A2P_YREDUCE", "SIGMA_A2P_GEMM_P", "SIGMA_A2P_REDUCE");
+                        "SIGMA_A2P_GEMM", "SIGMA_A2P_YREDUCE", "SIGMA_A2P_GEMM_P", "SIGMA_A2P_REDUCE", "SIGMA_A2P_WAIT");
           _Timer.stop("SIGMA_AUX_TO_PRIM");
         } // pass
       } // it_local
@@ -820,6 +821,7 @@ namespace methods {
         if (_a2p) _a2p->release_buffers();
       }
 
+      _Timer.stop("SIGMA_POOL_LOOP");
       // Synchronize and distribute across all nodes
       _Timer.start("SIGMA_FINAL_REDUCE");
       _Timer.start("SIGMA_FINAL_WAIT");   // the wait for the slowest tau pool, separated from the transfer

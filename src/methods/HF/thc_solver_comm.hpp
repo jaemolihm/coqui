@@ -543,7 +543,8 @@ namespace methods {
         template<nda::MemoryArray Array_4D_t, THC_ERI thc_t, typename row_groups_t, nda::MemoryArray Array_window_t, typename timer_t>
         void project(const Array_4D_t& Sigma_aux_skPQ, thc_t& thc, row_groups_t const& row_groups,
                      math::shm::shared_array<Array_window_t>& sSigma_tskij, long it_global, timer_t& timer,
-                     char const* name_stageA, char const* name_Yreduce, char const* name_stageB, char const* name_Creduce) {
+                     char const* name_stageA, char const* name_Yreduce, char const* name_stageB, char const* name_Creduce,
+                     char const* name_Cwait = nullptr) {
           decltype(nda::range::all) all;
           nda::range P_rng(_P_origin, _P_origin + _NP_loc);
           long nb2 = _nbnd * _nbnd;
@@ -598,6 +599,11 @@ namespace methods {
             }
             timer.stop(name_stageB);
 
+            if (name_Cwait) {   // true if the caller times the wait for the slower P rows apart from the reduction
+              timer.start(name_Cwait);
+              _Q_column_node_comm.barrier();
+              timer.stop(name_Cwait);
+            }
             timer.start(name_Creduce);
             for (long is = 0; is < _ns; ++is) {
               // Window slab of this (tau, spin); the list positions are contiguous in it

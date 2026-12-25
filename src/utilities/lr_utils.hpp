@@ -25,6 +25,8 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <map>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -131,6 +133,37 @@ inline long find_q_full_index(nda::ArrayOfRank<2> auto const& qpts_crys,
   utils::check(ik >= 0, "find_q_full_index: Could not find q=({}, {}, {}) in q-point grid",
                q_vec(0), q_vec(1), q_vec(2));
   return ik;
+}
+
+/**
+ * @brief Log the min, median and max over the ranks of a time, each with its host, and the mean per host.
+ *
+ * Called once per solve from the timer print of the LR kernels, with the time a rank spent in its loop over its own τ
+ * points: the slowest host sets how long the other pools wait. Collective over `comm`.
+ *
+ * @param name    - [INPUT] what was timed
+ * @param seconds - [INPUT] this rank's time
+ */
+inline void log_pool_times(boost::mpi3::communicator& comm, std::string const& name, double seconds) {
+  struct sample_t { double seconds; char host[MPI_MAX_PROCESSOR_NAME]; };
+  // 1. Gather (seconds, host) of every rank on the root
+  sample_t mine{seconds, {}};
+  int len = 0;
+  MPI_Get_processor_name(mine.host, &len);
+  std::vector<sample_t> all(comm.root() ? comm.size() : 0);
+  MPI_Gather(&mine, sizeof(sample_t), MPI_BYTE, all.data(), sizeof(sample_t), MPI_BYTE, 0, comm.get());
+  if (not comm.root()) return;
+  // 2. Min, median and max over the ranks
+  std::sort(all.begin(), all.end(), [](auto const& a, auto const& b) { return a.seconds < b.seconds; });
+  auto const& lo = all.front(), &med = all[all.size() / 2], &hi = all.back();
+  app_log(2, "  {}: per rank min {:.3f} s ({}), median {:.3f} s ({}), max {:.3f} s ({})",
+          name, lo.seconds, lo.host, med.seconds, med.host, hi.seconds, hi.host);
+  // 3. Mean over the ranks of each host
+  std::map<std::string, std::pair<double, long>> hosts;
+  for (auto const& s : all) { auto& h = hosts[s.host]; h.first += s.seconds; ++h.second; }
+  std::string line;
+  for (auto const& [host, h] : hosts) line += fmt::format(" {} {:.3f} s;", host, h.first / double(h.second));
+  app_log(2, "  {}: mean per host:{}", name, line);
 }
 
 /// q-local distribution: pgrid = {tpools, 1, np_P, np_Q}
