@@ -328,3 +328,35 @@ TEST_CASE("symmetry_dmatrix_phase", "[utilities][symmetry]") {
     }
   }
 }
+
+// R = [[1,1,0],[0,-1,0],[0,0,1]] couples axes 0 and 1. With r_i = n_i/mesh_i the image of a grid point has
+// n'_i = sum_j R_ij (mesh_i/mesh_j) n_j, so the mesh is compatible iff R_ij mesh_i/mesh_j is an integer: (20,10,4) is,
+// (10,20,4) is not. transform_r against the direct rotation of r = n/mesh. Exact integers.
+TEST_CASE("symmetry_coupled_axes_mesh", "[utilities][symmetry]") {
+  utils::symm_op S;
+  S.R() = 0.0;
+  S.R(0, 0) = 1.0; S.R(0, 1) = 1.0; S.R(1, 1) = -1.0; S.R(2, 2) = 1.0;
+  S.Rinv = S.R;   // R R = 1
+  S.ft() = 0.0;
+  const nda::array<long, 1> good{20, 10, 4}, bad{10, 20, 4};
+  REQUIRE_FALSE(utils::is_rotation_compatible_with_fft_mesh(bad, S.R));
+  REQUIRE(utils::is_rotation_compatible_with_fft_mesh(good, S.R));
+  auto raised = utils::generate_consistent_fft_mesh(bad, std::vector<utils::symm_op>{S}, 1e-6, "test");
+  REQUIRE(utils::is_rotation_compatible_with_fft_mesh(raised, S.R));
+  auto kept = utils::generate_consistent_fft_mesh(good, std::vector<utils::symm_op>{S}, 1e-6, "test");
+  REQUIRE(kept == good);
+  auto r = all_points(good);
+  utils::transform_r(S, good, r);
+  long N0 = good(0), N1 = good(1), N2 = good(2), nbad = 0;
+  for (long n = 0; n < N0 * N1 * N2; ++n) {
+    std::array<double, 3> x = {double(n / (N1 * N2)) / N0, double((n / N2) % N1) / N1, double(n % N2) / N2};
+    std::array<long, 3> m{};
+    for (int i = 0; i < 3; ++i) {
+      double y = (S.R(i, 0) * x[0] + S.R(i, 1) * x[1] + S.R(i, 2) * x[2]) * double(good(i));
+      REQUIRE(std::abs(y - std::round(y)) < 1e-9);
+      m[i] = ((std::llround(y) % good(i)) + good(i)) % good(i);
+    }
+    nbad += (r(n) != (m[0] * N1 + m[1]) * N2 + m[2]);
+  }
+  REQUIRE(nbad == 0);
+}

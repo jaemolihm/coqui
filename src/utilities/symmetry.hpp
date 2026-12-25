@@ -162,9 +162,9 @@ inline std::array<long, 3> rotate_grid_point(symm_op const& S, nda::ArrayOfRank<
   auto t = S.translation();
   std::array<long, 3> out;
   for (int i = 0; i < 3; ++i) {
-    // n'_i = sum_j R_ij (mesh_j / mesh_i) n_j + mesh_i t_i
+    // n'_i = sum_j R_ij (mesh_i / mesh_j) n_j + mesh_i t_i
     double n_d = double(mesh(i)) * t(i);
-    for (int j = 0; j < 3; ++j) n_d += S.R(i, j) * (double(mesh(j)) / double(mesh(i))) * double(n[j]);
+    for (int j = 0; j < 3; ++j) n_d += S.R(i, j) * (double(mesh(i)) / double(mesh(j))) * double(n[j]);
     long n_i = long(std::round(n_d));
     utils::check(std::abs(n_d - double(n_i)) < 1e-6, "rotate_grid_point: Problem with symmetry operation: {}", n_d);
     n_i %= long(mesh(i));
@@ -362,7 +362,8 @@ auto generate_kp_maps(long nktot, long nkpts_ibz,
 
 /**
  * This routine checks if a rotation matrix is compatible with a fft mesh.
- * In practice, it checks if R(i,j)*N(j)/N(i) is an integer for all (i,j).
+ * In practice, it checks if R(i,j)*N(i)/N(j) is an integer for all (i,j): with r_i = n_i/N_i the image of a grid
+ * point has n'_i = sum_j R(i,j) (N(i)/N(j)) n_j.
  */ 
 bool is_rotation_compatible_with_fft_mesh(nda::ArrayOfRank<1> auto const& mesh,
                                           nda::ArrayOfRank<2> auto const& R,
@@ -372,9 +373,9 @@ bool is_rotation_compatible_with_fft_mesh(nda::ArrayOfRank<1> auto const& mesh,
   utils::check( R.shape() == std::array<long,2>{ndim,ndim}, "Shape mismatch." );
   for(int i=0; i<ndim; ++i) {
     for(int j=i+1; j<ndim; ++j) {
-      auto x = R(i,j)*mesh(j)/mesh(i);
+      auto x = R(i,j)*mesh(i)/mesh(j);
       if (std::abs(x - std::round(x)) > tol ) return false;
-      x = R(j,i)*mesh(i)/mesh(j);
+      x = R(j,i)*mesh(j)/mesh(i);
       if (std::abs(x - std::round(x)) > tol ) return false;
     }   
   }   
@@ -402,7 +403,7 @@ void check_rotation_compatible_with_fft_mesh(nda::ArrayOfRank<1> auto const& mes
 
 /*
  * Generates a new fft grid that is compatible with the given rotation matrix.
- * Right now sets Ni=Nj whenever R(i,j)*Nj/Ni is not an integer. 
+ * Right now sets Ni=Nj whenever R(i,j)*Ni/Nj is not an integer. 
  * This might not be optimal, reconsider if needed.
  */ 
 auto generate_consistent_fft_mesh(nda::ArrayOfRank<1> auto& mesh,
@@ -418,14 +419,14 @@ auto generate_consistent_fft_mesh(nda::ArrayOfRank<1> auto& mesh,
     redo = false;
     for(int i=0; i<ndim; ++i) {
       for(int j=i+1; j<ndim; ++j) {
-        auto x = R(i,j)*mesh(j)/mesh(i);
+        auto x = R(i,j)*mesh(i)/mesh(j);
         if (std::abs(x - std::round(x)) > tol ) {
           mesh(i) = std::max(mesh(i),mesh(j));
           mesh(j) = mesh(i); 
           redo = true;
           changed = true;
         } 
-        x = R(j,i)*mesh(i)/mesh(j);
+        x = R(j,i)*mesh(j)/mesh(i);
         if (std::abs(x - std::round(x)) > tol ) { 
           mesh(i) = std::max(mesh(i),mesh(j));
           mesh(j) = mesh(i); 
@@ -503,7 +504,8 @@ auto generate_consistent_fft_mesh(nda::ArrayOfRank<1> auto mesh,
  *   u ( G_out ) = exp(-2 pi i G_out.t) u ( G_in ), conj(u ( G_in )) under time reversal.
  *
  * Note: The rotation matrix, Rinv, is compatible with periodic boundary conditions
- * in 'G' space if and only if Rinv(i,j)*mesh(j)/mesh(i) is an integer, for all (i,j).
+ * in 'G' space if and only if Rinv(i,j)*mesh(i)/mesh(j) is an integer, for all (i,j): G'_j = sum_i G_i Rinv(i,j)
+ * must be well defined modulo mesh(j) when G_i is defined modulo mesh(i).
  * The routine checks for this condition.  
  *
  * On entry:
