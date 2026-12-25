@@ -735,7 +735,7 @@ std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
   std::shared_ptr<lr_W_operands> W_ops;
   if (has_sigma) {
     W_ops = std::make_shared<lr_W_operands>();
-    W_builder.emplace(*mpi, thc.parent_thc(), thc, ft, state.opt_sG_tskij->local(), W_head.div_treatment, *set.group,
+    W_builder.emplace(*mpi, thc.parent_thc(), thc, ft, state.opt_sG_tskij->local(), W_head.div_treatment, *common.parent_stars,
                       kernel.sigma_G_dW, *W_ops);
     lap("4 W Dyson solve on the parent IBZ q");
   }

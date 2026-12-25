@@ -334,7 +334,7 @@ namespace methods {
 
       if (_stars && _fft_k)
         _spatial.emplace(*_stars, *MF, false, origin[2], NP_loc, origin[3], NQ_loc);
-      if (_spatial && do_term1 && utils::is_q_gamma(_q_pert) && !_tr_pairing) {
+      if (_spatial && do_term1 && !_tr_pairing) {
         // A τ pool may span hosts. Each host independently forms complete batches
         // from its node-replicated ΔG, so the shared window needs no inter-host reduction.
         auto& local_team = _tau_mpi->node_comm;
@@ -542,7 +542,7 @@ namespace methods {
                      "backward ΔG requires fused compact field Σ");
         backward->check(t_origin, nt_loc, ns, nkpts, origin[2], NP_loc, origin[3], NQ_loc, _spatial);
       }
-      utils::check(!_spatial || (_field_slab && !ibc), "lr_gw: response stars need Q = 0 and no IBC ΔX or tr_pairing");
+      utils::check(!_spatial || (_field_slab && !ibc), "lr_gw: response stars need no IBC ΔX or tr_pairing");
       // Local aliases so the loop body below reads as before.
       // The Σ buffer is accumulated in R-space (dSigma_sRPQ) and FT'd in place
       // to k-space (aliased dSigma_skPQ) before aux_to_primary.

@@ -34,7 +34,7 @@
 namespace methods {
 
 /**
- * The equilibrium W operands of the star sets of a run on the full-BZ view at Q = 0 (lr_W_operands: W_c(t,R), W_full(iω),
+ * The equilibrium W operands of the star sets of a run on the full-BZ view (lr_W_operands: W_c(t,R), W_full(iω),
  * W_c(iν=0), response head), from one W Dyson solve on the parent IBZ q points. The constructor solves the Dyson equation,
  * checks the stars and builds what does not depend on them (W_c(iν=0) and the heads); pack() writes the pivot pairs and
  * representatives of one star set. Built by run_lr_efield_calc and run_lr_partners, which call pack once per star set.
