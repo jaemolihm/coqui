@@ -614,7 +614,7 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
         True: solve one partner per irrep of the sources on the k and q stars of its subgroup H, with W from the IBZ
         (q = 0; HF, GW0, GW; iter_alg GCR; needs thc_symmetry=True). A run that cannot take that path aborts with the
         reason. The output is that of the full-BZ solve, the per-mode datasets rotated from the partners; output_aux_fock
-        is rejected; tr_pairing does not apply. fix_density is rejected for a totally symmetric source. False or None
+        is rejected; tr_pairing does not apply. fix_density acts on the totally symmetric part (every other irrep has Δμ = 0). False or None
         (default): every perturbation is solved on the full-BZ view.
         With the default "gygi" response head, the head term of ΔΣ of a mode that is not totally symmetric is zero here
         (by symmetry), while the full-BZ solve has a spurious one: the per-mode ΔΣ differ by it (about 1e-3 to 1e-2

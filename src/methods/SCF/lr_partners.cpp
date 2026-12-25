@@ -585,11 +585,6 @@ lr_partner_result run_lr_partners(std::shared_ptr<utils::mpi_context_t<mpi3::com
   utils::check(!(set.eta < 0 && kernel.sigma_G_dW),
                "run_lr_partners: perturbation_symmetry: sources odd under the transpose (eta = -1) with the ΔW rung");
   const long n_irrep = set.irreps.size();
-  if (settings.fix_density)
-    for (long r = 0; r < n_irrep; ++r)
-      utils::check(!set.character(r).invariant(),
-                   "run_lr_partners: fix_density with perturbation_symmetry is not available yet for sources with a totally "
-                   "symmetric part (Δμ of the identity irrep): pass perturbation_symmetry=False or fix_density=False");
   // the irreps with the same H, in the order of first appearance
   std::vector<std::vector<long>> groups;
   for (long r = 0; r < n_irrep; ++r) {
@@ -619,6 +614,8 @@ lr_partner_result run_lr_partners(std::shared_ptr<utils::mpi_context_t<mpi3::com
 
   std::vector<long> niter_irrep_max(n_mode, 0);
   std::vector<lr_hessian_result_t> blocks(n_irrep);
+  // Δμ_α of the partners of the identity irrep (empty for the other irreps, and without fix_density)
+  std::vector<std::vector<ComplexType>> Delta_mu_partner(n_irrep);
   // The partner responses of the per-mode output are kept on the node of the global root, which writes them
   int roots_on_node = mpi->comm.root() ? 1 : 0;
   mpi->node_comm.all_reduce_in_place_n(&roots_on_node, 1, std::plus<>{});
@@ -672,9 +669,11 @@ lr_partner_result run_lr_partners(std::shared_ptr<utils::mpi_context_t<mpi3::com
       p.ibz_G_map = ibz_G_map;
       p.w_irrep_blocks = w_blocks;
       p.hf_U_cache = &hf_U_cache;
-      // Δμ = 0: the sources of an irrep other than the identity have ΔN = 0, and the identity one is rejected above
-      fill_lr_kernel_params(p, settings.kernel, W, settings.iter_params, settings.max_iter, settings.tol,
-                            /*fix_density=*/false, options.save_DeltaG);
+      // Δμ and the Δμ response of the driver: only for the identity irrep, the sources of the others have ΔN = 0
+      const bool group_fix_density = settings.fix_density &&
+          std::any_of(irreps.begin(), irreps.end(), [&](long r) { return set.character(r).invariant(); });
+      fill_lr_kernel_params(p, settings.kernel, W, settings.iter_params, settings.max_iter, settings.tol, group_fix_density,
+                            options.save_DeltaG);
       if (hessian)
         for (long r : irreps) p.hessian_nmodes = std::max(p.hessian_nmodes, set.irreps[r].partner.extent(0));
       driver.lr_setup(state.sG_wskij, thc, W.ops.get(), p);
@@ -691,6 +690,7 @@ lr_partner_result run_lr_partners(std::shared_ptr<utils::mpi_context_t<mpi3::com
         auto const& irrep = set.irreps[r];
         const long n_copy = irrep.partner.extent(0);
         p.character = set.character(r);
+        p.fix_density = settings.fix_density && p.character.invariant();
         std::optional<lr_hessian_t> opt_hessian;
         if (hessian)
           opt_hessian.emplace(mpi, ft, k_weight_slot, spin_factor, n_copy, has_sigma, ns, n_slot, nb,
@@ -728,8 +728,9 @@ lr_partner_result run_lr_partners(std::shared_ptr<utils::mpi_context_t<mpi3::com
             s = std::max(s, nda::frobenius_norm(nda::matrix<ComplexType>(irrep.C(alpha, nda::range::all, nda::range(m, m + 1)))));
           p.tol = settings.tol / s;
           app_log(1, "Irrep partners: tol of this partner = {:.2e} / {:.4e} = {:.2e}", settings.tol, s, p.tol);
-          const int niter = std::get<0>(driver.lr_solve_one(sDeltaG, sDeltaDm, sDeltaF, pDeltaSigma,
-                                                            modes.back().DeltaH0, thc, p));
+          const auto [niter, Delta_mu] = driver.lr_solve_one(sDeltaG, sDeltaDm, sDeltaF, pDeltaSigma,
+                                                             modes.back().DeltaH0, thc, p);
+          if (p.fix_density) Delta_mu_partner[r].push_back(Delta_mu);
           // niter(m): the largest over the partners that enter mode m
           for (long m = 0; m < n_mode; ++m)
             if (nda::frobenius_norm(nda::matrix<ComplexType>(irrep.C(alpha, nda::range::all, nda::range(m, m + 1)))) > 1e-8)
@@ -748,7 +749,7 @@ lr_partner_result run_lr_partners(std::shared_ptr<utils::mpi_context_t<mpi3::com
         }
         if (opt_hessian) {
           blocks[r] = opt_hessian->evaluate(driver.dyson(), sDeltaDm, sDeltaF, pDeltaSigma,
-                                            pDeltaSigma ? &sDeltaG : nullptr, modes, /*fix_density=*/false, n_copy);
+                                            pDeltaSigma ? &sDeltaG : nullptr, modes, p.fix_density, n_copy);
           opt_hessian->print_timers();
           mpi->comm.barrier();
           lap(fmt::format("{}irrep {} hessian", tag, r + 1));
@@ -764,6 +765,13 @@ lr_partner_result run_lr_partners(std::shared_ptr<utils::mpi_context_t<mpi3::com
   // 6. Back to the user modes: H_mn = Σ_irreps Σ_αβi C(α,i,m)^* h_αβ C(β,i,n)
   lr_partner_result result{nda::array<long, 1>(n_mode), nda::zeros<ComplexType>(n_mode), std::nullopt, std::move(irrep_outputs)};
   for (long m = 0; m < n_mode; ++m) result.niter(m) = niter_irrep_max[m];
+  // Δμ(m) = Σ_α C(α, 0, m) Δμ_α over the partners of the identity irrep (dimension 1); zero for every other irrep
+  auto add_Delta_mu = [&](nda::array<ComplexType, 1>& out, long r, auto const& of_partner) {
+    for (long alpha = 0; alpha < set.irreps[r].partner.extent(0); ++alpha)
+      for (long m = 0; m < n_mode; ++m) out(m) += set.irreps[r].C(alpha, 0, m) * of_partner[alpha];
+  };
+  for (long r = 0; r < n_irrep; ++r)
+    if (!Delta_mu_partner[r].empty()) add_Delta_mu(result.Delta_mu, r, Delta_mu_partner[r]);
   if (hessian) {
     auto rebuild = [&](nda::array<ComplexType, 2> lr_hessian_result_t::* matrix) {
       std::vector<nda::array<ComplexType, 2>> block;
@@ -774,6 +782,8 @@ lr_partner_result run_lr_partners(std::shared_ptr<utils::mpi_context_t<mpi3::com
     H.hessian_plain = rebuild(&lr_hessian_result_t::hessian_plain);
     H.herm_plain = herm_dev(H.hessian_plain);
     H.Delta_mu_improved = nda::zeros<ComplexType>(n_mode);
+    for (long r = 0; r < n_irrep; ++r)
+      if (!Delta_mu_partner[r].empty() && stationary) add_Delta_mu(H.Delta_mu_improved, r, blocks[r].Delta_mu_improved);
     if (stationary) {
       H.hessian_sym = rebuild(&lr_hessian_result_t::hessian_sym);
       H.M = rebuild(&lr_hessian_result_t::M);

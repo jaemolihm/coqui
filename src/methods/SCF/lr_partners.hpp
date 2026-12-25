@@ -218,7 +218,7 @@ struct lr_partner_irrep_output_t {
 /// The results of run_lr_partners, per user mode; nothing is written to disk by it.
 struct lr_partner_result {
   nda::array<long, 1> niter;                  ///< largest iteration count of the partners that enter the mode
-  nda::array<ComplexType, 1> Delta_mu;        ///< zero: fix_density is rejected for the identity irrep
+  nda::array<ComplexType, 1> Delta_mu;        ///< of the identity irrep with fix_density, zero for every other irrep
   std::optional<lr_hessian_result_t> hessian; ///< of the user modes, if asked for
   std::vector<lr_partner_irrep_output_t> irrep_outputs;  ///< for write_partner_modes; empty on other nodes than the root's
 };
@@ -245,8 +245,9 @@ void write_partner_modes(utils::mpi_context_t<mpi3::communicator>& mpi, lr_partn
  *
  * Called by run_lr_calc (and through it run_phonon_calc) after partner_path_ineligible_reason gave no reason. Kept apart
  * from the mode loop of run_lr_calc, which solves every mode on the full-BZ view: state, W operands and response arrays
- * differ. Aborts if the sources have no common transpose parity, if it is odd with the ΔW rung, or if settings.fix_density
- * meets the identity irrep. Collective on mpi->comm.
+ * differ. With settings.fix_density, Δμ and its response head are those of the identity irrep, every other irrep has Δμ = 0
+ * by symmetry. Aborts if the sources have no common transpose parity, or if it is odd with the ΔW rung. Collective on
+ * mpi->comm.
  *
  * @param thc                - [INPUT] the THC of the full-BZ view
  * @param settings           - [INPUT] kernel, preconditioner, iter_params, max_iter, tol, fix_density, hessian_stationary
