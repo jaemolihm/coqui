@@ -82,6 +82,64 @@ namespace bdft_tests {
     check(41, 163, 384);
   }
 
+  TEST_CASE("lr_w_node_plane_exchange", "[methods][thc][gw]") {
+    // exchange_planes against the value each (q, τ, P, Q) element was built from: ω plane (position of q in the node's list, τ)
+    // after the forward exchange, and the τ plane again after the backward one. 2 and 4 nodes made of consecutive ranks of this
+    // host; nt = 9 gives uneven τ ranges, and the unequal costs give q positions that differ from the q slots.
+    using cache = solvers::lr_w_irrep_cache;
+    auto& world = utils::make_unit_test_mpi_context()->comm;
+    const long nq = 7, nt = 9, n = 5;
+    std::vector<double> cost = {0.4, 1.0, 0.625, 1.0, 0.4, 0.625, 1.0};
+    for (long nodes : {2L, 4L}) {
+      if (world.size() % nodes != 0) { WARN("node plane exchange: rank count not divisible by " << nodes); continue; }
+      // 1. assignment: every q on one node, at most ceil(nq/nodes) per node, ascending
+      auto node_q = cache::assign_q_to_nodes(cost, nodes);
+      std::vector<int> seen(nq, 0);
+      for (auto const& list : node_q) {
+        REQUIRE((long(list.size()) <= (nq + nodes - 1) / nodes && std::is_sorted(list.begin(), list.end())));
+        for (long q : list) ++seen[q];
+      }
+      REQUIRE(std::all_of(seen.begin(), seen.end(), [](int count) { return count == 1; }));
+      // 2. context of the fake nodes
+      const long ranks_per_node = world.size() / nodes, node = world.rank() / ranks_per_node;
+      auto node_comm = world.split_shared().split(int(node), world.rank());
+      auto internode_comm = world.split(node_comm.rank(), world.rank());
+      utils::mpi_context_t<mpi3::communicator> mpi(mpi3::communicator(world), std::move(node_comm), std::move(internode_comm));
+      mpi.ranks_per_node = ranks_per_node;
+      std::vector<std::array<long,2>> tau_ranges(nodes);
+      for (long b = 0; b < nodes; ++b) {
+        auto [t0, t1] = itertools::chunk_range(0L, nt, nodes, b);
+        tau_ranges[b] = {t0, t1};
+      }
+      const long t0 = tau_ranges[node][0], nt_node = tau_ranges[node][1] - t0, nq_node = node_q[node].size();
+      auto value = [&](long q, long t, long P, long Q) { return ComplexType(1000.0*q + 100.0*t + 10.0*P + Q, double(q - t)); };
+      math::shm::shared_array<nda::array_view<ComplexType,4>> tau(mpi, {nq, nt_node, n, n}), omega(mpi, {nq_node, nt, n, n});
+      if (mpi.node_comm.root())
+        for (long q = 0; q < nq; ++q)
+          for (long t = 0; t < nt_node; ++t)
+            for (long P = 0; P < n; ++P)
+              for (long Q = 0; Q < n; ++Q) tau.local()(q, t, P, Q) = value(q, t0 + t, P, Q);
+      tau.node_sync();
+      cache::exchange_planes(mpi, tau.local().data(), omega.local().data(), tau_ranges, node_q, nt, n, true);
+      omega.node_sync();
+      double error = 0.;
+      for (long j = 0; j < nq_node; ++j)
+        for (long t = 0; t < nt; ++t)
+          for (long P = 0; P < n; ++P)
+            for (long Q = 0; Q < n; ++Q) error += std::abs(omega.local()(j, t, P, Q) - value(node_q[node][j], t, P, Q));
+      REQUIRE(error == 0.);
+      if (mpi.node_comm.root()) tau.local() = ComplexType{};
+      tau.node_sync();
+      cache::exchange_planes(mpi, tau.local().data(), omega.local().data(), tau_ranges, node_q, nt, n, false);
+      tau.node_sync();
+      for (long q = 0; q < nq; ++q)
+        for (long t = 0; t < nt_node; ++t)
+          for (long P = 0; P < n; ++P)
+            for (long Q = 0; Q < n; ++Q) error += std::abs(tau.local()(q, t, P, Q) - value(q, t0 + t, P, Q));
+      REQUIRE(error == 0.);
+    }
+  }
+
   TEST_CASE("lr_field_frequency_redistribute", "[methods][thc][gw]") {
     // Compare pivot-tiled input -> rebalanced frequency slabs -> pivot tiles with the
     // original integer-valued data. The sole extra owner must move to the last q.

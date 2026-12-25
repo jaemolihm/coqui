@@ -295,24 +295,8 @@ namespace methods {
         app_log(2, "  LR τ pools: {} pools of {} ranks: {}", grid[0], _tau_comm->size(),
                 pools_in_node ? "each pool inside one node" : "pools span nodes");
 
-        // The τ points of a node: the union of its pools' ranges [t_origin, t_origin + nt_loc), which must be one range
-        long nt_loc = dW_ref.local_shape()[0];
-        // min over the node of {first, -last}
-        std::array<long, 2> node_t = {nt_loc > 0 ? t_origin : std::numeric_limits<long>::max(), nt_loc > 0 ? -(t_origin + nt_loc) : 0};
-        mpi->node_comm.all_reduce_in_place_n(node_t.data(), 2, mpi3::min<>{});
-        node_t[1] = -node_t[1];
-        long n_t_node = mpi->node_comm.all_reduce_value(_tau_comm->rank() == 0 ? nt_loc : 0L, std::plus<>{});   // τ points of the pools of the node
-        // equal node sizes: min of {size, -size} is {smallest, -largest}
-        std::array<long, 2> nsize = {long(mpi->node_comm.size()), -long(mpi->node_comm.size())};
-        mpi->comm.all_reduce_in_place_n(nsize.data(), 2, mpi3::min<>{});
-        long node_ok = pools_in_node and nsize[0] == -nsize[1] and (n_t_node == 0 or node_t[1] - node_t[0] == n_t_node);   // 1 if the node's ΔΣ slabs can be gathered
-        mpi->comm.all_reduce_in_place_n(&node_ok, 1, mpi3::min<>{});
-        app_log(2, "  LR ΔΣ final reduce: {}", node_ok ? "allgather of the τ slabs of each node" : "all_reduce of the arrays");
-        if (node_ok) {
-          _sigma_node_t_range = std::array<long, 2>{n_t_node > 0 ? node_t[0] : 0, n_t_node > 0 ? node_t[1] : 0};
-        } else {
-          _sigma_node_t_range.reset();
-        }
+        _sigma_node_t_range = utils::node_tau_range(*mpi, t_origin, dW_ref.local_shape()[0], pools_in_node);
+        app_log(2, "  LR ΔΣ final reduce: {}", _sigma_node_t_range ? "allgather of the τ slabs of each node" : "all_reduce of the arrays");
       }
 
       // Σ is undivided along (s,k) and lives on _tau_comm, so each τ slab of ΔΣ is written only by its pool: the

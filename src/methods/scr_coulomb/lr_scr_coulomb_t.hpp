@@ -222,6 +222,10 @@ namespace solvers {
     app_log(level, "{0}  - LR W FT (τ→ω):              {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("LR_W_FT_TAU_TO_W"), _Timer.number_of_calls("LR_W_FT_TAU_TO_W"));
     app_log(level, "{0}    - shared plane stage copies: {1:8.3f} sec, shared FT gemms: {2:8.3f} sec (with node syncs)", indent,
             _Timer.elapsed("LR_W_FT_STAGE"), _Timer.elapsed("LR_W_FT_TRANSFORM"));
+    if (_Timer.number_of_calls("LR_W_NODE_EXCHANGE") > 0)
+      app_log(level, "{}    - exchange of the planes between the nodes: {:8.3f} sec  {:4d} calls, {:.2f} GiB left this node, {:.2f} GB/s",
+              indent, _Timer.elapsed("LR_W_NODE_EXCHANGE"), _Timer.number_of_calls("LR_W_NODE_EXCHANGE"),
+              _exchange_bytes / double(1L << 30), _exchange_bytes / 1e9 / _Timer.elapsed("LR_W_NODE_EXCHANGE"));
     app_log(level, "{0}  - LR W Dyson (iω):            {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("EVALUATE_LR_W"), _Timer.number_of_calls("EVALUATE_LR_W"));
     app_log(level, "{0}  - LR W (q+Q)-operand comm:    {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("LR_W_COMM_QPQ"), _Timer.number_of_calls("LR_W_COMM_QPQ"));
     app_log(level, "{0}  - LR W setup lent W_full rows:{1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("LR_W_COMM_BALANCE"), _Timer.number_of_calls("LR_W_COMM_BALANCE"));
@@ -259,6 +263,7 @@ namespace solvers {
     std::optional<wq_tail_balance_t> _balance;
     std::optional<mpi3::communicator> _pool_comm;
     long _ranks_per_node = 0;          // mpi_context_t::ranks_per_node of the LR communicator (build_W_full_operands)
+    double _exchange_bytes = 0;        // bytes of the planes that left this node (LR_W_NODE_EXCHANGE), over all solves
     nda::array<ComplexType, 3> _W_full_borrowed;
     nda::array<ComplexType, 3> _W_full_qpQ_borrowed;
 

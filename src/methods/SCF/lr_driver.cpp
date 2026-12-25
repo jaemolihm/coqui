@@ -561,9 +561,11 @@ void lr_driver::allocate_dG_R_caches(const lr_params& p, long field_slots, long 
   const double bytes_dPi = double(nt_loc) * field_slots * g.np * g.nq * B;   // ΔΠ(t, slots, P, Q)
   auto const& blocks = p.w_irrep_blocks;
   const bool one_host = _mpi->node_comm.size() == _mpi->comm.size();
-  const bool shared_arena = one_host && blocks && !(blocks->shared_plane_fits && !*blocks->shared_plane_fits);  // true: the W solve will share the arena
-  // the first W solve: the shared arena (one host, not yet allocated), or else the two distributed FT copies of ΔΠ
-  const double bytes_W = shared_arena ? (blocks->plane ? 0.0 : bytes_dPi) : 2.0 * bytes_dPi;
+  // true: the W solve will share the node planes (lr_scr_coulomb_t::_solve_lr_dyson_W_on)
+  const bool shared_arena = blocks && !blocks->node_q.empty() && !(blocks->shared_plane_fits && !*blocks->shared_plane_fits);
+  // the first W solve: the planes not yet allocated (ω plane, on several nodes also the τ plane), or else the two
+  // distributed FT copies of ΔΠ
+  const double bytes_W = shared_arena ? (blocks->plane ? 0.0 : (one_host ? 1.0 : 2.0) * bytes_dPi) : 2.0 * bytes_dPi;
   // W lending (lr_w_irrep_cache::lend_checked): at most max_node_bytes of received legs per node (a dense loan also allocates its dense W with the
   // shared arena), and, without the shared arena, as many of guest ΔΠ buffers
   const bool lending = blocks && blocks->frequency_W;

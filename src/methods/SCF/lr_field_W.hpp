@@ -483,8 +483,7 @@ inline void assemble_field_W_from_parent_B3(
       return W;
     };
     auto& full = frequency
-        ? cache->frequency_W.emplace(lr_w_irrep_cache::frequency_buffer(std::addressof(comm), {nh, nr_t, n, n}, thc_for_fft,
-                                                                        stars_t.q.representatives))
+        ? cache->frequency_W.emplace(cache->frequency_buffer(mpi, {nh, nr_t, n, n}, thc_for_fft, stars_t.q.representatives))
         : make_q_dist();
     {
       using namespace field_W_detail;
