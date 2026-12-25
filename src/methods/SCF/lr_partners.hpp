@@ -62,10 +62,8 @@ struct lr_partner_set {
   star_character character(long irrep) const { return {irreps[irrep].chi, eta}; }
   /// the irreps with the same H, grouped in the order of their first appearance
   std::vector<std::vector<long>> irreps_by_subgroup() const;
-  /// s = max_m ||C(alpha, :, m)||, the largest part of partner `alpha` in a user mode: it is solved to tol / s
-  double mode_scale(long irrep, long alpha) const;
-  /// true if partner `alpha` of `irrep` enters user mode m
-  bool enters_mode(long irrep, long alpha, long m) const;
+  /// ||C(alpha, :, m)|| of every user mode m, the part of partner `alpha` of `irrep` in that mode
+  nda::array<double, 1> mode_norms(long irrep, long alpha) const;
 };
 
 /**
@@ -195,7 +193,6 @@ struct lr_partner_options {
   std::string response_div_treatment;        ///< empty: that of the ground state
   bool hessian = false;                      ///< lr_hessian is not "none" (stationary: lr_params::hessian_stationary)
   bool w_irrep_blocks = false;               ///< W blocks of the irreps of H in the ΔW Dyson equation
-  bool save_DeltaG = false;                  ///< keep ΔG(τ) of the partners for the per-mode output
   bool save_response = true;                 ///< write the per-mode ΔDm, ΔF and ΔΣ
   std::string output;                        ///< the results go to <output>.mbpt.h5, which must exist
   std::string precond_method;                ///< the label of the results; empty: none
@@ -270,7 +267,8 @@ void add_partner_response(partner_rotation_t const& rotation, mf::irrep_partners
  * largest iteration count of the partners that enter the mode) and Δμ per user mode. Collective on mpi->comm.
  *
  * @param thc                - [INPUT] the THC of the full-BZ view
- * @param settings           - [INPUT] kernel, preconditioner, iter_params, max_iter, tol, fix_density, hessian_stationary
+ * @param settings           - [INPUT] kernel, preconditioner, iter_params, max_iter, tol, fix_density, hessian_stationary,
+ *                             save_DeltaG (the per-mode output has ΔG)
  * @param DeltaH0_mskij_root - [INPUT] (nmodes, ns, nk, nb, nb) on every k, root only
  */
 std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(

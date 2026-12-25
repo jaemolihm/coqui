@@ -338,7 +338,7 @@ struct lr_efield_output {
  * Needs a full-BZ, npol = 1 mean field with the velocity matrix v0 (pw2coqui add_velocity). Writes
  * linear_response_efield/ (eps_inf, chi2 and its three terms, hessian and thermal diagnostics) to <output>.mbpt.h5.
  *
- * @param eri    - [INPUT] ERI handler (must be THC)
+ * @param thc    - [INPUT] the THC of the run
  * @param pt     - [INPUT] Parameters as property tree: prefix, output, method ("none", "Hartree", "HF", "GW0",
  *                 "GW"), max_iter, tol, iter_alg.*, reuse_W, recompute_W, screened_interaction_file, h0_source,
  *                 input_type, input_iter, born_charges; the key list is on the definition in SCF/lr_efield.cpp.
@@ -349,8 +349,7 @@ struct lr_efield_output {
  *                 spin 0, (3 n_atom, nk, nb, nb), read on the global root only; not with field_ibz
  * @return the hessian of all modes, the extra-mode iteration counts, Z_ion and Z_el (see lr_efield_output)
  */
-template<typename eri_t>
-lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt,
+lr_efield_output run_lr_efield_calc(thc_reader_t& thc, ptree const& pt,
                                     std::optional<lr_extra_static_modes> const& extra = std::nullopt,
                                     std::optional<nda::array_const_view<ComplexType, 4>> const& bare_vertex_mkij = std::nullopt);
 

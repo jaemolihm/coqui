@@ -35,8 +35,8 @@ namespace methods {
 
 /**
  * The equilibrium W operands of the star sets of a run on the full-BZ view at Q = 0 (lr_W_operands: W_c(t,R), W_full(iω),
- * W_c(iν=0), response head), from one W Dyson solve on the parent IBZ q points. The constructor solves the Dyson equation
- * and builds what does not depend on the stars (W_c(iν=0) and the heads); pack() writes the pivot pairs and
+ * W_c(iν=0), response head), from one W Dyson solve on the parent IBZ q points. The constructor solves the Dyson equation,
+ * checks the stars and builds what does not depend on them (W_c(iν=0) and the heads); pack() writes the pivot pairs and
  * representatives of one star set. Built by run_lr_efield_calc and run_lr_partners, which call pack once per star set.
  */
 class star_W_builder {
@@ -48,19 +48,20 @@ public:
    * @param div_treatment - [INPUT] that of the ground state, for the head of W
    * @param group         - [INPUT] stars of the parent group, seeded with the parent IBZ k and q points; must outlive the builder
    * @param with_W_full   - [INPUT] build W_full(iω) too (the ΔW rung reads it)
-   * Collective on mpi.comm.
+   * @param ops           - [OUTPUT] W_c(iν=0) and the response heads; pack() adds the star-dependent operands
+   * Aborts if W_c(iω) does not obey the star law of `group`, of which the star sets of pack are subgroups. Collective on
+   * mpi.comm.
    */
   star_W_builder(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_t& parent_thc, thc_reader_t& view_thc,
                  imag_axes_ft::IAFT const& ft, nda::array_view<ComplexType, 5> G_ibz_tau, std::string const& div_treatment,
-                 response_stars const& group, bool with_W_full);
+                 response_stars const& group, bool with_W_full, lr_W_operands& ops);
 
   /**
    * Writes the W operands of `stars`, a subgroup of the parent group, into `ops`: W_c(t,R) on the pivot pairs of the
    * stars (sets stars.packed_W) and, with_W_full, W_full(iω) on their q representatives, into the frequency layout of
-   * `cache` (where lr_setup reads it) if the cache is given and that layout applies, else into ops.dW_full_wqPQ. The
-   * first call also moves W_c(iν=0) and the heads into `ops`; a later call takes the operands of the call before and
-   * replaces their two star-dependent members. `last` frees what only pack reads, after which pack must not be called again.
-   * Aborts if W_c(iω) does not obey the star law of `stars`. Collective on mpi.comm.
+   * `cache` (where lr_setup reads it) if the cache is given and that layout applies, else into ops.dW_full_wqPQ. These two
+   * replace those of the call before. `last` releases W(τ) of the parent after packing it, after which pack must not be
+   * called again. Collective on mpi.comm.
    */
   void pack(response_stars& stars, solvers::lr_w_irrep_cache* cache, lr_W_operands& ops, bool last);
 
@@ -78,14 +79,12 @@ private:
   long _n, _nk, _nh;                                    ///< Np, full-BZ k points, stored τ/ω of the bosonic half grid
   std::vector<std::vector<long>> _parent_q_star;        ///< full-BZ q of every parent IBZ q
   std::vector<int> _owner;                              ///< (q_p, iω): the rank that solved the matrix
-  std::vector<long> _solved;                            ///< keys q_p nh + iω of the matrices this rank solved
   std::optional<math::shm::shared_array<nda::array_view<ComplexType, 3>>> _Wc;  ///< W_c(q_p, iω) solved on this node
   std::vector<long> _position;                          ///< (q_p, iω): index of the matrix in _Wc of its owner's node
   std::vector<long> _node_of;                           ///< node of every rank, named by the world rank of its root
   std::optional<math::shm::shared_array<nda::array_view<ComplexType, 3>>> _parent_Z;  ///< Z(q_p) of the parent IBZ q
   std::optional<lr_W_operands::dArr_4D_t> _dW_tau;      ///< W_c(τ) of the parent IBZ q
   std::optional<pair_orbit_selection_t> _selection;     ///< block pairs of _dW_tau that are computed
-  std::optional<lr_W_operands> _statics;                ///< W_c(iν=0) and the heads, until the first pack
 };
 
 } // namespace methods

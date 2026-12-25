@@ -1651,6 +1651,7 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
     partner_settings.tol = tol;
     partner_settings.fix_density = fix_density;
     partner_settings.hessian_stationary = hessian_stationary;
+    partner_settings.save_DeltaG = save_DeltaG;
     partner_options = {
         .exchange_static_W = exchange_static_W, .unperturbed = unperturbed,
         .recompute_W = recompute_W, .reuse_W = reuse_W, .dynamic_source = has_dynamic_source, .embedding = local != nullptr,
@@ -1658,7 +1659,7 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
         .include_xc = include_xc, .exclude_hartree_head = exclude_hartree_head, .output_aux_fock = output_aux_fock,
         .prefix = prefix, .input_grp = input_grp, .h0_source = h0_source, .input_iter = input_iter,
         .response_div_treatment = response_div_treatment, .hessian = hessian,
-        .w_irrep_blocks = io::get_value_with_default<bool>(pt, "w_irrep_blocks", false), .save_DeltaG = save_DeltaG,
+        .w_irrep_blocks = io::get_value_with_default<bool>(pt, "w_irrep_blocks", false),
         .save_response = save_response,
         .output = output, .precond_method = precond_method != "none" ? precond_method : std::string(),
         .nbnd_save = nbnd_save, .replace_lr_results = replace_lr_results};
@@ -2044,7 +2045,12 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   }
 
   lr_params p;
-  fill_lr_kernel_params(p, total_kernel, W, iter_params, max_iter, tol, fix_density, save_DeltaG);
+  fill_lr_kernel_params(p, total_kernel, W);
+  p.iter_params      = iter_params;
+  p.max_iter         = max_iter;
+  p.tol              = tol;
+  p.fix_density      = fix_density;
+  p.save_DeltaG      = save_DeltaG;  // dump_lr writes sDeltaG_tskij only under save_DeltaG
   p.include_xc       = include_xc;
   p.exclude_hartree_head = exclude_hartree_head;
   p.exchange_static_W  = exchange_static_W;
@@ -2385,7 +2391,7 @@ run_phonon_calc(eri_t &eri, ptree const& pt, nda::array<double, 1> const& q_vec)
   // collective vertex build only if all ranks do
   decltype(nda::range::all) all;
   std::optional<nda::array_const_view<ComplexType, 4>> bare_vertex_mkij(sg_mskij.local()(all, 0, nda::ellipsis{}));
-  auto out = run_lr_efield_calc(eri, pt_efield, extra, bare_vertex_mkij);
+  auto out = run_lr_efield_calc(eri.corr_eri->get(), pt_efield, extra, bare_vertex_mkij);
 
   // 4.2 On the root (out.Z_el is filled there only): the phonon x phonon block of the hessian as run_lr writes it, and
   //     Z_ph^el(κ, a, β) = -Re H_plain[a, 3+3κ+β], Z_sym^el(κ, a, β) = -Re H_sym[3+3κ+β, a] (the hessian omits the 1/Ω

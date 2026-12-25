@@ -95,6 +95,16 @@ auto tiles(mpi3::communicator& comm, long first, long rows, long p0, long np, lo
   return all;
 }
 
+/// Logs the wall time since the previous call (since its construction at the first) as one step of star_W_builder
+struct step_timer {
+  double start = MPI_Wtime(), last = start;
+  void operator()(char const* step) {
+    const double now = MPI_Wtime();
+    app_log(2, "response stars: parent B3 step {:<46s} {:9.3f} s", step, now - last);
+    last = now;
+  }
+};
+
 } // namespace
 
 ComplexType star_W_builder::image_element(auto const& mat, long q_full, long a, long b) const {
@@ -106,7 +116,8 @@ ComplexType star_W_builder::image_element(auto const& mat, long q_full, long a, 
 
 star_W_builder::star_W_builder(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_t& parent_thc, thc_reader_t& view_thc,
                                imag_axes_ft::IAFT const& ft, nda::array_view<ComplexType, 5> G_ibz_tau,
-                               std::string const& div_treatment, response_stars const& group, bool with_W_full)
+                               std::string const& div_treatment, response_stars const& group, bool with_W_full,
+                               lr_W_operands& ops)
   : _mpi(mpi), _view_thc(view_thc), _group(group), _with_W_full(with_W_full), _n(parent_thc.Np()),
     _nk(view_thc.MF()->nkpts()), _nh((ft.nt_b() + 1) / 2) {
   using math::nda::make_distributed_array;
@@ -117,20 +128,16 @@ star_W_builder::star_W_builder(utils::mpi_context_t<mpi3::communicator>& mpi, th
   const long nq_p = group.q.representatives.size();
   const long ranks = comm.size(), rank = comm.rank();
   utils::check(n <= INT_MAX / n, "star_W_builder: a matrix exceeds MPI count");
-  const double start = MPI_Wtime();
-  double lap_start = start;
-  auto lap = [&](char const* step) {  // wall time since the previous lap, logged at the end of each step
-    const double now = MPI_Wtime();
-    app_log(2, "response stars: parent B3 step {:<46s} {:9.3f} s", step, now - lap_start);
-    lap_start = now;
-  };
-  _statics.emplace();
+  utils::check(!utils::debug_gemm_ft() && nk > 1 && nh == (ft.nw_b() + 1) / 2 && nh == (ft.nt_f() + 1) / 2,
+               "star_W_builder: the W solve on the parent IBZ needs nkpts > 1, equal IAFT half grids and "
+               "COQUI_DEBUG_GEMM_FT unset");
+  step_timer lap;
 
   // full-BZ star membership of each parent IBZ q_p
   _parent_q_star.resize(nq_p);
   for (long q = 0; q < nk; ++q) _parent_q_star[group.q.slot[q]].push_back(q);
 
-  // Step 1: Parent RPA + B3 Dyson with distributed solved_omega capture
+  // Step 1: parent RPA and W Dyson solve; every rank keeps the W_c(q_p, iω) it solves
   std::vector<int> seen(nq_p * nh, 0);
   _owner.assign(nq_p * nh, 0);
   std::vector<std::pair<long, Matrix>> solved;  // (key, W_c) of the matrices of this rank
@@ -162,11 +169,10 @@ star_W_builder::star_W_builder(utils::mpi_context_t<mpi3::communicator>& mpi, th
       utils::check(seen[i] == 1, "star_W_builder: matrix (q={}, iw={}) solved {} times (expected 1)",
                    i / nh, i % nh, seen[i]);
     app_log(2, "response stars: parent equilibrium W via B3 solved ({} q x {} w) in {:.3f} s",
-            nq_p, nh, MPI_Wtime() - start);
-    lap_start = MPI_Wtime();
+            nq_p, nh, MPI_Wtime() - lap.start);
   }
 
-  // The solved matrices of a node go into one node-shared array, so that any rank of the node can send their images
+  // Step 2: the solved matrices of a node go into one node-shared array, so that any rank of the node can send their images
   {
     auto& node = mpi.node_comm;
     long n_mine = solved.size();
@@ -181,7 +187,6 @@ star_W_builder::star_W_builder(utils::mpi_context_t<mpi3::communicator>& mpi, th
       _Wc->local()(offset + i, nda::ellipsis{}) = mat;
       mat = Matrix{};
       _position[key] = offset + i;
-      _solved.push_back(key);
     }
     _Wc->node_sync();
     comm.all_reduce_in_place_n(_position.data(), _position.size(), std::plus<>{});
@@ -191,13 +196,14 @@ star_W_builder::star_W_builder(utils::mpi_context_t<mpi3::communicator>& mpi, th
     comm.all_gather_n(&node_id, 1, _node_of.data());
   }
 
-  // Step 3: Physical head contractions eps(iw, q_full) directly from solved_omega (zero matrix MPI)
+  // Step 3: head contractions eps(iw, q_full) of the matrices of this rank
   auto const& pp = _group.piv;
   auto chi = view_thc.basis_bar_head();
   auto eps = Matrix::zeros({nh, nk});
   {
     nda::array<ComplexType, 1> left(n), v(n), y(n);
-    for (long key : _solved) {
+    for (long key = 0; key < nq_p * nh; ++key) {
+      if (_owner[key] != rank) continue;
       auto Wc_key = Wc(key);
       for (long q_full : _parent_q_star[key / nh]) {
         auto k = mf.Qpts_ibz(q_full);
@@ -214,19 +220,19 @@ star_W_builder::star_W_builder(utils::mpi_context_t<mpi3::communicator>& mpi, th
       }
     }
     comm.all_reduce_in_place_n(eps.data(), eps.size(), std::plus<>{});
-    _statics->eps_inv_head_w = solvers::div_utils::extrapolate_eps_inv_q0(eps, mf, div_treatment);
-    _statics->eps_inv_head.resize(nh);
-    auto freq = nda::reshape(_statics->eps_inv_head_w, std::array<long, 2>{nh, 1});
-    auto tau = nda::reshape(_statics->eps_inv_head, std::array<long, 2>{nh, 1});
+    ops.eps_inv_head_w = solvers::div_utils::extrapolate_eps_inv_q0(eps, mf, div_treatment);
+    ops.eps_inv_head.resize(nh);
+    auto freq = nda::reshape(ops.eps_inv_head_w, std::array<long, 2>{nh, 1});
+    auto tau = nda::reshape(ops.eps_inv_head, std::array<long, 2>{nh, 1});
     ft.w_to_tau_PHsym(freq, tau);
-    _statics->hsex_head_factor = 1.0 + _statics->eps_inv_head_w(0).real();
+    ops.hsex_head_factor = 1.0 + ops.eps_inv_head_w(0).real();
   }
 
   lap("3 head contractions eps(iw, q)");
 
-  // Step 5a: Static HSEX dWc0_qPQ (iw == 0): the parent W_c(iw=0) of every parent IBZ q is made node-shared, and each rank
+  // Step 4: static HSEX dWc0_qPQ (iw == 0): the parent W_c(iw=0) of every parent IBZ q is made node-shared, and each rank
   // fills its own (q, P, Q) tile with the images of the parent matrices
-  auto& wc = _statics->dWc0_qPQ.emplace(make_distributed_array<nda::array<ComplexType, 3>>(
+  auto& wc = ops.dWc0_qPQ.emplace(make_distributed_array<nda::array<ComplexType, 3>>(
       comm, utils::lr_aux_kernel_pgrid(ranks), {nk, n, n}));
   {
     // 1. Owner of (q_p, 0) writes slot q_p; the other slots stay zero until the node copies are summed
@@ -249,12 +255,47 @@ star_W_builder::star_W_builder(utils::mpi_context_t<mpi3::communicator>& mpi, th
           wc_loc(j, a, b) = image_element(src, q_full, p0 + a, r0 + b);
     }
   }
-  lap("5a static HSEX dWc0 (node-shared parent W)");
+  lap("4 static HSEX dWc0 (node-shared parent W)");
+
+  // Step 5: symmetry check of the parent stars on W_c(iw) of the matrices of this rank (no Z): W_c of a member q of a star
+  // must be the image of W_c of its representative, both built from the parent matrix. The star sets of pack are subgroups
+  {
+    double norms[2]{};
+    std::vector<std::vector<long>> actions_of_qp(nq_p);
+    for (long idx = 0; idx < long(group.q.target.size()); ++idx) {
+      if (group.q.operation[idx] == 0 && !group.q.anti[idx]) continue;
+      actions_of_qp[group.q.slot[group.q.target[idx]]].push_back(idx);
+    }
+    Matrix mat_r(n, n), mat_q(n, n);
+    // 3 representative frequencies: the map that is checked is the same at every frequency
+    for (long key = 0; key < nq_p * nh; ++key) {
+      const long iw = key % nh;
+      if (_owner[key] != rank || (iw != 0 && iw != nh / 2 && iw != nh - 1)) continue;
+      auto Wc_key = Wc(key);
+      for (long idx : actions_of_qp[key / nh]) {
+        const long q = group.q.target[idx], r = group.q.rep(q);
+        for (long a = 0; a < n; ++a)
+          for (long b = 0; b < n; ++b) {
+            mat_r(a, b) = image_element(Wc_key, r, a, b);
+            mat_q(a, b) = image_element(Wc_key, q, a, b);
+          }
+        for (long a = 0; a < n; ++a)
+          for (long b = 0; b < n; ++b) {
+            norms[0] += std::norm(image_element(mat_r, idx, a, b) - mat_q(a, b));
+            norms[1] += std::norm(mat_q(a, b));
+          }
+      }
+    }
+    comm.all_reduce_in_place_n(norms, 2, std::plus<>{});
+    const double err = std::sqrt(norms[0] / std::max(norms[1], 1e-300));
+    app_log(2, "response stars: Wc(iw) relative L2 {:.3e}", err);
+    utils::check(err < 1e-7, "response stars: Wc(iw) violates spatial or time-reversal symmetry (relative L2 {:.3e})", err);
+  }
+  lap("5 symmetry check of the stars");
 }
 
 void star_W_builder::pack(response_stars& stars, solvers::lr_w_irrep_cache* cache, lr_W_operands& ops, bool last) {
   using math::nda::make_distributed_array;
-  using Matrix = nda::array<ComplexType, 2>;
   utils::check(_dW_tau.has_value(), "star_W_builder::pack: called after the last pack");
   auto& mpi = _mpi;
   auto& comm = mpi.comm;
@@ -264,22 +305,12 @@ void star_W_builder::pack(response_stars& stars, solvers::lr_w_irrep_cache* cach
   const long nq_p = _group.q.representatives.size();
   const long nr = stars.q.representatives.size();
   const long ranks = comm.size();
-  const double start = MPI_Wtime();
-  double lap_start = start;
-  auto lap = [&](char const* step) {  // wall time since the previous lap, logged at the end of each step
-    const double now = MPI_Wtime();
-    app_log(2, "response stars: parent B3 step {:<46s} {:9.3f} s", step, now - lap_start);
-    lap_start = now;
-  };
-  // the statics come with the first pack; a later one frees the operands of the call before first
-  if (_statics) {
-    ops = std::move(*_statics);
-    _statics.reset();
-  }
+  step_timer lap;
+  // the operands of the call before are freed first
   ops.dW_tRPQ.reset();
   ops.dW_full_wqPQ.reset();
 
-  // Step 2: Assemble packed Wc(tau, q_full, col) from distributed dW_tau
+  // Step 1: assemble the packed Wc(tau, q_full, col) from the distributed dW_tau
   auto [packed, cols] = star_W_storage(mpi, stars, mf, nh, n);
   auto const& tile = *stars.packed_W;
   const long nt_loc = tile.shape[0], t0_dst = tile.origin[0];
@@ -313,7 +344,7 @@ void star_W_builder::pack(response_stars& stars, solvers::lr_w_irrep_cache* cach
     // General multi-node bounded exchange via chunk-grid owner lookup
     // Every source rank holds all τ and all q_p of its (P, Q) tile: W(τ) lies on the grid (1, 1, np_P, np_Q)
     utils::check(_dW_tau->grid()[0] == 1 && _dW_tau->grid()[1] == 1,
-                 "star_W_builder step 2: W(tau) must not be split over tau or q (grid {} {})", _dW_tau->grid()[0],
+                 "star_W_builder step 1: W(tau) must not be split over tau or q (grid {} {})", _dW_tau->grid()[0],
                  _dW_tau->grid()[1]);
     auto t_tiles = tiles(comm, _dW_tau->origin()[0], _dW_tau->local_shape()[0],
                                          _dW_tau->origin()[2], _dW_tau->local_shape()[2],
@@ -332,7 +363,7 @@ void star_W_builder::pack(response_stars& stars, solvers::lr_w_irrep_cache* cach
     std::vector<long> owner_grid(nP * nQ, -1);
     for (long r = 0; r < ranks; ++r) {
       utils::check(t_tiles(r, 3) == 0 || t_tiles(r, 5) == 0 || t_tiles(r, 1) == nh,
-                   "star_W_builder step 2: rank {} holds {} of {} tau", r, t_tiles(r, 1), nh);
+                   "star_W_builder step 1: rank {} holds {} of {} tau", r, t_tiles(r, 1), nh);
       long pc = std::lower_bound(p_starts.begin(), p_starts.end(), t_tiles(r, 2)) - p_starts.begin();
       long qc = std::lower_bound(q_starts.begin(), q_starts.end(), t_tiles(r, 4)) - q_starts.begin();
       for (long p = t_tiles(r, 2); p < t_tiles(r, 2) + t_tiles(r, 3); ++p) p_chunk[p] = pc;
@@ -435,70 +466,18 @@ void star_W_builder::pack(response_stars& stars, solvers::lr_w_irrep_cache* cach
         }
       phase(4);
     }
-    app_log(2, "response stars: parent B3 step 2 phases (rank 0, {} batches): requests {:.3f}, key exchange {:.3f}, "
+    app_log(2, "response stars: parent B3 step 1 phases (rank 0, {} batches): requests {:.3f}, key exchange {:.3f}, "
                "value fill {:.3f}, value exchange {:.3f}, scatter {:.3f} s",
             (nq_p + batch_q - 1) / batch_q, t_phase[0], t_phase[1], t_phase[2], t_phase[3], t_phase[4]);
   }
   if (last) _dW_tau.reset();
-  lap("2 pack W(tau, q_full) from the Dyson solve");
+  lap("1 pack W(tau, q_full) from the Dyson solve");
 
   ops.dW_tRPQ.emplace(lr_precompute_W_tRPQ(packed, _view_thc));
   packed = lr_W_operands::dArr_4D_t{}; // free packed immediately
-  lap("2a q -> R transform of W");
+  lap("2 q -> R transform of W");
 
-  // Step 4: Rank-local symmetry check of the stars on Wc(iw) (zero MPI, zero Z calls)
-  {
-    double norms[2]{};
-    auto fill = [&](auto const& src, long q_full, Matrix& dst) {
-      for (long a = 0; a < n; ++a)
-        for (long b = 0; b < n; ++b) dst(a, b) = image_element(src, q_full, a, b);
-    };
-    // dst(a, b) = phase_q(idx) phase_q(idx)^* src[perm_q(idx), perm_q(idx)], transposed for an antiunitary idx
-    auto const& piv = stars.piv;
-    auto compare = [&](long idx, auto const& src, auto const& dst) {
-      for (long a = 0; a < dst.extent(0); ++a)
-        for (long b = 0; b < dst.extent(1); ++b) {
-          auto image = piv.q_phase(idx,a) * std::conj(piv.q_phase(idx,b))
-                       * (stars.q.anti[idx] ? src(piv.q_perm(idx,b),piv.q_perm(idx,a))
-                                            : src(piv.q_perm(idx,a),piv.q_perm(idx,b)));
-          norms[0] += std::norm(image - dst(a,b));
-          norms[1] += std::norm(dst(a,b));
-        }
-    };
-    std::vector<std::vector<long>> actions_of_qp(nq_p);
-    for (long idx = 0; idx < long(stars.q.target.size()); ++idx) {
-      if (stars.q.operation[idx] == 0 && !stars.q.anti[idx]) continue;
-      const long q = stars.q.target[idx];
-      const long r = stars.q.rep(q);
-      const long qp = _group.q.slot[q];
-      utils::check(_group.q.slot[r] == qp,
-                   "star_W_builder: a star crosses the boundary of a parent star (q={}, rep={})", q, r);
-      actions_of_qp[qp].push_back(idx);
-    }
-    Matrix mat_r(n, n), mat_q(n, n);
-    // Sample 3 representative frequencies {0, nh/2, nh-1}: Wc(iw) is already built
-    // on the parent group, of which stars are a subgroup, so checking all nh frequencies
-    // repeats the exact same algebraic map check nh times.
-    for (long key : _solved) {
-      const long iw = key % nh;
-      if (iw != 0 && iw != nh / 2 && iw != nh - 1) continue;
-      auto Wc_key = Wc(key);
-      for (long idx : actions_of_qp[key / nh]) {
-        const long q = stars.q.target[idx];
-        const long r = stars.q.rep(q);
-        fill(Wc_key, r, mat_r);
-        fill(Wc_key, q, mat_q);
-        compare(idx, mat_r, mat_q);
-      }
-    }
-    comm.all_reduce_in_place_n(norms, 2, std::plus<>{});
-    const double err = std::sqrt(norms[0] / std::max(norms[1], 1e-300));
-    app_log(2, "response stars: Wc(iw) relative L2 {:.3e}", err);
-    utils::check(err < 1e-7, "response stars: Wc(iw) violates spatial or time-reversal symmetry (relative L2 {:.3e})", err);
-  }
-  lap("4 symmetry check of the stars");
-
-  // Step 5b: Scatter the representative W(iω) of the stars in bounded frequency waves. The target is the frequency layout
+  // Step 3: scatter the representative W(iω) of the stars in bounded frequency waves. The target is the frequency layout
   // of `cache` (lr_w_irrep_cache::frequency_W, where lr_setup reads W_full) if the cache is given and that layout
   // applies, else the q-distributed ops.dW_full_wqPQ.
   lr_W_operands::dArr_4D_t* full = nullptr;
@@ -521,18 +500,14 @@ void star_W_builder::pack(response_stars& stars, solvers::lr_w_irrep_cache* cach
     scatter_W_full(stars, *full);
     app_log(2, "response stars: W_full of {} reps on the {} layout", nr, frequency ? "frequency" : "q-distributed");
   }
-  lap("5b scatter of W_full");
+  lap("3 scatter of W_full");
 
-  // Free the solved matrices immediately before adding bare Z(q_rep)
-  if (last) _Wc.reset();
-
-  // Step 6: Add bare Z(q_rep) in place
+  // Step 4: add bare Z(q_rep) in place
   if (full) add_bare_Z(stars, *full);
-  if (last) _parent_Z.reset();
-  lap("6 bare Z");
+  lap("4 bare Z");
 
   app_log(2, "response stars: parent B3 equilibrium W complete in {:.3f} s, {} parent -> {} star reps, HSEX ε⁻¹(iν=0) = {:.9f}",
-          MPI_Wtime() - start, nq_p, nr, ops.hsex_head_factor);
+          MPI_Wtime() - lap.start, nq_p, nr, ops.hsex_head_factor);
 }
 
 void star_W_builder::scatter_W_full(response_stars const& stars, lr_W_operands::dArr_4D_t& full) {
@@ -613,7 +588,7 @@ void star_W_builder::scatter_W_full(response_stars const& stars, lr_W_operands::
   double max_all[4] = {double(sent[0]), double(sent[1]), t_phase[0], t_phase[1]};
   comm.all_reduce_in_place_n(max_all, 4, mpi3::max<>{});
   comm.all_reduce_in_place_n(sent, 2, std::plus<>{});
-  app_log(2, "response stars: parent B3 step 5b {} reps (rank 0): pack {:.3f}, exchange {:.3f}, unpack {:.3f} s; "
+  app_log(2, "response stars: parent B3 step 3 {} reps (rank 0): pack {:.3f}, exchange {:.3f}, unpack {:.3f} s; "
              "images per rank max {} mean {:.1f}; sent per rank max {:.3f} mean {:.3f} GiB; "
              "max over ranks: pack {:.3f}, exchange {:.3f} s",
           nr, t_phase[0], t_phase[1], t_phase[2], long(max_all[0]), double(sent[0]) / ranks,
@@ -627,7 +602,7 @@ void star_W_builder::add_bare_Z(response_stars const& stars, lr_W_operands::dArr
   std::vector<long> q_list(nq_loc);
   for (long j = 0; j < nq_loc; ++j) q_list[j] = stars.q.representatives[full.origin()[1] + j];
   nda::array<ComplexType, 3> Z_tiles(nq_loc, full.local_shape()[2], full.local_shape()[3]);
-  _view_thc.fill_Z_tiles(q_list, full.local_range(2), full.local_range(3), Z_tiles, &*_parent_Z);
+  _view_thc.fill_Z_tiles_from_parent(q_list, full.local_range(2), full.local_range(3), Z_tiles, &*_parent_Z);
   // 2. W(iw, q, P, Q) += Z(q)(P, Q)
   for (long iw = 0; iw < nw_loc; ++iw)
     for (long j = 0; j < nq_loc; ++j)

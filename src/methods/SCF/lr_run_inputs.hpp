@@ -627,14 +627,12 @@ void build_lr_W_operands(utils::mpi_context_t<mpi3::communicator>& mpi, thc_read
                          imag_axes_ft::IAFT const& ft, lr_W_needs const& needs, lr_W_inputs& W);
 
 /**
- * Sets the kernel, solver and W fields of `p` that every LR driver takes from its inputs.
+ * Sets the kernel and W fields of `p` that every LR driver takes from its inputs.
  *
  * Called by run_lr_calc and run_lr_efield_calc right before lr_driver::lr_setup. The pointers into `W.ops` stay valid only while
  * `W.ops` lives, which is as long as the lr_driver that `p` is given to.
  */
-void fill_lr_kernel_params(lr_params& p, lr_kernel_spec const& kernel, lr_W_inputs const& W,
-                           lr_iter_params const& iter_params, long max_iter, double tol, bool fix_density,
-                           bool save_DeltaG);
+void fill_lr_kernel_params(lr_params& p, lr_kernel_spec const& kernel, lr_W_inputs const& W);
 
 } // namespace methods
 

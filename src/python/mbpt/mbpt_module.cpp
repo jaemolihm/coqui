@@ -116,7 +116,7 @@ namespace coqui_py {
   void run_lr_efield(const std::string &efield_params, ThcCoulomb &h_int) {
     auto parser = InputParser(efield_params);
     methods::mb_eri_t mb_eri(h_int.get_eri());
-    methods::run_lr_efield_calc(mb_eri, parser.get_root());
+    methods::run_lr_efield_calc(mb_eri.corr_eri->get(), parser.get_root());
   }
 
 

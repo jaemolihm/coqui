@@ -1062,7 +1062,7 @@ namespace methods {
 
 
     // The parent Z(q_ibz) of every parent IBZ q in one node-shared (nqpts_ibz, Np, Np) array, for a caller that forms the images
-    // on several q lists (fill_Z_tiles takes it). Parent view only. Collective on _mpi->comm.
+    // on several q lists (fill_Z_tiles_from_parent takes it). Parent view only. Collective on _mpi->comm.
     auto parent_Z_to_shm() const {
       utils::check(_parent_view.has_value(), "thc_reader_t::parent_Z_to_shm: needs a parent view");
       const long nq_ibz = _parent_view->parent->nqpts_ibz();
@@ -1077,28 +1077,10 @@ namespace methods {
     }
 
 
-    // Z(q)[P_rng, Q_rng] for every q of q_list (rank-local list, any length), written to out(i, :, :). In a parent
-    // view, one node-shared gather of the parent Z(q_ibz) per parent IBZ q serves every rank's q_list. Without a
-    // parent view, one balanced Z(q) call per list entry. With parent_Z (parent view, from parent_Z_to_shm) nothing is
-    // gathered and the call is rank-local; else collective on _mpi->comm.
-    template<typename Out>
-    void fill_Z_tiles(std::vector<long> const& q_list, nda::range P_rng, nda::range Q_rng, Out&& out,
-                      math::shm::shared_array<nda::array_view<ComplexType, 3>> const* parent_Z = nullptr) const {
-      _check_initialized("fill_Z_tiles");
-      if (_parent_view) {
-        fill_Z_tiles_from_parent(q_list, P_rng, Q_rng, out, parent_Z);
-        return;
-      }
-      long nbl = q_list.size();
-      _mpi->comm.all_reduce_in_place_n(&nbl, 1, mpi3::max<>{});
-      for (long i = 0; i < nbl; ++i) {
-        auto Zq = Z(i < long(q_list.size()) ? q_list[i] : 0);
-        if (i < long(q_list.size())) out(i, nda::ellipsis{}) = Zq(P_rng, Q_rng);
-      }
-    }
-
-    // Parent-view branch of fill_Z_tiles: Z(q)(P,Q) = a_P conj(a_Q) Zj(u_P, u_Q) (conjugated if q_sign < 0) with
-    // Zj the parent Z(q_ibz), the formula of rotate_Z.
+    // Z(q)[P_rng, Q_rng] for every q of q_list (rank-local list, any length) of a parent view, written to Z_loc(i, :, :):
+    // Z(q)(P,Q) = a_P conj(a_Q) Zj(u_P, u_Q) (conjugated if q_sign < 0) with Zj the parent Z(q_ibz), the formula of
+    // rotate_Z. With parent_Z (from parent_Z_to_shm) the call is rank-local, else one node-shared gather of Zj per parent
+    // IBZ q serves every rank and the call is collective on _mpi->comm.
     template<typename Out>
     void fill_Z_tiles_from_parent(std::vector<long> const& q_list, nda::range P_rng, nda::range Q_rng, Out& Z_loc,
                                   math::shm::shared_array<nda::array_view<ComplexType, 3>> const* parent_Z = nullptr) const {

@@ -354,16 +354,8 @@ void build_lr_W_operands(utils::mpi_context_t<mpi3::communicator>& mpi, thc_read
   utils::memlog("build_lr_W_operands: after");
 }
 
-void fill_lr_kernel_params(lr_params& p, lr_kernel_spec const& kernel, lr_W_inputs const& W,
-                           lr_iter_params const& iter_params, long max_iter, double tol, bool fix_density,
-                           bool save_DeltaG) {
+void fill_lr_kernel_params(lr_params& p, lr_kernel_spec const& kernel, lr_W_inputs const& W) {
   p.kernel           = kernel;
-  p.max_iter         = max_iter;
-  p.tol              = tol;
-  p.fix_density      = fix_density;
-  // dump_lr writes sDeltaG_tskij only under save_DeltaG.
-  p.save_DeltaG      = save_DeltaG;
-  p.iter_params      = iter_params;
   p.eps_inv_head     = W.ops ? &W.ops->eps_inv_head : nullptr;
   p.eps_inv_head_w   = W.ops ? &W.ops->eps_inv_head_w : nullptr;
   p.div_treatment    = W.div_treatment;
