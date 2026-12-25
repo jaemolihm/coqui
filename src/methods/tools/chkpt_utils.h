@@ -226,6 +226,9 @@ namespace methods {
    *   the result of a converged run.
    * @param exclude_hartree_head - [INPUT] the Hartree rung used V̄ (no G = 0 term of
    *   v(q+G)); written as "exclude_hartree_head" next to include_hartree.
+   * @param save_response  - [INPUT] false: the response arrays DeltaDm_skij, DeltaF_skij, DeltaSigma_tskij,
+   *   DeltaSigma_GdW_tskij and DeltaVcorr_skij are not written, and not read from the arguments; everything else,
+   *   DeltaG_tskij under save_DeltaG included, is.
    */
   template<typename communicator_t, typename G_t, typename Dm_t, typename F_t, typename Sigma_t>
   void dump_lr(communicator_t& comm,
@@ -247,7 +250,8 @@ namespace methods {
                std::string const& gw_mode,
                std::string const& precond_method,
                std::optional<double> exchange_static_W_head,
-               bool exclude_hartree_head);
+               bool exclude_hartree_head,
+               bool save_response = true);
 
   /// Write the imaginary-axis grid ft to the new group "imaginary_fourier_transform" of an open checkpoint; imag_axes_ft::read_iaft reads it.
   void write_iaft(h5::group grp, imag_axes_ft::IAFT const& ft);

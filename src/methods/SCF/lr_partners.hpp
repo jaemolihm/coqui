@@ -196,6 +196,7 @@ struct lr_partner_options {
   bool hessian = false;                      ///< lr_hessian is not "none" (stationary: lr_params::hessian_stationary)
   bool w_irrep_blocks = false;               ///< W blocks of the irreps of H in the ΔW Dyson equation
   bool save_DeltaG = false;                  ///< keep ΔG(τ) of the partners for the per-mode output
+  bool save_response = true;                 ///< write the per-mode ΔDm, ΔF and ΔΣ
   std::string output;                        ///< the results go to <output>.mbpt.h5, which must exist
   std::string precond_method;                ///< the label of the results; empty: none
   std::optional<long> nbnd_save;             ///< bands of ΔΣ and ΔG kept in the results

@@ -451,8 +451,8 @@ namespace {
 
 /// The response of one first partner on the slots of its H, node-shared on the node of the global root.
 struct lr_partner_response_t {
-  math::shm::shared_array<Array_view_4D_t> DeltaDm_skij, DeltaF_skij;
-  std::optional<math::shm::shared_array<Array_view_5D_t>> DeltaSigma_tskij, DeltaG_tskij;  ///< Σ kernel; save_DeltaG
+  std::optional<math::shm::shared_array<Array_view_4D_t>> DeltaDm_skij, DeltaF_skij;       ///< save_response
+  std::optional<math::shm::shared_array<Array_view_5D_t>> DeltaSigma_tskij, DeltaG_tskij;  ///< save_response, Σ kernel; save_DeltaG
 };
 
 /// What the per-mode output needs of one irrep.
@@ -466,27 +466,28 @@ struct lr_partner_irrep_output_t {
  * The per-mode datasets, in the layout of the full-BZ solve (see run_lr_partners). Every mode is rotated into
  * one node-shared buffer per dataset by the ranks of the global root's node (add_partner_response) and written by the
  * root; no data moves between nodes. Called by run_lr_partners once the solves are done, at Q = 0. Collective on mpi.comm.
+ * Without save_response only DeltaG_tskij (save_DeltaG) is rotated, and dump_lr writes the scalars and attributes.
  *
  * @param settings - [INPUT] its kernel gives the include_* and gw_mode labels of dump_lr
- * @param options  - [INPUT] output, precond_method (the label dump_lr writes) and nbnd_save
+ * @param options  - [INPUT] output, precond_method (the label dump_lr writes), nbnd_save, save_response, save_DeltaG
+ * @param output_node - [INPUT] true on the ranks of the node of the global root, which rotates and writes
+ * @param shape    - [INPUT] {ns, nk, nb, nt} of the per-mode datasets
  */
 void write_partner_modes(utils::mpi_context_t<mpi3::communicator>& mpi,
                          std::vector<lr_partner_irrep_output_t> const& irrep_outputs, nda::array<long, 1> const& niter,
-                         nda::array<ComplexType, 1> const& Delta_mu, lr_params const& settings, lr_partner_options const& options) {
+                         nda::array<ComplexType, 1> const& Delta_mu, lr_params const& settings, lr_partner_options const& options,
+                         bool output_node, std::array<long, 4> const& shape) {
   auto const& kernel = settings.kernel;
   const std::string file = options.output + ".mbpt.h5";
   const nda::array<double, 1> q_vec = {0.0, 0.0, 0.0};
   double t_rotate = 0.0, t_write = 0.0;
   // only the node of the global root holds the partner responses; the root is rank 0 of its node communicator
-  if (!irrep_outputs.empty()) {
+  if (output_node) {
     mpi3::communicator& node = mpi.node_comm;
     utils::check(!mpi.comm.root() || node.root(), "write_partner_modes: the global root is not the root of its node");
-    auto const& first = irrep_outputs.front();
-    auto const& response = first.partners.front();
-    const long n_mode = niter.size(), nk = first.rotation.U_iknn.shape()[1], nb = first.rotation.U_iknn.shape()[2];
-    const long ns = response.DeltaDm_skij.shape()[0];
-    const bool has_sigma = response.DeltaSigma_tskij.has_value(), has_G = response.DeltaG_tskij.has_value();
-    const long nt = has_sigma ? response.DeltaSigma_tskij->shape()[0] : has_G ? response.DeltaG_tskij->shape()[0] : 0;
+    const auto [ns, nk, nb, nt] = shape;
+    const long n_mode = niter.size();
+    const bool has_sigma = kernel.has_sigma(), has_G = options.save_DeltaG;
     const long nbs = options.nbnd_save.value_or(nb);
 
     // 1. One buffer per dataset, reused by all modes. Without a τ dataset the 5D buffer is only the unread ΔG argument of
@@ -527,9 +528,12 @@ void write_partner_modes(utils::mpi_context_t<mpi3::communicator>& mpi,
                                  flat(sA_mode.local()));
         sA_mode.node_sync();
       };
-      rotate(sDm, [](auto const& r) -> auto const& { return r.DeltaDm_skij; });
-      rotate(sF, [](auto const& r) -> auto const& { return r.DeltaF_skij; });
-      if (has_sigma) rotate(sTau, [](auto const& r) -> auto const& { return *r.DeltaSigma_tskij; });
+      // without save_response the buffers of ΔDm, ΔF and ΔΣ are not filled: dump_lr does not read them
+      if (options.save_response) {
+        rotate(sDm, [](auto const& r) -> auto const& { return *r.DeltaDm_skij; });
+        rotate(sF, [](auto const& r) -> auto const& { return *r.DeltaF_skij; });
+        if (has_sigma) rotate(sTau, [](auto const& r) -> auto const& { return *r.DeltaSigma_tskij; });
+      }
       if (has_G) rotate(sDeltaG, [](auto const& r) -> auto const& { return *r.DeltaG_tskij; });
       t_rotate += MPI_Wtime() - t0;
       t0 = MPI_Wtime();
@@ -538,7 +542,8 @@ void write_partner_modes(utils::mpi_context_t<mpi3::communicator>& mpi,
       chkpt::dump_lr(node, file, q_vec, sDeltaG, sDm, sF, pSigma, Delta_mu(m), int(niter(m)), kernel.hartree,
                      kernel.exchange, no_Sigma2, no_Vcorr, n_mode > 1 ? std::optional<long>(m + 1) : std::nullopt, has_G,
                      options.nbnd_save, kernel.sigma_G_dW ? "full" : kernel.sigma_dG_W ? "fixed_W" : "none", options.precond_method,
-                     std::nullopt, /*exclude_hartree_head=*/false);
+                     std::nullopt, /*exclude_hartree_head=*/false,
+                     options.save_response);
       t_write += MPI_Wtime() - t0;
     }
   }
@@ -694,6 +699,8 @@ std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
   int roots_on_node = mpi->comm.root() ? 1 : 0;
   mpi->node_comm.all_reduce_in_place_n(&roots_on_node, 1, std::plus<>{});
   const bool output_node = roots_on_node > 0;  // true on the ranks of the node of the global root
+  // true where a per-mode array is written, so the partner responses are kept and rotated
+  const bool keep_responses = output_node && (options.save_response || options.save_DeltaG);
   std::vector<lr_partner_irrep_output_t> irrep_outputs;
   double kept_bytes = 0.0;
   lap("4 ground-state div treatments");
@@ -764,7 +771,7 @@ std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
         std::vector<math::shm::shared_array<Array_view_4D_t>> sources;
         sources.reserve(n_copy);
         std::vector<lr_mode_source> modes;
-        if (output_node) {
+        if (keep_responses) {
           irrep_outputs.push_back({irrep, make_partner_rotation(set, r, stars, mpi->node_comm), {}});
           kept_bytes += double(irrep_outputs.back().rotation.U_iknn.size() * sizeof(ComplexType));
         }
@@ -800,9 +807,13 @@ std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
           if (opt_hessian)
             opt_hessian->store_mode(alpha, sDeltaDm, sDeltaF, pDeltaSigma, pDeltaSigma ? &sDeltaG : nullptr);
           // before the hessian, which takes the response arrays as scratch
-          if (output_node) {
-            lr_partner_response_t kept{keep(sDeltaDm), keep(sDeltaF), std::nullopt, std::nullopt};
-            if (pDeltaSigma) kept.DeltaSigma_tskij.emplace(keep(*pDeltaSigma));
+          if (keep_responses) {
+            lr_partner_response_t kept;
+            if (options.save_response) {
+              kept.DeltaDm_skij.emplace(keep(sDeltaDm));
+              kept.DeltaF_skij.emplace(keep(sDeltaF));
+              if (pDeltaSigma) kept.DeltaSigma_tskij.emplace(keep(*pDeltaSigma));
+            }
             if (options.save_DeltaG) kept.DeltaG_tskij.emplace(keep(sDeltaG));
             irrep_outputs.back().partners.push_back(std::move(kept));
           }
@@ -866,7 +877,7 @@ std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
 
   // 7. The per-mode datasets and the hessian of the user modes
   if (options.replace_lr_results) chkpt::drop_lr_result_groups(mpi->comm, options.output, ft);
-  write_partner_modes(*mpi, irrep_outputs, niter_mode, Delta_mu_mode, settings, options);
+  write_partner_modes(*mpi, irrep_outputs, niter_mode, Delta_mu_mode, settings, options, output_node, {ns, nk, nb, ft.nt_f()});
   if (H_mode and mpi->comm.root()) write_lr_hessian(options.output + ".mbpt.h5", *H_mode, nda::range(n_mode), stationary);
   mpi->comm.barrier();
   lap("7 per-mode output and hessian");

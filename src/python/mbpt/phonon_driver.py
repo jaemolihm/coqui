@@ -37,7 +37,7 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
                max_iter=50, tol=1e-8, fix_density=False, iter_alg=None,
                precond_method="none", precond_tol=None, precond_max_iter=None,
                reuse_W=False, recompute_W=None, screened_interaction_file=None,
-               save_DeltaG=False, nbnd_save=None, tr_pairing=None,
+               save_DeltaG=False, save_response=True, nbnd_save=None, tr_pairing=None,
                w_irrep_blocks=None, thc_symmetry=False, response_div_treatment=None, perturbation_symmetry=None):
     r"""
     Phonon linear response at wavevector q: the 3 n_atom bare phonon perturbations solved in one batch.
@@ -55,7 +55,8 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
     keep earlier results):
 
     * ``linear_response/mode{m+1}``: the per-mode datasets of run_lr (DeltaDm, DeltaF, DeltaG if ``save_DeltaG``,
-      DeltaSigma, Delta_mu, niter, ...), m = 3 kappa + alpha.
+      DeltaSigma, Delta_mu, niter, ...), m = 3 kappa + alpha. With ``save_response=False`` without DeltaDm, DeltaF
+      and DeltaSigma (``read_lr_output`` needs DeltaDm and cannot read such a file).
     * ``linear_response/``: if ``hessian`` is not "none", the (3 n_atom, 3 n_atom) phonon x phonon hessian datasets of
       run_lr (``hessian``, ``hessian_call_index`` = m, ``hessian_herm_dev``; with "symmetric" also ``hessian_sym``
       and the other stationary datasets). H[l, p] = Tr(g_l, DeltaDm_p), spin and k-weights included: the electronic
@@ -102,6 +103,9 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
         See run_lr, and run_lr_efield for ``efield=True``.
     perturbation_symmetry : bool or None
         As run_lr (needs thc_symmetry=True; not with efield=True).
+    save_response : bool
+        Write the per-mode response arrays DeltaDm, DeltaF and DeltaSigma (default True). False: they are not written;
+        the hessian, niter and the other datasets are unchanged.
     max_iter, tol, fix_density, iter_alg, precond_method, precond_tol, precond_max_iter, reuse_W, recompute_W,
     screened_interaction_file, save_DeltaG, nbnd_save, tr_pairing, w_irrep_blocks
         Forwarded to run_lr; see run_lr. ``tr_pairing`` (ΔW on the TR-pair representatives, ΔΠ and ΔΣ on half of the pivot pairs) needs ``efield=False``.
@@ -148,7 +152,8 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
     phonon_params.update(method=str(method), efield=bool(efield), lr_hessian=hessian, max_iter=int(max_iter),
                          tol=float(tol), fix_density=bool(fix_density), iter_alg=iter_alg,
                          precond_method=str(precond_method), reuse_W=bool(reuse_W), recompute_W=bool(recompute_W),
-                         save_DeltaG=bool(save_DeltaG), tr_pairing=bool(tr_pairing))
+                         save_DeltaG=bool(save_DeltaG), save_response=bool(save_response),
+                         tr_pairing=bool(tr_pairing))
     if not efield:  # run_lr_efield_calc rejects the key (w_irrep_blocks with efield is rejected above)
         phonon_params["w_irrep_blocks"] = bool(w_irrep_blocks)
     if perturbation_symmetry is not None:

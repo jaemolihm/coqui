@@ -125,7 +125,7 @@ namespace coqui_py {
    *
    * @param phonon_params - [INPUT] JSON parameters: the run_lr keys (prefix, output, method, lr_hessian, max_iter, tol,
    *                        fix_density, iter_alg, precond_*, reuse_W, recompute_W, screened_interaction_file,
-   *                        save_DeltaG, nbnd_save, ...) and efield. Results are written to "linear_response/" of
+   *                        save_DeltaG, save_response, nbnd_save, ...) and efield. Results are written to "linear_response/" of
    *                        <output>.mbpt.h5 (an existing file, whose linear_response/ and linear_response_efield/
    *                        groups of any earlier LR run are deleted first), and with efield also to
    *                        "linear_response_efield/"

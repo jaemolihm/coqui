@@ -1438,6 +1438,7 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   const bool hessian_stationary = (hessian_mode == "symmetric");
 
   // LR output volume.
+  //   save_response — false: the per-mode ΔDm, ΔF and ΔΣ are not written (default true).
   //   save_DeltaG — write DeltaG_tskij (default false). It is the biggest LR dataset; only the
   //     IBC/finite-difference post-processing reads it back.
   //   nbnd_save   — keep only the leading nbnd_save x nbnd_save band block of the
@@ -1445,6 +1446,7 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   //     full-basis object; each trimmed dataset says so via an "nbnd_save"
   //     attribute. Absent = no trim.
   auto save_DeltaG = io::get_value_with_default<bool>(pt, "save_DeltaG", false);
+  const bool save_response = io::get_value_with_default<bool>(pt, "save_response", true);
   std::optional<long> nbnd_save;
   if (io::check_exists<long>(pt, "nbnd_save")) {
     nbnd_save = io::get_value<long>(pt, "nbnd_save");
@@ -1657,6 +1659,7 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
         .prefix = prefix, .input_grp = input_grp, .h0_source = h0_source, .input_iter = input_iter,
         .response_div_treatment = response_div_treatment, .hessian = hessian,
         .w_irrep_blocks = io::get_value_with_default<bool>(pt, "w_irrep_blocks", false), .save_DeltaG = save_DeltaG,
+        .save_response = save_response,
         .output = output, .precond_method = precond_method != "none" ? precond_method : std::string(),
         .nbnd_save = nbnd_save, .replace_lr_results = replace_lr_results};
     const auto reason = partner_path_ineligible_reason(eri.corr_eri->get(), {q_vec(0), q_vec(1), q_vec(2)}, partner_settings,
@@ -2126,7 +2129,8 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
                    total_kernel.sigma_G_dW ? "full"
                        : total_kernel.sigma_dG_W ? "fixed_W" : "none",
                    precond_method != "none" ? precond_method : std::string(),
-                   hsex_head, exclude_hartree_head);
+                   hsex_head, exclude_hartree_head,
+                   save_response);
     mpi->comm.barrier();
     lr_init_timer.stop("LR_DUMP");
 
@@ -2347,6 +2351,7 @@ run_phonon_calc(eri_t &eri, ptree const& pt, nda::array<double, 1> const& q_vec)
     if (io::check_child_exists(pt_efield, key)) pt_efield.erase(key);
   pt_efield.put("born_charges", true);  // Z_E and Z_ion (Z_ph, Z_sym need Z_κ; Z_E is checked against H_plain below)
   const bool save_DeltaG = io::get_value_with_default<bool>(pt, "save_DeltaG", false);
+  const bool save_response = io::get_value_with_default<bool>(pt, "save_response", true);
   std::optional<long> nbnd_save;
   if (io::check_exists<long>(pt, "nbnd_save")) nbnd_save = io::get_value<long>(pt, "nbnd_save");
   auto sg_mskij = math::shm::make_shared_from_root_input<ComplexType, 5>(*mpi, g_mskij);
@@ -2374,7 +2379,7 @@ run_phonon_calc(eri_t &eri, ptree const& pt, nda::array<double, 1> const& q_vec)
     chkpt::dump_lr(mpi->comm, output + ".mbpt.h5", q_vec, sDeltaG_tskij, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma,
                    ComplexType(0.0), niter, labels.hartree, labels.exchange, no_DeltaSigma2, no_DeltaVcorr,
                    std::optional<long>(m + 1), save_DeltaG, nbnd_save, labels.gw_mode, labels.precond_method,
-                   std::nullopt, /*exclude_hartree_head=*/false);
+                   std::nullopt, /*exclude_hartree_head=*/false, save_response);
   };
   // The bare vertex of Z_E is the stack already built, spin 0; passed on every rank: run_lr_efield_calc skips the
   // collective vertex build only if all ranks do

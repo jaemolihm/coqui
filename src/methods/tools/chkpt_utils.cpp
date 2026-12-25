@@ -775,7 +775,8 @@ void dump_lr(communicator_t& comm,
              std::string const& gw_mode,
              std::string const& precond_method,
              std::optional<double> exchange_static_W_head,
-             bool exclude_hartree_head) {
+             bool exclude_hartree_head,
+             bool save_response) {
   if (comm.root()) {
     utils::check(std::filesystem::exists(filename),
                  "dump_lr: File {} does not exist. Cannot append.", filename);
@@ -803,9 +804,8 @@ void dump_lr(communicator_t& comm,
     };
 
     nda::h5_write(lr_grp, "q_vec", q_vec, false);
-    auto DeltaDm_loc = sDeltaDm_skij.local();
     if (save_DeltaG) write_tskij("DeltaG_tskij", sDeltaG_tskij.local());
-    nda::h5_write(lr_grp, "DeltaDm_skij", DeltaDm_loc, false);
+    if (save_response) nda::h5_write(lr_grp, "DeltaDm_skij", sDeltaDm_skij.local(), false);
     h5::h5_write(lr_grp, "Delta_mu", Delta_mu);
     h5::h5_write(lr_grp, "niter", niter);
 
@@ -822,11 +822,11 @@ void dump_lr(communicator_t& comm,
       h5::h5_write(lr_grp, "exchange_static_W_head", *exchange_static_W_head);
     }
 
-    if (include_hartree || include_exchange) {
+    if (save_response && (include_hartree || include_exchange)) {
       auto DeltaF_loc = sDeltaF_skij.local();
       nda::h5_write(lr_grp, "DeltaF_skij", DeltaF_loc, false);
     }
-    if (sDeltaSigma_tskij != nullptr)
+    if (save_response && sDeltaSigma_tskij != nullptr)
       write_tskij("DeltaSigma_tskij", sDeltaSigma_tskij->local());
     // Split-term one-shot G0W0 output (opt-in): DeltaSigma_tskij above holds the
     // TOTAL correlation ΔΣ = dG0·W_c0 + G0·dW0 (same as the fused output); this
@@ -836,15 +836,14 @@ void dump_lr(communicator_t& comm,
     // (fused) output format is unchanged.
     if (sDeltaSigma2_tskij != nullptr) {
       h5::h5_write(lr_grp, "split_sigma_terms", 1);
-      write_tskij("DeltaSigma_GdW_tskij", sDeltaSigma2_tskij->local());
+      if (save_response) write_tskij("DeltaSigma_GdW_tskij", sDeltaSigma2_tskij->local());
     }
     // Static ΔV_QPGW (LR-qpGW): the frequency-independent correlation potential
     // response that entered the Dyson RHS in place of the dynamic ΔΣ. Written
     // only in qp mode (additive dataset; standard output format is unchanged).
     if (sDeltaVcorr_skij != nullptr) {
       h5::h5_write(lr_grp, "qp_static_sigma", 1);
-      auto DeltaVcorr_loc = sDeltaVcorr_skij->local();
-      nda::h5_write(lr_grp, "DeltaVcorr_skij", DeltaVcorr_loc, false);
+      if (save_response) nda::h5_write(lr_grp, "DeltaVcorr_skij", sDeltaVcorr_skij->local(), false);
     }
     // Preconditioner kernel, whose solution of ΔH0 was the start; absent when
     // unset, including when an earlier run wrote it into the same file.
@@ -992,7 +991,7 @@ template void dump_lr(mpi3::communicator&, std::string,
                       sArray_t<Array_view_4D_t> const*,
                       std::optional<long>, bool, std::optional<long>,
                       std::string const&, std::string const&,
-                      std::optional<double>, bool);
+                      std::optional<double>, bool, bool);
 
   } // chkpt
 } // methods
