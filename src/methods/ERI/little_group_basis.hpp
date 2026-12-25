@@ -194,6 +194,28 @@ struct little_group_closure_t {
 };
 
 /**
+ * Smallest over the elements D_k of the little group of max_P |value(P) - c theta_k(P)|, among the k whose permutation is
+ * P -> image(P), with c one unit number taken from the first pivot (infinity if no k has the permutation): the distance of
+ * the monomial matrix v_P -> value(P) v_{image(P)} from the group up to one phase. Called by little_group_closure and
+ * little_group_antiunitary_square_defect.
+ */
+inline double little_group_phase_defect(little_group_rep_t const& rep, long Np, auto&& image, auto&& value) {
+  double best = std::numeric_limits<double>::infinity();
+  for (long k = 0; k < rep.size(); ++k) {
+    double d = 0.0;
+    ComplexType c = 1.0;
+    for (long P = 0; P < Np and d < best; ++P) {
+      if (rep.perm[k](P) != image(P)) { d = std::numeric_limits<double>::infinity(); break; }
+      ComplexType v = value(P);
+      if (P == 0) c = v * std::conj(rep.theta[k](P));
+      d = std::max(d, std::abs(v - c * rep.theta[k](P)));
+    }
+    best = std::min(best, d);
+  }
+  return best;
+}
+
+/**
  * Closure of {D_g} under products, up to one phase: for every pair (g, h) of H_x the product D_g D_h,
  * (D_g D_h v)_P = theta_g(P) theta_h(pi_g P) v_{pi_h pi_g P}, must equal c D_k for some D_k of H_x and one unit number c
  * (the same for every P). c = 1 for a true representation; with fractional translations c = exp(i G.t) at zone-boundary x
@@ -207,19 +229,9 @@ inline little_group_closure_t little_group_closure(little_group_rep_t const& rep
   little_group_closure_t out;
   for (long g = 0; g < nH; ++g)
     for (long h = 0; h < nH; ++h) {
-      double best = std::numeric_limits<double>::infinity();
-      for (long k = 0; k < nH; ++k) {
-        double d = 0.0;
-        ComplexType c = 1.0;
-        for (long P = 0; P < Np and d < best; ++P) {
-          long Pg = rep.perm[g](P);
-          if (rep.perm[h](Pg) != rep.perm[k](P)) { d = std::numeric_limits<double>::infinity(); break; }
-          ComplexType product = rep.theta[g](P) * rep.theta[h](Pg);
-          if (P == 0) c = product * std::conj(rep.theta[k](P));
-          d = std::max(d, std::abs(product - c * rep.theta[k](P)));
-        }
-        best = std::min(best, d);
-      }
+      double best = little_group_phase_defect(
+          rep, Np, [&](long P) { return rep.perm[h](rep.perm[g](P)); },
+          [&](long P) { return rep.theta[g](P) * rep.theta[h](rep.perm[g](P)); });
       if (best > out.defect or (g == 0 and h == 0)) { out.defect = best; out.g = rep.ops[g]; out.h = rep.ops[h]; }
     }
   return out;
@@ -233,21 +245,9 @@ inline little_group_closure_t little_group_closure(little_group_rep_t const& rep
  */
 inline double little_group_antiunitary_square_defect(little_group_rep_t const& rep) {
   if (rep.n_anti == 0) return 0.0;
-  long Np = rep.anti_perm.size();
-  double best = std::numeric_limits<double>::infinity();
-  for (long k = 0; k < rep.size(); ++k) {
-    double d = 0.0;
-    ComplexType c = 1.0;
-    for (long P = 0; P < Np and d < best; ++P) {
-      long Pa = rep.anti_perm(P);
-      if (rep.perm[k](P) != rep.anti_perm(Pa)) { d = std::numeric_limits<double>::infinity(); break; }
-      ComplexType square = rep.anti_theta(P) * std::conj(rep.anti_theta(Pa));
-      if (P == 0) c = square * std::conj(rep.theta[k](P));
-      d = std::max(d, std::abs(square - c * rep.theta[k](P)));
-    }
-    best = std::min(best, d);
-  }
-  return best;
+  return little_group_phase_defect(
+      rep, rep.anti_perm.size(), [&](long P) { return rep.anti_perm(rep.anti_perm(P)); },
+      [&](long P) { return rep.anti_theta(P) * std::conj(rep.anti_theta(rep.anti_perm(P))); });
 }
 
 /**
