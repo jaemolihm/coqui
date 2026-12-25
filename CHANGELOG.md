@@ -12,6 +12,7 @@
 - Imaginary-time and Matsubara meshes to h5 checkpoint, written by both the C++ and the Python IAFT. (#51)
 - `CPPDLR` CMake variable to configure against a local cppdlr source tree instead of the one fetched by `FetchContent`. (#51)
 - `IAFT.w_to_tau_w_weighted(Ow, stats)` in Python: the `|omega|`-weighted fermionic Matsubara -> tau fit of the C++ `IAFT::w_to_tau_w_weighted` (IR: same as `w_to_tau`); `stats` as in `w_to_tau`, fermions only (bosons raise `NotImplementedError`).
+- `run_lr_g0w0` (and `run_lr` with `unperturbed="mf_dft"`) on a symmetry-reduced mean field: pass its THC with `thc_symmetry=True`, or `h_int.full_bz_view(mf.full_bz_view())`.
 
 ### Improved
 

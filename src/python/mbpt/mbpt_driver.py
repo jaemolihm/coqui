@@ -495,7 +495,7 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
         THC ERI handler. With a symmetry-reduced ground state pass the in-memory view
         ``h_int.full_bz_view(mf.full_bz_view())``: the IBZ checkpoint is expanded to the full BZ in memory and no
         unfolded h5 file is written. On a view ``recompute_W=True`` is required whenever W is read (a GW kernel or
-        HSEX), and ``unperturbed="mf_dft"``, ``include_xc``, ``qp_static_sigma``, the local projection (embedding)
+        HSEX) of a "checkpoint" reference, and ``include_xc``, ``qp_static_sigma``, the local projection (embedding)
         and ``DeltaX``/``DeltaV_qPQ`` are rejected. A view serves linear response only.
     q_vec : array-like
         Perturbation wavevector in crystal coordinates, shape (3,)
@@ -950,7 +950,7 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
     return niter, delta_mu
 
 def run_lr_g0w0(params, h_int, q_vec, DeltaH0_skij, div_treatment=None,
-                save_DeltaG=False, nbnd_save=None):
+                save_DeltaG=False, nbnd_save=None, *, thc_symmetry=False):
     """
     One-shot G0W0@DFT electron-phonon linear response.
 
@@ -988,8 +988,8 @@ def run_lr_g0w0(params, h_int, q_vec, DeltaH0_skij, div_treatment=None,
         The checkpoint is used only for the IAFT grid + metadata; G0 is rebuilt
         from the mean field.
     h_int : ThcCoulomb
-        THC ERI handler. Requires the no-symmetry (full-q) ground state; a
-        full_bz_view is rejected.
+        THC ERI handler on the full BZ: a no-symmetry mean field, or the in-memory view
+        ``h_int.full_bz_view(mf.full_bz_view())`` of a symmetry-reduced one (see also thc_symmetry).
     q_vec : array-like
         Perturbation wavevector in crystal coordinates, shape (3,).
     DeltaH0_skij : np.ndarray or None
@@ -1010,6 +1010,9 @@ def run_lr_g0w0(params, h_int, q_vec, DeltaH0_skij, div_treatment=None,
     nbnd_save : int or None, optional
         Keep only the leading nbnd_save x nbnd_save band block of the
         imaginary-time arrays. See run_lr for the full description.
+    thc_symmetry : bool, optional
+        As in run_lr (default False): h_int is the THC of a symmetry-reduced mean field, made with thc_symmetry=True, and
+        G0 and W0 are built on its IBZ. DeltaH0_skij and the outputs are on the full BZ (mf.full_bz_view()).
 
     Returns
     -------
@@ -1021,7 +1024,7 @@ def run_lr_g0w0(params, h_int, q_vec, DeltaH0_skij, div_treatment=None,
                   gw_mode="full", max_iter=1,
                   unperturbed="mf_dft", split_sigma_terms=True,
                   div_treatment=div_treatment,
-                  save_DeltaG=save_DeltaG, nbnd_save=nbnd_save)
+                  save_DeltaG=save_DeltaG, nbnd_save=nbnd_save, thc_symmetry=thc_symmetry)
 
 def run_lr_qpgw(params, h_int, q_vec, DeltaH0_skij,
                 gw_mode="full", max_iter=50, tol=1e-8,
