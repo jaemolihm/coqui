@@ -82,7 +82,8 @@ auto eph_vertex_local(mf::MF& mf,
   auto gloc = nda::array<ComplexType,4>::zeros(
       std::array<long,4>{nspin, npairs_loc, nbnd, nbnd});
 
-  nda::array<ComplexType,2> psik(nbnd,nnr), psikq(nbnd,nnr), psikq_conj(nbnd,nnr), B(nbnd,nnr);
+  // three (nbnd, nnr) arrays per rank: every rank with a pair holds them at the same time
+  nda::array<ComplexType,2> psik(nbnd,nnr), psikq_conj(nbnd,nnr), B(nbnd,nnr);
   nda::array<ComplexType,1> phase(nnr), weight(nnr);
   double t_start = MPI_Wtime();
 
@@ -114,8 +115,8 @@ auto eph_vertex_local(mf::MF& mf,
         if (ikpq == ik) {
           psikq_conj = nda::conj(psik);
         } else {
-          mf.get_orbital_set('r', is, ikpq, range(0,nbnd), psikq);
-          psikq_conj = nda::conj(psikq);
+          mf.get_orbital_set('r', is, ikpq, range(0,nbnd), psikq_conj);
+          for (auto& x : psikq_conj) x = std::conj(x);
         }
       }
       // Weight a contiguous row of the C-order orbital matrix at a time.
