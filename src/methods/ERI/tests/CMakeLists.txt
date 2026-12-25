@@ -59,17 +59,12 @@ add_test(NAME test_${TEST_ID}_fft_kR_npol2_abort
 set_tests_properties(test_${TEST_ID}_fft_kR_npol2_abort PROPERTIES
                      PASS_REGULAR_EXPRESSION "implemented for npol = 1 only")
 
-# pivot_selection = "orbit_closed" aborts with nIpts > 0 and on a mean field without symmetry (aborts via MPI_Abort, as above)
+# pivot_selection = "orbit_closed" aborts with nIpts > 0 (aborts via MPI_Abort, as above)
 add_test(NAME test_${TEST_ID}_orbit_closed_nIpts_abort
          COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${PROJECT_UNIT_TEST_DIR}/test_${TEST_ID} "[.orbit_closed_nIpts_abort]"
          WORKING_DIRECTORY ${PROJECT_UNIT_TEST_DIR})
 set_tests_properties(test_${TEST_ID}_orbit_closed_nIpts_abort PROPERTIES
                      PASS_REGULAR_EXPRESSION "takes whole orbits and cannot reach nIpts = 100")
-add_test(NAME test_${TEST_ID}_orbit_closed_nosym_abort
-         COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${PROJECT_UNIT_TEST_DIR}/test_${TEST_ID} "[.orbit_closed_nosym_abort]"
-         WORKING_DIRECTORY ${PROJECT_UNIT_TEST_DIR})
-set_tests_properties(test_${TEST_ID}_orbit_closed_nosym_abort PROPERTIES
-                     PASS_REGULAR_EXPRESSION "needs a mean field with space-group symmetry")
 
 # thc_exclude_pairs_k_dependent compares with brute-force arrays on one rank and returns early on more
 add_test(NAME test_${TEST_ID}_exclude_pairs_np1
