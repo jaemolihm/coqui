@@ -129,6 +129,7 @@ struct lr_memory_sizes {
   long response_slots = 0;      ///< q rows of ΔΠ/ΔW (field representatives or the full BZ)
   bool W_q_copy = false;        ///< the irrep W blocks keep a second W_full(q)
   double q_node_factor = 1.0;   ///< busiest node's share of a q-distributed array over an even split
+  double t_node_factor = 1.0;   ///< the same for the compact field arrays of the τ pools (W(t,R), G^R pair, ΔG^R caches)
   int n_U_RPQ = 0;              ///< U(R)_PQ arrays held by the lr_hf objects
 };
 
