@@ -341,7 +341,6 @@ void lr_driver::lr_setup(
   // The order is verified against the actual Π and Σ workspaces at use.
   std::optional<std::vector<long>> G_cols;
   long packed_G_elements = -1;
-  double t_node_factor = 1.0;
   if (K.sigma_G_dW && p.stars && _nkpts > 1 && !utils::debug_gemm_ft()) {
     utils::check(W_ops && W_ops->dW_tRPQ, "field G cache requires the W(t,R) layout");
     auto const& stars = *p.stars;
@@ -356,7 +355,6 @@ void lr_driver::lr_setup(
     packed_G_elements = _mpi->comm.all_reduce_value(local, std::plus<>{});
     long node = _mpi->node_comm.all_reduce_value(local, std::plus<>{});
     long largest = _mpi->comm.all_reduce_value(node, mpi3::max<>{});
-    t_node_factor = double(largest) * _mpi->internode_comm.size() / double(packed_G_elements);
     constexpr double pair_GiB = 2.0 * sizeof(ComplexType) / (1L << 30);
     app_log(2, "response stars: compact G^R pair {:.3f} GiB global, {:.3f} GiB largest node",
             pair_GiB * packed_G_elements, pair_GiB * largest);
@@ -371,13 +369,19 @@ void lr_driver::lr_setup(
     _accel_hist_bytes_per_rank = double(inner_hist.n_vec) * (inner_hist.n_F * nF + inner_hist.n_Sigma * double(_nts) * nF) *
                                  sizeof(ComplexType) / double(_mpi->comm.size());
   }
+  if (K.has_sigma()) {
+    // Y: (k, s, P_loc, b), in batches that keep it within ns·nk·nb²; C: the k chunk (s, k, a, b) of the rank's P row.
+    // The last P tile takes the remainder
+    const auto grid = std::get<0>(utils::lr_W_q_local_dist(_mpi->comm.size(), (_nts + 1) / 2, thc.Np(), _mpi->ranks_per_node));
+    const long NP_loc = thc.Np() - (grid[2] - 1) * (thc.Np() / grid[2]), nk_C = (_n_resp + grid[3] - 1) / grid[3];
+    _a2p_bytes_per_rank = double(_ns) * _nbnd * (_n_resp * std::min(NP_loc, long(_nbnd)) + nk_C * _nbnd) * sizeof(ComplexType);
+  }
   lr_memory_sizes mem;
   mem.NP = thc.Np();
   mem.nk_G = sG_wskij.shape()[2];
   mem.inner_hist = inner_hist;
   if (p.tr_pairing && K.sigma_G_dW) mem.n_tr_reps = utils::make_tr_pair_map(_MF->kpts_crystal(), _lr_dyson.q_vec()).reps.size();
   mem.packed_G_elements = packed_G_elements;
-  mem.t_node_factor = t_node_factor;
   mem.response_slots = G_cols && active_W(*W_ops,p) && !p.embedding && !p.split_sigma_terms && K.sigma_dG_W
       ? active_W(*W_ops,p)->global_shape()[1] : _nkpts;
   // true if the irrep blocks keep a second copy of W_full(q), with one rank per matrix (with tr_pairing the copies of the
@@ -385,15 +389,15 @@ void lr_driver::lr_setup(
   mem.W_q_copy = K.sigma_G_dW && p.w_irrep_blocks && !p.stars && !p.tr_pairing && active_W(*W_ops,p) &&
       solvers::lr_scr_coulomb_t::w_blocks_need_own_layout(_mpi->comm.size(), active_W(*W_ops,p)->global_shape()[0],
                                                           active_W(*W_ops,p)->global_shape()[1]);
-  // Share of the busiest node in the q-distributed arrays, relative to an even split over the nodes (W_full's layout)
-  if (W_ops && active_W(*W_ops,p)) {
-    auto const& W = *active_W(*W_ops,p);
-    const long local = W.local().size();
+  // Elements of an array on the busiest node, relative to an even split over the nodes; `local` = elements on this rank
+  auto busiest_node_share = [&](long local) {
     const long node = _mpi->node_comm.all_reduce_value(local, std::plus<>{});
     const long largest = _mpi->comm.all_reduce_value(node, mpi3::max<>{});
     const long total = _mpi->comm.all_reduce_value(local, std::plus<>{});
-    mem.q_node_factor = double(largest) * _mpi->internode_comm.size() / double(total);
-  }
+    return double(largest) * _mpi->internode_comm.size() / double(total);
+  };
+  if (W_ops && active_W(*W_ops,p)) mem.q_node_factor = busiest_node_share(active_W(*W_ops,p)->local().size());
+  if (W_ops && W_ops->dW_tRPQ) mem.t_node_factor = busiest_node_share(W_ops->dW_tRPQ->local().size());
   // U(R)_PQ arrays the lr_hf objects hold: one per exchange kernel (V or V + W_c(0)) with a shared cache, else one per lr_hf
   const bool op_X = K.has_F() && K.exchange, pc_X = p.precond_kernel.has_F() && p.precond_kernel.exchange;
   const bool bare_U = (op_X && !p.exchange_static_W) || (pc_X && !p.precond_hsex);
@@ -550,10 +554,10 @@ void lr_driver::lr_setup(
 /**
  * Allocate the forward and the backward ΔG^R caches of the field_ibz GW kernel if they fit in the memory of every node.
  * Called once per phase by apply_kernel_gw in its first call, before Π allocates its own buffers. Σ reads both legs from
- * the caches instead of lifting ΔG again. The decision counts the caches and every
- * array that is allocated after it while they live (ΔΠ, the W solve, Π's dense lift and Π's and Σ's pair buffers and slabs, the
- * rest of the accelerator history), from the extents of this rank's tile, and logs the itemized sum once. Both legs if they fit,
- * else the forward leg alone, else none: Σ then recomputes what is not cached.
+ * the caches instead of lifting ΔG again. The decision counts the caches and every array that is allocated after it while
+ * they live (ΔΠ, the W solve, Π's dense lift and Π's and Σ's pair buffers and slabs, Σ's gather of ΔW and projection to the
+ * band basis, the rest of the accelerator history), from the extents of this rank's tile, and logs the itemized sum once.
+ * Both legs if they fit, else the forward leg alone, else none: Σ then recomputes what is not cached.
  */
 void lr_driver::allocate_dG_R_caches(const lr_params& p, long field_slots, long Np) {
   // 1. Bytes per rank of the caches and of the arrays allocated after them, from this rank's tile (t, R, columns) of the G^R pair
@@ -577,13 +581,16 @@ void lr_driver::allocate_dG_R_caches(const lr_params& p, long field_slots, long 
   const double bytes_pairs = 2.0 * 2.0 * nR * ncols * B;   // first and second of the pair buffers of Π and of Σ
   const double bytes_slabs = 2.0 * double(Np) * Np * B;   // the node slabs of Π and Σ, one (Np,Np) matrix per rank
   const double bytes_hist = _accel_hist_bytes_per_rank;   // the accelerator history, allocated as the iteration proceeds
-  const double bytes_other = bytes_dPi + bytes_W + bytes_lend + bytes_lift + bytes_pairs + bytes_slabs + bytes_hist;
+  // Σ's gather of one τ of ΔW, shared by the ranks of a τ pool on a node (lr_gw: _w_slab, not needed if the tiles are closed under the
+  // operations); the node planes have none
+  const double bytes_gather = planes ? 0.0 : double(field_slots) * Np * Np * B / std::min(double(Np) * Np / double(g.np * g.nq), double(_mpi->node_comm.size()));
+  const double bytes_other = bytes_dPi + bytes_W + bytes_lend + bytes_lift + bytes_pairs + bytes_slabs + bytes_gather + _a2p_bytes_per_rank + bytes_hist;
   // 2. Log the sum per node (rank 0's node) once
   const double ranks = double(_mpi->node_comm.size());
   app_log(2, "response stars: arrays allocated after the dG^R caches, GB on this node: dPi {:.1f}, W solve {:.1f}, Pi dense lift {:.1f}, "
-             "pair buffers {:.1f}, slabs {:.1f}, accelerator history {:.1f}, W lending (at most) {:.1f}; sum {:.1f}",
+             "pair buffers {:.1f}, slabs {:.1f}, dW gather {:.1f}, Sigma projection {:.1f}, accelerator history {:.1f}, W lending (at most) {:.1f}; sum {:.1f}",
           ranks * bytes_dPi / 1e9, ranks * bytes_W / 1e9, ranks * bytes_lift / 1e9, ranks * bytes_pairs / 1e9,
-          ranks * bytes_slabs / 1e9, ranks * bytes_hist / 1e9, ranks * bytes_lend / 1e9, ranks * bytes_other / 1e9);
+          ranks * bytes_slabs / 1e9, ranks * bytes_gather / 1e9, ranks * _a2p_bytes_per_rank / 1e9, ranks * bytes_hist / 1e9, ranks * bytes_lend / 1e9, ranks * bytes_other / 1e9);
   auto new_cache = [&] { return lr_G_R_cache{nda::array<ComplexType,4>(g.values.shape()),g.t0,g.p0,g.q0,g.np,g.nq,g.cols}; };
   // 3. Both legs if they fit, else the forward leg alone, else none
   const bool both = solvers::scr_coulomb_t::fits_in_node_memory(*_mpi, 2.0 * bytes_leg, bytes_other,
@@ -1360,8 +1367,8 @@ void lr_driver::print_memory_estimate(lr_params const& p, lr_W_operands const* o
   const std::array<const char*, N_LIFE> life_str = {"persistent", "Dyson step", "ΔΠ step", "W step", "ΔΣ step",
                                                     "hessian evaluation"};
 
-  // {name, shape string, # elements, is_distributed, lifetime, is distributed over q, is a compact field array of the τ pools}
-  struct entry_t { std::string name; std::string shape; double nelem; bool dist; life_t life; bool q_dist = false; bool t_dist = false; };
+  // {name, shape string, # elements, is_distributed, lifetime, busiest node's share of a distributed array over an even split}
+  struct entry_t { std::string name; std::string shape; double nelem; bool dist; life_t life; double node_factor = 1.0; };
   std::vector<entry_t> arrays;
   double caches_per_node_GiB = 0.0;   // the ΔG^R caches of allocate_dG_R_caches, listed at their full size
 
@@ -1457,8 +1464,8 @@ void lr_driver::print_memory_estimate(lr_params const& p, lr_W_operands const* o
   if (any_Sigma) {
     if (operands && operands->dW_tRPQ && operands->dW_tRPQ->global_shape()[3] == 1) {
       auto columns = operands->dW_tRPQ->global_shape()[2];
-      arrays.push_back({"dW_tRPQ", "(t,R,local columns)", double(nth)*nq*columns, true, PERSIST, false, true});
-    } else arrays.push_back({"dW_tRPQ", shp4a(nth), aux4(nth), true, PERSIST});
+      arrays.push_back({"dW_tRPQ", "(t,R,local columns)", double(nth)*nq*columns, true, PERSIST, mem.t_node_factor});
+    } else arrays.push_back({"dW_tRPQ", shp4a(nth), aux4(nth), true, PERSIST, mem.t_node_factor});
   }
   if (p.exchange_static_W || p.precond_hsex) {
     arrays.push_back({"dWc0_qPQ (HSEX)", fmt::format("({},{},{})", nq, NP, NP),
@@ -1472,15 +1479,15 @@ void lr_driver::print_memory_estimate(lr_params const& p, lr_W_operands const* o
   if (needs_dW || holds_W_full) {
     long slots = holds_W_full ? operands->dW_full_wqPQ->global_shape()[1] : rows;
     arrays.push_back({"dW_full_wqPQ", fmt::format("({},{},{},{})",nwbh,slots,NP,NP),
-                      double(nwbh)*slots*NP*NP, true, PERSIST, true});
+                      double(nwbh)*slots*NP*NP, true, PERSIST, mem.q_node_factor});
   }
   if (needs_dW) {
     auto G_shape = mem.packed_G_elements >= 0 ? "(t,s,R,local columns)" : shp5a(nth);
     double G_size = mem.packed_G_elements >= 0 ? double(mem.packed_G_elements) : aux5(nth);
-    arrays.push_back({"dG_tsRPQ",      G_shape, G_size, true, PERSIST, false, true});
-    arrays.push_back({"dG_mtau_tsRPQ", G_shape, G_size, true, PERSIST, false, true});
+    arrays.push_back({"dG_tsRPQ",      G_shape, G_size, true, PERSIST, mem.t_node_factor});
+    arrays.push_back({"dG_mtau_tsRPQ", G_shape, G_size, true, PERSIST, mem.t_node_factor});
     if (on_stars) {
-      arrays.push_back({"ΔG^R caches (if they fit)", "2x" + G_shape, 2.0 * G_size, true, PERSIST, false, true});
+      arrays.push_back({"ΔG^R caches (if they fit)", "2x" + G_shape, 2.0 * G_size, true, PERSIST, mem.t_node_factor});
       caches_per_node_GiB = gib(2.0 * G_size) / n_nodes * mem.t_node_factor;
     }
     if (mem.n_tr_reps > 0) {
@@ -1491,9 +1498,9 @@ void lr_driver::print_memory_estimate(lr_params const& p, lr_W_operands const* o
         arrays.push_back({"_dW_full_qpQ (W(rep+Q))", fmt::format("({},{},{},{})", nwbh, mem.n_tr_reps, NP, NP), aux4r(nwbh), true, PERSIST});
     } else {
       if (mem.W_q_copy)
-        arrays.push_back({"_dW_slots_wqPQ (W(q), one rank per matrix)", shp4a(nwbh), aux4(nwbh), true, PERSIST, true});
+        arrays.push_back({"_dW_slots_wqPQ (W(q), one rank per matrix)", shp4a(nwbh), aux4(nwbh), true, PERSIST, mem.q_node_factor});
       if (!is_q_gamma())
-        arrays.push_back({"_dW_full_qpQ (W(q+Q))", shp4a(nwbh), aux4(nwbh), true, PERSIST, true});
+        arrays.push_back({"_dW_full_qpQ (W(q+Q))", shp4a(nwbh), aux4(nwbh), true, PERSIST, mem.q_node_factor});
     }
   }
 
@@ -1525,8 +1532,8 @@ void lr_driver::print_memory_estimate(lr_params const& p, lr_W_operands const* o
   if (needs_dW) {
     auto response_shape = [&](long n) { return fmt::format("({},{},{},{})", n, rows, NP, NP); };
     auto response_size = [&](long n) { return double(n) * rows * NP * NP; };
-    arrays.push_back({"ΔΠ(τ)", response_shape(nth), response_size(nth), true, T_PI});
-    arrays.push_back({"ΔW(τ)", response_shape(nth), response_size(nth), true, T_SIGMA});
+    arrays.push_back({"ΔΠ(τ)", response_shape(nth), response_size(nth), true, T_PI, mem.t_node_factor});
+    arrays.push_back({"ΔW(τ)", response_shape(nth), response_size(nth), true, T_SIGMA, mem.t_node_factor});
     if (mem.n_tr_reps > 0) {
       // Full ΔΠ/ΔW and its compact representatives coexist. Completion of
       // ΔΠ needs a transpose and its destination, plus up to one send and
@@ -1548,15 +1555,15 @@ void lr_driver::print_memory_estimate(lr_params const& p, lr_W_operands const* o
         arrays.push_back({"FT buffers (τ, iω)", fmt::format("({}+{},{},{},{})", nth, nwbh, mem.n_tr_reps, NP, NP),
                           (nth + nwbh) * plane, true, T_W});
     } else if (node_planes) {
-      arrays.push_back({"ΔΠ/ΔW tiles (τ)", response_shape(nth), response_size(nth), true, T_W, true});
+      arrays.push_back({"ΔΠ/ΔW tiles (τ)", response_shape(nth), response_size(nth), true, T_W, mem.t_node_factor});
     } else {
       const long n_tw = std::max(nth, nwbh);
-      arrays.push_back({"ΔΠ/ΔW copies (τ, iω)", "2x" + response_shape(n_tw), 2 * response_size(n_tw), true, T_W, true});
+      arrays.push_back({"ΔΠ/ΔW copies (τ, iω)", "2x" + response_shape(n_tw), 2 * response_size(n_tw), true, T_W, mem.q_node_factor});
     }
   }
   // Π and Σ work buffers, nk·NP² arrays on each τ pool, and the Y and C arrays of the Σ projection to the band basis
   // (two_stage_a2p_t) on each rank. Without response stars they are allocated and freed in their step. With response stars the
-  // ΔG lift of Π (of Σ without the ΔW rung) and the projection arrays are kept.
+  // ΔG lift of Π (of Σ without the ΔW rung), the projection arrays and the pair buffers are kept.
   if (any_Sigma) {
     auto [grid, block] = utils::lr_W_q_local_dist(_mpi->comm.size(), nth, NP, _mpi->ranks_per_node);
     const long n_pools = grid[0];
@@ -1570,12 +1577,12 @@ void lr_driver::print_memory_estimate(lr_params const& p, lr_W_operands const* o
       if (needs_dW) push_workspaces("Π work buffers", ns + 2, T_PI);                        // ΔG, FT buffer, ΔΠ(R)
       push_workspaces("Σ work buffers", needs_dW ? 2 * ns + 1 : 2 * ns, T_SIGMA);          // ΔG, ΔΣ, ΔW(R)
     }
-    // Y: (k, s, P_loc, b), in batches that keep it within ns·nk·nb²; C: the k chunk (s, k, a, b) of the rank's P row
-    // the last P tile takes the remainder
-    const long NP_loc = NP - (grid[2] - 1) * (NP / grid[2]), nk_C = (nkr + grid[3] - 1) / grid[3];
-    const double Y = double(ns) * nkr * std::min(NP_loc, nb) * nb, C = double(ns) * nk_C * nb * nb;
-    arrays.push_back({"Σ projection Y, C (a2p)", fmt::format("({},{},{},{})+C x{} ranks", nkr, ns, NP_loc, nb, _mpi->comm.size()),
-                      (Y + C) * _mpi->comm.size(), true, on_stars ? PERSIST : T_SIGMA});
+    arrays.push_back({"Σ projection Y, C (a2p)", fmt::format("{:.3f} GiB x{} ranks", _a2p_bytes_per_rank * to_GiB, _mpi->comm.size()),
+                      _a2p_bytes_per_rank / bytes_per * _mpi->comm.size(), true, on_stars ? PERSIST : T_SIGMA});
+    // the buffers (R, local columns) of one τ on each rank: two of Π and two of Σ
+    if (mem.packed_G_elements >= 0)
+      arrays.push_back({"pair buffers (Π, Σ)", fmt::format("4x(R,local columns)x{} pools", n_pools),
+                        4.0 * n_pools * double(mem.packed_G_elements) / double(nth * ns), true, PERSIST});
   }
 
   // Persistent totals and the busiest node's share of each step
@@ -1583,7 +1590,7 @@ void lr_driver::print_memory_estimate(lr_params const& p, lr_W_operands const* o
   std::array<double, N_LIFE> step_GiB{};                            // per node
   for (auto const& a : arrays) {
     const double g = gib(a.nelem);
-    const double g_node = a.dist ? g / n_nodes * (a.q_dist ? mem.q_node_factor : a.t_dist ? mem.t_node_factor : 1.0) : g;
+    const double g_node = a.dist ? g / n_nodes * a.node_factor : g;
     if (a.life == PERSIST) {
       (a.dist ? dist_GiB : shared_GiB) += g;
       if (a.dist) dist_per_node_GiB += g_node;
@@ -1618,7 +1625,7 @@ void lr_driver::print_memory_estimate(lr_params const& p, lr_W_operands const* o
   if (mem.q_node_factor > 1.0)
     app_log(2, "    (arrays distributed over q: busiest node holds {:.3f} of an even share)", mem.q_node_factor);
   if (mem.t_node_factor > 1.0)
-    app_log(2, "    (W(t,R), G^R pair, ΔG^R caches: busiest node holds {:.3f} of an even share)", mem.t_node_factor);
+    app_log(2, "    (arrays on the τ pools: busiest node holds {:.3f} of an even share)", mem.t_node_factor);
 
   app_log(1, "  Estimated LR memory (persistent): {:.3f} GiB/node", total_per_node_GiB);
   app_log(1, "  Estimated LR memory (peak):       {:.3f} GiB/node", peak_per_node_GiB);

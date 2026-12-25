@@ -292,7 +292,7 @@ static void reject_full_bz_view(mf::MF const& mf, std::string const& solver_type
  *             Pi, W(tau) and Sigma are Hermitian in the pivot pair so only one of the blocks (o, o') and (o', o) of closed pivot blocks
  *             is computed (unordered pair orbits), the k <-> R transforms of the representative pairs are real transforms of the half
  *             spectrum (time reversal), the lift of G is formed once per node, and Pi keeps G in R space for the self-energy when that
- *             cache and the other arrays alive with it fit in the free memory of every node (logged with the numbers). Changes results at round-off and at
+ *             cache and the other arrays alive with it fit in the memory left on every node (logged with the numbers). Changes results at round-off and at
  *             the little-group asymmetry of the THC data. The fast path needs nspin = npol = 1, no dump_w_to_h5 and the THC Coulomb kernel in
  *             core; when one of these fails the GW step runs the dense path (the reason is logged) and only the HF exchange uses the
  *             permutation. Aborts with screen_type other than "rpa", and if the THC has fewer closed pivot blocks than ranks along an

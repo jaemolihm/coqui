@@ -762,7 +762,7 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
   // (q slot, τ of the node, n, n) and one exchange between the nodes takes the place of the two planes' redistributes; on
   // one node the τ plane is the ω plane. The q-major order makes each owner's complete matrices contiguous.
   // Keep the standard path for the distributed leakage diagnostics.
-  // The planes are used for the field layout of full GW if they fit in the free memory and the free /dev/shm of every
+  // The planes are used for the field layout of full GW if they fit in the memory left (fits_in_node_memory) and the free /dev/shm of every
   // node; as much memory again is reserved for the arrays alive with them (W products, Σ workspace, GCR history), not itemized
   const bool requested = _stars && _blocks;  // true: field kernels with irrep-block W (full GW)
   const bool planes_layout = requested && !chk_leak && _is_q_gamma && _blocks->frequency_W && !_blocks->node_q.empty() &&
@@ -772,7 +772,7 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
   if (planes_layout)
     node_t = utils::node_tau_range(*thc.mpi(), dDeltaPi_tqPQ.origin()[0], dDeltaPi_tqPQ.local_shape()[0],
                                    _ranks_per_node % (nproc / dDeltaPi_tqPQ.grid()[0]) == 0);  // true: a τ pool is inside a node
-  if (node_t && !_blocks->node_planes_fit) {  // the decision is taken once, since the planes lower the free memory
+  if (node_t && !_blocks->node_planes_fit) {  // the decision is taken once, since the planes lower the memory left
     auto const& mpi = *thc.mpi();
     const long nq_node = _blocks->node_q[mpi.internode_comm.rank()].size(), nq = dDeltaPi_tqPQ.global_shape()[1];
     // bytes of the two planes of this node, per rank; one plane on one node
@@ -782,7 +782,7 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
     _blocks->node_planes_fit = scr_coulomb_t::fits_in_node_memory(*thc.mpi(), plane_bytes, dPi_bytes,
                                                                   "response stars: node planes", "distributed FT", plane_bytes);
   }
-  const bool use_planes = node_t && *_blocks->node_planes_fit;  // the planes fit in the free memory of every node
+  const bool use_planes = node_t && *_blocks->node_planes_fit;  // the planes fit in the memory left on every node
   if (requested && !use_planes) {
     utils::check(!_blocks || !_blocks->omega_plane, "Cannot switch LR W layouts after sharing projected blocks");
     app_log(2,"response stars: node planes unavailable for this layout, memory or leakage diagnostics, using distributed FT");

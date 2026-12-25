@@ -85,8 +85,7 @@ namespace solvers {
     if (mpi.node_comm.root()) {
       auto left = utils::node_memory_left();
       struct statvfs vfs;
-      free_node = {left[0], left[1], 0.0};
-      free_node[2] = ::statvfs("/dev/shm", &vfs) == 0 ? double(vfs.f_bavail) * double(vfs.f_frsize) : 0.0;
+      free_node = {left[0], left[1], ::statvfs("/dev/shm", &vfs) == 0 ? double(vfs.f_bavail) * double(vfs.f_frsize) : 0.0};
     }
     mpi.node_comm.broadcast_n(free_node.data(), 3, 0);
     const double avail_node = std::min(free_node[0], free_node[1]);
@@ -94,10 +93,11 @@ namespace solvers {
     //    of every node; all ranks take the same decision
     int fits = (bytes_node[0] + bytes_node[1] <= avail_node && bytes_node[2] <= free_node[2]) ? 1 : 0;   // true if every node has room
     mpi.comm.all_reduce_in_place_n(&fits, 1, boost::mpi3::min<>{});
+    const std::string limit = std::isfinite(free_node[1]) ? fmt::format("{:.1f} GB below the memory limit of the job", free_node[1] / 1e9) : "no memory limit";
     app_log(2, "    - {}: {:.1f} GB on this node ({:.1f} GB in /dev/shm, {:.1f} GB free there), {:.1f} GB for the other arrays alive with it, "
                "{:.1f} GB free memory, {} (rank 0's node): {}",
             what, bytes_node[0] / 1e9, bytes_node[2] / 1e9, free_node[2] / 1e9, bytes_node[1] / 1e9, free_node[0] / 1e9,
-            std::isfinite(free_node[1]) ? fmt::format("{:.1f} GB below the memory limit of the job", free_node[1] / 1e9) : "no memory limit", fits ? "cached" : fmt::format("not cached ({})", otherwise));
+            limit, fits ? "cached" : fmt::format("not cached ({})", otherwise));
     return fits == 1;
   }
 

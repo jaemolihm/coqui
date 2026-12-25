@@ -128,8 +128,8 @@ struct lr_memory_sizes {
   long packed_G_elements = -1;  ///< elements of one compact field G^R array, -1: dense
   long response_slots = 0;      ///< q rows of ΔΠ/ΔW (field representatives or the full BZ)
   bool W_q_copy = false;        ///< the irrep W blocks keep a second W_full(q)
-  double q_node_factor = 1.0;   ///< busiest node's share of a q-distributed array over an even split
-  double t_node_factor = 1.0;   ///< the same for the compact field arrays of the τ pools (W(t,R), G^R pair, ΔG^R caches)
+  double q_node_factor = 1.0;   ///< busiest node's share of an array distributed over q (W_full) over an even split
+  double t_node_factor = 1.0;   ///< the same for an array on the τ pools (W(t,R), G^R pair, ΔG^R caches, ΔΠ(τ), ΔW(τ))
   int n_U_RPQ = 0;              ///< U(R)_PQ arrays held by the lr_hf objects
 };
 
@@ -646,6 +646,7 @@ private:
   std::optional<lr_G_R_cache> _backward_dG_R;   ///< ΔG^R(β-τ), Π's second leg and Σ's backward leg; only with _forward_dG_R
   bool _forward_dG_R_decided = false;
   double _accel_hist_bytes_per_rank = 0.0;   ///< the accelerator history (GCR basis or DIIS entries) per rank, striped over the global comm
+  double _a2p_bytes_per_rank = 0.0;          ///< Y and C of the Σ projection to the band basis (two_stage_a2p_t), of the largest P tile
   double _little_group_defect = 0.0;   ///< largest share of ΔF, ΔΣ removed by response_stars::project_little_group (field_ibz)
   std::optional<lr_ibc_DeltaX> _opt_ibc;
 

@@ -122,8 +122,8 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
         * the solves run on the stars of the spatial subgroup extended by time reversal (the A1 and Sigma'' solves on
           the stars of the whole parent group);
         * the equilibrium W is solved on the parent IBZ q points and, for GW, kept in little-group irrep blocks;
-        * the forward dG of the Pi leg is reused by Sigma (one host, compact field layout, full GW), and the W transforms
-          share one node-memory arena (one host, full GW), each only if it fits in the free memory of the node, else
+        * the forward dG of the Pi leg is reused by Sigma, and the W transforms share the memory of each node (both: full GW),
+          each only if it fits in the free memory of the node and below the memory limit of the job, else
           the distributed or recomputing path runs; the decision is the same on all ranks and logged with the numbers.
 
         The error against the dense run is the asymmetry of the LR operator under the point group, set by the THC fit.
