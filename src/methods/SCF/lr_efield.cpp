@@ -39,6 +39,7 @@
 #include "methods/SCF/lr_driver.hpp"
 #include "methods/ERI/response_stars.hpp"
 #include "methods/SCF/born_charge_form.hpp"
+#include "methods/SCF/lr_efield.hpp"
 #include "methods/SCF/lr_hessian.hpp"
 #include "methods/SCF/lr_partners.hpp"
 #include "methods/SCF/lr_run_inputs.hpp"
@@ -81,12 +82,6 @@ inline ComplexType trace_of_product(nda::matrix_const_view<ComplexType> A, nda::
     for (long j = 0; j < n; ++j) t += A(i, j) * B(j, i);
   return t;
 }
-
-/// Terms 2 and 3 of chi2, (n_field, n_field) complex, unsymmetrized, with the 1/4 and 1/Ω applied.
-struct efield_trace_terms {
-  nda::array<ComplexType, 2> chi2_vGpvGp;  ///< 1/4 Tr[v_a G' v_b G'] / Ω
-  nda::array<ComplexType, 2> chi2_Sigma2;  ///< 1/4 Tr[Σ'' G v_a G v_b G] / Ω
-};
 
 inline void load_G_w(matrix_t& G, auto const& G_loc, ibz_G_map_t const* ibz_map, long n, long is, long ik) {
   decltype(nda::range::all) all;
@@ -178,97 +173,6 @@ void build_sigma2_lr_source(utils::mpi_context_t<mpi3::communicator>& mpi,
     sDeltaH_wskij.local()(n, is, slot, all, all) = BGB;
   }
   sDeltaH_wskij.node_sync();
-}
-
-/**
- * Terms 2 and 3 of chi2: the two Matsubara traces that are products of four or five band matrices at one (iω, k).
- *
- *   term 2_ab = 1/(4Ω) (1/β) Σ_n  spin Σ_k w_k tr[v_a G' v_b G'](iω_n, k),   G' = -G B G
- *   term 3_ab = 1/(4Ω) (1/β) Σ_n  spin Σ_k w_k tr[Σ'' G v_a G v_b G](iω_n, k)
- *
- * Called by run_lr_efield_calc after phase X, while B, v and Σ'' are alive. The flattened (n, s, k) is striped over
- * the global communicator, the (nw_f, 9) traces are reduced and each column goes through
- * imag_axes_ft::matsubara_sum (fermion, w_weighted) (the same sum the hessian's Tr_ω closes with).
- *
- * @param FT           - [INPUT] IAFT of the run
- * @param sG_wskij    - [INPUT] unperturbed G(iω)
- * @param sB_wskij    - [INPUT] B(iω) = S - Σ'
- * @param sv_wskij    - [INPUT] v_α(iω) of the solved field directions
- * @param sSigma2_wskij - [INPUT] Σ''(iω)
- * @param k_weight    - [INPUT] w_k over the IBZ (= the full BZ here), summing to 1
- * @param spin_factor - [INPUT] 2 for ns = 1, npol = 1, else 1
- * @param volume      - [INPUT] cell volume Ω
- *
- * Collective on the global communicator; every rank returns the same terms.
- */
-efield_trace_terms contract_efield_terms(utils::mpi_context_t<mpi3::communicator>& mpi,
-                                         imag_axes_ft::IAFT const& FT,
-                                         sArray_t<Array_view_5D_t> const& sG_wskij,
-                                         sArray_t<Array_view_5D_t> const& sB_wskij,
-                                         std::vector<sArray_t<Array_view_5D_t> const*> const& sv_wskij,
-                                         sArray_t<Array_view_5D_t> const& sSigma2_wskij,
-                                         nda::array<double, 1> const& k_weight_resp, double spin_factor,
-                                         double volume,
-                                         response_stars const* stars = nullptr,
-                                         ibz_G_map_t const* ibz_map = nullptr) {
-  decltype(nda::range::all) all;
-  const auto shp = sB_wskij.shape();
-  const long nw = shp[0], ns = shp[1], nk_resp = shp[2], nb = shp[3];
-  // trace_vGpvGp_wab(n, a, b), trace_Sigma2_wab(n, a, b): the (iω_n) trace of each term, summed over this rank's (s,k)
-  const long n_field = sv_wskij.size();
-  nda::array<ComplexType, 3> trace_vGpvGp_wab(nw, n_field, n_field), trace_Sigma2_wab(nw, n_field, n_field);
-  trace_vGpvGp_wab() = 0.0;
-  trace_Sigma2_wab() = 0.0;
-  matrix_t G(nb, nb), B(nb, nb), Sigma2(nb, nb), GB(nb, nb), Gp(nb, nb), GSigma2(nb, nb), GSigma2G(nb, nb);
-  std::vector<matrix_t> v(n_field), vGp(n_field), GSigma2Gv(n_field), Gv(n_field);
-  for (long a = 0; a < n_field; ++a) {
-    v[a] = matrix_t(nb, nb);
-    vGp[a] = matrix_t(nb, nb);
-    GSigma2Gv[a] = matrix_t(nb, nb);
-    Gv[a] = matrix_t(nb, nb);
-  }
-  auto [nsk0, nsk1] = itertools::chunk_range(0, nw * ns * nk_resp, long(mpi.comm.size()), long(mpi.comm.rank()));
-  for (long nsk = nsk0; nsk < nsk1; ++nsk) {
-    long n = nsk / (ns * nk_resp), is = (nsk / nk_resp) % ns, slot = nsk % nk_resp;
-    long ik = stars ? stars->k.representatives[slot] : slot;
-    const double w = spin_factor * k_weight_resp(slot);
-    load_G_w(G, sG_wskij.local(), ibz_map, n, is, ik);
-    B = sB_wskij.local()(n, is, slot, all, all);
-    Sigma2 = sSigma2_wskij.local()(n, is, slot, all, all);
-    // 1. G' = -G B G
-    GB = G * B;
-    Gp = -1.0 * (GB * G);
-    // 2. term 2: vGp_α = v_α G',  trace_vGpvGp_wab += w tr[vGp_a vGp_b] = w tr[v_a G' v_b G']
-    // 3. term 3: GSigma2Gv_α = (G Σ'' G) v_α, Gv_β = G v_β,
-    //    trace_Sigma2_wab += w tr[GSigma2Gv_a Gv_b] = w tr[Σ'' G v_a G v_b G]
-    GSigma2 = G * Sigma2;
-    GSigma2G = GSigma2 * G;
-    for (long a = 0; a < n_field; ++a) {
-      v[a] = sv_wskij[a]->local()(n, is, slot, all, all);
-      vGp[a] = v[a] * Gp;
-      GSigma2Gv[a] = GSigma2G * v[a];
-      Gv[a] = G * v[a];
-    }
-    for (long a = 0; a < n_field; ++a)
-      for (long b = 0; b < n_field; ++b) {
-        trace_vGpvGp_wab(n, a, b) += w * trace_of_product(vGp[a], vGp[b]);
-        trace_Sigma2_wab(n, a, b) += w * trace_of_product(GSigma2Gv[a], Gv[b]);
-      }
-  }
-  // 4. Σ_{s,k} over the global communicator
-  mpi.comm.all_reduce_in_place_n(trace_vGpvGp_wab.data(), trace_vGpvGp_wab.size(), std::plus<>{});
-  mpi.comm.all_reduce_in_place_n(trace_Sigma2_wab.data(), trace_Sigma2_wab.size(), std::plus<>{});
-  // 5. term = (1/(4Ω)) (1/β) Σ_n trace(iω_n)
-  efield_trace_terms terms{nda::array<ComplexType, 2>(n_field, n_field), nda::array<ComplexType, 2>(n_field, n_field)};
-  nda::array<ComplexType, 2> trace_w(nw, 1);
-  for (long a = 0; a < n_field; ++a)
-    for (long b = 0; b < n_field; ++b) {
-      trace_w(all, 0) = trace_vGpvGp_wab(all, a, b);
-      terms.chi2_vGpvGp(a, b) = imag_axes_ft::matsubara_sum(FT, trace_w, imag_axes_ft::fermion, /*w_weighted=*/true) / (4.0 * volume);
-      trace_w(all, 0) = trace_Sigma2_wab(all, a, b);
-      terms.chi2_Sigma2(a, b) = imag_axes_ft::matsubara_sum(FT, trace_w, imag_axes_ft::fermion, /*w_weighted=*/true) / (4.0 * volume);
-    }
-  return terms;
 }
 
 /**
@@ -1076,6 +980,80 @@ void log_efield_diagnostics(efield_results const& res, lr_kernel_spec const& ker
 }
 
 } // namespace
+
+efield_trace_terms contract_efield_terms(utils::mpi_context_t<mpi3::communicator>& mpi,
+                                         imag_axes_ft::IAFT const& FT,
+                                         sArray_t<Array_view_5D_t> const& sG_wskij,
+                                         sArray_t<Array_view_5D_t> const& sB_wskij,
+                                         std::vector<sArray_t<Array_view_5D_t> const*> const& sv_wskij,
+                                         sArray_t<Array_view_5D_t> const& sSigma2_wskij,
+                                         nda::array<double, 1> const& k_weight_slot, double spin_factor,
+                                         double volume, response_stars const* stars, ibz_G_map_t const* ibz_map) {
+  decltype(nda::range::all) all;
+  const auto shp = sB_wskij.shape();
+  const long nw = shp[0], ns = shp[1], nk_resp = shp[2], nb = shp[3];
+  // trace_vGpvGp_wab(n, a, b), trace_Sigma2_wab(n, a, b): the (iω_n) trace of each term, summed over this rank's (s,k)
+  const long n_field = sv_wskij.size();
+  // v_α*(iω_n) = v_α(-iω_n)†, the v of the bra
+  const auto minus_w = imag_axes_ft::minus_w_indices(FT, imag_axes_ft::fermion);
+  nda::array<ComplexType, 3> trace_vGpvGp_wab(nw, n_field, n_field), trace_Sigma2_wab(nw, n_field, n_field);
+  trace_vGpvGp_wab() = 0.0;
+  trace_Sigma2_wab() = 0.0;
+  matrix_t G(nb, nb), B(nb, nb), Sigma2(nb, nb), GB(nb, nb), Gp(nb, nb), GSigma2(nb, nb), GSigma2G(nb, nb);
+  matrix_t v(nb, nb), v_bra(nb, nb);
+  std::vector<matrix_t> vGp(n_field), vGp_bra(n_field), GSigma2Gv(n_field), GSigma2Gv_bra(n_field), Gv(n_field),
+      Gv_bra(n_field);
+  for (long a = 0; a < n_field; ++a)
+    for (auto* m : {&vGp[a], &vGp_bra[a], &GSigma2Gv[a], &GSigma2Gv_bra[a], &Gv[a], &Gv_bra[a]}) *m = matrix_t(nb, nb);
+  auto [nsk0, nsk1] = itertools::chunk_range(0, nw * ns * nk_resp, long(mpi.comm.size()), long(mpi.comm.rank()));
+  for (long nsk = nsk0; nsk < nsk1; ++nsk) {
+    long n = nsk / (ns * nk_resp), is = (nsk / nk_resp) % ns, slot = nsk % nk_resp;
+    long ik = stars ? stars->k.representatives[slot] : slot;
+    const double w = spin_factor * k_weight_slot(slot);
+    load_G_w(G, sG_wskij.local(), ibz_map, n, is, ik);
+    B = sB_wskij.local()(n, is, slot, all, all);
+    Sigma2 = sSigma2_wskij.local()(n, is, slot, all, all);
+    // 1. G' = -G B G
+    GB = G * B;
+    Gp = -1.0 * (GB * G);
+    // 2. term 2: trace_vGpvGp_wab += w tr[v_a* G' v_b G']
+    // 3. term 3: with t(x, y) = tr[Σ'' G x G y G] = tr[(G Σ'' G x)(G y)], trace_Sigma2_wab += w/2 {t(v_a*, v_b) + t(v_b, v_a*)};
+    //    the second order is the partner of k under the transpose, which exchanges the two vertices
+    GSigma2 = G * Sigma2;
+    GSigma2G = GSigma2 * G;
+    for (long a = 0; a < n_field; ++a) {
+      v = sv_wskij[a]->local()(n, is, slot, all, all);
+      v_bra = nda::dagger(sv_wskij[a]->local()(minus_w(n), is, slot, all, all));
+      vGp[a] = v * Gp;
+      vGp_bra[a] = v_bra * Gp;
+      GSigma2Gv[a] = GSigma2G * v;
+      GSigma2Gv_bra[a] = GSigma2G * v_bra;
+      Gv[a] = G * v;
+      Gv_bra[a] = G * v_bra;
+    }
+    for (long a = 0; a < n_field; ++a)
+      for (long b = 0; b < n_field; ++b) {
+        trace_vGpvGp_wab(n, a, b) += w * trace_of_product(vGp_bra[a], vGp[b]);
+        trace_Sigma2_wab(n, a, b) +=
+            0.5 * w * (trace_of_product(GSigma2Gv_bra[a], Gv[b]) + trace_of_product(GSigma2Gv[b], Gv_bra[a]));
+      }
+  }
+  // 4. Σ_{s,k} over the global communicator
+  mpi.comm.all_reduce_in_place_n(trace_vGpvGp_wab.data(), trace_vGpvGp_wab.size(), std::plus<>{});
+  mpi.comm.all_reduce_in_place_n(trace_Sigma2_wab.data(), trace_Sigma2_wab.size(), std::plus<>{});
+  // 5. term = (1/(4Ω)) (1/β) Σ_n trace(iω_n)
+  efield_trace_terms terms{nda::array<ComplexType, 2>(n_field, n_field), nda::array<ComplexType, 2>(n_field, n_field)};
+  nda::array<ComplexType, 2> trace_w(nw, 1);
+  for (long a = 0; a < n_field; ++a)
+    for (long b = 0; b < n_field; ++b) {
+      trace_w(all, 0) = trace_vGpvGp_wab(all, a, b);
+      terms.chi2_vGpvGp(a, b) = imag_axes_ft::matsubara_sum(FT, trace_w, imag_axes_ft::fermion, /*w_weighted=*/true) / (4.0 * volume);
+      trace_w(all, 0) = trace_Sigma2_wab(all, a, b);
+      terms.chi2_Sigma2(a, b) = imag_axes_ft::matsubara_sum(FT, trace_w, imag_axes_ft::fermion, /*w_weighted=*/true) / (4.0 * volume);
+    }
+  return terms;
+}
+
 
 /**
  * Why the input cannot take the field_ibz path, or "" if it can.
