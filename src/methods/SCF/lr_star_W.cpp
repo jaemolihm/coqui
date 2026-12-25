@@ -535,7 +535,7 @@ void star_W_builder::build_parent_blocks() {
   auto& comm = _mpi.comm;
   auto& mf = *_view_thc.MF();
   auto const& pp = _group.piv;
-  const long n = _n, nk = _nk, nh = _nh;
+  const long n = _n, nh = _nh;
   const long nq_p = _group.q.representatives.size();
   const long ranks = comm.size(), rank = comm.rank();
   auto blocks = std::make_shared<lr_w_parent_blocks>();
@@ -543,8 +543,8 @@ void star_W_builder::build_parent_blocks() {
   // 1. Pivot maps of the full-BZ q; q_p itself is the identity image of q_p
   blocks->slot.assign(_group.q.slot.begin(), _group.q.slot.end());
   blocks->anti = _group.q.anti;
-  blocks->perm = pp.q_perm;
-  blocks->phase = pp.q_phase;
+  blocks->perm.rebind(pp.q_perm);
+  blocks->phase.rebind(pp.q_phase);
   for (long q : _group.q.representatives) {
     bool identity = not _group.q.anti[q];
     for (long a = 0; a < n; ++a) identity = identity && pp.q_perm(q, a) == a && std::abs(pp.q_phase(q, a) - 1.0) < 1e-10;
@@ -600,8 +600,13 @@ void star_W_builder::build_parent_blocks() {
   comm.all_reduce_in_place_n(&worst, 1, mpi3::max<>{});
   app_log(2, "response stars: irrep blocks of W on the {} parent IBZ q, {:.3f} GiB per node, maximum projection defect {:.3e}",
           nq_p, double(total) * sizeof(ComplexType) / (1L << 30), worst);
-  utils::check(nk == long(blocks->slot.size()), "star_W_builder: star maps of {} q on a mesh of {}", blocks->slot.size(), nk);
   _parent_blocks = std::move(blocks);
+  // true: every star set reads its legs from the blocks (none has fewer q representatives than the parent IBZ), so the
+  // W matrices and Z are not read any more
+  if (ranks <= nh * nq_p) {
+    _Wc.reset();
+    _parent_Z.reset();
+  }
 }
 
 void star_W_builder::scatter_W_full(std::vector<long> const& q_slots, lr_W_operands::dArr_4D_t& full) {

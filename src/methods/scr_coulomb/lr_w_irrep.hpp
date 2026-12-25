@@ -46,8 +46,9 @@ struct lr_w_parent_blocks {
   std::optional<math::shm::shared_array<nda::array_view<ComplexType,1>>> data;
   std::vector<long> slot;                       ///< q_p of every full-BZ q
   std::vector<bool> anti;                       ///< true: q is an antiunitary image of its q_p
-  nda::array<long,2> perm;                      ///< π_q(a)
-  nda::array<ComplexType,2> phase;              ///< φ_q(a)
+  // views of the tables of the response stars of the builder, which outlive the drivers
+  nda::array_const_view<long,2> perm;           ///< π_q(a)
+  nda::array_const_view<ComplexType,2> phase;   ///< φ_q(a)
 
   long size() const { return data->local().size(); }
 
@@ -283,7 +284,7 @@ struct lr_w_irrep_cache {
     auto* comm = std::addressof(mpi.comm);
     auto [nw,nq,n,m] = shape;
     utils::check(nq == long(reps.size()), "LR W frequency layout: mismatched representatives");
-    auto parent = mf::parent_symmetry_ops(*comm, *thc.MF());
+    auto parent_ops = mf::parent_symmetry_ops(*comm, *thc.MF());
     auto qpts = qpts_to_crystal(*thc.MF(),thc.MF()->Qpts());
     std::vector<double> cost(nq);
     auto leg_cost = [&](long q) {
@@ -291,7 +292,7 @@ struct lr_w_irrep_cache {
       // |H_x| and whether an operation maps x to -x (an antiunitary element of the magnetic little group, as in make_little_group_rep)
       long order = 0;
       bool has_anti = false;
-      for (auto const& op : parent) {
+      for (auto const& op : parent_ops) {
         bool fixed = true, flipped = true;
         for (int a = 0; a < 3; ++a) {
           double y = op.R(0,a)*x(0) + op.R(1,a)*x(1) + op.R(2,a)*x(2);
@@ -449,7 +450,8 @@ struct lr_w_irrep_cache {
     std::vector<int> bad_donor(ranks,0);
     std::vector<bool> checked(ranks);
     for (auto [r,peer,slot]:moves) {
-      if (!all[r][2]) continue;
+      // with the parent blocks every rank builds the basis from the same broadcast data
+      if (!all[r][2] || parent) continue;
       if (me!=r && me!=peer) continue;
       long other=me==r ? peer : r;
       if (checked[other]) continue;  // Each donor has exactly one q.
@@ -551,9 +553,11 @@ struct lr_w_irrep_cache {
     long legs_total = 0, dP_total = 0, legs_node_max = 0, dP_node_max = 0;
     for (auto const& [node,bytes] : leg_node_bytes) { legs_total += bytes; legs_node_max = std::max(legs_node_max,bytes); }
     for (auto const& [node,bytes] : dP_node_bytes) { dP_total += bytes; dP_node_max = std::max(dP_node_max,bytes); }
-    app_log(2,"LR W lending: {} projected + {} dense matrices lent, {} of them to another node; legs {:.2f} GiB (at most {:.2f} per node), "
+    const std::string legs = parent ? std::string("no legs sent")
+        : fmt::format("legs {:.2f} GiB (at most {:.2f} per node)", gib(legs_total), gib(legs_node_max));
+    app_log(2,"LR W lending: {} projected + {} dense matrices lent, {} of them to another node; {}, "
               "guest ΔΠ {:.2f} GiB per call ({}, at most {:.2f} per node); max/mean over the ranks measured {:.3f} -> predicted {:.3f}",
-            n_projected, n_dense, internode, gib(legs_total), gib(legs_node_max), gib(dP_total),
+            n_projected, n_dense, internode, legs, gib(dP_total),
             in_node_planes ? "in the shared plane, no transfer" : "sent and returned every call", gib(dP_node_max),
             before/mean, predicted_ratio);
   }
@@ -689,8 +693,8 @@ struct lr_w_irrep_cache {
     MPI_Allreduce(MPI_IN_PLACE,counts,4,MPI_LONG,MPI_SUM,comm.get());
     MPI_Allreduce(MPI_IN_PLACE,&worst,1,MPI_DOUBLE,MPI_MAX,comm.get());
     app_log(2, "LR W maximum projection defect {:.3e}, {} legs above 1e-7 use dense W",worst,counts[3]);
-    app_log(2, "LR W blocks: {} of {} product legs, {:.3f} GB total cached blocks",
-            counts[0],counts[1],counts[2]*1e-9);
+    app_log(2, "LR W blocks: {} of {} product legs, {}", counts[0], counts[1],
+            parent ? std::string("read from the parent blocks") : fmt::format("{:.3f} GB total cached blocks", counts[2]*1e-9));
   }
 };
 } // namespace methods::solvers

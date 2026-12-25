@@ -870,12 +870,14 @@ std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
   state.opt_sG_tskij.reset();
 
   // the solves of every H, so that the memory estimate of each driver covers the largest demand of the run
-  std::vector<lr_later_phase> phases;
+  std::vector<lr_phase> phases;
   for (auto const& irreps : groups) {
-    auto& phase = phases.emplace_back(
-        lr_later_phase{common, star_slot_sizes(*mpi, thc, set.subgroup_operations(irreps.front()), Q, ft.nt_f())});
-    if (options.w_irrep_blocks && kernel.sigma_G_dW)
-      phase.params.w_irrep_blocks = std::make_shared<solvers::lr_w_irrep_cache>();
+    auto& phase = phases.emplace_back(lr_phase{common, star_slot_sizes(*mpi, thc, set.subgroup_operations(irreps.front()), Q,
+                                                                       ft.nt_f(), has_sigma)});
+    phase.slots.w_blocks = options.w_irrep_blocks && kernel.sigma_G_dW;
+    // Δμ and the Δμ response of the driver: only for the identity irrep, the sources of the others have ΔN = 0
+    phase.params.fix_density = common.fix_density &&
+        std::any_of(irreps.begin(), irreps.end(), [&](long r) { return set.character(r).invariant(); });
     if (hessian)
       for (long r : irreps) phase.params.hessian_nmodes = std::max(phase.params.hessian_nmodes, set.irreps[r].partner.extent(0));
   }
@@ -912,14 +914,11 @@ std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
       auto* pDeltaSigma = ws.Sigma();
 
       lr_driver driver(state.dyson, q_vec);
-      // Δμ and the Δμ response of the driver: only for the identity irrep, the sources of the others have ΔN = 0
-      const bool group_fix_density = common.fix_density &&
-          std::any_of(irreps.begin(), irreps.end(), [&](long r) { return set.character(r).invariant(); });
       lr_params p = ws.make_params(common, settings.kernel, set.character(irreps.front()));
-      p.fix_density = group_fix_density;
+      p.fix_density = phases[h].params.fix_density;
       if (hessian)
         for (long r : irreps) p.hessian_nmodes = std::max(p.hessian_nmodes, set.irreps[r].partner.extent(0));
-      // the estimate covers the groups that are still to be solved
+      // the estimate covers the groups that are still to be solved, this one first
       driver.lr_setup(state.sG_wskij, thc, W.ops.get(), p, {phases.begin() + h, phases.end()});
       lap(tag + "lr_setup");
 

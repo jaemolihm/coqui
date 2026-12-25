@@ -121,13 +121,14 @@ struct lr_hist_t {
   long n_Sigma = 0;   ///< # of ΔΣ-sized (nt,ns,nk,nb,nb) quantities per vector
 };
 
-/// The sizes of an LR phase that depend on the slots it solves on (lr_later_phase).
+/// The sizes of an LR phase that depend on the slots it solves on (lr_driver::memory_sizes).
 struct lr_slot_sizes {
   bool stars = false;           ///< response stars (else every k and q of the mesh)
   long n_k = 0;                 ///< k slots of the response arrays
   long n_q = 0;                 ///< q rows of ΔΠ/ΔW and W_full
   long pair_columns = 0;        ///< pivot-pair columns of W(t,R) and of the compact G^R pair, over all (P,Q) tiles
   double t_node_factor = 1.0;   ///< busiest node's share of the pair columns over an even split
+  bool w_blocks = false;        ///< the ΔW rung uses irrep blocks (lr_w_irrep_cache)
 };
 
 /// The inputs of lr_driver::memory_totals: what lr_setup derives from the run's layouts and solvers.
@@ -135,6 +136,7 @@ struct lr_memory_sizes {
   long NP = 0;                  ///< THC auxiliary basis
   long nk_G = 0;                ///< k points of the unperturbed G (the IBZ with lr_params::ibz_G_map)
   bool stars = false;           ///< response stars
+  bool w_blocks = false;        ///< the ΔW rung uses irrep blocks
   long n_resp = 0;              ///< k slots of the response arrays
   double a2p_bytes_per_rank = 0.0;  ///< Y and C of the Σ projection to the band basis (two_stage_a2p_t)
   long W_tR_elements = 0;       ///< elements of W_c(t,R); 0: not held
@@ -353,19 +355,20 @@ struct lr_params {
   bool hessian_stationary = true;
 };
 
-/// A phase of a run that uses several drivers: its solves (kernel, preconditioner, accelerator, hessian and dynamic-source settings, a
-/// non-null w_irrep_blocks for the irrep blocks of the ΔW rung; no operands) and its slots. lr_setup takes them so
-/// that the memory estimate and the ΔG^R cache decision of a driver cover the largest demand of the run.
-struct lr_later_phase {
+/// A phase of a run that uses several drivers: its solves (kernel, preconditioner, accelerator, hessian and dynamic-source
+/// settings; no operands) and its slots. lr_setup takes them so that the memory estimate of a driver covers the largest
+/// demand of the run.
+struct lr_phase {
   lr_params params;
   lr_slot_sizes slots;
 };
 
 /// The slot sizes of the response stars of `operations` at Q (crystal), without building the stars: the representatives of
-/// the k and q meshes and the pivot-pair orbits of every (P,Q) tile of W(t,R) on nt_f imaginary times. Collective on
-/// mpi.comm.
+/// the k and q meshes and, with_pairs (a kernel with a Σ), the pivot-pair orbits of every (P,Q) tile of W(t,R) on nt_f
+/// imaginary times. Collective on mpi.comm.
 lr_slot_sizes star_slot_sizes(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_t& thc,
-                              std::vector<utils::symm_op> const& operations, std::array<double, 3> const& Q, long nt_f);
+                              std::vector<utils::symm_op> const& operations, std::array<double, 3> const& Q, long nt_f,
+                              bool with_pairs);
 
 /**
  * @class lr_driver
@@ -438,7 +441,7 @@ public:
       thc_reader_t& thc,
       const lr_W_operands* W_ops,
       const lr_params& p,
-      std::vector<lr_later_phase> const& run_phases = {});
+      std::vector<lr_phase> const& run_phases = {});
 
   /**
    * @brief Run the LR SCF loop for one perturbation. Requires a prior lr_setup.
@@ -512,13 +515,14 @@ public:
    * The line "Peak with the unlisted memory included" is the largest demand of the run: the memory in use on the node at
    * this point (measured, so with THC, the arrays of the caller and the processes) plus the listed arrays of this phase that
    * are allocated later, plus what the largest of `run_phases` lists beyond this phase. It is compared with what the node
-   * allows, and a warning is printed if it does not fit. allocate_dG_R_caches reserves that excess too.
+   * allows, and a warning is printed if it does not fit. run_phases[0] is that of the running star set: its drivers live
+   * beside this one's ΔG^R caches, so allocate_dG_R_caches reserves its excess.
    *
    * @param p            - [INPUT] the run: kernel, hessian, dynamic source
    * @param mem          - [INPUT] sizes lr_setup derives from the layouts
-   * @param run_phases   - [INPUT] the phases of the run (lr_setup); this one may be among them
+   * @param run_phases   - [INPUT] the running and later star sets (lr_setup)
    */
-  void print_memory_estimate(lr_params const& p, lr_memory_sizes const& mem, std::vector<lr_later_phase> const& run_phases);
+  void print_memory_estimate(lr_params const& p, lr_memory_sizes const& mem, std::vector<lr_phase> const& run_phases);
 
   /**
    * Report (verbosity 2) the MPI distribution (proc-grid) each family of large
@@ -594,8 +598,8 @@ private:
   static size_t gcr_capacity(lr_params const& p);
   /// DIIS extrapolates from this many entries; a shallower subspace keeps no history
   static constexpr size_t diis_min_subsp = 3;
-  /// The sizes of another phase of the run: those of this driver (`current`) with the slot-dependent ones of `phase`
-  lr_memory_sizes phase_memory_sizes(lr_later_phase const& phase, lr_memory_sizes const& current) const;
+  /// The sizes of an LR phase with `p` on `slots`, from its settings; lr_setup replaces those of arrays it holds
+  lr_memory_sizes memory_sizes(lr_params const& p, lr_slot_sizes const& slots, long NP) const;
   /// Average a ΔF or ΔΣ kernel output over the little group of each k (response stars; no-op without).
   /// Called by apply_kernel and apply_kernel_gw inside the timer of the kernel that produced it.
   template<typename Array_t>
@@ -731,7 +735,7 @@ private:
   bool _forward_dG_R_decided = false;
   double _accel_hist_bytes_per_rank = 0.0;   ///< the accelerator history (GCR basis or DIIS entries) per rank, striped over the global comm
   double _a2p_bytes_per_rank = 0.0;          ///< Y and C of the Σ projection to the band basis (two_stage_a2p_t), of the largest P tile
-  /// What the largest other phase of the run lists beyond this one, per rank (print_memory_estimate, without ΔG^R caches)
+  /// What run_phases[0] lists beyond this phase, per rank (print_memory_estimate, without ΔG^R caches)
   double _other_phases_bytes_per_rank = 0.0;
   double _little_group_defect = 0.0;   ///< largest share of ΔF, ΔΣ removed by response_stars::project_little_group (response stars)
   std::optional<lr_ibc_DeltaX> _opt_ibc;

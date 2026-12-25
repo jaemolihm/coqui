@@ -488,7 +488,7 @@ struct efield_run {
   nda::array<double, 1> q_vec = {0.0, 0.0, 0.0};
   double spin_factor = 2.0;
   efield_results res;
-  std::vector<lr_later_phase> phases{};  ///< the K_a solves of the running and later star sets, for the estimate of a K_a driver
+  std::vector<lr_phase> phases{};  ///< the K_a solves of the running and later star sets, for the estimate of a K_a driver
 
   /// The lr_params of a phase with `kernel` on the workspace `ws`; `character` is that of its source (unused without
   /// stars). exclude_hartree_head stays false: at Q = 0 the THC Coulomb has no G = 0 term, so V is already V̄.
@@ -1322,22 +1322,22 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& orig_thc, ptree const& pt,
 
   lr_efield_output out;
   const long n_sets = star_sets.size();
-  // The K_a solves of every irrep, the largest phases of each star set, so that the memory estimate of each driver covers
-  // the largest demand of the run
+  // The K_a solves of every star set, its largest phases, so that the memory estimate of each driver covers the largest
+  // demand of the run
   const long n_extra = extra ? extra->DeltaH0_mskij->shape()[0] : 0;
   for (long i = 0; i < n_sets; ++i) {
-    if (star_sets[i].empty()) continue;
     lr_slot_sizes slots{.n_k = mf->nkpts(), .n_q = mf->nkpts()};
     if (field_ibz)
-      slots = star_slot_sizes(*mpi, thc, i == 0 ? set.group->operations : set.subgroup_operations(star_sets[i].front()), Q, nt);
-    for (long r : star_sets[i]) {
-      lr_later_phase phase{run.settings, slots};
-      phase.params.kernel = kernel_a;
-      run.add_preconditioner(phase.params);
-      phase.params.w_irrep_blocks = make_w_blocks();
-      efield_run::set_A2_batch(phase.params, set.irreps[r].partner.extent(0), n_extra);
-      run.phases.push_back(std::move(phase));
-    }
+      slots = star_slot_sizes(*mpi, thc, i == 0 ? set.group->operations : set.subgroup_operations(star_sets[i].front()), Q, nt,
+                              has_sigma);
+    slots.w_blocks = w_blocks_wanted;
+    long n_copy = 0;  // of the A2 batch: the largest irrep of the set
+    for (long r : star_sets[i]) n_copy = std::max(n_copy, set.irreps[r].partner.extent(0));
+    lr_phase phase{run.settings, slots};
+    phase.params.kernel = kernel_a;
+    run.add_preconditioner(phase.params);
+    efield_run::set_A2_batch(phase.params, n_copy, n_copy > 0 ? n_extra : 0);
+    run.phases.push_back(std::move(phase));
   }
   std::vector<efield_blocks> blocks(set.irreps.size());
   std::optional<response_stars> H_stars;                 // the stars of the running set after the first
@@ -1349,6 +1349,7 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& orig_thc, ptree const& pt,
   for (long i = 0; i < n_sets; ++i) {
     auto const& irreps = star_sets[i];
     const bool first = i == 0, last = i + 1 == n_sets;
+    if (!first) run.phases = {run.phases.begin() + 1, run.phases.end()};  // the first one is that of this star set
     response_stars* stars = field_ibz ? set.group.get() : nullptr;
     if (!first) {
       // the arrays of the previous set are dead: freed before the W operands of these stars replace W.ops
@@ -1413,7 +1414,6 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& orig_thc, ptree const& pt,
       run.phase_A2(driver_a, *ws, r, release, sB, opt_sv[r], extra, born ? &*born : nullptr, blocks[r], out);
     }
     lap("6 phase A2 solves and stationary hessians");
-    run.phases = {run.phases.begin() + irreps.size(), run.phases.end()};  // the K_a solves of this set are done
   }
   driver_a.reset();
   W.ops.reset();  // the W operands are not read after the last solve (with reuse_W the cache keeps them)

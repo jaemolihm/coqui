@@ -191,7 +191,7 @@ void lr_driver::lr_setup(
     thc_reader_t& thc,
     const lr_W_operands* W_ops,
     const lr_params& p,
-    std::vector<lr_later_phase> const& run_phases) {
+    std::vector<lr_phase> const& run_phases) {
 
   const lr_kernel_spec& K = p.kernel;
   const bool qp = (p.qp_static != nullptr);
@@ -352,17 +352,12 @@ void lr_driver::lr_setup(
     _accel_hist_bytes_per_rank = double(inner_hist.n_vec) * (inner_hist.n_F * nF + inner_hist.n_Sigma * double(_nts) * nF) *
                                  sizeof(ComplexType) / double(_mpi->comm.size());
   }
-  lr_memory_sizes mem;
-  mem.NP = thc.Np();
-  mem.nk_G = sG_wskij.shape()[2];
-  mem.stars = p.stars != nullptr;
-  mem.n_resp = _n_resp;
-  if (K.has_sigma()) mem.a2p_bytes_per_rank = _a2p_bytes_per_rank = a2p_bytes(_n_resp, mem.NP);
-  mem.inner_hist = inner_hist;
-  if (p.tr_pairing && K.sigma_G_dW) mem.n_tr_reps = utils::make_tr_pair_map(_MF->kpts_crystal(), _lr_dyson.q_vec()).reps.size();
+  lr_slot_sizes slots{.stars = p.stars != nullptr, .n_k = _n_resp,
+                      .n_q = p.stars ? long(p.stars->q.representatives.size()) : _nkpts, .w_blocks = p.w_irrep_blocks != nullptr};
+  lr_memory_sizes mem = memory_sizes(p, slots, thc.Np());
+  _a2p_bytes_per_rank = mem.a2p_bytes_per_rank;
+  // what this run holds or has laid out
   mem.packed_G_elements = packed_G_elements;
-  mem.response_slots = G_cols && active_W(*W_ops,p) && !p.embedding && !p.split_sigma_terms && K.sigma_dG_W
-      ? active_W(*W_ops,p)->global_shape()[1] : _nkpts;
   if (W_ops && W_ops->dW_tRPQ) {
     auto shape = W_ops->dW_tRPQ->global_shape();
     mem.W_tR_columns = shape[3] == 1;
@@ -370,7 +365,6 @@ void lr_driver::lr_setup(
   }
   // the caller's W_full is resident also in a phase whose kernel does not read it; with response stars at Q != 0 W_full(q+Q) too
   if (W_ops && W_ops->dW_full_wqPQ) mem.W_full_slots = W_ops->dW_full_wqPQ->global_shape()[1];
-  else if (K.sigma_G_dW) mem.W_full_slots = mem.response_slots;
   mem.W_full_two_legs = W_ops && W_ops->dW_full_qpQ_wqPQ;
   // with the parent blocks the operands of the response stars hold no W matrix (lr_w_irrep_cache::parent)
   if (p.w_irrep_blocks && p.w_irrep_blocks->parent) mem.W_parent_elements = p.w_irrep_blocks->parent->size();
@@ -390,8 +384,13 @@ void lr_driver::lr_setup(
     const long total = _mpi->comm.all_reduce_value(local, std::plus<>{});
     return double(largest) * _mpi->internode_comm.size() / double(total);
   };
-  if (W_ops && active_W(*W_ops,p)) mem.q_node_factor = busiest_node_share(active_W(*W_ops,p)->local().size());
+  if (W_ops && active_W(*W_ops,p)) {
+    // a layout without elements (legs from the parent blocks): the share of the (iω, q) matrices
+    auto const& W = *active_W(*W_ops,p);
+    mem.q_node_factor = busiest_node_share(W.local_shape()[2] ? long(W.local().size()) : W.local_shape()[0] * W.local_shape()[1]);
+  }
   if (W_ops && W_ops->dW_tRPQ) mem.t_node_factor = busiest_node_share(W_ops->dW_tRPQ->local().size());
+  mem.planes_nq = mem.planes_nq_node = mem.planes_nt_node = 0;
   if (p.w_irrep_blocks && p.w_irrep_blocks->planes_expected()) {   // true: the W solve runs on the node planes
     auto const& node_q = p.w_irrep_blocks->node_q;
     for (auto const& list : node_q) {
@@ -589,7 +588,7 @@ void lr_driver::allocate_dG_R_caches(const lr_params& p, long field_slots, long 
   // 2. Log the sum per node (rank 0's node) once
   const double ranks = double(_mpi->node_comm.size());
   app_log(2, "response stars: arrays allocated after the dG^R caches, GB on this node: dPi {:.1f}, W solve {:.1f}, Sigma_PQ {:.1f}, "
-             "pair buffers {:.1f}, slabs {:.1f}, dW gather {:.1f}, Sigma projection {:.1f}, accelerator history {:.1f}, W lending (at most) {:.1f}, largest phase of the run beyond this one {:.1f}; sum {:.1f}",
+             "pair buffers {:.1f}, slabs {:.1f}, dW gather {:.1f}, Sigma projection {:.1f}, accelerator history {:.1f}, W lending (at most) {:.1f}, other phase of this star set beyond this one {:.1f}; sum {:.1f}",
           ranks * bytes_dPi / 1e9, ranks * bytes_W / 1e9, ranks * bytes_Sigma_PQ / 1e9, ranks * bytes_pairs / 1e9,
           ranks * bytes_slabs / 1e9, ranks * bytes_gather / 1e9, ranks * _a2p_bytes_per_rank / 1e9, ranks * bytes_hist / 1e9, ranks * bytes_lend / 1e9, ranks * _other_phases_bytes_per_rank / 1e9,
           ranks * bytes_other / 1e9);
@@ -1485,7 +1484,7 @@ lr_driver::lr_memory_totals lr_driver::memory_totals(lr_params const& p, lr_memo
     if (mem.W_full_two_legs)   // response stars at Q != 0, W_full(q+Q) of the slots too
       arrays.push_back({"dW_full_qpQ_wqPQ", fmt::format("({},{},{},{})",nwbh,slots,NP,NP),
                         double(nwbh)*slots*NP*NP, true, HELD, mem.q_node_factor});
-    if (needs_dW && p.w_irrep_blocks)   // lr_w_irrep_cache::rows: 0.20 to 0.32 of W_full in SiC and GaP runs, known only once it is built
+    if (needs_dW && mem.w_blocks)   // lr_w_irrep_cache::rows: 0.20 to 0.32 of W_full in SiC and GaP runs, known only once it is built
       arrays.push_back({"W irrep blocks (at most)", mem.W_full_two_legs ? "2/3 of dW_full_wqPQ (two legs)" : "1/3 of dW_full_wqPQ",
                         (mem.W_full_two_legs ? 2.0 : 1.0) * double(nwbh)*slots*NP*NP / 3.0, true, PERSIST, mem.q_node_factor});
   }
@@ -1514,7 +1513,7 @@ lr_driver::lr_memory_totals lr_driver::memory_totals(lr_params const& p, lr_memo
 
   // Node planes of the W solve (lr_w_irrep_cache::omega_plane, tau_plane), one copy per node, persistent. Per node at
   // most: all τ of its q on the ω plane, and on several nodes all q on the τ plane of its share of the τ points
-  const bool node_planes = needs_dW && on_stars && p.w_irrep_blocks && mem.planes_nq_node > 0;
+  const bool node_planes = needs_dW && on_stars && mem.w_blocks && mem.planes_nq_node > 0;
   if (node_planes)
     arrays.push_back({"node planes (W solve)",
                       fmt::format("({},{},{},{})+({},{},{},{})", mem.planes_nq_node, nwbh, NP, NP,
@@ -1609,7 +1608,7 @@ lr_driver::lr_memory_totals lr_driver::memory_totals(lr_params const& p, lr_memo
 }
 
 void lr_driver::print_memory_estimate(lr_params const& p, lr_memory_sizes const& mem,
-                                      std::vector<lr_later_phase> const& run_phases) {
+                                      std::vector<lr_phase> const& run_phases) {
   const lr_memory_totals totals = memory_totals(p, mem);
   // The names and lifetimes of the arrays, for the breakdown
   const std::array<const char*, N_LIFE> life_str = {"persistent, in use", "persistent", "Dyson step", "ΔΠ step", "W step",
@@ -1652,12 +1651,20 @@ void lr_driver::print_memory_estimate(lr_params const& p, lr_memory_sizes const&
 
   // What the largest phase of the run lists beyond this one, with and without the ΔG^R caches (which are optional)
   double excess = 0.0, excess_no_caches = 0.0;
-  for (auto const& phase : run_phases) {
-    const lr_memory_totals other = memory_totals(phase.params, phase_memory_sizes(phase, mem));
+  _other_phases_bytes_per_rank = 0.0;
+  for (size_t i = 0; i < run_phases.size(); ++i) {
+    auto const& phase = run_phases[i];
+    lr_memory_sizes m = memory_sizes(phase.params, phase.slots, NP);
+    m.q_node_factor = mem.q_node_factor;
+    if (!phase.slots.stars) m.t_node_factor = mem.t_node_factor;
+    if (m.W_full_slots == 0) m.W_parent_elements = mem.W_parent_elements;   // the legs of the parent blocks
+    m.W_q_copy = !m.stars && mem.W_q_copy;
+    const lr_memory_totals other = memory_totals(phase.params, m);
+    const double more = (other.peak() - other.caches_per_node) - (totals.peak() - totals.caches_per_node);
+    if (i == 0) _other_phases_bytes_per_rank = std::max(0.0, more) / to_GiB / double(_mpi->node_comm.size());
     excess = std::max(excess, other.peak() - totals.peak());
-    excess_no_caches = std::max(excess_no_caches, (other.peak() - other.caches_per_node) - (totals.peak() - totals.caches_per_node));
+    excess_no_caches = std::max(excess_no_caches, more);
   }
-  _other_phases_bytes_per_rank = excess_no_caches / to_GiB / double(_mpi->node_comm.size());
   if (!run_phases.empty())
     app_log(2, "    the largest of the {} phases of the run lists {:.3f} GiB/node more than this one ({:.3f} without the ΔG^R caches)",
             run_phases.size(), excess, excess_no_caches);
@@ -1722,35 +1729,31 @@ double lr_driver::a2p_bytes(long n_resp, long Np) const {
   return double(_ns) * _nbnd * (n_resp * NP_loc + nk_C * _nbnd) * sizeof(ComplexType);
 }
 
-lr_memory_sizes lr_driver::phase_memory_sizes(lr_later_phase const& phase, lr_memory_sizes const& current) const {
-  lr_params const& p = phase.params;
-  lr_slot_sizes const& slots = phase.slots;
+lr_memory_sizes lr_driver::memory_sizes(lr_params const& p, lr_slot_sizes const& slots, long NP) const {
   lr_kernel_spec const& K = p.kernel;
-  const long nth = (_nts + 1) / 2, NP = current.NP;
-  const long nw_b = _dyson.FT()->nw_b(), nwbh = (nw_b + 1) / 2;
+  const long nth = (_nts + 1) / 2, nwbh = (_dyson.FT()->nw_b() + 1) / 2;
   const bool field_G = slots.stars && K.sigma_G_dW && _nkpts > 1 && !utils::debug_gemm_ft();   // true: compact G^R pair (lr_setup)
-  lr_memory_sizes m = current;
+  lr_memory_sizes m;
+  m.NP = NP;
+  m.nk_G = p.ibz_G_map ? p.ibz_G_map->nk_ibz : _nkpts;
   m.stars = slots.stars;
+  m.w_blocks = slots.w_blocks;
   m.n_resp = slots.n_k;
-  m.a2p_bytes_per_rank = K.has_sigma() ? a2p_bytes(slots.n_k, NP) : 0.0;
+  if (K.has_sigma()) m.a2p_bytes_per_rank = a2p_bytes(slots.n_k, NP);
   m.inner_hist = history_sizes(p);
-  m.n_tr_reps = 0;
-  m.W_q_copy = !slots.stars && current.W_q_copy;
-  m.packed_G_elements = field_G ? nth * _ns * _nkpts * slots.pair_columns : -1;
+  if (p.tr_pairing && K.sigma_G_dW) m.n_tr_reps = utils::make_tr_pair_map(_MF->kpts_crystal(), _lr_dyson.q_vec()).reps.size();
+  if (field_G) m.packed_G_elements = nth * _ns * _nkpts * slots.pair_columns;
   // as in lr_setup: ΔΠ/ΔW on the q representatives only in the field layout of full GW
   m.response_slots = field_G && K.sigma_dG_W && !p.embedding && !p.split_sigma_terms ? slots.n_q : _nkpts;
   m.W_tR_columns = slots.stars;
-  m.W_tR_elements = K.has_sigma() ? nth * _nkpts * (slots.stars ? slots.pair_columns : NP * NP) : 0;
-  m.W_full_slots = K.sigma_G_dW ? (slots.stars ? slots.n_q : _nkpts) : 0;
-  m.W_full_two_legs = K.sigma_G_dW && slots.stars && !_lr_dyson.is_q_gamma();
-  if (current.W_parent_elements > 0 && K.sigma_G_dW && slots.stars && p.w_irrep_blocks) {  // the legs of the parent blocks
-    m.W_full_slots = 0;
-    m.W_full_two_legs = false;
-  }
+  if (K.has_sigma()) m.W_tR_elements = nth * _nkpts * (slots.stars ? slots.pair_columns : NP * NP);
+  // true: the legs of this set are read from the parent blocks (star_W_builder::pack), no W_full
+  const bool parent_legs = slots.stars && slots.w_blocks && _mpi->comm.size() <= nwbh * slots.n_q;
+  if (K.sigma_G_dW && !parent_legs) m.W_full_slots = slots.n_q;
+  m.W_full_two_legs = m.W_full_slots > 0 && slots.stars && !_lr_dyson.is_q_gamma();
   // node planes as star_W_builder::pack and lr_w_irrep_cache::frequency_buffer choose them
-  m.planes_nq = m.planes_nq_node = m.planes_nt_node = 0;
   const long nodes = _mpi->internode_comm.size(), nq_node = (slots.n_q + nodes - 1) / nodes;
-  if (K.sigma_G_dW && slots.stars && p.w_irrep_blocks && _mpi->ranks_per_node > 0 && __app_verbosity__ < 3 &&
+  if (K.sigma_G_dW && slots.stars && slots.w_blocks && _mpi->ranks_per_node > 0 && __app_verbosity__ < 3 &&
       solvers::lr_w_irrep_cache::frequency_layout(_mpi->comm.size(), nwbh, slots.n_q) && nq_node < _mpi->ranks_per_node) {
     m.planes_nq = slots.n_q;
     m.planes_nq_node = nq_node;
@@ -1762,7 +1765,7 @@ lr_memory_sizes lr_driver::phase_memory_sizes(lr_later_phase const& phase, lr_me
 
 lr_slot_sizes star_slot_sizes(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_t& thc,
                               std::vector<utils::symm_op> const& operations, std::array<double, 3> const& Q,
-                              long nt_f) {
+                              long nt_f, bool with_pairs) {
   auto& mf = *thc.MF();
   const nda::array<double, 2> kpts(mf.kpts_crystal());
   lr_slot_sizes slots;
@@ -1770,6 +1773,7 @@ lr_slot_sizes star_slot_sizes(utils::mpi_context_t<mpi3::communicator>& mpi, thc
   // 1. The k and q representatives (response_stars::k, ::q)
   slots.n_k = long(mesh_stars(kpts, operations, Q).representatives.size());
   slots.n_q = long(mesh_stars(qpts_to_crystal(mf, mf.Qpts()), operations, Q).representatives.size());
+  if (!with_pairs) return slots;
   // 2. The pivot-pair columns of this rank's tile of W(t,R): the local orbits, as star_W_builder::pack
   pivot_symmetry_t piv;
   piv.pivots = nda::array<long, 1>(thc.ri());
