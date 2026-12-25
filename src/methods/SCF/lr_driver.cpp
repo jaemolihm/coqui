@@ -1361,11 +1361,12 @@ void lr_driver::print_memory_estimate(lr_params const& p, lr_W_operands const* o
     return s + std::string(n < w ? w - n : 0, ' ');
   };
 
-  // Lifetime of an array: resident for the whole run, or alive only in one step of an iteration (Dyson solve, ΔΠ, W
-  // solve, ΔΣ) or in the hessian evaluation that follows the solves.
-  enum life_t { PERSIST, T_DYSON, T_PI, T_W, T_SIGMA, T_HESS, N_LIFE };
-  const std::array<const char*, N_LIFE> life_str = {"persistent", "Dyson step", "ΔΠ step", "W step", "ΔΣ step",
-                                                    "hessian evaluation"};
+  // Lifetime of an array: resident for the whole run (HELD: already allocated by the caller or lr_setup when this table is
+  // printed, PERSIST: allocated later), or alive only in one step of an iteration (Dyson solve, ΔΠ, W solve, ΔΣ) or in the
+  // hessian evaluation that follows the solves.
+  enum life_t { HELD, PERSIST, T_DYSON, T_PI, T_W, T_SIGMA, T_HESS, N_LIFE };
+  const std::array<const char*, N_LIFE> life_str = {"persistent, in use", "persistent", "Dyson step", "ΔΠ step", "W step",
+                                                    "ΔΣ step", "hessian evaluation"};
 
   // {name, shape string, # elements, is_distributed, lifetime, busiest node's share of a distributed array over an even split}
   struct entry_t { std::string name; std::string shape; double nelem; bool dist; life_t life; double node_factor = 1.0; };
@@ -1385,11 +1386,11 @@ void lr_driver::print_memory_estimate(lr_params const& p, lr_W_operands const* o
 
   // --- Persistent, shared (replicated per node), band basis ~ nk·nt·nb² ---
   if (_sG_tskij.has_value())
-    arrays.push_back({"sG_tskij",     shpG(nt), G5(nt), false, PERSIST});
-  arrays.push_back({"sDeltaG_tskij",  shp5r(nt), resp5(nt), false, PERSIST});
-  arrays.push_back({"sG_wskij",       shpG(nw), G5(nw), false, PERSIST});
+    arrays.push_back({"sG_tskij",     shpG(nt), G5(nt), false, HELD});
+  arrays.push_back({"sDeltaG_tskij",  shp5r(nt), resp5(nt), false, HELD});
+  arrays.push_back({"sG_wskij",       shpG(nw), G5(nw), false, HELD});
   if (any_Sigma) {
-    arrays.push_back({"sDeltaSigma_tskij", shp5r(nt), resp5(nt), false, PERSIST});
+    arrays.push_back({"sDeltaSigma_tskij", shp5r(nt), resp5(nt), false, HELD});
   }
   // The caller's node-shared ΔH(iω): one slice per mode record that carries a dynamic source, or with a gathered source
   // the one slice refilled per mode.
@@ -1398,7 +1399,7 @@ void lr_driver::print_memory_estimate(lr_params const& p, lr_W_operands const* o
   if (nmodes_dynamic_source > 0) {
     const long n_held = source_gathered ? 1 : nmodes_dynamic_source;
     arrays.push_back({source_gathered ? "ΔH(iω) gathered" : "ΔH(iω) caller stack",
-                      fmt::format("{}x{}", n_held, shp5r(nw)), double(n_held) * resp5(nw), false, PERSIST});
+                      fmt::format("{}x{}", n_held, shp5r(nw)), double(n_held) * resp5(nw), false, HELD});
   }
 
   // --- Persistent, striped over the global comm (each rank keeps one element
@@ -1464,22 +1465,25 @@ void lr_driver::print_memory_estimate(lr_params const& p, lr_W_operands const* o
   if (any_Sigma) {
     if (operands && operands->dW_tRPQ && operands->dW_tRPQ->global_shape()[3] == 1) {
       auto columns = operands->dW_tRPQ->global_shape()[2];
-      arrays.push_back({"dW_tRPQ", "(t,R,local columns)", double(nth)*nq*columns, true, PERSIST, mem.t_node_factor});
-    } else arrays.push_back({"dW_tRPQ", shp4a(nth), aux4(nth), true, PERSIST, mem.t_node_factor});
+      arrays.push_back({"dW_tRPQ", "(t,R,local columns)", double(nth)*nq*columns, true, HELD, mem.t_node_factor});
+    } else arrays.push_back({"dW_tRPQ", shp4a(nth), aux4(nth), true, HELD, mem.t_node_factor});
   }
   if (p.exchange_static_W || p.precond_hsex) {
     arrays.push_back({"dWc0_qPQ (HSEX)", fmt::format("({},{},{})", nq, NP, NP),
-                      aux4(1), true, PERSIST});
+                      aux4(1), true, HELD});
   }
   if (mem.n_U_RPQ > 0)
-    arrays.push_back({"U(R)_PQ (lr_hf)", fmt::format("{}x({},{},{})", mem.n_U_RPQ, nq, NP, NP), mem.n_U_RPQ * aux4(1), true, PERSIST});
+    arrays.push_back({"U(R)_PQ (lr_hf)", fmt::format("{}x({},{},{})", mem.n_U_RPQ, nq, NP, NP), mem.n_U_RPQ * aux4(1), true,
+                      p.hf_U_cache && (p.hf_U_cache->U_bare_ready || p.hf_U_cache->U_hsex_ready) ? HELD : PERSIST});   // HELD: filled by an earlier phase
   const long rows = mem.response_slots;   // q rows of ΔΠ/ΔW
   // the caller's W_full is resident also in a phase whose kernel does not read it
   const bool holds_W_full = operands && operands->dW_full_wqPQ;
   if (needs_dW || holds_W_full) {
     long slots = holds_W_full ? operands->dW_full_wqPQ->global_shape()[1] : rows;
     arrays.push_back({"dW_full_wqPQ", fmt::format("({},{},{},{})",nwbh,slots,NP,NP),
-                      double(nwbh)*slots*NP*NP, true, PERSIST, mem.q_node_factor});
+                      double(nwbh)*slots*NP*NP, true, HELD, mem.q_node_factor});
+    if (needs_dW && p.w_irrep_blocks)   // lr_w_irrep_cache::rows: 0.20 to 0.32 of W_full in SiC and GaP runs, known only once it is built
+      arrays.push_back({"W irrep blocks (at most)", "1/3 of dW_full_wqPQ", double(nwbh)*slots*NP*NP / 3.0, true, PERSIST, mem.q_node_factor});
   }
   if (needs_dW) {
     auto G_shape = mem.packed_G_elements >= 0 ? "(t,s,R,local columns)" : shp5a(nth);
@@ -1583,15 +1587,20 @@ void lr_driver::print_memory_estimate(lr_params const& p, lr_W_operands const* o
     if (mem.packed_G_elements >= 0)
       arrays.push_back({"pair buffers (Π, Σ)", fmt::format("4x(R,local columns)x{} pools", n_pools),
                         4.0 * n_pools * double(mem.packed_G_elements) / double(nth * ns), true, PERSIST});
+    if (on_stars)   // one (NP,NP) matrix per rank in Σ, and with the ΔW rung in Π
+      arrays.push_back({"node slabs (Π, Σ)", fmt::format("{}x({},{})x{} ranks", needs_dW ? 2 : 1, NP, NP, _mpi->comm.size()),
+                        (needs_dW ? 2.0 : 1.0) * NP * NP * _mpi->comm.size(), true, PERSIST});
   }
 
   // Persistent totals and the busiest node's share of each step
-  double shared_GiB = 0.0, dist_GiB = 0.0, dist_per_node_GiB = 0.0;   // persistent
+  double shared_GiB = 0.0, dist_GiB = 0.0, dist_per_node_GiB = 0.0;   // persistent, in use or allocated later
+  double later_per_node_GiB = 0.0;                                    // persistent, allocated later
   std::array<double, N_LIFE> step_GiB{};                            // per node
   for (auto const& a : arrays) {
     const double g = gib(a.nelem);
     const double g_node = a.dist ? g / n_nodes * a.node_factor : g;
-    if (a.life == PERSIST) {
+    if (a.life == HELD || a.life == PERSIST) {
+      if (a.life == PERSIST) later_per_node_GiB += g_node;
       (a.dist ? dist_GiB : shared_GiB) += g;
       if (a.dist) dist_per_node_GiB += g_node;
     } else
@@ -1629,14 +1638,24 @@ void lr_driver::print_memory_estimate(lr_params const& p, lr_W_operands const* o
 
   app_log(1, "  Estimated LR memory (persistent): {:.3f} GiB/node", total_per_node_GiB);
   app_log(1, "  Estimated LR memory (peak):       {:.3f} GiB/node", peak_per_node_GiB);
-  // Outside the listed arrays, per rank; the range is that of measured runs (0.2 to 1.2 GiB per rank)
-  const long ranks_per_node = (_mpi->comm.size() + n_nodes - 1) / n_nodes;
-  app_log(1, "  Peak with the unlisted memory included:  {:.1f} to {:.1f} GiB/node (0.2 to 1.2 GiB per rank in measured runs: "
-             "Python, libraries, MPI, aux-array redistribute buffers, imbalance)",
-          peak_per_node_GiB + 0.2 * ranks_per_node, peak_per_node_GiB + 1.2 * ranks_per_node);
+  // What the table does not list (THC, the arrays of the caller, Python, libraries, MPI) is measured: peak = memory in use now + the
+  // arrays allocated from here on
+  std::array<double, 2> node = {0.0, -1e30};   // GiB in use on the busiest node; -(largest use that every node allows: RAM and limit of the job)
+  if (_mpi->node_comm.root()) {
+    const auto m = utils::read_proc_mem();
+    const auto left = utils::node_memory_left();
+    node[0] = double(m.mem_total_kb - m.mem_available_kb) * 1024.0 * to_GiB;
+    node[1] = -(node[0] + std::min(left[0], left[1]) * to_GiB);
+  }
+  _mpi->comm.all_reduce_in_place_n(node.data(), 2, mpi3::max<>{});
+  const double needed = later_per_node_GiB + step_GiB[peak_step], peak = node[0] + needed;
+  app_log(1, "  Peak with the unlisted memory included:  {:.1f} GiB/node = {:.1f} in use now (measured) + {:.1f} allocated later; the node allows {:.1f}",
+          peak, node[0], needed, -node[1]);
   if (caches_per_node_GiB > 0.0)
-    app_log(1, "  Of it the ΔG^R caches:            {:.3f} GiB/node, allocated only if they fit in the memory left to the job",
-            caches_per_node_GiB);
+    app_log(1, "  Without the ΔG^R caches, which are allocated only if they fit:  {:.1f} GiB/node", peak - caches_per_node_GiB);
+  if (peak - caches_per_node_GiB > -node[1])
+    app_warning("LR memory: the estimated peak of {:.1f} GiB/node is above the {:.1f} GiB that the node allows (RAM, memory limit of the job). Use more nodes.",
+                peak - caches_per_node_GiB, -node[1]);
   app_log(2, "");
 }
 

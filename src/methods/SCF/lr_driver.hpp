@@ -469,9 +469,11 @@ public:
    * lr_setup so the layout can be inspected before the arrays allocate.
    *
    * The printed peak is the persistent arrays plus the largest of the steps (Dyson, ΔΠ, W, ΔΣ, hessian evaluation),
-   * each with what is alive in it; a second line adds the range of the per-rank memory outside the listed arrays.
-   * A field_ibz run keeps its ΔG lift and Σ projection arrays (listed as persistent; its optional caches are not
-   * listed). Without response stars the Π and Σ work buffers are listed in their steps.
+   * each with what is alive in it. The line "Peak with the unlisted memory included" is the memory in use on the node at
+   * this point (measured, so with THC, the arrays of the caller and the processes) plus the listed arrays that are
+   * allocated later; it is compared with what the node allows, and a warning is printed if it does not fit.
+   * With response stars the ΔG lift, the pair buffers and the Σ projection arrays are kept (listed as persistent, as the
+   * optional ΔG^R caches); without them the Π and Σ work buffers are listed in their steps.
    *
    * @param p        - [INPUT] the run: kernel, hessian, dynamic source, response stars
    * @param operands - [INPUT] the caller's W arrays; a W_full held there is resident also if this kernel does not read it
