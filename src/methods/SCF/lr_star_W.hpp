@@ -60,8 +60,9 @@ public:
                  response_stars const& group, bool with_W_full, lr_W_operands& ops);
 
   /**
-   * Writes the W operands of `stars`, a subgroup of the parent group, into `ops`: W_c(t,R) on the pivot pairs of the
-   * stars (sets stars.packed_W) and, with_W_full, W_full(iω) on their q representatives, into the frequency layout of
+   * Writes the W operands of `stars`, a subgroup of the parent group, into `ops`: dW_tR_orbits, the real W_c(t,R) on the
+   * parent-group orbits of the pair columns of the stars with the reader of those columns (sets stars.packed_W) and,
+   * with_W_full, W_full(iω) on their q representatives, into the frequency layout of
    * `cache` (where lr_setup reads it) if the cache is given and that layout applies, else into ops.dW_full_wqPQ. With a
    * cache and at most one rank per (iω, representative) matrix, the operands get the layout only, without elements, and
    * cache->parent gets the blocks from which the legs are read. These two

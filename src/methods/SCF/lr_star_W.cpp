@@ -33,25 +33,6 @@ namespace methods {
 
 namespace {
 
-// The pivot pairs of W(t,R): the G0 orbits of the pair columns of H in this rank's tile, read back through the returned
-// reader. The τ pools agree on their concatenation order, so this is a regular partition of the packed axis.
-auto star_W_storage(auto& mpi, response_stars& stars, response_stars const& group, auto& mf, long nh, long n) {
-  long nk = mf.nkpts();
-  stars.packed_W = response_stars_W_tile(mpi.comm.size(), mpi.comm.rank(), mpi.ranks_per_node, nh, nk, n);
-  auto const& [grid, block, org, shape] = *stars.packed_W;
-  response_pairs pairs(stars, mf, false, org[2], shape[2], org[3], shape[3]);
-  auto reader = std::make_shared<pair_orbit_reader const>(group, pairs.cols, mf, org[2], shape[2], org[3], shape[3]);
-  auto pool = mpi.comm.split(org[0], mpi.comm.rank());
-  long count = reader->orbits.size();
-  std::vector<long> counts(pool.size());
-  pool.all_gather_n(&count,1,counts.data());
-  long offset = std::accumulate(counts.begin(),counts.begin()+pool.rank(),0L);
-  long total = std::accumulate(counts.begin(),counts.end(),0L);
-  lr_W_operands::dArr_4D_t packed(std::addressof(mpi.comm), {grid[0],1,pool.size(),1}, {nh,nk,total,1},
-                                {shape[0],nk,count,1}, {org[0],0,offset,0}, {1,1,1,1});
-  return std::pair{std::move(packed),std::shared_ptr<pair_orbit_reader const>(std::move(reader))};
-}
-
 // Contiguous, typed messages with an explicit signed-int bound on both sides.
 // The exchange is bounded by a single τ plane or one wave, never the full Π.
 struct exchange {
@@ -298,6 +279,10 @@ void star_W_builder::pack(response_stars& stars, solvers::lr_w_irrep_cache* cach
   const long nr = stars.q.representatives.size();
   const long ranks = comm.size();
   step_timer lap;
+  // true: every (iω, slot) matrix of the Dyson lies on one rank and the legs are read from the parent blocks
+  const bool shared_legs = _with_W_full && cache && ranks <= nh * nr;
+  utils::check(shared_legs || _Wc.has_value(), "star_W_builder::pack: the W matrices were released after the parent blocks "
+                                               "were built, and this star set does not read its legs from them");
   // the operands of the call before are freed first
   ops.dW_tRPQ.reset();
   ops.dW_tR_orbits.reset();
@@ -309,46 +294,64 @@ void star_W_builder::pack(response_stars& stars, solvers::lr_w_irrep_cache* cach
   if (!at_gamma)  // the q mesh has the order of the k mesh
     for (long q : q_slots) qpQ_slots.push_back(stars.kpq(q));
 
-  // Step 1: assemble the packed Wc(tau, q_full, col) from the distributed dW_tau
-  auto [packed, reader] = star_W_storage(mpi, stars, _group, mf, nh, n);
-  auto const& cols = reader->orbits;
+  // Step 1: W_c(t,R) on the G0 orbits of the pair columns of this rank's tile, one τ at a time: assemble
+  // W_c(τ, q, orbit) of all q from the parent dW_tau, q -> R, keep the real part (W(q)^† = W(q), W(-q) = W(q)^T)
+  const long nk = _nk;
+  stars.packed_W = response_stars_W_tile(comm.size(), comm.rank(), mpi.ranks_per_node, nh, nk, n);
   auto const& tile = *stars.packed_W;
   const long nt_loc = tile.shape[0], t0_dst = tile.origin[0];
   const long p0_dst = tile.origin[2], q0_dst = tile.origin[3];
+  auto reader = std::make_shared<pair_orbit_reader const>(_group, stars, mf, p0_dst, tile.shape[2], q0_dst, tile.shape[3]);
+  auto const& cols = reader->orbits;
   const long ncols = cols.size();
+  lr_star_R W_tR{nda::array<double,3>(nt_loc, nk, ncols), reader};
+  utils::check(math::fft::fft_kR_t::is_full_mp_mesh(mf.Qpts(), mf.lattv(), mf.kp_grid()),
+               "star_W_builder: W(t,R) needs a full Monkhorst-Pack q mesh");
+  math::fft::fft_kR_t fft(mf.Qpts(), mf.lattv(), mf.kp_grid());
+  nda::array<ComplexType, 2> W_q(nk, ncols);   // (q, orbit) of one τ, then (R, orbit)
+  std::array<double,2> defect{};
+  auto to_R = [&](long it) {
+    if (ncols) fft.k_to_R(W_q, W_q);
+    take_real_R(W_q, W_tR.values.data() + it * nk * ncols, defect);
+  };
+  // Column c at q_full is ph W_c(q_p)_{PQ} (conjugated if flip: (P,Q) is computed, its transpose is not)
+  struct image_t { long P, Q; ComplexType ph; bool flip; };
+  auto image = [&](long q_full, long c) {
+    const long a = p0_dst + cols[c].first, b = q0_dst + cols[c].second;
+    long P = pp.q_perm(q_full, a), Q = pp.q_perm(q_full, b);
+    if (_group.q.anti[q_full]) std::swap(P, Q);
+    const bool flip = not (*_selection)(P, Q);
+    if (flip) std::swap(P, Q);
+    return image_t{P, Q, pp.q_phase(q_full, a) * std::conj(pp.q_phase(q_full, b)), flip};
+  };
   if (comm.size() == mpi.node_comm.size()) {
-    // Single-node bounded slab: one q_p at a time ({nh, n, n} = 0.84 GiB on 8^3)
-    math::shm::shared_array<nda::array_view<ComplexType, 3>> qslab(mpi, {nh, n, n}, /*zero_init=*/false);
-    for (long q_p = 0; q_p < nq_p; ++q_p) {
-      qslab.node_sync();
-      qslab.local()(_dW_tau->local_range(0), _dW_tau->local_range(2), _dW_tau->local_range(3)) =
-          _dW_tau->local()(nda::range::all, q_p, nda::ellipsis{});
-      qslab.node_sync();
-      auto qsl = qslab.local();
-      auto pk = packed.local();
-      for (long q_full : _parent_q_star[q_p]) {
-        const bool anti = _group.q.anti[q_full];
-        for (long c = 0; c < ncols; ++c) {
-          const long a = p0_dst + cols[c].first, b = q0_dst + cols[c].second;
-          const long u = pp.q_perm(q_full, a), v = pp.q_perm(q_full, b);
-          const auto ph = pp.q_phase(q_full, a) * std::conj(pp.q_phase(q_full, b));
-          const long r_idx = anti ? v : u, c_idx = anti ? u : v;
-          const bool flip = not (*_selection)(r_idx, c_idx);   // true if (r_idx, c_idx) is not computed: conj of the transposed pair
-          for (long t = 0; t < nt_loc; ++t)
-            pk(t, q_full, c, 0) = ph * (flip ? std::conj(qsl(t0_dst + t, c_idx, r_idx)) : qsl(t0_dst + t, r_idx, c_idx));
-        }
-      }
+    // Single node: a shared slab of the parent W(τ) at one τ
+    math::shm::shared_array<nda::array_view<ComplexType, 3>> slab(mpi, {nq_p, n, n}, /*zero_init=*/false);
+    const long t0_src = _dW_tau->origin()[0], nt_src = _dW_tau->local_shape()[0];
+    for (long t = 0; t < nh; ++t) {
+      slab.node_sync();
+      if (t >= t0_src && t < t0_src + nt_src)
+        slab.local()(_dW_tau->local_range(1), _dW_tau->local_range(2), _dW_tau->local_range(3)) =
+            _dW_tau->local()(t - t0_src, nda::ellipsis{});
+      slab.node_sync();
+      if (t < t0_dst || t >= t0_dst + nt_loc) continue;
+      auto W = slab.local();
+      for (long q_p = 0; q_p < nq_p; ++q_p)
+        for (long q_full : _parent_q_star[q_p])
+          for (long c = 0; c < ncols; ++c) {
+            auto const [P, Q, ph, flip] = image(q_full, c);
+            W_q(q_full, c) = ph * (flip ? std::conj(W(q_p, P, Q)) : W(q_p, P, Q));
+          }
+      to_R(t - t0_dst);
     }
-    qslab.node_sync();
+    slab.node_sync();
   } else {
-    // General multi-node bounded exchange via chunk-grid owner lookup
-    // Every source rank holds all τ and all q_p of its (P, Q) tile: W(τ) lies on the grid (1, 1, np_P, np_Q)
+    // Several nodes: every source rank holds all τ and all q_p of its (P, Q) tile: W(τ) lies on the grid (1, 1, np_P, np_Q)
     utils::check(_dW_tau->grid()[0] == 1 && _dW_tau->grid()[1] == 1,
                  "star_W_builder step 1: W(tau) must not be split over tau or q (grid {} {})", _dW_tau->grid()[0],
                  _dW_tau->grid()[1]);
     auto t_tiles = tiles(comm, _dW_tau->origin()[0], _dW_tau->local_shape()[0],
-                                         _dW_tau->origin()[2], _dW_tau->local_shape()[2],
-                                         _dW_tau->origin()[3], _dW_tau->local_shape()[3]);
+                         _dW_tau->origin()[2], _dW_tau->local_shape()[2], _dW_tau->origin()[3], _dW_tau->local_shape()[3]);
     std::vector<long> p_starts, q_starts;
     for (long r = 0; r < ranks; ++r) {
       p_starts.push_back(t_tiles(r, 2));
@@ -370,123 +373,73 @@ void star_W_builder::pack(response_stars& stars, solvers::lr_w_irrep_cache* cach
       for (long q = t_tiles(r, 4); q < t_tiles(r, 4) + t_tiles(r, 5); ++q) q_chunk[q] = qc;
       owner_grid[pc * nQ + qc] = r;
     }
-    auto owner_of = [&](long P, long Q) { return owner_grid[p_chunk[P] * nQ + q_chunk[Q]]; };
-    // The τ range [t0, t0 + nt) of the packed tile of every rank: a source replies to each request with the nt values
-    // of the requester's range
-    auto t_ranges = tiles(comm, t0_dst, nt_loc, 0, 0, 0, 0);
-    const long batch_q = std::max(1L, std::min(4L, nq_p));
-    // Rank-0 time of each phase summed over the batches: request build + sort, key exchange, value fill, value
-    // exchange, scatter
-    double t_phase[5] = {0, 0, 0, 0, 0}, t_mark = MPI_Wtime();
-    auto phase = [&](int i) { const double now = MPI_Wtime(); t_phase[i] += now - t_mark; t_mark = now; };
-    for (long q0 = 0; q0 < nq_p; q0 += batch_q) {
-      const long q1 = std::min(nq_p, q0 + batch_q);
-      // Build requests: one key = (q_p * n + src_P) * n + src_Q per matrix element block (all τ of the requester
-      // are in the reply), each with the index of its ref
-      std::vector<std::vector<std::pair<int64_t, long>>> req_by_r(ranks);
-      struct ref_t { long q_full, c; ComplexType ph; long pos; bool flip; };
-      std::vector<ref_t> refs;
-      for (long q_p = q0; q_p < q1; ++q_p) {
-        for (long q_full : _parent_q_star[q_p]) {
-          const bool anti = _group.q.anti[q_full];
-          for (long c = 0; c < ncols; ++c) {
-            const long a = p0_dst + cols[c].first, b = q0_dst + cols[c].second;
-            const long u = pp.q_perm(q_full, a), v = pp.q_perm(q_full, b);
-            const long sP0 = anti ? v : u, sQ0 = anti ? u : v;
-            const bool flip = not (*_selection)(sP0, sQ0);   // true if (sP0, sQ0) is not computed: conj of the transposed pair
-            const long sP = flip ? sQ0 : sP0, sQ = flip ? sP0 : sQ0;
-            const auto ph = pp.q_phase(q_full, a) * std::conj(pp.q_phase(q_full, b));
-            const long r_src = owner_of(sP, sQ);
-            const int64_t key = (int64_t(q_p) * n + sP) * n + sQ;
-            req_by_r[r_src].push_back({key, long(refs.size())});
-            refs.push_back({q_full, c, ph, -1, flip});
-          }
+    // 1. the elements (q_p, P, Q) this rank reads, asked once of their owners; pos(q, c) is the slot of its value
+    std::vector<std::vector<std::pair<int64_t, long>>> req_by_r(ranks);
+    for (long q_p = 0; q_p < nq_p; ++q_p)
+      for (long q_full : _parent_q_star[q_p])
+        for (long c = 0; c < ncols; ++c) {
+          auto const [P, Q, ph, flip] = image(q_full, c);
+          req_by_r[owner_grid[p_chunk[P] * nQ + q_chunk[Q]]].push_back({(int64_t(q_p) * n + P) * n + Q, q_full * ncols + c});
         }
+    std::vector<int> sc(ranks, 0), sd(ranks, 0), rc(ranks, 0), rd(ranks, 0);
+    std::vector<int64_t> send_req;
+    std::vector<long> pos(nk * ncols);
+    for (long r = 0; r < ranks; ++r) {
+      auto& v = req_by_r[r];
+      std::sort(v.begin(), v.end());
+      sd[r] = int(send_req.size());
+      for (auto const& [key, i] : v) {
+        if (long(send_req.size()) == sd[r] || send_req.back() != key) send_req.push_back(key);
+        pos[i] = long(send_req.size()) - 1;
       }
-      // Each source's distinct keys in increasing order, sent once; a ref reads its values at position pos of the
-      // reply, the slot of its key (nt_loc values per slot)
-      std::vector<int> sc(ranks, 0), sd(ranks, 0), rc(ranks, 0), rd(ranks, 0);
-      std::vector<int64_t> send_req;
-      for (long r = 0; r < ranks; ++r) {
-        auto& v = req_by_r[r];
-        std::sort(v.begin(), v.end());
-        sd[r] = int(send_req.size());
-        for (auto const& [key, i] : v) {
-          if (long(send_req.size()) == sd[r] || send_req.back() != key) send_req.push_back(key);
-          refs[i].pos = long(send_req.size()) - 1;
-        }
-        utils::check(long(send_req.size()) <= INT_MAX, "star_W_builder: request overflow");
-        sc[r] = int(send_req.size()) - sd[r];
-        std::vector<std::pair<int64_t, long>>().swap(v);
-      }
-      MPI_Alltoall(sc.data(), 1, MPI_INT, rc.data(), 1, MPI_INT, comm.get());
-      long tot_r = 0;
-      for (long r = 0; r < ranks; ++r) {
-        utils::check(rc[r] <= INT_MAX - tot_r, "star_W_builder: recv request overflow");
-        rd[r] = int(tot_r); tot_r += rc[r];
-      }
-      phase(0);
-      std::vector<int64_t> recv_req(tot_r);
-      MPI_Alltoallv(send_req.data(), sc.data(), sd.data(), MPI_INT64_T,
-                    recv_req.data(), rc.data(), rd.data(), MPI_INT64_T, comm.get());
-      phase(1);
-      // Values of the requests received from rank r: nt of r values each, so the counts (MPI int) are bounded here
-      std::vector<int> rc_val(ranks), rd_val(ranks), sc_val(ranks), sd_val(ranks);
-      long tot_r_val = 0, tot_s_val = 0;
-      for (long r = 0; r < ranks; ++r) {
-        const long nt_r = t_ranges(r, 1);
-        utils::check(long(rc[r]) * nt_r <= INT_MAX - tot_r_val && long(sc[r]) * nt_loc <= INT_MAX - tot_s_val,
-                     "star_W_builder: value exchange exceeds the MPI count");
-        rc_val[r] = int(rc[r] * nt_r); rd_val[r] = int(tot_r_val); tot_r_val += rc_val[r];
-        sc_val[r] = int(sc[r] * nt_loc); sd_val[r] = int(tot_s_val); tot_s_val += sc_val[r];
-      }
-      std::vector<ComplexType> send_val(tot_r_val);
-      const long mp0 = _dW_tau->origin()[2], mq0 = _dW_tau->origin()[3];
-      auto dW_loc = _dW_tau->local();
-      for (long r = 0; r < ranks; ++r) {
-        const long t0_r = t_ranges(r, 0), nt_r = t_ranges(r, 1);
-        for (long i = rd[r]; i < rd[r] + rc[r]; ++i) {
-          int64_t key = recv_req[i];
-          long sQ = long(key % n); key /= n;
-          long sP = long(key % n); key /= n;
-          long qp = long(key);
-          ComplexType* out = send_val.data() + rd_val[r] + (i - rd[r]) * nt_r;
-          for (long t = 0; t < nt_r; ++t) out[t] = dW_loc(t0_r + t, qp, sP - mp0, sQ - mq0);
-        }
-      }
-      phase(2);
-      std::vector<ComplexType> recv_val(tot_s_val);
-      MPI_Alltoallv(send_val.data(), rc_val.data(), rd_val.data(), MPI_CXX_DOUBLE_COMPLEX,
-                    recv_val.data(), sc_val.data(), sd_val.data(), MPI_CXX_DOUBLE_COMPLEX, comm.get());
-      phase(3);
-      for (auto const& rf : refs)
-        for (long t = 0; t < nt_loc; ++t) {
-          const ComplexType w = recv_val[rf.pos * nt_loc + t];
-          packed.local()(t, rf.q_full, rf.c, 0) = rf.ph * (rf.flip ? std::conj(w) : w);
-        }
-      phase(4);
+      utils::check(long(send_req.size()) <= INT_MAX, "star_W_builder: request overflow");
+      sc[r] = int(send_req.size()) - sd[r];
+      std::vector<std::pair<int64_t, long>>().swap(v);
     }
-    app_log(2, "response stars: parent B3 step 1 phases (rank 0, {} batches): requests {:.3f}, key exchange {:.3f}, "
-               "value fill {:.3f}, value exchange {:.3f}, scatter {:.3f} s",
-            (nq_p + batch_q - 1) / batch_q, t_phase[0], t_phase[1], t_phase[2], t_phase[3], t_phase[4]);
+    MPI_Alltoall(sc.data(), 1, MPI_INT, rc.data(), 1, MPI_INT, comm.get());
+    long tot_r = 0;
+    for (long r = 0; r < ranks; ++r) {
+      utils::check(rc[r] <= INT_MAX - tot_r, "star_W_builder: recv request overflow");
+      rd[r] = int(tot_r); tot_r += rc[r];
+    }
+    std::vector<int64_t> recv_req(tot_r);
+    MPI_Alltoallv(send_req.data(), sc.data(), sd.data(), MPI_INT64_T,
+                  recv_req.data(), rc.data(), rd.data(), MPI_INT64_T, comm.get());
+    // 2. one exchange per τ: a source replies to the ranks whose τ range holds it
+    auto t_ranges = tiles(comm, t0_dst, nt_loc, 0, 0, 0, 0);
+    const long mp0 = _dW_tau->origin()[2], mq0 = _dW_tau->origin()[3];
+    auto dW_loc = _dW_tau->local();
+    std::vector<int> rc_val(ranks), sc_val(ranks);
+    std::vector<ComplexType> send_val(tot_r), recv_val(send_req.size());
+    for (long t = 0; t < nh; ++t) {
+      const bool mine = t >= t0_dst && t < t0_dst + nt_loc;
+      for (long r = 0; r < ranks; ++r) {
+        const bool theirs = t >= t_ranges(r, 0) && t < t_ranges(r, 0) + t_ranges(r, 1);
+        rc_val[r] = theirs ? rc[r] : 0;
+        sc_val[r] = mine ? sc[r] : 0;
+        if (!theirs) continue;
+        for (long i = rd[r]; i < rd[r] + rc[r]; ++i) {
+          const int64_t key = recv_req[i];
+          send_val[i] = dW_loc(t, key / n / n, key / n % n - mp0, key % n - mq0);
+        }
+      }
+      MPI_Alltoallv(send_val.data(), rc_val.data(), rd.data(), MPI_CXX_DOUBLE_COMPLEX,
+                    recv_val.data(), sc_val.data(), sd.data(), MPI_CXX_DOUBLE_COMPLEX, comm.get());
+      if (!mine) continue;
+      for (long q_full = 0; q_full < nk; ++q_full)
+        for (long c = 0; c < ncols; ++c) {
+          auto const im = image(q_full, c);
+          const ComplexType w = recv_val[pos[q_full * ncols + c]];
+          W_q(q_full, c) = im.ph * (im.flip ? std::conj(w) : w);
+        }
+      to_R(t - t0_dst);
+    }
   }
   if (last) _dW_tau.reset();
-  lap("1 pack W(tau, q_full) from the Dyson solve");
+  check_real_R(comm, defect, "W_c(τ)");
+  ops.dW_tR_orbits.emplace(std::move(W_tR));
+  lap("1-2 W(t,R) on the orbits from the Dyson solve");
 
-  {
-    // W(t,R) is real on the pair columns (W(q)^† = W(q), W(-q) = W(q)^T): keep its real part
-    auto W_tR = lr_precompute_W_tRPQ(packed, _view_thc);
-    auto const loc = W_tR.local();
-    ops.dW_tR_orbits.emplace(lr_star_R{nda::array<double,3>(loc.extent(0), loc.extent(1), loc.extent(2)), reader});
-    std::array<double,2> defect{};
-    take_real_R(loc, ops.dW_tR_orbits->values.data(), defect);
-    check_real_R(comm, defect, "W_c(τ)");
-  }
-  packed = lr_W_operands::dArr_4D_t{}; // free packed immediately
-  lap("2 q -> R transform of W");
-
-  // true: every (iω, slot) matrix of the Dyson lies on one rank and the legs are read from the parent blocks
-  const bool shared_legs = _with_W_full && cache && ranks <= nh * nr;
   if (shared_legs) {
     if (!_parent_blocks) build_parent_blocks();
     cache->parent = _parent_blocks;
@@ -611,8 +564,8 @@ void star_W_builder::build_parent_blocks() {
   app_log(2, "response stars: irrep blocks of W on the {} parent IBZ q, {:.3f} GiB per node, maximum projection defect {:.3e}",
           nq_p, double(total) * sizeof(ComplexType) / (1L << 30), worst);
   _parent_blocks = std::move(blocks);
-  // true: every star set reads its legs from the blocks (none has fewer q representatives than the parent IBZ), so the
-  // W matrices and Z are not read any more
+  // The blocks are built in a pack with shared legs (ranks <= nh nr), and the star sets come in increasing number nr of
+  // representatives: every later set shares its legs too, so the W matrices and Z are not read any more
   if (ranks <= nh * nq_p) {
     _Wc.reset();
     _parent_Z.reset();

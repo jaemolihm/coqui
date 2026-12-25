@@ -871,9 +871,11 @@ std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
 
   // the solves of every H, so that the memory estimate of each driver covers the largest demand of the run
   std::vector<lr_phase> phases;
+  std::optional<std::pair<long, double>> orbit_columns;   // of the parent group, with a Σ
+  if (has_sigma) orbit_columns = star_pair_columns(*mpi, thc, common.parent_stars->operations, ft.nt_f());
   for (auto const& irreps : groups) {
-    auto& phase = phases.emplace_back(lr_phase{common, star_slot_sizes(*mpi, thc, set.subgroup_operations(irreps.front()), common.parent_stars->operations, Q,
-                                                                       ft.nt_f(), has_sigma)});
+    auto& phase = phases.emplace_back(lr_phase{common, star_slot_sizes(*mpi, thc, set.subgroup_operations(irreps.front()),
+                                                                       orbit_columns, Q, ft.nt_f())});
     phase.slots.w_blocks = options.w_irrep_blocks && kernel.sigma_G_dW;
     // Δμ and the Δμ response of the driver: only for the identity irrep, the sources of the others have ΔN = 0
     phase.params.fix_density = common.fix_density &&

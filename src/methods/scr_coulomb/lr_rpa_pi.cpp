@@ -314,6 +314,8 @@ namespace methods {
       // Main loop over τ
       // ============================================
       _Timer.start("PI_LR_TAU_LOOP");
+      // one R row of G^R(β-τ) and of G^R(τ) on the pair columns, with response stars
+      std::vector<double> gm(_spatial ? _spatial->cols.size() : 0), gp(gm.size());
       for (long it = 0; it < nt_loc; ++it) {
         long it_global = it + t_origin;
         long it_beta_minus = nt_f - it_global - 1;
@@ -420,7 +422,6 @@ namespace methods {
           // G^R is real (conj(G^R) = G^R), read from the G0 orbits one R row per factor
           const double pi_scale = sp_factor / double(nkpts), eta = _character.eta;
           const long nc = pairs.cols.size();
-          std::vector<double> gp(nc), gm(nc);
           for (long r = 0; r < nkpts; ++r) {
             dG_tsRPQ.orbits->row(it, r, gp.data());
             dG_mtau_tsRPQ.orbits->row(it, r, gm.data());

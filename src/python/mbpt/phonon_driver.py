@@ -37,8 +37,8 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
                max_iter=50, tol=1e-8, fix_density=False, iter_alg=None,
                precond_method="none", precond_tol=None, precond_max_iter=None,
                reuse_W=False, recompute_W=None, screened_interaction_file=None,
-               save_DeltaG=False, save_response=True, nbnd_save=None, tr_pairing=None,
-               w_irrep_blocks=None, thc_symmetry=False, response_div_treatment=None, perturbation_symmetry=None):
+               save_DeltaG=False, nbnd_save=None, tr_pairing=None, w_irrep_blocks=None, thc_symmetry=False,
+               response_div_treatment=None, perturbation_symmetry=None, save_response=True):
     r"""
     Phonon linear response at wavevector q: the 3 n_atom bare phonon perturbations solved in one batch.
 
@@ -98,6 +98,9 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
         (IBZ) mean field, both made with ``thc_symmetry=True``. ``h_int`` is replaced by its full-BZ view in memory,
         ``recompute_W`` is on and, for method "GW" with ``efield=False``, ``tr_pairing`` and ``w_irrep_blocks``
         too. An option given explicitly wins.
+    max_iter, tol, fix_density, iter_alg, precond_method, precond_tol, precond_max_iter, reuse_W, recompute_W,
+    screened_interaction_file, save_DeltaG, nbnd_save, tr_pairing, w_irrep_blocks
+        Forwarded to run_lr; see run_lr. ``tr_pairing`` (ΔW on the TR-pair representatives, ΔΠ and ΔΣ on half of the pivot pairs) needs ``efield=False``.
     response_div_treatment : str or None
         Divergence treatment of the response head Δε⁻¹ at q = 0, for method "GW" (default None: that of the ground state).
         See run_lr, and run_lr_efield for ``efield=True``.
@@ -106,9 +109,6 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
     save_response : bool
         Write the per-mode response arrays DeltaDm, DeltaF and DeltaSigma (default True). False: they are not written;
         the hessian, niter and the other datasets are unchanged.
-    max_iter, tol, fix_density, iter_alg, precond_method, precond_tol, precond_max_iter, reuse_W, recompute_W,
-    screened_interaction_file, save_DeltaG, nbnd_save, tr_pairing, w_irrep_blocks
-        Forwarded to run_lr; see run_lr. ``tr_pairing`` (ΔW on the TR-pair representatives, ΔΠ and ΔΣ on half of the pivot pairs) needs ``efield=False``.
 
     Returns
     -------

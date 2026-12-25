@@ -142,7 +142,6 @@ struct lr_memory_sizes {
   long n_resp = 0;              ///< k slots of the response arrays
   double a2p_bytes_per_rank = 0.0;  ///< Y and C of the Σ projection to the band basis (two_stage_a2p_t)
   long W_tR_elements = 0;       ///< elements of W_c(t,R); 0: not held (real ones with response stars)
-  bool W_tR_columns = false;    ///< W_c(t,R) is real on the G0 pivot-pair orbits (response stars)
   long W_full_slots = 0;        ///< q rows of the caller's W_full(iω); 0: none held
   bool W_full_two_legs = false; ///< W_full(q+Q) too (response stars at Q != 0)
   long W_parent_elements = 0;   ///< node-shared irrep blocks of W on the parent IBZ q (lr_w_parent_blocks); then no W_full
@@ -370,13 +369,18 @@ struct lr_phase {
   lr_slot_sizes slots;
 };
 
+/// The pivot-pair orbits under `operations`, summed over the (P,Q) tiles of W(t,R) on nt_f imaginary times, and the busiest
+/// node's share of them over an even split, as star_W_builder::pack lays them out. Collective on mpi.comm.
+std::pair<long, double> star_pair_columns(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_t& thc,
+                                          std::vector<utils::symm_op> const& operations, long nt_f);
+
 /// The slot sizes of the response stars of `operations` at Q (crystal), without building the stars: the representatives of
-/// the k and q meshes and, with_pairs (a kernel with a Σ), the pivot-pair orbits of every (P,Q) tile of W(t,R) on nt_f
-/// imaginary times, under `operations` and under the full group `parent_operations`. Collective on mpi.comm.
+/// the k and q meshes and, for a kernel with a Σ, the pair columns under `operations` and `orbit_columns`, the
+/// star_pair_columns of the parent group. Collective on mpi.comm.
 lr_slot_sizes star_slot_sizes(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_t& thc,
                               std::vector<utils::symm_op> const& operations,
-                              std::vector<utils::symm_op> const& parent_operations, std::array<double, 3> const& Q, long nt_f,
-                              bool with_pairs);
+                              std::optional<std::pair<long, double>> const& orbit_columns, std::array<double, 3> const& Q,
+                              long nt_f);
 
 /**
  * @class lr_driver

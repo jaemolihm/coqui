@@ -246,21 +246,22 @@ struct star_case {
 };
 
 // chi(ops[g]) = exp(2 pi i j g / |H|) for the cyclic group ops = {S^g}. real: A(r,r') is replaced by its real part, so that
-// A(-k) = A(k)^* (at Q = 0, j = 0, eta = 1 the law of the unperturbed G: A(k) Hermitian, A(R) real).
+// A(-k) = A(k)^* (at Q = 0, j = 0, eta = 1 the law of the unperturbed G: A(k) Hermitian, A(R) real). n3: points of the third
+// direction of the pivot grid and k mesh (the ops act in the first two).
 static star_case make_star_case(std::vector<utils::symm_op> const& ops, long n, std::array<double, 3> const& Q, long j, int eta,
-                                bool real = false) {
-  const long np = n * n, nk = n * n, ng = ops.size();
+                                bool real = false, long n3 = 1) {
+  const long np = n * n * n3, nk = n * n * n3, ng = ops.size();
   const double tpi = 2.0 * std::numbers::pi;
   std::mt19937 gen(11);
   std::normal_distribution<double> dist;
   auto mf = std::make_shared<star_mock_mf>();
-  mf->grid = nda::array<long, 1>{n, n, 1};
+  mf->grid = nda::array<long, 1>{n, n, n3};
   mf->nb = np;
   mf->kpts = nda::array<double, 2>(nk, 3);
   for (long k = 0; k < nk; ++k) {
-    mf->kpts(k, 0) = double(k / n) / n;
-    mf->kpts(k, 1) = double(k % n) / n;
-    mf->kpts(k, 2) = 0.0;
+    mf->kpts(k, 0) = double(k / (n * n3)) / n;
+    mf->kpts(k, 1) = double(k / n3 % n) / n;
+    mf->kpts(k, 2) = double(k % n3) / n3;
   }
   auto points = nda::array<long, 1>(np);
   for (long P = 0; P < np; ++P) points(P) = P;
@@ -274,18 +275,21 @@ static star_case make_star_case(std::vector<utils::symm_op> const& ops, long n, 
   nda::array<ComplexType, 2> u(nk, np), v(nk, np);
   for (auto& x : u) x = ComplexType(dist(gen), dist(gen));
   for (auto& x : v) x = ComplexType(dist(gen), dist(gen));
-  auto cell = [&](long a, long b) { return (((a % n) + n) % n) * n + (((b % n) + n) % n); };
-  auto psi = [&](nda::array<ComplexType, 2> const& f, long k, std::array<double, 3> const& shift, std::array<long, 2> x) {
-    const double phase = tpi * ((c.thc.mf->kpts(k, 0) + shift[0]) * double(x[0]) + (c.thc.mf->kpts(k, 1) + shift[1]) * double(x[1])) / double(n);
-    return std::exp(ComplexType(0.0, phase)) * f(k, cell(x[0], x[1]));
+  auto wrap = [](long a, long m) { return ((a % m) + m) % m; };
+  auto cell = [&](std::array<long, 3> x) { return (wrap(x[0], n) * n + wrap(x[1], n)) * n3 + wrap(x[2], n3); };
+  auto psi = [&](nda::array<ComplexType, 2> const& f, long k, std::array<double, 3> const& shift, std::array<long, 3> x) {
+    const double phase = tpi * ((c.thc.mf->kpts(k, 0) + shift[0]) * double(x[0]) / double(n) +
+                                (c.thc.mf->kpts(k, 1) + shift[1]) * double(x[1]) / double(n) +
+                                (c.thc.mf->kpts(k, 2) + shift[2]) * double(x[2]) / double(n3));
+    return std::exp(ComplexType(0.0, phase)) * f(k, cell(x));
   };
   // grid point S x, S = ops[g] acting on crystal coordinates
-  auto rotate = [&](long g, std::array<long, 2> x) {
+  auto rotate = [&](long g, std::array<long, 3> x) {
     auto const& R = ops[g].R;
-    return std::array<long, 2>{std::lround(R(0, 0) * x[0] + R(0, 1) * x[1]), std::lround(R(1, 0) * x[0] + R(1, 1) * x[1])};
+    return std::array<long, 3>{std::lround(R(0, 0) * x[0] + R(0, 1) * x[1]), std::lround(R(1, 0) * x[0] + R(1, 1) * x[1]), x[2]};
   };
   // Σ_k psi_{k+Q}(x) psi_k(y)^*
-  auto A0 = [&](std::array<long, 2> x, std::array<long, 2> y) {
+  auto A0 = [&](std::array<long, 3> x, std::array<long, 3> y) {
     ComplexType s = 0.0;
     for (long k = 0; k < nk; ++k) s += psi(u, k, Q, x) * std::conj(psi(v, k, {0., 0., 0.}, y));
     return s;
@@ -295,14 +299,18 @@ static star_case make_star_case(std::vector<utils::symm_op> const& ops, long n, 
   for (long P = 0; P < np; ++P)
     for (long Qp = 0; Qp < np; ++Qp)
       for (long R = 0; R < nk; ++R) {
-        const std::array<long, 2> x{P / n, P % n}, y{Qp / n + n * (R / n), Qp % n + n * (R % n)};
+        const std::array<long, 3> cells{R / (n * n3), R / n3 % n, R % n3};
+        const std::array<long, 3> x{P / (n * n3), P / n3 % n, P % n3},
+            y{Qp / (n * n3) + n * cells[0], Qp / n3 % n + n * cells[1], Qp % n3 + n3 * cells[2]};
         ComplexType a = 0.0;
         for (long g = 0; g < ng; ++g)
           a += c.character.chi[g] * (A0(rotate(g, x), rotate(g, y)) + double(eta) * A0(rotate(g, y), rotate(g, x)));
         a /= double(ng);
         if (real) a = a.real();
         for (long k = 0; k < nk; ++k)
-          c.A(k, P, Qp) += std::exp(ComplexType(0.0, tpi * (c.thc.mf->kpts(k, 0) * double(R / n) + c.thc.mf->kpts(k, 1) * double(R % n)))) * a;
+          c.A(k, P, Qp) += std::exp(ComplexType(0.0, tpi * (c.thc.mf->kpts(k, 0) * double(cells[0]) +
+                                                           c.thc.mf->kpts(k, 1) * double(cells[1]) +
+                                                           c.thc.mf->kpts(k, 2) * double(cells[2])))) * a;
       }
   // 3. M(k) = X(k+Q)^† A(k) X(k)
   c.M = nda::array<ComplexType, 3>(nk, np, np);
@@ -596,12 +604,13 @@ TEST_CASE("response_pairs_parent_lift", "[pivot_symmetry]") {
 // with the complex k -> R transform of the lift on the H columns. The shifts L_Q - L_P are nonzero for some columns, so a
 // wrong sign of the shift fails.
 TEST_CASE("pair_orbit_reader_real_space", "[pivot_symmetry][pair_orbit_reader]") {
-  struct lift_case { std::vector<utils::symm_op> parent, H; long n; std::array<double, 3> Q; };
+  struct lift_case { std::vector<utils::symm_op> parent, H; long n; std::array<double, 3> Q; long n3 = 1; };
   const auto c4 = c4_symm_list(), c3 = c3_symm_list();
   double worst = 0, worst_imag = 0;
   for (auto const& m : {lift_case{c4, c4, 4, {0.5, 0.5, 0.}}, lift_case{c4, {c4[0], c4[2]}, 4, {0.5, 0., 0.}},
-                        lift_case{c4, {c4[0]}, 4, {0.25, 0., 0.}}, lift_case{c3, {c3[0]}, 3, {0., 0., 0.}}}) {
-    auto c = make_star_case(m.parent, m.n, {0., 0., 0.}, 0, 1, /*real=*/true);
+                        lift_case{c4, {c4[0]}, 4, {0.25, 0., 0.}}, lift_case{c3, {c3[0]}, 3, {0., 0., 0.}},
+                        lift_case{c4, {c4[0], c4[2]}, 4, {0.5, 0., 0.}, 3}}) {   // 4 x 4 x 3 mesh
+    auto c = make_star_case(m.parent, m.n, {0., 0., 0.}, 0, 1, /*real=*/true, m.n3);
     auto& mpi = *c.thc.context;
     response_stars parent(mpi.comm, c.thc, m.parent, {0., 0., 0.});
     response_stars stars(mpi.comm, c.thc, m.H, m.Q);
@@ -623,7 +632,8 @@ TEST_CASE("pair_orbit_reader_real_space", "[pivot_symmetry][pair_orbit_reader]")
       return out;
     };
     response_pairs columns(stars, *c.thc.mf, false, p0, nP, q0, nQ), orbits(parent, *c.thc.mf, false, p0, nP, q0, nQ);
-    auto reader = std::make_shared<pair_orbit_reader const>(parent, columns.cols, *c.thc.mf, p0, nP, q0, nQ);
+    auto reader = std::make_shared<pair_orbit_reader const>(parent, stars, *c.thc.mf, p0, nP, q0, nQ);
+    REQUIRE(reader->cols == columns.cols);
     REQUIRE(reader->orbits == orbits.map.reps);
     const long nc = columns.cols.size();
     lr_star_R stored{nda::array<double, 3>(1, nk, long(orbits.cols.size())), reader};

@@ -119,9 +119,8 @@ namespace methods {
        *
        * @param sDeltaSigma_tskij - [OUTPUT] LR self-energy (nts, ns, nkpts_ibz, nbnd, nbnd)
        * @param DeltaG_tskij      - [INPUT] LR Green's function (nts, ns, nkpts_ibz, nbnd, nbnd)
-       * @param dW_tRPQ           - [INPUT] W_c in THC+R-space (nt_half, nR, NP, NP)
-       *   Pre-transformed to R-space by lr_precompute_W_tRPQ.
-       *   Distribution: pgrid = (tpools, 1, np_P, np_Q).
+       * @param dW_tRPQ           - [INPUT] W_c in THC+R-space (lr_W_tR): the dense (nt_half, nR, NP, NP) tiles of
+       *   lr_precompute_W_tRPQ, pgrid (tpools, 1, np_P, np_Q), or with response stars the real G0 orbits (lr_star_R)
        * @param G_tskij           - [INPUT] Unperturbed Green's function (nts, ns, nkpts_ibz, nbnd, nbnd)
        * @param dDeltaW_tqPQ      - [INPUT] ΔW in THC+q-space (nt_half, nkpts, NP, NP)
        *   Axis order: (t, q, P, Q) — same τ-dist as dW_tRPQ.
@@ -160,9 +159,8 @@ namespace methods {
        *
        * @param sDeltaSigma_tskij - [OUTPUT] LR self-energy (nts, ns, nkpts_ibz, nbnd, nbnd)
        * @param DeltaG_tskij      - [INPUT] LR Green's function (nts, ns, nkpts_ibz, nbnd, nbnd)
-       * @param dW_tRPQ           - [INPUT] W_c in THC+R-space (nt_half, nR, NP, NP)
-       *   Pre-transformed to R-space by lr_precompute_W_tRPQ.
-       *   Distribution: pgrid = (tpools, 1, np_P, np_Q).
+       * @param dW_tRPQ           - [INPUT] W_c in THC+R-space (lr_W_tR): the dense (nt_half, nR, NP, NP) tiles of
+       *   lr_precompute_W_tRPQ, pgrid (tpools, 1, np_P, np_Q), or with response stars the real G0 orbits (lr_star_R)
        * @param thc               - [INPUT] THC-ERI handler
        * @param S_skij            - [INPUT] overlap; pass with eps_inv_head to have
        *   the term-1 divergence correction applied here. Omit both for the bare
@@ -411,7 +409,7 @@ namespace methods {
        * τ-slice of either is one contiguous local block.
        *
        * @param DeltaG_tskij   - [INPUT] LR Green's function (term 1), or nullptr
-       * @param dW_tRPQ        - [INPUT] W_c in R-space (t,R,P,Q), or nullptr
+       * @param dW_tRPQ        - [INPUT] W_c in R-space (lr_W_tR), or nullptr
        * @param G_tskij        - [INPUT] Unperturbed Green's function (term 2), or nullptr
        * @param dDeltaW_tqPQ   - [INPUT] ΔW in q-space (t,q,P,Q), or nullptr
        */

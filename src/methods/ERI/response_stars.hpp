@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -646,7 +647,8 @@ inline void lift_response_pairs(auto& slab, response_stars const& stars, respons
  *   M(R)_{PQ} = M(S^-1 R - L_P + L_Q)_{πP,πQ},   S^-1 r_P = r_{πP} + L_P,   M(R) = 1/nk Σ_k e^{-ik·R} M(k),
  * with S^-1 = operations[g].Rinv, π = op_perm(g,·), r_P the crystal coordinates of pivot P in [0,1) and g the operation
  * that takes (P,Q) to its orbit representative. One table of source R per distinct (g, L_Q - L_P mod mesh).
- * Used by star_W_builder::pack (W_c^R) and lr_driver (G^R) through lr_star_R.
+ * The maps (reps, pair_rep, pair_op) do not depend on the point, so they are built at Γ alone, without phase tables over the mesh.
+ * Built by star_W_builder::pack; read for W_c^R and G^R through lr_star_R.
  */
 struct pair_orbit_reader {
   std::vector<long> cols;                        ///< pair columns of H, p*nq + q of the tile
@@ -656,11 +658,14 @@ struct pair_orbit_reader {
   std::vector<std::array<long, 2>> entries;      ///< (column of H, orbit), sorted by (table, orbit)
   nda::array<long, 2> source_R;                  ///< (table, R)
 
-  pair_orbit_reader(response_stars const& parent, std::vector<long> cols_, auto const& mf, long p0, long np, long q0, long nq)
-      : cols(std::move(cols_)) {
+  pair_orbit_reader(response_stars const& parent, response_stars const& stars, auto const& mf, long p0, long np, long q0, long nq) {
     auto const& piv = parent.piv;
-    auto const map = make_pair_orbit_maps(piv, parent.operations, nda::array<double,2>(mf.kpts_crystal()), mf.kp_grid(),
-                                          p0, np, q0, nq, /*selection=*/nullptr, /*local_orbits=*/true);
+    const auto gamma = nda::array<double,2>::zeros({1, 3});
+    for (auto [p, q] : make_pair_orbit_maps(stars.piv, stars.operations, gamma, mf.kp_grid(), p0, np, q0, nq,
+                                            /*selection=*/nullptr, /*local_orbits=*/true).reps)
+      cols.push_back(p * nq + q);
+    auto const map = make_pair_orbit_maps(piv, parent.operations, gamma, mf.kp_grid(), p0, np, q0, nq,
+                                          /*selection=*/nullptr, /*local_orbits=*/true);
     orbits = map.reps;
     const std::array<long,3> mesh{mf.kp_grid()(0), mf.kp_grid()(1), mf.kp_grid()(2)};
     const std::array<long,3> grid{piv.mesh(0), piv.mesh(1), piv.mesh(2)};
@@ -741,7 +746,8 @@ inline void take_real_R(auto const& z, double* values, std::array<double,2>& def
   for (long i = 0; i < z.size(); ++i) {
     const ComplexType v = z.data()[i];
     values[i] = v.real();
-    defect[0] = std::max(defect[0], std::abs(v.imag()));
+    // a NaN or Inf counts as an infinite imaginary part, so that check_real_R aborts
+    defect[0] = std::max(defect[0], std::isfinite(std::abs(v)) ? std::abs(v.imag()) : std::numeric_limits<double>::infinity());
     defect[1] = std::max(defect[1], std::abs(v));
   }
 }
@@ -749,11 +755,11 @@ inline void take_real_R(auto const& z, double* values, std::array<double,2>& def
 /// Abort unless max |Im M(R)| <= 1e-7 max |M(R)| over all ranks of comm (the tolerance of the star law check)
 inline void check_real_R(auto& comm, std::array<double,2> defect, std::string const& what) {
   comm.all_reduce_in_place_n(defect.data(), 2, mpi3::max<>{});
-  const double rel = defect[1] > 0.0 ? defect[0] / defect[1] : 0.0;
+  const double rel = defect[0] > 0.0 ? defect[0] / defect[1] : 0.0;
   app_log(2, "response stars: {} in R space: max |Im| / max |M| = {:.3e}", what, rel);
   utils::check(rel <= 1e-7,
                "response stars: {} is not real in R space (max |Im| / max |M| = {:.3e} > 1e-7): M(k) is not Hermitian or "
-               "M(-k) != M(k)^T", what, rel);
+               "M(-k) != M(k)^T, or the array has NaN. For G, compute the ground state with thc_symmetry=True.", what, rel);
 }
 
 /// Rank-local G^R cache. The last axis is the dense tile flattened
@@ -763,17 +769,17 @@ inline void check_real_R(auto& comm, std::array<double,2> defect, std::string co
 struct lr_G_R_cache {
   nda::array<ComplexType,4> values;   // t, spin, R, column
   long t0, p0, q0, np, nq;
-  std::optional<std::vector<long>> cols;
+  std::optional<std::vector<long>> cols;    // empty with `orbits`, whose reader holds them
   std::optional<lr_star_R> orbits = std::nullopt;
 
   void check(long t, long nt, long ns, long nr, long p, long nP, long q, long nQ,
              std::optional<response_pairs> const& spatial) const {
-    long nc = cols ? long(cols->size()) : np*nq;
-    const bool shape_ok = orbits ? ns == 1 && orbits->reader->cols == *cols &&
-                                       orbits->values.shape() == std::array<long,3>{nt,nr,long(orbits->reader->orbits.size())}
+    auto const* ordered = orbits ? &orbits->reader->cols : cols ? &*cols : nullptr;
+    const long nc = ordered ? long(ordered->size()) : np*nq;
+    const bool shape_ok = orbits ? ns == 1 && orbits->values.shape() == std::array<long,3>{nt,nr,long(orbits->reader->orbits.size())}
                                  : values.shape() == std::array<long,4>{nt,ns,nr,nc};
     utils::check(t0 == t && p0 == p && q0 == q && np == nP && nq == nQ && shape_ok &&
-                 cols.has_value() == spatial.has_value() && (!cols || *cols == spatial->cols),
+                 bool(ordered) == spatial.has_value() && (!ordered || *ordered == spatial->cols),
                  "G^R cache tile or ordered pair columns disagree with the consuming kernel");
   }
 };

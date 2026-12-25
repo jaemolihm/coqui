@@ -585,6 +585,8 @@ namespace methods {
       field_probe_t probe{&_Timer};
 
       // === Step 2: Per-tau loop with inner minus_t loop ===
+      // one R row of W^R and of G^R on the pair columns, with response stars
+      std::vector<double> w_row(_spatial ? _spatial->cols.size() : 0), g_row(w_row.size());
       for (long it_local = 0; it_local < nt_loc; ++it_local) {
         long it_w = t_origin + it_local;  // global W tau index (first half: 0..nt_half-1)
 
@@ -728,15 +730,13 @@ namespace methods {
           // Term 2 reads the unperturbed G^R from the precomputed cache (τ for the forward pass,
           // β−τ for the backward pass), so the per-τ Primary→Aux + k→R FT are skipped.
           _Timer.start("SIGMA_HADPROD_R");
-          for (long s = 0; s < ns; ++s) {
-            if (_spatial) {
-              // Response stars: W^R and G^R are real, read from the G0 orbits one R row per factor
+          if (_spatial) {
+              // Response stars (nspin = 1): W^R and G^R are real, read from the G0 orbits one R row per factor
               auto& pairs = *_spatial;
               auto dg = reuse ? cached->values(it_local,0,nda::ellipsis{}).data() : pairs.first.data();
               auto const* G = do_term2 ? &*(minus_t ? dG_mtau_tsRPQ : dG_tsRPQ)->orbits : nullptr;
               const double inv_nk = 1.0 / double(nkpts);
               const long nc = pairs.cols.size();
-              std::vector<double> w_row(nc), g_row(nc);
               for (long r = 0; r < nkpts; ++r) {
                 if (do_term1) dW_tRPQ->orbits->row(it_local, r, w_row.data());
                 if (do_term2) G->row(it_local, r, g_row.data());
@@ -747,8 +747,7 @@ namespace methods {
                   pairs.first(r,j) = val * inv_nk;
                 }
               }
-              continue;
-            }
+          } else for (long s = 0; s < ns; ++s) {
             std::array<math::had_sum_term_t, 2> terms;
             long nterms = 0;
             if (do_term1)
