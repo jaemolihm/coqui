@@ -317,7 +317,10 @@ static star_case make_star_case(std::vector<utils::symm_op> const& ops, long n, 
   // grid point S x, S = ops[g] acting on crystal coordinates
   auto rotate = [&](long g, std::array<long, 3> x) {
     auto const& R = ops[g].R;
-    return std::array<long, 3>{std::lround(R(0, 0) * x[0] + R(0, 1) * x[1]), std::lround(R(1, 0) * x[0] + R(1, 1) * x[1]), x[2]};
+    auto const t = ops[g].translation();
+    return std::array<long, 3>{std::lround(R(0, 0) * x[0] + R(0, 1) * x[1] + double(n) * t(0)),
+                               std::lround(R(1, 0) * x[0] + R(1, 1) * x[1] + double(n) * t(1)),
+                               x[2] + std::lround(double(n3) * t(2))};
   };
   // Σ_k psi_{k+Q}(x) psi_k(y)^*
   auto A0 = [&](std::array<long, 3> x, std::array<long, 3> y) {
@@ -691,14 +694,26 @@ TEST_CASE("response_pairs_parent_lift", "[pivot_symmetry]") {
 // Compare, on the pair columns of stars of a subgroup H (a tile that does not start at pivot 0), G^R(R) of a real invariant
 // kernel read by pair_orbit_reader from the real parts of the G0 orbit columns (lift and k -> R of the G0 representatives)
 // with the complex k -> R transform of the lift on the H columns. The shifts L_Q - L_P are nonzero for some columns, so a
-// wrong sign of the shift fails.
+// wrong sign of the shift fails. The last cases have translations: C4 about the point (1/4, 0, 0) (t = c - R c) and a
+// glide plane {m_x | (0, 1/2, 0)}, where L_P contains -R^-1 t and dropping t aborts.
 TEST_CASE("pair_orbit_reader_real_space", "[pivot_symmetry][pair_orbit_reader]") {
   struct lift_case { std::vector<utils::symm_op> parent, H; long n; std::array<double, 3> Q; long n3 = 1; };
   const auto c4 = c4_symm_list(), c3 = c3_symm_list();
+  auto c4_shifted = c4;
+  for (auto& S : c4_shifted)
+    for (int a = 0; a < 3; ++a) S.ft(a) = 0.25 * S.R(a, 0) - (a == 0 ? 0.25 : 0.0);
+  nda::stack_array<double, 3, 3> mx;
+  mx() = 0.0;
+  mx(0, 0) = -1.0;
+  mx(1, 1) = 1.0;
+  mx(2, 2) = 1.0;
+  const std::vector<utils::symm_op> glide = {c4[0], {mx, mx, {0.0, -0.5, 0.0}}};
   double worst = 0, worst_imag = 0;
   for (auto const& m : {lift_case{c4, c4, 4, {0.5, 0.5, 0.}}, lift_case{c4, {c4[0], c4[2]}, 4, {0.5, 0., 0.}},
                         lift_case{c4, {c4[0]}, 4, {0.25, 0., 0.}}, lift_case{c3, {c3[0]}, 3, {0., 0., 0.}},
-                        lift_case{c4, {c4[0], c4[2]}, 4, {0.5, 0., 0.}, 3}}) {   // 4 x 4 x 3 mesh
+                        lift_case{c4, {c4[0], c4[2]}, 4, {0.5, 0., 0.}, 3},   // 4 x 4 x 3 mesh
+                        lift_case{c4_shifted, {c4_shifted[0]}, 4, {0., 0., 0.}}, lift_case{glide, {glide[0]}, 4, {0., 0., 0.}},
+                        lift_case{glide, glide, 4, {0., 0., 0.}}}) {
     auto c = make_star_case(m.parent, m.n, {0., 0., 0.}, 0, 1, /*real=*/true, m.n3);
     auto& mpi = *c.thc.context;
     response_stars parent(mpi.comm, c.thc, m.parent, {0., 0., 0.});

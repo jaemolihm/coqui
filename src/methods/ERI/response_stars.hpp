@@ -748,8 +748,9 @@ inline void lift_response_pairs(auto& slab, response_stars const& stars, respons
  * Reader of M(R) on the pair columns of the stars of H from an array on the orbits of the columns under the full group G0
  * (the stars `parent`), both restricted to one (P,Q) tile. M is real and invariant under G0: M(k)^† = M(k) and
  * M(-k) = M(k)^T give a real M(R), and the law M(k)_PQ = θ_P θ*_Q M(R_g^T k)_{πP,πQ} of make_pair_orbit_maps reads
- *   M(R)_{PQ} = M(S^-1 R - L_P + L_Q)_{πP,πQ},   S^-1 r_P = r_{πP} + L_P,   M(R) = 1/nk Σ_k e^{-ik·R} M(k),
- * with S^-1 = operations[g].Rinv, π = op_perm(g,·), r_P the crystal coordinates of pivot P in [0,1) and g the operation
+ *   M(R)_{PQ} = M(R_g^-1 R - L_P + L_Q)_{πP,πQ},   S^-1 r_P = r_{πP} + L_P,   M(R) = 1/nk Σ_k e^{-ik·R} M(k),
+ * with S = {R_g|t} = operations[g], S^-1 r = R_g^-1 (r - t) (the translation t enters through π and L_P only, its phase
+ * cancels in θ_P θ*_Q), π = op_perm(g,·), r_P the crystal coordinates of pivot P in [0,1) and g the operation
  * that takes (P,Q) to its orbit representative. One table of source R per distinct (g, L_Q - L_P mod mesh).
  * The maps (reps, pair_rep, pair_op) do not depend on the point, so they are built at Γ alone, without phase tables over the mesh.
  * Built by star_W_builder::pack; read for W_c^R and G^R through lr_star_R.
@@ -780,11 +781,12 @@ struct pair_orbit_reader {
     };
     // 1. L_P(g) = S^-1 r_P - r_{πP}
     auto lattice_shift = [&](long g, long P) {
-      auto const& S = parent.operations[g].Rinv;
+      auto const S = utils::inverse(parent.operations[g]);
+      auto const t = S.translation();
       auto const r = position(P), image = position(piv.op_perm(g, P));
       std::array<long,3> L{};
       for (int a = 0; a < 3; ++a) {
-        const double d = S(a,0) * r[0] + S(a,1) * r[1] + S(a,2) * r[2] - image[a];
+        const double d = S.R(a,0) * r[0] + S.R(a,1) * r[1] + S.R(a,2) * r[2] + t(a) - image[a];
         L[a] = std::llround(d);
         utils::check(std::abs(d - double(L[a])) < 1e-6, "pair_orbit_reader: S^-1 r_P - r_πP is not a lattice vector");
       }
@@ -801,7 +803,7 @@ struct pair_orbit_reader {
       auto it = table_of.try_emplace(key, long(table_of.size())).first;
       key_of[c] = {it->second, map.pair_rep(p, q), c};
     }
-    // 3. source R = S^-1 R - L_P + L_Q (mod mesh) of every table
+    // 3. source R = R_g^-1 R - L_P + L_Q (mod mesh) of every table
     source_R = nda::array<long,2>(long(table_of.size()), mf.nkpts());
     for (auto const& [key, t] : table_of) {
       auto const& S = parent.operations[key[0]].Rinv;
