@@ -339,15 +339,9 @@ namespace methods {
         // from its node-replicated ΔG, so the shared window needs no inter-host reduction.
         auto& local_team = _tau_mpi->node_comm;
         const long nr = _stars->k.representatives.size(), width = local_team.size();
-        const long pool = _tau_mpi->comm.size(), batches = (nr + width - 1) / width;
-        const bool compact_in = (n_resp == nr);
-        int eligible = (compact_in || width == pool || 2 * batches * pool <= nkpts) ? 1 : 0;
-        MPI_Allreduce(MPI_IN_PLACE, &eligible, 1, MPI_INT, MPI_MIN, mpi->comm.get());
-        if (eligible) {
-          _field_slab.emplace(std::addressof(local_team), std::array<long,3>{width,thc.Np(),thc.Np()}, false, true);
-          app_log(2, "response stars: Sigma representative lift {} / {} k, {} matrices per host in pool of {}",
-                  nr, nkpts, width, pool);
-        }
+        _field_slab.emplace(std::addressof(local_team), std::array<long,3>{width,thc.Np(),thc.Np()}, false, true);
+        app_log(2, "response stars: Sigma representative lift {} / {} k, {} matrices per host in pool of {}",
+                nr, nkpts, width, _tau_mpi->comm.size());
       }
       if (_tr_pairing) {
         utils::check(ns == 1 && MF->npol() == 1, "lr_gw: tr_pairing requires nspin = npol = 1");
@@ -581,8 +575,10 @@ namespace methods {
       utils::check(!dW_node || (do_term2 && dDeltaW_tqPQ->global_shape()[1] != nkpts),
                    "lr_gw: a node ΔW needs term 2 on the response stars");
       // true: ΔW is gathered from the node's copy of the tiles of the τ pool, filled here
-      const bool use_w_slab = (do_term2 && !dW_node && dDeltaW_tqPQ->global_shape()[1] != nkpts &&
-                               !_stars->local_W(*dDeltaW_tqPQ));
+      const bool compact_dW = do_term2 && !dW_node && dDeltaW_tqPQ->global_shape()[1] != nkpts;
+      // the tile layout of ΔW is fixed, so the collective test runs once
+      if (compact_dW && !_dW_tile_is_local) _dW_tile_is_local = _stars->local_W(*dDeltaW_tqPQ);
+      const bool use_w_slab = compact_dW && !*_dW_tile_is_local;
       if (use_w_slab) {
         auto shape = dDeltaW_tqPQ->global_shape();
         std::array<long, 3> slab_shape{shape[1], shape[2], shape[3]};
@@ -701,7 +697,8 @@ namespace methods {
             auto DeltaG_slice = (*DeltaG_tskij)(it_g, nda::ellipsis{});
             // DeltaX correction: the unperturbed G(τ) view is O_unpert (no copy)
             auto G_tau = unpert_G_slice(ibc, it_g);
-            if (_field_slab && !ibc)
+            utils::check(!_spatial || (_field_slab && !ibc), "lr_gw: response stars need Q = 0 and no IBC ΔX or tr_pairing");
+            if (_spatial)
               lift_response_pairs(*_field_slab, *_stars, *_spatial, *_fft_k, thc, DeltaG_slice,
                                   _spatial->first, origin[2], origin[3], _character, nullptr, nullptr, nullptr, &probe);
             else {
@@ -718,12 +715,12 @@ namespace methods {
               auto G_3D = nda::reshape(dG_skPQ.local(), shape_t<3>{ns, nkpts, NP_loc * NQ_loc});
               for (long s = 0; s < ns; ++s) {
                 if (_fft_k) {
-                  if (_field_slab && !ibc) {
+                  if (_spatial) {
+                    // the lift of the response stars left the pair columns in _spatial->first
                     probe.start("FIELD_FFT");
                     if (!_spatial->cols.empty()) _fft_k->k_to_R_mesh_ordered(_spatial->first, _spatial->first.extent(1) % 256 == 0);
                     probe.stop("FIELD_FFT");
-                  } else if (_spatial) _spatial->transform(*_fft_k, G_3D(s,nda::ellipsis{}), _spatial->first);
-                  else if (_pair_mask) _fft_k->k_to_R(G_3D(s, nda::ellipsis{}), G_3D(s, nda::ellipsis{}), _pair_mask->runs);
+                  } else if (_pair_mask) _fft_k->k_to_R(G_3D(s, nda::ellipsis{}), G_3D(s, nda::ellipsis{}), _pair_mask->runs);
                   else            _fft_k->k_to_R(G_3D(s, nda::ellipsis{}), G_3D(s, nda::ellipsis{}));
                 } else {
                   auto f_Rk = opt_sf_Rk->local();

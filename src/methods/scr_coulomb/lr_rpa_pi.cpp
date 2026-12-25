@@ -69,8 +69,7 @@ namespace methods {
     }
 
     void lr_rpa_pi::_setup_workspace(thc_reader_t& thc,
-                                      dArr_4D_t const& dDeltaPi_tqPQ, long ns,
-                                      bool compact_DeltaG) {
+                                      dArr_4D_t const& dDeltaPi_tqPQ, long ns) {
       if (_setup_done) return;
 
       auto mpi = thc.mpi();
@@ -130,14 +129,9 @@ namespace methods {
         // from its node-replicated ΔG, so the shared window needs no inter-host reduction.
         auto& local_team = _tau_mpi->node_comm;
         const long nr = _stars->k.representatives.size(), width = local_team.size();
-        const long pool = _tau_mpi->comm.size(), batches = (nr + width - 1) / width;
-        int eligible = (compact_DeltaG || width == pool || 2 * batches * pool <= nkpts) ? 1 : 0;
-        MPI_Allreduce(MPI_IN_PLACE, &eligible, 1, MPI_INT, MPI_MIN, mpi->comm.get());
-        if (eligible) {
-          _field_slab.emplace(std::addressof(local_team), std::array<long,3>{width,thc.Np(),thc.Np()}, false, true);
-          app_log(2, "response stars: Pi representative lift {} / {} k, {} matrices per host in pool of {}",
-                  nr, nkpts, width, pool);
-        }
+        _field_slab.emplace(std::addressof(local_team), std::array<long,3>{width,thc.Np(),thc.Np()}, false, true);
+        app_log(2, "response stars: Pi representative lift {} / {} k, {} matrices per host in pool of {}",
+                nr, nkpts, width, _tau_mpi->comm.size());
       }
       if (_tr_pairing) {
         utils::check(ns == 1 && MF->npol() == 1, "lr_rpa_pi: tr_pairing requires nspin = npol = 1");
@@ -250,7 +244,7 @@ namespace methods {
       // One-time setup (comm split, shm FT-coefficient windows, phase array),
       // built lazily on the first call and reused across SCF iterations. Kept
       // out of the kernel for readability.
-      _setup_workspace(thc, dDeltaPi_tqPQ, ns, compact_dG);
+      _setup_workspace(thc, dDeltaPi_tqPQ, ns);
       utils::check(!_spatial || (_field_slab && !ibc),
                    "lr_rpa_pi: response stars need Q = 0 and no IBC ΔX or tr_pairing");
 

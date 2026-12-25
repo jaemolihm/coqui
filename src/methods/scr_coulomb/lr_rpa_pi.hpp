@@ -191,8 +191,7 @@ namespace methods {
       /// FFT objects, phase array) on the first call.
       /// τ-dist parameters are read from dDeltaPi_tqPQ; no-op once built.
       void _setup_workspace(thc_reader_t& thc,
-                            dArr_4D_t const& dDeltaPi_tqPQ, long ns,
-                            bool compact_DeltaG = false);
+                            dArr_4D_t const& dDeltaPi_tqPQ, long ns);
 
     }; // lr_rpa_pi
   } // solvers

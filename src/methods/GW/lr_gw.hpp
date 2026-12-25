@@ -353,6 +353,7 @@ namespace methods {
       bool _defer_gather = false;   // true: the caller completes ΔΣ over the nodes (defer_sigma_gather)
       std::optional<math::shm::shared_array<nda::array_view<ComplexType,3>>> _field_slab;
       std::optional<math::shm::shared_array<nda::array_view<ComplexType,3>>> _w_slab;
+      std::optional<bool> _dW_tile_is_local;   // response_stars::local_W of the ΔW tiles; unset until the first call that needs it
       std::optional<dArr_loc_4D_t> _dG_skPQ;
       std::optional<sArr_2D_t> _sf_Rk, _sf_kR, _sf_qR;
       // Blocked-FFT k<->R transforms; COQUI_DEBUG_GEMM_FT=1 leaves these
