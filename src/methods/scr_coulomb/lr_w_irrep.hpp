@@ -23,8 +23,6 @@ inline pivot_symmetry_t lr_w_pivot_symmetry(auto& thc, auto const& parent) {
   pivot_symmetry_t ps;
   ps.pivots = nda::array<long,1>(thc.ri());
   ps.mesh = nda::array<long,1>(thc.rho_g().mesh());
-  for (auto const& op : parent)
-    utils::check(std::abs(op.ft(0)) + std::abs(op.ft(1)) + std::abs(op.ft(2)) < 1e-9, "LR W blocks require symmorphic operations");
   ps.op_perm = methods::detail::pivot_permutations(parent,ps.pivots,ps.mesh,methods::detail::sorted_pivot_list(ps.pivots));
   return ps;
 }

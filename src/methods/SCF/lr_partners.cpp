@@ -705,8 +705,10 @@ std::string partner_path_ineligible_reason(thc_reader_t& thc, std::array<double,
   if (mf.nspin() != 1 || mf.npol() != 1) return "spin-polarized or noncollinear mean field";
   if (!thc.dZ_incore()) return "the THC Coulomb kernel is not in core (storage = incore)";
   auto const& parent = *mf.parent_mf();
-  if (utils::has_translation(parent.symm_list()))
-    return "the symmetry operations of the mean field have fractional translations";
+  // at Q != 0 the operations with translations represent the little group of Q only up to phases, which are not implemented
+  const bool Q_is_zero = std::all_of(Q.begin(), Q.end(), [](double x) { return std::abs(x - std::round(x)) < 1e-6; });
+  if (!Q_is_zero && utils::has_translation(parent.symm_list()))
+    return "symmetry operations with fractional translations at Q != 0 are not supported";
   // 3. the other inputs
   if (options.dynamic_source) return "dynamic source";
   if (options.embedding) return "embedding";
