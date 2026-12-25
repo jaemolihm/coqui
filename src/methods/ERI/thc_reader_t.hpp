@@ -743,22 +743,28 @@ namespace methods {
 
       if(_X_shm.shape() != std::array<long,4>{_ns_in_basis*_npol_in_basis, _nkpts, _Np, x_range.size()})
         _X_shm = make_collocation_shm(x_range.size());
-      _X_shm.node_sync();
-      if (_mpi->node_comm.root()) {
-        auto Xloc = _X_shm.local();
-        nda::h5_read(grp, "collocation_matrix", Xloc);
-      }
-      _X_shm.node_sync();
+      // every rank of the node reads its k range of the collocation matrix (spin/polarization, k, P, a)
+      auto read_collocation = [&](auto& shm, std::string const& name) {
+        auto Xloc = shm.local();
+        // the slab reads below would accept a larger dataset: the shape is checked here (lengths: the four axes and re/im)
+        auto lengths = h5::array_interface::get_dataset_info(grp, name).lengths;
+        auto shape = Xloc.shape();
+        utils::check(lengths.size() >= shape.size() && std::equal(shape.begin(), shape.end(), lengths.begin()),
+                     "thc_reader_t::build: {} of {} does not have the shape of the collocation matrix of this run", name, _eri_file);
+        auto [k0, k1] = itertools::chunk_range(0, long(Xloc.extent(1)), long(_mpi->node_comm.size()), long(_mpi->node_comm.rank()));
+        shm.node_sync();
+        for (long id = 0; id < long(Xloc.extent(0)) && k1 > k0; ++id) {
+          auto X_k = Xloc(id, nda::range(k0, k1), nda::ellipsis{});
+          nda::h5_read(grp, name, X_k, std::tuple{id, nda::range(k0, k1), nda::range::all, nda::range::all});
+        }
+        shm.node_sync();
+      };
+      read_collocation(_X_shm, "collocation_matrix");
 
       if(x_range != y_range) {
         if(not _Y_shm.has_value() or _Y_shm.value().shape() != std::array<long,4>{_ns_in_basis*_npol_in_basis, _nkpts, _Np, y_range.size()})
           _Y_shm = make_collocation_shm(y_range.size());
-        _Y_shm.value().node_sync();
-        if (_Y_shm.value().node_comm()->root()) {
-          auto Yloc = _Y_shm.value().local();
-          nda::h5_read(grp, "Y_collocation_matrix", Yloc);
-        }
-        _Y_shm.value().node_sync();
+        read_collocation(_Y_shm.value(), "Y_collocation_matrix");
       }
 
       const bool read_Z   = (_storage == eri_storage_e::incore);

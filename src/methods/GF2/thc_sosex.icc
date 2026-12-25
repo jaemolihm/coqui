@@ -1991,13 +1991,13 @@ namespace methods {
         Sigma_kPR.all_reduce();
         Sigma_kPR.win().fence();
 
-        sSigma_tskij.win().fence();
+        sSigma_tskij.node_sync();
         for(size_t k = _context->comm.rank(); k < nkpts; k+=_context->comm.size()) {
           ComplexType factor = -1.0/(nkpts*nkpts);
           auto S_RP = nda::make_regular(factor * nda::transpose(loc_Sigma_kPR(k, nda::ellipsis{})));
           transform_Sigma(sSigma_tskij, S_RP, s, k, it, thc);
         }
-        sSigma_tskij.win().fence();
+        sSigma_tskij.node_sync();
       }
       _Timer.stop("EVALUATE_SIGMA_SOSEX");
     }

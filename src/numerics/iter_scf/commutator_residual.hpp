@@ -51,14 +51,14 @@ namespace iter_scf {
  * Sigma is exactly zero, the Sigma) slice, runs the (iw) gemm loop, w_to_tau's the
  * resulting C slice, and writes it into the caller-provided output view C_t_out.
  *
- * C_t_out is a node-shared window (pre-zeroed by its shared_array ctor): the (s,k)
- * partition is disjoint, so every rank writes distinct blocks and no reduce over
- * the node is needed — the caller only fences the window. Each (t,s,k) block is
+ * C_t_out is a node-shared window, not zeroed by the caller: the (s,k) partition is
+ * disjoint and covers every block, so every rank writes distinct blocks and no reduce
+ * over the node is needed — the caller only syncs the window. Each (t,s,k) block is
  * produced by exactly one rank of the node.
  *
  * @param comm    - [INPUT] communicator the (s,k) work is striped over
  * @param C_t_out - [OUTPUT] commutator in tau space; this rank fills its owned (s,k)
- *                  blocks (a node-shared window; the fence is the caller's
+ *                  blocks (a node-shared window; the sync is the caller's
  *                  responsibility)
  * @param FT      - [INPUT] imaginary-axis FT axes
  * @param G_t     - [INPUT] Green's function in tau space (rank 5)
@@ -171,7 +171,7 @@ void dyson_commutator(comm_t& comm, Arr_out&& C_t_out,
  * the density matrix of the previous accepted Heff.
  *
  * C_out is a window shared by the ranks of `comm`; each rank writes distinct (s,k) blocks, so
- * the caller only fences the window.
+ * the caller only syncs the window.
  *
  * @param comm  - [INPUT] communicator the (s,k) work is striped over (the ranks sharing C_out)
  * @param C_out - [OUTPUT] commutator, shape (ns,nk,nao,nao)

@@ -128,7 +128,7 @@ lr_driver::lr_driver(simple_dyson& dyson, nda::array<double, 1> const& q_vec)
                   "LR_DRIVER_PRESETUP", "LR_DRIVER_SETUP_G_TAU", "LR_DRIVER_SETUP_W", "LR_DRIVER_SETUP_G_R",
                   "LR_DRIVER_SETUP_DELTAMU", "LR_DRIVER_SETUP_ALLOC", "LR_DRIVER_SETUP_IBC", "LR_RESET",
                   "LR_DYSON", "LR_HF", "LR_GW_SIGMA",
-                   "LR_GW_PI", "LR_GW_PI_WAIT", "LR_GW_W", "LR_QPGW_STATIC",
+                   "LR_GW_SIGMA_LITTLE_GROUP", "LR_GW_PI", "LR_GW_PI_WAIT", "LR_GW_W", "LR_QPGW_STATIC",
                    "LR_ITER_ALG", "LR_PRECOND", "LR_PRECOND_START", "LR_SAVE", "LR_CONVERGENCE",
                    "LR_FINAL_KERNEL"}) {
     _Timer.add(v);
@@ -370,11 +370,11 @@ void lr_driver::lr_setup(
                                  sizeof(ComplexType) / double(_mpi->comm.size());
   }
   if (K.has_sigma()) {
-    // Y: (k, s, P_loc, b), in batches that keep it within ns·nk·nb²; C: the k chunk (s, k, a, b) of the rank's P row.
+    // Y: (k, s, P_loc, b); C: the k chunk (s, k, a, b) of the rank's P row.
     // The last P tile takes the remainder
     const auto grid = std::get<0>(utils::lr_W_q_local_dist(_mpi->comm.size(), (_nts + 1) / 2, thc.Np(), _mpi->ranks_per_node));
     const long NP_loc = thc.Np() - (grid[2] - 1) * (thc.Np() / grid[2]), nk_C = (_n_resp + grid[3] - 1) / grid[3];
-    _a2p_bytes_per_rank = double(_ns) * _nbnd * (_n_resp * std::min(NP_loc, long(_nbnd)) + nk_C * _nbnd) * sizeof(ComplexType);
+    _a2p_bytes_per_rank = double(_ns) * _nbnd * (_n_resp * NP_loc + nk_C * _nbnd) * sizeof(ComplexType);
   }
   lr_memory_sizes mem;
   mem.NP = thc.Np();
@@ -555,7 +555,7 @@ void lr_driver::lr_setup(
  * Allocate the forward and the backward ΔG^R caches of the field_ibz GW kernel if they fit in the memory of every node.
  * Called once per phase by apply_kernel_gw in its first call, before Π allocates its own buffers. Σ reads both legs from
  * the caches instead of lifting ΔG again. The decision counts the caches and every array that is allocated after it while
- * they live (ΔΠ, the W solve, Π's dense lift and Π's and Σ's pair buffers and slabs, Σ's gather of ΔW and projection to the
+ * they live (ΔΠ, the W solve, Σ's ΔΣ_PQ buffer and Π's and Σ's pair buffers and slabs, Σ's gather of ΔW and projection to the
  * band basis, the rest of the accelerator history), from the extents of this rank's tile, and logs the itemized sum once.
  * Both legs if they fit, else the forward leg alone, else none: Σ then recomputes what is not cached.
  */
@@ -577,19 +577,19 @@ void lr_driver::allocate_dG_R_caches(const lr_params& p, long field_slots, long 
   // node planes), and, without the node planes, as many of guest ΔΠ buffers
   const bool lending = blocks && blocks->frequency_W;
   const double bytes_lend = lending ? double(blocks->max_node_bytes) / double(_mpi->node_comm.size()) * (planes ? 1.0 : 2.0) : 0.0;
-  const double bytes_lift = double(_ns) * nR * g.np * g.nq * B;   // Π's dense lift ΔG(s,R,P,Q), reused by Σ
+  const double bytes_Sigma_PQ = double(_ns) * _n_resp * g.np * g.nq * B;   // ΔΣ_PQ(s, representatives, P, Q)
   const double bytes_pairs = 2.0 * 2.0 * nR * ncols * B;   // first and second of the pair buffers of Π and of Σ
   const double bytes_slabs = 2.0 * double(Np) * Np * B;   // the node slabs of Π and Σ, one (Np,Np) matrix per rank
   const double bytes_hist = _accel_hist_bytes_per_rank;   // the accelerator history, allocated as the iteration proceeds
   // Σ's gather of one τ of ΔW, shared by the ranks of a τ pool on a node (lr_gw: _w_slab, not needed if the tiles are closed under the
   // operations); the node planes have none
   const double bytes_gather = planes ? 0.0 : double(field_slots) * Np * Np * B / std::min(double(Np) * Np / double(g.np * g.nq), double(_mpi->node_comm.size()));
-  const double bytes_other = bytes_dPi + bytes_W + bytes_lend + bytes_lift + bytes_pairs + bytes_slabs + bytes_gather + _a2p_bytes_per_rank + bytes_hist;
+  const double bytes_other = bytes_dPi + bytes_W + bytes_lend + bytes_Sigma_PQ + bytes_pairs + bytes_slabs + bytes_gather + _a2p_bytes_per_rank + bytes_hist;
   // 2. Log the sum per node (rank 0's node) once
   const double ranks = double(_mpi->node_comm.size());
-  app_log(2, "response stars: arrays allocated after the dG^R caches, GB on this node: dPi {:.1f}, W solve {:.1f}, Pi dense lift {:.1f}, "
+  app_log(2, "response stars: arrays allocated after the dG^R caches, GB on this node: dPi {:.1f}, W solve {:.1f}, Sigma_PQ {:.1f}, "
              "pair buffers {:.1f}, slabs {:.1f}, dW gather {:.1f}, Sigma projection {:.1f}, accelerator history {:.1f}, W lending (at most) {:.1f}; sum {:.1f}",
-          ranks * bytes_dPi / 1e9, ranks * bytes_W / 1e9, ranks * bytes_lift / 1e9, ranks * bytes_pairs / 1e9,
+          ranks * bytes_dPi / 1e9, ranks * bytes_W / 1e9, ranks * bytes_Sigma_PQ / 1e9, ranks * bytes_pairs / 1e9,
           ranks * bytes_slabs / 1e9, ranks * bytes_gather / 1e9, ranks * _a2p_bytes_per_rank / 1e9, ranks * bytes_hist / 1e9, ranks * bytes_lend / 1e9, ranks * bytes_other / 1e9);
   auto new_cache = [&] { return lr_G_R_cache{nda::array<ComplexType,4>(g.values.shape()),g.t0,g.p0,g.q0,g.np,g.nq,g.cols}; };
   // 3. Both legs if they fit, else the forward leg alone, else none
@@ -602,10 +602,10 @@ void lr_driver::allocate_dG_R_caches(const lr_params& p, long field_slots, long 
 }
 
 template<typename Array_t>
-void lr_driver::average_little_group(Array_t& a, const lr_params& p) {
+void lr_driver::average_little_group(Array_t& a, const lr_params& p, std::optional<std::vector<long>> const& lead) {
   // field_ibz: remove the numerical error that breaks the little group of k from a kernel output (response_stars::project_little_group)
   if (p.stars)
-    _little_group_defect = std::max(_little_group_defect, p.stars->project_little_group(*_mpi, a, p.character));
+    _little_group_defect = std::max(_little_group_defect, p.stars->project_little_group(*_mpi, a, p.character, lead));
 }
 
 void lr_driver::apply_kernel_gw(
@@ -621,6 +621,19 @@ void lr_driver::apply_kernel_gw(
   const auto* dc = (p.embedding && p.embedding->dc) ? &(*p.embedding->dc) : nullptr;
   nda::array<long, 1> kpq_map;  // the k+Q (= q+Q) map; local_projection takes it 64-bit
   if (p.embedding) kpq_map = nda::array<long, 1>(_lr_dyson.kpq_map());
+  // ΔΣ(τ) stays on the τ slabs of each node through the per-τ steps (divergence correction, little-group average) and is gathered after them.
+  // The upfold of the embedding needs every τ, and the split terms are summed over all τ.
+  gw_solver.defer_sigma_gather(!p.embedding && !p.split_sigma_terms);
+  // The little-group average of ΔΣ on the τ this node holds, then the gather over the nodes
+  auto average_and_complete_sigma = [&]() {
+    std::vector<long> lead;   // the leading axes of ΔΣ are (τ, spin)
+    for (long it : gw_solver.sigma_tau_points(_nts))
+      for (long s = 0; s < _ns; ++s) lead.push_back(it * _ns + s);
+    _Timer.start("LR_GW_SIGMA_LITTLE_GROUP");
+    average_little_group(sSigma_tskij_out, p, lead);
+    _Timer.stop("LR_GW_SIGMA_LITTLE_GROUP");
+    gw_solver.complete_sigma(sSigma_tskij_out);
+  };
   if (!p.kernel.sigma_G_dW) {
     // Term 1 only: ΔΣ = -ΔG ⊙ W_c
     _Timer.start("LR_GW_SIGMA");
@@ -639,7 +652,7 @@ void lr_driver::apply_kernel_gw(
       local_projection::upfold_accumulate(sSigma_tskij_out, dSigma_imp_tsIab, p.embedding->C_skIai, p.embedding->W_rng,
                                           &kpq_map, ComplexType(1.0));
     }
-    average_little_group(sSigma_tskij_out, p);
+    average_and_complete_sigma();
     _Timer.stop("LR_GW_SIGMA");
     _mpi->comm.barrier();
     return;
@@ -752,7 +765,7 @@ void lr_driver::apply_kernel_gw(
         _sG_tskij->local(), dDeltaW_tqPQ, thc,
         _G_pair->first, _G_pair->second, ibc_ptr,
         &S_loc, p.eps_inv_head, &delta_eps_inv_head,
-        compact ? std::addressof(_lr_pi->field_lift_scratch()) : nullptr, forward, backward, dW_node);
+        forward, backward, dW_node);
   }
   // up_Σ(δΣ_imp - δΣ_dc[δG^loc, δW^loc])
   if (dc) {
@@ -763,7 +776,7 @@ void lr_driver::apply_kernel_gw(
     local_projection::upfold_accumulate(sSigma_tskij_out, dSigma_imp_tsIab, p.embedding->C_skIai, p.embedding->W_rng,
                                         &kpq_map, ComplexType(1.0));
   }
-  average_little_group(sSigma_tskij_out, p);
+  average_and_complete_sigma();
   _mpi->comm.barrier();
   _Timer.stop("LR_GW_SIGMA");
 }
@@ -1566,8 +1579,8 @@ void lr_driver::print_memory_estimate(lr_params const& p, lr_W_operands const* o
     }
   }
   // Π and Σ work buffers, nk·NP² arrays on each τ pool, and the Y and C arrays of the Σ projection to the band basis
-  // (two_stage_a2p_t) on each rank. Without response stars they are allocated and freed in their step. With response stars the
-  // ΔG lift of Π (of Σ without the ΔW rung), the projection arrays and the pair buffers are kept.
+  // (two_stage_a2p_t) on each rank. Without response stars they are allocated and freed in their step. With response stars Σ's
+  // ΔΣ_PQ buffer, the projection arrays and the pair buffers are kept.
   if (any_Sigma) {
     auto [grid, block] = utils::lr_W_q_local_dist(_mpi->comm.size(), nth, NP, _mpi->ranks_per_node);
     const long n_pools = grid[0];
@@ -1575,8 +1588,9 @@ void lr_driver::print_memory_estimate(lr_params const& p, lr_W_operands const* o
       arrays.push_back({name, fmt::format("{}x({},{},{})x{} pools", n_arrays, nq, NP, NP, n_pools),
                         double(n_arrays) * n_pools * aux4(1), true, life});
     };
-    if (on_stars) {
-      push_workspaces("ΔG lift (kept)", ns, PERSIST);
+    if (on_stars) {   // Σ's ΔΣ at the representatives
+      arrays.push_back({"ΔΣ_PQ (kept)", fmt::format("{}x({},{},{})x{} pools", ns, _n_resp, NP, NP, n_pools),
+                        double(ns) * n_pools * _n_resp * NP * NP, true, PERSIST});
     } else {
       if (needs_dW) push_workspaces("Π work buffers", ns + 2, T_PI);                        // ΔG, FT buffer, ΔΠ(R)
       push_workspaces("Σ work buffers", needs_dW ? 2 * ns + 1 : 2 * ns, T_SIGMA);          // ΔG, ΔΣ, ΔW(R)
@@ -1770,6 +1784,8 @@ void lr_driver::print_timers(solvers::lr_rpa_pi* pi_solver,
   app_log(2, "      - LR GW W (total):        {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_GW_W"), _Timer.number_of_calls("LR_GW_W"));
   if (scr_solver) scr_solver->print_subclocks(2, sub_indent);
   app_log(2, "      - LR GW Sigma (total):    {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_GW_SIGMA"), _Timer.number_of_calls("LR_GW_SIGMA"));
+  app_log(2, "{0}  - little-group average:      {1:8.3f} sec  {2:4d} calls", sub_indent, _Timer.elapsed("LR_GW_SIGMA_LITTLE_GROUP"),
+          _Timer.number_of_calls("LR_GW_SIGMA_LITTLE_GROUP"));
   // Summed over both Σ evaluators.
   if (gw_solver or gw_solver_term2)
     solvers::lr_gw::print_subclocks_all(2, sub_indent, {gw_solver, gw_solver_term2});

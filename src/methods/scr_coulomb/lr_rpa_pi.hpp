@@ -73,12 +73,6 @@ namespace methods {
         _character = character;
       }
 
-      // Borrow only after evaluate_lr_Pi returns. The next Π evaluation overwrites the whole tile.
-      dArr_4D_t& field_lift_scratch() {
-        utils::check(_spatial && _dDeltaG_skPQ, "field lift requires a completed spatial Π");
-        return *_dDeltaG_skPQ;
-      }
-
       template<int N>
       using shape_t = std::array<long, N>;
 
@@ -166,11 +160,7 @@ namespace methods {
       // Cached per-run setup, built lazily on the first evaluate_lr_Pi call by
       // _setup_workspace and reused across SCF iterations (comm split is
       // collective; shm windows are expensive to recreate). The τ-dist is fixed
-      // for the solver's lifetime, so a plain _setup_done guard suffices. The
-      // work buffer _dDeltaG_skPQ is not part of it: without response stars it is
-      // allocated and freed by each evaluate_lr_Pi. Member order matters: the darray buffer stores a pointer
-      // to _t_intra_comm, so the communicator must outlive (= be declared
-      // before) it.
+      // for the solver's lifetime, so a plain _setup_done guard suffices.
       using sArr_2D_t = math::shm::shared_array<nda::array_view<ComplexType, 2>>;
       bool _setup_done = false;
       std::optional<mpi3::communicator> _t_intra_comm;
@@ -182,7 +172,6 @@ namespace methods {
       // empty and uses the gemm path (coefficient matrices above) instead.
       std::optional<math::fft::fft_kR_t> _fft_k, _fft_q;
       nda::array<ComplexType, 1> _phase_ipR;
-      std::optional<dArr_4D_t> _dDeltaG_skPQ;
 
       /// Initialize _kpq_map from THC's mean-field k-points (lazy, once)
       void _init_kpq_map(thc_reader_t& thc);
@@ -191,8 +180,7 @@ namespace methods {
       /// FFT objects, phase array) on the first call.
       /// τ-dist parameters are read from dDeltaPi_tqPQ; no-op once built.
       void _setup_workspace(thc_reader_t& thc,
-                            dArr_4D_t const& dDeltaPi_tqPQ, long ns,
-                            bool compact_DeltaG = false);
+                            dArr_4D_t const& dDeltaPi_tqPQ, long ns);
 
     }; // lr_rpa_pi
   } // solvers

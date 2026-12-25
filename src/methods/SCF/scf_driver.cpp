@@ -84,10 +84,11 @@ auto scf_loop(MBState &mb_state, dyson_type &dyson, eri_t &mb_eri, const imag_ax
       *mpi, {mf->nspin(), mf->nkpts_ibz(), mf->nbnd(), mf->nbnd()}));
   mb_state.sDm_skij.emplace(math::shm::make_shared_array<Array_view_4D_t>(
       *mpi, {mf->nspin(), mf->nkpts_ibz(), mf->nbnd(), mf->nbnd()}));
-  mb_state.sG_tskij.emplace(math::shm::make_shared_array<Array_view_5D_t>(
-      *mpi, {FT.nt_f(), mf->nspin(), mf->nkpts_ibz(), mf->nbnd(), mf->nbnd()}));
-  mb_state.sSigma_tskij.emplace(math::shm::make_shared_array<Array_view_5D_t>(
-      *mpi, {FT.nt_f(), mf->nspin(), mf->nkpts_ibz(), mf->nbnd(), mf->nbnd()}));
+  // G and Sigma: striped (parallel page allocation; no MPI window, synchronize with node_sync) and without the zeroing pass, since the pages
+  // of the new /dev/shm files read as zero
+  const std::array<long, 5> G_shape = {FT.nt_f(), mf->nspin(), mf->nkpts_ibz(), mf->nbnd(), mf->nbnd()};
+  mb_state.sG_tskij.emplace(*mpi, G_shape, /*zero_init=*/false, /*striped=*/true);
+  mb_state.sSigma_tskij.emplace(*mpi, G_shape, /*zero_init=*/false, /*striped=*/true);
   mb_state.sS_skij.emplace(dyson.sS_skij());
   auto& sF_skij = mb_state.sF_skij.value();
   auto& sDm_skij = mb_state.sDm_skij.value();

@@ -131,30 +131,33 @@ double eval_corr_energy(comm_t& comm, const imag_axes_ft::IAFT &FT,
   int nw = FT.nw_f();
   auto [nts, ns, nkpts, nbnd, nbnd2] = G_shm.shape();
   nda::array<ComplexType, 2> SigmaG_ws(nw, ns);
-  nda::array<ComplexType, 4> Sigma_tski(nts, ns, nkpts, nbnd);
-  nda::array<ComplexType, 4> G_tski(nts, ns, nkpts, nbnd);
-  nda::array<ComplexType, 4> Sigma_wski(nw, ns, nkpts, nbnd);
-  nda::array<ComplexType, 4> G_wski(nw, ns, nkpts, nbnd);
-  auto SigmaG_ws_1D =
-      nda::reshape(SigmaG_ws, std::array<long, 1>{nw * ns});
-  auto Sigma_w_3D = nda::reshape(
-      Sigma_wski, std::array<long, 3>{nw * ns, nkpts, nbnd});
-  auto G_w_3D = nda::reshape(
-      G_wski, std::array<long, 3>{nw * ns, nkpts, nbnd});
+  SigmaG_ws() = ComplexType(0.0);
 
   int size = comm.size();
   int rank = comm.rank();
   comm.barrier();
-  for (size_t i = rank; i < nbnd; i += size) {
-    Sigma_tski = Sigma_shm.local()(all, all, all, i, all);
-    G_tski = G_shm.local()(all, all, all, all, i);
-    FT.tau_to_w(Sigma_tski, Sigma_wski, imag_axes_ft::fermion);
-    FT.tau_to_w(G_tski, G_wski, imag_axes_ft::fermion);
-    for (size_t ws = 0; ws < nw * ns; ++ws) {
-      for (size_t ik = 0; ik < nkpts; ++ik ) {
-        SigmaG_ws_1D(ws) += k_weight(ik) * nda::blas::dot(Sigma_w_3D(ws, ik, all), G_w_3D(ws, ik, all));
-      }
-    }
+  // 1. SigmaG(iw, s) = sum_k w_k sum_ij Sigma_ij(k) G_ji(k). The items are (s, k, range of i), so that all ranks work also if ns*nk < size:
+  //    nparts ranges of i per (s, k)
+  const long nsk = long(ns) * long(nkpts);
+  const long nparts = std::min<long>(nbnd, (size + nsk - 1) / nsk);
+  for (long item = rank; item < nsk * nparts; item += size) {
+    const long sk = item / nparts, is = sk / nkpts, ik = sk % nkpts;
+    auto [i0, i1] = itertools::chunk_range(0, long(nbnd), nparts, item % nparts);
+    const long ni = i1 - i0;
+    // 2. Sigma_ij(tau) and Gt_ij(tau) = G_ji(tau) of the range, both (tau, i, j)
+    nda::array<ComplexType, 3> Sigma_t = Sigma_shm.local()(all, is, ik, nda::range(i0, i1), all);
+    nda::array<ComplexType, 3> G_t(nts, ni, nbnd);
+    auto G = G_shm.local();
+    for (long it = 0; it < long(nts); ++it)
+      for (long j = 0; j < long(nbnd); ++j)
+        for (long i = 0; i < ni; ++i) G_t(it, i, j) = G(it, is, ik, j, i0 + i);
+    nda::array<ComplexType, 3> Sigma_w(nw, ni, nbnd), G_w(nw, ni, nbnd);
+    FT.tau_to_w(Sigma_t, Sigma_w, imag_axes_ft::fermion);
+    FT.tau_to_w(G_t, G_w, imag_axes_ft::fermion);
+    auto Sigma_w_2D = nda::reshape(Sigma_w, std::array<long, 2>{nw, ni * nbnd});
+    auto G_w_2D = nda::reshape(G_w, std::array<long, 2>{nw, ni * nbnd});
+    for (long iw = 0; iw < nw; ++iw)
+      SigmaG_ws(iw, is) += k_weight(ik) * nda::blas::dot(Sigma_w_2D(iw, all), G_w_2D(iw, all));
   }
   comm.all_reduce_in_place_n(SigmaG_ws.data(), SigmaG_ws.size(),
                              std::plus<>{});
@@ -553,16 +556,17 @@ void init_mixing_state(utils::mpi_context_t<comm_t> &context, iter_scf::iter_scf
 // iteration. Called by solve_iterative at every DIIS step that stores an entry. Every node
 // computes the whole commutator into its own node-shared window, striped over (s,k) across the
 // ranks of the node (distinct blocks per rank, no reduce): G, F, Sigma are the same on every
-// node, so no internode sum is needed, only a fence. The node-local residual pays off when
+// node, so no internode sum is needed, only a node_sync. The node-local residual pays off when
 // ns*nk <= node size, since then every (s,k) block is computed by a distinct rank of each node.
 template<typename MPI_Context_t, typename X_t, typename Xt_t>
 auto compute_dyson_commutator_residual(MPI_Context_t &context, const imag_axes_ft::IAFT *FT,
                             const Xt_t& sG_tskij, X_t &sF_skij, Xt_t &sSigma_tskij, double mu,
                             const X_t& sS_skij, const X_t& sH0_skij) {
-  // 1. Zeroed node-shared output
+  // 1. Node-shared output, striped and without a zeroing pass (the pages of the new /dev/shm files read as zero; step 2 writes every block)
   auto [nt, ns, nk, nao, nao2] = sSigma_tskij.shape();
-  auto sC_t = math::shm::make_shared_array<Array_view_5D_t>(
-      context.comm, context.internode_comm, context.node_comm, {nt, ns, nk, nao, nao2});
+  math::shm::shared_array<Array_view_5D_t> sC_t(std::addressof(context.comm), std::addressof(context.internode_comm),
+                                                std::addressof(context.node_comm), {nt, ns, nk, nao, nao2},
+                                                /*zero_init=*/false, /*striped=*/true);
   sC_t.node_sync();
   // 2. C_t of every (s,k), striped over the ranks of this node
   iter_scf::dyson_commutator(
@@ -611,9 +615,13 @@ auto solve_iterative(utils::mpi_context_t<comm_t> &context, iter_scf::iter_scf_t
                                    [](auto a, auto b) { return std::abs(a) < std::abs(b); });
       conv_F =  std::abs((*Fmax_iter));
     }
-    auto Sigma_max_iter = max_element(sSigma_tskij.local().data(), sSigma_tskij.local().data()+sSigma_tskij.local().size(),
-                                      [](auto a, auto b) { return std::abs(a) < std::abs(b); });
-    conv_Sigma =  std::abs((*Sigma_max_iter));
+    // max|Sigma| over the piece of this rank of the node-replicated array; the maximum over all ranks is taken below
+    auto [S0, S1] = itertools::chunk_range(0, long(sSigma_tskij.local().size()), long(context.node_comm.size()), long(context.node_comm.rank()));
+    if (S1 > S0) {
+      auto Sigma_max_iter = max_element(sSigma_tskij.local().data() + S0, sSigma_tskij.local().data() + S1,
+                                        [](auto a, auto b) { return std::abs(a) < std::abs(b); });
+      conv_Sigma =  std::abs((*Sigma_max_iter));
+    }
     // The convergence decisions of the caller (loop exit, final checkpoint) must agree on every rank: take the maximum over
     // all ranks, as the mixing of later iterations does (conv_F is nonzero on the node roots only)
     context.comm.all_reduce_in_place_n(&conv_F, 1, boost::mpi3::max<>{});

@@ -472,7 +472,7 @@ public:
    * each with what is alive in it. The line "Peak with the unlisted memory included" is the memory in use on the node at
    * this point (measured, so with THC, the arrays of the caller and the processes) plus the listed arrays that are
    * allocated later; it is compared with what the node allows, and a warning is printed if it does not fit.
-   * With response stars the ΔG lift, the pair buffers and the Σ projection arrays are kept (listed as persistent, as the
+   * With response stars Σ's ΔΣ_PQ buffer, the pair buffers and the Σ projection arrays are kept (listed as persistent, as the
    * optional ΔG^R caches); without them the Π and Σ work buffers are listed in their steps.
    *
    * @param p        - [INPUT] the run: kernel, hessian, dynamic source, response stars
@@ -517,7 +517,7 @@ private:
   /// Average a ΔF or ΔΣ kernel output over the little group of each k (field_ibz; no-op without response stars).
   /// Called by apply_kernel and apply_kernel_gw inside the timer of the kernel that produced it.
   template<typename Array_t>
-  void average_little_group(Array_t& a, const lr_params& p);
+  void average_little_group(Array_t& a, const lr_params& p, std::optional<std::vector<long>> const& lead = std::nullopt);
 
   /**
    * Apply one whole kernel — the operator's p.kernel or the preconditioner's

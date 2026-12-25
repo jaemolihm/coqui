@@ -23,9 +23,9 @@ namespace methods {
         ::nda::range i_range(origin_i, end_i);
         auto Sigma_1D = ::nda::reshape(sSigma.local(), std::array<long, 1>{size});
         auto Sigma_exc_1D = ::nda::reshape(sSigma_exc.local(), std::array<long, 1>{size});
-        sSigma.win().fence();
+        sSigma.node_sync();
         Sigma_1D(i_range) += scale*Sigma_exc_1D(i_range);
-        sSigma.win().fence();
+        sSigma.node_sync();
       }
 
     template<nda::MemoryArray Array_5D_t>
@@ -56,9 +56,9 @@ namespace methods {
         _Timer.stop("EVALUATE_SIGMA_DIR");
       }
       _Timer.start("COMM");
-      sSigma_tskij.win().fence();
+      sSigma_tskij.node_sync();
       sSigma_tskij.all_reduce();
-      sSigma_tskij.win().fence();
+      sSigma_tskij.node_sync();
       _Timer.stop("COMM");
       app_log(2, " **** Cholesky GF2-direct solver end **** \n");
     }
@@ -105,7 +105,7 @@ namespace methods {
         setup_qk_to_k1(kmap); 
         _Timer.stop("ALLOC");
 
-        sSigma_tskij.win().fence();
+        sSigma_tskij.node_sync();
         for(size_t is = 0; is < ns; is++) 
         for(size_t k_t = dim0_rank; k_t < nkpts; k_t+=dim0_comm_size) 
         for(size_t q2 = 0; q2 < nkpts; q2++)
@@ -160,7 +160,7 @@ namespace methods {
             } // it
             _Timer.stop("EVALUATE_SIGMA_EXC");
         }
-        sSigma_tskij.win().fence();
+        sSigma_tskij.node_sync();
 
 
         //sSigma_tskij.local() *= (-1.0/(nkpts*nkpts)); 
