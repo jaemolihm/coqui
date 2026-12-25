@@ -273,7 +273,7 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
   long npol = _MF->npol();
   long nkpts = _MF->nkpts();
   long nkpts_ibz = _MF->nkpts_ibz();
-  // With response stars (field_ibz) ΔDm and ΔF hold the field representatives only, in slot order of the stars
+  // With response stars ΔDm and ΔF hold the representatives only, in slot order of the stars
   const long nk_resp = _stars ? long(_stars->k.representatives.size()) : nkpts_ibz;
   utils::check(sDeltaDm_skij.shape()[1] == nk_resp, "Shape mismatch: sDeltaDm_skij");
   utils::check(sDeltaF_skij.shape()[1] == nk_resp, "Shape mismatch: sDeltaF_skij");
@@ -282,7 +282,7 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
   // response_pairs, two_stage_a2p_t). That path is the only one that handles the stars, so
   // refuse what it does not carry: the δV exchange and the IBC correction (dense, all k), the full ΔF_PQ output (ΔF_PQ at all k),
   // spin or noncollinear mean fields, the gemm k<->R transform and a Hartree-only kernel (which ignores the stars).
-  const bool use_field_lift = (_stars != nullptr);   // true: the call is a field_ibz solve (lr_driver sets the stars of the phase)
+  const bool use_field_lift = (_stars != nullptr);   // true: the call is a solve on response stars (lr_driver sets the stars of the phase)
   if (use_field_lift) {
     utils::check(compute_exchange and ns == 1 and npol == 1 and _fft_k.has_value(),
                  "lr_hf: the field-symmetry path needs the exchange channel, one spin, one polarization and the FFT k<->R transform "

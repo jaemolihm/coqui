@@ -483,7 +483,7 @@ public:
    *
    * @param p        - [INPUT] the run: kernel, hessian, dynamic source, response stars
    * @param operands - [INPUT] the caller's W arrays; a W_full held there is resident also if this kernel does not read it
-   *                   (on field_ibz the one held in the field block cache is not listed in the Σ'' phase and phase X)
+   *                   (with response stars the one held in the field block cache is not listed in the Σ'' phase and phase X)
    * @param mem      - [INPUT] sizes lr_setup derives from the layouts
    */
   void print_memory_estimate(lr_params const& p, lr_W_operands const* operands, lr_memory_sizes const& mem);
@@ -520,7 +520,7 @@ public:
   const std::optional<nda::array<ComplexType, 5>>& DeltaWloc() const { return _DeltaWloc_tabcd; }
 
 private:
-  /// Average a ΔF or ΔΣ kernel output over the little group of each k (field_ibz; no-op without response stars).
+  /// Average a ΔF or ΔΣ kernel output over the little group of each k (response stars; no-op without).
   /// Called by apply_kernel and apply_kernel_gw inside the timer of the kernel that produced it.
   template<typename Array_t>
   void average_little_group(Array_t& a, const lr_params& p, std::optional<std::vector<long>> const& lead = std::nullopt);
@@ -648,14 +648,14 @@ private:
   std::optional<sArray_t<Array_view_5D_t>> _sG_tskij;  // unperturbed G(τ), fitted from lr_setup's G(iω)
   const lr_W_operands* _W_ops = nullptr;         // caller-owned W operands, read only (set by lr_setup)
   std::optional<lr_G_R_pair_t> _G_pair;  // equilibrium G^R pair of this driver (sigma_G_dW kernels), built by lr_setup
-  /// Forward ΔG^R(τ) written by Π and read by Σ in the same kernel call (field_ibz GW); allocated in the first call of the driver
+  /// Forward ΔG^R(τ) written by Π and read by Σ in the same kernel call (GW on response stars); allocated in the first call of the driver
   /// (one phase) if it fits in the node memory, empty otherwise (Σ recomputes it)
   std::optional<lr_G_R_cache> _forward_dG_R;
   std::optional<lr_G_R_cache> _backward_dG_R;   ///< ΔG^R(β-τ), Π's second leg and Σ's backward leg; only with _forward_dG_R
   bool _forward_dG_R_decided = false;
   double _accel_hist_bytes_per_rank = 0.0;   ///< the accelerator history (GCR basis or DIIS entries) per rank, striped over the global comm
   double _a2p_bytes_per_rank = 0.0;          ///< Y and C of the Σ projection to the band basis (two_stage_a2p_t), of the largest P tile
-  double _little_group_defect = 0.0;   ///< largest share of ΔF, ΔΣ removed by response_stars::project_little_group (field_ibz)
+  double _little_group_defect = 0.0;   ///< largest share of ΔF, ΔΣ removed by response_stars::project_little_group (response stars)
   std::optional<lr_ibc_DeltaX> _opt_ibc;
 
   // --- Per-perturbation buffers: allocated once. Each is either zeroed at the top

@@ -302,7 +302,8 @@ lr_partner_set find_lr_partners(utils::mpi_context_t<mpi3::communicator>& mpi, t
                                 nda::array_const_view<ComplexType, 5> DeltaH0_mskij) {
   const auto indices = mesh_operations(nda::array<double, 2>(thc.MF()->kpts_crystal()), parent_ops, Q);
   const bool gamma = utils::is_q_gamma(nda::array<double, 1>{Q[0], Q[1], Q[2]});
-  // at Q = 0 the stars of the group are the parent stars, on which the unperturbed G and W live
+  // at Q = 0 the stars of the group are the parent stars, on which the unperturbed G and W live; parent_response_stars
+  // takes the same mesh_operations (Q ≡ 0), so `indices` lists its operations in their order
   auto set = find_lr_partners(mpi, gamma ? parent_response_stars(mpi, thc, parent_ops)
                                          : std::make_unique<response_stars>(mpi.comm, thc, select_operations(parent_ops, indices), Q),
                               DeltaH0_mskij);

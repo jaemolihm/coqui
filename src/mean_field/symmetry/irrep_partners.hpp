@@ -66,7 +66,7 @@ struct irrep_partner_result_t {
 };
 
 /// |V_m| = sqrt(O_mm), and 0 for a vanishing mode: below 1e-12 of the largest norm a mode is rounding noise.
-/// Called by find_irrep_partners and, for the transpose parity of the same modes, by find_lr_partners.
+/// Called by find_irrep_partners and, for the same modes, by transpose_parity and partners_from_overlaps (lr_partners).
 std::vector<double> mode_norms(nda::matrix<ComplexType> const& O);
 
 namespace detail {

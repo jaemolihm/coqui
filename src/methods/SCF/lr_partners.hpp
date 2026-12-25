@@ -213,8 +213,8 @@ struct source_symmetry_error {
  * that its error enters the response only at second order in the hessian; the matrix at the representative alone would
  * enter at first order.
  *
- * Called by the linear-response drivers for the ΔH0 of one solve. Collective on the node communicator; every node fills its
- * own copy of sOut_skij = (s, slot, nb, nb).
+ * Called by the linear-response drivers for the ΔH0 of one solve. Collective on all ranks (mpi.comm); every node fills its own
+ * copy of sOut_skij = (s, slot, nb, nb).
  */
 source_symmetry_error partner_source(utils::mpi_context_t<mpi3::communicator>& mpi, lr_partner_set const& set, long irrep,
                                      nda::array_const_view<ComplexType, 1> coefficients, int eta,

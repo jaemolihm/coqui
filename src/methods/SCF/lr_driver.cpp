@@ -607,7 +607,7 @@ void lr_driver::allocate_dG_R_caches(const lr_params& p, long field_slots, long 
 
 template<typename Array_t>
 void lr_driver::average_little_group(Array_t& a, const lr_params& p, std::optional<std::vector<long>> const& lead) {
-  // field_ibz: remove the numerical error that breaks the little group of k from a kernel output (response_stars::project_little_group)
+  // Response stars: remove the numerical error that breaks the little group of k from a kernel output (response_stars::project_little_group)
   if (p.stars)
     _little_group_defect = std::max(_little_group_defect, p.stars->project_little_group(*_mpi, a, p.character, lead));
 }
@@ -1823,7 +1823,7 @@ void lr_driver::print_timers(solvers::lr_rpa_pi* pi_solver,
   if (_little_group_defect > 0.0)
     app_log(2, "response stars: largest little-group-breaking share removed from dF, dSigma = {:.3e}", _little_group_defect);
   if (_little_group_defect > 1e-6)
-    app_log(1, "  [WARNING] field_ibz: a share {:.3e} of dF or dSigma broke the little group of k and was removed. Numerical error is of the "
+    app_log(1, "  [WARNING] response stars: a share {:.3e} of dF or dSigma broke the little group of k and was removed. Numerical error is of the "
                "order 1e-9 or less: a term of the kernel may break the symmetry.", _little_group_defect);
   // The hessian clocks are reported by lr_hessian_t::print_timers.
 }

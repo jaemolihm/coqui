@@ -1129,13 +1129,15 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& orig_thc, ptree const& pt,
       path_settings.iter_params = iter_params;
       reason = partner_path_ineligible_reason(thc, Q, path_settings, {.recompute_W = options.recompute_W, .reuse_W = options.reuse_W});
     }
+    // C1 (only the identity maps the mesh onto itself): the field is solved on every k. The transpose stars of the partner
+    // path would halve the k points and are not used here
+    if (reason.empty() && mesh_operations(nda::array<double, 2>(mf->kpts_crystal()), parent_ops, Q).size() == 1)
+      reason = "no operation besides the identity maps the k mesh onto itself";
     if (reason.empty()) {
       set = find_lr_partners(*mpi, thc, parent_ops, Q, opt_V_mskij->local());
       utils::check(set.eta == -1, "run_lr_efield_calc: the velocity matrix must be odd under the transpose, v(-k) = -v(k)^T; "
                                   "its parity is {}.", set.eta);
-      // one operation: the three directions, one solve each, are what the partners would be
-      if (set.group->operations.size() == 1) reason = "no operation besides the identity maps the k mesh onto itself";
-      else if (set.operations.size() == 1) reason = "the velocity matrix breaks every operation of the point group";
+      if (set.operations.size() == 1) reason = "the velocity matrix breaks every operation of the point group";
     }
     if (reason.empty()) {
       // S(g)_ab = <v_a|S_g v_b> = Σ_c <v_a|v_c> R_cb(S_g): the finder's representation must be that of the vectors, which
