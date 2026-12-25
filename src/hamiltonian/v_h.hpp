@@ -140,7 +140,6 @@ void v_h(mpi_context_t<communicator,shared_communicator> &mpi,
 
   auto pr4d = nda::reshape(pr,std::array<long,4>{nb_per_blk,mesh(0),mesh(1),mesh(2)});
   math::nda::fft<true> F(pr4d);
-  nda::array<ComplexType,1> *Xft = nullptr;
   nda::stack_array<double, 3> Gs;
   Gs() = 0.0;
 
@@ -158,7 +157,7 @@ void v_h(mpi_context_t<communicator,shared_communicator> &mpi,
         k2g_rotate() = k2g();
         if(kp_symm(k) > 0) {
           utils::transform_k2g(false, symm_list[kp_symm(k)], Gs, mesh,
-                                 kpts(k_sym, all), k2g_rotate, Xft);
+                                 k2g_rotate);
         }
          
         for (auto p: nda::range(npol) ) {
@@ -412,7 +411,6 @@ void v_h(mpi_context_t<communicator,shared_communicator> &mpi,
 
     auto pb4d = nda::reshape(psi_b,std::array<long,4>{psi_b.extent(0),mesh(0),mesh(1),mesh(2)});
     math::nda::fft<true> F(pb4d);
-    nda::array<ComplexType,1> *Xft = nullptr;
     nda::stack_array<double, 3> Gs;
     Gs() = 0.0;
     memory::array<MEM,long,1> k2g_rotate(k2g.shape(0));
@@ -429,7 +427,7 @@ void v_h(mpi_context_t<communicator,shared_communicator> &mpi,
           k2g_rotate() = k2g();
           if(kp_symm(k) > 0)
             utils::transform_k2g(false, symm_list[kp_symm(k)], Gs, mesh,
-                                 kpts(k_sym,all), k2g_rotate, Xft);
+                                 k2g_rotate);
 
           for( auto p : range(npol) ) {
 

@@ -549,7 +549,6 @@ auto compute_mmn(utils::mpi_context_t<mpi3::communicator> &mpi, mf::MF &mf,
   auto wfc_g = mf.wfc_truncated_grid();
   auto fft2gv = wfc_g->fft_to_gv();
   nda::array<long,1> k2g(wfc_g->size());
-  nda::array<ComplexType,1> *Xft = nullptr;
   auto [ib_min,ib_max] = std::minmax_element(band_list.begin(),band_list.end());
   nda::range b_rng(*ib_min,*ib_max+1);
   nda::array<int,1> shifted_band_list = band_list;  // shift by b_rng.first() 
@@ -581,7 +580,7 @@ auto compute_mmn(utils::mpi_context_t<mpi3::communicator> &mpi, mf::MF &mf,
       // for dG = wann_kp(ik,all)-mf.kpts_crystal(kl) 
       utils::transform_k2g(false, mf.symm_list(0),
                            mf.kpts_crystal(kl)-wann_kp(ik,all),
-                           wfc_g->mesh(), wann_kp(ik,all), k2g, Xft);
+                           wfc_g->mesh(), k2g);
       for(auto [i,n] : itertools::enumerate(shifted_band_list)) 
         for(auto [j,m] : itertools::enumerate(k2g)) 
           if(fft2gv(m) >= 0)
@@ -605,7 +604,7 @@ auto compute_mmn(utils::mpi_context_t<mpi3::communicator> &mpi, mf::MF &mf,
         k2g() = wfc_g->gv_to_fft()();
         utils::transform_k2g(false, mf.symm_list(0),
                              mf.kpts_crystal(kr)-k_plus_b, 
-                             wfc_g->mesh(), k_plus_b, k2g, Xft);
+                             wfc_g->mesh(), k2g);
         for(auto [i,n] : itertools::enumerate(shifted_band_list))
           for(auto [j,nn] : itertools::enumerate(k2g)) 
             if(fft2gv(nn) >= 0)
@@ -653,7 +652,6 @@ auto compute_amn_projections(utils::mpi_context_t<mpi3::communicator> &mpi, mf::
   auto fft2gv = wfc_g->fft_to_gv();
   auto gvecs = wfc_g->g_vectors();
   nda::array<long,1> k2g(wfc_g->size());
-  nda::array<ComplexType,1> *Xft = nullptr;
   auto [ib_min,ib_max] = std::minmax_element(band_list.begin(),band_list.end());
   nda::range b_rng(*ib_min,*ib_max+1);
   nda::array<int,1> shifted_band_list = band_list;  // shift by b_rng.first() 
@@ -715,7 +713,7 @@ auto compute_amn_projections(utils::mpi_context_t<mpi3::communicator> &mpi, mf::
       // for dG = wann_kp(ik,all)-mf.kpts_crystal(kl) 
       utils::transform_k2g(false, mf.symm_list(0),
                            mf.kpts_crystal(kl)-wann_kp(ik,all),
-                           wfc_g->mesh(), wann_kp(ik,all), k2g, Xft);
+                           wfc_g->mesh(), k2g);
       for(auto [i,n] : itertools::enumerate(shifted_band_list)) 
         for(auto [j,m] : itertools::enumerate(k2g)) 
           if(fft2gv(m) >= 0)
@@ -838,7 +836,6 @@ auto compute_amn_projections_2(utils::mpi_context_t<mpi3::communicator> &mpi, mf
   auto fft2gv = wfc_g->fft_to_gv();
   auto gvecs = wfc_g->g_vectors();
   nda::array<long,1> k2g(wfc_g->size());
-  nda::array<ComplexType,1> *Xft = nullptr;
   auto [ib_min,ib_max] = std::minmax_element(band_list.begin(),band_list.end());
   nda::range b_rng(*ib_min,*ib_max+1);
   nda::array<int,1> shifted_band_list = band_list;  // shift by b_rng.first() 
@@ -898,7 +895,7 @@ auto compute_amn_projections_2(utils::mpi_context_t<mpi3::communicator> &mpi, mf
       // for dG = wann_kp(ik,all)-mf.kpts_crystal(kl) 
       utils::transform_k2g(false, mf.symm_list(0),
                            mf.kpts_crystal(kl)-wann_kp(ik,all),
-                           wfc_g->mesh(), wann_kp(ik,all), k2g, Xft);
+                           wfc_g->mesh(), k2g);
       for(auto [i,n] : itertools::enumerate(shifted_band_list)) 
         for(auto [j,m] : itertools::enumerate(k2g)) 
           if(fft2gv(m) >= 0)

@@ -1552,15 +1552,14 @@ auto thc::get_ZquG_Cquv_fft(nda::MemoryArrayOfRank<1> auto const& IPts,
   {
     nda::stack_array<double, 3> Gs;
     Gs() = 0;
-    nda::array<ComplexType,1> *Xft = nullptr;
     mpi->node_comm.barrier();
     for(int i=0; i<nsym-1; ++i) {
       if( mpi->node_comm.rank() != i%mpi->node_comm.size() ) continue;
       auto wfc_to_rho_sym = swfc_to_rho_sym.local()(i,all);
       wfc_to_rho_sym() = wfc_to_rho();
       // MAM: the kpt provided is irrelevant for now
-      utils::transform_k2g(false,symm_list[ksymms(i+1)],Gs,rho_g.mesh(),kpts(0,all),
-                           wfc_to_rho_sym,Xft);
+      utils::transform_k2g(false,symm_list[ksymms(i+1)],Gs,rho_g.mesh(),
+                           wfc_to_rho_sym);
     }
     mpi->node_comm.barrier();
   } else {
@@ -2279,7 +2278,6 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
   {
     nda::stack_array<double, 3> Gs;
     Gs() = 0;
-    nda::array<ComplexType,1> *Xft = nullptr;
     mpi->node_comm.barrier();
     for(int i=0; i<nsym-1; ++i) {
       if( mpi->node_comm.rank() != i%mpi->node_comm.size() ) continue;
@@ -2292,8 +2290,8 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
       auto wfc_to_rho_sym = swfc_to_rho_sym.local()(i,all);
       wfc_to_rho_sym() = wfc_to_rho();
       // MAM: the kpt provided is irrelevant for now
-      utils::transform_k2g(false,symm_list[ksymms(i+1)],Gs,rho_g.mesh(),kpts(0,all),
-                           wfc_to_rho_sym,Xft);
+      utils::transform_k2g(false,symm_list[ksymms(i+1)],Gs,rho_g.mesh(),
+                           wfc_to_rho_sym);
     }
     mpi->node_comm.barrier();
   }

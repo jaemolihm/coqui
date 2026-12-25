@@ -494,13 +494,13 @@ auto generate_consistent_fft_mesh(nda::ArrayOfRank<1> auto mesh,
  * corresponding to a k-point, k_in, and a symmetry operation, Rinv, 
  * this routine transform the indexes into those corresponding to the rotated kpoint
  * k_out = sg * k_in * Rinv, where sg = -1.0 when trev=true and 1.0 otherwise. 
- * In addition, if the provided pointer is not null, 
- * returns the multiplicative term associated with fractional translations.
  *
  * In general:
  *   k_out = sg * k_in * Rinv + Gs, Gs is a shift 
- *   G_out = sg * G_in * Rinv - Gs
- *   u ( G_out ) = u ( G_in ) * exp(-i sg * Rinv * (G_in + k_in) * T)
+ *   G_out = sg * (G_in * Rinv - Gs)
+ *
+ * The coefficients of an operation with a fractional translation t get the phase of G_out on top (translation_phases):
+ *   u ( G_out ) = exp(-2 pi i G_out.t) u ( G_in ), conj(u ( G_in )) under time reversal.
  *
  * Note: The rotation matrix, Rinv, is compatible with periodic boundary conditions
  * in 'G' space if and only if Rinv(i,j)*mesh(j)/mesh(i) is an integer, for all (i,j).
@@ -511,23 +511,17 @@ auto generate_consistent_fft_mesh(nda::ArrayOfRank<1> auto mesh,
  *   
  * On exit:
  *   k2g(n) = index of G_out(n).
- *   Xft(n) = exp(-i sg * Rinv * (G_in + k_in) * T)
  *
  */
 void transform_k2g(bool trev, 
                 nda::stack_array<double, 3, 3> const& Rinv, 
 		nda::stack_array<double, 3> const& Gs, 
 		nda::stack_array<long, 3> const& mesh, 
-		nda::ArrayOfRank<1> auto const& k_in,
-		nda::ArrayOfRank<1> auto &&k2g, 
-		nda::ArrayOfRank<1> auto *Xft)
+		nda::ArrayOfRank<1> auto &&k2g)
 {
   constexpr auto MEM = memory::get_memory_space<std::decay_t<decltype(k2g())>>();
   utils::check(mesh.size() == 3,"transform_k2g: mesh.size() != 3");
-  utils::check(k_in.size() == 3,"transform_k2g: k_in.size() != 3");
   utils::check(Gs.size()   == 3,"transform_k2g: Gs.size() != 3");
-  if( Xft != nullptr )
-    utils::check(Xft->size() == k2g.size(),"transform_k2g: Xft->size() != npw");
 
   // check that Rinv is compatible with mesh
   check_rotation_compatible_with_fft_mesh(mesh,Rinv,1e-6);
@@ -541,8 +535,6 @@ void transform_k2g(bool trev,
     utils::check(err==0, "Error in transform_k2g"); 
   } else {
 #if defined(ENABLE_DEVICE)
-    // MAM: no Xft yet 
-    utils::check(Xft == nullptr, "Finish fractional translations in GPU!");
     kernels::device::transform_k2g(trev,Rinv,Gs,mesh,k2g());
 #else
     static_assert(MEM!=HOST_MEMORY,"Error: Device dispatch without device support.");
@@ -554,11 +546,37 @@ void transform_k2g(bool trev,
 void transform_k2g(bool trev, symm_op const& S,
                 nda::ArrayOfRank<1> auto const& Gs,
                 nda::ArrayOfRank<1> auto const& mesh,
-                nda::ArrayOfRank<1> auto const& k_in,
-                nda::ArrayOfRank<1> auto &&k2g,
-                nda::ArrayOfRank<1> auto *Xft)
+                nda::ArrayOfRank<1> auto &&k2g)
 {
-  transform_k2g(trev,S.Rinv,Gs,mesh,k_in,k2g,Xft); 
+  transform_k2g(trev,S.Rinv,Gs,mesh,k2g); 
+}
+
+/**
+ * X(n) = exp(-2 pi i G(n).t), G(n) the integer G-vector (components in (-mesh_i/2, mesh_i/2]) of the FFT index k2g(n).
+ * The phase of the plane-wave coefficient at G = k2g(n) of an orbital moved by an operation with translation t,
+ * u_{Sk}(r) = u_k(S^-1 r); called with the index of G_out (after transform_k2g) by the orbital readers, the Hartree
+ * term, the D matrices and the THC interpolating vectors. mesh_i t_i must be an integer, so that the phase does not
+ * depend on the period of the mesh chosen for G.
+ */
+void translation_phases(nda::stack_array<double, 3> const& t,
+                        nda::ArrayOfRank<1> auto const& mesh,
+                        nda::ArrayOfRank<1> auto const& k2g,
+                        nda::ArrayOfRank<1> auto &&X)
+{
+  utils::check(X.size() == k2g.size(), "translation_phases: size mismatch: {} and {}", X.size(), k2g.size());
+  long NX = mesh(0), NY = mesh(1), NZ = mesh(2);
+  for (int d = 0; d < 3; ++d)
+    utils::check(std::abs(double(mesh(d)) * t(d) - std::round(double(mesh(d)) * t(d))) < 1e-6,
+                 "translation_phases: mesh ({},{},{}) does not fit the translation ({},{},{})", NX, NY, NZ, t(0), t(1), t(2));
+  for (long i : nda::range(k2g.size())) {
+    long n = k2g(i);
+    long n2 = n % NZ; if (n2 > NZ / 2) n2 -= NZ;
+    long n_ = n / NZ;
+    long n1 = n_ % NY; if (n1 > NY / 2) n1 -= NY;
+    long n0 = n_ / NY; if (n0 > NX / 2) n0 -= NX;
+    double phase = -2.0 * M_PI * (double(n0) * t(0) + double(n1) * t(1) + double(n2) * t(2));
+    X(i) = ComplexType(std::cos(phase), std::sin(phase));
+  }
 }
 
 /*
@@ -577,7 +595,7 @@ void transform_miller_indices(bool trev, symm_op const& S,
   utils::check(Gs.size()   == 3,"Size mismatch.");
   double sg = (trev?-1.0:1.0); 
 
-  // ignoring T and Xft term for now, need consistency (e.g. everything in crystal coords)
+  // indices only: the phase of a fractional translation is translation_phases of the rotated G
   for( auto i : nda::range(npw) ) {
 
     double n0(m(i,0)), n1(m(i,1)), n2(m(i,2));
@@ -937,7 +955,6 @@ void rotate_orbitals_to_symmetry_image(Bz_t const& bz,
 {
   decltype(nda::range::all) all;
   auto const& kp_symm = bz.kp_symm;
-  nda::array<ComplexType,1> *Xft = nullptr;
   nda::stack_array<double,3> kp, Gs;
   nda::array<double,2> RR0(3,3);
   auto const& fft_to_gv = wfc_g->fft_to_gv();
@@ -950,7 +967,7 @@ void rotate_orbitals_to_symmetry_image(Bz_t const& bz,
   nda::blas::gemv(1.0,nda::transpose(symms[kp_symm(k2)].R),kp,0.0,Gs);
   // 3. G -> (-1)^{trev} * ( G * Rinv * R0 - kp * R0 ) on the G vectors of the truncated wfc grid
   Gout() = wfc_g->gv_to_fft();
-  utils::transform_k2g(bz.kp_trev(k2),RR0,Gs,wfc_g->mesh(),kpts(ik,all),Gout,Xft);
+  utils::transform_k2g(bz.kp_trev(k2),RR0,Gs,wfc_g->mesh(),Gout);
   // 4. psi1(b, G) = psi0(b, R G), conjugated unless k2 is a time-reversal image
   psi1() = ComplexType(0.0);
   for( auto [i,n]: itertools::enumerate(Gout)) {
@@ -1373,7 +1390,6 @@ auto generate_dmatrix_old(utils::Communicator auto& comm,
   size_t ns = slist.extent(0);
   auto npw = mf.npw();
   auto mesh = mf.fft_grid_dim();
-  nda::array<ComplexType,1> *Xft = nullptr;
   memory::unified_array<long,2> k2g(1,mf.max_npw()); 
   nda::array<ComplexType,3> psi(2,nbnd,mf.max_npw());
   nda::stack_array<double,3> kp;
@@ -1418,7 +1434,7 @@ auto generate_dmatrix_old(utils::Communicator auto& comm,
         inv_map(b) = a;
       // get k2g for ik
       mf.get_k2g(nda::range(ik,ik+1),nda::range(npw(ik)),k2g_);
-      utils::transform_k2g(false,symms[slist(is)],kp,mesh,kpts(ik,all),k2g_(0,all),Xft);
+      utils::transform_k2g(false,symms[slist(is)],kp,mesh,k2g_(0,all));
       // rotate psi(k2)
       psi(1,all,all) = ComplexType(0.0);
       for( auto [i,n]: itertools::enumerate(k2g_))

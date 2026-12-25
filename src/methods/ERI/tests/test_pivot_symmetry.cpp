@@ -2141,12 +2141,11 @@ static void check_fft_grid_rotation_map(std::string const& mf_name) {
   for (long r : pts) fmax = std::max(fmax, std::abs(dft(g0, r)));
   // 2. every operation: scatter_S, and the grid map of S and (mutation) of S^-1
   long n_mutation_fails = 0;
-  nda::array<double, 1> Gs = {0.0, 0.0, 0.0}, kin = {0.0, 0.0, 0.0};
+  nda::array<double, 1> Gs = {0.0, 0.0, 0.0};
   auto symm_list = mf.symm_list();
   for (auto const& S : symm_list) {
     nda::array<long, 1> g_rot(g0);
-    nda::array<ComplexType, 1>* Xft = nullptr;
-    utils::transform_k2g(false, S, Gs, mesh, kin, g_rot, Xft);
+    utils::transform_k2g(false, S, Gs, mesh, g_rot);
     nda::array<long, 1> M(nnr), M_inv(nnr);
     methods::fft_grid_rotation_map(S, mesh, M);
     utils::symm_op Sinv{S.Rinv, S.R, S.ft};

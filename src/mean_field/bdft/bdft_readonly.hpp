@@ -170,6 +170,41 @@ auto make_swfc_maps(bdft_system const &sys,
   return sw2g;
 }
 
+// (isym, itrev, ig) -> phase of the coefficient of the IBZ plane wave ig moved by ksymms(isym) with time reversal itrev:
+// translation_phases of the rotated G (swfc_maps(1, isym, itrev, ig), an index of fft_mesh), conjugated at itrev = 1
+// because the readers conjugate the whole orbital after scattering it. (1,1,1) and unused without fractional
+// translations; unused for an operation without one. Called once per bdft_readonly. Collective.
+auto make_swfc_phases(bdft_system const &sys,
+                      nda::array<int, 1> const &ksymms,
+                      nda::ArrayOfRank<1> auto const &fft_mesh,
+                      math::shm::shared_array<nda::array_view<long, 4>> const &swfc_maps)
+-> math::shm::shared_array<nda::array_view<ComplexType, 3>> {
+  using arr_t = math::shm::shared_array<nda::array_view<ComplexType, 3>>;
+  decltype(nda::range::all) all;
+  bool translations = std::any_of(ksymms.begin(), ksymms.end(), [&](int s) {
+    return utils::has_translation(sys.bz().symm_list[s]);
+  });
+  if (not translations) return arr_t(*(sys.mpi), std::array<long, 3>{1, 1, 1});
+  auto w2g = swfc_maps.local();
+  long nsym = w2g.shape(1), ntrev = w2g.shape(2);
+  arr_t sphase(*(sys.mpi), std::array<long, 3>{nsym, ntrev, w2g.shape(3)});
+  sphase.set_zero();
+  auto phase = sphase.local();
+  long rank = sys.mpi->comm.rank(), np = sys.mpi->comm.size();
+  long ist = 0;
+  for (long is = 0; is < nsym; ++is) {
+    for (long it = 0; it < ntrev; ++it) {
+      if ((ist++) % np != rank) continue;
+      utils::translation_phases(sys.bz().symm_list[ksymms(is)].translation(), fft_mesh, w2g(1, is, it, all),
+                                phase(is, it, all));
+      if (it == 1) phase(is, it, all) = nda::conj(phase(is, it, all));
+    }
+  }
+  sphase.all_reduce();
+  sys.mpi->comm.barrier();
+  return sphase;
+}
+
 }
 
 // MAM: In some cases, you could generate a new h5 file with missing orbital information
@@ -285,6 +320,7 @@ public:
     wfc_g(other.wfc_g),
     ksymms(other.ksymms),
     swfc_maps(other.swfc_maps),
+    swfc_phases(other.swfc_phases),
     sk_to_n(other.sk_to_n),
     dmat( other.dmat ),
     _parent(other._parent) {}
@@ -693,6 +729,7 @@ public:
       ecut(other.ecut), fft_mesh(other.fft_mesh), 
       wfc_g(std::move(other.wfc_g)), ksymms(std::move(other.ksymms)),
       swfc_maps(std::move(other.swfc_maps)), 
+      swfc_phases(std::move(other.swfc_phases)),
       sk_to_n(std::move(other.sk_to_n)), dmat( std::move(other.dmat) ),
       _parent(std::move(other._parent)) {}
 
@@ -708,6 +745,7 @@ public:
     this->wfc_g = other.wfc_g;
     this->ksymms = other.ksymms;
     this->swfc_maps = other.swfc_maps;
+    this->swfc_phases = other.swfc_phases;
     this->_parent = other._parent;
     return *this;
   }
@@ -721,6 +759,7 @@ public:
     this->fft_mesh = other.fft_mesh;
     this->ksymms = std::move(other.ksymms);
     this->swfc_maps = std::move(other.swfc_maps);
+    this->swfc_phases = std::move(other.swfc_phases);
     this->wfc_g = std::move(other.wfc_g);
     this->_parent = std::move(other._parent);
     return *this;
@@ -929,6 +968,10 @@ public:
    */
   math::shm::shared_array<nda::array_view<long,4>> swfc_maps;
 
+  // phases of the fractional translations for the coefficients moved by swfc_maps (make_swfc_phases)
+  math::shm::shared_array<nda::array_view<ComplexType,3>> swfc_phases =
+      detail::make_swfc_phases(sys,ksymms,fft_mesh,swfc_maps);
+
   // Optional parent MF for in-memory full-BZ view (nullptr for standard HDF5 bdft_readonly).
   std::shared_ptr<mf::MF> _parent;
   long read_v0_from_parent(nda::array_view<ComplexType, 5> v0) const;
@@ -1026,8 +1069,6 @@ public:
       auto Ow = Orb(nda::range(r.size()));
       h5_read(*h5file, orb_prefix+"_s"+std::to_string(is) + 
                        "_k"+std::to_string(ik), Ow, std::tuple{m,r});
-      // MAM: fractional translations!!!
-      //if(ik >= sys.bz().nkpts_ibz and ft>0) Orb(r) *= Xft(r);
     } else {
       nda::array<ComplexType,1> Ow(ngm);
       h5_read(*h5file, orb_prefix+"_s"+std::to_string(is)+"_k"+
@@ -1037,6 +1078,10 @@ public:
       utils::check( it != ksymms.end(), "Error in orbital_from_h5_impl: Missing symmetry in ksymms: {}",sys.bz().kp_symm(ik));
       int isym = std::distance(ksymms.begin(),it); 
       auto w2g = swfc_maps.local()((OT=='w'?0:1), isym, (sys.bz().kp_trev(ik)?1:0), nda::range::all);
+      if(utils::has_translation(sys.bz().symm_list[sys.bz().kp_symm(ik)])) {
+        auto phase = swfc_phases.local()(isym, (sys.bz().kp_trev(ik)?1:0), nda::range::all);
+        for(long i=0; i<ngm; ++i) Ow(i) *= phase(i);
+      }
       if(r.first() > 0 or r.last() < ngm) {
         for( auto [i,n] : itertools::enumerate(w2g) )
           if( n >= r.first() and n < r.last() )
@@ -1073,8 +1118,6 @@ public:
       auto Ow = Orb(nda::range(nb_eff),nda::range(r.size()));      
       h5_read(*h5file, orb_prefix+"_s"+std::to_string(is)+"_k"+std::to_string(sys.bz().kp_to_ibz(ik)),
               Ow, std::tuple{nda::range(b0,b0+nb_eff),r});
-      // MAM: fractional translations!!!
-      //if(ik >= sys.bz().nkpts_ibz and ft>0) Orb(r_) *= Xft(r_);
     } else {
       nda::array<ComplexType,2> Ow(nb_eff,ngm);
       h5_read(*h5file, orb_prefix+"_s"+std::to_string(is)+"_k"+
@@ -1085,6 +1128,11 @@ public:
       utils::check( it != ksymms.end(), "Error in orbital_from_h5_impl: Missing symmetry in ksymms: {}",sys.bz().kp_symm(ik));
       int isym = std::distance(ksymms.begin(),it); 
       auto w2g = swfc_maps.local()((OT=='w'?0:1), isym, (sys.bz().kp_trev(ik)?1:0), nda::range::all);
+      if(utils::has_translation(sys.bz().symm_list[sys.bz().kp_symm(ik)])) {
+        auto phase = swfc_phases.local()(isym, (sys.bz().kp_trev(ik)?1:0), nda::range::all);
+        for(int b=0; b<nb_eff; ++b)
+          for(long i=0; i<ngm; ++i) Ow(b,i) *= phase(i);
+      }
       if(r.first() > 0 or r.last() < ngm) {
         for(int b=0; b<nb_eff; ++b)
           for( auto [i,n] : itertools::enumerate(w2g) )

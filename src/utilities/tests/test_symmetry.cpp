@@ -23,6 +23,7 @@
 // indices unless a tolerance is given.
 
 #include <array>
+#include <random>
 #include <set>
 #include <vector>
 
@@ -160,5 +161,68 @@ TEST_CASE("symmetry_fft_mesh_translations", "[utilities][symmetry]") {
       for (int i = 0; i < 3; ++i) REQUIRE(std::abs(mesh(i) * t(i) - std::round(mesh(i) * t(i))) < 1e-10);
     }
     REQUIRE(mesh == nda::array<long, 1>{10, 10, 12});
+  }
+}
+
+// transform_k2g + translation_phases, as the orbital readers use them: for random coefficients u(G) on a G sphere,
+// the coefficients moved to G_out = sg (G R^-1) and multiplied by the phase (before the final conjugation of a
+// time-reversal point) give u(S^-1 r), resp. conj(u(S^-1 r)), at every point of a 12^3 mesh. Direct sums; 1e-12 is
+// their round-off. Without the phase the defect is O(1) for the operations with a translation.
+TEST_CASE("symmetry_plane_wave_phase", "[utilities][symmetry]") {
+  auto ops = p3121_ops();
+  nda::stack_array<long, 3> mesh{12, 12, 12};
+  auto index = [](long m0, long m1, long m2) { return (((m0 + 12) % 12) * 12 + (m1 + 12) % 12) * 12 + (m2 + 12) % 12; };
+  std::vector<std::array<long, 3>> G;
+  for (long a = -2; a <= 2; ++a)
+    for (long b = -2; b <= 2; ++b)
+      for (long c = -2; c <= 2; ++c) G.push_back({a, b, c});
+  long ng = G.size();
+  std::mt19937 gen(3);
+  std::uniform_real_distribution<double> dis(-1.0, 1.0);
+  nda::array<ComplexType, 1> u(ng);
+  for (long i = 0; i < ng; ++i) u(i) = ComplexType(dis(gen), dis(gen)) / std::sqrt(double(ng));
+  auto signed_m = [](long n) {
+    std::array<long, 3> m = {n / 144, (n / 12) % 12, n % 12};
+    for (auto& v : m) if (v > 6) v -= 12;
+    return m;
+  };
+  auto value = [&](nda::array<long, 1> const& g, nda::array<ComplexType, 1> const& c, long r) {
+    auto rr = signed_m(r);
+    ComplexType s = 0.0;
+    for (long i = 0; i < ng; ++i) {
+      auto m = signed_m(g(i));
+      double ph = 2.0 * M_PI * double(m[0] * rr[0] + m[1] * rr[1] + m[2] * rr[2]) / 12.0;
+      s += c(i) * ComplexType(std::cos(ph), std::sin(ph));
+    }
+    return s;
+  };
+  nda::array<long, 1> g0(ng);
+  for (long i = 0; i < ng; ++i) g0(i) = index(G[i][0], G[i][1], G[i][2]);
+  nda::stack_array<double, 3> Gs{0.0, 0.0, 0.0};
+  for (auto const& S : ops) {
+    for (bool trev : {false, true}) {
+      nda::array<long, 1> g(g0), Sinv_r(12 * 12 * 12);
+      utils::transform_k2g(trev, S, Gs, mesh, g);
+      nda::array<ComplexType, 1> X(ng), c(ng), c_nophase(ng);
+      utils::translation_phases(S.translation(), mesh, g, X);
+      for (long i = 0; i < ng; ++i) {
+        ComplexType x = trev ? std::conj(X(i)) : X(i);
+        c(i) = u(i) * x;
+        c_nophase(i) = u(i);
+        if (trev) { c(i) = std::conj(c(i)); c_nophase(i) = std::conj(c_nophase(i)); }
+      }
+      for (long r = 0; r < Sinv_r.size(); ++r) Sinv_r(r) = r;
+      utils::transform_r(utils::inverse(S), mesh, Sinv_r);
+      double err = 0.0, err_nophase = 0.0;
+      for (long r = 0; r < Sinv_r.size(); r += 17) {
+        ComplexType ref = value(g0, u, Sinv_r(r));
+        if (trev) ref = std::conj(ref);
+        err = std::max(err, std::abs(value(g, c, r) - ref));
+        err_nophase = std::max(err_nophase, std::abs(value(g, c_nophase, r) - ref));
+      }
+      INFO("error " << err << ", without the phase " << err_nophase);
+      CHECK(err < 1e-12);
+      if (utils::has_translation(S)) CHECK(err_nophase > 0.1);
+    }
   }
 }
