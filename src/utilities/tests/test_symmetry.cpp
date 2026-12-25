@@ -360,3 +360,60 @@ TEST_CASE("symmetry_coupled_axes_mesh", "[utilities][symmetry]") {
   }
   REQUIRE(nbad == 0);
 }
+
+// An operation of order 4 with R != R^-1 (C4 on the axes y, z, and x + y): the axis x couples to y only, so N_0 = 20,
+// N_1 = N_2 = 10 is compatible and N_0 = 10, N_1 = N_2 = 20 is not. In real space transform_r maps the mesh onto S r; in
+// reciprocal space transform_k2g (G -> G R^-1) must give the plane wave of G at S^-1 r: exp(2 pi i G_out.r) =
+// exp(2 pi i G.S^-1 r) on every grid point, for the G of a box (exact up to round-off, 1e-9).
+TEST_CASE("symmetry_coupled_axes_mesh_order_four", "[utilities][symmetry]") {
+  utils::symm_op S;
+  S.R() = 0.0;
+  S.Rinv() = 0.0;
+  S.R(0, 0) = 1.0; S.R(0, 1) = 1.0; S.R(1, 2) = -1.0; S.R(2, 1) = 1.0;
+  S.Rinv(0, 0) = 1.0; S.Rinv(0, 2) = -1.0; S.Rinv(1, 2) = 1.0; S.Rinv(2, 1) = -1.0;
+  S.ft() = 0.0;
+  for (int i = 0; i < 3; ++i)
+    for (int j = 0; j < 3; ++j) {
+      double x = 0.0;
+      for (int k = 0; k < 3; ++k) x += S.R(i, k) * S.Rinv(k, j);
+      REQUIRE(x == (i == j ? 1.0 : 0.0));
+    }
+  REQUIRE(S.R(2, 1) != S.Rinv(2, 1));
+  const nda::array<long, 1> good{20, 10, 10}, bad{10, 20, 20};
+  REQUIRE_FALSE(utils::is_rotation_compatible_with_fft_mesh(bad, S.R));
+  auto raised = utils::generate_consistent_fft_mesh(bad, std::vector<utils::symm_op>{S}, 1e-6, "test");
+  REQUIRE(utils::is_rotation_compatible_with_fft_mesh(raised, S.R));
+  REQUIRE(utils::is_rotation_compatible_with_fft_mesh(raised, S.Rinv));
+  REQUIRE(utils::generate_consistent_fft_mesh(good, std::vector<utils::symm_op>{S}, 1e-6, "test") == good);
+
+  const long N0 = good(0), N1 = good(1), N2 = good(2), nnr = N0 * N1 * N2;
+  auto point = [&](long n) {
+    return std::array<double, 3>{double(n / (N1 * N2)) / N0, double((n / N2) % N1) / N1, double(n % N2) / N2};
+  };
+  auto rinv = all_points(good);
+  utils::transform_r(utils::inverse(S), good, rinv);   // index of S^-1 r
+  const double tpi = 2.0 * 3.14159265358979323846;
+  long nG = 0;
+  double worst = 0.0;
+  for (long g0 = -2; g0 <= 2; ++g0)
+    for (long g1 = -2; g1 <= 2; ++g1)
+      for (long g2 = -2; g2 <= 2; ++g2) {
+        const std::array<long, 3> G{g0, g1, g2};
+        nda::array<long, 1> k{((((g0 + N0) % N0) * N1 + (g1 + N1) % N1) * N2) + (g2 + N2) % N2};
+        nda::array<double, 1> Gs = {0.0, 0.0, 0.0};
+        utils::transform_k2g(false, S, Gs, good, k);
+        const std::array<long, 3> out{k(0) / (N1 * N2), (k(0) / N2) % N1, k(0) % N2};
+        for (long n = 0; n < nnr; ++n) {
+          auto x = point(n), y = point(rinv(n));
+          double a = 0.0, b = 0.0;
+          for (int i = 0; i < 3; ++i) {
+            a += double(out[i]) * x[i];
+            b += double(G[i]) * y[i];
+          }
+          worst = std::max(worst, std::abs(std::exp(ComplexType(0.0, tpi * a)) - std::exp(ComplexType(0.0, tpi * b))));
+        }
+        ++nG;
+      }
+  REQUIRE(nG == 125);
+  REQUIRE(worst < 1e-9);
+}
