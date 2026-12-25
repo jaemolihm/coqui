@@ -9,6 +9,7 @@ set( TEST_SRCS
      test_thc_reader.cpp
      test_chol_reader.cpp
      test_pivot_symmetry.cpp
+     test_nonsymmorphic.cpp
    )
 
 if(USE_DEVICE_COMPILER)
@@ -24,7 +25,7 @@ endif()
 endif()
 
 add_executable(test_${TEST_ID} ${TEST_SRCS} )
-target_link_libraries(test_${TEST_ID} catch_main utils numerics meanfield eri_lib nda_c h5_c slate)
+target_link_libraries(test_${TEST_ID} catch_main utils numerics meanfield eri_lib hamilt nda_c h5_c slate)
 
 add_mpi_unit_test(test_${TEST_ID} "${PROJECT_UNIT_TEST_DIR}/test_${TEST_ID}" ${CTEST_NPROC})
 set_tests_properties(test_${TEST_ID} PROPERTIES WORKING_DIRECTORY ${PROJECT_UNIT_TEST_DIR})

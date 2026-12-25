@@ -267,7 +267,6 @@ qe_system read_xml(std::shared_ptr<utils::mpi_context_t<mpi3::communicator>> mpi
   utils::check(found_E, "Error: Identity operation not found among symmetry list.");
   utils::check(symm_list.size() == nsym,
                "Error parsing symmetries from qe::xml. nsym:{}, # symmetries found:{}",nsym,symm_list.size());
-  utils::check_no_translation(symm_list, "qe::read_xml");
 
   qe_system sys(std::move(mpi),outdir,prefix,xml_input_type,no_q_sym,
 		alat,npwx,ngm,ngms,nelec,3,nspin,(noncolin?2:1),spinorbit,
@@ -386,7 +385,6 @@ qe_system read_h5(std::shared_ptr<utils::mpi_context_t<mpi3::communicator>> mpi,
     utils::check(symm_list.size() == nsym,
                  "Error parsing symmetries from qe::xml. nsym:{}, # symmetries found:{}",
                  nsym,symm_list.size());
-    utils::check_no_translation(symm_list, "qe::read_h5");
   }
 
   // Orbitals 

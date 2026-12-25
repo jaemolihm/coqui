@@ -640,7 +640,6 @@ struct bz_symm
       utils::check(symm_list.size() == nsym,
                    "Error parsing symmetries from qe::xml. nsym:{}, # symmetries found:{}",
                    nsym,symm_list.size());
-      utils::check_no_translation(symm_list, "bz_symm::load");
     }
 
     h5::h5_read_attribute(bgrp, "number_of_qpoints", nqpts);

@@ -131,6 +131,22 @@ inline std::tuple<std::string,std::string> utest_filename(std::string src)
     return std::make_tuple(std::string(PROJECT_SOURCE_DIR)+
                            "/tests/unit_test_files/qe/svo_kp222_nbnd40/out/",
                            std::string("svo"));
+  } else if (src == "qe_he3_p3121") {
+    return std::make_tuple(std::string(PROJECT_SOURCE_DIR)+
+                               "/tests/unit_test_files/qe/he3_kp332_p3121/",
+                           std::string("pwscf"));
+  } else if (src == "qe_he3_p3121_nosym") {
+    return std::make_tuple(std::string(PROJECT_SOURCE_DIR)+
+                               "/tests/unit_test_files/qe/he3_kp332_p3121_nosym/",
+                           std::string("pwscf"));
+  } else if (src == "qe_si222_oh") {
+    return std::make_tuple(std::string(PROJECT_SOURCE_DIR)+
+                               "/tests/unit_test_files/qe/si_kp222_nbnd14_oh/",
+                           std::string("pwscf"));
+  } else if (src == "qe_si222_oh_nosym") {
+    return std::make_tuple(std::string(PROJECT_SOURCE_DIR)+
+                               "/tests/unit_test_files/qe/si_kp222_nbnd14_oh_nosym/",
+                           std::string("pwscf"));
   } else if (src == "bdft_lih222") {
     return std::make_tuple(std::string(PROJECT_SOURCE_DIR)+
                                "/tests/unit_test_files/bdft/lih_kp222_nbnd16/",
