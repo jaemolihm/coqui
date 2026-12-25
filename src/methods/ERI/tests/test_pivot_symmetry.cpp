@@ -2415,10 +2415,10 @@ static double largest_factor(little_group_rep_t const& rep) {
 //   - diamond (O_h) at X: c != 1, |H| = 16 and only 2-dimensional irreps; at L: c != 1, |H| = 12; at Gamma: c = 1;
 //   - wurtzite (C_6v) at a general in-plane point with kz = 1/2: A_0^2 = -1, the block stays complex;
 //   - a 2_1 screw at x = (0,0,1/2): c = 1, D_g = +-i, so A_0 D_g = -D_g A_0;
-//   - wurtzite at (0,0,1/2): every operation leaves x unchanged, c = 1.
+//   - wurtzite at (0,0,1/2): every operation leaves x unchanged, c = 1;
+//   - P3_121 (3_1 screw, pivots of a 6x6x6 mesh) at (0,0,1/2): c = exp(+-2 pi i/3), |H| = 6.
 // Negative control: a D_g with the phase of one pivot changed is neither closed nor has A_0^2 in the group.
 TEST_CASE("little_group_basis_projective", "[pivot_symmetry]") {
-  const long n = 4, Np = n * n * n;
   auto diamond = diamond_symm_list();
   auto wurtzite = wurtzite_symm_list();
   auto screw = generated_group({{{-1, 0, 0, 0, -1, 0, 0, 0, 1}, {0.0, 0.0, 0.5}}});
@@ -2427,15 +2427,18 @@ TEST_CASE("little_group_basis_projective", "[pivot_symmetry]") {
   REQUIRE(screw.size() == 2);
   REQUIRE(maps_crystal(diamond, {{0.0, 0.0, 0.0}, {0.25, 0.25, 0.25}}));
   REQUIRE(maps_crystal(wurtzite, {{1.0 / 3.0, 2.0 / 3.0, 0.0}, {2.0 / 3.0, 1.0 / 3.0, 0.5}}));
-  struct case_t { std::string name; std::vector<utils::symm_op> const& ops; std::array<double, 3> x; long nH; bool factor; };
+  auto p3121 = utils::test::p3121_ops();
+  struct case_t { std::string name; std::vector<utils::symm_op> const& ops; std::array<double, 3> x; long nH; bool factor; long n = 4; };
   std::vector<case_t> cases = {{"diamond X", diamond, {0.5, 0.0, 0.5}, 16, true},
                                {"diamond L", diamond, {0.5, 0.5, 0.5}, 12, true},
                                {"diamond Gamma", diamond, {0.0, 0.0, 0.0}, 48, false},
                                {"wurtzite kz=1/2", wurtzite, {0.1, 0.27, 0.5}, 1, false},
                                {"wurtzite (0,0,1/2)", wurtzite, {0.0, 0.0, 0.5}, 12, false},
-                               {"2_1 screw", screw, {0.0, 0.0, 0.5}, 2, false}};
+                               {"2_1 screw", screw, {0.0, 0.0, 0.5}, 2, false},
+                               {"P3_121 (0,0,1/2)", p3121, {0.0, 0.0, 0.5}, 6, true, 6}};
   int n_square_controls = 0;
   for (auto const& c : cases) {
+    const long n = c.n, Np = n * n * n;
     auto ps = cube_mesh_pivots(n, c.ops);
     nda::array<double, 1> x = {c.x[0], c.x[1], c.x[2]};
     auto rep = make_little_group_rep(ps, c.ops, x);
