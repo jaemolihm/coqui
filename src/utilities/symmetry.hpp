@@ -84,6 +84,28 @@ struct symm_op
   nda::stack_array<double, 3> ft;
 };
 
+/// product(a, b) = index in ops of S_a∘S_b, R_ab = R_a R_b; aborts if ops is not closed under composition.
+inline nda::array<long, 2> symm_product_table(std::vector<symm_op> const& ops) {
+  const long n = ops.size();
+  nda::array<long, 2> product(n, n);
+  product = -1;
+  for (long a = 0; a < n; ++a)
+    for (long b = 0; b < n; ++b) {
+      for (long c = 0; c < n && product(a, b) < 0; ++c) {
+        bool equal = true;
+        for (int i = 0; i < 3; ++i)
+          for (int j = 0; j < 3; ++j) {
+            double value = 0.0;
+            for (int l = 0; l < 3; ++l) value += ops[a].R(i, l) * ops[b].R(l, j);
+            equal = equal && std::abs(value - ops[c].R(i, j)) < 1e-8;
+          }
+        if (equal) product(a, b) = c;
+      }
+      utils::check(product(a, b) >= 0, "symm_product_table: the operations are not closed under composition");
+    }
+  return product;
+}
+
 /*
  * Given a set of vectors (Qp), the routine finds all vectors in the IBZ.
  * Qp must be in crystal coordinates.

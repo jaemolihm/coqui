@@ -43,34 +43,12 @@ namespace {
 /// A source operation whose residual r(S), or a transpose parity whose residual, reaches this is not used
 constexpr double covariance_limit = 1e-4;
 
-/// product(a, b) = index of S_a∘S_b in ops (R_{ab} = R_a R_b); ops must be closed
-nda::array<long, 2> product_table(std::vector<utils::symm_op> const& ops) {
-  const long n = ops.size();
-  nda::array<long, 2> product(n, n);
-  product = -1;
-  for (long a = 0; a < n; ++a)
-    for (long b = 0; b < n; ++b) {
-      for (long c = 0; c < n && product(a, b) < 0; ++c) {
-        bool equal = true;
-        for (int i = 0; i < 3; ++i)
-          for (int j = 0; j < 3; ++j) {
-            double value = 0.0;
-            for (int l = 0; l < 3; ++l) value += ops[a].R(i, l) * ops[b].R(l, j);
-            equal = equal && std::abs(value - ops[c].R(i, j)) < 1e-8;
-          }
-        if (equal) product(a, b) = c;
-      }
-      utils::check(product(a, b) >= 0, "find_lr_partners: the operations are not closed under composition");
-    }
-  return product;
-}
-
 }  // namespace
 
 lr_source_overlaps source_overlaps(utils::mpi_context_t<mpi3::communicator>& mpi, response_stars const& stars,
                                    nda::array_const_view<ComplexType, 5> V_mskij) {
   auto const& k = stars.k;
-  const auto product = product_table(stars.operations);
+  const auto product = utils::symm_product_table(stars.operations);
   const long n_g = stars.operations.size(), n_h = 2 * n_g, nk = k.rep.size(), nr = k.representatives.size();
   const long n_mode = V_mskij.extent(0), ns = V_mskij.extent(1), nb = V_mskij.extent(3);
   utils::check(V_mskij.extent(2) == nk && nb == stars.sewing_right.shape()[1] && V_mskij.extent(4) == nb,
@@ -160,7 +138,7 @@ lr_partner_set find_lr_partners(utils::mpi_context_t<mpi3::communicator>& mpi, s
   set.group = std::move(group);
   auto const& ops = set.group->operations;
   const long n_g = ops.size(), n_mode = DeltaH0_mskij.extent(0);
-  const auto product = product_table(ops);
+  const auto product = utils::symm_product_table(ops);
   // 1. <V_m|S V_n> and <V_m|Θ V_n> from the sources on the stars; operation 0 is the identity
   const auto overlaps = source_overlaps(mpi, *set.group, DeltaH0_mskij);
   // 2. η from ‖Θ ΔV_m - η ΔV_m‖² / ‖ΔV_m‖² = 2 - 2η Re<ΔV_m|Θ ΔV_m> / <ΔV_m|ΔV_m>, rms over the sources
@@ -326,7 +304,7 @@ partner_rotation_t make_partner_rotation(lr_partner_set const& set, long irrep, 
   auto const& G = *set.group;
   auto const& irr = set.irreps[irrep];
   auto const& k = G.k;
-  const auto product = product_table(G.operations);
+  const auto product = utils::symm_product_table(G.operations);
   const long n_g = G.operations.size(), n_h = 2 * n_g, nk = k.rep.size(), nr = k.representatives.size();
   const long d = irr.coset.size(), nb = G.sewing_right.shape()[1];
   utils::check(!G.sewing_left && H_stars.operations.size() == irr.subgroup.size() && H_stars.k.rep.size() == nk,

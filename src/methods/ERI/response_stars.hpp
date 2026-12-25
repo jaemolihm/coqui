@@ -142,33 +142,17 @@ struct response_stars {
     if (!at_gamma) sewing_left.emplace(*thc.mpi(), sewing_right.shape());
     kpq = nda::array<long,1>(k.rep.size());
     utils::calculate_kpq_map(nda::array<double, 2>(thc.MF()->kpts_crystal()), nda::array<double,1>{Q[0], Q[1], Q[2]}, kpq);
-    // A tile-local orbit is well defined only for a group. A list with
-    // missing compositions could otherwise reference an uncomputed pair.
-    for (auto const& a : ops)
-      for (auto const& b : ops) {
-        bool found = std::any_of(ops.begin(), ops.end(), [&](auto const& c) {
-          for (int i = 0; i < 3; ++i)
-            for (int j = 0; j < 3; ++j) {
-              double value = 0;
-              for (int l = 0; l < 3; ++l) value += a.R(i,l) * b.R(l,j);
-              if (value != c.R(i,j)) return false;
-            }
-          return true;
-        });
-        utils::check(found, "response stars: the spatial subgroup is not closed");
-      }
+    // A tile-local orbit is well defined only for a group: a list with missing compositions could reference an
+    // uncomputed pair.
+    utils::symm_product_table(ops);
     const long nk = k.rep.size(), nb = thc.MF()->nbnd(), np = thc.Np();
     utils::check(thc.MF()->nspin() == 1 && np >= nb, "response stars: require one spin channel and Np >= nbnd");
     app_log(2, "response stars: {} unitary operations, {} / {} k and {} / {} q representatives",
             ops.size(), k.representatives.size(), nk, q.representatives.size(), q.rep.size());
     piv.pivots = nda::array<long, 1>(thc.ri());
     piv.mesh = nda::array<long, 1>(thc.rho_g().mesh());
-    std::vector<std::pair<long, long>> sorted(np);
-    for (long p = 0; p < np; ++p) sorted[p] = {piv.pivots(p), p};
-    std::sort(sorted.begin(), sorted.end());
-    piv.op_perm.resize(ops.size(), np);
-    for (long g = 0; g < long(ops.size()); ++g)
-      piv.op_perm(g,nda::range::all) = detail::pivot_images_closed(ops[g], piv.pivots, piv.mesh, sorted);
+    const auto sorted = detail::sorted_pivot_list(piv.pivots);
+    piv.op_perm = detail::pivot_permutations(ops, piv.pivots, piv.mesh, sorted);
     auto maps = [&](auto const& pts, mesh_stars const& star, auto& perm, auto& phase, auto label) {
       const long n = star.target.size();
       nda::array<double,2> points(n,3);

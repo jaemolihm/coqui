@@ -75,6 +75,14 @@ struct pivot_symmetry_t {
 
 namespace detail {
 
+/// (grid index, pivot index) of every pivot, sorted: the lookup table of pivot_images.
+inline std::vector<std::pair<long, long>> sorted_pivot_list(nda::array<long, 1> const& pivots) {
+  std::vector<std::pair<long, long>> sorted(pivots.size());
+  for (long P = 0; P < pivots.size(); ++P) sorted[P] = {pivots(P), P};
+  std::sort(sorted.begin(), sorted.end());
+  return sorted;
+}
+
 /**
  * Index of the pivot r_{S^-1 P} for every pivot P, S = symm_list[op] (-1 where the image is not a pivot), and the number
  * of images that are not pivots. Never aborts. Called by pivot_images_closed (aborting) and by pivots_are_closed.
@@ -100,8 +108,8 @@ inline std::pair<nda::array<long, 1>, long> pivot_images(utils::symm_op const& S
 
 /**
  * pivot_images of a set of pivots that must be closed: aborts with the number of images that are not pivots.
- * Called by make_pivot_symmetry once per symmetry operation, by fill_pivot_maps (thc_reader_t, parent-view constructor, response_stars
- * star pivot maps) and by lr_w_irrep_cache (irrep pivot permutations).
+ * Called by pivot_permutations, by fill_pivot_maps (make_pivot_symmetry and the response_stars star pivot maps) and by
+ * lr_w_irrep_cache (irrep pivot permutations).
  */
 inline nda::array<long, 1> pivot_images_closed(utils::symm_op const& S,
                                                nda::array<long, 1> const& pivots,
@@ -112,6 +120,19 @@ inline nda::array<long, 1> pivot_images_closed(utils::symm_op const& S,
                "pivot_symmetry: the THC pivots are not closed under the space group ({} of {} images are not "
                "pivots). Select the pivots with pivot_selection = 'orbit_closed' (or use a pivot_file made with it).", nmissing, pivots.size());
   return std::move(img);
+}
+
+/**
+ * op_perm(g, P) = index of the pivot r_{S_g^-1 P} for every operation S_g of ops (pivot_images_closed). Called by
+ * make_pivot_symmetry, by the response_stars constructor and by the parent-view constructor of thc_reader_t.
+ */
+inline nda::array<long, 2> pivot_permutations(std::vector<utils::symm_op> const& ops, nda::array<long, 1> const& pivots,
+                                              nda::array<long, 1> const& mesh,
+                                              std::vector<std::pair<long, long>> const& sorted_pivots) {
+  nda::array<long, 2> op_perm(ops.size(), pivots.size());
+  for (long g = 0; g < long(ops.size()); ++g)
+    op_perm(g, nda::range::all) = pivot_images_closed(ops[g], pivots, mesh, sorted_pivots);
+  return op_perm;
 }
 
 /**
@@ -994,10 +1015,7 @@ inline pivot_symmetry_t make_pivot_symmetry(mf::MF const& mf, nda::array<long, 1
   long nkpts = mf.nkpts(), nqpts = mf.nqpts();
   nda::array<long, 1> mesh(mesh_in);
   auto symm_list = mf.symm_list();
-  // sorted (grid index, pivot index) for the lookup of images
-  std::vector<std::pair<long, long>> sorted_pivots(pivots.size());
-  for (long P = 0; P < pivots.size(); ++P) sorted_pivots[P] = {pivots(P), P};
-  std::sort(sorted_pivots.begin(), sorted_pivots.end());
+  const auto sorted_pivots = detail::sorted_pivot_list(pivots);
 
   pivot_symmetry_t ps;
   nda::array<int, 1> kop(mf.kp_symm()), kibz(mf.kp_to_ibz()), qop(mf.qp_symm()), qibz(mf.qp_to_ibz());
@@ -1033,9 +1051,7 @@ inline pivot_symmetry_t make_pivot_symmetry(mf::MF const& mf, nda::array<long, 1
   // 2. every row is written before any rank reads the tables
   node_sync();
   // permutation of every operation (the pair orbits use all of them, not only the stored ones)
-  ps.op_perm = nda::array<long, 2>(symm_list.size(), pivots.size());
-  for (long g = 0; g < long(symm_list.size()); ++g)
-    ps.op_perm(g, nda::range::all) = detail::pivot_images_closed(symm_list[g], pivots, mesh, sorted_pivots);
+  ps.op_perm = detail::pivot_permutations(symm_list, pivots, mesh, sorted_pivots);
   ps.block_start = detail::closed_block_starts(ps.op_perm);
   ps.pivots = pivots;
   ps.mesh = mesh;
@@ -1050,9 +1066,7 @@ inline pivot_symmetry_t make_pivot_symmetry(mf::MF const& mf, nda::array<long, 1
  */
 inline bool pivots_are_closed(mf::MF const& mf, nda::array<long, 1> const& pivots, nda::ArrayOfRank<1> auto const& mesh_in) {
   nda::array<long, 1> mesh(mesh_in);
-  std::vector<std::pair<long, long>> sorted_pivots(pivots.size());
-  for (long P = 0; P < pivots.size(); ++P) sorted_pivots[P] = {pivots(P), P};
-  std::sort(sorted_pivots.begin(), sorted_pivots.end());
+  const auto sorted_pivots = detail::sorted_pivot_list(pivots);
   for (auto const& S : mf.symm_list()) {
     if (detail::pivot_images(S, pivots, mesh, sorted_pivots).second != 0) return false;
   }

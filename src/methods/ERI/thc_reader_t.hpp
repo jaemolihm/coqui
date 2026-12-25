@@ -1562,12 +1562,7 @@ namespace methods {
       auto q_full_crys = qpts_to_crystal(*_MF, _MF->Qpts());
       auto q_ibz_crys = qpts_to_crystal(pmf, pmf.Qpts_ibz());
       nda::array<long, 1> mesh(_rho_g.mesh());
-      std::vector<std::pair<long, long>> sorted(_Np);
-      for (long p = 0; p < _Np; ++p) sorted[p] = {_rp(p), p};
-      std::sort(sorted.begin(), sorted.end());
-      std::vector<nda::array<long, 1>> op_img(symm_list.size());
-      for (size_t g = 0; g < symm_list.size(); ++g)
-        op_img[g] = detail::pivot_images_closed(symm_list[g], _rp, mesh, sorted);
+      const auto op_img = detail::pivot_permutations(symm_list, _rp, mesh, detail::sorted_pivot_list(_rp));
 
       parent_unfold_data_t pv;
       pv.parent = &parent_thc;
@@ -1608,7 +1603,7 @@ namespace methods {
                      q, q_full_crys(q, 0), q_full_crys(q, 1), q_full_crys(q, 2));
         pv.q_to_ibz(q) = found_qj;
         pv.q_sign(q) = found_s;
-        auto const& img = op_img[found_g];
+        auto img = op_img(found_g, nda::range::all);
         for (int a = 0; a < 3; ++a) {
           y_pos(a) = double(found_s) * q_full_crys(q, a);  // = q_j R_g^{-1}
           qj_vec(a) = q_ibz_crys(found_qj, a);
