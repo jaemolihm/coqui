@@ -8,6 +8,7 @@
 #include "methods/ERI/lr_w_leg.hpp"
 #include "mean_field/symmetry/unfold_bz.h"
 #include "methods/scr_coulomb/wq_weighted_balance.hpp"
+#include "utilities/mpi_context.h"
 
 namespace methods::solvers {
 
@@ -15,6 +16,12 @@ namespace methods::solvers {
 /// the borrowed tail. One cache per lr_driver (a run_lr call with w_irrep_blocks, or one field phase); rows, bases and
 /// plane are filled during the ΔW solves. frequency_W is filled before them: on field runs by
 /// assemble_field_W_from_parent_B3, else by lr_scr_coulomb_t::build_W_full_operands (more ranks than q slots).
+/// ΔW of a node on the response stars, read by lr_gw::evaluate_sigma instead of the local tiles of dDeltaW_tqPQ
+struct lr_node_W {
+  nda::array_const_view<ComplexType,4> q_t_PQ;   ///< (q slot, τ − t0, P, Q), node-shared
+  long t0;                                       ///< first τ of the node
+};
+
 struct lr_w_irrep_cache {
   struct entry { lr_w_leg left, right; };
   std::vector<little_group_basis_t> bases;
@@ -27,8 +34,13 @@ struct lr_w_irrep_cache {
   // and the block cache see these explicit, nonuniform rectangles.
   using matrices = memory::darray_t<nda::array<ComplexType,4>, mpi3::communicator>;
   std::optional<matrices> frequency_W;
-  std::optional<math::shm::shared_array<nda::array_view<ComplexType,4>>> plane;
-  std::optional<bool> shared_plane_fits;  ///< memory decision of the shared W arena, taken once per cache (lr_scr_coulomb_t::_solve_lr_dyson_W_on)
+  // Node planes: the node-shared arrays of the LR W solve on the nodes (lr_scr_coulomb_t::_solve_lr_dyson_W_on)
+  std::optional<math::shm::shared_array<nda::array_view<ComplexType,4>>> omega_plane;  ///< (q position, ω, P, Q)
+  std::optional<bool> node_planes_fit;  ///< memory decision of the node planes, taken once per cache
+  /// q slots (ascending) whose frequency matrices each node owns, set by frequency_buffer; empty: owners over all ranks
+  std::vector<std::vector<long>> node_q;
+  /// ΔΠ / ΔW on (q slot, τ of this node, P, Q), node-shared; allocated with omega_plane on several nodes only
+  std::optional<math::shm::shared_array<nda::array_view<ComplexType,4>>> tau_plane;
 
   /// The frequency rectangle {q, lo, hi} of `rank`: one contiguous ω range of one physical q.
   ///
@@ -71,13 +83,137 @@ struct lr_w_irrep_cache {
     return {q,lo,hi};
   }
 
+  /// q slots of every node for the frequency layout: heaviest first to the least loaded node (cost[q]), at most
+  /// ⌈nq/nodes⌉ per node; every list ascending. Deterministic, the same on every rank. Called by frequency_buffer.
+  static std::vector<std::vector<long>> assign_q_to_nodes(std::vector<double> const& cost, long nodes) {
+    const long nq = cost.size(), cap = (nq + nodes - 1) / nodes;
+    std::vector<long> order(nq);
+    std::iota(order.begin(), order.end(), 0L);
+    std::stable_sort(order.begin(), order.end(), [&](long a, long b) { return cost[a] > cost[b]; });
+    std::vector<std::vector<long>> q(nodes);
+    std::vector<double> load(nodes, 0.);
+    for (long i : order) {
+      long best = -1;
+      for (long b = 0; b < nodes; ++b)
+        if (long(q[b].size()) < cap && (best < 0 || load[b] < load[best])) best = b;
+      q[best].push_back(i);
+      load[best] += cost[i];
+    }
+    for (auto& list : q) std::sort(list.begin(), list.end());
+    return q;
+  }
+
+  /// View of the frequency layout on the node communicator: global shape (nw, |Q_b|, n, m) with the position of q in
+  /// node_q[b] as q index, on the rectangle and the data of W. Called by the node-plane W solve, where all of the
+  /// products and the lending stay inside a node.
+  auto on_node(matrices& W, utils::mpi_context_t<mpi3::communicator>& mpi) const {
+    auto const& list = node_q.at(mpi.internode_comm.rank());
+    auto [lo,q,p0,r0] = W.origin();
+    auto [nw,nq,n,m] = W.global_shape();
+    auto it = std::find(list.begin(), list.end(), q);
+    utils::check(it != list.end(), "LR W node layout: q slot {} is not owned by this node", q);
+    nda::array_view<ComplexType,4> local(W.local_shape(), W.local().data());
+    return memory::darray_view_t<nda::array<ComplexType,4>,mpi3::communicator>(
+        std::addressof(static_cast<mpi3::communicator&>(mpi.node_comm)), {long(mpi.node_comm.size()),1,1,1},
+        {nw,long(list.size()),n,m}, {lo,long(it - list.begin()),p0,r0}, W.block_size(), local);
+  }
+
+  /**
+   * The (q, P, Q) matrices of the τ planes of all nodes -> the ω planes of all nodes (forward), or back.
+   *
+   * Node a holds (q slot, τ of a, n, n) in `tau`, node b holds (position of q in node_q[b], τ, n, n) in `omega`. The block
+   * of one q for the τ of node a is contiguous in both, so for each position j one MPI_Alltoallv over
+   * mpi.internode_comm, which holds one rank of every node, moves the blocks without packing: rank l of a node moves the
+   * rows chunk_range(0, |T_a| n, ranks per node, l) of each block, in units of one row. Both planes are node-shared, and the
+   * caller synchronizes them. Collective over mpi.comm.
+   *
+   * @param tau_ranges - [INPUT] τ range of every node, in the order of mpi.internode_comm
+   */
+  static void exchange_planes(utils::mpi_context_t<mpi3::communicator>& mpi, ComplexType* tau, ComplexType* omega,
+                              std::vector<std::array<long,2>> const& tau_ranges,
+                              std::vector<std::vector<long>> const& node_q, long nw, long n, bool forward) {
+    auto& inter = mpi.internode_comm;
+    const long nodes = inter.size(), me = inter.rank(), ranks = mpi.node_comm.size(), l = mpi.node_comm.rank();
+    utils::check(long(tau_ranges.size()) == nodes && long(node_q.size()) == nodes, "exchange_planes: one entry per node");
+    long positions = 0, slots = 0;
+    for (auto const& list : node_q) {
+      positions = std::max(positions, long(list.size()));
+      for (long q : list) slots = std::max(slots, q + 1);
+    }
+    const long nt_me = tau_ranges[me][1] - tau_ranges[me][0];
+    utils::check(std::max(slots * nt_me, positions * nw) * n <= INT_MAX && n <= INT_MAX,
+                 "exchange_planes: row count exceeds the MPI int range");
+    MPI_Datatype row;
+    MPI_Type_contiguous(int(n), MPI_CXX_DOUBLE_COMPLEX, &row);
+    MPI_Type_commit(&row);
+    std::vector<int> tc(nodes), td(nodes), wc(nodes), wd(nodes);
+    for (long j = 0; j < positions; ++j) {
+      for (long b = 0; b < nodes; ++b) {
+        tc[b] = td[b] = wc[b] = wd[b] = 0;
+        // τ plane of this node: the block of q = node_q[b][j] for the τ of this node
+        if (j < long(node_q[b].size())) {
+          auto [r0, r1] = itertools::chunk_range(0L, nt_me * n, ranks, l);
+          tc[b] = int(r1 - r0);
+          td[b] = int(node_q[b][j] * nt_me * n + r0);
+        }
+        // ω plane of this node: the block of position j for the τ of node b
+        if (j < long(node_q[me].size())) {
+          auto [r0, r1] = itertools::chunk_range(0L, (tau_ranges[b][1] - tau_ranges[b][0]) * n, ranks, l);
+          wc[b] = int(r1 - r0);
+          wd[b] = int((j * nw + tau_ranges[b][0]) * n + r0);
+        }
+      }
+      int err = forward
+          ? MPI_Alltoallv(tau, tc.data(), td.data(), row, omega, wc.data(), wd.data(), row, inter.get())
+          : MPI_Alltoallv(omega, wc.data(), wd.data(), row, tau, tc.data(), td.data(), row, inter.get());
+      utils::check(err == MPI_SUCCESS, "exchange_planes: MPI_Alltoallv failed");
+    }
+    MPI_Type_free(&row);
+  }
+
   // The frequency layout serves nq representatives when every rank can own a (q, frequency range) rectangle
   static bool frequency_layout(long ranks, long nw, long nq) { return ranks > nq && ranks <= nw*nq; }
 
-  // Empty W_full(iω) of shape (nw, nq, n, m) on the frequency layout of the representatives reps, on comm.
+  /// true: the W solve with this cache is expected to run on the node planes. Read by the memory estimates of lr_driver.
+  bool planes_expected() const { return !node_q.empty() && node_planes_fit.value_or(true); }
+
+  /**
+   * The frequency rectangle {q, lo, hi} of `rank` and the q lists of the nodes (frequency_buffer).
+   *
+   * With ranks_per_node > 0 (equal, block-placed nodes; the caller solves on the node planes) and |Q_b| < ranks_per_node
+   * <= nw |Q_b| on every node, node b owns the whole q of node_q[b] (assign_q_to_nodes) and its ranks split their
+   * frequencies; else node_q is returned empty and all ranks split all q (frequency_slice).
+   */
+  static std::pair<std::array<long,3>, std::vector<std::vector<long>>> frequency_ownership(
+      long nw, std::vector<double> const& cost, long ranks, long rank, long ranks_per_node) {
+    std::vector<std::vector<long>> nodes;
+    if (ranks_per_node > 0) {
+      nodes = assign_q_to_nodes(cost, ranks / ranks_per_node);
+      for (auto const& list : nodes)
+        if (not frequency_layout(ranks_per_node, nw, list.size())) {
+          nodes.clear();
+          break;
+        }
+    }
+    // 1. All ranks split all q
+    if (nodes.empty()) return {frequency_slice(nw, ranks, rank, cost), nodes};
+    // 2. The ranks of a node split the q of the node
+    auto const& list = nodes[rank / ranks_per_node];
+    std::vector<double> node_cost(list.size());
+    for (long j = 0; j < long(list.size()); ++j) node_cost[j] = cost[list[j]];
+    auto slice = frequency_slice(nw, ranks_per_node, rank % ranks_per_node, node_cost);
+    slice[0] = list[slice[0]];
+    return {slice, nodes};
+  }
+
+  // Empty W_full(iω) of shape (nw, nq, n, m) on the frequency layout of the representatives reps, on mpi.comm.
   // reps_pQ: q+Q of each representative, empty at Γ. With it a matrix has two legs and costs the mean of the two.
-  static matrices frequency_buffer(mpi3::communicator* comm, std::array<long,4> const& shape, auto& thc,
-                                   std::vector<long> const& reps, std::vector<long> const& reps_pQ = {}) {
+  // whole_q_per_node: true if the W solve of this buffer runs on the node planes; then whole q go to the nodes where
+  // that is possible (frequency_ownership, sets node_q), otherwise all ranks split all q.
+  matrices frequency_buffer(utils::mpi_context_t<mpi3::communicator>& mpi, std::array<long,4> const& shape, auto& thc,
+                            std::vector<long> const& reps, std::vector<long> const& reps_pQ = {},
+                            bool whole_q_per_node = false) {
+    auto* comm = std::addressof(mpi.comm);
     auto [nw,nq,n,m] = shape;
     utils::check(nq == long(reps.size()), "LR W frequency layout: mismatched representatives");
     auto parent = mf::parent_symmetry_ops(*comm, *thc.MF());
@@ -106,7 +242,13 @@ struct lr_w_irrep_cache {
     };
     for (long j = 0; j < nq; ++j)
       cost[j] = reps_pQ.empty() ? leg_cost(reps[j]) : 0.5*(leg_cost(reps[j]) + leg_cost(reps_pQ[j]));
-    auto [q,lo,hi] = frequency_slice(nw,comm->size(),comm->rank(),cost);
+    auto [slice, nodes] = frequency_ownership(nw, cost, comm->size(), comm->rank(),
+                                              whole_q_per_node ? mpi.ranks_per_node : 0);
+    node_q = std::move(nodes);
+    auto [q,lo,hi] = slice;
+    if (not node_q.empty())
+      app_log(2, "LR W frequency layout: whole q per node, {} q on {} nodes, at most {} per node", nq, node_q.size(),
+              (nq + long(node_q.size()) - 1) / long(node_q.size()));
     return matrices(comm, {long(comm->size()),1,1,1}, shape, {hi-lo,1,n,m},
                     {lo,q,0,0}, {1,1,n,m});
   }
@@ -152,9 +294,9 @@ struct lr_w_irrep_cache {
   double predicted_ratio = 1;             ///< max/mean over the ranks of the load predicted after lending
   bool imbalance_reported = false;        ///< true once lr_dyson_W_in_place has logged a measured max/mean above the prediction
 
-  void share_blocks(auto& thc, auto const& W, bool shared_plane) {
+  void share_blocks(auto& thc, auto const& W, bool in_node_planes, std::vector<long> const& slot_of = {}) {
     if (kept>=0) return;
-    lend_checked(W,basis_lookup(thc,*W.communicator()),shared_plane);
+    lend_checked(W,basis_lookup(thc,*W.communicator()),in_node_planes,{},slot_of);
   }
 
   /// Chooses, from the measured time `sample` of every rank, which matrices (the last rows of the heaviest ranks) other ranks solve,
@@ -163,10 +305,16 @@ struct lr_w_irrep_cache {
   /// The heaviest donor gives one matrix to the lightest rank of its own node; another node receives it only if its lightest
   /// rank is lighter by `internode_margin`. A node receives at most `max_node_bytes` of legs and of guest ΔΠ buffers.
   /// The assignment is computed from the allgathered samples, so every rank finds the same loans.
-  /// `shared_plane`: the ΔΠ rows are in one shared array of the node (guests read and write them in place), otherwise
+  /// `in_node_planes`: the ΔΠ rows are in the ω plane of the node (guests read and write them in place), otherwise
   /// `solve_lent` sends them to the guest ranks. `node_of`: node id of every rank, empty to take it from the shared-memory split of the communicator.
-  void lend_checked(auto const& W, auto&& basis, bool shared_plane, std::vector<long> node_of = {}) {
-    auto physical = [&](long j) { return representatives.empty() ? j : representatives[j]; };
+  /// `slot_of`: the q slot of each q index of W (node_q of the node for a view of on_node), empty: the index is the slot.
+  void lend_checked(auto const& W, auto&& basis, bool in_node_planes, std::vector<long> node_of = {},
+                    std::vector<long> const& slot_of = {}) {
+    // q label of the q index j of W
+    auto physical = [&](long j) {
+      const long slot = slot_of.empty() ? j : slot_of[j];
+      return representatives.empty() ? slot : representatives[slot];
+    };
     auto& comm=*W.communicator();
     const long ranks=comm.size(), me=comm.rank(), nw=W.global_shape()[0];
     const long id=W.origin()[1]*nw+W.origin()[0];
@@ -191,8 +339,7 @@ struct lr_w_irrep_cache {
       MPI_Allgather(&first,1,MPI_LONG,node_of.data(),1,MPI_LONG,comm.get());
     }
     utils::check(long(node_of.size())==ranks,"LR W lending: node id of every rank needed");
-    // One observation per rank. Ownership will be fixed for all later applications,
-    // including the second electric-field driver using this same cache.
+    // One observation per rank. The loans chosen from it hold for every later solve with this cache.
     std::vector<double> load(ranks);
     MPI_Allgather(&sample,1,MPI_DOUBLE,load.data(),1,MPI_DOUBLE,comm.get());
     const auto initial = load;
@@ -219,7 +366,7 @@ struct lr_w_irrep_cache {
       for (long p = 0; p < ranks; ++p) {
         if (p == r_max || donated[p]) continue;
         if (leg_node_bytes[node_of[p]] + all[r_max][3] > max_node_bytes ||
-            (!shared_plane && dP_node_bytes[node_of[p]] + dense_mat_bytes > max_node_bytes)) continue;
+            (!in_node_planes && dP_node_bytes[node_of[p]] + dense_mat_bytes > max_node_bytes)) continue;
         if (far < 0 || load[p] < load[far]) far = p;
         if (node_of[p] == node_of[r_max] && (near < 0 || load[p] < load[near])) near = p;
       }
@@ -338,7 +485,7 @@ struct lr_w_irrep_cache {
     app_log(2,"LR W lending: {} projected + {} dense matrices lent, {} of them to another node; legs {:.2f} GiB (at most {:.2f} per node), "
               "guest ΔΠ {:.2f} GiB per call ({}, at most {:.2f} per node); max/mean over the ranks measured {:.3f} -> predicted {:.3f}",
             n_projected, n_dense, internode, gib(legs_total), gib(legs_node_max), gib(dP_total),
-            shared_plane ? "in the shared plane, no transfer" : "sent and returned every call", gib(dP_node_max),
+            in_node_planes ? "in the shared plane, no transfer" : "sent and returned every call", gib(dP_node_max),
             before/mean, predicted_ratio);
   }
 

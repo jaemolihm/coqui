@@ -146,6 +146,12 @@ namespace methods {
       app_log(level, "{0}    - FT dense unpack (inverse):{1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("FIELD_UNPACK"), _Timer.number_of_calls("FIELD_UNPACK"));
     }
 
+    /// Log the per-rank time of Π's loop over its τ points with the slowest and fastest host. Called by lr_driver's
+    /// timer print; collective over comm.
+    void print_pool_times(mpi3::communicator& comm) {
+      utils::log_pool_times(comm, "LR Pi pool loop", _Timer.elapsed("PI_LR_TAU_LOOP"));
+    }
+
     private:
       response_stars const* _stars = nullptr;
       star_character _character;

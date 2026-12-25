@@ -68,7 +68,7 @@ namespace methods {
                       "SIGMA_FINAL_REDUCE", "SIGMA_FINAL_WAIT", "SIGMA_PAIR_RECOVER",
                       "SIGMA_DIV_CORR",
                       "SIGMA_A2P_GEMM", "SIGMA_A2P_YREDUCE", "SIGMA_A2P_GEMM_P",
-                      "SIGMA_A2P_REDUCE"}) {
+                      "SIGMA_A2P_REDUCE", "SIGMA_A2P_WAIT", "SIGMA_POOL_LOOP"}) {
         _Timer.add(v);
       }
       for (auto v : field_subtimer_names) _Timer.add(v);
@@ -100,7 +100,7 @@ namespace methods {
         const nda::array_view<ComplexType, 4>* S_skij,
         const nda::array<ComplexType, 1>* eps_inv_head,
         const nda::array<ComplexType, 1>* delta_eps_inv_head, dArr_4D_t* lift, const lr_G_R_cache* forward,
-        const lr_G_R_cache* backward) {
+        const lr_G_R_cache* backward, std::optional<lr_node_W> dW_node) {
 
       _init_kpq_map(thc);
 
@@ -109,7 +109,7 @@ namespace methods {
 
       sDeltaSigma_tskij.set_zero();
       _eval_sigma_Rspace(sDeltaSigma_tskij, thc, &DeltaG_tskij, &dW_tRPQ, &G_tskij, &dDeltaW_tqPQ,
-                         ibc, &dG_tsRPQ, &dG_mtau_tsRPQ, lift, forward, backward);
+                         ibc, &dG_tsRPQ, &dG_mtau_tsRPQ, lift, forward, backward, dW_node);
 
       // Each divergence correction belongs to the term it corrects, so it is
       // applied here rather than by the caller. Both are no-ops under "ignore_g0".
@@ -295,24 +295,8 @@ namespace methods {
         app_log(2, "  LR τ pools: {} pools of {} ranks: {}", grid[0], _tau_comm->size(),
                 pools_in_node ? "each pool inside one node" : "pools span nodes");
 
-        // The τ points of a node: the union of its pools' ranges [t_origin, t_origin + nt_loc), which must be one range
-        long nt_loc = dW_ref.local_shape()[0];
-        // min over the node of {first, -last}
-        std::array<long, 2> node_t = {nt_loc > 0 ? t_origin : std::numeric_limits<long>::max(), nt_loc > 0 ? -(t_origin + nt_loc) : 0};
-        mpi->node_comm.all_reduce_in_place_n(node_t.data(), 2, mpi3::min<>{});
-        node_t[1] = -node_t[1];
-        long n_t_node = mpi->node_comm.all_reduce_value(_tau_comm->rank() == 0 ? nt_loc : 0L, std::plus<>{});   // τ points of the pools of the node
-        // equal node sizes: min of {size, -size} is {smallest, -largest}
-        std::array<long, 2> nsize = {long(mpi->node_comm.size()), -long(mpi->node_comm.size())};
-        mpi->comm.all_reduce_in_place_n(nsize.data(), 2, mpi3::min<>{});
-        long node_ok = pools_in_node and nsize[0] == -nsize[1] and (n_t_node == 0 or node_t[1] - node_t[0] == n_t_node);   // 1 if the node's ΔΣ slabs can be gathered
-        mpi->comm.all_reduce_in_place_n(&node_ok, 1, mpi3::min<>{});
-        app_log(2, "  LR ΔΣ final reduce: {}", node_ok ? "allgather of the τ slabs of each node" : "all_reduce of the arrays");
-        if (node_ok) {
-          _sigma_node_t_range = std::array<long, 2>{n_t_node > 0 ? node_t[0] : 0, n_t_node > 0 ? node_t[1] : 0};
-        } else {
-          _sigma_node_t_range.reset();
-        }
+        _sigma_node_t_range = utils::node_tau_range(*mpi, t_origin, dW_ref.local_shape()[0], pools_in_node);
+        app_log(2, "  LR ΔΣ final reduce: {}", _sigma_node_t_range ? "allgather of the τ slabs of each node" : "all_reduce of the arrays");
       }
 
       // Σ is undivided along (s,k) and lives on _tau_comm, so each τ slab of ΔΣ is written only by its pool: the
@@ -442,8 +426,9 @@ namespace methods {
         const lr_ibc_DeltaX* ibc,
         const lr_G_R_cache* dG_tsRPQ,
         const lr_G_R_cache* dG_mtau_tsRPQ, dArr_4D_t* lift, const lr_G_R_cache* forward,
-        const lr_G_R_cache* backward) {
+        const lr_G_R_cache* backward, std::optional<lr_node_W> dW_node) {
       _Timer.start("EVALUATE_SIGMA_R");
+      _Timer.start("SIGMA_POOL_LOOP");   // up to the wait for the other τ pools
 
       bool do_term1 = (DeltaG_tskij != nullptr);
       bool do_term2 = (G_tskij != nullptr);
@@ -592,7 +577,11 @@ namespace methods {
       // expose a single τ slice of representative q matrices to the pool.
       // Closed tiles still read locally without a shared copy.
       // Persistent across iterations to avoid per-call 1.2 GiB shm alloc/fault churn.
-      const bool use_w_slab = (do_term2 && dDeltaW_tqPQ->global_shape()[1] != nkpts && !_stars->local_W(*dDeltaW_tqPQ));
+      utils::check(!dW_node || (do_term2 && dDeltaW_tqPQ->global_shape()[1] != nkpts),
+                   "lr_gw: a node ΔW needs term 2 on the response stars");
+      // true: ΔW is gathered from the node's copy of the tiles of the τ pool, filled here
+      const bool use_w_slab = (do_term2 && !dW_node && dDeltaW_tqPQ->global_shape()[1] != nkpts &&
+                               !_stars->local_W(*dDeltaW_tqPQ));
       if (use_w_slab) {
         auto shape = dDeltaW_tqPQ->global_shape();
         std::array<long, 3> slab_shape{shape[1], shape[2], shape[3]};
@@ -635,7 +624,13 @@ namespace methods {
               }
               probe.stop("FIELD_W_GATHER");
             };
-            if (use_w_slab) {
+            if (dW_node) {
+              // ΔW of this τ from the node plane of the W solve
+              utils::check(it_w >= dW_node->t0 && it_w < dW_node->t0 + dW_node->q_t_PQ.extent(1) &&
+                           dW_node->q_t_PQ.extent(0) == long(q.representatives.size()) && dW_node->q_t_PQ.extent(2) == thc.Np(),
+                           "lr_gw: the node ΔW does not hold this τ and these q slots");
+              gather(dW_node->q_t_PQ(nda::range::all, it_w - dW_node->t0, nda::ellipsis{}), 0, 0);
+            } else if (use_w_slab) {
               // Each (P,Q) has exactly one owner. Synchronize readers before
               // reusing the window, and publish all writes before gathering.
               probe.start("FIELD_W_SLAB");
@@ -809,7 +804,7 @@ namespace methods {
           _Timer.start("SIGMA_AUX_TO_PRIM");
           if (!_a2p) _init_a2p(thc, dSigma_skPQ.grid()[3], dSigma_skPQ.origin()[2], dSigma_skPQ.origin()[3], NP_loc, NQ_loc, nkpts, sDeltaSigma_tskij);
           _a2p->project(dSigma_skPQ.local(), thc, _a2p_groups, sDeltaSigma_tskij, it_out, _Timer,
-                        "SIGMA_A2P_GEMM", "SIGMA_A2P_YREDUCE", "SIGMA_A2P_GEMM_P", "SIGMA_A2P_REDUCE");
+                        "SIGMA_A2P_GEMM", "SIGMA_A2P_YREDUCE", "SIGMA_A2P_GEMM_P", "SIGMA_A2P_REDUCE", "SIGMA_A2P_WAIT");
           _Timer.stop("SIGMA_AUX_TO_PRIM");
         } // pass
       } // it_local
@@ -820,6 +815,7 @@ namespace methods {
         if (_a2p) _a2p->release_buffers();
       }
 
+      _Timer.stop("SIGMA_POOL_LOOP");
       // Synchronize and distribute across all nodes
       _Timer.start("SIGMA_FINAL_REDUCE");
       _Timer.start("SIGMA_FINAL_WAIT");   // the wait for the slowest tau pool, separated from the transfer

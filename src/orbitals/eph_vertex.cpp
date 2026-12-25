@@ -164,6 +164,7 @@ auto bare_eph_vertex(mf::MF& mf, nda::array_const_view<double,1> q_cryst, std::v
   if (mf.is_parent_unfold_view()) mf::check_full_bz_projectors(*mf.parent_mf());
   // 1. Local part from the ionic dV_loc on the FFT grid
   hamilt::pseudopot pp(mf.is_parent_unfold_view() ? *mf.parent_mf() : mf);
+  lap("pseudopotential, constructor");
   auto dv = pp.build_dvloc_ion(mf, q_cryst);                     // (nmodes, nnr), Ha
   lap("pseudopotential, dV_loc");
   auto g = eph_vertex_local<HOST_MEMORY>(mf, dv(), q_cryst, k_list);

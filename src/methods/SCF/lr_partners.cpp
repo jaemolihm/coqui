@@ -554,14 +554,27 @@ lr_partner_result run_lr_partners(std::shared_ptr<utils::mpi_context_t<mpi3::com
                  "run_lr_partners: the W solve on the parent IBZ needs nkpts > 1, equal IAFT half grids and "
                  "COQUI_DEBUG_GEMM_FT unset");
 
-  // 1. Unperturbed state: G, Σ, F on the IBZ
+  // 1. Unperturbed state: G, Σ, F on the IBZ. The first all-to-all of a communicator sets up its connections: one byte to
+  //    every rank here times that setup apart from the state
+  {
+    // Alltoallv, which exchanges between all pairs of ranks (a 1-byte Alltoall uses a log(n) algorithm)
+    std::vector<char> send(mpi->comm.size(), 0), recv(mpi->comm.size());
+    std::vector<int> count(mpi->comm.size(), 1), displ(mpi->comm.size());
+    std::iota(displ.begin(), displ.end(), 0);
+    MPI_Alltoallv(send.data(), count.data(), displ.data(), MPI_CHAR, recv.data(), count.data(), displ.data(), MPI_CHAR,
+                  mpi->comm.get());
+  }
+  lap("1 connection setup (1-byte all-to-all)");
   utils::TimerManager init_timer;
-  for (auto timer : {"LR_INIT_DYSON", "LR_INIT_READ_SCF", "LR_INIT_UPDATE_G", "LR_INIT_LOAD_W"}) init_timer.add(timer);
+  for (auto timer : {"LR_INIT_DYSON", "LR_INIT_READ_SCF", "LR_INIT_UPDATE_G"}) init_timer.add(timer);
   auto state = load_lr_ibz_state(*mpi, *mf, ft, options.h0_source, options.prefix, options.input_grp, options.input_iter,
                                  init_timer);
   { auto released = std::move(state.sF_skij); }
   { auto released = std::move(state.sSigma_tskij); }
   lap("1 unperturbed state on the IBZ");
+  for (auto [label, timer] : {std::pair{"read the checkpoint", "LR_INIT_READ_SCF"}, std::pair{"Dyson", "LR_INIT_DYSON"},
+                              std::pair{"G update", "LR_INIT_UPDATE_G"}})
+    app_log(2, "run_lr_partners timer:   of it {:<46s} {:9.3f} s", label, init_timer.elapsed(timer));
 
   // 2. The sources ΔV_m on every k, node-shared
   long n_mode = 0;

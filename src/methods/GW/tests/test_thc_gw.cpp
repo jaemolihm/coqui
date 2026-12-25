@@ -32,6 +32,7 @@
 #include "methods/tests/test_common.hpp"
 #include "methods/tests/closed_pivots.hpp"
 #include "utilities/mpi_context.h"
+#include "utilities/lr_utils.hpp"
 #include "utilities/proc_meminfo.hpp"
 #include "mean_field/default_MF.hpp"
 #include "mean_field/symmetry/unfold_bz.h"
@@ -80,6 +81,127 @@ namespace bdft_tests {
     check(41, 59, 96);
     check(41, 59, 480);
     check(41, 163, 384);
+  }
+
+  TEST_CASE("lr_w_node_plane_exchange", "[methods][thc][gw]") {
+    // exchange_planes against the value each (q, τ, P, Q) element was built from: ω plane (position of q in the node's list, τ)
+    // after the forward exchange, and the τ plane again after the backward one. 2 and 4 nodes made of consecutive ranks of this
+    // host; nt = 9 gives uneven τ ranges, and the unequal costs give q positions that differ from the q slots.
+    using cache = solvers::lr_w_irrep_cache;
+    auto& world = utils::make_unit_test_mpi_context()->comm;
+    const long nq = 7, nt = 9, n = 5;
+    std::vector<double> cost = {0.4, 1.0, 0.625, 1.0, 0.4, 0.625, 1.0};
+    // every node count up to 4 that divides the ranks; all ranks as one node each if none does
+    std::vector<long> node_counts;
+    for (long nodes = 2; nodes <= 4; ++nodes)
+      if (world.size() % nodes == 0) node_counts.push_back(nodes);
+    if (node_counts.empty()) node_counts.push_back(world.size());
+    for (long nodes : node_counts) {
+      // 1. assignment: every q on one node, at most ceil(nq/nodes) per node, ascending
+      auto node_q = cache::assign_q_to_nodes(cost, nodes);
+      std::vector<int> seen(nq, 0);
+      for (auto const& list : node_q) {
+        REQUIRE((long(list.size()) <= (nq + nodes - 1) / nodes && std::is_sorted(list.begin(), list.end())));
+        for (long q : list) ++seen[q];
+      }
+      REQUIRE(std::all_of(seen.begin(), seen.end(), [](int count) { return count == 1; }));
+      // 2. context of the fake nodes
+      const long ranks_per_node = world.size() / nodes, node = world.rank() / ranks_per_node;
+      auto node_comm = world.split_shared().split(int(node), world.rank());
+      auto internode_comm = world.split(node_comm.rank(), world.rank());
+      utils::mpi_context_t<mpi3::communicator> mpi(mpi3::communicator(world), std::move(node_comm), std::move(internode_comm));
+      mpi.ranks_per_node = ranks_per_node;
+      std::vector<std::array<long,2>> tau_ranges(nodes);
+      for (long b = 0; b < nodes; ++b) {
+        auto [t0, t1] = itertools::chunk_range(0L, nt, nodes, b);
+        tau_ranges[b] = {t0, t1};
+      }
+      const long t0 = tau_ranges[node][0], nt_node = tau_ranges[node][1] - t0, nq_node = node_q[node].size();
+      auto value = [&](long q, long t, long P, long Q) { return ComplexType(1000.0*q + 100.0*t + 10.0*P + Q, double(q - t)); };
+      math::shm::shared_array<nda::array_view<ComplexType,4>> tau(mpi, {nq, nt_node, n, n}), omega(mpi, {nq_node, nt, n, n});
+      if (mpi.node_comm.root())
+        for (long q = 0; q < nq; ++q)
+          for (long t = 0; t < nt_node; ++t)
+            for (long P = 0; P < n; ++P)
+              for (long Q = 0; Q < n; ++Q) tau.local()(q, t, P, Q) = value(q, t0 + t, P, Q);
+      tau.node_sync();
+      cache::exchange_planes(mpi, tau.local().data(), omega.local().data(), tau_ranges, node_q, nt, n, true);
+      omega.node_sync();
+      double error = 0.;
+      for (long j = 0; j < nq_node; ++j)
+        for (long t = 0; t < nt; ++t)
+          for (long P = 0; P < n; ++P)
+            for (long Q = 0; Q < n; ++Q) error += std::abs(omega.local()(j, t, P, Q) - value(node_q[node][j], t, P, Q));
+      REQUIRE(error == 0.);
+      if (mpi.node_comm.root()) tau.local() = ComplexType{};
+      tau.node_sync();
+      cache::exchange_planes(mpi, tau.local().data(), omega.local().data(), tau_ranges, node_q, nt, n, false);
+      tau.node_sync();
+      for (long q = 0; q < nq; ++q)
+        for (long t = 0; t < nt_node; ++t)
+          for (long P = 0; P < n; ++P)
+            for (long Q = 0; Q < n; ++Q) error += std::abs(tau.local()(q, t, P, Q) - value(q, t0 + t, P, Q));
+      REQUIRE(error == 0.);
+    }
+  }
+
+  TEST_CASE("lr_w_node_frequency_ownership", "[methods][thc][gw]") {
+    // frequency_ownership (the layout of frequency_buffer) against exact coverage of every (q, ω): with ranks_per_node > 0 and
+    // |Q_b| < ranks_per_node <= nw |Q_b| the ranks of node b cover all ω of the q of node_q[b]; with ranks_per_node = 0 or
+    // too many q per node the node lists are empty and the rectangles are those of frequency_slice over all ranks.
+    using cache = solvers::lr_w_irrep_cache;
+    auto check = [](long nw, long nq, long nodes, long rpn, bool per_node) {
+      const long ranks = nodes*rpn;
+      std::vector<double> cost(nq);
+      for (long j = 0; j < nq; ++j) cost[j] = (j % 3 == 0) ? 0.4 : (j % 3 == 1 ? 0.625 : 1.);
+      std::vector<int> seen(nw*nq, 0);
+      for (long r = 0; r < ranks; ++r) {
+        auto [slice, node_q] = cache::frequency_ownership(nw, cost, ranks, r, per_node ? rpn : 0);
+        auto [q,lo,hi] = slice;
+        for (long w = lo; w < hi; ++w) ++seen[q*nw + w];
+        if (per_node && rpn > (nq + nodes - 1)/nodes) {
+          REQUIRE(long(node_q.size()) == nodes);
+          auto const& list = node_q[r / rpn];
+          REQUIRE(std::find(list.begin(), list.end(), q) != list.end());
+        } else {
+          REQUIRE(node_q.empty());
+          REQUIRE(slice == cache::frequency_slice(nw, ranks, r, cost));
+        }
+      }
+      REQUIRE(std::all_of(seen.begin(), seen.end(), [](int count) { return count == 1; }));
+    };
+    check(19, 6, 2, 8, true);
+    check(19, 13, 4, 8, true);
+    check(19, 13, 4, 8, false);
+    check(19, 13, 2, 7, true);   // 7 q on a node of 7 ranks: all ranks split all q
+  }
+
+  TEST_CASE("lr_w_node_tau_range", "[methods][thc][gw]") {
+    // node_tau_range against the union of the tiles built here: nodes of consecutive ranks with τ pools inside them; empty if
+    // a pool spans nodes, if a node's pools are not one range, or if the node sizes differ.
+    auto& world = utils::make_unit_test_mpi_context()->comm;
+    if (world.size() < 4 || world.size() % 2 != 0) { WARN("node τ range needs an even number of at least 4 ranks"); return; }
+    const long size = world.size(), rank = world.rank();
+    auto context = [&](long color) {
+      auto node_comm = world.split_shared().split(int(color), int(rank));
+      auto internode_comm = world.split(node_comm.rank(), int(rank));
+      return utils::mpi_context_t<mpi3::communicator>(mpi3::communicator(world), std::move(node_comm), std::move(internode_comm));
+    };
+    {
+      const long rpn = size/2, node = rank/rpn;
+      auto mpi = context(node);
+      // two ranks per pool share a τ tile of 3 points (one rank per pool if a node has an odd number of ranks)
+      const long width = rpn % 2 == 0 ? 2 : 1, pool = rank/width;
+      auto range = utils::node_tau_range(mpi, 3*pool, 3, true);
+      REQUIRE(range.has_value());
+      REQUIRE(((*range)[0] == 3*node*(rpn/width) && (*range)[1] == 3*(node + 1)*(rpn/width)));
+      REQUIRE_FALSE(utils::node_tau_range(mpi, 3*pool, 3, false).has_value());
+      REQUIRE_FALSE(utils::node_tau_range(mpi, 6*rank, 3, true).has_value());   // gaps between the tiles of a node
+    }
+    {
+      auto mpi = context(rank == 0 ? 0 : 1);   // nodes of 1 and size-1 ranks
+      REQUIRE_FALSE(utils::node_tau_range(mpi, rank, 1, true).has_value());
+    }
   }
 
   TEST_CASE("lr_field_frequency_redistribute", "[methods][thc][gw]") {

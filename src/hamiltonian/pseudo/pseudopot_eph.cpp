@@ -651,40 +651,72 @@ namespace {
     std::vector<vloc_radial_t> vsp;   // per-species radial FT integrand
   };
 
-  vloc_geom_t load_vloc_geom(std::string const& input_file_name) {
+  // Only the root of `comm` opens the file; the result is broadcast. Collective over `comm`.
+  vloc_geom_t load_vloc_geom(mpi3::communicator& comm, std::string const& input_file_name) {
     vloc_geom_t G;
-    h5::file file(input_file_name, 'r');
-    h5::group grp0(file);
-    h5::group sys = grp0.open_group("System");
-    nda::array<double,2> latt;
-    nda::h5_read(sys, "lattice_vectors",    latt);   // rows a_i (bohr)
-    nda::h5_read(sys, "reciprocal_vectors", G.recvv);
-    nda::h5_read(sys, "atomic_positions",   G.tau);
-    nda::h5_read(sys, "atomic_id",          G.aid);
-    G.nat = G.tau.shape(0);
+    // 1. Root reads the geometry and builds the radial integrands
+    if(comm.root()) {
+      h5::file file(input_file_name, 'r');
+      h5::group grp0(file);
+      h5::group sys = grp0.open_group("System");
+      nda::array<double,2> latt;
+      nda::h5_read(sys, "lattice_vectors",    latt);   // rows a_i (bohr)
+      nda::h5_read(sys, "reciprocal_vectors", G.recvv);
+      nda::h5_read(sys, "atomic_positions",   G.tau);
+      nda::h5_read(sys, "atomic_id",          G.aid);
+      G.nat = G.tau.shape(0);
 
-    normalize_atomic_id(G.aid, "load_vloc_geom");
+      normalize_atomic_id(G.aid, "load_vloc_geom");
 
-    G.Omega = std::abs(
-        latt(0,0)*(latt(1,1)*latt(2,2)-latt(1,2)*latt(2,1))
-      - latt(0,1)*(latt(1,0)*latt(2,2)-latt(1,2)*latt(2,0))
-      + latt(0,2)*(latt(1,0)*latt(2,1)-latt(1,1)*latt(2,0)));
+      G.Omega = std::abs(
+          latt(0,0)*(latt(1,1)*latt(2,2)-latt(1,2)*latt(2,1))
+        - latt(0,1)*(latt(1,0)*latt(2,2)-latt(1,2)*latt(2,0))
+        + latt(0,2)*(latt(1,0)*latt(2,1)-latt(1,1)*latt(2,0)));
 
-    h5::group ham = grp0.open_group("Hamiltonian");
-    std::string type(""); h5::h5_read_attribute(ham, "pp_type", type);
-    h5::group ncpp = ham.open_group(type);
-    auto zval = read_z_valence_checked(ncpp, G.aid, "load_vloc_geom", input_file_name);
-    h5::group vrg = ncpp.open_group("vloc_radial");
-    for(long a=0;a<G.nat;++a) G.nsp = std::max(G.nsp, long(G.aid(a))+1);
-    G.vsp.resize(G.nsp);
-    for(long it=0; it<G.nsp; ++it) {
-      h5::group sp = vrg.open_group("sp"+std::to_string(it));
-      nda::array<double,1> r, rab, vloc;
-      nda::h5_read(sp, "r",    r);
-      nda::h5_read(sp, "rab",  rab);
-      nda::h5_read(sp, "vloc", vloc);
-      vloc *= 0.5;                                   // Ry -> Ha
-      G.vsp[it] = make_vloc_radial(r, rab, vloc, zval(it));
+      h5::group ham = grp0.open_group("Hamiltonian");
+      std::string type(""); h5::h5_read_attribute(ham, "pp_type", type);
+      h5::group ncpp = ham.open_group(type);
+      auto zval = read_z_valence_checked(ncpp, G.aid, "load_vloc_geom", input_file_name);
+      h5::group vrg = ncpp.open_group("vloc_radial");
+      for(long a=0;a<G.nat;++a) G.nsp = std::max(G.nsp, long(G.aid(a))+1);
+      G.vsp.resize(G.nsp);
+      for(long it=0; it<G.nsp; ++it) {
+        h5::group sp = vrg.open_group("sp"+std::to_string(it));
+        nda::array<double,1> r, rab, vloc;
+        nda::h5_read(sp, "r",    r);
+        nda::h5_read(sp, "rab",  rab);
+        nda::h5_read(sp, "vloc", vloc);
+        vloc *= 0.5;                                   // Ry -> Ha
+        G.vsp[it] = make_vloc_radial(r, rab, vloc, zval(it));
+      }
+    }
+    // 2. Sizes, then the arrays, to all ranks
+    std::array<long,2> n = {G.nat, G.nsp};
+    comm.broadcast_n(n.data(), 2, 0);
+    G.nat = n[0];
+    G.nsp = n[1];
+    comm.broadcast_n(&G.Omega, 1, 0);
+    if(!comm.root()) {
+      G.recvv.resize(3, 3);
+      G.tau.resize(G.nat, 3);
+      G.aid.resize(G.nat);
+      G.vsp.resize(G.nsp);
+    }
+    comm.broadcast_n(G.recvv.data(), G.recvv.size(), 0);
+    comm.broadcast_n(G.tau.data(), G.tau.size(), 0);
+    comm.broadcast_n(G.aid.data(), G.aid.size(), 0);
+    for(auto& v : G.vsp) {
+      long len = v.r.size();
+      comm.broadcast_n(&len, 1, 0);
+      comm.broadcast_n(&v.zp, 1, 0);
+      if(!comm.root()) {
+        v.r.resize(len);
+        v.wr.resize(len);
+        v.aux1.resize(len);
+      }
+      comm.broadcast_n(v.r.data(), len, 0);
+      comm.broadcast_n(v.wr.data(), len, 0);
+      comm.broadcast_n(v.aux1.data(), len, 0);
     }
     return G;
   }
@@ -702,7 +734,7 @@ auto pseudopot::build_dvloc_ion(MF_t &mf, nda::array_const_view<double,1> q_crys
   long nnr = NX*NY*NZ;
 
   // System geometry + per-species radial vloc, read from the MF h5
-  auto geom = load_vloc_geom(input_file_name);
+  auto geom = load_vloc_geom(mf.mpi()->comm, input_file_name);
   auto const& recvv = geom.recvv;
   auto const& tau   = geom.tau;
   auto const& aid   = geom.aid;
@@ -723,43 +755,44 @@ auto pseudopot::build_dvloc_ion(MF_t &mf, nda::array_const_view<double,1> q_crys
   math::nda::fft<true> F(dvG);
   dvG() = ComplexType(0.0);
   std::vector<double> vGsp(nsp);
-  for(long ix=0; ix<NX; ++ix) {
+  // Every G has one owner and the other ranks leave it zero, so the sum over ranks below is exact
+  auto& comm = mf.mpi()->comm;
+  auto [ir0, ir1] = itertools::chunk_range(0L, nnr, long(comm.size()), long(comm.rank()));
+  for(long ir=ir0; ir<ir1; ++ir) {
+    long ix = ir/(NY*NZ), iy = (ir/NZ)%NY, iz = ir%NZ;
     long m0 = (ix < (NX+1)/2) ? ix : ix-NX;
-    for(long iy=0; iy<NY; ++iy) {
-      long m1 = (iy < (NY+1)/2) ? iy : iy-NY;
-      for(long iz=0; iz<NZ; ++iz) {
-        long m2 = (iz < (NZ+1)/2) ? iz : iz-NZ;
-        // 1. slot m stands for every G = m + t.N; take the one with the smallest |q+G|
-        //    (equal |q+G|: the first in the loop order)
-        double qG[3] = {0.0, 0.0, 0.0};
-        double qG2 = std::numeric_limits<double>::max();
-        for(long t0=-1; t0<=1; ++t0)
-        for(long t1=-1; t1<=1; ++t1)
-        for(long t2=-1; t2<=1; ++t2) {
-          double v[3], v2 = 0.0;
-          for(int d=0; d<3; ++d) {
-            v[d] = double(m0+t0*NX)*recvv(0,d) + double(m1+t1*NY)*recvv(1,d)
-                 + double(m2+t2*NZ)*recvv(2,d) + qc[d];
-            v2 += v[d]*v[d];
-          }
-          if(v2 < qG2) {
-            qG2 = v2;
-            for(int d=0; d<3; ++d) qG[d] = v[d];
-          }
-        }
-        // 2. dV(q+G) = -i (q+G)_d vloc_sp(|q+G|) e^{-i(q+G).tau_ka}
-        double qGm = std::sqrt(qG[0]*qG[0]+qG[1]*qG[1]+qG[2]*qG[2]);
-        for(long it=0; it<nsp; ++it) vGsp[it] = vloc_of_g(vsp[it], qGm, Omega);
-        for(long ka=0; ka<nat; ++ka) {
-          double ph = -(qG[0]*tau(ka,0)+qG[1]*tau(ka,1)+qG[2]*tau(ka,2));
-          ComplexType sf(std::cos(ph), std::sin(ph));
-          ComplexType vsf = vGsp[aid(ka)] * sf;
-          for(int d=0; d<3; ++d)
-            dvG(3*ka+d, ix, iy, iz) = ComplexType(0.0,-1.0)*qG[d]*vsf;
-        }
+    long m1 = (iy < (NY+1)/2) ? iy : iy-NY;
+    long m2 = (iz < (NZ+1)/2) ? iz : iz-NZ;
+    // 1. slot m stands for every G = m + t.N; take the one with the smallest |q+G|
+    //    (equal |q+G|: the first in the loop order)
+    double qG[3] = {0.0, 0.0, 0.0};
+    double qG2 = std::numeric_limits<double>::max();
+    for(long t0=-1; t0<=1; ++t0)
+    for(long t1=-1; t1<=1; ++t1)
+    for(long t2=-1; t2<=1; ++t2) {
+      double v[3], v2 = 0.0;
+      for(int d=0; d<3; ++d) {
+        v[d] = double(m0+t0*NX)*recvv(0,d) + double(m1+t1*NY)*recvv(1,d)
+             + double(m2+t2*NZ)*recvv(2,d) + qc[d];
+        v2 += v[d]*v[d];
+      }
+      if(v2 < qG2) {
+        qG2 = v2;
+        for(int d=0; d<3; ++d) qG[d] = v[d];
       }
     }
+    // 2. dV(q+G) = -i (q+G)_d vloc_sp(|q+G|) e^{-i(q+G).tau_ka}
+    double qGm = std::sqrt(qG[0]*qG[0]+qG[1]*qG[1]+qG[2]*qG[2]);
+    for(long it=0; it<nsp; ++it) vGsp[it] = vloc_of_g(vsp[it], qGm, Omega);
+    for(long ka=0; ka<nat; ++ka) {
+      double ph = -(qG[0]*tau(ka,0)+qG[1]*tau(ka,1)+qG[2]*tau(ka,2));
+      ComplexType sf(std::cos(ph), std::sin(ph));
+      ComplexType vsf = vGsp[aid(ka)] * sf;
+      for(int d=0; d<3; ++d)
+        dvG(3*ka+d, ix, iy, iz) = ComplexType(0.0,-1.0)*qG[d]*vsf;
+    }
   }
+  comm.all_reduce_in_place_n(dvG.data(), dvG.size(), std::plus<>{});
 
   // G -> r (unnormalized inverse FFT == numpy ifftn * nnr), batched over modes
   F.backward(dvG);
@@ -819,7 +852,7 @@ auto pseudopot::build_d2vloc_ion(MF_t &mf)
   long nnr = NX*NY*NZ;
 
   // System geometry + per-species radial vloc, read from the MF h5
-  auto geom = load_vloc_geom(input_file_name);
+  auto geom = load_vloc_geom(mf.mpi()->comm, input_file_name);
   auto const& recvv = geom.recvv;
   auto const& tau   = geom.tau;
   auto const& aid   = geom.aid;
@@ -834,27 +867,28 @@ auto pseudopot::build_d2vloc_ion(MF_t &mf)
   math::nda::fft<true> F(d2vG);
   d2vG() = ComplexType(0.0);
   std::vector<double> vGsp(nsp);
-  for(long ix=0; ix<NX; ++ix) {
+  // Each rank fills its own G, as in build_dvloc_ion
+  auto& comm = mf.mpi()->comm;
+  auto [ir0, ir1] = itertools::chunk_range(0L, nnr, long(comm.size()), long(comm.rank()));
+  for(long ir=ir0; ir<ir1; ++ir) {
+    long ix = ir/(NY*NZ), iy = (ir/NZ)%NY, iz = ir%NZ;
     long m0 = (ix < (NX+1)/2) ? ix : ix-NX;
-    for(long iy=0; iy<NY; ++iy) {
-      long m1 = (iy < (NY+1)/2) ? iy : iy-NY;
-      for(long iz=0; iz<NZ; ++iz) {
-        long m2 = (iz < (NZ+1)/2) ? iz : iz-NZ;
-        double Gc[3];
-        for(int d=0; d<3; ++d)
-          Gc[d] = double(m0)*recvv(0,d) + double(m1)*recvv(1,d) + double(m2)*recvv(2,d);
-        double Gm = std::sqrt(Gc[0]*Gc[0]+Gc[1]*Gc[1]+Gc[2]*Gc[2]);
-        for(long it=0; it<nsp; ++it) vGsp[it] = vloc_of_g(vsp[it], Gm, Omega);
-        for(long ka=0; ka<nat; ++ka) {
-          double ph = -(Gc[0]*tau(ka,0)+Gc[1]*tau(ka,1)+Gc[2]*tau(ka,2));
-          ComplexType sf(std::cos(ph), std::sin(ph));
-          ComplexType vsf = vGsp[aid(ka)] * sf;
-          for(int p=0; p<6; ++p)
-            d2vG(6*ka+p, ix, iy, iz) = -Gc[d2_pair_i[p]]*Gc[d2_pair_j[p]]*vsf;
-        }
-      }
+    long m1 = (iy < (NY+1)/2) ? iy : iy-NY;
+    long m2 = (iz < (NZ+1)/2) ? iz : iz-NZ;
+    double Gc[3];
+    for(int d=0; d<3; ++d)
+      Gc[d] = double(m0)*recvv(0,d) + double(m1)*recvv(1,d) + double(m2)*recvv(2,d);
+    double Gm = std::sqrt(Gc[0]*Gc[0]+Gc[1]*Gc[1]+Gc[2]*Gc[2]);
+    for(long it=0; it<nsp; ++it) vGsp[it] = vloc_of_g(vsp[it], Gm, Omega);
+    for(long ka=0; ka<nat; ++ka) {
+      double ph = -(Gc[0]*tau(ka,0)+Gc[1]*tau(ka,1)+Gc[2]*tau(ka,2));
+      ComplexType sf(std::cos(ph), std::sin(ph));
+      ComplexType vsf = vGsp[aid(ka)] * sf;
+      for(int p=0; p<6; ++p)
+        d2vG(6*ka+p, ix, iy, iz) = -Gc[d2_pair_i[p]]*Gc[d2_pair_j[p]]*vsf;
     }
   }
+  comm.all_reduce_in_place_n(d2vG.data(), d2vG.size(), std::plus<>{});
 
   // G -> r (unnormalized inverse FFT == numpy ifftn * nnr), batched over fields
   F.backward(d2vG);

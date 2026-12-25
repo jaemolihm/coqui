@@ -38,6 +38,7 @@
 #include "methods/HF/pivot_pair_mask.hpp"
 #include "methods/HF/thc_solver_comm.hpp"
 #include "methods/ERI/response_stars.hpp"
+#include "methods/scr_coulomb/lr_w_irrep.hpp"
 #include "methods/SCF/lr_ibc.hpp"
 
 namespace methods {
@@ -145,7 +146,7 @@ namespace methods {
           const nda::array<ComplexType, 1>* eps_inv_head = nullptr,
           const nda::array<ComplexType, 1>* delta_eps_inv_head = nullptr,
           dArr_4D_t* lift = nullptr, const lr_G_R_cache* forward = nullptr,
-          const lr_G_R_cache* backward = nullptr);
+          const lr_G_R_cache* backward = nullptr, std::optional<lr_node_W> dW_node = {});
 
       /**
        * Term 1 only: ΔΣ = -ΔG ⊙ W_c (R-space)
@@ -275,11 +276,25 @@ namespace methods {
       app_log(level, "{0}    - GEMM (contract Q):        {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_A2P_GEMM"), cnt("SIGMA_A2P_GEMM"));
       app_log(level, "{0}    - reduce-scatter over P row:{1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_A2P_YREDUCE"), cnt("SIGMA_A2P_YREDUCE"));
       app_log(level, "{0}    - GEMM (contract P):        {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_A2P_GEMM_P"), cnt("SIGMA_A2P_GEMM_P"));
+      app_log(level, "{0}    - node barrier before it:   {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_A2P_WAIT"), cnt("SIGMA_A2P_WAIT"));
       app_log(level, "{0}    - node reduce-scatter+add:  {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_A2P_REDUCE"), cnt("SIGMA_A2P_REDUCE"));
       app_log(level, "{0}  - Final reduce (ΔΣ):          {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_FINAL_REDUCE"), cnt("SIGMA_FINAL_REDUCE"));
       app_log(level, "{0}    - of which wait for the slowest pool: {1:8.3f} sec", indent, sec("SIGMA_FINAL_WAIT"));
       app_log(level, "{0}  - Pair recovery (ΔΣ):        {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_PAIR_RECOVER"), cnt("SIGMA_PAIR_RECOVER"));
       app_log(level, "{0}  - Div correction:             {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_DIV_CORR"), cnt("SIGMA_DIV_CORR"));
+    }
+
+    /// Log the per-rank time of Σ's loop over its τ points (up to the wait for the other pools), its FT and its
+    /// Aux->Primary part, each with the slowest and fastest host. Called by lr_driver's timer print; collective over comm.
+    static void print_pool_times(mpi3::communicator& comm, std::initializer_list<lr_gw*> solvers) {
+      auto sec = [&](const char* key) {
+        double v = 0.0;
+        for (auto* o : solvers) if (o) v += o->_Timer.elapsed(key);
+        return v;
+      };
+      utils::log_pool_times(comm, "LR Sigma pool loop", sec("SIGMA_POOL_LOOP"));
+      utils::log_pool_times(comm, "  of it FT (k<->R)", sec("SIGMA_FT_R"));
+      utils::log_pool_times(comm, "  of it Aux->Primary", sec("SIGMA_AUX_TO_PRIM"));
     }
 
     private:
@@ -380,7 +395,7 @@ namespace methods {
           const lr_G_R_cache* dG_tsRPQ = nullptr,
           const lr_G_R_cache* dG_mtau_tsRPQ = nullptr,
           dArr_4D_t* lift = nullptr, const lr_G_R_cache* forward = nullptr,
-          const lr_G_R_cache* backward = nullptr);
+          const lr_G_R_cache* backward = nullptr, std::optional<lr_node_W> dW_node = {});
 
       /**
        * Build the sewing matrices T_k of X(-k) = conj(X(k)) T_k (X the THC collocation matrix, least squares over

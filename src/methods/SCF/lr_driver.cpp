@@ -128,7 +128,7 @@ lr_driver::lr_driver(simple_dyson& dyson, nda::array<double, 1> const& q_vec)
                   "LR_DRIVER_PRESETUP", "LR_DRIVER_SETUP_G_TAU", "LR_DRIVER_SETUP_W", "LR_DRIVER_SETUP_G_R",
                   "LR_DRIVER_SETUP_DELTAMU", "LR_DRIVER_SETUP_ALLOC", "LR_DRIVER_SETUP_IBC", "LR_RESET",
                   "LR_DYSON", "LR_HF", "LR_GW_SIGMA",
-                   "LR_GW_PI", "LR_GW_W", "LR_QPGW_STATIC",
+                   "LR_GW_PI", "LR_GW_PI_WAIT", "LR_GW_W", "LR_QPGW_STATIC",
                    "LR_ITER_ALG", "LR_PRECOND", "LR_PRECOND_START", "LR_SAVE", "LR_CONVERGENCE",
                    "LR_FINAL_KERNEL"}) {
     _Timer.add(v);
@@ -561,13 +561,15 @@ void lr_driver::allocate_dG_R_caches(const lr_params& p, long field_slots, long 
   const double bytes_dPi = double(nt_loc) * field_slots * g.np * g.nq * B;   // ΔΠ(t, slots, P, Q)
   auto const& blocks = p.w_irrep_blocks;
   const bool one_host = _mpi->node_comm.size() == _mpi->comm.size();
-  const bool shared_arena = one_host && blocks && !(blocks->shared_plane_fits && !*blocks->shared_plane_fits);  // true: the W solve will share the arena
-  // the first W solve: the shared arena (one host, not yet allocated), or else the two distributed FT copies of ΔΠ
-  const double bytes_W = shared_arena ? (blocks->plane ? 0.0 : bytes_dPi) : 2.0 * bytes_dPi;
+  // true: the W solve will share the node planes (lr_scr_coulomb_t::_solve_lr_dyson_W_on)
+  const bool planes = blocks && blocks->planes_expected();
+  // the first W solve: the planes not yet allocated (ω plane, on several nodes also the τ plane), or else the two
+  // distributed FT copies of ΔΠ
+  const double bytes_W = planes ? (blocks->omega_plane ? 0.0 : (one_host ? 1.0 : 2.0) * bytes_dPi) : 2.0 * bytes_dPi;
   // W lending (lr_w_irrep_cache::lend_checked): at most max_node_bytes of received legs per node (a dense loan also allocates its dense W with the
-  // shared arena), and, without the shared arena, as many of guest ΔΠ buffers
+  // node planes), and, without the node planes, as many of guest ΔΠ buffers
   const bool lending = blocks && blocks->frequency_W;
-  const double bytes_lend = lending ? double(blocks->max_node_bytes) / double(_mpi->node_comm.size()) * (shared_arena ? 1.0 : 2.0) : 0.0;
+  const double bytes_lend = lending ? double(blocks->max_node_bytes) / double(_mpi->node_comm.size()) * (planes ? 1.0 : 2.0) : 0.0;
   const double bytes_lift = double(_ns) * nR * g.np * g.nq * B;   // Π's dense lift ΔG(s,R,P,Q), reused by Σ
   const double bytes_pairs = 2.0 * 2.0 * nR * ncols * B;   // first and second of the pair buffers of Π and of Σ
   const double bytes_slabs = 2.0 * double(Np) * Np * B;   // the node slabs of Π and Σ, one (Np,Np) matrix per rank
@@ -665,14 +667,21 @@ void lr_driver::apply_kernel_gw(
     nda::array<ComplexType, 5> dPi_imp_tabcd = p.embedding->Pi_imp_tabcd - dPi_dc_tabcd;
     local_projection::upfold_pi_block(dPi_imp_tabcd, p.embedding->B_qIPab, dDeltaPi_tqPQ, &kpq_map, true);
   }
+  _Timer.start("LR_GW_PI_WAIT");   // the wait for the slowest τ pool
   _mpi->comm.barrier();
+  _Timer.stop("LR_GW_PI_WAIT");
   _Timer.stop("LR_GW_PI");
 
   // Step 3c-3d: ΔW_c(τ) via solve_lr_dyson_W (in-place, uses cached W_full)
   _Timer.start("LR_GW_W");
   if (p.stars) app_log(2, "LR field W to Sigma: {}", compact ? "compact" : "expanded");
-  _lr_scr->solve_lr_dyson_W(dDeltaPi_tqPQ, *active_W(*_W_ops,p), thc, p.tr_pairing);  // ΔΠ is pair-masked when tr_pairing
-  // dDeltaPi_tqPQ now contains ΔW_c(τ) in q-local distribution
+  const std::string& response_div = p.response_div_treatment.empty() ? p.div_treatment : p.response_div_treatment;
+  // With response stars Δh = 0 by symmetry unless the perturbation is invariant: skipped then, and Σ gets no head term
+  const bool need_head = response_div != "ignore_g0" && is_q_gamma() && (!p.stars || p.character.invariant());
+  // true: ΔW has a reader of the tiles besides Σ, which takes it from the node plane of the W solve where there is one
+  const bool fill_tiles = p.embedding || p.split_sigma_terms || need_head;
+  _lr_scr->solve_lr_dyson_W(dDeltaPi_tqPQ, *active_W(*_W_ops,p), thc, p.tr_pairing, fill_tiles);  // ΔΠ is pair-masked when tr_pairing
+  // dDeltaPi_tqPQ now contains ΔW_c(τ) in q-local distribution, unless !fill_tiles and ΔW is in the plane (plane_dW)
   auto& dDeltaW_tqPQ = dDeltaPi_tqPQ;  // alias for clarity
 
   // δW^loc = (1/N_q) Σ_q B^{q+Q†} ΔW_c B^q on the blocks of the distributed ΔW_c, kept for the output
@@ -685,9 +694,7 @@ void lr_driver::apply_kernel_gw(
 
   // Extract Δeps_inv_head from ΔW for divergence correction term 2 (q_pert=0 only)
   nda::array<ComplexType, 1> delta_eps_inv_head;
-  const std::string& response_div = p.response_div_treatment.empty() ? p.div_treatment : p.response_div_treatment;
-  // With response stars Δh = 0 by symmetry unless the perturbation is invariant: skipped then, and Σ gets no head term
-  if (response_div != "ignore_g0" && is_q_gamma() && (!p.stars || p.character.invariant())) {
+  if (need_head) {
     auto [delta_eps_inv_q, delta_head] =
         solvers::div_utils::eps_inv_head_t(
             dDeltaW_tqPQ, thc, *thc.MF(), _dyson.FT(), response_div, /*is_lr=*/true,
@@ -728,12 +735,14 @@ void lr_driver::apply_kernel_gw(
   } else {
     // Both terms, fused: ΔΣ = -ΔG ⊙ W_c - G ⊙ ΔW in a single R-space pass.
     auto S_loc = sS_skij.local();
+    auto dW_node = _lr_scr->plane_dW();
+    if (p.stars) app_log(2, "LR Sigma: ΔW read from {}", dW_node ? "the node planes" : "the tiles");
     gw_solver.evaluate_sigma(
         sSigma_tskij_out, sDeltaG_tskij.local(), *_W_ops->dW_tRPQ,
         _sG_tskij->local(), dDeltaW_tqPQ, thc,
         _G_pair->first, _G_pair->second, ibc_ptr,
         &S_loc, p.eps_inv_head, &delta_eps_inv_head,
-        compact ? std::addressof(_lr_pi->field_lift_scratch()) : nullptr, forward, backward);
+        compact ? std::addressof(_lr_pi->field_lift_scratch()) : nullptr, forward, backward, dW_node);
   }
   // up_Σ(δΣ_imp - δΣ_dc[δG^loc, δW^loc])
   if (dc) {
@@ -1480,10 +1489,26 @@ void lr_driver::print_memory_estimate(lr_params const& p, lr_W_operands const* o
     }
   }
 
+  // Node planes of the W solve (lr_w_irrep_cache::omega_plane, tau_plane), one copy per node, persistent. Per node at
+  // most: all τ of its q on the ω plane, and on several nodes all q on the τ plane of its share of the τ points
+  const bool node_planes = needs_dW && on_stars && p.w_irrep_blocks && p.w_irrep_blocks->planes_expected();
+  if (node_planes) {
+    auto const& node_q = p.w_irrep_blocks->node_q;
+    long nq_slots = 0, nq_node = 0;
+    for (auto const& list : node_q) {
+      nq_slots += long(list.size());
+      nq_node = std::max(nq_node, long(list.size()));
+    }
+    const long nt_node = node_q.size() > 1 ? (nth + long(node_q.size()) - 1) / long(node_q.size()) : 0;
+    arrays.push_back({"node planes (W solve)", fmt::format("({},{},{},{})+({},{},{},{})", nq_node, nwbh, NP, NP, nt_node > 0 ? nq_slots : 0, nt_node, NP, NP),
+                      double(nq_node * nwbh + nq_slots * nt_node) * NP * NP, false, PERSIST});
+  }
+
   // --- Per-iteration transients, alive in one step only.
   //  Dyson : ΔG(iω)/ΔΣ(iω) and ΔG(τ) as lr_dyson hands it over, distributed until it is replicated into shared memory
   //  ΔΠ    : ΔΠ(τ) and the Π work buffers
-  //  W     : two copies of ΔΠ/ΔW (the input of each transform is released before the next array is allocated)
+  //  W     : two copies of ΔΠ/ΔW (the input of each transform is released before the next array is allocated); with the
+  //          node planes only the tiles
   //  ΔΣ    : ΔW(τ) and the Σ work buffers
   arrays.push_back({"ΔG(iω) (lr_dyson)", shp5r(nw), resp5(nw), true, T_DYSON});
   if (any_Sigma)
@@ -1514,6 +1539,8 @@ void lr_driver::print_memory_estimate(lr_params const& p, lr_W_operands const* o
       else
         arrays.push_back({"FT buffers (τ, iω)", fmt::format("({}+{},{},{},{})", nth, nwbh, mem.n_tr_reps, NP, NP),
                           (nth + nwbh) * plane, true, T_W});
+    } else if (node_planes) {
+      arrays.push_back({"ΔΠ/ΔW tiles (τ)", response_shape(nth), response_size(nth), true, T_W, true});
     } else {
       const long n_tw = std::max(nth, nwbh);
       arrays.push_back({"ΔΠ/ΔW copies (τ, iω)", "2x" + response_shape(n_tw), 2 * response_size(n_tw), true, T_W, true});
@@ -1700,6 +1727,8 @@ void lr_driver::print_timers(solvers::lr_rpa_pi* pi_solver,
     solvers::lr_hf::print_subclocks_all(2, sub_indent, {_lr_hf.get(), _lr_hf_pc.get()});
   app_log(2, "      - LR GW Pi (total):       {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_GW_PI"), _Timer.number_of_calls("LR_GW_PI"));
   if (pi_solver) pi_solver->print_subclocks(2, sub_indent);
+  app_log(2, "{0}  - wait for the slowest pool:  {1:8.3f} sec  {2:4d} calls", sub_indent, _Timer.elapsed("LR_GW_PI_WAIT"),
+          _Timer.number_of_calls("LR_GW_PI_WAIT"));
   app_log(2, "      - LR GW W (total):        {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_GW_W"), _Timer.number_of_calls("LR_GW_W"));
   if (scr_solver) scr_solver->print_subclocks(2, sub_indent);
   app_log(2, "      - LR GW Sigma (total):    {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_GW_SIGMA"), _Timer.number_of_calls("LR_GW_SIGMA"));
@@ -1725,6 +1754,10 @@ void lr_driver::print_timers(solvers::lr_rpa_pi* pi_solver,
                         _Timer.elapsed("LR_CONVERGENCE");
   app_log(2, "      - other (Total LR SCF - above): {0:8.3f} sec", _Timer.elapsed("LR_SCF") - listed);
   app_log(2, "");
+  // Times of the τ pools and their hosts
+  if (_lr_scr) _lr_scr->print_pool_times(_mpi->comm);
+  if (pi_solver) pi_solver->print_pool_times(_mpi->comm);
+  if (gw_solver or gw_solver_term2) solvers::lr_gw::print_pool_times(_mpi->comm, {gw_solver, gw_solver_term2});
   if (_little_group_defect > 0.0)
     app_log(2, "response stars: largest little-group-breaking share removed from dF, dSigma = {:.3e}", _little_group_defect);
   if (_little_group_defect > 1e-6)

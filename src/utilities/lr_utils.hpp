@@ -25,6 +25,9 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <map>
+#include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -131,6 +134,72 @@ inline long find_q_full_index(nda::ArrayOfRank<2> auto const& qpts_crys,
   utils::check(ik >= 0, "find_q_full_index: Could not find q=({}, {}, {}) in q-point grid",
                q_vec(0), q_vec(1), q_vec(2));
   return ik;
+}
+
+/**
+ * @brief Log the min, median and max over the ranks of a time, each with its host, and the mean per host.
+ *
+ * Called once per solve from the timer print of the LR kernels, with the time a rank spent in its loop over its own τ
+ * points: the slowest host sets how long the other pools wait. Collective over `comm`.
+ *
+ * @param name    - [INPUT] what was timed
+ * @param seconds - [INPUT] this rank's time
+ */
+inline void log_pool_times(boost::mpi3::communicator& comm, std::string const& name, double seconds) {
+  struct sample_t { double seconds; char host[MPI_MAX_PROCESSOR_NAME]; };
+  // 1. Gather (seconds, host) of every rank on the root
+  sample_t mine{seconds, {}};
+  int len = 0;
+  MPI_Get_processor_name(mine.host, &len);
+  std::vector<sample_t> all(comm.root() ? comm.size() : 0);
+  MPI_Gather(&mine, sizeof(sample_t), MPI_BYTE, all.data(), sizeof(sample_t), MPI_BYTE, 0, comm.get());
+  if (not comm.root()) return;
+  // 2. Min, median and max over the ranks
+  std::sort(all.begin(), all.end(), [](auto const& a, auto const& b) { return a.seconds < b.seconds; });
+  auto const& lo = all.front(), &med = all[all.size() / 2], &hi = all.back();
+  app_log(2, "  {}: per rank min {:.3f} s ({}), median {:.3f} s ({}), max {:.3f} s ({})",
+          name, lo.seconds, lo.host, med.seconds, med.host, hi.seconds, hi.host);
+  // 3. Mean over the ranks of each host
+  std::map<std::string, std::pair<double, long>> hosts;
+  for (auto const& s : all) { auto& h = hosts[s.host]; h.first += s.seconds; ++h.second; }
+  std::string line;
+  for (auto const& [host, h] : hosts) line += fmt::format(" {} {:.3f} s;", host, h.first / double(h.second));
+  app_log(2, "  {}: mean per host:{}", name, line);
+}
+
+/**
+ * @brief τ range [first, last) whose complete (q, P, Q) tiles the ranks of this node hold.
+ *
+ * Empty (on every rank) if a τ pool spans nodes, if the nodes differ in size, or if the pools of some node do not hold one
+ * contiguous range; {0, 0} on a node without τ points. Called by lr_gw (gather of ΔΣ over the nodes) and by the LR W
+ * solve (the τ plane of a node). Collective over mpi.comm.
+ *
+ * @param t_origin     - [INPUT] first τ of this rank's tile
+ * @param nt_loc       - [INPUT] number of τ of this rank's tile
+ * @param pool_in_node - [INPUT] true if every τ pool is inside one node (same on every rank)
+ */
+template<typename mpi_t>
+std::optional<std::array<long, 2>> node_tau_range(mpi_t& mpi, long t_origin, long nt_loc, bool pool_in_node) {
+  // 1. The ranges [t_origin, t_origin + nt_loc) of the node's ranks, sorted; one contiguous range?
+  std::array<long, 2> mine = {t_origin, t_origin + nt_loc};
+  std::vector<std::array<long, 2>> all(mpi.node_comm.size());
+  MPI_Allgather(mine.data(), 2, MPI_LONG, all.data(), 2, MPI_LONG, mpi.node_comm.get());
+  std::sort(all.begin(), all.end());
+  std::array<long, 2> range = {0, 0};
+  bool contiguous = true;
+  for (auto const& [t0, t1] : all) {
+    if (t1 == t0) continue;
+    if (range[1] == range[0]) range = {t0, t1};
+    else if (t0 > range[1]) contiguous = false;
+    else range[1] = std::max(range[1], t1);
+  }
+  // 2. Equal node sizes: min of {size, -size} is {smallest, -largest}
+  std::array<long, 2> nsize = {long(mpi.node_comm.size()), -long(mpi.node_comm.size())};
+  mpi.comm.all_reduce_in_place_n(nsize.data(), 2, boost::mpi3::min<>{});
+  long ok = pool_in_node and contiguous and nsize[0] == -nsize[1];
+  mpi.comm.all_reduce_in_place_n(&ok, 1, boost::mpi3::min<>{});
+  if (not ok) return std::nullopt;
+  return range;
 }
 
 /// q-local distribution: pgrid = {tpools, 1, np_P, np_Q}
