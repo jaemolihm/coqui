@@ -59,10 +59,9 @@ using boost::mpi3::shared_communicator;
  * @param lattv - [input] Lattice vectors
  * @param recv - [input] Reciprocal vectors
  * @param k2g - [input] Mapping from the "wfc" to the "density" g-grid.
- * @param kpts - [input] K-points (nkpts, 3) in cartesian coordinates
  * @param kp_to_ibz - [input] Mapping from a k-point to its symmetry-related one
  * @param kp_trev   - [input] Whether time-reversal symmetry is needed in combination with the symmetry in kp_symm
- * @param kp_symm   - [input] Index of symmetry operation that connects kpts/kpts_crys to IRBZ
+ * @param kp_symm   - [input] Index of symmetry operation that connects a k-point to the IBZ
  * @param symm_list - [input] List of symmetry operations
  * @param nii - [input] Diagonals of the density matrix (s, k, a)
  * @param psi - [input] Single-particle basis in a distributed array (s,k,a,g),
@@ -77,7 +76,6 @@ void v_h(mpi_context_t<communicator,shared_communicator> &mpi,
          nda::stack_array<double, 3, 3> const& lattv,
          nda::stack_array<double, 3, 3> const& recv,
          nda::ArrayOfRank<1> auto const& k2g_,
-         nda::ArrayOfRank<2> auto const& kpts,
          nda::ArrayOfRank<1> auto const& kp_to_ibz,
          nda::ArrayOfRank<1> auto const& kp_trev,
          nda::ArrayOfRank<1> auto const& kp_symm,
@@ -163,12 +161,7 @@ void v_h(mpi_context_t<communicator,shared_communicator> &mpi,
         }
         // phase of a fractional translation on the rotated G (unconjugated: time reversal does not enter the density)
         nda::array<ComplexType,1> X;
-        if constexpr (MEM==HOST_MEMORY) {
-          if(utils::has_translation(symm_list[kp_symm(k)])) {
-            X.resize(k2g_rotate.size());
-            utils::translation_phases(symm_list[kp_symm(k)].translation(), mesh, k2g_rotate, X);
-          }
-        }
+        if constexpr (MEM==HOST_MEMORY) X = utils::rotation_phases(symm_list[kp_symm(k)], false, mesh, k2g_rotate);
          
         for (auto p: nda::range(npol) ) {
           for (auto ia: nda::range(psi.local_range(2).first(), 
@@ -305,10 +298,9 @@ void v_h(mpi_context_t<communicator,shared_communicator> &mpi,
  * @param lattv - [input] Lattice vectors
  * @param recv - [input] Reciprocal vectors
  * @param k2g  - [input] Mapping from the "wavefunction" to the "density" g-grid.
- * @param kpts - [input] K-points (nkpts, 3) in cartesian coordinates
  * @param kp_to_ibz - [input] Mapping from a k-point to its symmetry-related one
  * @param kp_trev   - [input] Whether time-reversal symmetry is needed in combination with the symmetry in kp_symm
- * @param kp_symm   - [input] Index of symmetry operation that connects kpts/kpts_crys to IRBZ
+ * @param kp_symm   - [input] Index of symmetry operation that connects a k-point to the IBZ
  * @param symm_list - [input] List of symmetry operations
  * @param nij  - [input] Electron density (s, k, a, b)
  * @param psi  - [input] Single-particle basis (s, k, a, g) where g in on the "wavefunction" g-grid
@@ -322,7 +314,6 @@ void v_h(mpi_context_t<communicator,shared_communicator> &mpi,
          nda::stack_array<double, 3, 3> const& lattv,
          nda::stack_array<double, 3, 3> const& recv,
          nda::ArrayOfRank<1> auto const& k2g_,
-         nda::ArrayOfRank<2> auto const& kpts,
          nda::ArrayOfRank<1> auto const& kp_to_ibz,
          nda::ArrayOfRank<1> auto const& kp_trev,
          nda::ArrayOfRank<1> auto const& kp_symm,
@@ -444,12 +435,7 @@ void v_h(mpi_context_t<communicator,shared_communicator> &mpi,
                                  k2g_rotate);
           // phase of a fractional translation on the rotated G; under time reversal psi_r is conjugated below
           nda::array<ComplexType,1> X;
-          if constexpr (MEM==HOST_MEMORY) {
-            if(utils::has_translation(symm_list[kp_symm(k)])) {
-              X.resize(k2g_rotate.size());
-              utils::translation_phases(symm_list[kp_symm(k)].translation(), mesh, k2g_rotate, X);
-            }
-          }
+          if constexpr (MEM==HOST_MEMORY) X = utils::rotation_phases(symm_list[kp_symm(k)], false, mesh, k2g_rotate);
 
           for( auto p : range(npol) ) {
 

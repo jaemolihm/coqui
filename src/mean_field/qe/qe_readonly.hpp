@@ -364,7 +364,7 @@ private:
   // wfc_k2g: mapping of G-vectors between "kinetic" and  wfc grid 
   std::vector<std::optional<nda::array<int,1>>> wfc_k2g_list;
 
-  // rotation_phase of the k-points of k2g_list / wfc_k2g_list, filled with them; empty where no phase applies
+  // utils::rotation_phases of the k-points of k2g_list / wfc_k2g_list, filled with them; empty where no phase applies
   std::vector<nda::array<ComplexType,1>> k2g_phase = std::vector<nda::array<ComplexType,1>>(sys.bz().nkpts);
   std::vector<nda::array<ComplexType,1>> wfc_k2g_phase = std::vector<nda::array<ComplexType,1>>(sys.bz().nkpts);
 
@@ -437,7 +437,7 @@ private:
         Gs() = 0; // Gs = ??? , these should be stored in sys! 
         utils::transform_k2g(sys.bz().kp_trev(ik),sys.bz().symm_list[sys.bz().kp_symm(ik)],Gs,fft_mesh,
                              k2g);
-        k2g_phase[ik] = rotation_phase(ik,fft_mesh,k2g);
+        k2g_phase[ik] = utils::rotation_phases(sys.bz().symm_list[sys.bz().kp_symm(ik)],sys.bz().kp_trev(ik),fft_mesh,k2g);
       }
     }
     if( (OT=='w') and not wfc_k2g_list[ik].has_value() ) {
@@ -453,27 +453,13 @@ private:
       }
       utils::generate_k2g(miller,k2g,wfc_g.mesh());
       wfc_k2g_phase[ik] = nda::array<ComplexType,1>{};
-      if(ik >= sys.bz().nkpts_ibz) wfc_k2g_phase[ik] = rotation_phase(ik,wfc_g.mesh(),k2g);
+      if(ik >= sys.bz().nkpts_ibz) wfc_k2g_phase[ik] = utils::rotation_phases(sys.bz().symm_list[sys.bz().kp_symm(ik)],sys.bz().kp_trev(ik),wfc_g.mesh(),k2g);
       auto fft2g = wfc_g.fft_to_gv();
       for( auto& v : k2g ) {
         v = fft2g(v);  
         utils::check(v >= 0 and v < wfc_g.size(), "wfc_k2g: index out of bounds: {}",v); 
       }
     }
-  }
-
-  // Phase that the plane-wave coefficients of k-point ik outside the IBZ get when its operation has a fractional
-  // translation (empty without one): translation_phases of the rotated G (k2g: FFT indices on mesh), conjugated at a
-  // time-reversal point because the readers conjugate the whole orbital after scattering it.
-  nda::array<ComplexType,1> rotation_phase(int ik, nda::ArrayOfRank<1> auto const& mesh,
-                                           nda::array<int,1> const& k2g) const
-  {
-    auto const& S = sys.bz().symm_list[sys.bz().kp_symm(ik)];
-    if(not utils::has_translation(S)) return {};
-    nda::array<ComplexType,1> X(k2g.size());
-    utils::translation_phases(S.translation(),mesh,k2g,X);
-    if(sys.bz().kp_trev(ik)) X() = nda::conj(X);
-    return X;
   }
 
   // Ok(..., p*npw+i) *= X(i) for every polarization p; nothing to do for an empty X. Called by the readers on the

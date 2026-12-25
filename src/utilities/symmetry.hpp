@@ -579,6 +579,22 @@ void translation_phases(nda::stack_array<double, 3> const& t,
   }
 }
 
+/**
+ * translation_phases of the plane waves k2g (FFT indices of G_out) of an orbital moved by S, conjugated if conjugate:
+ * for readers that conjugate the whole orbital after scattering it (time reversal). Empty without a translation, so that
+ * the caller multiplies over X.size(). Called by the QE orbital reader and the Hartree term.
+ */
+nda::array<ComplexType, 1> rotation_phases(symm_op const& S, bool conjugate,
+                                           nda::ArrayOfRank<1> auto const& mesh,
+                                           nda::ArrayOfRank<1> auto const& k2g)
+{
+  if (not has_translation(S)) return {};
+  nda::array<ComplexType, 1> X(k2g.size());
+  translation_phases(S.translation(), mesh, k2g, X);
+  if (conjugate) X() = nda::conj(X);
+  return X;
+}
+
 /*
  * Applies symmetry rotation (in place) to miller indices.
  * Indices are assumed to be in [N/2-N+1,N/2] range
