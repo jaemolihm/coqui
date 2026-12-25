@@ -70,6 +70,11 @@ struct lr_partner_set {
   std::vector<std::vector<long>> irreps_by_subgroup() const;
   /// ||C(alpha, :, m)|| of every user mode m, the part of partner `alpha` of `irrep` in that mode
   nda::array<double, 1> mode_norms(long irrep, long alpha) const;
+  /// Solver tolerance of partner `alpha` of `irrep` for user modes solved to `tol`: tol / max_m mode_norms. V_m = Σ C(α, i, m)
+  /// T_i φ_α, so the residual of φ_α enters a mode that many times at most
+  double partner_tol(double tol, long irrep, long alpha) const;
+  /// true if user mode `mode` is a combination of the partners of copy `alpha` of `irrep`: their solves enter its results
+  bool enters(long irrep, long alpha, long mode) const;
 };
 
 /**

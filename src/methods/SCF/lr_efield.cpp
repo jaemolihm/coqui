@@ -98,8 +98,8 @@ inline void load_G_w(matrix_t& G, auto const& G_loc, ibz_G_map_t const* ibz_map,
  * The effective field sources V^E_α(iω), α = x, y, z:  V^E_α = -(i/2)(v_α G B - B G v_α).
  *
  * Called by run_lr_efield_calc once per solved field direction, after phases A1 and X, to build the dynamic source
- * ΔH(iω) of that direction's G^E_α solve of phase A2. Built from G, B and v of the same grid, so
- * V^E(-iω) = V^E(iω)† holds by construction, which a dynamic source of run_lr needs.
+ * ΔH(iω) of that direction's G^E_α solve of phase A2. With v_α of the source φ_α = Σ_a p_a v0_a (complex p_a on
+ * partners), V^E_α(-iω)† is the V^E built from the v of the source conj(p); so V^E_α(-iω) = V^E_α(iω)† only for a real φ_α.
  *
  * @param sG_wskij     - [INPUT] unperturbed G(iω)
  * @param sB_wskij     - [INPUT] B(iω) = S - Σ'
@@ -427,11 +427,11 @@ efield_options parse_efield_options(ptree const& pt) {
     utils::check(!io::check_child_exists(pt, key),
                  "run_lr_efield_calc: '{}' is set by the driver (method fixes the kernel, fix_density is off, "
                  "the hessian is always evaluated); remove it.", key);
-  // Options of earlier versions, which field_ibz now chooses itself
+  // Not options: field_ibz chooses the path and its settings
   for (auto key : {"field_from_z", "field_time_reversal", "w_irrep_blocks", "field_shared_w", "field_forward_cache_gib",
                    "field_symmetry_diagnostics", "parent_h_int"})
     utils::check(!io::check_child_exists(pt, key),
-                 "run_lr_efield_calc: '{}' was removed; field_ibz=True selects the symmetry-reduced path and chooses its settings.", key);
+                 "run_lr_efield_calc: '{}' is not an option; field_ibz=True selects the symmetry-reduced path and chooses its settings.", key);
   utils::check(io::get_value_with_default<std::string>(pt, "unperturbed", "checkpoint") == "checkpoint",
                "run_lr_efield_calc: unperturbed must be 'checkpoint'.");
   return o;
@@ -485,7 +485,7 @@ struct efield_run {
   lr_params settings;              ///< what the solves of all phases share
   lr_kernel_spec kernel_a, kernel_x;
   bool use_precond = false;
-  nda::array<double, 1> k_weight, q_vec = {0.0, 0.0, 0.0};
+  nda::array<double, 1> q_vec = {0.0, 0.0, 0.0};
   double spin_factor = 2.0;
   efield_results res;
 
@@ -500,19 +500,13 @@ struct efield_run {
     return p;
   }
 
-  /// true if user direction a is a combination of the partners of copy α of irrep r: their solves enter its results
-  bool enters(long r, long alpha, long a) const {
-    const auto norms = set.mode_norms(r, alpha);
-    return norms(a) > 1e-6 * nda::max_element(norms);
-  }
-
   /// The phases, called by run_lr_efield_calc in this order (see the definitions)
   void phase_A1(std::optional<lr_driver>& driver_a, lr_slot_workspace& ws, std::optional<sArray_5D_t>& opt_sB);
   void phase_Sigma2(lr_slot_workspace& ws, sArray_5D_t const& sB_wskij, std::optional<sArray_5D_t>& opt_sSigma2);
   void phase_v(lr_slot_workspace& ws, std::vector<long> const& irreps, sArray_5D_t const& sB_wskij,
                sArray_5D_t const& sSigma2_wskij, std::vector<std::vector<std::optional<sArray_5D_t>>>& opt_sv,
                std::vector<efield_blocks>& blocks);
-  void phase_A2(std::optional<lr_driver>& driver_a, lr_slot_workspace& ws, long r, std::optional<sArray_5D_t>& opt_sB_release,
+  void phase_A2(std::optional<lr_driver>& driver_a, lr_slot_workspace& ws, long r, std::optional<sArray_5D_t>* opt_sB_release,
                 sArray_5D_t const& sB_wskij, std::vector<std::optional<sArray_5D_t>>& opt_sv,
                 std::optional<lr_extra_static_modes> const& extra, efield_born* born, efield_blocks& blocks,
                 lr_efield_output& out);
@@ -540,7 +534,7 @@ void efield_run::phase_A1(std::optional<lr_driver>& driver_a, lr_slot_workspace&
   opt_sB.emplace(ws.make_5D(ft.nw_f()));
   lr_total_one_body_perturbation_w(*mpi, ft, S_h0, ws.sDeltaF_skij, ws.Sigma(), *opt_sB);
   // 4.3 κ̄ = ΔN[G']/Ω = -ΔN[ΔG]/Ω (G' = -ΔG);  ‖ΔDm‖/‖S‖;  ‖B - S‖/‖S‖ over (iω, s, k).
-  //     κ̄ is real: S = S† and every source obeys ΔH(-iω) = ΔH(iω)†, so ΔDm = ΔDm† and Tr[S ΔDm] is real
+  //     κ̄ is real: the source of this solve is ΔH0 = S = S† without a ΔH(iω), so ΔDm = ΔDm† and Tr[S ΔDm] is real
   res.kappa_bar = -driver_a->dyson().compute_lr_Nelec(ws.sDeltaDm_skij).real() / mf.volume();
   const double S_norm2 = striped_norm2(*mpi, sS_skij);
   res.DeltaDm_Gp_rel = std::sqrt(striped_norm2(*mpi, ws.sDeltaDm_skij, ws.stars) / S_norm2);
@@ -596,24 +590,21 @@ void efield_run::phase_v(lr_slot_workspace& ws, std::vector<long> const& irreps,
     for (long alpha = 0; alpha < n_copy; ++alpha) {
       // 5.1 ΔH0 = φ_α on the slots of the solve
       opt_const_view_4D_t v0_h0;
-      double s = 1.0;
       if (ws.stars) {
         const auto error = partner_source(*mpi, set, r, set.irreps[r].partner(alpha, all), -1, *ws.stars,
                                           V_mskij.local(), *source);
         log_source_symmetry_error(error, ++partner, "the velocity matrix", kpts);
         v0_h0.emplace(source->local());
         p.character = {set.irreps[r].chi, -1};
-        s = nda::max_element(set.mode_norms(r, alpha));
       } else {
         v0_h0.emplace(V_mskij.local()(alpha, nda::ellipsis{}));
       }
-      // φ_α enters a direction at most s times (V_m = Σ C(α, i, m) T_i φ_α), so it is solved to tol / s
-      p.tol = settings.tol / s;
+      p.tol = set.partner_tol(settings.tol, r, alpha);
       // 5.2 v_α = ΔH0 + ΔF + ΔΣ(iω)
       const long niter = std::get<0>(driver.lr_solve_one(ws.sDeltaG_tskij, ws.sDeltaDm_skij, ws.sDeltaF_skij, pDeltaSigma,
                                                          v0_h0, thc, p));
       for (long a = 0; a < n_dirs; ++a)
-        if (enters(r, alpha, a)) res.niter(1 + a) = std::max(res.niter(1 + a), niter);
+        if (set.enters(r, alpha, a)) res.niter(1 + a) = std::max(res.niter(1 + a), niter);
       opt_sv[r][alpha].emplace(ws.make_5D(nw));
       lr_total_one_body_perturbation_w(*mpi, ft, v0_h0, ws.sDeltaF_skij, pDeltaSigma, *opt_sv[r][alpha]);
     }
@@ -635,10 +626,10 @@ void efield_run::phase_v(lr_slot_workspace& ws, std::vector<long> const& irreps,
  * Called by run_lr_efield_calc for every irrep of a star set, after phase_v of that set.
  *
  * @param driver_a       - [IN/OUT] the K_a driver of the star set; set up here if phase A1 did not
- * @param opt_sB_release - [IN/OUT] the array holding B if this is its last use (freed after the V^E), else empty
+ * @param opt_sB_release - [IN/OUT] the array holding B if this is its last use (freed after the V^E), else nullptr
  */
 void efield_run::phase_A2(std::optional<lr_driver>& driver_a, lr_slot_workspace& ws, long r,
-                          std::optional<sArray_5D_t>& opt_sB_release, sArray_5D_t const& sB_wskij,
+                          std::optional<sArray_5D_t>* opt_sB_release, sArray_5D_t const& sB_wskij,
                           std::vector<std::optional<sArray_5D_t>>& opt_sv, std::optional<lr_extra_static_modes> const& extra,
                           efield_born* born, efield_blocks& blocks, lr_efield_output& out) {
   auto& sDeltaDm_skij = ws.sDeltaDm_skij;
@@ -664,7 +655,7 @@ void efield_run::phase_A2(std::optional<lr_driver>& driver_a, lr_slot_workspace&
     hessian.store_source(alpha, sVE_wskij.local());
     opt_sv[alpha].reset();  // then v is not needed any more
   }
-  opt_sB_release.reset();
+  if (opt_sB_release) opt_sB_release->reset();
   lap("6 V^E");
   // 7. G^E_α with K_a and the source V^E_α, with the stationary hessian over the copies
   // One source record per mode, used by the mode's solve and by the hessian: field copy α has ΔH = V^E_α, extra mode m
@@ -695,7 +686,7 @@ void efield_run::phase_A2(std::optional<lr_driver>& driver_a, lr_slot_workspace&
   };
   for (long alpha = 0; alpha < n_copy; ++alpha) {
     // 7.1 The source is V^E_α, ΔH0 = 0
-    p.tol = settings.tol / (ws.stars ? nda::max_element(set.mode_norms(r, alpha)) : 1.0);
+    p.tol = set.partner_tol(settings.tol, r, alpha);
     const long niter = solve_mode(alpha);
     // 7.2 trace_GE_rel = |ΔN| / (spin Σ_{s,k} w_k ‖S_k‖ ‖ΔDm_k‖), the Cauchy-Schwarz scale of ΔN = Tr[S ΔDm]; it is
     //     zero by symmetry for χ ≠ 1
@@ -704,7 +695,7 @@ void efield_run::phase_A2(std::optional<lr_driver>& driver_a, lr_slot_workspace&
                             spin_factor)
         : 0.0;
     for (long a = 0; a < n_dirs; ++a)
-      if (enters(r, alpha, a)) {
+      if (set.enters(r, alpha, a)) {
         res.niter(5 + a) = std::max(res.niter(5 + a), niter);
         res.trace_GE_rel(a) = std::max(res.trace_GE_rel(a), trace_rel);
       }
@@ -1024,14 +1015,12 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& orig_thc, ptree const& pt,
   // 1. Parse the input and check it before anything is built
   const efield_options options = parse_efield_options(pt);
   const bool with_extra = extra.has_value();  // true only if called by run_phonon_calc (efield = True)
-  utils::check(!options.thc_symmetry || orig_mf->nkpts_ibz() < orig_mf->nkpts(),
-               "run_lr_efield_calc: thc_symmetry needs the THC of the symmetry-reduced mean field (nkpts_ibz < nkpts), not its full-BZ "
-               "view or an unfolded one; nkpts_ibz = nkpts = {}.", orig_mf->nkpts());
   bool field_ibz = options.field_ibz.value_or(options.thc_symmetry);  // the partner path is asked for
   const bool field_ibz_required = options.field_ibz.value_or(false);  // true: abort instead of taking every k
-  utils::check(!field_ibz || orig_mf->nkpts_ibz() < orig_mf->nkpts(),
-               "run_lr_efield_calc: field_ibz needs a symmetry-reduced mean field and THC (nkpts_ibz < nkpts), but nkpts_ibz = nkpts = {}. "
-               "Use the IBZ mean field and its THC, or run without field_ibz on the full-BZ input.", orig_mf->nkpts());
+  utils::check(!(options.thc_symmetry || field_ibz) || orig_mf->nkpts_ibz() < orig_mf->nkpts(),
+               "run_lr_efield_calc: {} needs a symmetry-reduced mean field and THC (nkpts_ibz < nkpts), not its full-BZ view or "
+               "an unfolded one; nkpts_ibz = nkpts = {}. Use the IBZ mean field and its THC, or run without it on the full-BZ "
+               "input.", field_ibz_required ? "field_ibz" : "thc_symmetry", orig_mf->nkpts());
   std::shared_ptr<mf::MF> full_mf_owner;
   std::optional<thc_reader_t> full_thc_owner;
   lap("1.1 input parse");
@@ -1140,20 +1129,13 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& orig_thc, ptree const& pt,
       path_settings.iter_params = iter_params;
       reason = partner_path_ineligible_reason(thc, Q, path_settings, {.recompute_W = options.recompute_W, .reuse_W = options.reuse_W});
     }
-    if (reason.empty() && mesh_operations(nda::array<double, 2>(mf->kpts_crystal()), parent_ops, Q).size() == 1)
-      reason = "no operation besides the identity maps the k mesh onto itself";
     if (reason.empty()) {
       set = find_lr_partners(*mpi, thc, parent_ops, Q, opt_V_mskij->local());
       utils::check(set.eta == -1, "run_lr_efield_calc: the velocity matrix must be odd under the transpose, v(-k) = -v(k)^T; "
                                   "its parity is {}.", set.eta);
       if (set.operations.size() == 1) reason = "the velocity matrix breaks every operation of the point group";
     }
-    utils::check(reason.empty() || !field_ibz_required,
-                 "run_lr_efield_calc: field_ibz is not available for this input: {}.", reason);
-    if (!reason.empty()) {
-      field_ibz = false;
-      app_log(1, "run_lr_efield_calc: the symmetry is not used for the field ({}); the three directions are solved on every k.", reason);
-    } else {
+    if (reason.empty()) {
       // S(g)_ab = <v_a|S_g v_b> = Σ_c <v_a|v_c> R_cb(S_g): the finder's representation must be that of the vectors, which
       // the Born charges combine with D^ph(S_g)
       const long n_g = set.group->operations.size();
@@ -1169,10 +1151,16 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& orig_thc, ptree const& pt,
             for (long c = 0; c < n_dirs; ++c) ref += S(0, a, c) * R_cart(g, c, b);
             miss += std::norm(S(g, a, b) - ref);
           }
-        utils::check(std::sqrt(miss) < 1e-4 * norm,
-                     "run_lr_efield_calc: the velocity matrix does not rotate as a vector under operation {} (relative {:.2e})",
-                     g, std::sqrt(miss) / norm);
+        if (reason.empty() && !(std::sqrt(miss) < 1e-4 * norm))
+          reason = fmt::format("the velocity matrix does not rotate as a vector under operation {} (relative {:.2e})", g,
+                               std::sqrt(miss) / norm);
       }
+    }
+    utils::check(reason.empty() || !field_ibz_required,
+                 "run_lr_efield_calc: field_ibz is not available for this input: {}.", reason);
+    if (!reason.empty()) {
+      field_ibz = false;
+      app_log(1, "run_lr_efield_calc: the symmetry is not used for the field ({}); the three directions are solved on every k.", reason);
     }
   }
   if (!field_ibz) set = trivial_partners(n_dirs);
@@ -1292,7 +1280,7 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& orig_thc, ptree const& pt,
 
   efield_run run{.mpi = mpi, .thc = thc, .mf = *mf, .ft = ft, .state = state, .W = W, .lap = lap, .set = set,
                  .V_mskij = *opt_V_mskij, .settings = {}, .kernel_a = kernel_a, .kernel_x = kernel_x,
-                 .use_precond = use_precond, .k_weight = k_weight, .spin_factor = spin_factor, .res = std::move(res)};
+                 .use_precond = use_precond, .spin_factor = spin_factor, .res = std::move(res)};
   solvers::lr_hf_U_cache hf_U_cache;
   run.settings.ibz_G_map = state.ibz_G_map ? &*state.ibz_G_map : nullptr;
   run.settings.hf_U_cache = &hf_U_cache;
@@ -1384,11 +1372,10 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& orig_thc, ptree const& pt,
       }
       lap("5.1 bare e-ph vertex");
     }
-    std::optional<sArray_5D_t> keep_B;  // never set: B of an earlier use stays
     for (long r : irreps) {
-      const bool last_of_set = r == irreps.back();
       // B of this set is dead after the V^E of its last irrep, unless later sets expand it
-      auto& release = !last_of_set ? keep_B : (!first ? opt_sB_H : (last ? opt_sB : keep_B));
+      std::optional<sArray_5D_t>* release = nullptr;
+      if (r == irreps.back()) release = !first ? &opt_sB_H : (last ? &opt_sB : nullptr);
       run.phase_A2(driver_a, *ws, r, release, sB, opt_sv[r], extra, born ? &*born : nullptr, blocks[r], out);
     }
     lap("6 phase A2 solves and stationary hessians");

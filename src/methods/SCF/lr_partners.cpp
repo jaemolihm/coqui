@@ -388,6 +388,15 @@ nda::array<double, 1> lr_partner_set::mode_norms(long irrep, long alpha) const {
   return norms;
 }
 
+double lr_partner_set::partner_tol(double tol, long irrep, long alpha) const {
+  return tol / nda::max_element(mode_norms(irrep, alpha));
+}
+
+bool lr_partner_set::enters(long irrep, long alpha, long mode) const {
+  const auto norms = mode_norms(irrep, alpha);
+  return norms(mode) > 1e-6 * nda::max_element(norms);
+}
+
 lr_slot_workspace::lr_slot_workspace(utils::mpi_context_t<mpi3::communicator>& mpi_, response_stars const* stars_,
                                      nda::array<double, 1> const& k_weight_full, lr_W_inputs const& W_,
                                      std::shared_ptr<solvers::lr_w_irrep_cache> w_blocks_, long ns_, long nb_, long nt,
@@ -674,6 +683,7 @@ std::string partner_path_ineligible_reason(thc_reader_t& thc, std::array<double,
   const auto all_ops = mf::parent_symmetry_ops(mf::parent_symmetry_from_mf(parent), mf);
   std::vector<utils::symm_op> ops;
   for (long g : mesh_operations(kpts, all_ops, Q)) ops.push_back(all_ops[g]);
+  if (ops.size() == 1) return "no operation besides the identity maps the k mesh onto itself";
   const long n_star = mesh_stars(kpts, ops, Q).representatives.size();
   if (n_star != parent.nkpts_ibz())
     return fmt::format("the {} operations that map the k mesh onto itself give {} stars, the mean field has {} IBZ k points; "
@@ -882,15 +892,14 @@ std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
           // the convergence bound: V_m = Σ C(α, i, m) T_i φ_α, so the residual of φ_α enters mode m times at most
           // s = max_m ||C(α, :, m)||, and φ_α is solved to tol / s: its share of the residual of a user mode is below tol.
           // The shares of the n_copy copies add, so the bound per user mode is tol up to a factor of about sqrt(n_copy)
-          const auto norms = set.mode_norms(r, alpha);
-          const double s = nda::max_element(norms);
-          p.tol = settings.tol / s;
+          const double s = nda::max_element(set.mode_norms(r, alpha));
+          p.tol = set.partner_tol(settings.tol, r, alpha);
           app_log(1, "Irrep partners: tol of this partner = {:.2e} / {:.4e} = {:.2e}", settings.tol, s, p.tol);
           const auto [niter, Delta_mu] = driver.lr_solve_one(sDeltaG, sDeltaDm, sDeltaF, pDeltaSigma,
                                                              modes.back().DeltaH0, thc, p);
           if (p.fix_density) Delta_mu_partner[r].push_back(Delta_mu);
           for (long m = 0; m < n_mode; ++m)
-            if (norms(m) > 1e-8) niter_mode(m) = std::max(niter_mode(m), long(niter));
+            if (set.enters(r, alpha, m)) niter_mode(m) = std::max(niter_mode(m), long(niter));
           if (opt_hessian)
             opt_hessian->store_mode(alpha, sDeltaDm, sDeltaF, pDeltaSigma, pDeltaSigma ? &sDeltaG : nullptr);
           // before the hessian, which takes the response arrays as scratch

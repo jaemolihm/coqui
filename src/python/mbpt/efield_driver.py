@@ -19,7 +19,8 @@ limitations under the License.
 
 Electronic dielectric tensor from linear response at Q = 0.
 
-Thin wrapper of methods::run_lr_efield_calc: eight Q = 0 LR solves (four with field_ibz) on one self-consistent ground state give
+Thin wrapper of methods::run_lr_efield_calc: Q = 0 LR solves (eight on every k; with field_ibz 2 + 2 per partner of the velocity matrix, whose number is set by
+its irreps) on one self-consistent ground state give
 chi2 = chi_bar^(2) and eps_inf = delta - 4 pi Re chi2 (see the C++ docstring for the three phases and the equations).
 """
 
@@ -32,7 +33,7 @@ from mpi4py import MPI
 from .lr_driver import _as_complex
 
 _METHODS = ("none", "Hartree", "HF", "GW0", "GW")
-# Options of earlier versions that field_ibz now chooses itself (or, for parent_h_int, that no longer exist)
+# Not options: field_ibz chooses the path and its settings
 _REMOVED_OPTIONS = ("field_from_z", "field_time_reversal", "w_irrep_blocks", "field_shared_w", "field_forward_cache_gib",
                     "field_symmetry_diagnostics", "parent_h_int")
 
@@ -125,7 +126,7 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
 
     removed_options
         ``field_from_z``, ``field_time_reversal``, ``w_irrep_blocks``, ``field_shared_w``, ``field_forward_cache_gib``,
-        ``field_symmetry_diagnostics`` and ``parent_h_int`` were removed; passing one raises an error naming ``field_ibz``.
+        ``field_symmetry_diagnostics`` and ``parent_h_int`` are not options; passing one raises an error naming ``field_ibz``.
 
     Returns
     -------
@@ -158,7 +159,7 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
 
     for name in removed_options:
         if name in _REMOVED_OPTIONS:
-            raise ValueError(f"run_lr_efield: '{name}' was removed; field_ibz=True selects the symmetry-reduced path "
+            raise ValueError(f"run_lr_efield: '{name}' is not an option; field_ibz=True selects the symmetry-reduced path "
                              f"and chooses its settings.")
         raise TypeError(f"run_lr_efield got an unexpected keyword argument '{name}'")
 
