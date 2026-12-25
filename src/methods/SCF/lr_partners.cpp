@@ -869,6 +869,17 @@ std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
   }
   state.opt_sG_tskij.reset();
 
+  // the solves of every H, so that the memory estimate of each driver covers the largest demand of the run
+  std::vector<lr_later_phase> phases;
+  for (auto const& irreps : groups) {
+    auto& phase = phases.emplace_back(
+        lr_later_phase{common, star_slot_sizes(*mpi, thc, set.subgroup_operations(irreps.front()), Q, ft.nt_f())});
+    if (options.w_irrep_blocks && kernel.sigma_G_dW)
+      phase.params.w_irrep_blocks = std::make_shared<solvers::lr_w_irrep_cache>();
+    if (hessian)
+      for (long r : irreps) phase.params.hessian_nmodes = std::max(phase.params.hessian_nmodes, set.irreps[r].partner.extent(0));
+  }
+
   // 5. One pass per distinct H: stars, W operands, driver, then the irreps with this H
   for (long h = 0; h < long(groups.size()); ++h) {
     auto const& irreps = groups[h];
@@ -908,7 +919,8 @@ std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
       p.fix_density = group_fix_density;
       if (hessian)
         for (long r : irreps) p.hessian_nmodes = std::max(p.hessian_nmodes, set.irreps[r].partner.extent(0));
-      driver.lr_setup(state.sG_wskij, thc, W.ops.get(), p);
+      // the estimate covers the groups that are still to be solved
+      driver.lr_setup(state.sG_wskij, thc, W.ops.get(), p, {phases.begin() + h, phases.end()});
       lap(tag + "lr_setup");
 
       // 5.3 The partners of each irrep, and their hessian block <φ_α|ΔX_β>

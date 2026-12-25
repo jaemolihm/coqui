@@ -37,16 +37,8 @@ namespace {
 // their concatenation order, so this is a regular partition of the packed axis.
 auto star_W_storage(auto& mpi, response_stars& stars, auto& mf, long nh, long n) {
   long nk = mf.nkpts();
-  auto [grid,block] = utils::lr_W_q_local_dist(mpi.comm.size(), nh, n, mpi.ranks_per_node);
-  std::array<long,4> shape{nh,nk,n,n}, org{};
-  long rank = mpi.comm.rank();
-  for (int i = 3; i >= 0; --i) {
-    auto [lo,hi] = itertools::chunk_range(0, shape[i]/block[i], grid[i], rank % grid[i]);
-    org[i] = lo * block[i];
-    shape[i] = ((rank % grid[i] + 1 == grid[i]) ? shape[i] : hi * block[i]) - org[i];
-    rank /= grid[i];
-  }
-  stars.packed_W.emplace(response_stars::W_tile{grid,block,org,shape});
+  stars.packed_W = response_stars_W_tile(mpi.comm.size(), mpi.comm.rank(), mpi.ranks_per_node, nh, nk, n);
+  auto const& [grid, block, org, shape] = *stars.packed_W;
   auto map = make_pair_orbit_maps(stars.piv, stars.operations, nda::array<double,2>(mf.kpts_crystal()),
                                  mf.kp_grid(), org[2], shape[2], org[3], shape[3], nullptr, true);
   auto pool = mpi.comm.split(org[0], mpi.comm.rank());

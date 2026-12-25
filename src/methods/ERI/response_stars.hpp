@@ -395,6 +395,20 @@ struct response_stars {
   }
 };
 
+/// The (τ, R, P, Q) tile of `rank` of the packed field W(t,R) on the response stars: utils::lr_W_q_local_dist over the
+/// nh τ, nk R and n² pivot pairs. Called by star_W_builder::pack and star_slot_sizes.
+inline response_stars::W_tile response_stars_W_tile(long nproc, long rank, long ranks_per_node, long nh, long nk, long n) {
+  auto [grid, block] = utils::lr_W_q_local_dist(nproc, nh, n, ranks_per_node);
+  std::array<long,4> shape{nh, nk, n, n}, org{};
+  for (int i = 3; i >= 0; --i) {
+    auto [lo, hi] = itertools::chunk_range(0, shape[i] / block[i], grid[i], rank % grid[i]);
+    org[i] = lo * block[i];
+    shape[i] = ((rank % grid[i] + 1 == grid[i]) ? shape[i] : hi * block[i]) - org[i];
+    rank /= grid[i];
+  }
+  return {grid, block, org, shape};
+}
+
 /// S3 pivot orbits restricted to a rank's tile. A split orbit has one
 /// representative on every participating rank, so the unpack needs no MPI.
 struct response_pairs {

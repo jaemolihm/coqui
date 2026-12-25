@@ -22,7 +22,9 @@
 #ifndef COQUI_LR_DRIVER_HPP
 #define COQUI_LR_DRIVER_HPP
 
+#include <array>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "utilities/Timer.hpp"
@@ -119,10 +121,29 @@ struct lr_hist_t {
   long n_Sigma = 0;   ///< # of ΔΣ-sized (nt,ns,nk,nb,nb) quantities per vector
 };
 
-/// The inputs of lr_driver::print_memory_estimate that lr_setup derives from the run's layouts and solvers.
+/// The sizes of an LR phase that depend on the slots it solves on (lr_later_phase).
+struct lr_slot_sizes {
+  bool stars = false;           ///< response stars (else every k and q of the mesh)
+  long n_k = 0;                 ///< k slots of the response arrays
+  long n_q = 0;                 ///< q rows of ΔΠ/ΔW and W_full
+  long pair_columns = 0;        ///< pivot-pair columns of W(t,R) and of the compact G^R pair, over all (P,Q) tiles
+  double t_node_factor = 1.0;   ///< busiest node's share of the pair columns over an even split
+};
+
+/// The inputs of lr_driver::memory_totals: what lr_setup derives from the run's layouts and solvers.
 struct lr_memory_sizes {
   long NP = 0;                  ///< THC auxiliary basis
   long nk_G = 0;                ///< k points of the unperturbed G (the IBZ with lr_params::ibz_G_map)
+  bool stars = false;           ///< response stars
+  long n_resp = 0;              ///< k slots of the response arrays
+  double a2p_bytes_per_rank = 0.0;  ///< Y and C of the Σ projection to the band basis (two_stage_a2p_t)
+  long W_tR_elements = 0;       ///< elements of W_c(t,R); 0: not held
+  bool W_tR_columns = false;    ///< W_c(t,R) is on pivot-pair columns
+  long W_full_slots = 0;        ///< q rows of the caller's W_full(iω); 0: none held
+  bool W_full_two_legs = false; ///< W_full(q+Q) too (response stars at Q != 0)
+  long planes_nq_node = 0;      ///< node planes of the W solve: q of the busiest node; 0: no node planes
+  long planes_nq = 0;           ///< q slots of the τ plane
+  long planes_nt_node = 0;      ///< τ of the τ plane (0 on one node)
   lr_hist_t inner_hist;         ///< DIIS history or GCR basis of the SCF loop
   long n_tr_reps = 0;           ///< q representatives of tr_pairing (0: off)
   long packed_G_elements = -1;  ///< elements of one compact field G^R array, -1: dense
@@ -130,7 +151,6 @@ struct lr_memory_sizes {
   bool W_q_copy = false;        ///< the irrep W blocks keep a second W_full(q)
   double q_node_factor = 1.0;   ///< busiest node's share of an array distributed over q (W_full) over an even split
   double t_node_factor = 1.0;   ///< the same for an array on the τ pools (W(t,R), G^R pair, ΔG^R caches, ΔΠ(τ), ΔW(τ))
-  int n_U_RPQ = 0;              ///< U(R)_PQ arrays held by the lr_hf objects
 };
 
 /**
@@ -330,6 +350,20 @@ struct lr_params {
   bool hessian_stationary = true;
 };
 
+/// A phase of a run that uses several drivers: its solves (kernel, preconditioner, accelerator, hessian and dynamic-source settings, a
+/// non-null w_irrep_blocks for the irrep blocks of the ΔW rung; no operands) and its slots. lr_setup takes them so
+/// that the memory estimate and the ΔG^R cache decision of a driver cover the largest demand of the run.
+struct lr_later_phase {
+  lr_params params;
+  lr_slot_sizes slots;
+};
+
+/// The slot sizes of the response stars of `operations` at Q (crystal), without building the stars: the representatives of
+/// the k and q meshes and the pivot-pair orbits of every (P,Q) tile of W(t,R) on nt_f imaginary times. Collective on
+/// mpi.comm.
+lr_slot_sizes star_slot_sizes(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_t& thc,
+                              std::vector<utils::symm_op> const& operations, std::array<double, 3> const& Q, long nt_f);
+
 /**
  * @class lr_driver
  * @brief Driver for self-consistent Linear Response calculations
@@ -400,7 +434,8 @@ public:
       const sArray_t<Array_view_5D_t>& sG_wskij,
       thc_reader_t& thc,
       const lr_W_operands* W_ops,
-      const lr_params& p);
+      const lr_params& p,
+      std::vector<lr_later_phase> const& run_phases = {});
 
   /**
    * @brief Run the LR SCF loop for one perturbation. Requires a prior lr_setup.
@@ -468,25 +503,19 @@ public:
 
   /**
    * Estimate and report (verbosity 1 summary, verbosity 2 breakdown) the
-   * per-node memory footprint of the large LR arrays: the node-replicated
-   * shared band-basis arrays (~ nk·nt·nb²) and the comm-distributed aux-basis
-   * arrays (~ nk·nt·NP²), the striped previous-iterate/DIIS history, the
-   * hessian stores and the per-iteration transients. Called once at the top of
+   * per-node memory footprint of the large LR arrays (memory_totals). Called once at the top of
    * lr_setup so the layout can be inspected before the arrays allocate.
    *
-   * The printed peak is the persistent arrays plus the largest of the steps (Dyson, ΔΠ, W, ΔΣ, hessian evaluation),
-   * each with what is alive in it. The line "Peak with the unlisted memory included" is the memory in use on the node at
-   * this point (measured, so with THC, the arrays of the caller and the processes) plus the listed arrays that are
-   * allocated later; it is compared with what the node allows, and a warning is printed if it does not fit.
-   * With response stars Σ's ΔΣ_PQ buffer, the pair buffers and the Σ projection arrays are kept (listed as persistent, as the
-   * optional ΔG^R caches); without them the Π and Σ work buffers are listed in their steps.
+   * The line "Peak with the unlisted memory included" is the largest demand of the run: the memory in use on the node at
+   * this point (measured, so with THC, the arrays of the caller and the processes) plus the listed arrays of this phase that
+   * are allocated later, plus what the largest of `run_phases` lists beyond this phase. It is compared with what the node
+   * allows, and a warning is printed if it does not fit. allocate_dG_R_caches reserves that excess too.
    *
-   * @param p        - [INPUT] the run: kernel, hessian, dynamic source, response stars
-   * @param operands - [INPUT] the caller's W arrays; a W_full held there is resident also if this kernel does not read it
-   *                   (with response stars the one held in the field block cache is not listed in the Σ'' phase and phase X)
-   * @param mem      - [INPUT] sizes lr_setup derives from the layouts
+   * @param p            - [INPUT] the run: kernel, hessian, dynamic source
+   * @param mem          - [INPUT] sizes lr_setup derives from the layouts
+   * @param run_phases   - [INPUT] the phases of the run (lr_setup); this one may be among them
    */
-  void print_memory_estimate(lr_params const& p, lr_W_operands const* operands, lr_memory_sizes const& mem);
+  void print_memory_estimate(lr_params const& p, lr_memory_sizes const& mem, std::vector<lr_later_phase> const& run_phases);
 
   /**
    * Report (verbosity 2) the MPI distribution (proc-grid) each family of large
@@ -520,6 +549,50 @@ public:
   const std::optional<nda::array<ComplexType, 5>>& DeltaWloc() const { return _DeltaWloc_tabcd; }
 
 private:
+  /// Lifetime of an array of the memory estimate: resident for the whole run (HELD: already allocated by the caller or
+  /// lr_setup when the table is printed, PERSIST: allocated later), or alive only in one step of an iteration (Dyson solve,
+  /// ΔΠ, W solve, ΔΣ) or in the hessian evaluation that follows the solves.
+  enum lr_life_t { HELD, PERSIST, T_DYSON, T_PI, T_W, T_SIGMA, T_HESS, N_LIFE };
+  struct lr_memory_entry {
+    std::string name;
+    std::string shape;
+    double nelem;
+    bool dist;
+    lr_life_t life;
+    double node_factor = 1.0;   ///< busiest node's share of a distributed array over an even split
+  };
+  /// The large arrays of one phase and their sums in GiB per node (of the busiest node)
+  struct lr_memory_totals {
+    std::vector<lr_memory_entry> arrays;
+    double shared = 0.0, dist = 0.0, dist_per_node = 0.0;   ///< persistent, in use or allocated later (dist: all nodes)
+    double later_per_node = 0.0;                            ///< persistent, allocated later
+    std::array<double, N_LIFE> step{};
+    long peak_step = 0;
+    double caches_per_node = 0.0;   ///< the ΔG^R caches of allocate_dG_R_caches, listed at their full size
+    double persistent() const { return shared + dist_per_node; }
+    /// Persistent arrays plus the largest step
+    double peak() const { return persistent() + step[peak_step]; }
+  };
+
+  /**
+   * The large arrays of an LR phase with their lifetimes and per-node sums, without logging: the node-replicated band-basis
+   * arrays (~ nk·nt·nb²), the comm-distributed aux-basis arrays (~ nk·nt·NP²), the striped previous-iterate/accelerator
+   * history, the hessian stores and the per-iteration transients. The peak is the persistent arrays plus the largest of the
+   * steps (Dyson, ΔΠ, W, ΔΣ, hessian evaluation), each with what is alive in it. With response stars Σ's ΔΣ_PQ buffer, the
+   * pair buffers and the Σ projection arrays are kept (listed as persistent, as the optional ΔG^R caches); without them
+   * the Π and Σ work buffers are listed in their steps. Called by print_memory_estimate for its phase and every other one.
+   */
+  lr_memory_totals memory_totals(lr_params const& p, lr_memory_sizes const& mem) const;
+  /// Bytes per rank of Y and C of the Σ projection to the band basis (two_stage_a2p_t) with n_resp k slots
+  double a2p_bytes(long n_resp, long Np) const;
+  /// Accelerator history of a phase with `p`, from its settings. Called by lr_setup and print_memory_estimate.
+  static lr_hist_t history_sizes(lr_params const& p);
+  /// The GCR basis capacity of a phase with `p`
+  static size_t gcr_capacity(lr_params const& p);
+  /// DIIS extrapolates from this many entries; a shallower subspace keeps no history
+  static constexpr size_t diis_min_subsp = 3;
+  /// The sizes of another phase of the run: those of this driver (`current`) with the slot-dependent ones of `phase`
+  lr_memory_sizes phase_memory_sizes(lr_later_phase const& phase, lr_memory_sizes const& current) const;
   /// Average a ΔF or ΔΣ kernel output over the little group of each k (response stars; no-op without).
   /// Called by apply_kernel and apply_kernel_gw inside the timer of the kernel that produced it.
   template<typename Array_t>
@@ -655,6 +728,8 @@ private:
   bool _forward_dG_R_decided = false;
   double _accel_hist_bytes_per_rank = 0.0;   ///< the accelerator history (GCR basis or DIIS entries) per rank, striped over the global comm
   double _a2p_bytes_per_rank = 0.0;          ///< Y and C of the Σ projection to the band basis (two_stage_a2p_t), of the largest P tile
+  /// What the largest other phase of the run lists beyond this one, per rank (print_memory_estimate, without ΔG^R caches)
+  double _other_phases_bytes_per_rank = 0.0;
   double _little_group_defect = 0.0;   ///< largest share of ΔF, ΔΣ removed by response_stars::project_little_group (response stars)
   std::optional<lr_ibc_DeltaX> _opt_ibc;
 

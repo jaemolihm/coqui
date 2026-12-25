@@ -488,16 +488,32 @@ struct efield_run {
   nda::array<double, 1> q_vec = {0.0, 0.0, 0.0};
   double spin_factor = 2.0;
   efield_results res;
+  std::vector<lr_later_phase> phases{};  ///< the K_a solves of the running and later star sets, for the estimate of a K_a driver
 
   /// The lr_params of a phase with `kernel` on the workspace `ws`; `character` is that of its source (unused without
   /// stars). exclude_hartree_head stays false: at Q = 0 the THC Coulomb has no G = 0 term, so V is already V̄.
   lr_params params(lr_slot_workspace const& ws, lr_kernel_spec const& kernel, star_character const& character) const {
     lr_params p = ws.make_params(settings, kernel, character);
-    if (kernel.has_sigma() && use_precond) {  // HSEX preconditioner, whose K_pc has the Hartree rung only if the kernel has it
-      p.precond_kernel = lr_kernel_spec{.hartree = kernel.hartree, .exchange = true};
+    add_preconditioner(p);
+    return p;
+  }
+
+  /// The HSEX preconditioner of a phase with p.kernel; K_pc has the Hartree rung only if the kernel has it
+  void add_preconditioner(lr_params& p) const {
+    if (p.kernel.has_sigma() && use_precond) {
+      p.precond_kernel = lr_kernel_spec{.hartree = p.kernel.hartree, .exchange = true};
       p.precond_hsex = true;
     }
-    return p;
+  }
+
+  /// The hessian and dynamic-source settings of the A2 solves of an irrep with n_copy copies and n_extra static modes
+  static void set_A2_batch(lr_params& p, long n_copy, long n_extra) {
+    p.hessian_nmodes = n_copy + n_extra;
+    p.nmodes_dynamic_source = n_copy;  // the field copies have ΔH(iω) = V^E_α, the extra modes have none
+    p.dynamic_source_gathered = true;  // the field modes share one node-shared array
+    p.hessian_stationary = true;
+    // The hessian stores ΔG of every mode; an extra-mode solve of a Σ-free kernel has no dynamic source to trigger it
+    p.save_DeltaG = n_extra > 0;
   }
 
   /// The phases, called by run_lr_efield_calc in this order (see the definitions)
@@ -523,7 +539,7 @@ void efield_run::phase_A1(std::optional<lr_driver>& driver_a, lr_slot_workspace&
   driver_a.emplace(state.dyson, q_vec);
   auto p = params(ws, kernel_a, scalar_character);
   const auto& sS_skij = state.dyson.sS_skij();
-  driver_a->lr_setup(state.sG_wskij, thc, W.ops.get(), p);
+  driver_a->lr_setup(state.sG_wskij, thc, W.ops.get(), p, phases);
   // 4.1 ΔH0 = S solve, ΔF and ΔΣ of its final Dyson pass
   auto sS_slots = slice_at_representatives(*mpi, sS_skij.local(), ws.stars);
   opt_const_view_4D_t S_h0 = sS_skij.local();  // ΔH0 = S on the slots of the solve
@@ -667,15 +683,10 @@ void efield_run::phase_A2(std::optional<lr_driver>& driver_a, lr_slot_workspace&
   const bool set_up = driver_a.has_value();
   if (!set_up) driver_a.emplace(state.dyson, q_vec);
   auto p = params(ws, kernel_a, character);
-  p.hessian_nmodes = n_modes;
-  p.nmodes_dynamic_source = count_dynamic_modes(modes);
-  p.dynamic_source_gathered = true;  // the field modes share sVE_wskij, the extra modes have no ΔH(iω)
-  p.hessian_stationary = true;
-  // The hessian stores ΔG of every mode; an extra-mode solve of a Σ-free kernel has no dynamic source to trigger it
-  p.save_DeltaG = with_extra;
+  set_A2_batch(p, n_copy, n_extra);
   p.DeltaH_wskij.emplace(sVE_wskij.local());
   // lr_driver::lr_setup reads only the presence of the dynamic source, here mode 0's
-  if (!set_up) driver_a->lr_setup(state.sG_wskij, thc, W.ops.get(), p);
+  if (!set_up) driver_a->lr_setup(state.sG_wskij, thc, W.ops.get(), p, phases);
   const auto S_norm_sk = norm_S_sk(state.dyson.sS_skij(), ws.stars);
   // The solve of mode m with the sources of modes[m]; returns its iteration count
   auto solve_mode = [&](long m) {
@@ -1311,6 +1322,23 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& orig_thc, ptree const& pt,
 
   lr_efield_output out;
   const long n_sets = star_sets.size();
+  // The K_a solves of every irrep, the largest phases of each star set, so that the memory estimate of each driver covers
+  // the largest demand of the run
+  const long n_extra = extra ? extra->DeltaH0_mskij->shape()[0] : 0;
+  for (long i = 0; i < n_sets; ++i) {
+    if (star_sets[i].empty()) continue;
+    lr_slot_sizes slots{.n_k = mf->nkpts(), .n_q = mf->nkpts()};
+    if (field_ibz)
+      slots = star_slot_sizes(*mpi, thc, i == 0 ? set.group->operations : set.subgroup_operations(star_sets[i].front()), Q, nt);
+    for (long r : star_sets[i]) {
+      lr_later_phase phase{run.settings, slots};
+      phase.params.kernel = kernel_a;
+      run.add_preconditioner(phase.params);
+      phase.params.w_irrep_blocks = make_w_blocks();
+      efield_run::set_A2_batch(phase.params, set.irreps[r].partner.extent(0), n_extra);
+      run.phases.push_back(std::move(phase));
+    }
+  }
   std::vector<efield_blocks> blocks(set.irreps.size());
   std::optional<response_stars> H_stars;                 // the stars of the running set after the first
   std::optional<lr_slot_workspace> ws;                   // the response arrays of the running set
@@ -1385,6 +1413,7 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& orig_thc, ptree const& pt,
       run.phase_A2(driver_a, *ws, r, release, sB, opt_sv[r], extra, born ? &*born : nullptr, blocks[r], out);
     }
     lap("6 phase A2 solves and stationary hessians");
+    run.phases = {run.phases.begin() + irreps.size(), run.phases.end()};  // the K_a solves of this set are done
   }
   driver_a.reset();
   W.ops.reset();  // the W operands are not read after the last solve (with reuse_W the cache keeps them)
