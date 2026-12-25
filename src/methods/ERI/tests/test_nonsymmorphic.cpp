@@ -21,7 +21,8 @@
 /**
  * Mean fields with fractional translations, each against its twin without symmetry (the same QE input with
  * nosym and noinv, whose orbitals at every k are computed by QE):
- *  - qe_he3_p3121: He3 in P3_121 (screws t = 1/3, 2/3 along c, R != R^-1), 3x3x2 mesh
+ *  - qe_he3_p3121: He3 in P3_121 (screws t = 1/3, 2/3 along c, R != R^-1), 3x3x2 mesh; some k are reached by time
+ *    reversal followed by an operation with a translation
  *  - qe_si222_oh:  Si in Fd-3m with all 48 operations (24 with t), 2x2x2 mesh
  * Only quantities summed over whole degenerate multiplets are compared.
  */
@@ -76,8 +77,14 @@ twins_t load_twins(mpi_ptr& mpi, std::string const& name) {
     return std::make_shared<mf::MF>(mf::make_MF(mpi, mf::qe_source, outdir, prefix, mf::h5_input_type, 0.0, int(nb)));
   };
   twins_t t{load(name), load(name + "_nosym"), nb};
-  app_log(0, "{}: {} bands of {}, {} operations, {} IBZ k of {}", name, nb, full.nbnd(), t.sym->symm_list().size(),
-          t.sym->nkpts_ibz(), t.sym->nkpts());
+  // k points reached by time reversal followed by an operation with a translation
+  long ntr = 0;
+  for (long k = 0; k < t.sym->nkpts(); ++k)
+    if (t.sym->kp_trev(k) and utils::has_translation(t.sym->symm_list()[t.sym->kp_symm(k)])) ++ntr;
+  app_log(0, "{}: {} bands of {}, {} operations, {} IBZ k of {}, {} k with time reversal and a translation", name, nb,
+          full.nbnd(), t.sym->symm_list().size(), t.sym->nkpts_ibz(), t.sym->nkpts(), ntr);
+  // every test of this file that uses He3 covers time reversal combined with a translation (Si 2x2x2 has only TRIM)
+  if (name == "qe_he3_p3121") REQUIRE(ntr > 0);
   REQUIRE(utils::has_translation(t.sym->symm_list()));
   REQUIRE(t.sym->nkpts_ibz() < t.sym->nkpts());
   REQUIRE(t.nosym->nkpts_ibz() == t.sym->nkpts());
