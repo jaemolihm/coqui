@@ -1293,6 +1293,8 @@ auto thc::get_ZquG_Cquv_fft(nda::MemoryArrayOfRank<1> auto const& IPts,
   auto wfc_to_rho = memory::to_memory_space<MEM>(swfc_to_rho.local());
   auto gv_to_fft = memory::to_memory_space<MEM>(wfc_grid->gv_to_fft());  // 'g' vector indexes of the wfc grid
   auto symm_list = mf->symm_list();
+  // the rotated G maps of this backend carry no phase of a fractional translation
+  utils::check_no_translation(symm_list, "THC on GPU");
 
   // exclude_unprotected_pairs in the zeta-fit is implemented only on the host/CPU
   // backend (get_ZquG_Cquv_fft_shared_memory). Fail loudly here rather than
@@ -2088,6 +2090,10 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
 
   // symmetry rotations of the 'w' grid. Used to obtain orbitals at k outside IBZ
   math::shm::shared_array<nda::array_view<long,2>> swfc_to_rho_sym(*mpi,{sym ? 1 : nsym-1,sym ? 1 : wfc_grid->size()});
+  // (operation, G) phases of the fractional translations, applied at the scatter through swfc_to_rho_sym
+  const bool g_phase = (not sym) and utils::has_translation(symm_list);
+  math::shm::shared_array<nda::array_view<ComplexType,2>> sph_rho_sym(*mpi,
+      {g_phase ? nsym-1 : 1, g_phase ? wfc_grid->size() : 1});
   // sym: grid rotation maps M_S(r) of the stored operations, replacing the rotated G maps of the wfc grid
   math::shm::shared_array<nda::array_view<long,2>> sM_S(*mpi,{sym ? nsym-1 : 1,sym ? rho_g.nnr() : 1});
   Timer.stop("A_shmwin");
@@ -2292,6 +2298,10 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
       // MAM: the kpt provided is irrelevant for now
       utils::transform_k2g(false,symm_list[ksymms(i+1)],Gs,rho_g.mesh(),
                            wfc_to_rho_sym);
+      if( g_phase and utils::has_translation(symm_list[ksymms(i+1)]) ) {
+        auto ph = sph_rho_sym.local()(i,all);
+        utils::translation_phases(symm_list[ksymms(i+1)].translation(),rho_g.mesh(),wfc_to_rho_sym,ph);
+      }
     }
     mpi->node_comm.barrier();
   }
@@ -2652,6 +2662,11 @@ auto thc::get_ZquG_Cquv_fft_shared_memory(nda::MemoryArrayOfRank<1> auto const& 
           auto k = kp_order(ik);
           auto w_to_r = ( k < nkpts_ibz ? wfc_to_rho() : swfc_to_rho_sym.local()(k_to_s(k)-1,all) );
           nda::copy_select(true,w_to_r,ComplexType(1.0),sTkug_u_loc(ik,iI,all),ComplexType(0.0),row);
+          // phase of a fractional translation on the rotated G
+          if( g_phase and k >= nkpts_ibz and utils::has_translation(symm_list[ksymms(k_to_s(k))]) ) {
+            auto ph = sph_rho_sym.local()(k_to_s(k)-1,all);
+            for( long n=0; n<w_to_r.size(); ++n ) row(w_to_r(n)) *= ph(n);
+          }
         });
         Timer.start("ZUR_copy");
         if( F.has_value() ) T4d_k() = T4d_out();

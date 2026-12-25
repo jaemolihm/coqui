@@ -2097,16 +2097,14 @@ TEST_CASE("irrep_transforms_timing", "[.bench]") {
 
 // B-T1: fft_grid_rotation_map (I2 of the ISDF pivot symmetry) for every operation of a mean field. For random
 // coefficients f_G on the density G-grid, scatter_S f puts f_G at the G-vector rotated by transform_k2g(S) (as the ISDF
-// build does for a k-point outside the IBZ), and a direct sum f_S(r) = sum_G f_G exp(2 pi i n_S(G).r/N) must equal the
+// build does for a k-point outside the IBZ, with the phases translation_phases of a fractional translation), and a
+// direct sum f_S(r) = sum_G f_G exp(2 pi i n_S(G).r/N) must equal the
 // sum of the unrotated coefficients at M(r): max |f_S(r) - f_0(M(r))| / max|f_0| <= 1e-13 over 300 random grid points
 // (direct sums of ~1e3 terms). The map of the inverse operation (the mutation) must fail by O(1) for the operations
 // that are not their own inverse, so the test fixes which of S and S^-1 the map uses.
-static void check_fft_grid_rotation_map(std::string const& mf_name) {
-  auto& mpi = utils::make_unit_test_mpi_context();
-  auto mf = mf::default_MF(mpi, mf_name);
-  grids::truncated_g_grid grid(0.3 * mf.ecutrho(), mf.fft_grid_dim(), mf.recv());
-  auto mesh = grid.mesh();
-  long NX = mesh(0), NY = mesh(1), NZ = mesh(2), nnr = NX * NY * NZ, nG = grid.size();
+static void check_fft_grid_rotation_map(std::string const& name, std::vector<utils::symm_op> const& symm_list,
+                                        nda::stack_array<long, 3> const& mesh, nda::array<long, 1> const& g0) {
+  long NX = mesh(0), NY = mesh(1), NZ = mesh(2), nnr = NX * NY * NZ, nG = g0.size();
   auto signed_index = [&](long n) {
     std::array<long, 3> m;
     m[2] = n % NZ; if (m[2] > NZ / 2) m[2] -= NZ;
@@ -2124,43 +2122,55 @@ static void check_fft_grid_rotation_map(std::string const& mf_name) {
   std::vector<long> pts(300);
   for (auto& r : pts) r = pick(gen);
   // direct sum sum_G f_G exp(2 pi i n(G).r/N) at grid point r, with the G-vector of coefficient i at linear index g(i)
-  auto dft = [&](nda::array<long, 1> const& g, long r) {
+  auto dft = [&](nda::array<long, 1> const& g, long r, nda::array<ComplexType, 1> const& c) {
     auto rr = signed_index(r);
     long r0 = rr[0], r1 = rr[1], r2 = rr[2];
     ComplexType sum = 0.0;
     for (long i = 0; i < nG; ++i) {
       auto n = signed_index(g(i));
       double ph = 2.0 * M_PI * (double(n[0] * r0) / NX + double(n[1] * r1) / NY + double(n[2] * r2) / NZ);
-      sum += f(i) * ComplexType(std::cos(ph), std::sin(ph));
+      sum += c(i) * f(i) * ComplexType(std::cos(ph), std::sin(ph));
     }
     return sum;
   };
-  nda::array<long, 1> g0(nG);
-  for (long i = 0; i < nG; ++i) g0(i) = grid.gv_to_fft(i);
+  nda::array<ComplexType, 1> one(nG);
+  one() = ComplexType(1.0);
   double fmax = 0.0;
-  for (long r : pts) fmax = std::max(fmax, std::abs(dft(g0, r)));
+  for (long r : pts) fmax = std::max(fmax, std::abs(dft(g0, r, one)));
   // 2. every operation: scatter_S, and the grid map of S and (mutation) of S^-1
   long n_mutation_fails = 0;
   nda::array<double, 1> Gs = {0.0, 0.0, 0.0};
-  auto symm_list = mf.symm_list();
   for (auto const& S : symm_list) {
     nda::array<long, 1> g_rot(g0);
     utils::transform_k2g(false, S, Gs, mesh, g_rot);
+    // scatter_S f: the coefficients at the rotated G with the phase of the fractional translation
+    nda::array<ComplexType, 1> ph(nG);
+    utils::translation_phases(S.translation(), mesh, g_rot, ph);
     nda::array<long, 1> M(nnr), M_inv(nnr);
     methods::fft_grid_rotation_map(S, mesh, M);
-    utils::symm_op Sinv{S.Rinv, S.R, S.ft};
-    methods::fft_grid_rotation_map(Sinv, mesh, M_inv);
+    methods::fft_grid_rotation_map(utils::inverse(S), mesh, M_inv);
     double err = 0.0, err_inv = 0.0;
     for (long r : pts) {
-      ComplexType lhs = dft(g_rot, r);
-      err = std::max(err, std::abs(lhs - dft(g0, M(r))));
-      err_inv = std::max(err_inv, std::abs(lhs - dft(g0, M_inv(r))));
+      ComplexType lhs = dft(g_rot, r, ph);
+      err = std::max(err, std::abs(lhs - dft(g0, M(r), one)));
+      err_inv = std::max(err_inv, std::abs(lhs - dft(g0, M_inv(r), one)));
     }
+    INFO("err " << err / fmax);
     REQUIRE(err <= 1e-13 * fmax);
     if (err_inv > 1e-3 * fmax) ++n_mutation_fails;
   }
-  app_log(0, "fft_grid_rotation_map {}: {} operations, mutation (S^-1) fails for {}", mf_name, symm_list.size(), n_mutation_fails);
+  app_log(0, "fft_grid_rotation_map {}: {} operations, mutation (S^-1) fails for {}", name, symm_list.size(), n_mutation_fails);
   REQUIRE(n_mutation_fails > 0);
+}
+
+// The operations and the truncated G grid of a mean field
+static void check_fft_grid_rotation_map(std::string const& mf_name) {
+  auto& mpi = utils::make_unit_test_mpi_context();
+  auto mf = mf::default_MF(mpi, mf_name);
+  grids::truncated_g_grid grid(0.3 * mf.ecutrho(), mf.fft_grid_dim(), mf.recv());
+  nda::array<long, 1> g0(grid.size());
+  for (long i = 0; i < grid.size(); ++i) g0(i) = grid.gv_to_fft(i);
+  check_fft_grid_rotation_map(mf_name, mf.symm_list(), grid.mesh(), g0);
 }
 
 // pivot_symmetry_defect, the check of X(k)_{P,a} = k_phase(k,P) X(k_ibz)_{k_perm(k,P),a} that the ISDF build with
@@ -2225,5 +2235,39 @@ TEST_CASE("pivot_symmetry_defect_rejects_corruption", "[pivot_symmetry]") {
 
 TEST_CASE("fft_grid_rotation_map_si333", "[pivot_symmetry]") { check_fft_grid_rotation_map("qe_si333_sym"); }
 TEST_CASE("fft_grid_rotation_map_lih222", "[pivot_symmetry]") { check_fft_grid_rotation_map("qe_lih222_sym"); }
+// The same with screw axes (the 6 operations of P3_121 written by hand, t = 1/3 and 2/3 along c, R != R^-1), on the
+// G-vectors of a box closed under them: the scattered coefficients need the phase exp(-2 pi i G.t) and M = S^-1 r.
+TEST_CASE("fft_grid_rotation_map_p3121", "[pivot_symmetry]") {
+  struct op_t { std::array<int, 9> R; double t_z; };
+  const std::array<op_t, 6> ops = {op_t{{1, 0, 0, 0, 1, 0, 0, 0, 1}, 0.0},
+                                   op_t{{0, -1, 0, 1, -1, 0, 0, 0, 1}, 1.0 / 3.0},
+                                   op_t{{-1, 1, 0, -1, 0, 0, 0, 0, 1}, 2.0 / 3.0},
+                                   op_t{{0, 1, 0, 1, 0, 0, 0, 0, -1}, 0.0},
+                                   op_t{{1, -1, 0, 0, -1, 0, 0, 0, -1}, 2.0 / 3.0},
+                                   op_t{{-1, 0, 0, -1, 1, 0, 0, 0, -1}, 1.0 / 3.0}};
+  std::vector<utils::symm_op> symm_list;
+  for (auto const& op : ops) {
+    nda::stack_array<double, 3, 3> R;
+    for (int i = 0; i < 3; ++i)
+      for (int j = 0; j < 3; ++j) R(i, j) = op.R[3 * i + j];
+    utils::append_symm_op(symm_list, R, nda::stack_array<double, 3>{0.0, 0.0, -op.t_z});
+  }
+  nda::stack_array<long, 3> mesh{12, 12, 12};
+  std::set<long> g;
+  for (long a = -1; a <= 1; ++a)
+    for (long b = -1; b <= 1; ++b)
+      for (long c = -1; c <= 1; ++c) {
+        nda::array<long, 1> n{((((a + 12) % 12) * 12 + (b + 12) % 12) * 12 + (c + 12) % 12)};
+        nda::array<double, 1> Gs = {0.0, 0.0, 0.0};
+        for (auto const& S : symm_list) {
+          nda::array<long, 1> n_rot(n);
+          utils::transform_k2g(false, S, Gs, mesh, n_rot);
+          g.insert(n_rot(0));
+        }
+      }
+  nda::array<long, 1> g0(g.size());
+  std::copy(g.begin(), g.end(), g0.begin());
+  check_fft_grid_rotation_map("P3_121", symm_list, mesh, g0);
+}
 
 }

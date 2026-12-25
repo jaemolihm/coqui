@@ -54,9 +54,8 @@ namespace methods {
     auto symm_list = mf.symm_list();
     std::vector<std::vector<long>> img(symm_list.size());   // img[g][p] = grid index of S_g^-1 r_seed(p)
     for (size_t g = 0; g < symm_list.size(); ++g) {
-      utils::symm_op Sinv{symm_list[g].Rinv, symm_list[g].R, symm_list[g].ft};
       nda::array<long,1> r(seed);
-      utils::transform_r(Sinv, mesh, r);
+      utils::transform_r(utils::inverse(symm_list[g]), mesh, r);
       img[g].assign(r.data(), r.data() + r.size());
     }
     std::vector<long> ordered;

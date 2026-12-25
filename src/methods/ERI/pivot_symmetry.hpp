@@ -92,10 +92,9 @@ inline std::pair<nda::array<long, 1>, long> pivot_images(utils::symm_op const& S
                                         nda::array<long, 1> const& mesh,
                                         std::vector<std::pair<long, long>> const& sorted_pivots) {
   long Np = pivots.size();
-  // 1. r_img(P) = S^-1 r_P on the FFT grid (transform_r applies .R: swap R and Rinv)
+  // 1. r_img(P) = S^-1 r_P on the FFT grid
   nda::array<long, 1> img(pivots);
-  utils::symm_op Sinv{S.Rinv, S.R, S.ft};
-  utils::transform_r(Sinv, mesh, img);
+  utils::transform_r(utils::inverse(S), mesh, img);
   // 2. position of the image in the pivot list
   long nmissing = 0;
   for (long P = 0; P < Np; ++P) {
@@ -960,9 +959,9 @@ inline void unpack_pair_orbits(nda::ArrayOfRank<2> auto const& rep, nda::ArrayOf
 }
 
 /**
- * Index M(r) of the FFT grid point that the rotation of S sends r to, for every grid point r (no fractional
- * translation), such that for any coefficients f_G on the grid and scatter_S f the coefficients moved to the rotated
- * G-vectors of transform_k2g(S):
+ * Index M(r) = S^-1 r of the FFT grid point, for every grid point r, such that for any coefficients f_G on the grid and
+ * scatter_S f the coefficients moved to the rotated G-vectors of transform_k2g(S) with the phases translation_phases
+ * of S (none without a fractional translation):
  *
  *   FFT_{G->r}[scatter_S f](r) = FFT_{G->r}[scatter_0 f](M(r)).
  *
@@ -972,8 +971,7 @@ inline void unpack_pair_orbits(nda::ArrayOfRank<2> auto const& rep, nda::ArrayOf
 inline void fft_grid_rotation_map(utils::symm_op const& S, nda::ArrayOfRank<1> auto const& mesh,
                                   nda::ArrayOfRank<1> auto&& M) {
   for (long r = 0; r < M.size(); ++r) M(r) = r;
-  utils::symm_op Sinv{S.Rinv, S.R, S.ft};
-  utils::transform_r(Sinv, mesh, M);
+  utils::transform_r(utils::inverse(S), mesh, M);
 }
 
 /**
