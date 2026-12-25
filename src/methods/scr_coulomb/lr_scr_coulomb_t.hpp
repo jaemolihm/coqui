@@ -152,7 +152,16 @@ namespace solvers {
         memory::darray_t<local_Array_t, communicator_t>& dDeltaPi_tqPQ,
         const dW_full_t& dW_full_wqPQ,
         THC_ERI auto& thc,
-        bool pi_masked = false);
+        bool pi_masked = false,
+        bool keep_in_plane = false);
+
+    /// ΔW(q slot, τ − t0, P, Q) on the node-shared τ plane of this node, and t0: set if the last solve_lr_dyson_W was
+    /// called with keep_in_plane and solved on the node planes; dDeltaPi_tqPQ was then not overwritten with ΔW
+    std::optional<std::pair<nda::array_const_view<ComplexType,4>, long>> plane_dW() const {
+      if (!_plane_dW_t0) return std::nullopt;
+      auto const& plane = _blocks->tau_plane ? *_blocks->tau_plane : *_blocks->plane;
+      return std::pair{nda::array_const_view<ComplexType,4>(plane.local()), *_plane_dW_t0};
+    }
 
     /**
      * LR W Dyson in Matsubara frequency space (in-place).
@@ -263,6 +272,7 @@ namespace solvers {
     std::optional<wq_tail_balance_t> _balance;
     std::optional<mpi3::communicator> _pool_comm;
     long _ranks_per_node = 0;          // mpi_context_t::ranks_per_node of the LR communicator (build_W_full_operands)
+    std::optional<long> _plane_dW_t0;  // set iff ΔW of the last solve is on the τ plane only; its first τ (plane_dW)
     double _exchange_bytes = 0;        // bytes of the planes that left this node (LR_W_NODE_EXCHANGE), over all solves
     nda::array<ComplexType, 3> _W_full_borrowed;
     nda::array<ComplexType, 3> _W_full_qpQ_borrowed;
@@ -312,7 +322,7 @@ namespace solvers {
     /// The Dyson ΔΠ(τ) → ΔW(τ) on the arrays given: the operands are the member caches built for dW_wqPQ's layout
     template<nda::MemoryArrayOfRank<4> local_Array_t, typename communicator_t, typename dW_full_t>
     void _solve_lr_dyson_W_on(memory::darray_t<local_Array_t, communicator_t>& dDeltaPi_tqPQ,
-                              const dW_full_t& dW_wqPQ, THC_ERI auto& thc);
+                              const dW_full_t& dW_wqPQ, THC_ERI auto& thc, bool keep_in_plane = false);
 
   }; // lr_scr_coulomb_t
 

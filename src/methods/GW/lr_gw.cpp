@@ -100,7 +100,7 @@ namespace methods {
         const nda::array_view<ComplexType, 4>* S_skij,
         const nda::array<ComplexType, 1>* eps_inv_head,
         const nda::array<ComplexType, 1>* delta_eps_inv_head, dArr_4D_t* lift, const lr_G_R_cache* forward,
-        const lr_G_R_cache* backward) {
+        const lr_G_R_cache* backward, std::optional<lr_node_W> dW_node) {
 
       _init_kpq_map(thc);
 
@@ -109,7 +109,7 @@ namespace methods {
 
       sDeltaSigma_tskij.set_zero();
       _eval_sigma_Rspace(sDeltaSigma_tskij, thc, &DeltaG_tskij, &dW_tRPQ, &G_tskij, &dDeltaW_tqPQ,
-                         ibc, &dG_tsRPQ, &dG_mtau_tsRPQ, lift, forward, backward);
+                         ibc, &dG_tsRPQ, &dG_mtau_tsRPQ, lift, forward, backward, dW_node);
 
       // Each divergence correction belongs to the term it corrects, so it is
       // applied here rather than by the caller. Both are no-ops under "ignore_g0".
@@ -426,7 +426,7 @@ namespace methods {
         const lr_ibc_DeltaX* ibc,
         const lr_G_R_cache* dG_tsRPQ,
         const lr_G_R_cache* dG_mtau_tsRPQ, dArr_4D_t* lift, const lr_G_R_cache* forward,
-        const lr_G_R_cache* backward) {
+        const lr_G_R_cache* backward, std::optional<lr_node_W> dW_node) {
       _Timer.start("EVALUATE_SIGMA_R");
       _Timer.start("SIGMA_POOL_LOOP");   // up to the wait for the other τ pools
 
@@ -577,7 +577,11 @@ namespace methods {
       // expose a single τ slice of representative q matrices to the pool.
       // Closed tiles still read locally without a shared copy.
       // Persistent across iterations to avoid per-call 1.2 GiB shm alloc/fault churn.
-      const bool use_w_slab = (do_term2 && dDeltaW_tqPQ->global_shape()[1] != nkpts && !_stars->local_W(*dDeltaW_tqPQ));
+      utils::check(!dW_node || (do_term2 && dDeltaW_tqPQ->global_shape()[1] != nkpts),
+                   "lr_gw: a node ΔW needs term 2 on the response stars");
+      // true: ΔW is gathered from the node's copy of the tiles of the τ pool, filled here
+      const bool use_w_slab = (do_term2 && !dW_node && dDeltaW_tqPQ->global_shape()[1] != nkpts &&
+                               !_stars->local_W(*dDeltaW_tqPQ));
       if (use_w_slab) {
         auto shape = dDeltaW_tqPQ->global_shape();
         std::array<long, 3> slab_shape{shape[1], shape[2], shape[3]};
@@ -620,7 +624,13 @@ namespace methods {
               }
               probe.stop("FIELD_W_GATHER");
             };
-            if (use_w_slab) {
+            if (dW_node) {
+              // ΔW of this τ from the node plane of the W solve
+              utils::check(it_w >= dW_node->t0 && it_w < dW_node->t0 + dW_node->q_t_PQ.extent(1) &&
+                           dW_node->q_t_PQ.extent(0) == long(q.representatives.size()) && dW_node->q_t_PQ.extent(2) == thc.Np(),
+                           "lr_gw: the node ΔW does not hold this τ and these q slots");
+              gather(dW_node->q_t_PQ(nda::range::all, it_w - dW_node->t0, nda::ellipsis{}), 0, 0);
+            } else if (use_w_slab) {
               // Each (P,Q) has exactly one owner. Synchronize readers before
               // reusing the window, and publish all writes before gathering.
               probe.start("FIELD_W_SLAB");

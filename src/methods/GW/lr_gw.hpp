@@ -51,6 +51,12 @@ namespace methods {
     using dArr_4D_t = memory::darray_t<nda::array<ComplexType, 4>, mpi3::communicator>;
     using dArr_5D_t = memory::darray_t<nda::array<ComplexType, 5>, mpi3::communicator>;
 
+  /// ΔW of a node on the response stars, read by lr_gw::evaluate_sigma instead of the local tiles of dDeltaW_tqPQ
+  struct lr_node_W {
+    nda::array_const_view<ComplexType,4> q_t_PQ;   ///< (q slot, τ − t0, P, Q), node-shared
+    long t0;                                       ///< first τ of the node
+  };
+
     /**
      * Linear response GW self-energy: ΔΣ = -ΔG ⊙ W_c - G ⊙ ΔW.
      *
@@ -145,7 +151,7 @@ namespace methods {
           const nda::array<ComplexType, 1>* eps_inv_head = nullptr,
           const nda::array<ComplexType, 1>* delta_eps_inv_head = nullptr,
           dArr_4D_t* lift = nullptr, const lr_G_R_cache* forward = nullptr,
-          const lr_G_R_cache* backward = nullptr);
+          const lr_G_R_cache* backward = nullptr, std::optional<lr_node_W> dW_node = {});
 
       /**
        * Term 1 only: ΔΣ = -ΔG ⊙ W_c (R-space)
@@ -394,7 +400,7 @@ namespace methods {
           const lr_G_R_cache* dG_tsRPQ = nullptr,
           const lr_G_R_cache* dG_mtau_tsRPQ = nullptr,
           dArr_4D_t* lift = nullptr, const lr_G_R_cache* forward = nullptr,
-          const lr_G_R_cache* backward = nullptr);
+          const lr_G_R_cache* backward = nullptr, std::optional<lr_node_W> dW_node = {});
 
       /**
        * Build the sewing matrices T_k of X(-k) = conj(X(k)) T_k (X the THC collocation matrix, least squares over

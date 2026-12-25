@@ -675,8 +675,13 @@ void lr_driver::apply_kernel_gw(
   // Step 3c-3d: ΔW_c(τ) via solve_lr_dyson_W (in-place, uses cached W_full)
   _Timer.start("LR_GW_W");
   if (p.stars) app_log(2, "LR field W to Sigma: {}", compact ? "compact" : "expanded");
-  _lr_scr->solve_lr_dyson_W(dDeltaPi_tqPQ, *active_W(*_W_ops,p), thc, p.tr_pairing);  // ΔΠ is pair-masked when tr_pairing
-  // dDeltaPi_tqPQ now contains ΔW_c(τ) in q-local distribution
+  const std::string& response_div = p.response_div_treatment.empty() ? p.div_treatment : p.response_div_treatment;
+  // With response stars Δh = 0 by symmetry unless the perturbation is invariant: skipped then, and Σ gets no head term
+  const bool need_head = response_div != "ignore_g0" && is_q_gamma() && (!p.stars || p.character.invariant());
+  // true: Σ is the only reader of ΔW, which may then stay in the node plane of the W solve
+  const bool sigma_only = !p.embedding && !p.split_sigma_terms && !need_head;
+  _lr_scr->solve_lr_dyson_W(dDeltaPi_tqPQ, *active_W(*_W_ops,p), thc, p.tr_pairing, sigma_only);  // ΔΠ is pair-masked when tr_pairing
+  // dDeltaPi_tqPQ now contains ΔW_c(τ) in q-local distribution, unless ΔW is in the plane (plane_dW)
   auto& dDeltaW_tqPQ = dDeltaPi_tqPQ;  // alias for clarity
 
   // δW^loc = (1/N_q) Σ_q B^{q+Q†} ΔW_c B^q on the blocks of the distributed ΔW_c, kept for the output
@@ -689,9 +694,7 @@ void lr_driver::apply_kernel_gw(
 
   // Extract Δeps_inv_head from ΔW for divergence correction term 2 (q_pert=0 only)
   nda::array<ComplexType, 1> delta_eps_inv_head;
-  const std::string& response_div = p.response_div_treatment.empty() ? p.div_treatment : p.response_div_treatment;
-  // With response stars Δh = 0 by symmetry unless the perturbation is invariant: skipped then, and Σ gets no head term
-  if (response_div != "ignore_g0" && is_q_gamma() && (!p.stars || p.character.invariant())) {
+  if (need_head) {
     auto [delta_eps_inv_q, delta_head] =
         solvers::div_utils::eps_inv_head_t(
             dDeltaW_tqPQ, thc, *thc.MF(), _dyson.FT(), response_div, /*is_lr=*/true,
@@ -732,12 +735,14 @@ void lr_driver::apply_kernel_gw(
   } else {
     // Both terms, fused: ΔΣ = -ΔG ⊙ W_c - G ⊙ ΔW in a single R-space pass.
     auto S_loc = sS_skij.local();
+    std::optional<solvers::lr_node_W> dW_node;
+    if (auto plane = _lr_scr->plane_dW()) dW_node.emplace(plane->first, plane->second);
     gw_solver.evaluate_sigma(
         sSigma_tskij_out, sDeltaG_tskij.local(), *_W_ops->dW_tRPQ,
         _sG_tskij->local(), dDeltaW_tqPQ, thc,
         _G_pair->first, _G_pair->second, ibc_ptr,
         &S_loc, p.eps_inv_head, &delta_eps_inv_head,
-        compact ? std::addressof(_lr_pi->field_lift_scratch()) : nullptr, forward, backward);
+        compact ? std::addressof(_lr_pi->field_lift_scratch()) : nullptr, forward, backward, dW_node);
   }
   // up_Σ(δΣ_imp - δΣ_dc[δG^loc, δW^loc])
   if (dc) {

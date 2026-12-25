@@ -517,7 +517,8 @@ void lr_scr_coulomb_t::solve_lr_dyson_W(
     memory::darray_t<local_Array_t, communicator_t>& dDeltaPi_tqPQ,
     const dW_full_t& dW_full_wqPQ,
     THC_ERI auto& thc,
-    bool pi_masked)
+    bool pi_masked,
+    bool keep_in_plane)
 {
   // W(q) operand of the Dyson: the caller's W_full, or the copy of build_W_full_operands (TR pairs, irrep blocks)
   const bool frequency = _blocks && _blocks->frequency_W;  // true: W(q) is on the frequency rectangles of the block cache
@@ -528,7 +529,7 @@ void lr_scr_coulomb_t::solve_lr_dyson_W(
     utils::check(!pi_masked, "solve_lr_dyson_W: a masked ΔΠ needs the tr_pairing operands");
     utils::check(dW_full_wqPQ.global_shape()[1] == dDeltaPi_tqPQ.global_shape()[1],
                  "solve_lr_dyson_W: ΔΠ and W_full must have the same q slots");
-    _solve_lr_dyson_W_on(dDeltaPi_tqPQ, dW_wqPQ, thc);
+    _solve_lr_dyson_W_on(dDeltaPi_tqPQ, dW_wqPQ, thc, keep_in_plane);
     return;
   }
 
@@ -725,7 +726,7 @@ template<nda::MemoryArrayOfRank<4> local_Array_t, typename communicator_t,
 void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
     memory::darray_t<local_Array_t, communicator_t>& dDeltaPi_tqPQ,
     const dW_full_t& dW_full_wqPQ,
-    THC_ERI auto& thc)
+    THC_ERI auto& thc, bool keep_in_plane)
 {
   _Timer.start("SOLVE_LR_DYSON_W");
   _init_kpq_map(thc);
@@ -892,7 +893,9 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
     plane.node_sync();
     transform(false);
     exchange(false);
-    stage(false);
+    // ΔW stays in the τ plane (read by Σ) if the caller has no other reader and Σ takes its representatives from the plane
+    if (keep_in_plane && nq != thc.MF()->nkpts()) _plane_dW_t0 = t0;
+    else stage(false);
     _Timer.stop("LR_W_FT_W_TO_TAU");
     app_log(2,"LR W shared transforms: {} q x {} frequencies, {} nodes of {} ranks",nq,nw,nodes,ranks);
     _Timer.stop("SOLVE_LR_DYSON_W");
