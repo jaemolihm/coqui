@@ -42,6 +42,7 @@
 #include "numerics/fft/fft_kR.hpp"
 #include "methods/tests/test_common.hpp"
 #include "methods/ERI/tests/star_mock.hpp"
+#include "utilities/tests/p3121_ops.hpp"
 
 namespace bdft_tests {
 using namespace methods;
@@ -2238,20 +2239,7 @@ TEST_CASE("fft_grid_rotation_map_lih222", "[pivot_symmetry]") { check_fft_grid_r
 // The same with screw axes (the 6 operations of P3_121 written by hand, t = 1/3 and 2/3 along c, R != R^-1), on the
 // G-vectors of a box closed under them: the scattered coefficients need the phase exp(-2 pi i G.t) and M = S^-1 r.
 TEST_CASE("fft_grid_rotation_map_p3121", "[pivot_symmetry]") {
-  struct op_t { std::array<int, 9> R; double t_z; };
-  const std::array<op_t, 6> ops = {op_t{{1, 0, 0, 0, 1, 0, 0, 0, 1}, 0.0},
-                                   op_t{{0, -1, 0, 1, -1, 0, 0, 0, 1}, 1.0 / 3.0},
-                                   op_t{{-1, 1, 0, -1, 0, 0, 0, 0, 1}, 2.0 / 3.0},
-                                   op_t{{0, 1, 0, 1, 0, 0, 0, 0, -1}, 0.0},
-                                   op_t{{1, -1, 0, 0, -1, 0, 0, 0, -1}, 2.0 / 3.0},
-                                   op_t{{-1, 0, 0, -1, 1, 0, 0, 0, -1}, 1.0 / 3.0}};
-  std::vector<utils::symm_op> symm_list;
-  for (auto const& op : ops) {
-    nda::stack_array<double, 3, 3> R;
-    for (int i = 0; i < 3; ++i)
-      for (int j = 0; j < 3; ++j) R(i, j) = op.R[3 * i + j];
-    utils::append_symm_op(symm_list, R, nda::stack_array<double, 3>{0.0, 0.0, -op.t_z});
-  }
+  auto symm_list = utils::test::p3121_ops();
   nda::stack_array<long, 3> mesh{12, 12, 12};
   std::set<long> g;
   for (long a = -1; a <= 1; ++a)

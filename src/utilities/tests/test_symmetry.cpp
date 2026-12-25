@@ -33,31 +33,11 @@
 #include "configuration.hpp"
 #include "mpi3/environment.hpp"
 #include "utilities/symmetry.hpp"
+#include "utilities/tests/p3121_ops.hpp"
 
 namespace {
 
-// P3_121, 3a sites (x,0,1/3), (0,x,2/3), (-x,-x,0): r -> R r + t in crystal coordinates. The list holds ft = -t, as
-// the QE and CoQui files do. ft_sign = -1 writes +t into ft instead (the negative control of the convention).
-std::vector<utils::symm_op> p3121_ops(double ft_sign = 1.0) {
-  struct op_t { std::array<int, 9> R; double t_z; };
-  const std::array<op_t, 6> ops = {op_t{{1, 0, 0, 0, 1, 0, 0, 0, 1}, 0.0},
-                                   op_t{{0, -1, 0, 1, -1, 0, 0, 0, 1}, 1.0 / 3.0},
-                                   op_t{{-1, 1, 0, -1, 0, 0, 0, 0, 1}, 2.0 / 3.0},
-                                   op_t{{0, 1, 0, 1, 0, 0, 0, 0, -1}, 0.0},
-                                   op_t{{1, -1, 0, 0, -1, 0, 0, 0, -1}, 2.0 / 3.0},
-                                   op_t{{-1, 0, 0, -1, 1, 0, 0, 0, -1}, 1.0 / 3.0}};
-  std::vector<utils::symm_op> list;
-  for (auto const& op : ops) {
-    nda::stack_array<double, 3, 3> R;
-    for (int i = 0; i < 3; ++i)
-      for (int j = 0; j < 3; ++j) R(i, j) = op.R[3 * i + j];
-    nda::stack_array<double, 3> ft;
-    ft() = 0.0;
-    ft(2) = -ft_sign * op.t_z;
-    utils::append_symm_op(list, R, ft);
-  }
-  return list;
-}
+using utils::test::p3121_ops;
 
 nda::array<long, 1> all_points(nda::array<long, 1> const& mesh) {
   nda::array<long, 1> r(mesh(0) * mesh(1) * mesh(2));
