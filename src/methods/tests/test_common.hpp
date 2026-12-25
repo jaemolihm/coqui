@@ -56,7 +56,7 @@ namespace methods {
     for (size_t g = 0; g < symm_list.size(); ++g) {
       utils::symm_op Sinv{symm_list[g].Rinv, symm_list[g].R, symm_list[g].ft};
       nda::array<long,1> r(seed);
-      utils::transform_r(Sinv, nda::array<long,1>::zeros({3}), mesh, r);
+      utils::transform_r(Sinv, mesh, r);
       img[g].assign(r.data(), r.data() + r.size());
     }
     std::vector<long> ordered;

@@ -627,7 +627,6 @@ struct bz_symm
       bool found_E = false;
       int nsym;
       nda::stack_array<double, 3, 3> R;
-      nda::matrix<double> Rinv(3,3);
       nda::stack_array<double, 3> ft;
       h5::h5_read_attribute(bsgrp, "number_of_symmetries",nsym);
       symm_list.clear();
@@ -635,34 +634,13 @@ struct bz_symm
       for(int i=0; i<nsym; i++) {
         nda::h5_read(grp, "BZ/Symmetries/s"+std::to_string(i)+"/R",R);
         nda::h5_read(grp, "BZ/Symmetries/s"+std::to_string(i)+"/ft",ft);
-        utils::check(std::abs(ft(0)*ft(0)+ft(1)*ft(1)+ft(2)*ft(2)) < 1e-12,
-            " Error: Fractional translations not yet allowed. Use force_symmorphic=true.");
-        if( std::abs(
-              std::pow(R(0,0)-1.0,2.0) + std::pow(R(0,1),2.0) + std::pow(R(0,2),2.0) +
-              std::pow(R(1,0),2.0) + std::pow(R(1,1)-1.0,2.0) + std::pow(R(1,2),2.0) +
-              std::pow(R(2,0),2.0) + std::pow(R(2,1),2.0) + std::pow(R(2,2)-1.0,2.0)
-            ) < 1e-12 ) {
-          utils::check(std::abs(ft(0)*ft(0)+ft(1)*ft(1)+ft(2)*ft(2)) < 1e-12,
-                       "Error: Identity operation has non-zero ft:({},{},{})",ft(0),ft(1),ft(2));
-          found_E = true;
-          if(symm_list.size() == 0)
-            symm_list.emplace_back(utils::symm_op{R,R,ft});
-          else {
-            symm_list.emplace_back(symm_list[0]);
-            symm_list[0].R = R;
-            symm_list[0].Rinv = R;
-            symm_list[0].ft = ft;
-          }
-        } else {
-          Rinv = R;
-          nda::inverse3_in_place(Rinv);
-          symm_list.emplace_back(utils::symm_op{R,Rinv,ft});
-        }
+        found_E = utils::append_symm_op(symm_list, R, ft) or found_E;
       }
       utils::check(found_E, "Error: Identity operation not found among symmetry list.");
       utils::check(symm_list.size() == nsym,
                    "Error parsing symmetries from qe::xml. nsym:{}, # symmetries found:{}",
                    nsym,symm_list.size());
+      utils::check_no_translation(symm_list, "bz_symm::load");
     }
 
     h5::h5_read_attribute(bgrp, "number_of_qpoints", nqpts);

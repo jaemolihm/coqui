@@ -95,7 +95,7 @@ inline std::pair<nda::array<long, 1>, long> pivot_images(utils::symm_op const& S
   // 1. r_img(P) = S^-1 r_P on the FFT grid (transform_r applies .R: swap R and Rinv)
   nda::array<long, 1> img(pivots);
   utils::symm_op Sinv{S.Rinv, S.R, S.ft};
-  utils::transform_r(Sinv, nda::array<long, 1>::zeros({3}), mesh, img);
+  utils::transform_r(Sinv, mesh, img);
   // 2. position of the image in the pivot list
   long nmissing = 0;
   for (long P = 0; P < Np; ++P) {
@@ -973,7 +973,7 @@ inline void fft_grid_rotation_map(utils::symm_op const& S, nda::ArrayOfRank<1> a
                                   nda::ArrayOfRank<1> auto&& M) {
   for (long r = 0; r < M.size(); ++r) M(r) = r;
   utils::symm_op Sinv{S.Rinv, S.R, S.ft};
-  utils::transform_r(Sinv, nda::array<long, 1>::zeros({3}), mesh, M);
+  utils::transform_r(Sinv, mesh, M);
 }
 
 /**
