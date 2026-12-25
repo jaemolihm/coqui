@@ -741,6 +741,20 @@ h5::group lr_group(h5::file& file, std::optional<long> imode) {
   return lr_grp;
 }
 
+void drop_lr_result_groups(mpi3::communicator& comm, std::string const& output, imag_axes_ft::IAFT const& ft) {
+  if (comm.root()) {
+    h5::file file(output + ".mbpt.h5", 'a');
+    h5::group root_grp(file);
+    for (std::string name : {"linear_response", "linear_response_efield"})
+      if (root_grp.has_subgroup(name)) {
+        H5Ldelete(h5::hid_t(root_grp), name.c_str(), H5P_DEFAULT);
+        app_log(1, "run_phonon_calc: removed {}/ of an earlier run from {}.mbpt.h5", name, output);
+      }
+    if (!root_grp.has_subgroup("imaginary_fourier_transform")) write_iaft(root_grp, ft);
+  }
+  comm.barrier();
+}
+
 template<typename communicator_t, typename G_t, typename Dm_t, typename F_t, typename Sigma_t>
 void dump_lr(communicator_t& comm,
              std::string filename,

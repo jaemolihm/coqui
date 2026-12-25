@@ -252,6 +252,14 @@ namespace methods {
   /// Write the imaginary-axis grid ft to the new group "imaginary_fourier_transform" of an open checkpoint; imag_axes_ft::read_iaft reads it.
   void write_iaft(h5::group grp, imag_axes_ft::IAFT const& ft);
 
+  /**
+   * Deletes the groups linear_response/ and linear_response_efield/ that earlier run_lr, run_lr_efield or run_phonon
+   * calls left in `output`.mbpt.h5, and writes the grid ft of the new results if the file has none (collective; the root
+   * writes). Called for run_phonon only, right before its first result is written (by run_lr_calc, run_lr_partners or the
+   * per-solve callback with efield), so that a rejected or aborted run leaves the file as it was.
+   */
+  void drop_lr_result_groups(mpi3::communicator& comm, std::string const& output, imag_axes_ft::IAFT const& ft);
+
   /// The "linear_response" group of an open checkpoint, or its "mode{imode}"
   /// subgroup, each created if absent.
   h5::group lr_group(h5::file& file, std::optional<long> imode = std::nullopt);

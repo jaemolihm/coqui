@@ -118,7 +118,7 @@ inline void dump_W_to_h5(MBState& mb_state, const std::string& output) {
  * @param ft     - [INPUT] grid of the ground state
  * @param replaces_results - [INPUT] the run will delete the results the file holds (run_phonon_calc). The call then only
  *   checks: results without a grid are accepted, data on another grid is not (the grid may also describe other groups of
- *   the file). A second call after the deletion records the grid
+ *   the file). chkpt::drop_lr_result_groups writes it after the deletion
  */
 template<typename mpi_context_t>
 static void record_lr_grid(mpi_context_t& mpi, std::string const& prefix, std::string const& output, imag_axes_ft::IAFT const& ft,
@@ -258,27 +258,6 @@ static void reject_full_bz_view(mf::MF const& mf, std::string const& solver_type
   utils::check(not mf.is_parent_unfold_view(),
                "mbpt: solver {} on a full_bz_view mean field; a view is for linear response only (run_lr, run_phonon, run_lr_efield). Run "
                "the ground state on the symmetry-reduced or unfolded set.", solver_type);
-}
-
-/**
- * Deletes the groups linear_response/ and linear_response_efield/ that earlier run_lr, run_lr_efield or run_phonon
- * calls left in `output`.mbpt.h5 (collective; the root writes).
- *
- * Called for run_phonon only, right before its first result is written (by run_lr_calc, or by the per-solve callback
- * with efield), so that a rejected or aborted run leaves the file as it was.
- */
-template<typename mpi_context_t>
-static void drop_lr_result_groups(mpi_context_t& mpi, std::string const& output) {
-  if (mpi.comm.root()) {
-    h5::file file(output + ".mbpt.h5", 'a');
-    h5::group root_grp(file);
-    for (std::string name : {"linear_response", "linear_response_efield"})
-      if (root_grp.has_subgroup(name)) {
-        H5Ldelete(h5::hid_t(root_grp), name.c_str(), H5P_DEFAULT);
-        app_log(1, "run_phonon_calc: removed {}/ of an earlier run from {}.mbpt.h5", name, output);
-      }
-  }
-  mpi.comm.barrier();
 }
 
 /**
@@ -1655,12 +1634,20 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   // A run that the mean field, the THC or the options exclude is rejected before anything is written; the checks that need
   // the sources (run_lr_partners) come after record_lr_grid has written the grid to an output without one.
   const bool partner_path = io::get_value_with_default<bool>(pt, "perturbation_symmetry", false);  // true only if asked for
+  lr_partner_options partner_options;
   if (partner_path) {
-    const lr_partner_options partner_options{
+    utils::check(!nbnd_save or (*nbnd_save >= 0 and *nbnd_save <= mf->nbnd()), "run_lr_calc: nbnd_save must be in [0, {}]",
+                 mf->nbnd());
+    partner_options = {
         .kernel = total_kernel, .exchange_static_W = exchange_static_W, .iter_alg = iter_params.alg, .unperturbed = unperturbed,
         .recompute_W = recompute_W, .reuse_W = reuse_W, .dynamic_source = has_dynamic_source, .embedding = local != nullptr,
         .ibc_or_DeltaV = has_pert_arrays != 0, .qp_static_sigma = qp_static_sigma, .split_sigma_terms = split_sigma_terms,
-        .include_xc = include_xc, .exclude_hartree_head = exclude_hartree_head, .output_aux_fock = output_aux_fock};
+        .include_xc = include_xc, .exclude_hartree_head = exclude_hartree_head, .output_aux_fock = output_aux_fock,
+        .prefix = prefix, .input_grp = input_grp, .h0_source = h0_source, .input_iter = input_iter,
+        .response_div_treatment = response_div_treatment, .hessian = hessian,
+        .w_irrep_blocks = io::get_value_with_default<bool>(pt, "w_irrep_blocks", false), .save_DeltaG = save_DeltaG,
+        .output = output, .precond_method = precond_method != "none" ? precond_method : std::string(),
+        .nbnd_save = nbnd_save, .replace_lr_results = replace_lr_results};
     const auto reason = partner_path_ineligible_reason(eri.corr_eri->get(), {q_vec(0), q_vec(1), q_vec(2)}, partner_options);
     utils::check(reason.empty(), "run_lr_calc: perturbation_symmetry = true, but the run cannot take the irrep-partner path: {}.",
                  reason);
@@ -1693,27 +1680,10 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
     settings.tol = tol;
     settings.fix_density = fix_density;
     settings.hessian_stationary = hessian_stationary;
-    const lr_partner_run_options run_options{
-        .prefix = prefix, .input_grp = input_grp, .h0_source = h0_source, .input_iter = input_iter,
-        .response_div_treatment = response_div_treatment, .hessian = hessian,
-        .w_irrep_blocks = io::get_value_with_default<bool>(pt, "w_irrep_blocks", false), .save_DeltaG = save_DeltaG};
-    utils::check(!nbnd_save or (*nbnd_save >= 0 and *nbnd_save <= mf->nbnd()), "run_lr_calc: nbnd_save must be in [0, {}]",
-                 mf->nbnd());
-    auto result = run_lr_partners(mpi, eri.corr_eri->get(), ft, settings, run_options, DeltaH0_mskij_root);
-    const double write_start = MPI_Wtime();
-    if (replace_lr_results) {
-      drop_lr_result_groups(*mpi, output);
-      record_lr_grid(*mpi, prefix, output, ft);
-    }
-    write_partner_modes(*mpi, result, output + ".mbpt.h5", q_vec, total_kernel,
-                        precond_method != "none" ? precond_method : std::string(), nbnd_save);
-    if (result.hessian and mpi->comm.root())
-      write_lr_hessian(output + ".mbpt.h5", *result.hessian, nda::range(result.niter.size()), hessian_stationary);
-    mpi->comm.barrier();
-    app_log(2, "run_lr_calc timer: {:<52s} {:9.3f} s", "per-mode output and hessian", MPI_Wtime() - write_start);
+    auto [niter, Delta_mu] = run_lr_partners(mpi, eri.corr_eri->get(), ft, settings, partner_options, DeltaH0_mskij_root);
     app_log(2, "run_lr_calc timer: {:<52s} {:9.3f} s", "total", MPI_Wtime() - start);
     utils::memlog("run_lr_calc: exit (irrep partners)");
-    return std::make_tuple(std::move(result.niter), std::move(result.Delta_mu));
+    return std::make_tuple(std::move(niter), std::move(Delta_mu));
   }
 
   // Dyson solver and the unperturbed F, Σ, μ, G(τ), Dm, G(iω)
@@ -2138,8 +2108,7 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
     // Write results. A single-perturbation run keeps writing into
     // "linear_response/" so its checkpoint layout is unchanged.
     if (replace_lr_results and m == 0) {
-      drop_lr_result_groups(*mpi, output);
-      record_lr_grid(*mpi, prefix, output, ft);
+      chkpt::drop_lr_result_groups(mpi->comm, output, ft);
     }
     lr_init_timer.start("LR_DUMP");
     // ε⁻¹(iν=0) for an HSEX run, absent otherwise. dump_lr keys the whole HSEX
@@ -2396,8 +2365,7 @@ run_phonon_calc(eri_t &eri, ptree const& pt, nda::array<double, 1> const& q_vec)
                        lr_efield_solve_labels const& labels) {
     app_log(1, "  phonon mode {} (atom {}, direction {}): {} iterations", m, m / 3, m % 3, niter);
     if (!results_dropped) {
-      drop_lr_result_groups(*mpi, output);
-      record_lr_grid(*mpi, prefix, output, ft);
+      chkpt::drop_lr_result_groups(mpi->comm, output, ft);
     }
     results_dropped = true;
     const sArray_5D_t* no_DeltaSigma2 = nullptr;  // no split-term ΔΣ
