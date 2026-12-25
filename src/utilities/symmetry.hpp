@@ -940,9 +940,12 @@ inline int find_symmetry_image_kpoint(nda::ArrayOfRank<2> auto const& kpts, symm
 // psi1(b, G) = rotation of the orbitals psi0(b, G) of the IBZ point ik into the frame of the k-point k2
 // (k2 from find_symmetry_image_kpoint(kpts, symms[is], ik)): the plane-wave coefficients are moved by
 // G -> (-1)^{trev} * ( G * Rinv * R0 - kp * R0 ), kp = k2 - ik*Rinv, and conjugated unless k2 is a
-// time-reversal image. Used by generate_dmatrix (D = psi1 psi0^T) and mf::drop_nonunitary_top_multiplets,
-// which build D the same way. Gout(wfc_g->size()) is a scratch array owned by the caller, so the loop over
-// (symmetry, k) allocates it once.
+// time-reversal image. With fractional translations the orbitals stored at k2 carry the phase of the operation
+// s0 = kp_symm(k2) (translation_phases) and the rotation back that of s = is: psi1(b, G_i) gets
+// exp(-2 pi i G2.(t_s - t_s0)), G2 = G_i*Rinv - kp the plane wave at k2. D is defined up to a phase per (s, k);
+// with the constant exp(-2 pi i k2.t_s) dropped, D(kp_symm(k), k_ibz) = 1. Used by generate_dmatrix
+// (D = psi1 psi0^T) and mf::drop_nonunitary_top_multiplets, which build D the same way. Gout(wfc_g->size()) is a
+// scratch array owned by the caller, so the loop over (symmetry, k) allocates it once.
 template<typename Bz_t, typename Grid_t>
 void rotate_orbitals_to_symmetry_image(Bz_t const& bz,
                                        std::vector<symm_op> const& symms,
@@ -978,6 +981,16 @@ void rotate_orbitals_to_symmetry_image(Bz_t const& bz,
         psi1(all,i) = nda::conj(psi0(all,fft_to_gv(n)));
       }
     }
+  }
+  // 5. psi1(b, G_i) *= exp(-2 pi i G2.(t_s - t_s0)), G2 = G_i*Rinv - kp
+  nda::stack_array<double,3> dt = symms[is].translation(), t0 = symms[kp_symm(k2)].translation();
+  for(int i=0; i<3; ++i) dt(i) -= t0(i);
+  if(std::abs(dt(0)) + std::abs(dt(1)) + std::abs(dt(2)) > 1e-12) {
+    Gout() = wfc_g->gv_to_fft();
+    utils::transform_k2g(false,symms[is],kp,wfc_g->mesh(),Gout);
+    nda::array<ComplexType,1> X(Gout.size());
+    utils::translation_phases(dt,wfc_g->mesh(),Gout,X);
+    for(long i=0; i<Gout.size(); ++i) psi1(all,i) *= X(i);
   }
 }
 
