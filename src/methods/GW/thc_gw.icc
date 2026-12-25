@@ -62,11 +62,11 @@ namespace methods {
         int node_size = sSigma_tskij.node_comm()->size();
         auto Sigma_t_loc = sSigma_tskij.local();
         auto Sigma_mt_loc = sSigma_mtskij.local();
-        sSigma_tskij.win().fence();
+        sSigma_tskij.node_sync();
         for (size_t it = node_rank; it < nt/2; it += node_size) {
           Sigma_t_loc(nt-it-1, nda::ellipsis{}) = Sigma_mt_loc(it, nda::ellipsis{});
         }
-        sSigma_tskij.win().fence();
+        sSigma_tskij.node_sync();
       }
       _Timer.stop("SIGMA_AUX_TO_PRIM");
     }
@@ -310,7 +310,7 @@ namespace methods {
       nda::array<ComplexType, 5> Sigma_aux_isskPQ(nsym, ns, nkpts_ibz, NP_loc, NQ_loc);
       _Timer.stop("SIGMA_ALLOC_K");
 
-      sSigma_tskij.win().fence();
+      sSigma_tskij.node_sync();
       nda::range P_rng(dG_skPQ.origin()[2], dG_skPQ.origin()[2] + NP_loc);
       nda::range Q_rng(dG_skPQ.origin()[3], dG_skPQ.origin()[3] + NQ_loc);
       for (size_t it=0; it<nt_loc; it++) {
@@ -543,7 +543,7 @@ namespace methods {
       const double factor = -1.0/(double(nkpts)*double(nkpts));
       auto W_loc = dW_tqPQ.local();
 
-      sSigma_tskij.win().fence();
+      sSigma_tskij.node_sync();
       for (size_t it=0; it<nt_loc; it++) {
         // 3. W of the representatives at every q from the IBZ W of this tau (rank-local), then q -> R: W(q) of the half spectrum, then
         //    the c2r transform
@@ -762,7 +762,7 @@ namespace methods {
         int node_rank = sSigma_tskij.node_comm()->rank();
         int node_size = sSigma_tskij.node_comm()->size();
         auto Sigma_loc = sSigma_tskij.local();
-        sSigma_tskij.win().fence();
+        sSigma_tskij.node_sync();
         for (size_t tsk = node_rank; tsk < nts * ns * nkpts; tsk += node_size) {
           // tsk = it * ns*nkpts + is * nkpts + ik
           size_t it = tsk / (ns * nkpts);
@@ -779,7 +779,7 @@ namespace methods {
           math::detail::gemm_guarded(ComplexType(factor), buffer_ib, Ssk, ComplexType(0.0), buffer_ij);
           Sigma_loc(it, is, ik, nda::ellipsis{}) += buffer_ij;
         }
-        sSigma_tskij.win().fence();
+        sSigma_tskij.node_sync();
         sSigma_tskij.communicator()->barrier();
       } else {
         utils::check(false, "Unsupported divergence treatment: {}", div_treatment);

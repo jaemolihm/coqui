@@ -299,10 +299,10 @@ void hermitize_in_tau_node_parallel(mpi3::shared_communicator &node_comm, sArray
   // 1. This rank's slice [I_begin, I_end) of the leading-axes-flattened matrices
   auto [I_begin, I_end] = itertools::chunk_range(0, dim0, long(node_comm.size()), long(node_comm.rank()));
   auto A_Iij = nda::reshape(sA.local(), std::array<long,3>{dim0, nbnd, nbnd});
-  sA.win().fence();
+  sA.node_sync();
   // 2. A <- (A + A^dagger)/2 on the slice
   hermitize_in_tau(A_Iij(nda::range(I_begin, I_end), nda::ellipsis{}), name);
-  sA.win().fence();
+  sA.node_sync();
 }
 
 auto get_mf_MOs(utils::mpi_context_t<mpi3::communicator> &context, mf::MF &mf)
