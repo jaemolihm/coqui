@@ -217,12 +217,15 @@ std::string partner_path_ineligible_reason(thc_reader_t& thc, std::array<double,
 /**
  * T_i · (representative of H -> k') for the coset representatives T_i of one irrep and every k' of the mesh: with
  * k = T_i⁻¹ k' a member of an H star, A0 the matrix of a response of a first partner at the slot of that star and
- * U = u_H(slot -> k) u_{T_i}(k -> k'),
- *   (T_i ΔA)(k') = factor · U† A0 U,   with A0^T for A0 if anti,   factor = χ* (η χ* if anti) of the H member.
- * Built by make_partner_rotation, read by add_partner_response.
+ * U_X = u_X^H(slot -> k) u_X^{T_i}(k -> k'), X = right (k) or left (k+Q),
+ *   (T_i ΔA)(k') = factor · U_left† A0 U_right,   with A0^T for A0 if anti,   factor = χ* (η χ* if anti) of the H member.
+ * At Q = 0 the two legs are equal and U_right serves both. Built by make_partner_rotation, read by add_partner_response.
  */
 struct partner_rotation_t {
-  math::shm::shared_array<Array_view_4D_t> U_iknn;  ///< (i, k', nb, nb), node-shared
+  math::shm::shared_array<Array_view_4D_t> U_right;                ///< (i, k', nb, nb), node-shared
+  std::optional<math::shm::shared_array<Array_view_4D_t>> U_left;  ///< as U_right, at Q != 0 only
+  /// bytes of the rotation matrices of one node
+  double bytes() const { return double((U_right.size() + (U_left ? U_left->size() : 0)) * sizeof(ComplexType)); }
   nda::array<long, 2> slot;                         ///< (i, k'): slot of the H star of k
   nda::array<bool, 2> anti;                         ///< (i, k')
   nda::array<ComplexType, 2> factor;                ///< (i, k')
@@ -230,7 +233,7 @@ struct partner_rotation_t {
 
 /**
  * The rotation tables of one irrep, from the sewing of the stars of set.group (T_i, k -> k') and of its subgroup H
- * (slot -> k), at Q = 0. Called by run_lr_partners while the stars of H exist; the tables outlive them. Collective on
+ * (slot -> k), at the Q of the stars. Called by run_lr_partners while the stars of H exist; the tables outlive them. Collective on
  * node_comm, the communicator that fills and holds U.
  */
 partner_rotation_t make_partner_rotation(lr_partner_set const& set, long irrep, response_stars const& H_stars,

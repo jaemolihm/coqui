@@ -36,16 +36,18 @@ using namespace methods;
 
 namespace {
 
-// The n x n x 1 mesh at Q = 0 with a group of the lattice, the pivots on all grid points and random unitary orbitals
-// (nbnd = Np), so that every sewing fit is exact.
+// The n x n x 1 mesh with a group of the lattice that keeps Q (a mesh point, crystal coordinates; Γ by default), the pivots
+// on all grid points and random unitary orbitals (nbnd = Np), so that every sewing fit is exact. A kernel of wavevector Q
+// obeys B(x+R, y+R) = e^{iQ·R} B(x, y) for lattice vectors R.
 struct source_case {
   star_mock_thc thc;
   std::vector<utils::symm_op> ops;
   long n;
+  std::array<double, 3> Q;
   std::mt19937 gen{17};
 
-  source_case(std::vector<utils::symm_op> const& ops_, long n_)
-      : thc{utils::make_unit_test_mpi_context(), std::make_shared<star_mock_mf>(), {}, {}, {}}, ops(ops_), n(n_) {
+  source_case(std::vector<utils::symm_op> const& ops_, long n_, std::array<double, 3> const& Q_ = {0., 0., 0.})
+      : thc{utils::make_unit_test_mpi_context(), std::make_shared<star_mock_mf>(), {}, {}, {}}, ops(ops_), n(n_), Q(Q_) {
     const long np = n * n;
     thc.mf->grid = nda::array<long, 1>{n, n, 1};
     thc.mf->nb = np;
@@ -61,7 +63,18 @@ struct source_case {
     }
   }
 
-  // A kernel B(x, y) of the lattice (B(x+R, y+R) = B(x, y)) with B(x, y) = eta B(y, x): x on the unit cell, y = y0 + n R
+  // e^{i2πQ·L/n} of the translation L = (l0, l1) in grid points, a multiple of the n grid points of the unit cell
+  ComplexType phase_Q(long l0, long l1) const {
+    return std::exp(ComplexType(0.0, 2.0 * std::numbers::pi * (Q[0] * double(l0) + Q[1] * double(l1)) / double(n)));
+  }
+
+  // index of k+Q
+  long kpq(long k) const {
+    const long a = k / n + std::lround(Q[0] * double(n)), b = k % n + std::lround(Q[1] * double(n));
+    return (((a % n) + n) % n) * n + (((b % n) + n) % n);
+  }
+
+  // A kernel B(x, y) of wavevector Q with B(x, y) = eta B(y, x): x on the unit cell, y = y0 + n R
   nda::array<ComplexType, 3> random_kernel(int eta) {
     const long np = n * n, nk = n * n;
     const double tpi = 2.0 * std::numbers::pi;
@@ -76,15 +89,15 @@ struct source_case {
     };
     auto B0 = [&](std::array<long, 2> x, std::array<long, 2> y) {
       ComplexType s = 0.0;
-      for (long k = 0; k < nk; ++k) s += psi(u, k, x) * std::conj(psi(v, k, y));
+      for (long k = 0; k < nk; ++k) s += psi(u, kpq(k), x) * std::conj(psi(v, k, y));
       return s;
     };
     nda::array<ComplexType, 3> B(nk, np, np);
     for (long P = 0; P < np; ++P)
-      for (long Q = 0; Q < np; ++Q)
+      for (long Q_ = 0; Q_ < np; ++Q_)
         for (long R = 0; R < nk; ++R) {
-          const std::array<long, 2> x{P / n, P % n}, y{Q / n + n * (R / n), Q % n + n * (R % n)};
-          B(R, P, Q) = B0(x, y) + double(eta) * B0(y, x);
+          const std::array<long, 2> x{P / n, P % n}, y{Q_ / n + n * (R / n), Q_ % n + n * (R % n)};
+          B(R, P, Q_) = B0(x, y) + double(eta) * B0(y, x);
         }
     return B;
   }
@@ -103,14 +116,15 @@ struct source_case {
         for (long R = 0; R < np; ++R) {
           const auto x = image(P / n, P % n), y = image(Q / n + n * (R / n), Q % n + n * (R % n));
           // translate the pair so that x is in the unit cell; y is periodic in the n x n supercell, y = y0 + n R
+          const ComplexType phase = phase_Q(x[0] - mod(x[0]), x[1] - mod(x[1]));
           auto periodic = [&](long a) { return ((a % (n * n)) + n * n) % (n * n); };
           const long z0 = periodic(y[0] - (x[0] - mod(x[0]))), z1 = periodic(y[1] - (x[1] - mod(x[1])));
-          out(R, P, Q) = B((z0 / n) * n + z1 / n, mod(x[0]) * n + mod(x[1]), (z0 % n) * n + z1 % n);
+          out(R, P, Q) = phase * B((z0 / n) * n + z1 / n, mod(x[0]) * n + mod(x[1]), (z0 % n) * n + z1 % n);
         }
     return out;
   }
 
-  // Band matrices V(k) = X(k)† V_PQ(k) X(k) with V(k) = Σ_R e^{ik·R} V(x, y0 + n R)
+  // Band matrices V(k) = X(k+Q)† V_PQ(k) X(k) with V(k) = Σ_R e^{ik·R} V(x, y0 + n R)
   nda::array<ComplexType, 3> bands(nda::array<ComplexType, 3> const& B) const {
     const long np = n * n;
     const double tpi = 2.0 * std::numbers::pi;
@@ -123,7 +137,7 @@ struct source_case {
         A += std::exp(ComplexType(0.0, phase)) * B(R, nda::ellipsis{});
       }
       nda::blas::gemm(ComplexType(1), A, thc.orb(k, nda::ellipsis{}), ComplexType(0), tmp);
-      nda::blas::gemm(ComplexType(1), nda::dagger(thc.orb(k, nda::ellipsis{})), tmp, ComplexType(0), M(k, nda::ellipsis{}));
+      nda::blas::gemm(ComplexType(1), nda::dagger(thc.orb(kpq(k), nda::ellipsis{})), tmp, ComplexType(0), M(k, nda::ellipsis{}));
     }
     return M;
   }
@@ -138,7 +152,7 @@ struct source_case {
   }
 
   std::unique_ptr<response_stars> stars(std::vector<utils::symm_op> const& group) {
-    return std::make_unique<response_stars>(thc.context->comm, thc, group, std::array<double, 3>{0., 0., 0.});
+    return std::make_unique<response_stars>(thc.context->comm, thc, group, Q);
   }
 
   // index of S_a∘S_b (R_ab = R_a R_b)
@@ -322,21 +336,38 @@ TEST_CASE("lr_partners_rebuild_form", "[lr_partners]") {
 // T_i on the lattice and no sewing enters the reference. The sewing matrices of the mock are random unitaries that mix all
 // bands, so nbs is inside a mixed block at every k. C4v with H = C4, χ = i^h (complex, d = 2), C3 with H = {E} and H = C3
 // (complex χ; the mesh has no inversion, so both sewings use transpose members), η = ±1, two copies, one C(α,i,m) = 0.
+// At Q = 0 and at Q != 0, where the legs k+Q and k have different sewing matrices: C4v at (1/2,1/2) (H = C4), its subgroup
+// {E, C2, σ, σ'} at (1/2,0) with H = C2, χ = (-1)^h, and C3 at K = (1/3,1/3). Exchanging the two legs of the transpose
+// members in make_partner_rotation gives errors of order 1.
 TEST_CASE("lr_partners_add_partner_response", "[lr_partners]") {
-  struct group_case { std::vector<utils::symm_op> ops; long n; std::vector<long> H, coset; long chi_power; };
+  struct group_case {
+    std::vector<utils::symm_op> ops;
+    long n;
+    std::vector<long> H, coset;
+    long chi_power;  // chi(h) = root^(chi_power h), root = i for |H| = 4, -1 for |H| = 2, e^{2πi/3} for |H| = 3
+    std::array<double, 3> Q = {0., 0., 0.};
+  };
+  const auto c4v = c4v_symm_list();
+  const std::vector<utils::symm_op> c2v{c4v[0], c4v[2], c4v[5], c4v[7]};  // with the two axis mirrors
   const ComplexType I(0.0, 1.0), w3 = std::exp(ComplexType(0.0, 2.0 * std::numbers::pi / 3.0));
   double worst = 0, worst_law = 0;
-  for (auto const& g : {group_case{c4v_symm_list(), 4, {0, 1, 2, 3}, {0, 4}, 1}, group_case{c3_symm_list(), 3, {0}, {0, 1, 2}, 0},
-                        group_case{c3_symm_list(), 3, {0, 1, 2}, {0}, 1}})
+  for (auto const& g : {group_case{c4v, 4, {0, 1, 2, 3}, {0, 4}, 1}, group_case{c3_symm_list(), 3, {0}, {0, 1, 2}, 0},
+                        group_case{c3_symm_list(), 3, {0, 1, 2}, {0}, 1},
+                        group_case{c4v, 4, {0, 1, 2, 3}, {0, 4}, 1, {0.5, 0.5, 0.}},
+                        group_case{c2v, 4, {0, 1}, {0, 2}, 1, {0.5, 0., 0.}},
+                        group_case{c3_symm_list(), 3, {0}, {0, 1, 2}, 0, {1. / 3, 1. / 3, 0.}},
+                        group_case{c3_symm_list(), 3, {0, 1, 2}, {0}, 1, {1. / 3, 1. / 3, 0.}}})
     for (int eta : {1, -1}) {
-      source_case c(g.ops, g.n);
+      source_case c(g.ops, g.n, g.Q);
+      REQUIRE(mesh_operations(c.thc.mf->kpts, g.ops, g.Q).size() == g.ops.size());
       auto& mpi = *c.thc.context;
       const long nk = g.n * g.n, nb = nk, d = g.coset.size(), nh = g.H.size(), n_copy = 2, n_mode = 2, nl = 2;
       mf::irrep_partners_t irrep;
       irrep.dim = d;
       irrep.subgroup = g.H;
       irrep.coset = g.coset;
-      for (long h = 0; h < nh; ++h) irrep.chi.push_back(g.chi_power ? std::pow(nh == 4 ? I : w3, double(h)) : 1.0);
+      const ComplexType root = nh == 4 ? I : (nh == 2 ? ComplexType(-1.0) : w3);
+      for (long h = 0; h < nh; ++h) irrep.chi.push_back(g.chi_power ? std::pow(root, double(h)) : 1.0);
       std::normal_distribution<double> dist;
       irrep.C = nda::array<ComplexType, 3>(n_copy, d, n_mode);
       for (auto& x : irrep.C) x = ComplexType(dist(c.gen), dist(c.gen));

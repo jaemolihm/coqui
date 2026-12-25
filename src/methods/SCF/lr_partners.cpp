@@ -361,19 +361,30 @@ partner_rotation_t make_partner_rotation(lr_partner_set const& set, long irrep, 
   const auto product = utils::symm_product_table(G.operations);
   const long n_g = G.operations.size(), n_h = 2 * n_g, nk = k.rep.size(), nr = k.representatives.size();
   const long d = irr.coset.size(), nb = G.sewing_right.shape()[1];
-  utils::check(!G.sewing_left && H_stars.operations.size() == irr.subgroup.size() && H_stars.k.rep.size() == nk,
-               "make_partner_rotation: needs Q = 0 and the stars of the subgroup of irrep {}", irrep);
-  partner_rotation_t rot{math::shm::shared_array<Array_view_4D_t>(std::addressof(node_comm), {d, nk, nb, nb}, false, true),
-                         nda::array<long, 2>(d, nk), nda::array<bool, 2>(d, nk), nda::array<ComplexType, 2>(d, nk)};
+  utils::check(H_stars.operations.size() == irr.subgroup.size() && H_stars.k.rep.size() == nk &&
+                   G.sewing_left.has_value() == H_stars.sewing_left.has_value(),
+               "make_partner_rotation: needs the stars of the subgroup of irrep {} at the Q of the group", irrep);
+  auto make_U = [&]() {
+    return math::shm::shared_array<Array_view_4D_t>(std::addressof(node_comm), {d, nk, nb, nb}, false, true);
+  };
+  partner_rotation_t rot{make_U(), std::nullopt, nda::array<long, 2>(d, nk), nda::array<bool, 2>(d, nk),
+                         nda::array<ComplexType, 2>(d, nk)};
+  if (G.sewing_left) rot.U_left.emplace(make_U());
+  const long n_side = rot.U_left ? 2 : 1;
   const auto character = set.character(irrep);
   // element h = (g, θ) of G x {1, Θ} has the index g + θ n_g; a∘b applies b first
   auto compose = [&](long a, long b) { return product(a % n_g, b % n_g) + ((a / n_g) ^ (b / n_g)) * n_g; };
   auto element = [&](long i) { return k.operation[i] + (k.anti[i] ? n_g : 0); };
-  auto u_G = G.sewing_right.local();
-  auto u_H = H_stars.sewing_right.local();
-  auto U = rot.U_iknn.local();
+  // the sewings and U of leg `side`: 0 right (k), 1 left (k+Q), which is the right one at Q = 0
+  auto sewing = [](response_stars const& stars, long side) {
+    return (side == 1 && stars.sewing_left ? *stars.sewing_left : stars.sewing_right).local();
+  };
+  auto sync = [&]() {
+    rot.U_right.node_sync();
+    if (rot.U_left) rot.U_left->node_sync();
+  };
   nda::array<ComplexType, 2> u_e(nb, nb), u_s(nb, nb), u_T(nb, nb);
-  rot.U_iknn.node_sync();
+  sync();
   for (long r = 0; r < nr; ++r) {
     const long k0 = k.representatives[r];
     // 1. members m and stabilizers s of k0 (k0 itself is the identity one): every element e = m∘s once
@@ -395,17 +406,22 @@ partner_rotation_t make_partner_rotation(lr_partner_set const& set, long irrep, 
         rot.anti(i, m) = H_stars.k.anti[a];
         rot.factor(i, m) = H_stars.factor(a, character);
         if ((i * nk + m) % node_comm.size() != node_comm.rank()) continue;
-        // 3. u_e = u_s u_m (conj(u_s) for an antiunitary m), and u_e = u_a u_T(a -> m) since T is unitary
-        u_s = u_G(s, nda::ellipsis{});
-        if (k.anti[m])
-          for (auto& x : u_s) x = std::conj(x);
-        nda::blas::gemm(ComplexType(1), u_s, u_G(m, nda::ellipsis{}), ComplexType(0), u_e);
-        nda::blas::gemm(ComplexType(1), nda::dagger(u_G(a, nda::ellipsis{})), u_e, ComplexType(0), u_T);
-        // 4. U = u_H(slot -> a) u_T(a -> m)
-        nda::blas::gemm(ComplexType(1), u_H(a, nda::ellipsis{}), u_T, ComplexType(0), U(i, m, nda::ellipsis{}));
+        // 3. u_X(e) = u_X(s) u_X(m) for a unitary m and u_Y(s)* u_X(m), Y the other leg, for an antiunitary one; and
+        //    u_X(e) = u_X(a) u_X^T(a -> m) since T is unitary
+        for (long side = 0; side < n_side; ++side) {
+          u_s = sewing(G, k.anti[m] ? 1 - side : side)(s, nda::ellipsis{});
+          if (k.anti[m])
+            for (auto& x : u_s) x = std::conj(x);
+          auto u_G = sewing(G, side);
+          nda::blas::gemm(ComplexType(1), u_s, u_G(m, nda::ellipsis{}), ComplexType(0), u_e);
+          nda::blas::gemm(ComplexType(1), nda::dagger(u_G(a, nda::ellipsis{})), u_e, ComplexType(0), u_T);
+          // 4. U_X = u_X^H(slot -> a) u_X^T(a -> m)
+          auto U = (side == 0 ? rot.U_right : *rot.U_left).local();
+          nda::blas::gemm(ComplexType(1), sewing(H_stars, side)(a, nda::ellipsis{}), u_T, ComplexType(0), U(i, m, nda::ellipsis{}));
+        }
       }
   }
-  rot.U_iknn.node_sync();
+  sync();
   return rot;
 }
 
@@ -413,7 +429,8 @@ void add_partner_response(partner_rotation_t const& rotation, mf::irrep_partners
                           boost::mpi3::shared_communicator& node_comm, nda::array_const_view<ComplexType, 4> A_slots,
                           nda::array_view<ComplexType, 4> A_mode) {
   auto all = nda::range::all;
-  auto U = rotation.U_iknn.local();
+  auto U = rotation.U_right.local();
+  auto U_left = (rotation.U_left ? *rotation.U_left : rotation.U_right).local();
   const long d = U.extent(0), nk = U.extent(1), nb = U.extent(2), nbs = A_mode.extent(3);
   utils::check(A_mode.extent(0) == A_slots.extent(0) && A_mode.extent(1) == nk && A_slots.extent(3) == nb &&
                    A_mode.extent(2) == nbs && nbs <= nb,
@@ -433,10 +450,11 @@ void add_partner_response(partner_rotation_t const& rotation, mf::irrep_partners
       nda::array_const_view<ComplexType, 2> A0(std::array<long, 2>{nb, nb},
                                                &slots(l, rotation.slot(i, kp) * nb * nb, 0));
       auto V = U(i, kp, all, nda::range(0, nbs));
-      // 1. tmp = A0 V (A0^T V for an antiunitary member), 2. out += C factor V† tmp
+      auto V_left = U_left(i, kp, all, nda::range(0, nbs));
+      // 1. tmp = A0 V_right (A0^T V_right for an antiunitary member), 2. out += C factor V_left† tmp
       if (rotation.anti(i, kp)) nda::blas::gemm(ComplexType(1), nda::transpose(A0), V, ComplexType(0), tmp);
       else nda::blas::gemm(ComplexType(1), A0, V, ComplexType(0), tmp);
-      nda::blas::gemm(C * rotation.factor(i, kp), nda::dagger(V), tmp, ComplexType(1), out);
+      nda::blas::gemm(C * rotation.factor(i, kp), nda::dagger(V_left), tmp, ComplexType(1), out);
     }
   }
 }
@@ -767,7 +785,7 @@ std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
         std::vector<lr_mode_source> modes;
         if (keep_responses) {
           irrep_outputs.push_back({irrep, make_partner_rotation(set, r, stars, mpi->node_comm), {}});
-          kept_bytes += double(irrep_outputs.back().rotation.U_iknn.size() * sizeof(ComplexType));
+          kept_bytes += irrep_outputs.back().rotation.bytes();
         }
         lap(fmt::format("{}irrep {} rotation tables", tag, r + 1));
         // a node-shared copy of a response on the slots
