@@ -89,6 +89,8 @@ void v_h(mpi_context_t<communicator,shared_communicator> &mpi,
 {
   decltype(nda::range::all) all;
   constexpr auto MEM = memory::get_memory_space<std::decay_t<decltype(psi.local())>>();
+  // translation_phases are applied on the host only
+  if constexpr (MEM != HOST_MEMORY) utils::check_no_translation(symm_list, "v_h on GPU");
 #if defined(ENABLE_DEVICE)
   using nda::tensor::reduce;
   using nda::tensor::cutensor::cutensor_desc;
@@ -159,6 +161,14 @@ void v_h(mpi_context_t<communicator,shared_communicator> &mpi,
           utils::transform_k2g(false, symm_list[kp_symm(k)], Gs, mesh,
                                  k2g_rotate);
         }
+        // phase of a fractional translation on the rotated G (unconjugated: time reversal does not enter the density)
+        nda::array<ComplexType,1> X;
+        if constexpr (MEM==HOST_MEMORY) {
+          if(utils::has_translation(symm_list[kp_symm(k)])) {
+            X.resize(k2g_rotate.size());
+            utils::translation_phases(symm_list[kp_symm(k)].translation(), mesh, k2g_rotate, X);
+          }
+        }
          
         for (auto p: nda::range(npol) ) {
           for (auto ia: nda::range(psi.local_range(2).first(), 
@@ -174,6 +184,8 @@ void v_h(mpi_context_t<communicator,shared_communicator> &mpi,
                              ComplexType(1.0), ploc(is, ik_sym, a_rng + (-psi.local_range(2).first()), 
                              nda::range(p*ngm,(p+1)*ngm)),
                              ComplexType(0.0), pr_l);
+            if constexpr (MEM==HOST_MEMORY)
+              for(long n=0; n<X.size(); ++n) pr_l(all,k2g_rotate(n)) *= X(n);
 
             // g -> r
             F.backward(pr4d);
@@ -332,6 +344,8 @@ void v_h(mpi_context_t<communicator,shared_communicator> &mpi,
   using nda::range;
   decltype(range::all) all;
   constexpr auto MEM = memory::get_memory_space<std::decay_t<decltype(psi.local())>>();
+  // translation_phases are applied on the host only
+  if constexpr (MEM != HOST_MEMORY) utils::check_no_translation(symm_list, "v_h on GPU");
 
   // copy to MEM if needed. 
   auto nij = memory::to_memory_space<MEM>(nij_());
@@ -428,6 +442,14 @@ void v_h(mpi_context_t<communicator,shared_communicator> &mpi,
           if(kp_symm(k) > 0)
             utils::transform_k2g(false, symm_list[kp_symm(k)], Gs, mesh,
                                  k2g_rotate);
+          // phase of a fractional translation on the rotated G; under time reversal psi_r is conjugated below
+          nda::array<ComplexType,1> X;
+          if constexpr (MEM==HOST_MEMORY) {
+            if(utils::has_translation(symm_list[kp_symm(k)])) {
+              X.resize(k2g_rotate.size());
+              utils::translation_phases(symm_list[kp_symm(k)].translation(), mesh, k2g_rotate, X);
+            }
+          }
 
           for( auto p : range(npol) ) {
 
@@ -436,6 +458,8 @@ void v_h(mpi_context_t<communicator,shared_communicator> &mpi,
             nda::copy_select(true, 1, k2g_rotate, 
                              ComplexType(1.0), ploc(is, ik_sym, all, range(p*ngm,(p+1)*ngm)), 
                              ComplexType(0.0), psi_b);
+            if constexpr (MEM==HOST_MEMORY)
+              for(long n=0; n<X.size(); ++n) psi_b(all,k2g_rotate(n)) *= X(n);
 
             // g -> r
             F.backward(pb4d);
