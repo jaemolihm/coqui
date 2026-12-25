@@ -211,7 +211,7 @@ def unfold_mf(mf, params):
     Load it with ``make_mf(mpi, {"prefix": prefix, "outdir": outdir}, "bdft")``; an IBZ
     checkpoint on ``mf`` is unfolded onto it with :func:`coqui.post_proc.unfold_checkpoint`.
 
-    ``mf`` must be a symmorphic (``force_symmorphic``) ``pw2coqui`` h5 mean field with the
+    ``mf`` must be a ``pw2coqui`` h5 mean field with the
     full-BZ projectors (or a basis augmented from one), with ``nkpts_ibz < nkpts`` and ``npol = 1``.
 
     Parameters

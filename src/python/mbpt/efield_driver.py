@@ -112,7 +112,7 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
         Use the point group of the mean field for the field (default None: chosen by ``thc_symmetry``, else off). With it,
         ``h_int`` and the mean field are the symmetry-reduced (IBZ) ones, made with closed pivots; the full-BZ input
         without ``perturbation_symmetry`` is the dense reference. The velocity matrix is split into irrep partners of the point group
-        (for any crystal without fractional translations): one complex field per irrep copy is solved on the k stars of
+        (for any crystal): one complex field per irrep copy is solved on the k stars of
         the subgroup of its irrep extended by time reversal, and the (3, 3) tensors follow from the values between the
         copies. The invariant solves (B and Sigma'') run on the stars of the whole group. The equilibrium W is solved on
         the parent IBZ q points and, for GW, kept in little-group irrep blocks. The point group is the one the velocity
@@ -120,7 +120,7 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
 
         The error against the dense run is the asymmetry of the LR operator under the point group, set by the THC fit.
         Available for method HF, GW0 or GW with the GCR accelerator, ``recompute_W=True`` and ``reuse_W=False`` (GW0, GW),
-        nspin = npol = 1, a symmorphic point group, a mean field reduced with time reversal, an in-core THC with closed
+        nspin = npol = 1, a mean field reduced with time reversal, an in-core THC with closed
         pivots and equal divisions where the point group needs them. ``perturbation_symmetry=True`` with an input that does not
         qualify aborts before any solve with the reason. Not available in ``run_phonon(efield=True)``.
 
