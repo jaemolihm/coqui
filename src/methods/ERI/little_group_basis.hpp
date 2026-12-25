@@ -187,17 +187,19 @@ inline double average_little_group_vector(little_group_rep_t const& rep, nda::ar
   return std::sqrt(diff / norm);
 }
 
-/// Largest deviation of {D_g} from a group (closure_defect) and the pair of elements (g, h) that attains it.
+/// Largest deviation of {D_g} from a true or projective representation and the pair of elements (g, h) that attains it.
 struct little_group_closure_t {
   double defect = 0.0;
   long g = 0, h = 0;
 };
 
 /**
- * Closure of {D_g} under products: for every pair (g, h) of H_x the product D_g D_h, (D_g D_h v)_P = theta_g(P)
- * theta_h(pi_g P) v_{pi_h pi_g P}, must equal some D_k of H_x. defect = max over (g, h) of the smallest max_P |phase of the
- * product - theta_k(P)| over the k with the same permutation (infinity if no k has it). A true (not projective)
- * representation has defect at round-off. Called by make_little_group_basis and its test.
+ * Closure of {D_g} under products, up to one phase: for every pair (g, h) of H_x the product D_g D_h,
+ * (D_g D_h v)_P = theta_g(P) theta_h(pi_g P) v_{pi_h pi_g P}, must equal c D_k for some D_k of H_x and one unit number c
+ * (the same for every P). c = 1 for a true representation; with fractional translations c = exp(i G.t) at zone-boundary x
+ * (projective representation). defect = max over (g, h) of the smallest max_P |phase of the product - c theta_k(P)| over
+ * the k with the same permutation, c taken from the first pivot (infinity if no k has it). Called by
+ * make_little_group_basis and its test.
  */
 inline little_group_closure_t little_group_closure(little_group_rep_t const& rep) {
   long nH = rep.size();
@@ -208,10 +210,13 @@ inline little_group_closure_t little_group_closure(little_group_rep_t const& rep
       double best = std::numeric_limits<double>::infinity();
       for (long k = 0; k < nH; ++k) {
         double d = 0.0;
+        ComplexType c = 1.0;
         for (long P = 0; P < Np and d < best; ++P) {
           long Pg = rep.perm[g](P);
           if (rep.perm[h](Pg) != rep.perm[k](P)) { d = std::numeric_limits<double>::infinity(); break; }
-          d = std::max(d, std::abs(rep.theta[g](P) * rep.theta[h](Pg) - rep.theta[k](P)));
+          ComplexType product = rep.theta[g](P) * rep.theta[h](Pg);
+          if (P == 0) c = product * std::conj(rep.theta[k](P));
+          d = std::max(d, std::abs(product - c * rep.theta[k](P)));
         }
         best = std::min(best, d);
       }
@@ -222,7 +227,8 @@ inline little_group_closure_t little_group_closure(little_group_rep_t const& rep
 
 /**
  * Defect of A_0^2 = D_a conj(D_a), (A_0^2 v)_P = theta_a(P) conj(theta_a(pi_a P)) v_{pi_a pi_a P}, being an element D_k of the
- * little group (0 without antiunitary elements; infinity if no k has the permutation pi_a pi_a). Called by
+ * little group up to one unit number c, c taken from the first pivot as in little_group_closure (A_0^2 = -1 is possible
+ * with fractional translations). 0 without antiunitary elements; infinity if no k has the permutation pi_a pi_a. Called by
  * make_little_group_basis, which aborts above 1e-10.
  */
 inline double little_group_antiunitary_square_defect(little_group_rep_t const& rep) {
@@ -231,10 +237,13 @@ inline double little_group_antiunitary_square_defect(little_group_rep_t const& r
   double best = std::numeric_limits<double>::infinity();
   for (long k = 0; k < rep.size(); ++k) {
     double d = 0.0;
+    ComplexType c = 1.0;
     for (long P = 0; P < Np and d < best; ++P) {
       long Pa = rep.anti_perm(P);
       if (rep.perm[k](P) != rep.anti_perm(Pa)) { d = std::numeric_limits<double>::infinity(); break; }
-      d = std::max(d, std::abs(rep.anti_theta(P) * std::conj(rep.anti_theta(Pa)) - rep.theta[k](P)));
+      ComplexType square = rep.anti_theta(P) * std::conj(rep.anti_theta(Pa));
+      if (P == 0) c = square * std::conj(rep.theta[k](P));
+      d = std::max(d, std::abs(square - c * rep.theta[k](P)));
     }
     best = std::min(best, d);
   }
@@ -867,7 +876,7 @@ inline std::string little_group_basis_attempt(little_group_rep_t const& rep, std
 
 /**
  * little_group_basis_t of the q-point x_crys (crystal coordinates) for the closed pivot set of ps: H_x and D_g
- * (make_little_group_rep), the closure of {D_g} (abort naming x and the pair of operations if it fails), the H_x-orbits
+ * (make_little_group_rep), the closure of {D_g} up to a phase (abort naming x and the pair of operations if it fails), the H_x-orbits
  * of the pivots, and the symmetry-adapted basis from a random element of the group algebra (retried with new random
  * coefficients if two irrep rows come out nearly degenerate or a check fails; aborts after 8 attempts).
  * Called once per run per IBZ q by scr_coulomb_t::build_w_irrep_cache on rank q mod nranks.
@@ -878,14 +887,14 @@ inline little_group_basis_t make_little_group_basis(pivot_symmetry_t const& ps, 
   long nH = rep.size(), Np = ps.op_perm.extent(1);
   utils::check(nH >= 1, "make_little_group_basis: the identity is not in the little group of x = ({:.4f}, {:.4f}, {:.4f})",
                x_crys(0), x_crys(1), x_crys(2));
-  // 1. {D_g} is a representation
+  // 1. {D_g} is a true or projective representation
   auto clo = little_group_closure(rep);
   utils::check(clo.defect <= 1e-10, "make_little_group_basis: x = ({:.4f}, {:.4f}, {:.4f}): D_{} D_{} is not an element of "
-               "the little group representation (defect {:.3e}).", x_crys(0), x_crys(1), x_crys(2), clo.g, clo.h, clo.defect);
-  // 1b. A_0^2 is an element of the little group
+               "the little group representation up to a phase (defect {:.3e}).", x_crys(0), x_crys(1), x_crys(2), clo.g, clo.h, clo.defect);
+  // 1b. A_0^2 is a phase times an element of the little group
   double sq = little_group_antiunitary_square_defect(rep);
   utils::check(sq <= 1e-10, "make_little_group_basis: x = ({:.4f}, {:.4f}, {:.4f}): the square of the antiunitary element is not an "
-               "element of the little group representation (defect {:.3e}).", x_crys(0), x_crys(1), x_crys(2), sq);
+               "element of the little group representation up to a phase (defect {:.3e}).", x_crys(0), x_crys(1), x_crys(2), sq);
   // 2. orbits of the pivots under H_x (smallest pivot first)
   std::vector<long> parent(Np);
   std::iota(parent.begin(), parent.end(), 0L);
