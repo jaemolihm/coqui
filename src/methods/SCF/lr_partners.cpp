@@ -406,15 +406,17 @@ struct lr_partner_irrep_output_t {
 /**
  * The per-mode datasets, in the layout of the full-BZ solve (see run_lr_partners). Every mode is rotated into
  * one node-shared buffer per dataset by the ranks of the global root's node (add_partner_response) and written by the
- * root; no data moves between nodes. Called by run_lr_partners once the solves are done. Collective on mpi.comm.
+ * root; no data moves between nodes. Called by run_lr_partners once the solves are done, at Q = 0. Collective on mpi.comm.
  *
- * @param kernel          - [INPUT] the kernel of the run, for the include_* and gw_mode labels of dump_lr
- * @param precond_method  - [INPUT] the label dump_lr writes; empty: none
+ * @param settings - [INPUT] its kernel gives the include_* and gw_mode labels of dump_lr
+ * @param options  - [INPUT] output, precond_method (the label dump_lr writes) and nbnd_save
  */
 void write_partner_modes(utils::mpi_context_t<mpi3::communicator>& mpi,
                          std::vector<lr_partner_irrep_output_t> const& irrep_outputs, nda::array<long, 1> const& niter,
-                         nda::array<ComplexType, 1> const& Delta_mu, std::string const& file, nda::array<double, 1> const& q_vec, lr_kernel_spec const& kernel,
-                         std::string const& precond_method, std::optional<long> nbnd_save) {
+                         nda::array<ComplexType, 1> const& Delta_mu, lr_params const& settings, lr_partner_options const& options) {
+  auto const& kernel = settings.kernel;
+  const std::string file = options.output + ".mbpt.h5";
+  const nda::array<double, 1> q_vec = {0.0, 0.0, 0.0};
   double t_rotate = 0.0, t_write = 0.0;
   // only the node of the global root holds the partner responses; the root is rank 0 of its node communicator
   if (!irrep_outputs.empty()) {
@@ -426,7 +428,7 @@ void write_partner_modes(utils::mpi_context_t<mpi3::communicator>& mpi,
     const long ns = response.DeltaDm_skij.shape()[0];
     const bool has_sigma = response.DeltaSigma_tskij.has_value(), has_G = response.DeltaG_tskij.has_value();
     const long nt = has_sigma ? response.DeltaSigma_tskij->shape()[0] : has_G ? response.DeltaG_tskij->shape()[0] : 0;
-    const long nbs = nbnd_save.value_or(nb);
+    const long nbs = options.nbnd_save.value_or(nb);
 
     // 1. One buffer per dataset, reused by all modes. Without a τ dataset the 5D buffer is only the unread ΔG argument of
     //    dump_lr, and its pages are never touched
@@ -476,7 +478,7 @@ void write_partner_modes(utils::mpi_context_t<mpi3::communicator>& mpi,
       decltype(&sDm) no_Vcorr = nullptr;
       chkpt::dump_lr(node, file, q_vec, sDeltaG, sDm, sF, pSigma, Delta_mu(m), int(niter(m)), kernel.hartree,
                      kernel.exchange, no_Sigma2, no_Vcorr, n_mode > 1 ? std::optional<long>(m + 1) : std::nullopt, has_G,
-                     nbnd_save, kernel.sigma_G_dW ? "full" : kernel.sigma_dG_W ? "fixed_W" : "none", precond_method,
+                     options.nbnd_save, kernel.sigma_G_dW ? "full" : kernel.sigma_dG_W ? "fixed_W" : "none", options.precond_method,
                      std::nullopt, /*exclude_hartree_head=*/false);
       t_write += MPI_Wtime() - t0;
     }
@@ -488,15 +490,15 @@ void write_partner_modes(utils::mpi_context_t<mpi3::communicator>& mpi,
 
 }  // namespace
 
-std::string partner_path_ineligible_reason(thc_reader_t& thc, std::array<double, 3> const& Q,
+std::string partner_path_ineligible_reason(thc_reader_t& thc, std::array<double, 3> const& Q, lr_params const& settings,
                                            lr_partner_options const& options) {
   auto const& mf = *thc.MF();
-  auto const& kernel = options.kernel;
+  auto const& kernel = settings.kernel;
   // 1. the run
   if (!mf.is_parent_unfold_view()) return "the mean field is not the full-BZ view of a symmetry-reduced one";
   if (!utils::is_q_gamma(nda::array<double, 1>{Q[0], Q[1], Q[2]})) return "q != 0";
   if (!(kernel.hartree && kernel.exchange) || options.exchange_static_W) return "the method is not HF, GW0 or GW";
-  if (options.iter_alg != "GCR") return fmt::format("iter_alg '{}' is not GCR", options.iter_alg);
+  if (settings.iter_params.alg != "GCR") return fmt::format("iter_alg '{}' is not GCR", settings.iter_params.alg);
   if (kernel.has_sigma() && (!options.recompute_W || options.reuse_W))
     return "a GW kernel needs recompute_W = true and reuse_W = false: W is solved on the parent IBZ q points";
   // 2. the mean field and the THC
@@ -778,6 +780,10 @@ std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
     lap(tag + "release of the arrays, W operands and driver");
   }
   thc.release_dZ_cache();
+  // only the solves read U(R), the sources on the full BZ and G(iω): released before the output
+  hf_U_cache = {};
+  { auto released = std::move(sDeltaH0); }
+  { auto released = std::move(state.sG_wskij); }
   app_log(2, "run_lr_partners: partner responses and rotation tables kept on the root's node: {:.3f} GiB",
           kept_bytes / double(1L << 30));
 
@@ -818,10 +824,8 @@ std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
 
   // 7. The per-mode datasets and the hessian of the user modes
   if (options.replace_lr_results) chkpt::drop_lr_result_groups(mpi->comm, options.output, ft);
-  const std::string output_file = options.output + ".mbpt.h5";
-  write_partner_modes(*mpi, irrep_outputs, niter_mode, Delta_mu_mode, output_file, q_vec, kernel, options.precond_method,
-                      options.nbnd_save);
-  if (H_mode and mpi->comm.root()) write_lr_hessian(output_file, *H_mode, nda::range(n_mode), stationary);
+  write_partner_modes(*mpi, irrep_outputs, niter_mode, Delta_mu_mode, settings, options);
+  if (H_mode and mpi->comm.root()) write_lr_hessian(options.output + ".mbpt.h5", *H_mode, nda::range(n_mode), stationary);
   mpi->comm.barrier();
   lap("7 per-mode output and hessian");
   app_log(2, "run_lr_partners timer: {:<52s} {:9.3f} s, of which not attributed {:.3f} s", "total", MPI_Wtime() - start,

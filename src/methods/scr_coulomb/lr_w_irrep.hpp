@@ -255,18 +255,12 @@ struct lr_w_irrep_cache {
 
   auto basis_lookup(auto& thc, auto& comm) {
     auto parent = mf::parent_symmetry_ops(comm, *thc.MF());
-    long n = thc.Np();
     pivot_symmetry_t ps;
     ps.pivots = nda::array<long,1>(thc.ri());
     ps.mesh = nda::array<long,1>(thc.rho_g().mesh());
-    std::vector<std::pair<long,long>> sorted(n);
-    for (long p = 0; p < n; ++p) sorted[p] = {ps.pivots(p),p};
-    std::sort(sorted.begin(),sorted.end());
-    ps.op_perm = nda::array<long,2>(parent.size(),n);
-    for (long g = 0; g < long(parent.size()); ++g) {
-      utils::check(std::abs(parent[g].ft(0)) + std::abs(parent[g].ft(1)) + std::abs(parent[g].ft(2)) < 1e-9, "LR W blocks require symmorphic operations");
-      ps.op_perm(g,nda::range::all) = methods::detail::pivot_images_closed(parent[g],ps.pivots,ps.mesh,sorted);
-    }
+    for (auto const& op : parent)
+      utils::check(std::abs(op.ft(0)) + std::abs(op.ft(1)) + std::abs(op.ft(2)) < 1e-9, "LR W blocks require symmorphic operations");
+    ps.op_perm = methods::detail::pivot_permutations(parent,ps.pivots,ps.mesh,methods::detail::sorted_pivot_list(ps.pivots));
     auto qpts = qpts_to_crystal(*thc.MF(),thc.MF()->Qpts());
     // The second lookup must preserve the basis pointers in existing rows.
     if (bases.empty()) bases.resize(qpts.extent(0));

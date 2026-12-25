@@ -108,8 +108,7 @@ inline std::pair<nda::array<long, 1>, long> pivot_images(utils::symm_op const& S
 
 /**
  * pivot_images of a set of pivots that must be closed: aborts with the number of images that are not pivots.
- * Called by pivot_permutations, by fill_pivot_maps (make_pivot_symmetry and the response_stars star pivot maps) and by
- * lr_w_irrep_cache (irrep pivot permutations).
+ * Called by pivot_permutations and by fill_pivot_maps (make_pivot_symmetry and the response_stars star pivot maps).
  */
 inline nda::array<long, 1> pivot_images_closed(utils::symm_op const& S,
                                                nda::array<long, 1> const& pivots,
@@ -124,7 +123,8 @@ inline nda::array<long, 1> pivot_images_closed(utils::symm_op const& S,
 
 /**
  * op_perm(g, P) = index of the pivot r_{S_g^-1 P} for every operation S_g of ops (pivot_images_closed). Called by
- * make_pivot_symmetry, by the response_stars constructor and by the parent-view constructor of thc_reader_t.
+ * make_pivot_symmetry, by the response_stars constructor, by the parent-view constructor of thc_reader_t and by
+ * lr_w_irrep_cache (irrep pivot permutations).
  */
 inline nda::array<long, 2> pivot_permutations(std::vector<utils::symm_op> const& ops, nda::array<long, 1> const& pivots,
                                               nda::array<long, 1> const& mesh,

@@ -135,9 +135,7 @@ nda::array<ComplexType, 2> rebuild_form(lr_partner_set const& set, std::vector<n
 /// What the partner path reads from a run, besides the solver settings of lr_params.
 struct lr_partner_options {
   // read by partner_path_ineligible_reason
-  lr_kernel_spec kernel;            ///< the kernel of the method
   bool exchange_static_W = false;   ///< method HSEX
-  std::string iter_alg = "GCR";
   std::string unperturbed = "checkpoint";
   bool recompute_W = false, reuse_W = false;
   bool dynamic_source = false, embedding = false, ibc_or_DeltaV = false, qp_static_sigma = false,
@@ -163,9 +161,10 @@ struct lr_partner_options {
  * pivot symmetry of the THC is built on first use).
  *
  * @param thc - [INPUT] the THC of the run; its mean field must be a full-BZ view for the partner path
- * @param Q   - [INPUT] wavevector of the sources, crystal coordinates
+ * @param Q        - [INPUT] wavevector of the sources, crystal coordinates
+ * @param settings - [INPUT] kernel and iter_params of the run
  */
-std::string partner_path_ineligible_reason(thc_reader_t& thc, std::array<double, 3> const& Q,
+std::string partner_path_ineligible_reason(thc_reader_t& thc, std::array<double, 3> const& Q, lr_params const& settings,
                                            lr_partner_options const& options);
 
 /**
