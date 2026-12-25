@@ -127,8 +127,8 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
           the distributed or recomputing path runs; the decision is the same on all ranks and logged with the numbers.
 
         The error against the dense run is the asymmetry of the LR operator under the point group, set by the THC fit.
-        Requires method GW0 or GW, ``recompute_W=True``, ``reuse_W=False``, the GCR accelerator, nspin = npol = 1, a
-        non-augmented basis, symmorphic operations, a mean field reduced with time reversal, an in-core THC with closed
+        Requires method GW0 or GW, ``recompute_W=True``, ``reuse_W=False``, the GCR accelerator, nspin = npol = 1,
+        symmorphic operations, a mean field reduced with time reversal, an in-core THC with closed
         pivots, a cubic point group and, for GW, a response head that is invariant under it (``div_treatment`` of the
         checkpoint, or ``response_div_treatment``, with the ``_closed`` suffix, or ``gygi_average`` or ``ignore_g0``).
         An input that does not qualify aborts before any

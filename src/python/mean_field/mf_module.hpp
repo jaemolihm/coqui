@@ -203,17 +203,21 @@ namespace coqui_py {
      * @param epstol        dimensionless singular-value cutoff (thresholds s,
      *                      the residual amplitude of the dtau_step-scaled state)
      * @param dtau_step     displacement step (bohr) scaling the raw δψ states
+     * @param nbnd_aug_rpsi r ψ bands per direction (Rx; 0 → none, -1 → all in file), read from
+     *                      {deltapsi_dir}/rpsi_dir{a}_ik{k}.hdf5; needs Orbitals/v0_skxij
+     * @param dk_step       k step (1/bohr) scaling the raw r ψ states
      */
     Mf augment_basis_deltapsi(const std::string& prefix, const std::string& outdir,
                           const std::string& deltapsi_dir, const std::string& elph_dir,
                           const std::vector<long>& iq_list, long nmodes,
                           const std::vector<long>& mode_list,
                           long nbnd_aug, long nbnd_mf, double smearing_deltapsi,
-                          double epstol, double dtau_step) const {
+                          double epstol, double dtau_step,
+                          long nbnd_aug_rpsi, double dk_step) const {
       std::string fn = outdir + "/" + prefix + ".h5";
       auto new_mf = orbitals::add_augmentation_dpsi<HOST_MEMORY>(
           *_mf, fn, deltapsi_dir, elph_dir, iq_list, nmodes, mode_list,
-          nbnd_aug, nbnd_mf, smearing_deltapsi, epstol, dtau_step);
+          nbnd_aug, nbnd_mf, smearing_deltapsi, epstol, dtau_step, nbnd_aug_rpsi, dk_step);
       return Mf(std::make_shared<mf::MF>(std::move(new_mf)));
     }
 
