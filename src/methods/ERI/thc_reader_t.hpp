@@ -1061,14 +1061,32 @@ namespace methods {
     }
 
 
+    // The parent Z(q_ibz) of every parent IBZ q in one node-shared (nqpts_ibz, Np, Np) array, for a caller that forms the images
+    // on several q lists (fill_Z_tiles takes it). Parent view only. Collective on _mpi->comm.
+    auto parent_Z_to_shm() const {
+      utils::check(_parent_view.has_value(), "thc_reader_t::parent_Z_to_shm: needs a parent view");
+      const long nq_ibz = _parent_view->parent->nqpts_ibz();
+      math::shm::shared_array<nda::array_view<ComplexType, 3>> sZ(*_mpi, {nq_ibz, _Np, _Np});
+      math::shm::shared_array<nda::array_view<ComplexType, 2>> sZj(*_mpi, {_Np, _Np});
+      for (long qj = 0; qj < nq_ibz; ++qj) {
+        gather_parent_Z_to_shm(qj, sZj);
+        if (_mpi->node_comm.root()) sZ.local()(qj, nda::ellipsis{}) = sZj.local();
+      }
+      sZ.node_sync();
+      return sZ;
+    }
+
+
     // Z(q)[P_rng, Q_rng] for every q of q_list (rank-local list, any length), written to out(i, :, :). In a parent
     // view, one node-shared gather of the parent Z(q_ibz) per parent IBZ q serves every rank's q_list. Without a
-    // parent view, one balanced Z(q) call per list entry. Collective on _mpi->comm.
+    // parent view, one balanced Z(q) call per list entry. With parent_Z (parent view, from parent_Z_to_shm) nothing is
+    // gathered and the call is rank-local; else collective on _mpi->comm.
     template<typename Out>
-    void fill_Z_tiles(std::vector<long> const& q_list, nda::range P_rng, nda::range Q_rng, Out&& out) const {
+    void fill_Z_tiles(std::vector<long> const& q_list, nda::range P_rng, nda::range Q_rng, Out&& out,
+                      math::shm::shared_array<nda::array_view<ComplexType, 3>> const* parent_Z = nullptr) const {
       _check_initialized("fill_Z_tiles");
       if (_parent_view) {
-        fill_Z_tiles_from_parent(q_list, P_rng, Q_rng, out);
+        fill_Z_tiles_from_parent(q_list, P_rng, Q_rng, out, parent_Z);
         return;
       }
       long nbl = q_list.size();
@@ -1082,20 +1100,21 @@ namespace methods {
     // Parent-view branch of fill_Z_tiles: Z(q)(P,Q) = a_P conj(a_Q) Zj(u_P, u_Q) (conjugated if q_sign < 0) with
     // Zj the parent Z(q_ibz), the formula of rotate_Z.
     template<typename Out>
-    void fill_Z_tiles_from_parent(std::vector<long> const& q_list, nda::range P_rng, nda::range Q_rng,
-                                  Out& Z_loc) const {
+    void fill_Z_tiles_from_parent(std::vector<long> const& q_list, nda::range P_rng, nda::range Q_rng, Out& Z_loc,
+                                  math::shm::shared_array<nda::array_view<ComplexType, 3>> const* parent_Z = nullptr) const {
       auto const& pv = *_parent_view;
       const long nq_ibz = pv.parent->nqpts_ibz();
       const long nP_loc = P_rng.size(), nQ_loc = Q_rng.size();
-      math::shm::shared_array<nda::array_view<ComplexType, 2>> sZj(*_mpi, {_Np, _Np});
+      std::optional<math::shm::shared_array<nda::array_view<ComplexType, 2>>> sZj;  // the gathered parent Z, without parent_Z
+      if (!parent_Z) sZj.emplace(*_mpi, std::array<long, 2>{_Np, _Np});
       std::vector<std::vector<std::pair<long, long>>> q_by_ibz(nq_ibz);
       for (long iq_l = 0; iq_l < long(q_list.size()); ++iq_l)
         q_by_ibz[pv.q_to_ibz(q_list[iq_l])].push_back({iq_l, q_list[iq_l]});
       std::vector<long> uQ(nQ_loc);
       std::vector<ComplexType> conj_aQ(nQ_loc);
       for (long qj = 0; qj < nq_ibz; ++qj) {
-        gather_parent_Z_to_shm(qj, sZj);
-        auto Zj = sZj.local();
+        if (!parent_Z) gather_parent_Z_to_shm(qj, *sZj);
+        ComplexType const* Zj = parent_Z ? parent_Z->local().data() + qj * _Np * _Np : sZj->local().data();
         for (auto [iq_l, q] : q_by_ibz[qj]) {
           const bool conj_z = (pv.q_sign(q) < 0);
           for (long b = 0; b < nQ_loc; ++b) {
@@ -1108,7 +1127,7 @@ namespace methods {
             const long p = P_rng.first() + a;
             const long up = pv.u_q(q, p);
             const auto ap = pv.a_q(q, p);
-            auto const* zrow = Zj(up, nda::range::all).data();
+            auto const* zrow = Zj + up * _Np;
             auto* drow = dst_mat + a * nQ_loc;
             if (conj_z)
               for (long b = 0; b < nQ_loc; ++b) drow[b] = ap * conj_aQ[b] * std::conj(zrow[uQ[b]]);

@@ -133,6 +133,7 @@ star_W_builder::star_W_builder(utils::mpi_context_t<mpi3::communicator>& mpi, th
   // Step 1: Parent RPA + B3 Dyson with distributed solved_omega capture
   std::vector<int> seen(nq_p * nh, 0);
   _owner.assign(nq_p * nh, 0);
+  std::vector<std::pair<long, Matrix>> solved;  // (key, W_c) of the matrices of this rank
   {
     solvers::scr_coulomb_t scr(&ft, "rpa", div_treatment, /*pivot_permutation=*/true);
     scr.set_w_omega_sink([&](long q_p, long iw, nda::array_const_view<ComplexType, 2> mat) {
@@ -141,7 +142,7 @@ star_W_builder::star_W_builder(utils::mpi_context_t<mpi3::communicator>& mpi, th
       const long key = q_p * nh + iw;
       seen[key] += 1;
       _owner[key] = int(rank);
-      _solved_omega.push_back({q_p, iw, Matrix(mat)});
+      solved.emplace_back(key, Matrix(mat));
     });
     auto pi = scr.eval_Pi_qdep(G_ibz_tau, parent_thc);
     utils::check(pi.global_shape() == std::array<long, 4>{nh, nq_p, n, n},
@@ -165,14 +166,40 @@ star_W_builder::star_W_builder(utils::mpi_context_t<mpi3::communicator>& mpi, th
     lap_start = MPI_Wtime();
   }
 
+  // The solved matrices of a node go into one node-shared array, so that any rank of the node can send their images
+  {
+    auto& node = mpi.node_comm;
+    long n_mine = solved.size();
+    std::vector<long> counts(node.size());
+    node.all_gather_n(&n_mine, 1, counts.data());
+    const long offset = std::accumulate(counts.begin(), counts.begin() + node.rank(), 0L);
+    const long total = std::accumulate(counts.begin(), counts.end(), 0L);
+    _Wc.emplace(math::shm::make_shared_array<nda::array_view<ComplexType, 3>>(mpi, {std::max(1L, total), n, n}));
+    _position.assign(nq_p * nh, 0);
+    for (long i = 0; i < n_mine; ++i) {
+      auto& [key, mat] = solved[i];
+      _Wc->local()(offset + i, nda::ellipsis{}) = mat;
+      mat = Matrix{};
+      _position[key] = offset + i;
+      _solved.push_back(key);
+    }
+    _Wc->node_sync();
+    comm.all_reduce_in_place_n(_position.data(), _position.size(), std::plus<>{});
+    long node_id = node.root() ? rank : 0;
+    node.broadcast_n(&node_id, 1, 0);
+    _node_of.resize(ranks);
+    comm.all_gather_n(&node_id, 1, _node_of.data());
+  }
+
   // Step 3: Physical head contractions eps(iw, q_full) directly from solved_omega (zero matrix MPI)
   auto const& pp = _group.piv;
   auto chi = view_thc.basis_bar_head();
   auto eps = Matrix::zeros({nh, nk});
   {
     nda::array<ComplexType, 1> left(n), v(n), y(n);
-    for (auto const& item : _solved_omega) {
-      for (long q_full : _parent_q_star[item.q_p]) {
+    for (long key : _solved) {
+      auto Wc_key = Wc(key);
+      for (long q_full : _parent_q_star[key / nh]) {
         auto k = mf.Qpts_ibz(q_full);
         const double scale = (k(0)*k(0) + k(1)*k(1) + k(2)*k(2)) * mf.volume() / (4.0 * 3.14159265358979323846);
         auto b = chi(q_full, nda::range::all);
@@ -182,8 +209,8 @@ star_W_builder::star_W_builder(utils::mpi_context_t<mpi3::communicator>& mpi, th
           left(pp.q_perm(q_full, p)) = anti ? std::conj(z) : z;
         }
         v = nda::conj(left);
-        math::detail::gemv_guarded(item.Wc, v, y);
-        eps(item.iw, q_full) = scale * nda::blas::dot(left, y);
+        math::detail::gemv_guarded(Wc_key, v, y);
+        eps(key % nh, q_full) = scale * nda::blas::dot(left, y);
       }
     }
     comm.all_reduce_in_place_n(eps.data(), eps.size(), std::plus<>{});
@@ -197,10 +224,6 @@ star_W_builder::star_W_builder(utils::mpi_context_t<mpi3::communicator>& mpi, th
 
   lap("3 head contractions eps(iw, q)");
 
-  std::vector<long> local_idx(nq_p * nh, -1);
-  for (size_t i = 0; i < _solved_omega.size(); ++i)
-    local_idx[_solved_omega[i].q_p * nh + _solved_omega[i].iw] = long(i);
-
   // Step 5a: Static HSEX dWc0_qPQ (iw == 0): the parent W_c(iw=0) of every parent IBZ q is made node-shared, and each rank
   // fills its own (q, P, Q) tile with the images of the parent matrices
   auto& wc = _statics->dWc0_qPQ.emplace(make_distributed_array<nda::array<ComplexType, 3>>(
@@ -209,7 +232,7 @@ star_W_builder::star_W_builder(utils::mpi_context_t<mpi3::communicator>& mpi, th
     // 1. Owner of (q_p, 0) writes slot q_p; the other slots stay zero until the node copies are summed
     auto sW0 = math::shm::make_shared_array<nda::array_view<ComplexType, 3>>(mpi, {nq_p, n, n});
     for (long qp = 0; qp < nq_p; ++qp)
-      if (_owner[qp * nh] == rank) sW0.local()(qp, nda::ellipsis{}) = _solved_omega[local_idx[qp * nh]].Wc;
+      if (_owner[qp * nh] == rank) sW0.local()(qp, nda::ellipsis{}) = Wc(qp * nh);
     sW0.all_reduce_parallel();
     // 2. dWc0(q, a, b) = phase_q(a) phase_q(b)^* W_c(q_p)[perm_q(a), perm_q(b)] on the tile of this rank (indices
     //    transposed for an anti q)
@@ -456,13 +479,15 @@ void star_W_builder::pack(response_stars& stars, solvers::lr_w_irrep_cache* cach
     // Sample 3 representative frequencies {0, nh/2, nh-1}: Wc(iw) is already built
     // on the parent group, of which stars are a subgroup, so checking all nh frequencies
     // repeats the exact same algebraic map check nh times.
-    for (auto const& item : _solved_omega) {
-      if (item.iw != 0 && item.iw != nh / 2 && item.iw != nh - 1) continue;
-      for (long idx : actions_of_qp[item.q_p]) {
+    for (long key : _solved) {
+      const long iw = key % nh;
+      if (iw != 0 && iw != nh / 2 && iw != nh - 1) continue;
+      auto Wc_key = Wc(key);
+      for (long idx : actions_of_qp[key / nh]) {
         const long q = stars.q.target[idx];
         const long r = stars.q.rep(q);
-        fill(item.Wc, r, mat_r);
-        fill(item.Wc, q, mat_q);
+        fill(Wc_key, r, mat_r);
+        fill(Wc_key, q, mat_q);
         compare(idx, mat_r, mat_q);
       }
     }
@@ -498,11 +523,12 @@ void star_W_builder::pack(response_stars& stars, solvers::lr_w_irrep_cache* cach
   }
   lap("5b scatter of W_full");
 
-  // Free solved_omega immediately before adding bare Z(q_rep)
-  if (last) std::vector<solved_mat_t>{}.swap(_solved_omega);
+  // Free the solved matrices immediately before adding bare Z(q_rep)
+  if (last) _Wc.reset();
 
   // Step 6: Add bare Z(q_rep) in place
   if (full) add_bare_Z(stars, *full);
+  if (last) _parent_Z.reset();
   lap("6 bare Z");
 
   app_log(2, "response stars: parent B3 equilibrium W complete in {:.3f} s, {} parent -> {} star reps, HSEX ε⁻¹(iν=0) = {:.9f}",
@@ -513,8 +539,6 @@ void star_W_builder::scatter_W_full(response_stars const& stars, lr_W_operands::
   auto& comm = _mpi.comm;
   const long ranks = comm.size(), rank = comm.rank(), nh = _nh;
   const long nr = stars.q.representatives.size();
-  std::vector<long> local_idx(_owner.size(), -1);
-  for (size_t i = 0; i < _solved_omega.size(); ++i) local_idx[_solved_omega[i].q_p * nh + _solved_omega[i].iw] = long(i);
   // The send and receive buffers are kept (their capacity) over all waves, not built and page-faulted in every wave
   exchange msg(ranks);
   // (first, rows) of the frequency range and the (q, P, Q) tile of every rank
@@ -527,13 +551,21 @@ void star_W_builder::scatter_W_full(response_stars const& stars, lr_W_operands::
   const long my_s0 = full.origin()[1], my_ns = full.local_shape()[1];
   const long blk = full.local_shape()[2] * full.local_shape()[3];
   // Rank-0 time of pack (sizes + images), exchange and unpack summed over the waves; per rank, the source
-  // matrices (iw, q_rep) it owns and the elements it sends
+  // images (iw, q_rep) it sends and their elements
   double t_phase[3] = {0, 0, 0}, t_mark = MPI_Wtime();
   auto phase = [&](int i) { const double now = MPI_Wtime(); t_phase[i] += now - t_mark; t_mark = now; };
   long sent[2] = {0, 0};
+  // The rank that sends the image (iω, slot): the ranks of the node that holds its parent matrix take the images in turn
+  std::vector<std::vector<long>> node_ranks(ranks);
+  for (long r = 0; r < ranks; ++r) node_ranks[_node_of[r]].push_back(r);
+  std::vector<long> images(ranks, 0), sender(nh * nr);
   for (long iw = 0; iw < nh; ++iw)
-    for (long slot = 0; slot < nr; ++slot)
-      if (_owner[_group.q.slot[stars.q.representatives[slot]] * nh + iw] == rank) ++sent[0];
+    for (long slot = 0; slot < nr; ++slot) {
+      const long key = _group.q.slot[stars.q.representatives[slot]] * nh + iw;
+      const long node = _node_of[_owner[key]];
+      sender[iw * nr + slot] = node_ranks[node][images[node]++ % long(node_ranks[node].size())];
+      if (sender[iw * nr + slot] == rank) ++sent[0];
+    }
   for (long iw0 = 0; iw0 < nh; iw0 += iw_batch) {
     const long iw1 = std::min(nh, iw0 + iw_batch);
     msg.reserve(comm, [&](long r) {
@@ -543,8 +575,7 @@ void star_W_builder::scatter_W_full(response_stars const& stars, lr_W_operands::
       const long w0 = std::max(iw0, w_tiles(r, 0)), w1 = std::min(iw1, w_tiles(r, 0) + w_tiles(r, 1));
       for (long iw = w0; iw < w1; ++iw)
         for (long slot = s0; slot < s1; ++slot) {
-          const long q_rep = stars.q.representatives[slot];
-          if (_owner[_group.q.slot[q_rep] * nh + iw] == rank) count += rblk;
+          if (sender[iw * nr + slot] == rank) count += rblk;
         }
       return count;
     });
@@ -556,10 +587,9 @@ void star_W_builder::scatter_W_full(response_stars const& stars, lr_W_operands::
       const long w0 = std::max(iw0, w_tiles(r, 0)), w1 = std::min(iw1, w_tiles(r, 0) + w_tiles(r, 1));
       for (long iw = w0; iw < w1; ++iw)
         for (long slot = s0; slot < s1; ++slot) {
+          if (sender[iw * nr + slot] != rank) continue;
           const long q_rep = stars.q.representatives[slot];
-          const long qp = _group.q.slot[q_rep];
-          if (_owner[qp * nh + iw] != rank) continue;
-          auto const& src = _solved_omega[local_idx[qp * nh + iw]].Wc;
+          auto src = Wc(_group.q.slot[q_rep] * nh + iw);
           for (long a = 0; a < np; ++a)
             for (long b = 0; b < nq_l; ++b)
               msg.send[off++] = image_element(src, q_rep, p0 + a, r0 + b);
@@ -573,8 +603,7 @@ void star_W_builder::scatter_W_full(response_stars const& stars, lr_W_operands::
     for (long r = 0; r < ranks; ++r) roff[r] = msg.rd[r];
     for (long iw = std::max(iw0, my_w0); iw < std::min(iw1, my_w1); ++iw)
       for (long j = 0; j < my_ns; ++j) {
-        const long q_rep = stars.q.representatives[my_s0 + j];
-        const long r_src = _owner[_group.q.slot[q_rep] * nh + iw];
+        const long r_src = sender[iw * nr + my_s0 + j];
         std::copy_n(msg.recv.data() + roff[r_src], blk, full.local()(iw - my_w0, j, nda::ellipsis{}).data());
         roff[r_src] += blk;
       }
@@ -585,7 +614,7 @@ void star_W_builder::scatter_W_full(response_stars const& stars, lr_W_operands::
   comm.all_reduce_in_place_n(max_all, 4, mpi3::max<>{});
   comm.all_reduce_in_place_n(sent, 2, std::plus<>{});
   app_log(2, "response stars: parent B3 step 5b {} reps (rank 0): pack {:.3f}, exchange {:.3f}, unpack {:.3f} s; "
-             "source matrices per rank max {} mean {:.1f}; sent per rank max {:.3f} mean {:.3f} GiB; "
+             "images per rank max {} mean {:.1f}; sent per rank max {:.3f} mean {:.3f} GiB; "
              "max over ranks: pack {:.3f}, exchange {:.3f} s",
           nr, t_phase[0], t_phase[1], t_phase[2], long(max_all[0]), double(sent[0]) / ranks,
           max_all[1] * 16.0 / (1L << 30), sent[1] * 16.0 / ranks / (1L << 30), max_all[2], max_all[3]);
@@ -593,11 +622,12 @@ void star_W_builder::scatter_W_full(response_stars const& stars, lr_W_operands::
 
 void star_W_builder::add_bare_Z(response_stars const& stars, lr_W_operands::dArr_4D_t& full) {
   const long nw_loc = full.local_shape()[0], nq_loc = full.local_shape()[1];
-  // 1. Z(q_rep)[P tile, Q tile] of the local representatives, one collective gather per parent IBZ q
+  // 1. Z(q_rep)[P tile, Q tile] of the local representatives, from the parent Z gathered once for all star sets
+  if (!_parent_Z) _parent_Z.emplace(_view_thc.parent_Z_to_shm());
   std::vector<long> q_list(nq_loc);
   for (long j = 0; j < nq_loc; ++j) q_list[j] = stars.q.representatives[full.origin()[1] + j];
   nda::array<ComplexType, 3> Z_tiles(nq_loc, full.local_shape()[2], full.local_shape()[3]);
-  _view_thc.fill_Z_tiles(q_list, full.local_range(2), full.local_range(3), Z_tiles);
+  _view_thc.fill_Z_tiles(q_list, full.local_range(2), full.local_range(3), Z_tiles, &*_parent_Z);
   // 2. W(iw, q, P, Q) += Z(q)(P, Q)
   for (long iw = 0; iw < nw_loc; ++iw)
     for (long j = 0; j < nq_loc; ++j)

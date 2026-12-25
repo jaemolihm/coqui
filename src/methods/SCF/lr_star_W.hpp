@@ -65,11 +65,9 @@ public:
   void pack(response_stars& stars, solvers::lr_w_irrep_cache* cache, lr_W_operands& ops, bool last);
 
 private:
-  /// W_c(q_p, iω) of one matrix this rank solved
-  struct solved_mat_t { long q_p, iw; nda::array<ComplexType, 2> Wc; };
-
   /// phase phase^* mat[perm, perm] of the parent operation that maps the parent IBZ q to q_full (transposed if antiunitary)
   ComplexType image_element(auto const& mat, long q_full, long a, long b) const;
+  auto Wc(long key) const { return _Wc->local()(_position[key], nda::ellipsis{}); }
   void scatter_W_full(response_stars const& stars, lr_W_operands::dArr_4D_t& full);
   void add_bare_Z(response_stars const& stars, lr_W_operands::dArr_4D_t& full);
 
@@ -79,8 +77,12 @@ private:
   bool _with_W_full;
   long _n, _nk, _nh;                                    ///< Np, full-BZ k points, stored τ/ω of the bosonic half grid
   std::vector<std::vector<long>> _parent_q_star;        ///< full-BZ q of every parent IBZ q
-  std::vector<solved_mat_t> _solved_omega;
   std::vector<int> _owner;                              ///< (q_p, iω): the rank that solved the matrix
+  std::vector<long> _solved;                            ///< keys q_p nh + iω of the matrices this rank solved
+  std::optional<math::shm::shared_array<nda::array_view<ComplexType, 3>>> _Wc;  ///< W_c(q_p, iω) solved on this node
+  std::vector<long> _position;                          ///< (q_p, iω): index of the matrix in _Wc of its owner's node
+  std::vector<long> _node_of;                           ///< node of every rank, named by the world rank of its root
+  std::optional<math::shm::shared_array<nda::array_view<ComplexType, 3>>> _parent_Z;  ///< Z(q_p) of the parent IBZ q
   std::optional<lr_W_operands::dArr_4D_t> _dW_tau;      ///< W_c(τ) of the parent IBZ q
   std::optional<pair_orbit_selection_t> _selection;     ///< block pairs of _dW_tau that are computed
   std::optional<lr_W_operands> _statics;                ///< W_c(iν=0) and the heads, until the first pack
