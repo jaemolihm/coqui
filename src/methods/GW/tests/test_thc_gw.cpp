@@ -33,6 +33,7 @@
 #include "methods/tests/closed_pivots.hpp"
 #include "utilities/mpi_context.h"
 #include "utilities/lr_utils.hpp"
+#include "utilities/symmetry.hpp"
 #include "utilities/proc_meminfo.hpp"
 #include "mean_field/default_MF.hpp"
 #include "mean_field/symmetry/unfold_bz.h"
@@ -1065,6 +1066,132 @@ namespace bdft_tests {
     app_log(2, "new cache after a change of G vs no cache: Sigma {:.3e}", s_sigma);
     REQUIRE(s_sigma < 1e-12);
     cleanup();
+  }
+
+  // scGW iteration from G0 for mean fields with fractional translations (He3 in P3_121: screws; diamond Si: glides and
+  // zone-boundary q with a projective little group). Per crystal, one THC with orbit-closed pivots and three runs:
+  //  fast:  pivot_permutation (pair orbits, irrep blocks of the little groups), symmetry mean field;
+  //  dense: the same THC without pivot_permutation;
+  //  twin:  the mean field without symmetry (the same QE input with nosym and noinv) on the same pivots, dense.
+  // fast against dense: Sigma, F, Dm, eps_inv head (relative L2) and energies. fast against twin: energies and, at every
+  // IBZ k, the traces of Sigma, F, Dm over the degenerate multiplets (invariant under the choice of orbitals).
+  // The THC mesh must be that of both mean fields: ecut = f ecutrho with f = 0.82 (He3) and 1 (Si).
+  TEST_CASE("thc_gw_nonsymmorphic_qe", "[methods][thc][gw][qe][nonsymmorphic]") {
+    auto& mpi = utils::make_unit_test_mpi_context();
+    imag_axes_ft::IAFT ft(100, 8.0, imag_axes_ft::ir_basis, "medium");
+    for (auto const& [name, ecut_factor] : {std::pair<std::string, double>{"qe_he3_p3121", 0.82}, {"qe_si222_oh", 1.0}}) {
+      // 1. both mean fields with the largest band count that splits no multiplet of the twin
+      auto full = mf::default_MF(mpi, name + "_nosym", mf::h5_input_type);
+      long nb = full.nbnd() - 1;
+      auto split = [&](long n) {
+        for (long k = 0; k < full.nkpts(); ++k)
+          if (full.eigval()(0, k, n) - full.eigval()(0, k, n - 1) < 1e-3) return true;
+        return false;
+      };
+      while (nb > 1 and split(nb)) --nb;
+      auto load = [&](std::string const& key) {
+        auto [outdir, prefix] = utils::utest_filename(key);
+        return std::make_shared<mf::MF>(mf::make_MF(mpi, mf::qe_source, outdir, prefix, mf::h5_input_type, 0.0, int(nb)));
+      };
+      auto mf_sym = load(name), mf_nosym = load(name + "_nosym");
+      long nk = mf_sym->nkpts_ibz();
+      REQUIRE(utils::has_translation(mf_sym->symm_list()));
+      REQUIRE(nk < mf_sym->nkpts());
+      REQUIRE(mf_nosym->nkpts_ibz() == mf_sym->nkpts());
+
+      // 2. THC on the same pivots
+      double ecut = ecut_factor * mf_sym->ecutrho();
+      std::string pivots = "pivots_gw_" + name + ".h5";
+      auto pp = methods::make_thc_ptree(ecut, 8, 1024, 1e-3);
+      pp.put("save", pivots);
+      pp.put("ecut_center", "q");
+      pp.put("pivot_selection", "orbit_closed");
+      methods::make_thc_pivots(mf_sym, pp);
+      mpi->comm.barrier();
+      auto pt = methods::make_thc_reader_ptree(0, "", "incore", "", "bdft", 1e-3, ecut, 8, 1024);
+      pt.put("pivot_file", pivots);
+      pt.put("ecut_center", "q");
+      thc_reader_t thc_sym(mf_sym, pt), thc_nosym(mf_nosym, pt);
+      REQUIRE(thc_sym.Np() == thc_nosym.Np());
+
+      // 3. one scGW iteration
+      struct result_t { nda::array<ComplexType, 5> Sigma; nda::array<ComplexType, 4> F, Dm; nda::array<ComplexType, 1> head; double e_hf, e_corr; };
+      auto run = [&](std::shared_ptr<mf::MF>& mf, thc_reader_t& thc, bool fast, std::string const& prefix) {
+        solvers::hf_t hf("ignore_g0", true);
+        solvers::gw_t gw(&ft, "ignore_g0", prefix, fast);
+        solvers::scr_coulomb_t scr_eri(&ft, "rpa", "ignore_g0", fast);
+        simple_dyson dyson(mf.get(), &ft);
+        MBState mb_state(mpi, ft, prefix);
+        auto eri = mb_eri_t(thc, thc);
+        iter_scf::iter_scf_t iter_sol("damping");
+        auto [e_hf, e_corr] = scf_loop(mb_state, dyson, eri, ft, solvers::mb_solver_t(&hf, &gw, &scr_eri), &iter_sol,
+                                       1, false, 1e-9, true);
+        result_t r{nda::array<ComplexType, 5>(mb_state.sSigma_tskij->local()), nda::array<ComplexType, 4>(mb_state.sF_skij->local()),
+                   nda::array<ComplexType, 4>(mb_state.sDm_skij->local()), nda::array<ComplexType, 1>(*mb_state.eps_inv_head), e_hf, e_corr};
+        mpi->comm.barrier();
+        if (mpi->comm.root()) std::remove((prefix + ".mbpt.h5").c_str());
+        mpi->comm.barrier();
+        return r;
+      };
+      REQUIRE(solvers::scr_coulomb_t::pivot_permutation_ineligibility(*mf_sym, thc_sym.dZ_incore(), false).empty());
+      auto fast = run(mf_sym, thc_sym, true, "coqui_ns_fast");
+      auto dense = run(mf_sym, thc_sym, false, "coqui_ns_dense");
+      auto twin = run(mf_nosym, thc_nosym, false, "coqui_ns_nosym");
+
+      // 4. fast against dense (same orbitals)
+      auto rel = [](auto const& A, auto const& B) {
+        double d = 0.0, n = 0.0;
+        for (long i = 0; i < A.size(); ++i) { d += std::norm(A.data()[i] - B.data()[i]); n += std::norm(B.data()[i]); }
+        return std::sqrt(d / n);
+      };
+      double d_sigma = rel(fast.Sigma, dense.Sigma), d_F = rel(fast.F, dense.F), d_Dm = rel(fast.Dm, dense.Dm), d_head = rel(fast.head, dense.head);
+      double d_e = std::max(std::abs(fast.e_hf - dense.e_hf), std::abs(fast.e_corr - dense.e_corr));
+      app_log(0, "{}: Np {}, fast vs dense: Sigma {:.3e}, F {:.3e}, Dm {:.3e}, eps_inv_head {:.3e}, |dE| {:.3e}", name, thc_sym.Np(),
+              d_sigma, d_F, d_Dm, d_head, d_e);
+
+      // 5. fast against the twin: multiplet traces at the IBZ k of the symmetry mean field
+      nda::array<double, 2> ks = mf_sym->kpts_crystal(), kn = mf_nosym->kpts_crystal();
+      std::vector<long> k_of(nk, -1);
+      for (long k = 0; k < nk; ++k)
+        for (long j = 0; j < kn.extent(0); ++j) {
+          double d = 0.0;
+          for (int a = 0; a < 3; ++a) d += std::abs(ks(k, a) - kn(j, a) - std::round(ks(k, a) - kn(j, a)));
+          if (d < 1e-6) k_of[k] = j;
+        }
+      auto traces = [&](auto const& A, bool is_twin) {
+        std::vector<ComplexType> t;
+        for (long k = 0; k < nk; ++k) {
+          REQUIRE(k_of[k] >= 0);
+          long ik = is_twin ? k_of[k] : k, lo = 0;
+          for (long n = 1; n <= nb; ++n) {
+            if (n < nb and mf_sym->eigval()(0, k, n) - mf_sym->eigval()(0, k, n - 1) < 1e-4) continue;
+            if constexpr (nda::get_rank<decltype(A)> == 5) {
+              for (long it = 0; it < A.extent(0); ++it) {
+                ComplexType x = 0.0;
+                for (long i = lo; i < n; ++i) x += A(it, 0, ik, i, i);
+                t.push_back(x);
+              }
+            } else {
+              ComplexType x = 0.0;
+              for (long i = lo; i < n; ++i) x += A(0, ik, i, i);
+              t.push_back(x);
+            }
+            lo = n;
+          }
+        }
+        return nda::array<ComplexType, 1>(nda::basic_array_view<ComplexType, 1, nda::C_layout>({long(t.size())}, t.data()));
+      };
+      double t_sigma = rel(traces(fast.Sigma, false), traces(twin.Sigma, true)), t_F = rel(traces(fast.F, false), traces(twin.F, true));
+      double t_Dm = rel(traces(fast.Dm, false), traces(twin.Dm, true));
+      double t_e = std::max(std::abs(fast.e_hf - twin.e_hf), std::abs(fast.e_corr - twin.e_corr));
+      app_log(0, "{}: fast vs twin without symmetry: Sigma {:.3e}, F {:.3e}, Dm {:.3e}, |dE| {:.3e}", name, t_sigma, t_F, t_Dm, t_e);
+      REQUIRE(d_sigma > 1e-16);   // the fast path is taken
+      // round-off: measured at most 8e-12 in every one of these
+      for (double d : {d_sigma, d_F, d_Dm, d_head, d_e, t_sigma, t_F, t_Dm, t_e}) REQUIRE(d < 1e-9);
+      mpi->comm.barrier();
+      if (mpi->comm.root()) std::remove(pivots.c_str());
+      mpi->comm.barrier();
+    }
   }
 
   TEST_CASE("thc_rpa_qe", "[methods][thc][rpa][qe]") {
