@@ -131,30 +131,33 @@ double eval_corr_energy(comm_t& comm, const imag_axes_ft::IAFT &FT,
   int nw = FT.nw_f();
   auto [nts, ns, nkpts, nbnd, nbnd2] = G_shm.shape();
   nda::array<ComplexType, 2> SigmaG_ws(nw, ns);
-  nda::array<ComplexType, 4> Sigma_tski(nts, ns, nkpts, nbnd);
-  nda::array<ComplexType, 4> G_tski(nts, ns, nkpts, nbnd);
-  nda::array<ComplexType, 4> Sigma_wski(nw, ns, nkpts, nbnd);
-  nda::array<ComplexType, 4> G_wski(nw, ns, nkpts, nbnd);
-  auto SigmaG_ws_1D =
-      nda::reshape(SigmaG_ws, std::array<long, 1>{nw * ns});
-  auto Sigma_w_3D = nda::reshape(
-      Sigma_wski, std::array<long, 3>{nw * ns, nkpts, nbnd});
-  auto G_w_3D = nda::reshape(
-      G_wski, std::array<long, 3>{nw * ns, nkpts, nbnd});
+  SigmaG_ws() = ComplexType(0.0);
 
   int size = comm.size();
   int rank = comm.rank();
   comm.barrier();
-  for (size_t i = rank; i < nbnd; i += size) {
-    Sigma_tski = Sigma_shm.local()(all, all, all, i, all);
-    G_tski = G_shm.local()(all, all, all, all, i);
-    FT.tau_to_w(Sigma_tski, Sigma_wski, imag_axes_ft::fermion);
-    FT.tau_to_w(G_tski, G_wski, imag_axes_ft::fermion);
-    for (size_t ws = 0; ws < nw * ns; ++ws) {
-      for (size_t ik = 0; ik < nkpts; ++ik ) {
-        SigmaG_ws_1D(ws) += k_weight(ik) * nda::blas::dot(Sigma_w_3D(ws, ik, all), G_w_3D(ws, ik, all));
-      }
-    }
+  // 1. SigmaG(iw, s) = sum_k w_k sum_ij Sigma_ij(k) G_ji(k). The items are (s, k, range of i), so that all ranks work also if ns*nk < size:
+  //    nparts ranges of i per (s, k)
+  const long nsk = long(ns) * long(nkpts);
+  const long nparts = std::min<long>(nbnd, (size + nsk - 1) / nsk);
+  for (long item = rank; item < nsk * nparts; item += size) {
+    const long sk = item / nparts, is = sk / nkpts, ik = sk % nkpts;
+    auto [i0, i1] = itertools::chunk_range(0, long(nbnd), nparts, item % nparts);
+    const long ni = i1 - i0;
+    // 2. Sigma_ij(tau) and Gt_ij(tau) = G_ji(tau) of the range, both (tau, i, j)
+    nda::array<ComplexType, 3> Sigma_t = Sigma_shm.local()(all, is, ik, nda::range(i0, i1), all);
+    nda::array<ComplexType, 3> G_t(nts, ni, nbnd);
+    auto G = G_shm.local();
+    for (long it = 0; it < long(nts); ++it)
+      for (long j = 0; j < long(nbnd); ++j)
+        for (long i = 0; i < ni; ++i) G_t(it, i, j) = G(it, is, ik, j, i0 + i);
+    nda::array<ComplexType, 3> Sigma_w(nw, ni, nbnd), G_w(nw, ni, nbnd);
+    FT.tau_to_w(Sigma_t, Sigma_w, imag_axes_ft::fermion);
+    FT.tau_to_w(G_t, G_w, imag_axes_ft::fermion);
+    auto Sigma_w_2D = nda::reshape(Sigma_w, std::array<long, 2>{nw, ni * nbnd});
+    auto G_w_2D = nda::reshape(G_w, std::array<long, 2>{nw, ni * nbnd});
+    for (long iw = 0; iw < nw; ++iw)
+      SigmaG_ws(iw, is) += k_weight(ik) * nda::blas::dot(Sigma_w_2D(iw, all), G_w_2D(iw, all));
   }
   comm.all_reduce_in_place_n(SigmaG_ws.data(), SigmaG_ws.size(),
                              std::plus<>{});
