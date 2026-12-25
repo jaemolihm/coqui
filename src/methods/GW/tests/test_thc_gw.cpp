@@ -822,16 +822,21 @@ namespace bdft_tests {
     REQUIRE(solvers::scr_coulomb_t::pivot_permutation_ineligibility(*mf, false, false).find("in core") != std::string::npos);
   }
 
-  // fits_in_node_memory at the boundary: with 0.6 of the free memory of the node the cache fits alone, and does not fit together with
-  // other arrays of the same size (the margin of 0.4 covers the change of the free memory between the reads).
+  // fits_in_node_memory at the boundary: with 0.6 of the memory left to the job on the node the cache fits alone, and does not fit together with
+  // other arrays of the same size (the margin of 0.4 covers the change of the free memory between the reads). In a Slurm job the memory limit is
+  // below the free memory of an idle node: a cache between the two does not fit.
   TEST_CASE("fits_in_node_memory_boundary", "[methods][thc][gw][pivot_permutation]") {
     auto& mpi = utils::make_unit_test_mpi_context();
-    double avail_node = 0.0;   // free memory of this node, as read by the node root
-    if (mpi->node_comm.root()) avail_node = double(utils::read_proc_mem().mem_available_kb) * 1024.0;
-    mpi->node_comm.broadcast_n(&avail_node, 1, 0);
+    std::array<double, 2> left = utils::node_memory_left();
+    mpi->node_comm.broadcast_n(left.data(), 2, 0);
+    const double avail_node = std::min(left[0], left[1]);   // memory left to the job on this node, as read by the node root
     double cache_per_rank = 0.6 * avail_node / double(mpi->node_comm.size());
     REQUIRE(solvers::scr_coulomb_t::fits_in_node_memory(*mpi, cache_per_rank, 0.0));
     REQUIRE(not solvers::scr_coulomb_t::fits_in_node_memory(*mpi, cache_per_rank, cache_per_rank));
+    if (1.02 * left[1] < left[0]) {
+      REQUIRE(not solvers::scr_coulomb_t::fits_in_node_memory(*mpi, 1.02 * left[1] / double(mpi->node_comm.size()), 0.0));
+    } else if (mpi->comm.root())
+      WARN("the memory limit of the job is not below the free memory: its use is not tested here");
   }
 
   // head of the inverse dielectric function. The fast symmetry path (pivot_permutation) computes one of the blocks (o, o') and (o', o) of

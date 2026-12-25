@@ -77,24 +77,26 @@ namespace solvers {
   bool scr_coulomb_t::fits_in_node_memory(utils::mpi_context_t<mpi3::communicator>& mpi, double cache_bytes_per_rank,
                                           double other_bytes_per_rank, std::string const& what, std::string const& otherwise,
                                           double shm_bytes_per_rank) {
-    // 1. bytes of the cache, of the other arrays and of the /dev/shm part per node; free memory and free /dev/shm of the node root
+    // 1. bytes of the cache, of the other arrays and of the /dev/shm part per node; on the node root the free memory, the room below the
+    //    memory limit of the job and the free /dev/shm
     std::array<double, 3> bytes_node = {cache_bytes_per_rank, other_bytes_per_rank, shm_bytes_per_rank};
-    std::array<double, 2> free_node = {0.0, 0.0};
+    std::array<double, 3> free_node = {0.0, 0.0, 0.0};
     mpi.node_comm.all_reduce_in_place_n(bytes_node.data(), 3, std::plus<>{});
     if (mpi.node_comm.root()) {
-      free_node[0] = double(utils::read_proc_mem().mem_available_kb) * 1024.0;
+      auto left = utils::node_memory_left();
       struct statvfs vfs;
-      free_node[1] = ::statvfs("/dev/shm", &vfs) == 0 ? double(vfs.f_bavail) * double(vfs.f_frsize) : 0.0;
+      free_node = {left[0], left[1], 0.0};
+      free_node[2] = ::statvfs("/dev/shm", &vfs) == 0 ? double(vfs.f_bavail) * double(vfs.f_frsize) : 0.0;
     }
-    mpi.node_comm.broadcast_n(free_node.data(), 2, 0);
-    const double avail_node = free_node[0];
-    // 2. the cache fits if it and the other arrays alive with it fit in the free memory, and its /dev/shm part in the free /dev/shm,
+    mpi.node_comm.broadcast_n(free_node.data(), 3, 0);
+    const double avail_node = std::min(free_node[0], free_node[1]);
+    // 2. the cache fits if it and the other arrays alive with it fit in the memory left, and its /dev/shm part in the free /dev/shm,
     //    of every node; all ranks take the same decision
-    int fits = (bytes_node[0] + bytes_node[1] <= free_node[0] && bytes_node[2] <= free_node[1]) ? 1 : 0;   // true if every node has room
+    int fits = (bytes_node[0] + bytes_node[1] <= avail_node && bytes_node[2] <= free_node[2]) ? 1 : 0;   // true if every node has room
     mpi.comm.all_reduce_in_place_n(&fits, 1, boost::mpi3::min<>{});
     app_log(2, "    - {}: {:.1f} GB on this node ({:.1f} GB in /dev/shm, {:.1f} GB free there), {:.1f} GB for the other arrays alive with it, "
-               "{:.1f} GB free memory (rank 0's node): {}",
-            what, bytes_node[0] / 1e9, bytes_node[2] / 1e9, free_node[1] / 1e9, bytes_node[1] / 1e9, avail_node / 1e9, fits ? "cached" : fmt::format("not cached ({})", otherwise));
+               "{:.1f} GB free memory, {:.1f} GB below the memory limit of the job (rank 0's node): {}",
+            what, bytes_node[0] / 1e9, bytes_node[2] / 1e9, free_node[2] / 1e9, bytes_node[1] / 1e9, free_node[0] / 1e9, free_node[1] / 1e9, fits ? "cached" : fmt::format("not cached ({})", otherwise));
     return fits == 1;
   }
 

@@ -342,6 +342,7 @@ void lr_driver::lr_setup(
   // The order is verified against the actual Π and Σ workspaces at use.
   std::optional<std::vector<long>> G_cols;
   long packed_G_elements = -1;
+  double t_node_factor = 1.0;
   if (K.sigma_G_dW && p.stars && _nkpts > 1 && !utils::debug_gemm_ft()) {
     utils::check(W_ops && W_ops->dW_tRPQ, "field G cache requires the W(t,R) layout");
     auto const& stars = *p.stars;
@@ -356,6 +357,7 @@ void lr_driver::lr_setup(
     packed_G_elements = _mpi->comm.all_reduce_value(local, std::plus<>{});
     long node = _mpi->node_comm.all_reduce_value(local, std::plus<>{});
     long largest = _mpi->comm.all_reduce_value(node, mpi3::max<>{});
+    t_node_factor = double(largest) * _mpi->internode_comm.size() / double(packed_G_elements);
     constexpr double pair_GiB = 2.0 * sizeof(ComplexType) / (1L << 30);
     app_log(2, "field_ibz: compact G^R pair {:.3f} GiB global, {:.3f} GiB largest node",
             pair_GiB * packed_G_elements, pair_GiB * largest);
@@ -378,6 +380,7 @@ void lr_driver::lr_setup(
   mem.inner_hist = inner_hist;
   if (p.tr_pairing && K.sigma_G_dW) mem.n_tr_reps = utils::make_tr_pair_map(_MF->kpts_crystal(), _lr_dyson.q_vec()).reps.size();
   mem.packed_G_elements = packed_G_elements;
+  mem.t_node_factor = t_node_factor;
   mem.response_slots = G_cols && active_W(*W_ops,p) && !p.embedding && !p.split_sigma_terms && K.sigma_dG_W
       ? active_W(*W_ops,p)->global_shape()[1] : _nkpts;
   // true if the irrep blocks keep a second copy of W_full(q), with one rank per matrix (with tr_pairing the copies of the
@@ -1349,9 +1352,10 @@ void lr_driver::print_memory_estimate(lr_params const& p, lr_W_operands const* o
   const std::array<const char*, N_LIFE> life_str = {"persistent", "Dyson step", "ΔΠ step", "W step", "ΔΣ step",
                                                     "hessian evaluation"};
 
-  // {name, shape string, # elements, is_distributed, lifetime, is distributed over q}
-  struct entry_t { std::string name; std::string shape; double nelem; bool dist; life_t life; bool q_dist = false; };
+  // {name, shape string, # elements, is_distributed, lifetime, is distributed over q, is a compact field array of the τ pools}
+  struct entry_t { std::string name; std::string shape; double nelem; bool dist; life_t life; bool q_dist = false; bool t_dist = false; };
   std::vector<entry_t> arrays;
+  double caches_per_node_GiB = 0.0;   // the ΔG^R caches of allocate_dG_R_caches, listed at their full size
 
   auto band5  = [&](long n0) { return double(n0) * ns * nki * nb * nb; };  // (n0,ns,nk_ibz,nb,nb)
   auto resp5  = [&](long n0) { return double(n0) * ns * nkr * nb * nb; };  // (n0,ns,nkr,nb,nb)
@@ -1445,7 +1449,7 @@ void lr_driver::print_memory_estimate(lr_params const& p, lr_W_operands const* o
   if (any_Sigma) {
     if (operands && operands->dW_tRPQ && operands->dW_tRPQ->global_shape()[3] == 1) {
       auto columns = operands->dW_tRPQ->global_shape()[2];
-      arrays.push_back({"dW_tRPQ", "(t,R,local columns)", double(nth)*nq*columns, true, PERSIST});
+      arrays.push_back({"dW_tRPQ", "(t,R,local columns)", double(nth)*nq*columns, true, PERSIST, false, true});
     } else arrays.push_back({"dW_tRPQ", shp4a(nth), aux4(nth), true, PERSIST});
   }
   if (p.exchange_static_W || p.precond_hsex) {
@@ -1465,8 +1469,12 @@ void lr_driver::print_memory_estimate(lr_params const& p, lr_W_operands const* o
   if (needs_dW) {
     auto G_shape = mem.packed_G_elements >= 0 ? "(t,s,R,local columns)" : shp5a(nth);
     double G_size = mem.packed_G_elements >= 0 ? double(mem.packed_G_elements) : aux5(nth);
-    arrays.push_back({"dG_tsRPQ",      G_shape, G_size, true, PERSIST});
-    arrays.push_back({"dG_mtau_tsRPQ", G_shape, G_size, true, PERSIST});
+    arrays.push_back({"dG_tsRPQ",      G_shape, G_size, true, PERSIST, false, true});
+    arrays.push_back({"dG_mtau_tsRPQ", G_shape, G_size, true, PERSIST, false, true});
+    if (on_stars) {
+      arrays.push_back({"ΔG^R caches (if they fit)", "2x" + G_shape, 2.0 * G_size, true, PERSIST, false, true});
+      caches_per_node_GiB = gib(2.0 * G_size) / n_nodes * mem.t_node_factor;
+    }
     if (mem.n_tr_reps > 0) {
       // tr_pairing: compact W_full(rep) and W_full(rep+Q) of the TR-pair representatives, next to the full W_full
       auto aux4r = [&](long n0) { return double(n0) * mem.n_tr_reps * NP * NP; };
@@ -1549,7 +1557,7 @@ void lr_driver::print_memory_estimate(lr_params const& p, lr_W_operands const* o
   std::array<double, N_LIFE> step_GiB{};                            // per node
   for (auto const& a : arrays) {
     const double g = gib(a.nelem);
-    const double g_node = a.dist ? g / n_nodes * (a.q_dist ? mem.q_node_factor : 1.0) : g;
+    const double g_node = a.dist ? g / n_nodes * (a.q_dist ? mem.q_node_factor : a.t_dist ? mem.t_node_factor : 1.0) : g;
     if (a.life == PERSIST) {
       (a.dist ? dist_GiB : shared_GiB) += g;
       if (a.dist) dist_per_node_GiB += g_node;
@@ -1583,15 +1591,19 @@ void lr_driver::print_memory_estimate(lr_params const& p, lr_W_operands const* o
             _gcr ? "GCR" : "DIIS");
   if (mem.q_node_factor > 1.0)
     app_log(2, "    (arrays distributed over q: busiest node holds {:.3f} of an even share)", mem.q_node_factor);
+  if (mem.t_node_factor > 1.0)
+    app_log(2, "    (W(t,R), G^R pair, ΔG^R caches: busiest node holds {:.3f} of an even share)", mem.t_node_factor);
 
   app_log(1, "  Estimated LR memory (persistent): {:.3f} GiB/node", total_per_node_GiB);
   app_log(1, "  Estimated LR memory (peak):       {:.3f} GiB/node", peak_per_node_GiB);
   // Outside the listed arrays, per rank; the range is that of measured runs (0.2 to 1.2 GiB per rank)
   const long ranks_per_node = (_mpi->comm.size() + n_nodes - 1) / n_nodes;
   app_log(1, "  Peak with the unlisted memory included:  {:.1f} to {:.1f} GiB/node (0.2 to 1.2 GiB per rank in measured runs: "
-             "Python, libraries, MPI, aux-array redistribute buffers, imbalance{})",
-          peak_per_node_GiB + 0.2 * ranks_per_node, peak_per_node_GiB + 1.2 * ranks_per_node,
-          on_stars ? "; optional response-star caches excluded" : "");
+             "Python, libraries, MPI, aux-array redistribute buffers, imbalance)",
+          peak_per_node_GiB + 0.2 * ranks_per_node, peak_per_node_GiB + 1.2 * ranks_per_node);
+  if (caches_per_node_GiB > 0.0)
+    app_log(1, "  Of it the ΔG^R caches:            {:.3f} GiB/node, allocated only if they fit in the memory left to the job",
+            caches_per_node_GiB);
   app_log(2, "");
 }
 

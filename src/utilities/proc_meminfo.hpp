@@ -36,8 +36,11 @@
 #ifndef COQUI_UTILITIES_PROC_MEMINFO_HPP
 #define COQUI_UTILITIES_PROC_MEMINFO_HPP
 
+#include <algorithm>
+#include <array>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <string>
 
 #include "IO/app_loggers.h"
@@ -121,6 +124,34 @@ inline proc_mem_t read_proc_mem() {
   }
 #endif
   return m;
+}
+
+/**
+ * Bytes that this job can still allocate on the node: {free memory of the node, room below its memory limit}.
+ *
+ * The first is MemAvailable. The second is the smallest room of the memory cgroups (v2) that hold this process, infinity
+ * without a limit: Slurm sets memory.max of the job (MaxRAMPercent of the RAM) and kills the job above it, while MemAvailable
+ * knows nothing of it. Room = memory.max - memory.current + page cache of files, which the kernel drops before it kills.
+ * Called by scr_coulomb_t::fits_in_node_memory.
+ */
+inline std::array<double, 2> node_memory_left() {
+  std::array<double, 2> left = {double(read_proc_mem().mem_available_kb) * 1024.0, std::numeric_limits<double>::infinity()};
+  // 1. The cgroup of this process: the line "0::/path" of /proc/self/cgroup
+  std::string line, path;
+  for (std::ifstream f("/proc/self/cgroup"); std::getline(f, line);)
+    if (line.rfind("0::", 0) == 0) path = line.substr(3);
+  // 2. The smallest room of it and of its parents
+  for (; path.size() > 1; path.erase(path.rfind('/'))) {
+    const std::string dir = "/sys/fs/cgroup" + path;
+    double limit = 0.0, used = 0.0;
+    if (not (std::ifstream(dir + "/memory.max") >> limit) or not (std::ifstream(dir + "/memory.current") >> used)) continue;   // "max": no limit
+    std::string key;
+    double bytes = 0.0;
+    for (std::ifstream f(dir + "/memory.stat"); f >> key >> bytes;)
+      if (key == "inactive_file" or key == "active_file") used -= bytes;
+    left[1] = std::min(left[1], limit - used);
+  }
+  return left;
 }
 
 inline void memlog(std::string const& tag, int io_lvl = 3) {
