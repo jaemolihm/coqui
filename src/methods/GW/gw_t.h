@@ -303,6 +303,7 @@ namespace methods {
       std::string& output() { return _output; }
       std::string& div_treatment() { return _div_treatment; }
       bool pivot_permutation() const { return _pivot_permutation; }
+      utils::TimerManager& timer() { return _Timer; }
 
     };
   } // solvers

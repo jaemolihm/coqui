@@ -1117,7 +1117,7 @@ namespace bdft_tests {
       // 3. one scGW iteration
       struct result_t { nda::array<ComplexType, 5> Sigma; nda::array<ComplexType, 4> F, Dm; nda::array<ComplexType, 1> head; double e_hf, e_corr; };
       auto run = [&](std::shared_ptr<mf::MF>& mf, thc_reader_t& thc, bool fast, std::string const& prefix) {
-        solvers::hf_t hf("ignore_g0", true);
+        solvers::hf_t hf("ignore_g0", fast);
         solvers::gw_t gw(&ft, "ignore_g0", prefix, fast);
         solvers::scr_coulomb_t scr_eri(&ft, "rpa", "ignore_g0", fast);
         simple_dyson dyson(mf.get(), &ft);
@@ -1126,6 +1126,11 @@ namespace bdft_tests {
         iter_scf::iter_scf_t iter_sol("damping");
         auto [e_hf, e_corr] = scf_loop(mb_state, dyson, eri, ft, solvers::mb_solver_t(&hf, &gw, &scr_eri), &iter_sol,
                                        1, false, 1e-9, true);
+        // the paths that ran: these timers are started by the pivot_permutation kernels only
+        auto ran = [](utils::TimerManager& t, std::string const& name) { return t.has(name) and t.elapsed(name) > 0.0; };
+        REQUIRE(ran(hf.timer(), "SETUP") == fast);
+        REQUIRE(ran(gw.timer(), "SIGMA_UNPACK_ORBITS") == fast);
+        REQUIRE(ran(scr_eri.timer(), "PI_UNPACK_ORBITS") == fast);
         result_t r{nda::array<ComplexType, 5>(mb_state.sSigma_tskij->local()), nda::array<ComplexType, 4>(mb_state.sF_skij->local()),
                    nda::array<ComplexType, 4>(mb_state.sDm_skij->local()), nda::array<ComplexType, 1>(*mb_state.eps_inv_head), e_hf, e_corr};
         mpi->comm.barrier();
@@ -1185,7 +1190,6 @@ namespace bdft_tests {
       double t_Dm = rel(traces(fast.Dm, false), traces(twin.Dm, true));
       double t_e = std::max(std::abs(fast.e_hf - twin.e_hf), std::abs(fast.e_corr - twin.e_corr));
       app_log(0, "{}: fast vs twin without symmetry: Sigma {:.3e}, F {:.3e}, Dm {:.3e}, |dE| {:.3e}", name, t_sigma, t_F, t_Dm, t_e);
-      REQUIRE(d_sigma > 1e-16);   // the fast path is taken
       // round-off: measured at most 8e-12 in every one of these
       for (double d : {d_sigma, d_F, d_Dm, d_head, d_e, t_sigma, t_F, t_Dm, t_e}) REQUIRE(d < 1e-9);
       mpi->comm.barrier();
