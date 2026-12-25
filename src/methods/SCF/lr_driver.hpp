@@ -517,7 +517,7 @@ private:
   /// Average a ΔF or ΔΣ kernel output over the little group of each k (field_ibz; no-op without response stars).
   /// Called by apply_kernel and apply_kernel_gw inside the timer of the kernel that produced it.
   template<typename Array_t>
-  void average_little_group(Array_t& a, const lr_params& p);
+  void average_little_group(Array_t& a, const lr_params& p, std::optional<std::vector<long>> const& lead = std::nullopt);
 
   /**
    * Apply one whole kernel — the operator's p.kernel or the preconditioner's

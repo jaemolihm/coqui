@@ -222,6 +222,24 @@ namespace methods {
           thc_reader_t& thc,
           const nda::array<ComplexType, 1>& delta_eps_inv_head);
 
+    /**
+     * With `defer`, evaluate_sigma and evaluate_sigma_DeltaG leave ΔΣ(τ) on the τ slabs of each node (sigma_tau_points; the divergence
+     * correction acts on them alone), and the caller completes the array with complete_sigma after its own per-τ steps. Nothing is deferred
+     * if the node slabs are not used (the node sums the arrays). Set by lr_driver::apply_kernel_gw before every call.
+     */
+    void defer_sigma_gather(bool defer) { _defer_gather = defer; }
+
+    /// The τ indices of ΔΣ that this node holds after the last evaluation: its slabs and their reflections if the gather was deferred, else
+    /// all nt. Ascending.
+    std::vector<long> sigma_tau_points(long nt) const;
+
+    /// Completes a deferred ΔΣ over the nodes (no-op if nothing was deferred). Collective.
+    void complete_sigma(sArrv_5D_t& sDeltaSigma_tskij) {
+      if (_defer_gather and _sigma_node_t_range) _complete_sigma_over_nodes(sDeltaSigma_tskij);
+    }
+    /// true: ΔΣ of the last evaluation holds only sigma_tau_points until complete_sigma
+    bool sigma_gather_deferred() const { return _defer_gather and _sigma_node_t_range.has_value(); }
+
     /// Print the LR Sigma timer block (header + subclocks) at log level `level`.
     inline void print_timers(int level = 2) {
       app_log(level, "\n  LR_GW timers");
@@ -332,6 +350,7 @@ namespace methods {
       // of the W τ grid (the range of this rank's node): the node's ΔΣ slabs are then complete once its pools have finished, and
       // _complete_sigma_over_nodes gathers them instead of summing the arrays
       std::optional<std::array<long, 2>> _sigma_node_t_range;
+      bool _defer_gather = false;   // true: the caller completes ΔΣ over the nodes (defer_sigma_gather)
       std::optional<math::shm::shared_array<nda::array_view<ComplexType,3>>> _field_slab;
       std::optional<math::shm::shared_array<nda::array_view<ComplexType,3>>> _w_slab;
       std::optional<dArr_loc_4D_t> _dG_skPQ;

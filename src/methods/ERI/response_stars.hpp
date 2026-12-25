@@ -333,7 +333,10 @@ struct response_stars {
   /// error; lr_driver warns if it is large, since then a kernel term breaks the symmetry. The error must not reach the next iteration: the
   /// lift to the star and the unpacking of the pivot pair orbits assume the law, and turn a part of ΔG that breaks it into a ΔG_PQ
   /// that is not of the form X M X†, which large cancelling V_PQ and W_PQ amplify.
-  double project_little_group(auto& mpi, auto& a, star_character const& character) const {
+  /// `lead`: the leading indices l to process, if the node holds only those (ΔΣ before lr_gw::complete_sigma); every node is then called with its
+  /// own disjoint list and the returned ratio is over all nodes.
+  double project_little_group(auto& mpi, auto& a, star_character const& character,
+                              std::optional<std::vector<long>> const& lead = std::nullopt) const {
     const long nb = sewing_right.shape()[1], nk = k.representatives.size();
     auto m = nda::reshape(a.local(), std::array<long, 3>{a.local().size()/(nb*nb), nb, nb});
     utils::check(m.extent(0) % nk == 0, "response_stars::project_little_group: {} matrices on {} slots", m.extent(0), nk);
@@ -342,11 +345,13 @@ struct response_stars {
     for (long i = k.rep.size(); i < long(k.target.size()); ++i) stabilizers[k.slot[k.target[i]]].push_back(i);
     // 2. The average, striped over the ranks of the node with the slot as the slow index: the group order differs between the slots
     const long nl = m.extent(0) / nk;
+    const long nl_here = lead ? long(lead->size()) : nl;
     nda::array<ComplexType, 2> tmp(nb, nb), rot(nb, nb), sum(nb, nb);
     double norms[2]{};   // ||P a - a||², ||a||² of this node
-    for (long n = mpi.node_comm.rank(); n < m.extent(0); n += mpi.node_comm.size()) {
-      const long slot = n / nl;
-      auto mj = m((n % nl) * nk + slot, nda::ellipsis{});
+    for (long n = mpi.node_comm.rank(); n < nl_here * nk; n += mpi.node_comm.size()) {
+      const long slot = n / nl_here;
+      const long l = lead ? (*lead)[n % nl_here] : n % nl;
+      auto mj = m(l * nk + slot, nda::ellipsis{});
       norms[1] += std::pow(nda::frobenius_norm(mj), 2);
       auto const& group = stabilizers[slot];
       if (group.empty()) continue;
@@ -362,6 +367,7 @@ struct response_stars {
     }
     a.node_sync();
     mpi.node_comm.all_reduce_in_place_n(norms, 2, std::plus<>{});
+    if (lead) mpi.internode_comm.all_reduce_in_place_n(norms, 2, std::plus<>{});   // the nodes hold disjoint τ
     return norms[1] > 0.0 ? std::sqrt(norms[0] / norms[1]) : 0.0;
   }
 

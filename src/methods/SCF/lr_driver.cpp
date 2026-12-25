@@ -128,7 +128,7 @@ lr_driver::lr_driver(simple_dyson& dyson, nda::array<double, 1> const& q_vec)
                   "LR_DRIVER_PRESETUP", "LR_DRIVER_SETUP_G_TAU", "LR_DRIVER_SETUP_W", "LR_DRIVER_SETUP_G_R",
                   "LR_DRIVER_SETUP_DELTAMU", "LR_DRIVER_SETUP_ALLOC", "LR_DRIVER_SETUP_IBC", "LR_RESET",
                   "LR_DYSON", "LR_HF", "LR_GW_SIGMA",
-                   "LR_GW_PI", "LR_GW_PI_WAIT", "LR_GW_W", "LR_QPGW_STATIC",
+                   "LR_GW_SIGMA_LITTLE_GROUP", "LR_GW_PI", "LR_GW_PI_WAIT", "LR_GW_W", "LR_QPGW_STATIC",
                    "LR_ITER_ALG", "LR_PRECOND", "LR_PRECOND_START", "LR_SAVE", "LR_CONVERGENCE",
                    "LR_FINAL_KERNEL"}) {
     _Timer.add(v);
@@ -602,10 +602,10 @@ void lr_driver::allocate_dG_R_caches(const lr_params& p, long field_slots, long 
 }
 
 template<typename Array_t>
-void lr_driver::average_little_group(Array_t& a, const lr_params& p) {
+void lr_driver::average_little_group(Array_t& a, const lr_params& p, std::optional<std::vector<long>> const& lead) {
   // field_ibz: remove the numerical error that breaks the little group of k from a kernel output (response_stars::project_little_group)
   if (p.stars)
-    _little_group_defect = std::max(_little_group_defect, p.stars->project_little_group(*_mpi, a, p.character));
+    _little_group_defect = std::max(_little_group_defect, p.stars->project_little_group(*_mpi, a, p.character, lead));
 }
 
 void lr_driver::apply_kernel_gw(
@@ -621,6 +621,23 @@ void lr_driver::apply_kernel_gw(
   const auto* dc = (p.embedding && p.embedding->dc) ? &(*p.embedding->dc) : nullptr;
   nda::array<long, 1> kpq_map;  // the k+Q (= q+Q) map; local_projection takes it 64-bit
   if (p.embedding) kpq_map = nda::array<long, 1>(_lr_dyson.kpq_map());
+  // ΔΣ(τ) stays on the τ slabs of each node through the per-τ steps (divergence correction, little-group average) and is gathered after them.
+  // The upfold of the embedding needs every τ, and the split terms are summed over all τ.
+  gw_solver.defer_sigma_gather(!p.embedding && !p.split_sigma_terms);
+  // The little-group average of ΔΣ on the τ this node holds, then the gather over the nodes
+  auto average_and_complete_sigma = [&]() {
+    std::optional<std::vector<long>> lead;
+    if (gw_solver.sigma_gather_deferred()) {
+      // the leading axes of ΔΣ are (τ, spin)
+      lead.emplace();
+      for (long it : gw_solver.sigma_tau_points(_nts))
+        for (long s = 0; s < _ns; ++s) lead->push_back(it * _ns + s);
+    }
+    _Timer.start("LR_GW_SIGMA_LITTLE_GROUP");
+    average_little_group(sSigma_tskij_out, p, lead);
+    _Timer.stop("LR_GW_SIGMA_LITTLE_GROUP");
+    gw_solver.complete_sigma(sSigma_tskij_out);
+  };
   if (!p.kernel.sigma_G_dW) {
     // Term 1 only: ΔΣ = -ΔG ⊙ W_c
     _Timer.start("LR_GW_SIGMA");
@@ -639,7 +656,7 @@ void lr_driver::apply_kernel_gw(
       local_projection::upfold_accumulate(sSigma_tskij_out, dSigma_imp_tsIab, p.embedding->C_skIai, p.embedding->W_rng,
                                           &kpq_map, ComplexType(1.0));
     }
-    average_little_group(sSigma_tskij_out, p);
+    average_and_complete_sigma();
     _Timer.stop("LR_GW_SIGMA");
     _mpi->comm.barrier();
     return;
@@ -763,7 +780,7 @@ void lr_driver::apply_kernel_gw(
     local_projection::upfold_accumulate(sSigma_tskij_out, dSigma_imp_tsIab, p.embedding->C_skIai, p.embedding->W_rng,
                                         &kpq_map, ComplexType(1.0));
   }
-  average_little_group(sSigma_tskij_out, p);
+  average_and_complete_sigma();
   _mpi->comm.barrier();
   _Timer.stop("LR_GW_SIGMA");
 }
@@ -1770,6 +1787,8 @@ void lr_driver::print_timers(solvers::lr_rpa_pi* pi_solver,
   app_log(2, "      - LR GW W (total):        {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_GW_W"), _Timer.number_of_calls("LR_GW_W"));
   if (scr_solver) scr_solver->print_subclocks(2, sub_indent);
   app_log(2, "      - LR GW Sigma (total):    {0:8.3f} sec  {1:4d} calls", _Timer.elapsed("LR_GW_SIGMA"), _Timer.number_of_calls("LR_GW_SIGMA"));
+  app_log(2, "{0}  - little-group average:      {1:8.3f} sec  {2:4d} calls", sub_indent, _Timer.elapsed("LR_GW_SIGMA_LITTLE_GROUP"),
+          _Timer.number_of_calls("LR_GW_SIGMA_LITTLE_GROUP"));
   // Summed over both Σ evaluators.
   if (gw_solver or gw_solver_term2)
     solvers::lr_gw::print_subclocks_all(2, sub_indent, {gw_solver, gw_solver_term2});

@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <optional>
 
 #include "mpi3/communicator.hpp"
@@ -822,8 +823,8 @@ namespace methods {
       sDeltaSigma_tskij.communicator()->barrier();
       _Timer.stop("SIGMA_FINAL_WAIT");
       if (_sigma_node_t_range) {
-        // Gather the slabs of each node
-        _complete_sigma_over_nodes(sDeltaSigma_tskij);
+        // Gather the slabs of each node, unless the caller does it after its per-τ steps
+        if (!_defer_gather) _complete_sigma_over_nodes(sDeltaSigma_tskij);
       } else {
         // Sum the arrays over the nodes
         sDeltaSigma_tskij.all_reduce_parallel();
@@ -960,6 +961,24 @@ namespace methods {
       }
     }
 
+
+    // =========================================================================
+    // sigma_tau_points: the τ indices of ΔΣ that this node holds
+    // =========================================================================
+    std::vector<long> lr_gw::sigma_tau_points(long nt) const {
+      std::vector<long> points;
+      if (!sigma_gather_deferred()) {
+        // ΔΣ is complete: every τ
+        points.resize(nt);
+        std::iota(points.begin(), points.end(), 0L);
+        return points;
+      }
+      // Deferred: the forward slabs [t0, t1) of the node and the reflected slabs nt-1-it of those with it < nt/2
+      auto const [t0, t1] = *_sigma_node_t_range;
+      for (long it = t0; it < t1; ++it) points.push_back(it);
+      for (long it = std::min(t1, nt / 2) - 1; it >= t0; --it) points.push_back(nt - 1 - it);
+      return points;
+    }
 
     // =========================================================================
     // _complete_sigma_over_nodes: ΔΣ(τ) from the τ slabs of each node
@@ -1103,8 +1122,10 @@ namespace methods {
         const bool compact_sigma = (_stars && sDeltaSigma_tskij.shape()[2] == long(nout) && long(nout) < MF->nkpts());
         const bool use_ibz_G = (is_unpert_G && _ibz_G_map && DeltaG_tskij.shape(2) == _ibz_G_map->nk_ibz);
         const bool compact_G = (!use_ibz_G && _stars && DeltaG_tskij.shape(2) == long(nout) && long(nout) < MF->nkpts());
-        for (size_t tsk = node_rank; tsk < nts * ns * nout; tsk += node_size) {
-          size_t it = tsk / (ns * nout);
+        // Only the τ of this node if ΔΣ is completed over the nodes later
+        const auto taus = sigma_tau_points(nts);
+        for (size_t tsk = node_rank; tsk < taus.size() * ns * nout; tsk += node_size) {
+          size_t it = taus[tsk / (ns * nout)];
           size_t is = (tsk / nout) % ns;
           size_t slot = tsk % nout;
           size_t ik = _stars ? _stars->k.representatives[slot] : slot;
