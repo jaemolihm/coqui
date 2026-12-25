@@ -1342,7 +1342,8 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
                                      std::optional<nda::array<ComplexType, 3>> const& DeltaV_qPQ_root,
                                      const lr_local_inputs* local,
                                      std::optional<nda::array<ComplexType, 6>> const& DeltaH_mwskij_root,
-                                     bool replace_lr_results) {
+                                     bool replace_lr_results,
+                                     const imag_axes_ft::IAFT* ft_in) {
   const double start = MPI_Wtime();
   auto mf = eri.corr_eri->get().MF();
   auto& mpi = eri.corr_eri->get().mpi();
@@ -1673,8 +1674,8 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   }
   lr_init_timer.start("LR_INIT");
 
-  // Read IAFT from checkpoint
-  imag_axes_ft::IAFT ft(imag_axes_ft::read_iaft(input_file, false));
+  // IAFT of the checkpoint: the caller's, else read from it
+  imag_axes_ft::IAFT ft(ft_in ? *ft_in : imag_axes_ft::read_iaft(input_file, false));
 
   record_lr_grid(*mpi, prefix, output, ft, /*replaces_results=*/replace_lr_results);
 
@@ -2285,7 +2286,8 @@ template std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_calc
     std::optional<nda::array<ComplexType, 3>> const&,
     const lr_local_inputs*,
     std::optional<nda::array<ComplexType, 6>> const&,
-    bool);
+    bool,
+    const imag_axes_ft::IAFT*);
 
 
 /**
@@ -2362,7 +2364,7 @@ run_phonon_calc(eri_t &eri, ptree const& pt, nda::array<double, 1> const& q_vec)
     const double lr_start = MPI_Wtime();
     app_log(2, "run_phonon_calc timer: {:<52s} {:9.3f} s", "bare e-ph vertex", lr_start - vertex_start);
     auto result = run_lr_calc(eri, pt, q_vec, g_mskij, std::nullopt, std::nullopt, std::nullopt, nullptr, std::nullopt,
-                              /*replace_lr_results=*/true);
+                              /*replace_lr_results=*/true, &ft);
     app_log(2, "run_phonon_calc timer: {:<52s} {:9.3f} s", "run_lr_calc", MPI_Wtime() - lr_start);
     app_log(2, "run_phonon_calc timer: {:<52s} {:9.3f} s", "total", MPI_Wtime() - start);
     return result;

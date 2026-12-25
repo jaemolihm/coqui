@@ -277,6 +277,8 @@ struct lr_local_inputs {
  *                            DeltaSigma_imp_tsIab (nt, ns, 1, n, n) are then written per mode too.
  * @param replace_lr_results - [INPUT] true (run_phonon_calc): the linear_response/ and linear_response_efield/ groups
  *                            of earlier runs are deleted from the output right before the first result is written.
+ * @param ft_in            - [INPUT] the IAFT of the checkpoint `prefix` if the caller has read it (run_phonon_calc), else
+ *                            nullptr and it is read here.
  * Every other option is read from `pt`; the key list is on the definition in MBPT_drivers.cpp.
  * @return Per-perturbation (number of iterations, final Δμ), each of length nmodes
  */
@@ -290,7 +292,8 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
                                      std::optional<nda::array<ComplexType, 3>> const& DeltaV_qPQ_root = std::nullopt,
                                      const lr_local_inputs* local = nullptr,
                                      std::optional<nda::array<ComplexType, 6>> const& DeltaH_mwskij_root = std::nullopt,
-                                     bool replace_lr_results = false);
+                                     bool replace_lr_results = false,
+                                     const imag_axes_ft::IAFT* ft_in = nullptr);
 
 /// Drop the W operands and eps^-1 heads kept by run_lr_calc or run_lr_efield_calc with reuse_W = true. No-op if none is kept.
 void release_lr_W_cache();
