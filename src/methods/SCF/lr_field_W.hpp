@@ -97,8 +97,8 @@ void check_field_W_symmetry(auto& mpi, response_stars const& stars, std::string 
   });
   mpi.comm.all_reduce_in_place_n(norms, 2, std::plus<>{});
   double err = std::sqrt(norms[0] / std::max(norms[1], 1e-300));
-  app_log(2, "field_ibz: {} relative L2 {:.3e}", name, err);
-  utils::check(err < 1e-7, "field_ibz: {} violates spatial or time-reversal symmetry (relative L2 {:.3e})", name, err);
+  app_log(2, "response stars: {} relative L2 {:.3e}", name, err);
+  utils::check(err < 1e-7, "response stars: {} violates spatial or time-reversal symmetry (relative L2 {:.3e})", name, err);
 }
 
 /// Equilibrium W of the unfold-free Γ parent path (field_ibz): the B3 solve on the parent IBZ q points, one bounded-memory,
@@ -130,7 +130,7 @@ inline void assemble_field_W_from_parent_B3(
   double lap_start = start;
   auto lap = [&](char const* step) {  // wall time since the previous lap, logged at the end of each step
     const double now = MPI_Wtime();
-    app_log(2, "field_ibz: parent B3 step {:<46s} {:9.3f} s", step, now - lap_start);
+    app_log(2, "response stars: parent B3 step {:<46s} {:9.3f} s", step, now - lap_start);
     lap_start = now;
   };
 
@@ -190,7 +190,7 @@ inline void assemble_field_W_from_parent_B3(
     for (long i = 0; i < nq_p * nh; ++i)
       utils::check(seen[i] == 1, "field W parent B3: matrix (q={}, iw={}) solved {} times (expected 1)",
                    i / nh, i % nh, seen[i]);
-    app_log(2, "field_ibz: parent equilibrium W via B3 solved ({} q x {} w) in {:.3f} s",
+    app_log(2, "response stars: parent equilibrium W via B3 solved ({} q x {} w) in {:.3f} s",
             nq_p, nh, MPI_Wtime() - start);
     lap_start = MPI_Wtime();
 
@@ -348,7 +348,7 @@ inline void assemble_field_W_from_parent_B3(
           }
         phase(4);
       }
-      app_log(2, "field_ibz: parent B3 step 2 phases (rank 0, {} batches): requests {:.3f}, key exchange {:.3f}, "
+      app_log(2, "response stars: parent B3 step 2 phases (rank 0, {} batches): requests {:.3f}, key exchange {:.3f}, "
                  "value fill {:.3f}, value exchange {:.3f}, scatter {:.3f} s",
               (nq_p + batch_q - 1) / batch_q, t_phase[0], t_phase[1], t_phase[2], t_phase[3], t_phase[4]);
     }
@@ -555,12 +555,12 @@ inline void assemble_field_W_from_parent_B3(
       double max_all[4] = {double(sent[0]), double(sent[1]), t_phase[0], t_phase[1]};
       comm.all_reduce_in_place_n(max_all, 4, mpi3::max<>{});
       comm.all_reduce_in_place_n(sent, 2, std::plus<>{});
-      app_log(2, "field_ibz: parent B3 step 5b {} reps (rank 0): pack {:.3f}, exchange {:.3f}, unpack {:.3f} s; "
+      app_log(2, "response stars: parent B3 step 5b {} reps (rank 0): pack {:.3f}, exchange {:.3f}, unpack {:.3f} s; "
                  "source matrices per rank max {} mean {:.1f}; sent per rank max {:.3f} mean {:.3f} GiB; "
                  "max over ranks: pack {:.3f}, exchange {:.3f} s",
               nr_t, t_phase[0], t_phase[1], t_phase[2], long(max_all[0]), double(sent[0]) / ranks,
               max_all[1] * 16.0 / (1L << 30), sent[1] * 16.0 / ranks / (1L << 30), max_all[2], max_all[3]);
-      app_log(2, "field_ibz: W_full of {} reps on the {} layout", nr_t, frequency ? "frequency" : "q-distributed");
+      app_log(2, "response stars: W_full of {} reps on the {} layout", nr_t, frequency ? "frequency" : "q-distributed");
     }
     return full;
   };
@@ -593,7 +593,7 @@ inline void assemble_field_W_from_parent_B3(
   if (parent_full) add_bare_Z(parent_stars, *parent_full);
   lap("6 bare Z");
 
-  app_log(2, "field_ibz: parent B3 equilibrium W complete in {:.3f} s, {} parent -> {} field reps, HSEX ε⁻¹(iν=0) = {:.9f}",
+  app_log(2, "response stars: parent B3 equilibrium W complete in {:.3f} s, {} parent -> {} field reps, HSEX ε⁻¹(iν=0) = {:.9f}",
           MPI_Wtime() - start, nq_p, nr, ops.hsex_head_factor);
 }
 } // namespace methods

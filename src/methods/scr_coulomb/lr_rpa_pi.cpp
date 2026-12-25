@@ -124,7 +124,7 @@ namespace methods {
 
       if (_stars && _fft_q)
         _spatial.emplace(*_stars, *MF, true, P_origin, NP_loc, Q_origin, NQ_loc);
-      if (_spatial && utils::is_q_gamma(_q_pert) && !_tr_pairing && _stars->k.representatives.size() < size_t(nkpts)) {
+      if (_spatial && utils::is_q_gamma(_q_pert) && !_tr_pairing) {
         _tau_mpi.emplace(utils::make_mpi_context(*_t_intra_comm));
         // A τ pool may span hosts. Each host independently forms complete batches
         // from its node-replicated ΔG, so the shared window needs no inter-host reduction.
@@ -135,7 +135,7 @@ namespace methods {
         MPI_Allreduce(MPI_IN_PLACE, &eligible, 1, MPI_INT, MPI_MIN, mpi->comm.get());
         if (eligible) {
           _field_slab.emplace(std::addressof(local_team), std::array<long,3>{width,thc.Np(),thc.Np()}, false, true);
-          app_log(2, "field_ibz: Pi representative lift {} / {} k, {} matrices per host in pool of {}",
+          app_log(2, "response stars: Pi representative lift {} / {} k, {} matrices per host in pool of {}",
                   nr, nkpts, width, pool);
         }
       }
@@ -219,8 +219,8 @@ namespace methods {
                    "lr_rpa_pi::evaluate_lr_Pi: Symmetry not allowed. nqpts={}, nqpts_ibz={}, nkpts={}",
                    MF->nqpts(), MF->nqpts_ibz(), MF->nkpts());
 
-      const bool compact_dG = (_stars && DeltaG_tskij.shape(2) == long(_stars->k.representatives.size()) &&
-                               DeltaG_tskij.shape(2) < nkpts);
+      // ΔG on the slots of the stars (every k if every point is its own representative: then slot = k)
+      const bool compact_dG = (_stars && DeltaG_tskij.shape(2) == long(_stars->k.representatives.size()));
       utils::check(G_tskij.shape(0) == DeltaG_tskij.shape(0) &&
                    G_tskij.shape(1) == DeltaG_tskij.shape(1) &&
                    G_tskij.shape(3) == DeltaG_tskij.shape(3) &&
@@ -252,7 +252,7 @@ namespace methods {
       // out of the kernel for readability.
       _setup_workspace(thc, dDeltaPi_tqPQ, ns, compact_dG);
       utils::check(!_spatial || (_field_slab && !ibc),
-                   "lr_rpa_pi: response stars need fewer representatives than k-points, Q = 0, and no IBC ΔX or tr_pairing");
+                   "lr_rpa_pi: response stars need Q = 0 and no IBC ΔX or tr_pairing");
 
       // Work buffers, each nkpts·Np² per τ pool. Without response stars (no _spatial) they live for this call only.
       if (!_dDeltaG_skPQ) {   // true in every call without response stars, in the first call with them

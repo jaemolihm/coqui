@@ -531,7 +531,7 @@ lr_unperturbed_state load_lr_unperturbed_state(utils::mpi_context_t<mpi3::commun
  * The unperturbed state of a run on response stars: the checkpoint of the symmetry-reduced parent of `view_mf`, with G, Σ,
  * F and Dm left on the IBZ (ibz_G_map is set) and only H0 and S expanded, so dyson lives on every k of `view_mf`.
  *
- * Called by run_lr_efield_calc (field_ibz), whose solves read the unperturbed G at the star representatives only: the
+ * Called by run_lr_efield_calc (field_ibz) and run_lr_partners, whose solves read the unperturbed G at the star representatives only: the
  * full-BZ state of load_lr_unperturbed_state on a view would allocate G(iω), G(τ) and Σ(τ) on every k. The timers are
  * those of load_lr_unperturbed_state; the expansion of H0 and S counts in LR_INIT_UPDATE_G.
  */
@@ -549,6 +549,20 @@ lr_unperturbed_state load_lr_ibz_state(utils::mpi_context_t<mpi3::communicator>&
  */
 std::optional<math::shm::shared_array<Array_view_4D_t>> slice_at_representatives(
     utils::mpi_context_t<mpi3::communicator>& mpi, nda::array_const_view<ComplexType, 4> full, response_stars const* stars);
+
+/**
+ * A response head in a "_metal" variant goes with a "_metal" ground state only, and vice versa: a "_metal" ground state sets
+ * ε⁻¹(q=0, iν=0) to a constant, whose derivative is 0, so that the response head is 0 there too ("_metal" or "ignore_g0").
+ *
+ * Called by run_lr_calc and run_lr_partners for a given response_div_treatment.
+ */
+inline void check_response_div_metal(std::string const& response_div_treatment, std::string const& div_treatment,
+                                     std::string const& caller) {
+  auto is_metal = [](std::string const& div) { return div.find("metal") != std::string::npos; };
+  utils::check(response_div_treatment == "ignore_g0" || is_metal(response_div_treatment) == is_metal(div_treatment),
+               "{}: response_div_treatment '{}' and the div_treatment '{}' of the ground state must both be '_metal' "
+               "variants or both not.", caller, response_div_treatment, div_treatment);
+}
 
 /**
  * Which processed screened-interaction operands (lr_W_operands) an LR run reads; derived by the caller from the

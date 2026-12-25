@@ -51,11 +51,10 @@ static lr_G_R_pair_t build_field_G_pair(
   const auto [t0,r0,p0,q0] = tile.origin;
   const long nr = stars.k.representatives.size();
   const bool full_mesh = math::fft::fft_kR_t::is_full_mp_mesh(mf->kpts(), mf->lattv(), mf->kp_grid());
-  utils::check(G.extent(1) == 1 && nr < nk && full_mesh && ibz_map && G.extent(2) == ibz_map->nk_ibz,
+  utils::check(G.extent(1) == 1 && full_mesh && ibz_map && G.extent(2) == ibz_map->nk_ibz,
                "build_field_G_pair: the field G lift requires nspin = 1 (got {}), "
-               "nr < nk (nr = {}, nk = {}), a full Monkhorst-Pack mesh (got {}) and an IBZ G of nk_ibz k-points "
-               "(G has {}, nk_ibz = {})",
-               G.extent(1), nr, nk, full_mesh, G.extent(2), ibz_map ? ibz_map->nk_ibz : -1L);
+               "a full Monkhorst-Pack mesh (got {}) and an IBZ G of nk_ibz k-points (G has {}, nk_ibz = {})",
+               G.extent(1), full_mesh, G.extent(2), ibz_map ? ibz_map->nk_ibz : -1L);
 
   // Every host in this time pool owns a replica of the band input.
   auto pool = mpi->comm.split(t0, mpi->comm.rank());
@@ -74,7 +73,7 @@ static lr_G_R_pair_t build_field_G_pair(
   auto first = make(), second = make();
   math::shm::shared_array<nda::array_view<ComplexType,3>> slab(
       std::addressof(team), std::array<long,3>{width,thc.Np(),thc.Np()}, false, true);
-  app_log(2, "field_ibz: equilibrium G compact lift {} / {} k, FFT both legs", nr, nk);
+  app_log(2, "response stars: equilibrium G compact lift {} / {} k, FFT both legs", nr, nk);
   for (long it = 0; it < nt; ++it) {
     auto lift = [&](long idx, lr_G_R_cache& cache) {
       auto out = cache.values(it,0,nda::ellipsis{});
@@ -357,7 +356,7 @@ void lr_driver::lr_setup(
     long node = _mpi->node_comm.all_reduce_value(local, std::plus<>{});
     long largest = _mpi->comm.all_reduce_value(node, mpi3::max<>{});
     constexpr double pair_GiB = 2.0 * sizeof(ComplexType) / (1L << 30);
-    app_log(2, "field_ibz: compact G^R pair {:.3f} GiB global, {:.3f} GiB largest node",
+    app_log(2, "response stars: compact G^R pair {:.3f} GiB global, {:.3f} GiB largest node",
             pair_GiB * packed_G_elements, pair_GiB * largest);
   }
 
@@ -576,15 +575,15 @@ void lr_driver::allocate_dG_R_caches(const lr_params& p, long field_slots, long 
   const double bytes_other = bytes_dPi + bytes_W + bytes_lend + bytes_lift + bytes_pairs + bytes_slabs + bytes_hist;
   // 2. Log the sum per node (rank 0's node) once
   const double ranks = double(_mpi->node_comm.size());
-  app_log(2, "field_ibz: arrays allocated after the dG^R caches, GB on this node: dPi {:.1f}, W solve {:.1f}, Pi dense lift {:.1f}, "
+  app_log(2, "response stars: arrays allocated after the dG^R caches, GB on this node: dPi {:.1f}, W solve {:.1f}, Pi dense lift {:.1f}, "
              "pair buffers {:.1f}, slabs {:.1f}, accelerator history {:.1f}, W lending (at most) {:.1f}; sum {:.1f}",
           ranks * bytes_dPi / 1e9, ranks * bytes_W / 1e9, ranks * bytes_lift / 1e9, ranks * bytes_pairs / 1e9,
           ranks * bytes_slabs / 1e9, ranks * bytes_hist / 1e9, ranks * bytes_lend / 1e9, ranks * bytes_other / 1e9);
   auto new_cache = [&] { return lr_G_R_cache{nda::array<ComplexType,4>(g.values.shape()),g.t0,g.p0,g.q0,g.np,g.nq,g.cols}; };
   // 3. Both legs if they fit, else the forward leg alone, else none
   const bool both = solvers::scr_coulomb_t::fits_in_node_memory(*_mpi, 2.0 * bytes_leg, bytes_other,
-      "field_ibz: forward and backward dG^R caches", "forward leg alone");
-  if (both || solvers::scr_coulomb_t::fits_in_node_memory(*_mpi, bytes_leg, bytes_other, "field_ibz: forward dG^R cache",
+      "response stars: forward and backward dG^R caches", "forward leg alone");
+  if (both || solvers::scr_coulomb_t::fits_in_node_memory(*_mpi, bytes_leg, bytes_other, "response stars: forward dG^R cache",
                                                         "Sigma recomputes the forward leg"))
     _forward_dG_R.emplace(new_cache());
   if (both) _backward_dG_R.emplace(new_cache());
@@ -648,7 +647,7 @@ void lr_driver::apply_kernel_gw(
     allocate_dG_R_caches(p, field_slots, thc.Np());
     _forward_dG_R_decided = true;
   } else if (!forward_layout && !_forward_dG_R_decided && p.stars && p.kernel.sigma_G_dW) {   // true in the first call; logged once
-    app_log(2, "field_ibz: forward dG^R cache unavailable on this layout, Sigma recomputes the forward leg");
+    app_log(2, "response stars: forward dG^R cache unavailable on this layout, Sigma recomputes the forward leg");
     _forward_dG_R_decided = true;
   }
   auto* forward = (forward_layout && _forward_dG_R) ? &*_forward_dG_R : nullptr;   // cached in this phase and valid for this call's layout
@@ -1727,7 +1726,7 @@ void lr_driver::print_timers(solvers::lr_rpa_pi* pi_solver,
   app_log(2, "      - other (Total LR SCF - above): {0:8.3f} sec", _Timer.elapsed("LR_SCF") - listed);
   app_log(2, "");
   if (_little_group_defect > 0.0)
-    app_log(2, "field_ibz: largest little-group-breaking share removed from dF, dSigma = {:.3e}", _little_group_defect);
+    app_log(2, "response stars: largest little-group-breaking share removed from dF, dSigma = {:.3e}", _little_group_defect);
   if (_little_group_defect > 1e-6)
     app_log(1, "  [WARNING] field_ibz: a share {:.3e} of dF or dSigma broke the little group of k and was removed. Numerical error is of the "
                "order 1e-9 or less: a term of the kernel may break the symmetry.", _little_group_defect);

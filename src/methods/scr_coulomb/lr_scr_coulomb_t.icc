@@ -214,7 +214,7 @@ void lr_scr_coulomb_t::build_W_full_operands(
   if (_stars) {
     // field_ibz: W is the compact field W of the representatives
     utils::check(dW_full_wqPQ.global_shape()[1] == long(_stars->q.representatives.size()) && _is_q_gamma && !tr_pairing,
-                 "field_ibz needs the compact field W (one row per representative) at Γ without TR pairing");
+                 "response stars: need the compact field W (one row per representative) at Γ without TR pairing");
     _init_kpq_map(thc);
     if (blocks) {
       // The field W builder (assemble_field_W_from_parent_B3) writes W into the frequency layout of the cache whenever
@@ -768,11 +768,11 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
       dDeltaPi_tqPQ.global_shape() == _blocks->frequency_W->global_shape();  // true on every rank or none
   if (shared_layout && !_blocks->shared_plane_fits)  // the decision is taken once, since the arena itself lowers the free memory
     _blocks->shared_plane_fits = scr_coulomb_t::fits_in_node_memory(*thc.mpi(), bytes / double(nproc), bytes / double(nproc),
-                                                                    "field_ibz: shared W arena", "distributed FT", bytes / double(nproc));
+                                                                    "response stars: shared W arena", "distributed FT", bytes / double(nproc));
   const bool use_shared = shared_layout && *_blocks->shared_plane_fits;  // the arena fits in the free memory of the node
   if (requested && !use_shared) {
     utils::check(!_blocks || !_blocks->plane, "Cannot switch LR W layouts after sharing projected blocks");
-    app_log(2,"field_ibz: shared W arena unavailable for this layout, memory or leakage diagnostics, using distributed FT");
+    app_log(2,"response stars: shared W arena unavailable for this layout, memory or leakage diagnostics, using distributed FT");
   }
   if (use_shared) {
     auto& W = *_blocks->frequency_W;
@@ -801,7 +801,7 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
     if (!_blocks->plane) {
       // Striped /dev/shm backing: the pages are allocated in parallel over files at the construction (where MADV_POPULATE_WRITE exists)
       _blocks->plane.emplace(*thc.mpi(),shape,false,true);
-      app_log(2,"field_ibz: shared W arena {} bytes ({:.3f} GiB) retained through X",long(bytes),bytes/(1L<<30));
+      app_log(2,"response stars: shared W arena {} bytes ({:.3f} GiB) retained through X",long(bytes),bytes/(1L<<30));
     }
     auto& plane = *_blocks->plane;
     utils::check(plane.shape()==shape,"Shared LR W changed shape across iterations");

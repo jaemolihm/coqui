@@ -81,7 +81,7 @@ lr_source_overlaps source_overlaps(utils::mpi_context_t<mpi3::communicator>& mpi
   const auto trivial = stars.invariant_character();
   lr_source_overlaps overlaps{nda::array<ComplexType, 3>::zeros({n_g + 1, n_mode, n_mode}), std::vector<long>(n_g, 0)};
   nda::array<double, 1> fixed = nda::zeros<double>(n_h);
-  nda::array<ComplexType, 4> frame_tensor(n_h, n_mode, ns, nb * nb);
+  nda::array<ComplexType, 4> frame_tensor(mpi.comm.rank() < nr ? n_h : 0, n_mode, ns, nb * nb);  // ranks with a representative
   nda::array<ComplexType, 2> at_member(nb, nb), at_k0(nb, nb), tmp(nb, nb), T(n_mode, n_mode);
   auto all = nda::range::all;
   for (long slot = mpi.comm.rank(); slot < nr; slot += mpi.comm.size()) {
@@ -195,6 +195,18 @@ lr_partner_set find_lr_partners(utils::mpi_context_t<mpi3::communicator>& mpi, s
     app_log(1, "Irrep partners: {} modes spanning {} dimensions; {} of {} operations in use, largest residual {:.2e}{}",
             n_mode, n, n_kept, n_g, set.max_defect,
             n_kept < n_g ? fmt::format(" ({} operations not used, residual up to {:.2e})", n_g - n_kept, max_dropped) : "");
+    // ‖V_m - Σ C T φ‖² = ‖V_m‖² - Σ |C(α,i,m)|², the T_i φ_α being orthonormal: what the dropped directions lose.
+    // A difference of squares, resolved to about 1e-8.
+    double mode_error = 0.0;
+    for (long m = 0; m < n_mode; ++m) {
+      if (norm[m] == 0.0) continue;
+      double kept = 0.0;
+      for (auto const& p : set.irreps)
+        for (long a = 0; a < p.C.extent(0); ++a)
+          for (long i = 0; i < p.C.extent(1); ++i) kept += std::norm(p.C(a, i, m));
+      mode_error = std::max(mode_error, std::sqrt(std::max(0.0, 1.0 - kept / (norm[m] * norm[m]))));
+    }
+    app_log(1, "Irrep partners: largest relative error of the modes rebuilt from the partners {:.1e}", mode_error);
     for (auto const& p : set.irreps) {
       long fixed = 0;
       for (long g : p.subgroup) fixed += overlaps.n_fixed[g];
@@ -204,7 +216,7 @@ lr_partner_set find_lr_partners(utils::mpi_context_t<mpi3::communicator>& mpi, s
               p.partner.extent(0), p.subgroup.size(), fixed / (2 * long(p.subgroup.size())), chi);
     }
   }
-  // 5. broadcast
+  // 4. broadcast
   auto broadcast_vector = [&](auto& v) {
     long size = v.size();
     mpi.comm.broadcast_n(&size, 1, 0);
@@ -596,12 +608,7 @@ lr_partner_result run_lr_partners(std::shared_ptr<utils::mpi_context_t<mpi3::com
   W_head.hf_div_treatment = read_hf_div_treatment(*mpi, input_file, options.input_grp);
   if (has_sigma) W_head.div_treatment = read_div_treatment(*mpi, input_file, options.input_grp);
   if (!options.response_div_treatment.empty()) {
-    // as for the full-BZ solve: a "_metal" response head goes with a "_metal" ground state only
-    auto is_metal = [](std::string const& div) { return div.find("metal") != std::string::npos; };
-    utils::check(options.response_div_treatment == "ignore_g0" ||
-                     is_metal(options.response_div_treatment) == is_metal(W_head.div_treatment),
-                 "run_lr_partners: response_div_treatment '{}' and the div_treatment '{}' of the ground state must both be "
-                 "'_metal' variants or both not.", options.response_div_treatment, W_head.div_treatment);
+    check_response_div_metal(options.response_div_treatment, W_head.div_treatment, "run_lr_partners");
     W_head.response_div_treatment = options.response_div_treatment;
   }
   solvers::lr_hf_U_cache hf_U_cache;
@@ -713,8 +720,9 @@ lr_partner_result run_lr_partners(std::shared_ptr<utils::mpi_context_t<mpi3::com
           partner_source(*mpi, set, r, alpha, stars, sDeltaH0.local(), sources.back());
           modes.push_back({.DeltaH0 = sources.back().local()});
           lap(fmt::format("{}irrep {} partner {} source", tag, r + 1, alpha + 1));
-          // the convergence bound: V_m = Σ C(α, i, m) T_i φ_α, so the residual of φ_α enters mode m times
-          // s = max_m ||C(α, :, m)||, and tol, which bounds the residual of a user mode, bounds that of φ_α by tol / s
+          // the convergence bound: V_m = Σ C(α, i, m) T_i φ_α, so the residual of φ_α enters mode m times at most
+          // s = max_m ||C(α, :, m)||, and φ_α is solved to tol / s: its share of the residual of a user mode is below tol.
+          // The shares of the n_copy copies add, so the bound per user mode is tol up to a factor of about sqrt(n_copy)
           double s = 0.0;
           for (long m = 0; m < n_mode; ++m)
             s = std::max(s, nda::frobenius_norm(nda::matrix<ComplexType>(irrep.C(alpha, nda::range::all, nda::range(m, m + 1)))));

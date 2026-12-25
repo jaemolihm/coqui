@@ -349,7 +349,7 @@ namespace methods {
 
       if (_stars && _fft_k)
         _spatial.emplace(*_stars, *MF, false, origin[2], NP_loc, origin[3], NQ_loc);
-      if (_spatial && do_term1 && utils::is_q_gamma(_q_pert) && !_tr_pairing && _stars->k.representatives.size() < size_t(nkpts)) {
+      if (_spatial && do_term1 && utils::is_q_gamma(_q_pert) && !_tr_pairing) {
         // A τ pool may span hosts. Each host independently forms complete batches
         // from its node-replicated ΔG, so the shared window needs no inter-host reduction.
         auto& local_team = _tau_mpi->node_comm;
@@ -360,7 +360,7 @@ namespace methods {
         MPI_Allreduce(MPI_IN_PLACE, &eligible, 1, MPI_INT, MPI_MIN, mpi->comm.get());
         if (eligible) {
           _field_slab.emplace(std::addressof(local_team), std::array<long,3>{width,thc.Np(),thc.Np()}, false, true);
-          app_log(2, "field_ibz: Sigma representative lift {} / {} k, {} matrices per host in pool of {}",
+          app_log(2, "response stars: Sigma representative lift {} / {} k, {} matrices per host in pool of {}",
                   nr, nkpts, width, pool);
         }
       }

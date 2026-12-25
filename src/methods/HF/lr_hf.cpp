@@ -603,7 +603,7 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
         const long nr = _stars->k.representatives.size();
         const long width = std::min(nr, long(_mpi->node_comm.size()));
         field->field_slab.emplace(std::addressof(_mpi->node_comm), std::array<long, 3>{width, thc.Np(), thc.Np()}, false, true);
-        app_log(2, "field_ibz: HF representative lift {} / {} k, {} matrices per host", nr, nkpts, width);
+        app_log(2, "response stars: HF representative lift {} / {} k, {} matrices per host", nr, nkpts, width);
       }
     }
     std::vector<long> diag_P;

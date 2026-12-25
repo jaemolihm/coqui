@@ -230,19 +230,6 @@ lr_W_inputs load_lr_W(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_
                       sArray_t<Array_view_5D_t>* sG_tskij, MBState* mb_local, utils::TimerManager& init_timer) {
   auto mf = thc.MF();
   lr_W_inputs W;
-  // An LR run must reproduce the divergence treatment of the ground state it
-  // linearizes: the q→0 head of Σ_GW is the exchange Madelung term screened by
-  // ε⁻¹, so the correlation and exchange corrections only cancel (exactly, in a
-  // metal) when both are built the way the unperturbed run built them. Hence
-  // neither is a free parameter here — both come from the checkpoint. The one
-  // exception is unperturbed='mf_dft', where W0 is built fresh from the DFT G0
-  // and the mean-field checkpoint carries no ground-state value to inherit.
-  utils::check(unperturbed == "mf_dft" or !io::check_child_exists(pt, "div_treatment"),
-               "load_lr_W: 'div_treatment' is not accepted for unperturbed='{}'. "
-               "The LR run always reuses the ground-state value read from "
-               "'{}/div_treatment' in {}, so that ΔΣ matches how Σ was built. "
-               "Remove the argument (it is only meaningful for unperturbed='mf_dft').",
-               unperturbed, input_grp, input_file);
   // Exchange side: needed whenever ΔF carries exchange, independently of W.
   // Absent on pre-stash checkpoints, in which case this falls back to "gygi".
   W.hf_div_treatment = read_hf_div_treatment(mpi, input_file, input_grp);

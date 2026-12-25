@@ -1323,8 +1323,6 @@ namespace methods {
     int nbnd_aux() const { return 0; }
     std::string& set_X_type() { return _X_type; }
     const std::string thc_X_type() const { return _X_type; }
-    // True when the Coulomb matrix _dZ is held in memory (incore), so a redistribute
-    // in dZ() reuses resident data rather than re-reading from disk.
     /// The THC of the symmetry-reduced mean field behind a full-BZ view (make_parent_unfold_view). The view does not own
     /// it: whoever built the view keeps it alive as long as the view (ThcCoulomb.full_bz_view holds a shared_ptr).
     thc_reader_t& parent_thc() const {
@@ -1332,6 +1330,8 @@ namespace methods {
       return *_parent_view->parent;
     }
 
+    // True when the Coulomb matrix _dZ is held in memory (incore), so a redistribute
+    // in dZ() reuses resident data rather than re-reading from disk.
     bool dZ_incore() const { return _parent_view ? _parent_view->parent->dZ_incore() : (_storage == eri_storage_e::incore); }
     void release_dZ_cache() const { _dZ_cache.dZ.reset(); }
     std::string filename() const { return _eri_file; }

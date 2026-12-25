@@ -1638,8 +1638,21 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
     }
   }
 
+  // An LR run must reproduce the divergence treatment of the ground state it linearizes: the q→0 head of Σ_GW is the
+  // exchange Madelung term screened by ε⁻¹, so the correlation and exchange corrections only cancel (exactly, in a metal)
+  // when both are built the way the unperturbed run built them. Hence neither is a free parameter here: both come from the
+  // checkpoint. The one exception is unperturbed='mf_dft', where W0 is built fresh from the DFT G0 and the mean-field
+  // checkpoint carries no ground-state value to inherit.
+  utils::check(unperturbed == "mf_dft" or !io::check_child_exists(pt, "div_treatment"),
+               "run_lr_calc: 'div_treatment' is not accepted for unperturbed='{}'. "
+               "The LR run always reuses the ground-state value read from "
+               "'{}/div_treatment' in {}, so that ΔΣ matches how Σ was built. "
+               "Remove the argument (it is only meaningful for unperturbed='mf_dft').",
+               unperturbed, input_grp, input_file);
+
   // perturbation_symmetry: one irrep partner per solve on the stars of its subgroup, W from the IBZ (run_lr_partners).
-  // A run that cannot take that path is rejected before anything is written.
+  // A run that the mean field, the THC or the options exclude is rejected before anything is written; the checks that need
+  // the sources (run_lr_partners) come after record_lr_grid has written the grid to an output without one.
   const bool partner_path = io::get_value_with_default<bool>(pt, "perturbation_symmetry", false);  // true only if asked for
   if (partner_path) {
     const lr_partner_options partner_options{
@@ -1883,12 +1896,8 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   auto& div_treatment = W.div_treatment;
   auto& hf_div_treatment = W.hf_div_treatment;
   if (!response_div_treatment.empty()) {
-    // A "_metal" ground state sets ε⁻¹(q=0, iν=0) to a constant, whose derivative is 0: the response head is 0 there too ("_metal" or
-    // "ignore_g0"). Without it the derivative of the fitted head is kept.
-    auto is_metal = [](std::string const& div) { return div.find("metal") != std::string::npos; };
-    utils::check(response_div_treatment == "ignore_g0" || is_metal(response_div_treatment) == is_metal(div_treatment),
-                 "run_lr_calc: response_div_treatment '{}' and the div_treatment '{}' of the ground state must both be '_metal' "
-                 "variants or both not.", response_div_treatment, div_treatment);
+    // "ignore_g0" drops the response head; otherwise the derivative of the fitted head is kept
+    check_response_div_metal(response_div_treatment, div_treatment, "run_lr_calc");
     W.response_div_treatment = response_div_treatment;
     app_log(2, "run_lr_calc: response div_treatment '{}', used at q = 0 only (equilibrium head: '{}' of the ground state)",
             response_div_treatment, div_treatment);

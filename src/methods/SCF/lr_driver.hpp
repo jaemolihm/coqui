@@ -198,7 +198,7 @@ using lr_G_R_pair_t = std::pair<lr_G_R_cache, lr_G_R_cache>;
  * field it was computed from.
  */
 struct lr_params {
-  response_stars const* stars = nullptr;        ///< Γ only; owned by the field driver
+  response_stars const* stars = nullptr;        ///< Γ only; owned by the caller
   ibz_G_map_t const* ibz_G_map = nullptr;  ///< Optional IBZ compaction map for equilibrium sG_wskij / _sG_tskij
   star_character character;                     ///< law of the perturbation of the solve on `stars`; unused without stars
   std::shared_ptr<solvers::lr_w_irrep_cache> w_irrep_blocks;

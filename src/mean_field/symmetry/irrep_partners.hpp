@@ -138,8 +138,9 @@ inline std::vector<std::vector<long>> subgroups(nda::array<long, 2> const& produ
 /**
  * Orthonormal basis of the span of the user modes: U (n_modes, n_basis) with E = V U and U† O U = 1, from the overlap
  * O_mn = <V_m|V_n>. The basis is that of the normalized modes V_m / |V_m|, so that a mode of small norm counts as much
- * as a large one; linearly dependent directions (eigenvalues of the normalized overlap below 1e-8 of the largest one)
- * are dropped.
+ * as a large one; linearly dependent directions (eigenvalues of the normalized overlap below 1e-12 of the largest one,
+ * i.e. about 1e-6 of a mode) are dropped. A direction kept with a small eigenvalue amplifies the covariance error of the
+ * sources, which can only drop operations.
  *
  * Called by find_irrep_partners.
  */
@@ -153,7 +154,7 @@ inline nda::matrix<ComplexType> orthonormal_modes(nda::matrix<ComplexType> const
   auto [w, v] = nda::linalg::eigenelements(normalized);
   utils::check(w(n - 1) > 0.0, "irrep_partners: all modes vanish");
   long first = 0;
-  while (w(first) <= 1e-8 * w(n - 1)) ++first;
+  while (w(first) <= 1e-12 * w(n - 1)) ++first;
   nda::matrix<ComplexType> U(n, n - first);
   for (long i = 0; i < n; ++i)
     for (long j = first; j < n; ++j) U(i, j - first) = norm[i] > 0.0 ? v(i, j) / (norm[i] * std::sqrt(w(j))) : ComplexType(0.0);
@@ -337,7 +338,8 @@ inline first_partners_t first_partners(nda::matrix<ComplexType> projected, std::
     for (long m = 0; m < n_mode; ++m)
       if (norm[m] > 0.0) overlap[m] = nda::norm(projected(all, m)) / norm[m];
     const double largest = *std::max_element(overlap.begin(), overlap.end());
-    utils::check(largest > 1e-6, "irrep_partners: the user modes span only {} of the {} first partners", a, n_copy);
+    // a direction that orthonormal_modes keeps carries at least about 1e-6 of a mode
+    utils::check(largest > 1e-8, "irrep_partners: the user modes span only {} of the {} first partners", a, n_copy);
     long m = n_mode - 1;
     while (overlap[m] < (1.0 - 1e-3) * largest) --m;
     nda::array<ComplexType, 1> phi = projected(all, m);

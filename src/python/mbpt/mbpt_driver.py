@@ -616,6 +616,9 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
         reason. The output is that of the full-BZ solve, the per-mode datasets rotated from the partners; output_aux_fock
         is rejected; tr_pairing does not apply. fix_density is rejected for a totally symmetric source. False or None
         (default): every perturbation is solved on the full-BZ view.
+        With the default "gygi" response head, the head term of ΔΣ of a mode that is not totally symmetric is zero here
+        (by symmetry), while the full-BZ solve has a spurious one: the per-mode ΔΣ differ by it (about 1e-3 to 1e-2
+        relative), and through it, much less, ΔDm, ΔF and the hessian (diamond 4^3: 7e-6 and 2e-6).
     thc_symmetry : bool, optional
         Use the symmetry among the THC points (default False): pass the THC and ground state of a symmetry-reduced (IBZ)
         mean field, both made with thc_symmetry=True; ΔH0 and the outputs are on the full BZ (mf.full_bz_view()).

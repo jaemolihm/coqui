@@ -26,6 +26,7 @@
 #include <numeric>
 #include <random>
 #include <set>
+#include <tuple>
 
 #include "catch2/catch.hpp"
 #include "mean_field/symmetry/irrep_partners.hpp"
@@ -504,6 +505,41 @@ TEST_CASE("irrep_partners_unequal_modes", "[irrep_partners]") {
   REQUIRE(worst.character < 1e-10);
   REQUIRE(worst.mode < 1e-10);
   REQUIRE(worst.row < 1e-10);
+}
+
+// Nearly parallel user modes: two sets x, y, z of the vector representation of T_d, the second a copy of the first plus
+// eps times another direction. The difference is kept as a second copy (eps = 5e-5 and 1e-5, check_partners: every mode is
+// rebuilt and the hessian with it; the small directions are orthonormal to about 1e-15 / eps^2 only), while a dependent set stays one copy: each mode
+// twice, exactly and with noise of size 1e-10.
+TEST_CASE("irrep_partners_nearly_parallel_modes", "[irrep_partners]") {
+  const auto ops = tetrahedral_operations();
+  const auto product = product_table(ops);
+  const auto n_fixed = mesh_fixed_points(ops, {4, 4, 4}, real_t{{1., 0., 0.}, {0., 1., 0.}, {0., 0., 1.}});
+  const auto D0 = vector_representation(ops, 2);
+  std::mt19937 gen(29);
+  for (auto [eps, noise, n_copy] : {std::tuple{5e-5, 0.0, 2}, std::tuple{1e-5, 0.0, 2}, std::tuple{0.0, 0.0, 1},
+                                    std::tuple{0.0, 1e-10, 1}}) {
+    matrix_t V(6, 6);
+    V() = 0.0;
+    for (long i = 0; i < 3; ++i) {
+      V(i, i) = V(i, 3 + i) = 1.0;
+      V(3 + i, 3 + i) = eps;
+    }
+    if (noise > 0.0) V += matrix_t(random_matrix(gen, 6, 6) * ComplexType(noise));
+    const auto modes = make_modes(D0, V);
+    // the noise of the last case is not covariant: with the residual limit of the sources all operations stay in use
+    const auto irreps = find_partners(modes.S, product, n_fixed);
+    REQUIRE(irreps.size() == 1);
+    REQUIRE(irreps[0].partner.extent(0) == n_copy);
+    errors_t worst;
+    check_partners(irreps, D0, V, gen, worst);
+    WARN("eps " << eps << " noise " << noise << ": orthonormal " << worst.orthonormal << ", per mode " << worst.mode
+                << ", hessian " << worst.hessian);
+    const double limit = std::max(1e-10, 10 * noise);
+    REQUIRE(worst.orthonormal < (eps > 0.0 ? 1e-14 / (eps * eps) : limit));
+    REQUIRE(worst.mode < limit);
+    REQUIRE(worst.hessian < limit);
+  }
 }
 
 // User modes that span a proper subspace: the images of one random vector under O_h in the space of the regular and two

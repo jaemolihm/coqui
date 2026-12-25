@@ -73,8 +73,8 @@ struct mesh_stars {
           for (int b = 0; b < 3; ++b) y[a] += pts(i, b) * ops[g].Rinv(b, a);
         if (tr) for (int a = 0; a < 3; ++a) y[a] = -y[a] - Q[a];
         auto j = utils::find_kpoint(pts, y[0], y[1], y[2], 1e-8);
-        utils::check(j >= 0, "field_ibz: operation {} takes point {} off the mesh", g, i);
-        utils::check(rep(j) < 0 || rep(j) == i, "field_ibz: parent operations do not form disjoint stars");
+        utils::check(j >= 0, "response stars: operation {} takes point {} off the mesh", g, i);
+        utils::check(rep(j) < 0 || rep(j) == i, "response stars: parent operations do not form disjoint stars");
         if (j == i && member != 0) {
           anti.push_back(tr);
           target.push_back(i);
@@ -89,14 +89,15 @@ struct mesh_stars {
         op(j) = g;
         weight[i] += 1;
       }
-      utils::check(rep(i) == i && op(i) == 0, "field_ibz: expected identity first");
+      utils::check(rep(i) == i && op(i) == 0, "response stars: expected identity first");
       weight[i] = std::sqrt(weight[i]);
     };
     for (long s : seed_reps) {
-      utils::check(s >= 0 && s < rep.size(), "field_ibz: seed representative {} out of range [0, {})", s, rep.size());
+      utils::check(s >= 0 && s < rep.size(), "response stars: seed representative {} out of range [0, {})", s, rep.size());
       utils::check(rep(s) < 0,
-                   "field_ibz needs a mean field and q points reduced with the parent group and time reversal: the IBZ points {} and {} "
-                   "lie in one star (a mean field made without time reversal, or with no_q_sym). Pass field_ibz = false.", rep(s), s);
+                   "response stars: need a mean field and q points reduced with the parent group and time reversal: the IBZ points {} and {} "
+                   "lie in one star (a mean field made without time reversal, or with no_q_sym). Solve without the symmetry: field_ibz = false (run_lr_efield), "
+                   "perturbation_symmetry = False (run_lr, run_phonon).", rep(s), s);
       add_star(int(s));
     }
     for (int i = 0; i < rep.size(); ++i) {
@@ -154,11 +155,11 @@ struct response_stars {
             }
           return true;
         });
-        utils::check(found, "field_ibz: the spatial subgroup is not closed");
+        utils::check(found, "response stars: the spatial subgroup is not closed");
       }
     const long nk = k.rep.size(), nb = thc.MF()->nbnd(), np = thc.Np();
-    utils::check(thc.MF()->nspin() == 1 && np >= nb, "field_ibz requires one spin channel and Np >= nbnd");
-    app_log(2, "field_ibz: {} unitary operations, {} / {} k and {} / {} q representatives",
+    utils::check(thc.MF()->nspin() == 1 && np >= nb, "response stars: require one spin channel and Np >= nbnd");
+    app_log(2, "response stars: {} unitary operations, {} / {} k and {} / {} q representatives",
             ops.size(), k.representatives.size(), nk, q.representatives.size(), q.rep.size());
     piv.pivots = nda::array<long, 1>(thc.ri());
     piv.mesh = nda::array<long, 1>(thc.rho_g().mesh());
@@ -246,8 +247,8 @@ struct response_stars {
         //    minimum-norm u is zero on the padded rows and columns. The member and its source have one active band count
         //    because mf::set_nbnd_k copies the IBZ count to every k of the star and the response stars are subsets of the stars.
         const long nb_act = thc.MF()->nbnd_k(dst);
-        utils::check(nb_act == thc.MF()->nbnd_k(src), "field_ibz: k={} and its source differ in active band count", dst);
-        utils::check(info == 0 && rank == nb_act, "field_ibz: rank deficient collocation matrix at k={}: rank {}, active bands {}",
+        utils::check(nb_act == thc.MF()->nbnd_k(src), "response stars: k={} and its source differ in active band count", dst);
+        utils::check(info == 0 && rank == nb_act, "response stars: rank deficient collocation matrix at k={}: rank {}, active bands {}",
                      dst, rank, nb_act);
         u = rhs(nda::range(0, nb), nda::range::all);
         nda::array<ComplexType, 2> res(np, nb), unit(nb, nb);
@@ -257,12 +258,12 @@ struct response_stars {
         for (long b = 0; b < nb_act; ++b) unit(b,b) -= 1.0;
         auto err = nda::frobenius_norm(res) / nda::frobenius_norm(xm);
         auto dev = nda::frobenius_norm(unit) / std::sqrt(double(nb_act));
-        utils::check(err < 1e-8 && dev < 1e-8, "field_ibz: k={} sewing fit {:.3e}, unitarity {:.3e}", dst, err, dev);
+        utils::check(err < 1e-8 && dev < 1e-8, "response stars: k={} sewing fit {:.3e}, unitarity {:.3e}", dst, err, dev);
       }
     }
     sewing_right.all_reduce_parallel();
     if (sewing_left) sewing_left->all_reduce_parallel();
-    app_log(2,"field_ibz: shared sewing {} actions, {:.6f} GiB/node",k.target.size(),
+    app_log(2,"response stars: shared sewing {} actions, {:.6f} GiB/node",k.target.size(),
             double(k.target.size())*nb*nb*sizeof(ComplexType)*(sewing_left ? 2 : 1)/(1L<<30));
   }
 
@@ -510,7 +511,7 @@ struct response_pairs {
         unpack_by_g[g].push_back({uint32_t(p * nQ_loc + q), uint32_t(map.pair_rep(p, q)),
                                   uint16_t(p), uint16_t(q)});
       }
-    app_log(2, "field_ibz: {} local pair columns {} / {}", polarization ? "Pi" : "exchange/Sigma", n, np*nq);
+    app_log(2, "response stars: {} local pair columns {} / {}", polarization ? "Pi" : "exchange/Sigma", n, np*nq);
   }
 
   // Unnormalized mesh-ordered FFT (omits 1/nkpts; caller folds 1/nkpts into its Hadamard product).
