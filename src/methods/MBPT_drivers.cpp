@@ -1685,7 +1685,8 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   if (partner_path) {
     app_log(2, "run_lr_calc timer: {:<52s} {:9.3f} s", "input checks, read_iaft, output grid", MPI_Wtime() - start);
     if (tr_pairing) app_log(1, "run_lr_calc: tr_pairing applies to the full-BZ view only; the transpose is part of the stars");
-    auto [niter, Delta_mu] = run_lr_partners(mpi, eri.corr_eri->get(), ft, partner_settings, partner_options, DeltaH0_mskij_root);
+    auto [niter, Delta_mu] = run_lr_partners(mpi, eri.corr_eri->get(), ft, {q_vec(0), q_vec(1), q_vec(2)},
+                                            partner_settings, partner_options, DeltaH0_mskij_root);
     app_log(2, "run_lr_calc timer: {:<52s} {:9.3f} s", "total", MPI_Wtime() - start);
     utils::memlog("run_lr_calc: exit (irrep partners)");
     return std::make_tuple(std::move(niter), std::move(Delta_mu));

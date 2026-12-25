@@ -199,7 +199,7 @@ using lr_G_R_pair_t = std::pair<lr_G_R_cache, lr_G_R_cache>;
  * field it was computed from.
  */
 struct lr_params {
-  response_stars const* stars = nullptr;        ///< Γ only; owned by the caller
+  response_stars const* stars = nullptr;        ///< stars of the solve's Q; owned by the caller
   /// Q = 0 stars of the full point group (representatives: the parent IBZ), needed with stars: G is lifted on them
   response_stars const* parent_stars = nullptr;
   ibz_G_map_t const* ibz_G_map = nullptr;  ///< Optional IBZ compaction map for equilibrium sG_wskij / _sG_tskij

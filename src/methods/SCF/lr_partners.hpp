@@ -261,7 +261,7 @@ void add_partner_response(partner_rotation_t const& rotation, mf::irrep_partners
                           nda::array_view<ComplexType, 4> A_mode);
 
 /**
- * The linear response at Q = 0 of the static sources ΔV_m on irrep partners (perturbation_symmetry): find_lr_partners,
+ * The linear response at Q of the static sources ΔV_m on irrep partners (perturbation_symmetry): find_lr_partners,
  * then for every distinct subgroup H the stars of H, the W operands on them from the parent IBZ q points and one
  * lr_driver, on which partner_source and lr_solve_one solve one partner per copy of each irrep with this H. The hessian
  * of the user modes is rebuild_form of the hessians <φ_α|ΔX_β> of the irreps.
@@ -272,18 +272,19 @@ void add_partner_response(partner_rotation_t const& rotation, mf::irrep_partners
  *
  * Called by run_lr_calc (and through it run_phonon_calc) after partner_path_ineligible_reason gave no reason. Kept apart
  * from the mode loop of run_lr_calc, which solves every mode on the full-BZ view: state, W operands and response arrays
- * differ. With settings.fix_density, Δμ and its response head are those of the identity irrep, every other irrep has Δμ = 0
+ * differ. With settings.fix_density at Q = 0, Δμ and its response head are those of the identity irrep, every other irrep has Δμ = 0
  * by symmetry. Aborts if the sources have no common transpose parity, or if it is odd with the ΔW rung. Returns niter (the
  * largest iteration count of the partners that enter the mode) and Δμ per user mode. Collective on mpi->comm.
  *
  * @param thc                - [INPUT] the THC of the full-BZ view
+ * @param Q                  - [INPUT] wavevector of the sources in crystal coordinates, a difference of k mesh points
  * @param settings           - [INPUT] kernel, preconditioner, iter_params, max_iter, tol, fix_density, hessian_stationary,
  *                             save_DeltaG (the per-mode output has ΔG)
  * @param DeltaH0_mskij_root - [INPUT] (nmodes, ns, nk, nb, nb) on every k, root only
  */
 std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
     std::shared_ptr<utils::mpi_context_t<mpi3::communicator>> const& mpi, thc_reader_t& thc, imag_axes_ft::IAFT& ft,
-    lr_params const& settings, lr_partner_options const& options,
+    std::array<double, 3> const& Q, lr_params const& settings, lr_partner_options const& options,
     std::optional<nda::array<ComplexType, 5>> const& DeltaH0_mskij_root);
 
 }  // namespace methods

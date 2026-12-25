@@ -280,13 +280,13 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
 
   // With response stars ΔF is evaluated only at the field representatives, by the representative lift below (lift_response_pairs,
   // response_pairs, two_stage_a2p_t). That path is the only one that handles the stars, so
-  // refuse what it does not carry: the δV exchange and the IBC correction (dense, all k), the full ΔF_PQ output (ΔF_PQ at all k), q != Γ,
+  // refuse what it does not carry: the δV exchange and the IBC correction (dense, all k), the full ΔF_PQ output (ΔF_PQ at all k),
   // spin or noncollinear mean fields, the gemm k<->R transform and a Hartree-only kernel (which ignores the stars).
   const bool use_field_lift = (_stars != nullptr);   // true: the call is a field_ibz solve (lr_driver sets the stars of the phase)
   if (use_field_lift) {
-    utils::check(compute_exchange and _is_q_gamma and ns == 1 and npol == 1 and _fft_k.has_value(),
-                 "lr_hf: the field-symmetry path needs the exchange channel, q = Gamma, one spin, one polarization and the FFT k<->R transform "
-                 "(exchange {}, q = Gamma {}, ns {}, npol {}, FFT {})", compute_exchange, _is_q_gamma, ns, npol, _fft_k.has_value());
+    utils::check(compute_exchange and ns == 1 and npol == 1 and _fft_k.has_value(),
+                 "lr_hf: the field-symmetry path needs the exchange channel, one spin, one polarization and the FFT k<->R transform "
+                 "(exchange {}, ns {}, npol {}, FFT {})", compute_exchange, ns, npol, _fft_k.has_value());
     utils::check(!ibc and !DeltaV_qPQ and !DeltaF_PQ_out,
                  "lr_hf: the field-symmetry path evaluates ΔF_PQ at the representatives only: no IBC, δV exchange or ΔF_PQ output");
     utils::check(_shared_field != nullptr, "lr_hf: the field-symmetry path needs the shared field cache (set_shared_field_cache)");

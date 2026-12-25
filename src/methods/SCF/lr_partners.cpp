@@ -482,21 +482,21 @@ struct lr_partner_irrep_output_t {
 /**
  * The per-mode datasets, in the layout of the full-BZ solve (see run_lr_partners). Every mode is rotated into
  * one node-shared buffer per dataset by the ranks of the global root's node (add_partner_response) and written by the
- * root; no data moves between nodes. Called by run_lr_partners once the solves are done, at Q = 0, on the node of the
+ * root; no data moves between nodes. Called by run_lr_partners once the solves are done, on the node of the
  * global root, which holds the partner responses. Collective on mpi.node_comm.
  * Without save_response only DeltaG_tskij (save_DeltaG) is rotated, and dump_lr writes the scalars and attributes.
  *
+ * @param q_vec    - [INPUT] Q in crystal coordinates, written by dump_lr
  * @param settings - [INPUT] its kernel gives the include_* and gw_mode labels of dump_lr; save_DeltaG
  * @param options  - [INPUT] output, precond_method (the label dump_lr writes), nbnd_save, save_response
  * @param shape    - [INPUT] {ns, nk, nb, nt} of the per-mode datasets
  */
-void write_partner_modes(utils::mpi_context_t<mpi3::communicator>& mpi,
+void write_partner_modes(utils::mpi_context_t<mpi3::communicator>& mpi, nda::array<double, 1> const& q_vec,
                          std::vector<lr_partner_irrep_output_t> const& irrep_outputs, nda::array<long, 1> const& niter,
                          nda::array<ComplexType, 1> const& Delta_mu, lr_params const& settings, lr_partner_options const& options,
                          std::array<long, 4> const& shape) {
   auto const& kernel = settings.kernel;
   const std::string file = options.output + ".mbpt.h5";
-  const nda::array<double, 1> q_vec = {0.0, 0.0, 0.0};
   double t_rotate = 0.0, t_write = 0.0;
   // the root is rank 0 of its node communicator
   mpi3::communicator& node = mpi.node_comm;
@@ -577,7 +577,6 @@ std::string partner_path_ineligible_reason(thc_reader_t& thc, std::array<double,
   auto const& kernel = settings.kernel;
   // 1. the run
   if (!mf.is_parent_unfold_view()) return "the mean field is not the full-BZ view of a symmetry-reduced one";
-  if (!utils::is_q_gamma(nda::array<double, 1>{Q[0], Q[1], Q[2]})) return "q != 0";
   if (!(kernel.hartree && kernel.exchange) || options.exchange_static_W) return "the method is not HF, GW0 or GW";
   if (settings.iter_params.alg != "GCR") return fmt::format("iter_alg '{}' is not GCR", settings.iter_params.alg);
   if (kernel.has_sigma() && (!options.recompute_W || options.reuse_W))
@@ -604,10 +603,14 @@ std::string partner_path_ineligible_reason(thc_reader_t& thc, std::array<double,
   if (!solvers::scr_coulomb_t::closed_blocks_fit_grid(thc.mpi()->comm.size(), n_blocks))
     return fmt::format("the THC has {} closed pivot blocks, fewer than the ranks along a (P, Q) axis of {} ranks", n_blocks,
                        thc.mpi()->comm.size());
-  // 5. the stars of the operations that keep the mesh must be the IBZ of the mean field
+  // 5. k+Q must be a mesh point, and the stars at Q = 0 of the operations that keep the mesh must be the IBZ of the mean
+  // field (parent_response_stars)
   const nda::array<double, 2> kpts(mf.kpts_crystal());
-  const auto ops = mesh_operations(kpts, mf::parent_symmetry_ops(mf::parent_symmetry_from_mf(parent), mf), Q);
-  const long n_star = mesh_stars(kpts, ops, Q).representatives.size();
+  if (utils::find_kpoint(kpts, kpts(0, 0) + Q[0], kpts(0, 1) + Q[1], kpts(0, 2) + Q[2], 1e-8) < 0)
+    return "q is not a difference of k mesh points";
+  const std::array<double, 3> gamma{0.0, 0.0, 0.0};
+  const auto ops = mesh_operations(kpts, mf::parent_symmetry_ops(mf::parent_symmetry_from_mf(parent), mf), gamma);
+  const long n_star = mesh_stars(kpts, ops, gamma).representatives.size();
   if (n_star != parent.nkpts_ibz())
     return fmt::format("the {} operations that map the k mesh onto itself give {} stars, the mean field has {} IBZ k points; "
                        "use a k mesh with the symmetry of the point group (equal divisions)", ops.size(), n_star,
@@ -617,7 +620,7 @@ std::string partner_path_ineligible_reason(thc_reader_t& thc, std::array<double,
 
 std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
     std::shared_ptr<utils::mpi_context_t<mpi3::communicator>> const& mpi, thc_reader_t& thc, imag_axes_ft::IAFT& ft,
-    lr_params const& settings, lr_partner_options const& options,
+    std::array<double, 3> const& Q, lr_params const& settings, lr_partner_options const& options,
     std::optional<nda::array<ComplexType, 5>> const& DeltaH0_mskij_root) {
   const double start = MPI_Wtime();
   double lap_start = start, lapped = 0.0;
@@ -634,8 +637,8 @@ std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
   const bool has_sigma = kernel.has_sigma();
   const bool hessian = options.hessian, stationary = settings.hessian_stationary;
   const std::string input_file = options.prefix + ".mbpt.h5";
-  const std::array<double, 3> Q = {0.0, 0.0, 0.0};
-  const nda::array<double, 1> q_vec = {0.0, 0.0, 0.0};
+  const nda::array<double, 1> q_vec = {Q[0], Q[1], Q[2]};
+  const bool gamma = utils::is_q_gamma(q_vec);
   const long ns = mf->nspin(), nk = mf->nkpts(), nb = mf->nbnd();
 
   // 1. Unperturbed state: G, Σ, F on the IBZ. The first all-to-all of a communicator sets up its connections: one byte to
@@ -678,7 +681,7 @@ std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
   const auto parent_ops = mf::parent_symmetry_ops(mf::parent_symmetry_from_mf(parent), *mf);
   auto set = find_lr_partners(*mpi, thc, parent_ops, Q, sDeltaH0.local());
   utils::check(set.eta != 0, "run_lr_partners: perturbation_symmetry: the sources have no common transpose parity "
-                             "ΔV(-k) = ±ΔV(k)^T");
+                             "ΔV(-k-Q) = ±ΔV(k)^T");
   utils::check(!(set.eta < 0 && kernel.sigma_G_dW),
                "run_lr_partners: perturbation_symmetry: sources odd under the transpose (eta = -1) with the ΔW rung");
   const long n_irrep = set.irreps.size();
@@ -706,7 +709,11 @@ std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
   lr_params common = settings;
   common.ibz_G_map = state.ibz_G_map ? &*state.ibz_G_map : nullptr;
   common.hf_U_cache = &hf_U_cache;
-  common.parent_stars = set.group.get();  // Q = 0: the finder's stars are the parent stars
+  // the Q = 0 stars of the unperturbed G and W: at Q = 0 the finder's stars
+  std::unique_ptr<response_stars> gamma_stars;
+  if (!gamma) gamma_stars = parent_response_stars(*mpi, thc, parent_ops);
+  common.parent_stars = gamma ? set.group.get() : gamma_stars.get();
+  common.fix_density = settings.fix_density && gamma;  // at Q != 0 the density response has no uniform part
 
   nda::array<long, 1> niter_mode(n_mode);  // largest iteration count of the partners that enter the mode
   niter_mode() = 0;
@@ -767,7 +774,7 @@ std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
 
       lr_driver driver(state.dyson, q_vec);
       // Δμ and the Δμ response of the driver: only for the identity irrep, the sources of the others have ΔN = 0
-      const bool group_fix_density = settings.fix_density &&
+      const bool group_fix_density = common.fix_density &&
           std::any_of(irreps.begin(), irreps.end(), [&](long r) { return set.character(r).invariant(); });
       lr_params p = ws.make_params(common, settings.kernel, set.character(irreps.front()));
       p.fix_density = group_fix_density;
@@ -781,7 +788,7 @@ std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
         auto const& irrep = set.irreps[r];
         const long n_copy = irrep.partner.extent(0);
         p.character = set.character(r);
-        p.fix_density = settings.fix_density && p.character.invariant();
+        p.fix_density = common.fix_density && p.character.invariant();
         std::optional<lr_hessian_t> opt_hessian;
         if (hessian)
           opt_hessian.emplace(mpi, ft, ws.k_weight, spin_factor, n_copy, has_sigma, ns, ws.n_slot, nb,
@@ -897,7 +904,7 @@ std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
   // 7. The per-mode datasets and the hessian of the user modes
   if (options.replace_lr_results) chkpt::drop_lr_result_groups(mpi->comm, options.output, ft);
   if (output_node)
-    write_partner_modes(*mpi, irrep_outputs, niter_mode, Delta_mu_mode, settings, options, {ns, nk, nb, ft.nt_f()});
+    write_partner_modes(*mpi, q_vec, irrep_outputs, niter_mode, Delta_mu_mode, settings, options, {ns, nk, nb, ft.nt_f()});
   if (H_mode and mpi->comm.root()) write_lr_hessian(options.output + ".mbpt.h5", *H_mode, nda::range(n_mode), stationary);
   mpi->comm.barrier();
   lap("7 per-mode output and hessian");
