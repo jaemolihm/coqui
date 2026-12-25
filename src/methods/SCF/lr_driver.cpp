@@ -363,8 +363,6 @@ void lr_driver::lr_setup(
   // Estimate the persistent large-array memory footprint for this path, then
   // summarize the MPI distribution patterns the large arrays use.
   _n_resp = p.stars ? long(p.stars->k.representatives.size()) : _nkpts_ibz;
-  utils::check(!(p.stars && p.fix_density),
-               "lr_driver::lr_setup: fix_density is not available with response stars (the Δμ response is on every k, ΔDm on the representatives).");
   {
     // the history is striped over the global comm: n_vec vectors of n_F ΔF (s,k,b,b) and n_Sigma ΔΣ (t,s,k,b,b) over the response k
     const double nF = double(_ns) * _n_resp * _nbnd * _nbnd;
@@ -476,6 +474,8 @@ void lr_driver::lr_setup(
   // lr_dyson linearizes about the caller's exact G(iω) (kept alive and unchanged until the last solve); the Δμ
   // response of fix_density at q = 0 is built from it in the same call
   _Timer.start("LR_DRIVER_SETUP_DELTAMU");
+  // the Δμ response -S is invariant: on stars, dG/dμ, dDm/dμ and ΔN take the law of an invariant source, whatever p.character
+  _lr_dyson.set_stars(p.stars, p.stars ? p.stars->invariant_character() : star_character{});
   _lr_dyson.set_cached_G_omega(&sG_wskij, p.fix_density && _lr_dyson.is_q_gamma(), p.ibz_G_map);
   _Timer.stop("LR_DRIVER_SETUP_DELTAMU");
 

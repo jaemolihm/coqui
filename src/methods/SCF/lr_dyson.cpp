@@ -617,9 +617,9 @@ void lr_dyson::build_dmu_response() {
                "Call set_cached_G_omega() first.");
 
   auto sZero_skij = math::shm::make_shared_array<Array_view_4D_t>(
-      *_context, {_ns, _nkpts_ibz, _nbnd, _nbnd});
+      *_context, {_ns, n_resp(), _nbnd, _nbnd});
   auto sdDm_dmu_skij = math::shm::make_shared_array<Array_view_4D_t>(
-      *_context, {_ns, _nkpts_ibz, _nbnd, _nbnd});
+      *_context, {_ns, n_resp(), _nbnd, _nbnd});
 
   app_log(3, "build_dmu_response: building dG/dμ(τ) = ∂ΔG(τ)/∂Δμ");
   solve_lr_dyson_impl(sdDm_dmu_skij, /*DeltaH0_skij=*/std::nullopt, sZero_skij,
