@@ -680,8 +680,56 @@ TEST_CASE("irrep_partners_atom_map_species", "[irrep_partners]") {
   nda::array<double, 2> latt = {{0, a / 2, a / 2}, {a / 2, 0, a / 2}, {a / 2, a / 2, 0}};
   nda::array<double, 2> pos = {{-a / 8, -a / 8, -a / 8}, {a / 8, a / 8, a / 8}};
   const nda::array<double, 2> inversion = {{-1., 0., 0.}, {0., -1., 0.}, {0., 0., -1.}};
-  REQUIRE(mf::atom_map(inversion, pos, nda::array<int, 1>{0, 1}, latt) == std::vector<long>{-1, -1});
-  REQUIRE(mf::atom_map(inversion, pos, nda::array<int, 1>{0, 0}, latt) == std::vector<long>{1, 0});
+  const nda::array<double, 1> none = {0., 0., 0.};
+  REQUIRE(mf::atom_map(inversion, none, pos, nda::array<int, 1>{0, 1}, latt) == std::vector<long>{-1, -1});
+  REQUIRE(mf::atom_map(inversion, none, pos, nda::array<int, 1>{0, 0}, latt) == std::vector<long>{1, 0});
+  // Diamond with the origin at an atom: the inversion is {-1|a/4 (1,1,1)}. Without the translation atom 0 is mapped
+  // silently to itself (same species) and atom 1 to no atom.
+  nda::array<double, 2> diamond = {{0, 0, 0}, {a / 4, a / 4, a / 4}};
+  const nda::array<double, 1> t = {a / 4, a / 4, a / 4};
+  REQUIRE(mf::atom_map(inversion, t, diamond, nda::array<int, 1>{0, 0}, latt) == std::vector<long>{1, 0});
+  REQUIRE(mf::atom_map(inversion, none, diamond, nda::array<int, 1>{0, 0}, latt) == std::vector<long>{0, -1});
+}
+
+// Wurtzite (C6v, P6_3mc: the operations with an odd power of C6 carry t = c/2): D^ph(S) D^ph(T) = D^ph(ST) and D^ph is
+// orthogonal for the 12 operations, to 1e-12 (round-off); without the translations the six operations with t map no atom
+// to an atom of its species.
+TEST_CASE("irrep_partners_displacement_wurtzite", "[irrep_partners]") {
+  const double a = 5.9, c = 9.4, u = 0.382, s3 = std::sqrt(3.0);
+  nda::array<double, 2> latt = {{a, 0, 0}, {-a / 2, a * s3 / 2, 0}, {0, 0, c}};
+  nda::array<double, 2> frac = {{1. / 3, 2. / 3, 0}, {2. / 3, 1. / 3, 0.5}, {1. / 3, 2. / 3, u}, {2. / 3, 1. / 3, 0.5 + u}};
+  nda::array<double, 2> pos = nda::zeros<double>(4, 3);
+  for (long k = 0; k < 4; ++k)
+    for (int i = 0; i < 3; ++i)
+      for (int b = 0; b < 3; ++b) pos(k, b) += frac(k, i) * latt(i, b);
+  nda::array<int, 1> ids = {0, 0, 1, 1};
+  std::vector<real_t> ops;
+  nda::array<double, 3> R_cart(12, 3, 3);
+  nda::array<double, 2> t_cart = nda::zeros<double>(12, 3);
+  for (long g = 0; g < 12; ++g) {
+    const long n = g % 6;
+    const double phi = M_PI * double(n) / 3.0, m = (g < 6 ? 1.0 : -1.0);  // Rz(n 60°), times x -> -x for g >= 6
+    real_t R = {{m * std::cos(phi), -std::sin(phi), 0.}, {m * std::sin(phi), std::cos(phi), 0.}, {0., 0., 1.}};
+    ops.push_back(R);
+    R_cart(g, all, all) = R;
+    if (n % 2 == 1) t_cart(g, 2) = c / 2;
+  }
+  const auto product = product_table(ops);
+  const auto D = mf::displacement_representation(R_cart, t_cart, pos, ids, latt);
+  double worst_law = 0.0;
+  for (long g = 0; g < 12; ++g) {
+    const matrix_t Dg(D(g, all, all));
+    matrix_t unit = Dg * nda::dagger(Dg);
+    for (long i = 0; i < unit.extent(0); ++i) unit(i, i) -= 1.0;
+    worst_law = std::max(worst_law, nda::frobenius_norm(unit));
+    for (long h = 0; h < 12; ++h)
+      worst_law = std::max(worst_law,
+                           nda::frobenius_norm(matrix_t(Dg * matrix_t(D(h, all, all)) - matrix_t(D(product(g, h), all, all)))));
+    const auto map = mf::atom_map(nda::array<double, 2>(ops[g]), nda::array<double, 1>{0., 0., 0.}, pos, ids, latt);
+    REQUIRE((std::count(map.begin(), map.end(), -1) == 0) == (g % 2 == 0));
+  }
+  WARN("wurtzite: D(S)D(T) - D(ST) " << worst_law);
+  REQUIRE(worst_law < 1e-12);
 }
 
 // Cubic AlF3 (Al at the origin, F on the three face normals) at Gamma: D^ph(S) D^ph(T) = D^ph(ST) and D^ph is orthogonal
@@ -699,12 +747,13 @@ TEST_CASE("irrep_partners_displacement_AlF3", "[irrep_partners]") {
   nda::array<double, 2> pos = {{0, 0, 0}, {a / 2, 0, 0}, {-a, a / 2, 0}, {0, 0, a / 2}};
   nda::array<int, 1> ids = {0, 1, 1, 1};
 
-  const auto D = mf::displacement_representation(R_cart, pos, ids, latt);
+  const nda::array<double, 2> t_cart = nda::zeros<double>(n_op, 3);
+  const auto D = mf::displacement_representation(R_cart, t_cart, pos, ids, latt);
   std::vector<matrix_t> D0;
   for (long g = 0; g < n_op; ++g) D0.emplace_back(matrix_t(D(g, all, all)));
   long permuting = 0;
   for (long g = 0; g < n_op; ++g) {
-    const auto map = mf::atom_map(nda::array<double, 2>(ops[g]), pos, ids, latt);
+    const auto map = mf::atom_map(nda::array<double, 2>(ops[g]), nda::array<double, 1>{0., 0., 0.}, pos, ids, latt);
     REQUIRE(map[0] == 0);
     permuting += map != std::vector<long>{0, 1, 2, 3};
   }
@@ -720,7 +769,7 @@ TEST_CASE("irrep_partners_displacement_AlF3", "[irrep_partners]") {
   REQUIRE(worst_law < 1e-12);
   // an operation that maps no atom to an atom: -1
   const real_t tilted = {{0.6, -0.8, 0.}, {0.8, 0.6, 0.}, {0., 0., 1.}};
-  REQUIRE(mf::atom_map(nda::array<double, 2>(tilted), pos, ids, latt)[1] == -1);
+  REQUIRE(mf::atom_map(nda::array<double, 2>(tilted), nda::array<double, 1>{0., 0., 0.}, pos, ids, latt)[1] == -1);
 
   matrix_t identity(12, 12);
   identity() = 0.0;

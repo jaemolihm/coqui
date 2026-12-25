@@ -32,6 +32,7 @@
 #include "IO/app_loggers.h"
 
 #include "mean_field/MF.hpp"
+#include "utilities/symmetry.hpp"
 
 namespace methods {
 
@@ -46,6 +47,7 @@ namespace methods {
     projector_t(mf::MF &MF, std::string C_file, bool translate_home_cell=false,
                 bool print_info=true):
     _MF(std::addressof(MF)), _C_file(C_file) {
+      check_gauge();
       read_wannier_basis(_MF, _C_file, _C_skIai, _W_rng, translate_home_cell);
       _nImps = _C_skIai.shape(2);
       _nImpOrbs = _C_skIai.shape(3);
@@ -61,6 +63,7 @@ namespace methods {
                 bool translate_home_cell=false,
                 bool print_info=true):
     _MF(std::addressof(MF)), _C_file("") {
+      check_gauge();
 
       utils::check(translate_home_cell == false,
                    "projector_t: translate_home_cell is not implemented for C_skIai and band_window constructor!");
@@ -103,6 +106,12 @@ namespace methods {
     ~projector_t() = default;
 
     void print_metadata();
+
+    // The projectors C(k) of the full mesh must be in the gauge of the rotated orbitals, which is not verified for
+    // external files: aborts for a symmetry-reduced mean field with fractional translations.
+    void check_gauge() const {
+      if (_MF->nkpts() != _MF->nkpts_ibz()) utils::check_no_translation(_MF->symm_list(), "projector_t");
+    }
 
 
     static void read_wannier_basis(mf::MF *mf, std::string C_file,

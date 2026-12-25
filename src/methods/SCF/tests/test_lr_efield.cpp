@@ -293,7 +293,8 @@ TEST_CASE("lr_efield_partner_born_charges", "[lr_efield]") {
     auto& mpi = *c.thc.context;
     const long nk = 16, nb = nk;
     auto const& D = g.D;
-    const auto D_ph = mf::displacement_representation(D, g.atoms, ids, g.latt);
+    const auto D_ph = mf::displacement_representation(D, nda::array<double, 2>(nda::zeros<double>(D.extent(0), 3)),
+                                                      g.atoms, ids, g.latt);
     nda::array<double, 3> D_ph_re(D_ph.shape());
     for (long s = 0; s < D_ph.size(); ++s) D_ph_re.data()[s] = D_ph.data()[s].real();
     const auto v = covariant_fields(c, D, -1), dDm = covariant_fields(c, D, 1), vertex = covariant_fields(c, D_ph_re, 1);

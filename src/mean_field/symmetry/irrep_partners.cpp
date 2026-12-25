@@ -423,16 +423,19 @@ irrep_partner_result_t find_irrep_partners(nda::array_const_view<ComplexType, 3>
   return result;
 }
 
-std::vector<long> atom_map(nda::array<double, 2> const& R, nda::array<double, 2> const& pos,
-                           nda::array<int, 1> const& ids, nda::array<double, 2> const& latt) {
+std::vector<long> atom_map(nda::array<double, 2> const& R, nda::array<double, 1> const& t_cart,
+                           nda::array<double, 2> const& pos, nda::array<int, 1> const& ids,
+                           nda::array<double, 2> const& latt) {
   const long n_atom = pos.extent(0);
   nda::matrix<double> latt_inv(latt);
   nda::inverse3_in_place(latt_inv);  // r = Σ_i f_i a_i  <=>  f = r A^{-1}, A(i, :) = a_i
   std::vector<long> map(n_atom, -1);
   for (long kappa = 0; kappa < n_atom; ++kappa) {
     std::array<double, 3> r_rot = {0.0, 0.0, 0.0};
-    for (int a = 0; a < 3; ++a)
+    for (int a = 0; a < 3; ++a) {
       for (int b = 0; b < 3; ++b) r_rot[a] += R(a, b) * pos(kappa, b);
+      r_rot[a] += t_cart(a);
+    }
     for (long k2 = 0; k2 < n_atom && map[kappa] < 0; ++k2) {
       if (ids(k2) != ids(kappa)) continue;
       double miss = 0.0;
@@ -448,6 +451,7 @@ std::vector<long> atom_map(nda::array<double, 2> const& R, nda::array<double, 2>
 }
 
 nda::array<ComplexType, 3> displacement_representation(nda::array<double, 3> const& R_cart,
+                                                       nda::array<double, 2> const& t_cart,
                                                        nda::array<double, 2> const& pos,
                                                        nda::array<int, 1> const& ids,
                                                        nda::array<double, 2> const& latt) {
@@ -456,7 +460,8 @@ nda::array<ComplexType, 3> displacement_representation(nda::array<double, 3> con
   D() = ComplexType(0.0);
   for (long g = 0; g < n_op; ++g) {
     nda::array<double, 2> R = R_cart(g, nda::range::all, nda::range::all);
-    const auto map = atom_map(R, pos, ids, latt);
+    const nda::array<double, 1> t = t_cart(g, nda::range::all);
+    const auto map = atom_map(R, t, pos, ids, latt);
     for (long kappa = 0; kappa < n_atom; ++kappa) {
       utils::check(map[kappa] >= 0, "displacement_representation: operation {} does not map atom {} to an atom", g, kappa);
       for (int b2 = 0; b2 < 3; ++b2)

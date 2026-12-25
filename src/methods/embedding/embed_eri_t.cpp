@@ -52,6 +52,8 @@ namespace methods {
     auto [ns, nkpts, nImps, nImpOrbs, nOrbs_W] = C_skIai.shape();
     auto qsymms = _MF->qsymms();
     auto nsym = qsymms.size();
+    // T(s,k) T(s,k-q)^* mixes D of two k-points, whose phases differ with fractional translations
+    if (nsym > 1) utils::check_no_translation(_MF->symm_list(), "embed_eri_t: impurity collation matrix");
 
     // collation matrix (partition over Np by u_rng)
     using comm_t = std::decay_t<decltype(mpi->comm)>;
