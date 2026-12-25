@@ -109,12 +109,14 @@ lr_unperturbed_state load_lr_unperturbed_state(utils::mpi_context_t<mpi3::commun
     init_timer.start("LR_INIT_UPDATE_G");
     simple_dyson dyson(&mf, &ft, expand_ibz_to_full_bz(mpi, parent, ibz.dyson.sH0_skij()),
                        expand_ibz_to_full_bz(mpi, parent, ibz.dyson.sS_skij()));
-    auto sF_skij = expand(ibz.sF_skij);
+    // F and Σ hold no data for "mf_dft" (G0 comes from the mean field): they are passed on unexpanded
+    const bool has_F_Sigma = (unperturbed == "checkpoint");
+    auto sF_skij = has_F_Sigma ? expand(ibz.sF_skij) : std::move(ibz.sF_skij);
     auto sDm_skij = expand(ibz.sDm_skij);
     std::optional<math::shm::shared_array<Array_view_5D_t>> opt_sG_tskij;
     opt_sG_tskij.emplace(expand(*ibz.opt_sG_tskij));
     ibz.opt_sG_tskij.reset();
-    auto sSigma_tskij = expand(ibz.sSigma_tskij);
+    auto sSigma_tskij = has_F_Sigma ? expand(ibz.sSigma_tskij) : std::move(ibz.sSigma_tskij);
     init_timer.stop("LR_INIT_UPDATE_G");
     app_log(2, "load_lr_unperturbed_state: expanded the IBZ state in memory, G(iω) stays on the IBZ ({} -> {} k points)", parent.nkpts_ibz(),
             mf.nkpts());

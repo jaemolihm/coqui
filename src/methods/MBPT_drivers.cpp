@@ -1582,12 +1582,12 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   // A full_bz_view mean field reads the IBZ checkpoint and expands it in memory (load_lr_unperturbed_state); the
   // inputs below have no such expansion
   if (mf->is_parent_unfold_view()) {
-    utils::check(unperturbed == "checkpoint", "run_lr_calc: unperturbed = 'mf_dft' is not supported on a full_bz_view.");
     utils::check(!qp_static_sigma, "run_lr_calc: qp_static_sigma is not supported on a full_bz_view.");
     utils::check(local == nullptr,
                  "run_lr_calc: the local projection (embedding) is not supported on a full_bz_view.");
     utils::check(!has_pert_arrays, "run_lr_calc: DeltaX (IBC) and DeltaV_qPQ are not supported on a full_bz_view.");
-    utils::check(recompute_W or not (total_kernel.has_sigma() or exchange_static_W or precond_hsex),
+    // "mf_dft" always builds W0 from G0 (load_lr_W)
+    utils::check(recompute_W or unperturbed == "mf_dft" or not (total_kernel.has_sigma() or exchange_static_W or precond_hsex),
                  "run_lr_calc: a stored W has the IBZ q points of the ground state and cannot be read on a full_bz_view "
                  "mean field; pass recompute_W=True.");
   }

@@ -519,7 +519,8 @@ math::shm::shared_array<array_view_t> expand_ibz_to_full_bz(utils::mpi_context_t
  * LR_INIT_UPDATE_G of `init_timer` are the run's init table.
  *
  * On a parent_unfold_view `mf`, the state is loaded on the symmetry-reduced parent (whose checkpoint `prefix` is)
- * and expanded in memory to the full BZ of the view, except G(iω), which stays on the IBZ with its map (ibz_G_map).
+ * and expanded in memory to the full BZ of the view, except G(iω), which stays on the IBZ with its map (ibz_G_map),
+ * and the unused F, Σ of "mf_dft", which keep the IBZ shape.
  */
 lr_unperturbed_state load_lr_unperturbed_state(utils::mpi_context_t<mpi3::communicator>& mpi, mf::MF& mf,
                                                imag_axes_ft::IAFT& ft, std::string const& h0_source,
