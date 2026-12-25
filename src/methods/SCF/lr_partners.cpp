@@ -28,7 +28,7 @@
 #include "mean_field/MF.hpp"
 #include "mean_field/symmetry/unfold_bz.h"
 #include "methods/scr_coulomb/scr_coulomb_t.h"
-#include "methods/SCF/lr_field_W.hpp"
+#include "methods/SCF/lr_star_W.hpp"
 #include "methods/SCF/lr_hessian.hpp"
 #include "methods/SCF/lr_run_inputs.hpp"
 #include "methods/tools/chkpt_utils.h"
@@ -630,7 +630,6 @@ std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
   solvers::lr_hf_U_cache hf_U_cache;
   const double spin_factor = (ns == 1 && mf->npol() == 1) ? 2.0 : 1.0;
   const nda::array<double, 1> k_weight(mf->k_weight());
-  auto chi = thc.basis_bar_head();
   ibz_G_map_t const* const ibz_G_map = state.ibz_G_map ? &*state.ibz_G_map : nullptr;
 
   nda::array<long, 1> niter_mode(n_mode);  // largest iteration count of the partners that enter the mode
@@ -646,6 +645,17 @@ std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
   double kept_bytes = 0.0;
   lap("4 ground-state div treatments");
 
+  // the W Dyson solve on the parent IBZ q, shared by all H; its operands are packed anew for the stars of each H
+  std::optional<star_W_builder> W_builder;
+  std::shared_ptr<lr_W_operands> W_ops;
+  if (has_sigma) {
+    W_builder.emplace(*mpi, thc.parent_thc(), thc, ft, state.opt_sG_tskij->local(), W_head.div_treatment, *set.group,
+                      kernel.sigma_G_dW);
+    W_ops = std::make_shared<lr_W_operands>();
+    lap("4 W Dyson solve on the parent IBZ q");
+  }
+  state.opt_sG_tskij.reset();
+
   // 5. One pass per distinct H: stars, W operands, driver, then the irreps with this H
   for (long h = 0; h < long(groups.size()); ++h) {
     auto const& irreps = groups[h];
@@ -657,21 +667,17 @@ std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
 
       // 5.1 W operands of these stars from the IBZ
       lr_W_inputs W;
-      if (has_sigma) W.ops = std::make_shared<lr_W_operands>();
+      W.ops = W_ops;
       W.div_treatment = W_head.div_treatment;
       W.response_div_treatment = W_head.response_div_treatment;
       W.hf_div_treatment = W_head.hf_div_treatment;
       std::shared_ptr<solvers::lr_w_irrep_cache> w_blocks;
       if (options.w_irrep_blocks && kernel.sigma_G_dW) w_blocks = std::make_shared<solvers::lr_w_irrep_cache>();
       if (has_sigma) {
-        check_field_W_symmetry(*mpi, stars, "Wc(iw)", [&](auto compare) {
-          assemble_field_W_from_parent_B3(
-              *mpi, thc.parent_thc(), ft, state.opt_sG_tskij->local(), *set.group, stars, *mf, thc, W,
-              [&](long q_full) { return chi(q_full, nda::range::all); }, compare, /*parent_ops=*/nullptr, w_blocks.get(),
-              /*parent_cache=*/nullptr, kernel.sigma_G_dW);
-        });
+        const bool last = h + 1 == long(groups.size());
+        W_builder->pack(stars, w_blocks.get(), *W.ops, last);
+        if (last) W_builder.reset();
       }
-      if (h + 1 == long(groups.size())) state.opt_sG_tskij.reset();
       lap(tag + "W operands");
 
       // 5.2 Response arrays on the slots, and the driver
@@ -780,6 +786,7 @@ std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
     lap(tag + "release of the arrays, W operands and driver");
   }
   thc.release_dZ_cache();
+  W_ops.reset();
   // only the solves read U(R), the sources on the full BZ and G(iω): released before the output
   hf_U_cache = {};
   { auto released = std::move(sDeltaH0); }

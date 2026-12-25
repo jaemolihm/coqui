@@ -528,41 +528,6 @@ struct pair_orbit_maps_t {
 };
 
 /**
- * The columns of a packed pair array of a subgroup H, restricted to the pair representatives of a supergroup G on the
- * same tile: to(:, :, c, 0) = from(:, :, column of to_reps[c] in from_reps, 0).
- *
- * G ⊇ H, so the G-orbit of a pair contains its H-orbit, and the pair that is the smallest key of its G-orbit
- * (make_pair_orbit_maps) is also the smallest key of its own H-orbit: every G representative is an H representative of
- * the same tile. A value at a representative pair depends on the pair only, so the G columns are a subset of the H
- * columns. Both lists are in scan order, so one merge walk finds every column. Aborts if a G representative is missing
- * from the H list (the subset property does not hold). Rank-local.
- *
- * Called by assemble_field_W_from_parent_B3 with the W^R columns of the z-subgroup stars (`from`) and the T_d stars
- * (`to`), so that the A1 and Σ'' solves on the T_d stars need no second W Fourier transform.
- *
- * @param from      - [INPUT] (nt, nk, from_reps.size(), 1)
- * @param from_reps - [INPUT] local (iP, iQ) of each column of `from`, in scan order (pair_orbit_maps_t::reps)
- * @param to_reps   - [INPUT] local (iP, iQ) of each column of `to`, in scan order
- * @param to        - [OUTPUT] (nt, nk, to_reps.size(), 1)
- */
-inline void select_pair_columns(nda::ArrayOfRank<4> auto const& from,
-                                std::vector<std::pair<long, long>> const& from_reps,
-                                std::vector<std::pair<long, long>> const& to_reps,
-                                nda::ArrayOfRank<4> auto&& to) {
-  utils::check(from.extent(2) == long(from_reps.size()) && to.extent(2) == long(to_reps.size()) &&
-                   from.extent(0) == to.extent(0) && from.extent(1) == to.extent(1),
-               "select_pair_columns: array shapes do not match the representative lists");
-  long next = 0;
-  for (long c = 0; c < long(to_reps.size()); ++c) {
-    while (next < long(from_reps.size()) && from_reps[next] < to_reps[c]) ++next;
-    utils::check(next < long(from_reps.size()) && from_reps[next] == to_reps[c],
-                 "select_pair_columns: representative pair ({}, {}) of the supergroup is not a representative of the subgroup",
-                 to_reps[c].first, to_reps[c].second);
-    to(nda::range::all, nda::range::all, c, 0) = from(nda::range::all, nda::range::all, next, 0);
-  }
-}
-
-/**
  * Crystal coordinates (n, 3) of q-points given in cartesian coordinates (Qpts are stored in cartesian coordinates:
  * kcart = recv^T kcrys, so qcrys = (recv^T)^{-1} qcart). Called by make_pivot_symmetry (all q) and
  * scr_coulomb_t::eval_Pi_rpa_perm (IBZ q), which need the q-points in the coordinates of the pivot phases.

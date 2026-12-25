@@ -94,7 +94,7 @@ static lr_G_R_pair_t build_field_G_pair(
   return {std::move(first),std::move(second)};
 }
 
-// Field GW runs read W_full from the frequency layout of the block cache when the parent B3 assembly wrote it there
+// Field GW runs read W_full from the frequency layout of the block cache when star_W_builder wrote it there
 // (ops.dW_full_wqPQ is then empty); otherwise from ops.dW_full_wqPQ.
 static auto const& active_W(lr_W_operands const& ops, lr_params const& p) {
   if (!ops.dW_full_wqPQ && p.stars && p.w_irrep_blocks)

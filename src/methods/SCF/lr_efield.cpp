@@ -41,7 +41,7 @@
 #include "methods/SCF/born_charge_form.hpp"
 #include "methods/SCF/lr_hessian.hpp"
 #include "methods/SCF/lr_run_inputs.hpp"
-#include "methods/SCF/lr_field_W.hpp"
+#include "methods/SCF/lr_star_W.hpp"
 #include "methods/SCF/lr_dyson.hpp"
 #include "methods/SCF/simple_dyson.h"
 #include "methods/MBPT_drivers.h"
@@ -80,27 +80,6 @@ inline ComplexType trace_of_product(nda::matrix_const_view<ComplexType> A, nda::
     for (long j = 0; j < n; ++j) t += A(i, j) * B(j, i);
   return t;
 }
-
-/**
- * Lends the static W_c(iν=0) operand (HSEX preconditioner) of `owner` to `borrower` for the lifetime of the object and
- * returns it at the end. Used by run_lr_efield_calc: the A1 and Σ'' solves on the parent-group stars read their W operands
- * from `borrower`, whose W^R columns are a subset of the owner's, while W_c(iν=0)(q, P, Q) is independent of the stars
- * and is built once, in `owner`.
- */
-struct dWc0_loan_t {
-  lr_W_operands& owner;
-  lr_W_operands& borrower;
-  dWc0_loan_t(lr_W_operands& owner_, lr_W_operands& borrower_) : owner(owner_), borrower(borrower_) {
-    borrower.dWc0_qPQ = std::move(owner.dWc0_qPQ);
-    owner.dWc0_qPQ.reset();
-  }
-  dWc0_loan_t(dWc0_loan_t const&) = delete;
-  dWc0_loan_t& operator=(dWc0_loan_t const&) = delete;
-  ~dWc0_loan_t() {
-    owner.dWc0_qPQ = std::move(borrower.dWc0_qPQ);
-    borrower.dWc0_qPQ.reset();
-  }
-};
 
 /// Terms 2 and 3 of chi2, (n_field, n_field) complex, unsymmetrized, with the 1/4 and 1/Ω applied.
 struct efield_trace_terms {
@@ -1056,7 +1035,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
                  "W_needs.Wc0 {}, COQUI_DEBUG_GEMM_FT unset {}, nkpts > 1 {}, IAFT half grids equal {} "
                  "(true required for each).", W_needs.Wc0, !utils::debug_gemm_ft(), mf->nkpts() > 1,
                  (ft.nt_b()+1)/2 == (ft.nw_b()+1)/2 && (ft.nt_f()+1)/2 == (ft.nt_b()+1)/2);
-  // Stars of the parent group (T_d for GaP) and time reversal, seeded with the parent IBZ k and q: the stars of the parent B3 assembly
+  // Stars of the parent group (T_d for GaP) and time reversal, seeded with the parent IBZ k and q: the stars of the W builder
   // and of the A1 and Σ'' solves, whose sources S, B(iω) and 2 B G B are invariant under the parent group. The v_z and A2 solves run
   // on the stars of the z-subgroup, since v and V^E are z-vectors.
   std::optional<response_stars> scalar_stars;
@@ -1072,7 +1051,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
             scalar_stars->k.representatives.size(), nk, stars->k.representatives.size());
   }
   lap("2.6 parent-group stars");
-  // W block caches of the A2 solve (blocks) and of the A1 solve (blocks_sc), GW only. The parent B3 assembly writes W_full(iω)
+  // W block caches of the A2 solve (blocks) and of the A1 solve (blocks_sc), GW only. star_W_builder::pack writes W_full(iω)
   // into their frequency layout.
   std::shared_ptr<solvers::lr_w_irrep_cache> blocks, blocks_sc;
   if (w_blocks) {
@@ -1080,9 +1059,9 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     blocks_sc = std::make_shared<solvers::lr_w_irrep_cache>();
   }
   lr_W_inputs W;
-  lr_W_operands W_scalar_ops;  // W operands of the parent-group stars of the A1 and Σ'' solves (field_ibz)
+  std::optional<star_W_builder> W_builder;  // field_ibz: the W operands of the parent stars, then of the z-subgroup stars
   if (field_ibz) {
-    // Using the field W of the parent-IBZ B3 solve (assembled below, no load_lr_W)
+    // Using the W of the parent-IBZ solve (W_builder below, no load_lr_W)
     W.ops = std::make_shared<lr_W_operands>();
     W.div_treatment = equilibrium_div;
     W.hf_div_treatment = read_hf_div_treatment(*mpi,input_file,input_grp);
@@ -1091,16 +1070,11 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   W.response_div_treatment = response_div;  // the equilibrium head is W.div_treatment, that of the checkpoint
   if (!field_ibz) state.opt_sG_tskij.reset();
   build_lr_W_operands(*mpi, thc, ft, W_needs, W);
-  if (stars) {
+  if (field_ibz) {
     init_timer.start("LR_INIT_LOAD_W");
-    auto chi = thc.basis_bar_head();
-    check_field_W_symmetry(*mpi, *stars, "Wc(iw)", [&](auto compare) {
-      assemble_field_W_from_parent_B3(
-          *mpi, orig_thc, ft, state.opt_sG_tskij->local(), *scalar_stars, *stars, *mf, thc, W,
-          [&](long q_full) { return chi(q_full, nda::range::all); },
-          compare, field_ibz ? &W_scalar_ops : nullptr, blocks.get(), blocks_sc.get(), W_needs.W_full);
-    });
+    W_builder.emplace(*mpi, orig_thc, thc, ft, state.opt_sG_tskij->local(), equilibrium_div, *scalar_stars, W_needs.W_full);
     state.opt_sG_tskij.reset();
+    W_builder->pack(*scalar_stars, blocks_sc.get(), *W.ops, /*last=*/false);
     init_timer.stop("LR_INIT_LOAD_W");
   }
 
@@ -1132,13 +1106,13 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
 
   // The lr_params of one phase; `DeltaH_wskij_source` is a view of its dynamic source (std::nullopt: none), which must
   // stay valid while p is used.
-  // W.ops and W_scalar_ops must outlive the lr_driver that p is given to.
+  // W.ops must outlive the lr_driver that p is given to.
   // exclude_hartree_head stays false: at Q = 0 the THC Coulomb has no G = 0 term, so V is already V̄ (lr_hf::build_Uq_PQ).
   // A1 and A2 evaluate ΔW; Σ'' and v_z do not. With field_ibz, A1 and A2 read W_full from the frequency layout of their block
-  // cache (blocks_sc, blocks), which the parent B3 assembly filled, or from their W operands when that layout does not apply
-  // (W_scalar_ops for A1, W.ops for A2); the dense run has no block cache (blocks and blocks_sc are null) and both phases read W_full from the shared W.ops.
+  // cache (blocks_sc, blocks), which W_builder filled, or from W.ops when that layout does not apply (W.ops holds the operands
+  // of the parent stars for A1 and Σ'', then those of the z-subgroup stars); the dense run has no block cache (blocks and
+  // blocks_sc are null) and both phases read W_full from the shared W.ops.
   solvers::lr_hf_U_cache hf_U_cache;
-  lr_W_operands* W_ops_sc = field_ibz ? &W_scalar_ops : W.ops.get();  // W operands of the A1 and Σ'' solves
   // The lr_params of a phase on the star set `phase_stars` and the W block cache `phase_blocks`
   auto make_params = [&](lr_kernel_spec const& kernel, opt_const_view_5D_t DeltaH_wskij_source,
                          response_stars const* phase_stars, std::shared_ptr<solvers::lr_w_irrep_cache> const& phase_blocks) {
@@ -1163,16 +1137,12 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   std::optional<sArray_5D_t> opt_sB_wskij, opt_sSigma2_wskij;  // the same on the slots of the stars of the z-subgroup
   std::vector<std::optional<sArray_5D_t>> opt_sv_wskij(n_field);  // v of each solved field direction
 
-  // The A1 and Σ'' solves read W_c(iν=0) from W_scalar_ops with field_ibz
-  std::optional<dWc0_loan_t> dWc0_loan;
-  if (field_ibz) dWc0_loan.emplace(*W.ops, W_scalar_ops);
-
   lap("3.2 response arrays, frequency cache setup");
   // 4. Phase A1 on the sc_stars: G' and B = S + ΔF + ΔΣ(iω), from the response to ΔH0 = S
   {
     lr_driver driver(gs_dyson, q_vec);
     auto p = make_params(kernel_a, /*DeltaH_wskij_source=*/std::nullopt, sc_stars, blocks_sc);
-    driver.lr_setup(sG_wskij, thc, W_ops_sc, p);
+    driver.lr_setup(sG_wskij, thc, W.ops.get(), p);
     // 4.1 ΔH0 = S solve, ΔF and ΔΣ of its final Dyson pass
     auto sS_slots = slice_at_representatives(*mpi, sS_skij.local(), sc_stars);
     opt_const_view_4D_t S_h0 = sS_skij.local();  // ΔH0 = S on the slots of the solve
@@ -1198,7 +1168,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   {
     lr_driver driver(gs_dyson, q_vec);
     auto p = make_params(kernel_x, /*DeltaH_wskij_source=*/std::nullopt, sc_stars, nullptr);
-    driver.lr_setup(sG_wskij, thc, W_ops_sc, p);
+    driver.lr_setup(sG_wskij, thc, W.ops.get(), p);
     // 4a.1 The source 2 B G B
     opt_sSigma2_sc.emplace(make_5D(nw, nk_sc));
     build_sigma2_lr_source(*mpi, sG_wskij, *opt_sB_sc, *opt_sSigma2_sc, sc_stars, ibz_G_map);
@@ -1240,21 +1210,15 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
           t_reseat[0], t_reseat[1], t_reseat[2]);
   lap("4b.1 B, Sigma'' hand-over");
   if (field_ibz) {
-    // Every operand of the parent-group stars is dead: W_c(iν=0) goes back to W.ops, the A2 phase builds its own
-    // G^R pair, W block cache and W frequency cache on the columns of the z-subgroup stars
-    dWc0_loan.reset();
-    W_scalar_ops.dW_tRPQ.reset();
-    W_scalar_ops.dW_full_wqPQ.reset();
-    scalar_stars.reset();
-  }
-  lap("4b.2 free parent-star operands");
-  // ΔG(τ), ΔΣ(τ), ΔDm and ΔF of the v_z and A2 solves, on the slots of the stars of the z-subgroup
-  if (field_ibz) {
-    // The parent-star arrays are dead: freed before the z-subgroup ones are allocated
+    // The parent-star arrays are dead: freed before the W operands of the z-subgroup stars and their response arrays
     opt_sDeltaDm.reset();
     opt_sDeltaF.reset();
     opt_sDeltaG.reset();
     opt_sDeltaSigma.reset();
+    W_builder->pack(*stars, blocks.get(), *W.ops, /*last=*/true);
+    W_builder.reset();
+    scalar_stars.reset();
+    lap("4b.2 W operands of the z-subgroup stars");
     opt_sDeltaDm.emplace(make_4D(nk_resp));
     opt_sDeltaF.emplace(make_4D(nk_resp));
     opt_sDeltaG.emplace(make_5D(nt, nk_resp));

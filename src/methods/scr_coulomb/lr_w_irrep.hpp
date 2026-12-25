@@ -21,7 +21,7 @@ struct lr_node_W {
 /// One entry per matrix in the exact order of lr_dyson_W_in_place, including
 /// the borrowed tail. One cache per lr_driver (a run_lr call with w_irrep_blocks, or one field phase); rows, bases and
 /// plane are filled during the ΔW solves. frequency_W is filled before them: on field runs by
-/// assemble_field_W_from_parent_B3, else by lr_scr_coulomb_t::build_W_full_operands (more ranks than q slots).
+/// star_W_builder::pack, else by lr_scr_coulomb_t::build_W_full_operands (more ranks than q slots).
 struct lr_w_irrep_cache {
   struct entry { lr_w_leg left, right; };
   std::vector<little_group_basis_t> bases;

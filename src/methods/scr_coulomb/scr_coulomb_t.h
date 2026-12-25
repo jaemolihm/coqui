@@ -364,7 +364,7 @@ namespace solvers {
 
     /// The block pairs of the pivot index whose entries of the W(tau) returned by dyson_W_from_Pi_tau are computed (the others are zero:
     /// they are the conjugate transpose of the transposed pair); null before the first tau-side Dyson step. Called by the LR parent
-    /// W assembly (assemble_field_W_from_parent_B3), which reads every pair.
+    /// W builder (star_W_builder), which reads every pair.
     pair_orbit_selection_t const* w_tau_pair_selection() const {
       return (_w_tile_cache and _w_tile_cache->selection) ? std::addressof(*_w_tile_cache->selection) : nullptr;
     }

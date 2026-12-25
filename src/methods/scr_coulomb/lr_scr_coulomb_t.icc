@@ -217,7 +217,7 @@ void lr_scr_coulomb_t::build_W_full_operands(
                  "response stars: need the compact field W (one row per representative) at Γ without TR pairing");
     _init_kpq_map(thc);
     if (blocks) {
-      // The field W builder (assemble_field_W_from_parent_B3) writes W into the frequency layout of the cache whenever
+      // star_W_builder writes W into the frequency layout of the cache whenever
       // lr_w_irrep_cache::frequency_layout applies, with the same arguments
       const auto [nw,nq,n,m] = dW_full_wqPQ.global_shape();
       if (lr_w_irrep_cache::frequency_layout(dW_full_wqPQ.communicator()->size(), nw, nq))
