@@ -460,7 +460,8 @@ void lr_driver::lr_setup(
     // The Q≠Γ Dyson operand W_full(q+Q) (a copy of W_full(q) permuted by q → q+Q) and the borrowed W_full rows
     _Timer.start("LR_DRIVER_SETUP_W");
     _lr_scr->build_W_full_operands(*active_W(*_W_ops,p), thc, p.tr_pairing, p.w_irrep_blocks,
-                                  _mpi->ranks_per_node);
+                                  _mpi->ranks_per_node,
+                                  _W_ops->dW_full_qpQ_wqPQ ? &*_W_ops->dW_full_qpQ_wqPQ : nullptr);
     _Timer.stop("LR_DRIVER_SETUP_W");
   }
   // The q count of the W(iω) arrays the FT stages is read from the W_full operand the Dyson and the transforms use
@@ -668,8 +669,7 @@ void lr_driver::apply_kernel_gw(
   _Timer.start("LR_GW_PI");
   // The forward leg is reused by Σ for the compact field layout of full GW, on any node count: the cache is rank-local, and Π, Σ and the
   // G^R pair all cut (τ, R, P, Q) with utils::lr_W_q_local_dist(comm.size(), ...), so a rank holds the same tile in both kernels
-  const bool forward_layout = p.stars && p.kernel.sigma_G_dW && compact && !ibc_ptr && _ns == 1 &&
-      is_q_gamma();  // true on every rank or none
+  const bool forward_layout = p.stars && p.kernel.sigma_G_dW && compact && !ibc_ptr && _ns == 1;  // true on every rank or none
   if (forward_layout && !_forward_dG_R_decided) {   // true in the first call of the driver (one phase); the caches are then kept for the phase
     allocate_dG_R_caches(p, field_slots, thc.Np());
     _forward_dG_R_decided = true;
@@ -1497,8 +1497,13 @@ void lr_driver::print_memory_estimate(lr_params const& p, lr_W_operands const* o
     long slots = holds_W_full ? operands->dW_full_wqPQ->global_shape()[1] : rows;
     arrays.push_back({"dW_full_wqPQ", fmt::format("({},{},{},{})",nwbh,slots,NP,NP),
                       double(nwbh)*slots*NP*NP, true, HELD, mem.q_node_factor});
+    const bool two_legs = operands && operands->dW_full_qpQ_wqPQ;  // true: response stars at Q != 0, W_full(q+Q) of the slots too
+    if (two_legs)
+      arrays.push_back({"dW_full_qpQ_wqPQ", fmt::format("({},{},{},{})",nwbh,slots,NP,NP),
+                        double(nwbh)*slots*NP*NP, true, HELD, mem.q_node_factor});
     if (needs_dW && p.w_irrep_blocks)   // lr_w_irrep_cache::rows: 0.20 to 0.32 of W_full in SiC and GaP runs, known only once it is built
-      arrays.push_back({"W irrep blocks (at most)", "1/3 of dW_full_wqPQ", double(nwbh)*slots*NP*NP / 3.0, true, PERSIST, mem.q_node_factor});
+      arrays.push_back({"W irrep blocks (at most)", two_legs ? "2/3 of dW_full_wqPQ (two legs)" : "1/3 of dW_full_wqPQ",
+                        (two_legs ? 2.0 : 1.0) * double(nwbh)*slots*NP*NP / 3.0, true, PERSIST, mem.q_node_factor});
   }
   if (needs_dW) {
     auto G_shape = mem.packed_G_elements >= 0 ? "(t,s,R,local columns)" : shp5a(nth);
@@ -1518,7 +1523,7 @@ void lr_driver::print_memory_estimate(lr_params const& p, lr_W_operands const* o
     } else {
       if (mem.W_q_copy)
         arrays.push_back({"_dW_slots_wqPQ (W(q), one rank per matrix)", shp4a(nwbh), aux4(nwbh), true, PERSIST, mem.q_node_factor});
-      if (!is_q_gamma())
+      if (!is_q_gamma() && !on_stars)
         arrays.push_back({"_dW_full_qpQ (W(q+Q))", shp4a(nwbh), aux4(nwbh), true, PERSIST, mem.q_node_factor});
     }
   }

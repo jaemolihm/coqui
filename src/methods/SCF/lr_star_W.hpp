@@ -60,7 +60,8 @@ public:
    * Writes the W operands of `stars`, a subgroup of the parent group, into `ops`: W_c(t,R) on the pivot pairs of the
    * stars (sets stars.packed_W) and, with_W_full, W_full(iω) on their q representatives, into the frequency layout of
    * `cache` (where lr_setup reads it) if the cache is given and that layout applies, else into ops.dW_full_wqPQ. These two
-   * replace those of the call before. `last` releases W(τ) of the parent after packing it, after which pack must not be
+   * replace those of the call before. At Q != 0 the same is written at q+Q into ops.dW_full_qpQ_wqPQ, on the layout of the
+   * first. `last` releases W(τ) of the parent after packing it, after which pack must not be
    * called again. Collective on mpi.comm.
    */
   void pack(response_stars& stars, solvers::lr_w_irrep_cache* cache, lr_W_operands& ops, bool last);
@@ -69,8 +70,9 @@ private:
   /// phase phase^* mat[perm, perm] of the parent operation that maps the parent IBZ q to q_full (transposed if antiunitary)
   ComplexType image_element(auto const& mat, long q_full, long a, long b) const;
   auto Wc(long key) const { return _Wc->local()(_position[key], nda::ellipsis{}); }
-  void scatter_W_full(response_stars const& stars, lr_W_operands::dArr_4D_t& full);
-  void add_bare_Z(response_stars const& stars, lr_W_operands::dArr_4D_t& full);
+  /// full(iω, j) += / = W_c(iω, q_slots[j]) as the image of its parent IBZ matrix; add_bare_Z adds Z(q_slots[j])
+  void scatter_W_full(std::vector<long> const& q_slots, lr_W_operands::dArr_4D_t& full);
+  void add_bare_Z(std::vector<long> const& q_slots, lr_W_operands::dArr_4D_t& full);
 
   utils::mpi_context_t<mpi3::communicator>& _mpi;
   thc_reader_t& _view_thc;

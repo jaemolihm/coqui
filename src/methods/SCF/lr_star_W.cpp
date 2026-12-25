@@ -309,6 +309,16 @@ void star_W_builder::pack(response_stars& stars, solvers::lr_w_irrep_cache* cach
   // the operands of the call before are freed first
   ops.dW_tRPQ.reset();
   ops.dW_full_wqPQ.reset();
+  ops.dW_full_qpQ_wqPQ.reset();
+  // W_full is read at q and at q+Q, for q the representatives of the stars
+  const bool at_gamma = !stars.sewing_left.has_value();  // true: q+Q = q, one operand
+  std::vector<long> q_slots = stars.q.representatives, qpQ_slots;
+  if (!at_gamma) {
+    auto const qpts = qpts_to_crystal(mf, mf.Qpts());
+    nda::array<long, 1> qpq(qpts.extent(0));
+    utils::calculate_kpq_map(qpts, nda::array<double, 1>{stars.Q[0], stars.Q[1], stars.Q[2]}, qpq);
+    for (long q : q_slots) qpQ_slots.push_back(qpq(q));
+  }
 
   // Step 1: assemble the packed Wc(tau, q_full, col) from the distributed dW_tau
   auto [packed, cols] = star_W_storage(mpi, stars, mf, nh, n);
@@ -480,7 +490,7 @@ void star_W_builder::pack(response_stars& stars, solvers::lr_w_irrep_cache* cach
   // Step 3: scatter the representative W(iω) of the stars in bounded frequency waves. The target is the frequency layout
   // of `cache` (lr_w_irrep_cache::frequency_W, where lr_setup reads W_full) if the cache is given and that layout
   // applies, else the q-distributed ops.dW_full_wqPQ.
-  lr_W_operands::dArr_4D_t* full = nullptr;
+  lr_W_operands::dArr_4D_t *full = nullptr, *full_qpQ = nullptr;
   if (_with_W_full) {
     using solvers::lr_w_irrep_cache;
     const bool frequency = cache && lr_w_irrep_cache::frequency_layout(ranks, nh, nr);
@@ -490,30 +500,37 @@ void star_W_builder::pack(response_stars& stars, solvers::lr_w_irrep_cache* cach
     const bool node_planes = rpn > 0 && __app_verbosity__ < 3 &&
         rpn % (ranks / std::get<0>(utils::lr_W_q_local_dist(ranks, nh, n, rpn))[0]) == 0;
     if (frequency) {
-      full = &cache->frequency_W.emplace(cache->frequency_buffer(mpi, {nh, nr, n, n}, _view_thc, stars.q.representatives,
-                                                                 {}, node_planes));
+      full = &cache->frequency_W.emplace(cache->frequency_buffer(mpi, {nh, nr, n, n}, _view_thc, q_slots, qpQ_slots,
+                                                                 node_planes));
     } else {
       auto [grid, bs] = solvers::scr_coulomb_fourier_t::ft_buffer_dist(ranks, {nh, nr, n, n});
       full = &ops.dW_full_wqPQ.emplace(make_distributed_array<nda::array<ComplexType, 4>>(comm, grid, {nh, nr, n, n}, bs));
       utils::check(full->local_shape()[0] == nh, "star_W_builder: split frequency axis");
     }
-    scatter_W_full(stars, *full);
-    app_log(2, "response stars: W_full of {} reps on the {} layout", nr, frequency ? "frequency" : "q-distributed");
+    scatter_W_full(q_slots, *full);
+    if (!at_gamma) {  // the second operand, on the layout of the first
+      full_qpQ = &ops.dW_full_qpQ_wqPQ.emplace(full->communicator(), full->grid(), full->global_shape(), full->local_shape(),
+                                               full->origin(), full->block_size());
+      scatter_W_full(qpQ_slots, *full_qpQ);
+    }
+    app_log(2, "response stars: W_full of {} reps{} on the {} layout", nr, at_gamma ? "" : " (q and q+Q)",
+            frequency ? "frequency" : "q-distributed");
   }
   lap("3 scatter of W_full");
 
   // Step 4: add bare Z(q_rep) in place
-  if (full) add_bare_Z(stars, *full);
+  if (full) add_bare_Z(q_slots, *full);
+  if (full_qpQ) add_bare_Z(qpQ_slots, *full_qpQ);
   lap("4 bare Z");
 
   app_log(2, "response stars: parent B3 equilibrium W complete in {:.3f} s, {} parent -> {} star reps, HSEX ε⁻¹(iν=0) = {:.9f}",
           MPI_Wtime() - lap.start, nq_p, nr, ops.hsex_head_factor);
 }
 
-void star_W_builder::scatter_W_full(response_stars const& stars, lr_W_operands::dArr_4D_t& full) {
+void star_W_builder::scatter_W_full(std::vector<long> const& q_slots, lr_W_operands::dArr_4D_t& full) {
   auto& comm = _mpi.comm;
   const long ranks = comm.size(), rank = comm.rank(), nh = _nh;
-  const long nr = stars.q.representatives.size();
+  const long nr = q_slots.size();
   // The send and receive buffers are kept (their capacity) over all waves, not built and page-faulted in every wave
   exchange msg(ranks);
   // (first, rows) of the frequency range and the (q, P, Q) tile of every rank
@@ -536,7 +553,7 @@ void star_W_builder::scatter_W_full(response_stars const& stars, lr_W_operands::
   std::vector<long> images(ranks, 0), sender(nh * nr);
   for (long iw = 0; iw < nh; ++iw)
     for (long slot = 0; slot < nr; ++slot) {
-      const long key = _group.q.slot[stars.q.representatives[slot]] * nh + iw;
+      const long key = _group.q.slot[q_slots[slot]] * nh + iw;
       const long node = _node_of[_owner[key]];
       sender[iw * nr + slot] = node_ranks[node][images[node]++ % long(node_ranks[node].size())];
       if (sender[iw * nr + slot] == rank) ++sent[0];
@@ -563,11 +580,11 @@ void star_W_builder::scatter_W_full(response_stars const& stars, lr_W_operands::
       for (long iw = w0; iw < w1; ++iw)
         for (long slot = s0; slot < s1; ++slot) {
           if (sender[iw * nr + slot] != rank) continue;
-          const long q_rep = stars.q.representatives[slot];
-          auto src = Wc(_group.q.slot[q_rep] * nh + iw);
+          const long q = q_slots[slot];
+          auto src = Wc(_group.q.slot[q] * nh + iw);
           for (long a = 0; a < np; ++a)
             for (long b = 0; b < nq_l; ++b)
-              msg.send[off++] = image_element(src, q_rep, p0 + a, r0 + b);
+              msg.send[off++] = image_element(src, q, p0 + a, r0 + b);
         }
     }
     sent[1] += long(msg.send.size());
@@ -595,12 +612,12 @@ void star_W_builder::scatter_W_full(response_stars const& stars, lr_W_operands::
           max_all[1] * 16.0 / (1L << 30), sent[1] * 16.0 / ranks / (1L << 30), max_all[2], max_all[3]);
 }
 
-void star_W_builder::add_bare_Z(response_stars const& stars, lr_W_operands::dArr_4D_t& full) {
+void star_W_builder::add_bare_Z(std::vector<long> const& q_slots, lr_W_operands::dArr_4D_t& full) {
   const long nw_loc = full.local_shape()[0], nq_loc = full.local_shape()[1];
-  // 1. Z(q_rep)[P tile, Q tile] of the local representatives, from the parent Z gathered once for all star sets
+  // 1. Z(q)[P tile, Q tile] of the local slots, from the parent Z gathered once for all star sets
   if (!_parent_Z) _parent_Z.emplace(_view_thc.parent_Z_to_shm());
   std::vector<long> q_list(nq_loc);
-  for (long j = 0; j < nq_loc; ++j) q_list[j] = stars.q.representatives[full.origin()[1] + j];
+  for (long j = 0; j < nq_loc; ++j) q_list[j] = q_slots[full.origin()[1] + j];
   nda::array<ComplexType, 3> Z_tiles(nq_loc, full.local_shape()[2], full.local_shape()[3]);
   _view_thc.fill_Z_tiles_from_parent(q_list, full.local_range(2), full.local_range(3), Z_tiles, &*_parent_Z);
   // 2. W(iw, q, P, Q) += Z(q)(P, Q)

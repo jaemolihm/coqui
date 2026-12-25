@@ -102,7 +102,8 @@ namespace solvers {
      * representatives, and the balance and the lent rows are built on those. Valid for a TR-even static
      * perturbation (ΔΠ(-(q+Q)) = ΔΠ(q)^T) and W(-q) = W(q)^T.
      *
-     * With response stars (field_ibz) W_full is the compact field W, one q row per representative, and the Dyson runs on it.
+     * With response stars W_full is the compact field W, one q row per representative, and the Dyson runs on it. At Q != 0
+     * the caller gives W_full(q+Q) of the same rows on the same layout (star_W_builder writes both).
      *
      * With `blocks` (and no response stars) every rank needs whole matrices. If ft_buffer_dist of the q slots splits them over
      * (P, Q) tiles, W_full(q) and W_full(q+Q) of the slots are copied to a layout with one rank per matrix: contiguous q
@@ -115,10 +116,13 @@ namespace solvers {
      * @param tr_pairing   - [IN] evaluate ΔW on the representatives of the TR pairs only
      * @param blocks       - [IN] a fresh cache, built here once (one cache per lr_driver)
      * @param ranks_per_node - [IN] mpi_context_t::ranks_per_node of the LR communicator, for the q-local τ layouts
+     * @param dW_full_qpQ_wqPQ - [IN] response stars at Q != 0 only: W_full(q+Q) of the rows of dW_full_wqPQ, read by the
+     *                       solves without a copy, so it must outlive them
      */
     void build_W_full_operands(const dArr4D_concrete_t& dW_full_wqPQ, THC_ERI auto& thc, bool tr_pairing = false,
                                std::shared_ptr<lr_w_irrep_cache> blocks = {},
-                               long ranks_per_node = 0);
+                               long ranks_per_node = 0,
+                               const dArr4D_concrete_t* dW_full_qpQ_wqPQ = nullptr);
 
     /**
      * Whether build_W_full_operands with irrep blocks (no response stars) copies the W(q) operands of the Dyson to its own
@@ -276,6 +280,8 @@ namespace solvers {
     // q-shifted W_full(q+Q) for the Q≠Γ Dyson. Built once during setup and reused during
     // LR iterations. Empty for Q=Γ (the operand is then W_full itself).
     std::optional<dArr4D_concrete_t> _dW_full_qpQ_wqPQ;
+    /// The W_full(q+Q) operand of the Dyson at Q != 0: _dW_full_qpQ_wqPQ, or with response stars the caller's
+    const dArr4D_concrete_t* _W_qpQ = nullptr;
     // Tail balance of the q-dist layout and the W_full(q), W_full(q+Q) rows of the borrowed matrices
     // (build_W_full_operands); the W_full(q+Q) rows stay empty for Q=Γ.
     std::optional<wq_tail_balance_t> _balance;

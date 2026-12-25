@@ -173,6 +173,9 @@ struct lr_W_operands {
 
   std::optional<dArr_4D_t> dW_tRPQ;         ///< W_c(t,R,P,Q), τ-dist (utils::lr_W_q_local_dist)
   std::optional<dArr_4D_t> dW_full_wqPQ;    ///< W_c(iω) + Z(q), q-dist (scr_coulomb_fourier_t::ft_buffer_dist)
+  /// W_c(iω) + Z at q+Q of the q rows of the response stars, on the layout of W_full(q) (dW_full_wqPQ or the frequency
+  /// layout of the block cache); set by star_W_builder at Q != 0 only
+  std::optional<dArr_4D_t> dW_full_qpQ_wqPQ;
   std::optional<dArr_3D_t> dWc0_qPQ;        ///< W_c(iν=0)(q,P,Q) on utils::lr_aux_kernel_pgrid, HSEX kernel
   double hsex_head_factor = 1.0;            ///< Re ε⁻¹(iν=0) = 1 + Re eps_inv_head_w(0), the q→0 Madelung scale of dWc0_qPQ
   nda::array<ComplexType, 1> eps_inv_head;   ///< ε⁻¹ - 1 head on τ (lr_gw term-1 correction)

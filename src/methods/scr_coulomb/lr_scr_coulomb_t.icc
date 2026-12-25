@@ -207,15 +207,19 @@ inline void lr_scr_coulomb_t::_select_q_rows(
 // Contract in lr_scr_coulomb_t.hpp.
 void lr_scr_coulomb_t::build_W_full_operands(
     const dArr4D_concrete_t& dW_full_wqPQ, THC_ERI auto& thc, bool tr_pairing,
-    std::shared_ptr<lr_w_irrep_cache> blocks, long ranks_per_node) {
+    std::shared_ptr<lr_w_irrep_cache> blocks, long ranks_per_node, const dArr4D_concrete_t* dW_full_qpQ_wqPQ) {
   _ranks_per_node = ranks_per_node;
   // Operands of the Dyson: the full W_full, or the compact W_full(rep) of the TR pairs or of the response stars
   const dArr4D_concrete_t* dW_ops = &dW_full_wqPQ;
   if (_stars) {
     // field_ibz: W is the compact field W of the representatives
-    utils::check(dW_full_wqPQ.global_shape()[1] == long(_stars->q.representatives.size()) && _is_q_gamma && !tr_pairing,
-                 "response stars: need the compact field W (one row per representative) at Γ without TR pairing");
+    utils::check(dW_full_wqPQ.global_shape()[1] == long(_stars->q.representatives.size()) && !tr_pairing,
+                 "response stars: need the compact field W (one row per representative) without TR pairing");
+    utils::check(_is_q_gamma || (dW_full_qpQ_wqPQ && dW_full_qpQ_wqPQ->global_shape() == dW_full_wqPQ.global_shape() &&
+                                 dW_full_qpQ_wqPQ->origin() == dW_full_wqPQ.origin()),
+                 "response stars: at Q != 0 the compact field W needs W_full(q+Q) on the layout of W_full(q)");
     _init_kpq_map(thc);
+    if (not _is_q_gamma) _W_qpQ = dW_full_qpQ_wqPQ;
     if (blocks) {
       // star_W_builder writes W into the frequency layout of the cache whenever
       // lr_w_irrep_cache::frequency_layout applies, with the same arguments
@@ -240,6 +244,7 @@ void lr_scr_coulomb_t::build_W_full_operands(
     if (not tr_pairing and not whole_matrices) {
       // All q points on ft_buffer_dist: W_full(q) is the caller's, W_full(q+Q) is exchanged within the q pools
       build_W_full_qpQ(dW_full_wqPQ, thc);
+      if (not _is_q_gamma) _W_qpQ = &*_dW_full_qpQ_wqPQ;
     } else {
       // Compact operands: W_full(q) and W_full(q+Q) of the slots q, on ft_buffer_dist of the slots (tr_pairing), or with
       // one rank per matrix: q pools for np <= n_slots, else frequency rectangles of the block cache
@@ -280,7 +285,10 @@ void lr_scr_coulomb_t::build_W_full_operands(
                                                                          {nw, nq, NP, NQ}, qloc_bsize);
         math::nda::redistribute(W_full, W_qloc);
         if (tr_pairing) _select_q_rows(W_qloc, slot_q, W_slots);
-        if (not _is_q_gamma) _select_q_rows(W_qloc, slot_qpQ, _dW_full_qpQ_wqPQ.emplace(new_operand()));
+        if (not _is_q_gamma) {
+          _select_q_rows(W_qloc, slot_qpQ, _dW_full_qpQ_wqPQ.emplace(new_operand()));
+          _W_qpQ = &*_dW_full_qpQ_wqPQ;
+        }
       }
       if (whole_matrices)
         app_log(2, "LR W blocks: one rank per matrix, {} x {} (iω, q) matrices on {} ranks in {}", nw, n_slots, np,
@@ -297,14 +305,14 @@ void lr_scr_coulomb_t::build_W_full_operands(
   _balance.emplace(*dW_ops);
   if (_balance->active() && !(blocks && _pool_comm->size() == 1)) {
     _balance->lend_rows(dW_ops->local(), _W_full_borrowed);
-    if (not _is_q_gamma) _balance->lend_rows(_dW_full_qpQ_wqPQ->local(), _W_full_qpQ_borrowed);
+    if (not _is_q_gamma) _balance->lend_rows(_W_qpQ->local(), _W_full_qpQ_borrowed);
   }
   _Timer.stop("LR_W_COMM_BALANCE");
   if (blocks && _pool_comm->size() == 1) {
     _blocks = std::move(blocks);
     utils::check(_blocks->bases.empty(), "build_W_full_operands: a block cache is built once (one cache per lr_driver)");
     _Timer.start("LR_W_BLOCK_SETUP");
-    _blocks->build(thc, *dW_ops, _is_q_gamma ? nullptr : &*_dW_full_qpQ_wqPQ,
+    _blocks->build(thc, *dW_ops, _is_q_gamma ? nullptr : _W_qpQ,
                    _W_full_borrowed, _W_full_qpQ_borrowed, _reps(), _kpq_map, _stars != nullptr);
     _Timer.stop("LR_W_BLOCK_SETUP");
   } else if (blocks) {
@@ -765,7 +773,7 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
   // The planes are used for the field layout of full GW if they fit in the memory left (fits_in_node_memory) and the free /dev/shm of every
   // node; as much memory again is reserved for the arrays alive with them (W products, Σ workspace, GCR history), not itemized
   const bool requested = _stars && _blocks;  // true: field kernels with irrep-block W (full GW)
-  const bool planes_layout = requested && !chk_leak && _is_q_gamma && _blocks->frequency_W && !_blocks->node_q.empty() &&
+  const bool planes_layout = requested && !chk_leak && _blocks->frequency_W && !_blocks->node_q.empty() &&
       nt_half == dW_full_wqPQ.global_shape()[0] &&
       dDeltaPi_tqPQ.global_shape() == _blocks->frequency_W->global_shape();  // true on every rank or none
   std::optional<std::array<long, 2>> node_t;   // τ range of this node; empty if some node has none
@@ -879,10 +887,18 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
     nda::array_view<ComplexType,4> local(W.local_shape(),&plane.local()(W_node.origin()[1],lo,0,0));
     memory::darray_view_t<nda::array<ComplexType,4>,mpi3::communicator> view(
         W_node.communicator(),W_node.grid(),W_node.global_shape(),W_node.origin(),W_node.block_size(),local);
-    lr_dyson_W_in_place(view,W_node,W_node,*_balance,_W_full_borrowed,_W_full_borrowed,*_pool_comm,plane.local().data());
-    _Timer.start("LR_W_BLOCK_SETUP");
-    _blocks->share_blocks(thc,W_node,true,node_q);
-    _Timer.stop("LR_W_BLOCK_SETUP");
+    if (_is_q_gamma) {
+      lr_dyson_W_in_place(view,W_node,W_node,*_balance,_W_full_borrowed,_W_full_borrowed,*_pool_comm,plane.local().data());
+      _Timer.start("LR_W_BLOCK_SETUP");
+      _blocks->share_blocks(thc,W_node,true,node_q);
+      _Timer.stop("LR_W_BLOCK_SETUP");
+    } else {
+      // Two legs, W_full(q+Q) on the rectangles of W_full(q): the split by estimated cost stays (lending moves one leg only)
+      utils::check(_W_qpQ, "solve_lr_dyson_W: W_full(q+Q) operand not prepared");
+      // on_node only reads; the const_cast is for its signature
+      auto W_qpQ_node = _blocks->on_node(const_cast<dArr4D_concrete_t&>(*_W_qpQ), mpi);
+      lr_dyson_W_in_place(view,W_node,W_qpQ_node,*_balance,_W_full_borrowed,_W_full_qpQ_borrowed,*_pool_comm);
+    }
     _Timer.start("LR_W_FT_W_TO_TAU");
     plane.node_sync();
     transform(false);
@@ -912,7 +928,7 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
   // build_W_full_operands; thread the member caches into the (stateless) Dyson.
   // For Q=Γ, W_full(q+Q) = W_full(q) → pass dW_full_wqPQ and _W_full_borrowed
   // for both operands.
-  utils::check(_balance.has_value() and (_is_q_gamma or _dW_full_qpQ_wqPQ.has_value()),
+  utils::check(_balance.has_value() and (_is_q_gamma or _W_qpQ),
                "solve_lr_dyson_W: W_full operands not prepared (build_W_full_operands must run before the SCF loop)");
   if (_blocks && _blocks->frequency_W) {
     auto& W = *_blocks->frequency_W;
@@ -931,7 +947,7 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
       _Timer.stop("LR_W_BLOCK_SETUP");
     } else {
       // Two legs, W_full(q+Q) on the rectangles of W_full(q): the split by estimated cost stays (lending moves one leg only)
-      lr_dyson_W_in_place(local, W, *_dW_full_qpQ_wqPQ, *_balance, _W_full_borrowed, _W_full_qpQ_borrowed, *_pool_comm);
+      lr_dyson_W_in_place(local, W, *_W_qpQ, *_balance, _W_full_borrowed, _W_full_qpQ_borrowed, *_pool_comm);
     }
     _Timer.start("LR_W_FREQ_COMM");
     math::nda::redistribute(local, dDeltaPi_wqPQ);
@@ -940,7 +956,7 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
     lr_dyson_W_in_place(dDeltaPi_wqPQ, dW_full_wqPQ, dW_full_wqPQ, *_balance, _W_full_borrowed, _W_full_borrowed,
                         *_pool_comm);
   } else {
-    lr_dyson_W_in_place(dDeltaPi_wqPQ, dW_full_wqPQ, *_dW_full_qpQ_wqPQ, *_balance, _W_full_borrowed,
+    lr_dyson_W_in_place(dDeltaPi_wqPQ, dW_full_wqPQ, *_W_qpQ, *_balance, _W_full_borrowed,
                         _W_full_qpQ_borrowed, *_pool_comm);
   }
 

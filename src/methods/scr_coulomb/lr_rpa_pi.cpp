@@ -123,7 +123,7 @@ namespace methods {
 
       if (_stars && _fft_q)
         _spatial.emplace(*_stars, *MF, true, P_origin, NP_loc, Q_origin, NQ_loc);
-      if (_spatial && utils::is_q_gamma(_q_pert) && !_tr_pairing) {
+      if (_spatial && !_tr_pairing) {
         _tau_mpi.emplace(utils::make_mpi_context(*_t_intra_comm));
         // A τ pool may span hosts. Each host independently forms complete batches
         // from its node-replicated ΔG, so the shared window needs no inter-host reduction.
@@ -246,7 +246,7 @@ namespace methods {
       // out of the kernel for readability.
       _setup_workspace(thc, dDeltaPi_tqPQ, ns);
       utils::check(!_spatial || (_field_slab && !ibc),
-                   "lr_rpa_pi: response stars need Q = 0 and no IBC ΔX or tr_pairing");
+                   "lr_rpa_pi: response stars need no IBC ΔX or tr_pairing");
 
       // Aux-basis buffer for the ΔG factor (lr_thc_comm), nkpts·Np² per τ pool; with response stars the ΔG factors live in the pair buffers.
       // The unperturbed G factor is supplied precomputed via the G^R cache, so no G buffer here.
