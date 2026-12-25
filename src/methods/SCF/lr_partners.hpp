@@ -51,6 +51,12 @@ struct lr_partner_set {
   int eta = 0;
   /// largest residual r(S) = ‖S E - E D(S)‖ / ‖E‖ of the operations in use
   double max_defect = 0.0;
+  /// the operations of group->operations in use (a subgroup), ascending
+  std::vector<long> operations;
+  /// (n_g, n_mode, n_mode): <ΔV_m|S_g ΔV_n> for the operations of group
+  nda::array<ComplexType, 3> overlaps;
+  /// index of group->operations[g] in the parent operations given to find_lr_partners (their Cartesian rotations)
+  std::vector<long> parent_operation;
 
   /// H of an irrep, in the order of its characters: the operations of the stars its partners are solved on
   std::vector<utils::symm_op> subgroup_operations(long irrep) const {
@@ -64,6 +70,11 @@ struct lr_partner_set {
   std::vector<std::vector<long>> irreps_by_subgroup() const;
   /// ||C(alpha, :, m)|| of every user mode m, the part of partner `alpha` of `irrep` in that mode
   nda::array<double, 1> mode_norms(long irrep, long alpha) const;
+  /// Solver tolerance of partner `alpha` of `irrep` for user modes solved to `tol`: tol / max_m mode_norms. V_m = Σ C(α, i, m)
+  /// T_i φ_α, so the residual of φ_α enters a mode that many times at most
+  double partner_tol(double tol, long irrep, long alpha) const;
+  /// true if user mode `mode` is a combination of the partners of copy `alpha` of `irrep`: their solves enter its results
+  bool enters(long irrep, long alpha, long mode) const;
 };
 
 /**
@@ -108,10 +119,10 @@ struct lr_slot_workspace {
   std::optional<sArray_5D_t> sDeltaSigma_tskij;
 };
 
-/// The operations of `ops`, in their order, that keep Q (SQ = Q + G) and map every point of the mesh `kpts_crys`
+/// The indices of the operations of `ops`, ascending, that keep Q (SQ = Q + G) and map every point of the mesh `kpts_crys`
 /// (crystal coordinates) onto the mesh. Called by find_lr_partners and partner_path_ineligible_reason.
-std::vector<utils::symm_op> mesh_operations(nda::array<double, 2> const& kpts_crys,
-                                            std::vector<utils::symm_op> const& ops, std::array<double, 3> const& Q);
+std::vector<long> mesh_operations(nda::array<double, 2> const& kpts_crys, std::vector<utils::symm_op> const& ops,
+                                  std::array<double, 3> const& Q);
 
 /// Overlaps of the sources with their images under the operations of stars, built by source_overlaps.
 struct lr_source_overlaps {
@@ -134,6 +145,28 @@ struct lr_source_overlaps {
  */
 lr_source_overlaps source_overlaps(utils::mpi_context_t<mpi3::communicator>& mpi, response_stars const& stars,
                                    nda::array_const_view<ComplexType, 5> DeltaH0_mskij);
+
+/**
+ * The common transpose parity η of the sources, ΔV(-k-Q) = η ΔV(k)^T, from <ΔV_m|Θ ΔV_m>: +1 or -1, or 0 if the
+ * rms of ‖Θ ΔV_m - η ΔV_m‖ / ‖ΔV_m‖ reaches 1e-4 for both. Called by find_lr_partners.
+ */
+int transpose_parity(lr_source_overlaps const& overlaps);
+
+/**
+ * The partner set of the sources with the overlaps S_gmn(g, m, n) = <ΔV_m|S_g ΔV_n> of the operations of `group` and the
+ * transpose parity `eta`: the global root runs mf::find_irrep_partners, logs the irreps, and broadcasts. With eta = 0
+ * `irreps` is empty. Called by find_lr_partners. Collective on mpi.comm.
+ *
+ * @param n_fixed - [INPUT] lr_source_overlaps::n_fixed
+ */
+lr_partner_set partners_from_overlaps(utils::mpi_context_t<mpi3::communicator>& mpi, std::unique_ptr<response_stars> group,
+                                      nda::array_const_view<ComplexType, 3> S_gmn, std::vector<long> const& n_fixed, int eta);
+
+/**
+ * The partner set of a run without symmetry: no stars, H = {E}, one irrep whose n_mode copies are the user modes
+ * themselves (partner = C = 1). Used by run_lr_efield_calc on the full-BZ view.
+ */
+lr_partner_set trivial_partners(long n_mode);
 
 /**
  * The irrep partners of the sources `DeltaH0_mskij` = (mode, s, k, nb, nb), node-shared and given on every k, under the
@@ -165,19 +198,34 @@ lr_partner_set find_lr_partners(utils::mpi_context_t<mpi3::communicator>& mpi, t
                                 std::vector<utils::symm_op> const& parent_ops, std::array<double, 3> const& Q,
                                 nda::array_const_view<ComplexType, 5> DeltaH0_mskij);
 
+/// What the average of partner_source removed from the source φ, relative to φ.
+struct source_symmetry_error {
+  double all_k = 0.0;    ///< sqrt(Σ_i ‖g_i⁻¹ φ(i) - φ_avg‖² / Σ_i ‖φ(i)‖²) over every k of the mesh
+  double worst_k = 0.0;  ///< max over the representatives k0 of ‖φ(k0) - φ_avg(k0)‖ / ‖φ(k0)‖
+  long ik = 0;           ///< the k0 of worst_k
+};
+
 /**
- * The source of the first partner of copy `alpha` of `irrep`, φ_α = Σ_n partner(α, n) ΔV_n, on the representatives of
- * `H_stars` (stars of set.subgroup_operations(irrep)): every representative takes the average over its star of the members
- * rotated back to it, then over its little group (project_little_group), with set.character(irrep). The average over the
- * whole star removes the part of the source that breaks the symmetry, so that its error enters the response only at second
- * order in the hessian; the matrix at the representative alone would enter at first order.
+ * The source of one partner, φ = Σ_n coefficients(n) ΔV_n (coefficients = partner(α, ·) of a copy α of `irrep`), with the
+ * law (χ of the irrep, eta), on the representatives of `H_stars` (stars of set.subgroup_operations(irrep)): every
+ * representative takes the average over its star of the members rotated back to it, then over its little group
+ * (project_little_group). The average over the whole star removes the part of the source that breaks the symmetry, so
+ * that its error enters the response only at second order in the hessian; the matrix at the representative alone would
+ * enter at first order.
  *
  * Called by the linear-response drivers for the ΔH0 of one solve. Collective on the node communicator; every node fills its
  * own copy of sOut_skij = (s, slot, nb, nb).
  */
-void partner_source(utils::mpi_context_t<mpi3::communicator>& mpi, lr_partner_set const& set, long irrep, long alpha,
-                    response_stars const& H_stars, nda::array_const_view<ComplexType, 5> DeltaH0_mskij,
-                    math::shm::shared_array<Array_view_4D_t>& sOut_skij);
+source_symmetry_error partner_source(utils::mpi_context_t<mpi3::communicator>& mpi, lr_partner_set const& set, long irrep,
+                                     nda::array_const_view<ComplexType, 1> coefficients, int eta,
+                                     response_stars const& H_stars,
+                                     nda::array_const_view<ComplexType, 5> DeltaH0_mskij,
+                                     math::shm::shared_array<Array_view_4D_t>& sOut_skij);
+
+/// Logs what partner_source removed from the source of partner `partner` (counted from 1), and warns if worst_k exceeds
+/// 1e-7. `source` names the input in the warning. Called by the linear-response drivers after partner_source.
+void log_source_symmetry_error(source_symmetry_error const& error, long partner, std::string const& source,
+                               nda::array<double, 2> const& kpts_crys);
 
 /**
  * A G-invariant sesquilinear form of the user modes (a hessian <ΔV_m|ΔX_n>) from its values between the first partners,

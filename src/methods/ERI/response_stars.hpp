@@ -302,9 +302,8 @@ struct response_stars {
   ///   dst(l, s) = src(l, slot of i) if i is a representative of this set, else  g_i · src(l, slot of rep(i)),
   /// with i the representative of slot s of `to` and g_i the operation that takes rep(i) to i (rotate). Leading axes
   /// l (iω, spin, ...) are shared. src is (L, nk_this, nb, nb) and dst is (L, nk_to, nb, nb), both node-shared; the
-  /// leading extents are flattened. Called by lr_efield after the A1 and Σ'' solves on the T_d stars, to hand B(iω)
-  /// and Σ''(iω) to the v_z and A2 phases that run on the stars of the z-subgroup. The matrices are invariant
-  /// (star_character with χ ≡ 1, η = 1), as B and Σ'' are.
+  /// leading extents are flattened. Called by run_lr_efield_calc to hand B(iω) and Σ''(iω) from the stars of the group
+  /// to those of each subgroup H. The matrices are invariant (star_character with χ ≡ 1, η = 1), as B and Σ'' are.
   void expand_to(auto& mpi, mesh_stars const& to, auto const& src, auto& dst) const {
     const long nb = sewing_right.shape()[1], nk_src = k.representatives.size(), nk_dst = to.representatives.size();
     const auto character = invariant_character();

@@ -32,6 +32,7 @@
 #include <nda/nda.hpp>
 #include <nda/h5.hpp>
 
+#include "mean_field/symmetry/irrep_partners.hpp"
 #include "methods/ERI/response_stars.hpp"
 
 namespace methods {
@@ -100,53 +101,79 @@ inline double max_abs_sum_rule(born_charge_form const& form) {
 }
 
 /**
- * The point-group operations that let run_lr_efield_calc solve the field along z only (field_ibz).
+ * The electronic Born charges of one copy α of an irrep, from the response of its first partner,
+ *   Z^el_{κβ,a} -= spin Σ_i C(α, i, a) [D^ph(T_i) P_χ t_α]_{κβ},   P_χ = 1/|H| Σ_{S in H} χ(S)* D^ph(S),
+ *   t_{nα} = Σ_slot w tr[g_n ΔDm_α],  n = 3κ + β,
+ * summed by the caller over every copy of every irrep. P_χ completes the sum over the slots of H to the full-BZ sum,
+ * D^ph(T_i) gives the other partners. Without symmetry (trivial_partners) both are 1.
  *
- * An operation g with the Cartesian rotation R maps the response to a field along ẑ to the response to R ẑ. The
- * operations used are those that map ẑ to ±x̂, ±ŷ or ±ẑ (R ẑ = sign e_axis); the Born charge of the field e_axis
- * follows from that of ẑ by Z_{g(κ)}(e_axis, β') = sign Σ_β R(β', β) Z_κ(ẑ, β).
+ * Called by run_lr_efield_calc on the global root.
+ *
+ * @param p    - [INPUT] the irrep
+ * @param alpha - [INPUT] the copy α
+ * @param D_ph - [INPUT] (n_g, 3 n_atom, 3 n_atom), mf::displacement_representation of the operations of the group
+ * @param t_n  - [INPUT] t_{nα} of this copy (3 n_atom)
+ * @param Z_el_kab - [IN/OUT] (n_atom, a, β)
  */
-struct field_symmetry_t {
-  std::vector<long> op;                     ///< index of each used operation in the parent group
-  std::vector<nda::array<double, 2>> R;     ///< R of each used operation, (3, 3)
-  std::vector<long> axis;                   ///< R ẑ = sign e_axis
-  std::vector<std::vector<long>> atom_map;  ///< atom_map[i][κ] = atom at R r_κ, filled if the atoms are mapped
-};
+inline void add_partner_born_charge(mf::irrep_partners_t const& p, long alpha, nda::array_const_view<ComplexType, 3> D_ph,
+                                    nda::array_const_view<ComplexType, 1> t_n, double spin,
+                                    nda::array<ComplexType, 3>& Z_el_kab) {
+  const long n_disp = t_n.extent(0), n_h = p.subgroup.size();
+  // 1. P_χ t
+  nda::array<ComplexType, 1> Pt = nda::zeros<ComplexType>(n_disp);
+  for (long h = 0; h < n_h; ++h)
+    for (long n = 0; n < n_disp; ++n)
+      for (long m = 0; m < n_disp; ++m) Pt(n) += std::conj(p.chi[h]) * D_ph(p.subgroup[h], n, m) * t_n(m) / double(n_h);
+  // 2. Z^el_{κβ,a} -= spin C(α, i, a) [D^ph(T_i) P_χ t]_{κβ}
+  for (long i = 0; i < long(p.coset.size()); ++i)
+    for (long n = 0; n < n_disp; ++n) {
+      ComplexType x = 0.0;
+      for (long m = 0; m < n_disp; ++m) x += D_ph(p.coset[i], n, m) * Pt(m);
+      for (long a = 0; a < p.C.extent(2); ++a) Z_el_kab(n / 3, a, n % 3) -= spin * p.C(alpha, i, a) * x;
+    }
+}
 
 /**
- * Σ_k w_k t_κβ(k) over the full BZ from t_κβ(k_r) = Tr[g_κβ(k_r) ΔDm(k_r)] at the star representatives k_r, for the
- * response ΔDm to a field along ẑ.
+ * How well the vertex traces t_n(k) = tr[g_n ΔDm](k) at the representatives obey the law of the partner under the
+ * operations that keep k up to sign, which tests the atom maps of D^ph (the acoustic sum rule cannot: it is invariant
+ * under any permutation of the atoms):
  *
- * Called by add_born_charge_direction (lr_efield.cpp) with field_ibz, so that the bare vertex g is computed at the
- * representatives only. At an image k = ±S k_r (- for time reversal) the bands are φ_k = (S φ_kr) u, conjugated for
- * time reversal, with a unitary u (response_stars::sewing_right), and with χ = (S ẑ)_z = ±1
- *   ΔDm(k) = χ u† ΔDm(k_r) u,   g_{Sκ,β}(k) = Σ_β' S_ββ' u† g_κβ'(k_r) u   (ΔDm and g transposed for time reversal,
- *   under which the electric response and the ionic potential are even; g is Hermitian at q = 0),
- * so u and the transpose drop out of the trace:
- *   t_{Sκ,β}(k) = χ Σ_β' S_ββ' t_κβ'(k_r).
+ *   sqrt(Σ_slot w ‖t(k0) - P_stab t(k0)‖² / Σ_slot w ‖t(k0)‖²),   P_stab = average of χ(S)* D^ph(S) over S k0 = ±k0.
  *
- * @param t_mr     - [INPUT] t (3 n_atom, number of representatives), mode m = 3κ + β
- * @param stars    - [INPUT] k stars of the operations z_sym, with or without time reversal
- * @param z_sym    - [INPUT] R and atom maps of the operations of `stars`, in their order
- * @param k_weight - [INPUT] weights w_k of the full-BZ k points (nk)
- * @return Σ_k w_k t (3 n_atom)
+ * Called by run_lr_efield_calc on the global root; 0 without symmetry.
+ *
+ * @param stars     - [INPUT] the stars of the subgroup H of the partner
+ * @param character - [INPUT] χ of the partner, per operation of `stars`
+ * @param D_ph      - [INPUT] (|H|, 3 n_atom, 3 n_atom), in the order of the operations of `stars`
+ * @param t_nr      - [INPUT] (3 n_atom, number of representatives)
+ * @param k_weight_slot - [INPUT] weight of each slot
  */
-inline nda::array<ComplexType, 1> sum_vertex_trace_over_stars(nda::array_const_view<ComplexType, 2> t_mr,
-                                                              mesh_stars const& stars, field_symmetry_t const& z_sym,
-                                                              nda::array<double, 1> const& k_weight) {
-  const long n_atom = t_mr.extent(0) / 3;
-  nda::array<ComplexType, 1> t_sum = nda::zeros<ComplexType>(t_mr.extent(0));
-  for (long ik = 0; ik < stars.rep.size(); ++ik) {
-    // 1. k = ±S k_r with S = R of operation g and χ = (S ẑ)_z
-    const long g = stars.operation[ik], r = stars.slot[ik];
-    const double weight = k_weight(ik) * std::copysign(1.0, z_sym.R[g](2, 2));
-    // 2. t_{Sκ,β}(k) = χ Σ_β' S_ββ' t_κβ'(k_r), added with w_k
-    for (long kappa = 0; kappa < n_atom; ++kappa)
-      for (int b = 0; b < 3; ++b)
-        for (int b2 = 0; b2 < 3; ++b2)
-          t_sum(3 * z_sym.atom_map[g][kappa] + b) += weight * z_sym.R[g](b, b2) * t_mr(3 * kappa + b2, r);
+inline double vertex_trace_defect(response_stars const& stars, star_character const& character,
+                                  nda::array_const_view<ComplexType, 3> D_ph, nda::array_const_view<ComplexType, 2> t_nr,
+                                  nda::array<double, 1> const& k_weight_slot) {
+  auto const& k = stars.k;
+  const long n_disp = t_nr.extent(0), n_points = k.rep.size(), n_h = D_ph.extent(0);
+  double diff2 = 0.0, norm2 = 0.0;
+  for (long r = 0; r < t_nr.extent(1); ++r) {
+    const long k0 = k.representatives[r];
+    // 1. the S of H with S k0 = ±k0: the identity and the stabilizers listed after the first n_points entries
+    std::vector<bool> keeps(n_h, false);
+    keeps[k.operation[k0]] = true;
+    for (long i = n_points; i < long(k.target.size()); ++i)
+      if (k.target[i] == k0) keeps[k.operation[i]] = true;
+    const double n_keep = std::count(keeps.begin(), keeps.end(), true);
+    // 2. P_stab t
+    nda::array<ComplexType, 1> Pt = nda::zeros<ComplexType>(n_disp);
+    for (long h = 0; h < n_h; ++h)
+      if (keeps[h])
+        for (long n = 0; n < n_disp; ++n)
+          for (long m = 0; m < n_disp; ++m) Pt(n) += std::conj(character.chi[h]) * D_ph(h, n, m) * t_nr(m, r) / n_keep;
+    for (long n = 0; n < n_disp; ++n) {
+      diff2 += k_weight_slot(r) * std::norm(t_nr(n, r) - Pt(n));
+      norm2 += k_weight_slot(r) * std::norm(t_nr(n, r));
+    }
   }
-  return t_sum;
+  return norm2 > 0.0 ? std::sqrt(diff2 / norm2) : 0.0;
 }
 
 } // namespace methods

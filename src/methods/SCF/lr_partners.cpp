@@ -43,6 +43,8 @@ namespace {
 
 /// A source operation whose residual r(S), or a transpose parity whose residual, reaches this is not used
 constexpr double covariance_limit = 1e-4;
+/// log_source_symmetry_error warns above this relative error of a source at one k point
+constexpr double source_error_warning = 1e-7;
 
 }  // namespace
 
@@ -112,24 +114,32 @@ lr_source_overlaps source_overlaps(utils::mpi_context_t<mpi3::communicator>& mpi
   return overlaps;
 }
 
-std::vector<utils::symm_op> mesh_operations(nda::array<double, 2> const& kpts_crys,
-                                            std::vector<utils::symm_op> const& ops, std::array<double, 3> const& Q) {
+std::vector<long> mesh_operations(nda::array<double, 2> const& kpts_crys, std::vector<utils::symm_op> const& ops,
+                                  std::array<double, 3> const& Q) {
   // S k = k Rinv (crystal rows)
   auto image = [](utils::symm_op const& op, double x, double y, double z) {
     std::array<double, 3> out{};
     for (int a = 0; a < 3; ++a) out[a] = x * op.Rinv(0, a) + y * op.Rinv(1, a) + z * op.Rinv(2, a);
     return out;
   };
-  std::vector<utils::symm_op> out;
-  for (auto const& op : ops) {
+  std::vector<long> out;
+  for (long g = 0; g < long(ops.size()); ++g) {
+    auto const& op = ops[g];
     const auto SQ = image(op, Q[0], Q[1], Q[2]);
     bool keeps = utils::is_q_gamma(nda::array<double, 1>{SQ[0] - Q[0], SQ[1] - Q[1], SQ[2] - Q[2]});
     for (long i = 0; keeps && i < kpts_crys.extent(0); ++i) {
       const auto Sk = image(op, kpts_crys(i, 0), kpts_crys(i, 1), kpts_crys(i, 2));
       keeps = utils::find_kpoint(kpts_crys, Sk[0], Sk[1], Sk[2], 1e-8) >= 0;
     }
-    if (keeps) out.push_back(op);
+    if (keeps) out.push_back(g);
   }
+  return out;
+}
+
+/// The operations `indices` of `ops`, in that order (those of mesh_operations)
+static std::vector<utils::symm_op> select_operations(std::vector<utils::symm_op> const& ops, std::vector<long> const& indices) {
+  std::vector<utils::symm_op> out;
+  for (long g : indices) out.push_back(ops[g]);
   return out;
 }
 
@@ -151,47 +161,56 @@ static std::optional<std::array<double, 3>> mesh_difference(nda::array<double, 2
   return out;
 }
 
-lr_partner_set find_lr_partners(utils::mpi_context_t<mpi3::communicator>& mpi, std::unique_ptr<response_stars> group,
-                                nda::array_const_view<ComplexType, 5> DeltaH0_mskij) {
-  lr_partner_set set;
-  set.group = std::move(group);
-  auto const& ops = set.group->operations;
-  const long n_g = ops.size(), n_mode = DeltaH0_mskij.extent(0);
-  const auto product = utils::symm_product_table(ops);
-  // 1. <V_m|S V_n> and <V_m|Θ V_n> from the sources on the stars; operation 0 is the identity
-  const auto overlaps = source_overlaps(mpi, *set.group, DeltaH0_mskij);
-  // 2. η from ‖Θ ΔV_m - η ΔV_m‖² / ‖ΔV_m‖² = 2 - 2η Re<ΔV_m|Θ ΔV_m> / <ΔV_m|ΔV_m>, rms over the sources
+int transpose_parity(lr_source_overlaps const& overlaps) {
+  // η from ‖Θ ΔV_m - η ΔV_m‖² / ‖ΔV_m‖² = 2 - 2η Re<ΔV_m|Θ ΔV_m> / <ΔV_m|ΔV_m>, rms over the sources
+  const long n_g = overlaps.M.extent(0) - 1, n_mode = overlaps.M.extent(1);
   const auto norm = mf::mode_norms(nda::matrix<ComplexType>(overlaps.M(0, nda::ellipsis{})));
   const long n_nonzero = n_mode - std::count(norm.begin(), norm.end(), 0.0);
-  utils::check(n_nonzero > 0, "find_lr_partners: all sources vanish");
+  utils::check(n_nonzero > 0, "transpose_parity: all sources vanish");
+  int parity = 0;
   for (int eta : {1, -1}) {
     double miss = 0.0;
     for (long m = 0; m < n_mode; ++m)
       if (norm[m] > 0.0) miss += 2.0 - 2.0 * double(eta) * overlaps.M(n_g, m, m).real() / (norm[m] * norm[m]);
-    if (miss < covariance_limit * covariance_limit * double(n_nonzero)) set.eta = eta;
+    if (miss < covariance_limit * covariance_limit * double(n_nonzero)) parity = eta;
   }
-  if (set.eta == 0) {
+  return parity;
+}
+
+lr_partner_set partners_from_overlaps(utils::mpi_context_t<mpi3::communicator>& mpi, std::unique_ptr<response_stars> group,
+                                      nda::array_const_view<ComplexType, 3> S_gmn, std::vector<long> const& n_fixed, int eta) {
+  lr_partner_set set;
+  set.group = std::move(group);
+  set.eta = eta;
+  set.overlaps = S_gmn;
+  if (eta == 0) {
     app_log(1, "Irrep partners: the sources have no common transpose parity ΔV(-k-Q) = ±ΔV(k)^T");
     return set;
   }
-  // 3. the finder on the root, with the overlaps of the spatial operations
+  auto const& ops = set.group->operations;
+  const long n_g = ops.size(), n_mode = S_gmn.extent(1);
+  const auto product = utils::symm_product_table(ops);
+  // 1. the finder on the root, with the overlaps of the spatial operations (operation 0 is the identity)
   if (mpi.comm.root()) {
-    auto result = mf::find_irrep_partners(overlaps.M(nda::range(0, n_g), nda::range::all, nda::range::all), product,
-                                          overlaps.n_fixed, covariance_limit);
+    const auto norm = mf::mode_norms(nda::matrix<ComplexType>(S_gmn(0, nda::ellipsis{})));
+    auto result = mf::find_irrep_partners(S_gmn, product, n_fixed, covariance_limit);
     set.irreps = std::move(result.irreps);
+    set.operations = std::move(result.operations);
     double max_dropped = 0.0;
     for (long g = 0; g < n_g; ++g) {
-      if (std::binary_search(result.operations.begin(), result.operations.end(), g))
+      if (std::binary_search(set.operations.begin(), set.operations.end(), g))
         set.max_defect = std::max(set.max_defect, result.residual[g]);
       else
         max_dropped = std::max(max_dropped, result.residual[g]);
     }
     long n = 0;
     for (auto const& p : set.irreps) n += p.dim * p.partner.extent(0);
-    const long n_kept = result.operations.size();
-    app_log(1, "Irrep partners: {} modes spanning {} dimensions; {} of {} operations in use, largest residual {:.2e}{}",
-            n_mode, n, n_kept, n_g, set.max_defect,
-            n_kept < n_g ? fmt::format(" ({} operations not used, residual up to {:.2e})", n_g - n_kept, max_dropped) : "");
+    const long n_kept = set.operations.size();
+    app_log(1, "Irrep partners: {} modes spanning {} dimensions; {} of {} operations in use, largest residual {:.2e}",
+            n_mode, n, n_kept, n_g, set.max_defect);
+    if (n_kept < n_g)
+      app_warning("Irrep partners: {} of {} operations are not used: the sources break them by up to {:.1e} (limit {:.0e}); "
+                  "more solves on more k points, same result.", n_g - n_kept, n_g, max_dropped, covariance_limit);
     // ‖V_m - Σ C T φ‖² = ‖V_m‖² - Σ |C(α,i,m)|², the T_i φ_α being orthonormal: what the dropped directions lose.
     // A difference of squares, resolved to about 1e-8.
     double mode_error = 0.0;
@@ -206,14 +225,14 @@ lr_partner_set find_lr_partners(utils::mpi_context_t<mpi3::communicator>& mpi, s
     app_log(1, "Irrep partners: largest relative error of the modes rebuilt from the partners {:.1e}", mode_error);
     for (auto const& p : set.irreps) {
       long fixed = 0;
-      for (long g : p.subgroup) fixed += overlaps.n_fixed[g];
+      for (long g : p.subgroup) fixed += n_fixed[g];
       std::string chi;
       for (auto c : p.chi) chi += fmt::format(" ({:.3f},{:.3f})", c.real(), c.imag());
       app_log(1, "Irrep partners: irrep of dimension {}, {} copies, |H| = {}, {} k representatives, chi ={}", p.dim,
               p.partner.extent(0), p.subgroup.size(), fixed / (2 * long(p.subgroup.size())), chi);
     }
   }
-  // 4. broadcast
+  // 2. broadcast
   auto broadcast_vector = [&](auto& v) {
     long size = v.size();
     mpi.comm.broadcast_n(&size, 1, 0);
@@ -227,6 +246,7 @@ lr_partner_set find_lr_partners(utils::mpi_context_t<mpi3::communicator>& mpi, s
     mpi.comm.broadcast_n(a.data(), a.size(), 0);
   };
   mpi.comm.broadcast_n(&set.max_defect, 1, 0);
+  broadcast_vector(set.operations);
   long n_irrep = set.irreps.size();
   mpi.comm.broadcast_n(&n_irrep, 1, 0);
   set.irreps.resize(n_irrep);
@@ -244,7 +264,8 @@ lr_partner_set find_lr_partners(utils::mpi_context_t<mpi3::communicator>& mpi, s
 std::unique_ptr<response_stars> parent_response_stars(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_t& thc,
                                                       std::vector<utils::symm_op> const& parent_ops) {
   const std::array<double, 3> Q{0.0, 0.0, 0.0};
-  const auto ops = mesh_operations(nda::array<double, 2>(thc.MF()->kpts_crystal()), parent_ops, Q);
+  const auto ops = select_operations(parent_ops,
+                                     mesh_operations(nda::array<double, 2>(thc.MF()->kpts_crystal()), parent_ops, Q));
   auto parent = thc.MF()->parent_mf();
   utils::check(parent != nullptr, "parent_response_stars: the mean field is not a full-BZ view");
   std::vector<long> seed_k(parent->nkpts_ibz()), seed_q(parent->nqpts_ibz());
@@ -253,19 +274,47 @@ std::unique_ptr<response_stars> parent_response_stars(utils::mpi_context_t<mpi3:
   return std::make_unique<response_stars>(mpi.comm, thc, ops, Q, seed_k, seed_q);
 }
 
+lr_partner_set trivial_partners(long n_mode) {
+  mf::irrep_partners_t p;
+  p.dim = 1;
+  p.subgroup = {0};
+  p.chi = {1.0};
+  p.coset = {0};
+  p.partner = nda::array<ComplexType, 2>::zeros({n_mode, n_mode});
+  p.C = nda::array<ComplexType, 3>::zeros({n_mode, 1, n_mode});
+  for (long m = 0; m < n_mode; ++m) p.partner(m, m) = p.C(m, 0, m) = 1.0;
+  lr_partner_set set;
+  set.irreps = {std::move(p)};
+  set.operations = {0};
+  return set;
+}
+
+lr_partner_set find_lr_partners(utils::mpi_context_t<mpi3::communicator>& mpi, std::unique_ptr<response_stars> group,
+                                nda::array_const_view<ComplexType, 5> DeltaH0_mskij) {
+  const auto overlaps = source_overlaps(mpi, *group, DeltaH0_mskij);
+  const long n_g = group->operations.size();
+  return partners_from_overlaps(mpi, std::move(group), overlaps.M(nda::range(0, n_g), nda::range::all, nda::range::all),
+                                overlaps.n_fixed, transpose_parity(overlaps));
+}
+
 lr_partner_set find_lr_partners(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_t& thc,
                                 std::vector<utils::symm_op> const& parent_ops, std::array<double, 3> const& Q,
                                 nda::array_const_view<ComplexType, 5> DeltaH0_mskij) {
-  if (utils::is_q_gamma(nda::array<double, 1>{Q[0], Q[1], Q[2]}))
-    return find_lr_partners(mpi, parent_response_stars(mpi, thc, parent_ops), DeltaH0_mskij);
-  const auto ops = mesh_operations(nda::array<double, 2>(thc.MF()->kpts_crystal()), parent_ops, Q);
-  return find_lr_partners(mpi, std::make_unique<response_stars>(mpi.comm, thc, ops, Q), DeltaH0_mskij);
+  const auto indices = mesh_operations(nda::array<double, 2>(thc.MF()->kpts_crystal()), parent_ops, Q);
+  const bool gamma = utils::is_q_gamma(nda::array<double, 1>{Q[0], Q[1], Q[2]});
+  // at Q = 0 the stars of the group are the parent stars, on which the unperturbed G and W live
+  auto set = find_lr_partners(mpi, gamma ? parent_response_stars(mpi, thc, parent_ops)
+                                         : std::make_unique<response_stars>(mpi.comm, thc, select_operations(parent_ops, indices), Q),
+                              DeltaH0_mskij);
+  set.parent_operation = indices;
+  return set;
 }
 
-void partner_source(utils::mpi_context_t<mpi3::communicator>& mpi, lr_partner_set const& set, long irrep, long alpha,
-                    response_stars const& H_stars, nda::array_const_view<ComplexType, 5> DeltaH0_mskij,
-                    math::shm::shared_array<Array_view_4D_t>& sOut_skij) {
-  auto const& p = set.irreps[irrep];
+source_symmetry_error partner_source(utils::mpi_context_t<mpi3::communicator>& mpi, lr_partner_set const& set, long irrep,
+                                     nda::array_const_view<ComplexType, 1> coefficients, int eta,
+                                     response_stars const& H_stars,
+                                     nda::array_const_view<ComplexType, 5> DeltaH0_mskij,
+                                     math::shm::shared_array<Array_view_4D_t>& sOut_skij) {
   auto const& k = H_stars.k;
   const long n_mode = DeltaH0_mskij.extent(0), ns = DeltaH0_mskij.extent(1), nk = k.rep.size(),
              nb = DeltaH0_mskij.extent(3), nr = k.representatives.size();
@@ -275,22 +324,26 @@ void partner_source(utils::mpi_context_t<mpi3::communicator>& mpi, lr_partner_se
     for (int i = 0; i < 3; ++i)
       for (int j = 0; j < 3; ++j) same_group = same_group && H_stars.operations[g].R(i, j) == ops[g].R(i, j);
   utils::check(same_group, "partner_source: the stars are not those of the subgroup of irrep {}", irrep);
-  utils::check(DeltaH0_mskij.extent(2) == nk && n_mode == p.partner.extent(1) &&
+  utils::check(DeltaH0_mskij.extent(2) == nk && n_mode == coefficients.extent(0) &&
                    sOut_skij.shape() == std::array<long, 4>{ns, nr, nb, nb},
                "partner_source: inconsistent shapes of the sources or of the output");
-  const auto character = set.character(irrep);
+  const star_character character{set.irreps[irrep].chi, eta};
   std::vector<std::vector<long>> members(nr);
   for (long i = 0; i < nk; ++i) members[k.slot[i]].push_back(i);
-  // 1. φ(slot) = 1/|star| Σ_{i in star} g_i⁻¹ φ(i),  φ(i) = Σ_n partner(α, n) V_n(i)
-  auto out = sOut_skij.local();
   nda::array<ComplexType, 2> phi(nb, nb), back(nb, nb), sum(nb, nb), tmp(nb, nb);
+  // φ(i) = Σ_n coefficients(n) V_n(i)
+  auto combine = [&](long is, long i) {
+    phi() = ComplexType(0.0);
+    for (long m = 0; m < n_mode; ++m) phi += coefficients(m) * DeltaH0_mskij(m, is, i, nda::ellipsis{});
+  };
+  // 1. φ_avg(slot) = 1/|star| Σ_{i in star} g_i⁻¹ φ(i)
+  auto out = sOut_skij.local();
   sOut_skij.node_sync();
   for (long j = mpi.node_comm.rank(); j < ns * nr; j += mpi.node_comm.size()) {
     const long is = j / nr, slot = j % nr;
     sum() = ComplexType(0.0);
     for (long i : members[slot]) {
-      phi() = ComplexType(0.0);
-      for (long m = 0; m < n_mode; ++m) phi += p.partner(alpha, m) * DeltaH0_mskij(m, is, i, nda::ellipsis{});
+      combine(is, i);
       H_stars.rotate_back(i, character, phi, back, tmp);
       sum += back;
     }
@@ -300,6 +353,49 @@ void partner_source(utils::mpi_context_t<mpi3::communicator>& mpi, lr_partner_se
   sOut_skij.node_sync();
   // 2. average over the little group of each representative
   H_stars.project_little_group(mpi, sOut_skij, character);
+  // 3. the removed part: per representative (diff2, norm2) of the source there, and (Σ diff2, Σ norm2) over its star
+  nda::array<double, 2> error = nda::array<double, 2>::zeros({ns * nr, 4});
+  for (long j = mpi.node_comm.rank(); j < ns * nr; j += mpi.node_comm.size()) {
+    const long is = j / nr, slot = j % nr;
+    combine(is, k.representatives[slot]);
+    back = phi - out(is, slot, nda::ellipsis{});
+    error(j, 0) = std::pow(nda::frobenius_norm(back), 2);
+    error(j, 1) = std::pow(nda::frobenius_norm(phi), 2);
+    for (long i : members[slot]) {
+      combine(is, i);
+      H_stars.rotate_back(i, character, phi, back, tmp);
+      error(j, 3) += std::pow(nda::frobenius_norm(back), 2);
+      back -= out(is, slot, nda::ellipsis{});
+      error(j, 2) += std::pow(nda::frobenius_norm(back), 2);
+    }
+  }
+  mpi.node_comm.all_reduce_in_place_n(error.data(), error.size(), std::plus<>{});
+  source_symmetry_error result;
+  double diff2 = 0.0, norm2 = 0.0, mean2 = 0.0;
+  for (long j = 0; j < ns * nr; ++j) mean2 += error(j, 1) / double(ns * nr);
+  for (long j = 0; j < ns * nr; ++j) {
+    diff2 += error(j, 2);
+    norm2 += error(j, 3);
+    // a source that vanishes at a k point by symmetry is measured against 1e-6 of its rms
+    const double denominator = std::max(error(j, 1), 1e-12 * mean2);
+    const double relative = denominator > 0.0 ? std::sqrt(error(j, 0) / denominator) : 0.0;
+    if (relative > result.worst_k) {
+      result.worst_k = relative;
+      result.ik = k.representatives[j % nr];
+    }
+  }
+  result.all_k = norm2 > 0.0 ? std::sqrt(diff2 / norm2) : 0.0;
+  return result;
+}
+
+void log_source_symmetry_error(source_symmetry_error const& error, long partner, std::string const& source,
+                               nda::array<double, 2> const& kpts_crys) {
+  const auto at = fmt::format("({}, {}, {})", kpts_crys(error.ik, 0), kpts_crys(error.ik, 1), kpts_crys(error.ik, 2));
+  app_log(1, "Irrep partners: symmetry error of the source of partner {} removed by the average: {:.1e} (all k), "
+             "{:.1e} at the worst k {}", partner, error.all_k, error.worst_k, at);
+  if (error.worst_k > source_error_warning)
+    app_warning("{} breaks the crystal symmetry by {:.1e} at k = {}; the average over the symmetry operations is used. "
+                "Check the input (QE version, band window).", source, error.worst_k, at);
 }
 
 std::vector<std::vector<long>> lr_partner_set::irreps_by_subgroup() const {
@@ -321,6 +417,15 @@ nda::array<double, 1> lr_partner_set::mode_norms(long irrep, long alpha) const {
   for (long m = 0; m < C.extent(2); ++m)
     norms(m) = nda::frobenius_norm(nda::matrix<ComplexType>(C(alpha, nda::range::all, nda::range(m, m + 1))));
   return norms;
+}
+
+double lr_partner_set::partner_tol(double tol, long irrep, long alpha) const {
+  return tol / nda::max_element(mode_norms(irrep, alpha));
+}
+
+bool lr_partner_set::enters(long irrep, long alpha, long mode) const {
+  const auto norms = mode_norms(irrep, alpha);
+  return norms(mode) > 1e-6 * nda::max_element(norms);
 }
 
 lr_slot_workspace::lr_slot_workspace(utils::mpi_context_t<mpi3::communicator>& mpi_, response_stars const* stars_,
@@ -626,7 +731,8 @@ std::string partner_path_ineligible_reason(thc_reader_t& thc, std::array<double,
   const nda::array<double, 2> kpts(mf.kpts_crystal());
   if (!mesh_difference(kpts, Q)) return "q is not a difference of k mesh points";
   const std::array<double, 3> gamma{0.0, 0.0, 0.0};
-  const auto ops = mesh_operations(kpts, mf::parent_symmetry_ops(mf::parent_symmetry_from_mf(parent), mf), gamma);
+  const auto all_ops = mf::parent_symmetry_ops(mf::parent_symmetry_from_mf(parent), mf);
+  const auto ops = select_operations(all_ops, mesh_operations(kpts, all_ops, gamma));
   const long n_star = mesh_stars(kpts, ops, gamma).representatives.size();
   if (n_star != parent.nkpts_ibz())
     return fmt::format("the {} operations that map the k mesh onto itself give {} stars, the mean field has {} IBZ k points; "
@@ -836,21 +942,22 @@ std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
         for (long alpha = 0; alpha < n_copy; ++alpha) {
           app_log(1, "\n===== irrep {} of {}, partner {} of {} =====", r + 1, n_irrep, alpha + 1, n_copy);
           sources.emplace_back(ws.make_4D());
-          partner_source(*mpi, set, r, alpha, stars, sDeltaH0.local(), sources.back());
+          const auto source_error = partner_source(*mpi, set, r, irrep.partner(alpha, nda::range::all), set.eta, stars,
+                                                   sDeltaH0.local(), sources.back());
+          log_source_symmetry_error(source_error, alpha + 1, "the source", kpts);
           modes.push_back({.DeltaH0 = sources.back().local()});
           lap(fmt::format("{}irrep {} partner {} source", tag, r + 1, alpha + 1));
           // the convergence bound: V_m = Σ C(α, i, m) T_i φ_α, so the residual of φ_α enters mode m times at most
           // s = max_m ||C(α, :, m)||, and φ_α is solved to tol / s: its share of the residual of a user mode is below tol.
           // The shares of the n_copy copies add, so the bound per user mode is tol up to a factor of about sqrt(n_copy)
-          const auto norms = set.mode_norms(r, alpha);
-          const double s = nda::max_element(norms);
-          p.tol = settings.tol / s;
+          const double s = nda::max_element(set.mode_norms(r, alpha));
+          p.tol = set.partner_tol(settings.tol, r, alpha);
           app_log(1, "Irrep partners: tol of this partner = {:.2e} / {:.4e} = {:.2e}", settings.tol, s, p.tol);
           const auto [niter, Delta_mu] = driver.lr_solve_one(sDeltaG, sDeltaDm, sDeltaF, pDeltaSigma,
                                                              modes.back().DeltaH0, thc, p);
           if (p.fix_density) Delta_mu_partner[r].push_back(Delta_mu);
           for (long m = 0; m < n_mode; ++m)
-            if (norms(m) > 1e-8) niter_mode(m) = std::max(niter_mode(m), long(niter));
+            if (set.enters(r, alpha, m)) niter_mode(m) = std::max(niter_mode(m), long(niter));
           if (opt_hessian)
             opt_hessian->store_mode(alpha, sDeltaDm, sDeltaF, pDeltaSigma, pDeltaSigma ? &sDeltaG : nullptr);
           // before the hessian, which takes the response arrays as scratch

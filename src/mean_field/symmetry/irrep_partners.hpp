@@ -148,7 +148,7 @@ irrep_partner_result_t find_irrep_partners(nda::array_const_view<ComplexType, 3>
  * The atom at R r_κ for every atom κ, found modulo the lattice and among the atoms of the same species; -1 where there
  * is none.
  *
- * Called by displacement_representation and by make_field_symmetry of run_lr_efield_calc (Born charges with field_ibz).
+ * Called by displacement_representation.
  *
  * @param R     - [INPUT] (3, 3) Cartesian rotation, x -> R x
  * @param pos   - [INPUT] (n_atom, 3) Cartesian atomic positions

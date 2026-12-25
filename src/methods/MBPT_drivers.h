@@ -333,7 +333,8 @@ struct lr_efield_output {
 };
 
 /**
- * Electronic dielectric tensor ε∞ from eight Q = 0 LR solves on one ground state (note efield_lr.tex).
+ * Electronic dielectric tensor ε∞ from Q = 0 LR solves on one ground state (note efield_lr.tex): 2 + 2 N of them, N = 3
+ * field directions on every k, or with field_ibz the partners of the velocity matrix, their number set by its irreps.
  *
  * Needs a full-BZ, npol = 1 mean field with the velocity matrix v0 (pw2coqui add_velocity). Writes
  * linear_response_efield/ (eps_inf, chi2 and its three terms, hessian and thermal diagnostics) to <output>.mbpt.h5.
@@ -346,7 +347,8 @@ struct lr_efield_output {
  *                 modes are solved in phase A2 and handed to extra->on_solve (see lr_extra_static_modes)
  * @param bare_vertex_mkij - [INPUT] std::nullopt: with born_charges, Z_E contracts a bare vertex that the driver computes
  *                 itself (orbitals::bare_eph_vertex). Set (requires born_charges; every rank must pass it): that vertex,
- *                 spin 0, (3 n_atom, nk, nb, nb), read on the global root only; not with field_ibz
+ *                 spin 0, (3 n_atom, nk, nb, nb) on every k, read on the global root only (run_phonon_calc passes it with
+ *                 `extra`, whose modes use the three-direction path)
  * @return the hessian of all modes, the extra-mode iteration counts, Z_ion and Z_el (see lr_efield_output)
  */
 lr_efield_output run_lr_efield_calc(thc_reader_t& thc, ptree const& pt,
