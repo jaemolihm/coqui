@@ -32,6 +32,7 @@
 #include "methods/ERI/response_stars.hpp"
 #include "methods/ERI/thc_reader_t.hpp"
 #include "methods/SCF/lr_driver.hpp"
+#include "methods/SCF/lr_run_inputs.hpp"
 
 /**
  * Linear response on irrep partners: from the static sources ΔV_m of a run to the few partner sources that are solved,
@@ -59,6 +60,54 @@ struct lr_partner_set {
   }
   /// The law (χ, η) of the partners of an irrep on stars of subgroup_operations(irrep)
   star_character character(long irrep) const { return {irreps[irrep].chi, eta}; }
+  /// the irreps with the same H, grouped in the order of their first appearance
+  std::vector<std::vector<long>> irreps_by_subgroup() const;
+  /// s = max_m ||C(alpha, :, m)||, the largest part of partner `alpha` in a user mode: it is solved to tol / s
+  double mode_scale(long irrep, long alpha) const;
+  /// true if partner `alpha` of `irrep` enters user mode m
+  bool enters_mode(long irrep, long alpha, long m) const;
+};
+
+/**
+ * What the linear-response solves on one set of k slots share: the slots and their weights, the W operands on them and
+ * the response arrays. Built by run_lr_partners (one per subgroup H) and by run_lr_efield_calc (one per star set, or all
+ * k), and destroyed with its arrays when the solves on these slots are done.
+ */
+struct lr_slot_workspace {
+  using sArray_4D_t = math::shm::shared_array<Array_view_4D_t>;
+  using sArray_5D_t = math::shm::shared_array<Array_view_5D_t>;
+
+  /**
+   * Allocates ΔDm, ΔF (ns, n_slot, nb, nb), ΔG(τ) and, with has_sigma, ΔΣ(τ) (nt, ns, n_slot, nb, nb). Collective on
+   * the node communicator.
+   *
+   * @param stars         - [INPUT] the star set; nullptr: every k of the full BZ is a slot
+   * @param k_weight_full - [INPUT] weights of the full-BZ k points
+   * @param W             - [INPUT] W operands on these slots; must outlive the workspace
+   * @param w_blocks      - [INPUT] irrep-block W cache of the ΔW rung, or nullptr
+   */
+  lr_slot_workspace(utils::mpi_context_t<mpi3::communicator>& mpi, response_stars const* stars,
+                    nda::array<double, 1> const& k_weight_full, lr_W_inputs const& W,
+                    std::shared_ptr<solvers::lr_w_irrep_cache> w_blocks, long ns, long nb, long nt, bool has_sigma);
+
+  /// node-shared arrays on the slots: (n_w, ns, n_slot, nb, nb) and (ns, n_slot, nb, nb)
+  sArray_5D_t make_5D(long n_w) const;
+  sArray_4D_t make_4D() const;
+  sArray_5D_t* Sigma() { return sDeltaSigma_tskij ? &*sDeltaSigma_tskij : nullptr; }
+
+  /// The lr_params of a solve with `kernel` and the source law `character` on these slots: `settings` (accelerator,
+  /// tolerance, preconditioner, ibz_G_map, U(R) cache) plus the slots and the W operands
+  lr_params make_params(lr_params const& settings, lr_kernel_spec const& kernel, star_character const& character) const;
+
+  utils::mpi_context_t<mpi3::communicator>& mpi;
+  long ns, n_slot, nb;
+  response_stars const* stars;
+  nda::array<double, 1> k_weight;  ///< per slot, star size included
+  lr_W_inputs const& W;
+  std::shared_ptr<solvers::lr_w_irrep_cache> w_blocks;
+  sArray_4D_t sDeltaDm_skij, sDeltaF_skij;
+  sArray_5D_t sDeltaG_tskij;
+  std::optional<sArray_5D_t> sDeltaSigma_tskij;
 };
 
 /// The operations of `ops`, in their order, that keep Q (SQ = Q + G) and map every point of the mesh `kpts_crys`

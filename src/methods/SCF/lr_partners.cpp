@@ -279,6 +279,65 @@ void partner_source(utils::mpi_context_t<mpi3::communicator>& mpi, lr_partner_se
   H_stars.project_little_group(mpi, sOut_skij, character);
 }
 
+std::vector<std::vector<long>> lr_partner_set::irreps_by_subgroup() const {
+  std::vector<std::vector<long>> groups;
+  for (long r = 0; r < long(irreps.size()); ++r) {
+    auto same_H = std::find_if(groups.begin(), groups.end(),
+                               [&](auto const& g) { return irreps[g.front()].subgroup == irreps[r].subgroup; });
+    if (same_H == groups.end())
+      groups.push_back({r});
+    else
+      same_H->push_back(r);
+  }
+  return groups;
+}
+
+double lr_partner_set::mode_scale(long irrep, long alpha) const {
+  auto const& C = irreps[irrep].C;
+  double s = 0.0;
+  for (long m = 0; m < C.extent(2); ++m)
+    s = std::max(s, nda::frobenius_norm(nda::matrix<ComplexType>(C(alpha, nda::range::all, nda::range(m, m + 1)))));
+  return s;
+}
+
+bool lr_partner_set::enters_mode(long irrep, long alpha, long m) const {
+  auto const& C = irreps[irrep].C;
+  return nda::frobenius_norm(nda::matrix<ComplexType>(C(alpha, nda::range::all, nda::range(m, m + 1)))) > 1e-8;
+}
+
+lr_slot_workspace::lr_slot_workspace(utils::mpi_context_t<mpi3::communicator>& mpi_, response_stars const* stars_,
+                                     nda::array<double, 1> const& k_weight_full, lr_W_inputs const& W_,
+                                     std::shared_ptr<solvers::lr_w_irrep_cache> w_blocks_, long ns_, long nb_, long nt,
+                                     bool has_sigma)
+  : mpi(mpi_), ns(ns_), n_slot(stars_ ? long(stars_->k.representatives.size()) : long(k_weight_full.size())), nb(nb_),
+    stars(stars_), k_weight(n_slot), W(W_), w_blocks(std::move(w_blocks_)), sDeltaDm_skij(make_4D()),
+    sDeltaF_skij(make_4D()), sDeltaG_tskij(make_5D(nt)) {
+  if (has_sigma) sDeltaSigma_tskij.emplace(make_5D(nt));
+  for (long slot = 0; slot < n_slot; ++slot) {
+    const long ik = stars ? stars->k.representatives[slot] : slot;
+    k_weight(slot) = stars ? k_weight_full(ik) * stars->k.star_size[ik] : k_weight_full(ik);
+  }
+}
+
+lr_slot_workspace::sArray_5D_t lr_slot_workspace::make_5D(long n_w) const {
+  return math::shm::make_shared_array<Array_view_5D_t>(mpi, {n_w, ns, n_slot, nb, nb}, /*striped=*/true);
+}
+
+lr_slot_workspace::sArray_4D_t lr_slot_workspace::make_4D() const {
+  return math::shm::make_shared_array<Array_view_4D_t>(mpi, {ns, n_slot, nb, nb}, /*striped=*/true);
+}
+
+lr_params lr_slot_workspace::make_params(lr_params const& settings, lr_kernel_spec const& kernel,
+                                         star_character const& character) const {
+  lr_params p = settings;
+  p.stars = stars;
+  p.character = character;
+  if (kernel.sigma_G_dW) p.w_irrep_blocks = w_blocks;
+  fill_lr_kernel_params(p, kernel, W, settings.iter_params, settings.max_iter, settings.tol, settings.fix_density,
+                        settings.save_DeltaG);
+  return p;
+}
+
 nda::array<ComplexType, 2> rebuild_form(lr_partner_set const& set, std::vector<nda::array<ComplexType, 2>> const& blocks) {
   utils::check(!set.irreps.empty() && blocks.size() == set.irreps.size(), "rebuild_form: {} blocks for {} irreps", blocks.size(),
                set.irreps.size());
@@ -606,17 +665,7 @@ std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
   utils::check(!(set.eta < 0 && kernel.sigma_G_dW),
                "run_lr_partners: perturbation_symmetry: sources odd under the transpose (eta = -1) with the ΔW rung");
   const long n_irrep = set.irreps.size();
-  // the irreps with the same H, in the order of first appearance
-  std::vector<std::vector<long>> groups;
-  for (long r = 0; r < n_irrep; ++r) {
-    auto same_H = std::find_if(groups.begin(), groups.end(), [&](auto const& g) {
-      return set.irreps[g.front()].subgroup == set.irreps[r].subgroup;
-    });
-    if (same_H == groups.end())
-      groups.push_back({r});
-    else
-      same_H->push_back(r);
-  }
+  const auto groups = set.irreps_by_subgroup();
   lap("3 partner finder (with the parent-group stars)");
 
   // 4. What all H share: divergence treatments, U(R) cache
@@ -630,7 +679,11 @@ std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
   solvers::lr_hf_U_cache hf_U_cache;
   const double spin_factor = (ns == 1 && mf->npol() == 1) ? 2.0 : 1.0;
   const nda::array<double, 1> k_weight(mf->k_weight());
-  ibz_G_map_t const* const ibz_G_map = state.ibz_G_map ? &*state.ibz_G_map : nullptr;
+  // what every solve of the run takes besides the slots and W operands of its H
+  lr_params common = settings;
+  common.ibz_G_map = state.ibz_G_map ? &*state.ibz_G_map : nullptr;
+  common.hf_U_cache = &hf_U_cache;
+  common.save_DeltaG = options.save_DeltaG;
 
   nda::array<long, 1> niter_mode(n_mode);  // largest iteration count of the partners that enter the mode
   niter_mode() = 0;
@@ -681,37 +734,22 @@ std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
       lap(tag + "W operands");
 
       // 5.2 Response arrays on the slots, and the driver
-      auto make_5D = [&]() { return math::shm::make_shared_array<Array_view_5D_t>(*mpi, {ft.nt_f(), ns, n_slot, nb, nb}, /*striped=*/true); };
-      auto make_4D = [&]() { return math::shm::make_shared_array<Array_view_4D_t>(*mpi, {ns, n_slot, nb, nb}, /*striped=*/true); };
-      auto sDeltaG = make_5D();
-      auto sDeltaDm = make_4D();
-      auto sDeltaF = make_4D();
-      std::optional<math::shm::shared_array<Array_view_5D_t>> opt_sDeltaSigma;
-      if (has_sigma) opt_sDeltaSigma.emplace(make_5D());
-      auto* pDeltaSigma = opt_sDeltaSigma ? &*opt_sDeltaSigma : nullptr;
+      lr_slot_workspace ws(*mpi, &stars, k_weight, W, w_blocks, ns, nb, ft.nt_f(), has_sigma);
+      auto& sDeltaG = ws.sDeltaG_tskij;
+      auto& sDeltaDm = ws.sDeltaDm_skij;
+      auto& sDeltaF = ws.sDeltaF_skij;
+      auto* pDeltaSigma = ws.Sigma();
 
       lr_driver driver(state.dyson, q_vec);
-      lr_params p = settings;
-      p.stars = &stars;
-      p.character = set.character(irreps.front());
-      p.ibz_G_map = ibz_G_map;
-      p.w_irrep_blocks = w_blocks;
-      p.hf_U_cache = &hf_U_cache;
       // Δμ and the Δμ response of the driver: only for the identity irrep, the sources of the others have ΔN = 0
       const bool group_fix_density = settings.fix_density &&
           std::any_of(irreps.begin(), irreps.end(), [&](long r) { return set.character(r).invariant(); });
-      fill_lr_kernel_params(p, settings.kernel, W, settings.iter_params, settings.max_iter, settings.tol, group_fix_density,
-                            options.save_DeltaG);
+      lr_params p = ws.make_params(common, settings.kernel, set.character(irreps.front()));
+      p.fix_density = group_fix_density;
       if (hessian)
         for (long r : irreps) p.hessian_nmodes = std::max(p.hessian_nmodes, set.irreps[r].partner.extent(0));
       driver.lr_setup(state.sG_wskij, thc, W.ops.get(), p);
       lap(tag + "lr_setup");
-
-      nda::array<double, 1> k_weight_slot(n_slot);
-      for (long slot = 0; slot < n_slot; ++slot) {
-        const long ik = stars.k.representatives[slot];
-        k_weight_slot(slot) = k_weight(ik) * stars.k.star_size[ik];
-      }
 
       // 5.3 The partners of each irrep, and their hessian block <φ_α|ΔX_β>
       for (long r : irreps) {
@@ -721,7 +759,7 @@ std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
         p.fix_density = settings.fix_density && p.character.invariant();
         std::optional<lr_hessian_t> opt_hessian;
         if (hessian)
-          opt_hessian.emplace(mpi, ft, k_weight_slot, spin_factor, n_copy, has_sigma, ns, n_slot, nb,
+          opt_hessian.emplace(mpi, ft, ws.k_weight, spin_factor, n_copy, has_sigma, ns, ws.n_slot, nb,
                               /*plain_only=*/!stationary, /*has_dynamic_source=*/false);
         std::vector<math::shm::shared_array<Array_view_4D_t>> sources;
         sources.reserve(n_copy);
@@ -744,24 +782,21 @@ std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
         };
         for (long alpha = 0; alpha < n_copy; ++alpha) {
           app_log(1, "\n===== irrep {} of {}, partner {} of {} =====", r + 1, n_irrep, alpha + 1, n_copy);
-          sources.emplace_back(make_4D());
+          sources.emplace_back(ws.make_4D());
           partner_source(*mpi, set, r, alpha, stars, sDeltaH0.local(), sources.back());
           modes.push_back({.DeltaH0 = sources.back().local()});
           lap(fmt::format("{}irrep {} partner {} source", tag, r + 1, alpha + 1));
           // the convergence bound: V_m = Σ C(α, i, m) T_i φ_α, so the residual of φ_α enters mode m times at most
           // s = max_m ||C(α, :, m)||, and φ_α is solved to tol / s: its share of the residual of a user mode is below tol.
           // The shares of the n_copy copies add, so the bound per user mode is tol up to a factor of about sqrt(n_copy)
-          double s = 0.0;
-          for (long m = 0; m < n_mode; ++m)
-            s = std::max(s, nda::frobenius_norm(nda::matrix<ComplexType>(irrep.C(alpha, nda::range::all, nda::range(m, m + 1)))));
+          const double s = set.mode_scale(r, alpha);
           p.tol = settings.tol / s;
           app_log(1, "Irrep partners: tol of this partner = {:.2e} / {:.4e} = {:.2e}", settings.tol, s, p.tol);
           const auto [niter, Delta_mu] = driver.lr_solve_one(sDeltaG, sDeltaDm, sDeltaF, pDeltaSigma,
                                                              modes.back().DeltaH0, thc, p);
           if (p.fix_density) Delta_mu_partner[r].push_back(Delta_mu);
           for (long m = 0; m < n_mode; ++m)
-            if (nda::frobenius_norm(nda::matrix<ComplexType>(irrep.C(alpha, nda::range::all, nda::range(m, m + 1)))) > 1e-8)
-              niter_mode(m) = std::max(niter_mode(m), long(niter));
+            if (set.enters_mode(r, alpha, m)) niter_mode(m) = std::max(niter_mode(m), long(niter));
           if (opt_hessian)
             opt_hessian->store_mode(alpha, sDeltaDm, sDeltaF, pDeltaSigma, pDeltaSigma ? &sDeltaG : nullptr);
           // before the hessian, which takes the response arrays as scratch
