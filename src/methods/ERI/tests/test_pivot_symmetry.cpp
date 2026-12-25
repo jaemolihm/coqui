@@ -245,8 +245,10 @@ struct star_case {
   nda::array<ComplexType, 3> M;   // (k, n, m) its band matrices
 };
 
-// chi(ops[g]) = exp(2 pi i j g / |H|) for the cyclic group ops = {S^g}
-static star_case make_star_case(std::vector<utils::symm_op> const& ops, long n, std::array<double, 3> const& Q, long j, int eta) {
+// chi(ops[g]) = exp(2 pi i j g / |H|) for the cyclic group ops = {S^g}. real: A(r,r') is replaced by its real part, so that
+// A(-k) = A(k)^* (at Q = 0, j = 0, eta = 1 the law of the unperturbed G: A(k) Hermitian, A(R) real).
+static star_case make_star_case(std::vector<utils::symm_op> const& ops, long n, std::array<double, 3> const& Q, long j, int eta,
+                                bool real = false) {
   const long np = n * n, nk = n * n, ng = ops.size();
   const double tpi = 2.0 * std::numbers::pi;
   std::mt19937 gen(11);
@@ -298,6 +300,7 @@ static star_case make_star_case(std::vector<utils::symm_op> const& ops, long n, 
         for (long g = 0; g < ng; ++g)
           a += c.character.chi[g] * (A0(rotate(g, x), rotate(g, y)) + double(eta) * A0(rotate(g, y), rotate(g, x)));
         a /= double(ng);
+        if (real) a = a.real();
         for (long k = 0; k < nk; ++k)
           c.A(k, P, Qp) += std::exp(ComplexType(0.0, tpi * (c.thc.mf->kpts(k, 0) * double(R / n) + c.thc.mf->kpts(k, 1) * double(R % n)))) * a;
       }
@@ -586,6 +589,67 @@ TEST_CASE("response_pairs_parent_lift", "[pivot_symmetry]") {
   }
   app_log(1, "response_pairs_parent_lift: worst {:.3e}", worst);
   REQUIRE(worst < 1e-12);
+}
+
+// Compare, on the pair columns of stars of a subgroup H (a tile that does not start at pivot 0), G^R(R) of a real invariant
+// kernel read by pair_orbit_reader from the real parts of the G0 orbit columns (lift and k -> R of the G0 representatives)
+// with the complex k -> R transform of the lift on the H columns. The shifts L_Q - L_P are nonzero for some columns, so a
+// wrong sign of the shift fails.
+TEST_CASE("pair_orbit_reader_real_space", "[pivot_symmetry][pair_orbit_reader]") {
+  struct lift_case { std::vector<utils::symm_op> parent, H; long n; std::array<double, 3> Q; };
+  const auto c4 = c4_symm_list(), c3 = c3_symm_list();
+  double worst = 0, worst_imag = 0;
+  for (auto const& m : {lift_case{c4, c4, 4, {0.5, 0.5, 0.}}, lift_case{c4, {c4[0], c4[2]}, 4, {0.5, 0., 0.}},
+                        lift_case{c4, {c4[0]}, 4, {0.25, 0., 0.}}, lift_case{c3, {c3[0]}, 3, {0., 0., 0.}}}) {
+    auto c = make_star_case(m.parent, m.n, {0., 0., 0.}, 0, 1, /*real=*/true);
+    auto& mpi = *c.thc.context;
+    response_stars parent(mpi.comm, c.thc, m.parent, {0., 0., 0.});
+    response_stars stars(mpi.comm, c.thc, m.H, m.Q);
+    const long nk = parent.k.rep.size(), nr = parent.k.representatives.size(), np = c.thc.Np();
+    const long p0 = 2, nP = np - 2, q0 = 1, nQ = np - 3;
+    nda::array<double, 2> lattv = {{1., 0., 0.}, {0., 1., 0.}, {0., 0., 1.}};
+    nda::array<double, 2> kcart = (2.0 * std::numbers::pi) * c.thc.mf->kpts;
+    math::fft::fft_kR_t fft(kcart, lattv, c.thc.mf->grid);
+    nda::array<ComplexType, 4> input(1, nr, np, np);
+    for (long s = 0; s < nr; ++s) input(0, s, nda::ellipsis{}) = c.M(parent.k.representatives[s], nda::ellipsis{});
+    math::shm::shared_array<nda::array_view<ComplexType, 3>> slab(std::addressof(mpi.node_comm),
+        std::array<long, 3>{std::min(nr, long(mpi.node_comm.size())), np, np}, false, true);
+    // G(R) at the columns of `pairs`
+    auto lift = [&](response_pairs& pairs) {
+      nda::array<ComplexType, 2> out(nk, long(pairs.cols.size()));
+      lift_response_pairs(slab, parent, pairs, fft, c.thc, input, out, p0, q0, parent.invariant_character());
+      fft.k_to_R_mesh_ordered(out);
+      out *= 1.0 / double(nk);
+      return out;
+    };
+    response_pairs columns(stars, *c.thc.mf, false, p0, nP, q0, nQ), orbits(parent, *c.thc.mf, false, p0, nP, q0, nQ);
+    auto reader = std::make_shared<pair_orbit_reader const>(parent, columns.cols, *c.thc.mf, p0, nP, q0, nQ);
+    REQUIRE(reader->orbits == orbits.map.reps);
+    const long nc = columns.cols.size();
+    lr_star_R stored{nda::array<double, 3>(1, nk, long(orbits.cols.size())), reader};
+    std::array<double, 2> defect{};
+    take_real_R(lift(orbits), stored.values.data(), defect);
+    auto ref = lift(columns);
+    std::vector<double> row(nc);
+    double num = 0, den = 0;
+    for (long R = 0; R < nk; ++R) {
+      stored.row(0, R, row.data());
+      for (long j = 0; j < nc; ++j) {
+        num += std::norm(row[j] - ref(R, j));
+        den += std::norm(ref(R, j));
+      }
+    }
+    const double err = std::sqrt(num / den);
+    app_log(2, "pair_orbit_reader_real_space |G0| {} |H| {}: {} columns from {} orbits, {} tables, error {:.3e}, |Im|/|M| {:.3e}",
+            m.parent.size(), m.H.size(), nc, orbits.cols.size(), reader->source_R.extent(0), err, defect[0] / defect[1]);
+    // at H = G0 every column is its own orbit, for a proper subgroup several columns share one
+    REQUIRE((m.H.size() == m.parent.size() ? long(orbits.cols.size()) == nc : long(orbits.cols.size()) < nc));
+    worst = std::max(worst, err);
+    worst_imag = std::max(worst_imag, defect[0] / defect[1]);
+  }
+  INFO("worst error " << worst << ", |Im|/|M| " << worst_imag);
+  CHECK(worst < 1e-12);
+  REQUIRE(worst_imag < 1e-12);
 }
 
 // project_little_group (orbit tables) on the 16 pivots of a 4x4x1 mesh under the C4 group at the points x = (1/2, 1/2, 0) (little group:

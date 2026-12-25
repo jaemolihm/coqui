@@ -39,15 +39,15 @@
 
 namespace methods {
 
-// G^R(τ) and G^R(β-τ) of the ground state on the pair columns of the response stars, k -> R with the 1/nk convention of f_Rk.
-// G(τ) is invariant at Q = 0: it is given on the k representatives of `parent_stars` (Q = 0, χ ≡ 1, η = 1, the IBZ of the
-// parent mean field) and lifted with the maps of those stars, whatever the wavevector of `stars`.
+// G^R(τ) and G^R(β-τ) of the ground state on the G0 orbits of the pair columns of this rank's tile, k -> R with the 1/nk
+// convention of f_Rk. G(τ) is invariant under the full group G0 at Q = 0: it is given on the k representatives of
+// `parent_stars` (Q = 0, χ ≡ 1, η = 1, the IBZ of the parent mean field), lifted with the maps of those stars whatever the
+// wavevector of the driver, and is real in R space. The pair columns of H are read through `reader`, that of W(t,R).
 static lr_G_R_pair_t build_field_G_pair(
-    nda::array_view<ComplexType,5> const& G, thc_reader_t& thc, response_stars const& stars,
-    response_stars const& parent_stars, std::optional<std::vector<long>> const& cols) {
+    nda::array_view<ComplexType,5> const& G, thc_reader_t& thc, response_stars::W_tile const& tile,
+    response_stars const& parent_stars, std::shared_ptr<pair_orbit_reader const> const& reader) {
   auto mpi = thc.mpi();
   auto mf = thc.MF();
-  auto const& tile = *stars.packed_W;
   const auto [nt,nk,np,nq] = tile.shape;
   const auto [t0,r0,p0,q0] = tile.origin;
   const long nr = parent_stars.k.representatives.size();
@@ -64,34 +64,37 @@ static lr_G_R_pair_t build_field_G_pair(
   const long width = team.size();
 
   math::fft::fft_kR_t fft(mf->kpts(), mf->lattv(), mf->kp_grid());
-  response_pairs pairs(stars, *mf, false, p0, np, q0, nq);
-  utils::check(r0 == 0 && nk == mf->nkpts() && pairs.cols == *cols,
+  response_pairs pairs(parent_stars, *mf, false, p0, np, q0, nq);
+  utils::check(r0 == 0 && nk == mf->nkpts() && pairs.map.reps == reader->orbits,
                "equilibrium G lift: inconsistent pivot tile or k mesh");
-  const long nc = pairs.cols.size();
+  const long no = pairs.cols.size();
   auto make = [&] {
-    return lr_G_R_cache{nda::array<ComplexType,4>(nt,1,nk,nc),t0,p0,q0,np,nq,cols};
+    return lr_G_R_cache{{},t0,p0,q0,np,nq,reader->cols, lr_star_R{nda::array<double,3>(nt,nk,no),reader}};
   };
   auto first = make(), second = make();
   math::shm::shared_array<nda::array_view<ComplexType,3>> slab(
       std::addressof(team), std::array<long,3>{width,thc.Np(),thc.Np()}, false, true);
   app_log(2, "response stars: equilibrium G compact lift {} / {} k, FFT both legs", nr, nk);
+  nda::array<ComplexType,2> out(nk,no);
+  std::array<double,2> defect{};
   for (long it = 0; it < nt; ++it) {
+    // 1. M(k) on the orbit columns -> M(R), 2. keep Re M(R)
     auto lift = [&](long idx, lr_G_R_cache& cache) {
-      auto out = cache.values(it,0,nda::ellipsis{});
       lift_response_pairs(slab, parent_stars, pairs, fft, thc, G(idx,nda::ellipsis{}), out, p0,q0,
                           parent_stars.invariant_character());
-      if (nc) {
-        fft.k_to_R_mesh_ordered(out, nc % 256 == 0);
+      if (no) {
+        fft.k_to_R_mesh_ordered(out, no % 256 == 0);
         out *= (1.0 / double(nk));
       }
+      take_real_R(out, cache.orbits->values.data() + it * nk * no, defect);
     };
     const long idx = t0 + it, mirror = G.extent(0) - 1 - idx;
     lift(idx, first);
     if (idx == mirror)
-      second.values(it,nda::ellipsis{}) = first.values(it,nda::ellipsis{});
+      second.orbits->values(it,nda::ellipsis{}) = first.orbits->values(it,nda::ellipsis{});
     else lift(mirror, second);
   }
-  mpi->comm.barrier();
+  check_real_R(mpi->comm, defect, "G(τ), G(β-τ)");
   return {std::move(first),std::move(second)};
 }
 
@@ -318,27 +321,24 @@ void lr_driver::lr_setup(
   // The preconditioner's inner GCR iterates ΔF alone, so its pairs are tiny.
   if (!p.precond_kernel.empty()) _pc_gcr = std::make_unique<lr_gcr>(50);
 
-  // Both field kernels read the same unitary orbit minima of each τ tile.
-  // The order is verified against the actual Π and Σ workspaces at use.
-  std::optional<std::vector<long>> G_cols;
-  long packed_G_elements = -1;
+  // Both field kernels read the same unitary orbit minima of each τ tile: the pair columns of H, read from the G0 orbits
+  // through the reader of W(t,R). The order is verified against the actual Π and Σ workspaces at use.
+  std::shared_ptr<pair_orbit_reader const> G_reader;
+  long packed_G_elements = -1, packed_dG_elements = 0;
   if (K.sigma_G_dW && p.stars && _nkpts > 1 && !utils::debug_gemm_ft()) {
-    utils::check(W_ops && W_ops->dW_tRPQ, "field G cache requires the W(t,R) layout");
+    utils::check(W_ops && W_ops->dW_tR_orbits, "field G cache requires the W(t,R) of the response stars");
     utils::check(p.parent_stars, "lr_driver::lr_setup: response stars need lr_params::parent_stars");
     auto const& stars = *p.stars;
     utils::check(stars.packed_W.has_value(), "field G cache requires the packed W tile of the response stars");
-    auto [nt,nr,np,nq] = stars.packed_W->shape;
-    auto org = stars.packed_W->origin;
-    auto map = make_pair_orbit_maps(stars.piv, stars.operations, nda::array<double,2>(_MF->kpts_crystal()),
-                                    _MF->kp_grid(), org[2], np, org[3], nq, /*selection=*/nullptr, /*local_orbits=*/true);
-    G_cols.emplace();
-    for (auto [i,j] : map.reps) G_cols->push_back(i*nq + j);
-    long local = nt * _ns * nr * long(G_cols->size());
+    G_reader = W_ops->dW_tR_orbits->reader;
+    const long nt = stars.packed_W->shape[0], nr = stars.packed_W->shape[1];
+    long local = nt * _ns * nr * long(G_reader->orbits.size());
     packed_G_elements = _mpi->comm.all_reduce_value(local, std::plus<>{});
+    packed_dG_elements = _mpi->comm.all_reduce_value(nt * _ns * nr * long(G_reader->cols.size()), std::plus<>{});
     long node = _mpi->node_comm.all_reduce_value(local, std::plus<>{});
     long largest = _mpi->comm.all_reduce_value(node, mpi3::max<>{});
-    constexpr double pair_GiB = 2.0 * sizeof(ComplexType) / (1L << 30);
-    app_log(2, "response stars: compact G^R pair {:.3f} GiB global, {:.3f} GiB largest node",
+    constexpr double pair_GiB = 2.0 * sizeof(double) / (1L << 30);
+    app_log(2, "response stars: compact G^R pair (real, G0 orbits) {:.3f} GiB global, {:.3f} GiB largest node",
             pair_GiB * packed_G_elements, pair_GiB * largest);
   }
 
@@ -358,9 +358,12 @@ void lr_driver::lr_setup(
   _a2p_bytes_per_rank = mem.a2p_bytes_per_rank;
   // what this run holds or has laid out
   mem.packed_G_elements = packed_G_elements;
-  if (W_ops && W_ops->dW_tRPQ) {
+  mem.packed_dG_elements = packed_dG_elements;
+  if (W_ops && W_ops->dW_tR_orbits) {
+    mem.W_tR_columns = true;
+    mem.W_tR_elements = _mpi->comm.all_reduce_value(long(W_ops->dW_tR_orbits->values.size()), std::plus<>{});
+  } else if (W_ops && W_ops->dW_tRPQ) {
     auto shape = W_ops->dW_tRPQ->global_shape();
-    mem.W_tR_columns = shape[3] == 1;
     mem.W_tR_elements = shape[0] * shape[1] * shape[2] * shape[3];
   }
   // the caller's W_full is resident also in a phase whose kernel does not read it; with response stars at Q != 0 W_full(q+Q) too
@@ -389,7 +392,11 @@ void lr_driver::lr_setup(
     auto const& W = *active_W(*W_ops,p);
     mem.q_node_factor = busiest_node_share(W.local_shape()[2] ? long(W.local().size()) : W.local_shape()[0] * W.local_shape()[1]);
   }
-  if (W_ops && W_ops->dW_tRPQ) mem.t_node_factor = busiest_node_share(W_ops->dW_tRPQ->local().size());
+  if (W_ops && W_ops->dW_tR_orbits) {
+    auto const& W = *W_ops->dW_tR_orbits;
+    mem.orbit_node_factor = busiest_node_share(W.values.size());
+    mem.t_node_factor = busiest_node_share(W.values.extent(0) * W.values.extent(1) * long(W.reader->cols.size()));
+  } else if (W_ops && W_ops->dW_tRPQ) mem.t_node_factor = busiest_node_share(W_ops->dW_tRPQ->local().size());
   mem.planes_nq = mem.planes_nq_node = mem.planes_nt_node = 0;
   if (p.w_irrep_blocks && p.w_irrep_blocks->planes_expected()) {   // true: the W solve runs on the node planes
     auto const& node_q = p.w_irrep_blocks->node_q;
@@ -443,7 +450,8 @@ void lr_driver::lr_setup(
     utils::check(W_ops != nullptr, "lr_driver::lr_setup: the kernel needs W operands (lr_W_operands), got none.");
   }
   if (K.has_sigma()) {
-    utils::check(W_ops->dW_tRPQ.has_value(), "lr_driver::lr_setup: the kernel has a Σ but lr_W_operands has no dW_tRPQ.");
+    utils::check(p.stars && _nkpts > 1 ? W_ops->dW_tR_orbits.has_value() : W_ops->dW_tRPQ.has_value(),
+                 "lr_driver::lr_setup: the kernel has a Σ but lr_W_operands has no W(t,R).");
   }
   if (needs_hsex) {
     utils::check(W_ops->dWc0_qPQ.has_value(), "lr_driver::lr_setup: HSEX needs lr_W_operands::dWc0_qPQ.");
@@ -470,8 +478,8 @@ void lr_driver::lr_setup(
   if (K.sigma_G_dW) {
     _Timer.start("LR_DRIVER_SETUP_G_R");
     utils::memlog("lr_driver::lr_setup: before G^R pair precompute");
-    // Field solve (G_cols set): pair on the pivot columns of the star set; otherwise the dense pair
-    _G_pair.emplace(G_cols ? build_field_G_pair(_sG_tskij->local(), thc, *p.stars, *p.parent_stars, G_cols)
+    // Field solve (G_reader set): pair on the pivot columns of the star set; otherwise the dense pair
+    _G_pair.emplace(G_reader ? build_field_G_pair(_sG_tskij->local(), thc, *p.stars->packed_W, *p.parent_stars, G_reader)
                            : lr_precompute_G_R_pair(_sG_tskij->local(), thc, p.ibz_G_map));
     utils::memlog("lr_driver::lr_setup: after G^R pair precompute");
     _Timer.stop("LR_DRIVER_SETUP_G_R");
@@ -534,7 +542,7 @@ void lr_driver::lr_setup(
         p.sDeltaX_left->local(), p.sDeltaX_right->local(),
         _lr_dyson.kpq_map(),
         p.Dm_ab, &(*_sG_tskij),
-        K.has_sigma() ? &(*_W_ops->dW_tRPQ) : nullptr,
+        K.has_sigma() && _W_ops->dW_tRPQ ? &(*_W_ops->dW_tRPQ) : nullptr,
         K.hartree, K.exchange, K.has_sigma(),
         p.keep_F_PQ));
 
@@ -562,8 +570,9 @@ void lr_driver::allocate_dG_R_caches(const lr_params& p, long field_slots, long 
   // 1. Bytes per rank of the caches and of the arrays allocated after them, from this rank's tile (t, R, columns) of the G^R pair
   auto const& g = _G_pair->first;
   constexpr double B = sizeof(ComplexType);
-  const long nt_loc = g.values.shape()[0], nR = g.values.shape()[2], ncols = g.values.shape()[3];
-  const double bytes_leg = double(g.values.size()) * B;
+  // the ΔG^R caches are complex, on the pair columns of H
+  const long nt_loc = g.orbits->values.shape()[0], nR = g.orbits->values.shape()[1], ncols = g.cols->size();
+  const double bytes_leg = double(nt_loc * _ns * nR * ncols) * B;
   const double bytes_dPi = double(nt_loc) * field_slots * g.np * g.nq * B;   // ΔΠ(t, slots, P, Q)
   auto const& blocks = p.w_irrep_blocks;
   const bool one_host = _mpi->node_comm.size() == _mpi->comm.size();
@@ -592,7 +601,9 @@ void lr_driver::allocate_dG_R_caches(const lr_params& p, long field_slots, long 
           ranks * bytes_dPi / 1e9, ranks * bytes_W / 1e9, ranks * bytes_Sigma_PQ / 1e9, ranks * bytes_pairs / 1e9,
           ranks * bytes_slabs / 1e9, ranks * bytes_gather / 1e9, ranks * _a2p_bytes_per_rank / 1e9, ranks * bytes_hist / 1e9, ranks * bytes_lend / 1e9, ranks * _other_phases_bytes_per_rank / 1e9,
           ranks * bytes_other / 1e9);
-  auto new_cache = [&] { return lr_G_R_cache{nda::array<ComplexType,4>(g.values.shape()),g.t0,g.p0,g.q0,g.np,g.nq,g.cols}; };
+  auto new_cache = [&] {
+    return lr_G_R_cache{nda::array<ComplexType,4>(nt_loc,_ns,nR,ncols),g.t0,g.p0,g.q0,g.np,g.nq,g.cols};
+  };
   // 3. Both legs if they fit, else the forward leg alone, else none
   const bool both = solvers::scr_coulomb_t::fits_in_node_memory(*_mpi, 2.0 * bytes_leg, bytes_other,
       "response stars: forward and backward dG^R caches", "forward leg alone");
@@ -607,6 +618,11 @@ void lr_driver::average_little_group(Array_t& a, const lr_params& p, std::option
   // Response stars: remove the numerical error that breaks the little group of k from a kernel output (response_stars::project_little_group)
   if (p.stars)
     _little_group_defect = std::max(_little_group_defect, p.stars->project_little_group(*_mpi, a, p.character, lead));
+}
+
+solvers::lr_W_tR lr_driver::W_tR() const {
+  if (_W_ops->dW_tR_orbits) return {*_W_ops->dW_tR_orbits};
+  return {*_W_ops->dW_tRPQ};
 }
 
 void lr_driver::apply_kernel_gw(
@@ -641,7 +657,7 @@ void lr_driver::apply_kernel_gw(
     // The term-1 divergence correction is applied inside the evaluator.
     auto S_loc = sS_skij.local();
     gw_solver.evaluate_sigma_DeltaG(
-        sSigma_tskij_out, sDeltaG_tskij.local(), *_W_ops->dW_tRPQ, thc, ibc_ptr,
+        sSigma_tskij_out, sDeltaG_tskij.local(), W_tR(), thc, ibc_ptr,
         &S_loc, p.eps_inv_head);
     // up_Σ(δΣ_imp - δΣ_dc[δG^loc, 0]): W is frozen, so δW^loc = 0
     if (dc) {
@@ -741,7 +757,7 @@ void lr_driver::apply_kernel_gw(
     // is cached per (term1,term2) combination.
     auto S_loc = sS_skij.local();
     gw_solver.evaluate_sigma_DeltaG(
-        sSigma_tskij_out, sDeltaG_tskij.local(), *_W_ops->dW_tRPQ, thc, ibc_ptr,
+        sSigma_tskij_out, sDeltaG_tskij.local(), W_tR(), thc, ibc_ptr,
         &S_loc, p.eps_inv_head);
     _lr_gw2->evaluate_sigma_DeltaW(
         *sDeltaSigma_term2_tskij, _sG_tskij->local(), dDeltaW_tqPQ, thc,
@@ -761,7 +777,7 @@ void lr_driver::apply_kernel_gw(
     auto dW_node = _lr_scr->plane_dW();
     if (p.stars) app_log(2, "LR Sigma: ΔW read from {}", dW_node ? "the node planes" : "the tiles");
     gw_solver.evaluate_sigma(
-        sSigma_tskij_out, sDeltaG_tskij.local(), *_W_ops->dW_tRPQ,
+        sSigma_tskij_out, sDeltaG_tskij.local(), W_tR(),
         _sG_tskij->local(), dDeltaW_tqPQ, thc,
         _G_pair->first, _G_pair->second, ibc_ptr,
         &S_loc, p.eps_inv_head, &delta_eps_inv_head,
@@ -1460,8 +1476,10 @@ lr_driver::lr_memory_totals lr_driver::memory_totals(lr_params const& p, lr_memo
 
   // --- Persistent, distributed (over global comm), aux basis ~ nk·nt·NP² ---
   if (any_Sigma)
-    arrays.push_back({"dW_tRPQ", mem.W_tR_columns ? "(t,R,local columns)" : shp4a(nth), double(mem.W_tR_elements), true, HELD,
-                      mem.t_node_factor});
+    // nelem counts complex elements: a real array counts half
+    arrays.push_back({"dW_tRPQ", mem.W_tR_columns ? "(t,R,G0 orbits) real" : shp4a(nth),
+                      double(mem.W_tR_elements) * (mem.W_tR_columns ? 0.5 : 1.0), true, HELD,
+                      mem.W_tR_columns ? mem.orbit_node_factor : mem.t_node_factor});
   if (p.exchange_static_W || p.precond_hsex) {
     arrays.push_back({"dWc0_qPQ (HSEX)", fmt::format("({},{},{})", nq, NP, NP),
                       aux4(1), true, HELD});
@@ -1489,13 +1507,17 @@ lr_driver::lr_memory_totals lr_driver::memory_totals(lr_params const& p, lr_memo
                         (mem.W_full_two_legs ? 2.0 : 1.0) * double(nwbh)*slots*NP*NP / 3.0, true, PERSIST, mem.q_node_factor});
   }
   if (needs_dW) {
-    auto G_shape = mem.packed_G_elements >= 0 ? "(t,s,R,local columns)" : shp5a(nth);
-    double G_size = mem.packed_G_elements >= 0 ? double(mem.packed_G_elements) : aux5(nth);
-    arrays.push_back({"dG_tsRPQ",      G_shape, G_size, true, PERSIST, mem.t_node_factor});
-    arrays.push_back({"dG_mtau_tsRPQ", G_shape, G_size, true, PERSIST, mem.t_node_factor});
+    const bool on_orbits = mem.packed_G_elements >= 0;
+    auto G_shape = on_orbits ? "(t,s,R,G0 orbits) real" : shp5a(nth);
+    double G_size = on_orbits ? 0.5 * double(mem.packed_G_elements) : aux5(nth);
+    const double G_factor = on_orbits ? mem.orbit_node_factor : mem.t_node_factor;
+    arrays.push_back({"dG_tsRPQ",      G_shape, G_size, true, PERSIST, G_factor});
+    arrays.push_back({"dG_mtau_tsRPQ", G_shape, G_size, true, PERSIST, G_factor});
     if (on_stars) {
-      arrays.push_back({"ΔG^R caches (if they fit)", "2x" + G_shape, 2.0 * G_size, true, PERSIST, mem.t_node_factor});
-      caches_per_node_GiB = gib(2.0 * G_size) / n_nodes * mem.t_node_factor;
+      const double dG_size = on_orbits ? double(mem.packed_dG_elements) : aux5(nth);
+      arrays.push_back({"ΔG^R caches (if they fit)", on_orbits ? "2x(t,s,R,local columns)" : "2x" + shp5a(nth), 2.0 * dG_size,
+                        true, PERSIST, mem.t_node_factor});
+      caches_per_node_GiB = gib(2.0 * dG_size) / n_nodes * mem.t_node_factor;
     }
     if (mem.n_tr_reps > 0) {
       // tr_pairing: compact W_full(rep) and W_full(rep+Q) of the TR-pair representatives, next to the full W_full
@@ -1584,7 +1606,7 @@ lr_driver::lr_memory_totals lr_driver::memory_totals(lr_params const& p, lr_memo
     // the buffers (R, local columns) of one τ on each rank: two of Π and two of Σ
     if (mem.packed_G_elements >= 0)
       arrays.push_back({"pair buffers (Π, Σ)", fmt::format("4x(R,local columns)x{} pools", n_pools),
-                        4.0 * n_pools * double(mem.packed_G_elements) / double(nth * ns), true, PERSIST});
+                        4.0 * n_pools * double(mem.packed_dG_elements) / double(nth * ns), true, PERSIST});
     if (on_stars)   // one (NP,NP) matrix per rank in Σ, and with the ΔW rung in Π
       arrays.push_back({"node slabs (Π, Σ)", fmt::format("{}x({},{})x{} ranks", needs_dW ? 2 : 1, NP, NP, _mpi->comm.size()),
                         (needs_dW ? 2.0 : 1.0) * NP * NP * _mpi->comm.size(), true, PERSIST});
@@ -1742,11 +1764,14 @@ lr_memory_sizes lr_driver::memory_sizes(lr_params const& p, lr_slot_sizes const&
   if (K.has_sigma()) m.a2p_bytes_per_rank = a2p_bytes(slots.n_k, NP);
   m.inner_hist = history_sizes(p);
   if (p.tr_pairing && K.sigma_G_dW) m.n_tr_reps = utils::make_tr_pair_map(_MF->kpts_crystal(), _lr_dyson.q_vec()).reps.size();
-  if (field_G) m.packed_G_elements = nth * _ns * _nkpts * slots.pair_columns;
+  if (field_G) {
+    m.packed_G_elements = nth * _ns * _nkpts * slots.orbit_columns;
+    m.packed_dG_elements = nth * _ns * _nkpts * slots.pair_columns;
+  }
   // as in lr_setup: ΔΠ/ΔW on the q representatives only in the field layout of full GW
   m.response_slots = field_G && K.sigma_dG_W && !p.embedding && !p.split_sigma_terms ? slots.n_q : _nkpts;
   m.W_tR_columns = slots.stars;
-  if (K.has_sigma()) m.W_tR_elements = nth * _nkpts * (slots.stars ? slots.pair_columns : NP * NP);
+  if (K.has_sigma()) m.W_tR_elements = nth * _nkpts * (slots.stars ? slots.orbit_columns : NP * NP);
   // true: the legs of this set are read from the parent blocks (star_W_builder::pack), no W_full
   const bool parent_legs = slots.stars && slots.w_blocks && _mpi->comm.size() <= nwbh * slots.n_q;
   if (K.sigma_G_dW && !parent_legs) m.W_full_slots = slots.n_q;
@@ -1759,12 +1784,16 @@ lr_memory_sizes lr_driver::memory_sizes(lr_params const& p, lr_slot_sizes const&
     m.planes_nq_node = nq_node;
     m.planes_nt_node = nodes > 1 ? (nth + nodes - 1) / nodes : 0;
   }
-  if (slots.stars) m.t_node_factor = slots.t_node_factor;
+  if (slots.stars) {
+    m.t_node_factor = slots.t_node_factor;
+    m.orbit_node_factor = slots.orbit_node_factor;
+  }
   return m;
 }
 
 lr_slot_sizes star_slot_sizes(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_t& thc,
-                              std::vector<utils::symm_op> const& operations, std::array<double, 3> const& Q,
+                              std::vector<utils::symm_op> const& operations,
+                              std::vector<utils::symm_op> const& parent_operations, std::array<double, 3> const& Q,
                               long nt_f, bool with_pairs) {
   auto& mf = *thc.MF();
   const nda::array<double, 2> kpts(mf.kpts_crystal());
@@ -1774,22 +1803,26 @@ lr_slot_sizes star_slot_sizes(utils::mpi_context_t<mpi3::communicator>& mpi, thc
   slots.n_k = long(mesh_stars(kpts, operations, Q).representatives.size());
   slots.n_q = long(mesh_stars(qpts_to_crystal(mf, mf.Qpts()), operations, Q).representatives.size());
   if (!with_pairs) return slots;
-  // 2. The pivot-pair columns of this rank's tile of W(t,R): the local orbits, as star_W_builder::pack
+  // 2. The pivot-pair columns of this rank's tile of W(t,R): the local orbits under H (ΔG^R, pair buffers) and under G0
+  //    (W(t,R), G^R pair), as star_W_builder::pack
   pivot_symmetry_t piv;
   piv.pivots = nda::array<long, 1>(thc.ri());
   piv.mesh = nda::array<long, 1>(thc.rho_g().mesh());
-  piv.op_perm = detail::pivot_permutations(operations, piv.pivots, piv.mesh, detail::sorted_pivot_list(piv.pivots));
   const long nk = mf.nkpts(), nh = (nt_f + 1) / 2, np = thc.Np();
   auto const tile = response_stars_W_tile(mpi.comm.size(), mpi.comm.rank(), mpi.ranks_per_node, nh, nk, np);
-  const long n_cols = long(make_pair_orbit_maps(piv, operations, kpts, mf.kp_grid(), tile.origin[2], tile.shape[2],
-                                                tile.origin[3], tile.shape[3], /*selection=*/nullptr,
-                                                /*local_orbits=*/true).reps.size());
-  // 3. The sum over the (P,Q) tiles (every τ pool holds them all) and the busiest node's share of W(t,R)
-  const long local = tile.shape[0] * n_cols;
-  const long total = mpi.comm.all_reduce_value(local, std::plus<>{});
-  const long node = mpi.node_comm.all_reduce_value(local, std::plus<>{});
-  slots.pair_columns = total / nh;
-  slots.t_node_factor = double(mpi.comm.all_reduce_value(node, mpi3::max<>{})) * mpi.internode_comm.size() / double(total);
+  // 3. Sum of the columns over the (P,Q) tiles (every τ pool holds them all) and the busiest node's share
+  auto count = [&](std::vector<utils::symm_op> const& ops) {
+    piv.op_perm = detail::pivot_permutations(ops, piv.pivots, piv.mesh, detail::sorted_pivot_list(piv.pivots));
+    const long local = tile.shape[0] * long(make_pair_orbit_maps(piv, ops, kpts, mf.kp_grid(), tile.origin[2], tile.shape[2],
+                                                                 tile.origin[3], tile.shape[3], /*selection=*/nullptr,
+                                                                 /*local_orbits=*/true).reps.size());
+    const long total = mpi.comm.all_reduce_value(local, std::plus<>{});
+    const long node = mpi.node_comm.all_reduce_value(local, std::plus<>{});
+    const double share = double(mpi.comm.all_reduce_value(node, mpi3::max<>{})) * mpi.internode_comm.size() / double(total);
+    return std::pair{total / nh, share};
+  };
+  std::tie(slots.pair_columns, slots.t_node_factor) = count(operations);
+  std::tie(slots.orbit_columns, slots.orbit_node_factor) = count(parent_operations);
   return slots;
 }
 

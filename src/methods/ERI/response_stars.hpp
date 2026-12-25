@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <map>
 #include <memory>
 #include <optional>
 #include "methods/ERI/lr_field_probe.hpp"
@@ -638,19 +639,140 @@ inline void lift_response_pairs(auto& slab, response_stars const& stars, respons
 }
 
 
-/// Rank-local equilibrium G cache. The last axis is the dense tile flattened
+/**
+ * Reader of M(R) on the pair columns of the stars of H from an array on the orbits of the columns under the full group G0
+ * (the stars `parent`), both restricted to one (P,Q) tile. M is real and invariant under G0: M(k)^† = M(k) and
+ * M(-k) = M(k)^T give a real M(R), and the law M(k)_PQ = θ_P θ*_Q M(R_g^T k)_{πP,πQ} of make_pair_orbit_maps reads
+ *   M(R)_{PQ} = M(S^-1 R - L_P + L_Q)_{πP,πQ},   S^-1 r_P = r_{πP} + L_P,   M(R) = 1/nk Σ_k e^{-ik·R} M(k),
+ * with S^-1 = operations[g].Rinv, π = op_perm(g,·), r_P the crystal coordinates of pivot P in [0,1) and g the operation
+ * that takes (P,Q) to its orbit representative. One table of source R per distinct (g, L_Q - L_P mod mesh).
+ * Used by star_W_builder::pack (W_c^R) and lr_driver (G^R) through lr_star_R.
+ */
+struct pair_orbit_reader {
+  std::vector<long> cols;                        ///< pair columns of H, p*nq + q of the tile
+  std::vector<std::pair<long, long>> orbits;     ///< (p,q) of the G0 orbit representatives: the stored columns
+  struct run_t { long table, begin, end; };      ///< entries [begin, end) read through one table
+  std::vector<run_t> runs;
+  std::vector<std::array<long, 2>> entries;      ///< (column of H, orbit), sorted by (table, orbit)
+  nda::array<long, 2> source_R;                  ///< (table, R)
+
+  pair_orbit_reader(response_stars const& parent, std::vector<long> cols_, auto const& mf, long p0, long np, long q0, long nq)
+      : cols(std::move(cols_)) {
+    auto const& piv = parent.piv;
+    auto const map = make_pair_orbit_maps(piv, parent.operations, nda::array<double,2>(mf.kpts_crystal()), mf.kp_grid(),
+                                          p0, np, q0, nq, /*selection=*/nullptr, /*local_orbits=*/true);
+    orbits = map.reps;
+    const std::array<long,3> mesh{mf.kp_grid()(0), mf.kp_grid()(1), mf.kp_grid()(2)};
+    const std::array<long,3> grid{piv.mesh(0), piv.mesh(1), piv.mesh(2)};
+    auto position = [&](long P) {   // r_P
+      const long i = piv.pivots(P);
+      return std::array<double,3>{double(i / (grid[1] * grid[2])) / double(grid[0]),
+                                  double(i / grid[2] % grid[1]) / double(grid[1]), double(i % grid[2]) / double(grid[2])};
+    };
+    // 1. L_P(g) = S^-1 r_P - r_{πP}
+    auto lattice_shift = [&](long g, long P) {
+      auto const& S = parent.operations[g].Rinv;
+      auto const r = position(P), image = position(piv.op_perm(g, P));
+      std::array<long,3> L{};
+      for (int a = 0; a < 3; ++a) {
+        const double d = S(a,0) * r[0] + S(a,1) * r[1] + S(a,2) * r[2] - image[a];
+        L[a] = std::llround(d);
+        utils::check(std::abs(d - double(L[a])) < 1e-6, "pair_orbit_reader: S^-1 r_P - r_πP is not a lattice vector");
+      }
+      return L;
+    };
+    // 2. (table, orbit) of every column of H
+    std::map<std::array<long,4>, long> table_of;
+    std::vector<std::array<long,3>> key_of(cols.size());   // (table, orbit, column)
+    for (long c = 0; c < long(cols.size()); ++c) {
+      const long p = cols[c] / nq, q = cols[c] % nq, g = map.pair_op(p, q);
+      auto const LP = lattice_shift(g, p0 + p), LQ = lattice_shift(g, q0 + q);
+      std::array<long,4> key{g, 0, 0, 0};
+      for (int a = 0; a < 3; ++a) key[a+1] = (((LQ[a] - LP[a]) % mesh[a]) + mesh[a]) % mesh[a];
+      auto it = table_of.try_emplace(key, long(table_of.size())).first;
+      key_of[c] = {it->second, map.pair_rep(p, q), c};
+    }
+    // 3. source R = S^-1 R - L_P + L_Q (mod mesh) of every table
+    source_R = nda::array<long,2>(long(table_of.size()), mf.nkpts());
+    for (auto const& [key, t] : table_of) {
+      auto const& S = parent.operations[key[0]].Rinv;
+      for (long R = 0; R < mf.nkpts(); ++R) {
+        const std::array<long,3> x{R / (mesh[1] * mesh[2]), R / mesh[2] % mesh[1], R % mesh[2]};
+        long src = 0;
+        for (int a = 0; a < 3; ++a) {
+          const long y = std::llround(S(a,0) * x[0] + S(a,1) * x[1] + S(a,2) * x[2]) + key[a+1];
+          src = src * mesh[a] + ((y % mesh[a]) + mesh[a]) % mesh[a];
+        }
+        source_R(t, R) = src;
+      }
+    }
+    // 4. runs of one table, the orbits in increasing order
+    std::sort(key_of.begin(), key_of.end());
+    for (long i = 0; i < long(key_of.size()); ++i) {
+      if (runs.empty() || runs.back().table != key_of[i][0]) runs.push_back({key_of[i][0], i, i});
+      runs.back().end = i + 1;
+      entries.push_back({key_of[i][2], key_of[i][1]});
+    }
+  }
+
+  /// row[column of H] = M(R)_{column}, from the (R, orbit) array `stored`
+  void unpack(double const* stored, long R, double* row) const {
+    const long n = orbits.size();
+    for (auto const& run : runs) {
+      double const* src = stored + source_R(run.table, R) * n;
+      for (long i = run.begin; i < run.end; ++i) row[entries[i][0]] = src[entries[i][1]];
+    }
+  }
+};
+
+/// A real M(R) of the response stars on this rank's tile: G0 orbit columns, read on the H columns through `reader`
+struct lr_star_R {
+  nda::array<double,3> values;                        ///< (t, R, orbit)
+  std::shared_ptr<pair_orbit_reader const> reader;
+
+  /// row[column of H] = values(t, S^-1 R - L_P + L_Q, orbit)
+  void row(long t, long R, double* out) const {
+    reader->unpack(values.data() + t * values.extent(1) * values.extent(2), R, out);
+  }
+};
+
+/// values = Re z, the arrays of one size; `defect` collects {max |Im z|, max |z|} for check_real_R
+inline void take_real_R(auto const& z, double* values, std::array<double,2>& defect) {
+  for (long i = 0; i < z.size(); ++i) {
+    const ComplexType v = z.data()[i];
+    values[i] = v.real();
+    defect[0] = std::max(defect[0], std::abs(v.imag()));
+    defect[1] = std::max(defect[1], std::abs(v));
+  }
+}
+
+/// Abort unless max |Im M(R)| <= 1e-7 max |M(R)| over all ranks of comm (the tolerance of the star law check)
+inline void check_real_R(auto& comm, std::array<double,2> defect, std::string const& what) {
+  comm.all_reduce_in_place_n(defect.data(), 2, mpi3::max<>{});
+  const double rel = defect[1] > 0.0 ? defect[0] / defect[1] : 0.0;
+  app_log(2, "response stars: {} in R space: max |Im| / max |M| = {:.3e}", what, rel);
+  utils::check(rel <= 1e-7,
+               "response stars: {} is not real in R space (max |Im| / max |M| = {:.3e} > 1e-7): M(k) is not Hermitian or "
+               "M(-k) != M(k)^T", what, rel);
+}
+
+/// Rank-local G^R cache. The last axis is the dense tile flattened
 /// in (P,Q) order, or its ordered subset used by the field FFTs. Both time
 /// legs use the same physical tile but contain independent matrix elements.
+/// The equilibrium G^R pair of the response stars is in `orbits` (real, G0 orbits), and `values` is empty.
 struct lr_G_R_cache {
   nda::array<ComplexType,4> values;   // t, spin, R, column
   long t0, p0, q0, np, nq;
   std::optional<std::vector<long>> cols;
+  std::optional<lr_star_R> orbits = std::nullopt;
 
   void check(long t, long nt, long ns, long nr, long p, long nP, long q, long nQ,
              std::optional<response_pairs> const& spatial) const {
     long nc = cols ? long(cols->size()) : np*nq;
-    utils::check(t0 == t && p0 == p && q0 == q && np == nP && nq == nQ &&
-                 values.shape() == std::array<long,4>{nt,ns,nr,nc} &&
+    const bool shape_ok = orbits ? ns == 1 && orbits->reader->cols == *cols &&
+                                       orbits->values.shape() == std::array<long,3>{nt,nr,long(orbits->reader->orbits.size())}
+                                 : values.shape() == std::array<long,4>{nt,ns,nr,nc};
+    utils::check(t0 == t && p0 == p && q0 == q && np == nP && nq == nQ && shape_ok &&
                  cols.has_value() == spatial.has_value() && (!cols || *cols == spatial->cols),
                  "G^R cache tile or ordered pair columns disagree with the consuming kernel");
   }

@@ -52,6 +52,14 @@ namespace methods {
     using dArr_4D_t = memory::darray_t<nda::array<ComplexType, 4>, mpi3::communicator>;
     using dArr_5D_t = memory::darray_t<nda::array<ComplexType, 5>, mpi3::communicator>;
 
+    /// W_c(t,R) as Σ term 1 reads it: the dense tiles (t,R,P,Q), or with response stars the real G0 orbits
+    struct lr_W_tR {
+      dArr_4D_t const* dense = nullptr;
+      lr_star_R const* orbits = nullptr;
+      lr_W_tR(dArr_4D_t const& W) : dense(&W) {}
+      lr_W_tR(lr_star_R const& W) : orbits(&W) {}
+    };
+
     /**
      * Linear response GW self-energy: ΔΣ = -ΔG ⊙ W_c - G ⊙ ΔW.
      *
@@ -134,7 +142,7 @@ namespace methods {
       void evaluate_sigma(
           sArrv_5D_t& sDeltaSigma_tskij,
           const nda::array_view<ComplexType, 5>& DeltaG_tskij,
-          dArr_4D_t const& dW_tRPQ,
+          lr_W_tR dW_tRPQ,
           const nda::array_view<ComplexType, 5>& G_tskij,
           dArr_4D_t& dDeltaW_tqPQ,
           thc_reader_t& thc,
@@ -164,7 +172,7 @@ namespace methods {
       void evaluate_sigma_DeltaG(
           sArrv_5D_t& sDeltaSigma_tskij,
           const nda::array_view<ComplexType, 5>& DeltaG_tskij,
-          dArr_4D_t const& dW_tRPQ,
+          lr_W_tR dW_tRPQ,
           thc_reader_t& thc,
           const lr_ibc_DeltaX* ibc = nullptr,
           const nda::array_view<ComplexType, 4>* S_skij = nullptr,
@@ -385,7 +393,7 @@ namespace methods {
        * FT coefficients / FFT objects) on the first call. PQ grid/block and
        * t_origin are read from dW_ref (term1: t,R,P,Q layout; term2: t,q,P,Q layout).
        */
-      void _setup_workspace(thc_reader_t& thc, dArr_4D_t const& dW_ref,
+      void _setup_workspace(thc_reader_t& thc, dArr_4D_t const* dW_ref,
                             bool do_term1, bool do_term2,
                             long ns, long n_resp);
 
@@ -411,7 +419,7 @@ namespace methods {
           sArrv_5D_t& sDeltaSigma_tskij,
           thc_reader_t& thc,
           const nda::array_view<ComplexType, 5>* DeltaG_tskij,
-          dArr_4D_t const* dW_tRPQ,
+          lr_W_tR const* dW_tRPQ,
           const nda::array_view<ComplexType, 5>* G_tskij,
           dArr_4D_t* dDeltaW_tqPQ,
           const lr_ibc_DeltaX* ibc = nullptr,

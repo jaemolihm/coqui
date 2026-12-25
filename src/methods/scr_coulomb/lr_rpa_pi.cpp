@@ -417,14 +417,16 @@ namespace methods {
           // 2. ΔΠ^R = sp_factor / nk · [ΔG^R(τ) · conj(G^R(β-τ)) + η G^R(τ) · ΔG^R(β-τ)]
           _Timer.start("PI_LR_HADPROD");
           auto lhs = first();
-          auto gm = dG_mtau_tsRPQ.values(it,0,nda::ellipsis{}).data();
-          auto gp = dG_tsRPQ.values(it,0,nda::ellipsis{}).data();
+          // G^R is real (conj(G^R) = G^R), read from the G0 orbits one R row per factor
           const double pi_scale = sp_factor / double(nkpts), eta = _character.eta;
-          for (long r = 0; r < nkpts; ++r)
-            for (long j = 0; j < long(pairs.cols.size()); ++j) {
-              long c = r * long(pairs.cols.size()) + j;
-              pairs.first(r,j) = pi_scale * (lhs(r,j) * std::conj(gm[c]) + eta * gp[c] * rhs(r,j));
-            }
+          const long nc = pairs.cols.size();
+          std::vector<double> gp(nc), gm(nc);
+          for (long r = 0; r < nkpts; ++r) {
+            dG_tsRPQ.orbits->row(it, r, gp.data());
+            dG_mtau_tsRPQ.orbits->row(it, r, gm.data());
+            for (long j = 0; j < nc; ++j)
+              pairs.first(r,j) = pi_scale * (lhs(r,j) * gm[j] + eta * gp[j] * rhs(r,j));
+          }
           _Timer.stop("PI_LR_HADPROD");
           _Timer.start("PI_LR_FT_R");
           pairs.inverse(*_fft_q, DeltaPi_tqPQ_loc(it,nda::ellipsis{}), _character, packed, &probe);

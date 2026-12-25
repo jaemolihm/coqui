@@ -91,7 +91,7 @@ namespace methods {
     void lr_gw::evaluate_sigma(
         sArrv_5D_t& sDeltaSigma_tskij,
         const nda::array_view<ComplexType, 5>& DeltaG_tskij,
-        dArr_4D_t const& dW_tRPQ,
+        lr_W_tR dW_tRPQ,
         const nda::array_view<ComplexType, 5>& G_tskij,
         dArr_4D_t& dDeltaW_tqPQ,
         thc_reader_t& thc,
@@ -133,7 +133,7 @@ namespace methods {
     void lr_gw::evaluate_sigma_DeltaG(
         sArrv_5D_t& sDeltaSigma_tskij,
         const nda::array_view<ComplexType, 5>& DeltaG_tskij,
-        dArr_4D_t const& dW_tRPQ,
+        lr_W_tR dW_tRPQ,
         thc_reader_t& thc,
         const lr_ibc_DeltaX* ibc,
         const nda::array_view<ComplexType, 4>* S_skij,
@@ -249,29 +249,32 @@ namespace methods {
     // suffices. PQ grid/block parameters are read from dW_ref. The aux-basis
     // work buffers belong to _eval_sigma_Rspace.
     // =========================================================================
-    void lr_gw::_setup_workspace(thc_reader_t& thc, dArr_4D_t const& dW_ref,
+    void lr_gw::_setup_workspace(thc_reader_t& thc, dArr_4D_t const* dW_ref,
                                   bool do_term1, bool do_term2,
                                   long ns, long n_resp) {
       auto mpi = thc.mpi();
       auto MF = thc.MF();
 
-      // PQ grid/block from dW_ref (axes 2,3). Both layouts (term1: t,R,P,Q;
+      // PQ grid/block from the W tiles (axes 2,3). Both layouts (term1: t,R,P,Q;
       // term2: t,q,P,Q) put τ on axis 0 and the lattice axis on axis 1.
-      auto gshape = dW_ref.global_shape();
-      auto grid   = dW_ref.grid();
-      auto lshape = dW_ref.local_shape();
-      auto origin = dW_ref.origin();
+      std::array<long, 4> gshape, grid, lshape, origin;
       if (do_term1 && _stars) {
+        // response stars: the tile of W(t,R)
         auto const& tile = *_stars->packed_W;
         grid = tile.grid;
         origin = tile.origin;
         lshape = tile.shape;
-        gshape[2] = gshape[3] = thc.Np();
+        gshape = {tile.shape[0], tile.shape[1], thc.Np(), thc.Np()};
+      } else {
+        gshape = dW_ref->global_shape();
+        grid = dW_ref->grid();
+        lshape = dW_ref->local_shape();
+        origin = dW_ref->origin();
       }
       long NP = gshape[2];
       long NP_loc = lshape[2], NQ_loc = lshape[3];
       long nkpts   = gshape[1];
-      long t_origin = dW_ref.origin()[0];
+      long t_origin = origin[0];
 
       // The k axis of ΔΣ is the whole BZ, or the compact field representatives when _stars is active.
       utils::check(n_resp == nkpts || (_stars && n_resp == long(_stars->k.representatives.size())),
@@ -296,7 +299,7 @@ namespace methods {
         app_log(2, "  LR τ pools: {} pools of {} ranks: {}", grid[0], _tau_comm->size(),
                 pools_in_node ? "each pool inside one node" : "pools span nodes");
 
-        _sigma_node_t_range = utils::node_tau_range(*mpi, t_origin, dW_ref.local_shape()[0], pools_in_node);
+        _sigma_node_t_range = utils::node_tau_range(*mpi, t_origin, lshape[0], pools_in_node);
         app_log(2, "  LR ΔΣ final reduce: {}", _sigma_node_t_range ? "allgather of the τ slabs of each node" : "all_reduce of the arrays");
       }
 
@@ -415,7 +418,7 @@ namespace methods {
         sArrv_5D_t& sDeltaSigma_tskij,
         thc_reader_t& thc,
         const nda::array_view<ComplexType, 5>* DeltaG_tskij,
-        dArr_4D_t const* dW_tRPQ,
+        lr_W_tR const* dW_tRPQ,
         const nda::array_view<ComplexType, 5>* G_tskij,
         dArr_4D_t* dDeltaW_tqPQ,
         const lr_ibc_DeltaX* ibc,
@@ -450,26 +453,28 @@ namespace methods {
       auto n_resp = do_term1 ? DeltaG_tskij->shape(2) : sDeltaSigma_tskij.shape()[2];
 
       // Extract tau distribution and array dimensions from whichever W is available.
-      // Term 1: dW_tRPQ     has (t,R,P,Q) layout, pgrid (tpools,1,np_P,np_Q).
+      // Term 1: W(t,R) on pgrid (tpools,1,np_P,np_Q), with response stars the G0 orbits of the tile stars.packed_W.
       // Term 2: dDeltaW_tqPQ has (t,q,P,Q) layout, same pgrid — so a τ-slice of
       // either is one contiguous local block.
-      // The PQ grid/block parameters are re-derived from dW_ref inside
-      // _setup_workspace; here we only need the local PQ shape for the loop.
-      dArr_4D_t const& dW_ref = do_term1 ? *dW_tRPQ : *dDeltaW_tqPQ;
-      const bool packed = do_term1 && _stars;
-      auto dW_lshape = packed ? _stars->packed_W->shape : dW_ref.local_shape();
-      auto origin = packed ? _stars->packed_W->origin : dW_ref.origin();
+      // The PQ grid/block parameters are re-derived in _setup_workspace; here we
+      // only need the local PQ shape for the loop.
+      const bool packed = do_term1 && _stars;   // true: term 1 reads W(t,R) from the G0 orbits
+      utils::check(!do_term1 || packed == (dW_tRPQ->orbits != nullptr),
+                   "lr_gw: response stars need W(t,R) on the G0 orbits, and only they");
+      dArr_4D_t const* dW_ref = packed ? nullptr : (do_term1 ? dW_tRPQ->dense : dDeltaW_tqPQ);
+      auto dW_lshape = packed ? _stars->packed_W->shape : dW_ref->local_shape();
+      auto origin = packed ? _stars->packed_W->origin : dW_ref->origin();
       auto NP_loc = dW_lshape[2], NQ_loc = dW_lshape[3];
 
       // Both layouts: axis 0 = t (distributed), axis 1 = R or q (undivided)
-      long nt_loc = dW_ref.local_shape()[0];
-      long nkpts = dW_ref.global_shape()[1];
-      long t_origin = dW_ref.origin()[0];
-      utils::check(dW_ref.local_shape()[1] == nkpts,
+      long nt_loc = dW_lshape[0];
+      long nkpts = packed ? MF->nkpts() : dW_ref->global_shape()[1];
+      long t_origin = origin[0];
+      utils::check(dW_lshape[1] == nkpts,
                    "lr_gw: R/q-axis must be undivided, n_loc={} != nkpts={}",
-                   dW_ref.local_shape()[1], nkpts);
-      utils::check(dW_ref.grid()[1] == 1,
-                   "lr_gw: R/q-axis must be undivided, pgrid[1]={}", dW_ref.grid()[1]);
+                   dW_lshape[1], nkpts);
+      utils::check(packed || dW_ref->grid()[1] == 1,
+                   "lr_gw: R/q-axis must be undivided");
 
       // Cross-check term 2 tau distribution and PQ tiling if both terms active
       if (do_term1 && do_term2) {
@@ -510,8 +515,8 @@ namespace methods {
       {
         using local_Array_4D_t = memory::array<HOST_MEMORY, ComplexType, 4>;
         using math::nda::make_distributed_array;
-        const auto grid = packed ? _stars->packed_W->grid : dW_ref.grid();
-        const auto bsize = packed ? _stars->packed_W->block : dW_ref.block_size();
+        const auto grid = packed ? _stars->packed_W->grid : dW_ref->grid();
+        const auto bsize = packed ? _stars->packed_W->block : dW_ref->block_size();
         // k axis: with response stars the representative slots, else all k points
         auto make_buffer = [&]() {
           return make_distributed_array<local_Array_4D_t>(*_tau_comm, {1, 1, grid[2], grid[3]}, {ns, n_aux_k, thc.Np(), thc.Np()},
@@ -525,7 +530,8 @@ namespace methods {
         if (do_term2 && dDeltaW_tqPQ->global_shape()[1] == nkpts) W2_tau_RPQ.resize(nkpts, NP_loc, NQ_loc);
         if (nkpts != 1 && utils::debug_gemm_ft()) ft_buffer.resize(nkpts, NP_loc * NQ_loc);
       }
-      utils::check(!packed || (_spatial && long(_spatial->cols.size()) == dW_ref.local_shape()[2]),
+      utils::check(!packed || (_spatial && _spatial->cols == dW_tRPQ->orbits->reader->cols &&
+                               dW_tRPQ->orbits->values.extent(0) == nt_loc),
                    "lr_gw: inconsistent compact W cache");
       if (do_term2)
         for (auto const* c : {dG_tsRPQ, dG_mtau_tsRPQ})
@@ -723,29 +729,37 @@ namespace methods {
           // β−τ for the backward pass), so the per-τ Primary→Aux + k→R FT are skipped.
           _Timer.start("SIGMA_HADPROD_R");
           for (long s = 0; s < ns; ++s) {
+            if (_spatial) {
+              // Response stars: W^R and G^R are real, read from the G0 orbits one R row per factor
+              auto& pairs = *_spatial;
+              auto dg = reuse ? cached->values(it_local,0,nda::ellipsis{}).data() : pairs.first.data();
+              auto const* G = do_term2 ? &*(minus_t ? dG_mtau_tsRPQ : dG_tsRPQ)->orbits : nullptr;
+              const double inv_nk = 1.0 / double(nkpts);
+              const long nc = pairs.cols.size();
+              std::vector<double> w_row(nc), g_row(nc);
+              for (long r = 0; r < nkpts; ++r) {
+                if (do_term1) dW_tRPQ->orbits->row(it_local, r, w_row.data());
+                if (do_term2) G->row(it_local, r, g_row.data());
+                for (long j = 0; j < nc; ++j) {
+                  ComplexType val = 0.;
+                  if (do_term1) val -= dg[r * nc + j] * w_row[j];
+                  if (do_term2) val -= g_row[j] * pairs.second(r,j);
+                  pairs.first(r,j) = val * inv_nk;
+                }
+              }
+              continue;
+            }
             std::array<math::had_sum_term_t, 2> terms;
             long nterms = 0;
             if (do_term1)
-              terms[nterms++] = {_spatial ? nullptr : _dG_skPQ->local()(s, nda::ellipsis{}).data(),
-                                 dW_tRPQ->local()(it_local, nda::ellipsis{}).data()};
+              terms[nterms++] = {_dG_skPQ->local()(s, nda::ellipsis{}).data(),
+                                 dW_tRPQ->dense->local()(it_local, nda::ellipsis{}).data()};
             if (do_term2) {
               auto& cache = minus_t ? *dG_mtau_tsRPQ : *dG_tsRPQ;
-              terms[nterms++] = {cache.values(it_local, s, nda::ellipsis{}).data(), _spatial ? nullptr : W2_tau_RPQ.data()};
+              terms[nterms++] = {cache.values(it_local, s, nda::ellipsis{}).data(), W2_tau_RPQ.data()};
             }
             auto Sigma_RPQ = dSigma_sRPQ.local()(s, nda::ellipsis{});
-            if (_spatial) {
-              auto& pairs = *_spatial;
-              auto dg = reuse ? cached->values(it_local,0,nda::ellipsis{}).data() : pairs.first.data();
-              const double inv_nk = 1.0 / double(nkpts);
-              for (long r = 0; r < nkpts; ++r)
-                for (long j = 0; j < long(pairs.cols.size()); ++j) {
-                  long c = r * NP_loc * NQ_loc + pairs.cols[j];
-                  ComplexType val = 0.;
-                  if (do_term1) val -= dg[r * long(pairs.cols.size()) + j] * terms[0].y[packed ? r * long(pairs.cols.size()) + j : c];
-                  if (do_term2) val -= terms[nterms-1].x[r * long(pairs.cols.size()) + j] * pairs.second(r,j);
-                  pairs.first(r,j) = val * inv_nk;
-                }
-            } else if (_pair_mask) {
+            if (_pair_mask) {
               // Active (P,Q) runs of every R only, each with its mask weight
               const long ncol = NP_loc * NQ_loc;
               std::array<math::had_sum_term_t, 2> shifted = terms;

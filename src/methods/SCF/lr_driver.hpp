@@ -126,8 +126,10 @@ struct lr_slot_sizes {
   bool stars = false;           ///< response stars (else every k and q of the mesh)
   long n_k = 0;                 ///< k slots of the response arrays
   long n_q = 0;                 ///< q rows of ΔΠ/ΔW and W_full
-  long pair_columns = 0;        ///< pivot-pair columns of W(t,R) and of the compact G^R pair, over all (P,Q) tiles
+  long pair_columns = 0;        ///< pivot-pair columns of H (ΔG^R, pair buffers), over all (P,Q) tiles
+  long orbit_columns = 0;       ///< G0 orbit columns of the real W(t,R) and G^R pair, over all (P,Q) tiles
   double t_node_factor = 1.0;   ///< busiest node's share of the pair columns over an even split
+  double orbit_node_factor = 1.0;   ///< the same of the orbit columns
   bool w_blocks = false;        ///< the ΔW rung uses irrep blocks (lr_w_irrep_cache)
 };
 
@@ -139,8 +141,8 @@ struct lr_memory_sizes {
   bool w_blocks = false;        ///< the ΔW rung uses irrep blocks
   long n_resp = 0;              ///< k slots of the response arrays
   double a2p_bytes_per_rank = 0.0;  ///< Y and C of the Σ projection to the band basis (two_stage_a2p_t)
-  long W_tR_elements = 0;       ///< elements of W_c(t,R); 0: not held
-  bool W_tR_columns = false;    ///< W_c(t,R) is on pivot-pair columns
+  long W_tR_elements = 0;       ///< elements of W_c(t,R); 0: not held (real ones with response stars)
+  bool W_tR_columns = false;    ///< W_c(t,R) is real on the G0 pivot-pair orbits (response stars)
   long W_full_slots = 0;        ///< q rows of the caller's W_full(iω); 0: none held
   bool W_full_two_legs = false; ///< W_full(q+Q) too (response stars at Q != 0)
   long W_parent_elements = 0;   ///< node-shared irrep blocks of W on the parent IBZ q (lr_w_parent_blocks); then no W_full
@@ -149,11 +151,13 @@ struct lr_memory_sizes {
   long planes_nt_node = 0;      ///< τ of the τ plane (0 on one node)
   lr_hist_t inner_hist;         ///< DIIS history or GCR basis of the SCF loop
   long n_tr_reps = 0;           ///< q representatives of tr_pairing (0: off)
-  long packed_G_elements = -1;  ///< elements of one compact field G^R array, -1: dense
+  long packed_G_elements = -1;  ///< real elements of one G0-orbit G^R array of the response stars, -1: dense
+  long packed_dG_elements = 0;  ///< complex elements of one ΔG^R array on the pair columns of H
   long response_slots = 0;      ///< q rows of ΔΠ/ΔW (field representatives or the full BZ)
   bool W_q_copy = false;        ///< the irrep W blocks keep a second W_full(q)
   double q_node_factor = 1.0;   ///< busiest node's share of an array distributed over q (W_full) over an even split
-  double t_node_factor = 1.0;   ///< the same for an array on the τ pools (W(t,R), G^R pair, ΔG^R caches, ΔΠ(τ), ΔW(τ))
+  double t_node_factor = 1.0;   ///< the same for an array on the τ pools (ΔG^R caches, ΔΠ(τ), ΔW(τ))
+  double orbit_node_factor = 1.0;   ///< the same for the orbit columns (W(t,R) and the G^R pair of the response stars)
 };
 
 /**
@@ -194,7 +198,10 @@ struct lr_W_operands {
   using dArr_3D_t = memory::darray_t<nda::array<ComplexType, 3>, mpi3::communicator>;
   using dArr_4D_t = memory::darray_t<nda::array<ComplexType, 4>, mpi3::communicator>;
 
-  std::optional<dArr_4D_t> dW_tRPQ;         ///< W_c(t,R,P,Q), τ-dist (utils::lr_W_q_local_dist)
+  std::optional<dArr_4D_t> dW_tRPQ;         ///< W_c(t,R,P,Q), τ-dist (utils::lr_W_q_local_dist); without response stars
+  /// W_c(t,R) of the response stars: real, on the G0 orbits of the pair columns of this rank's tile (stars.packed_W),
+  /// with the reader of the pair columns of H; set by star_W_builder instead of dW_tRPQ
+  std::optional<lr_star_R> dW_tR_orbits;
   /// W_c(iω) + Z(q), q-dist (scr_coulomb_fourier_t::ft_buffer_dist); response stars with lr_w_irrep_cache::parent: the
   /// layout only, without elements (also dW_full_qpQ_wqPQ and the frequency layout of the cache)
   std::optional<dArr_4D_t> dW_full_wqPQ;
@@ -365,9 +372,10 @@ struct lr_phase {
 
 /// The slot sizes of the response stars of `operations` at Q (crystal), without building the stars: the representatives of
 /// the k and q meshes and, with_pairs (a kernel with a Σ), the pivot-pair orbits of every (P,Q) tile of W(t,R) on nt_f
-/// imaginary times. Collective on mpi.comm.
+/// imaginary times, under `operations` and under the full group `parent_operations`. Collective on mpi.comm.
 lr_slot_sizes star_slot_sizes(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_t& thc,
-                              std::vector<utils::symm_op> const& operations, std::array<double, 3> const& Q, long nt_f,
+                              std::vector<utils::symm_op> const& operations,
+                              std::vector<utils::symm_op> const& parent_operations, std::array<double, 3> const& Q, long nt_f,
                               bool with_pairs);
 
 /**
@@ -646,6 +654,9 @@ private:
    */
   /// Allocate _forward_dG_R and _backward_dG_R if they fit in the node memory; see the definition.
   void allocate_dG_R_caches(const lr_params& p, long field_slots, long Np);
+
+  /// The W_c(t,R) of _W_ops as Σ reads it
+  solvers::lr_W_tR W_tR() const;
 
   void apply_kernel_gw(sArray_t<Array_view_5D_t>& sSigma_tskij_out,
                        const sArray_t<Array_view_5D_t>& sDeltaG_tskij,

@@ -33,23 +33,23 @@ namespace methods {
 
 namespace {
 
-// Pack the same physical pivot pairs selected by Σ. The τ pools agree on
-// their concatenation order, so this is a regular partition of the packed axis.
-auto star_W_storage(auto& mpi, response_stars& stars, auto& mf, long nh, long n) {
+// The pivot pairs of W(t,R): the G0 orbits of the pair columns of H in this rank's tile, read back through the returned
+// reader. The τ pools agree on their concatenation order, so this is a regular partition of the packed axis.
+auto star_W_storage(auto& mpi, response_stars& stars, response_stars const& group, auto& mf, long nh, long n) {
   long nk = mf.nkpts();
   stars.packed_W = response_stars_W_tile(mpi.comm.size(), mpi.comm.rank(), mpi.ranks_per_node, nh, nk, n);
   auto const& [grid, block, org, shape] = *stars.packed_W;
-  auto map = make_pair_orbit_maps(stars.piv, stars.operations, nda::array<double,2>(mf.kpts_crystal()),
-                                 mf.kp_grid(), org[2], shape[2], org[3], shape[3], nullptr, true);
+  response_pairs pairs(stars, mf, false, org[2], shape[2], org[3], shape[3]);
+  auto reader = std::make_shared<pair_orbit_reader const>(group, pairs.cols, mf, org[2], shape[2], org[3], shape[3]);
   auto pool = mpi.comm.split(org[0], mpi.comm.rank());
-  long count = map.reps.size();
+  long count = reader->orbits.size();
   std::vector<long> counts(pool.size());
   pool.all_gather_n(&count,1,counts.data());
   long offset = std::accumulate(counts.begin(),counts.begin()+pool.rank(),0L);
   long total = std::accumulate(counts.begin(),counts.end(),0L);
   lr_W_operands::dArr_4D_t packed(std::addressof(mpi.comm), {grid[0],1,pool.size(),1}, {nh,nk,total,1},
                                 {shape[0],nk,count,1}, {org[0],0,offset,0}, {1,1,1,1});
-  return std::pair{std::move(packed),std::move(map.reps)};
+  return std::pair{std::move(packed),std::shared_ptr<pair_orbit_reader const>(std::move(reader))};
 }
 
 // Contiguous, typed messages with an explicit signed-int bound on both sides.
@@ -300,6 +300,7 @@ void star_W_builder::pack(response_stars& stars, solvers::lr_w_irrep_cache* cach
   step_timer lap;
   // the operands of the call before are freed first
   ops.dW_tRPQ.reset();
+  ops.dW_tR_orbits.reset();
   ops.dW_full_wqPQ.reset();
   ops.dW_full_qpQ_wqPQ.reset();
   // W_full is read at q and at q+Q, for q the representatives of the stars
@@ -309,7 +310,8 @@ void star_W_builder::pack(response_stars& stars, solvers::lr_w_irrep_cache* cach
     for (long q : q_slots) qpQ_slots.push_back(stars.kpq(q));
 
   // Step 1: assemble the packed Wc(tau, q_full, col) from the distributed dW_tau
-  auto [packed, cols] = star_W_storage(mpi, stars, mf, nh, n);
+  auto [packed, reader] = star_W_storage(mpi, stars, _group, mf, nh, n);
+  auto const& cols = reader->orbits;
   auto const& tile = *stars.packed_W;
   const long nt_loc = tile.shape[0], t0_dst = tile.origin[0];
   const long p0_dst = tile.origin[2], q0_dst = tile.origin[3];
@@ -471,7 +473,15 @@ void star_W_builder::pack(response_stars& stars, solvers::lr_w_irrep_cache* cach
   if (last) _dW_tau.reset();
   lap("1 pack W(tau, q_full) from the Dyson solve");
 
-  ops.dW_tRPQ.emplace(lr_precompute_W_tRPQ(packed, _view_thc));
+  {
+    // W(t,R) is real on the pair columns (W(q)^† = W(q), W(-q) = W(q)^T): keep its real part
+    auto W_tR = lr_precompute_W_tRPQ(packed, _view_thc);
+    auto const loc = W_tR.local();
+    ops.dW_tR_orbits.emplace(lr_star_R{nda::array<double,3>(loc.extent(0), loc.extent(1), loc.extent(2)), reader});
+    std::array<double,2> defect{};
+    take_real_R(loc, ops.dW_tR_orbits->values.data(), defect);
+    check_real_R(comm, defect, "W_c(τ)");
+  }
   packed = lr_W_operands::dArr_4D_t{}; // free packed immediately
   lap("2 q -> R transform of W");
 

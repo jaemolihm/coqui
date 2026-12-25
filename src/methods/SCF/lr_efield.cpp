@@ -1328,7 +1328,8 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& orig_thc, ptree const& pt,
   for (long i = 0; i < n_sets; ++i) {
     lr_slot_sizes slots{.n_k = mf->nkpts(), .n_q = mf->nkpts()};
     if (field_ibz)
-      slots = star_slot_sizes(*mpi, thc, i == 0 ? set.group->operations : set.subgroup_operations(star_sets[i].front()), Q, nt,
+      slots = star_slot_sizes(*mpi, thc, i == 0 ? set.group->operations : set.subgroup_operations(star_sets[i].front()),
+                              set.group->operations, Q, nt,
                               has_sigma);
     slots.w_blocks = w_blocks_wanted;
     long n_copy = 0;  // of the A2 batch: the largest irrep of the set
