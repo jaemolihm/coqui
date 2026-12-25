@@ -290,7 +290,7 @@ TEST_CASE("lr_partners_rebuild_form", "[lr_partners]") {
       for (long a = 0; a < n_copy; ++a)
         for (long b = 0; b < n_copy; ++b)
           for (long s = 0; s < nr; ++s) {
-            const double size = std::pow(H_stars->k.weight[H_stars->k.representatives[s]], 2);
+            const double size = H_stars->k.star_size[H_stars->k.representatives[s]];
             for (long i = 0; i < nb; ++i)
               for (long j = 0; j < nb; ++j) h(a, b) += size * std::conj(phi[a](s, i, j)) * X[b](s, i, j);
           }

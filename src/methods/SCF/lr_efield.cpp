@@ -367,11 +367,7 @@ double B_minus_S_relative_norm(utils::mpi_context_t<mpi3::communicator>& mpi, sA
   for (long nsk = nsk0; nsk < nsk1; ++nsk) {
     long n = nsk / (ns * nk_resp), is = (nsk / nk_resp) % ns, slot = nsk % nk_resp;
     long ik = stars ? stars->k.representatives[slot] : slot;
-    double w2 = 1.0;
-    if (stars) {
-      const double w = stars->k.weight[ik];
-      w2 = w * w;
-    }
+    const double w2 = stars ? double(stars->k.star_size[ik]) : 1.0;
     double loc2 = 0.0;
     for (long i = 0; i < nb; ++i)
       for (long j = 0; j < nb; ++j)
@@ -1012,8 +1008,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
   if (stars) {
     for (long slot = 0; slot < nk_resp; ++slot) {
       const long ik = stars->k.representatives[slot];
-      const double w = stars->k.weight[ik];
-      k_weight_resp(slot) = k_weight(ik) * w * w;
+      k_weight_resp(slot) = k_weight(ik) * stars->k.star_size[ik];
     }
   } else {
     k_weight_resp = k_weight;

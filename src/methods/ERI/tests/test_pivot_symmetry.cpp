@@ -209,10 +209,10 @@ TEST_CASE("mesh_stars_reflection", "[pivot_symmetry]") {
   REQUIRE(stars.target[5] == 2);
   REQUIRE(stars.operation[4] == 1);
   REQUIRE(stars.rep(3) == 1);
-  REQUIRE(stars.op(3) == 1);
-  REQUIRE(stars.weight[1] == std::sqrt(2.));
-  REQUIRE(stars.weight[2] == 1.);
-  REQUIRE(stars.weight[3] == 0.);
+  REQUIRE(stars.operation[3] == 1);
+  REQUIRE(stars.star_size[1] == 2);
+  REQUIRE(stars.star_size[2] == 1);
+  REQUIRE(stars.star_size[3] == 0);
 }
 
 // Compare pure TR stars to explicit ±k pairs. Fixed points are counted once
@@ -227,7 +227,7 @@ TEST_CASE("mesh_stars_time_reversal", "[pivot_symmetry]") {
   REQUIRE(magnetic.representatives.size() == 3);
   REQUIRE(magnetic.rep(3) == 1);
   REQUIRE(magnetic.anti[3]);
-  REQUIRE(magnetic.weight[1] == std::sqrt(2.));
+  REQUIRE(magnetic.star_size[1] == 2);
   REQUIRE(magnetic.target.size() == 6);
   REQUIRE(magnetic.anti[4]);
   REQUIRE(magnetic.target[4] == 0);
@@ -249,7 +249,7 @@ TEST_CASE("mesh_stars_compact_W", "[pivot_symmetry]") {
   const std::vector<long> slots{0,1,1,2};
   REQUIRE(spatial.slot == slots);
   REQUIRE(magnetic.slot == slots);
-  REQUIRE(spatial.op(2) == 1);
+  REQUIRE(spatial.operation[2] == 1);
   REQUIRE(magnetic.anti[2]);
   for (long i = 0; i < 4; ++i) {
     REQUIRE(spatial.representatives[spatial.slot[i]] == spatial.rep(i));
@@ -378,7 +378,7 @@ TEST_CASE("mesh_stars_finite_Q", "[pivot_symmetry]") {
     REQUIRE(maps(stars.rep(stars.target[i]), stars.operation[i], stars.anti[i], stars.target[i]));
   double total = 0;
   for (long k : stars.representatives) {
-    total += stars.weight[k] * stars.weight[k];
+    total += stars.star_size[k];
     long nstab = 0, nlisted = 0;
     for (long g = 0; g < 3; ++g)
       for (bool anti : {false, true}) nstab += maps(k, g, anti, k);

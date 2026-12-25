@@ -138,7 +138,7 @@ inline nda::array<ComplexType, 1> sum_vertex_trace_over_stars(nda::array_const_v
   nda::array<ComplexType, 1> t_sum = nda::zeros<ComplexType>(t_mr.extent(0));
   for (long ik = 0; ik < stars.rep.size(); ++ik) {
     // 1. k = ±S k_r with S = R of operation g and χ = (S ẑ)_z
-    const long g = stars.op(ik), r = stars.slot[ik];
+    const long g = stars.operation[ik], r = stars.slot[ik];
     const double weight = k_weight(ik) * std::copysign(1.0, z_sym.R[g](2, 2));
     // 2. t_{Sκ,β}(k) = χ Σ_β' S_ββ' t_κβ'(k_r), added with w_k
     for (long kappa = 0; kappa < n_atom; ++kappa)

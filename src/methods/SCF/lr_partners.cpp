@@ -673,7 +673,7 @@ lr_partner_result run_lr_partners(std::shared_ptr<utils::mpi_context_t<mpi3::com
       nda::array<double, 1> k_weight_slot(n_slot);
       for (long slot = 0; slot < n_slot; ++slot) {
         const long ik = stars.k.representatives[slot];
-        k_weight_slot(slot) = k_weight(ik) * stars.k.weight[ik] * stars.k.weight[ik];
+        k_weight_slot(slot) = k_weight(ik) * stars.k.star_size[ik];
       }
 
       // 5.3 The partners of each irrep, and their hessian block <φ_α|ΔX_β>

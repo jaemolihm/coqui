@@ -40,24 +40,24 @@ struct star_character {
 /// with `time_reversal`, the transpose members k -> -Sk-Q (antiunitary). The LR stars always have them; the unit tests also
 /// build the spatial stars alone.
 struct mesh_stars {
-  nda::array<int, 1> rep, op;
+  nda::array<int, 1> rep;
   std::vector<long> representatives, slot;
-  std::vector<double> weight;
+  std::vector<long> star_size;  ///< at a representative: number of mesh points of its star; 0 elsewhere
   // First one mapping per mesh point, then all nontrivial stabilizers of
   // each representative. Their products cover the whole group action.
   std::vector<long> target, operation;
   std::vector<bool> anti;
 
-  /// sqrt of the star size of each slot (weight of its representative): the full-BZ norm of an array on the slots counts slot j weight_j² times
+  /// sqrt of the star size of each slot: the full-BZ norm of an array on the slots counts slot j slot_weight_j² times
   std::vector<double> slot_weight() const {
     std::vector<double> w;
-    for (long ik : representatives) w.push_back(weight[ik]);
+    for (long ik : representatives) w.push_back(std::sqrt(double(star_size[ik])));
     return w;
   }
 
   mesh_stars(nda::array<double, 2> const& pts, std::vector<utils::symm_op> const& ops, std::array<double, 3> const& Q,
              std::vector<long> const& seed_reps = {}, bool time_reversal = true)
-      : rep(pts.extent(0)), op(pts.extent(0)), weight(rep.size()) {
+      : rep(pts.extent(0)), star_size(pts.extent(0)) {
     slot.resize(rep.size());
     target.resize(rep.size());
     operation.resize(rep.size());
@@ -86,11 +86,9 @@ struct mesh_stars {
         operation[j] = g;
         rep(j) = i;
         slot[j] = representatives.size() - 1;
-        op(j) = g;
-        weight[i] += 1;
+        ++star_size[i];
       }
-      utils::check(rep(i) == i && op(i) == 0, "response stars: expected identity first");
-      weight[i] = std::sqrt(weight[i]);
+      utils::check(rep(i) == i && operation[i] == 0, "response stars: expected identity first");
     };
     for (long s : seed_reps) {
       utils::check(s >= 0 && s < rep.size(), "response stars: seed representative {} out of range [0, {})", s, rep.size());
@@ -450,7 +448,7 @@ struct response_pairs {
   ///   unitary member i:      a_P = t_P phase_Q(g,P),   b_Q = t*_Q,
   ///   antiunitary member i:  a_P = t_P,                b_Q = t*_Q phase_Q(g,Q),   offset in the transposed matrix,
   /// with t = phase_table(i,·) (piv.k_phase or piv.q_phase: φ for a unitary and φ* for an antiunitary member) and
-  /// g = mesh.op(i).
+  /// g = mesh.operation[i].
   /// Called by lift_response_pairs (k mesh) and by the ΔW gather of the LR Σ (q mesh).
   void gather_star_members(response_stars const& stars, mesh_stars const& mesh, auto const& phase_table,
                            star_lists const& lists, long slot, star_character const& character, auto const& fft,
@@ -459,7 +457,7 @@ struct response_pairs {
     nda::array<ComplexType, 1> a(map.pair_op.extent(0)), b(map.pair_op.extent(1));
     for (long i : lists.members[slot]) {
       const bool anti = mesh.anti[i];
-      const long op = mesh.op(i);
+      const long op = mesh.operation[i];
       auto const& list = lists.entries[2 * op + anti];
       if (list.empty()) continue;
       // 1. the phase rows of this member over the tile
@@ -626,7 +624,7 @@ inline void lift_response_pairs(auto& slab, response_stars const& stars, respons
       if (diag_P && diag_accum)
         for (long i : pairs.k_lists.members[start + src]) {
           const ComplexType dfac = diag_scale * stars.factor(i, character);
-          const long op = k.op(i);
+          const long op = k.operation[i];
           for (long P : *diag_P) {
             const long u = piv.op_perm(op, P);
             (*diag_accum)(P) += dfac * stars.phase_Q(op, P) * matrix[u * np + u];
