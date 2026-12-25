@@ -21,6 +21,7 @@
 #ifndef COQUI_LR_STAR_W_HPP
 #define COQUI_LR_STAR_W_HPP
 
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -37,7 +38,9 @@ namespace methods {
  * The equilibrium W operands of the star sets of a run on the full-BZ view (lr_W_operands: W_c(t,R), W_full(iω),
  * W_c(iν=0), response head), from one W Dyson solve on the parent IBZ q points. The constructor solves the Dyson equation,
  * checks the stars and builds what does not depend on them (W_c(iν=0) and the heads); pack() writes the pivot pairs and
- * representatives of one star set. Built by run_lr_efield_calc and run_lr_partners, which call pack once per star set.
+ * representatives of one star set. With a block cache the ΔW Dyson equation reads the irrep blocks of W on the parent IBZ
+ * q points (lr_w_parent_blocks, built once) instead of W_full matrices of the representatives. Built by run_lr_efield_calc and
+ * run_lr_partners, which call pack once per star set.
  */
 class star_W_builder {
 public:
@@ -59,7 +62,9 @@ public:
   /**
    * Writes the W operands of `stars`, a subgroup of the parent group, into `ops`: W_c(t,R) on the pivot pairs of the
    * stars (sets stars.packed_W) and, with_W_full, W_full(iω) on their q representatives, into the frequency layout of
-   * `cache` (where lr_setup reads it) if the cache is given and that layout applies, else into ops.dW_full_wqPQ. These two
+   * `cache` (where lr_setup reads it) if the cache is given and that layout applies, else into ops.dW_full_wqPQ. With a
+   * cache and at most one rank per (iω, representative) matrix, the operands get the layout only, without elements, and
+   * cache->parent gets the blocks from which the legs are read. These two
    * replace those of the call before. At Q != 0 the same is written at q+Q into ops.dW_full_qpQ_wqPQ, on the layout of the
    * first. `last` releases W(τ) of the parent after packing it, after which pack must not be
    * called again. Collective on mpi.comm.
@@ -72,6 +77,8 @@ private:
   auto Wc(long key) const { return _Wc->local()(_position[key], nda::ellipsis{}); }
   /// full(iω, j) += / = W_c(iω, q_slots[j]) as the image of its parent IBZ matrix; add_bare_Z adds Z(q_slots[j])
   void scatter_W_full(std::vector<long> const& q_slots, lr_W_operands::dArr_4D_t& full);
+  /// Sets _parent_blocks: the irrep blocks of W_c(q_p, iω) + Z(q_p), computed by the owners of W_c. Collective
+  void build_parent_blocks();
   void add_bare_Z(std::vector<long> const& q_slots, lr_W_operands::dArr_4D_t& full);
 
   utils::mpi_context_t<mpi3::communicator>& _mpi;
@@ -85,6 +92,7 @@ private:
   std::vector<long> _position;                          ///< (q_p, iω): index of the matrix in _Wc of its owner's node
   std::vector<long> _node_of;                           ///< node of every rank, named by the world rank of its root
   std::optional<math::shm::shared_array<nda::array_view<ComplexType, 3>>> _parent_Z;  ///< Z(q_p) of the parent IBZ q
+  std::shared_ptr<solvers::lr_w_parent_blocks const> _parent_blocks;  ///< shared by the caches of all star sets
   std::optional<lr_W_operands::dArr_4D_t> _dW_tau;      ///< W_c(τ) of the parent IBZ q
   std::optional<pair_orbit_selection_t> _selection;     ///< block pairs of _dW_tau that are computed
 };

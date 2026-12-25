@@ -475,6 +475,14 @@ void star_W_builder::pack(response_stars& stars, solvers::lr_w_irrep_cache* cach
   packed = lr_W_operands::dArr_4D_t{}; // free packed immediately
   lap("2 q -> R transform of W");
 
+  // true: every (iω, slot) matrix of the Dyson lies on one rank and the legs are read from the parent blocks
+  const bool shared_legs = _with_W_full && cache && ranks <= nh * nr;
+  if (shared_legs) {
+    if (!_parent_blocks) build_parent_blocks();
+    cache->parent = _parent_blocks;
+    lap("2b irrep blocks of the parent W");
+  }
+
   // Step 3: scatter the representative W(iω) of the stars in bounded frequency waves. The target is the frequency layout
   // of `cache` (lr_w_irrep_cache::frequency_W, where lr_setup reads W_full) if the cache is given and that layout
   // applies, else the q-distributed ops.dW_full_wqPQ.
@@ -489,30 +497,111 @@ void star_W_builder::pack(response_stars& stars, solvers::lr_w_irrep_cache* cach
         rpn % (ranks / std::get<0>(utils::lr_W_q_local_dist(ranks, nh, n, rpn))[0]) == 0;
     if (frequency) {
       full = &cache->frequency_W.emplace(cache->frequency_buffer(mpi, {nh, nr, n, n}, _view_thc, q_slots, qpQ_slots,
-                                                                 node_planes));
+                                                                 node_planes, shared_legs));
+    } else if (shared_legs) {
+      // q pools of whole matrices, the layout only: origin and extents of (ω, q) as make_distributed_array splits them
+      auto wq = make_distributed_array<nda::array<ComplexType, 4>>(comm, {1, ranks, 1, 1}, {nh, nr, 1, 1}, {1, 1, 1, 1});
+      full = &ops.dW_full_wqPQ.emplace(std::addressof(comm), std::array<long, 4>{1, ranks, 1, 1},
+                                       std::array<long, 4>{nh, nr, n, n},
+                                       std::array<long, 4>{wq.local_shape()[0], wq.local_shape()[1], 0, 0}, wq.origin(),
+                                       std::array<long, 4>{1, 1, n, n});
     } else {
       auto [grid, bs] = solvers::scr_coulomb_fourier_t::ft_buffer_dist(ranks, {nh, nr, n, n});
       full = &ops.dW_full_wqPQ.emplace(make_distributed_array<nda::array<ComplexType, 4>>(comm, grid, {nh, nr, n, n}, bs));
       utils::check(full->local_shape()[0] == nh, "star_W_builder: split frequency axis");
     }
-    scatter_W_full(q_slots, *full);
+    if (!shared_legs) scatter_W_full(q_slots, *full);
     if (!at_gamma) {  // the second operand, on the layout of the first
       ops.dW_full_qpQ_wqPQ.emplace(full->communicator(), full->grid(), full->global_shape(), full->local_shape(),
                                    full->origin(), full->block_size());
-      scatter_W_full(qpQ_slots, *ops.dW_full_qpQ_wqPQ);
+      if (!shared_legs) scatter_W_full(qpQ_slots, *ops.dW_full_qpQ_wqPQ);
     }
-    app_log(2, "response stars: W_full of {} reps{} on the {} layout", nr, at_gamma ? "" : " (q and q+Q)",
-            frequency ? "frequency" : "q-distributed");
+    app_log(2, "response stars: W_full of {} reps{} on the {} layout{}", nr, at_gamma ? "" : " (q and q+Q)",
+            frequency ? "frequency" : "q-distributed", shared_legs ? ", legs from the parent blocks" : "");
   }
   lap("3 scatter of W_full");
 
   // Step 4: add bare Z(q_rep) in place
-  if (full) add_bare_Z(q_slots, *full);
-  if (ops.dW_full_qpQ_wqPQ) add_bare_Z(qpQ_slots, *ops.dW_full_qpQ_wqPQ);
+  if (full && !shared_legs) add_bare_Z(q_slots, *full);
+  if (ops.dW_full_qpQ_wqPQ && !shared_legs) add_bare_Z(qpQ_slots, *ops.dW_full_qpQ_wqPQ);
   lap("4 bare Z");
 
   app_log(2, "response stars: parent B3 equilibrium W complete in {:.3f} s, {} parent -> {} star reps, HSEX ε⁻¹(iν=0) = {:.9f}",
           MPI_Wtime() - lap.start, nq_p, nr, ops.hsex_head_factor);
+}
+
+void star_W_builder::build_parent_blocks() {
+  using solvers::lr_w_parent_blocks;
+  auto& comm = _mpi.comm;
+  auto& mf = *_view_thc.MF();
+  auto const& pp = _group.piv;
+  const long n = _n, nk = _nk, nh = _nh;
+  const long nq_p = _group.q.representatives.size();
+  const long ranks = comm.size(), rank = comm.rank();
+  auto blocks = std::make_shared<lr_w_parent_blocks>();
+
+  // 1. Pivot maps of the full-BZ q; q_p itself is the identity image of q_p
+  blocks->slot.assign(_group.q.slot.begin(), _group.q.slot.end());
+  blocks->anti = _group.q.anti;
+  blocks->perm = pp.q_perm;
+  blocks->phase = pp.q_phase;
+  for (long q : _group.q.representatives) {
+    bool identity = not _group.q.anti[q];
+    for (long a = 0; a < n; ++a) identity = identity && pp.q_perm(q, a) == a && std::abs(pp.q_phase(q, a) - 1.0) < 1e-10;
+    utils::check(identity, "star_W_builder: the parent IBZ point {} is not its own identity image", q);
+  }
+
+  // 2. Basis of every q_p under the parent group, built by one rank and broadcast
+  auto ops = mf::parent_symmetry_ops(comm, mf);
+  auto ps = solvers::lr_w_pivot_symmetry(_view_thc, ops);
+  auto qpts = qpts_to_crystal(mf, mf.Qpts());
+  blocks->basis.resize(nq_p);
+  for (long qp = 0; qp < nq_p; ++qp)
+    if (qp % ranks == rank)
+      blocks->basis[qp] = make_little_group_basis(ps, ops, qpts(_group.q.representatives[qp], nda::range::all));
+  for (long qp = 0; qp < nq_p; ++qp) broadcast_little_group_basis(comm, blocks->basis[qp], int(qp % ranks));
+
+  // 3. Layout of the store: per (q_p, iω) the complex blocks, then the real ones as doubles. A trivial little group: W(q_p)
+  long total = 0;
+  for (auto const& b : blocks->basis) {
+    solvers::lr_w_leg leg;
+    auto [n_complex, n_real] = b.trivial() ? std::pair{n * n, 0L} : leg.set_offsets(b);
+    blocks->offset.push_back(total);
+    blocks->n_complex.push_back(n_complex);
+    blocks->stride.push_back(n_complex + (n_real + 1) / 2);
+    total += nh * blocks->stride.back();
+  }
+  blocks->data.emplace(math::shm::make_shared_array<nda::array_view<ComplexType, 1>>(_mpi, {total}));
+
+  // 4. The owner of W_c(q_p, iω) writes its blocks of W_c + Z; the node copies are then summed
+  if (!_parent_Z) _parent_Z.emplace(_view_thc.parent_Z_to_shm());
+  std::vector<ComplexType> tmp;
+  nda::array<ComplexType, 2> W(n, n), projected(n, n);
+  double worst = 0;
+  for (long key = 0; key < nq_p * nh; ++key) {
+    if (_owner[key] != rank) continue;
+    const long qp = key / nh, iw = key % nh;
+    auto const& b = blocks->basis[qp];
+    W = Wc(key);
+    W += _parent_Z->local()(qp, nda::ellipsis{});
+    ComplexType* out = blocks->data->local().data() + blocks->offset[qp] + iw * blocks->stride[qp];
+    if (b.trivial()) {
+      std::copy_n(W.data(), n * n, out);
+      continue;
+    }
+    solvers::lr_w_leg leg;
+    worst = std::max(worst, leg.setup(b, W, tmp, projected));
+    utils::check(leg.basis != nullptr, "star_W_builder: W(q_p = {}, iw = {}) violates its little group (defect {:.3e})", qp,
+                 iw, worst);
+    std::copy(leg.blocks.begin(), leg.blocks.end(), out);
+    std::copy(leg.real_blocks.begin(), leg.real_blocks.end(), reinterpret_cast<double*>(out + blocks->n_complex[qp]));
+  }
+  blocks->data->all_reduce_parallel();
+  comm.all_reduce_in_place_n(&worst, 1, mpi3::max<>{});
+  app_log(2, "response stars: irrep blocks of W on the {} parent IBZ q, {:.3f} GiB per node, maximum projection defect {:.3e}",
+          nq_p, double(total) * sizeof(ComplexType) / (1L << 30), worst);
+  utils::check(nk == long(blocks->slot.size()), "star_W_builder: star maps of {} q on a mesh of {}", blocks->slot.size(), nk);
+  _parent_blocks = std::move(blocks);
 }
 
 void star_W_builder::scatter_W_full(std::vector<long> const& q_slots, lr_W_operands::dArr_4D_t& full) {

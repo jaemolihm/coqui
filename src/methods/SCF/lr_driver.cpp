@@ -372,6 +372,12 @@ void lr_driver::lr_setup(
   if (W_ops && W_ops->dW_full_wqPQ) mem.W_full_slots = W_ops->dW_full_wqPQ->global_shape()[1];
   else if (K.sigma_G_dW) mem.W_full_slots = mem.response_slots;
   mem.W_full_two_legs = W_ops && W_ops->dW_full_qpQ_wqPQ;
+  // with the parent blocks the operands of the response stars hold no W matrix (lr_w_irrep_cache::parent)
+  if (p.w_irrep_blocks && p.w_irrep_blocks->parent) mem.W_parent_elements = p.w_irrep_blocks->parent->size();
+  if (mem.W_parent_elements > 0 || (W_ops && W_ops->dW_full_wqPQ && W_ops->dW_full_wqPQ->local_shape()[2] == 0)) {
+    mem.W_full_slots = 0;
+    mem.W_full_two_legs = false;
+  }
   // true if the irrep blocks keep a second copy of W_full(q), with one rank per matrix (with tr_pairing the copies of the
   // representatives have the size listed for them; response stars have no copy)
   mem.W_q_copy = K.sigma_G_dW && p.w_irrep_blocks && !p.stars && !p.tr_pairing && active_W(*W_ops,p) &&
@@ -1470,6 +1476,8 @@ lr_driver::lr_memory_totals lr_driver::memory_totals(lr_params const& p, lr_memo
     arrays.push_back({"U(R)_PQ (lr_hf)", fmt::format("{}x({},{},{})", n_U_RPQ, nq, NP, NP), n_U_RPQ * aux4(1), true,
                       p.hf_U_cache && (p.hf_U_cache->U_bare_ready || p.hf_U_cache->U_hsex_ready) ? HELD : PERSIST});   // HELD: filled by an earlier phase
   const long rows = mem.response_slots;   // q rows of ΔΠ/ΔW
+  if (mem.W_parent_elements > 0)
+    arrays.push_back({"W irrep blocks (parent IBZ q)", "node-shared", double(mem.W_parent_elements), false, HELD});
   if (mem.W_full_slots > 0) {
     const long slots = mem.W_full_slots;
     arrays.push_back({"dW_full_wqPQ", fmt::format("({},{},{},{})",nwbh,slots,NP,NP),
@@ -1735,6 +1743,10 @@ lr_memory_sizes lr_driver::phase_memory_sizes(lr_later_phase const& phase, lr_me
   m.W_tR_elements = K.has_sigma() ? nth * _nkpts * (slots.stars ? slots.pair_columns : NP * NP) : 0;
   m.W_full_slots = K.sigma_G_dW ? (slots.stars ? slots.n_q : _nkpts) : 0;
   m.W_full_two_legs = K.sigma_G_dW && slots.stars && !_lr_dyson.is_q_gamma();
+  if (current.W_parent_elements > 0 && K.sigma_G_dW && slots.stars && p.w_irrep_blocks) {  // the legs of the parent blocks
+    m.W_full_slots = 0;
+    m.W_full_two_legs = false;
+  }
   // node planes as star_W_builder::pack and lr_w_irrep_cache::frequency_buffer choose them
   m.planes_nq = m.planes_nq_node = m.planes_nt_node = 0;
   const long nodes = _mpi->internode_comm.size(), nq_node = (slots.n_q + nodes - 1) / nodes;

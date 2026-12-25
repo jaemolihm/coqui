@@ -18,6 +18,69 @@ struct lr_node_W {
   long t0;                                       ///< first τ of the node
 };
 
+/// Pivot permutations of the symmetry operations `parent` on the THC points of thc, for make_little_group_basis
+inline pivot_symmetry_t lr_w_pivot_symmetry(auto& thc, auto const& parent) {
+  pivot_symmetry_t ps;
+  ps.pivots = nda::array<long,1>(thc.ri());
+  ps.mesh = nda::array<long,1>(thc.rho_g().mesh());
+  for (auto const& op : parent)
+    utils::check(std::abs(op.ft(0)) + std::abs(op.ft(1)) + std::abs(op.ft(2)) < 1e-9, "LR W blocks require symmorphic operations");
+  ps.op_perm = methods::detail::pivot_permutations(parent,ps.pivots,ps.mesh,methods::detail::sorted_pivot_list(ps.pivots));
+  return ps;
+}
+
+/**
+ * The irrep blocks of W_c(q_p, iω) + Z(q_p) on the q points q_p of the parent IBZ, node-shared, from which the leg of
+ * every image q = S q_p (S in the parent group) is read without a W matrix at q. Built by star_W_builder.
+ *
+ * With F the basis of q_p, W(q_p) = Σ F_i B_i F_i^H, and the image law of the pivot maps, a the pivot at q,
+ *   W(q)_{ab} = φ_q(a) φ_q(b)^* W(q_p)[π_q a, π_q b]     (antiunitary image: [π_q b, π_q a]),
+ * gives W(q) = Σ F'_i B'_i F'_i^H with
+ *   F'(a, c) = φ_q(a) F(π_q a, c),        B'_i = B_i      for a unitary image,
+ *   F'(a, c) = φ_q(a) F(π_q a, c)^*,      B'_i = B_i^T    for an antiunitary image.
+ */
+struct lr_w_parent_blocks {
+  std::vector<little_group_basis_t> basis;      ///< of q_p, under the parent group, the same on every rank
+  std::vector<long> offset, stride, n_complex;  ///< per q_p: start in data, elements per iω, complex elements of them
+  /// per (q_p, iω): the complex blocks, then the real ones as doubles (the layout of lr_w_leg), in complex elements
+  std::optional<math::shm::shared_array<nda::array_view<ComplexType,1>>> data;
+  std::vector<long> slot;                       ///< q_p of every full-BZ q
+  std::vector<bool> anti;                       ///< true: q is an antiunitary image of its q_p
+  nda::array<long,2> perm;                      ///< π_q(a)
+  nda::array<ComplexType,2> phase;              ///< φ_q(a)
+
+  long size() const { return data->local().size(); }
+
+  /// The basis F' of the full-BZ point q. For a q_p with a trivial little group F is the identity and the block is W(q_p)
+  little_group_basis_t image(long q) const {
+    little_group_basis_t B = basis[slot[q]];
+    const long n = B.Np;
+    if (B.trivial()) {
+      B.irrep_dim = {1}; B.irrep_mult = {n}; B.irrep_kind = {lg_complex}; B.irrep_partner = {0}; B.col0 = {0};
+      B.z_block_offset = {0, n*n};
+      B.col_ptr.resize(n+1); B.row.resize(n); B.val.assign(n, ComplexType(1));
+      std::iota(B.col_ptr.begin(), B.col_ptr.end(), 0L);
+      std::iota(B.row.begin(), B.row.end(), 0L);
+    }
+    std::vector<long> inverse(n);
+    for (long a = 0; a < n; ++a) inverse[perm(q,a)] = a;
+    for (long e = 0; e < long(B.row.size()); ++e) {
+      const long a = inverse[B.row[e]];
+      B.row[e] = a;
+      B.val[e] = phase(q,a) * (anti[q] ? std::conj(B.val[e]) : B.val[e]);
+    }
+    build_irrep_transform_plan(B, true);
+    return B;
+  }
+
+  /// Leg of the matrix (q, iω) on the basis b = image(q)
+  void set_leg(lr_w_leg& leg, little_group_basis_t const& b, long q, long iw) const {
+    const long p = slot[q];
+    ComplexType const* blocks = data->local().data() + offset[p] + iw*stride[p];
+    leg.use_shared(b, blocks, reinterpret_cast<double const*>(blocks + n_complex[p]), anti[q]);
+  }
+};
+
 /// One entry per matrix in the exact order of lr_dyson_W_in_place, including
 /// the borrowed tail. One cache per lr_driver (a run_lr call with w_irrep_blocks, or one field phase); rows, bases and
 /// plane are filled during the ΔW solves. frequency_W is filled before them: on field runs by
@@ -26,6 +89,8 @@ struct lr_w_irrep_cache {
   struct entry { lr_w_leg left, right; };
   std::vector<little_group_basis_t> bases;
   std::vector<entry> rows;
+  /// Response stars: every leg is read from these blocks and the W operands carry the layout only (no pivot elements)
+  std::shared_ptr<lr_w_parent_blocks const> parent;
   std::vector<long> representatives;
   std::optional<wq_weighted_balance_t> schedule;
 
@@ -211,9 +276,10 @@ struct lr_w_irrep_cache {
   // reps_pQ: q+Q of each representative, empty at Γ. With it a matrix has two legs and costs the mean of the two.
   // whole_q_per_node: true if the W solve of this buffer runs on the node planes; then whole q go to the nodes where
   // that is possible (frequency_ownership, sets node_q), otherwise all ranks split all q.
+  // layout_only: the matrices hold no element (the legs are the shared blocks of `parent`).
   matrices frequency_buffer(utils::mpi_context_t<mpi3::communicator>& mpi, std::array<long,4> const& shape, auto& thc,
                             std::vector<long> const& reps, std::vector<long> const& reps_pQ = {},
-                            bool whole_q_per_node = false) {
+                            bool whole_q_per_node = false, bool layout_only = false) {
     auto* comm = std::addressof(mpi.comm);
     auto [nw,nq,n,m] = shape;
     utils::check(nq == long(reps.size()), "LR W frequency layout: mismatched representatives");
@@ -250,24 +316,20 @@ struct lr_w_irrep_cache {
     if (not node_q.empty())
       app_log(2, "LR W frequency layout: whole q per node, {} q on {} nodes, at most {} per node", nq, node_q.size(),
               (nq + long(node_q.size()) - 1) / long(node_q.size()));
-    return matrices(comm, {long(comm->size()),1,1,1}, shape, {hi-lo,1,n,m},
+    return matrices(comm, {long(comm->size()),1,1,1}, shape, {hi-lo,1,layout_only ? 0 : n,layout_only ? 0 : m},
                     {lo,q,0,0}, {1,1,n,m});
   }
 
   auto basis_lookup(auto& thc, auto& comm) {
-    auto parent = mf::parent_symmetry_ops(comm, *thc.MF());
+    auto ops = parent ? std::vector<utils::symm_op>{} : mf::parent_symmetry_ops(comm, *thc.MF());
     pivot_symmetry_t ps;
-    ps.pivots = nda::array<long,1>(thc.ri());
-    ps.mesh = nda::array<long,1>(thc.rho_g().mesh());
-    for (auto const& op : parent)
-      utils::check(std::abs(op.ft(0)) + std::abs(op.ft(1)) + std::abs(op.ft(2)) < 1e-9, "LR W blocks require symmorphic operations");
-    ps.op_perm = methods::detail::pivot_permutations(parent,ps.pivots,ps.mesh,methods::detail::sorted_pivot_list(ps.pivots));
+    if (not parent) ps = lr_w_pivot_symmetry(thc, ops);
     auto qpts = qpts_to_crystal(*thc.MF(),thc.MF()->Qpts());
     // The second lookup must preserve the basis pointers in existing rows.
     if (bases.empty()) bases.resize(qpts.extent(0));
     utils::check(long(bases.size()) == qpts.extent(0), "LR W basis count changed");
-    return [this,ps=std::move(ps),parent=std::move(parent),qpts=std::move(qpts)](long q) -> little_group_basis_t const& {
-      if (bases[q].Np == 0) bases[q] = make_little_group_basis(ps,parent,qpts(q,nda::range::all));
+    return [this,ps=std::move(ps),ops=std::move(ops),qpts=std::move(qpts)](long q) -> little_group_basis_t const& {
+      if (bases[q].Np == 0) bases[q] = parent ? parent->image(q) : make_little_group_basis(ps,ops,qpts(q,nda::range::all));
       return bases[q];
     };
   }
@@ -456,6 +518,18 @@ struct lr_w_irrep_cache {
         continue;
       }
       ++n_projected;
+      if (parent) {
+        if (me==r) {
+          rows.pop_back();
+          --kept;
+        } else if (me==peer) {
+          auto& leg=rows.emplace_back().right;
+          const long q=physical(slot/nw);
+          parent->set_leg(leg,basis(q),q,slot%nw);
+          guest_loan.push_back(k);
+        }
+        continue;
+      }
       if (me==r) {
         auto& leg=rows.back().right;
         utils::check(leg.blocks.size()<=INT_MAX && leg.real_blocks.size()<=INT_MAX,"LR W projected block exceeds MPI count");
@@ -548,8 +622,14 @@ struct lr_w_irrep_cache {
       worst = std::max(worst,error);
       if (error > 1e-7) rejected += uses;
     };
-    auto append = [&](long q, auto const& right, auto const& left) {
+    // legs of the matrix (q, iω): from the shared blocks of the parent, else from the W matrices of the operands
+    auto append = [&](long q, long iw, auto const& right, auto const& left) {
       auto& row = rows.emplace_back();
+      if (parent) {
+        parent->set_leg(row.right, basis(q), q, iw);
+        if (Wp) parent->set_leg(row.left, basis(kpq(q)), kpq(q), iw);
+        return;
+      }
       setup(row.right, q, right, Wp ? 1 : 2);
       if (Wp) setup(row.left, kpq(q), left, 1);
     };
@@ -560,7 +640,7 @@ struct lr_w_irrep_cache {
     if (frequency_W) {
       for (long w = 0; w < W.local_shape()[0]; ++w) {
         auto matrix = W.local()(w,0,nda::ellipsis{});
-        append(physical(first), matrix, (Wp ? *Wp : W).local()(w,0,nda::ellipsis{}));
+        append(physical(first), W.origin()[0]+w, matrix, (Wp ? *Wp : W).local()(w,0,nda::ellipsis{}));
       }
     } else {
       std::vector<double> cost(W.global_shape()[1]);
@@ -583,15 +663,20 @@ struct lr_w_irrep_cache {
       }
       MPI_Allreduce(MPI_IN_PLACE,cost.data(),cost.size(),MPI_DOUBLE,MPI_SUM,comm.get());
       auto& plan = schedule.emplace(W,cost);
-      plan.lend(W.local(), Wb);
-      if (Wp) plan.lend(Wp->local(), Wpb);
+      if (parent) {  // no W rows to send: only their count is read
+        Wb.resize(std::array<long,3>{long(plan.borrowed().size()),0,0});
+        if (Wp) Wpb.resize(std::array<long,3>{long(plan.borrowed().size()),0,0});
+      } else {
+        plan.lend(W.local(), Wb);
+        if (Wp) plan.lend(Wp->local(), Wpb);
+      }
       for (long id : plan.own()) {
         long w = plan.w_of(id), j = plan.local_q(id);
-        append(physical(plan.item(id).q),W.local()(w,j,nda::ellipsis{}),(Wp ? *Wp : W).local()(w,j,nda::ellipsis{}));
+        append(physical(plan.item(id).q),W.origin()[0]+w,W.local()(w,j,nda::ellipsis{}),(Wp ? *Wp : W).local()(w,j,nda::ellipsis{}));
       }
       for (long row = 0; row < long(plan.borrowed().size()); ++row) {
-        long q = physical(plan.item(plan.borrowed()[row]).q);
-        append(q,Wb(row,nda::ellipsis{}),(Wp ? Wpb : Wb)(row,nda::ellipsis{}));
+        const long id = plan.borrowed()[row], q = physical(plan.item(id).q);
+        append(q,plan.w_of(id),Wb(row,nda::ellipsis{}),(Wp ? Wpb : Wb)(row,nda::ellipsis{}));
       }
       app_log(2, "LR W block balance: estimated max/mean {:.3f}, max borrowed {}, {} costs",
               plan.load_max()/plan.load_mean(), plan.n_borrowed_max(), on_stars ? "uniform" : "irrep");

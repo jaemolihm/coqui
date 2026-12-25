@@ -218,6 +218,8 @@ void lr_scr_coulomb_t::build_W_full_operands(
     utils::check(_is_q_gamma || (dW_full_qpQ_wqPQ && dW_full_qpQ_wqPQ->global_shape() == dW_full_wqPQ.global_shape() &&
                                  dW_full_qpQ_wqPQ->origin() == dW_full_wqPQ.origin()),
                  "response stars: at Q != 0 the compact field W needs W_full(q+Q) on the layout of W_full(q)");
+    utils::check(dW_full_wqPQ.local_shape()[2] > 0 || (blocks && blocks->parent),
+                 "response stars: W operands without elements need the irrep blocks of the parent");
     _init_kpq_map(thc);
     if (not _is_q_gamma) _W_qpQ = dW_full_qpQ_wqPQ;
     if (blocks) {
@@ -415,7 +417,7 @@ void lr_scr_coulomb_t::lr_dyson_W_in_place(
   double class_time[3] = {0, 0, 0}, class_count[3] = {0, 0, 0};
 
   auto leg_class = [](auto& left, auto& right) {
-    return (!left.real_blocks.empty() || !right.real_blocks.empty()) ? 2 : (left.basis || right.basis) ? 1 : 0;
+    return ((left.basis && left.has_real()) || (right.basis && right.has_real())) ? 2 : (left.basis || right.basis) ? 1 : 0;
   };
   auto lr_dyson_one = [&](auto&& Wl, auto&& DP, auto&& Wr) {
     if (_blocks) {
@@ -806,7 +808,7 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
     const auto [lo,q,p0,r0] = W.origin();
     const auto [num,one,rows,cols] = W.local_shape();
     utils::check(dDeltaPi_tqPQ.global_shape() == W.global_shape() && W.global_shape()[2] == NP && W.global_shape()[3] == NP &&
-                 one==1 && p0==0 && r0==0 && rows==n && cols==n &&
+                 one==1 && p0==0 && r0==0 && (_blocks->parent || (rows==n && cols==n)) &&
                  num>0 && lo>=0 && lo+num<=nw && _balance && _pool_comm && !_balance->active() && !_blocks->schedule,
                  "LR W node planes require whole frequency-owner matrices");
     std::vector<std::array<long, 2>> tau_ranges(nodes);   // τ range of every node, for the exchange
@@ -884,7 +886,7 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
     _Timer.stop("LR_W_FT_TAU_TO_W");
     // ΔΠ and W of this rank on the node communicator, with the position of q in node_q as q index
     auto W_node = _blocks->on_node(W, mpi);
-    nda::array_view<ComplexType,4> local(W.local_shape(),&plane.local()(W_node.origin()[1],lo,0,0));
+    nda::array_view<ComplexType,4> local({num,1,n,n},&plane.local()(W_node.origin()[1],lo,0,0));
     memory::darray_view_t<nda::array<ComplexType,4>,mpi3::communicator> view(
         W_node.communicator(),W_node.grid(),W_node.global_shape(),W_node.origin(),W_node.block_size(),local);
     if (_is_q_gamma) {
@@ -933,8 +935,8 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
     auto& W = *_blocks->frequency_W;
     _Timer.start("LR_W_FREQ_COMM");
     _Timer.start("LR_W_FREQ_ALLOC");
-    lr_w_irrep_cache::matrices local(W.communicator(), W.grid(), W.global_shape(), W.local_shape(),
-                                     W.origin(), W.block_size());
+    lr_w_irrep_cache::matrices local(W.communicator(), W.grid(), W.global_shape(),
+                                     {W.local_shape()[0], 1, W.global_shape()[2], W.global_shape()[3]}, W.origin(), W.block_size());
     _Timer.stop("LR_W_FREQ_ALLOC");
     math::nda::redistribute(dDeltaPi_wqPQ, local);
     _Timer.stop("LR_W_FREQ_COMM");

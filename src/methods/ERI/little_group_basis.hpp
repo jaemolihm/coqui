@@ -319,12 +319,13 @@ struct little_group_basis_t {
 /**
  * Fills B.plan from the sparse columns of B: 1. components of the pivots by union-find over the rows of every column; 2. per block the
  * pivots, the columns and the dense F_g (a block must hold as many columns as pivots, U being unitary). Called by make_little_group_basis
- * and broadcast_little_group_basis, so that every basis carries its plan.
+ * and broadcast_little_group_basis, so that every basis carries its plan; a trivial() basis gets none, its U being the identity, except
+ * with trivial_too (lr_w_parent_blocks::image, whose identity carries the permutation and phases of an image).
  */
-inline void build_irrep_transform_plan(little_group_basis_t& B) {
+inline void build_irrep_transform_plan(little_group_basis_t& B, bool trivial_too = false) {
   auto& pl = B.plan;
   pl = irrep_transform_plan_t{};
-  if (B.trivial()) return;
+  if (B.trivial() and not trivial_too) return;
   long Np = B.Np, ni = B.n_irrep();
   // 1. components
   std::vector<long> parent(Np);

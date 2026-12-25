@@ -141,6 +141,7 @@ struct lr_memory_sizes {
   bool W_tR_columns = false;    ///< W_c(t,R) is on pivot-pair columns
   long W_full_slots = 0;        ///< q rows of the caller's W_full(iω); 0: none held
   bool W_full_two_legs = false; ///< W_full(q+Q) too (response stars at Q != 0)
+  long W_parent_elements = 0;   ///< node-shared irrep blocks of W on the parent IBZ q (lr_w_parent_blocks); then no W_full
   long planes_nq_node = 0;      ///< node planes of the W solve: q of the busiest node; 0: no node planes
   long planes_nq = 0;           ///< q slots of the τ plane
   long planes_nt_node = 0;      ///< τ of the τ plane (0 on one node)
@@ -192,7 +193,9 @@ struct lr_W_operands {
   using dArr_4D_t = memory::darray_t<nda::array<ComplexType, 4>, mpi3::communicator>;
 
   std::optional<dArr_4D_t> dW_tRPQ;         ///< W_c(t,R,P,Q), τ-dist (utils::lr_W_q_local_dist)
-  std::optional<dArr_4D_t> dW_full_wqPQ;    ///< W_c(iω) + Z(q), q-dist (scr_coulomb_fourier_t::ft_buffer_dist)
+  /// W_c(iω) + Z(q), q-dist (scr_coulomb_fourier_t::ft_buffer_dist); response stars with lr_w_irrep_cache::parent: the
+  /// layout only, without elements (also dW_full_qpQ_wqPQ and the frequency layout of the cache)
+  std::optional<dArr_4D_t> dW_full_wqPQ;
   /// W_c(iω) + Z at q+Q of the q rows of the response stars, on the layout of W_full(q) (dW_full_wqPQ or the frequency
   /// layout of the block cache); set by star_W_builder at Q != 0 only
   std::optional<dArr_4D_t> dW_full_qpQ_wqPQ;
