@@ -199,6 +199,8 @@ template<typename X_t, typename Xt_t>
 long read_scf(mpi3::shared_communicator node_comm,
               X_t &F, Xt_t &Sigma, double &mu,
               std::string output, std::string h5_grp, long iter) {
+  // 1. The node root reads F, mu and the iteration; Sigma is read below by all ranks of the node, each its own tau slab
+  int sigma_stored = 0;   // 1: the iteration has Sigma_tskij
   if (node_comm.root()) {
     std::string filename = output + ".mbpt.h5";
     h5::file file(filename, 'r');
@@ -221,9 +223,14 @@ long read_scf(mpi3::shared_communicator node_comm,
                    h5_grp, iter);
       // A missing Sigma_tskij without the new flag means Sigma is exactly zero
       // (e.g. an old HF checkpoint).
-      if (iter_grp.has_dataset("Sigma_tskij"))
-        nda::h5_read(iter_grp, "Sigma_tskij", Sloc);
-      else
+      if (iter_grp.has_dataset("Sigma_tskij")) {
+        sigma_stored = 1;
+        // the slab reads below would accept a larger dataset: the shape is checked here (lengths: the five axes and re/im)
+        auto lengths = h5::array_interface::get_dataset_info(iter_grp, "Sigma_tskij").lengths;
+        auto shape = Sloc.shape();
+        utils::check(lengths.size() >= shape.size() && std::equal(shape.begin(), shape.end(), lengths.begin()),
+                     "read_scf: {}/iter{}/Sigma_tskij of {} does not have the shape of the self-energy of this run", h5_grp, iter, filename);
+      } else
         Sloc() = 0.0;
     } else if (iter_grp.has_dataset("Heff_skij")) {
       // checkpoint from a qp scf
@@ -240,6 +247,20 @@ long read_scf(mpi3::shared_communicator node_comm,
   }
   node_comm.broadcast_n(&iter, 1, 0);
   node_comm.broadcast_n(&mu, 1, 0);
+  node_comm.broadcast_n(&sigma_stored, 1, 0);
+  // 2. Sigma: every rank of the node reads its tau slab
+  if (sigma_stored) {
+    auto Sloc = Sigma.local();
+    auto [t0, t1] = itertools::chunk_range(0, long(Sloc.extent(0)), long(node_comm.size()), long(node_comm.rank()));
+    if (t1 > t0) {
+      h5::file file(output + ".mbpt.h5", 'r');
+      auto iter_grp = h5::group(file).open_group(h5_grp).open_group("iter" + std::to_string(iter));
+      auto S_t = Sloc(nda::range(t0, t1), nda::ellipsis{});
+      nda::h5_read(iter_grp, "Sigma_tskij", S_t,
+                   std::tuple{nda::range(t0, t1), nda::range::all, nda::range::all, nda::range::all, nda::range::all});
+    }
+  }
+  Sigma.node_sync();
   node_comm.barrier();
   return iter;
 }
