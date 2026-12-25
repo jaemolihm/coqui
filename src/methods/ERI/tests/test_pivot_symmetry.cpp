@@ -448,10 +448,13 @@ TEST_CASE("response_stars_rotate_back", "[pivot_symmetry]") {
 }
 
 // Compare, on a (P,Q) tile that does not start at pivot 0: lift_response_pairs from the band matrices on the representatives
-// with the dense kernel A(k) at the pair columns of every k (and its accumulated diagonal with 2/nk Σ_k A(k)_PP), and
-// response_pairs::inverse from the dense kernel at the pair columns with the full tile of A at the representatives.
+// with the dense kernel A(k) at the pair columns of every k (and its accumulated diagonal with 2/nk Σ_k A(k)_PP);
+// response_pairs::gather_star_members with the q-mesh lists (the ΔW of the LR Σ) from A at the q representatives, stored
+// as the whole matrix and inside a larger array with another first pivot pair and row stride, with A(q) at the pair
+// columns of every q; and response_pairs::inverse from the dense kernel at the pair columns with the full tile of A at
+// the representatives.
 TEST_CASE("response_pairs_star_law", "[pivot_symmetry]") {
-  double worst_lift = 0, worst_diag = 0, worst_inverse = 0;
+  double worst_lift = 0, worst_gather = 0, worst_diag = 0, worst_inverse = 0;
   for_star_cases([&](star_case& c, std::string const& name) {
     auto& mpi = *c.thc.context;
     response_stars stars(mpi.comm, c.thc, c.ops, c.Q);
@@ -487,7 +490,26 @@ TEST_CASE("response_pairs_star_law", "[pivot_symmetry]") {
       num_d += std::norm(diag(P) - ref);
     }
     for (auto const& x : c.A) den_d += std::norm(x);
-    // 2. inverse: pairs.first holds A(R) at the pair columns
+    // 2. the q-mesh gather (the mock q points are the k points); element 0 of the stored matrix is the pivot pair (a0, b0)
+    double gather = 0;
+    for (auto [a0, b0, stride] : {std::array<long, 3>{0, 0, np}, std::array<long, 3>{-1, -2, np + 3}}) {
+      response_pairs::star_lists lists;
+      pairs.prepare_lists(lists, stars.q, stars, p0, q0, a0, b0, stride);
+      nda::array<ComplexType, 1> matrix((np - a0) * stride);
+      nda::array<ComplexType, 2> rows(nk, nc);
+      for (long s = 0; s < long(stars.q.representatives.size()); ++s) {
+        matrix() = ComplexType(1e3);
+        for (long P = 0; P < np; ++P)
+          for (long Qp = 0; Qp < np; ++Qp) matrix((P - a0) * stride + Qp - b0) = c.A(stars.q.representatives[s], P, Qp);
+        pairs.gather_star_members(stars, stars.q, stars.piv.q_phase, lists, s, c.character, fft, matrix.data(), rows);
+      }
+      double num_w = 0;
+      for (long q = 0; q < nk; ++q)
+        for (long j = 0; j < nc; ++j)
+          num_w += std::norm(rows(fft.mesh_slot(q), j) - c.A(q, p0 + pairs.cols[j] / nQ, q0 + pairs.cols[j] % nQ));
+      gather = std::max(gather, std::sqrt(num_w / den));
+    }
+    // 3. inverse: pairs.first holds A(R) at the pair columns
     for (long k = 0; k < nk; ++k)
       for (long j = 0; j < nc; ++j) pairs.first(fft.mesh_slot(k), j) = c.A(k, p0 + pairs.cols[j] / nQ, q0 + pairs.cols[j] % nQ);
     fft.k_to_R_mesh_ordered(pairs.first);
@@ -503,13 +525,17 @@ TEST_CASE("response_pairs_star_law", "[pivot_symmetry]") {
           den_i += std::norm(ref);
         }
     const double lift = std::sqrt(num / den), dg = std::sqrt(num_d / den_d), inv = std::sqrt(num_i / den_i);
-    app_log(2, "response_pairs_star_law {}: {} / {} columns, lift {:.3e}, diagonal {:.3e}, inverse {:.3e}", name, nc, nP * nQ, lift, dg, inv);
+    app_log(2, "response_pairs_star_law {}: {} / {} columns, lift {:.3e}, q gather {:.3e}, diagonal {:.3e}, inverse {:.3e}",
+            name, nc, nP * nQ, lift, gather, dg, inv);
+    worst_gather = std::max(worst_gather, gather);
     worst_lift = std::max(worst_lift, lift);
     worst_diag = std::max(worst_diag, dg);
     worst_inverse = std::max(worst_inverse, inv);
   });
-  app_log(1, "response_pairs_star_law: worst lift {:.3e}, diagonal {:.3e}, inverse {:.3e}", worst_lift, worst_diag, worst_inverse);
+  app_log(1, "response_pairs_star_law: worst lift {:.3e}, q gather {:.3e}, diagonal {:.3e}, inverse {:.3e}",
+          worst_lift, worst_gather, worst_diag, worst_inverse);
   REQUIRE(worst_lift < 1e-12);
+  REQUIRE(worst_gather < 1e-12);
   REQUIRE(worst_diag < 1e-12);
   REQUIRE(worst_inverse < 1e-12);
 }

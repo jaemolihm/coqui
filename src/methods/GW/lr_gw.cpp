@@ -620,30 +620,18 @@ namespace methods {
           if (dDeltaW_tqPQ->global_shape()[1] != nkpts) {
             _Timer.start("SIGMA_FT_R");
             auto& pairs = _spatial.value();
-            auto const& piv = _stars->piv;
             auto const& q = _stars->q;
             const long p0 = origin[2], q0 = origin[3];
             auto W = dDeltaW_tqPQ->local()(it_local,nda::ellipsis{});
             auto gather = [&](auto const& src, long a0, long b0) {
               probe.start("FIELD_W_GATHER");
-              pairs.prepare_q_lift(*_stars, p0, q0, a0, b0, src.extent(2));
-              const long nslots = long(pairs.q_members.size());
+              pairs.prepare_lists(pairs.q_lists, q, *_stars, p0, q0, a0, b0, src.extent(2));
+              const long nslots = long(q.representatives.size());
               const long trank = _tau_mpi->node_comm.rank();
               for (long s = 0; s < nslots; ++s) {
                 const long slot = (trank + s) % nslots;
-                auto const* matrix = src(slot, nda::ellipsis{}).data();
-                for (long i : pairs.q_members[slot]) {
-                  // ΔW(Sq)_PQ = χ* e^{iQ·L_P} φ_P φ*_Q ΔW(q)_{πP πQ};  ΔW(-Sq-Q)_PQ = η χ* φ*_P e^{iQ·L_Q} φ_Q ΔW(q)_{πQ πP}
-                  const bool anti = q.anti[i];
-                  const long op = q.op(i);
-                  const ComplexType factor = std::conj(_character.chi[op]) * double(anti ? _character.eta : 1);
-                  auto const& list = pairs.q_lifts[2 * op + (anti ? 1 : 0)];
-                  if (list.empty()) continue;
-                  auto const* phase = piv.q_phase(i, nda::range::all).data();
-                  auto* row = pairs.second(_fft_q->mesh_slot(i), nda::range::all).data();
-                  for (auto const& e : list)
-                    row[e.column] = factor * phase[e.p] * std::conj(phase[e.q]) * _stars->phase_Q(op, anti ? e.q : e.p) * matrix[e.offset];
-                }
+                pairs.gather_star_members(*_stars, q, _stars->piv.q_phase, pairs.q_lists, slot, _character, *_fft_q,
+                                          src(slot, nda::ellipsis{}).data(), pairs.second);
               }
               probe.stop("FIELD_W_GATHER");
             };

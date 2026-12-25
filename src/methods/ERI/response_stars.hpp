@@ -104,6 +104,11 @@ struct mesh_stars {
       add_star(i);
     }
   }
+
+  /// Factor of the member (or stabilizer) i: χ(S)*, times η for an antiunitary one
+  ComplexType factor(long i, star_character const& c) const {
+    return std::conj(c.chi[operation[i]]) * double(anti[i] ? c.eta : 1);
+  }
 };
 
 /**
@@ -280,10 +285,8 @@ struct response_stars {
 
   star_character invariant_character() const { return {std::vector<ComplexType>(operations.size(), 1.0), 1}; }
 
-  /// Factor of the member (or stabilizer) i of the k stars: χ(S)*, times η for an antiunitary one
-  ComplexType factor(long i, star_character const& c) const {
-    return std::conj(c.chi[k.operation[i]]) * double(k.anti[i] ? c.eta : 1);
-  }
+  /// Factor of the member (or stabilizer) i of the k stars
+  ComplexType factor(long i, star_character const& c) const { return k.factor(i, c); }
 
   /// dst = χ* u_left† src u_right, or η χ* u_left† src^T u_right for an antiunitary member i (at fixed τ or iω the
   /// transpose acts as such, not as an elementwise conjugation).
@@ -417,61 +420,74 @@ struct response_pairs {
 
   // Permutations depend only on the operation. Scan the shared dense matrix
   // in address order and scatter into the much shorter, private FFT row.
+  // p and q are the pivots of a pair within the tile.
   struct lift_entry { long offset, column, p, q; };
   struct unpack_entry { uint32_t dst_pq, rep; uint16_t p, q; };
-  std::vector<std::vector<lift_entry>> lifts;
-  std::vector<std::vector<long>> members;
-  std::vector<std::vector<lift_entry>> q_lifts;
-  std::vector<std::vector<long>> q_members;
+  // Gather lists of one mesh (k or q): the members of each representative and, per (operation, antiunitary), where each
+  // pair column reads the representative's matrix
+  struct star_lists {
+    std::vector<std::vector<long>> members;
+    std::vector<std::vector<lift_entry>> entries;
+    std::array<long, 5> layout{};   // tile origin p0, q0; the matrix's first pivots a0, b0 and row stride
+  };
+  star_lists k_lists, q_lists;
   std::vector<std::vector<unpack_entry>> unpack_by_g;
-  std::array<long, 3> q_lift_layout{-1, -1, -1};
 
-  void prepare_lift(response_stars const& stars, long p0, long q0, long np) {
-    if (!lifts.empty()) return;
-    auto const& k = stars.k;
-    members.resize(k.representatives.size());
-    lifts.resize(2*stars.operations.size());
-    for (long i = 0; i < k.rep.size(); ++i)
-      members[k.slot[i]].push_back(i);
-    for (long op = 0; op < long(stars.operations.size()); ++op)
-      for (int swap = 0; swap < 2; ++swap) {
-        auto& list = lifts[2*op+swap];
-        list.reserve(map.reps.size());
-        for (long j = 0; j < long(map.reps.size()); ++j) {
-          auto [p,q] = map.reps[j];
-          long a = p0+p, b = q0+q;
-          long u = stars.piv.op_perm(op,a), v = stars.piv.op_perm(op,b);
-          list.push_back({swap ? v*np+u : u*np+v,j,a,b});
-        }
-        std::sort(list.begin(),list.end(),[](auto const& a, auto const& b) { return a.offset < b.offset; });
-      }
-  }
-
-  void prepare_q_lift(response_stars const& stars, long p0, long q0, long a0, long b0, long nq_stride) {
-    std::array<long, 3> layout{a0, b0, nq_stride};
-    if (!q_lifts.empty()) {
-      utils::check(q_lift_layout == layout, "prepare_q_lift: layout changed");
+  // Lists for representative matrices whose element 0 is the pivot pair (a0, b0) and whose rows are `stride` apart
+  void prepare_lists(star_lists& lists, mesh_stars const& mesh, response_stars const& stars, long p0, long q0,
+                     long a0, long b0, long stride) const {
+    std::array<long, 5> layout{p0, q0, a0, b0, stride};
+    if (!lists.entries.empty()) {
+      utils::check(lists.layout == layout, "response_pairs::prepare_lists: layout changed");
       return;
     }
-    q_lift_layout = layout;
-    auto const& q = stars.q;
-    q_members.resize(q.representatives.size());
-    q_lifts.resize(2 * stars.operations.size());
-    for (long i = 0; i < q.rep.size(); ++i)
-      q_members[q.slot[i]].push_back(i);
+    lists.layout = layout;
+    lists.members.resize(mesh.representatives.size());
+    lists.entries.resize(2 * stars.operations.size());
+    for (long i = 0; i < mesh.rep.size(); ++i)
+      lists.members[mesh.slot[i]].push_back(i);
     for (long op = 0; op < long(stars.operations.size()); ++op)
       for (int swap = 0; swap < 2; ++swap) {
-        auto& list = q_lifts[2 * op + swap];
+        auto& list = lists.entries[2 * op + swap];
         list.reserve(map.reps.size());
         for (long j = 0; j < long(map.reps.size()); ++j) {
-          auto [p, l] = map.reps[j];
-          long gp = p0 + p, gq = q0 + l;
-          long u = stars.piv.op_perm(op, gp), v = stars.piv.op_perm(op, gq);
-          long off = swap ? (v - a0) * nq_stride + (u - b0) : (u - a0) * nq_stride + (v - b0);
-          list.push_back({off, j, gp, gq});
+          auto [p, q] = map.reps[j];
+          long u = stars.piv.op_perm(op, p0 + p), v = stars.piv.op_perm(op, q0 + q);
+          long off = swap ? (v - a0) * stride + (u - b0) : (u - a0) * stride + (v - b0);
+          list.push_back({off, j, p, q});
         }
         std::sort(list.begin(), list.end(), [](auto const& a, auto const& b) { return a.offset < b.offset; });
       }
+  }
+
+  /// Rows of all star members of representative `slot` of `mesh` from its matrix (in the layout of prepare_lists):
+  ///   rows(R_i, column) = factor(i) a_P b_Q matrix[offset],   R_i = fft.mesh_slot(i),
+  ///   unitary member i:      a_P = t_P phase_Q(g,P),   b_Q = t*_Q,
+  ///   antiunitary member i:  a_P = t_P,                b_Q = t*_Q phase_Q(g,Q),   offset in the transposed matrix,
+  /// with t = phase_table(i,·) (piv.k_phase or piv.q_phase: φ for a unitary and φ* for an antiunitary member) and
+  /// g = mesh.op(i).
+  /// Called by lift_response_pairs (k mesh) and by the ΔW gather of the LR Σ (q mesh).
+  void gather_star_members(response_stars const& stars, mesh_stars const& mesh, auto const& phase_table,
+                           star_lists const& lists, long slot, star_character const& character, auto const& fft,
+                           ComplexType const* matrix, auto&& rows) const {
+    const long p0 = lists.layout[0], q0 = lists.layout[1];
+    nda::array<ComplexType, 1> a(map.pair_op.extent(0)), b(map.pair_op.extent(1));
+    for (long i : lists.members[slot]) {
+      const bool anti = mesh.anti[i];
+      const long op = mesh.op(i);
+      auto const& list = lists.entries[2 * op + anti];
+      if (list.empty()) continue;
+      // 1. the phase rows of this member over the tile
+      const ComplexType factor = mesh.factor(i, character);
+      for (long p = 0; p < a.size(); ++p)
+        a(p) = factor * phase_table(i, p0 + p) * (anti ? ComplexType(1) : stars.phase_Q(op, p0 + p));
+      for (long q = 0; q < b.size(); ++q)
+        b(q) = std::conj(phase_table(i, q0 + q)) * (anti ? stars.phase_Q(op, q0 + q) : ComplexType(1));
+      // 2. the pair columns
+      auto* row = rows(fft.mesh_slot(i), nda::range::all).data();
+      for (auto const& e : list)
+        row[e.column] = a(e.p) * b(e.q) * matrix[e.offset];
+    }
   }
 
   response_pairs(response_stars const& stars, auto const& mf, bool polarization, long p0, long np, long q0, long nq)
@@ -538,9 +554,8 @@ struct response_pairs {
   }
 };
 
-/// Gather just the orbit columns needed by the local FFT from dense representative lifts X(k+Q) A(k) X(k)†, with the
-/// member law ΔA(Sk)_PQ = χ* e^{iQ·L_P} φ_P φ*_Q ΔA(k)_{πP πQ} and ΔA(-Sk-Q)_PQ = η χ* φ*_P e^{iQ·L_Q} φ_Q ΔA(k)_{πQ πP}
-/// (piv.k_phase holds φ for a unitary and φ* for an antiunitary member). An equilibrium input (`ibz_map`) needs Q = 0.
+/// Gather just the orbit columns needed by the local FFT from dense representative lifts X(k+Q) A(k) X(k)†, under the member
+/// law of response_pairs::gather_star_members. An equilibrium input (`ibz_map`) needs Q = 0.
 /// Writes rows in lexicographic mesh order of `fft` for k_to_R_mesh_ordered / R_to_k_mesh_ordered.
 /// Optional `diag_P` + `diag_accum` accumulates (2/nk) * sum_k factor(k) * M(op_perm(op(k), P), op_perm(op(k), P))
 /// directly from the already-lifted representative matrices (for field-path LR_HF Coulomb J).
@@ -560,7 +575,7 @@ inline void lift_response_pairs(auto& slab, response_stars const& stars, respons
   const long nr = k.representatives.size(), np = thc.Np(), nb = input.extent(2);
   const long batch_cap = tile.extent(0);
   const bool compact = (input.extent(1) == nr && nr < k.rep.size());
-  pairs.prepare_lift(stars,p0,q0,np);
+  pairs.prepare_lists(pairs.k_lists, k, stars, p0, q0, 0, 0, np);
   utils::check(!ibz_map || !stars.sewing_left, "lift_response_pairs: the IBZ map of an equilibrium input needs Q = 0");
   nda::array<ComplexType,2> tmp(np, nb);
   const double diag_scale = (diag_P && diag_accum) ? (2.0 / double(k.rep.size())) : 0.0;
@@ -623,26 +638,16 @@ inline void lift_response_pairs(auto& slab, response_stars const& stars, respons
     for (long s = 0; s < batch_n; ++s) {
       const long src = (team.rank() + s) % batch_n;
       auto const* matrix = tile(src, nda::ellipsis{}).data();
-      for (long i : pairs.members[start + src]) {
-        const bool anti = k.anti[i];
-        const ComplexType factor = stars.factor(i, character);
-        const long op = k.op(i);
-        if (diag_P && diag_accum && !diag_P->empty()) {
-          const ComplexType dfac = diag_scale * factor;
+      if (diag_P && diag_accum)
+        for (long i : pairs.k_lists.members[start + src]) {
+          const ComplexType dfac = diag_scale * stars.factor(i, character);
+          const long op = k.op(i);
           for (long P : *diag_P) {
             const long u = piv.op_perm(op, P);
             (*diag_accum)(P) += dfac * stars.phase_Q(op, P) * matrix[u * np + u];
           }
         }
-        auto const& list = pairs.lifts[2 * op + anti];   // anti: the representative's (πQ, πP) entry
-        if (list.empty()) continue;
-        auto const* phase = piv.k_phase(i, nda::range::all).data();
-        auto* row = output(fft.mesh_slot(i), nda::range::all).data();
-        for (auto const& e : list) {
-          auto weight = phase[e.p] * std::conj(phase[e.q]);
-          row[e.column] = factor * weight * stars.phase_Q(op, anti ? e.q : e.p) * matrix[e.offset];
-        }
-      }
+      pairs.gather_star_members(stars, k, piv.k_phase, pairs.k_lists, start + src, character, fft, matrix, output);
     }
     if (probe) probe->stop("P2A_GATHER");
   }
