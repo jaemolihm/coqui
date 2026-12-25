@@ -746,6 +746,11 @@ namespace methods {
       // every rank of the node reads its k range of the collocation matrix (spin/polarization, k, P, a)
       auto read_collocation = [&](auto& shm, std::string const& name) {
         auto Xloc = shm.local();
+        // the slab reads below would accept a larger dataset: the shape is checked here (lengths: the four axes and re/im)
+        auto lengths = h5::array_interface::get_dataset_info(grp, name).lengths;
+        auto shape = Xloc.shape();
+        utils::check(lengths.size() >= shape.size() && std::equal(shape.begin(), shape.end(), lengths.begin()),
+                     "thc_reader_t::build: {} of {} does not have the shape of the collocation matrix of this run", name, _eri_file);
         auto [k0, k1] = itertools::chunk_range(0, long(Xloc.extent(1)), long(_mpi->node_comm.size()), long(_mpi->node_comm.rank()));
         shm.node_sync();
         for (long id = 0; id < long(Xloc.extent(0)) && k1 > k0; ++id) {

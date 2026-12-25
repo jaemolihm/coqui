@@ -526,17 +526,20 @@ namespace methods {
             _nk_loc_max = std::max(_nk_loc_max, b.nk_loc);
             _batches.push_back(std::move(b));
           }
-          utils::check(_len_max * ns * NP_loc * nbnd <= long(std::numeric_limits<int>::max()),
-                       "thc_solver_comm::two_stage_a2p_t: Y has {} elements, more than the 2^31-1 of an MPI count",
-                       _len_max * ns * NP_loc * nbnd);
           // 3. true if the whole P row is on one node (the same on every rank of the row): Y is summed in shared memory
           auto row_node = _P_row_comm.split_shared();
           if (row_node.size() == _P_row_comm.size()) _P_row_node.emplace(std::move(row_node));
+          // else Y is summed by MPI, whose counts are int
+          utils::check(_P_row_node or _len_max * ns * NP_loc * nbnd <= long(std::numeric_limits<int>::max()),
+                       "thc_solver_comm::two_stage_a2p_t: Y has {} elements, more than the 2^31-1 of an MPI count",
+                       _len_max * ns * NP_loc * nbnd);
         }
 
-        /// Free the work arrays Y and C (the next project allocates them again); communicators, batches and the node window of Y are kept
+        /// Free the work arrays Y (the node window too) and C; the next project allocates them again. Communicators and batches are kept.
+        /// Collective on the P row where Y is in a node window.
         void release_buffers() {
           _Y_ksPb = nda::array<ComplexType, 4>();
+          _Y_win.reset();
           _C_skab = nda::array<ComplexType, 4>();
         }
 
