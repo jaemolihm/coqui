@@ -625,7 +625,7 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
           _Timer.start("PRIM_TO_AUX");
           lift_response_pairs(*field->field_slab, *_stars, pairs, *_fft_k, thc, sDeltaDm_skij.local(),
                               pairs.first, P_origin, Q_origin, _character,
-                              /*ibz_map=*/nullptr, compute_hartree ? &diag_P : nullptr,
+                              compute_hartree ? &diag_P : nullptr,
                               compute_hartree ? &DeltaDm_QQ : nullptr);
           _Timer.stop("PRIM_TO_AUX");
           _Timer.start("EXCHANGE");

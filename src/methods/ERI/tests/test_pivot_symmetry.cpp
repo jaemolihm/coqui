@@ -446,7 +446,7 @@ TEST_CASE("response_pairs_star_law", "[pivot_symmetry]") {
     std::vector<long> diag_P;
     for (long P = 0; P < np; ++P) diag_P.push_back(P);
     nda::array<ComplexType, 1> diag = nda::array<ComplexType, 1>::zeros({np});
-    lift_response_pairs(slab, stars, pairs, fft, c.thc, input, out, p0, q0, c.character, nullptr, &diag_P, &diag);
+    lift_response_pairs(slab, stars, pairs, fft, c.thc, input, out, p0, q0, c.character, &diag_P, &diag);
     double num = 0, den = 0, num_d = 0, den_d = 0;
     for (long k = 0; k < nk; ++k)
       for (long j = 0; j < nc; ++j) {
@@ -545,6 +545,47 @@ static void project_little_group_full(nda::array<ComplexType, 3>& M, pivot_symme
 
 static double frob(nda::array<ComplexType, 3> const& A) {
   double s2 = 0; for (long i = 0; i < A.size(); ++i) s2 += std::norm(A.data()[i]); return std::sqrt(s2);
+}
+
+// Compare, on the pair columns of stars of a subgroup H at Q != 0 (a tile that does not start at pivot 0), the lift of a
+// Q = 0 invariant kernel with the stars of the full group (input on their representatives: the unperturbed G of the LR G^R
+// pair) with the dense kernel A(k) at every k.
+TEST_CASE("response_pairs_parent_lift", "[pivot_symmetry]") {
+  struct lift_case { std::vector<utils::symm_op> parent, H; long n; std::array<double, 3> Q; };
+  const auto c4 = c4_symm_list(), c3 = c3_symm_list();
+  double worst = 0;
+  for (auto const& m : {lift_case{c4, c4, 4, {0.5, 0.5, 0.}}, lift_case{c4, {c4[0], c4[2]}, 4, {0.5, 0., 0.}},
+                        lift_case{c4, {c4[0]}, 4, {0.25, 0., 0.}}, lift_case{c3, c3, 3, {1. / 3., 1. / 3., 0.}}}) {
+    auto c = make_star_case(m.parent, m.n, {0., 0., 0.}, 0, 1);
+    auto& mpi = *c.thc.context;
+    response_stars parent(mpi.comm, c.thc, m.parent, {0., 0., 0.});
+    response_stars stars(mpi.comm, c.thc, m.H, m.Q);
+    const long nk = parent.k.rep.size(), nr = parent.k.representatives.size(), np = c.thc.Np();
+    const long p0 = 2, nP = np - 2, q0 = 1, nQ = np - 3;
+    nda::array<double, 2> lattv = {{1., 0., 0.}, {0., 1., 0.}, {0., 0., 1.}};
+    nda::array<double, 2> kcart = (2.0 * std::numbers::pi) * c.thc.mf->kpts;
+    math::fft::fft_kR_t fft(kcart, lattv, c.thc.mf->grid);
+    response_pairs pairs(stars, *c.thc.mf, false, p0, nP, q0, nQ);
+    const long nc = pairs.cols.size();
+    nda::array<ComplexType, 4> input(1, nr, np, np);
+    for (long s = 0; s < nr; ++s) input(0, s, nda::ellipsis{}) = c.M(parent.k.representatives[s], nda::ellipsis{});
+    math::shm::shared_array<nda::array_view<ComplexType, 3>> slab(std::addressof(mpi.node_comm),
+        std::array<long, 3>{std::min(nr, long(mpi.node_comm.size())), np, np}, false, true);
+    nda::array<ComplexType, 2> out(nk, nc);
+    lift_response_pairs(slab, parent, pairs, fft, c.thc, input, out, p0, q0, parent.invariant_character());
+    double num = 0, den = 0;
+    for (long k = 0; k < nk; ++k)
+      for (long j = 0; j < nc; ++j) {
+        const ComplexType ref = c.A(k, p0 + pairs.cols[j] / nQ, q0 + pairs.cols[j] % nQ);
+        num += std::norm(out(fft.mesh_slot(k), j) - ref);
+        den += std::norm(ref);
+      }
+    const double err = std::sqrt(num / den);
+    app_log(2, "response_pairs_parent_lift |H| {} Q {}: {} pair columns, error {:.3e}", m.H.size(), m.Q[0], nc, err);
+    worst = std::max(worst, err);
+  }
+  app_log(1, "response_pairs_parent_lift: worst {:.3e}", worst);
+  REQUIRE(worst < 1e-12);
 }
 
 // project_little_group (orbit tables) on the 16 pivots of a 4x4x1 mesh under the C4 group at the points x = (1/2, 1/2, 0) (little group:

@@ -544,7 +544,7 @@ struct response_pairs {
 };
 
 /// Gather just the orbit columns needed by the local FFT from dense representative lifts X(k+Q) A(k) X(k)†, under the member
-/// law of response_pairs::gather_star_members. An equilibrium input (`ibz_map`) needs Q = 0.
+/// law of response_pairs::gather_star_members. `input` holds A on every k, or on the k representatives of `stars` only.
 /// Writes rows in lexicographic mesh order of `fft` for k_to_R_mesh_ordered / R_to_k_mesh_ordered.
 /// Optional `diag_P` + `diag_accum` accumulates (2/nk) * sum_k factor(k) * M(op_perm(op(k), P), op_perm(op(k), P))
 /// directly from the already-lifted representative matrices (for field-path LR_HF Coulomb J).
@@ -553,7 +553,6 @@ struct response_pairs {
 inline void lift_response_pairs(auto& slab, response_stars const& stars, response_pairs& pairs,
                                 auto const& fft, auto& thc, auto const& input, auto& output,
                                 long p0, long q0, star_character const& character,
-                                ibz_G_map_t const* ibz_map = nullptr,
                                 std::vector<long> const* diag_P = nullptr,
                                 nda::array<ComplexType, 1>* diag_accum = nullptr,
                                 field_probe_t const* probe = nullptr) {
@@ -565,7 +564,6 @@ inline void lift_response_pairs(auto& slab, response_stars const& stars, respons
   const long batch_cap = tile.extent(0);
   const bool compact = (input.extent(1) == nr && nr < k.rep.size());
   pairs.prepare_lists(pairs.k_lists, k, stars, p0, q0, 0, 0, np);
-  utils::check(!ibz_map || !stars.sewing_left, "lift_response_pairs: the IBZ map of an equilibrium input needs Q = 0");
   nda::array<ComplexType,2> tmp(np, nb);
   const double diag_scale = (diag_P && diag_accum) ? (2.0 / double(k.rep.size())) : 0.0;
   for (long start = 0; start < nr; start += batch_cap) {
@@ -591,15 +589,7 @@ inline void lift_response_pairs(auto& slab, response_stars const& stars, respons
         auto x_sub = x_left(nda::range(r0, r1), nda::range::all);
         auto tmp_sub = tmp(nda::range(0, r1 - r0), nda::range::all);
         auto mat_sub = tile(b, nda::range(r0, r1), nda::range::all);
-        if (ibz_map && input.extent(1) == ibz_map->nk_ibz) {
-          const long ik_ibz = ibz_map->kp_to_ibz(i);
-          if (ibz_map->kp_trev(i))
-            nda::blas::gemm(ComplexType(1), x_sub, nda::transpose(input(0, ik_ibz, nda::ellipsis{})), ComplexType(0), tmp_sub);
-          else
-            nda::blas::gemm(ComplexType(1), x_sub, input(0, ik_ibz, nda::ellipsis{}), ComplexType(0), tmp_sub);
-        } else {
-          nda::blas::gemm(ComplexType(1), x_sub, input(0, compact ? (start + b) : i, nda::ellipsis{}), ComplexType(0), tmp_sub);
-        }
+        nda::blas::gemm(ComplexType(1), x_sub, input(0, compact ? (start + b) : i, nda::ellipsis{}), ComplexType(0), tmp_sub);
         nda::blas::gemm(ComplexType(1), tmp_sub, nda::dagger(x), ComplexType(0), mat_sub);
         g += (r1 - r0);
       }
@@ -608,15 +598,7 @@ inline void lift_response_pairs(auto& slab, response_stars const& stars, respons
       auto x = thc.X(0, 0, i);
       auto x_left = thc.X(0, 0, stars.kpq(i));
       auto matrix = tile(team.rank(), nda::ellipsis{});
-      if (ibz_map && input.extent(1) == ibz_map->nk_ibz) {
-        const long ik_ibz = ibz_map->kp_to_ibz(i);
-        if (ibz_map->kp_trev(i))
-          nda::blas::gemm(ComplexType(1), x_left, nda::transpose(input(0, ik_ibz, nda::ellipsis{})), ComplexType(0), tmp);
-        else
-          nda::blas::gemm(ComplexType(1), x_left, input(0, ik_ibz, nda::ellipsis{}), ComplexType(0), tmp);
-      } else {
-        nda::blas::gemm(ComplexType(1), x_left, input(0, compact ? slot : i, nda::ellipsis{}), ComplexType(0), tmp);
-      }
+      nda::blas::gemm(ComplexType(1), x_left, input(0, compact ? slot : i, nda::ellipsis{}), ComplexType(0), tmp);
       nda::blas::gemm(ComplexType(1), tmp, nda::dagger(x), ComplexType(0), matrix);
     }
     if (probe) { probe->stop("P2A_GEMM"); probe->start("P2A_SYNC"); }

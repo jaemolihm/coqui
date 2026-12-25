@@ -39,22 +39,23 @@
 
 namespace methods {
 
-// G^R(τ) and G^R(β-τ) of the ground state on the pair orbits of the response stars: χ ≡ 1, η = 1, k -> R with the 1/nk convention of f_Rk.
+// G^R(τ) and G^R(β-τ) of the ground state on the pair columns of the response stars, k -> R with the 1/nk convention of f_Rk.
+// G(τ) is invariant at Q = 0: it is given on the k representatives of `parent_stars` (Q = 0, χ ≡ 1, η = 1, the IBZ of the
+// parent mean field) and lifted with the maps of those stars, whatever the wavevector of `stars`.
 static lr_G_R_pair_t build_field_G_pair(
-    nda::array_view<ComplexType,5> const& G, thc_reader_t& thc,
-    response_stars const& stars, std::optional<std::vector<long>> const& cols,
-    ibz_G_map_t const* ibz_map = nullptr) {
+    nda::array_view<ComplexType,5> const& G, thc_reader_t& thc, response_stars const& stars,
+    response_stars const& parent_stars, std::optional<std::vector<long>> const& cols) {
   auto mpi = thc.mpi();
   auto mf = thc.MF();
   auto const& tile = *stars.packed_W;
   const auto [nt,nk,np,nq] = tile.shape;
   const auto [t0,r0,p0,q0] = tile.origin;
-  const long nr = stars.k.representatives.size();
+  const long nr = parent_stars.k.representatives.size();
   const bool full_mesh = math::fft::fft_kR_t::is_full_mp_mesh(mf->kpts(), mf->lattv(), mf->kp_grid());
-  utils::check(G.extent(1) == 1 && full_mesh && ibz_map && G.extent(2) == ibz_map->nk_ibz,
-               "build_field_G_pair: the field G lift requires nspin = 1 (got {}), "
-               "a full Monkhorst-Pack mesh (got {}) and an IBZ G of nk_ibz k-points (G has {}, nk_ibz = {})",
-               G.extent(1), full_mesh, G.extent(2), ibz_map ? ibz_map->nk_ibz : -1L);
+  utils::check(G.extent(1) == 1 && full_mesh && G.extent(2) == nr && !parent_stars.sewing_left,
+               "build_field_G_pair: the field G lift requires nspin = 1 (got {}), a full Monkhorst-Pack mesh (got {}), "
+               "Q = 0 parent stars and G on their {} k representatives (G has {})",
+               G.extent(1), full_mesh, nr, G.extent(2));
 
   // Every host in this time pool owns a replica of the band input.
   auto pool = mpi->comm.split(t0, mpi->comm.rank());
@@ -77,8 +78,8 @@ static lr_G_R_pair_t build_field_G_pair(
   for (long it = 0; it < nt; ++it) {
     auto lift = [&](long idx, lr_G_R_cache& cache) {
       auto out = cache.values(it,0,nda::ellipsis{});
-      lift_response_pairs(slab, stars, pairs, fft, thc, G(idx,nda::ellipsis{}), out, p0,q0,
-                          stars.invariant_character(), ibz_map);
+      lift_response_pairs(slab, parent_stars, pairs, fft, thc, G(idx,nda::ellipsis{}), out, p0,q0,
+                          parent_stars.invariant_character());
       if (nc) {
         fft.k_to_R_mesh_ordered(out, nc % 256 == 0);
         out *= (1.0 / double(nk));
@@ -343,6 +344,7 @@ void lr_driver::lr_setup(
   long packed_G_elements = -1;
   if (K.sigma_G_dW && p.stars && _nkpts > 1 && !utils::debug_gemm_ft()) {
     utils::check(W_ops && W_ops->dW_tRPQ, "field G cache requires the W(t,R) layout");
+    utils::check(p.parent_stars, "lr_driver::lr_setup: response stars need lr_params::parent_stars");
     auto const& stars = *p.stars;
     utils::check(stars.packed_W.has_value(), "field G cache requires the packed W tile of the response stars");
     auto [nt,nr,np,nq] = stars.packed_W->shape;
@@ -472,7 +474,7 @@ void lr_driver::lr_setup(
     _Timer.start("LR_DRIVER_SETUP_G_R");
     utils::memlog("lr_driver::lr_setup: before G^R pair precompute");
     // Field solve (G_cols set): pair on the pivot columns of the star set; otherwise the dense pair
-    _G_pair.emplace(G_cols ? build_field_G_pair(_sG_tskij->local(), thc, *p.stars, G_cols, p.ibz_G_map)
+    _G_pair.emplace(G_cols ? build_field_G_pair(_sG_tskij->local(), thc, *p.stars, *p.parent_stars, G_cols)
                            : lr_precompute_G_R_pair(_sG_tskij->local(), thc, p.ibz_G_map));
     utils::memlog("lr_driver::lr_setup: after G^R pair precompute");
     _Timer.stop("LR_DRIVER_SETUP_G_R");

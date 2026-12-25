@@ -332,7 +332,7 @@ namespace methods {
         if (_spatial) {
           auto first_view = first();
           lift_response_pairs(*_field_slab, *_stars, *_spatial, *_fft_k, thc, DeltaG_tskij(it_global, nda::ellipsis{}),
-                              first_view, P_origin, Q_origin, _character, nullptr, nullptr, nullptr, &probe);
+                              first_view, P_origin, Q_origin, _character, nullptr, nullptr, &probe);
         } else {
           utils::check(!compact_dG, "lr_rpa_pi: compact DeltaG requires field representative lift");
           lr_thc_comm::primary_to_aux(0, 0, DeltaG_tskij(it_global, nda::ellipsis{}),
@@ -406,7 +406,7 @@ namespace methods {
           _Timer.start("PI_LR_PRIM_TO_AUX");
           auto rhs = second();
           lift_response_pairs(*_field_slab, *_stars, pairs, *_fft_k, thc, DeltaG_tskij(it_beta_minus, nda::ellipsis{}),
-                              rhs, P_origin, Q_origin, _character, nullptr, nullptr, nullptr, &probe);
+                              rhs, P_origin, Q_origin, _character, nullptr, nullptr, &probe);
           _Timer.stop("PI_LR_PRIM_TO_AUX");
           _Timer.start("PI_LR_FT_R");
           probe.start("FIELD_FFT");

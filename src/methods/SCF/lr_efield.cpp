@@ -1472,6 +1472,7 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& orig_thc, ptree const& pt,
                  .spin_factor = spin_factor, .z_vector = z_vector, .res = std::move(res)};
   solvers::lr_hf_U_cache hf_U_cache;
   run.settings.ibz_G_map = ibz_G_map;
+  run.settings.parent_stars = field_ibz ? &*scalar_stars : nullptr;  // kept to the end: every solve lifts G on them
   run.settings.hf_U_cache = &hf_U_cache;
   run.settings.iter_params = iter_params;
   run.settings.max_iter = options.max_iter;
@@ -1522,7 +1523,6 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& orig_thc, ptree const& pt,
     ws.reset();
     W_builder->pack(*stars, blocks.get(), *W.ops, /*last=*/true);
     W_builder.reset();
-    scalar_stars.reset();
     lap("4b.2 W operands of the z-subgroup stars");
     ws.emplace(*mpi, &*stars, k_weight, W, std::move(blocks), ns, nb, nt, has_sigma);
   }

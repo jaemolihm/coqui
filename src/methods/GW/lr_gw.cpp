@@ -683,7 +683,7 @@ namespace methods {
             auto G_tau = unpert_G_slice(ibc, it_g);
             if (_spatial)
               lift_response_pairs(*_field_slab, *_stars, *_spatial, *_fft_k, thc, DeltaG_slice,
-                                  _spatial->first, origin[2], origin[3], _character, nullptr, nullptr, nullptr, &probe);
+                                  _spatial->first, origin[2], origin[3], _character, nullptr, nullptr, &probe);
             else {
               utils::check(DeltaG_slice.shape(1) == nkpts,
                            "lr_gw: compact DeltaG requires field representative lift");

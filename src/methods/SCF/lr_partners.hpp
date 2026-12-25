@@ -150,9 +150,16 @@ lr_partner_set find_lr_partners(utils::mpi_context_t<mpi3::communicator>& mpi, s
                                 nda::array_const_view<ComplexType, 5> DeltaH0_mskij);
 
 /**
+ * Q = 0 stars of the full point group on the full-BZ view `thc`: the operations of `parent_ops` that keep the mesh, with the
+ * IBZ k and q points of the parent mean field as representatives. The unperturbed G and W are invariant under them: the W
+ * solve on the parent IBZ and the lift of G (lr_params::parent_stars) use these stars at any Q. Collective on mpi.comm.
+ */
+std::unique_ptr<response_stars> parent_response_stars(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_t& thc,
+                                                      std::vector<utils::symm_op> const& parent_ops);
+
+/**
  * find_lr_partners for a run on the full-BZ view `thc`: the stars of the operations of `parent_ops` that pass
- * mesh_operations, at Q = 0 with the IBZ k and q points of the parent mean field as representatives (as the W solve on the
- * parent IBZ needs them). Called by the linear-response drivers. Collective on mpi.comm.
+ * mesh_operations, at Q = 0 parent_response_stars. Called by the linear-response drivers. Collective on mpi.comm.
  */
 lr_partner_set find_lr_partners(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_t& thc,
                                 std::vector<utils::symm_op> const& parent_ops, std::array<double, 3> const& Q,

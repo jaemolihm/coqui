@@ -223,20 +223,25 @@ lr_partner_set find_lr_partners(utils::mpi_context_t<mpi3::communicator>& mpi, s
   return set;
 }
 
+std::unique_ptr<response_stars> parent_response_stars(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_t& thc,
+                                                      std::vector<utils::symm_op> const& parent_ops) {
+  const std::array<double, 3> Q{0.0, 0.0, 0.0};
+  const auto ops = mesh_operations(nda::array<double, 2>(thc.MF()->kpts_crystal()), parent_ops, Q);
+  auto parent = thc.MF()->parent_mf();
+  utils::check(parent != nullptr, "parent_response_stars: the mean field is not a full-BZ view");
+  std::vector<long> seed_k(parent->nkpts_ibz()), seed_q(parent->nqpts_ibz());
+  std::iota(seed_k.begin(), seed_k.end(), 0L);
+  std::iota(seed_q.begin(), seed_q.end(), 0L);
+  return std::make_unique<response_stars>(mpi.comm, thc, ops, Q, seed_k, seed_q);
+}
+
 lr_partner_set find_lr_partners(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_t& thc,
                                 std::vector<utils::symm_op> const& parent_ops, std::array<double, 3> const& Q,
                                 nda::array_const_view<ComplexType, 5> DeltaH0_mskij) {
+  if (utils::is_q_gamma(nda::array<double, 1>{Q[0], Q[1], Q[2]}))
+    return find_lr_partners(mpi, parent_response_stars(mpi, thc, parent_ops), DeltaH0_mskij);
   const auto ops = mesh_operations(nda::array<double, 2>(thc.MF()->kpts_crystal()), parent_ops, Q);
-  std::vector<long> seed_k, seed_q;
-  if (utils::is_q_gamma(nda::array<double, 1>{Q[0], Q[1], Q[2]})) {
-    auto parent = thc.MF()->parent_mf();
-    utils::check(parent != nullptr, "find_lr_partners: the mean field is not a full-BZ view");
-    seed_k.resize(parent->nkpts_ibz());
-    seed_q.resize(parent->nqpts_ibz());
-    std::iota(seed_k.begin(), seed_k.end(), 0L);
-    std::iota(seed_q.begin(), seed_q.end(), 0L);
-  }
-  return find_lr_partners(mpi, std::make_unique<response_stars>(mpi.comm, thc, ops, Q, seed_k, seed_q), DeltaH0_mskij);
+  return find_lr_partners(mpi, std::make_unique<response_stars>(mpi.comm, thc, ops, Q), DeltaH0_mskij);
 }
 
 void partner_source(utils::mpi_context_t<mpi3::communicator>& mpi, lr_partner_set const& set, long irrep, long alpha,
@@ -701,6 +706,7 @@ std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
   lr_params common = settings;
   common.ibz_G_map = state.ibz_G_map ? &*state.ibz_G_map : nullptr;
   common.hf_U_cache = &hf_U_cache;
+  common.parent_stars = set.group.get();  // Q = 0: the finder's stars are the parent stars
 
   nda::array<long, 1> niter_mode(n_mode);  // largest iteration count of the partners that enter the mode
   niter_mode() = 0;
