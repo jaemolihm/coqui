@@ -231,8 +231,8 @@ namespace methods {
         static_assert(rank==4 or rank==5, "thc_solver_comm::aux_to_primary: Rank != 5 or 4");
         using value_type = typename std::decay_t<Array_primary_t>::value_type;
 
-        // to compensate for reduction
-        O_Iab.win().fence();
+        // to compensate for reduction (node_sync: O_Iab may be a striped array, which has no MPI window)
+        O_Iab.node_sync();
         O_Iab.communicator()->barrier();
         if(O_Iab.node_comm()->root())
           O_Iab.local() /= value_type(O_Iab.internode_comm()->size());
@@ -281,7 +281,7 @@ namespace methods {
           _aux_to_primary_impl(ip,iq,dim0_intra_comm, scl, O_tskPQ_loc, O_tskab_loc, thc, kp_map,  k_org, P_org, Q_org);
         }
         // reduce
-        O_Iab.win().fence();
+        O_Iab.node_sync();
         O_Iab.all_reduce();
       }
 
