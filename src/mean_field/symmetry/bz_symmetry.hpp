@@ -23,7 +23,6 @@
 #define MEANFIELD_BZ_SYMMETRY_HPP
 
 #include <map>
-#include <span>
 #include <string>
 #include "IO/AppAbort.hpp"
 #include "configuration.hpp"
@@ -316,11 +315,11 @@ struct bz_symm
     ngrid = std::accumulate(kp_grid.begin(),kp_grid.end(),1,std::multiplies<>{});
     // MAM: calculate_Qpt_maps below checks the consistency between kpts_crys and Qpts 
     //      e.g. Qpts is a gamma_centered grid containing all kpoint differences.
-    utils::check(nsym_dropped == 0 or nkpts == ngrid,
+    utils::check(symm_list.size() == symm_list_.size() or nkpts == ngrid,
                  "bz_symm: the irreducible k points do not generate the ({},{},{}) k mesh with the {} of {} symmetry operations "
                  "that map the mesh onto itself (the others are not symmetries of a calculation on this mesh). Use a k mesh with "
                  "the symmetry of the crystal, or no symmetry (nosym) in the DFT calculation.",
-                 kp_grid(0), kp_grid(1), kp_grid(2), symm_list.size(), symm_list.size() + nsym_dropped);
+                 kp_grid(0), kp_grid(1), kp_grid(2), symm_list.size(), symm_list_.size());
     utils::check(nkpts == ngrid, " Error: Failed to generate regular k-point grid. Check your input grid (expected tolerance of 1e-6). Otherwise contact developers if youa re sure your input grid is regular. "); 
 
     // Qpts in 1-BZ
@@ -540,10 +539,6 @@ struct bz_symm
   int nqpts = 0;                        // total # of qpts
   int nqpts_ibz = 0;                    // # of qpts in IRBZ
 
-  // # of symmetry operations of the mean field that do not map the k mesh onto itself and are therefore not in symm_list.
-  // Not stored in h5 files.
-  int nsym_dropped = 0;
-
   // full list of kpoints
   // the first nkpts_ibz are the kpoints in the IRBZ
   nda::array<double, 2> kpts;      // in cartesian coordinates
@@ -716,7 +711,7 @@ struct bz_symm
     // drop the operations that do not keep the mesh and renumber the indices into symm_list; maps that use one of them
     // cannot be kept. ks_to_k, Qs and qs_to_q are indexed by position in qsymms.
     auto keep = drop_ops_off_mesh(utils::half_shift(kpts_crys(0,nda::range::all), kp_grid));
-    if(nsym_dropped > 0) {
+    if(symm_list.size() < keep.size()) {
       std::vector<int> new_index(keep.size(), -1);
       for(int i=0, n=0; i<int(keep.size()); ++i)
         if(keep[i]) new_index[i] = n++;
@@ -774,13 +769,12 @@ struct bz_symm
     std::vector<bool> keep(symm_list.size());
     std::vector<utils::symm_op> kept;
     for(size_t i=0; i<symm_list.size(); ++i) {
-      keep[i] = utils::symmetries_keep_mesh(std::span(&symm_list[i], 1), kp_grid, shift);
+      keep[i] = utils::symmetry_keeps_mesh(symm_list[i], kp_grid, shift);
       if(keep[i]) kept.push_back(symm_list[i]);
     }
-    nsym_dropped = symm_list.size() - kept.size();
-    if(nsym_dropped > 0)
+    if(kept.size() < symm_list.size())
       app_log(2, "  {} of {} symmetry operations do not map the k mesh onto itself and are not used.",
-              nsym_dropped, symm_list.size());
+              symm_list.size() - kept.size(), symm_list.size());
     symm_list = std::move(kept);
     return keep;
   }

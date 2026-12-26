@@ -545,19 +545,6 @@ namespace {
       }
   }
 
-  // On a k mesh without Gamma a bz_symm generates its own q list, ordered as a grid and not as the q points of parent.
-  // A full-BZ view or unfolded mean field takes the list and the q tables of parent, whose k order it has: q index j then
-  // is the same point for both, as the THC view and the IBZ seeds of the response assume. Meshes with Gamma use the
-  // k list as q list, the same for both, and are left as built. Called by make_identity_bz_symm and unfold_mf.
-  void inherit_q_list(bz_symm& full, MF const& parent) {
-    auto kpts = parent.kpts();
-    for (long ik = 0; ik < kpts.extent(0); ++ik)
-      if (nda::norm(kpts(ik, nda::range::all)) < 1e-6) return;
-    full.Qpts = parent.Qpts();
-    full.qk_to_k2 = parent.qk_to_k2();
-    full.qminus = parent.qminus();
-  }
-
   bz_symm make_identity_bz_symm(MF const& parent) {
     auto mpi = parent.mpi();
     nda::array<double, 2> latt(3, 3), recv(3, 3);
@@ -574,7 +561,16 @@ namespace {
     std::vector<utils::symm_op> symm_list;
     symm_list.emplace_back(utils::symm_op{E, E, ft});
     bz_symm symm(mpi->comm, true, latt, recv, kp_grid, kpts, symm_list, false);
-    inherit_q_list(symm, parent);
+    // On a k mesh without Gamma a bz_symm generates its own q list, ordered as a grid and not as the q points of parent: take the
+    // list and the q tables of parent, so that q index j is the same point for both, as the THC view and the IBZ seeds of the
+    // response assume. Meshes with Gamma use the k list as q list, the same for both.
+    bool has_gamma = false;
+    for (long ik = 0; ik < kpts.extent(0); ++ik) has_gamma = has_gamma or nda::norm(kpts(ik, nda::range::all)) < 1e-6;
+    if (not has_gamma) {
+      symm.Qpts = parent.Qpts();
+      symm.qk_to_k2 = parent.qk_to_k2();
+      symm.qminus = parent.qminus();
+    }
     return symm;
   }
 
@@ -615,24 +611,7 @@ namespace {
 
     // System of the unfolded mean field: full-BZ k list in the order of mf, identity as the only symmetry
     bdft::bdft_system sys(mf, filename, false);
-    {
-      nda::array<double,2> latt(3,3), recv(3,3);
-      latt() = mf.lattv();
-      recv() = mf.recv();
-      nda::array<double,1> kp_grid(3);
-      for (int i=0; i<3; ++i) kp_grid(i) = mf.kp_grid()(i);
-      nda::array<double,2> kpts(mf.kpts());
-      // Setup trivial symmetry (identity operation only)
-      nda::stack_array<double,3,3> E;
-      E() = 0.0;
-      for (int i=0; i<3; ++i) E(i,i) = 1.0;
-      nda::stack_array<double,3> ft;
-      ft() = 0.0;
-      std::vector<utils::symm_op> symm_list;
-      symm_list.emplace_back(utils::symm_op{E, E, ft});
-      sys._symm = bz_symm(mpi->comm, true, latt, recv, kp_grid, kpts, symm_list, false);
-      inherit_q_list(sys._symm, mf);
-    }
+    sys._symm = make_identity_bz_symm(mf);
     // k_weight of mf is per IBZ k; the unfolded mean field has nkpts equivalent k
     sys.k_weight = nda::array<double,1>(mf.nkpts(), 1.0/double(mf.nkpts()));
     long nkpts = mf.nkpts();
@@ -730,7 +709,7 @@ namespace {
     // parent); no stored index refers to this list
     auto kp_grid = mf.kp_grid();
     auto shift = utils::half_shift(mf.kpts_crystal()(0, nda::range::all), kp_grid);
-    std::erase_if(ops, [&](auto const& op) { return not utils::symmetries_keep_mesh(std::span(&op, 1), kp_grid, shift); });
+    std::erase_if(ops, [&](auto const& op) { return not utils::symmetry_keeps_mesh(op, kp_grid, shift); });
     return ops;
   }
 

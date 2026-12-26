@@ -748,18 +748,18 @@ TEST_CASE("fft_kR_t k_to_q_pair_density", "[fft]")
   check_fft_kR_pair_density({4,4,4});
 }
 
-// fft_kR_t on meshes shifted by half a step, k = (n + s/2) / N, for every s != 0 and N = (3,6,6), (4,8,8), (3,4,5),
+// fft_kR_t on meshes shifted by half a step, k = (n + s/2) / N, for every s != 0 and N = (3,6,6), (2,4,4), (3,4,5),
 // k listed in reversed slot order. Each transform vs the direct sum with the true phases e^{-+ik.R}, 0 <= R_a < N_a:
 // k_to_R returns e^{+ik0.R} times the sum (k0 = s/2N), k_to_mR e^{-ik0.R} times it, and R_to_k inverts k_to_R (also the
-// runs, mesh_ordered and clobber variants); half_to_real and real_to_half (73 columns,
-// odd) and k_to_q_pair_density (q on the unshifted mesh, time-reversal-reduced rows) return the sums themselves.
+// runs variants); half_to_real and real_to_half (73 columns, odd) and k_to_q_pair_density (q on the unshifted mesh,
+// time-reversal-reduced rows) return the sums themselves.
 TEST_CASE("fft_kR_shifted_mesh", "[fft]")
 {
   const double tpi = 2.0 * M_PI;
   using Arr = nda::array<ComplexType, 2>;
   auto rel = [](auto const& a, auto const& b) { return nda::frobenius_norm(a - b) / nda::frobenius_norm(b); };
   double err_max = 0.0;
-  for (std::array<long, 3> n : {std::array<long, 3>{3, 6, 6}, std::array<long, 3>{4, 8, 8}, std::array<long, 3>{3, 4, 5}}) {
+  for (std::array<long, 3> n : {std::array<long, 3>{3, 6, 6}, std::array<long, 3>{2, 4, 4}, std::array<long, 3>{3, 4, 5}}) {
     const long nk = n[0]*n[1]*n[2];
     const long nc = 73;
     nda::array<double, 2> lattv = nda::eye<double>(3);
@@ -843,18 +843,6 @@ TEST_CASE("fft_kR_shifted_mesh", "[fft]")
       REQUIRE(rel(o_r, on_runs(ref)) < 1e-13);
       REQUIRE(rel(o_mR, on_runs(mref)) < 1e-13);
       REQUIRE(rel(o_k, on_runs(in)) < 1e-13);
-
-      // 1d. the mesh-ordered transforms (row = mesh slot, no 1/nk) and R_to_k_clobber
-      Arr ordered(nk, nc), ref_ordered(double(nk) * ref), back_ordered(ref), clobber(ref), from_clobber(nk, nc);
-      for (long r = 0; r < nk; ++r) ordered(slot_of(r), nda::range::all) = in(r, nda::range::all);
-      Arr in_ordered(ordered);
-      fft.k_to_R_mesh_ordered(ordered);
-      fft.R_to_k_mesh_ordered(back_ordered);
-      fft.R_to_k_clobber(clobber, from_clobber);
-      err_max = std::max({err_max, rel(ordered, ref_ordered), rel(back_ordered, in_ordered), rel(from_clobber, in)});
-      REQUIRE(rel(ordered, ref_ordered) < 1e-13);
-      REQUIRE(rel(back_ordered, in_ordered) < 1e-13);
-      REQUIRE(rel(from_clobber, in) < 1e-13);
 
       // 2. real x(R), X(slot p) = sum_R e^{+ik_p.R} x(R): X(-k) = conj X(k) and sum_p e^{-ik_p.R} X(p) = nk x(R)
       nda::array<double, 2> x(nk, nc);

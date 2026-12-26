@@ -753,7 +753,7 @@ private:
    * Called by real_strided_fft (half_to_real, real_to_half).
    */
   void shifted_real_fft(ComplexType* H, double* R, long nc, bool to_real) {
-    const long nkh = nkpts_half(), ld = _pblock + _scratch_pad;
+    const long ld = _pblock + _scratch_pad;
     if (_pscratch.size() == 0) _pscratch.resize(_nk, ld);
     ComplexType* S = _pscratch.data();
     const auto rows = real_to_half_read_rows();

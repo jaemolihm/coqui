@@ -422,7 +422,7 @@ namespace solvers {
     template<typename comm_t>
     void dump_eps_inv_head(const nda::ArrayOfRank<2> auto &eps_inv_head_tq,
                            const nda::ArrayOfRank<1> auto &eps_inv_head_t,
-                           nda::array<double, 2> const& head_qpts,
+                           nda::array_const_view<double, 2> head_qpts,
                            std::string coqui_h5_prefix, long iter,
                            comm_t &comm, mf::MF &mf);
 

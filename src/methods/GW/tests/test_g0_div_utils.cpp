@@ -21,7 +21,6 @@
 
 #undef NDEBUG
 
-#include <map>
 #include <random>
 
 #include "catch2/catch.hpp"
@@ -296,70 +295,6 @@ namespace g0_div_utils_tests {
     return lattv;
   }
 
-  // Column of every point of lattice_mesh_t(lattv, N).Q_bz under the integer isometries (entries -1..1) of the lattice and
-  // inversion, and the first point of every column: the star map of the full point group when lattv is the exact lattice
-  std::pair<nda::array<long, 1>, std::vector<long>> star_map(nda::array<double, 2> const& lattv, std::array<int, 3> N) {
-    lattice_mesh_t g(lattv, N);
-    std::vector<std::array<int, 3>> vectors;
-    for (int i = -1; i <= 1; ++i) for (int j = -1; j <= 1; ++j) for (int k = -1; k <= 1; ++k) vectors.push_back({i, j, k});
-    // metric of the reciprocal vectors
-    auto dot = [&](std::array<int, 3> const& u, std::array<int, 3> const& v) {
-      double s = 0.0;
-      for (int d = 0; d < 3; ++d)
-        s += (u[0]*g.B(0, d) + u[1]*g.B(1, d) + u[2]*g.B(2, d)) * (v[0]*g.B(0, d) + v[1]*g.B(1, d) + v[2]*g.B(2, d));
-      return s;
-    };
-    std::array<std::array<int, 3>, 3> e = {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
-    std::vector<std::array<std::array<int, 3>, 3>> ops;
-    for (auto const& x : vectors) for (auto const& y : vectors) for (auto const& z : vectors) {
-      std::array<std::array<int, 3>, 3> M = {x, y, z};
-      bool isometry = true;
-      for (int i = 0; i < 3; ++i)
-        for (int j = 0; j < 3; ++j) isometry = isometry and std::abs(dot(M[i], M[j]) - dot(e[i], e[j])) < 1e-8;
-      if (isometry) ops.push_back(M);
-    }
-    // mesh indices of every point, c_a = m_a / N_a modulo 1
-    nda::array<double, 2> Binv(3, 3);
-    nda::matrix<double> B(3, 3);
-    B() = g.B;
-    Binv = nda::inverse(B);
-    long nq = g.Q_bz.shape(0);
-    std::vector<std::array<int, 3>> mesh(nq);
-    std::map<std::array<int, 3>, long> index;
-    auto wrap = [&](std::array<int, 3> m) { for (int a = 0; a < 3; ++a) m[a] = ((m[a] % N[a]) + N[a]) % N[a]; return m; };
-    for (long iq = 0; iq < nq; ++iq) {
-      for (int a = 0; a < 3; ++a)
-        mesh[iq][a] = int(std::llround(N[a] * (g.Q_bz(iq,0)*Binv(0,a) + g.Q_bz(iq,1)*Binv(1,a) + g.Q_bz(iq,2)*Binv(2,a))));
-      index[wrap(mesh[iq])] = iq;
-    }
-    nda::array<long, 1> col(nq);
-    col() = -1;
-    std::vector<long> reps;
-    for (long iq = 0; iq < nq; ++iq) {
-      if (col(iq) >= 0) continue;
-      col(iq) = reps.size();
-      reps.push_back(iq);
-      for (auto const& M : ops)
-        for (int sgn : {1, -1}) {
-          // image of the crystal coordinates c under M: (c M)_b = sum_a c_a M_ab
-          std::array<int, 3> m = {0, 0, 0};
-          bool on_mesh = true;
-          for (int b = 0; b < 3; ++b) {
-            double x = 0.0;
-            for (int a = 0; a < 3; ++a) x += double(mesh[iq][a]) * M[a][b] / N[a];
-            x *= sgn * N[b];
-            m[b] = int(std::llround(x));
-            on_mesh = on_mesh and std::abs(x - m[b]) < 1e-8;
-          }
-          if (not on_mesh) continue;
-          auto it = index.find(wrap(m));
-          REQUIRE(it != index.end());
-          if (col(it->second) < 0) col(it->second) = col(iq);
-        }
-    }
-    return {col, reps};
-  }
-
   TEST_CASE("gygi_head_closed_direction_sets", "[methods_gw][div_utils]") {
     // div_utils::head_fit_directions(closed=true) vs the expected number of directions per lattice
     // (6 axes where they are already invariant; fcc adds +-(1,1,1) -> 8; bcc the 12 <110>; hexagonal +-(1,-1,0) -> 8;
@@ -505,9 +440,10 @@ namespace g0_div_utils_tests {
   TEST_CASE("gygi_head_stored_q_independent", "[methods_gw][div_utils]") {
     // The head fit of every treatment on a q list whose points carry random reciprocal vectors vs the same list unshifted,
     // for a model head that is a function of the shortest |q + G| (lattices with |b| ~ 0.6, so that gygi_extrplt has
-    // points below |q| = 0.8), with the columns of the full BZ and of an IBZ (one column per |q + G|), to 1e-10. The rounded
-    // cells (rotated fcc and bcc vectors given to 6 or 7 decimals) take as IBZ the stars of the point group, whose points
-    // have |q + G| equal to 1e-6 only; their head at q = 0 is also compared with that of the exact cell, to 1e-4 (not for gygi_extrplt).
+    // points below |q| = 0.8), with the columns of the full BZ and of an IBZ (one column per |q + G|, which on these
+    // meshes is one per star), to 1e-10. The rounded cells (rotated fcc and bcc vectors given to 6 or 7 decimals) take the IBZ
+    // of the exact cell, as the |q + G| of a star are equal to 1e-6 only; their head at q = 0 is also compared with that of the
+    // exact cell, to 1e-4 (not for gygi_extrplt).
     // Negative control: fitting the stored vectors themselves (as before head_fit_points) gives another value or no point.
     double s3 = std::sqrt(3.0), a = 10.0;
     // name, lattice, mesh, exact lattice of a rounded cell (empty otherwise)
@@ -524,9 +460,10 @@ namespace g0_div_utils_tests {
     std::mt19937 gen(7);
     std::uniform_int_distribution<int> shift(-1, 1);
     for (auto const& [name, lattv, N, exact] : cases) {
-      lattice_mesh_t g(lattv, N);
+      bool rounded = exact.size() > 0;
+      lattice_mesh_t g(lattv, N), ge(rounded ? exact : lattv, N);
       long nq = g.Q_bz.shape(0);
-      nda::array<double, 2> Q_shift = g.Q_bz, Q_min(nq, 3);
+      nda::array<double, 2> Q_shift = g.Q_bz, Q_min(nq, 3), Qe_min(nq, 3);   // Qe_min: of the exact cell
       nda::array<long, 1> full(nq), ibz(nq);
       std::vector<double> ibz_abs;
       std::vector<long> reps;
@@ -534,19 +471,15 @@ namespace g0_div_utils_tests {
         std::array<int, 3> G = {shift(gen), shift(gen), shift(gen)};
         if (nda::norm(g.Q_bz(iq, nda::range::all)) < 1e-10) G = {0, 0, 0};   // q = 0 is stored as exactly zero
         for (int d = 0; d < 3; ++d) Q_shift(iq, d) += G[0]*g.B(0, d) + G[1]*g.B(1, d) + G[2]*g.B(2, d);
-        auto v = utils::head_vector(g.Q_bz(iq, nda::range::all), g.B);
-        Q_min(iq, nda::range::all) = v;
-        double q_abs = std::sqrt(v(0)*v(0) + v(1)*v(1) + v(2)*v(2));
+        Q_min(iq, nda::range::all) = utils::head_vector(g.Q_bz(iq, nda::range::all), g.B);
+        Qe_min(iq, nda::range::all) = utils::head_vector(ge.Q_bz(iq, nda::range::all), ge.B);
+        double q_abs = std::sqrt(utils::abs2_3d(Qe_min(iq, nda::range::all)));
         auto it = std::find_if(ibz_abs.begin(), ibz_abs.end(), [&](double x) { return std::abs(x - q_abs) < 1e-8; });
         full(iq) = iq;
         ibz(iq) = it - ibz_abs.begin();
         if (it == ibz_abs.end()) { ibz_abs.push_back(q_abs); reps.push_back(iq); }
       }
-      bool rounded = exact.size() > 0;
-      if (rounded) {
-        std::tie(ibz, reps) = star_map(exact, N);
-        REQUIRE(long(reps.size()) < nq / 3);
-      }
+      REQUIRE(long(reps.size()) < nq / 3);
       auto model = [&](long ncol, bool is_full) {
         nda::array<ComplexType, 2> eps(3, ncol);
         for (long c = 0; c < ncol; ++c) {
@@ -582,9 +515,7 @@ namespace g0_div_utils_tests {
           CHECK(diff < 1e-10);
           // gygi_extrplt takes one point per distinct |q|, distinct to 1e-8: on a rounded cell a star enters several times
           if (rounded and treatment != "gygi_extrplt") {
-            lattice_mesh_t ge(exact, N);
-            nda::array<double, 2> heads_e(ncol, 3), Qe_min(nq, 3);
-            for (long iq = 0; iq < nq; ++iq) Qe_min(iq, nda::range::all) = utils::head_vector(ge.Q_bz(iq, nda::range::all), ge.B);
+            nda::array<double, 2> heads_e(ncol, 3);
             for (long c = 0; c < ncol; ++c) heads_e(c, nda::range::all) = Qe_min(is_full ? c : reps[c], nda::range::all);
             auto [Qe, cole] = div_utils::head_fit_points(ge.Q_bz, ge.B, q_to_col, heads_e);
             auto val_e = div_utils::extrapolate_fit_points_q0(eps, Qe, cole, ge.lattv, treatment);
@@ -627,30 +558,24 @@ namespace g0_div_utils_tests {
   }
 
   TEST_CASE("gygi_head_old_file_boundary_points", "[methods_gw][div_utils]") {
-    // Heads of the stored q (a THC file without "head_qpts") on the cell a2 = 2 a1 + y, whose stored box points are not the
-    // shortest vectors of their classes: div_utils::head_fit_points lists q and -q where 2 q is a reciprocal vector. The "gygi"
-    // head vs the values of the fit over the stored q list that puts a boundary point on both signs of its direction
-    // (div_utils::extrapolate_gygi_q0 of commit e04d18b4), 2^3 and 4^3 meshes, to 1e-12.
-    double a = 10.0;
-    nda::array<double, 2> lattv = {{a, 0, 0}, {2*a, a, 0}, {0, 0, a}};
-    std::vector<std::pair<int, std::array<ComplexType, 3>>> references = {
-      {2, {ComplexType(-6.958454964201340e-01, 4.605815387175025e-03), ComplexType(-6.119658502752466e-01, 5.460581538717502e-02),
-           ComplexType(-5.280862041303592e-01, 1.046058153871750e-01)}},
-      {4, {ComplexType(-8.087668181930602e-01, 0.0), ComplexType(-7.087668181930602e-01, 0.05),
-           ComplexType(-6.087668181930598e-01, 0.1)}}};
-    for (auto const& [n, reference] : references) {
-      lattice_mesh_t g(lattv, {n, n, n});
-      long nq = g.Q_bz.shape(0);
-      auto eps = make_head(g.Q_bz, 0.4);
-      nda::array<long, 1> full(nq);
-      for (long i = 0; i < nq; ++i) full(i) = i;
-      auto [Q, col] = div_utils::head_fit_points(g.Q_bz, g.B, full, g.Q_bz);
-      auto val = div_utils::extrapolate_fit_points_q0(eps, Q, col, g.lattv, "gygi");
-      for (int w = 0; w < 3; ++w) {
-        INFO(n << "^3, w = " << w << ": " << val(w).real() << " vs " << reference[w].real());
-        CHECK(std::abs(val(w) - reference[w]) < 1e-12);
-      }
-    }
+    // Heads of the stored q (a THC file without "head_qpts") on the cell a2 = 2 a1 + a y, whose stored box points are not the
+    // shortest vectors of their classes: div_utils::head_fit_points lists q and -q where 2 q is a reciprocal vector. On 4^3 every
+    // direction +-b_i then has the points b_i/4 and b_i/2, and the "gygi" line in x = |q|^2 through x1 = |b_i/4|^2 and x2 = 4 x1
+    // of the head a_w + b_w x + c x^2 gives a_w - 4 c x1^2. The mean over i is compared to 1e-12.
+    // Negative control: without the added -q, the directions -b_i have only x1.
+    double a = 10.0, c = 0.4;
+    lattice_mesh_t g({{a, 0, 0}, {2*a, a, 0}, {0, 0, a}}, {4, 4, 4});
+    long nq = g.Q_bz.shape(0);
+    auto eps = make_head(g.Q_bz, c);
+    nda::array<long, 1> full(nq);
+    for (long i = 0; i < nq; ++i) full(i) = i;
+    double x1_squared = 0.0;   // mean over i
+    for (int i = 0; i < 3; ++i) x1_squared += std::pow(utils::abs2_3d(g.B(i, nda::range::all)) / 16.0, 2) / 3.0;
+    auto [Q, col] = div_utils::head_fit_points(g.Q_bz, g.B, full, g.Q_bz);
+    auto val = div_utils::extrapolate_fit_points_q0(eps, Q, col, g.lattv, "gygi");
+    for (int w = 0; w < 3; ++w) CHECK(std::abs(val(w) - (ComplexType(-0.8 + 0.1*w, 0.05*w) - 4.0*c*x1_squared)) < 1e-12);
+    auto one_sided = div_utils::extrapolate_fit_points_q0(eps, g.Q_bz, full, g.lattv, "gygi");
+    CHECK(nda::norm(val - one_sided) > 1e-3);
   }
 
 } // g0_div_utils_tests

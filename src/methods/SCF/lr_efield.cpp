@@ -957,13 +957,7 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
                  "set response_div_treatment to a value with the '_closed' suffix (e.g. 'gygi_closed'), 'gygi_average' or 'ignore_g0', or pass "
                  "field_ibz = false to solve the three field directions.", div);
     if (closed_fit)
-      utils::check(solvers::div_utils::head_directions_closed(
-                       solvers::div_utils::head_fit_directions(mf->Qpts(), mf->lattv(), true), mf->lattv(),
-                       mf::parent_symmetry_from_mf(*orig_mf).R_cart),
-                   "run_lr_efield_calc: the fit directions of the response head '{}' are not closed under the point group of "
-                   "the mean field (operations with matrix entries beyond +-2 in this cell basis, or lattice vectors given with "
-                   "fewer than 6 digits); use a reduced cell, a more precise lattice or "
-                   "response_div_treatment = 'ignore_g0'.", div);
+      solvers::div_utils::check_head_directions_closed(mf->Qpts(), mf->lattv(), *orig_mf, div);
   };
   if (!response_div_treatment.empty()) {
     utils::check(kernel_a.sigma_G_dW,

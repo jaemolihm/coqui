@@ -160,7 +160,8 @@ namespace mf {
   std::vector<utils::symm_op> parent_symmetry_ops(parent_symmetry_t const& ps, MF const& mf);
   std::vector<utils::symm_op> parent_symmetry_ops(boost::mpi3::communicator& comm, MF const& mf);
 
-  /// Build an identity-only full-BZ bz_symm preserving exact k-point order of `parent`.
+  /// Build an identity-only full-BZ bz_symm preserving exact k-point order of `parent` and, on a k mesh without Gamma, its q list
+  /// and q tables. Used by unfold_mf and by the parent_unfold_view reader.
   bz_symm make_identity_bz_symm(MF const& parent);
 
   /// Kohn-Sham matrix of an augmented `parent` at every k, H_full (nspin, nkpts, nb, nb) with nb <= parent.nbnd():

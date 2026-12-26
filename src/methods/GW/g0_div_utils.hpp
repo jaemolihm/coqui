@@ -164,15 +164,9 @@ namespace methods {
         utils::check(head_qpts.shape(0) == nqpts_ibz, "extrapolate_eps_inv_q0: head_qpts must have nqpts_ibz rows");
         auto [Qfit, fit_col] = head_fit_points(mf.Qpts(), mf.recv(), mf.qp_to_ibz(), head_qpts);
 
-        // The closed direction set is built from the lattice and the mesh with bounded matrix entries: it must be closed
-        // under the point group (of the parent for a full-BZ view, which has only the identity), or the head averaged over it
-        // is not invariant
+        // A full-BZ view has only the identity: its point group is that of the parent
         if (div_treatment.find("closed") != std::string::npos and Qfit.shape(0) > 1)
-          utils::check(head_directions_closed(head_fit_directions(Qfit, mf.lattv(), true), mf.lattv(),
-                                              mf::parent_symmetry_from_mf(mf.is_parent_unfold_view() ? *mf.parent_mf() : mf).R_cart),
-                       "extrapolate_eps_inv_q0: the fit directions of '{}' are not closed under the point group of the "
-                       "mean field (operations with matrix entries beyond +-2 in this cell basis, or lattice vectors given with "
-                       "fewer than 6 digits); use a reduced cell or a more precise lattice.", div_treatment);
+          check_head_directions_closed(Qfit, mf.lattv(), mf.is_parent_unfold_view() ? *mf.parent_mf() : mf, div_treatment);
 
         return extrapolate_fit_points_q0(eps_inv_wq, Qfit, fit_col, mf.lattv(), div_treatment, is_lr);
       }
@@ -760,9 +754,8 @@ namespace methods {
        * Whether the set of signed crystal directions n is invariant under the cartesian operations R_cart and inversion:
        * R v and -v must be in the set for every v = sum_a n_a b_a, b_a = 2 pi (row a of the inverse transpose of lattv).
        * head_fit_directions builds its set from the lattice and the mesh alone, with bounded matrix entries, so it can
-       * miss operations of the crystal; a head averaged over such a set is not invariant. Called by extrapolate_eps_inv_q0 for
-       * the '_closed' treatments, and by run_lr_efield before it uses the rotated head of one field direction for the others
-       * (field_ibz).
+       * miss operations of the crystal; a head averaged over such a set is not invariant. Called by
+       * check_head_directions_closed.
        * @param directions - [INPUT] crystal directions, as head_fit_directions returns them
        * @param lattv      - [INPUT] lattice vectors (shape: [3, 3])
        * @param R_cart     - [INPUT] cartesian operations (shape: [nsym, 3, 3])
@@ -796,6 +789,25 @@ namespace methods {
           }
         }
         return true;
+      }
+
+      /**
+       * Aborts unless the closed direction set of the head fit on Qpts is invariant under the point group of symmetric_mf.
+       * Called by extrapolate_eps_inv_q0 for the '_closed' treatments, and by run_lr_efield before it uses the rotated head of
+       * one field direction for the others (field_ibz).
+       * @param Qpts          - [INPUT] cartesian q-points of the fit (shape: [nqpts, 3])
+       * @param lattv         - [INPUT] lattice vectors (shape: [3, 3])
+       * @param symmetric_mf  - [INPUT] mean field with the point group of the crystal
+       * @param div_treatment - [INPUT] named in the message
+       */
+      static void check_head_directions_closed(nda::ArrayOfRank<2> auto const& Qpts, nda::ArrayOfRank<2> auto const& lattv,
+                                               mf::MF const& symmetric_mf, std::string const& div_treatment) {
+        utils::check(head_directions_closed(head_fit_directions(Qpts, lattv, true), lattv,
+                                            mf::parent_symmetry_from_mf(symmetric_mf).R_cart),
+                     "div_treatment '{}': the fit directions of the q -> 0 head are not closed under the point group of the mean "
+                     "field (operations with matrix entries beyond +-2 in this cell basis, or lattice vectors given with fewer than "
+                     "6 digits); use a reduced cell or a more precise lattice (or response_div_treatment = 'ignore_g0' for the head "
+                     "of a response).", div_treatment);
       }
 
       template<nda::ArrayOfRank<2> Array_q_t>

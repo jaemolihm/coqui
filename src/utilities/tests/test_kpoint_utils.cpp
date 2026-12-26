@@ -150,11 +150,11 @@ TEST_CASE("qgrid_without_gamma", "[utilities][kpoint]") {
   }
 }
 
-// symmetries_keep_mesh on the 48 operations of the cubic group (signed permutations C of the cartesian axes), written as symm_op
+// symmetry_keeps_mesh on the 48 operations of the cubic group (signed permutations C of the cartesian axes), written as symm_op
 // in the crystal coordinates of a cell: on the cell a1 = (1,0,0), a2 = (-1/2,1/2,0), a3 = (-1/2,0,1/2) all of them keep the mesh
 // m x 2m x 2m shifted by (1/2,0,0); on the primitive fcc cell only 12 keep the mesh N^3 shifted by (1/2,1/2,1/2). On a shifted
 // mesh that is cubic in the reciprocal axes, the three-fold permutation moves the shift to another axis.
-TEST_CASE("symmetries_keep_mesh", "[utilities][kpoint]") {
+TEST_CASE("symmetry_keeps_mesh", "[utilities][kpoint]") {
   struct op_t { nda::stack_array<double, 3, 3> R; };
   // the 48 operations for the cell with the lattice vectors of the rows of A: x' = M x for the crystal k, R = M^T
   auto cubic_ops = [](nda::array<double, 2> const& A) {
@@ -179,7 +179,7 @@ TEST_CASE("symmetries_keep_mesh", "[utilities][kpoint]") {
   };
   auto count = [](std::vector<op_t> const& ops, nda::array<long, 1> const& grid, std::array<long, 3> s) {
     long n = 0;
-    for (auto const& op : ops) n += utils::symmetries_keep_mesh(std::vector<op_t>{op}, grid, s);
+    for (auto const& op : ops) n += utils::symmetry_keeps_mesh(op, grid, s);
     return n;
   };
 
@@ -187,12 +187,10 @@ TEST_CASE("symmetries_keep_mesh", "[utilities][kpoint]") {
   for (long m : {2, 3, 4}) {
     nda::array<long, 1> grid = {m, 2 * m, 2 * m};
     REQUIRE(count(cubic_cell, grid, {1, 0, 0}) == 48);
-    REQUIRE(utils::symmetries_keep_mesh(cubic_cell, grid, {1, 0, 0}));
   }
   auto fcc = cubic_ops({{0.0, 0.5, 0.5}, {0.5, 0.0, 0.5}, {0.5, 0.5, 0.0}});
   REQUIRE(count(fcc, {4, 4, 4}, {0, 0, 0}) == 48);
   REQUIRE(count(fcc, {4, 4, 4}, {1, 1, 1}) == 12);
-  REQUIRE(not utils::symmetries_keep_mesh(fcc, nda::array<long, 1>{4, 4, 4}, {1, 1, 1}));
   auto sc = cubic_ops({{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}});
   REQUIRE(count(sc, {4, 4, 4}, {1, 1, 1}) == 48);
   REQUIRE(count(sc, {4, 4, 4}, {1, 0, 0}) == 16);   // the operations that keep the x axis

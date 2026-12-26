@@ -106,23 +106,21 @@ inline std::array<long,3> half_shift(nda::ArrayOfRank<1> auto const& x_crys, nda
 }
 
 /**
- * Whether every operation maps the k mesh x = (n + s/2) / N (crystal coordinates) onto itself, x -> R^T x, i.e.
- * y_a N_a - s_a/2 is an integer for y = R^T x and every integer n (1e-6). A mesh with less symmetry than the crystal is
- * not closed under all its operations. Called by bz_symm and parent_symmetry_ops, one operation at a time, to drop those
- * that are not.
+ * Whether the operation maps the k mesh x = (n + s/2) / N (crystal coordinates) onto itself, x -> R^T x, i.e.
+ * y_a N_a - s_a/2 is an integer for y = R^T x and every integer n (1e-6). Called by bz_symm and parent_symmetry_ops, which
+ * drop the operations of the crystal that do not.
  */
-inline bool symmetries_keep_mesh(auto const& symm_list, nda::ArrayOfRank<1> auto const& kp_grid, std::array<long,3> const& s)
+inline bool symmetry_keeps_mesh(auto const& op, nda::ArrayOfRank<1> auto const& kp_grid, std::array<long,3> const& s)
 {
-  for(auto const& op : symm_list)
-    for(int a=0; a<3; ++a) {
-      double y0 = -0.5 * double(s[a]);   // y_a N_a - s_a/2 at n = 0
-      for(int b=0; b<3; ++b) {
-        double c = double(kp_grid(a)) * op.R(b,a) / double(kp_grid(b));   // change of y_a N_a with n_b
-        if(std::abs(c - std::round(c)) > 1e-6) return false;
-        y0 += 0.5 * c * double(s[b]);
-      }
-      if(std::abs(y0 - std::round(y0)) > 1e-6) return false;
+  for(int a=0; a<3; ++a) {
+    double y0 = -0.5 * double(s[a]);   // y_a N_a - s_a/2 at n = 0
+    for(int b=0; b<3; ++b) {
+      double c = double(kp_grid(a)) * op.R(b,a) / double(kp_grid(b));   // change of y_a N_a with n_b
+      if(std::abs(c - std::round(c)) > 1e-6) return false;
+      y0 += 0.5 * c * double(s[b]);
     }
+    if(std::abs(y0 - std::round(y0)) > 1e-6) return false;
+  }
   return true;
 }
 

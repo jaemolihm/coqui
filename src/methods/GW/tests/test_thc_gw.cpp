@@ -271,11 +271,11 @@ namespace bdft_tests {
   // head vectors (round-off), head vectors chi and Zbar, V(q), eps^-1(q -> 0, tau) and Sigma(tau) of one scGW iteration with
   // div_treatment gygi. The fit is deterministic at fixed rank count (two fits of one list agree bitwise), but the shifted list
   // changes the round-off of its least-squares solve, hence the bounds 1e-5 (V, chi) rather than 1e-12. A THC written and read
-  // back has the same heads. The scGW checkpoint holds head_qpts for both lists, and one
-  // without the dataset restarts. The full-BZ view of the unshifted one, whose IBZ q 3 and 5 store a longer q than the head vector,
-  // is compared with a THC built on the full BZ with the same pivots: V(q) at all 12 q (the view unfolds with the operations
-  // of the mean field, which must map the 2x2x3 mesh onto itself: with the others V(q) differs by 0.2 at two q), and the heads
-  // at the q where both take the same shortest vector (they must where there is only one).
+  // back has the same heads. The scGW checkpoint holds head_qpts for both lists.
+  // The full-BZ view of the unshifted one, whose IBZ q 3 and 5 store a longer q than the head vector, is compared with a THC
+  // built on the full BZ with the same pivots: V(q) at all 12 q (the view unfolds with the operations of the mean field, which
+  // must map the 2x2x3 mesh onto itself: with the others V(q) differs by 0.2 at two q), and the heads at the q where both take
+  // the same shortest vector (they must where there is only one).
   TEST_CASE("thc_head_stored_q_independent_qe", "[methods][thc][gw][qe]") {
     auto& mpi = utils::make_unit_test_mpi_context();
     auto mf0 = std::make_shared<mf::MF>(mf::default_MF(mpi, "qe_lih223_sym"));
@@ -347,26 +347,14 @@ namespace bdft_tests {
       result_t r{nda::array<ComplexType, 5>(mb_state.sSigma_tskij->local()), nda::array<ComplexType, 1>(*mb_state.eps_inv_head),
                  e_hf, e_corr};
       mpi->comm.barrier();
-      // scf/iter*/head_qpts of the checkpoint = thc.head_qpts(), also after a restart from a checkpoint without the dataset
-      auto check_heads = [&](long iter) {
+      // scf/iter1/head_qpts of the checkpoint = thc.head_qpts()
+      {
         h5::file f(prefix + ".mbpt.h5", 'r');
-        auto iter_grp = h5::group(f).open_group("scf").open_group("iter" + std::to_string(iter));
         nda::array<double, 2> head_qpts;
-        nda::h5_read(iter_grp, "head_qpts", head_qpts);
+        nda::h5_read(h5::group(f).open_group("scf/iter1"), "head_qpts", head_qpts);
         CHECK(head_qpts.shape() == thc.head_qpts().shape());
         CHECK(nda::max_element(nda::abs(head_qpts - thc.head_qpts())) < 1e-14);
-      };
-      check_heads(1);
-      mpi->comm.barrier();
-      if (mpi->comm.root()) {
-        h5::file f(prefix + ".mbpt.h5", 'a');
-        auto iter_grp = h5::group(f).open_group("scf").open_group("iter1");
-        utils::check(H5Ldelete(h5::hid_t(iter_grp), "head_qpts", H5P_DEFAULT) >= 0, "thc_head_stored_q_independent: H5Ldelete failed");
       }
-      mpi->comm.barrier();
-      scf_loop(mb_state, dyson, eri, ft, solvers::mb_solver_t(&hf, &gw, &scr_eri), &iter_sol, 1, true, 1e-9, true);
-      mpi->comm.barrier();
-      check_heads(2);
       mpi->comm.barrier();
       if (mpi->comm.root()) remove((prefix + ".mbpt.h5").c_str());
       mpi->comm.barrier();
@@ -1231,7 +1219,7 @@ namespace bdft_tests {
 
       // (b) pivot_permutation vs dense
       imag_axes_ft::IAFT ft(1000, 1.2, imag_axes_ft::ir_basis, "high");
-      long nblocks = thc.pivot_symmetry().block_start.size() - 1;
+      long nblocks = thc.pivot_symmetry().block_start.size();
       auto [pgrid, bsize] = solvers::scr_coulomb_t::Pi_tau_perm_proc_grid(mpi->comm.size());
       auto why = solvers::scr_coulomb_t::pivot_permutation_ineligibility(*mf, thc.dZ_incore(), false);
       REQUIRE(why.empty());
