@@ -446,9 +446,9 @@ namespace bdft_tests {
     thc_reader_t thc_ibz(mf_ibz, pt_thc);
     auto mf = std::make_shared<mf::MF>(mf::bdft::bdft_readonly(mf_ibz));
     auto thc = thc_reader_t::make_parent_unfold_view(mf, thc_ibz);
-    // 1. The operations without fractional translation (24, T_d) with χ_g = det R, a one-dimensional representation
+    // 1. All operations (24, T_d: the fixture is made with force_symmorphic) with χ_g = det R, a one-dimensional
+    //    representation
     auto ops = mf::parent_symmetry_ops(mf::parent_symmetry_from_mf(*mf_ibz), *mf);
-    std::erase_if(ops, [](auto const& o) { return nda::max_element(nda::abs(o.ft)) > 1e-8; });
     std::vector<ComplexType> det, one(ops.size(), 1.0);
     for (auto const& o : ops) {
       auto const& R = o.R;
