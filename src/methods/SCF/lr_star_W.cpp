@@ -105,6 +105,9 @@ star_W_builder::star_W_builder(utils::mpi_context_t<mpi3::communicator>& mpi, th
                "star_W_builder: the W solve on the parent IBZ needs nkpts > 1, equal IAFT half grids and "
                "COQUI_DEBUG_GEMM_FT unset");
   step_timer lap;
+  // round-off of W_c = W - V relative to V, in the two checks of W_c below (measured 1e-16 where W_c vanishes, AlN with
+  // no empty state)
+  constexpr double eps_V = 1e-13;
 
   // full-BZ star membership of each parent IBZ q_p
   _parent_q_star.resize(nq_p);
@@ -230,10 +233,13 @@ star_W_builder::star_W_builder(utils::mpi_context_t<mpi3::communicator>& mpi, th
   }
   lap("4 static HSEX dWc0 (node-shared parent W)");
 
-  // Step 5: symmetry check of the parent stars on W_c(iw) of the matrices of this rank (no Z): W_c of a member q of a star
-  // must be the image of W_c of its representative, both built from the parent matrix. The star sets of pack are subgroups
+  // Step 5: symmetry check of the parent stars on W_c(iw) of the matrices of this rank: W_c of a member q of a star
+  // must be the image of W_c of its representative, both built from the parent matrix. The star sets of pack are subgroups.
+  // Bound: ||difference|| <= 1e-7 ||W_c|| + eps_V ||V||. W_c = W - V carries the round-off of V, which alone is left when
+  // W_c vanishes (a band window without empty states)
   {
-    double norms[2]{};
+    const auto V_norm2 = parent_thc.Z_norm2();  // ||image(V(q_p))|| = ||V(q_p)||
+    double norms[3]{};  // |difference|^2, |W_c|^2, |V|^2 over the same images
     std::vector<std::vector<long>> actions_of_qp(nq_p);
     for (long idx = 0; idx < long(group.q.target.size()); ++idx) {
       if (group.q.operation[idx] == 0 && !group.q.anti[idx]) continue;
@@ -257,12 +263,16 @@ star_W_builder::star_W_builder(utils::mpi_context_t<mpi3::communicator>& mpi, th
             norms[0] += std::norm(image_element(mat_r, idx, a, b) - mat_q(a, b));
             norms[1] += std::norm(mat_q(a, b));
           }
+        norms[2] += V_norm2(key / nh);
       }
     }
-    comm.all_reduce_in_place_n(norms, 2, std::plus<>{});
-    const double err = std::sqrt(norms[0] / std::max(norms[1], 1e-300));
-    app_log(2, "response stars: Wc(iw) relative L2 {:.3e}", err);
-    utils::check(err < 1e-7, "response stars: Wc(iw) violates spatial or time-reversal symmetry (relative L2 {:.3e})", err);
+    comm.all_reduce_in_place_n(norms, 3, std::plus<>{});
+    for (long qp = 0; qp < nq_p; ++qp) _W_floor = std::max(_W_floor, eps_V * std::sqrt(V_norm2(qp)) / double(n));
+    const double diff = std::sqrt(norms[0]), Wc_norm = std::sqrt(norms[1]), V_norm = std::sqrt(norms[2]);
+    app_log(2, "response stars: Wc(iw) relative L2 {:.3e}, |difference|/|V| {:.3e}, |Wc|/|V| {:.3e}",
+            diff / std::max(Wc_norm, 1e-300), diff / std::max(V_norm, 1e-300), Wc_norm / std::max(V_norm, 1e-300));
+    utils::check(diff <= 1e-7 * Wc_norm + eps_V * V_norm, "response stars: Wc(iw) violates spatial or time-reversal symmetry "
+                 "(|difference| {:.3e}, |Wc| {:.3e}, |V| {:.3e})", diff, Wc_norm, V_norm);
   }
   lap("5 symmetry check of the stars");
 }
@@ -436,7 +446,7 @@ void star_W_builder::pack(response_stars& stars, solvers::lr_w_irrep_cache* cach
     }
   }
   if (last) _dW_tau.reset();
-  check_real_R(comm, defect, "W_c(τ)");
+  check_real_R(comm, defect, "W_c(τ)", _W_floor);
   ops.dW_tR_orbits.emplace(std::move(W_tR));
   lap("1-2 W(t,R) on the orbits from the Dyson solve");
 

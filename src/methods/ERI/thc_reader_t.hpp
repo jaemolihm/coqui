@@ -1192,6 +1192,19 @@ namespace methods {
       }
     }
 
+    // ||Z(q)||_F^2 of every IBZ q of an in-core reader, from the stored blocks of the ranks (collective, one reduction of
+    // nqpts_ibz doubles). Called by star_W_builder for the round-off scale of its symmetry check of W - Z.
+    nda::array<double, 1> Z_norm2() const {
+      _check_initialized("Z_norm2");
+      utils::check(!_parent_view and _storage == eri_storage_e::incore, "thc_reader_t::Z_norm2: needs an in-core parent THC");
+      nda::array<double, 1> norm2 = nda::zeros<double>(_nqpts_ibz);
+      auto Z_loc = _dZ.local();
+      for (auto [iq, q] : itertools::enumerate(_dZ.local_range(0)))
+        for (auto const& z : Z_loc(iq, nda::ellipsis{})) norm2(q) += std::norm(z);
+      _dZ.communicator()->all_reduce_in_place_n(norm2.data(), norm2.size(), std::plus<>{});
+      return norm2;
+    }
+
     // Semilocal xc-kernel matrix. Only meaningful in the direct (Hartree)
     // channel, where it adds to V(q); it is intentionally reachable only through
     // this accessor and never through Z()/dZ(), so it cannot leak into the

@@ -869,12 +869,14 @@ inline void take_real_R(auto const& z, double* values, std::array<double,2>& def
   }
 }
 
-/// Abort unless max |Im M(R)| <= 1e-7 max |M(R)| over all ranks of comm (the tolerance of the star law check)
-inline void check_real_R(auto& comm, std::array<double,2> defect, std::string const& what) {
+/// Abort unless max |Im M(R)| <= 1e-7 max |M(R)| + floor over all ranks of comm (the tolerance of the star law check).
+/// floor: the round-off of M where it is a difference of larger numbers (W_c = W - V), else 0.
+inline void check_real_R(auto& comm, std::array<double,2> defect, std::string const& what, double floor = 0.0) {
   comm.all_reduce_in_place_n(defect.data(), 2, mpi3::max<>{});
   const double rel = defect[0] > 0.0 ? defect[0] / defect[1] : 0.0;
-  app_log(2, "response stars: {} in R space: max |Im| / max |M| = {:.3e}", what, rel);
-  utils::check(rel <= 1e-7,
+  app_log(2, "response stars: {} in R space: max |Im| / max |M| = {:.3e} (max |Im| {:.3e}, floor {:.3e})", what, rel,
+          defect[0], floor);
+  utils::check(defect[0] <= 1e-7 * defect[1] + floor,
                "response stars: {} is not real in R space (max |Im| / max |M| = {:.3e} > 1e-7): M(k) is not Hermitian or "
                "M(-k) != M(k)^T, or the array has NaN. For G, compute the ground state with thc_symmetry=True.", what, rel);
 }

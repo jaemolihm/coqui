@@ -87,6 +87,7 @@ private:
   response_stars const& _group;
   bool _with_W_full;
   long _n, _nk, _nh;                                    ///< Np, full-BZ k points, stored τ/ω of the bosonic half grid
+  double _W_floor = 0.0;                                ///< round-off of W_c(R) = (W - V)(R): 1e-13 x the RMS element of V(q)
   std::vector<std::vector<long>> _parent_q_star;        ///< full-BZ q of every parent IBZ q
   std::vector<int> _owner;                              ///< (q_p, iω): the rank that solved the matrix
   std::optional<math::shm::shared_array<nda::array_view<ComplexType, 3>>> _Wc;  ///< W_c(q_p, iω) solved on this node
