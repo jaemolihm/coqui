@@ -460,7 +460,7 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
            *, projector_info=None, local_polarizabilities=None, lr_impurity_response=None,
            reuse_W=False, exclude_hartree_head=False, DeltaH_mwskij=None,
            w_irrep_blocks=None, thc_symmetry=False, response_div_treatment=None,
-           perturbation_symmetry=None):
+           perturbation_symmetry=None, save_response=True):
     """
     Run unified linear response calculation.
 
@@ -652,6 +652,9 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
         Write DeltaG_tskij to the checkpoint (default False). It is the largest
         LR dataset; pass True for post-processing that reads it (IBC, finite-difference
         comparisons).
+    save_response : bool, optional
+        Write the response arrays DeltaDm_skij, DeltaF_skij, DeltaVcorr_skij and DeltaSigma_tskij (default True).
+        False: they are not written; the hessian, niter and the other datasets are unchanged.
     hessian : {"none", "plain", "symmetric"}, optional
         Free-energy hessian (default "none"; a bool raises TypeError).
         "plain" writes the plain contraction ``hessian`` (linear in ΔDm; its
@@ -927,6 +930,8 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
         lr_params["response_div_treatment"] = str(response_div_treatment)
     # LR output volume (read by C++ dump_lr). By default DeltaG_tskij is not written and nothing is trimmed.
     lr_params["save_DeltaG"] = bool(save_DeltaG)
+    if not save_response:  # else the C++ default True, or params["save_response"]
+        lr_params["save_response"] = False
     if nbnd_save is not None:
         lr_params["nbnd_save"] = int(nbnd_save)
     if not isinstance(hessian, str):
@@ -1051,7 +1056,10 @@ def run_lr_g0w0(params, h_int, q_vec, DeltaH0_skij, div_treatment=None,
                   gw_mode="full", max_iter=1,
                   unperturbed="mf_dft", split_sigma_terms=True,
                   div_treatment=div_treatment,
-                  save_DeltaG=save_DeltaG, nbnd_save=nbnd_save, thc_symmetry=thc_symmetry)
+                  save_DeltaG=save_DeltaG, nbnd_save=nbnd_save, thc_symmetry=thc_symmetry,
+                  # with thc_symmetry a run that cannot use irrep partners aborts with the reason: the full-BZ fallback
+                  # does not take unperturbed="mf_dft" on the full_bz_view
+                  perturbation_symmetry=True if thc_symmetry else None)
 
 def run_lr_qpgw(params, h_int, q_vec, DeltaH0_skij,
                 gw_mode="full", max_iter=50, tol=1e-8,
