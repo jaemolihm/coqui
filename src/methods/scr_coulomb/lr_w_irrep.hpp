@@ -126,6 +126,15 @@ struct lr_w_irrep_cache {
   static std::pair<std::array<long,3>, std::vector<std::vector<long>>> frequency_ownership(
       long nw, std::vector<double> const& cost, long ranks, long rank, long ranks_per_node);
 
+  // The q lists of the nodes when node b can own the whole q of list b (the second result of frequency_ownership), else
+  // empty. Also read by the memory estimate of lr_driver, with equal costs.
+  static std::vector<std::vector<long>> whole_q_per_node(long nw, std::vector<double> const& cost, long ranks,
+                                                         long ranks_per_node);
+
+  // true: every τ pool of the q-local LR arrays of nt τ points and an (n, n) block lies inside a node of ranks_per_node
+  // ranks (false if ranks_per_node <= 0). The node planes need it: star_W_builder::pack and the estimate of lr_driver.
+  static bool tau_pools_in_node(long ranks, long nt, long n, long ranks_per_node);
+
   // Empty W_full(iω) of shape (nw, nq, n, m) on the frequency layout of the representatives reps, on mpi.comm.
   // reps_pQ: q+Q of each representative, empty at Γ. With it a matrix has two legs and costs the mean of the two.
   // whole_q_per_node: true if the W solve of this buffer runs on the node planes; then whole q go to the nodes where

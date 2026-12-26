@@ -414,8 +414,7 @@ void star_W_builder::pack(response_stars const& stars, solvers::lr_w_irrep_cache
     // true: the W solve of this layout runs on the node planes, which needs equal block-placed nodes and every τ pool
     // inside a node
     const long rpn = mpi.ranks_per_node;
-    const bool node_planes = rpn > 0 &&
-        rpn % (ranks / std::get<0>(utils::lr_W_q_local_dist(ranks, nh, n, rpn))[0]) == 0;
+    const bool node_planes = lr_w_irrep_cache::tau_pools_in_node(ranks, nh, n, rpn);
     if (frequency) {
       full = &cache->frequency_W.emplace(cache->frequency_buffer(mpi, {nh, nr, n, n}, _view_thc, q_slots, qpQ_slots,
                                                                  node_planes, shared_legs));

@@ -5,6 +5,7 @@
 #include <numeric>
 
 #include "methods/scr_coulomb/lr_w_irrep.hpp"
+#include "utilities/lr_utils.hpp"
 
 namespace methods::solvers {
 
@@ -145,15 +146,7 @@ void lr_w_irrep_cache::exchange_planes(utils::mpi_context_t<mpi3::communicator>&
 
 std::pair<std::array<long,3>, std::vector<std::vector<long>>> lr_w_irrep_cache::frequency_ownership(
     long nw, std::vector<double> const& cost, long ranks, long rank, long ranks_per_node) {
-  std::vector<std::vector<long>> nodes;
-  if (ranks_per_node > 0) {
-    nodes = assign_q_to_nodes(cost, ranks / ranks_per_node);
-    for (auto const& list : nodes)
-      if (not frequency_layout(ranks_per_node, nw, list.size())) {
-        nodes.clear();
-        break;
-      }
-  }
+  auto nodes = whole_q_per_node(nw, cost, ranks, ranks_per_node);
   // 1. All ranks split all q
   if (nodes.empty()) return {frequency_slice(nw, ranks, rank, cost), nodes};
   // 2. The ranks of a node split the q of the node
@@ -163,6 +156,21 @@ std::pair<std::array<long,3>, std::vector<std::vector<long>>> lr_w_irrep_cache::
   auto slice = frequency_slice(nw, ranks_per_node, rank % ranks_per_node, node_cost);
   slice[0] = list[slice[0]];
   return {slice, nodes};
+}
+
+std::vector<std::vector<long>> lr_w_irrep_cache::whole_q_per_node(long nw, std::vector<double> const& cost, long ranks,
+                                                                  long ranks_per_node) {
+  if (ranks_per_node <= 0) return {};
+  auto nodes = assign_q_to_nodes(cost, ranks / ranks_per_node);
+  for (auto const& list : nodes)
+    if (not frequency_layout(ranks_per_node, nw, list.size())) return {};
+  return nodes;
+}
+
+bool lr_w_irrep_cache::tau_pools_in_node(long ranks, long nt, long n, long ranks_per_node) {
+  if (ranks_per_node <= 0) return false;
+  const long pools = std::get<0>(utils::lr_W_q_local_dist(ranks, nt, n, ranks_per_node))[0];
+  return ranks_per_node % (ranks / pools) == 0;
 }
 
 std::vector<lr_w_irrep_cache::loan> lr_w_irrep_cache::select_loans(

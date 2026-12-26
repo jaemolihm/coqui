@@ -106,6 +106,18 @@ static auto const& active_W(lr_W_operands const& ops, lr_params const& p) {
   return ops.dW_full_wqPQ;
 }
 
+// The node-plane sizes of `mem` from the q lists of the nodes (lr_w_irrep_cache::node_q) and the nth half-mesh τ points;
+// no list: no node planes. Called by lr_setup and memory_sizes.
+static void set_node_plane_sizes(lr_memory_sizes& mem, std::vector<std::vector<long>> const& node_q, long nth) {
+  mem.planes_nq = mem.planes_nq_node = 0;
+  for (auto const& list : node_q) {
+    mem.planes_nq += long(list.size());
+    mem.planes_nq_node = std::max(mem.planes_nq_node, long(list.size()));
+  }
+  const long nodes = node_q.size();
+  mem.planes_nt_node = nodes > 1 ? (nth + nodes - 1) / nodes : 0;
+}
+
 lr_driver::lr_driver(simple_dyson& dyson, nda::array<double, 1> const& q_vec)
     : _dyson(dyson),
       _mpi(dyson.mpi()),
@@ -396,16 +408,9 @@ void lr_driver::lr_setup(
     mem.orbit_node_factor = busiest_node_share(W.values.size());
     mem.t_node_factor = busiest_node_share(W.values.extent(0) * W.values.extent(1) * long(W.reader->cols.size()));
   } else if (W_ops && W_ops->dW_tRPQ) mem.t_node_factor = busiest_node_share(W_ops->dW_tRPQ->local().size());
-  mem.planes_nq = mem.planes_nq_node = mem.planes_nt_node = 0;
-  if (p.w_irrep_blocks && p.w_irrep_blocks->planes_expected()) {   // true: the W solve runs on the node planes
-    auto const& node_q = p.w_irrep_blocks->node_q;
-    for (auto const& list : node_q) {
-      mem.planes_nq += long(list.size());
-      mem.planes_nq_node = std::max(mem.planes_nq_node, long(list.size()));
-    }
-    const long nth = (_nts + 1) / 2, nodes = long(node_q.size());
-    mem.planes_nt_node = nodes > 1 ? (nth + nodes - 1) / nodes : 0;
-  }
+  // the q lists of the W operands of this run replace the prediction of memory_sizes
+  const bool planes_built = p.w_irrep_blocks && p.w_irrep_blocks->planes_expected();   // true: the W solve runs on the node planes
+  set_node_plane_sizes(mem, planes_built ? p.w_irrep_blocks->node_q : std::vector<std::vector<long>>{}, (_nts + 1) / 2);
   print_memory_estimate(p, mem, run_phases);
   _Timer.stop("LR_DRIVER_PRESETUP");
 
@@ -582,31 +587,35 @@ void lr_driver::allocate_dG_R_caches(const lr_params& p, long Np) {
   // distributed FT copies of ΔΠ, with the redistribute staging of two more if the W blocks have their own layout
   const bool staged = blocks && solvers::lr_scr_coulomb_t::w_blocks_need_own_layout(
       _mpi->comm.size(), (_dyson.FT()->nw_b() + 1) / 2, long(p.stars->q.representatives.size()));
-  const double staging_cap = double(math::nda::redistribute_chunk_cap_bytes());   // of each of the two staging buffers of a redistribute
+  // of each of the two staging buffers of a redistribute
+  const double staging_cap = double(math::nda::redistribute_chunk_cap_bytes());
   const double bytes_W = planes ? (blocks->omega_plane ? 0.0 : (one_host ? 1.0 : 2.0) * bytes_dPi)
                                 : 2.0 * bytes_dPi + (staged ? 2.0 * std::min(bytes_dPi, staging_cap) : 0.0);
-  // W lending (lr_w_irrep_cache::lend_checked): here the legs are read from the parent blocks and none are sent, and on the node planes the
-  // guests work in place; without them a node holds at most max_node_bytes of guest ΔΠ buffers
+  // W lending (lr_w_irrep_cache::lend_checked): here the legs are read from the parent blocks and none are sent, and on the
+  // node planes the guests work in place; without them a node holds at most max_node_bytes of guest ΔΠ buffers
   const bool lending = blocks && blocks->frequency_W;   // true: the frequency layout, whose blocks are shared
   const double bytes_lend = lending && !planes ? double(blocks->max_node_bytes) / double(_mpi->node_comm.size()) : 0.0;
   const double bytes_Sigma_PQ = double(_ns) * _n_resp * g.np * g.nq * B;   // ΔΣ_PQ(s, representatives, P, Q)
   // first and second of the pair buffers of Π and of Σ, and their mirror messages: per output slot of each (q of Π, k of Σ) the
   // pivot pairs of the tile that are sent or received, at most np·nq
-  const double bytes_pairs = (2.0 * 2.0 * nR * ncols + double(g.np * g.nq) * double(p.stars->q.representatives.size() + _n_resp)) * B;
+  const double bytes_pairs =
+      (2.0 * 2.0 * nR * ncols + double(g.np * g.nq) * double(p.stars->q.representatives.size() + _n_resp)) * B;
   const double bytes_slabs = 2.0 * double(Np) * Np * B;   // the node slabs of Π and Σ, one (Np,Np) matrix per rank
   const double bytes_hist = _accel_hist_bytes_per_rank;   // the accelerator history, allocated as the iteration proceeds
-  // Σ's gather of one τ of ΔW, shared by the ranks of a τ pool on a node (lr_gw: _w_slab, not needed if the tiles are closed under the
-  // operations); the node planes have none
-  const double bytes_gather = planes ? 0.0 : double(n_q) * Np * Np * B / std::min(double(Np) * Np / double(g.np * g.nq), double(_mpi->node_comm.size()));
-  const double bytes_other = bytes_dPi + bytes_W + bytes_lend + bytes_Sigma_PQ + bytes_pairs + bytes_slabs + bytes_gather + _a2p_bytes_per_rank + bytes_hist +
-                             _other_phases_bytes_per_rank;
+  // Σ's gather of one τ of ΔW, shared by the ranks of a τ pool on a node (lr_gw: _w_slab, not needed if the tiles are
+  // closed under the operations); the node planes have none
+  const double pool_ranks_on_node = std::min(double(Np) * Np / double(g.np * g.nq), double(_mpi->node_comm.size()));
+  const double bytes_gather = planes ? 0.0 : double(n_q) * Np * Np * B / pool_ranks_on_node;
+  const double bytes_other = bytes_dPi + bytes_W + bytes_lend + bytes_Sigma_PQ + bytes_pairs + bytes_slabs + bytes_gather +
+                             _a2p_bytes_per_rank + bytes_hist + _other_phases_bytes_per_rank;
   // 2. Log the sum per node (rank 0's node) once
   const double ranks = double(_mpi->node_comm.size());
   app_log(2, "response stars: arrays allocated after the dG^R caches, GB on this node: dPi {:.1f}, W solve {:.1f}, Sigma_PQ {:.1f}, "
-             "pair buffers {:.1f}, slabs {:.1f}, dW gather {:.1f}, Sigma projection {:.1f}, accelerator history {:.1f}, W lending (at most) {:.1f}, other phase of this star set beyond this one {:.1f}; sum {:.1f}",
+             "pair buffers {:.1f}, slabs {:.1f}, dW gather {:.1f}, Sigma projection {:.1f}, accelerator history {:.1f}, "
+             "W lending (at most) {:.1f}, other phase of this star set beyond this one {:.1f}; sum {:.1f}",
           ranks * bytes_dPi / 1e9, ranks * bytes_W / 1e9, ranks * bytes_Sigma_PQ / 1e9, ranks * bytes_pairs / 1e9,
-          ranks * bytes_slabs / 1e9, ranks * bytes_gather / 1e9, ranks * _a2p_bytes_per_rank / 1e9, ranks * bytes_hist / 1e9, ranks * bytes_lend / 1e9, ranks * _other_phases_bytes_per_rank / 1e9,
-          ranks * bytes_other / 1e9);
+          ranks * bytes_slabs / 1e9, ranks * bytes_gather / 1e9, ranks * _a2p_bytes_per_rank / 1e9, ranks * bytes_hist / 1e9,
+          ranks * bytes_lend / 1e9, ranks * _other_phases_bytes_per_rank / 1e9, ranks * bytes_other / 1e9);
   auto new_cache = [&] {
     return lr_G_R_cache{nda::array<ComplexType,4>(nt_loc,_ns,nR,ncols),g.t0,g.p0,g.q0,g.np,g.nq,g.orbits->reader->cols};
   };
@@ -1382,7 +1391,6 @@ lr_driver::lr_memory_totals lr_driver::memory_totals(lr_params const& p, lr_memo
   const long nwbh = (nwb % 2 == 0) ? nwb / 2 : nwb / 2 + 1;      // half bosonic ω-grid (W_full)
   const long nth  = (_nts % 2 == 0) ? _nts / 2 : _nts / 2 + 1;   // half τ-grid (W/Π/G^R)
   const long ns   = _ns;
-  const long nki  = _nkpts_ibz;                    // IBZ k-points (equilibrium band-basis arrays)
   const long nkr  = mem.n_resp;                    // response 5D k-points (star representatives or IBZ)
   const long nq   = _nkpts;                        // full-BZ q/R points (distributed aux arrays)
   const long nb   = _nbnd;
@@ -1397,7 +1405,6 @@ lr_driver::lr_memory_totals lr_driver::memory_totals(lr_params const& p, lr_memo
   auto& arrays = totals.arrays;
   double caches_per_node_GiB = 0.0;   // the ΔG^R caches of allocate_dG_R_caches, listed at their full size
 
-  auto band5  = [&](long n0) { return double(n0) * ns * nki * nb * nb; };  // (n0,ns,nk_ibz,nb,nb)
   auto resp5  = [&](long n0) { return double(n0) * ns * nkr * nb * nb; };  // (n0,ns,nkr,nb,nb)
   auto aux4   = [&](long n0) { return double(n0) * nq * NP * NP; };        // (n0,nq,NP,NP)
   auto aux5   = [&](long n0) { return double(n0) * ns * nq * NP * NP; };   // (n0,ns,nq,NP,NP)
@@ -1482,9 +1489,7 @@ lr_driver::lr_memory_totals lr_driver::memory_totals(lr_params const& p, lr_memo
   // though only this one path allocates it.
   if (p.fix_density && _lr_dyson.is_q_gamma()) {
     arrays.push_back({"dG_dmu(τ) = ∂ΔG/∂Δμ (lr_dyson)", shp5r(nt), resp5(nt), true, PERSIST});
-    arrays.push_back({"∂Dm/∂μ (lr_dyson)",
-                      fmt::format("({},{},{},{})", ns, nki, nb, nb),
-                      band5(1), false, PERSIST});
+    arrays.push_back({"∂Dm/∂μ (lr_dyson)", fmt::format("({},{},{},{})", ns, nkr, nb, nb), resp5(1), false, PERSIST});
   }
 
   // --- Persistent, distributed (over global comm), aux basis ~ nk·nt·NP² ---
@@ -1704,12 +1709,14 @@ void lr_driver::print_memory_estimate(lr_params const& p, lr_memory_sizes const&
   _mpi->comm.all_reduce_in_place_n(node.data(), 2, mpi3::max<>{});
   const double needed = totals.later_per_node + totals.step[totals.peak_step] + excess, peak = node[0] + needed;
   const double peak_no_caches = node[0] + totals.later_per_node + totals.step[totals.peak_step] + excess_no_caches - totals.caches_per_node;
-  app_log(1, "  Peak with the unlisted memory included:  {:.1f} GiB/node = {:.1f} in use now (measured) + {:.1f} allocated later; the node allows {:.1f}",
+  app_log(1, "  Peak with the unlisted memory included:  {:.1f} GiB/node = {:.1f} in use now (measured) + {:.1f} allocated later; "
+             "the node allows {:.1f}",
           peak, node[0], needed, -node[1]);
   if (totals.caches_per_node > 0.0)
     app_log(1, "  Without the ΔG^R caches, which are allocated only if they fit:  {:.1f} GiB/node", peak_no_caches);
   if (peak_no_caches > -node[1])
-    app_warning("LR memory: the estimated peak of {:.1f} GiB/node is above the {:.1f} GiB that the node allows (RAM, memory limit of the job). Use more nodes.",
+    app_warning("LR memory: the estimated peak of {:.1f} GiB/node is above the {:.1f} GiB that the node allows (RAM, memory "
+                "limit of the job). Use more nodes.",
                 peak_no_caches, -node[1]);
   app_log(2, "");
 }
@@ -1774,14 +1781,11 @@ lr_memory_sizes lr_driver::memory_sizes(lr_params const& p, lr_slot_sizes const&
   const bool parent_legs = slots.stars && slots.w_blocks && _mpi->comm.size() <= nwbh * slots.n_q;
   if (K.sigma_G_dW && !parent_legs) m.W_full_slots = slots.n_q;
   m.W_full_two_legs = m.W_full_slots > 0 && slots.stars && !_lr_dyson.is_q_gamma();
-  // node planes as star_W_builder::pack and lr_w_irrep_cache::frequency_buffer choose them
-  const long nodes = _mpi->internode_comm.size(), nq_node = (slots.n_q + nodes - 1) / nodes;
-  if (K.sigma_G_dW && slots.stars && slots.w_blocks && _mpi->ranks_per_node > 0 &&
-      solvers::lr_w_irrep_cache::frequency_layout(_mpi->comm.size(), nwbh, slots.n_q) && nq_node < _mpi->ranks_per_node) {
-    m.planes_nq = slots.n_q;
-    m.planes_nq_node = nq_node;
-    m.planes_nt_node = nodes > 1 ? (nth + nodes - 1) / nodes : 0;
-  }
+  // node planes under the conditions of star_W_builder::pack and lr_w_irrep_cache::frequency_buffer, with equal q costs
+  const long ranks = _mpi->comm.size(), rpn = _mpi->ranks_per_node;
+  if (K.sigma_G_dW && slots.stars && slots.w_blocks && solvers::lr_w_irrep_cache::frequency_layout(ranks, nwbh, slots.n_q) &&
+      solvers::lr_w_irrep_cache::tau_pools_in_node(ranks, nwbh, NP, rpn))
+    set_node_plane_sizes(m, solvers::lr_w_irrep_cache::whole_q_per_node(nwbh, std::vector<double>(slots.n_q, 1.0), ranks, rpn), nth);
   m.W_redistribute_staged = slots.stars && slots.w_blocks &&
       solvers::lr_scr_coulomb_t::w_blocks_need_own_layout(_mpi->comm.size(), nwbh, slots.n_q);
   // W lending on the frequency layout of the block cache: at most max_node_bytes (and all the matrices) of legs and as much of guest ΔΠ on
