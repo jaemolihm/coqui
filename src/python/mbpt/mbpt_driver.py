@@ -617,7 +617,8 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
         (needs thc_symmetry=True). None (default): thc_symmetry. Such a run takes that path if it can, else it logs the
         reason and solves every perturbation on the full BZ; with True it aborts with the reason instead. False: the full
         BZ. The path needs: every q on the k mesh; HF, GW0 or GW; iter_alg GCR; with a W, recompute_W and no reuse_W;
-        nspin = npol = 1; an in-core THC with enough closed pivot blocks for the ranks; no fractional translations;
+        nspin = npol = 1; an in-core THC with enough closed pivot blocks for the ranks; with symmetry operations with
+        fractional translations only Q = 0;
         static sources with a common transpose parity ΔV(-k-Q) = ±ΔV(k)^T (even with the ΔW rung); no DeltaX,
         DeltaV_qPQ, embedding, include_xc, exclude_hartree_head, split_sigma_terms or output_aux_fock.
         The output is that of the full-BZ solve, the per-mode datasets rotated from the partners; niter of a mode is the

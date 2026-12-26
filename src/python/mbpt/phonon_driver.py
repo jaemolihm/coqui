@@ -105,8 +105,8 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
         Divergence treatment of the response head Δε⁻¹ at q = 0, for method "GW" (default None: that of the ground state).
         See run_lr, and run_lr_efield for ``efield=True``.
     perturbation_symmetry : bool or None
-        As run_lr (default None: thc_symmetry; True needs thc_symmetry=True). With ``efield=True`` the phonon modes are
-        solved on the full BZ, and True is rejected.
+        As run_lr (default None: thc_symmetry; True needs thc_symmetry=True; with fractional translations the partner
+        path needs q = 0). With ``efield=True`` the phonon modes are solved on the full BZ, and True is rejected.
     save_response : bool
         Write the per-mode response arrays DeltaDm, DeltaF and DeltaSigma (default True). False: they are not written;
         the hessian, niter and the other datasets are unchanged.
