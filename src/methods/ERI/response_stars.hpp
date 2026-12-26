@@ -447,10 +447,11 @@ struct response_pairs {
   struct peer_t { int rank; long begin, end; };   // the pairs [begin, end) of a message buffer go to or come from `rank`
   mpi3::communicator* pool;
   std::vector<long> partner;                             // per output slot, the mesh point -k-Q
-  std::vector<std::vector<unpack_entry>> send_by_g;      // as unpack_by_g; dst_pq is the pair's row in send_buf
-  std::vector<uint32_t> received_pq;                     // the unselected pair of the tile that each row of recv_buf sets
+  std::vector<std::vector<unpack_entry>> send_by_g;      // as unpack_by_g; dst_pq is the pair's index in send_slot
+  std::vector<uint32_t> received_pq;                     // the unselected pairs of the tile, in the order of the peers
   std::vector<peer_t> send_peers, recv_peers;
-  nda::array<ComplexType,2> send_buf, recv_buf;
+  // the messages: peers one after the other, in each the output slots, in each the pairs [begin, end) of the peer
+  nda::array<ComplexType,1> send_slot, send_buf, recv_buf;   // send_slot: all pairs to send of one slot
 
   // Lists for representative matrices whose element 0 is the pivot pair (a0, b0) and whose rows are `stride` apart
   void prepare_lists(star_lists& lists, mesh_stars const& mesh, response_stars const& stars, long p0, long q0,
@@ -582,11 +583,12 @@ struct response_pairs {
       if (from[r].size())
         recv_peers.push_back({r, long(received_pq.size()), long(received_pq.size() + from[r].size())});
       received_pq.insert(received_pq.end(), from[r].begin(), from[r].end());
+      utils::check(long(std::max(to[r].size(), from[r].size()) * output.size()) <= std::numeric_limits<int>::max(),
+                   "response_pairs: a mirror message of more than 2^31 elements");
     }
-    utils::check(std::max(nsend, long(received_pq.size())) * long(output.size()) <= std::numeric_limits<int>::max(),
-                 "response_pairs: a mirror exchange of more than 2^31 elements");
-    send_buf.resize(nsend, output.size());
-    recv_buf.resize(received_pq.size(), output.size());
+    send_slot.resize(nsend);
+    send_buf.resize(nsend * output.size());
+    recv_buf.resize(received_pq.size() * output.size());
   }
 
   // Unnormalized mesh-ordered FFT (omits 1/nkpts; caller folds 1/nkpts into its Hadamard product).
@@ -626,18 +628,20 @@ struct response_pairs {
           set(e, thP[e.p] * thQ[e.q] * src_row[e.rep]);
       }
     };
-    for (long slot = 0; slot < long(output.size()); ++slot) {
+    const long ns = output.size();
+    for (long slot = 0; slot < ns; ++slot) {
       long i = output[slot];
       auto* dst_mat = dst(packed ? slot : i, nda::ellipsis{}).data();
       unpack(i, unpack_by_g, [&](unpack_entry const& e, ComplexType v) { dst_mat[e.dst_pq] = v; });
-      if (pool)
-        unpack(partner[slot], send_by_g, [&](unpack_entry const& e, ComplexType v) { send_buf(e.dst_pq, slot) = v; });
+      if (!pool) continue;
+      unpack(partner[slot], send_by_g, [&](unpack_entry const& e, ComplexType v) { send_slot(e.dst_pq) = v; });
+      for (auto const& s : send_peers)
+        std::copy(send_slot.data() + s.begin, send_slot.data() + s.end, send_buf.data() + s.begin * ns + slot * (s.end - s.begin));
     }
     if (probe) probe->stop("FIELD_UNPACK");
     if (!pool) return;
     // the mirror pairs: A(k)_QP = η A(-k-Q)_PQ, received from the rank that computed (P,Q)
     if (probe) probe->start("FIELD_MIRROR");
-    const long ns = output.size();
     std::vector<MPI_Request> requests(recv_peers.size() + send_peers.size());
     long n = 0;
     for (auto const& r : recv_peers)
@@ -649,8 +653,10 @@ struct response_pairs {
     MPI_Waitall(int(n), requests.data(), MPI_STATUSES_IGNORE);
     for (long slot = 0; slot < ns; ++slot) {
       auto* dst_mat = dst(packed ? slot : output[slot], nda::ellipsis{}).data();
-      for (long m = 0; m < long(received_pq.size()); ++m)
-        dst_mat[received_pq[m]] = double(character.eta) * recv_buf(m, slot);
+      for (auto const& r : recv_peers) {
+        auto const* src = recv_buf.data() + r.begin * ns + slot * (r.end - r.begin);
+        for (long m = r.begin; m < r.end; ++m) dst_mat[received_pq[m]] = double(character.eta) * src[m - r.begin];
+      }
     }
     if (probe) probe->stop("FIELD_MIRROR");
   }
