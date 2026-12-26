@@ -24,6 +24,7 @@
 #include <array>
 #include <memory>
 #include <string>
+#include <variant>
 #include <utility>
 #include <vector>
 
@@ -148,7 +149,7 @@ lr_source_overlaps source_overlaps(utils::mpi_context_t<mpi3::communicator>& mpi
 
 /**
  * The common transpose parity η of the sources, ΔV(-k-Q) = η ΔV(k)^T, from <ΔV_m|Θ ΔV_m>: +1 or -1, or 0 if the
- * rms of ‖Θ ΔV_m - η ΔV_m‖ / ‖ΔV_m‖ reaches 1e-4 for both. Called by find_lr_partners.
+ * rms of ‖Θ ΔV_m - η ΔV_m‖ / ‖ΔV_m‖ reaches 1e-4 for both, or if all sources vanish. Called by find_lr_partners.
  */
 int transpose_parity(lr_source_overlaps const& overlaps);
 
@@ -257,7 +258,8 @@ struct lr_partner_options {
 
 /**
  * Why a run cannot take the partner path, as far as the mean field, the THC and the options show it, or "" if it can.
- * Not covered, since it needs the sources: a common η (lr_partner_set::eta), and η = -1 with a ΔW rung.
+ * Not covered, since it needs the sources: a common η (lr_partner_set::eta), and η = -1 with a ΔW rung; run_lr_partners
+ * returns those.
  *
  * Called by the linear-response drivers before any work, to choose the path or to abort with the reason. Collective (the
  * pivot symmetry of the THC is built on first use).
@@ -321,8 +323,10 @@ void add_partner_response(partner_rotation_t const& rotation, mf::irrep_partners
  * Called by run_lr_calc (and through it run_phonon_calc) after partner_path_ineligible_reason gave no reason. Kept apart
  * from the mode loop of run_lr_calc, which solves every mode on the full-BZ view: state, W operands and response arrays
  * differ. With settings.fix_density at Q = 0, Δμ and its response head are those of the identity irrep, every other irrep has Δμ = 0
- * by symmetry. Aborts if the sources have no common transpose parity, or if it is odd with the ΔW rung. Returns niter (the
- * largest iteration count of the partners that enter the mode) and Δμ per user mode. Collective on mpi->comm.
+ * by symmetry. Returns niter (the
+ * largest iteration count of the partners that enter the mode) and Δμ per user mode. If the sources have no common
+ * transpose parity, or it is odd with the ΔW rung, returns that reason instead, before anything is loaded or written, and
+ * the caller aborts or solves on the full BZ. Collective on mpi->comm.
  *
  * @param thc                - [INPUT] the THC of the full-BZ view
  * @param Q                  - [INPUT] wavevector of the sources in crystal coordinates, a difference of k mesh points
@@ -331,7 +335,8 @@ void add_partner_response(partner_rotation_t const& rotation, mf::irrep_partners
  *                             save_DeltaG (the per-mode output has ΔG)
  * @param DeltaH0_mskij_root - [INPUT] (nmodes, ns, nk, nb, nb) on every k, root only
  */
-std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
+using lr_partner_result = std::variant<std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>>, std::string>;
+lr_partner_result run_lr_partners(
     std::shared_ptr<utils::mpi_context_t<mpi3::communicator>> const& mpi, thc_reader_t& thc, imag_axes_ft::IAFT& ft,
     std::array<double, 3> const& Q, lr_params const& settings, lr_partner_options const& options,
     std::optional<nda::array<ComplexType, 5>> const& DeltaH0_mskij_root);

@@ -609,21 +609,30 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
         symmetry, especially at time-reversal-invariant momenta (TRIM), and cause differences from
         dense results; these depend on the number of ranks, since the halves are cut at the pivot blocks of the ranks.
         Requires gw_mode="full", nspin = npol = 1, no DeltaX_left/DeltaX_right,
-        no dynamic source and no local projection. Defaults to thc_symmetry with gw_mode="full".
+        no dynamic source and no local projection. Used on the full BZ only (see perturbation_symmetry), where it
+        defaults to thc_symmetry with gw_mode="full"; off by default if the partner path was left because the sources
+        are not even under time reversal.
     perturbation_symmetry : bool or None, optional
-        True: solve one partner per irrep of the sources on the k and q stars of its subgroup H, with W from the IBZ
-        (every q on the k mesh; HF, GW0, GW; iter_alg GCR; needs thc_symmetry=True). A run that cannot take that path aborts with the
-        reason. The output is that of the full-BZ solve, the per-mode datasets rotated from the partners; output_aux_fock
-        is rejected; tr_pairing does not apply. fix_density acts only at q = 0, on the totally symmetric part (every other irrep has Δμ = 0). False or None
-        (default): every perturbation is solved on the full-BZ view.
+        Solve one partner per irrep of the sources on the k and q stars of its subgroup H, with W from the IBZ
+        (needs thc_symmetry=True). None (default): thc_symmetry. Such a run takes that path if it can, else it logs the
+        reason and solves every perturbation on the full BZ; with True it aborts with the reason instead. False: the full
+        BZ. The path needs: every q on the k mesh; HF, GW0 or GW; iter_alg GCR; with a W, recompute_W and no reuse_W;
+        nspin = npol = 1; an in-core THC with enough closed pivot blocks for the ranks; no fractional translations;
+        static sources with a common transpose parity ΔV(-k-Q) = ±ΔV(k)^T (even with the ΔW rung); no DeltaX,
+        DeltaV_qPQ, embedding, include_xc, exclude_hartree_head, split_sigma_terms or output_aux_fock.
+        The output is that of the full-BZ solve, the per-mode datasets rotated from the partners; niter of a mode is the
+        largest count of the partners that enter it; tr_pairing does not apply. fix_density acts only at q = 0, on the
+        totally symmetric part (every other irrep has Δμ = 0).
         With the default "gygi" response head, the head term of ΔΣ of a mode that is not totally symmetric is zero here
         (by symmetry), while the full-BZ solve has a spurious one: the per-mode ΔΣ differ by it (about 1e-3 to 1e-2
         relative), and through it, much less, ΔDm, ΔF and the hessian (diamond 4^3: 7e-6 and 2e-6).
     thc_symmetry : bool, optional
         Use the symmetry among the THC points (default False): pass the THC and ground state of a symmetry-reduced (IBZ)
         mean field, both made with thc_symmetry=True; ΔH0 and the outputs are on the full BZ (mf.full_bz_view()).
-        h_int is replaced by its full-BZ view in memory, recompute_W is on and, with gw_mode="full" (method="GW"), tr_pairing
-        and w_irrep_blocks too (tr_pairing not with DeltaH_mwskij or nspin = 2). An option given explicitly wins: a ΔH0 that is not time-reversal even needs tr_pairing=False.
+        h_int is replaced by its full-BZ view in memory, recompute_W is on, perturbation_symmetry is taken where it can be
+        and, with gw_mode="full" (method="GW"), w_irrep_blocks is on, and tr_pairing on the full BZ (not with DeltaH_mwskij
+        or nspin = 2). An option given explicitly wins: on the full BZ a ΔH0 that is not time-reversal even needs
+        tr_pairing=False.
         A view does not take DeltaX, DeltaV_qPQ or a local projection.
     w_irrep_blocks : bool, optional
         In full GW, apply equilibrium W in little-group blocks. Requires closed pivots and stored parent
@@ -865,11 +874,9 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
         raise ValueError("run_lr: perturbation_symmetry=True needs thc_symmetry=True (the THC of the symmetry-reduced mean field).")
     if thc_symmetry:
         h_int = _full_bz_h_int(h_int, "run_lr")
-    # thc_symmetry sets the options that are not given; the two ΔW options exist for the full kernel only
+    # thc_symmetry sets the options that are not given (C++ sets tr_pairing and perturbation_symmetry, which depend on
+    # the path); the ΔW options exist for the full kernel only
     full_kernel = (gw_mode == "full") if method is None else (method == "GW")
-    if tr_pairing is None:  # tr_pairing takes neither a dynamic source nor nspin = 2
-        tr_pairing = (thc_symmetry and full_kernel and not has_dynamic_source and h_int.nspin() == 1
-                      and not perturbation_symmetry)
     w_irrep_blocks = (thc_symmetry and full_kernel) if w_irrep_blocks is None else w_irrep_blocks
     recompute_W = (thc_symmetry and screened_interaction_file is None) if recompute_W is None else recompute_W
     if recompute_W and screened_interaction_file is not None:
@@ -920,7 +927,11 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
     # Unperturbed reference and split-term output (one-shot G0W0@DFT).
     lr_params["unperturbed"] = str(unperturbed)
     lr_params["split_sigma_terms"] = bool(split_sigma_terms)
-    lr_params["tr_pairing"] = bool(tr_pairing)
+    lr_params["thc_symmetry"] = bool(thc_symmetry)
+    if tr_pairing is None:  # unset: chosen in C++; a key of params does not count
+        lr_params.pop("tr_pairing", None)
+    else:
+        lr_params["tr_pairing"] = bool(tr_pairing)
     lr_params["w_irrep_blocks"] = bool(w_irrep_blocks)
     if perturbation_symmetry is not None:
         lr_params["perturbation_symmetry"] = bool(perturbation_symmetry)

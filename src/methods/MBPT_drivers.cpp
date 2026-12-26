@@ -1298,6 +1298,11 @@ std::optional<double> read_fixed_mu(mpi_context_t& mpi,
  *                          (default false; release_lr_W_cache() drops them).
  *                          The caller guarantees that the kept W belongs to
  *                          this call's ground state, THC and projector
+ *   perturbation_symmetry  solve one partner per irrep of the sources on response stars (run_lr_partners). Unset:
+ *                          thc_symmetry; a run that cannot take that path solves on the full BZ. true: abort then
+ *   thc_symmetry           true: h_int is the full-BZ view of a THC with the symmetry among its points (default false)
+ *   tr_pairing             on the full BZ, evaluate ΔW, ΔΠ and ΔΣ on time-reversal pairs. Unset: true iff thc_symmetry
+ *                          with a ΔW rung, no ΔH(iω), nspin = 1 and sources not found to be uneven under time reversal
  *   translate_home_cell    translate the local projector to the home cell (default false;
  *                          read only when the local projection is requested)
  *   response_div_treatment div_treatment of the head of the response Δε⁻¹ (ΔW rung, in the G·ΔW term of ΔΣ; used at q = 0
@@ -1352,8 +1357,11 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
                "run_lr_calc: unperturbed must be 'checkpoint' or 'mf_dft', got '{}'", unperturbed);
   // One-shot G0W0: store the two ΔΣ terms (dG0·W0, G0·dW0) separately.
   auto split_sigma_terms = io::get_value_with_default<bool>(pt, "split_sigma_terms", false);
-  // ΔW on the representatives of the TR pairs {q, -(q+Q)} (TR-even static perturbations)
-  auto tr_pairing = io::get_value_with_default<bool>(pt, "tr_pairing", false);
+  // ΔW on the representatives of the TR pairs {q, -(q+Q)} (TR-even static perturbations); unset: chosen with the path below
+  std::optional<bool> tr_pairing_option;
+  if (io::check_child_exists(pt, "tr_pairing")) tr_pairing_option = io::get_value<bool>(pt, "tr_pairing", "tr_pairing");
+  // true: h_int is the full-BZ view that Python made of a THC with the symmetry among its points
+  const bool thc_symmetry = io::get_value_with_default<bool>(pt, "thc_symmetry", false);
   auto max_iter = io::get_value_with_default<int>(pt, "max_iter", 50);
   auto tol = io::get_value_with_default<double>(pt, "tol", 1e-8);
   utils::check(tol >= 0.0, "run_lr_calc: tol must be >= 0, got {}.", tol);
@@ -1633,9 +1641,19 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
                unperturbed, input_grp, input_file);
 
   // perturbation_symmetry: one irrep partner per solve on the stars of its subgroup, W from the IBZ (run_lr_partners).
-  // A run that the mean field, the THC or the options exclude is rejected before anything is written; the checks that need
+  // Unset: thc_symmetry. A run that cannot take that path aborts if it was asked for, else every perturbation is solved on
+  // the full BZ. The mean field, the THC and the options are checked here, before anything is written; the checks that need
   // the sources (run_lr_partners) come after record_lr_grid has written the grid to an output without one.
-  const bool partner_path = io::get_value_with_default<bool>(pt, "perturbation_symmetry", false);  // true only if asked for
+  std::optional<bool> perturbation_symmetry;
+  if (io::check_child_exists(pt, "perturbation_symmetry"))
+    perturbation_symmetry = io::get_value<bool>(pt, "perturbation_symmetry", "perturbation_symmetry");
+  bool partner_path = perturbation_symmetry.value_or(thc_symmetry);
+  auto leave_partner_path = [&](std::string const& reason) {
+    utils::check(!perturbation_symmetry.value_or(false),
+                 "run_lr_calc: perturbation_symmetry = true, but the run cannot take the irrep-partner path: {}.", reason);
+    app_log(1, "run_lr_calc: the symmetry is not used for the perturbations ({}); they are solved on the full BZ.", reason);
+    partner_path = false;
+  };
   lr_partner_options partner_options;
   lr_params partner_settings;
   if (partner_path) {
@@ -1665,8 +1683,7 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
         .nbnd_save = nbnd_save, .replace_lr_results = replace_lr_results};
     const auto reason = partner_path_ineligible_reason(eri.corr_eri->get(), {q_vec(0), q_vec(1), q_vec(2)}, partner_settings,
                                                        partner_options);
-    utils::check(reason.empty(), "run_lr_calc: perturbation_symmetry = true, but the run cannot take the irrep-partner path: {}.",
-                 reason);
+    if (!reason.empty()) leave_partner_path(reason);
   }
 
   utils::TimerManager lr_init_timer;
@@ -1682,15 +1699,28 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
 
   record_lr_grid(*mpi, prefix, output, ft, /*replaces_results=*/replace_lr_results);
 
+  // true: tr_pairing, unless given, is set for the full BZ
+  bool tr_pairing_default = thc_symmetry;
   if (partner_path) {
     app_log(2, "run_lr_calc timer: {:<52s} {:9.3f} s", "input checks, read_iaft, output grid", MPI_Wtime() - start);
-    if (tr_pairing) app_log(1, "run_lr_calc: tr_pairing applies to the full-BZ view only; the transpose is part of the stars");
-    auto [niter, Delta_mu] = run_lr_partners(mpi, eri.corr_eri->get(), ft, {q_vec(0), q_vec(1), q_vec(2)},
-                                            partner_settings, partner_options, DeltaH0_mskij_root);
-    app_log(2, "run_lr_calc timer: {:<52s} {:9.3f} s", "total", MPI_Wtime() - start);
-    utils::memlog("run_lr_calc: exit (irrep partners)");
-    return std::make_tuple(std::move(niter), std::move(Delta_mu));
+    auto result = run_lr_partners(mpi, eri.corr_eri->get(), ft, {q_vec(0), q_vec(1), q_vec(2)},
+                                  partner_settings, partner_options, DeltaH0_mskij_root);
+    if (auto const* reason = std::get_if<std::string>(&result)) {
+      // The sources are not even under time reversal, which tr_pairing needs
+      leave_partner_path(*reason);
+      tr_pairing_default = false;
+    } else {
+      if (tr_pairing_option.value_or(false))
+        app_log(1, "run_lr_calc: tr_pairing applies to the full-BZ view only; the transpose is part of the stars");
+      auto& [niter, Delta_mu] = std::get<0>(result);
+      app_log(2, "run_lr_calc timer: {:<52s} {:9.3f} s", "total", MPI_Wtime() - start);
+      utils::memlog("run_lr_calc: exit (irrep partners)");
+      return std::make_tuple(std::move(niter), std::move(Delta_mu));
+    }
   }
+  // On the full BZ, thc_symmetry also sets tr_pairing for the ΔW rung; it takes neither a dynamic source nor nspin = 2
+  const bool tr_pairing = tr_pairing_option.value_or(tr_pairing_default && total_kernel.sigma_G_dW && !has_dynamic_source &&
+                                                     mf->nspin() == 1);
 
   // Dyson solver and the unperturbed F, Σ, μ, G(τ), Dm, G(iω)
   auto state = load_lr_unperturbed_state(*mpi, *mf, ft, h0_source, prefix, input_grp, input_iter, unperturbed,

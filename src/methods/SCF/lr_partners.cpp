@@ -166,8 +166,7 @@ int transpose_parity(lr_source_overlaps const& overlaps) {
   const long n_g = overlaps.M.extent(0) - 1, n_mode = overlaps.M.extent(1);
   const auto norm = mf::mode_norms(nda::matrix<ComplexType>(overlaps.M(0, nda::ellipsis{})));
   const long n_nonzero = n_mode - std::count(norm.begin(), norm.end(), 0.0);
-  utils::check(n_nonzero > 0, "transpose_parity: all sources vanish");
-  int parity = 0;
+  int parity = 0;  // stays 0 if all sources vanish
   for (int eta : {1, -1}) {
     double miss = 0.0;
     for (long m = 0; m < n_mode; ++m)
@@ -183,10 +182,7 @@ lr_partner_set partners_from_overlaps(utils::mpi_context_t<mpi3::communicator>& 
   set.group = std::move(group);
   set.eta = eta;
   set.overlaps = S_gmn;
-  if (eta == 0) {
-    app_log(1, "Irrep partners: the sources have no common transpose parity ΔV(-k-Q) = ±ΔV(k)^T");
-    return set;
-  }
+  if (eta == 0) return set;
   auto const& ops = set.group->operations;
   const long n_g = ops.size(), n_mode = S_gmn.extent(1);
   const auto product = utils::symm_product_table(ops);
@@ -742,7 +738,7 @@ std::string partner_path_ineligible_reason(thc_reader_t& thc, std::array<double,
   return "";
 }
 
-std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
+lr_partner_result run_lr_partners(
     std::shared_ptr<utils::mpi_context_t<mpi3::communicator>> const& mpi, thc_reader_t& thc, imag_axes_ft::IAFT& ft,
     std::array<double, 3> const& Q_input, lr_params const& settings, lr_partner_options const& options,
     std::optional<nda::array<ComplexType, 5>> const& DeltaH0_mskij_root) {
@@ -770,29 +766,7 @@ std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
   const bool gamma = utils::is_q_gamma(q_vec);
   const long ns = mf->nspin(), nk = mf->nkpts(), nb = mf->nbnd();
 
-  // 1. Unperturbed state: G, Σ, F on the IBZ. The first all-to-all of a communicator sets up its connections: one byte to
-  //    every rank here times that setup apart from the state
-  {
-    // Alltoallv, which exchanges between all pairs of ranks (a 1-byte Alltoall uses a log(n) algorithm)
-    std::vector<char> send(mpi->comm.size(), 0), recv(mpi->comm.size());
-    std::vector<int> count(mpi->comm.size(), 1), displ(mpi->comm.size());
-    std::iota(displ.begin(), displ.end(), 0);
-    MPI_Alltoallv(send.data(), count.data(), displ.data(), MPI_CHAR, recv.data(), count.data(), displ.data(), MPI_CHAR,
-                  mpi->comm.get());
-  }
-  lap("1 connection setup (1-byte all-to-all)");
-  utils::TimerManager init_timer;
-  for (auto timer : {"LR_INIT_DYSON", "LR_INIT_READ_SCF", "LR_INIT_UPDATE_G"}) init_timer.add(timer);
-  auto state = load_lr_ibz_state(*mpi, *mf, ft, options.h0_source, options.prefix, options.input_grp, options.input_iter,
-                                 init_timer);
-  { auto released = std::move(state.sF_skij); }
-  { auto released = std::move(state.sSigma_tskij); }
-  lap("1 unperturbed state on the IBZ");
-  for (auto [label, timer] : {std::pair{"read the checkpoint", "LR_INIT_READ_SCF"}, std::pair{"Dyson", "LR_INIT_DYSON"},
-                              std::pair{"G update", "LR_INIT_UPDATE_G"}})
-    app_log(2, "run_lr_partners timer:   of it {:<46s} {:9.3f} s", label, init_timer.elapsed(timer));
-
-  // 2. The sources ΔV_m on every k, node-shared
+  // 1. The sources ΔV_m on every k, node-shared
   long n_mode = 0;
   if (mpi->comm.root()) {
     utils::check(DeltaH0_mskij_root.has_value(), "run_lr_partners: DeltaH0_mskij must be provided on the MPI global root");
@@ -804,15 +778,14 @@ std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
   }
   mpi->comm.broadcast_n(&n_mode, 1, 0);
   auto sDeltaH0 = math::shm::make_shared_from_root_input<ComplexType, 5>(*mpi, DeltaH0_mskij_root);
-  lap("2 sources on the full BZ");
+  lap("1 sources on the full BZ");
 
-  // 3. Irreps, partners and their subgroups H
+  // 2. Irreps, partners and their subgroups H
   const auto parent_ops = mf::parent_symmetry_ops(mf::parent_symmetry_from_mf(parent), *mf);
   auto set = find_lr_partners(*mpi, thc, parent_ops, Q, sDeltaH0.local());
-  utils::check(set.eta != 0, "run_lr_partners: perturbation_symmetry: the sources have no common transpose parity "
-                             "ΔV(-k-Q) = ±ΔV(k)^T");
-  utils::check(!(set.eta < 0 && kernel.sigma_G_dW),
-               "run_lr_partners: perturbation_symmetry: sources odd under the transpose (eta = -1) with the ΔW rung");
+  // the two conditions of the path that need the sources (see partner_path_ineligible_reason for the others)
+  if (set.eta == 0) return "the sources have no common transpose parity ΔV(-k-Q) = ±ΔV(k)^T, or they all vanish";
+  if (set.eta < 0 && kernel.sigma_G_dW) return "sources odd under the transpose (eta = -1) with the ΔW rung";
   const long n_irrep = set.irreps.size();
   // the H with the most k representatives comes last: the W builder is released at the last pack, before the response
   // arrays of that H are allocated
@@ -820,7 +793,29 @@ std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
   std::ranges::stable_sort(groups, {}, [&](auto const& g) {
     return mesh_stars(kpts, set.subgroup_operations(g.front()), Q).representatives.size();
   });
-  lap("3 partner finder (with the parent-group stars)");
+  lap("2 partner finder (with the parent-group stars)");
+
+  // 3. Unperturbed state: G, Σ, F on the IBZ. The first all-to-all of a communicator sets up its connections: one byte to
+  //    every rank here times that setup apart from the state
+  {
+    // Alltoallv, which exchanges between all pairs of ranks (a 1-byte Alltoall uses a log(n) algorithm)
+    std::vector<char> send(mpi->comm.size(), 0), recv(mpi->comm.size());
+    std::vector<int> count(mpi->comm.size(), 1), displ(mpi->comm.size());
+    std::iota(displ.begin(), displ.end(), 0);
+    MPI_Alltoallv(send.data(), count.data(), displ.data(), MPI_CHAR, recv.data(), count.data(), displ.data(), MPI_CHAR,
+                  mpi->comm.get());
+  }
+  lap("3 connection setup (1-byte all-to-all)");
+  utils::TimerManager init_timer;
+  for (auto timer : {"LR_INIT_DYSON", "LR_INIT_READ_SCF", "LR_INIT_UPDATE_G"}) init_timer.add(timer);
+  auto state = load_lr_ibz_state(*mpi, *mf, ft, options.h0_source, options.prefix, options.input_grp, options.input_iter,
+                                 init_timer);
+  { auto released = std::move(state.sF_skij); }
+  { auto released = std::move(state.sSigma_tskij); }
+  lap("3 unperturbed state on the IBZ");
+  for (auto [label, timer] : {std::pair{"read the checkpoint", "LR_INIT_READ_SCF"}, std::pair{"Dyson", "LR_INIT_DYSON"},
+                              std::pair{"G update", "LR_INIT_UPDATE_G"}})
+    app_log(2, "run_lr_partners timer:   of it {:<46s} {:9.3f} s", label, init_timer.elapsed(timer));
 
   // 4. What all H share: divergence treatments, U(R) cache
   lr_W_inputs W_head;
@@ -1053,7 +1048,7 @@ std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_partners(
   lap("7 per-mode output and hessian");
   app_log(2, "run_lr_partners timer: {:<52s} {:9.3f} s, of which not attributed {:.3f} s", "total", MPI_Wtime() - start,
           MPI_Wtime() - start - lapped);
-  return {std::move(niter_mode), std::move(Delta_mu_mode)};
+  return std::pair{std::move(niter_mode), std::move(Delta_mu_mode)};
 }
 
 }  // namespace methods
