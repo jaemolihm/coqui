@@ -253,6 +253,21 @@ std::string restart_div_treatment(mpi_context_t& mpi, ptree const& pt, const std
   return *stored;
 }
 
+/// thc_symmetry = True in the run's parameters: every THC of eri must have the symmetry (thc_reader_t::check_V_symmetry).
+/// Called by both mbpt overloads and run_lr_calc before anything else is computed.
+template<typename eri_t>
+static void check_thc_symmetry(eri_t& eri, ptree const& pt) {
+  if (not io::get_value_with_default<bool>(pt, "thc_symmetry", false)) return;
+  auto check = [](auto& slot) {
+    if constexpr (requires { slot->get().check_V_symmetry(); })
+      if (slot) slot->get().check_V_symmetry();
+  };
+  check(eri.corr_eri);
+  check(eri.hf_eri);
+  check(eri.hartree_eri);
+  check(eri.exchange_eri);
+}
+
 /// Abort a ground-state solver on a full_bz_view mean field, which only the linear-response drivers expand.
 static void reject_full_bz_view(mf::MF const& mf, std::string const& solver_type) {
   utils::check(not mf.is_parent_unfold_view(),
@@ -317,6 +332,7 @@ void mbpt(std::string solver_type, eri_t &eri, ptree const& pt)
     APP_ABORT("MBPT: number of processors on each node should be the same.");
   }
   reject_full_bz_view(*mf, solver_type);
+  check_thc_symmetry(eri, pt);
   // "mu" (fixed chemical potential) is applied by the Dyson solve of these solvers only
   if (solver_type != "hf" and solver_type != "gw" and solver_type != "rpa" and solver_type != "gf2")
     reject_fixed_mu(pt, "solver " + solver_type + " (supported: hf, gw, rpa, gf2)");
@@ -611,6 +627,7 @@ void mbpt(std::string solver_type, eri_t &eri, ptree const& pt,
     APP_ABORT("MBPT: number of processors on each node should be the same.");
   }
   reject_full_bz_view(*mf, solver_type);
+  check_thc_symmetry(eri, pt);
   std::string err = std::string("mbpt - Incorrect input - ");
   auto div_treatment = io::get_value_with_default<std::string>(pt, "div_treatment", "gygi");
   auto hf_div_treatment = io::get_value_with_default<std::string>(pt, "hf_div_treatment", "gygi");
@@ -1362,6 +1379,7 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   if (io::check_child_exists(pt, "tr_pairing")) tr_pairing_option = io::get_value<bool>(pt, "tr_pairing", "tr_pairing");
   // true: h_int is the full-BZ view that Python made of a THC with the symmetry among its points
   const bool thc_symmetry = io::get_value_with_default<bool>(pt, "thc_symmetry", false);
+  check_thc_symmetry(eri, pt);
   auto max_iter = io::get_value_with_default<int>(pt, "max_iter", 50);
   auto tol = io::get_value_with_default<double>(pt, "tol", 1e-8);
   utils::check(tol >= 0.0, "run_lr_calc: tol must be >= 0, got {}.", tol);
@@ -2317,6 +2335,7 @@ run_phonon_calc(eri_t &eri, ptree const& pt, nda::array<double, 1> const& q_vec)
   auto mf = eri.corr_eri->get().MF();
   auto& mpi = eri.corr_eri->get().mpi();
   const std::string err = "run_phonon_calc - Incorrect input - ";
+  check_thc_symmetry(eri, pt);
 
   // 1. Checks, before any collective work and before the output is touched
   auto prefix = io::get_value<std::string>(pt, "prefix", err + "prefix");
@@ -2384,7 +2403,7 @@ run_phonon_calc(eri_t &eri, ptree const& pt, nda::array<double, 1> const& q_vec)
   // 4. efield = true: the stack is the extra static modes of the run_lr_efield_calc phases (the phonon modes 3 + 3κ + β)
   //    The efield run drives the kernel, the hessian, fix_density and the preconditioner itself, and rejects those keys
   ptree pt_efield(pt);
-  for (auto key : {"fix_density", "lr_hessian", "precond_method", "efield"})
+  for (auto key : {"fix_density", "lr_hessian", "precond_method", "efield", "thc_symmetry"})
     if (io::check_child_exists(pt_efield, key)) pt_efield.erase(key);
   pt_efield.put("born_charges", true);  // Z_E and Z_ion (Z_ph, Z_sym need Z_κ; Z_E is checked against H_plain below)
   const bool save_DeltaG = io::get_value_with_default<bool>(pt, "save_DeltaG", false);

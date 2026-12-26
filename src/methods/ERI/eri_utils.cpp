@@ -110,12 +110,17 @@ auto make_thc(std::shared_ptr<mf::MF> mf, ptree const& pt) -> thc_reader_t {
                  requested, save, saved);
   }
 
-  if (build_eri) return thc_reader_t(std::move(mf), pt, false, false, init);
+  auto reader = [&]() {
+    if (build_eri) return thc_reader_t(std::move(mf), pt, false, false, init);
 
-  // the per-k band counts of the file must be the ones of these parameters; only a mean field that keeps multiplets
-  // has counts that differ between k-points
-  auto const counts = mf->keep_multiplets() ? thc_band_counts(*mf, pt) : thc_band_counts_t{};
-  return thc_reader_t(std::move(mf), storage, save, false, init, counts);
+    // the per-k band counts of the file must be the ones of these parameters; only a mean field that keeps multiplets
+    // has counts that differ between k-points
+    auto const counts = mf->keep_multiplets() ? thc_band_counts(*mf, pt) : thc_band_counts_t{};
+    return thc_reader_t(std::move(mf), storage, save, false, init, counts);
+  }();
+  // thc_symmetry = True on a file that was made without it must stop here, not in a later run
+  if (init and io::get_value_with_default<bool>(pt, "thc_symmetry", false)) reader.check_V_symmetry();
+  return reader;
 };
 
 void make_isdf(std::shared_ptr<mf::MF> mf, ptree const& pt) {

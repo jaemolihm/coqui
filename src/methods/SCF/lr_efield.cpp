@@ -1034,6 +1034,7 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& orig_thc, ptree const& pt,
                "run_lr_efield_calc: {} needs a symmetry-reduced mean field and THC (nkpts_ibz < nkpts), not its full-BZ view or "
                "an unfolded one; nkpts_ibz = nkpts = {}. Use the IBZ mean field and its THC, or run without it on the full-BZ "
                "input.", partner_path_required ? "perturbation_symmetry" : "thc_symmetry", orig_mf->nkpts());
+  if (options.thc_symmetry) orig_thc.check_V_symmetry();
   std::shared_ptr<mf::MF> full_mf_owner;
   std::optional<thc_reader_t> full_thc_owner;
   lap("1.1 input parse");

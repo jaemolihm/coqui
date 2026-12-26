@@ -38,6 +38,7 @@
 
 #include "numerics/distributed_array/nda.hpp"
 #include "methods/ERI/pivot_symmetry.hpp"
+#include "methods/ERI/little_group_basis.hpp"
 #include "numerics/distributed_array/h5.hpp"
 #include "numerics/shared_array/nda.hpp"
 
@@ -199,6 +200,7 @@ namespace methods {
 
       utils::check(_X_type == "q_indep", "thc_reader_t: q-dependent Xk is not implemented yet!");
       _dZ_cache.dZ.reset();
+      _V_symmetry_checked = false;
 
       for (auto &v: {"BUILD_TOTAL", "BUILD_THC", "BUILD_GATHER", "BUILD_WRITE",
                      "BUILD_WRITE_X", "BUILD_WRITE_Y", "READ_X", "READ_V", "GATHER_SHM_ZERO", "GATHER_SHM_ASSIGN", "GATHER_SHM_SKEW",
@@ -959,28 +961,27 @@ namespace methods {
       }
     }
 
-    // Gather parent Z(qj) into a node-shared (Np, Np) buffer without all_reduce
-    // or per-rank full-matrix copies. Collective on _mpi->comm.
-    void gather_parent_Z_to_shm(long qj,
+    // Gather Z(qj) of source (this reader, or the parent of this view) into a node-shared (Np, Np) buffer without
+    // all_reduce or per-rank full-matrix copies. Collective on _mpi->comm.
+    void gather_Z_to_shm(thc_reader_t const& source, long qj,
         math::shm::shared_array<nda::array_view<ComplexType, 2>>& sZj) const {
-      auto const& parent = *_parent_view->parent;
       sZj.win().fence();
       if (_mpi->comm.root()) {
         auto Zloc = sZj.local();
-        if (parent._storage == eri_storage_e::incore) {
+        if (source._storage == eri_storage_e::incore) {
           nda::array<ComplexType, 2> Zbuf(_Np, _Np);
           Zbuf() = ComplexType(0.0);
-          math::nda::gather_sub_matrix(qj, 0, parent._dZ, &Zbuf);
+          math::nda::gather_sub_matrix(qj, 0, source._dZ, &Zbuf);
           Zloc() = Zbuf();
         } else {
-          h5::file file(parent._eri_file, 'r');
+          h5::file file(source._eri_file, 'r');
           h5::group grp(file);
           nda::h5_read(grp, "coulomb_matrix", Zloc,
                        std::tuple{qj, nda::range::all, nda::range::all});
         }
-      } else if (parent._storage == eri_storage_e::incore) {
+      } else if (source._storage == eri_storage_e::incore) {
         nda::array<ComplexType, 2> dummy;
-        math::nda::gather_sub_matrix(qj, 0, parent._dZ, &dummy);
+        math::nda::gather_sub_matrix(qj, 0, source._dZ, &dummy);
       }
       if (_mpi->node_comm.root() && _mpi->internode_comm.size() > 1) {
         auto Zloc = sZj.local();
@@ -1003,7 +1004,7 @@ namespace methods {
         for (long iqpool = 0; iqpool < nqpool; ++iqpool) {
           long iqq = (qpool_id == iqpool and q_intra_comm.root()) ? iq : 0;
           _mpi->comm.all_reduce_in_place_n(&iqq, 1, std::plus<>{});
-          gather_parent_Z_to_shm(pv.q_to_ibz(iqq), sZj);
+          gather_Z_to_shm(*pv.parent, pv.q_to_ibz(iqq), sZj);
           if (qpool_id == iqpool) {
             auto Zj = sZj.local();
             const bool conj_z = (pv.q_sign(iqq) < 0);
@@ -1075,7 +1076,7 @@ namespace methods {
       math::shm::shared_array<nda::array_view<ComplexType, 3>> sZ(*_mpi, {nq_ibz, _Np, _Np});
       math::shm::shared_array<nda::array_view<ComplexType, 2>> sZj(*_mpi, {_Np, _Np});
       for (long qj = 0; qj < nq_ibz; ++qj) {
-        gather_parent_Z_to_shm(qj, sZj);
+        gather_Z_to_shm(*_parent_view->parent, qj, sZj);
         if (_mpi->node_comm.root()) sZ.local()(qj, nda::ellipsis{}) = sZj.local();
       }
       sZ.node_sync();
@@ -1101,7 +1102,7 @@ namespace methods {
       std::vector<long> uQ(nQ_loc);
       std::vector<ComplexType> conj_aQ(nQ_loc);
       for (long qj = 0; qj < nq_ibz; ++qj) {
-        if (!parent_Z) gather_parent_Z_to_shm(qj, *sZj);
+        if (!parent_Z) gather_Z_to_shm(*pv.parent, qj, *sZj);
         ComplexType const* Zj = parent_Z ? parent_Z->local().data() + qj * _Np * _Np : sZj->local().data();
         for (auto [iq_l, q] : q_by_ibz[qj]) {
           const bool conj_z = (pv.q_sign(q) < 0);
@@ -1317,6 +1318,47 @@ namespace methods {
       }
       return _pivot_symmetry.value();
     }
+    /**
+     * Abort unless V(q) has the symmetry of the magnetic little group of every IBZ q: ||avg V(q) - V(q)|| <= 1e-7 ||V(q)||
+     * (average_little_group_columns; the limit of the W legs), and unless the pivots are closed under the group
+     * (pivot_symmetry). A THC built with thc_symmetry = True averages V(q) over that group and the symmetry paths of the
+     * ground state and of linear response assume it; a THC file does not record how it was made. Called for every run
+     * with thc_symmetry = True (make_thc, mbpt, run_lr_calc, run_lr_efield_calc); measured once per reader, a full-BZ view
+     * measures its parent. Collective on _mpi->comm.
+     */
+    void check_V_symmetry() const {
+      _check_initialized("check_V_symmetry");
+      thc_reader_t const& thc = _parent_view ? *_parent_view->parent : *this;
+      if (thc._V_symmetry_checked) return;
+      double t0 = MPI_Wtime(), worst = 0.0;
+      // 1. the pivot maps, and V(q) of one IBZ q at a time in node-shared memory
+      auto const& ps = thc.pivot_symmetry();
+      auto symm_list = thc._MF->symm_list();
+      auto q_crys = qpts_to_crystal(*thc._MF, thc._MF->Qpts_ibz());
+      math::shm::shared_array<nda::array_view<ComplexType, 2>> sV(*_mpi, {_Np, _Np});
+      auto [Q0, Q1] = itertools::chunk_range(0, long(_Np), long(_mpi->comm.size()), long(_mpi->comm.rank()));
+      nda::array<ComplexType, 2> V_avg(_Np, Q1 - Q0);
+      for (long iq = 0; iq < thc._nqpts_ibz; ++iq) {
+        gather_Z_to_shm(thc, iq, sV);
+        // 2. |avg V - V|^2 and |V|^2, the columns Q split over the ranks
+        auto rep = make_little_group_rep(ps, symm_list, q_crys(iq, nda::range::all));
+        auto [diff, norm] = average_little_group_columns(rep, sV.local(), nda::range(Q0, Q1), V_avg);
+        std::array<double, 2> sums = {diff, norm};
+        _mpi->comm.all_reduce_in_place_n(sums.data(), 2, std::plus<>{});
+        double defect = std::sqrt(sums[0] / sums[1]);
+        utils::check(defect <= 1e-7,
+                     "thc_symmetry = True, but the THC was made without the symmetry: V(q) of IBZ point {} (q = ({:.4f}, "
+                     "{:.4f}, {:.4f}) crystal) breaks the symmetry of its little group by {:.1e} (relative L2, limit 1e-7). "
+                     "Delete the THC file{}{} and make the THC and the ground state again with thc_symmetry = True.",
+                     iq, q_crys(iq, 0), q_crys(iq, 1), q_crys(iq, 2), defect, thc._eri_file.empty() ? "" : " ",
+                     thc._eri_file);
+        worst = std::max(worst, defect);
+      }
+      thc._V_symmetry_checked = true;
+      app_log(2, "  THC symmetry: largest relative defect of V(q) under its little group {:.1e}, {:.3f} s", worst,
+              MPI_Wtime() - t0);
+    }
+
     int Np() const { return _Np; }
     int nkpts() const { return _nkpts; }
     int nkpts_ibz() const { return _nkpts_ibz; }
@@ -1513,6 +1555,7 @@ namespace methods {
     memory::array<HOST_MEMORY, ComplexType, 2> _Chi_bar_head;
     memory::array<HOST_MEMORY, long, 1> _rp;
     mutable std::optional<pivot_symmetry_t> _pivot_symmetry;
+    mutable bool _V_symmetry_checked = false;   // true once check_V_symmetry passed for this V
 
     struct parent_unfold_data_t {
       thc_reader_t* parent = nullptr;

@@ -158,11 +158,10 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
         phonon_params.pop("tr_pairing", None)
     else:
         phonon_params["tr_pairing"] = bool(tr_pairing)
-    # run_lr_efield_calc, on the view made above, rejects the w_irrep_blocks key (with efield it is rejected above) and
-    # would read thc_symmetry as that of a symmetry-reduced input
+    phonon_params["thc_symmetry"] = bool(thc_symmetry)  # run_phonon_calc checks the THC; not forwarded to the efield phases
+    # run_lr_efield_calc rejects the w_irrep_blocks key (with efield it is rejected above)
     if not efield:
         phonon_params["w_irrep_blocks"] = bool(w_irrep_blocks)
-        phonon_params["thc_symmetry"] = bool(thc_symmetry)
     if perturbation_symmetry is not None:
         phonon_params["perturbation_symmetry"] = bool(perturbation_symmetry)
     if screened_interaction_file is not None:
