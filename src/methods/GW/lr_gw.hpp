@@ -37,7 +37,6 @@
 #include "methods/ERI/detail/concepts.hpp"
 #include "methods/HF/thc_solver_comm.hpp"
 #include "methods/ERI/response_stars.hpp"
-#include "methods/scr_coulomb/lr_w_irrep.hpp"
 #include "methods/SCF/lr_ibc.hpp"
 
 namespace methods {
@@ -82,7 +81,9 @@ namespace methods {
      *   q_pert = LR perturbation wavevector (constructor param).
      *   The GW convolution variable (summed over internally) is separate.
      *
-     * Requires nkpts == nkpts_ibz (no symmetry).
+     * Requires a full-BZ mean field (nkpts == nkpts_ibz, nqpts == nkpts). With response stars (set_stars) the k slots
+     * of ΔG and ΔΣ are the k representatives of the stars and the q slots of ΔW their q representatives; the
+     * unperturbed G is on the k points of ibz_G_map (ibz_G_map->nk_ibz).
      */
     class lr_gw {
     public:
@@ -105,14 +106,16 @@ namespace methods {
        * Both terms fused: ΔΣ = -ΔG ⊙ W_c - G ⊙ ΔW
        *
        * Computes both terms in a single pass over tau, fusing the R→k FFT
-       * and aux_to_primary on Sigma (done once per tau instead of twice).
+       * and aux_to_primary on Sigma (done once per tau instead of twice). The MF is the full-BZ one. With response stars the k slots
+       * are the k representatives of the stars and the q slots their q representatives, else all k and q.
        *
-       * @param sDeltaSigma_tskij - [OUTPUT] LR self-energy (nts, ns, nkpts_ibz, nbnd, nbnd)
-       * @param DeltaG_tskij      - [INPUT] LR Green's function (nts, ns, nkpts_ibz, nbnd, nbnd)
+       * @param sDeltaSigma_tskij - [OUTPUT] LR self-energy (nts, ns, k slots, nbnd, nbnd)
+       * @param DeltaG_tskij      - [INPUT] LR Green's function (nts, ns, k slots, nbnd, nbnd)
        * @param dW_tRPQ           - [INPUT] W_c in THC+R-space (lr_W_tR): the dense (nt_half, nR, NP, NP) tiles of
        *   lr_precompute_W_tRPQ, pgrid (tpools, 1, np_P, np_Q), or with response stars the real G0 orbits (lr_star_R)
-       * @param G_tskij           - [INPUT] Unperturbed Green's function (nts, ns, nkpts_ibz, nbnd, nbnd)
-       * @param dDeltaW_tqPQ      - [INPUT] ΔW in THC+q-space (nt_half, nkpts, NP, NP)
+       * @param G_tskij           - [INPUT] Unperturbed Green's function (nts, ns, nkpts_ibz, nbnd, nbnd), read by the
+       *   term-2 divergence correction only
+       * @param dDeltaW_tqPQ      - [INPUT] ΔW in THC+q-space (nt_half, q slots, NP, NP)
        *   Axis order: (t, q, P, Q) — same τ-dist as dW_tRPQ.
        *   Distribution: pgrid = (tpools, 1, np_P, np_Q).
        * @param thc               - [INPUT] THC-ERI handler
@@ -127,6 +130,10 @@ namespace methods {
        * @param eps_inv_head      - [INPUT] ε⁻¹−1 head of W, for the term-1 correction
        * @param delta_eps_inv_head - [INPUT] Δ(ε⁻¹) head of ΔW, for the term-2
        *   correction. Applied only at q_pert = 0.
+       * @param forward, backward - [INPUT] optional ΔG^R(τ) and ΔG^R(β−τ) of the response stars, filled by
+       *   lr_rpa_pi::evaluate_lr_Pi; that leg of ΔG is then not lifted again
+       * @param dW_node           - [INPUT] optional ΔW of the node planes (response stars), read instead of the elements
+       *   of dDeltaW_tqPQ, which then give the layout only
        */
       void evaluate_sigma(
           sArrv_5D_t& sDeltaSigma_tskij,
@@ -284,11 +291,11 @@ namespace methods {
       app_log(level, "{0}    - P2A ZGEMM lift:           {1:8.3f} sec  {2:4d} calls", indent, sec("P2A_GEMM"), cnt("P2A_GEMM"));
       app_log(level, "{0}    - P2A node syncs:           {1:8.3f} sec  {2:4d} calls", indent, sec("P2A_SYNC"), cnt("P2A_SYNC"));
       app_log(level, "{0}    - P2A slab gather:          {1:8.3f} sec  {2:4d} calls", indent, sec("P2A_GATHER"), cnt("P2A_GATHER"));
-      app_log(level, "{0}    - FT pure FFT (k<->R):      {1:8.3f} sec  {2:4d} calls", indent, sec("FIELD_FFT"), cnt("FIELD_FFT"));
-      app_log(level, "{0}    - FT dense unpack (inverse):{1:8.3f} sec  {2:4d} calls", indent, sec("FIELD_UNPACK"), cnt("FIELD_UNPACK"));
-      app_log(level, "{0}    - FT mirror exchange:       {1:8.3f} sec  {2:4d} calls", indent, sec("FIELD_MIRROR"), cnt("FIELD_MIRROR"));
-      app_log(level, "{0}    - FT dW slab sync/copy:     {1:8.3f} sec  {2:4d} calls", indent, sec("FIELD_W_SLAB"), cnt("FIELD_W_SLAB"));
-      app_log(level, "{0}    - FT dW q->R gather:        {1:8.3f} sec  {2:4d} calls", indent, sec("FIELD_W_GATHER"), cnt("FIELD_W_GATHER"));
+      app_log(level, "{0}    - FT pure FFT (k<->R):      {1:8.3f} sec  {2:4d} calls", indent, sec("STAR_FFT"), cnt("STAR_FFT"));
+      app_log(level, "{0}    - FT dense unpack (inverse):{1:8.3f} sec  {2:4d} calls", indent, sec("STAR_UNPACK"), cnt("STAR_UNPACK"));
+      app_log(level, "{0}    - FT mirror exchange:       {1:8.3f} sec  {2:4d} calls", indent, sec("STAR_MIRROR"), cnt("STAR_MIRROR"));
+      app_log(level, "{0}    - FT dW slab sync/copy:     {1:8.3f} sec  {2:4d} calls", indent, sec("STAR_W_SLAB"), cnt("STAR_W_SLAB"));
+      app_log(level, "{0}    - FT dW q->R gather:        {1:8.3f} sec  {2:4d} calls", indent, sec("STAR_W_GATHER"), cnt("STAR_W_GATHER"));
       app_log(level, "{0}  - Aux->Primary:               {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_AUX_TO_PRIM"), cnt("SIGMA_AUX_TO_PRIM"));
       app_log(level, "{0}    - GEMM (contract Q):        {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_A2P_GEMM"), cnt("SIGMA_A2P_GEMM"));
       app_log(level, "{0}    - reduce-scatter over P row:{1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_A2P_YREDUCE"), cnt("SIGMA_A2P_YREDUCE"));
@@ -321,7 +328,6 @@ namespace methods {
       nda::array<double, 1> _q_pert;
       std::string _div_treatment;     // "ignore_g0" or a "gygi" variant; the equilibrium head of ΔΣ term 1 (ΔG with W_c)
       std::string _div_response;      // the response head Δε⁻¹ of ΔΣ term 2 (G with ΔW)
-      bool _kpq_map_initialized = false;
       nda::array<int, 1> _kpq_map;   // k → k+q_pert mapping (full BZ); identity for q_pert=0
       utils::TimerManager _Timer;
 
@@ -349,7 +355,7 @@ namespace methods {
       // _complete_sigma_over_nodes gathers them instead of summing the arrays
       std::optional<std::array<long, 2>> _sigma_node_t_range;
       bool _defer_gather = false;   // true: the caller completes ΔΣ over the nodes (defer_sigma_gather)
-      std::optional<math::shm::shared_array<nda::array_view<ComplexType,3>>> _field_slab;
+      std::optional<math::shm::shared_array<nda::array_view<ComplexType,3>>> _star_slab;
       std::optional<math::shm::shared_array<nda::array_view<ComplexType,3>>> _w_slab;
       std::optional<bool> _dW_tile_is_local;   // response_stars::local_W of the ΔW tiles; unset until the first call that needs it
       std::optional<dArr_loc_4D_t> _dG_skPQ;      // ΔG^{aux}(s,k,P,Q) of term 1, only without response stars
@@ -366,24 +372,21 @@ namespace methods {
       void _init_a2p(thc_reader_t& thc, long np_Q, long P_origin, long Q_origin, long NP_loc, long NQ_loc, long nkpts,
                      sArrv_5D_t const& sDeltaSigma_tskij);
 
-      /// Initialize _kpq_map from THC's mean-field k-points (lazy, once)
-      void _init_kpq_map(thc_reader_t& thc);
-
       /**
        * Build the cached per-run workspace (tau subcommunicator, shm windows,
-       * FT coefficients / FFT objects) on the first call. PQ grid/block and
-       * t_origin are read from dW_ref (term1: t,R,P,Q layout; term2: t,q,P,Q layout).
+       * FT coefficients / FFT objects) on the first call.
+       * @param tile - the (τ, R or q, P, Q) tile of this rank
+       * @param n_resp - k extent of ΔG (term 1) or ΔΣ: all k points, or the k representatives of the response stars
        */
-      void _setup_workspace(thc_reader_t& thc, dArr_4D_t const* dW_ref,
-                            bool do_term1, bool do_term2,
-                            long ns, long n_resp);
+      void _setup_workspace(thc_reader_t& thc, lr_W_tile const& tile,
+                            bool do_term1, bool do_term2, long n_resp);
 
       /**
        * R-space convolution workhorse: ΔΣ = -ΔG⊙W - G⊙ΔW.
        *
        * Handles all three modes via null/non-null pointers:
-       *   Term 1 only: DeltaG + dW non-null, G + dDeltaW null
-       *   Term 2 only: G + dDeltaW non-null, DeltaG + dW null
+       *   Term 1 only: DeltaG + dW non-null, dDeltaW null
+       *   Term 2 only: dDeltaW non-null, DeltaG + dW null
        *   Both fused:  all non-null
        *
        * Merges both τ halves (forward + backward) in a single call.
@@ -393,7 +396,6 @@ namespace methods {
        *
        * @param DeltaG_tskij   - [INPUT] LR Green's function (term 1), or nullptr
        * @param dW_tRPQ        - [INPUT] W_c in R-space (lr_W_tR), or nullptr
-       * @param G_tskij        - [INPUT] Unperturbed Green's function (term 2), or nullptr
        * @param dDeltaW_tqPQ   - [INPUT] ΔW in q-space (t,q,P,Q), or nullptr
        */
       void _eval_sigma_Rspace(
@@ -401,7 +403,6 @@ namespace methods {
           thc_reader_t& thc,
           const nda::array_view<ComplexType, 5>* DeltaG_tskij,
           lr_W_tR const* dW_tRPQ,
-          const nda::array_view<ComplexType, 5>* G_tskij,
           dArr_4D_t* dDeltaW_tqPQ,
           const lr_ibc_DeltaX* ibc = nullptr,
           const lr_G_R_cache* dG_tsRPQ = nullptr,

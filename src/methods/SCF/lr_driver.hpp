@@ -156,7 +156,7 @@ struct lr_memory_sizes {
   lr_hist_t inner_hist;         ///< DIIS history or GCR basis of the SCF loop
   long packed_G_elements = -1;  ///< real elements of one G0-orbit G^R array of the response stars, -1: dense
   long packed_dG_elements = 0;  ///< complex elements of one ΔG^R array on the pair columns of H
-  long response_slots = 0;      ///< q rows of ΔΠ/ΔW (field representatives or the full BZ)
+  long response_slots = 0;      ///< q rows of ΔΠ/ΔW (q representatives of the response stars or the full BZ)
   bool W_q_copy = false;        ///< the irrep W blocks keep a second W_full(q)
   double q_node_factor = 1.0;   ///< busiest node's share of an array distributed over q (W_full) over an even split
   double t_node_factor = 1.0;   ///< the same for an array on the τ pools (ΔG^R caches, ΔΠ(τ), ΔW(τ))
@@ -202,7 +202,7 @@ struct lr_W_operands {
   using dArr_4D_t = memory::darray_t<nda::array<ComplexType, 4>, mpi3::communicator>;
 
   std::optional<dArr_4D_t> dW_tRPQ;         ///< W_c(t,R,P,Q), τ-dist (utils::lr_W_q_local_dist); without response stars
-  /// W_c(t,R) of the response stars: real, on the G0 orbits of the pair columns of this rank's tile (stars.packed_W),
+  /// W_c(t,R) of the response stars: real, on the G0 orbits of the pair columns of this rank's tile (lr_star_R::tile),
   /// with the reader of the pair columns of H; set by star_W_builder instead of dW_tRPQ
   std::optional<lr_star_R> dW_tR_orbits;
   /// W_c(iω) + Z(q), q-dist (scr_coulomb_fourier_t::ft_buffer_dist); response stars with lr_w_irrep_cache::parent: the
@@ -416,7 +416,7 @@ public:
   lr_driver(simple_dyson& dyson, nda::array<double, 1> const& q_vec);
 
   lr_driver(lr_driver const&) = delete;
-  lr_driver(lr_driver &&) = delete;   // the lr_hf objects point to the member _hf_field
+  lr_driver(lr_driver &&) = delete;   // the lr_hf objects point to the member _hf_star
   lr_driver & operator=(const lr_driver &) = delete;
   lr_driver & operator=(lr_driver &&) = delete;
 
@@ -659,7 +659,7 @@ private:
    * pipeline behind it.
    */
   /// Allocate _forward_dG_R and _backward_dG_R if they fit in the node memory; see the definition.
-  void allocate_dG_R_caches(const lr_params& p, long field_slots, long Np);
+  void allocate_dG_R_caches(const lr_params& p, long Np);
 
   /// The W_c(t,R) of _W_ops as Σ reads it
   solvers::lr_W_tR W_tR() const;
@@ -726,7 +726,7 @@ private:
   //     from the operator's.
   //     Declared before the arrays below: darray_t stores a raw communicator_t*,
   //     so communicator-owning objects must outlive the arrays built on them.
-  solvers::lr_hf_field_cache _hf_field;           // field-lift workspace shared by _lr_hf and _lr_hf_pc (declared first: destroyed last)
+  solvers::lr_hf_star_cache _hf_star;           // representative-lift workspace shared by _lr_hf and _lr_hf_pc (declared first: destroyed last)
   std::unique_ptr<solvers::lr_hf> _lr_hf;        // ΔF of the operator, and the ΔF_PQ output
   std::unique_ptr<solvers::lr_hf> _lr_hf_pc;     // ΔF of the preconditioner kernel
   std::unique_ptr<solvers::lr_gw> _lr_gw;        // ΔΣ (term 1 in split-output mode)

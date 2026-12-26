@@ -1013,6 +1013,19 @@ inline std::pair<double, double> pivot_symmetry_defect(pivot_symmetry_t const& p
 }
 
 /**
+ * The pivots, the FFT mesh and op_perm of the operations `ops` on the THC points of thc; the k and q tables and block_start stay
+ * empty. Aborts if the pivots are not closed under ops. Called by response_stars, star_pair_columns (lr_driver) and
+ * solvers::lr_w_pivot_symmetry.
+ */
+inline pivot_symmetry_t make_pivot_permutations(auto& thc, std::vector<utils::symm_op> const& ops) {
+  pivot_symmetry_t ps;
+  ps.pivots = nda::array<long, 1>(thc.ri());
+  ps.mesh = nda::array<long, 1>(thc.rho_g().mesh());
+  ps.op_perm = detail::pivot_permutations(ops, ps.pivots, ps.mesh, detail::sorted_pivot_list(ps.pivots));
+  return ps;
+}
+
+/**
  * Permutation and phase maps of the pivots (see pivot_symmetry_t) of an IBZ MF, from the pivot grid indices and
  * the FFT mesh of the THC. Aborts with the number of pivot images missing from the set if it is not closed under the
  * space group. Called once per THC reader by thc_reader_t::pivot_symmetry(), by thc_reader_t::check_pivot_symmetry_at_build() (collocation-matrix check of build() and build_from_CD()) and by thc::intvec_impl (isdf_pivot_symmetry).

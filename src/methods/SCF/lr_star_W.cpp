@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <numbers>
 #include <numeric>
 
 #include "methods/SCF/lr_star_W.hpp"
@@ -73,7 +74,7 @@ struct step_timer {
   double start = MPI_Wtime(), last = start;
   void operator()(char const* step) {
     const double now = MPI_Wtime();
-    app_log(2, "response stars: parent B3 step {:<46s} {:9.3f} s", step, now - last);
+    app_log(2, "response stars: parent IBZ W step {:<46s} {:9.3f} s", step, now - last);
     last = now;
   }
 };
@@ -141,7 +142,7 @@ star_W_builder::star_W_builder(utils::mpi_context_t<mpi3::communicator>& mpi, th
     for (long i = 0; i < nq_p * nh; ++i)
       utils::check(seen[i] == 1, "star_W_builder: matrix (q={}, iw={}) solved {} times (expected 1)",
                    i / nh, i % nh, seen[i]);
-    app_log(2, "response stars: parent equilibrium W via B3 solved ({} q x {} w) in {:.3f} s",
+    app_log(2, "response stars: parent equilibrium W solved ({} q x {} w) in {:.3f} s",
             nq_p, nh, MPI_Wtime() - lap.start);
   }
 
@@ -170,7 +171,6 @@ star_W_builder::star_W_builder(utils::mpi_context_t<mpi3::communicator>& mpi, th
   }
 
   // Step 3: head contractions eps(iw, q_full) of the matrices of this rank
-  auto const& pp = _group.piv;
   auto chi = view_thc.basis_bar_head();
   auto eps = Matrix::zeros({nh, nk});
   {
@@ -180,13 +180,8 @@ star_W_builder::star_W_builder(utils::mpi_context_t<mpi3::communicator>& mpi, th
       auto Wc_key = Wc(key);
       for (long q_full : _parent_q_star[key / nh]) {
         auto k = mf.Qpts_ibz(q_full);
-        const double scale = (k(0)*k(0) + k(1)*k(1) + k(2)*k(2)) * mf.volume() / (4.0 * 3.14159265358979323846);
-        auto b = chi(q_full, nda::range::all);
-        const bool anti = _group.q.anti[q_full];
-        for (long p = 0; p < n; ++p) {
-          auto z = b(p) * pp.q_phase(q_full, p);
-          left(pp.q_perm(q_full, p)) = anti ? std::conj(z) : z;
-        }
+        const double scale = (k(0)*k(0) + k(1)*k(1) + k(2)*k(2)) * mf.volume() / (4.0 * std::numbers::pi);
+        _group.rotate_star_bar_head(q_full, chi(q_full, nda::range::all), left);
         v = nda::conj(left);
         math::detail::gemv_guarded(Wc_key, v, y);
         eps(key % nh, q_full) = scale * nda::blas::dot(left, y);
@@ -231,7 +226,7 @@ star_W_builder::star_W_builder(utils::mpi_context_t<mpi3::communicator>& mpi, th
   lap("4 static HSEX dWc0 (node-shared parent W)");
 }
 
-void star_W_builder::pack(response_stars& stars, solvers::lr_w_irrep_cache* cache, lr_W_operands& ops, bool last) {
+void star_W_builder::pack(response_stars const& stars, solvers::lr_w_irrep_cache* cache, lr_W_operands& ops, bool last) {
   using math::nda::make_distributed_array;
   utils::check(_dW_tau.has_value(), "star_W_builder::pack: called after the last pack");
   auto& mpi = _mpi;
@@ -261,14 +256,13 @@ void star_W_builder::pack(response_stars& stars, solvers::lr_w_irrep_cache* cach
   // Step 1: W_c(t,R) on the G0 orbits of the pair columns of this rank's tile, one τ at a time: assemble
   // W_c(τ, q, orbit) of all q from the parent dW_tau, q -> R, keep the real part (W(q)^† = W(q), W(-q) = W(q)^T)
   const long nk = _nk;
-  stars.packed_W = response_stars_W_tile(comm.size(), comm.rank(), mpi.ranks_per_node, nh, nk, n);
-  auto const& tile = *stars.packed_W;
+  auto const tile = response_stars_W_tile(comm.size(), comm.rank(), mpi.ranks_per_node, nh, nk, n);
   const long nt_loc = tile.shape[0], t0_dst = tile.origin[0];
   const long p0_dst = tile.origin[2], q0_dst = tile.origin[3];
   auto reader = std::make_shared<pair_orbit_reader const>(_group, stars, mf, p0_dst, tile.shape[2], q0_dst, tile.shape[3]);
   auto const& cols = reader->orbits;
   const long ncols = cols.size();
-  lr_star_R W_tR{nda::array<double,3>(nt_loc, nk, ncols), reader};
+  lr_star_R W_tR{nda::array<double,3>(nt_loc, nk, ncols), reader, tile};
   utils::check(math::fft::fft_kR_t::is_full_mp_mesh(mf.Qpts(), mf.lattv(), mf.kp_grid()),
                "star_W_builder: W(t,R) needs a full Monkhorst-Pack q mesh");
   math::fft::fft_kR_t fft(mf.Qpts(), mf.lattv(), mf.kp_grid());
@@ -453,7 +447,7 @@ void star_W_builder::pack(response_stars& stars, solvers::lr_w_irrep_cache* cach
   if (ops.dW_full_qpQ_wqPQ && !shared_legs) add_bare_Z(qpQ_slots, *ops.dW_full_qpQ_wqPQ);
   lap("4 bare Z");
 
-  app_log(2, "response stars: parent B3 equilibrium W complete in {:.3f} s, {} parent -> {} star reps, HSEX ε⁻¹(iν=0) = {:.9f}",
+  app_log(2, "response stars: parent equilibrium W complete in {:.3f} s, {} parent -> {} star reps, HSEX ε⁻¹(iν=0) = {:.9f}",
           MPI_Wtime() - lap.start, nq_p, nr, ops.hsex_head_factor);
 }
 
@@ -616,7 +610,7 @@ void star_W_builder::scatter_W_full(std::vector<long> const& q_slots, lr_W_opera
   double max_all[4] = {double(sent[0]), double(sent[1]), t_phase[0], t_phase[1]};
   comm.all_reduce_in_place_n(max_all, 4, mpi3::max<>{});
   comm.all_reduce_in_place_n(sent, 2, std::plus<>{});
-  app_log(2, "response stars: parent B3 step 3 {} reps (rank 0): pack {:.3f}, exchange {:.3f}, unpack {:.3f} s; "
+  app_log(2, "response stars: parent IBZ W step 3 {} reps (rank 0): pack {:.3f}, exchange {:.3f}, unpack {:.3f} s; "
              "images per rank max {} mean {:.1f}; sent per rank max {:.3f} mean {:.3f} GiB; "
              "max over ranks: pack {:.3f}, exchange {:.3f} s",
           nr, t_phase[0], t_phase[1], t_phase[2], long(max_all[0]), double(sent[0]) / ranks,

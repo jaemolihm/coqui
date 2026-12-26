@@ -69,17 +69,7 @@ namespace methods {
                       "SIGMA_A2P_REDUCE", "SIGMA_A2P_WAIT", "SIGMA_POOL_LOOP"}) {
         _Timer.add(v);
       }
-      for (auto v : field_subtimer_names) _Timer.add(v);
-    }
-
-    void lr_gw::_init_kpq_map(thc_reader_t& thc) {
-      if (_kpq_map_initialized) return;
-      auto MF = thc.MF();
-      long nkpts = MF->nkpts();
-      auto kpts_crys = MF->kpts_crystal();
-      _kpq_map.resize(nkpts);
-      utils::calculate_kpq_map(kpts_crys, _q_pert, _kpq_map);
-      _kpq_map_initialized = true;
+      for (auto v : star_subtimer_names) _Timer.add(v);
     }
 
     // =========================================================================
@@ -100,13 +90,13 @@ namespace methods {
         const nda::array<ComplexType, 1>* delta_eps_inv_head, const lr_G_R_cache* forward,
         const lr_G_R_cache* backward, std::optional<lr_node_W> dW_node) {
 
-      _init_kpq_map(thc);
+      utils::ensure_kpq_map(_kpq_map, *thc.MF(), _q_pert);
 
       app_log(3, "\n  LR-GW self-energy (fused): ΔΣ = -ΔG ⊙ W_c - G ⊙ ΔW (R-space)");
       app_log(3, "    q_pert = ({:.6f}, {:.6f}, {:.6f})", _q_pert(0), _q_pert(1), _q_pert(2));
 
       sDeltaSigma_tskij.set_zero();
-      _eval_sigma_Rspace(sDeltaSigma_tskij, thc, &DeltaG_tskij, &dW_tRPQ, &G_tskij, &dDeltaW_tqPQ,
+      _eval_sigma_Rspace(sDeltaSigma_tskij, thc, &DeltaG_tskij, &dW_tRPQ, &dDeltaW_tqPQ,
                          ibc, &dG_tsRPQ, &dG_mtau_tsRPQ, forward, backward, dW_node);
 
       // Each divergence correction belongs to the term it corrects, so it is
@@ -136,13 +126,13 @@ namespace methods {
         const nda::array_view<ComplexType, 4>* S_skij,
         const nda::array<ComplexType, 1>* eps_inv_head) {
 
-      _init_kpq_map(thc);
+      utils::ensure_kpq_map(_kpq_map, *thc.MF(), _q_pert);
 
       app_log(3, "\n  LR-GW self-energy (term 1): ΔΣ = -ΔG ⊙ W_c (R-space)");
       app_log(3, "    q_pert = ({:.6f}, {:.6f}, {:.6f})", _q_pert(0), _q_pert(1), _q_pert(2));
 
       sDeltaSigma_tskij.set_zero();
-      _eval_sigma_Rspace(sDeltaSigma_tskij, thc, &DeltaG_tskij, &dW_tRPQ, nullptr, nullptr,
+      _eval_sigma_Rspace(sDeltaSigma_tskij, thc, &DeltaG_tskij, &dW_tRPQ, nullptr,
                          ibc);
 
       // Term 1 owns its divergence correction; a no-op under "ignore_g0".
@@ -169,13 +159,13 @@ namespace methods {
         const nda::array_view<ComplexType, 4>* S_skij,
         const nda::array<ComplexType, 1>* delta_eps_inv_head) {
 
-      _init_kpq_map(thc);
+      utils::ensure_kpq_map(_kpq_map, *thc.MF(), _q_pert);
 
       app_log(3, "\n  LR-GW self-energy (term 2): ΔΣ = -G ⊙ ΔW (R-space)");
       app_log(3, "    q_pert = ({:.6f}, {:.6f}, {:.6f})", _q_pert(0), _q_pert(1), _q_pert(2));
 
       sDeltaSigma_tskij.set_zero();
-      _eval_sigma_Rspace(sDeltaSigma_tskij, thc, nullptr, nullptr, &G_tskij, &dDeltaW_tqPQ,
+      _eval_sigma_Rspace(sDeltaSigma_tskij, thc, nullptr, nullptr, &dDeltaW_tqPQ,
                          nullptr, &dG_tsRPQ, &dG_mtau_tsRPQ);
 
       // Term 2 owns its divergence correction; it exists only at q_pert = 0, and
@@ -201,7 +191,7 @@ namespace methods {
         const nda::array_view<ComplexType, 4>& S_skij,
         thc_reader_t& thc,
         const nda::array<ComplexType, 1>& eps_inv_head) {
-      _init_kpq_map(thc);
+      utils::ensure_kpq_map(_kpq_map, *thc.MF(), _q_pert);
       app_log(3, "  LR div correction (term 1, ΔG): S(k+q) · ΔG · S(k)");
       _Timer.start("SIGMA_DIV_CORR");
       _sigma_div_correction(sDeltaSigma_tskij, DeltaG_tskij, S_skij, thc, eps_inv_head);
@@ -227,7 +217,7 @@ namespace methods {
       utils::check(utils::is_q_gamma(_q_pert),
                    "apply_div_correction_G: term 2 is only valid at q_pert=0, "
                    "but q_pert = ({}, {}, {})", _q_pert(0), _q_pert(1), _q_pert(2));
-      _init_kpq_map(thc);  // identity at q_pert=0
+      utils::ensure_kpq_map(_kpq_map, *thc.MF(), _q_pert);  // identity at q_pert=0
       app_log(3, "  LR div correction (term 2, G): S(k) · G · S(k) [q_pert=0]");
       _Timer.start("SIGMA_DIV_CORR");
       // At q_pert=0, _kpq_map is the identity, so the LR kernel
@@ -243,37 +233,19 @@ namespace methods {
     // _setup_workspace: build the cached per-run workspace on the first call
     // (tau subcommunicator, shm windows, FT coefficients / FFT objects). The
     // τ-dist is fixed for the solver's lifetime, so a plain _setup_done guard
-    // suffices. PQ grid/block parameters are read from dW_ref. The aux-basis
-    // work buffers belong to _eval_sigma_Rspace.
+    // suffices. The aux-basis work buffers belong to _eval_sigma_Rspace.
     // =========================================================================
-    void lr_gw::_setup_workspace(thc_reader_t& thc, dArr_4D_t const* dW_ref,
-                                  bool do_term1, bool do_term2,
-                                  long ns, long n_resp) {
+    void lr_gw::_setup_workspace(thc_reader_t& thc, lr_W_tile const& tile,
+                                  bool do_term1, bool do_term2, long n_resp) {
       auto mpi = thc.mpi();
       auto MF = thc.MF();
 
-      // PQ grid/block from the W tiles (axes 2,3). Both layouts (term1: t,R,P,Q;
-      // term2: t,q,P,Q) put τ on axis 0 and the lattice axis on axis 1.
-      std::array<long, 4> gshape, grid, lshape, origin;
-      if (do_term1 && _stars) {
-        // response stars: the tile of W(t,R)
-        auto const& tile = *_stars->packed_W;
-        grid = tile.grid;
-        origin = tile.origin;
-        lshape = tile.shape;
-        gshape = {tile.shape[0], tile.shape[1], thc.Np(), thc.Np()};
-      } else {
-        gshape = dW_ref->global_shape();
-        grid = dW_ref->grid();
-        lshape = dW_ref->local_shape();
-        origin = dW_ref->origin();
-      }
-      long NP = gshape[2];
-      long NP_loc = lshape[2], NQ_loc = lshape[3];
-      long nkpts   = gshape[1];
-      long t_origin = origin[0];
+      auto const& grid = tile.grid;
+      long NP_loc = tile.shape[2], NQ_loc = tile.shape[3];
+      long nkpts   = MF->nkpts();
+      long t_origin = tile.origin[0];
 
-      // The k axis of ΔΣ is the whole BZ, or the compact field representatives when _stars is active.
+      // The k axis of ΔΣ is the whole BZ, or the star representatives when _stars is active.
       utils::check(n_resp == nkpts || (_stars && n_resp == long(_stars->k.representatives.size())),
                    "lr_gw::_setup_workspace: n_resp={} != nkpts={}", n_resp, nkpts);
 
@@ -296,7 +268,7 @@ namespace methods {
         app_log(2, "  LR τ pools: {} pools of {} ranks: {}", grid[0], _tau_comm->size(),
                 pools_in_node ? "each pool inside one node" : "pools span nodes");
 
-        _sigma_node_t_range = utils::node_tau_range(*mpi, t_origin, lshape[0], pools_in_node);
+        _sigma_node_t_range = utils::node_tau_range(*mpi, t_origin, tile.shape[0], pools_in_node);
         app_log(2, "  LR ΔΣ final reduce: {}", _sigma_node_t_range ? "allgather of the τ slabs of each node" : "all_reduce of the arrays");
       }
 
@@ -333,13 +305,13 @@ namespace methods {
       _Timer.stop("SIGMA_FT_COEFF");
 
       if (_stars && _fft_k)
-        _spatial.emplace(*_stars, *MF, false, origin[2], NP_loc, origin[3], NQ_loc, std::addressof(*_tau_comm));
+        _spatial.emplace(*_stars, *MF, false, tile.origin[2], NP_loc, tile.origin[3], NQ_loc, std::addressof(*_tau_comm));
       if (_spatial && do_term1) {
         // A τ pool may span hosts. Each host independently forms complete batches
         // from its node-replicated ΔG, so the shared window needs no inter-host reduction.
         auto& local_team = _tau_mpi->node_comm;
         const long nr = _stars->k.representatives.size(), width = local_team.size();
-        _field_slab.emplace(std::addressof(local_team), std::array<long,3>{width,thc.Np(),thc.Np()}, false, true);
+        _star_slab.emplace(std::addressof(local_team), std::array<long,3>{width,thc.Np(),thc.Np()}, false, true);
         app_log(2, "response stars: Sigma representative lift {} / {} k, {} matrices per host in pool of {}",
                 nr, nkpts, width, _tau_mpi->comm.size());
       }
@@ -355,7 +327,7 @@ namespace methods {
     /**
      * Builds the projection of the tile (np_Q tiles per grid row) and its row groups. Called once, at the first τ of _eval_sigma_Rspace, because
      * the window and the tile are known there; collective on _tau_comm (it splits the P row and the Q column of the pool).
-     * The k list is the field representatives, or the whole BZ: X(k+q) = thc.X(kpq_map(kp_map(k))) on the left, X(kp_map(k)) on the right,
+     * The k list is the star representatives, or the whole BZ: X(k+q) = thc.X(kpq_map(kp_map(k))) on the left, X(kp_map(k)) on the right,
      * the aux tile read at k (with response stars at the slot of k); the window holds the list contiguously (one slot per entry).
      */
     void lr_gw::_init_a2p(thc_reader_t& thc, long np_Q, long P_origin, long Q_origin, long NP_loc, long NQ_loc, long nkpts,
@@ -393,7 +365,6 @@ namespace methods {
         thc_reader_t& thc,
         const nda::array_view<ComplexType, 5>* DeltaG_tskij,
         lr_W_tR const* dW_tRPQ,
-        const nda::array_view<ComplexType, 5>* G_tskij,
         dArr_4D_t* dDeltaW_tqPQ,
         const lr_ibc_DeltaX* ibc,
         const lr_G_R_cache* dG_tsRPQ,
@@ -403,13 +374,11 @@ namespace methods {
       _Timer.start("SIGMA_POOL_LOOP");   // up to the wait for the other τ pools
 
       bool do_term1 = (DeltaG_tskij != nullptr);
-      bool do_term2 = (G_tskij != nullptr);
+      bool do_term2 = (dDeltaW_tqPQ != nullptr);
       utils::check(do_term1 || do_term2,
                    "lr_gw::_eval_sigma_Rspace: at least one term must be active");
       utils::check(!do_term1 || dW_tRPQ != nullptr,
                    "lr_gw::_eval_sigma_Rspace: DeltaG requires dW_tRPQ");
-      utils::check(!do_term2 || dDeltaW_tqPQ != nullptr,
-                   "lr_gw::_eval_sigma_Rspace: G requires dDeltaW_tqPQ");
       // Term 2 always reads the unperturbed G^R from the precomputed cache.
       utils::check(!do_term2 || (dG_tsRPQ != nullptr && dG_mtau_tsRPQ != nullptr),
                    "lr_gw::_eval_sigma_Rspace: term 2 (G ⊙ ΔW) requires the G^R cache");
@@ -420,35 +389,32 @@ namespace methods {
                    "lr_gw::_eval_sigma_Rspace: Symmetry not allowed. nqpts={}, nqpts_ibz={}, nkpts={}",
                    MF->nqpts(), MF->nqpts_ibz(), MF->nkpts());
 
-      // Get dimensions from whichever G is available
-      auto& G_ref = do_term1 ? *DeltaG_tskij : *G_tskij;
-      auto ns = G_ref.shape(1);
-      auto nt = G_ref.shape(0);
+      auto nt = sDeltaSigma_tskij.shape()[0];
+      auto ns = sDeltaSigma_tskij.shape()[1];
       auto n_resp = do_term1 ? DeltaG_tskij->shape(2) : sDeltaSigma_tskij.shape()[2];
 
-      // Extract tau distribution and array dimensions from whichever W is available.
-      // Term 1: W(t,R) on pgrid (tpools,1,np_P,np_Q), with response stars the G0 orbits of the tile stars.packed_W.
+      // The tau distribution and the (P,Q) tile, from whichever W is available.
+      // Term 1: W(t,R) on pgrid (tpools,1,np_P,np_Q), with response stars the G0 orbits of their tile.
       // Term 2: dDeltaW_tqPQ has (t,q,P,Q) layout, same pgrid — so a τ-slice of
       // either is one contiguous local block.
-      // The PQ grid/block parameters are re-derived in _setup_workspace; here we
-      // only need the local PQ shape for the loop.
       const bool packed = do_term1 && _stars;   // true: term 1 reads W(t,R) from the G0 orbits
       utils::check(!do_term1 || packed == (dW_tRPQ->orbits != nullptr),
                    "lr_gw: response stars need W(t,R) on the G0 orbits, and only they");
       dArr_4D_t const* dW_ref = packed ? nullptr : (do_term1 ? dW_tRPQ->dense : dDeltaW_tqPQ);
-      auto dW_lshape = packed ? _stars->packed_W->shape : dW_ref->local_shape();
-      auto origin = packed ? _stars->packed_W->origin : dW_ref->origin();
-      auto NP_loc = dW_lshape[2], NQ_loc = dW_lshape[3];
+      auto const tile = packed ? dW_tRPQ->orbits->tile
+                               : lr_W_tile{dW_ref->grid(), dW_ref->block_size(), dW_ref->origin(), dW_ref->local_shape()};
+      auto const& origin = tile.origin;
+      auto NP_loc = tile.shape[2], NQ_loc = tile.shape[3];
 
       // Both layouts: axis 0 = t (distributed), axis 1 = R or q (undivided)
-      long nt_loc = dW_lshape[0];
-      long nkpts = packed ? MF->nkpts() : dW_ref->global_shape()[1];
+      long nt_loc = tile.shape[0];
+      long nkpts = MF->nkpts();
       long t_origin = origin[0];
-      utils::check(dW_lshape[1] == nkpts,
-                   "lr_gw: R/q-axis must be undivided, n_loc={} != nkpts={}",
-                   dW_lshape[1], nkpts);
-      utils::check(packed || dW_ref->grid()[1] == 1,
-                   "lr_gw: R/q-axis must be undivided");
+      // With response stars ΔW of term 2 is on the q representatives, every other array on all k points
+      const long n_q = _stars ? long(_stars->q.representatives.size()) : nkpts;
+      utils::check(packed || (dW_ref->grid()[1] == 1 && tile.shape[1] == (do_term1 ? nkpts : n_q)),
+                   "lr_gw: R/q-axis must be undivided, n_loc={}", tile.shape[1]);
+      utils::check(!packed || tile.shape[1] == nkpts, "lr_gw: the W(t,R) orbits must cover every R");
 
       // Cross-check term 2 tau distribution and PQ tiling if both terms active
       if (do_term1 && do_term2) {
@@ -456,12 +422,10 @@ namespace methods {
                      "lr_gw: term1 nt_loc={} != term2 nt_loc={}", nt_loc, dDeltaW_tqPQ->local_shape()[0]);
         utils::check(dDeltaW_tqPQ->origin()[0] == t_origin,
                      "lr_gw: term1 t_origin={} != term2 t_origin={}", t_origin, dDeltaW_tqPQ->origin()[0]);
-        const long nq = dDeltaW_tqPQ->global_shape()[1];
-        const bool compact = _stars && nq == long(_stars->q.representatives.size()) && nq < nkpts;
         utils::check(dDeltaW_tqPQ->grid()[1] == 1 && dDeltaW_tqPQ->origin()[1] == 0 &&
-                     dDeltaW_tqPQ->local_shape()[1] == nq && (nq == nkpts || compact),
-                     "lr_gw: term2 needs an undivided q axis with full or field-representative rows "
-                     "(local {}, global {}, nkpts {})", dDeltaW_tqPQ->local_shape()[1], nq, nkpts);
+                     dDeltaW_tqPQ->local_shape()[1] == n_q && dDeltaW_tqPQ->global_shape()[1] == n_q,
+                     "lr_gw: term2 needs an undivided q axis of {} rows (local {}, global {})",
+                     n_q, dDeltaW_tqPQ->local_shape()[1], dDeltaW_tqPQ->global_shape()[1]);
         utils::check(dDeltaW_tqPQ->local_shape()[2] == NP_loc &&
                      dDeltaW_tqPQ->local_shape()[3] == NQ_loc &&
                      dDeltaW_tqPQ->origin()[2] == origin[2] &&
@@ -480,7 +444,7 @@ namespace methods {
       // The former are built once and cached across SCF iterations (comm/node
       // splits are collective; shm windows are expensive to recreate).
       _Timer.start("SIGMA_ALLOC");
-      _setup_workspace(thc, dW_ref, do_term1, do_term2, ns, n_resp);
+      _setup_workspace(thc, tile, do_term1, do_term2, n_resp);
       // k extent of the aux-basis Σ: the representatives of the response stars, or all k points
       const long n_aux_k = _spatial ? long(_stars->k.representatives.size()) : nkpts;
       // Aux-basis work arrays; the ΔG and ΔΣ buffers are members, kept with response stars
@@ -489,19 +453,17 @@ namespace methods {
       {
         using local_Array_4D_t = memory::array<HOST_MEMORY, ComplexType, 4>;
         using math::nda::make_distributed_array;
-        const auto grid = packed ? _stars->packed_W->grid : dW_ref->grid();
-        const auto bsize = packed ? _stars->packed_W->block : dW_ref->block_size();
         // k axis: with response stars the representative slots, else all k points
         auto make_buffer = [&]() {
-          return make_distributed_array<local_Array_4D_t>(*_tau_comm, {1, 1, grid[2], grid[3]}, {ns, n_aux_k, thc.Np(), thc.Np()},
-                                                          {1, 1, bsize[2], bsize[3]});
+          return make_distributed_array<local_Array_4D_t>(*_tau_comm, {1, 1, tile.grid[2], tile.grid[3]}, {ns, n_aux_k, thc.Np(), thc.Np()},
+                                                          {1, 1, tile.block[2], tile.block[3]});
         };
-        // The ΔG aux buffer is read by term 1 only; with response stars the field FFT gathers ΔG into packed pair columns instead.
+        // The ΔG aux buffer is read by term 1 only; with response stars the response-star FFT gathers ΔG into packed pair columns instead.
         if (do_term1 && !_spatial && !_dG_skPQ) _dG_skPQ.emplace(make_buffer());
         if (!_dSigma_skPQ) _dSigma_skPQ.emplace(make_buffer());
         // W2 tau-slice buffer (term 2 only; term 1 uses a contiguous view)
-        // Compact field ΔW transforms directly into the pair workspace.
-        if (do_term2 && dDeltaW_tqPQ->global_shape()[1] == nkpts) W2_tau_RPQ.resize(nkpts, NP_loc, NQ_loc);
+        // With response stars ΔW transforms directly into the pair workspace.
+        if (do_term2 && !_spatial) W2_tau_RPQ.resize(nkpts, NP_loc, NQ_loc);
         if (nkpts != 1 && utils::debug_gemm_ft()) ft_buffer.resize(nkpts, NP_loc * NQ_loc);
       }
       utils::check(!packed || (_spatial && _spatial->cols == dW_tRPQ->orbits->reader->cols &&
@@ -512,16 +474,16 @@ namespace methods {
           c->check(t_origin, nt_loc, ns, nkpts, origin[2], NP_loc, origin[3], NQ_loc, _spatial);
 
       if (forward) {
-        utils::check(_spatial && _field_slab && !ibc && do_term1 && do_term2 && ns == 1,
-                     "forward ΔG requires fused compact field Σ");
+        utils::check(_spatial && _star_slab && !ibc && do_term1 && do_term2 && ns == 1,
+                     "forward ΔG requires the fused Σ on response stars");
         forward->check(t_origin, nt_loc, ns, nkpts, origin[2], NP_loc, origin[3], NQ_loc, _spatial);
       }
       if (backward) {
-        utils::check(_spatial && _field_slab && !ibc && do_term1 && do_term2 && ns == 1,
-                     "backward ΔG requires fused compact field Σ");
+        utils::check(_spatial && _star_slab && !ibc && do_term1 && do_term2 && ns == 1,
+                     "backward ΔG requires the fused Σ on response stars");
         backward->check(t_origin, nt_loc, ns, nkpts, origin[2], NP_loc, origin[3], NQ_loc, _spatial);
       }
-      utils::check(!_spatial || (_field_slab && !ibc), "lr_gw: response stars need no IBC ΔX");
+      utils::check(!_spatial || (!ibc && (!do_term1 || _star_slab)), "lr_gw: response stars need no IBC ΔX");
       // Local aliases so the loop body below reads as before.
       // The Σ buffer is accumulated in R-space (dSigma_sRPQ) and FT'd in place
       // to k-space (aliased dSigma_skPQ) before aux_to_primary.
@@ -536,10 +498,10 @@ namespace methods {
       // expose a single τ slice of representative q matrices to the pool.
       // Closed tiles still read locally without a shared copy.
       // Persistent across iterations to avoid per-call 1.2 GiB shm alloc/fault churn.
-      utils::check(!dW_node || (do_term2 && dDeltaW_tqPQ->global_shape()[1] != nkpts),
+      utils::check(!dW_node || (do_term2 && _spatial),
                    "lr_gw: a node ΔW needs term 2 on the response stars");
       // true: ΔW is gathered from the node's copy of the tiles of the τ pool, filled here
-      const bool compact_dW = do_term2 && !dW_node && dDeltaW_tqPQ->global_shape()[1] != nkpts;
+      const bool compact_dW = do_term2 && !dW_node && _spatial;
       // the tile layout of ΔW is fixed, so the collective test runs once
       if (compact_dW && !_dW_tile_is_local) _dW_tile_is_local = _stars->local_W(*dDeltaW_tqPQ);
       const bool use_w_slab = compact_dW && !*_dW_tile_is_local;
@@ -548,14 +510,14 @@ namespace methods {
         std::array<long, 3> slab_shape{shape[1], shape[2], shape[3]};
         if (!_w_slab) {
           _w_slab.emplace(*_tau_mpi, slab_shape, false, true);
-          app_log(2, "LR field response: {} representative q, shared single-tau gather", shape[1]);
+          app_log(2, "response stars: {} representative q, shared single-tau gather of ΔW", shape[1]);
         } else {
           utils::check(_w_slab->shape() == slab_shape, "lr_gw: compact ΔW slab shape changed");
         }
       }
 
-      // Sub-timers of the field kernels
-      field_probe_t probe{&_Timer};
+      // Sub-timers of the response-star kernels
+      star_probe_t probe{&_Timer};
 
       // === Step 2: Per-tau loop with inner minus_t loop ===
       // one R row of W^R and of G^R on the pair columns, with response stars
@@ -569,14 +531,15 @@ namespace methods {
         // (t,q,P,Q)) is transformed q→R out of place into W2_tau_RPQ (or copied
         // there for a single k).
         if (do_term2) {
-          if (dDeltaW_tqPQ->global_shape()[1] != nkpts) {
+          // With response stars: gather the star members of the representatives of ΔW
+          if (_spatial) {
             _Timer.start("SIGMA_FT_R");
             auto& pairs = _spatial.value();
             auto const& q = _stars->q;
             const long p0 = origin[2], q0 = origin[3];
             auto W = dDeltaW_tqPQ->local()(it_local,nda::ellipsis{});
             auto gather = [&](auto const& src, long a0, long b0) {
-              probe.start("FIELD_W_GATHER");
+              probe.start("STAR_W_GATHER");
               pairs.prepare_lists(pairs.q_lists, q, *_stars, p0, q0, a0, b0, src.extent(2));
               const long nslots = long(q.representatives.size());
               const long trank = _tau_mpi->node_comm.rank();
@@ -585,7 +548,7 @@ namespace methods {
                 pairs.gather_star_members(*_stars, q, _stars->piv.q_phase, pairs.q_lists, slot, _character, *_fft_q,
                                           src(slot, nda::ellipsis{}).data(), pairs.second);
               }
-              probe.stop("FIELD_W_GATHER");
+              probe.stop("STAR_W_GATHER");
             };
             if (dW_node) {
               // ΔW of this τ from the node plane of the W solve
@@ -596,7 +559,7 @@ namespace methods {
             } else if (use_w_slab) {
               // Each (P,Q) has exactly one owner. Synchronize readers before
               // reusing the window, and publish all writes before gathering.
-              probe.start("FIELD_W_SLAB");
+              probe.start("STAR_W_SLAB");
               bool split = _tau_mpi->node_comm.size() != _tau_comm->size();
               if (split) _w_slab->set_zero();
               else _w_slab->node_sync();
@@ -604,16 +567,17 @@ namespace methods {
               src(nda::range::all,nda::range(p0,p0+NP_loc),nda::range(q0,q0+NQ_loc)) = W;
               if (split) _w_slab->all_reduce_parallel();
               else _w_slab->node_sync();
-              probe.stop("FIELD_W_SLAB");
+              probe.stop("STAR_W_SLAB");
               gather(src,0,0);
             } else {
               gather(W,p0,q0);
             }
-            probe.start("FIELD_FFT");
+            probe.start("STAR_FFT");
             if (!pairs.cols.empty()) _fft_q->k_to_R_mesh_ordered(pairs.second, pairs.second.extent(1) % 256 == 0);
-            probe.stop("FIELD_FFT");
+            probe.stop("STAR_FFT");
             _Timer.stop("SIGMA_FT_R");
           } else {
+            // Without response stars: ΔW(q) -> ΔW(R)
             auto W2_in_2D = nda::reshape(dDeltaW_tqPQ->local()(it_local, nda::ellipsis{}),
                                          shape_t<2>{nkpts, NP_loc * NQ_loc});
             auto W2_2D = nda::reshape(W2_tau_RPQ, shape_t<2>{nkpts, NP_loc * NQ_loc});
@@ -625,8 +589,7 @@ namespace methods {
             } else if (_fft_q) {
               // Using FFT (out of place: ΔW(q) is not overwritten, so no copy)
               _Timer.start("SIGMA_FT_R");
-              if (_spatial) _spatial->transform(*_fft_q, W2_in_2D, _spatial->second);
-              else          _fft_q->k_to_R(W2_in_2D, W2_2D);
+              _fft_q->k_to_R(W2_in_2D, W2_2D);
               _Timer.stop("SIGMA_FT_R");
             } else {
               // Using the gemm path with explicit FT coefficients
@@ -660,11 +623,11 @@ namespace methods {
             // DeltaX correction: the unperturbed G(τ) view is O_unpert (no copy)
             auto G_tau = unpert_G_slice(ibc, it_g);
             if (_spatial)
-              lift_response_pairs(*_field_slab, *_stars, *_spatial, *_fft_k, thc, DeltaG_slice,
+              lift_response_pairs(*_star_slab, *_stars, *_spatial, *_fft_k, thc, DeltaG_slice,
                                   _spatial->first, origin[2], origin[3], _character, nullptr, nullptr, &probe);
             else {
               utils::check(DeltaG_slice.shape(1) == nkpts,
-                           "lr_gw: compact DeltaG requires field representative lift");
+                           "lr_gw: compact DeltaG requires the star representative lift");
               lr_thc_comm::primary_to_aux(0, 0, DeltaG_slice, *_dG_skPQ, thc,
                                         MF->kp_to_ibz(), MF->kp_trev(), _kpq_map,
                                         ibc, G_tau ? &*G_tau : nullptr);
@@ -675,9 +638,9 @@ namespace methods {
               _Timer.start("SIGMA_FT_R");
               if (_spatial) {
                 // the lift of the response stars left the pair columns in _spatial->first
-                probe.start("FIELD_FFT");
+                probe.start("STAR_FFT");
                 if (!_spatial->cols.empty()) _fft_k->k_to_R_mesh_ordered(_spatial->first, _spatial->first.extent(1) % 256 == 0);
-                probe.stop("FIELD_FFT");
+                probe.stop("STAR_FFT");
               } else {
                 auto G_3D = nda::reshape(_dG_skPQ->local(), shape_t<3>{ns, nkpts, NP_loc * NQ_loc});
                 for (long s = 0; s < ns; ++s) {
@@ -737,7 +700,7 @@ namespace methods {
             auto Sigma_3D = nda::reshape(dSigma_sRPQ.local(), shape_t<3>{ns, n_aux_k, NP_loc * NQ_loc});
             for (long s = 0; s < ns; ++s) {
               if (_fft_k) {
-                if (_spatial) _spatial->inverse(*_fft_k, dSigma_sRPQ.local()(s,nda::ellipsis{}), _character, /*packed=*/true, &probe);
+                if (_spatial) _spatial->inverse(*_fft_k, dSigma_sRPQ.local()(s,nda::ellipsis{}), _character, &probe);
                 else          _fft_k->R_to_k(Sigma_3D(s, nda::ellipsis{}), Sigma_3D(s, nda::ellipsis{}));
               } else {
                 auto f_kR = opt_sf_kR->local();
@@ -906,11 +869,11 @@ namespace methods {
         nda::array<ComplexType, 2> buffer_ib(nbnd, nbnd);
         auto Sigma_loc = sDeltaSigma_tskij.local();
         sDeltaSigma_tskij.node_sync();
-        // Field expansion follows both head contributions and uses only these k.
+        // The star expansion follows both head contributions and uses only these k.
         const size_t nout = _stars ? _stars->k.representatives.size() : nkpts;
-        const bool compact_sigma = (_stars && sDeltaSigma_tskij.shape()[2] == long(nout) && long(nout) < MF->nkpts());
+        const bool compact_sigma = bool(_stars);   // true: the k axis of ΔΣ is the k slots
         const bool use_ibz_G = (is_unpert_G && _ibz_G_map && DeltaG_tskij.shape(2) == _ibz_G_map->nk_ibz);
-        const bool compact_G = (!use_ibz_G && _stars && DeltaG_tskij.shape(2) == long(nout) && long(nout) < MF->nkpts());
+        const bool compact_G = !is_unpert_G && bool(_stars);   // true: the k axis of ΔG is the k slots
         // Only the τ of this node if ΔΣ is completed over the nodes later
         const auto taus = sigma_tau_points(nts);
         for (size_t tsk = node_rank; tsk < taus.size() * ns * nout; tsk += node_size) {

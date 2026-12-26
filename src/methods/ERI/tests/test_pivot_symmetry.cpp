@@ -534,7 +534,7 @@ TEST_CASE("response_pairs_star_law", "[pivot_symmetry]") {
     fft.k_to_R_mesh_ordered(pairs.first);
     pairs.first *= 1.0 / double(nk);
     nda::array<ComplexType, 2> tile(nr, nP * nQ);
-    pairs.inverse(fft, tile, c.character, /*packed=*/true);
+    pairs.inverse(fft, tile, c.character);
     double num_i = 0, den_i = 0;
     for (long s = 0; s < nr; ++s)
       for (long p = 0; p < nP; ++p)
@@ -556,7 +556,7 @@ TEST_CASE("response_pairs_star_law", "[pivot_symmetry]") {
       }
       nda::array<ComplexType, 2> mtile(nr, mnP * mnQ);
       mtile = ComplexType(1e3);
-      half.inverse(fft, mtile, c.character, /*packed=*/true);
+      half.inverse(fft, mtile, c.character);
       double num_t = 0;
       for (long s = 0; s < nr; ++s)
         for (long p = 0; p < mnP; ++p)

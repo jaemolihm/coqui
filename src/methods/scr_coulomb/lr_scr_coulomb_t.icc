@@ -20,6 +20,7 @@
 
 
 #include <algorithm>
+#include <map>
 #include <numeric>
 #include <sys/mman.h>
 #include <tuple>
@@ -32,24 +33,11 @@
 namespace methods {
 namespace solvers {
 
-/**
- * Lazily initialize the q+Q mapping. No-op for Q=Γ — the Γ branch in
- * lr_dyson_W_in_place uses _is_q_gamma directly and never reads _kpq_map.
- */
-void lr_scr_coulomb_t::_init_kpq_map(THC_ERI auto& thc) {
-  if (_kpq_map_initialized || _is_q_gamma) return;
-  long nkpts = thc.MF()->nkpts();
-  auto kpts_crys = thc.MF()->kpts_crystal();
-  _kpq_map.resize(nkpts);
-  utils::calculate_kpq_map(kpts_crys, _q_pert, _kpq_map);
-  _kpq_map_initialized = true;
-}
-
 // Contract in lr_scr_coulomb_t.hpp.
 void lr_scr_coulomb_t::build_W_full_qpQ(
     const dArr4D_concrete_t& dW_full_wqPQ, THC_ERI auto& thc) {
   if (_is_q_gamma) return;  // W_full(q+Q) = W_full(q); no separate operand needed
-  _init_kpq_map(thc);
+  utils::ensure_kpq_map(_kpq_map, *thc.MF(), _q_pert);
   _Timer.start("LR_W_COMM_QPQ");
 
   _dW_full_qpQ_wqPQ.emplace(math::nda::make_distributed_array<nda::array<ComplexType, 4>>(
@@ -208,18 +196,19 @@ void lr_scr_coulomb_t::build_W_full_operands(
     const dArr4D_concrete_t& dW_full_wqPQ, THC_ERI auto& thc,
     std::shared_ptr<lr_w_irrep_cache> blocks, long ranks_per_node, const dArr4D_concrete_t* dW_full_qpQ_wqPQ) {
   _ranks_per_node = ranks_per_node;
-  // Operands of the Dyson: the full W_full (on all q, or the compact field W of the response stars)
+  // q -> q+Q, read for the legs and by the block cache
+  if (not _is_q_gamma) utils::ensure_kpq_map(_kpq_map, *thc.MF(), _q_pert);
+  // Operands of the Dyson: the full W_full (on all q, or the compact W of the response stars)
   const dArr4D_concrete_t* dW_ops = &dW_full_wqPQ;
   if (_stars) {
-    // Response stars: W is the compact field W of the representatives
+    // Response stars: W is the compact W of the representatives
     utils::check(dW_full_wqPQ.global_shape()[1] == long(_stars->q.representatives.size()),
-                 "response stars: need the compact field W (one row per representative)");
+                 "response stars: need the compact W (one row per representative)");
     utils::check(_is_q_gamma || (dW_full_qpQ_wqPQ && dW_full_qpQ_wqPQ->global_shape() == dW_full_wqPQ.global_shape() &&
                                  dW_full_qpQ_wqPQ->origin() == dW_full_wqPQ.origin()),
-                 "response stars: at Q != 0 the compact field W needs W_full(q+Q) on the layout of W_full(q)");
+                 "response stars: at Q != 0 the compact W needs W_full(q+Q) on the layout of W_full(q)");
     utils::check(dW_full_wqPQ.local_shape()[2] > 0 || (blocks && blocks->parent),
                  "response stars: W operands without elements need the irrep blocks of the parent");
-    _init_kpq_map(thc);
     if (not _is_q_gamma) _W_qpQ = dW_full_qpQ_wqPQ;
     if (blocks) {
       // star_W_builder writes W into the frequency layout of the cache whenever
@@ -227,7 +216,7 @@ void lr_scr_coulomb_t::build_W_full_operands(
       const auto [nw,nq,n,m] = dW_full_wqPQ.global_shape();
       if (lr_w_irrep_cache::frequency_layout(dW_full_wqPQ.communicator()->size(), nw, nq))
         utils::check(blocks->frequency_W && std::addressof(*blocks->frequency_W) == &dW_full_wqPQ,
-                     "build_W_full_operands: the field W is not the frequency layout of the block cache");
+                     "build_W_full_operands: the compact W is not the frequency layout of the block cache");
     }
   } else {
     using math::nda::make_distributed_array;
@@ -244,7 +233,6 @@ void lr_scr_coulomb_t::build_W_full_operands(
       // W_full(q) and W_full(q+Q) with one rank per matrix: q pools for np <= nq, else frequency rectangles of the
       // block cache
       _Timer.start("LR_W_COMM_QPQ");
-      _init_kpq_map(thc);
       std::vector<long> all_q(nq), qpQ;
       std::iota(all_q.begin(), all_q.end(), 0L);
       if (not _is_q_gamma)
@@ -329,7 +317,7 @@ void lr_scr_coulomb_t::lr_dyson_W_in_place(
     const wq_tail_balance_t& balance,
     const nda::array<ComplexType, 3>& W_borrowed,
     const nda::array<ComplexType, 3>& W_qpQ_borrowed,
-    mpi3::communicator& pool_comm, ComplexType* shared) {
+    mpi3::communicator& pool_comm, mpi3::communicator& job_comm, long group, ComplexType* shared) {
 
   _Timer.start("EVALUATE_LR_W");
 
@@ -459,30 +447,40 @@ void lr_scr_coulomb_t::lr_dyson_W_in_place(
     // Rank zero may process an unusually cheap star. Report imbalance before
     // the return exchange or inverse FT hides waiting time in a later timer.
     utils::check(index == _blocks->rows.size(), "LR W block cache size changed");
-    auto& comm = *dDeltaPi_wqPQ.communicator();
-    double local[3] = {MPI_Wtime() - t0, double(nblocked), 2.0*double(index)};
-    // Total time and matrices of each leg class over the ranks, for the mean time per matrix of each class
-    double class_sum[6] = {class_time[0], class_time[1], class_time[2], class_count[0], class_count[1], class_count[2]};
-    if (comm.root()) MPI_Reduce(MPI_IN_PLACE, class_sum, 6, MPI_DOUBLE, MPI_SUM, 0, comm.get());
-    else MPI_Reduce(class_sum, nullptr, 6, MPI_DOUBLE, MPI_SUM, 0, comm.get());
-    if (_blocks->kept<0) _blocks->sample=local[0];   // the first call fixes the assignment: load of this rank = its measured time
-    std::vector<double> all(comm.root() ? 3*comm.size() : 0);
-    MPI_Gather(local,3,MPI_DOUBLE,all.data(),3,MPI_DOUBLE,0,comm.get());
-    if (comm.root()) {
-      double sum = 0;
+    // of this rank: time, blocked legs, legs, group, predicted max/mean, time and matrices of each leg class
+    constexpr int nv = 11;
+    double mine[nv] = {MPI_Wtime() - t0, double(nblocked), 2.0*double(index), double(group), _blocks->predicted_ratio,
+                       class_time[0], class_time[1], class_time[2], class_count[0], class_count[1], class_count[2]};
+    if (_blocks->kept<0) _blocks->sample=mine[0];   // the first call fixes the assignment: load of this rank = its measured time
+    std::vector<double> all(job_comm.root() ? nv*job_comm.size() : 0);
+    MPI_Gather(mine,nv,MPI_DOUBLE,all.data(),nv,MPI_DOUBLE,0,job_comm.get());
+    if (job_comm.root()) {
+      double sum = 0, class_sum[6] = {0, 0, 0, 0, 0, 0};
       long slowest = 0;
-      for (long p = 0; p < comm.size(); ++p) {
-        sum += all[3*p];
-        if (all[3*p] > all[3*slowest]) slowest = p;
+      struct group_t { double sum = 0, max = 0, predicted = 1; long ranks = 0; };
+      std::map<long, group_t> groups;
+      for (long p = 0; p < job_comm.size(); ++p) {
+        double const* v = all.data() + nv*p;
+        sum += v[0];
+        if (v[0] > all[nv*slowest]) slowest = p;
+        auto& g = groups[long(v[3])];
+        g.sum += v[0];
+        g.max = std::max(g.max, v[0]);
+        g.predicted = v[4];
+        ++g.ranks;
+        for (int c = 0; c < 6; ++c) class_sum[c] += v[5+c];
       }
       app_log(2, "LR W products: mean {:.3f} s, max {:.3f} s on rank {} ({:.0f}/{:.0f} legs blocked)",
-              sum/comm.size(), all[3*slowest], slowest, all[3*slowest+1], all[3*slowest+2]);
-      // The lending was planned for max/mean = predicted_ratio; report once if a later call is clearly worse
-      if (_blocks->kept>=0 && !_blocks->imbalance_reported && all[3*slowest] > 1.25*_blocks->predicted_ratio*sum/comm.size()) {
-        _blocks->imbalance_reported = true;
-        app_log(1, "LR W lending: measured max/mean {:.3f} is above the predicted {:.3f} (the first call, which fixed the assignment, was not representative)",
-                all[3*slowest]*comm.size()/sum, _blocks->predicted_ratio);
-      }
+              sum/job_comm.size(), all[nv*slowest], slowest, all[nv*slowest+1], all[nv*slowest+2]);
+      // The lending of a group was planned for max/mean = predicted_ratio; report once if a later call is clearly worse
+      if (_blocks->kept>=0 && !_blocks->imbalance_reported)
+        for (auto const& [id, g] : groups)
+          if (g.max*g.ranks > 1.25*g.predicted*g.sum) {
+            _blocks->imbalance_reported = true;
+            app_log(1, "LR W lending: measured max/mean {:.3f} of group {} is above the predicted {:.3f} (the first call, which fixed "
+                       "the assignment, was not representative)", g.max*g.ranks/g.sum, id, g.predicted);
+            break;
+          }
       auto mean_ms = [&](int c) { return class_sum[3+c] > 0 ? 1e3*class_sum[c]/class_sum[3+c] : 0.0; };
       app_log(2, "LR W products per matrix (mean ms [matrices]): dense {:.2f} [{:.0f}], complex blocks {:.2f} [{:.0f}], "
                  "real blocks {:.2f} [{:.0f}]", mean_ms(0), class_sum[3], mean_ms(1), class_sum[4], mean_ms(2), class_sum[5]);
@@ -505,7 +503,7 @@ void lr_scr_coulomb_t::lr_dyson_W_in_place(
  */
 template<nda::MemoryArrayOfRank<4> local_Array_t, typename communicator_t,
          typename dW_full_t>
-void lr_scr_coulomb_t::solve_lr_dyson_W(
+std::optional<lr_node_W> lr_scr_coulomb_t::solve_lr_dyson_W(
     memory::darray_t<local_Array_t, communicator_t>& dDeltaPi_tqPQ,
     const dW_full_t& dW_full_wqPQ,
     THC_ERI auto& thc,
@@ -519,8 +517,7 @@ void lr_scr_coulomb_t::solve_lr_dyson_W(
   auto const& dW_wqPQ = frequency ? *_blocks->frequency_W : _dW_slots_wqPQ ? *_dW_slots_wqPQ : dW_full_wqPQ;
 
   _Timer.start("SOLVE_LR_DYSON_W");
-  _init_kpq_map(thc);
-  _plane_dW_t0.reset();
+  if (not _is_q_gamma) utils::ensure_kpq_map(_kpq_map, *thc.MF(), _q_pert);
 
   // Leakage diagnostics inside the FT are verbosity-gated on the LR path: two
   // gemms plus two collectives per transform, on the per-iteration path.
@@ -552,9 +549,9 @@ void lr_scr_coulomb_t::solve_lr_dyson_W(
   // (q slot, τ of the node, n, n) and one exchange between the nodes takes the place of the two planes' redistributes; on
   // one node the τ plane is the ω plane. The q-major order makes each owner's complete matrices contiguous.
   // The distributed FT runs the leakage diagnostics (verbosity 3); the planes skip them.
-  // The planes are used for the field layout of full GW if they fit in the memory left (fits_in_node_memory) and the free /dev/shm of every
+  // The planes are used for full GW on response stars if they fit in the memory left (fits_in_node_memory) and the free /dev/shm of every
   // node; as much memory again is reserved for the arrays alive with them (W products, Σ workspace, GCR history), not itemized
-  const bool requested = _stars && _blocks;  // true: field kernels with irrep-block W (full GW)
+  const bool requested = _stars && _blocks;  // true: response-star kernels with irrep-block W (full GW)
   const bool planes_layout = requested && _blocks->frequency_W && !_blocks->node_q.empty() &&
       nt_half == dW_wqPQ.global_shape()[0] &&
       dDeltaPi_tqPQ.global_shape() == _blocks->frequency_W->global_shape();  // true on every rank or none
@@ -604,7 +601,7 @@ void lr_scr_coulomb_t::solve_lr_dyson_W(
       auto [begin,end]=itertools::chunk_range(0L,size/block,grid,coord);
       long last=coord+1==grid ? size : end*block;
       utils::check(dDeltaPi_tqPQ.origin()[a]==begin*block && dDeltaPi_tqPQ.local_shape()[a]==last-begin*block,
-                   "LR W node planes require the complete regular field partition");
+                   "LR W node planes require the complete regular partition of the response stars");
       owner/=grid;
     }
     if (!_blocks->omega_plane) {
@@ -612,7 +609,7 @@ void lr_scr_coulomb_t::solve_lr_dyson_W(
       _blocks->omega_plane.emplace(mpi,std::array<long,4>{nq_node,nw,n,n},false,true);
       if (nodes > 1) _blocks->tau_plane.emplace(mpi,std::array<long,4>{nq,nt_node,n,n},false,true);
       const double bytes = double(sizeof(ComplexType))*n*n*(double(nq_node)*nw + (nodes > 1 ? double(nq)*nt_node : 0.0));
-      app_log(2,"response stars: node planes {} bytes ({:.3f} GiB) on this node retained through X",long(bytes),bytes/(1L<<30));
+      app_log(2,"response stars: node planes {} bytes ({:.3f} GiB) on this node retained across solves",long(bytes),bytes/(1L<<30));
     }
     auto& plane = *_blocks->omega_plane;                                   // ω plane (q position, ω, n, n)
     auto& tau_plane = nodes > 1 ? *_blocks->tau_plane : plane;             // τ plane (q slot, τ - t0, n, n)
@@ -678,7 +675,7 @@ void lr_scr_coulomb_t::solve_lr_dyson_W(
       W_left.emplace(_blocks->on_node(*_W_qpQ, mpi));
     }
     lr_dyson_W_in_place(view,W_node,W_left ? *W_left : W_node,*_balance,_W_full_borrowed,
-                        _is_q_gamma ? _W_full_borrowed : _W_full_qpQ_borrowed,*_pool_comm,plane.local().data());
+                        _is_q_gamma ? _W_full_borrowed : _W_full_qpQ_borrowed,*_pool_comm,mpi.comm,node,plane.local().data());
     // the first product measures every rank, then matrices are lent between the ranks of the node
     _Timer.start("LR_W_BLOCK_SETUP");
     _blocks->share_blocks(thc,W_node,W_left ? &*W_left : nullptr,true,node_q);
@@ -692,14 +689,12 @@ void lr_scr_coulomb_t::solve_lr_dyson_W(
       _Timer.stop("LR_W_NODE_WAIT");
     }
     exchange(false);
-    // Σ reads ΔW from the τ plane if it takes its representatives from it; the tiles are filled for other readers
-    const bool sigma_reads_plane = nq != thc.MF()->nkpts();
-    if (sigma_reads_plane) _plane_dW_t0 = t0;
-    if (fill_tiles || !sigma_reads_plane) stage(false);
+    // Σ reads ΔW from the τ plane; the tiles are filled for other readers
+    if (fill_tiles) stage(false);
     _Timer.stop("LR_W_FT_W_TO_TAU");
     app_log(2,"LR W node planes: {} q x {} frequencies, {} nodes of {} ranks",nq,nw,nodes,ranks);
     _Timer.stop("SOLVE_LR_DYSON_W");
-    return;
+    return lr_node_W{nda::array_const_view<ComplexType,4>(tau_plane.local()), t0};
   }
 
   // FT ΔΠ: τ → ω, output on the q-dist distribution.
@@ -724,7 +719,7 @@ void lr_scr_coulomb_t::solve_lr_dyson_W(
     math::nda::redistribute(dDeltaPi_wqPQ, local);
     _Timer.stop("LR_W_FREQ_COMM");
     lr_dyson_W_in_place(local, W, _is_q_gamma ? W : *_W_qpQ, *_balance, _W_full_borrowed,
-                        _is_q_gamma ? _W_full_borrowed : _W_full_qpQ_borrowed, *_pool_comm);
+                        _is_q_gamma ? _W_full_borrowed : _W_full_qpQ_borrowed, *_pool_comm, thc.mpi()->comm, 0);
     // Frequency layout without node planes: the first product measures every rank, then matrices are lent between ranks
     _Timer.start("LR_W_BLOCK_SETUP");
     _blocks->share_blocks(thc, W, _is_q_gamma ? nullptr : _W_qpQ, false);
@@ -734,10 +729,10 @@ void lr_scr_coulomb_t::solve_lr_dyson_W(
     _Timer.stop("LR_W_FREQ_COMM");
   } else if (_is_q_gamma) {
     lr_dyson_W_in_place(dDeltaPi_wqPQ, dW_wqPQ, dW_wqPQ, *_balance, _W_full_borrowed, _W_full_borrowed,
-                        *_pool_comm);
+                        *_pool_comm, thc.mpi()->comm, 0);
   } else {
     lr_dyson_W_in_place(dDeltaPi_wqPQ, dW_wqPQ, *_W_qpQ, *_balance, _W_full_borrowed,
-                        _W_full_qpQ_borrowed, *_pool_comm);
+                        _W_full_qpQ_borrowed, *_pool_comm, thc.mpi()->comm, 0);
   }
 
   // FT back: ω → τ, output in q-local (τ-dist) distribution
@@ -750,6 +745,7 @@ void lr_scr_coulomb_t::solve_lr_dyson_W(
 
   // --- Per-step timer print (verbosity >= 3 only) ---
   print_timers(3);
+  return std::nullopt;
 }
 
 } // solvers

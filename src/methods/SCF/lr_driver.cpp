@@ -43,8 +43,8 @@ namespace methods {
 // convention of f_Rk. G(τ) is invariant under the full group G0 at Q = 0: it is given on the k representatives of
 // `parent_stars` (Q = 0, χ ≡ 1, η = 1, the IBZ of the parent mean field), lifted with the maps of those stars whatever the
 // wavevector of the driver, and is real in R space. The pair columns of H are read through `reader`, that of W(t,R).
-static lr_G_R_pair_t build_field_G_pair(
-    nda::array_view<ComplexType,5> const& G, thc_reader_t& thc, response_stars::W_tile const& tile,
+static lr_G_R_pair_t build_star_G_pair(
+    nda::array_view<ComplexType,5> const& G, thc_reader_t& thc, lr_W_tile const& tile,
     response_stars const& parent_stars, std::shared_ptr<pair_orbit_reader const> const& reader) {
   auto mpi = thc.mpi();
   auto mf = thc.MF();
@@ -53,7 +53,7 @@ static lr_G_R_pair_t build_field_G_pair(
   const long nr = parent_stars.k.representatives.size();
   const bool full_mesh = math::fft::fft_kR_t::is_full_mp_mesh(mf->kpts(), mf->lattv(), mf->kp_grid());
   utils::check(G.extent(1) == 1 && full_mesh && G.extent(2) == nr && !parent_stars.sewing_left,
-               "build_field_G_pair: the field G lift requires nspin = 1 (got {}), a full Monkhorst-Pack mesh (got {}), "
+               "build_star_G_pair: the response-star G lift requires nspin = 1 (got {}), a full Monkhorst-Pack mesh (got {}), "
                "Q = 0 parent stars and G on their {} k representatives (G has {})",
                G.extent(1), full_mesh, nr, G.extent(2));
 
@@ -69,7 +69,7 @@ static lr_G_R_pair_t build_field_G_pair(
                "equilibrium G lift: inconsistent pivot tile or k mesh");
   const long no = pairs.cols.size();
   auto make = [&] {
-    return lr_G_R_cache{{},t0,p0,q0,np,nq,std::nullopt, lr_star_R{nda::array<double,3>(nt,nk,no),reader}};
+    return lr_G_R_cache{{},t0,p0,q0,np,nq,std::nullopt, lr_star_R{nda::array<double,3>(nt,nk,no),reader,tile}};
   };
   auto first = make(), second = make();
   math::shm::shared_array<nda::array_view<ComplexType,3>> slab(
@@ -98,7 +98,7 @@ static lr_G_R_pair_t build_field_G_pair(
   return {std::move(first),std::move(second)};
 }
 
-// Field GW runs read W_full from the frequency layout of the block cache when star_W_builder wrote it there
+// GW runs on response stars read W_full from the frequency layout of the block cache when star_W_builder wrote it there
 // (ops.dW_full_wqPQ is then empty); otherwise from ops.dW_full_wqPQ.
 static auto const& active_W(lr_W_operands const& ops, lr_params const& p) {
   if (!ops.dW_full_wqPQ && p.stars && p.w_irrep_blocks)
@@ -318,20 +318,21 @@ void lr_driver::lr_setup(
           /*min_subsp=*/diis_min_subsp, /*log_level=*/3});
     }
   }
+  // the upfold and downfold of the embedding take every k and q
+  utils::check(!p.stars || !p.embedding, "lr_driver::lr_setup: the embedding does not support response stars");
   // The preconditioner's inner GCR iterates ΔF alone, so its pairs are tiny.
   if (!p.precond_kernel.empty()) _pc_gcr = std::make_unique<lr_gcr>(50);
 
-  // Both field kernels read the same unitary orbit minima of each τ tile: the pair columns of H, read from the G0 orbits
+  // Both kernels of the response stars read the same unitary orbit minima of each τ tile: the pair columns of H, read from the G0 orbits
   // through the reader of W(t,R). The order is verified against the actual Π and Σ workspaces at use.
   std::shared_ptr<pair_orbit_reader const> G_reader;
   long packed_G_elements = -1, packed_dG_elements = 0;
   if (K.sigma_G_dW && p.stars) {
-    utils::check(W_ops && W_ops->dW_tR_orbits, "field G cache requires the W(t,R) of the response stars");
+    utils::check(W_ops && W_ops->dW_tR_orbits, "lr_driver::lr_setup: the G^R cache needs the W(t,R) of the response stars");
     utils::check(p.parent_stars, "lr_driver::lr_setup: response stars need lr_params::parent_stars");
-    auto const& stars = *p.stars;
-    utils::check(stars.packed_W.has_value(), "field G cache requires the packed W tile of the response stars");
     G_reader = W_ops->dW_tR_orbits->reader;
-    const long nt = stars.packed_W->shape[0], nr = stars.packed_W->shape[1];
+    auto const& tile = W_ops->dW_tR_orbits->tile;
+    const long nt = tile.shape[0], nr = tile.shape[1];
     long local = nt * _ns * nr * long(G_reader->orbits.size());
     packed_G_elements = _mpi->comm.all_reduce_value(local, std::plus<>{});
     packed_dG_elements = _mpi->comm.all_reduce_value(nt * _ns * nr * long(G_reader->cols.size()), std::plus<>{});
@@ -415,7 +416,7 @@ void lr_driver::lr_setup(
   if (K.has_F()) {
     _lr_hf = std::make_unique<solvers::lr_hf>(_mpi, _MF, _lr_dyson.q_vec(), p.hf_div_treatment);
     _lr_hf->set_shared_U_cache(p.hf_U_cache);
-    _lr_hf->set_shared_field_cache(&_hf_field);
+    _lr_hf->set_shared_star_cache(&_hf_star);
   }
   // The preconditioner gets its own lr_hf: lr_hf caches U(R) keyed on the
   // exchange kernel it was first built with, and an HSEX preconditioner contracts
@@ -423,7 +424,7 @@ void lr_driver::lr_setup(
   if (p.precond_kernel.has_F()) {
     _lr_hf_pc = std::make_unique<solvers::lr_hf>(_mpi, _MF, _lr_dyson.q_vec(), p.hf_div_treatment);
     _lr_hf_pc->set_shared_U_cache(p.hf_U_cache);
-    _lr_hf_pc->set_shared_field_cache(&_hf_field);
+    _lr_hf_pc->set_shared_star_cache(&_hf_star);
   }
   if (K.has_sigma()) {
     _lr_gw = std::make_unique<solvers::lr_gw>(_lr_dyson.q_vec(), p.div_treatment, p.response_div_treatment);
@@ -476,8 +477,8 @@ void lr_driver::lr_setup(
   if (K.sigma_G_dW) {
     _Timer.start("LR_DRIVER_SETUP_G_R");
     utils::memlog("lr_driver::lr_setup: before G^R pair precompute");
-    // Field solve (G_reader set): pair on the pivot columns of the star set; otherwise the dense pair
-    _G_pair.emplace(G_reader ? build_field_G_pair(_sG_tskij->local(), thc, *p.stars->packed_W, *p.parent_stars, G_reader)
+    // Response stars (G_reader set): pair on the pivot columns of the star set; otherwise the dense pair
+    _G_pair.emplace(G_reader ? build_star_G_pair(_sG_tskij->local(), thc, W_ops->dW_tR_orbits->tile, *p.parent_stars, G_reader)
                            : lr_precompute_G_R_pair(_sG_tskij->local(), thc, p.ibz_G_map));
     utils::memlog("lr_driver::lr_setup: after G^R pair precompute");
     _Timer.stop("LR_DRIVER_SETUP_G_R");
@@ -564,14 +565,15 @@ void lr_driver::lr_setup(
  * band basis, the rest of the accelerator history), from the extents of this rank's tile, and logs the itemized sum once.
  * Both legs if they fit, else the forward leg alone, else none: Σ then recomputes what is not cached.
  */
-void lr_driver::allocate_dG_R_caches(const lr_params& p, long field_slots, long Np) {
+void lr_driver::allocate_dG_R_caches(const lr_params& p, long Np) {
   // 1. Bytes per rank of the caches and of the arrays allocated after them, from this rank's tile (t, R, columns) of the G^R pair
   auto const& g = _G_pair->first;
   constexpr double B = sizeof(ComplexType);
   // the ΔG^R caches are complex, on the pair columns of H
   const long nt_loc = g.orbits->values.shape()[0], nR = g.orbits->values.shape()[1], ncols = g.orbits->reader->cols.size();
   const double bytes_leg = double(nt_loc * _ns * nR * ncols) * B;
-  const double bytes_dPi = double(nt_loc) * field_slots * g.np * g.nq * B;   // ΔΠ(t, slots, P, Q)
+  const long n_q = p.stars->q.representatives.size();
+  const double bytes_dPi = double(nt_loc) * n_q * g.np * g.nq * B;   // ΔΠ(t, q slots, P, Q)
   auto const& blocks = p.w_irrep_blocks;
   const bool one_host = _mpi->node_comm.size() == _mpi->comm.size();
   // true: the W solve will share the node planes (lr_scr_coulomb_t::solve_lr_dyson_W)
@@ -595,7 +597,7 @@ void lr_driver::allocate_dG_R_caches(const lr_params& p, long field_slots, long 
   const double bytes_hist = _accel_hist_bytes_per_rank;   // the accelerator history, allocated as the iteration proceeds
   // Σ's gather of one τ of ΔW, shared by the ranks of a τ pool on a node (lr_gw: _w_slab, not needed if the tiles are closed under the
   // operations); the node planes have none
-  const double bytes_gather = planes ? 0.0 : double(field_slots) * Np * Np * B / std::min(double(Np) * Np / double(g.np * g.nq), double(_mpi->node_comm.size()));
+  const double bytes_gather = planes ? 0.0 : double(n_q) * Np * Np * B / std::min(double(Np) * Np / double(g.np * g.nq), double(_mpi->node_comm.size()));
   const double bytes_other = bytes_dPi + bytes_W + bytes_lend + bytes_Sigma_PQ + bytes_pairs + bytes_slabs + bytes_gather + _a2p_bytes_per_rank + bytes_hist +
                              _other_phases_bytes_per_rank;
   // 2. Log the sum per node (rank 0's node) once
@@ -650,9 +652,8 @@ void lr_driver::apply_kernel_gw(
   if (p.embedding) kpq_map = nda::array<long, 1>(_lr_dyson.kpq_map());
   // ΔΣ(τ) stays on the τ slabs of each node through the per-τ steps (divergence correction, little-group average) and is gathered after them.
   // The upfold of the embedding needs every τ, and the split terms of the full BZ are summed over all τ.
-  // true: the two ΔΣ terms are evaluated apart and summed. With response stars the total is the fused call and term 2 is its
-  // difference from term 1, so no solver for term 2 alone is needed
-  const bool split_apart = p.split_sigma_terms && !p.stars;
+  // true: the two ΔΣ terms are evaluated apart and summed
+  const bool split_apart = p.split_sigma_terms;
   gw_solver.defer_sigma_gather(!p.embedding && !split_apart);
   // The little-group average of ΔΣ on the τ this node holds, then the gather over the nodes
   auto average_and_complete_sigma = [&](solvers::lr_gw& solver, sArray_t<Array_view_5D_t>& sSigma) {
@@ -688,19 +689,15 @@ void lr_driver::apply_kernel_gw(
     return;
   }
 
-  const long field_slots = p.stars && !p.embedding &&
-                           p.kernel.sigma_dG_W &&
-                           _lr_scr->n_field_slots() < _nkpts ? _lr_scr->n_field_slots() : 0;
-  const bool compact = field_slots > 0;
   // Step 3b: ΔP = -ΔG·G - G·ΔG
   _Timer.start("LR_GW_PI");
-  // The forward leg is reused by Σ for the compact field layout of full GW, on any node count: the cache is rank-local, and Π, Σ and the
+  // The forward leg is reused by Σ in full GW on response stars, on any node count: the cache is rank-local, and Π, Σ and the
   // G^R pair all cut (τ, R, P, Q) with utils::lr_W_q_local_dist(comm.size(), ...), so a rank holds the same tile in both kernels
-  const bool forward_layout = p.stars && p.kernel.sigma_G_dW && compact && !ibc_ptr && _ns == 1;  // true on every rank or none
+  const bool forward_layout = p.stars && !ibc_ptr && _ns == 1 && !split_apart;  // true on every rank or none
   if (forward_layout && !_forward_dG_R_decided) {   // true in the first call of the driver (one phase); the caches are then kept for the phase
-    allocate_dG_R_caches(p, field_slots, thc.Np());
+    allocate_dG_R_caches(p, thc.Np());
     _forward_dG_R_decided = true;
-  } else if (!forward_layout && !_forward_dG_R_decided && p.stars && p.kernel.sigma_G_dW) {   // true in the first call; logged once
+  } else if (!forward_layout && !_forward_dG_R_decided && p.stars) {   // true in the first call; logged once
     app_log(2, "response stars: forward dG^R cache unavailable on this layout, Sigma recomputes the forward leg");
     _forward_dG_R_decided = true;
   }
@@ -708,8 +705,8 @@ void lr_driver::apply_kernel_gw(
   // Σ's backward leg ΔG^R(β-τ), which Π's second term builds: Π stores it, Σ reads it
   auto* backward = (forward_layout && _backward_dG_R) ? &*_backward_dG_R : nullptr;
   auto dDeltaPi_tqPQ = _lr_pi->evaluate_lr_Pi(
-      _sG_tskij->local(), sDeltaG_tskij.local(), thc,
-      _G_pair->first, _G_pair->second, ibc_ptr, field_slots, forward, backward);
+      sDeltaG_tskij.local(), thc,
+      _G_pair->first, _G_pair->second, ibc_ptr, forward, backward);
   // ΔΠ += upfold(δΠ_imp - δΠ_dc[δG^loc]), on ΔΠ's own blocks, before the ΔW solve
   nda::array<ComplexType, 5> dGloc_tsIab;
   if (dc) {
@@ -726,14 +723,13 @@ void lr_driver::apply_kernel_gw(
 
   // Step 3c-3d: ΔW_c(τ) via solve_lr_dyson_W (in-place, uses cached W_full)
   _Timer.start("LR_GW_W");
-  if (p.stars) app_log(2, "LR field W to Sigma: {}", compact ? "compact" : "expanded");
   const std::string& response_div = p.response_div_treatment.empty() ? p.div_treatment : p.response_div_treatment;
   // With response stars Δh = 0 by symmetry unless the perturbation is invariant: skipped then, and Σ gets no head term
   const bool need_head = response_div != "ignore_g0" && is_q_gamma() && (!p.stars || p.character.invariant());
   // true: ΔW has a reader of the tiles besides Σ, which takes it from the node plane of the W solve where there is one
   const bool fill_tiles = p.embedding || split_apart || need_head;
-  _lr_scr->solve_lr_dyson_W(dDeltaPi_tqPQ, *active_W(*_W_ops,p), thc, fill_tiles);
-  // dDeltaPi_tqPQ now contains ΔW_c(τ) in q-local distribution, unless !fill_tiles and ΔW is in the plane (plane_dW)
+  auto dW_node = _lr_scr->solve_lr_dyson_W(dDeltaPi_tqPQ, *active_W(*_W_ops,p), thc, fill_tiles);
+  // dDeltaPi_tqPQ now contains ΔW_c(τ) in q-local distribution, unless !fill_tiles and ΔW is in the node plane (dW_node)
   auto& dDeltaW_tqPQ = dDeltaPi_tqPQ;  // alias for clarity
 
   // δW^loc = (1/N_q) Σ_q B^{q+Q†} ΔW_c B^q on the blocks of the distributed ΔW_c, kept for the output
@@ -750,7 +746,7 @@ void lr_driver::apply_kernel_gw(
     auto [delta_eps_inv_q, delta_head] =
         solvers::div_utils::eps_inv_head_t(
             dDeltaW_tqPQ, thc, *thc.MF(), _dyson.FT(), response_div, /*is_lr=*/true,
-            compact ? p.stars : nullptr);
+            p.stars);
     delta_eps_inv_head = std::move(delta_head);
   }
 
@@ -787,7 +783,6 @@ void lr_driver::apply_kernel_gw(
   } else {
     // Both terms, fused: ΔΣ = -ΔG ⊙ W_c - G ⊙ ΔW in a single R-space pass.
     auto S_loc = sS_skij.local();
-    auto dW_node = _lr_scr->plane_dW();
     if (p.stars) app_log(2, "LR Sigma: ΔW read from {}", dW_node ? "the node planes" : "the tiles");
     gw_solver.evaluate_sigma(
         sSigma_tskij_out, sDeltaG_tskij.local(), W_tR(),
@@ -806,18 +801,7 @@ void lr_driver::apply_kernel_gw(
                                         &kpq_map, ComplexType(1.0));
   }
   average_and_complete_sigma(gw_solver, sSigma_tskij_out);
-  if (p.split_sigma_terms && p.stars) {
-    // 1. term 1, -ΔG⊙W_c with its divergence correction, into the term-2 array
-    auto S_loc = sS_skij.local();
-    _lr_gw2->defer_sigma_gather(true);
-    _lr_gw2->evaluate_sigma_DeltaG(*sDeltaSigma_term2_tskij, sDeltaG_tskij.local(), W_tR(), thc, ibc_ptr, &S_loc, p.eps_inv_head);
-    average_and_complete_sigma(*_lr_gw2, *sDeltaSigma_term2_tskij);
-    // 2. term 2 = total - term 1
-    sDeltaSigma_term2_tskij->node_sync();
-    if (_mpi->node_comm.root())
-      sDeltaSigma_term2_tskij->local() = sSigma_tskij_out.local() - sDeltaSigma_term2_tskij->local();
-    sDeltaSigma_term2_tskij->node_sync();
-  }
+  if (split_apart) average_and_complete_sigma(*_lr_gw2, *sDeltaSigma_term2_tskij);
   _mpi->comm.barrier();
   _Timer.stop("LR_GW_SIGMA");
 }
@@ -1399,7 +1383,7 @@ lr_driver::lr_memory_totals lr_driver::memory_totals(lr_params const& p, lr_memo
   const long nth  = (_nts % 2 == 0) ? _nts / 2 : _nts / 2 + 1;   // half τ-grid (W/Π/G^R)
   const long ns   = _ns;
   const long nki  = _nkpts_ibz;                    // IBZ k-points (equilibrium band-basis arrays)
-  const long nkr  = mem.n_resp;                    // response 5D k-points (compact nr_field or IBZ)
+  const long nkr  = mem.n_resp;                    // response 5D k-points (star representatives or IBZ)
   const long nq   = _nkpts;                        // full-BZ q/R points (distributed aux arrays)
   const long nb   = _nbnd;
   const int  n_nodes = std::max(1, _mpi->internode_comm.size());
@@ -1769,7 +1753,7 @@ double lr_driver::a2p_bytes(long n_resp, long Np) const {
 lr_memory_sizes lr_driver::memory_sizes(lr_params const& p, lr_slot_sizes const& slots, long NP) const {
   lr_kernel_spec const& K = p.kernel;
   const long nth = (_nts + 1) / 2, nwbh = (_dyson.FT()->nw_b() + 1) / 2;
-  const bool field_G = slots.stars && K.sigma_G_dW;   // true: compact G^R pair (lr_setup)
+  const bool star_G = slots.stars && K.sigma_G_dW;   // true: compact G^R pair (lr_setup)
   lr_memory_sizes m;
   m.NP = NP;
   m.nk_G = p.ibz_G_map ? p.ibz_G_map->nk_ibz : _nkpts;
@@ -1779,12 +1763,12 @@ lr_memory_sizes lr_driver::memory_sizes(lr_params const& p, lr_slot_sizes const&
   m.n_q = slots.n_q;
   if (K.has_sigma()) m.a2p_bytes_per_rank = a2p_bytes(slots.n_k, NP);
   m.inner_hist = history_sizes(p);
-  if (field_G) {
+  if (star_G) {
     m.packed_G_elements = nth * _ns * _nkpts * slots.orbit_columns;
     m.packed_dG_elements = nth * _ns * _nkpts * slots.pair_columns;
   }
-  // as in lr_setup: ΔΠ/ΔW on the q representatives only in the field layout of full GW
-  m.response_slots = field_G && K.sigma_dG_W && !p.embedding ? slots.n_q : _nkpts;
+  // with response stars ΔΠ and ΔW are on the q representatives
+  m.response_slots = star_G ? slots.n_q : _nkpts;
   if (K.has_sigma()) m.W_tR_elements = nth * _nkpts * (slots.stars ? slots.orbit_columns : NP * NP);
   // true: the legs of this set are read from the parent blocks (star_W_builder::pack), no W_full
   const bool parent_legs = slots.stars && slots.w_blocks && _mpi->comm.size() <= nwbh * slots.n_q;
@@ -1820,10 +1804,7 @@ lr_memory_sizes lr_driver::memory_sizes(lr_params const& p, lr_slot_sizes const&
 std::pair<long, double> star_pair_columns(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_t& thc,
                                           std::vector<utils::symm_op> const& operations, long nt_f, bool mirrored) {
   auto& mf = *thc.MF();
-  pivot_symmetry_t piv;
-  piv.pivots = nda::array<long, 1>(thc.ri());
-  piv.mesh = nda::array<long, 1>(thc.rho_g().mesh());
-  piv.op_perm = detail::pivot_permutations(operations, piv.pivots, piv.mesh, detail::sorted_pivot_list(piv.pivots));
+  const pivot_symmetry_t piv = make_pivot_permutations(thc, operations);
   const long nh = (nt_f + 1) / 2;
   auto const tile = response_stars_W_tile(mpi.comm.size(), mpi.comm.rank(), mpi.ranks_per_node, nh, mf.nkpts(), thc.Np());
   const long local = tile.shape[0] * long(make_pair_orbit_maps(

@@ -63,7 +63,6 @@ namespace solvers {
    */
   class lr_scr_coulomb_t {
   public:
-    long n_field_slots() const { return long(_reps().size()); }
     void set_stars(response_stars const& stars) { _stars = &stars; }
 
     // Concrete LR distributed-array type (host, mpi3); used by the W_full(q+Q)
@@ -97,7 +96,7 @@ namespace solvers {
      * per solver, on the caller's W_full(iω), by lr_driver::lr_setup and by lr_gw_W_calc, after which W_full must
      * not change while this solver is used.
      *
-     * With response stars W_full is the compact field W, one q row per representative, and the Dyson runs on it. At Q != 0
+     * With response stars W_full is the compact W, one q row per representative, and the Dyson runs on it. At Q != 0
      * the caller gives W_full(q+Q) of the same rows on the same layout (star_W_builder writes both).
      *
      * With `blocks` (and no response stars) every rank needs whole matrices. If ft_buffer_dist of the q points splits them
@@ -140,22 +139,16 @@ namespace solvers {
      *                          (scr_coulomb_fourier_t::ft_buffer_dist), not consumed
      * @param thc             - [IN] THC-ERI handler
      * @param fill_tiles      - [IN] on the node planes, also write ΔW into dDeltaPi_tqPQ
+     * @return ΔW on the node-shared τ plane of this node, which Σ reads, if this solve ran on the node planes (dDeltaPi_tqPQ
+     *   then holds ΔW as well only with fill_tiles); empty otherwise. Valid until the next solve.
      */
     template<nda::MemoryArrayOfRank<4> local_Array_t, typename communicator_t,
              typename dW_full_t>
-    void solve_lr_dyson_W(
+    std::optional<lr_node_W> solve_lr_dyson_W(
         memory::darray_t<local_Array_t, communicator_t>& dDeltaPi_tqPQ,
         const dW_full_t& dW_full_wqPQ,
         THC_ERI auto& thc,
         bool fill_tiles = true);
-
-    /// ΔW on the node-shared τ plane of this node: set if the last solve_lr_dyson_W solved on the node planes and Σ takes
-    /// its representatives from them. dDeltaPi_tqPQ then holds ΔW as well only if that solve had fill_tiles.
-    std::optional<lr_node_W> plane_dW() const {
-      if (!_plane_dW_t0) return std::nullopt;
-      auto const& plane = _blocks->tau_plane ? *_blocks->tau_plane : *_blocks->omega_plane;
-      return lr_node_W{nda::array_const_view<ComplexType,4>(plane.local()), *_plane_dW_t0};
-    }
 
     /// Time of each rank in the W products (lr_dyson_W_in_place) over all solves, with the hosts. Collective over comm.
     void print_pool_times(boost::mpi3::communicator& comm) {
@@ -186,6 +179,9 @@ namespace solvers {
      * @param W_borrowed       - [IN] W_full(q) rows of the matrices this rank borrows
      * @param W_qpQ_borrowed   - [IN] W_full(q+Q) rows of the matrices this rank borrows
      * @param pool_comm        - [IN] ranks of this rank's q pool, ordered by rank: the (P, Q) SLATE grid of a matrix
+     * @param job_comm         - [IN] all ranks of the solve; the root logs the load of every one of them
+     * @param group            - [IN] group of this rank inside which matrices are lent: its node on the node planes, else 0
+     * @param shared           - [IN] on the node planes, the ΔΠ matrices of the node, else null
      */
     template<typename dPi_t, typename dW_full_t>
     void lr_dyson_W_in_place(
@@ -195,7 +191,7 @@ namespace solvers {
         const wq_tail_balance_t& balance,
         const nda::array<ComplexType, 3>& W_borrowed,
         const nda::array<ComplexType, 3>& W_qpQ_borrowed,
-        mpi3::communicator& pool_comm, ComplexType* shared = nullptr);
+        mpi3::communicator& pool_comm, mpi3::communicator& job_comm, long group, ComplexType* shared = nullptr);
 
   /**
    * Print the LR W Dyson timer block (header + total + subclocks) at log
@@ -261,7 +257,6 @@ namespace solvers {
     scr_coulomb_fourier_t _scr_fourier;
     nda::array<double, 1> _q_pert;     // perturbation wavevector (size 3, crystal coords)
     bool _is_q_gamma;                  // set in constructor; true iff _q_pert ≈ Γ
-    bool _kpq_map_initialized = false; // lazy init for _kpq_map (needs THC handle)
     nda::array<int, 1> _kpq_map;       // iq → iq+q_pert (full BZ); only built for Q≠Γ
 
     // q-shifted W_full(q+Q) for the Q≠Γ Dyson. Built once during setup and reused during
@@ -274,7 +269,6 @@ namespace solvers {
     std::optional<wq_tail_balance_t> _balance;
     std::optional<mpi3::communicator> _pool_comm;
     long _ranks_per_node = 0;          // mpi_context_t::ranks_per_node of the LR communicator (build_W_full_operands)
-    std::optional<long> _plane_dW_t0;  // set iff ΔW of the last solve is read from the τ plane; its first τ (plane_dW)
     double _exchange_bytes = 0;        // bytes of the planes that left this node (LR_W_NODE_EXCHANGE), over all solves
     nda::array<ComplexType, 3> _W_full_borrowed;
     nda::array<ComplexType, 3> _W_full_qpQ_borrowed;
@@ -283,8 +277,6 @@ namespace solvers {
     // rectangles it is blocks->frequency_W). The W_full(q+Q) of that layout is _dW_full_qpQ_wqPQ, and the balance,
     // borrowed rows and pool communicator are those of it.
     std::optional<dArr4D_concrete_t> _dW_slots_wqPQ;
-
-    void _init_kpq_map(THC_ERI auto& thc);
 
     /// Rows `sel` of the q axis of W_full on the q-undivided layout (utils::lr_W_q_local_dist) into dW_out, a
     /// (w, |sel|, P, Q) array on any layout (setup of the copied operands of build_W_full_operands)

@@ -22,6 +22,7 @@
 #ifndef COQUI_G0_DIV_UTILS_HPP
 #define COQUI_G0_DIV_UTILS_HPP
 
+#include <numbers>
 #include <regex>
 #include <set>
 
@@ -422,7 +423,7 @@ namespace methods {
         eps_inv_x() = 0.0;
         nda::array<ComplexType, 1> Chi_bar_Q_conj(NQ_loc);
         nda::array<ComplexType, 1> buffer_P(NP_loc);
-        const double fpi = 4.0*3.14159265358979323846;
+        const double fpi = 4.0*std::numbers::pi;
         auto Chi_bar_qu = thc.basis_bar_head();
         auto Wloc = dW_xqPQ.local();
         std::vector<std::array<long, 4>> diag_blocks;   // diagonal blocks (o, o) of the tile, with the unordered pair orbits
@@ -454,10 +455,7 @@ namespace methods {
             }
           };
           if (stars) {
-            for (long p = 0; p < NP; ++p) {
-              auto v = Chi_bar_qu(q,p)*stars->piv.q_phase(q,p);
-              rotated(stars->piv.q_perm(q,p)) = stars->q.anti[q] ? std::conj(v) : v;
-            }
+            stars->rotate_star_bar_head(q, Chi_bar_qu(q,nda::range::all), rotated);
             contract(rotated);
           } else contract(Chi_bar_qu(q,nda::range::all));
         }

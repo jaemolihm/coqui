@@ -72,12 +72,12 @@ struct lr_hf_U_cache {
   bool U_hsex_ready = false;
 };
 
-/// Field-lift workspace of lr_hf: the pair maps of the local (P,Q) tile and the node-shared slab of the representative lift. One driver
+/// Representative-lift workspace of lr_hf: the pair maps of the local (P,Q) tile and the node-shared slab of the representative lift. One driver
 /// phase owns one, shared by its two lr_hf objects (operator, preconditioner), which evaluate one after the other and have the same
 /// symmetry stars and tile; each evaluation consumes the lifted pairs before it returns.
-struct lr_hf_field_cache {
+struct lr_hf_star_cache {
   std::optional<response_pairs> spatial;
-  std::optional<math::shm::shared_array<nda::array_view<ComplexType, 3>>> field_slab;
+  std::optional<math::shm::shared_array<nda::array_view<ComplexType, 3>>> star_slab;
   response_stars const* stars = nullptr;   // stars and tile (P_origin, NP_loc, Q_origin, NQ_loc) that `spatial` was built for
   std::array<long, 4> tile{};
   std::optional<thc_solver_comm::two_stage_a2p_t> a2p;   // Aux->Primary of the compact ΔF_PQ tile at the representatives
@@ -91,8 +91,8 @@ public:
     _character = character;
   }
   void set_shared_U_cache(lr_hf_U_cache* cache) { _shared_U = cache; }
-  /// Optional: share the field-lift workspace with another lr_hf of the same stars and tile (see lr_hf_field_cache). Not owned.
-  void set_shared_field_cache(lr_hf_field_cache* cache) { _shared_field = cache; }
+  /// Optional: share the representative-lift workspace with another lr_hf of the same stars and tile (see lr_hf_star_cache). Not owned.
+  void set_shared_star_cache(lr_hf_star_cache* cache) { _shared_star = cache; }
 
   using mpi_context_t = utils::mpi_context_t<mpi3::communicator>;
   template<nda::Array Array_base_t>
@@ -151,6 +151,9 @@ public:
    * @brief Compute LR Fock matrix from LR density matrix using THC-ERI
    *
    * Computes: ΔF(k) = ΔJ(k) + ΔK(k)
+   *
+   * The mean field is a full-BZ one. With response stars (set_stars) ΔF and ΔDm hold the k representatives of the stars, in slot
+   * order, in place of the IBZ k points.
    *
    * @param sDeltaF_skij     - [OUTPUT] LR Fock matrix (ns, nk_ibz, nb, nb)
    * @param sDeltaDm_skij    - [INPUT] LR density matrix (ns, nk_ibz, nb, nb)
@@ -237,7 +240,7 @@ public:
     app_log(level, "{0}  - Exchange (K):               {1:8.3f} sec  {2:4d} calls", indent, sec("EXCHANGE"), cnt("EXCHANGE"));
     app_log(level, "{0}  - k<->R FT (within the above):{1:8.3f} sec  {2:4d} calls", indent, sec("FT_R"), cnt("FT_R"));
     app_log(level, "{0}  - Aux->Primary:               {1:8.3f} sec  {2:4d} calls", indent, sec("AUX_TO_PRIM"), cnt("AUX_TO_PRIM"));
-    // The Aux->Primary sub-clocks of the field lift (A2P_*) and of the dense path (SIGMA_A2P_*): a group is printed if its path ran
+    // The Aux->Primary sub-clocks of the representative lift (A2P_*) and of the dense path (SIGMA_A2P_*): a group is printed if its path ran
     if (cnt("A2P_Y_GEMM") > 0) {
       app_log(level, "{0}    - Y = ΔF_PQ X(Q):           {1:8.3f} sec  {2:4d} calls", indent, sec("A2P_Y_GEMM"), cnt("A2P_Y_GEMM"));
       app_log(level, "{0}    - Y reduce over the P row:  {1:8.3f} sec  {2:4d} calls", indent, sec("A2P_Y_REDUCE"), cnt("A2P_Y_REDUCE"));
@@ -255,7 +258,7 @@ public:
 private:
   response_stars const* _stars = nullptr;
   star_character _character;
-  lr_hf_field_cache* _shared_field = nullptr;   // field-lift workspace shared with the other lr_hf of the driver, required with response stars; non-owning
+  lr_hf_star_cache* _shared_star = nullptr;   // representative-lift workspace shared with the other lr_hf of the driver, required with response stars; non-owning
   std::shared_ptr<mpi_context_t> _mpi;
   const mf::MF* _MF;
 

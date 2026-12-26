@@ -49,6 +49,27 @@ struct little_group_rep_t {
 };
 
 /**
+ * {number of operations of symm_list with R^T x = x mod 1, whether one maps x to -x mod 1 (an antiunitary element of the magnetic
+ * little group, as in make_little_group_rep)} of the point x_crys. Called by the leg costs of lr_w_irrep_cache::frequency_buffer.
+ */
+inline std::pair<long,bool> magnetic_little_group_count(std::vector<utils::symm_op> const& symm_list,
+                                                        nda::ArrayOfRank<1> auto const& x_crys) {
+  long order = 0;
+  bool has_anti = false;
+  for (auto const& op : symm_list) {
+    bool fixed = true, flipped = true;
+    for (int a = 0; a < 3; ++a) {
+      const double y = op.R(0,a)*x_crys(0) + op.R(1,a)*x_crys(1) + op.R(2,a)*x_crys(2);
+      if (std::abs(y - x_crys(a) - std::round(y - x_crys(a))) > 1e-6) fixed = false;
+      if (std::abs(y + x_crys(a) - std::round(y + x_crys(a))) > 1e-6) flipped = false;
+    }
+    if (fixed) ++order;
+    if (flipped) has_anti = true;
+  }
+  return {order, has_anti};
+}
+
+/**
  * little_group_rep_t of the point x_crys (crystal coordinates). With umklapp = false only the operations with R_g^T x = x (unitary)
  * and R_g^T x = -x (antiunitary) exactly, not modulo a reciprocal lattice vector: the group of a vector that belongs to one
  * reciprocal lattice vector, as the G = 0 component of the interpolating vectors. Called by make_little_group_basis and by

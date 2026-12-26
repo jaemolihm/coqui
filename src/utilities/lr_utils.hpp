@@ -75,6 +75,14 @@ inline void calculate_kpq_map(nda::ArrayOfRank<2> auto const& kpts_crys,
   }
 }
 
+/// Fill the k -> k+q map of the mean field `mf` if `kpq_map` is still empty. Called by the LR solvers (lr_rpa_pi, lr_gw,
+/// lr_scr_coulomb_t), which get the mean field with their first THC handle.
+inline void ensure_kpq_map(nda::array<int, 1>& kpq_map, auto const& mf, nda::array<double, 1> const& q_vec) {
+  if (kpq_map.size() != 0) return;
+  kpq_map.resize(mf.nkpts());
+  calculate_kpq_map(mf.kpts_crystal(), q_vec, kpq_map);
+}
+
 /**
  * @brief Check if q is approximately zero (Gamma point)
  *

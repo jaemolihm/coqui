@@ -61,7 +61,7 @@ public:
 
   /**
    * Writes the W operands of `stars`, a subgroup of the parent group, into `ops`: dW_tR_orbits, the real W_c(t,R) on the
-   * parent-group orbits of the pair columns of the stars with the reader of those columns (sets stars.packed_W) and,
+   * parent-group orbits of the pair columns of the stars with the reader of those columns and the tile, and,
    * with_W_full, W_full(iω) on their q representatives, into the frequency layout of
    * `cache` (where lr_setup reads it) if the cache is given and that layout applies, else into ops.dW_full_wqPQ. With a
    * cache and at most one rank per (iω, representative) matrix, the operands get the layout only, without elements, and
@@ -70,7 +70,7 @@ public:
    * first. `last` releases W(τ) of the parent after packing it, after which pack must not be
    * called again. Collective on mpi.comm.
    */
-  void pack(response_stars& stars, solvers::lr_w_irrep_cache* cache, lr_W_operands& ops, bool last);
+  void pack(response_stars const& stars, solvers::lr_w_irrep_cache* cache, lr_W_operands& ops, bool last);
 
 private:
   /// phase phase^* mat[perm, perm] of the parent operation that maps the parent IBZ q to q_full (transposed if antiunitary)

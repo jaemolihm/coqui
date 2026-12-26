@@ -2810,7 +2810,7 @@ nda::array<ComplexType, 4> lr_gw_Pi_calc(
     opt_sDeltaX_right.emplace(
         math::shm::make_shared_from_root_input<ComplexType, 4>(*mpi, DeltaX_right_root));
 
-    // Compute kpq_map (full BZ) — mirror of lr_rpa_pi::_init_kpq_map.
+    // Compute kpq_map (full BZ) — the k -> k+q map of lr_rpa_pi.
     nda::array<int, 1> kpq_map(nkpts);
     utils::calculate_kpq_map(mf->kpts_crystal(), q_pert, kpq_map);
 
@@ -2825,8 +2825,7 @@ nda::array<ComplexType, 4> lr_gw_Pi_calc(
   // Precompute G^R(τ) and G^R(β−τ) used in evaluate_lr_Pi.
   auto [dG_tsRPQ, dG_mtau_tsRPQ] = lr_precompute_G_R_pair(sG_tskij.local(), thc);
 
-  auto dDeltaPi = lr.evaluate_lr_Pi(sG_tskij.local(),
-                                     sDeltaG_tskij.local(),
+  auto dDeltaPi = lr.evaluate_lr_Pi(sDeltaG_tskij.local(),
                                      thc,
                                      dG_tsRPQ, dG_mtau_tsRPQ,
                                      opt_ibc ? &(*opt_ibc) : nullptr);

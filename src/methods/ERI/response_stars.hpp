@@ -7,7 +7,7 @@
 #include <map>
 #include <memory>
 #include <optional>
-#include "methods/ERI/lr_field_probe.hpp"
+#include "methods/ERI/lr_star_probe.hpp"
 #include "methods/ERI/pivot_symmetry.hpp"
 #include "nda/blas.hpp"
 #include "numerics/shared_array/nda.hpp"
@@ -111,15 +111,21 @@ struct mesh_stars {
   }
 };
 
+/// ΔW of a node on the response stars, read by lr_gw::evaluate_sigma instead of the local tiles of dDeltaW_tqPQ
+struct lr_node_W {
+  nda::array_const_view<ComplexType,4> q_t_PQ;   ///< (q slot, τ − t0, P, Q), node-shared
+  long t0;                                       ///< first τ of the node
+};
+
+/// Physical (τ, R, P, Q) tile of a W(t,R) on the ranks: processor grid, block size, origin and local shape
+struct lr_W_tile { std::array<long,4> grid, block, origin, shape; };
+
 /**
  * Stars of the k and q meshes for a perturbation of wavevector Q (crystal coordinates) under the operations of a group H
  * that keep Q (SQ = Q + G) and under the transpose k -> -k-Q: geometry of (Q, H) only, the law of one perturbation is a
  * star_character. A response ΔA(k) has the left leg at k+Q and the right leg at k (ΔA(q): q+Q and q).
  */
 struct response_stars {
-  // Physical pivot tile behind the packed equilibrium W(t,R,column) cache.
-  struct W_tile { std::array<long,4> grid, block, origin, shape; };
-  std::optional<W_tile> packed_W;
   std::array<double,3> Q;
   mesh_stars k, q;
   std::vector<utils::symm_op> operations;
@@ -148,10 +154,7 @@ struct response_stars {
     utils::check(thc.MF()->nspin() == 1 && np >= nb, "response stars: require one spin channel and Np >= nbnd");
     app_log(2, "response stars: {} unitary operations, {} / {} k and {} / {} q representatives",
             ops.size(), k.representatives.size(), nk, q.representatives.size(), q.rep.size());
-    piv.pivots = nda::array<long, 1>(thc.ri());
-    piv.mesh = nda::array<long, 1>(thc.rho_g().mesh());
-    const auto sorted = detail::sorted_pivot_list(piv.pivots);
-    piv.op_perm = detail::pivot_permutations(ops, piv.pivots, piv.mesh, sorted);
+    piv = make_pivot_permutations(thc, ops);
     auto maps = [&](auto const& pts, mesh_stars const& star, auto& perm, auto& phase, auto label) {
       const long n = star.target.size();
       nda::array<double,2> points(n,3);
@@ -262,6 +265,14 @@ struct response_stars {
     return ok != 0;
   }
 
+  /// Head contraction of the full-BZ q written on its parent IBZ point: out(π_q p) = φ_q(p) chi(p), conjugated if q is an
+  /// antiunitary image, for the head vector chi of q. Called by the inverse-dielectric head of ΔW and by star_W_builder.
+  void rotate_star_bar_head(long q_full, nda::ArrayOfRank<1> auto const& chi, nda::array<ComplexType,1>& out) const {
+    for (long p = 0; p < chi.extent(0); ++p) {
+      const ComplexType v = chi(p) * piv.q_phase(q_full, p);
+      out(piv.q_perm(q_full, p)) = q.anti[q_full] ? std::conj(v) : v;
+    }
+  }
   star_character invariant_character() const { return {std::vector<ComplexType>(operations.size(), 1.0), 1}; }
 
   /// Factor of the member (or stabilizer) i of the k stars
@@ -391,9 +402,9 @@ struct response_stars {
   }
 };
 
-/// The (τ, R, P, Q) tile of `rank` of the packed field W(t,R) on the response stars: utils::lr_W_q_local_dist over the
+/// The (τ, R, P, Q) tile of `rank` of the packed W(t,R) on the response stars: utils::lr_W_q_local_dist over the
 /// nh τ, nk R and n² pivot pairs. Called by star_W_builder::pack and star_slot_sizes.
-inline response_stars::W_tile response_stars_W_tile(long nproc, long rank, long ranks_per_node, long nh, long nk, long n) {
+inline lr_W_tile response_stars_W_tile(long nproc, long rank, long ranks_per_node, long nh, long nk, long n) {
   auto [grid, block] = utils::lr_W_q_local_dist(nproc, nh, n, ranks_per_node);
   std::array<long,4> shape{nh, nk, n, n}, org{};
   for (int i = 3; i >= 0; --i) {
@@ -585,25 +596,15 @@ struct response_pairs {
     recv_buf.resize(received_pq.size() * output.size());
   }
 
-  // Unnormalized mesh-ordered FFT (omits 1/nkpts; caller folds 1/nkpts into its Hadamard product).
-  void transform(auto& fft, auto const& src, auto& dst) const {
-    if (cols.empty()) return;
-    for (long k = 0; k < dst.extent(0); ++k) {
-      long slot = fft.mesh_slot(k);
-      for (long j = 0; j < dst.extent(1); ++j) dst(slot,j) = src(k,cols[j]);
-    }
-    fft.k_to_R_mesh_ordered(dst, dst.extent(1) % 256 == 0);
-  }
-
   // Sum both terms before unpacking: each has exactly one perturbed leg,
   // so the spatial character multiplies the sum once, for both time parities.
   // A(k)_PQ = χ(g)* e^{iQ·L_P(g)} θ_P θ*_Q A(R_g^T k)_{gP gQ} for the pair (P, Q) with representative (gP, gQ).
   // With `pool` the call is collective on it, also on a rank without columns, which only receives.
-  void inverse(auto& fft, auto&& dst, star_character const& character, bool packed = false, field_probe_t const* probe = nullptr) {
+  void inverse(auto& fft, auto&& dst, star_character const& character, star_probe_t const* probe = nullptr) {
     if (cols.empty() && !pool) return;
-    if (probe) probe->start("FIELD_FFT");
+    if (probe) probe->start("STAR_FFT");
     if (!cols.empty()) fft.R_to_k_mesh_ordered(first, first.extent(1) % 256 == 0);
-    if (probe) { probe->stop("FIELD_FFT"); probe->start("FIELD_UNPACK"); }
+    if (probe) { probe->stop("STAR_FFT"); probe->start("STAR_UNPACK"); }
     // Only the destination axis changes. Source slots, character and phase
     // remain indexed by the physical momentum, including antiunitary stars.
     // Group by spatial op g so src_row stays L2-resident and theta_P/Q L1-resident.
@@ -625,17 +626,17 @@ struct response_pairs {
     const long ns = output.size();
     for (long slot = 0; slot < ns; ++slot) {
       long i = output[slot];
-      auto* dst_mat = dst(packed ? slot : i, nda::ellipsis{}).data();
+      auto* dst_mat = dst(slot, nda::ellipsis{}).data();
       unpack(i, unpack_by_g, [&](unpack_entry const& e, ComplexType v) { dst_mat[e.dst_pq] = v; });
       if (!pool) continue;
       unpack(partner[slot], send_by_g, [&](unpack_entry const& e, ComplexType v) { send_slot(e.dst_pq) = v; });
       for (auto const& s : send_peers)
         std::copy(send_slot.data() + s.begin, send_slot.data() + s.end, send_buf.data() + s.begin * ns + slot * (s.end - s.begin));
     }
-    if (probe) probe->stop("FIELD_UNPACK");
+    if (probe) probe->stop("STAR_UNPACK");
     if (!pool) return;
     // the mirror pairs: A(k)_QP = η A(-k-Q)_PQ, received from the rank that computed (P,Q)
-    if (probe) probe->start("FIELD_MIRROR");
+    if (probe) probe->start("STAR_MIRROR");
     std::vector<MPI_Request> requests(recv_peers.size() + send_peers.size());
     long n = 0;
     for (auto const& r : recv_peers)
@@ -646,21 +647,21 @@ struct response_pairs {
                 &requests[n++]);
     MPI_Waitall(int(n), requests.data(), MPI_STATUSES_IGNORE);
     for (long slot = 0; slot < ns; ++slot) {
-      auto* dst_mat = dst(packed ? slot : output[slot], nda::ellipsis{}).data();
+      auto* dst_mat = dst(slot, nda::ellipsis{}).data();
       for (auto const& r : recv_peers) {
         auto const* src = recv_buf.data() + r.begin * ns + slot * (r.end - r.begin);
         for (long m = r.begin; m < r.end; ++m) dst_mat[received_pq[m]] = double(character.eta) * src[m - r.begin];
       }
     }
-    if (probe) probe->stop("FIELD_MIRROR");
+    if (probe) probe->stop("STAR_MIRROR");
   }
 };
 
 /// Gather just the orbit columns needed by the local FFT from dense representative lifts X(k+Q) A(k) X(k)†, under the member
-/// law of response_pairs::gather_star_members. `input` holds A on every k, or on the k representatives of `stars` only.
+/// law of response_pairs::gather_star_members. `input` holds A on the k representatives of `stars`, in slot order.
 /// Writes rows in lexicographic mesh order of `fft` for k_to_R_mesh_ordered / R_to_k_mesh_ordered.
 /// Optional `diag_P` + `diag_accum` accumulates (2/nk) * sum_k factor(k) * M(op_perm(op(k), P), op_perm(op(k), P))
-/// directly from the already-lifted representative matrices (for field-path LR_HF Coulomb J).
+/// directly from the already-lifted representative matrices (for LR_HF on response stars Coulomb J).
 /// Optional `probe` times the dense ZGEMM lift (P2A_GEMM), the node syncs around it (P2A_SYNC) and the gather into the
 /// pair columns (P2A_GATHER).
 inline void lift_response_pairs(auto& slab, response_stars const& stars, response_pairs& pairs,
@@ -668,14 +669,13 @@ inline void lift_response_pairs(auto& slab, response_stars const& stars, respons
                                 long p0, long q0, star_character const& character,
                                 std::vector<long> const* diag_P = nullptr,
                                 nda::array<ComplexType, 1>* diag_accum = nullptr,
-                                field_probe_t const* probe = nullptr) {
+                                star_probe_t const* probe = nullptr) {
   auto& team = *slab.node_comm();
   auto tile = slab.local();
   auto const& k = stars.k;
   auto const& piv = stars.piv;
   const long nr = k.representatives.size(), np = thc.Np(), nb = input.extent(2);
   const long batch_cap = tile.extent(0);
-  const bool compact = (input.extent(1) == nr && nr < k.rep.size());
   pairs.prepare_lists(pairs.k_lists, k, stars, p0, q0, 0, 0, np);
   nda::array<ComplexType,2> tmp(np, nb);
   const double diag_scale = (diag_P && diag_accum) ? (2.0 / double(k.rep.size())) : 0.0;
@@ -702,7 +702,7 @@ inline void lift_response_pairs(auto& slab, response_stars const& stars, respons
         auto x_sub = x_left(nda::range(r0, r1), nda::range::all);
         auto tmp_sub = tmp(nda::range(0, r1 - r0), nda::range::all);
         auto mat_sub = tile(b, nda::range(r0, r1), nda::range::all);
-        nda::blas::gemm(ComplexType(1), x_sub, input(0, compact ? (start + b) : i, nda::ellipsis{}), ComplexType(0), tmp_sub);
+        nda::blas::gemm(ComplexType(1), x_sub, input(0, start + b, nda::ellipsis{}), ComplexType(0), tmp_sub);
         nda::blas::gemm(ComplexType(1), tmp_sub, nda::dagger(x), ComplexType(0), mat_sub);
         g += (r1 - r0);
       }
@@ -711,7 +711,7 @@ inline void lift_response_pairs(auto& slab, response_stars const& stars, respons
       auto x = thc.X(0, 0, i);
       auto x_left = thc.X(0, 0, stars.kpq(i));
       auto matrix = tile(team.rank(), nda::ellipsis{});
-      nda::blas::gemm(ComplexType(1), x_left, input(0, compact ? slot : i, nda::ellipsis{}), ComplexType(0), tmp);
+      nda::blas::gemm(ComplexType(1), x_left, input(0, slot, nda::ellipsis{}), ComplexType(0), tmp);
       nda::blas::gemm(ComplexType(1), tmp, nda::dagger(x), ComplexType(0), matrix);
     }
     if (probe) { probe->stop("P2A_GEMM"); probe->start("P2A_SYNC"); }
@@ -832,6 +832,7 @@ struct pair_orbit_reader {
 struct lr_star_R {
   nda::array<double,3> values;                        ///< (t, R, orbit)
   std::shared_ptr<pair_orbit_reader const> reader;
+  lr_W_tile tile;                                     ///< the tile whose pivot pairs the orbits cover
 
   /// row[column of H] = values(t, S^-1 R - L_P + L_Q, orbit)
   void row(long t, long R, double* out) const {
@@ -861,7 +862,7 @@ inline void check_real_R(auto& comm, std::array<double,2> defect, std::string co
 }
 
 /// Rank-local G^R cache. The last axis is the dense tile flattened
-/// in (P,Q) order, or its ordered subset used by the field FFTs. Both time
+/// in (P,Q) order, or its ordered subset used by the response-star FFTs. Both time
 /// legs use the same physical tile but contain independent matrix elements.
 /// The equilibrium G^R pair of the response stars is in `orbits` (real, G0 orbits), and `values` is empty.
 struct lr_G_R_cache {
