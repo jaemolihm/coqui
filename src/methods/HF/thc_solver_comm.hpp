@@ -465,6 +465,12 @@ namespace methods {
        * The ground state projects the nk k-points of the IBZ (identity); the linear response projects its field representatives (or the whole BZ)
        * with X(k+q) on the left and X(k) on the right.
        */
+      /// Row group of the (P,Q) tile read by two_stage_a2p_t::project: rows [row0, row0 + nrow) with the runs [c0, c1) of local columns
+      struct a2p_group_t {
+        long row0, nrow;
+        std::vector<std::array<long, 2>> runs;
+      };
+
       struct a2p_k_list_t {
         std::vector<long> k_aux, k_left, k_right;
         long nk_out = 0;           // extent of the k axis of the window
@@ -481,7 +487,7 @@ namespace methods {
 
       /**
        * Sigma_uv -> Sigma_ij of the (P,Q) tile, with the k-points of a P row split between its ranks. Used by eval_Sigma_all_perm (ground state: unordered
-       * pair orbits; one object per evaluation), by lr_gw (pair mask; one object per run) and by lr_hf (field lift: the whole tile, one object per phase). Every rank of t_intra_comm must construct it and call
+       * pair orbits; one object per evaluation), by lr_gw (one object per run) and by lr_hf (field lift: one object per phase), both on the whole tile. Every rank of t_intra_comm must construct it and call
        * project() the same number of times. One projection of the local tile at one tau and one spin loop, for the k-points of the list:
        *   (a) Y(P,b;k) = sum_{runs} Sigma_PQ(k) X_right(Q run,b;k) of the rows of every row group
        *   (b) Y summed over the ranks of the P row (Q blocks), each rank keeping its chunk [k0, k0 + nk_loc) of the list: with the row inside one
@@ -490,8 +496,7 @@ namespace methods {
        *   (c) C(a,b;k) = X_left(P,a;k)^H Y(P,b;k) at the k-points of this rank only
        *   (d) C summed over the node ranks of the Q column (P blocks) and added to the node-shared Sigma_ij (reduce_scatter_add)
        * The rank in the P row communicator (key: column index) is the index of the Q block of this rank, so the k chunk it receives in (b) is the one it
-       * projects in (c). The caller completes the projection from C of the selected block pairs (ground state: C + C^H after the tau loop;
-       * linear response: _recover_pair_masked_sigma).
+       * projects in (c). The ground state completes the projection from C of the selected block pairs (C + C^H after the tau loop).
        */
       class two_stage_a2p_t {
       public:
@@ -536,7 +541,7 @@ namespace methods {
          * Collective on t_intra_comm. timer receives start/stop of the four steps under the names given.
          * @param Sigma_aux_skPQ - [INPUT] (ns, nk_aux, NP_loc, NQ_loc) tile, valid on the selected block pairs
          * @param row_groups     - [INPUT] row groups of the tile: row0, nrow and the runs [r0, r1) of local columns of each
-         *                         (pair_orbit_selection_t::row_groups, or pivot_pair_mask_t::a2p_groups)
+         *                         (pair_orbit_selection_t::row_groups, or one a2p_group_t of the whole tile)
          * @param sSigma_tskij   - [INPUT/OUTPUT] node-shared (nt, ns, nk_out, nbnd, nbnd), the slab it_global gets C added; or (ns, nk_out, nbnd, nbnd)
          *                         without the tau axis (the linear-response Fock matrix; it_global = 0)
          */

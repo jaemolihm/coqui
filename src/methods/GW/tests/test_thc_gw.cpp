@@ -42,7 +42,6 @@
 #include "methods/ERI/response_stars.hpp"
 #include "methods/GW/g0_div_utils.hpp"
 #include "methods/HF/thc_solver_comm.hpp"
-#include "methods/HF/pivot_pair_mask.hpp"
 #include "methods/SCF/simple_dyson.h"
 #include "methods/SCF/scf_driver.hpp"
 #include "methods/scr_coulomb/lr_w_irrep.hpp"
@@ -747,9 +746,9 @@ namespace bdft_tests {
     mpi->comm.barrier();
   }
 
-  // thc_solver_comm::two_stage_a2p_t in its linear-response form against the dense C(j) = X(k_left)^H M X(k_right), M = Sigma_PQ(k_aux) on the active entries of
-  // the union of the pair masks of all tiles and 0 elsewhere (a sentinel on the inactive entries of the tile). Synthetic X (a stand-in for the THC reader: any
-  // number of spins and pivots), the k list of 3 entries with X(k+1) on the left, ragged tiles (pivot_pair_mask_t::a2p_groups, L = 2), every (np_P, np_Q) grid
+  // thc_solver_comm::two_stage_a2p_t in its linear-response form against the dense C(j) = X(k_left)^H M X(k_right), M = Sigma_PQ(k_aux) on the active entries (a
+  // fixed pattern of blocks) and 0 elsewhere (a sentinel on the inactive entries of the tile). Synthetic X (a stand-in for the THC reader: any
+  // number of spins and pivots), the k list of 3 entries with X(k+1) on the left, ragged tiles (several column runs per row group, row groups without any), every (np_P, np_Q) grid
   // with np_P np_Q = np, with Np = 37, 2 and 1 pivots (np_P, np_Q > Np leaves empty tiles on several grid rows, which must not share a communicator), ns = 1 and
   // 2. The projection is added twice. Relative L2 difference
   // over the list, round-off only; also into a window without the tau axis. Negative control: the projection with k_left = k_right differs from the reference by O(1).
@@ -782,21 +781,25 @@ namespace bdft_tests {
           int np_Q = np / np_P;
           auto cut = [&](int n, int i) { return itertools::chunk_range(0, NP, long(n), long(i)).first; };   // chunk_range of an empty chunk: first = NP
           auto cut_end = [&](int n, int i) { return itertools::chunk_range(0, NP, long(n), long(i)).second; };
-          std::vector<long> cuts;
-          for (int i = 0; i < np_P; ++i) cuts.push_back(cut(np_P, i));
-          for (int i = 0; i < np_Q; ++i) cuts.push_back(cut(np_Q, i));
+          // active entries: a checkerboard of 3 x 4 blocks; every fifth block of 3 rows is inactive (its rows of Y are not written)
+          auto is_active = [](long P, long Q) { return (P / 3) % 5 != 2 && (P / 3 + Q / 4) % 2 == 0; };
           nda::array<double, 2> active(NP, NP);
-          active = 0.0;
-          for (int ip2 = 0; ip2 < np_P; ++ip2) for (int iq2 = 0; iq2 < np_Q; ++iq2) {
-            long p0 = cut(np_P, ip2), q0 = cut(np_Q, iq2);
-            auto m = sc::make_pivot_pair_mask(NP, p0, cut_end(np_P, ip2) - p0, q0, cut_end(np_Q, iq2) - q0, cuts, 2);
-            for (auto const& g : m.groups) for (auto const& b : g.blocks)
-              for (long P = g.P0; P < g.P1; ++P) for (long Q = b.Q0; Q < b.Q1; ++Q) active(p0 + P, q0 + Q) = 1.0;
-          }
+          for (long P = 0; P < NP; ++P) for (long Q = 0; Q < NP; ++Q) active(P, Q) = is_active(P, Q) ? 1.0 : 0.0;
           int ip = mpi->comm.rank() / np_Q, iq = mpi->comm.rank() % np_Q;
           long P0 = cut(np_P, ip), NPl = cut_end(np_P, ip) - P0, Q0 = cut(np_Q, iq), NQl = cut_end(np_Q, iq) - Q0;
-          auto mask = sc::make_pivot_pair_mask(NP, P0, NPl, Q0, NQl, cuts, 2);
-          auto groups = mask.a2p_groups();
+          // the row groups of this tile: per block of 3 rows, the runs of its active local columns
+          std::vector<sc::thc_solver_comm::a2p_group_t> groups;
+          for (long p = 0; p < NPl;) {
+            const long p_end = std::min(NPl, p + 3 - (P0 + p) % 3);
+            sc::thc_solver_comm::a2p_group_t group{p, p_end - p, {}};
+            for (long q = 0; q < NQl; ++q) {
+              if (!is_active(P0 + p, Q0 + q)) continue;
+              if (group.runs.empty() || group.runs.back()[1] != q) group.runs.push_back({q, q + 1});
+              else ++group.runs.back()[1];
+            }
+            groups.push_back(std::move(group));
+            p = p_end;
+          }
           nda::array<ComplexType, 4> Sigma_tile(ns, nkpts, NPl, NQl);
           for (long is = 0; is < ns; ++is) for (long ik = 0; ik < nkpts; ++ik) for (long P = 0; P < NPl; ++P) for (long Q = 0; Q < NQl; ++Q)
             Sigma_tile(is, ik, P, Q) = active(P0 + P, Q0 + Q) != 0.0 ? Sigma_PQ(is, ik, P0 + P, Q0 + Q) : ComplexType(5.0, 5.0);

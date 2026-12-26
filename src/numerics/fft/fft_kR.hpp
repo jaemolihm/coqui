@@ -351,24 +351,6 @@ public:
     return d;
   }
 
-  /**
-   * k_to_R / k_to_mR / R_to_k on the columns of `runs` only: each run r (members c0, len) is the column range
-   * [r.c0, r.c0 + r.len) of (nk, nc); the other columns of `out` are left as they are. For the pivot-pair
-   * masked LR kernels, whose active columns are runs of the flattened (P,Q) index.
-   */
-  template <typename Runs>
-  void k_to_R(::nda::MemoryArrayOfRank<2> auto const& in, ::nda::MemoryArrayOfRank<2> auto&& out, Runs const& runs) {
-    apply(in, out, /*forward=*/true, 1.0 / double(_nk), /*perm_in=*/true, /*perm_out=*/false, &runs);
-  }
-  template <typename Runs>
-  void k_to_mR(::nda::MemoryArrayOfRank<2> auto const& in, ::nda::MemoryArrayOfRank<2> auto&& out, Runs const& runs) {
-    apply(in, out, /*forward=*/false, 1.0 / double(_nk), /*perm_in=*/true, /*perm_out=*/false, &runs);
-  }
-  template <typename Runs>
-  void R_to_k(::nda::MemoryArrayOfRank<2> auto const& in, ::nda::MemoryArrayOfRank<2> auto&& out, Runs const& runs) {
-    apply(in, out, /*forward=*/false, 1.0, /*perm_in=*/false, /*perm_out=*/true, &runs);
-  }
-
   /// Number of rows of the half spectrum of the real transforms: n0 n1 (n2/2 + 1).
   long nkpts_half() const { return _n[0] * _n[1] * (_n[2] / 2 + 1); }
 
@@ -516,11 +498,10 @@ private:
     return "";
   }
 
-  // Transform of all columns (runs == nullptr) or of the column runs of *runs (members c0, len)
-  template <typename Runs = void>
+  // Transform of all columns
   void apply(::nda::MemoryArrayOfRank<2> auto const& in,
              ::nda::MemoryArrayOfRank<2> auto&& out,
-             bool forward, double scale, bool perm_in, bool perm_out, Runs const* runs = nullptr) {
+             bool forward, double scale, bool perm_in, bool perm_out) {
 #if defined(ENABLE_FFTW)
     utils::check(in.shape(0) == _nk && out.shape(0) == _nk &&
                  in.shape(1) == out.shape(1),
@@ -528,25 +509,16 @@ private:
                  in.shape(0), in.shape(1), out.shape(0), out.shape(1), _nk);
     const long nc = in.shape(1);
 
-    // Transform the columns [cbeg, cend)
-    auto apply_range = [&](long cbeg, long cend) {
-      utils::check(cbeg >= 0 && cend <= nc, "fft_kR_t::apply: column range [{}, {}) outside [0, {})", cbeg, cend, nc);
-      run_blocks(cbeg, cend, forward, scale, perm_out, out,
-                 [&](long c0, long b) {
-                   // gather: _scratch(j, p) = in(r, c0 + j), p = mesh index of row r
-                   for (long r = 0; r < _nk; ++r) {
-                     const long p = perm_in ? _mesh_of_k[r] : r;
-                     for (long j = 0; j < b; ++j) _scratch(j, p) = in(r, c0 + j);
-                   }
-                 });
-    };
-    if constexpr (std::is_void_v<Runs>) {
-      apply_range(0, nc);
-    } else {
-      for (auto const& run : *runs) apply_range(run.c0, run.c0 + run.len);
-    }
+    run_blocks(nc, forward, scale, perm_out, out,
+               [&](long c0, long b) {
+                 // gather: _scratch(j, p) = in(r, c0 + j), p = mesh index of row r
+                 for (long r = 0; r < _nk; ++r) {
+                   const long p = perm_in ? _mesh_of_k[r] : r;
+                   for (long j = 0; j < b; ++j) _scratch(j, p) = in(r, c0 + j);
+                 }
+               });
 #else
-    (void)in; (void)out; (void)forward; (void)scale; (void)perm_in; (void)perm_out; (void)runs;
+    (void)in; (void)out; (void)forward; (void)scale; (void)perm_in; (void)perm_out;
     utils::check(false, "fft_kR_t::apply: built without FFTW");
 #endif
   }
@@ -596,15 +568,15 @@ private:
 #endif
 
 #if defined(ENABLE_FFTW)
-  // Column-blocked transpose + FFT + transpose used by apply, for the columns [cbeg, cend).
+  // Column-blocked transpose + FFT + transpose used by apply, for the nc columns.
   // `gather(c0, b)` fills _scratch(0..b-1, 0..nk-1) with the input columns c0..c0+b-1; the nk rows are
   // written to out. `out` and the arrays the gather reads may have any strides (a column sub-range of a larger
   // array is fine).
-  void run_blocks(long cbeg, long cend, bool forward, double scale, bool perm_out,
+  void run_blocks(long nc, bool forward, double scale, bool perm_out,
                   ::nda::MemoryArrayOfRank<2> auto&& out, auto&& gather) {
     ComplexType* s = _scratch.data();  // raw buffer for the in-place FFT
-    for (long c0 = cbeg; c0 < cend; c0 += _block) {
-      const long b = std::min(_block, cend - c0);
+    for (long c0 = 0; c0 < nc; c0 += _block) {
+      const long b = std::min(_block, nc - c0);
       auto& plan = plan_for_width(b);
       gather(c0, b);
       if (forward) impl::host::fwdfft(plan, s, s);

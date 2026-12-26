@@ -29,7 +29,6 @@
 #include "mpi3/communicator.hpp"
 #include "nda/nda.hpp"
 #include "nda/blas.hpp"
-#include "nda/lapack.hpp"
 #include "numerics/gemm_guard.hpp"
 #include "numerics/hadamard_sum.hpp"
 #include "numerics/shared_array/nda.hpp"
@@ -49,16 +48,14 @@
 #include "methods/HF/lr_thc_comm.hpp"
 #include "methods/GW/gw_t.h"
 #include "methods/GW/lr_gw.hpp"
-#include "methods/HF/pivot_pair_mask.hpp"
 
 namespace methods {
   namespace solvers {
 
-    lr_gw::lr_gw(nda::array<double, 1> const& q_pert, std::string div, bool tr_pairing, std::string div_response)
+    lr_gw::lr_gw(nda::array<double, 1> const& q_pert, std::string div, std::string div_response)
       : _q_pert(q_pert),
         _div_treatment(std::move(div)),
         _div_response(div_response.empty() ? _div_treatment : std::move(div_response)),
-        _tr_pairing(tr_pairing),
         _Timer() {
 
       for (auto& v: {"EVALUATE_SIGMA_R",
@@ -66,7 +63,7 @@ namespace methods {
                       "SIGMA_PRIM_TO_AUX", "SIGMA_FT_R",
                       "SIGMA_HADPROD_R", "SIGMA_AUX_TO_PRIM",
                       "SIGMA_FT_COEFF", "SIGMA_W_COPY",
-                      "SIGMA_FINAL_REDUCE", "SIGMA_FINAL_WAIT", "SIGMA_PAIR_RECOVER",
+                      "SIGMA_FINAL_REDUCE", "SIGMA_FINAL_WAIT",
                       "SIGMA_DIV_CORR",
                       "SIGMA_A2P_GEMM", "SIGMA_A2P_YREDUCE", "SIGMA_A2P_GEMM_P",
                       "SIGMA_A2P_REDUCE", "SIGMA_A2P_WAIT", "SIGMA_POOL_LOOP"}) {
@@ -337,7 +334,7 @@ namespace methods {
 
       if (_stars && _fft_k)
         _spatial.emplace(*_stars, *MF, false, origin[2], NP_loc, origin[3], NQ_loc, std::addressof(*_tau_comm));
-      if (_spatial && do_term1 && !_tr_pairing) {
+      if (_spatial && do_term1) {
         // A τ pool may span hosts. Each host independently forms complete batches
         // from its node-replicated ΔG, so the shared window needs no inter-host reduction.
         auto& local_team = _tau_mpi->node_comm;
@@ -345,23 +342,6 @@ namespace methods {
         _field_slab.emplace(std::addressof(local_team), std::array<long,3>{width,thc.Np(),thc.Np()}, false, true);
         app_log(2, "response stars: Sigma representative lift {} / {} k, {} matrices per host in pool of {}",
                 nr, nkpts, width, _tau_mpi->comm.size());
-      }
-      if (_tr_pairing) {
-        utils::check(ns == 1 && MF->npol() == 1, "lr_gw: tr_pairing requires nspin = npol = 1");
-        utils::check(nkpts == 1 || !use_gemm_ft,
-                     "lr_gw: tr_pairing needs the FFT k<->R transform (COQUI_DEBUG_GEMM_FT is set)");
-        // 1. Pieces of the pivot axis: cut at the (P,Q) tile boundaries of every rank of the τ pool, L pieces per interval
-        long P_org = origin[2], Q_org = origin[3];
-        std::array<long, 4> my_tile = {P_org, P_org + NP_loc, Q_org, Q_org + NQ_loc};
-        std::vector<long> all_tiles(4 * _tau_comm->size());
-        _tau_comm->all_gather_n(my_tile.data(), 4, all_tiles.data());
-        std::vector<long> cuts(all_tiles.begin(), all_tiles.end());
-        const int L = 4;  // pieces per tile interval; L = 4 and 8 are within noise on GaP nk4
-        // 2. This rank's active sub-blocks, and the sewing of X(-k) to X(k)
-        _pair_mask.emplace(make_pivot_pair_mask(NP, P_org, NP_loc, Q_org, NQ_loc, cuts, L));
-        _init_tr_sewing(thc);
-        app_log(3, "    tr_pairing: pair mask L = {}, {:.1f}% of the local (P,Q) tile active",
-                L, 100.0 * double(_pair_mask->n_active()) / std::max(1.0, double(NP_loc * NQ_loc)));
       }
 
       _setup_term1 = do_term1;
@@ -400,14 +380,8 @@ namespace methods {
       utils::check(sDeltaSigma_tskij.shape()[1] == ns and nk_window == long(reps.size()),
                    "lr_gw::_init_a2p: the window (s,k) extents ({},{}) differ from ({},{})", sDeltaSigma_tskij.shape()[1], nk_window, ns, reps.size());
       k_list.nk_out = nk_window;
-      // 3. row groups of the tile: the active blocks of the pair mask, or the whole tile
-      if (_pair_mask) {
-        utils::check(_pair_mask->NP_loc == NP_loc and _pair_mask->NQ_loc == NQ_loc and _pair_mask->P_origin == P_origin and
-                     _pair_mask->Q_origin == Q_origin, "lr_gw::_init_a2p: the pivot-pair mask does not match the local tile (extent and global origin)");
-        _a2p_groups = _pair_mask->a2p_groups();
-      } else {
-        _a2p_groups = {{0, NP_loc, {{0, NQ_loc}}}};
-      }
+      // 3. one row group of the tile, with one run of columns
+      _a2p_groups = {{0, NP_loc, {{0, NQ_loc}}}};
       _a2p.emplace(*_tau_comm, np_Q, P_origin, Q_origin, NP_loc, ns, MF->nbnd(), std::move(k_list));
     }
 
@@ -536,7 +510,6 @@ namespace methods {
       if (do_term2)
         for (auto const* c : {dG_tsRPQ, dG_mtau_tsRPQ})
           c->check(t_origin, nt_loc, ns, nkpts, origin[2], NP_loc, origin[3], NQ_loc, _spatial);
-      if (_tr_pairing && DeltaG_tskij) _check_tr_even_DeltaG(*DeltaG_tskij);
 
       if (forward) {
         utils::check(_spatial && _field_slab && !ibc && do_term1 && do_term2 && ns == 1,
@@ -548,7 +521,7 @@ namespace methods {
                      "backward ΔG requires fused compact field Σ");
         backward->check(t_origin, nt_loc, ns, nkpts, origin[2], NP_loc, origin[3], NQ_loc, _spatial);
       }
-      utils::check(!_spatial || (_field_slab && !ibc), "lr_gw: response stars need no IBC ΔX or tr_pairing");
+      utils::check(!_spatial || (_field_slab && !ibc), "lr_gw: response stars need no IBC ΔX");
       // Local aliases so the loop body below reads as before.
       // The Σ buffer is accumulated in R-space (dSigma_sRPQ) and FT'd in place
       // to k-space (aliased dSigma_skPQ) before aux_to_primary.
@@ -653,8 +626,7 @@ namespace methods {
               // Using FFT (out of place: ΔW(q) is not overwritten, so no copy)
               _Timer.start("SIGMA_FT_R");
               if (_spatial) _spatial->transform(*_fft_q, W2_in_2D, _spatial->second);
-              else if (_pair_mask) _fft_q->k_to_R(W2_in_2D, W2_2D, _pair_mask->runs);  // active (P,Q) columns only
-              else            _fft_q->k_to_R(W2_in_2D, W2_2D);
+              else          _fft_q->k_to_R(W2_in_2D, W2_2D);
               _Timer.stop("SIGMA_FT_R");
             } else {
               // Using the gemm path with explicit FT coefficients
@@ -683,8 +655,6 @@ namespace methods {
             // _dG_skPQ needs no zeroing: primary_to_aux closes every (s,k) block
             // with a 3-argument gemm, i.e. β = 0, over the full local P range and
             // all of Q, so the whole local block is assigned before it is read.
-            // With the pair mask only its active blocks are assigned; the others are never read
-            // (the k->R FFT, the Hadamard product and aux_to_primary run on the same runs).
             _Timer.start("SIGMA_PRIM_TO_AUX");
             auto DeltaG_slice = (*DeltaG_tskij)(it_g, nda::ellipsis{});
             // DeltaX correction: the unperturbed G(τ) view is O_unpert (no copy)
@@ -697,7 +667,7 @@ namespace methods {
                            "lr_gw: compact DeltaG requires field representative lift");
               lr_thc_comm::primary_to_aux(0, 0, DeltaG_slice, *_dG_skPQ, thc,
                                         MF->kp_to_ibz(), MF->kp_trev(), _kpq_map,
-                                        ibc, G_tau ? &*G_tau : nullptr, _pair_mask ? &*_pair_mask : nullptr);
+                                        ibc, G_tau ? &*G_tau : nullptr);
             }
             _Timer.stop("SIGMA_PRIM_TO_AUX");
 
@@ -712,8 +682,7 @@ namespace methods {
                 auto G_3D = nda::reshape(_dG_skPQ->local(), shape_t<3>{ns, nkpts, NP_loc * NQ_loc});
                 for (long s = 0; s < ns; ++s) {
                   if (_fft_k) {
-                    if (_pair_mask) _fft_k->k_to_R(G_3D(s, nda::ellipsis{}), G_3D(s, nda::ellipsis{}), _pair_mask->runs);
-                    else            _fft_k->k_to_R(G_3D(s, nda::ellipsis{}), G_3D(s, nda::ellipsis{}));
+                    _fft_k->k_to_R(G_3D(s, nda::ellipsis{}), G_3D(s, nda::ellipsis{}));
                   } else {
                     auto f_Rk = opt_sf_Rk->local();
                     math::detail::gemm_guarded(f_Rk, G_3D(s, nda::ellipsis{}), ft_buffer);
@@ -758,22 +727,7 @@ namespace methods {
               terms[nterms++] = {cache.values(it_local, s, nda::ellipsis{}).data(), W2_tau_RPQ.data()};
             }
             auto Sigma_RPQ = dSigma_sRPQ.local()(s, nda::ellipsis{});
-            if (_pair_mask) {
-              // Active (P,Q) runs of every R only, each with its mask weight
-              const long ncol = NP_loc * NQ_loc;
-              std::array<math::had_sum_term_t, 2> shifted = terms;
-              for (long R = 0; R < nkpts; ++R)
-                for (auto const& run : _pair_mask->runs) {
-                  const long off = R * ncol + run.c0;
-                  for (long it = 0; it < nterms; ++it) {
-                    shifted[it].x = terms[it].x + off;
-                    shifted[it].y = terms[it].y + off;
-                  }
-                  math::had_sum(Sigma_RPQ.data() + off, shifted.data(), nterms, run.len, -run.weight);
-                }
-            } else {
-              math::had_sum(Sigma_RPQ.data(), terms.data(), nterms, NP_loc * NQ_loc * nkpts, -1.0);
-            }
+            math::had_sum(Sigma_RPQ.data(), terms.data(), nterms, NP_loc * NQ_loc * nkpts, -1.0);
           }
           _Timer.stop("SIGMA_HADPROD_R");
 
@@ -784,8 +738,7 @@ namespace methods {
             for (long s = 0; s < ns; ++s) {
               if (_fft_k) {
                 if (_spatial) _spatial->inverse(*_fft_k, dSigma_sRPQ.local()(s,nda::ellipsis{}), _character, /*packed=*/true, &probe);
-                else if (_pair_mask) _fft_k->R_to_k(Sigma_3D(s, nda::ellipsis{}), Sigma_3D(s, nda::ellipsis{}), _pair_mask->runs);
-                else            _fft_k->R_to_k(Sigma_3D(s, nda::ellipsis{}), Sigma_3D(s, nda::ellipsis{}));
+                else          _fft_k->R_to_k(Sigma_3D(s, nda::ellipsis{}), Sigma_3D(s, nda::ellipsis{}));
               } else {
                 auto f_kR = opt_sf_kR->local();
                 math::detail::gemm_guarded(f_kR, Sigma_3D(s, nda::ellipsis{}), ft_buffer);
@@ -827,13 +780,6 @@ namespace methods {
       }
       _Timer.stop("SIGMA_FINAL_REDUCE");
 
-      // tr_pairing: the node-replicated ΔΣ holds the masked projections A(k); complete it from the partners
-      if (_pair_mask) {
-        _Timer.start("SIGMA_PAIR_RECOVER");
-        _recover_pair_masked_sigma(sDeltaSigma_tskij);
-        _Timer.stop("SIGMA_PAIR_RECOVER");
-      }
-
       // Precomputed IBC correction, added once per node after the reduction: every
       // τ slab was written above, and each node holds the full ΔΣ. Striped over the
       // node's ranks, as _sigma_div_correction.
@@ -854,107 +800,6 @@ namespace methods {
       }
 
       _Timer.stop("EVALUATE_SIGMA_R");
-    }
-
-
-    // =========================================================================
-    // _init_tr_sewing: X(-k) = conj(X(k)) T_k and the k maps of the TR pairing
-    // =========================================================================
-    void lr_gw::_init_tr_sewing(thc_reader_t& thc) {
-      using F_matrix_t = nda::matrix<ComplexType, nda::F_layout>;
-      auto MF = thc.MF();
-      const long nkpts = MF->nkpts();
-      const long nbnd = MF->nbnd();
-      const long Np = thc.Np();
-      // 1. pairs {k, -k-q_pert} and the map k -> -k
-      nda::array<double, 1> zero_q(3);
-      zero_q = 0.0;
-      _tr_pairs = utils::make_tr_pair_map(MF->kpts_crystal(), _q_pert);
-      auto minus_k = utils::make_tr_pair_map(MF->kpts_crystal(), zero_q).partner;
-      _tr_sewing_kij.resize(nkpts, nbnd, nbnd);
-      _tr_sewing_kij = ComplexType(0.0);
-      _tr_sewing_identity.assign(nkpts, 0);
-      // 2. T_k = argmin ||conj(X(k)) T - X(-k)||, T_k = 1 where X(-k) = conj(X(k)) holds to round-off;
-      //    k split over the ranks of the τ pool and summed below
-      double worst = 0.0;
-      for (long k = _tau_comm->rank(); k < nkpts; k += _tau_comm->size()) {
-        auto Xk = thc.X(0, 0, k);
-        auto Xmk = thc.X(0, 0, minus_k(k));
-        nda::array<ComplexType, 2> Xm(Xmk);
-        const double norm_Xm = nda::frobenius_norm(Xm);
-        F_matrix_t A(Np, nbnd);
-        A = nda::conj(Xk);
-        if (nda::frobenius_norm(nda::array<ComplexType, 2>(A - Xm)) <= 1e-13 * norm_Xm) {
-          _tr_sewing_identity[k] = 1;
-          for (long i = 0; i < nbnd; ++i) _tr_sewing_kij(k, i, i) = 1.0;
-          continue;
-        }
-        F_matrix_t A_fit(A), B(Np, nbnd);
-        B = Xm;
-        nda::array<double, 1> S(nbnd);
-        int rank = 0;
-        long info = nda::lapack::gelss(A_fit, B, S, -1.0, rank);
-        utils::check(info == 0, "lr_gw::_init_tr_sewing: gelss failed (info={}) at k={}", info, k);
-        nda::array<ComplexType, 2> T(B(nda::range(0, nbnd), nda::range::all));
-        // padded bands of k (zero columns of X(k) and X(-k)) do not mix with the active ones: T_k = 1 on them
-        for (long i = MF->nbnd_k(int(k)); i < nbnd; ++i) {
-          T(i, nda::range::all) = ComplexType(0.0);
-          T(nda::range::all, i) = ComplexType(0.0);
-          T(i, i) = 1.0;
-        }
-        nda::array<ComplexType, 2> res(Np, nbnd);
-        nda::blas::gemm(ComplexType(1.0), nda::array<ComplexType, 2>(A), T, ComplexType(0.0), res);
-        res -= Xm;
-        const double rel = nda::frobenius_norm(res) / norm_Xm;
-        worst = std::max(worst, rel);
-        utils::check(rel < 1e-8,
-                     "lr_gw::_init_tr_sewing: X(-k) = conj(X(k)) T_k fails at k={} (relative residual {:.2e} > 1e-8): the "
-                     "band window cuts a degenerate multiplet differently at k and -k, tr_pairing is not valid", k, rel);
-        // 3. the recovery formula uses T^-1 = T^†: ||T^† T - 1||_F / sqrt(nbnd) < 1e-8
-        nda::array<ComplexType, 2> TdT(nbnd, nbnd);
-        nda::blas::gemm(ComplexType(1.0), nda::dagger(T), T, ComplexType(0.0), TdT);
-        for (long i = 0; i < nbnd; ++i) TdT(i, i) -= 1.0;
-        const double unit = nda::frobenius_norm(TdT) / std::sqrt(double(nbnd));
-        utils::check(unit < 1e-8, "lr_gw::_init_tr_sewing: the sewing matrix T_k is not unitary at k={} (||T^†T - 1|| = {:.2e})",
-                     k, unit);
-        _tr_sewing_kij(k, nda::ellipsis{}) = T;
-      }
-      _tau_comm->all_reduce_in_place_n(_tr_sewing_kij.data(), _tr_sewing_kij.size(), std::plus<>{});
-      std::vector<long> identity_l(_tr_sewing_identity.begin(), _tr_sewing_identity.end());
-      _tau_comm->all_reduce_in_place_n(identity_l.data(), identity_l.size(), std::plus<>{});
-      _tau_comm->all_reduce_in_place_n(&worst, 1, mpi3::max<>{});
-      for (long k = 0; k < nkpts; ++k) _tr_sewing_identity[k] = identity_l[k] ? 1 : 0;
-      app_log(3, "    tr_pairing: sewing residual max {:.2e}, T_k != 1 at {} of {} k",
-              worst, long(nkpts - std::count(_tr_sewing_identity.begin(), _tr_sewing_identity.end(), char(1))), nkpts);
-    }
-
-
-    // =========================================================================
-    // _check_tr_even_DeltaG: ΔG(k) = conj(T_{k+q}) ΔG(-k-q)^T T_k^T
-    // =========================================================================
-    void lr_gw::_check_tr_even_DeltaG(const nda::array_view<ComplexType, 5>& DeltaG_tskij) {
-      const long nt = DeltaG_tskij.shape(0);
-      // 1. τ slices tested: first and middle; ΔG(τ) of a TR-even source satisfies the sewing relation at every τ
-      for (long it : {0L, nt / 2}) {
-        double num = 0.0, den = 0.0;
-        for (long k = 0; k < long(_tr_sewing_kij.shape(0)); ++k) {
-          const long h = _tr_pairs.partner(k), kq = _kpq_map(k);
-          // 2. ΔG(k) - conj(T_{k+q}) ΔG(h)^T T_k^T
-          nda::matrix<ComplexType> Tkq_conj = nda::conj(_tr_sewing_kij(kq, nda::ellipsis{}));
-          nda::matrix<ComplexType> Yt = nda::transpose(DeltaG_tskij(it, 0, h, nda::ellipsis{}));
-          nda::matrix<ComplexType> tmp(Yt.shape());
-          nda::matrix<ComplexType> pred(Yt.shape());
-          nda::blas::gemm(ComplexType(1.0), Tkq_conj, Yt, ComplexType(0.0), tmp);
-          nda::blas::gemm(ComplexType(1.0), tmp, nda::transpose(_tr_sewing_kij(k, nda::ellipsis{})), ComplexType(0.0), pred);
-          nda::matrix<ComplexType> Xk = DeltaG_tskij(it, 0, k, nda::ellipsis{});
-          num += std::pow(nda::frobenius_norm(nda::matrix<ComplexType>(Xk - pred)), 2);
-          den += std::pow(nda::frobenius_norm(Xk), 2);
-        }
-        const double rel = std::sqrt(num / std::max(den, 1e-300));
-        utils::check(rel < 1e-4,
-                     "lr_gw: tr_pairing needs a time-reversal-even ΔG, but ΔG(τ index {}) violates ΔG(k) = conj(T_(k+q)) "
-                     "ΔG(-k-q)^T T_k^T by {:.2e} (relative L2)", it, rel);
-      }
     }
 
 
@@ -1015,56 +860,6 @@ namespace methods {
       utils::allgatherv_ranges_in_place(inter, sDeltaSigma_tskij.local().data(), n, lo_ref, hi_ref);
       sDeltaSigma_tskij.node_sync();
     }
-
-    // =========================================================================
-    // _recover_pair_masked_sigma: ΔΣ(k) = A(k) + conj(T_{k+q}) A(-k-q)^T T_k^T
-    // =========================================================================
-    void lr_gw::_recover_pair_masked_sigma(sArrv_5D_t& sDeltaSigma_tskij) {
-      auto [nts, ns, nkpts, nbnd, nbnd2] = sDeltaSigma_tskij.shape();
-      auto node_comm = sDeltaSigma_tskij.node_comm();
-      const long node_rank = node_comm->rank(), node_size = node_comm->size();
-      const long npairs = long(_tr_pairs.reps.size());
-      auto Sigma = sDeltaSigma_tskij.local();
-      // F_k(X) = conj(T_{k+q}) X^T T_k^T for the partner block X of k, added to the block of k
-      auto add_partner_transposed = [&](long k, nda::matrix<ComplexType> const& X, nda::matrix<ComplexType>& out,
-                                        nda::matrix<ComplexType>& tmp) {
-        const long kq = _kpq_map(k);
-        if (_tr_sewing_identity[k] and _tr_sewing_identity[kq]) {
-          // T = 1: out += X^T
-          for (long i = 0; i < nbnd; ++i)
-            for (long j = 0; j < nbnd; ++j) out(i, j) += X(j, i);
-        } else {
-          // out += conj(T_{k+q}) X^T T_k^T
-          nda::matrix<ComplexType> Tkq_conj = nda::conj(_tr_sewing_kij(kq, nda::ellipsis{}));
-          nda::blas::gemm(ComplexType(1.0), Tkq_conj, nda::transpose(X), ComplexType(0.0), tmp);
-          nda::blas::gemm(ComplexType(1.0), tmp, nda::transpose(_tr_sewing_kij(k, nda::ellipsis{})), ComplexType(1.0), out);
-        }
-      };
-      nda::matrix<ComplexType> a(nbnd, nbnd), b(nbnd, nbnd), out_a(nbnd, nbnd), out_b(nbnd, nbnd), tmp(nbnd, nbnd);
-      sDeltaSigma_tskij.node_sync();
-      // 1. every (τ, s, pair {k, h = -k-q}) item: both blocks from the old pair, written back
-      for (long item = node_rank; item < nts * ns * npairs; item += node_size) {
-        const long it = item / (ns * npairs), is = (item / npairs) % ns, ip = item % npairs;
-        const long k = _tr_pairs.reps[ip], h = _tr_pairs.partner(k);
-        a = Sigma(it, is, k, nda::ellipsis{});
-        out_a = a;
-        if (h == k) {
-          // 2. fixed point: ΔΣ(k) = A(k) + conj(T_{k+q}) A(k)^T T_k^T
-          add_partner_transposed(k, a, out_a, tmp);
-        } else {
-          // 3. pair: ΔΣ(k) = A(k) + F_k(A(h)), ΔΣ(h) = A(h) + F_h(A(k))
-          b = Sigma(it, is, h, nda::ellipsis{});
-          out_b = b;
-          add_partner_transposed(k, b, out_a, tmp);
-          add_partner_transposed(h, a, out_b, tmp);
-          Sigma(it, is, h, nda::ellipsis{}) = out_b;
-        }
-        Sigma(it, is, k, nda::ellipsis{}) = out_a;
-      }
-      sDeltaSigma_tskij.node_sync();
-      sDeltaSigma_tskij.communicator()->barrier();
-    }
-
 
     // =========================================================================
     // _sigma_div_correction: LR-aware divergence correction

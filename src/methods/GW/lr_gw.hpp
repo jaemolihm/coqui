@@ -35,7 +35,6 @@
 
 #include "mean_field/MF.hpp"
 #include "methods/ERI/detail/concepts.hpp"
-#include "methods/HF/pivot_pair_mask.hpp"
 #include "methods/HF/thc_solver_comm.hpp"
 #include "methods/ERI/response_stars.hpp"
 #include "methods/scr_coulomb/lr_w_irrep.hpp"
@@ -98,16 +97,7 @@ namespace methods {
       using shape_t = std::array<long, N>;
 
     public:
-      /**
-       * @param tr_pairing - [INPUT] compute ΔΣ on half of the pivot pairs (P,Q) (pivot_pair_mask_t, L = 4 pieces per
-       *   tile interval) and recover the rest from the time-reversal relation
-       *   ΔΣ^aux(k)^T = ΔΣ^aux(-k-q_pert) after the node reduction (_recover_pair_masked_sigma). Valid only for a
-       *   time-reversal-even perturbation of a non-magnetic nspin = npol = 1 system on a full-BZ mesh, without
-       *   DeltaX (IBC) terms. The ΔG of term 1 is checked for this symmetry; the ΔW of term 2 is not, and must be
-       *   the one computed with the same tr_pairing.
-       */
-      lr_gw(nda::array<double, 1> const& q_pert, std::string div = "gygi", bool tr_pairing = false,
-            std::string div_response = "");
+      lr_gw(nda::array<double, 1> const& q_pert, std::string div = "gygi", std::string div_response = "");
 
       ~lr_gw() {}
 
@@ -307,7 +297,6 @@ namespace methods {
       app_log(level, "{0}    - node reduce-scatter+add:  {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_A2P_REDUCE"), cnt("SIGMA_A2P_REDUCE"));
       app_log(level, "{0}  - Final reduce (ΔΣ):          {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_FINAL_REDUCE"), cnt("SIGMA_FINAL_REDUCE"));
       app_log(level, "{0}    - of which wait for the slowest pool: {1:8.3f} sec", indent, sec("SIGMA_FINAL_WAIT"));
-      app_log(level, "{0}  - Pair recovery (ΔΣ):        {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_PAIR_RECOVER"), cnt("SIGMA_PAIR_RECOVER"));
       app_log(level, "{0}  - Div correction:             {1:8.3f} sec  {2:4d} calls", indent, sec("SIGMA_DIV_CORR"), cnt("SIGMA_DIV_CORR"));
     }
 
@@ -369,16 +358,9 @@ namespace methods {
       // Blocked-FFT k<->R transforms; COQUI_DEBUG_GEMM_FT=1 leaves these
       // empty and uses the gemm path (coefficient matrices above) instead.
       std::optional<math::fft::fft_kR_t> _fft_k, _fft_q;
-      // tr_pairing: the active (P,Q) blocks of this rank's tile (built by _setup_workspace) and, per k, the
-      // sewing X(-k) = conj(X(k)) T_k and the pairs {k, -k-q_pert} (both built by _setup_workspace)
-      bool _tr_pairing = false;
-      std::optional<pivot_pair_mask_t> _pair_mask;
-      nda::array<ComplexType, 3> _tr_sewing_kij;
-      std::vector<char> _tr_sewing_identity;   // T_k = 1 to a relative 1e-13, per k
-      utils::tr_pair_map_t _tr_pairs;      // pairs {k, -k-q_pert}
       // Aux→Primary projection of the (P,Q) tile (built at the first τ), and the row groups of the tile it contracts
       std::optional<solvers::thc_solver_comm::two_stage_a2p_t> _a2p;
-      std::vector<pivot_pair_mask_t::a2p_group_t> _a2p_groups;
+      std::vector<solvers::thc_solver_comm::a2p_group_t> _a2p_groups;
 
       /// Build _a2p and _a2p_groups at the first τ of _eval_sigma_Rspace (collective on _tau_comm; see the definition).
       void _init_a2p(thc_reader_t& thc, long np_Q, long P_origin, long Q_origin, long NP_loc, long NQ_loc, long nkpts,
@@ -426,30 +408,6 @@ namespace methods {
           const lr_G_R_cache* dG_mtau_tsRPQ = nullptr,
           const lr_G_R_cache* forward = nullptr,
           const lr_G_R_cache* backward = nullptr, std::optional<lr_node_W> dW_node = {});
-
-      /**
-       * Build the sewing matrices T_k of X(-k) = conj(X(k)) T_k (X the THC collocation matrix, least squares over
-       * the pivots; T_k = 1 where the equality holds exactly) and the k maps of the TR pairing. Called once by
-       * _setup_workspace when tr_pairing is set. Aborts if the fit residual exceeds 1e-8 (relative L2), i.e. if
-       * the band window cuts a degenerate multiplet differently at k and -k.
-       */
-      void _init_tr_sewing(thc_reader_t& thc);
-
-      /**
-       * Abort unless ΔG(k) = conj(T_{k+q}) ΔG(-k-q)^T T_k^T (relative L2 < 1e-4) on two τ slices: the tr_pairing
-       * recovery of ΔΣ is valid only for a time-reversal-even ΔG. Called by _eval_sigma_Rspace for term 1 when
-       * tr_pairing is set, so the component drivers, which take an arbitrary ΔG, cannot return a silently
-       * symmetrized ΔΣ.
-       */
-      void _check_tr_even_DeltaG(const nda::array_view<ComplexType, 5>& DeltaG_tskij);
-
-      /**
-       * Recover the full band-space ΔΣ from the pair-masked one, in place on the node-replicated array (after the
-       * node all_reduce): with A(k) = X(k+q)† [M ⊙ ΔΣ^aux(k)] X(k) the masked projection,
-       *   ΔΣ(k) = A(k) + conj(T_{k+q}) A(-k-q)^T T_k^T   (T_k of _init_tr_sewing; = A(k) + A(-k-q)^T for T = 1).
-       * Split over the node's ranks by (τ, s, pair {k, -k-q}); every node does all of ΔΣ.
-       */
-      void _recover_pair_masked_sigma(sArrv_5D_t& sDeltaSigma_tskij);
 
       /**
        * Complete the node-replicated ΔΣ(τ) after every τ pool of a node wrote its slabs (only if _sigma_node_t_range is set): the node holds the

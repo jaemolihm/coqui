@@ -36,7 +36,6 @@
 #include "numerics/imag_axes_ft/IAFT.hpp"
 #include "methods/ERI/detail/concepts.hpp"
 #include "methods/SCF/lr_ibc.hpp"
-#include "methods/HF/pivot_pair_mask.hpp"
 #include "methods/ERI/response_stars.hpp"
 
 namespace methods {
@@ -77,14 +76,8 @@ namespace methods {
       using shape_t = std::array<long, N>;
 
     public:
-      /**
-       * @param q_pert     - [IN] perturbation wavevector (crystal coordinates)
-       * @param tr_pairing - [IN] compute ΔΠ on half of the pivot pairs (P,Q) only (pivot_pair_mask_t, L = 4 pieces per
-       *   tile interval): the returned ΔΠ(τ,q) holds M ⊙ ΔΠ(τ,q) (zero on the other entries), and
-       *   ΔΠ(q) = M ⊙ ΔΠ(q) + (M ⊙ ΔΠ(-(q+Q)))^T for a time-reversal-even ΔG. The caller completes it
-       *   (lr_scr_coulomb_t::solve_lr_dyson_W with pi_masked = true). Needs nspin = npol = 1, no IBC ΔX, FFT k<->R.
-       */
-      lr_rpa_pi(nda::array<double, 1> const& q_pert, bool tr_pairing = false);
+      /// @param q_pert - [IN] perturbation wavevector (crystal coordinates)
+      lr_rpa_pi(nda::array<double, 1> const& q_pert);
 
       ~lr_rpa_pi() {}
 
@@ -152,8 +145,6 @@ namespace methods {
       star_character _character;
       std::optional<response_pairs> _spatial;
       nda::array<double, 1> _q_pert;
-      bool _tr_pairing = false;
-      std::optional<pivot_pair_mask_t> _pair_mask;   // active (P,Q) blocks of this rank's tile (tr_pairing)
       bool _kpq_map_initialized = false;
       nda::array<int, 1> _kpq_map;   // k → k+q_pert mapping (full BZ); identity for q_pert=0
       utils::TimerManager _Timer;
@@ -181,7 +172,7 @@ namespace methods {
       /// FFT objects, phase array) on the first call.
       /// τ-dist parameters are read from dDeltaPi_tqPQ; no-op once built.
       void _setup_workspace(thc_reader_t& thc,
-                            dArr_4D_t const& dDeltaPi_tqPQ, long ns);
+                            dArr_4D_t const& dDeltaPi_tqPQ);
 
     }; // lr_rpa_pi
   } // solvers

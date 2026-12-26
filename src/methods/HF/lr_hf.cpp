@@ -664,7 +664,7 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
             a2p.emplace(_mpi->comm, np_Q, P_origin, Q_origin, NP_loc, ns, sDeltaF_skij.shape()[2], std::move(k_list));
           }
           // the whole local tile is filled by response_pairs::inverse: one row group with one run
-          std::vector<pivot_pair_mask_t::a2p_group_t> tile_group{{0, NP_loc, {{0, NQ_loc}}}};
+          std::vector<thc_solver_comm::a2p_group_t> tile_group{{0, NP_loc, {{0, NQ_loc}}}};
           a2p->project(dDeltaF_skPQ.local(), thc, tile_group, sDeltaF_skij, 0, _Timer,
                        "A2P_Y_GEMM", "A2P_Y_REDUCE", "A2P_C_GEMM", "A2P_C_REDUCE");
           _Timer.stop("AUX_TO_PRIM");

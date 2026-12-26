@@ -35,7 +35,6 @@
 #include "numerics/shared_array/detail/concepts.hpp"
 
 #include "methods/ERI/detail/concepts.hpp"
-#include "methods/HF/pivot_pair_mask.hpp"
 #include "methods/SCF/lr_ibc.hpp"
 
 namespace methods {
@@ -84,9 +83,6 @@ namespace methods {
        * @param kpq_map    - [INPUT] full BZ k → full BZ k+q mapping (nkpts,)
        * @param ibc        - [INPUT] optional IBC correction data (DeltaX arrays + unperturbed quantities)
        * @param O_unpert   - [INPUT] optional unperturbed quantity in primary basis (ns, nk_ibz, nb, nb)
-       * @param mask       - [INPUT] optional pivot-pair mask of this rank's (P,Q) tile: only its active
-       *                     blocks of O_PQ are computed (the others keep their previous contents); not
-       *                     combined with ibc
        *
        * When ibc and O_unpert are both non-null, adds correction terms (either one null
        * skips them):
@@ -102,10 +98,9 @@ namespace methods {
                                  nda::ArrayOfRank<1> auto const& kp_trev,
                                  nda::ArrayOfRank<1> auto const& kpq_map,
                                  const lr_ibc_DeltaX* ibc = nullptr,
-                                 const O_unpert_4D_t* O_unpert = nullptr,
-                                 const pivot_pair_mask_t* mask = nullptr) {
+                                 const O_unpert_4D_t* O_unpert = nullptr) {
         _primary_to_aux_impl<false>(ip, iq, O_Iab, O_IPQ, thc, kp_to_ibz, kp_trev, kpq_map,
-                                    ibc, O_unpert, mask);
+                                    ibc, O_unpert);
       }
 
       /**
@@ -330,8 +325,7 @@ namespace methods {
        *
        * Uses the identity: [O_PQ]^T = conj( X_R @ O^H @ X_L^H )
        * where X_L = X(k+q) and X_R = X(k) in the standard transform.
-       * Caller passes the original O (not O^H). Returns [O_PQ]^T directly. With a pivot-pair mask only its active
-       * blocks of the output [O_PQ]^T are computed (as primary_to_aux).
+       * Caller passes the original O (not O^H). Returns [O_PQ]^T directly.
        */
       template<nda::MemoryArray Array_primary_t, nda::MemoryArray Array_aux_t, typename communicator_t,
                typename O_unpert_4D_t = nda::array<ComplexType, 4>>
@@ -343,10 +337,9 @@ namespace methods {
                                  nda::ArrayOfRank<1> auto const& kp_trev,
                                  nda::ArrayOfRank<1> auto const& kpq_map,
                                  const lr_ibc_DeltaX* ibc = nullptr,
-                                 const O_unpert_4D_t* O_unpert = nullptr,
-                                 const pivot_pair_mask_t* mask = nullptr) {
+                                 const O_unpert_4D_t* O_unpert = nullptr) {
         _primary_to_aux_impl<true>(ip, iq, O_Iab, O_IPQ, thc, kp_to_ibz, kp_trev, kpq_map,
-                                   ibc, O_unpert, mask);
+                                   ibc, O_unpert);
       }
 
     private:
@@ -376,8 +369,7 @@ namespace methods {
                                        nda::ArrayOfRank<1> auto const& kp_trev,
                                        nda::ArrayOfRank<1> auto const& kpq_map,
                                        const lr_ibc_DeltaX* ibc,
-                                       const O_unpert_4D_t* O_unpert,
-                                       const pivot_pair_mask_t* mask) {
+                                       const O_unpert_4D_t* O_unpert) {
         static_assert(nda::get_rank<Array_primary_t> == 4,
                       "lr_thc_comm::primary_to_aux: rank must be 4");
         constexpr const char* fn = transposed ? "primary_to_aux_transposed" : "primary_to_aux";
@@ -398,9 +390,6 @@ namespace methods {
         utils::check(NP_loc+P_offset <= thc.Np(), "lr_thc_comm::{}: NP_loc+P_offset > thc.Np()", fn);
         utils::check(NQ_loc+Q_offset <= thc.Np(), "lr_thc_comm::{}: NQ_loc+Q_offset > thc.Np()", fn);
         bool has_deltax = ibc && O_unpert;
-        utils::check(!mask || (!has_deltax && mask->NP_loc == NP_loc && mask->NQ_loc == NQ_loc &&
-                               mask->P_origin == P_offset && mask->Q_origin == Q_offset),
-                     "lr_thc_comm::{}: the pivot-pair mask must match the local tile (extent and global origin) and excludes DeltaX", fn);
         if (has_deltax) {
           utils::check(nkpts_ibz == nkpts,
                        "lr_thc_comm::{}: DeltaX correction requires full BZ grid (nkpts_ibz={} != nkpts={})",
@@ -434,19 +423,8 @@ namespace methods {
               left_times(O_skab(s, kp_map(k), all, all));
             }
 
-            if (mask) {
-              // Osk_PQ = Ask_Pb * conj(Xsk_Qb) on the active blocks only
-              for (auto const& g : mask->groups)
-                for (auto const& b : g.blocks) {
-                  auto block = O_PQ(nda::range(g.P0, g.P1), nda::range(b.Q0, b.Q1));
-                  math::detail::gemm_guarded(Ask_Pb(nda::range(g.P0, g.P1), all),
-                                             nda::dagger(Xsk_Pa_r(nda::range(Q_offset + b.Q0, Q_offset + b.Q1), all)), block);
-                  if constexpr (transposed) block = nda::conj(block);
-                }
-            } else {
-              // Osk_PQ = Ask_Pb * conj(Xsk_Qb)
-              math::detail::gemm_guarded(Ask_Pb, nda::dagger(Xsk_Pa_r(O_Q_rng, all)), O_PQ);
-            }
+            // Osk_PQ = Ask_Pb * conj(Xsk_Qb)
+            math::detail::gemm_guarded(Ask_Pb, nda::dagger(Xsk_Pa_r(O_Q_rng, all)), O_PQ);
 
             if (has_deltax) {
               auto DX_q  = ibc->DeltaX(s, k, all, all);         // δ^q X(k), stored at index k
@@ -476,10 +454,7 @@ namespace methods {
           }
         }
 
-        // The masked path conjugates only the blocks it wrote. Inactive entries can be uninitialized.
-        if constexpr (transposed) {
-          if (!mask) O_skPQ = nda::conj(O_skPQ);
-        }
+        if constexpr (transposed) O_skPQ = nda::conj(O_skPQ);
       }
 
       /**

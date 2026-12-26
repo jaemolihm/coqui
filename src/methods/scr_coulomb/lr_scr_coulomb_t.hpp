@@ -97,29 +97,23 @@ namespace solvers {
      * per solver, on the caller's W_full(iω), by lr_driver::lr_setup and by lr_gw_W_calc, after which W_full must
      * not change while this solver is used.
      *
-     * With tr_pairing the Dyson runs on the representatives of the pairs {q, -(q+Q)} only (utils::make_tr_pair_map):
-     * the operands W_full(rep) and W_full(rep+Q) are copied into compact arrays on the q-dist layout of the
-     * representatives, and the balance and the lent rows are built on those. Valid for a TR-even static
-     * perturbation (ΔΠ(-(q+Q)) = ΔΠ(q)^T) and W(-q) = W(q)^T.
-     *
      * With response stars W_full is the compact field W, one q row per representative, and the Dyson runs on it. At Q != 0
      * the caller gives W_full(q+Q) of the same rows on the same layout (star_W_builder writes both).
      *
-     * With `blocks` (and no response stars) every rank needs whole matrices. If ft_buffer_dist of the q slots splits them over
-     * (P, Q) tiles, W_full(q) and W_full(q+Q) of the slots are copied to a layout with one rank per matrix: contiguous q
-     * pools for np <= n_slots, the frequency rectangles of the cache (blocks->frequency_W) for n_slots < np <= nw*n_slots.
+     * With `blocks` (and no response stars) every rank needs whole matrices. If ft_buffer_dist of the q points splits them
+     * over (P, Q) tiles, W_full(q) and W_full(q+Q) are copied to a layout with one rank per matrix: contiguous q pools for
+     * np <= nq, the frequency rectangles of the cache (blocks->frequency_W) for nq < np <= nw*nq.
      * With more ranks than (iω, q) matrices the products stay dense.
      *
      * @param dW_full_wqPQ - [IN] W_full(iω) on the q-dist distribution (scr_coulomb_fourier_t::ft_buffer_dist), not consumed;
      *                       with response stars in the frequency layout of `blocks`, it must be blocks->frequency_W
      * @param thc          - [IN] THC-ERI handler
-     * @param tr_pairing   - [IN] evaluate ΔW on the representatives of the TR pairs only
      * @param blocks       - [IN] a fresh cache, built here once (one cache per lr_driver)
      * @param ranks_per_node - [IN] mpi_context_t::ranks_per_node of the LR communicator, for the q-local τ layouts
      * @param dW_full_qpQ_wqPQ - [IN] response stars at Q != 0 only: W_full(q+Q) of the rows of dW_full_wqPQ, read by the
      *                       solves without a copy, so it must outlive them
      */
-    void build_W_full_operands(const dArr4D_concrete_t& dW_full_wqPQ, THC_ERI auto& thc, bool tr_pairing = false,
+    void build_W_full_operands(const dArr4D_concrete_t& dW_full_wqPQ, THC_ERI auto& thc,
                                std::shared_ptr<lr_w_irrep_cache> blocks = {},
                                long ranks_per_node = 0,
                                const dArr4D_concrete_t* dW_full_qpQ_wqPQ = nullptr);
@@ -140,15 +134,12 @@ namespace solvers {
      * On output: dDeltaPi_tqPQ is overwritten with ΔW_c(τ) in q-local distribution.
      *
      * With response stars, ΔΠ and W_full are both on the representative slots and the Dyson runs on them directly.
-     * With tr_pairing (build_W_full_operands) the Dyson runs on the representatives of the pairs {q, -(q+Q)},
-     * and ΔW(τ, -(q+Q)) = ΔW(τ, q)^T fills the other q points. Every call checks the pair relation of ΔΠ, or, when ΔΠ
-     * comes masked (pi_masked), completes the representatives: ΔΠ(q) = M ⊙ ΔΠ(q) + (M ⊙ ΔΠ(-(q+Q)))^T.
      *
      * @param dDeltaPi_tqPQ   - [IN/OUT] ΔΠ(τ) on input, ΔW_c(τ) on output (τ-dist)
      * @param dW_full_wqPQ    - [IN] W_c(iω) + V on the q-dist distribution
      *                          (scr_coulomb_fourier_t::ft_buffer_dist), not consumed
      * @param thc             - [IN] THC-ERI handler
-     * @param pi_masked       - [IN] ΔΠ is the pair-masked M ⊙ ΔΠ of lr_rpa_pi(tr_pairing) (needs tr_pairing operands)
+     * @param fill_tiles      - [IN] on the node planes, also write ΔW into dDeltaPi_tqPQ
      */
     template<nda::MemoryArrayOfRank<4> local_Array_t, typename communicator_t,
              typename dW_full_t>
@@ -156,7 +147,6 @@ namespace solvers {
         memory::darray_t<local_Array_t, communicator_t>& dDeltaPi_tqPQ,
         const dW_full_t& dW_full_wqPQ,
         THC_ERI auto& thc,
-        bool pi_masked = false,
         bool fill_tiles = true);
 
     /// ΔW on the node-shared τ plane of this node: set if the last solve_lr_dyson_W solved on the node planes and Σ takes
@@ -251,9 +241,6 @@ namespace solvers {
     app_log(level, "{0}  - LR W Dyson (iω):            {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("EVALUATE_LR_W"), _Timer.number_of_calls("EVALUATE_LR_W"));
     app_log(level, "{0}  - LR W (q+Q)-operand comm:    {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("LR_W_COMM_QPQ"), _Timer.number_of_calls("LR_W_COMM_QPQ"));
     app_log(level, "{0}  - LR W setup lent W_full rows:{1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("LR_W_COMM_BALANCE"), _Timer.number_of_calls("LR_W_COMM_BALANCE"));
-    app_log(level, "{0}  - LR W TR pairs (copy, transpose):{1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("LR_W_TR_PAIR"), _Timer.number_of_calls("LR_W_TR_PAIR"));
-    app_log(level, "{0}    - local transposed copy:      {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("LR_W_TR_TRANSPOSE"), _Timer.number_of_calls("LR_W_TR_TRANSPOSE"));
-    app_log(level, "{0}    - transpose comm (rank 0):    {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("LR_W_TR_REDIST"), _Timer.number_of_calls("LR_W_TR_REDIST"));
     app_log(level, "{0}  - LR W FT (ω→τ):              {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("LR_W_FT_W_TO_TAU"), _Timer.number_of_calls("LR_W_FT_W_TO_TAU"));
     app_log(level, "{0}    - redistribute (τ→ω, ω→τ): {1:8.3f} sec  {2:4d} calls", indent, ftT.elapsed("FT_REDISTRIBUTE"), ftT.number_of_calls("FT_REDISTRIBUTE"));
   }
@@ -262,7 +249,7 @@ namespace solvers {
     response_stars const* _stars = nullptr;
     std::vector<long> const& _reps() const {
       static const std::vector<long> empty;
-      return _stars ? _stars->q.representatives : (_pairs ? _pairs->reps : empty);
+      return _stars ? _stars->q.representatives : empty;
     }
 
     std::shared_ptr<lr_w_irrep_cache> _blocks;
@@ -292,52 +279,16 @@ namespace solvers {
     nda::array<ComplexType, 3> _W_full_borrowed;
     nda::array<ComplexType, 3> _W_full_qpQ_borrowed;
 
-    // TR pairing of the q points (tr_pairing): the pairs. _dW_slots_wqPQ is the copy of W_full(q) on the q slots of the
-    // Dyson (the representatives, or all q) when it is not the caller's W_full (tr_pairing, or irrep blocks on q pools;
-    // on frequency rectangles it is blocks->frequency_W). The W_full(q+Q) of the slots is _dW_full_qpQ_wqPQ, and the
-    // balance, borrowed rows and pool communicator are those of this layout.
-    std::optional<utils::tr_pair_map_t> _pairs;
+    // The copy of W_full(q) of the Dyson when it is not the caller's W_full (irrep blocks on q pools; on frequency
+    // rectangles it is blocks->frequency_W). The W_full(q+Q) of that layout is _dW_full_qpQ_wqPQ, and the balance,
+    // borrowed rows and pool communicator are those of it.
     std::optional<dArr4D_concrete_t> _dW_slots_wqPQ;
-    std::vector<long> _partners;               // q points that are not representatives, increasing
-
-    /**
-     * Local blocks (t, j, P, Q) of the transposed blocks dSrc(τ, src_q[j])^T on the τ-dist layout of dLayout. One
-     * redistribute of a view over the locally transposed blocks, which sit at the transposed origin. dSrc and dLayout
-     * share their (t, P, Q) layout; their q axes may differ. Used by _transposed_rep_partners and the completion of a
-     * masked ΔΠ.
-     */
-    template<typename darray_t>
-    nda::array<ComplexType, 4> _transposed_q_blocks(const darray_t& dSrc_tqPQ, const darray_t& dLayout_tqPQ,
-                                                    std::vector<long> const& src_q);
-
-    /// _transposed_q_blocks for the non-representatives q' = _partners[j]: dRep(τ, rep_index(q'))^T on the layout of dFull
-    template<typename darray_t>
-    nda::array<ComplexType, 4> _transposed_rep_partners(const darray_t& dRep_tqPQ, const darray_t& dFull_tqPQ);
-
-    /// ΔΠ_rep(τ, r) = M ⊙ ΔΠ(τ, reps[r]) + (M ⊙ ΔΠ(τ, partner(reps[r])))^T from the masked ΔΠ on all q
-    template<typename darray_t>
-    void _complete_masked_pi_reps(const darray_t& dDeltaPi_masked_tqPQ, darray_t& dDeltaPi_rep_tqPQ);
-
-    /// Fill ΔW(τ, q) on all q from the representatives' ΔW_rep: copy the representatives back, and for every other q
-    /// ΔW(τ, q) = ΔW(τ, partner(q))^T
-    template<typename darray_t>
-    void _expand_tr_pairs(const darray_t& dDeltaW_rep_tqPQ, darray_t& dDeltaW_tqPQ);
-
-    /// Abort unless ΔΠ(τ, q') = ΔΠ(τ, rep(q'))^T for the partners q' to 1e-3 (relative L2): tr_pairing is valid only
-    /// for a TR-even static perturbation, and an unsupported source otherwise gives a silently wrong ΔW
-    template<typename darray_t>
-    void _check_tr_pair_relation(const darray_t& dDeltaPi_rep_tqPQ, const darray_t& dDeltaPi_tqPQ);
 
     void _init_kpq_map(THC_ERI auto& thc);
 
     /// Rows `sel` of the q axis of W_full on the q-undivided layout (utils::lr_W_q_local_dist) into dW_out, a
-    /// (w, |sel|, P, Q) array on any layout (setup of the compact operands of build_W_full_operands)
+    /// (w, |sel|, P, Q) array on any layout (setup of the copied operands of build_W_full_operands)
     void _select_q_rows(const dArr4D_concrete_t& dW_qloc_wqPQ, std::vector<long> const& sel, dArr4D_concrete_t& dW_out);
-
-    /// The Dyson ΔΠ(τ) → ΔW(τ) on the arrays given: the operands are the member caches built for dW_wqPQ's layout
-    template<nda::MemoryArrayOfRank<4> local_Array_t, typename communicator_t, typename dW_full_t>
-    void _solve_lr_dyson_W_on(memory::darray_t<local_Array_t, communicator_t>& dDeltaPi_tqPQ,
-                              const dW_full_t& dW_wqPQ, THC_ERI auto& thc, bool fill_tiles = true);
 
   }; // lr_scr_coulomb_t
 

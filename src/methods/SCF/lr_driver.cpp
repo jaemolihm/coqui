@@ -426,13 +426,13 @@ void lr_driver::lr_setup(
     _lr_hf_pc->set_shared_field_cache(&_hf_field);
   }
   if (K.has_sigma()) {
-    _lr_gw = std::make_unique<solvers::lr_gw>(_lr_dyson.q_vec(), p.div_treatment, false, p.response_div_treatment);
+    _lr_gw = std::make_unique<solvers::lr_gw>(_lr_dyson.q_vec(), p.div_treatment, p.response_div_treatment);
     _lr_gw->set_ibz_G_map(p.ibz_G_map);
   }
   // Split-term mode (one-shot G0W0) needs a second lr_gw, for term 2 on the full BZ and for term 1 with response stars:
   // each solver caches a workspace keyed on its (term1,term2) usage.
   if (p.split_sigma_terms) {
-    _lr_gw2 = std::make_unique<solvers::lr_gw>(_lr_dyson.q_vec(), p.div_treatment, false, p.response_div_treatment);
+    _lr_gw2 = std::make_unique<solvers::lr_gw>(_lr_dyson.q_vec(), p.div_treatment, p.response_div_treatment);
     _lr_gw2->set_ibz_G_map(p.ibz_G_map);
   }
   if (K.sigma_G_dW) {
@@ -461,7 +461,7 @@ void lr_driver::lr_setup(
     // The Q≠Γ Dyson operand W_full(q+Q) and the borrowed W_full rows. With response stars W(q+Q) is the caller's
     // (star_W_builder::pack), else it is built here as W_full(q) permuted by q → q+Q
     _Timer.start("LR_DRIVER_SETUP_W");
-    _lr_scr->build_W_full_operands(*active_W(*_W_ops,p), thc, false, p.w_irrep_blocks,
+    _lr_scr->build_W_full_operands(*active_W(*_W_ops,p), thc, p.w_irrep_blocks,
                                   _mpi->ranks_per_node,
                                   _W_ops->dW_full_qpQ_wqPQ ? &*_W_ops->dW_full_qpQ_wqPQ : nullptr);
     _Timer.stop("LR_DRIVER_SETUP_W");
@@ -574,7 +574,7 @@ void lr_driver::allocate_dG_R_caches(const lr_params& p, long field_slots, long 
   const double bytes_dPi = double(nt_loc) * field_slots * g.np * g.nq * B;   // ΔΠ(t, slots, P, Q)
   auto const& blocks = p.w_irrep_blocks;
   const bool one_host = _mpi->node_comm.size() == _mpi->comm.size();
-  // true: the W solve will share the node planes (lr_scr_coulomb_t::_solve_lr_dyson_W_on)
+  // true: the W solve will share the node planes (lr_scr_coulomb_t::solve_lr_dyson_W)
   const bool planes = blocks && blocks->planes_expected();
   // the first W solve: the planes not yet allocated (ω plane, on several nodes also the τ plane), or else the two
   // distributed FT copies of ΔΠ, with the redistribute staging of two more if the W blocks have their own layout
@@ -732,7 +732,7 @@ void lr_driver::apply_kernel_gw(
   const bool need_head = response_div != "ignore_g0" && is_q_gamma() && (!p.stars || p.character.invariant());
   // true: ΔW has a reader of the tiles besides Σ, which takes it from the node plane of the W solve where there is one
   const bool fill_tiles = p.embedding || split_apart || need_head;
-  _lr_scr->solve_lr_dyson_W(dDeltaPi_tqPQ, *active_W(*_W_ops,p), thc, false, fill_tiles);
+  _lr_scr->solve_lr_dyson_W(dDeltaPi_tqPQ, *active_W(*_W_ops,p), thc, fill_tiles);
   // dDeltaPi_tqPQ now contains ΔW_c(τ) in q-local distribution, unless !fill_tiles and ΔW is in the plane (plane_dW)
   auto& dDeltaW_tqPQ = dDeltaPi_tqPQ;  // alias for clarity
 

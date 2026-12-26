@@ -101,7 +101,7 @@ struct lr_w_irrep_cache {
   // and the block cache see these explicit, nonuniform rectangles.
   using matrices = memory::darray_t<nda::array<ComplexType,4>, mpi3::communicator>;
   std::optional<matrices> frequency_W;
-  // Node planes: the node-shared arrays of the LR W solve on the nodes (lr_scr_coulomb_t::_solve_lr_dyson_W_on)
+  // Node planes: the node-shared arrays of the LR W solve on the nodes (lr_scr_coulomb_t::solve_lr_dyson_W)
   std::optional<math::shm::shared_array<nda::array_view<ComplexType,4>>> omega_plane;  ///< (q position, ω, P, Q)
   std::optional<bool> node_planes_fit;  ///< memory decision of the node planes, taken once per cache
   /// q slots (ascending) whose frequency matrices each node owns, set by frequency_buffer; empty: owners over all ranks
