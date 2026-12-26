@@ -140,6 +140,8 @@ struct lr_memory_sizes {
   bool stars = false;           ///< response stars
   bool w_blocks = false;        ///< the ΔW rung uses irrep blocks
   long n_resp = 0;              ///< k slots of the response arrays
+  long n_q = 0;                 ///< q slots of the response stars (output slots of Π)
+  long W_lending_elements = 0;  ///< bound on the received legs and guest ΔΠ of W lending on one node
   double a2p_bytes_per_rank = 0.0;  ///< Y and C of the Σ projection to the band basis (two_stage_a2p_t)
   long W_tR_elements = 0;       ///< elements of W_c(t,R); 0: not held (real ones with response stars)
   long W_full_slots = 0;        ///< q rows of the caller's W_full(iω); 0: none held

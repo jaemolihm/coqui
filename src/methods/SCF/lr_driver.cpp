@@ -582,13 +582,14 @@ void lr_driver::allocate_dG_R_caches(const lr_params& p, long field_slots, long 
   const bool staged = blocks && solvers::lr_scr_coulomb_t::w_blocks_need_own_layout(
       _mpi->comm.size(), (_dyson.FT()->nw_b() + 1) / 2, long(p.stars->q.representatives.size()));
   const double bytes_W = planes ? (blocks->omega_plane ? 0.0 : (one_host ? 1.0 : 2.0) * bytes_dPi) : (staged ? 4.0 : 2.0) * bytes_dPi;
-  // W lending (lr_w_irrep_cache::lend_checked): at most max_node_bytes of received legs per node (a dense loan also allocates its dense W with the
-  // node planes), and, without the node planes, as many of guest ΔΠ buffers
+  // W lending (lr_w_irrep_cache::lend_checked): here the legs are read from the parent blocks and none are sent, and on the node planes the
+  // guests work in place; without them a node holds at most max_node_bytes of guest ΔΠ buffers
   const bool lending = blocks && blocks->frequency_W;   // true: the frequency layout, whose blocks are shared
-  const double bytes_lend = lending ? double(blocks->max_node_bytes) / double(_mpi->node_comm.size()) * (planes ? 1.0 : 2.0) : 0.0;
+  const double bytes_lend = lending && !planes ? double(blocks->max_node_bytes) / double(_mpi->node_comm.size()) : 0.0;
   const double bytes_Sigma_PQ = double(_ns) * _n_resp * g.np * g.nq * B;   // ΔΣ_PQ(s, representatives, P, Q)
-  // first and second of the pair buffers of Π and of Σ, and their mirror messages (at most ncols pairs out and in, per slot)
-  const double bytes_pairs = 2.0 * 2.0 * (nR + _n_resp) * ncols * B;
+  // first and second of the pair buffers of Π and of Σ, and their mirror messages: per output slot of each (q of Π, k of Σ) the
+  // pivot pairs of the tile that are sent or received, at most np·nq
+  const double bytes_pairs = (2.0 * 2.0 * nR * ncols + double(g.np * g.nq) * double(p.stars->q.representatives.size() + _n_resp)) * B;
   const double bytes_slabs = 2.0 * double(Np) * Np * B;   // the node slabs of Π and Σ, one (Np,Np) matrix per rank
   const double bytes_hist = _accel_hist_bytes_per_rank;   // the accelerator history, allocated as the iteration proceeds
   // Σ's gather of one τ of ΔW, shared by the ranks of a τ pool on a node (lr_gw: _w_slab, not needed if the tiles are closed under the
@@ -1609,16 +1610,22 @@ lr_driver::lr_memory_totals lr_driver::memory_totals(lr_params const& p, lr_memo
     }
     arrays.push_back({"Σ projection Y, C (a2p)", fmt::format("{:.3f} GiB x{} ranks", mem.a2p_bytes_per_rank * to_GiB, _mpi->comm.size()),
                       mem.a2p_bytes_per_rank / bytes_per * _mpi->comm.size(), true, on_stars ? PERSIST : T_SIGMA});
-    // the buffers (R, local columns) of one τ on each rank: two of Π and two of Σ, and the messages of the mirror exchange,
-    // at most the columns out and in for every slot
-    if (mem.packed_G_elements >= 0)
-      arrays.push_back({"pair buffers (Π, Σ)", fmt::format("4x(R+slots,local columns)x{} pools", n_pools),
-                        4.0 * n_pools * double(mem.packed_dG_elements) / double(nth * ns) * (1.0 + double(mem.n_resp) / _nkpts),
-                        true, PERSIST});
+    // the buffers (R, local columns) of one τ on each rank, two of Π and two of Σ, and the messages of the mirror exchange:
+    // pivot pairs, sent or received, for every output slot
+    if (mem.packed_G_elements >= 0) {
+      arrays.push_back({"pair buffers (Π, Σ)", fmt::format("4x(R,local columns)x{} pools", n_pools),
+                        4.0 * n_pools * double(mem.packed_dG_elements) / double(nth * ns), true, PERSIST});
+      const long slots = mem.n_resp + (needs_dW ? mem.n_q : 0);
+      arrays.push_back({"mirror messages (Π, Σ)", fmt::format("{}x({},{})x{} pools", slots, NP, NP, n_pools),
+                        double(n_pools) * slots * NP * NP, true, PERSIST});
+    }
     if (on_stars)   // one (NP,NP) matrix per rank in Σ, and with the ΔW rung in Π
       arrays.push_back({"node slabs (Π, Σ)", fmt::format("{}x({},{})x{} ranks", needs_dW ? 2 : 1, NP, NP, _mpi->comm.size()),
                         (needs_dW ? 2.0 : 1.0) * NP * NP * _mpi->comm.size(), true, PERSIST});
   }
+
+  if (mem.W_lending_elements > 0)
+    arrays.push_back({"W lending (at most)", "received legs and guest ΔΠ, per node", double(mem.W_lending_elements), false, PERSIST});
 
   // Persistent totals and the busiest node's share of each step
   for (auto const& a : arrays) {
@@ -1769,6 +1776,7 @@ lr_memory_sizes lr_driver::memory_sizes(lr_params const& p, lr_slot_sizes const&
   m.stars = slots.stars;
   m.w_blocks = slots.w_blocks;
   m.n_resp = slots.n_k;
+  m.n_q = slots.n_q;
   if (K.has_sigma()) m.a2p_bytes_per_rank = a2p_bytes(slots.n_k, NP);
   m.inner_hist = history_sizes(p);
   if (p.tr_pairing && K.sigma_G_dW) m.n_tr_reps = utils::make_tr_pair_map(_MF->kpts_crystal(), _lr_dyson.q_vec()).reps.size();
@@ -1793,6 +1801,16 @@ lr_memory_sizes lr_driver::memory_sizes(lr_params const& p, lr_slot_sizes const&
   }
   m.W_redistribute_staged = slots.stars && slots.w_blocks &&
       solvers::lr_scr_coulomb_t::w_blocks_need_own_layout(_mpi->comm.size(), nwbh, slots.n_q);
+  // W lending on the frequency layout of the block cache: at most max_node_bytes (and all the matrices) of legs and as much of guest ΔΠ on
+  // a node. The legs of response stars are read from the parent blocks, and the guests of the node planes work in place.
+  const long n_dyson = slots.stars ? slots.n_q : (m.n_tr_reps > 0 ? m.n_tr_reps : _nkpts);   // q slots of the W Dyson
+  if (K.sigma_G_dW && slots.w_blocks && solvers::lr_w_irrep_cache::frequency_layout(_mpi->comm.size(), nwbh, n_dyson) &&
+      (slots.stars || solvers::lr_scr_coulomb_t::w_blocks_need_own_layout(_mpi->comm.size(), nwbh, n_dyson))) {
+    const long matrices = nwbh * n_dyson * NP * NP, cap = solvers::lr_w_irrep_cache{}.max_node_bytes / long(sizeof(ComplexType));
+    const long legs = slots.stars ? 0 : std::min(cap, (_lr_dyson.is_q_gamma() ? 1 : 2) * matrices);
+    const long guests = m.planes_nq > 0 ? 0 : std::min(cap, matrices);
+    m.W_lending_elements = legs + guests;
+  }
   if (slots.stars) {
     m.t_node_factor = slots.t_node_factor;
     m.orbit_node_factor = slots.orbit_node_factor;
