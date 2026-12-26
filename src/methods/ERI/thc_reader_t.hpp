@@ -173,7 +173,7 @@ namespace methods {
     /// Build a zero-copy full-BZ view wrapping an already-loaded in-core IBZ `parent_thc`.
     /// Delegates X() directly to `parent_thc` without duplicating _X_shm or _dZ, materializes
     /// full-BZ head vectors once, and rotates Z(q) / dZ(...) on demand via exact unwrapped q-routes.
-    static thc_reader_t make_parent_unfold_view(std::shared_ptr<mf::MF> full_mf, thc_reader_t const& parent_thc) {
+    static thc_reader_t make_parent_unfold_view(std::shared_ptr<mf::MF> full_mf, thc_reader_t& parent_thc) {
       utils::check(parent_thc._initialized, "thc_reader_t::make_parent_unfold_view: parent_thc not initialized");
       utils::check(parent_thc.dZ_incore(), "thc_reader_t::make_parent_unfold_view: parent_thc must be incore");
       utils::check(full_mf->nkpts() == full_mf->nkpts_ibz() && full_mf->nqpts() == full_mf->nqpts_ibz(),
@@ -743,22 +743,28 @@ namespace methods {
 
       if(_X_shm.shape() != std::array<long,4>{_ns_in_basis*_npol_in_basis, _nkpts, _Np, x_range.size()})
         _X_shm = make_collocation_shm(x_range.size());
-      _X_shm.node_sync();
-      if (_mpi->node_comm.root()) {
-        auto Xloc = _X_shm.local();
-        nda::h5_read(grp, "collocation_matrix", Xloc);
-      }
-      _X_shm.node_sync();
+      // every rank of the node reads its k range of the collocation matrix (spin/polarization, k, P, a)
+      auto read_collocation = [&](auto& shm, std::string const& name) {
+        auto Xloc = shm.local();
+        // the slab reads below would accept a larger dataset: the shape is checked here (lengths: the four axes and re/im)
+        auto lengths = h5::array_interface::get_dataset_info(grp, name).lengths;
+        auto shape = Xloc.shape();
+        utils::check(lengths.size() >= shape.size() && std::equal(shape.begin(), shape.end(), lengths.begin()),
+                     "thc_reader_t::build: {} of {} does not have the shape of the collocation matrix of this run", name, _eri_file);
+        auto [k0, k1] = itertools::chunk_range(0, long(Xloc.extent(1)), long(_mpi->node_comm.size()), long(_mpi->node_comm.rank()));
+        shm.node_sync();
+        for (long id = 0; id < long(Xloc.extent(0)) && k1 > k0; ++id) {
+          auto X_k = Xloc(id, nda::range(k0, k1), nda::ellipsis{});
+          nda::h5_read(grp, name, X_k, std::tuple{id, nda::range(k0, k1), nda::range::all, nda::range::all});
+        }
+        shm.node_sync();
+      };
+      read_collocation(_X_shm, "collocation_matrix");
 
       if(x_range != y_range) {
         if(not _Y_shm.has_value() or _Y_shm.value().shape() != std::array<long,4>{_ns_in_basis*_npol_in_basis, _nkpts, _Np, y_range.size()})
           _Y_shm = make_collocation_shm(y_range.size());
-        _Y_shm.value().node_sync();
-        if (_Y_shm.value().node_comm()->root()) {
-          auto Yloc = _Y_shm.value().local();
-          nda::h5_read(grp, "Y_collocation_matrix", Yloc);
-        }
-        _Y_shm.value().node_sync();
+        read_collocation(_Y_shm.value(), "Y_collocation_matrix");
       }
 
       const bool read_Z   = (_storage == eri_storage_e::incore);
@@ -1061,41 +1067,42 @@ namespace methods {
     }
 
 
-    // Z(q)[P_rng, Q_rng] for every q of q_list (rank-local list, any length), written to out(i, :, :). In a parent
-    // view, one node-shared gather of the parent Z(q_ibz) per parent IBZ q serves every rank's q_list. Without a
-    // parent view, one balanced Z(q) call per list entry. Collective on _mpi->comm.
-    template<typename Out>
-    void fill_Z_tiles(std::vector<long> const& q_list, nda::range P_rng, nda::range Q_rng, Out&& out) const {
-      _check_initialized("fill_Z_tiles");
-      if (_parent_view) {
-        fill_Z_tiles_from_parent(q_list, P_rng, Q_rng, out);
-        return;
+    // The parent Z(q_ibz) of every parent IBZ q in one node-shared (nqpts_ibz, Np, Np) array, for a caller that forms the images
+    // on several q lists (fill_Z_tiles_from_parent takes it). Parent view only. Collective on _mpi->comm.
+    auto parent_Z_to_shm() const {
+      utils::check(_parent_view.has_value(), "thc_reader_t::parent_Z_to_shm: needs a parent view");
+      const long nq_ibz = _parent_view->parent->nqpts_ibz();
+      math::shm::shared_array<nda::array_view<ComplexType, 3>> sZ(*_mpi, {nq_ibz, _Np, _Np});
+      math::shm::shared_array<nda::array_view<ComplexType, 2>> sZj(*_mpi, {_Np, _Np});
+      for (long qj = 0; qj < nq_ibz; ++qj) {
+        gather_parent_Z_to_shm(qj, sZj);
+        if (_mpi->node_comm.root()) sZ.local()(qj, nda::ellipsis{}) = sZj.local();
       }
-      long nbl = q_list.size();
-      _mpi->comm.all_reduce_in_place_n(&nbl, 1, mpi3::max<>{});
-      for (long i = 0; i < nbl; ++i) {
-        auto Zq = Z(i < long(q_list.size()) ? q_list[i] : 0);
-        if (i < long(q_list.size())) out(i, nda::ellipsis{}) = Zq(P_rng, Q_rng);
-      }
+      sZ.node_sync();
+      return sZ;
     }
 
-    // Parent-view branch of fill_Z_tiles: Z(q)(P,Q) = a_P conj(a_Q) Zj(u_P, u_Q) (conjugated if q_sign < 0) with
-    // Zj the parent Z(q_ibz), the formula of rotate_Z.
+
+    // Z(q)[P_rng, Q_rng] for every q of q_list (rank-local list, any length) of a parent view, written to Z_loc(i, :, :):
+    // Z(q)(P,Q) = a_P conj(a_Q) Zj(u_P, u_Q) (conjugated if q_sign < 0) with Zj the parent Z(q_ibz), the formula of
+    // rotate_Z. With parent_Z (from parent_Z_to_shm) the call is rank-local, else one node-shared gather of Zj per parent
+    // IBZ q serves every rank and the call is collective on _mpi->comm.
     template<typename Out>
-    void fill_Z_tiles_from_parent(std::vector<long> const& q_list, nda::range P_rng, nda::range Q_rng,
-                                  Out& Z_loc) const {
+    void fill_Z_tiles_from_parent(std::vector<long> const& q_list, nda::range P_rng, nda::range Q_rng, Out& Z_loc,
+                                  math::shm::shared_array<nda::array_view<ComplexType, 3>> const* parent_Z = nullptr) const {
       auto const& pv = *_parent_view;
       const long nq_ibz = pv.parent->nqpts_ibz();
       const long nP_loc = P_rng.size(), nQ_loc = Q_rng.size();
-      math::shm::shared_array<nda::array_view<ComplexType, 2>> sZj(*_mpi, {_Np, _Np});
+      std::optional<math::shm::shared_array<nda::array_view<ComplexType, 2>>> sZj;  // the gathered parent Z, without parent_Z
+      if (!parent_Z) sZj.emplace(*_mpi, std::array<long, 2>{_Np, _Np});
       std::vector<std::vector<std::pair<long, long>>> q_by_ibz(nq_ibz);
       for (long iq_l = 0; iq_l < long(q_list.size()); ++iq_l)
         q_by_ibz[pv.q_to_ibz(q_list[iq_l])].push_back({iq_l, q_list[iq_l]});
       std::vector<long> uQ(nQ_loc);
       std::vector<ComplexType> conj_aQ(nQ_loc);
       for (long qj = 0; qj < nq_ibz; ++qj) {
-        gather_parent_Z_to_shm(qj, sZj);
-        auto Zj = sZj.local();
+        if (!parent_Z) gather_parent_Z_to_shm(qj, *sZj);
+        ComplexType const* Zj = parent_Z ? parent_Z->local().data() + qj * _Np * _Np : sZj->local().data();
         for (auto [iq_l, q] : q_by_ibz[qj]) {
           const bool conj_z = (pv.q_sign(q) < 0);
           for (long b = 0; b < nQ_loc; ++b) {
@@ -1108,7 +1115,7 @@ namespace methods {
             const long p = P_rng.first() + a;
             const long up = pv.u_q(q, p);
             const auto ap = pv.a_q(q, p);
-            auto const* zrow = Zj(up, nda::range::all).data();
+            auto const* zrow = Zj + up * _Np;
             auto* drow = dst_mat + a * nQ_loc;
             if (conj_z)
               for (long b = 0; b < nQ_loc; ++b) drow[b] = ap * conj_aQ[b] * std::conj(zrow[uQ[b]]);
@@ -1183,6 +1190,19 @@ namespace methods {
         dZ_qPQ_d.local() = dZ_qPQ.local();
         return dZ_qPQ_d; 
       }
+    }
+
+    // ||Z(q)||_F^2 of every IBZ q of an in-core reader, from the stored blocks of the ranks (collective, one reduction of
+    // nqpts_ibz doubles). Called by star_W_builder for the round-off scale of its symmetry check of W - Z.
+    nda::array<double, 1> Z_norm2() const {
+      _check_initialized("Z_norm2");
+      utils::check(!_parent_view and _storage == eri_storage_e::incore, "thc_reader_t::Z_norm2: needs an in-core parent THC");
+      nda::array<double, 1> norm2 = nda::zeros<double>(_nqpts_ibz);
+      auto Z_loc = _dZ.local();
+      for (auto [iq, q] : itertools::enumerate(_dZ.local_range(0)))
+        for (auto const& z : Z_loc(iq, nda::ellipsis{})) norm2(q) += std::norm(z);
+      _dZ.communicator()->all_reduce_in_place_n(norm2.data(), norm2.size(), std::plus<>{});
+      return norm2;
     }
 
     // Semilocal xc-kernel matrix. Only meaningful in the direct (Hartree)
@@ -1323,6 +1343,13 @@ namespace methods {
     int nbnd_aux() const { return 0; }
     std::string& set_X_type() { return _X_type; }
     const std::string thc_X_type() const { return _X_type; }
+    /// The THC of the symmetry-reduced mean field behind a full-BZ view (make_parent_unfold_view). The view does not own
+    /// it: whoever built the view keeps it alive as long as the view (ThcCoulomb.full_bz_view holds a shared_ptr).
+    thc_reader_t& parent_thc() const {
+      utils::check(_parent_view.has_value(), "thc_reader_t::parent_thc: this THC is not a full-BZ view.");
+      return *_parent_view->parent;
+    }
+
     // True when the Coulomb matrix _dZ is held in memory (incore), so a redistribute
     // in dZ() reuses resident data rather than re-reading from disk.
     bool dZ_incore() const { return _parent_view ? _parent_view->parent->dZ_incore() : (_storage == eri_storage_e::incore); }
@@ -1501,7 +1528,7 @@ namespace methods {
     mutable std::optional<pivot_symmetry_t> _pivot_symmetry;
 
     struct parent_unfold_data_t {
-      thc_reader_t const* parent = nullptr;
+      thc_reader_t* parent = nullptr;
       nda::array<long, 1> q_to_ibz;
       nda::array<int, 1> q_sign;
       nda::array<long, 2> u_q;
@@ -1524,7 +1551,7 @@ namespace methods {
     std::optional<parent_unfold_data_t> _parent_view;
 
     // Private constructor for make_parent_unfold_view (zero copy of _X_shm / _dZ).
-    thc_reader_t(std::shared_ptr<mf::MF> full_mf, thc_reader_t const& parent_thc)
+    thc_reader_t(std::shared_ptr<mf::MF> full_mf, thc_reader_t& parent_thc)
       : _MF(std::move(full_mf)), _mpi(_MF->mpi()),
         _MEM_EVAL(parent_thc._MEM_EVAL),
         _initialized(true),
@@ -1555,12 +1582,7 @@ namespace methods {
       auto q_full_crys = qpts_to_crystal(*_MF, _MF->Qpts());
       auto q_ibz_crys = qpts_to_crystal(pmf, pmf.Qpts_ibz());
       nda::array<long, 1> mesh(_rho_g.mesh());
-      std::vector<std::pair<long, long>> sorted(_Np);
-      for (long p = 0; p < _Np; ++p) sorted[p] = {_rp(p), p};
-      std::sort(sorted.begin(), sorted.end());
-      std::vector<nda::array<long, 1>> op_img(symm_list.size());
-      for (size_t g = 0; g < symm_list.size(); ++g)
-        op_img[g] = detail::pivot_images_closed(symm_list[g], _rp, mesh, sorted);
+      const auto op_img = detail::pivot_permutations(symm_list, _rp, mesh, detail::sorted_pivot_list(_rp));
 
       parent_unfold_data_t pv;
       pv.parent = &parent_thc;
@@ -1601,7 +1623,7 @@ namespace methods {
                      q, q_full_crys(q, 0), q_full_crys(q, 1), q_full_crys(q, 2));
         pv.q_to_ibz(q) = found_qj;
         pv.q_sign(q) = found_s;
-        auto const& img = op_img[found_g];
+        auto img = op_img(found_g, nda::range::all);
         for (int a = 0; a < 3; ++a) {
           y_pos(a) = double(found_s) * q_full_crys(q, a);  // = q_j R_g^{-1}
           qj_vec(a) = q_ibz_crys(found_qj, a);

@@ -43,17 +43,17 @@ namespace bdft_tests {
 using namespace methods;
 
 /**
- * sum_vertex_trace_over_stars with the bare vertex at the star representatives (bare_eph_vertex with a k list) vs the
- * direct sum Σ_k w_k Tr[g_κβ(k) D(k)] with the vertex at every k, on the unfolded Si 3x3x3 mean field.
+ * add_partner_born_charge with the bare vertex at the star representatives (bare_eph_vertex with a k list) vs the direct
+ * sum -spin Σ_k w_k Tr[g_κβ(k) D(k)] with the vertex at every k, on the unfolded Si 3x3x3 mean field.
  *
  * D(k) is the vertex of the ẑ displacement of atom 0 in the occupied bands: like the density response to a field along
  * ẑ it is a z-vector, D(Sk) = χ(S) u† D(k) u with the band rotation u of the unfolded orbitals, and even under time
- * reversal. t_κβ(k) at each image k is compared too, since the sum alone hides errors that cancel over a star.
- * The operations fix both atoms, so the atom map is the identity here.
+ * reversal. It is the response of the partner v_z of a one-dimensional irrep of the z-stabilizer H, with χ = R_zz, one
+ * coset and C(z) = 1, so that add_partner_born_charge gives the z row, and vertex_trace_defect its covariance.
+ * The operations fix both atoms, so D^ph is R on each atom.
  * Tolerance 1e-5: the stored occupied orbitals of an IBZ k are closed under its little group only to 0.7e-6 to 5.6e-6
- * (convergence of the DFT eigensolver); the per-k error is 2.7e-6. Per-k error of wrong rules: 1.2 without χ, 0.11 with
- * the inverse rotation, 2.0 with the two atoms exchanged. A complex conjugation of t at the time-reversal images is
- * not detected: t is real for a Hermitian D.
+ * (convergence of the DFT eigensolver). Wrong rules give order one: without χ, with the inverse rotation or with the two
+ * atoms exchanged.
  */
 TEST_CASE("born_charge_star_sum", "[born_charges]") {
   auto& mpi = utils::make_unit_test_mpi_context();
@@ -69,30 +69,39 @@ TEST_CASE("born_charge_star_sum", "[born_charges]") {
     auto group = mf::parent_symmetry_from_mf(mf_sym);
     auto group_ops = mf::parent_symmetry_ops(group, mf);
     std::vector<utils::symm_op> ops;
-    std::vector<double> characters;
-    field_symmetry_t z_sym;
+    std::vector<nda::array<double, 2>> rotations;
     for (long g = 0; g < long(group_ops.size()); ++g) {
       nda::array<double, 2> R(group.R_cart(g, all, all));
       if (std::abs(std::abs(R(2, 2)) - 1.0) > 1e-8) continue;
       ops.push_back(group_ops[g]);
-      characters.push_back(std::copysign(1.0, R(2, 2)));
-      z_sym.R.push_back(R);
-      z_sym.atom_map.push_back({0, 1});
+      rotations.push_back(R);
     }
-    field_stars stars(nda::array<double, 2>(mf.kpts_crystal()), ops, characters, time_reversal);
+    const long n_h = ops.size();
+    mesh_stars stars(nda::array<double, 2>(mf.kpts_crystal()), ops, {0.0, 0.0, 0.0}, {}, time_reversal);
     const long nk = mf.nkpts(), nr = stars.representatives.size();
     REQUIRE(nr < nk);
     // Seeded with its own representatives (one seed per star, as the IBZ points of a symmetry-reduced parent), the stars are the same
-    // (a seed in an already seeded star aborts, see field_stars::add_star)
-    field_stars seeded(nda::array<double, 2>(mf.kpts_crystal()), ops, characters, time_reversal, stars.representatives);
+    // (a seed in an already seeded star aborts, see mesh_stars::add_star)
+    mesh_stars seeded(nda::array<double, 2>(mf.kpts_crystal()), ops, {0.0, 0.0, 0.0}, stars.representatives, time_reversal);
     REQUIRE(seeded.representatives == stars.representatives);
 
     // 2. The vertex at every k and at the representatives
     nda::array<double, 1> q = {0.0, 0.0, 0.0};
     auto g_full = orbitals::bare_eph_vertex(mf, q());
     auto g_reps = orbitals::bare_eph_vertex(mf, q(), stars.representatives);
-    // relative errors of the sum and of t(k), and |t_xy|/|t|; computed on the root, checked on every rank
-    std::array<double, 3> result = {1.0, 1.0, 0.0};
+    mf::irrep_partners_t irrep;
+    irrep.dim = 1;
+    irrep.coset = {0};
+    irrep.C = nda::zeros<ComplexType>(1, 1, 3);
+    irrep.C(0, 0, 2) = 1.0;
+    nda::array<ComplexType, 3> D_ph = nda::zeros<ComplexType>(n_h, 6, 6);
+    for (long h = 0; h < n_h; ++h) {
+      irrep.subgroup.push_back(h);
+      irrep.chi.push_back(rotations[h](2, 2));
+      for (long kappa = 0; kappa < 2; ++kappa) D_ph(h, nda::range(3 * kappa, 3 * kappa + 3), nda::range(3 * kappa, 3 * kappa + 3)) = rotations[h];
+    }
+    // relative errors of the z row and |t_xy|/|t|; computed on the root, checked on every rank
+    std::array<double, 2> result = {1.0, 0.0};
     if (mpi->comm.root() && g_reps.extent(2) == nr) {
       long nocc = 0;
       for (long n = 0; n < mf_sym.nbnd(); ++n)
@@ -105,38 +114,35 @@ TEST_CASE("born_charge_star_sum", "[born_charges]") {
         return t;
       };
       nda::array<double, 1> k_weight(mf.k_weight());
-      nda::array<ComplexType, 2> t_full(6, nk), t_reps(6, nr);
-      nda::array<ComplexType, 1> sum_full = nda::zeros<ComplexType>(6);
-      for (long mode = 0; mode < 6; ++mode) {
+      nda::array<ComplexType, 3> Z_full = nda::zeros<ComplexType>(2, 3, 3), Z = Z_full;
+      double t2 = 0.0, xy = 0.0;
+      for (long mode = 0; mode < 6; ++mode)
         for (long ik = 0; ik < nk; ++ik) {
-          t_full(mode, ik) = trace(g_full, mode, ik, ik);
-          sum_full(mode) += k_weight(ik) * t_full(mode, ik);
+          const ComplexType t = trace(g_full, mode, ik, ik);
+          Z_full(mode / 3, 2, mode % 3) -= 2.0 * k_weight(ik) * t;
+          t2 += std::norm(t);
+          if (mode % 3 != 2) xy += std::norm(t);
         }
-        for (long r = 0; r < nr; ++r) t_reps(mode, r) = trace(g_reps, mode, r, stars.representatives[r]);
-      }
-      // 4. The star sum, with all weights and with the weight of one k only (t at that k)
-      const double scale = nda::frobenius_norm(t_full);
-      auto sum_reps = sum_vertex_trace_over_stars(t_reps, stars, z_sym, k_weight);
-      const double sum_norm = std::sqrt(std::real(nda::blas::dotc(sum_full, sum_full)));
-      double err_sum = 0.0, err_k = 0.0, xy = 0.0;
-      for (long mode = 0; mode < 6; ++mode) err_sum += std::norm(sum_reps(mode) - sum_full(mode));
-      for (long ik = 0; ik < nk; ++ik) {
-        nda::array<double, 1> one_k = nda::zeros<double>(nk);
-        one_k(ik) = 1.0;
-        auto t_k = sum_vertex_trace_over_stars(t_reps, stars, z_sym, one_k);
-        for (long mode = 0; mode < 6; ++mode) {
-          err_k += std::norm(t_k(mode) - t_full(mode, ik));
-          if (mode % 3 != 2) xy += std::norm(t_full(mode, ik));
+      // 4. The partner form: t_n = Σ_slot w t_n(k_r)
+      nda::array<ComplexType, 1> t_n = nda::zeros<ComplexType>(6);
+      for (long mode = 0; mode < 6; ++mode)
+        for (long r = 0; r < nr; ++r) {
+          const long k = stars.representatives[r];
+          t_n(mode) += k_weight(k) * double(stars.star_size[k]) * trace(g_reps, mode, r, k);
         }
+      add_partner_born_charge(irrep, 0, D_ph, t_n, 2.0, Z);
+      double diff2 = 0.0, ref2 = 0.0;
+      for (long i = 0; i < Z.size(); ++i) {
+        diff2 += std::norm(Z.data()[i] - Z_full.data()[i]);
+        ref2 += std::norm(Z_full.data()[i]);
       }
-      result = {std::sqrt(err_sum) / sum_norm, std::sqrt(err_k) / scale, std::sqrt(xy) / scale};
-      app_log(1, "born_charge_star_sum TR {}: {} ops, {} / {} k, sum relL2 {:.3e}, per-k relL2 {:.3e}, |t_xy|/|t| {:.3e}",
-              time_reversal, ops.size(), nr, nk, result[0], result[1], result[2]);
+      result = {std::sqrt(diff2 / ref2), std::sqrt(xy / t2)};
+      app_log(1, "born_charge_star_sum TR {}: {} ops, {} / {} k, Z relL2 {:.3e}, |t_xy|/|t| {:.3e}", time_reversal, n_h, nr, nk,
+              result[0], result[1]);
     }
     mpi->comm.broadcast_n(result.data(), result.size(), 0);
     REQUIRE(result[0] <= 1e-5);
-    REQUIRE(result[1] <= 1e-5);
-    REQUIRE(result[2] > 1e-3);  // the x, y components, which R mixes, are not zero
+    REQUIRE(result[1] > 1e-3);  // the x, y components, which R mixes, are not zero
     mpi->comm.barrier();
     if (mpi->comm.root()) std::filesystem::remove(prefix + ".h5");
     mpi->comm.barrier();

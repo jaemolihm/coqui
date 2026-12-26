@@ -211,7 +211,7 @@ def unfold_mf(mf, params):
     Load it with ``make_mf(mpi, {"prefix": prefix, "outdir": outdir}, "bdft")``; an IBZ
     checkpoint on ``mf`` is unfolded onto it with :func:`coqui.post_proc.unfold_checkpoint`.
 
-    ``mf`` must be a symmorphic (``force_symmorphic``) ``pw2coqui`` h5 mean field with the
+    ``mf`` must be a ``pw2coqui`` h5 mean field with the
     full-BZ projectors (or a basis augmented from one), with ``nkpts_ibz < nkpts`` and ``npol = 1``.
 
     Parameters
@@ -236,7 +236,7 @@ def unfold_mf(mf, params):
 def augment_mf_dpsi(mf, prefix, outdir="./", *, deltapsi_dir, elph_dir,
                     iq_list=(1,), nmodes=None, modes=None, nbnd_aug=-1,
                     nbnd_mf=None, smearing_deltapsi=0.02, epstol=1e-4,
-                    dtau_step=0.1):
+                    dtau_step=0.1, nbnd_aug_rpsi=0, dk_step=0.1):
     """Create a δψ-augmented mean-field system from an existing one.
 
     The base ``mf`` carries ``N = mf.nbnd()`` nscf/h5 bands; ``nbnd_mf`` (=M)
@@ -275,6 +275,21 @@ def augment_mf_dpsi(mf, prefix, outdir="./", *, deltapsi_dir, elph_dir,
 
     An error is raised if ``R(k)`` exceeds the bands in the δψ file.
     ``nbnd_aug = -1`` takes all file bands as ``nbnd_aug``.
+
+    With ``nbnd_aug_rpsi != 0``, position-operator states are appended as well. For
+    each (IBZ) k and Cartesian direction α, the first ``Rx(k)`` bands (from
+    ``nbnd_aug_rpsi`` by the rule of ``R(k)``) of
+    ``{deltapsi_dir}/rpsi_dir{α}_ik{k}.hdf5``, written by ``elph.x`` with
+    ``write_rpsi``, hold x(n,α), the part of r_α ψ(n,k) orthogonal to the N bands
+    of the ``elph.x`` run (bohr). The raw state, at the same k (no q shift), is
+
+        x(n,α) + Σ_{m=M(k)}^{N-1} ψ(m,k) i <m|v_α|n> reg(e(n,k) - e(m,k)),
+
+    with ``reg`` and σ as below, N and e(n,k) from ``elph_bare.iq{iq_list[0]}.h5``
+    and <m|v_α|n> from ``Orbitals/v0_skxij`` of the base mean-field file
+    (``pw2coqui`` ``add_velocity``), read for all N bands. It is scaled by
+    ``dk_step`` and orthonormalized and truncated together with the δψ states.
+    ``nbnd_aug = 0`` gives a basis augmented by these states only.
 
     QE orthogonalizes δψ against all N nscf bands of the ``elph.x`` run, so the
     contribution of the bands m ∈ [M, N) above the kept originals is added back.
@@ -353,6 +368,11 @@ def augment_mf_dpsi(mf, prefix, outdir="./", *, deltapsi_dir, elph_dir,
         ``s >= epstol``.
     dtau_step : float
         Displacement step in bohr multiplying the raw δψ states (default 0.1).
+    nbnd_aug_rpsi : int
+        Number of r ψ bands per Cartesian direction (``Rx(k)`` above; default 0 = none,
+        ``-1`` = all bands in the file).
+    dk_step : float
+        k step in 1/bohr multiplying the raw r ψ states (default 0.1).
     """
     return mf.augment_basis_deltapsi(prefix, outdir, deltapsi_dir, elph_dir,
                                  [int(i) for i in iq_list],
@@ -361,7 +381,7 @@ def augment_mf_dpsi(mf, prefix, outdir="./", *, deltapsi_dir, elph_dir,
                                  int(nbnd_aug),
                                  -1 if nbnd_mf is None else int(nbnd_mf),
                                  float(smearing_deltapsi), float(epstol),
-                                 float(dtau_step))
+                                 float(dtau_step), int(nbnd_aug_rpsi), float(dk_step))
 
 
 def _model_spectrum(H0, nelec, kpoint_weights):

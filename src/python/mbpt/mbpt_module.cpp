@@ -116,7 +116,7 @@ namespace coqui_py {
   void run_lr_efield(const std::string &efield_params, ThcCoulomb &h_int) {
     auto parser = InputParser(efield_params);
     methods::mb_eri_t mb_eri(h_int.get_eri());
-    methods::run_lr_efield_calc(mb_eri, parser.get_root());
+    methods::run_lr_efield_calc(mb_eri.corr_eri->get(), parser.get_root());
   }
 
 
@@ -125,7 +125,7 @@ namespace coqui_py {
    *
    * @param phonon_params - [INPUT] JSON parameters: the run_lr keys (prefix, output, method, lr_hessian, max_iter, tol,
    *                        fix_density, iter_alg, precond_*, reuse_W, recompute_W, screened_interaction_file,
-   *                        save_DeltaG, nbnd_save, ...) and efield. Results are written to "linear_response/" of
+   *                        save_DeltaG, save_response, nbnd_save, ...) and efield. Results are written to "linear_response/" of
    *                        <output>.mbpt.h5 (an existing file, whose linear_response/ and linear_response_efield/
    *                        groups of any earlier LR run are deleted first), and with efield also to
    *                        "linear_response_efield/"

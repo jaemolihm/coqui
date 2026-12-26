@@ -37,7 +37,7 @@
 #include "methods/ERI/detail/concepts.hpp"
 #include "methods/SCF/lr_ibc.hpp"
 #include "methods/HF/pivot_pair_mask.hpp"
-#include "methods/ERI/lr_field_stars.hpp"
+#include "methods/ERI/response_stars.hpp"
 
 namespace methods {
 
@@ -67,16 +67,10 @@ namespace methods {
      */
     class lr_rpa_pi {
     public:
-      void set_field_stars(lr_field_stars const* stars, bool vector, bool tr_odd = false) {
+      /// Response stars of the solve and the law of its perturbation on them (nullptr: no stars, `character` unused)
+      void set_stars(response_stars const* stars, star_character const& character) {
         _stars = stars;
-        _vector = vector;
-        _tr_odd = tr_odd;
-      }
-
-      // Borrow only after evaluate_lr_Pi returns. The next Π evaluation overwrites the whole tile.
-      dArr_4D_t& field_lift_scratch() {
-        utils::check(_spatial && _dDeltaG_skPQ, "field lift requires a completed spatial Π");
-        return *_dDeltaG_skPQ;
+        _character = character;
       }
 
       template<int N>
@@ -99,7 +93,7 @@ namespace methods {
        *
        * Two terms per τ point (p = q_pert):
        *   Term 1: ΔG_{PQ}(R,τ)       · conj(G_{PQ}(R,β-τ))
-       *   Term 2: e^{ip·R} · G_{PQ}(R,τ) · ΔG_{QP}(-R,β-τ)
+       *   Term 2: e^{ip·R} · G_{PQ}(R,τ) · ΔG_{QP}(-R,β-τ);  with response stars: η · G_{PQ}(R,τ) · ΔG_{PQ}(R,β-τ)
        *
        * @param G_tskij      - [IN] Unperturbed G(τ), (nts, ns, nkpts_ibz, nbnd, nbnd).
        *                       Used only for dimensions / shape validation; the G
@@ -144,12 +138,19 @@ namespace methods {
       app_log(level, "{0}    - P2A slab gather:          {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("P2A_GATHER"), _Timer.number_of_calls("P2A_GATHER"));
       app_log(level, "{0}    - FT pure FFT (k<->R):      {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("FIELD_FFT"), _Timer.number_of_calls("FIELD_FFT"));
       app_log(level, "{0}    - FT dense unpack (inverse):{1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("FIELD_UNPACK"), _Timer.number_of_calls("FIELD_UNPACK"));
+      app_log(level, "{0}    - FT mirror exchange:       {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("FIELD_MIRROR"), _Timer.number_of_calls("FIELD_MIRROR"));
+    }
+
+    /// Log the per-rank time of Π's loop over its τ points with the slowest and fastest host. Called by lr_driver's
+    /// timer print; collective over comm.
+    void print_pool_times(mpi3::communicator& comm) {
+      utils::log_pool_times(comm, "LR Pi pool loop", _Timer.elapsed("PI_LR_TAU_LOOP"));
     }
 
     private:
-      lr_field_stars const* _stars = nullptr;
-      bool _vector = false, _tr_odd = false;
-      std::optional<lr_field_pairs> _spatial;
+      response_stars const* _stars = nullptr;
+      star_character _character;
+      std::optional<response_pairs> _spatial;
       nda::array<double, 1> _q_pert;
       bool _tr_pairing = false;
       std::optional<pivot_pair_mask_t> _pair_mask;   // active (P,Q) blocks of this rank's tile (tr_pairing)
@@ -160,11 +161,7 @@ namespace methods {
       // Cached per-run setup, built lazily on the first evaluate_lr_Pi call by
       // _setup_workspace and reused across SCF iterations (comm split is
       // collective; shm windows are expensive to recreate). The τ-dist is fixed
-      // for the solver's lifetime, so a plain _setup_done guard suffices. The
-      // work buffer _dDeltaG_skPQ is not part of it: without field stars it is
-      // allocated and freed by each evaluate_lr_Pi. Member order matters: the darray buffer stores a pointer
-      // to _t_intra_comm, so the communicator must outlive (= be declared
-      // before) it.
+      // for the solver's lifetime, so a plain _setup_done guard suffices.
       using sArr_2D_t = math::shm::shared_array<nda::array_view<ComplexType, 2>>;
       bool _setup_done = false;
       std::optional<mpi3::communicator> _t_intra_comm;
@@ -176,7 +173,6 @@ namespace methods {
       // empty and uses the gemm path (coefficient matrices above) instead.
       std::optional<math::fft::fft_kR_t> _fft_k, _fft_q;
       nda::array<ComplexType, 1> _phase_ipR;
-      std::optional<dArr_4D_t> _dDeltaG_skPQ;
 
       /// Initialize _kpq_map from THC's mean-field k-points (lazy, once)
       void _init_kpq_map(thc_reader_t& thc);
@@ -185,8 +181,7 @@ namespace methods {
       /// FFT objects, phase array) on the first call.
       /// τ-dist parameters are read from dDeltaPi_tqPQ; no-op once built.
       void _setup_workspace(thc_reader_t& thc,
-                            dArr_4D_t const& dDeltaPi_tqPQ, long ns,
-                            bool compact_DeltaG = false);
+                            dArr_4D_t const& dDeltaPi_tqPQ, long ns);
 
     }; // lr_rpa_pi
   } // solvers

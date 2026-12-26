@@ -22,9 +22,13 @@
 #ifndef COQUI_THC_SOLVER_COMMON_HPP
 #define COQUI_THC_SOLVER_COMMON_HPP
 
+#include <algorithm>
 #include <numeric>
+#include <optional>
 #include <span>
+#include <vector>
 #include "mpi3/communicator.hpp"
+#include "mpi3/shared_window.hpp"
 #include "nda/nda.hpp"
 #include "utilities/proc_grid_partition.hpp"
 #include "numerics/nda_functions.hpp"
@@ -227,8 +231,8 @@ namespace methods {
         static_assert(rank==4 or rank==5, "thc_solver_comm::aux_to_primary: Rank != 5 or 4");
         using value_type = typename std::decay_t<Array_primary_t>::value_type;
 
-        // to compensate for reduction
-        O_Iab.win().fence();
+        // to compensate for reduction (node_sync: O_Iab may be a striped array, which has no MPI window)
+        O_Iab.node_sync();
         O_Iab.communicator()->barrier();
         if(O_Iab.node_comm()->root())
           O_Iab.local() /= value_type(O_Iab.internode_comm()->size());
@@ -277,7 +281,7 @@ namespace methods {
           _aux_to_primary_impl(ip,iq,dim0_intra_comm, scl, O_tskPQ_loc, O_tskab_loc, thc, kp_map,  k_org, P_org, Q_org);
         }
         // reduce
-        O_Iab.win().fence();
+        O_Iab.node_sync();
         O_Iab.all_reduce();
       }
 
@@ -478,62 +482,58 @@ namespace methods {
       /**
        * Sigma_uv -> Sigma_ij of the (P,Q) tile, with the k-points of a P row split between its ranks. Used by eval_Sigma_all_perm (ground state: unordered
        * pair orbits; one object per evaluation), by lr_gw (pair mask; one object per run) and by lr_hf (field lift: the whole tile, one object per phase). Every rank of t_intra_comm must construct it and call
-       * project() the same number of times. One projection of the local tile at one tau and one spin loop, for each batch of k-points of the list:
+       * project() the same number of times. One projection of the local tile at one tau and one spin loop, for the k-points of the list:
        *   (a) Y(P,b;k) = sum_{runs} Sigma_PQ(k) X_right(Q run,b;k) of the rows of every row group
-       *   (b) Y summed over the ranks of the P row (Q blocks, MPI_Reduce_scatter), each rank keeping its chunk [k0, k0 + nk_loc) of the batch
+       *   (b) Y summed over the ranks of the P row (Q blocks), each rank keeping its chunk [k0, k0 + nk_loc) of the list: with the row inside one
+       *       node, Y lives in a node window (one segment per rank, kept until release_buffers) and each rank adds the chunk of the other
+       *       segments into its own; else MPI_Reduce_scatter
        *   (c) C(a,b;k) = X_left(P,a;k)^H Y(P,b;k) at the k-points of this rank only
        *   (d) C summed over the node ranks of the Q column (P blocks) and added to the node-shared Sigma_ij (reduce_scatter_add)
        * The rank in the P row communicator (key: column index) is the index of the Q block of this rank, so the k chunk it receives in (b) is the one it
        * projects in (c). The caller completes the projection from C of the selected block pairs (ground state: C + C^H after the tau loop;
        * linear response: _recover_pair_masked_sigma).
-       * The batches bound Y at Y_budget elements (Y_budget = 0: one batch with the whole list): Y holds NP_loc rows per k against nb of the result.
        */
       class two_stage_a2p_t {
       public:
         /// t_intra_comm outlives this object; its rank is iP * np_Q + iQ on the (P,Q) grid of the tile
         /// [P_origin, P_origin + NP_loc) x [Q_origin, ...) of the Np x Np auxiliary matrix (the origins index X, the grid position the communicators).
         two_stage_a2p_t(mpi3::communicator& t_intra_comm, long np_Q, long P_origin, long Q_origin, long NP_loc, long ns, long nbnd,
-                        a2p_k_list_t k_list, long Y_budget = 0)
+                        a2p_k_list_t k_list)
           : _P_row_comm(t_intra_comm.split(t_intra_comm.rank() / np_Q, t_intra_comm.rank() % np_Q)),
             _Q_column_node_comm(t_intra_comm.split(t_intra_comm.rank() % np_Q, t_intra_comm.rank() / np_Q).split_shared()),
             _P_origin(P_origin), _Q_origin(Q_origin), _NP_loc(NP_loc), _ns(ns), _nbnd(nbnd), _k(std::move(k_list)) {
           utils::check(np_Q > 0 and t_intra_comm.size() % np_Q == 0, "thc_solver_comm::two_stage_a2p_t: {} ranks on a grid with np_Q = {}", t_intra_comm.size(), np_Q);
           utils::check(_k.k_left.size() == _k.k_aux.size() and _k.k_right.size() == _k.k_aux.size(),
                        "thc_solver_comm::two_stage_a2p_t: the k lists differ in length");
-          // 1. batches of the list, equal in size, with Y of one batch within the budget; the same batches on every rank (the ranks of a Q column
-          //    share the C reduce and may differ in NP_loc): the tile with the most rows sets their number
+          // 1. this rank's chunk of the k list and the counts of the Y reduce
           long nk = long(_k.k_aux.size());
-          long NP_loc_max = t_intra_comm.all_reduce_value(NP_loc, mpi3::max<>{});
-          long nk_batch_max = (Y_budget > 0) ? std::max(1L, Y_budget / std::max(1L, ns * NP_loc_max * nbnd)) : std::max(nk, 1L);
-          long n_batch = (nk + nk_batch_max - 1) / nk_batch_max;
-          // 2. this rank's chunk of every batch and the counts of the Y reduce
           int np_row = _P_row_comm.size();
-          for (long ib = 0; ib < n_batch; ++ib) {
-            auto [b0, b1] = itertools::chunk_range(0, nk, n_batch, ib);
-            batch_t b{b0, b1, 0, 0, std::vector<int>(np_row)};
-            for (int p = 0; p < np_row; ++p) {
-              auto [kb, ke] = itertools::chunk_range(0, b1 - b0, long(np_row), long(p));
-              b.counts[p] = int((ke - kb) * ns * NP_loc * nbnd);
-              if (p == _P_row_comm.rank()) { b.k0 = b0 + kb; b.nk_loc = ke - kb; }
-            }
-            _len_max = std::max(_len_max, b1 - b0);
-            _nk_loc_max = std::max(_nk_loc_max, b.nk_loc);
-            _batches.push_back(std::move(b));
+          _counts.resize(np_row);
+          for (int p = 0; p < np_row; ++p) {
+            auto [kb, ke] = itertools::chunk_range(0, nk, long(np_row), long(p));
+            _counts[p] = int((ke - kb) * ns * NP_loc * nbnd);
+            if (p == _P_row_comm.rank()) { _k0 = kb; _nk_loc = ke - kb; }
           }
-          utils::check(_len_max * ns * NP_loc * nbnd <= long(std::numeric_limits<int>::max()),
+          // 2. true if the whole P row is on one node (the same on every rank of the row): Y is summed in shared memory
+          auto row_node = _P_row_comm.split_shared();
+          if (row_node.size() == _P_row_comm.size()) _P_row_node.emplace(std::move(row_node));
+          // else Y is summed by MPI, whose counts are int
+          utils::check(_P_row_node or nk * ns * NP_loc * nbnd <= long(std::numeric_limits<int>::max()),
                        "thc_solver_comm::two_stage_a2p_t: Y has {} elements, more than the 2^31-1 of an MPI count",
-                       _len_max * ns * NP_loc * nbnd);
+                       nk * ns * NP_loc * nbnd);
         }
 
-        /// Free the work arrays Y and C (the next project allocates them again); communicators and batches are kept
+        /// Free the work arrays Y (the node window too) and C; the next project allocates them again. Communicators are kept.
+        /// Collective on the P row where Y is in a node window.
         void release_buffers() {
           _Y_ksPb = nda::array<ComplexType, 4>();
+          _Y_win.reset();
           _C_skab = nda::array<ComplexType, 4>();
         }
 
         /**
          * Adds C of the tile to the slab of sSigma_tskij at the tau index it_global, for the k-points of the list of this rank.
-         * Collective on t_intra_comm. timer receives start/stop of the four steps under the names given (once per batch).
+         * Collective on t_intra_comm. timer receives start/stop of the four steps under the names given.
          * @param Sigma_aux_skPQ - [INPUT] (ns, nk_aux, NP_loc, NQ_loc) tile, valid on the selected block pairs
          * @param row_groups     - [INPUT] row groups of the tile: row0, nrow and the runs [r0, r1) of local columns of each
          *                         (pair_orbit_selection_t::row_groups, or pivot_pair_mask_t::a2p_groups)
@@ -543,7 +543,8 @@ namespace methods {
         template<nda::MemoryArray Array_4D_t, THC_ERI thc_t, typename row_groups_t, nda::MemoryArray Array_window_t, typename timer_t>
         void project(const Array_4D_t& Sigma_aux_skPQ, thc_t& thc, row_groups_t const& row_groups,
                      math::shm::shared_array<Array_window_t>& sSigma_tskij, long it_global, timer_t& timer,
-                     char const* name_stageA, char const* name_Yreduce, char const* name_stageB, char const* name_Creduce) {
+                     char const* name_stageA, char const* name_Yreduce, char const* name_stageB, char const* name_Creduce,
+                     char const* name_Cwait = nullptr) {
           decltype(nda::range::all) all;
           nda::range P_rng(_P_origin, _P_origin + _NP_loc);
           long nb2 = _nbnd * _nbnd;
@@ -561,63 +562,102 @@ namespace methods {
                        "thc_solver_comm::two_stage_a2p_t::project: the window ({}, {}, {}, {}) is not (>{}, {}, {}, {}) in its last four axes",
                        wshape[R - 4], wshape[R - 3], wshape[R - 2], wshape[R - 1], it_global, _ns, _k.nk_out, _nbnd);
           // work arrays: allocated here in the first call and after release_buffers
-          if (_Y_ksPb.size() == 0) _Y_ksPb = nda::array<ComplexType, 4>(_len_max, _ns, _NP_loc, _nbnd);
-          if (_C_skab.size() == 0) _C_skab = nda::array<ComplexType, 4>(_ns, _nk_loc_max, _nbnd, _nbnd);
-          for (auto const& batch : _batches) {
-            long len = batch.b1 - batch.b0;
-            timer.start(name_stageA);
-            if (_Y_ksPb.size() > 0) _Y_ksPb(nda::range(0, len), nda::ellipsis{}) = ComplexType(0.0);   // rows with no selected column block in this tile stay zero (a tile without rows has none)
-            for (long ik = 0; ik < len; ++ik) {
-              long j = batch.b0 + ik;
-              for (long is = 0; is < _ns; ++is) {
-                auto X_Pa = thc.X(is, 0, _k.k_right[j]);
-                for (auto const& g : row_groups) {
-                  bool first_run = true;
-                  for (auto const& run : g.runs) {
-                    math::detail::gemm_guarded(ComplexType(1.0), Sigma_aux_skPQ(is, _k.k_aux[j], nda::range(g.row0, g.row0 + g.nrow), nda::range(run[0], run[1])),
-                                               X_Pa(nda::range(_Q_origin + run[0], _Q_origin + run[1]), all),
-                                               ComplexType(first_run ? 0.0 : 1.0), _Y_ksPb(ik, is, nda::range(g.row0, g.row0 + g.nrow), all));
-                    first_run = false;
-                  }
+          const long nk = long(_k.k_aux.size());
+          const long Y_size = nk * _ns * _NP_loc * _nbnd;
+          if (_P_row_node) {
+            // Y in the node window of the P row, this rank's segment (collective on the row)
+            if (!_Y_win) _Y_win.emplace(*_P_row_node, Y_size);
+          } else if (_Y_ksPb.size() == 0) _Y_ksPb = nda::array<ComplexType, 4>(nk, _ns, _NP_loc, _nbnd);
+          ComplexType* Y_data = _P_row_node ? _Y_win->base(_P_row_node->rank()) : _Y_ksPb.data();
+          nda::array_view<ComplexType, 4> Y_ksPb({nk, _ns, _NP_loc, _nbnd}, Y_data);
+          // rows of Y that no row group writes (a group without a selected column block): set to zero, the others are overwritten
+          std::vector<char> row_written(_NP_loc, 0);
+          for (auto const& g : row_groups)
+            if (!g.runs.empty()) std::fill_n(row_written.begin() + g.row0, g.nrow, 1);
+          if (_C_skab.size() == 0) _C_skab = nda::array<ComplexType, 4>(_ns, _nk_loc, _nbnd, _nbnd);
+          timer.start(name_stageA);
+          for (long j = 0; j < nk; ++j) {
+            for (long is = 0; is < _ns; ++is) {
+              for (long p = 0; p < _NP_loc; ++p)
+                if (!row_written[p]) Y_ksPb(j, is, p, all) = ComplexType(0.0);
+              auto X_Pa = thc.X(is, 0, _k.k_right[j]);
+              for (auto const& g : row_groups) {
+                bool first_run = true;
+                for (auto const& run : g.runs) {
+                  math::detail::gemm_guarded(ComplexType(1.0), Sigma_aux_skPQ(is, _k.k_aux[j], nda::range(g.row0, g.row0 + g.nrow), nda::range(run[0], run[1])),
+                                             X_Pa(nda::range(_Q_origin + run[0], _Q_origin + run[1]), all),
+                                             ComplexType(first_run ? 0.0 : 1.0), Y_ksPb(j, is, nda::range(g.row0, g.row0 + g.nrow), all));
+                  first_run = false;
                 }
               }
             }
-            timer.stop(name_stageA);
-
-            timer.start(name_Yreduce);
-            // In place: the k chunk of this rank lands at the start of Y_ksPb
-            MPI_Reduce_scatter(MPI_IN_PLACE, _Y_ksPb.data(), batch.counts.data(), MPI_CXX_DOUBLE_COMPLEX, MPI_SUM, _P_row_comm.get());
-            timer.stop(name_Yreduce);
-
-            timer.start(name_stageB);
-            for (long ik = 0; ik < batch.nk_loc; ++ik) {
-              for (long is = 0; is < _ns; ++is) {
-                auto X_Pa = thc.X(is, 0, _k.k_left[batch.k0 + ik]);
-                math::detail::gemm_guarded(nda::dagger(X_Pa(P_rng, all)), _Y_ksPb(ik, is, all, all), _C_skab(is, ik, all, all));
-              }
-            }
-            timer.stop(name_stageB);
-
-            timer.start(name_Creduce);
-            for (long is = 0; is < _ns; ++is) {
-              // Window slab of this (tau, spin); the list positions are contiguous in it
-              long spin_offset = (it_global * _ns + is) * _k.nk_out * nb2;
-              ComplexType* C = _C_skab.data() + is * _C_skab.shape(1) * nb2;
-              math::shm::reduce_scatter_add(sSigma_tskij, _Q_column_node_comm, C, spin_offset + batch.k0 * nb2, batch.nk_loc * nb2, ComplexType(1.0));
-            }
-            timer.stop(name_Creduce);
           }
+          timer.stop(name_stageA);
+
+          timer.start(name_Yreduce);
+          long y0 = 0;   // row of Y_ksPb that holds the first k of this rank's chunk after the sum
+          if (_P_row_node) {
+            // Sum in shared memory: the chunk of this rank stays in place in its own segment
+            y0 = _k0;
+            sum_row_segments(y0 * _ns * _NP_loc * _nbnd, _nk_loc * _ns * _NP_loc * _nbnd);
+          } else {
+            // In place: the k chunk of this rank lands at the start of Y_ksPb
+            MPI_Reduce_scatter(MPI_IN_PLACE, Y_data, _counts.data(), MPI_CXX_DOUBLE_COMPLEX, MPI_SUM, _P_row_comm.get());
+          }
+          timer.stop(name_Yreduce);
+
+          timer.start(name_stageB);
+          for (long ik = 0; ik < _nk_loc; ++ik) {
+            for (long is = 0; is < _ns; ++is) {
+              auto X_Pa = thc.X(is, 0, _k.k_left[_k0 + ik]);
+              math::detail::gemm_guarded(nda::dagger(X_Pa(P_rng, all)), Y_ksPb(y0 + ik, is, all, all), _C_skab(is, ik, all, all));
+            }
+          }
+          timer.stop(name_stageB);
+
+          if (name_Cwait) {   // true if the caller times the wait for the slower P rows apart from the reduction
+            timer.start(name_Cwait);
+            _Q_column_node_comm.barrier();
+            timer.stop(name_Cwait);
+          }
+          timer.start(name_Creduce);
+          for (long is = 0; is < _ns; ++is) {
+            // Window slab of this (tau, spin); the list positions are contiguous in it
+            long spin_offset = (it_global * _ns + is) * _k.nk_out * nb2;
+            ComplexType* C = _C_skab.data() + is * _C_skab.shape(1) * nb2;
+            math::shm::reduce_scatter_add(sSigma_tskij, _Q_column_node_comm, C, spin_offset + _k0 * nb2, _nk_loc * nb2, ComplexType(1.0));
+          }
+          timer.stop(name_Creduce);
         }
       private:
-        /// list positions [b0, b1) of one batch, this rank's chunk [k0, k0 + nk_loc) of it, and the elements of the chunk of every rank of the P row in the Y reduce
-        struct batch_t { long b0, b1, k0, nk_loc; std::vector<int> counts; };
+        /// Adds the elements [offset, offset + n) of the other segments of the Y window into this rank's segment. Other ranks read this segment
+        /// only outside that range, and the two barriers separate the writing of the segments from the sum and the sum from the next writing.
+        /// Called by project for the k chunk of this rank; collective on the P row.
+        void sum_row_segments(long offset, long n) {
+          auto sync = [&]() { _Y_win->sync(); _P_row_node->barrier(); _Y_win->sync(); };
+          sync();
+          const long me = _P_row_node->rank(), nranks = _P_row_node->size();
+          constexpr long block = 2048;   // 32 kB
+          ComplexType* mine = n > 0 ? _Y_win->base(me) + offset : nullptr;
+          std::vector<ComplexType const*> others;
+          for (long q = 0; q < nranks and n > 0; ++q)
+            if (q != me) others.push_back(_Y_win->base(q) + offset);
+          for (long i0 = 0; i0 < n; i0 += block)
+            for (auto const* src : others)
+              for (long i = i0; i < std::min(n, i0 + block); ++i) mine[i] += src[i];
+          sync();
+        }
+
         mpi3::communicator _P_row_comm;                  // ranks of t_intra_comm of one grid row: their Sigma_PQ X(Q) are summed
         mpi3::shared_communicator _Q_column_node_comm;   // node ranks of t_intra_comm of one grid column: their C_P are summed
+        std::optional<mpi3::shared_communicator> _P_row_node;       // the P row as a node communicator; engaged if the row is on one node
+        std::optional<mpi3::shared_window<ComplexType>> _Y_win;     // Y of every rank of the row (declared after _P_row_node)
         long _P_origin, _Q_origin, _NP_loc, _ns, _nbnd;
-        long _len_max = 0, _nk_loc_max = 0;              // k rows of Y (longest batch) and of C (largest chunk of this rank)
+        long _k0 = 0, _nk_loc = 0;                       // this rank's chunk [k0, k0 + nk_loc) of the k list
+        std::vector<int> _counts;                        // elements of the chunk of every rank of the P row in the Y reduce
         a2p_k_list_t _k;
-        std::vector<batch_t> _batches;
-        nda::array<ComplexType, 4> _Y_ksPb;              // (k of the batch, s, P_loc, b): sum_{runs} Sigma_PQ X(Q run,:) before / after the Q-row sum
+        nda::array<ComplexType, 4> _Y_ksPb;              // (k of the list, s, P_loc, b): sum_{runs} Sigma_PQ X(Q run,:) before / after the Q-row sum,
+                                                         // only if the P row spans nodes (else _Y_win)
         nda::array<ComplexType, 4> _C_skab;              // (s, k of this rank's chunk, a, b): X(P)^H Y of this rank's k-points
       };
 

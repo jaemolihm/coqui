@@ -75,6 +75,14 @@ struct pivot_symmetry_t {
 
 namespace detail {
 
+/// (grid index, pivot index) of every pivot, sorted: the lookup table of pivot_images.
+inline std::vector<std::pair<long, long>> sorted_pivot_list(nda::array<long, 1> const& pivots) {
+  std::vector<std::pair<long, long>> sorted(pivots.size());
+  for (long P = 0; P < pivots.size(); ++P) sorted[P] = {pivots(P), P};
+  std::sort(sorted.begin(), sorted.end());
+  return sorted;
+}
+
 /**
  * Index of the pivot r_{S^-1 P} for every pivot P, S = symm_list[op] (-1 where the image is not a pivot), and the number
  * of images that are not pivots. Never aborts. Called by pivot_images_closed (aborting) and by pivots_are_closed.
@@ -84,10 +92,9 @@ inline std::pair<nda::array<long, 1>, long> pivot_images(utils::symm_op const& S
                                         nda::array<long, 1> const& mesh,
                                         std::vector<std::pair<long, long>> const& sorted_pivots) {
   long Np = pivots.size();
-  // 1. r_img(P) = S^-1 r_P on the FFT grid (transform_r applies .R: swap R and Rinv)
+  // 1. r_img(P) = S^-1 r_P on the FFT grid
   nda::array<long, 1> img(pivots);
-  utils::symm_op Sinv{S.Rinv, S.R, S.ft};
-  utils::transform_r(Sinv, nda::array<long, 1>::zeros({3}), mesh, img);
+  utils::transform_r(utils::inverse(S), mesh, img);
   // 2. position of the image in the pivot list
   long nmissing = 0;
   for (long P = 0; P < Np; ++P) {
@@ -100,8 +107,7 @@ inline std::pair<nda::array<long, 1>, long> pivot_images(utils::symm_op const& S
 
 /**
  * pivot_images of a set of pivots that must be closed: aborts with the number of images that are not pivots.
- * Called by make_pivot_symmetry once per symmetry operation, by fill_pivot_maps (thc_reader_t, parent-view constructor, lr_field_stars
- * star pivot maps) and by lr_w_irrep_cache (irrep pivot permutations).
+ * Called by pivot_permutations and by fill_pivot_maps (make_pivot_symmetry and the response_stars star pivot maps).
  */
 inline nda::array<long, 1> pivot_images_closed(utils::symm_op const& S,
                                                nda::array<long, 1> const& pivots,
@@ -115,6 +121,20 @@ inline nda::array<long, 1> pivot_images_closed(utils::symm_op const& S,
 }
 
 /**
+ * op_perm(g, P) = index of the pivot r_{S_g^-1 P} for every operation S_g of ops (pivot_images_closed). Called by
+ * make_pivot_symmetry, by the response_stars constructor, by the parent-view constructor of thc_reader_t and by
+ * lr_w_irrep_cache (irrep pivot permutations).
+ */
+inline nda::array<long, 2> pivot_permutations(std::vector<utils::symm_op> const& ops, nda::array<long, 1> const& pivots,
+                                              nda::array<long, 1> const& mesh,
+                                              std::vector<std::pair<long, long>> const& sorted_pivots) {
+  nda::array<long, 2> op_perm(ops.size(), pivots.size());
+  for (long g = 0; g < long(ops.size()); ++g)
+    op_perm(g, nda::range::all) = pivot_images_closed(ops[g], pivots, mesh, sorted_pivots);
+  return op_perm;
+}
+
+/**
  * perm(i,P), phase(i,P) for the points `pts` (crystal coordinates, one row per i) with i_ibz(i) their IBZ
  * partner and op(i) the symmetry operation that maps the IBZ point onto it; rows with skip(i) are left at the
  * identity permutation and phase 1. The phase uses the unwrapped coordinate y_i = Rinv_op^T x_ibz, which is the stored
@@ -122,7 +142,7 @@ inline nda::array<long, 1> pivot_images_closed(utils::symm_op const& S,
  * x_ibz onto pts(i) only up to an umklapp; G0 = 0 leaves the stored coordinate bit for bit. Aborts (naming `what`,
  * "k" or "q", the index and the operation) if the stored operation maps x_ibz onto pts(i) only up to a non-integer vector.
  * Only the rows row_first, row_first + row_step, ... are filled, so that the ranks of a node can fill a node-shared table together.
- * Called by make_pivot_symmetry for the k-points and for the q-points, and by lr_field_stars for its stars.
+ * Called by make_pivot_symmetry for the k-points and for the q-points, and by response_stars for its stars.
  * @param perm, phase - [OUTPUT] (n, Np) tables, allocated by the caller
  */
 inline void fill_pivot_maps(nda::array<double, 2> const& pts,
@@ -503,43 +523,10 @@ struct pair_orbit_maps_t {
   nda::array<long, 2>        src_slot;       // (nsym, n_x) mesh slot of y = R_g^T x
   nda::array<ComplexType, 3> theta_P;        // (nsym, n_x, NP)
   nda::array<ComplexType, 3> theta_Q_conj;   // (nsym, n_x, NQ)
-  nda::array<bool, 2>        selected;       // (NP, NQ) pair in a selected block pair of the unordered orbits; empty: every pair (unfolded)
+  // (NP, NQ) pairs that have a column: those in selected block pairs (unordered orbits, Hermitian matrices) or one of each mirror
+  // pair (P,Q), (Q,P) (response_pairs); the others are filled from the transposes. Empty: every pair (unfolded)
+  nda::array<bool, 2>        selected;
 };
-
-/**
- * The columns of a packed pair array of a subgroup H, restricted to the pair representatives of a supergroup G on the
- * same tile: to(:, :, c, 0) = from(:, :, column of to_reps[c] in from_reps, 0).
- *
- * G ⊇ H, so the G-orbit of a pair contains its H-orbit, and the pair that is the smallest key of its G-orbit
- * (make_pair_orbit_maps) is also the smallest key of its own H-orbit: every G representative is an H representative of
- * the same tile. A value at a representative pair depends on the pair only, so the G columns are a subset of the H
- * columns. Both lists are in scan order, so one merge walk finds every column. Aborts if a G representative is missing
- * from the H list (the subset property does not hold). Rank-local.
- *
- * Called by assemble_field_W_from_parent_B3 with the W^R columns of the z-subgroup stars (`from`) and the T_d stars
- * (`to`), so that the A1 and Σ'' solves on the T_d stars need no second W Fourier transform.
- *
- * @param from      - [INPUT] (nt, nk, from_reps.size(), 1)
- * @param from_reps - [INPUT] local (iP, iQ) of each column of `from`, in scan order (pair_orbit_maps_t::reps)
- * @param to_reps   - [INPUT] local (iP, iQ) of each column of `to`, in scan order
- * @param to        - [OUTPUT] (nt, nk, to_reps.size(), 1)
- */
-inline void select_pair_columns(nda::ArrayOfRank<4> auto const& from,
-                                std::vector<std::pair<long, long>> const& from_reps,
-                                std::vector<std::pair<long, long>> const& to_reps,
-                                nda::ArrayOfRank<4> auto&& to) {
-  utils::check(from.extent(2) == long(from_reps.size()) && to.extent(2) == long(to_reps.size()) &&
-                   from.extent(0) == to.extent(0) && from.extent(1) == to.extent(1),
-               "select_pair_columns: array shapes do not match the representative lists");
-  long next = 0;
-  for (long c = 0; c < long(to_reps.size()); ++c) {
-    while (next < long(from_reps.size()) && from_reps[next] < to_reps[c]) ++next;
-    utils::check(next < long(from_reps.size()) && from_reps[next] == to_reps[c],
-                 "select_pair_columns: representative pair ({}, {}) of the supergroup is not a representative of the subgroup",
-                 to_reps[c].first, to_reps[c].second);
-    to(nda::range::all, nda::range::all, c, 0) = from(nda::range::all, nda::range::all, next, 0);
-  }
-}
 
 /**
  * Crystal coordinates (n, 3) of q-points given in cartesian coordinates (Qpts are stored in cartesian coordinates:
@@ -587,19 +574,48 @@ inline void log_pair_orbit_counts(auto& comm, long nrep) {
 }
 
 /**
+ * Of the two mirror pairs (P,Q) and (Q,P) of pivots, one is computed: true if it is (P,Q). Both are true if one orbit under the
+ * pivot permutations op_perm (|G|, Np) holds them. The answer is the same for all pairs of an orbit, so a selection never splits one.
+ */
+inline bool mirror_pair_selected(nda::array<long, 2> const& op_perm, long P, long Q) {
+  const long Np = op_perm.extent(1);
+  long key = P * Np + Q, mirror = Q * Np + P;   // the smallest keys of the two orbits
+  for (long g = 1; g < op_perm.extent(0); ++g) {
+    const long gP = op_perm(g, P), gQ = op_perm(g, Q);
+    key = std::min(key, gP * Np + gQ);
+    mirror = std::min(mirror, gQ * Np + gP);
+  }
+  if (key == mirror) return true;
+  // a scrambled parity of the smaller key picks the orientation, which spreads the two evenly over the tiles
+  const bool parity = ((std::min(key, mirror) * 2654435761L) >> 13) & 1;
+  return (key < mirror) == parity;
+}
+
+/// mirror_pair_selected on the block [P_origin, P_origin + NP) x [Q_origin, Q_origin + NQ). Passed to make_pair_orbit_maps by
+/// response_pairs (ERI/response_stars.hpp) where the unselected pairs are received as transposes.
+inline nda::array<bool, 2> mirror_pair_mask(nda::array<long, 2> const& op_perm, long P_origin, long NP, long Q_origin, long NQ) {
+  nda::array<bool, 2> mask(NP, NQ);
+  for (long p = 0; p < NP; ++p)
+    for (long q = 0; q < NQ; ++q) mask(p, q) = mirror_pair_selected(op_perm, P_origin + p, Q_origin + q);
+  return mask;
+}
+
+/**
  * pair_orbit_maps_t of the local (P, Q) block for the points x_crys (n_x, 3) (crystal coordinates), on the full
  * Gamma-centered mesh kp_grid. Aborts if an image of a local pivot leaves the block (the layout is not cut at closed
  * pivot blocks) or if R_g^T x is not a mesh point. Called once per call by scr_coulomb_t::eval_Pi_rpa_perm (x = IBZ q),
- * gw_t::eval_Sigma_all_perm (x = IBZ k) and hf_t::thc_hf_Xqindep_perm (x = IBZ k), so that only one pair per orbit goes through the k<->R FFTs.
- * With a selection (pair_orbit_selection_t, for Hermitian matrices) only the orbits in selected block pairs get a column: the
- * unselected pairs are the conjugate transpose of selected ones, unpack_pair_orbits leaves them unset, and m.selected is their mask.
+ * gw_t::eval_Sigma_all_perm (x = IBZ k), hf_t::thc_hf_Xqindep_perm (x = IBZ k) and the LR response_pairs and pair_orbit_reader, so that
+ * only one pair per orbit goes through the k<->R FFTs.
+ * With a mask `selected` (NP, NQ; empty: every pair) only the orbits of selected pairs get a column and m.selected is the mask: the
+ * unselected pairs are transposes of selected ones, which the caller completes (unpack_pair_orbits leaves them unset). The mask is
+ * pair_orbit_selection_t::local_mask (Hermitian matrices) or mirror_pair_mask (response_pairs); it must not split an orbit.
  * With local_orbits an image of a local pivot may leave the block: an orbit is then its intersection with the block.
  */
 inline pair_orbit_maps_t make_pair_orbit_maps(pivot_symmetry_t const& ps, std::vector<utils::symm_op> const& symm_list,
                                               nda::array<double, 2> const& x_crys,
                                               nda::ArrayOfRank<1> auto const& kp_grid,
                                               long P_origin, long NP, long Q_origin, long NQ,
-                                              pair_orbit_selection_t const* selection = nullptr,
+                                              nda::array<bool, 2> selected = {},
                                               bool local_orbits = false) {
   long nsym = ps.op_perm.extent(0), Np = ps.op_perm.extent(1), nx = x_crys.extent(0);
   utils::check(nsym == long(symm_list.size()), "make_pair_orbit_maps: {} permutations for {} operations",
@@ -630,21 +646,26 @@ inline pair_orbit_maps_t make_pair_orbit_maps(pivot_symmetry_t const& ps, std::v
   utils::check(local_orbits || nout == 0, "pivot_permutation: {} pair images leave the local (P, Q) block [{}, {}) x [{}, {}): the "
                "layout is not cut at closed pivot blocks.", nout, P_origin, P_origin + NP, Q_origin, Q_origin + NQ);
 
-  // 2. columns: the pairs that are their own representative, in scan order (with a selection, those in selected block pairs)
-  if (selection) m.selected = selection->local_mask(P_origin, NP, Q_origin, NQ);
+  // 2. columns: the pairs that are their own representative, in scan order (with a selection, the selected ones)
+  const bool folded = selected.size() > 0;   // true: only the selected pairs get a column
+  m.selected = std::move(selected);
+  utils::check(not folded or m.selected.shape() == std::array<long, 2>{NP, NQ}, "make_pair_orbit_maps: mask shape");
   nda::array<long, 2> column_of_pair = nda::array<long, 2>::zeros({NP, NQ});   // column of a representative pair
   for (long iP = 0; iP < NP; ++iP)
     for (long iQ = 0; iQ < NQ; ++iQ)
-      if (rep_key(iP, iQ) == (P_origin + iP) * Np + Q_origin + iQ and (not selection or m.selected(iP, iQ))) {
+      if (rep_key(iP, iQ) == (P_origin + iP) * Np + Q_origin + iQ and (not folded or m.selected(iP, iQ))) {
         column_of_pair(iP, iQ) = long(m.reps.size());
         m.reps.emplace_back(iP, iQ);
       }
-  // every representative lies in the local block (checked in 1.), so its key decodes to local indices; the pairs of an unselected
-  // block pair get column 0 (never read)
+  // every representative lies in the local block (checked in 1.), so its key decodes to local indices; the unselected pairs
+  // get column 0 (never read)
   m.pair_rep = nda::array<long, 2>(NP, NQ);
   for (long iP = 0; iP < NP; ++iP)
-    for (long iQ = 0; iQ < NQ; ++iQ)
-      m.pair_rep(iP, iQ) = selection and not m.selected(iP, iQ) ? 0 : column_of_pair(rep_key(iP, iQ) / Np - P_origin, rep_key(iP, iQ) % Np - Q_origin);
+    for (long iQ = 0; iQ < NQ; ++iQ) {
+      const long rP = rep_key(iP, iQ) / Np - P_origin, rQ = rep_key(iP, iQ) % Np - Q_origin;
+      utils::check(not folded or m.selected(iP, iQ) == m.selected(rP, rQ), "make_pair_orbit_maps: the selection splits a pair orbit");
+      m.pair_rep(iP, iQ) = folded and not m.selected(iP, iQ) ? 0 : column_of_pair(rP, rQ);
+    }
 
   // 3. source slot and theta of every (g, x)
   m.src_slot = nda::array<long, 2>(nsym, nx);
@@ -938,9 +959,9 @@ inline void unpack_pair_orbits(nda::ArrayOfRank<2> auto const& rep, nda::ArrayOf
 }
 
 /**
- * Index M(r) of the FFT grid point that the rotation of S sends r to, for every grid point r (no fractional
- * translation), such that for any coefficients f_G on the grid and scatter_S f the coefficients moved to the rotated
- * G-vectors of transform_k2g(S):
+ * Index M(r) = S^-1 r of the FFT grid point, for every grid point r, such that for any coefficients f_G on the grid and
+ * scatter_S f the coefficients moved to the rotated G-vectors of transform_k2g(S) with the phases translation_phases
+ * of S (none without a fractional translation):
  *
  *   FFT_{G->r}[scatter_S f](r) = FFT_{G->r}[scatter_0 f](M(r)).
  *
@@ -950,8 +971,7 @@ inline void unpack_pair_orbits(nda::ArrayOfRank<2> auto const& rep, nda::ArrayOf
 inline void fft_grid_rotation_map(utils::symm_op const& S, nda::ArrayOfRank<1> auto const& mesh,
                                   nda::ArrayOfRank<1> auto&& M) {
   for (long r = 0; r < M.size(); ++r) M(r) = r;
-  utils::symm_op Sinv{S.Rinv, S.R, S.ft};
-  utils::transform_r(Sinv, nda::array<long, 1>::zeros({3}), mesh, M);
+  utils::transform_r(utils::inverse(S), mesh, M);
 }
 
 /**
@@ -994,10 +1014,7 @@ inline pivot_symmetry_t make_pivot_symmetry(mf::MF const& mf, nda::array<long, 1
   long nkpts = mf.nkpts(), nqpts = mf.nqpts();
   nda::array<long, 1> mesh(mesh_in);
   auto symm_list = mf.symm_list();
-  // sorted (grid index, pivot index) for the lookup of images
-  std::vector<std::pair<long, long>> sorted_pivots(pivots.size());
-  for (long P = 0; P < pivots.size(); ++P) sorted_pivots[P] = {pivots(P), P};
-  std::sort(sorted_pivots.begin(), sorted_pivots.end());
+  const auto sorted_pivots = detail::sorted_pivot_list(pivots);
 
   pivot_symmetry_t ps;
   nda::array<int, 1> kop(mf.kp_symm()), kibz(mf.kp_to_ibz()), qop(mf.qp_symm()), qibz(mf.qp_to_ibz());
@@ -1033,9 +1050,7 @@ inline pivot_symmetry_t make_pivot_symmetry(mf::MF const& mf, nda::array<long, 1
   // 2. every row is written before any rank reads the tables
   node_sync();
   // permutation of every operation (the pair orbits use all of them, not only the stored ones)
-  ps.op_perm = nda::array<long, 2>(symm_list.size(), pivots.size());
-  for (long g = 0; g < long(symm_list.size()); ++g)
-    ps.op_perm(g, nda::range::all) = detail::pivot_images_closed(symm_list[g], pivots, mesh, sorted_pivots);
+  ps.op_perm = detail::pivot_permutations(symm_list, pivots, mesh, sorted_pivots);
   ps.block_start = detail::closed_block_starts(ps.op_perm);
   ps.pivots = pivots;
   ps.mesh = mesh;
@@ -1050,9 +1065,7 @@ inline pivot_symmetry_t make_pivot_symmetry(mf::MF const& mf, nda::array<long, 1
  */
 inline bool pivots_are_closed(mf::MF const& mf, nda::array<long, 1> const& pivots, nda::ArrayOfRank<1> auto const& mesh_in) {
   nda::array<long, 1> mesh(mesh_in);
-  std::vector<std::pair<long, long>> sorted_pivots(pivots.size());
-  for (long P = 0; P < pivots.size(); ++P) sorted_pivots[P] = {pivots(P), P};
-  std::sort(sorted_pivots.begin(), sorted_pivots.end());
+  const auto sorted_pivots = detail::sorted_pivot_list(pivots);
   for (auto const& S : mf.symm_list()) {
     if (detail::pivot_images(S, pivots, mesh, sorted_pivots).second != 0) return false;
   }

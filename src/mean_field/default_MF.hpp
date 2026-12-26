@@ -79,6 +79,26 @@ inline decltype(auto) default_MF(std::shared_ptr<utils::mpi_context_t<comm_t>>& 
     auto [outdir,prefix] = utils::utest_filename("qe_si222_so");
     return default_MF(comm, mf::qe_source, outdir, prefix, h5_input_type);
 
+  } else if (src == "qe_he3_p3121") {
+
+    auto [outdir,prefix] = utils::utest_filename("qe_he3_p3121");
+    return default_MF(comm, mf::qe_source, outdir, prefix, ftype);
+
+  } else if (src == "qe_he3_p3121_nosym") {
+
+    auto [outdir,prefix] = utils::utest_filename("qe_he3_p3121_nosym");
+    return default_MF(comm, mf::qe_source, outdir, prefix, ftype);
+
+  } else if (src == "qe_si222_oh") {
+
+    auto [outdir,prefix] = utils::utest_filename("qe_si222_oh");
+    return default_MF(comm, mf::qe_source, outdir, prefix, ftype);
+
+  } else if (src == "qe_si222_oh_nosym") {
+
+    auto [outdir,prefix] = utils::utest_filename("qe_si222_oh_nosym");
+    return default_MF(comm, mf::qe_source, outdir, prefix, ftype);
+
   } else if (src == "qe_si333_sym") {
 
     auto [outdir,prefix] = utils::utest_filename("qe_si333_sym");

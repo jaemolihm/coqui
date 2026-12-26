@@ -6,6 +6,7 @@ SET(MEANFIELD
   qe/qe_readonly.cpp
   bdft/bdft_readonly.cpp
   symmetry/unfold_bz.cpp
+  symmetry/irrep_partners.cpp
 )
 ADD_LIBRARY(meanfield ${MEANFIELD})
 target_link_libraries(meanfield PUBLIC utils utils_f numerics nda_c h5_c)

@@ -286,7 +286,6 @@ namespace methods {
     nda::array<int, 1> kp_maps(nkpts);
     utils::calculate_kp_map(kp_maps, mf_nosym.kpts_crystal(), mf_sym.kpts_crystal());
 
-    nda::array<ComplexType,1> *Xft = nullptr;
     nda::array<ComplexType,2> psi(nbnd,ngm);
     using view = nda::basic_array_view<RealType, 2, nda::C_layout, 'A', nda::default_accessor, nda::borrowed<>>;
 
@@ -310,7 +309,7 @@ namespace methods {
       // shift k2g based on the difference between ik2 and ik2_sym
       utils::transform_k2g(false, mf_sym.symm_list(0),
                            mf_sym.kpts_crystal(ik2_sym)-mf_nosym.kpts_crystal(ik2),
-                           wfc_g->mesh(), mf_sym.kpts(ik2_sym), k2g, Xft);
+                           wfc_g->mesh(), k2g);
 
       // orbital at ik2_sym
       mf_sym.get_orbital_set('w', is, ik2_sym, nda::range(nbnd), psi(all, all));
@@ -431,7 +430,7 @@ namespace {
 
   /**
    * Cartesian rotation R of each symmetry operation of mf, x_cart -> R x_cart for k and r.
-   * Called by unfold_velocity_matrix (v(k') = R v(k)) and by unfold_mf for the ParentSymmetry/ group.
+   * Called by rotate_v0_to_full_bz (v(k') = R v(k)) and by unfold_mf for the ParentSymmetry/ group.
    *
    *   1. crystal row vectors transform as (k+G)' = (k+G) Rinv (utils::transform_miller_indices), and
    *      x_cart = x_crys recv with recv(i,:) = b_i
@@ -459,46 +458,6 @@ namespace {
     return R_cart;
   }
 
-  /**
-   * Velocity matrix v(k) = <m|-i[r_x,H0]|n> of the IBZ mean field `mf`, (nspin, nkpts, 3, nbnd, nbnd), at
-   * every full-BZ k. Called by unfold_mf when mf.has_v0(), so that the unfolded file carries the v0 that
-   * run_lr_efield reads. The orbital at k' = S k is the orbital at k_ibz with its plane-wave coefficients
-   * moved from G to G' (conjugated at a time-reversal k'), so (k'+G')_cart = R (k+G)_cart gives
-   *   v(k') = R v(k_ibz),   v(k') = -R conj(v(k_ibz)) at a time-reversal k'.
-   */
-  nda::array<ComplexType,5> unfold_velocity_matrix(MF const& mf)
-  {
-    long ns = mf.nspin(), nkpts = mf.nkpts(), nb = mf.nbnd();
-
-    // 1. IBZ v0, as stored by pw2coqui
-    nda::array<ComplexType,5> v0_ibz(ns, mf.nkpts_ibz(), 3, nb, nb);
-    mf.read_v0(v0_ibz());
-
-    // 2. Cartesian rotation of each symmetry
-    auto R_cart = cartesian_rotations(mf);
-
-    // 3. v(k') = R v(k_ibz), or -R conj(v(k_ibz)) at a time-reversal k'
-    nda::array<ComplexType,5> v0_full(ns, nkpts, 3, nb, nb);
-    auto kp_to_ibz = mf.kp_to_ibz();
-    auto kp_trev = mf.kp_trev();
-    auto kp_symm = mf.kp_symm();
-    for (long is=0; is<ns; ++is)
-      for (long ik=0; ik<nkpts; ++ik) {
-        auto const& R = R_cart[kp_symm(ik)];
-        bool trev = kp_trev(ik);  // k' = -S k_ibz
-        for (long x=0; x<3; ++x)
-          for (long m=0; m<nb; ++m)
-            for (long n=0; n<nb; ++n) {
-              ComplexType v = 0.0;
-              for (long y=0; y<3; ++y) {
-                ComplexType vy = v0_ibz(is, kp_to_ibz(ik), y, m, n);
-                v += R(x,y) * (trev ? -std::conj(vy) : vy);
-              }
-              v0_full(is, ik, x, m, n) = v;
-            }
-      }
-    return v0_full;
-  }
 } // anonymous
 
   long unfold_hks_matrix(MF const& parent, nda::array_view<ComplexType, 4> H_full) {
@@ -651,7 +610,8 @@ namespace {
 
       // Velocity matrix Orbitals/v0_skxij: rotated to every k with the orbitals above
       if (mf.has_v0()) {
-        auto v0_full = unfold_velocity_matrix(mf);
+        nda::array<ComplexType,5> v0_full(mf.nspin(), nkpts, 3, mf.nbnd(), mf.nbnd());
+        rotate_v0_to_full_bz(mf, v0_full);
         nda::h5_write(ogrp, "v0_skxij", v0_full, false);
         auto v0_ds = ogrp.open_dataset("v0_skxij");
         h5::h5_write_attribute(v0_ds, "units", std::string("hartree_bohr"));

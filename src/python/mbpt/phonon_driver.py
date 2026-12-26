@@ -37,8 +37,8 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
                max_iter=50, tol=1e-8, fix_density=False, iter_alg=None,
                precond_method="none", precond_tol=None, precond_max_iter=None,
                reuse_W=False, recompute_W=None, screened_interaction_file=None,
-               save_DeltaG=False, nbnd_save=None, tr_pairing=None,
-               w_irrep_blocks=None, thc_symmetry=False):
+               save_DeltaG=False, nbnd_save=None, tr_pairing=None, w_irrep_blocks=None, thc_symmetry=False,
+               response_div_treatment=None, perturbation_symmetry=None, save_response=True):
     r"""
     Phonon linear response at wavevector q: the 3 n_atom bare phonon perturbations solved in one batch.
 
@@ -55,7 +55,8 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
     keep earlier results):
 
     * ``linear_response/mode{m+1}``: the per-mode datasets of run_lr (DeltaDm, DeltaF, DeltaG if ``save_DeltaG``,
-      DeltaSigma, Delta_mu, niter, ...), m = 3 kappa + alpha.
+      DeltaSigma, Delta_mu, niter, ...), m = 3 kappa + alpha. With ``save_response=False`` without DeltaDm, DeltaF
+      and DeltaSigma (``read_lr_output`` needs DeltaDm and cannot read such a file).
     * ``linear_response/``: if ``hessian`` is not "none", the (3 n_atom, 3 n_atom) phonon x phonon hessian datasets of
       run_lr (``hessian``, ``hessian_call_index`` = m, ``hessian_herm_dev``; with "symmetric" also ``hessian_sym``
       and the other stationary datasets). H[l, p] = Tr(g_l, DeltaDm_p), spin and k-weights included: the electronic
@@ -95,11 +96,20 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
     thc_symmetry : bool
         Use the symmetry among the THC points (default False), as run_lr: pass the THC and ground state of a symmetry-reduced
         (IBZ) mean field, both made with ``thc_symmetry=True``. ``h_int`` is replaced by its full-BZ view in memory,
-        ``recompute_W`` is on and, for method "GW" with ``efield=False``, ``tr_pairing`` and ``w_irrep_blocks``
-        too. An option given explicitly wins.
+        ``recompute_W`` is on and, with ``efield=False``, ``perturbation_symmetry`` is taken where it can be and, for
+        method "GW", ``w_irrep_blocks`` is on, and ``tr_pairing`` on the full BZ. An option given explicitly wins.
     max_iter, tol, fix_density, iter_alg, precond_method, precond_tol, precond_max_iter, reuse_W, recompute_W,
     screened_interaction_file, save_DeltaG, nbnd_save, tr_pairing, w_irrep_blocks
         Forwarded to run_lr; see run_lr. ``tr_pairing`` (ΔW on the TR-pair representatives, ΔΠ and ΔΣ on half of the pivot pairs) needs ``efield=False``.
+    response_div_treatment : str or None
+        Divergence treatment of the response head Δε⁻¹ at q = 0, for method "GW" (default None: that of the ground state).
+        See run_lr, and run_lr_efield for ``efield=True``.
+    perturbation_symmetry : bool or None
+        As run_lr (default None: thc_symmetry; True needs thc_symmetry=True; with fractional translations the partner
+        path needs q = 0). With ``efield=True`` the phonon modes are solved on the full BZ, and True is rejected.
+    save_response : bool
+        Write the per-mode response arrays DeltaDm, DeltaF and DeltaSigma (default True). False: they are not written;
+        the hessian, niter and the other datasets are unchanged.
 
     Returns
     -------
@@ -116,16 +126,20 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
         raise ValueError(f"run_phonon: hessian must be one of 'none', 'plain', 'symmetric', got {hessian!r}.")
     if recompute_W and screened_interaction_file is not None:
         raise ValueError("run_phonon: screened_interaction_file and recompute_W are mutually exclusive.")
+    if perturbation_symmetry and not thc_symmetry:
+        raise ValueError("run_phonon: perturbation_symmetry=True needs thc_symmetry=True (the THC of the symmetry-reduced mean field).")
+    if perturbation_symmetry and efield:
+        raise ValueError("run_phonon: perturbation_symmetry is not available with efield=True (the efield phases do not solve "
+                         "the phonon modes on partners).")
     if thc_symmetry:
         h_int = _full_bz_h_int(h_int, "run_phonon")
-    # thc_symmetry sets the options that are not given; the two ΔW options exist for the full kernel outside the efield phases
-    blocks = thc_symmetry and method == "GW" and not efield
-    tr_pairing = blocks if tr_pairing is None else tr_pairing
-    w_irrep_blocks = blocks if w_irrep_blocks is None else w_irrep_blocks
+    # thc_symmetry sets the options that are not given (C++ sets tr_pairing and perturbation_symmetry, which depend on the
+    # path); the ΔW options exist for the full kernel outside the efield phases
+    w_irrep_blocks = (thc_symmetry and method == "GW" and not efield) if w_irrep_blocks is None else w_irrep_blocks
     recompute_W = (thc_symmetry and screened_interaction_file is None) if recompute_W is None else recompute_W
     if w_irrep_blocks and efield:
         raise ValueError("run_phonon: w_irrep_blocks is not available with efield=True (the efield phases do not forward it; "
-                         "run_lr_efield with field_ibz=True applies W blocks itself).")
+                         "run_lr_efield with perturbation_symmetry=True applies W blocks itself).")
     if tr_pairing and efield:
         raise ValueError("run_phonon: tr_pairing is not available with efield=True (the efield phases do not forward it).")
     from coqui._lib.mbpt_module import run_phonon as run_phonon_cpp
@@ -139,11 +153,22 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
     phonon_params.update(method=str(method), efield=bool(efield), lr_hessian=hessian, max_iter=int(max_iter),
                          tol=float(tol), fix_density=bool(fix_density), iter_alg=iter_alg,
                          precond_method=str(precond_method), reuse_W=bool(reuse_W), recompute_W=bool(recompute_W),
-                         save_DeltaG=bool(save_DeltaG), tr_pairing=bool(tr_pairing))
-    if not efield:  # run_lr_efield_calc rejects the key (w_irrep_blocks with efield is rejected above)
+                         save_DeltaG=bool(save_DeltaG), save_response=bool(save_response))
+    if tr_pairing is None:  # unset: chosen in C++; a key of params does not count
+        phonon_params.pop("tr_pairing", None)
+    else:
+        phonon_params["tr_pairing"] = bool(tr_pairing)
+    # run_lr_efield_calc, on the view made above, rejects the w_irrep_blocks key (with efield it is rejected above) and
+    # would read thc_symmetry as that of a symmetry-reduced input
+    if not efield:
         phonon_params["w_irrep_blocks"] = bool(w_irrep_blocks)
+        phonon_params["thc_symmetry"] = bool(thc_symmetry)
+    if perturbation_symmetry is not None:
+        phonon_params["perturbation_symmetry"] = bool(perturbation_symmetry)
     if screened_interaction_file is not None:
         phonon_params["screened_interaction_file"] = str(screened_interaction_file)
+    if response_div_treatment is not None:
+        phonon_params["response_div_treatment"] = str(response_div_treatment)
     if precond_tol is not None:
         phonon_params["precond_tol"] = float(precond_tol)
     if precond_max_iter is not None:

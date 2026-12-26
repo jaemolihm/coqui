@@ -116,7 +116,7 @@ namespace mf {
    * projector at k_qe with Miller index mill_qe is beta(k_qe + mill_qe), so the projector at k has the Miller index
    * mill = mill_qe - G0 = mill_qe - (k - k_qe), so that mill + k = mill_qe + k_qe.
    * k_weight is 1/nkpts at every k. Aborts if the h5 file of mf has no such group, or if a k of mf
-   * is not in its k list. Only symmorphic systems (force_symmorphic) and npol = 1 are supported.
+   * is not in its k list. Only npol = 1 is supported.
    * An augmented mf (basis augmentation, bdft h5) is unfolded with its flags, per-band fit weights and Kohn-Sham
    * matrix Orbitals/H_KS_skij (IBZ k copied to every k of its star, conjugated at time-reversal k). Its full-BZ
    * projectors are the group copied from the pw2coqui h5 of its parent when the basis was written.
@@ -139,7 +139,7 @@ namespace mf {
   void check_unfoldable(MF const& mf, std::string const& caller);
 
   /// Point group of the symmetry-reduced mean field that an unfolded mean field was written from (unfold_mf with
-  /// store_parent_symmetry): operation i maps cartesian x to R_cart[i] x; ft(i, :) is System/BZ/Symmetries/s{i}/ft as stored (the only consumer uses the operations with ft = 0).
+  /// store_parent_symmetry): operation i maps cartesian x to R_cart[i] x; ft(i, :) is System/BZ/Symmetries/s{i}/ft as stored.
   struct parent_symmetry_t {
     nda::array<double,3> R_cart;  ///< Cartesian rotations (nsym, 3, 3)
     nda::array<double,2> ft;                   ///< fractional translations (nsym, 3), crystal coordinates
@@ -167,7 +167,14 @@ namespace mf {
   /// stored band count. The calling rank performs the h5 read. Used by unfold_mf and by the parent_unfold_view reader.
   long unfold_hks_matrix(MF const& parent, nda::array_view<ComplexType, 4> H_full);
 
-  /// Rotate IBZ velocity matrix v0 of `parent` into full-BZ `v0_full` (nspin, nkpts, 3, nbnd, nbnd).
+  /**
+   * Velocity matrix v(k) = <m|-i[r_x,H0]|n> of the IBZ mean field `parent` at every full-BZ k, into
+   * v0_full (nspin, nkpts, 3, nbnd, nbnd). The orbital at k' = S k is the orbital at k_ibz with its plane-wave
+   * coefficients moved from G to G' (conjugated at a time-reversal k'), so (k'+G')_cart = R (k+G)_cart gives
+   *   v(k') = R v(k_ibz),   v(k') = -R conj(v(k_ibz)) at a time-reversal k'.
+   * Called by unfold_mf, so that the unfolded file carries the v0 that run_lr_efield reads, and by the
+   * full-BZ view reader (bdft_readonly::read_v0_from_parent).
+   */
   void rotate_v0_to_full_bz(MF const& parent, nda::array_view<ComplexType, 5> v0_full);
 
   /// Build parent_symmetry_t (R_cart, ft) in memory from `parent` without HDF5 ParentSymmetry.

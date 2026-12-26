@@ -199,6 +199,8 @@ template<typename X_t, typename Xt_t>
 long read_scf(mpi3::shared_communicator node_comm,
               X_t &F, Xt_t &Sigma, double &mu,
               std::string output, std::string h5_grp, long iter) {
+  // 1. The node root reads F, mu and the iteration; Sigma is read below by all ranks of the node, each its own tau slab
+  int sigma_stored = 0;   // 1: the iteration has Sigma_tskij
   if (node_comm.root()) {
     std::string filename = output + ".mbpt.h5";
     h5::file file(filename, 'r');
@@ -221,9 +223,14 @@ long read_scf(mpi3::shared_communicator node_comm,
                    h5_grp, iter);
       // A missing Sigma_tskij without the new flag means Sigma is exactly zero
       // (e.g. an old HF checkpoint).
-      if (iter_grp.has_dataset("Sigma_tskij"))
-        nda::h5_read(iter_grp, "Sigma_tskij", Sloc);
-      else
+      if (iter_grp.has_dataset("Sigma_tskij")) {
+        sigma_stored = 1;
+        // the slab reads below would accept a larger dataset: the shape is checked here (lengths: the five axes and re/im)
+        auto lengths = h5::array_interface::get_dataset_info(iter_grp, "Sigma_tskij").lengths;
+        auto shape = Sloc.shape();
+        utils::check(lengths.size() >= shape.size() && std::equal(shape.begin(), shape.end(), lengths.begin()),
+                     "read_scf: {}/iter{}/Sigma_tskij of {} does not have the shape of the self-energy of this run", h5_grp, iter, filename);
+      } else
         Sloc() = 0.0;
     } else if (iter_grp.has_dataset("Heff_skij")) {
       // checkpoint from a qp scf
@@ -240,7 +247,21 @@ long read_scf(mpi3::shared_communicator node_comm,
   }
   node_comm.broadcast_n(&iter, 1, 0);
   node_comm.broadcast_n(&mu, 1, 0);
-  node_comm.barrier();
+  node_comm.broadcast_n(&sigma_stored, 1, 0);
+  // 2. Sigma: every rank of the node reads its tau slab
+  if (sigma_stored) {
+    auto Sloc = Sigma.local();
+    auto [t0, t1] = itertools::chunk_range(0, long(Sloc.extent(0)), long(node_comm.size()), long(node_comm.rank()));
+    if (t1 > t0) {
+      h5::file file(output + ".mbpt.h5", 'r');
+      auto iter_grp = h5::group(file).open_group(h5_grp).open_group("iter" + std::to_string(iter));
+      auto S_t = Sloc(nda::range(t0, t1), nda::ellipsis{});
+      nda::h5_read(iter_grp, "Sigma_tskij", S_t,
+                   std::tuple{nda::range(t0, t1), nda::range::all, nda::range::all, nda::range::all, nda::range::all});
+    }
+  }
+  F.node_sync();
+  Sigma.node_sync();
   return iter;
 }
 
@@ -741,6 +762,20 @@ h5::group lr_group(h5::file& file, std::optional<long> imode) {
   return lr_grp;
 }
 
+void drop_lr_result_groups(mpi3::communicator& comm, std::string const& output, imag_axes_ft::IAFT const& ft) {
+  if (comm.root()) {
+    h5::file file(output + ".mbpt.h5", 'a');
+    h5::group root_grp(file);
+    for (std::string name : {"linear_response", "linear_response_efield"})
+      if (root_grp.has_subgroup(name)) {
+        H5Ldelete(h5::hid_t(root_grp), name.c_str(), H5P_DEFAULT);
+        app_log(1, "run_phonon_calc: removed {}/ of an earlier run from {}.mbpt.h5", name, output);
+      }
+    if (!root_grp.has_subgroup("imaginary_fourier_transform")) write_iaft(root_grp, ft);
+  }
+  comm.barrier();
+}
+
 template<typename communicator_t, typename G_t, typename Dm_t, typename F_t, typename Sigma_t>
 void dump_lr(communicator_t& comm,
              std::string filename,
@@ -761,7 +796,8 @@ void dump_lr(communicator_t& comm,
              std::string const& gw_mode,
              std::string const& precond_method,
              std::optional<double> exchange_static_W_head,
-             bool exclude_hartree_head) {
+             bool exclude_hartree_head,
+             bool save_response) {
   if (comm.root()) {
     utils::check(std::filesystem::exists(filename),
                  "dump_lr: File {} does not exist. Cannot append.", filename);
@@ -771,27 +807,31 @@ void dump_lr(communicator_t& comm,
     auto lr_grp = lr_group(file, imode);
 
     // Write an imaginary-time array, trimmed to the leading nbnd_save x nbnd_save
-    // band block when asked. A trimmed dataset is the protected-band block of the
-    // quantity, not the full-basis object, so it is stamped with the band count
-    // it was cut to; untrimmed datasets carry no attribute.
+    // band block when asked (an array of that extent is that block already). A trimmed
+    // dataset is the protected-band block of the quantity, not the full-basis object, so
+    // it is stamped with the band count it was cut to; untrimmed datasets carry no attribute.
     auto write_tskij = [&](std::string const& name, auto const& A) {
       if (nbnd_save) {
         long nb = A.shape(3);
         utils::check(*nbnd_save >= 0 and *nbnd_save <= nb,
                      "dump_lr: nbnd_save must be in [0, {}], got {}", nb, *nbnd_save);
         auto rng = nda::range(0, *nbnd_save);
-        nda::h5_write(lr_grp, name,
-                      nda::make_regular(A(nda::ellipsis{}, rng, rng)), false);
+        if (*nbnd_save == nb) nda::h5_write(lr_grp, name, A, false);
+        else nda::h5_write(lr_grp, name, nda::make_regular(A(nda::ellipsis{}, rng, rng)), false);
         h5::h5_write_attribute(lr_grp.open_dataset(name), "nbnd_save", *nbnd_save);
       } else {
         nda::h5_write(lr_grp, name, A, false);
       }
     };
 
+    // the arrays of an earlier run into the same file, also those this run does not write
+    for (auto name : {"DeltaG_tskij", "DeltaDm_skij", "DeltaF_skij", "DeltaSigma_tskij", "DeltaSigma_GdW_tskij",
+                      "DeltaVcorr_skij"})
+      if (lr_grp.has_dataset(name)) H5Ldelete(h5::hid_t(lr_grp), name, H5P_DEFAULT);
+
     nda::h5_write(lr_grp, "q_vec", q_vec, false);
-    auto DeltaDm_loc = sDeltaDm_skij.local();
     if (save_DeltaG) write_tskij("DeltaG_tskij", sDeltaG_tskij.local());
-    nda::h5_write(lr_grp, "DeltaDm_skij", DeltaDm_loc, false);
+    if (save_response) nda::h5_write(lr_grp, "DeltaDm_skij", sDeltaDm_skij.local(), false);
     h5::h5_write(lr_grp, "Delta_mu", Delta_mu);
     h5::h5_write(lr_grp, "niter", niter);
 
@@ -808,11 +848,11 @@ void dump_lr(communicator_t& comm,
       h5::h5_write(lr_grp, "exchange_static_W_head", *exchange_static_W_head);
     }
 
-    if (include_hartree || include_exchange) {
+    if (save_response && (include_hartree || include_exchange)) {
       auto DeltaF_loc = sDeltaF_skij.local();
       nda::h5_write(lr_grp, "DeltaF_skij", DeltaF_loc, false);
     }
-    if (sDeltaSigma_tskij != nullptr)
+    if (save_response && sDeltaSigma_tskij != nullptr)
       write_tskij("DeltaSigma_tskij", sDeltaSigma_tskij->local());
     // Split-term one-shot G0W0 output (opt-in): DeltaSigma_tskij above holds the
     // TOTAL correlation ΔΣ = dG0·W_c0 + G0·dW0 (same as the fused output); this
@@ -822,15 +862,14 @@ void dump_lr(communicator_t& comm,
     // (fused) output format is unchanged.
     if (sDeltaSigma2_tskij != nullptr) {
       h5::h5_write(lr_grp, "split_sigma_terms", 1);
-      write_tskij("DeltaSigma_GdW_tskij", sDeltaSigma2_tskij->local());
+      if (save_response) write_tskij("DeltaSigma_GdW_tskij", sDeltaSigma2_tskij->local());
     }
     // Static ΔV_QPGW (LR-qpGW): the frequency-independent correlation potential
     // response that entered the Dyson RHS in place of the dynamic ΔΣ. Written
     // only in qp mode (additive dataset; standard output format is unchanged).
     if (sDeltaVcorr_skij != nullptr) {
       h5::h5_write(lr_grp, "qp_static_sigma", 1);
-      auto DeltaVcorr_loc = sDeltaVcorr_skij->local();
-      nda::h5_write(lr_grp, "DeltaVcorr_skij", DeltaVcorr_loc, false);
+      if (save_response) nda::h5_write(lr_grp, "DeltaVcorr_skij", sDeltaVcorr_skij->local(), false);
     }
     // Preconditioner kernel, whose solution of ΔH0 was the start; absent when
     // unset, including when an earlier run wrote it into the same file.
@@ -978,7 +1017,7 @@ template void dump_lr(mpi3::communicator&, std::string,
                       sArray_t<Array_view_4D_t> const*,
                       std::optional<long>, bool, std::optional<long>,
                       std::string const&, std::string const&,
-                      std::optional<double>, bool);
+                      std::optional<double>, bool, bool);
 
   } // chkpt
 } // methods

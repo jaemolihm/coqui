@@ -128,6 +128,7 @@ namespace methods {
                            const nda::MemoryArrayOfRank<4> auto &S_skij, double madelung);
 
       std::string& div_treatment() { return _div_treatment; }
+      utils::TimerManager& timer() { return _Timer; }
       void print_chol_hf_timers();
       void print_thc_hf_timers();
 

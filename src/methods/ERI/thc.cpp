@@ -288,7 +288,7 @@ thc_band_counts_t thc_band_counts(mf::MF& mf, ptree const& pt)
  *  - pivot_selection: "cholesky". "orbit_closed" takes whole orbits of the space group in each step of the pivot search,
  *          so the list is closed under the group and listed orbit by orbit, as isdf_pivot_symmetry needs. A member of an
  *          orbit whose residual is not above thresh stays a pivot without a Cholesky vector. Aborts with nIpts, pivot_file,
- *          a mean field with only the identity, npol = 2, q != 0 or distinct ranges, device memory and rotated orbitals.
+ *          npol = 2, q != 0 or distinct ranges, device memory and rotated orbitals.
  *  - thresh: "1e-5", Threshold in cholesky decomposition.
  *  - band_weights: "true". For an augmented mean field, weight the bands by the
  *          stored augmentation singular values in the pivot search and zeta fit.
@@ -373,9 +373,6 @@ thc::thc(mf::MF *mf_,
   utils::check(vxc_block_size>0, "Error in thc: Invalid Vxc_block_size:{}",vxc_block_size);
   utils::check(pivot_selection == "cholesky" or pivot_selection == "orbit_closed",
                "Error in thc: unknown pivot_selection '{}'. Use 'cholesky' or 'orbit_closed'.", pivot_selection);
-  utils::check(pivot_selection != "orbit_closed" or mf->symm_list().size() > 1,
-               "Error in thc: pivot_selection = 'orbit_closed' needs a mean field with space-group symmetry (only the "
-               "identity is present, so there are no orbits to close). Use pivot_selection = 'cholesky'.");
   utils::check(pivot_selection != "orbit_closed" or mf->npol_in_basis() == 1,
                "Error in thc: pivot_selection = 'orbit_closed' is implemented for npol = 1 only.");
   utils::check(not isdf_pivot_symmetry or ecut_center == "q",

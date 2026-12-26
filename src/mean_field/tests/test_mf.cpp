@@ -418,16 +418,15 @@ TEST_CASE("symmetry_tools", "[mean_field]")
     nda::array<long,1> k2g(ngm,0);
     grids::map_truncated_grid_to_fft_grid(*wfc_g, mesh, k2g);
     auto symm_list = mf.symm_list();
-    nda::array<ComplexType,1> *Xft = nullptr;
     nda::stack_array<double, 3> Gs;
     Gs() = 0; // Gs = ??? , these should be stored in sys! 
 
     nda::array<long,1> k2g_h(k2g);
-    utils::transform_k2g(false,symm_list[1],Gs,mesh,mf.kpts(0),k2g_h,Xft);
+    utils::transform_k2g(false,symm_list[1],Gs,mesh,k2g_h);
 
 #if defined(ENABLE_DEVICE)
     auto k2g_d = memory::to_memory_space<DEVICE_MEMORY>(k2g);
-    utils::transform_k2g(false,symm_list[1],Gs,mesh,mf.kpts(0),k2g_d,Xft);
+    utils::transform_k2g(false,symm_list[1],Gs,mesh,k2g_d);
     auto k2g_d_h = nda::to_host(k2g_d); 
     ARRAY_EQUAL(k2g_d_h,k2g_h); 
 #endif

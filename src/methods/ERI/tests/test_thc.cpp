@@ -231,7 +231,8 @@ TEST_CASE("thc_exclude_pairs_k_dependent", "[methods]")
   for(auto const& [src, selection, isdf_sym, thresh, zeta_tol] : {
         case_t{"qe_si333_sym", "cholesky", false, 1e-3, 1e-6},
         case_t{"qe_si333_sym", "orbit_closed", true, 1e-5, 1e-4},
-        case_t{"qe_lih222", "cholesky", false, 1e-3, 1e-6}}) {
+        case_t{"qe_lih222", "cholesky", false, 1e-3, 1e-6},
+        case_t{"qe_lih222", "orbit_closed", false, 1e-3, 1e-6}}) {   // only the identity: every orbit is one point
     auto [outdir, prefix] = utils::utest_filename(src);
     ptree mf_pt;
     mf_pt.put("prefix", prefix);
@@ -337,7 +338,7 @@ TEST_CASE("thc_exclude_pairs_k_dependent", "[methods]")
         nda::array<long,2> img(ng, nnr);
         for(long h=0; h<ng; ++h) {
           for(long r=0; r<nnr; ++r) img(h,r) = r;
-          utils::transform_r(symm[h], nda::array<long,1>::zeros({3}), mesh, img(h,all));
+          utils::transform_r(symm[h], mesh, img(h,all));
         }
         nda::array<double,1> Ds(nnr, 0.0);
         Ms() = 0.0;
@@ -376,7 +377,7 @@ TEST_CASE("thc_exclude_pairs_k_dependent", "[methods]")
         nda::array<long,1> img(1);
         for(auto const& op : mf.symm_list()) {
           img(0) = ri(u);
-          utils::transform_r(op, nda::array<long,1>::zeros({3}), mesh, img);
+          utils::transform_r(op, mesh, img);
           orbit.insert(img(0));
         }
         std::vector<long> members;
@@ -1986,18 +1987,6 @@ TEST_CASE("thc_orbit_closed_nIpts_abort", "[.orbit_closed_nIpts_abort]")
   nda::range all_rng(-1,-1);
   auto [ri,dXa,dXb] = thc.interpolating_points<HOST_MEMORY>(0,100,all_rng,all_rng);
   FAIL("orbit_closed with nIpts = 100 did not abort");
-}
-
-// pivot_selection = "orbit_closed" on a mean field whose only symmetry is the identity (qe_lih222: no orbits to close) aborts at
-// the construction (registered as test_methods_eri_orbit_closed_nosym_abort).
-TEST_CASE("thc_orbit_closed_nosym_abort", "[.orbit_closed_nosym_abort]")
-{
-  auto& mpi = utils::make_unit_test_mpi_context();
-  auto mf = mf::default_MF(mpi, "qe_lih222");
-  auto pt = make_thc_ptree(mf.ecutrho()*0.3,1,1024,1e-4,1);
-  pt.put("pivot_selection","orbit_closed");
-  methods::thc thc(std::addressof(mf), *mpi, pt);
-  FAIL("orbit_closed on a mean field without symmetry did not abort");
 }
 
 // use_fft_kR abort when a band window cuts a degenerate set at a time-reversal invariant k: si333 a_range [0,2) cuts the

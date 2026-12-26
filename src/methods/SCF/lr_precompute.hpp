@@ -37,7 +37,7 @@
 #include "utilities/mpi_context.h"
 #include "methods/ERI/detail/concepts.hpp"
 #include "methods/ERI/thc_dZ_layout.hpp"
-#include "methods/ERI/lr_field_stars.hpp"
+#include "methods/ERI/response_stars.hpp"
 #include "methods/HF/thc_solver_comm.hpp"
 #include "mean_field/MF.hpp"
 

@@ -9,6 +9,7 @@ set( TEST_SRCS
      test_thc_reader.cpp
      test_chol_reader.cpp
      test_pivot_symmetry.cpp
+     test_nonsymmorphic.cpp
    )
 
 if(USE_DEVICE_COMPILER)
@@ -24,7 +25,7 @@ endif()
 endif()
 
 add_executable(test_${TEST_ID} ${TEST_SRCS} )
-target_link_libraries(test_${TEST_ID} catch_main utils numerics meanfield eri_lib nda_c h5_c slate)
+target_link_libraries(test_${TEST_ID} catch_main utils numerics meanfield eri_lib hamilt nda_c h5_c slate)
 
 add_mpi_unit_test(test_${TEST_ID} "${PROJECT_UNIT_TEST_DIR}/test_${TEST_ID}" ${CTEST_NPROC})
 set_tests_properties(test_${TEST_ID} PROPERTIES WORKING_DIRECTORY ${PROJECT_UNIT_TEST_DIR})
@@ -59,21 +60,22 @@ add_test(NAME test_${TEST_ID}_fft_kR_npol2_abort
 set_tests_properties(test_${TEST_ID}_fft_kR_npol2_abort PROPERTIES
                      PASS_REGULAR_EXPRESSION "implemented for npol = 1 only")
 
-# pivot_selection = "orbit_closed" aborts with nIpts > 0 and on a mean field without symmetry (aborts via MPI_Abort, as above)
+# pivot_selection = "orbit_closed" aborts with nIpts > 0 (aborts via MPI_Abort, as above)
 add_test(NAME test_${TEST_ID}_orbit_closed_nIpts_abort
          COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${PROJECT_UNIT_TEST_DIR}/test_${TEST_ID} "[.orbit_closed_nIpts_abort]"
          WORKING_DIRECTORY ${PROJECT_UNIT_TEST_DIR})
 set_tests_properties(test_${TEST_ID}_orbit_closed_nIpts_abort PROPERTIES
                      PASS_REGULAR_EXPRESSION "takes whole orbits and cannot reach nIpts = 100")
-add_test(NAME test_${TEST_ID}_orbit_closed_nosym_abort
-         COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${PROJECT_UNIT_TEST_DIR}/test_${TEST_ID} "[.orbit_closed_nosym_abort]"
-         WORKING_DIRECTORY ${PROJECT_UNIT_TEST_DIR})
-set_tests_properties(test_${TEST_ID}_orbit_closed_nosym_abort PROPERTIES
-                     PASS_REGULAR_EXPRESSION "needs a mean field with space-group symmetry")
 
 # thc_exclude_pairs_k_dependent compares with brute-force arrays on one rank and returns early on more
 add_test(NAME test_${TEST_ID}_exclude_pairs_np1
          COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 1 ${PROJECT_UNIT_TEST_DIR}/test_${TEST_ID} "thc_exclude_pairs_k_dependent"
+         WORKING_DIRECTORY ${PROJECT_UNIT_TEST_DIR})
+
+# lift_response_pairs has one branch for full batches of representatives (as many as ranks) and one that splits the rows of a smaller batch.
+# The star law cases have at most 6 representatives: one rank runs the first branch, ${CTEST_NPROC} ranks the second
+add_test(NAME test_${TEST_ID}_star_law_np1
+         COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 1 ${PROJECT_UNIT_TEST_DIR}/test_${TEST_ID} "*_star_law"
          WORKING_DIRECTORY ${PROJECT_UNIT_TEST_DIR})
 
 

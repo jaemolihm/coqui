@@ -119,6 +119,10 @@ namespace solvers {
      */
     static std::string pivot_permutation_ineligibility(mf::MF const& mf, bool dZ_incore, bool dump_w_to_h5);
 
+    /// Whether the closed pivot blocks can be cut into the chunks of the (P, Q) grid of nproc ranks, see
+    /// check_closed_blocks_fit_grid; for callers that choose another path instead of aborting.
+    static bool closed_blocks_fit_grid(long nproc, long n_closed_blocks);
+
     /**
      * Aborts if the closed pivot blocks cannot be cut into the chunks of the (P, Q) grid of nproc ranks (Pi_tau_perm_proc_grid): each axis needs at
      * least as many blocks as ranks along it (pivot_block_cuts). Called before any work by the GW driver and by the LR parent W when
@@ -129,9 +133,10 @@ namespace solvers {
 
     /**
      * Whether a cache (by default the cache of G(tau), G(beta-tau) in R space, MBState::G_R_reps) fits in the memory of every node: the
-     * cache plus the other arrays alive with it (Pi, the W tiles and block stores, the lift buffers) take at most the free memory
-     * (MemAvailable) of the node. Collective over mpi.comm; every rank gets the same answer and the log shows both numbers. Called by
-     * eval_Pi_rpa_perm for G_R_reps, and by the LR field kernels for the forward dG^R leg of Pi and the shared W arena.
+     * cache plus the other arrays alive with it (Pi, the W tiles and block stores, the lift buffers) take at most the memory that
+     * the job can still allocate on the node (utils::node_memory_left: free memory and memory limit of the job). Collective over
+     * mpi.comm; every rank gets the same answer and the log shows both numbers. Called by eval_Pi_rpa_perm for G_R_reps, and by the
+     * LR field kernels for the forward dG^R leg of Pi and the node planes of the W solve.
      * @param cache_bytes_per_rank - bytes of the cache on this rank
      * @param other_bytes_per_rank - bytes of those other arrays on this rank
      * @param what - name of the cache in the log line
@@ -359,7 +364,7 @@ namespace solvers {
 
     /// The block pairs of the pivot index whose entries of the W(tau) returned by dyson_W_from_Pi_tau are computed (the others are zero:
     /// they are the conjugate transpose of the transposed pair); null before the first tau-side Dyson step. Called by the LR parent
-    /// W assembly (assemble_field_W_from_parent_B3), which reads every pair.
+    /// W builder (star_W_builder), which reads every pair.
     pair_orbit_selection_t const* w_tau_pair_selection() const {
       return (_w_tile_cache and _w_tile_cache->selection) ? std::addressof(*_w_tile_cache->selection) : nullptr;
     }

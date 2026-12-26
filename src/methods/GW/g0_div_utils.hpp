@@ -22,6 +22,7 @@
 #ifndef COQUI_G0_DIV_UTILS_HPP
 #define COQUI_G0_DIV_UTILS_HPP
 
+#include <regex>
 #include <set>
 
 #include "mpi3/communicator.hpp"
@@ -37,7 +38,7 @@
 
 #include "numerics/imag_axes_ft/IAFT.hpp"
 #include "methods/ERI/detail/concepts.hpp"
-#include "methods/ERI/lr_field_stars.hpp"
+#include "methods/ERI/response_stars.hpp"
 #include "methods/ERI/pivot_symmetry.hpp"
 #include "mean_field/MF.hpp"
 
@@ -47,6 +48,22 @@ namespace methods {
      * Utility functions for GW divergence treatments
      */
     struct div_utils {
+
+      /**
+       * Aborts unless `response_div` is a treatment of the response head Δε⁻¹ that extrapolate_eps_inv_q0 carries out as named:
+       *   "ignore_g0", "gygi_smallest_q", "gygi_average", "gygi_extrplt" or "gygi_extrplt_2d", or
+       *   "gygi" (polynomial fit) with any of the suffixes "_closed", "_metal", "_2d", "_order_<N>".
+       *
+       * Called at the entry of run_lr_calc and run_lr_efield_calc on the option response_div_treatment. extrapolate_eps_inv_q0
+       * looks for the tokens anywhere in the name and ignores the rest, so it would run a misspelled "gygi_close" as plain "gygi",
+       * and it sees the name only in the first ΔW of the solve.
+       */
+      static void check_response_div_treatment(std::string const& response_div, std::string const& caller) {
+        static const std::regex names("ignore_g0|gygi_(smallest_q|average|extrplt(_2d)?)|gygi(_closed|_metal|_2d|_order_[0-9]+)*");
+        utils::check(std::regex_match(response_div, names),
+                     "{}: unknown response_div_treatment '{}'. Use 'ignore_g0', 'gygi_smallest_q', 'gygi_average', 'gygi_extrplt', or 'gygi' "
+                     "with any of the suffixes '_closed', '_metal', '_2d', '_order_<N>'.", caller, response_div);
+      }
 
       template<nda::ArrayOfRank<2> Array_q_t>
       static auto filter_qpts(Array_q_t &&Qpts, double threshold, int order, bool two_dim=false) {
@@ -308,12 +325,12 @@ namespace methods {
       static auto eps_inv_head_t(memory::darray_t<Array_w_t, communicator_t> &dW_tqPQ, thc_t &thc,
                                  mf::MF &mf, const imag_axes_ft::IAFT *ft,
                                  std::string div_treatment="gygi", bool is_lr=false,
-                                 lr_field_stars const* stars=nullptr, bool vector=false,
+                                 response_stars const* stars=nullptr,
                                  pair_orbit_selection_t const* selection=nullptr)
       -> std::tuple<nda::array<ComplexType, 2>, nda::array<ComplexType, 1> > {
 
         // Compute the head (i.e. G=G'=0 component) of the inverse dielectric function at finite q
-        auto eps_inv_t = eval_eps_inv_q(dW_tqPQ, thc, mf, stars, vector, selection);
+        auto eps_inv_t = eval_eps_inv_q(dW_tqPQ, thc, mf, stars, selection);
         auto [nts, nqpts_ibz] = eps_inv_t.shape();
 
         if (thc.MF()->nqpts_ibz() == 1 and div_treatment != "ignore_g0") {
@@ -392,7 +409,7 @@ namespace methods {
        */
       template<nda::MemoryArrayOfRank<4> Array_w_t, THC_ERI thc_t, typename communicator_t>
       static auto eval_eps_inv_q(memory::darray_t<Array_w_t, communicator_t> &dW_xqPQ,
-                                 thc_t &thc, mf::MF &mf, lr_field_stars const* stars=nullptr, bool vector=false,
+                                 thc_t &thc, mf::MF &mf, response_stars const* stars=nullptr,
                                  pair_orbit_selection_t const* selection = nullptr) {
         auto [nx_loc, nq_loc, NP_loc, NQ_loc] = dW_xqPQ.local_shape();
         auto x_rng = dW_xqPQ.local_range(0);
@@ -437,7 +454,6 @@ namespace methods {
             }
           };
           if (stars) {
-            if (vector) factor *= stars->q.sign[q];
             for (long p = 0; p < NP; ++p) {
               auto v = Chi_bar_qu(q,p)*stars->piv.q_phase(q,p);
               rotated(stars->piv.q_perm(q,p)) = stars->q.anti[q] ? std::conj(v) : v;

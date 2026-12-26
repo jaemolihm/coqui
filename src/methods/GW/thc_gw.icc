@@ -62,11 +62,11 @@ namespace methods {
         int node_size = sSigma_tskij.node_comm()->size();
         auto Sigma_t_loc = sSigma_tskij.local();
         auto Sigma_mt_loc = sSigma_mtskij.local();
-        sSigma_tskij.win().fence();
+        sSigma_tskij.node_sync();
         for (size_t it = node_rank; it < nt/2; it += node_size) {
           Sigma_t_loc(nt-it-1, nda::ellipsis{}) = Sigma_mt_loc(it, nda::ellipsis{});
         }
-        sSigma_tskij.win().fence();
+        sSigma_tskij.node_sync();
       }
       _Timer.stop("SIGMA_AUX_TO_PRIM");
     }
@@ -310,7 +310,7 @@ namespace methods {
       nda::array<ComplexType, 5> Sigma_aux_isskPQ(nsym, ns, nkpts_ibz, NP_loc, NQ_loc);
       _Timer.stop("SIGMA_ALLOC_K");
 
-      sSigma_tskij.win().fence();
+      sSigma_tskij.node_sync();
       nda::range P_rng(dG_skPQ.origin()[2], dG_skPQ.origin()[2] + NP_loc);
       nda::range Q_rng(dG_skPQ.origin()[3], dG_skPQ.origin()[3] + NQ_loc);
       for (size_t it=0; it<nt_loc; it++) {
@@ -478,9 +478,9 @@ namespace methods {
       auto symm_list = MF->symm_list();
       nda::array<double, 2> k_ibz_crys(MF->kpts_crystal_ibz());
       // W(q, tau) holds the selected block pairs of pair_orbit_selection_t only, and so do the pair orbits
-      auto selection = make_pair_orbit_selection(ps, pivot_block_cuts(ps.block_start, NP, np_P), pivot_block_cuts(ps.block_start, NQ, np_Q));
-      auto const* sel = std::addressof(selection);
-      auto orbits = make_pair_orbit_maps(ps, symm_list, k_ibz_crys, MF->kp_grid(), P_origin, NP_loc, Q_origin, NQ_loc, sel);
+      auto const sel = make_pair_orbit_selection(ps, pivot_block_cuts(ps.block_start, NP, np_P), pivot_block_cuts(ps.block_start, NQ, np_Q));
+      auto orbits = make_pair_orbit_maps(ps, symm_list, k_ibz_crys, MF->kp_grid(), P_origin, NP_loc, Q_origin, NQ_loc,
+          sel.local_mask(P_origin, NP_loc, Q_origin, NQ_loc));
       long nrep = orbits.reps.size();
       // Real R space: G(R) and W(R) of the representatives are real, so G(k) and W(q) are permuted to the rows of the
       // half spectrum only and the transforms are real ones
@@ -527,8 +527,8 @@ namespace methods {
       // Sigma_PQ of the local block for the IBZ k-points
       nda::array<ComplexType, 4> Sigma_aux_skPQ(ns, nkpts_ibz, NP_loc, NQ_loc);
       Sigma_aux_skPQ = ComplexType(0.0);   // the unselected block pairs are never written nor read; zeroed so that they hold defined values
-      auto diag_blocks = sel->local_diagonal_blocks(P_origin, NP_loc, Q_origin, NQ_loc);
-      auto row_groups = sel->row_groups(P_origin, NP_loc, Q_origin, NQ_loc);   // closed-block rows with their selected column runs
+      auto diag_blocks = sel.local_diagonal_blocks(P_origin, NP_loc, Q_origin, NQ_loc);
+      auto row_groups = sel.row_groups(P_origin, NP_loc, Q_origin, NQ_loc);   // closed-block rows with their selected column runs
       // Without the G_R_reps cache: stage 1 of the lift, X O, is formed once per node (see eval_Pi_rpa_perm)
       std::optional<thc_solver_comm::node_lift_t> node_lift;
       if (not G_R_cache) {
@@ -543,7 +543,7 @@ namespace methods {
       const double factor = -1.0/(double(nkpts)*double(nkpts));
       auto W_loc = dW_tqPQ.local();
 
-      sSigma_tskij.win().fence();
+      sSigma_tskij.node_sync();
       for (size_t it=0; it<nt_loc; it++) {
         // 3. W of the representatives at every q from the IBZ W of this tau (rank-local), then q -> R: W(q) of the half spectrum, then
         //    the c2r transform
@@ -762,7 +762,7 @@ namespace methods {
         int node_rank = sSigma_tskij.node_comm()->rank();
         int node_size = sSigma_tskij.node_comm()->size();
         auto Sigma_loc = sSigma_tskij.local();
-        sSigma_tskij.win().fence();
+        sSigma_tskij.node_sync();
         for (size_t tsk = node_rank; tsk < nts * ns * nkpts; tsk += node_size) {
           // tsk = it * ns*nkpts + is * nkpts + ik
           size_t it = tsk / (ns * nkpts);
@@ -779,7 +779,7 @@ namespace methods {
           math::detail::gemm_guarded(ComplexType(factor), buffer_ib, Ssk, ComplexType(0.0), buffer_ij);
           Sigma_loc(it, is, ik, nda::ellipsis{}) += buffer_ij;
         }
-        sSigma_tskij.win().fence();
+        sSigma_tskij.node_sync();
         sSigma_tskij.communicator()->barrier();
       } else {
         utils::check(false, "Unsupported divergence treatment: {}", div_treatment);

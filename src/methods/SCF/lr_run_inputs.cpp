@@ -191,6 +191,38 @@ lr_unperturbed_state load_lr_unperturbed_state(utils::mpi_context_t<mpi3::commun
                               std::move(sSigma_tskij), std::move(sG_wskij), mu};
 }
 
+lr_unperturbed_state load_lr_ibz_state(utils::mpi_context_t<mpi3::communicator>& mpi, mf::MF& view_mf,
+                                       imag_axes_ft::IAFT& ft, std::string const& h0_source, std::string const& prefix,
+                                       std::string const& input_grp, long input_iter, utils::TimerManager& init_timer) {
+  utils::check(view_mf.is_parent_unfold_view(), "load_lr_ibz_state: the mean field must be a full-BZ view of its IBZ parent.");
+  auto& parent = *view_mf.parent_mf();
+  // 1. F, Sigma, mu from the checkpoint and G, Dm from the Dyson equation, all on the IBZ
+  auto state = load_lr_unperturbed_state(mpi, parent, ft, h0_source, prefix, input_grp, input_iter, "checkpoint",
+                                         init_timer);
+  // 2. H0 and S on every k of the view, for the Dyson solves of the response
+  init_timer.start("LR_INIT_UPDATE_G");
+  auto sH0_full = expand_ibz_to_full_bz(mpi, parent, state.dyson.sH0_skij());
+  auto sS_full = expand_ibz_to_full_bz(mpi, parent, state.dyson.sS_skij());
+  state.dyson = simple_dyson(&view_mf, &ft, std::move(sH0_full), std::move(sS_full));
+  init_timer.stop("LR_INIT_UPDATE_G");
+  // 3. k -> IBZ map of G(iw)
+  state.ibz_G_map.emplace(make_ibz_G_map(parent));
+  return state;
+}
+
+std::optional<math::shm::shared_array<Array_view_4D_t>> slice_at_representatives(
+    utils::mpi_context_t<mpi3::communicator>& mpi, nda::array_const_view<ComplexType, 4> full, response_stars const* stars) {
+  if (!stars) return std::nullopt;
+  const long ns = full.extent(0), nr = stars->k.representatives.size();
+  // 1. Each node rank copies its strided share of the (s, slot) matrices
+  auto slice = math::shm::make_shared_array<Array_view_4D_t>(mpi, {ns, nr, full.extent(2), full.extent(3)}, /*striped=*/true);
+  slice.node_sync();
+  for (long i = mpi.node_comm.rank(); i < ns * nr; i += mpi.node_comm.size())
+    slice.local()(i / nr, i % nr, nda::ellipsis{}) = full(i / nr, stars->k.representatives[i % nr], nda::ellipsis{});
+  slice.node_sync();
+  return slice;
+}
+
 lr_W_inputs load_lr_W(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_t& thc, imag_axes_ft::IAFT const& ft,
                       std::string const& input_file, std::string const& input_grp, ptree const& pt,
                       lr_W_needs const& needs, bool recompute_W, bool reuse_W,
@@ -198,19 +230,6 @@ lr_W_inputs load_lr_W(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_
                       sArray_t<Array_view_5D_t>* sG_tskij, MBState* mb_local, utils::TimerManager& init_timer) {
   auto mf = thc.MF();
   lr_W_inputs W;
-  // An LR run must reproduce the divergence treatment of the ground state it
-  // linearizes: the q→0 head of Σ_GW is the exchange Madelung term screened by
-  // ε⁻¹, so the correlation and exchange corrections only cancel (exactly, in a
-  // metal) when both are built the way the unperturbed run built them. Hence
-  // neither is a free parameter here — both come from the checkpoint. The one
-  // exception is unperturbed='mf_dft', where W0 is built fresh from the DFT G0
-  // and the mean-field checkpoint carries no ground-state value to inherit.
-  utils::check(unperturbed == "mf_dft" or !io::check_child_exists(pt, "div_treatment"),
-               "load_lr_W: 'div_treatment' is not accepted for unperturbed='{}'. "
-               "The LR run always reuses the ground-state value read from "
-               "'{}/div_treatment' in {}, so that ΔΣ matches how Σ was built. "
-               "Remove the argument (it is only meaningful for unperturbed='mf_dft').",
-               unperturbed, input_grp, input_file);
   // Exchange side: needed whenever ΔF carries exchange, independently of W.
   // Absent on pre-stash checkpoints, in which case this falls back to "gygi".
   W.hf_div_treatment = read_hf_div_treatment(mpi, input_file, input_grp);
@@ -335,16 +354,8 @@ void build_lr_W_operands(utils::mpi_context_t<mpi3::communicator>& mpi, thc_read
   utils::memlog("build_lr_W_operands: after");
 }
 
-void fill_lr_kernel_params(lr_params& p, lr_kernel_spec const& kernel, lr_W_inputs const& W,
-                           lr_iter_params const& iter_params, long max_iter, double tol, bool fix_density,
-                           bool save_DeltaG) {
+void fill_lr_kernel_params(lr_params& p, lr_kernel_spec const& kernel, lr_W_inputs const& W) {
   p.kernel           = kernel;
-  p.max_iter         = max_iter;
-  p.tol              = tol;
-  p.fix_density      = fix_density;
-  // dump_lr writes sDeltaG_tskij only under save_DeltaG.
-  p.save_DeltaG      = save_DeltaG;
-  p.iter_params      = iter_params;
   p.eps_inv_head     = W.ops ? &W.ops->eps_inv_head : nullptr;
   p.eps_inv_head_w   = W.ops ? &W.ops->eps_inv_head_w : nullptr;
   p.div_treatment    = W.div_treatment;

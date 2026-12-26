@@ -184,7 +184,7 @@ nda::array<long,1> thc::orbit_closed_pivots(nda::range a_range)
   nda::array<long,2> img(nG,nr);
   for(long h=0; h<nG; ++h) {
     img(h,all) = ir_rgrid();
-    utils::transform_r(symm_list[h],nda::array<long,1>::zeros({3}),rho_g.mesh(),img(h,all));
+    utils::transform_r(symm_list[h],rho_g.mesh(),img(h,all));
     for(auto& v : img(h,all)) {
       auto it = std::lower_bound(ir_rgrid.begin(),ir_rgrid.end(),v);
       utils::check(it != ir_rgrid.end() and *it == v,"Error: Problems with IR partition.");
@@ -506,7 +506,7 @@ auto thc::chol_metric_impl_ibz(int iq, int nIpts, nda::range a_range, nda::range
     for( auto i: nda::range(nsym-1) ) { 
       Sr_to_r_h(i,all) = ir_rgrid();
       // fft index of rotated point
-      utils::transform_r(symm_list[slist(i)],nda::array<long,1>::zeros({3}),
+      utils::transform_r(symm_list[slist(i)],
                          rho_g.mesh(),Sr_to_r_h(i,all));
       // position of rotated index in ir_rgrid
       for( auto& v : Sr_to_r_h(i, all) ) {

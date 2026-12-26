@@ -412,7 +412,7 @@ class MF
     { return std::holds_alternative<bdft::bdft_readonly>(var)
           && std::get<bdft::bdft_readonly>(var).get_sys().augmented; }
 
-    // True if this MF is an in-memory parent-backed full-BZ view (field_ibz and Mf.full_bz_view).
+    // True if this MF is an in-memory parent-backed full-BZ view (run_lr_efield and Mf.full_bz_view).
     bool is_parent_unfold_view() const
     { return std::holds_alternative<bdft::bdft_readonly>(var)
           && std::get<bdft::bdft_readonly>(var).is_parent_unfold_view(); }

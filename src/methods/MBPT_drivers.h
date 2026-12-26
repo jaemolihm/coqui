@@ -277,6 +277,8 @@ struct lr_local_inputs {
  *                            DeltaSigma_imp_tsIab (nt, ns, 1, n, n) are then written per mode too.
  * @param replace_lr_results - [INPUT] true (run_phonon_calc): the linear_response/ and linear_response_efield/ groups
  *                            of earlier runs are deleted from the output right before the first result is written.
+ * @param ft_in            - [INPUT] the IAFT of the checkpoint `prefix` if the caller has read it (run_phonon_calc), else
+ *                            nullptr and it is read here.
  * Every other option is read from `pt`; the key list is on the definition in MBPT_drivers.cpp.
  * @return Per-perturbation (number of iterations, final Δμ), each of length nmodes
  */
@@ -290,7 +292,8 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
                                      std::optional<nda::array<ComplexType, 3>> const& DeltaV_qPQ_root = std::nullopt,
                                      const lr_local_inputs* local = nullptr,
                                      std::optional<nda::array<ComplexType, 6>> const& DeltaH_mwskij_root = std::nullopt,
-                                     bool replace_lr_results = false);
+                                     bool replace_lr_results = false,
+                                     const imag_axes_ft::IAFT* ft_in = nullptr);
 
 /// Drop the W operands and eps^-1 heads kept by run_lr_calc or run_lr_efield_calc with reuse_W = true. No-op if none is kept.
 void release_lr_W_cache();
@@ -330,12 +333,13 @@ struct lr_efield_output {
 };
 
 /**
- * Electronic dielectric tensor ε∞ from eight Q = 0 LR solves on one ground state (note efield_lr.tex).
+ * Electronic dielectric tensor ε∞ from Q = 0 LR solves on one ground state (note efield_lr.tex): 2 + 2 N of them, N = 3
+ * field directions on every k, or on the partner path the partners of the velocity matrix, their number set by its irreps.
  *
  * Needs a full-BZ, npol = 1 mean field with the velocity matrix v0 (pw2coqui add_velocity). Writes
  * linear_response_efield/ (eps_inf, chi2 and its three terms, hessian and thermal diagnostics) to <output>.mbpt.h5.
  *
- * @param eri    - [INPUT] ERI handler (must be THC)
+ * @param thc    - [INPUT] the THC of the run
  * @param pt     - [INPUT] Parameters as property tree: prefix, output, method ("none", "Hartree", "HF", "GW0",
  *                 "GW"), max_iter, tol, iter_alg.*, reuse_W, recompute_W, screened_interaction_file, h0_source,
  *                 input_type, input_iter, born_charges; the key list is on the definition in SCF/lr_efield.cpp.
@@ -343,11 +347,11 @@ struct lr_efield_output {
  *                 modes are solved in phase A2 and handed to extra->on_solve (see lr_extra_static_modes)
  * @param bare_vertex_mkij - [INPUT] std::nullopt: with born_charges, Z_E contracts a bare vertex that the driver computes
  *                 itself (orbitals::bare_eph_vertex). Set (requires born_charges; every rank must pass it): that vertex,
- *                 spin 0, (3 n_atom, nk, nb, nb), read on the global root only; not with field_ibz
+ *                 spin 0, (3 n_atom, nk, nb, nb) on every k, read on the global root only (run_phonon_calc passes it with
+ *                 `extra`, whose modes use the three-direction path)
  * @return the hessian of all modes, the extra-mode iteration counts, Z_ion and Z_el (see lr_efield_output)
  */
-template<typename eri_t>
-lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt,
+lr_efield_output run_lr_efield_calc(thc_reader_t& thc, ptree const& pt,
                                     std::optional<lr_extra_static_modes> const& extra = std::nullopt,
                                     std::optional<nda::array_const_view<ComplexType, 4>> const& bare_vertex_mkij = std::nullopt);
 
@@ -370,8 +374,9 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt,
  * leaves the file as it was.
  *
  * @param pt - [INPUT] the run_lr keys (prefix, output, method, lr_hessian, max_iter, tol, fix_density, iter_alg.*,
- *             precond_*, reuse_W, recompute_W, screened_interaction_file, save_DeltaG, nbnd_save, input_type,
- *             input_iter, h0_source) and "efield" (false). With efield: fix_density must be false, precond_method
+ *             precond_*, reuse_W, recompute_W, screened_interaction_file, save_DeltaG, save_response (true; false: the
+ *             per-mode ΔDm, ΔF and ΔΣ are not written), nbnd_save, input_type,
+ *             input_iter, h0_source, response_div_treatment) and "efield" (false). With efield: fix_density must be false, precond_method
  *             "none", precond_tol and precond_max_iter unset (the driver chooses the preconditioner), and q_vec = 0.
  * @return per phonon mode (3 n_atom) (number of iterations, Δμ), as run_lr_calc (Δμ = 0 with efield)
  */

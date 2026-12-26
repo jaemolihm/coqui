@@ -1577,4 +1577,75 @@ TEST_CASE("lr_w_lending_partial_drop", "[math]")
       [&](long i, nda::array_view<C,2> X) { auto c = cache.rows[cache.kept + i].right.blocks[0]; X(0, 0) *= c * c; });
   for (long w = 0; w < nw; ++w) CHECK(std::abs(D(w, 0, 0) - C(me + 1, w) * scalar(me, w) * scalar(me, w)) < 1e-12);
 }
+
+// lr_w_irrep_cache::lend_checked + solve_lent with two legs (Q != 0) against ΔW = M(q+Q) ΔΠ M(q) of the owner without lending, for all
+// four combinations of dense and projected legs (a projected leg is the scalar block of its basis, a dense leg a 3x3 matrix). The two
+// legs of a matrix have different values, so a guest with a missing or swapped leg changes its row. Ranks 0 and 1 are slow and lend.
+TEST_CASE("lr_w_lending_two_legs", "[math]")
+{
+  using C = ComplexType;
+  auto world = boost::mpi3::environment::get_world_instance();
+  const long ranks = world.size(), me = world.rank();
+  if (ranks < 2) return;
+  const long nw = 6, n = 3;
+  // s = 0: the leg at q; s = 1: the leg at q+Q
+  auto dense = [&](long s, long q, long w) {
+    nda::array<C,2> M(n, n);
+    for (long i = 0; i < n; ++i) for (long j = 0; j < n; ++j) M(i,j) = C(0.1*(q+1) + 0.01*i*w + 0.5*s, 0.02*j - 0.03*w + 0.01*q*i);
+    return M;
+  };
+  auto scalar = [](long s, long q, long w) { return C(0.5 + 0.1*q + 0.7*s, 0.2*w - 0.05*q); };
+  for (bool right_projected : {false, true})
+    for (bool left_projected : {false, true}) {
+      INFO("right projected " << right_projected << ", left projected " << left_projected);
+      const std::array<bool,2> projected = {right_projected, left_projected};
+      auto W = make_distributed_array<nda::array<C,4>>(world, {1,ranks,1,1}, {nw,ranks,n,n}, {1,1,1,1});
+      auto W_left = make_distributed_array<nda::array<C,4>>(world, {1,ranks,1,1}, {nw,ranks,n,n}, {1,1,1,1});
+      methods::solvers::lr_w_irrep_cache cache;
+      decltype(cache.bases)::value_type b;
+      b.Np = 1; b.n_H = 2;
+      b.irrep_dim = b.irrep_mult = {1};
+      b.irrep_kind = {methods::lg_complex};
+      b.col_ptr = b.z_block_offset = {0,1};
+      b.row = b.col0 = {0};
+      b.val = {1.};
+      cache.left_q.resize(ranks);
+      for (long q = 0; q < ranks; ++q) cache.left_q[q] = (q + 1) % ranks;
+      cache.sample = me == 0 ? 60. : me == 1 ? 30. : 1.;
+      for (long w = 0; w < nw; ++w) {
+        auto& row = cache.rows.emplace_back();
+        for (long s = 0; s < 2; ++s) {
+          auto& leg = s == 0 ? row.right : row.left;
+          if (projected[s]) { leg.basis = &b; leg.allocate_blocks(b); leg.blocks[0] = scalar(s, me, w); }
+          else (s == 0 ? W : W_left).local()(w, 0, nda::ellipsis{}) = dense(s, me, w);
+        }
+      }
+      cache.lend_checked(W, [&](long) -> auto const& { return b; }, false, std::vector<long>(ranks, 0), {}, &W_left);
+      long guests = cache.guest_loan.size();
+      MPI_Allreduce(MPI_IN_PLACE, &guests, 1, MPI_LONG, MPI_SUM, world.get());
+      CHECK(guests >= 1);
+      nda::array<C,3> D(nw, n, n), expected(nw, n, n);
+      for (long w = 0; w < nw; ++w) {
+        for (long i = 0; i < n; ++i) for (long j = 0; j < n; ++j) D(w, i, j) = C(me + 0.1*w + i, w - 0.2*j + 0.3*me*i);
+        nda::array<C,2> X(D(w, nda::ellipsis{}));
+        if (projected[1]) X *= scalar(1, me, w); else X = nda::make_regular(nda::matmul(dense(1, me, w), X));
+        if (projected[0]) X *= scalar(0, me, w); else X = nda::make_regular(nda::matmul(X, dense(0, me, w)));
+        expected(w, nda::ellipsis{}) = X;
+      }
+      auto product = [&](auto const& row, auto const& Ml, nda::array_view<C,2> X, auto const& Mr) {
+        if (row.left.basis) X *= row.left.blocks[0]; else X = nda::make_regular(nda::matmul(Ml, X));
+        if (row.right.basis) X *= row.right.blocks[0]; else X = nda::make_regular(nda::matmul(X, Mr));
+      };
+      cache.solve_lent(world, D.data(), me * nw, nullptr, n, n,
+          [&](long iw) { product(cache.rows[iw], W_left.local()(iw, 0, nda::ellipsis{}), D(iw, nda::ellipsis{}), W.local()(iw, 0, nda::ellipsis{})); },
+          [&](long i, nda::array_view<C,2> X) {
+            auto const& row = cache.rows[cache.kept + i];
+            REQUIRE((row.right.basis != nullptr) == projected[0]);
+            REQUIRE((row.left.basis != nullptr) == projected[1]);
+            product(row, row.left.dense_W, X, row.right.dense_W);
+          });
+      for (long w = 0; w < nw; ++w)
+        CHECK(nda::frobenius_norm(D(w, nda::ellipsis{}) - expected(w, nda::ellipsis{})) < 1e-12 * nda::frobenius_norm(expected(w, nda::ellipsis{})));
+    }
+}
 } // bdft_tests

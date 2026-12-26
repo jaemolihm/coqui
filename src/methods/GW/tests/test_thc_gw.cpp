@@ -32,13 +32,15 @@
 #include "methods/tests/test_common.hpp"
 #include "methods/tests/closed_pivots.hpp"
 #include "utilities/mpi_context.h"
+#include "utilities/lr_utils.hpp"
+#include "utilities/symmetry.hpp"
 #include "utilities/proc_meminfo.hpp"
 #include "mean_field/default_MF.hpp"
 #include "mean_field/symmetry/unfold_bz.h"
 
 #include "methods/ERI/mb_eri_context.h"
 #include "methods/ERI/eri_utils.hpp"
-#include "methods/ERI/lr_field_stars.hpp"
+#include "methods/ERI/response_stars.hpp"
 #include "methods/GW/g0_div_utils.hpp"
 #include "methods/HF/thc_solver_comm.hpp"
 #include "methods/HF/pivot_pair_mask.hpp"
@@ -80,6 +82,127 @@ namespace bdft_tests {
     check(41, 59, 96);
     check(41, 59, 480);
     check(41, 163, 384);
+  }
+
+  TEST_CASE("lr_w_node_plane_exchange", "[methods][thc][gw]") {
+    // exchange_planes against the value each (q, τ, P, Q) element was built from: ω plane (position of q in the node's list, τ)
+    // after the forward exchange, and the τ plane again after the backward one. 2 and 4 nodes made of consecutive ranks of this
+    // host; nt = 9 gives uneven τ ranges, and the unequal costs give q positions that differ from the q slots.
+    using cache = solvers::lr_w_irrep_cache;
+    auto& world = utils::make_unit_test_mpi_context()->comm;
+    const long nq = 7, nt = 9, n = 5;
+    std::vector<double> cost = {0.4, 1.0, 0.625, 1.0, 0.4, 0.625, 1.0};
+    // every node count up to 4 that divides the ranks; all ranks as one node each if none does
+    std::vector<long> node_counts;
+    for (long nodes = 2; nodes <= 4; ++nodes)
+      if (world.size() % nodes == 0) node_counts.push_back(nodes);
+    if (node_counts.empty()) node_counts.push_back(world.size());
+    for (long nodes : node_counts) {
+      // 1. assignment: every q on one node, at most ceil(nq/nodes) per node, ascending
+      auto node_q = cache::assign_q_to_nodes(cost, nodes);
+      std::vector<int> seen(nq, 0);
+      for (auto const& list : node_q) {
+        REQUIRE((long(list.size()) <= (nq + nodes - 1) / nodes && std::is_sorted(list.begin(), list.end())));
+        for (long q : list) ++seen[q];
+      }
+      REQUIRE(std::all_of(seen.begin(), seen.end(), [](int count) { return count == 1; }));
+      // 2. context of the fake nodes
+      const long ranks_per_node = world.size() / nodes, node = world.rank() / ranks_per_node;
+      auto node_comm = world.split_shared().split(int(node), world.rank());
+      auto internode_comm = world.split(node_comm.rank(), world.rank());
+      utils::mpi_context_t<mpi3::communicator> mpi(mpi3::communicator(world), std::move(node_comm), std::move(internode_comm));
+      mpi.ranks_per_node = ranks_per_node;
+      std::vector<std::array<long,2>> tau_ranges(nodes);
+      for (long b = 0; b < nodes; ++b) {
+        auto [t0, t1] = itertools::chunk_range(0L, nt, nodes, b);
+        tau_ranges[b] = {t0, t1};
+      }
+      const long t0 = tau_ranges[node][0], nt_node = tau_ranges[node][1] - t0, nq_node = node_q[node].size();
+      auto value = [&](long q, long t, long P, long Q) { return ComplexType(1000.0*q + 100.0*t + 10.0*P + Q, double(q - t)); };
+      math::shm::shared_array<nda::array_view<ComplexType,4>> tau(mpi, {nq, nt_node, n, n}), omega(mpi, {nq_node, nt, n, n});
+      if (mpi.node_comm.root())
+        for (long q = 0; q < nq; ++q)
+          for (long t = 0; t < nt_node; ++t)
+            for (long P = 0; P < n; ++P)
+              for (long Q = 0; Q < n; ++Q) tau.local()(q, t, P, Q) = value(q, t0 + t, P, Q);
+      tau.node_sync();
+      cache::exchange_planes(mpi, tau.local().data(), omega.local().data(), tau_ranges, node_q, nt, n, true);
+      omega.node_sync();
+      double error = 0.;
+      for (long j = 0; j < nq_node; ++j)
+        for (long t = 0; t < nt; ++t)
+          for (long P = 0; P < n; ++P)
+            for (long Q = 0; Q < n; ++Q) error += std::abs(omega.local()(j, t, P, Q) - value(node_q[node][j], t, P, Q));
+      REQUIRE(error == 0.);
+      if (mpi.node_comm.root()) tau.local() = ComplexType{};
+      tau.node_sync();
+      cache::exchange_planes(mpi, tau.local().data(), omega.local().data(), tau_ranges, node_q, nt, n, false);
+      tau.node_sync();
+      for (long q = 0; q < nq; ++q)
+        for (long t = 0; t < nt_node; ++t)
+          for (long P = 0; P < n; ++P)
+            for (long Q = 0; Q < n; ++Q) error += std::abs(tau.local()(q, t, P, Q) - value(q, t0 + t, P, Q));
+      REQUIRE(error == 0.);
+    }
+  }
+
+  TEST_CASE("lr_w_node_frequency_ownership", "[methods][thc][gw]") {
+    // frequency_ownership (the layout of frequency_buffer) against exact coverage of every (q, ω): with ranks_per_node > 0 and
+    // |Q_b| < ranks_per_node <= nw |Q_b| the ranks of node b cover all ω of the q of node_q[b]; with ranks_per_node = 0 or
+    // too many q per node the node lists are empty and the rectangles are those of frequency_slice over all ranks.
+    using cache = solvers::lr_w_irrep_cache;
+    auto check = [](long nw, long nq, long nodes, long rpn, bool per_node) {
+      const long ranks = nodes*rpn;
+      std::vector<double> cost(nq);
+      for (long j = 0; j < nq; ++j) cost[j] = (j % 3 == 0) ? 0.4 : (j % 3 == 1 ? 0.625 : 1.);
+      std::vector<int> seen(nw*nq, 0);
+      for (long r = 0; r < ranks; ++r) {
+        auto [slice, node_q] = cache::frequency_ownership(nw, cost, ranks, r, per_node ? rpn : 0);
+        auto [q,lo,hi] = slice;
+        for (long w = lo; w < hi; ++w) ++seen[q*nw + w];
+        if (per_node && rpn > (nq + nodes - 1)/nodes) {
+          REQUIRE(long(node_q.size()) == nodes);
+          auto const& list = node_q[r / rpn];
+          REQUIRE(std::find(list.begin(), list.end(), q) != list.end());
+        } else {
+          REQUIRE(node_q.empty());
+          REQUIRE(slice == cache::frequency_slice(nw, ranks, r, cost));
+        }
+      }
+      REQUIRE(std::all_of(seen.begin(), seen.end(), [](int count) { return count == 1; }));
+    };
+    check(19, 6, 2, 8, true);
+    check(19, 13, 4, 8, true);
+    check(19, 13, 4, 8, false);
+    check(19, 13, 2, 7, true);   // 7 q on a node of 7 ranks: all ranks split all q
+  }
+
+  TEST_CASE("lr_w_node_tau_range", "[methods][thc][gw]") {
+    // node_tau_range against the union of the tiles built here: nodes of consecutive ranks with τ pools inside them; empty if
+    // a pool spans nodes, if a node's pools are not one range, or if the node sizes differ.
+    auto& world = utils::make_unit_test_mpi_context()->comm;
+    if (world.size() < 4 || world.size() % 2 != 0) { WARN("node τ range needs an even number of at least 4 ranks"); return; }
+    const long size = world.size(), rank = world.rank();
+    auto context = [&](long color) {
+      auto node_comm = world.split_shared().split(int(color), int(rank));
+      auto internode_comm = world.split(node_comm.rank(), int(rank));
+      return utils::mpi_context_t<mpi3::communicator>(mpi3::communicator(world), std::move(node_comm), std::move(internode_comm));
+    };
+    {
+      const long rpn = size/2, node = rank/rpn;
+      auto mpi = context(node);
+      // two ranks per pool share a τ tile of 3 points (one rank per pool if a node has an odd number of ranks)
+      const long width = rpn % 2 == 0 ? 2 : 1, pool = rank/width;
+      auto range = utils::node_tau_range(mpi, 3*pool, 3, true);
+      REQUIRE(range.has_value());
+      REQUIRE(((*range)[0] == 3*node*(rpn/width) && (*range)[1] == 3*(node + 1)*(rpn/width)));
+      REQUIRE_FALSE(utils::node_tau_range(mpi, 3*pool, 3, false).has_value());
+      REQUIRE_FALSE(utils::node_tau_range(mpi, 6*rank, 3, true).has_value());   // gaps between the tiles of a node
+    }
+    {
+      auto mpi = context(rank == 0 ? 0 : 1);   // nodes of 1 and size-1 ranks
+      REQUIRE_FALSE(utils::node_tau_range(mpi, rank, 1, true).has_value());
+    }
   }
 
   TEST_CASE("lr_field_frequency_redistribute", "[methods][thc][gw]") {
@@ -294,7 +417,7 @@ namespace bdft_tests {
       }
     }
     auto dense = methods::solvers::div_utils::eval_eps_inv_q(dW, thc, *mf);
-    auto weighted = methods::solvers::div_utils::eval_eps_inv_q(dW_half, thc, *mf, nullptr, false, &sel);
+    auto weighted = methods::solvers::div_utils::eval_eps_inv_q(dW_half, thc, *mf, nullptr, &sel);
     auto unweighted = methods::solvers::div_utils::eval_eps_inv_q(dW_half, thc, *mf);
     double scale = nda::frobenius_norm(dense);
     double d_weighted = nda::frobenius_norm(weighted - dense) / scale;
@@ -307,14 +430,14 @@ namespace bdft_tests {
     mpi->comm.barrier();
   }
 
-  // lr_field_stars::project_little_group on random matrices M(τ, s, k_rep, i, j) vs the invariance in the pivot basis that the pair-orbit
+  // response_stars::project_little_group on random matrices M(τ, s, k_rep, i, j) vs the invariance in the pivot basis that the pair-orbit
   // unpacking assumes: A = X M X†, A(P,Q) = χ_g phase_P conj(phase_Q) A(gP,gQ) for every g of the little group of k_rep (transposed, with
-  // the sign of a TR-odd source, for g with time reversal). The pivot maps are independent of the band matrices that the average uses.
+  // η, for g with time reversal). The pivot maps are independent of the band matrices that the average uses.
   // Negative control: the defect of the random matrices is O(1). A second call, on the invariant matrices plus 1e-10 noise, removes a share
   // of the size of the noise. The limit 1e-12 is round-off (measured 1e-14). Runs on one rank with the closed THC pivots of qe_si333_sym.
-  TEST_CASE("project_little_group_field_stars_qe", "[methods][thc][gw][qe][pivot_permutation]") {
+  TEST_CASE("project_little_group_response_stars_qe", "[methods][thc][gw][qe][pivot_permutation]") {
     auto& mpi = utils::make_unit_test_mpi_context();
-    if (mpi->comm.size() != 1) { app_log(2, "project_little_group_field_stars_qe skipped: one rank only"); return; }
+    if (mpi->comm.size() != 1) { app_log(2, "project_little_group_response_stars_qe skipped: one rank only"); return; }
     auto mf_ibz = std::make_shared<mf::MF>(mf::default_MF(mpi, "qe_si333_sym"));
     std::string pivot_file = "pivots_closed_stars_si333.h5", pivot_seed = "pivots_seed_stars_si333.h5";
     write_closed_pivots(mpi, mf_ibz, 8, pivot_file, pivot_seed);
@@ -323,21 +446,21 @@ namespace bdft_tests {
     thc_reader_t thc_ibz(mf_ibz, pt_thc);
     auto mf = std::make_shared<mf::MF>(mf::bdft::bdft_readonly(mf_ibz));
     auto thc = thc_reader_t::make_parent_unfold_view(mf, thc_ibz);
-    // 1. The operations without fractional translation (24, T_d) with χ_g = det R, a one-dimensional representation
+    // 1. All operations (24, T_d: the fixture is made with force_symmorphic) with χ_g = det R, a one-dimensional
+    //    representation
     auto ops = mf::parent_symmetry_ops(mf::parent_symmetry_from_mf(*mf_ibz), *mf);
-    std::erase_if(ops, [](auto const& o) { return nda::max_element(nda::abs(o.ft)) > 1e-8; });
-    std::vector<double> characters;
+    std::vector<ComplexType> det, one(ops.size(), 1.0);
     for (auto const& o : ops) {
       auto const& R = o.R;
-      characters.push_back(R(0,0)*(R(1,1)*R(2,2) - R(1,2)*R(2,1)) - R(0,1)*(R(1,0)*R(2,2) - R(1,2)*R(2,0)) +
+      det.push_back(R(0,0)*(R(1,1)*R(2,2) - R(1,2)*R(2,1)) - R(0,1)*(R(1,0)*R(2,2) - R(1,2)*R(2,0)) +
                            R(0,2)*(R(1,0)*R(2,1) - R(1,1)*R(2,0)));
     }
-    lr_field_stars stars(mpi->comm, thc, ops, characters);
+    response_stars stars(mpi->comm, thc, ops, {0.0, 0.0, 0.0});
     const long nrep = stars.k.representatives.size(), nb = mf->nbnd(), NP = thc.Np(), nt = 2;
     REQUIRE(stars.k.target.size() > stars.k.rep.size());
 
     // 2. ||A - g A|| / ||A|| over the little groups
-    auto defect = [&](auto const& M, bool vector, bool tr_odd) {
+    auto defect = [&](auto const& M, star_character const& c) {
       double num = 0.0, den = 0.0;
       nda::array<ComplexType, 2> A(NP, NP), XM(NP, nb);
       for (long i = stars.k.rep.size(); i < long(stars.k.target.size()); ++i) for (long it = 0; it < nt; ++it) {
@@ -345,7 +468,7 @@ namespace bdft_tests {
         nda::array<ComplexType, 2> X(thc.X(0, 0, ik)), Mk(M(it, 0, stars.k.slot[ik], nda::ellipsis{}));
         nda::blas::gemm(ComplexType(1), X, Mk, ComplexType(0), XM);
         nda::blas::gemm(ComplexType(1), XM, nda::dagger(X), ComplexType(0), A);
-        const double sign = (vector ? stars.k.sign[i] : 1.0) * (tr_odd && stars.k.anti[i] ? -1.0 : 1.0);
+        const ComplexType sign = std::conj(c.chi[stars.k.operation[i]]) * double(stars.k.anti[i] ? c.eta : 1);
         for (long P = 0; P < NP; ++P) for (long Q = 0; Q < NP; ++Q) {
           const long gP = stars.piv.k_perm(i, P), gQ = stars.piv.k_perm(i, Q);
           ComplexType image = sign * stars.piv.k_phase(i, P) * std::conj(stars.piv.k_phase(i, Q)) * (stars.k.anti[i] ? A(gQ, gP) : A(gP, gQ));
@@ -356,21 +479,22 @@ namespace bdft_tests {
       return std::sqrt(num / den);
     };
 
-    // 3. Scalar and vector sources, even and odd under time reversal
+    // 3. χ = 1 and χ = det R, η = ±1
     using view_5d_t = nda::array_view<ComplexType, 5>;
     auto sM = math::shm::make_shared_array<view_5d_t>(*mpi, {nt, 1, nrep, nb, nb});
     std::srand(7);
     auto random = [] { return ComplexType(std::rand() / double(RAND_MAX) - 0.5, std::rand() / double(RAND_MAX) - 0.5); };
-    for (bool vector : {false, true}) for (bool tr_odd : {false, true}) {
+    for (auto const* chi : {&one, &det}) for (int eta : {1, -1}) {
+      const star_character c{*chi, eta};
       auto M = sM.local();
       for (auto& x : M) x = random();
-      const double before = defect(M, vector, tr_odd);
-      const double removed = stars.project_little_group(*mpi, sM, vector, tr_odd);
-      const double after = defect(M, vector, tr_odd);
+      const double before = defect(M, c);
+      const double removed = stars.project_little_group(*mpi, sM, c);
+      const double after = defect(M, c);
       for (auto& x : M) x += 1e-10 * random();
-      const double removed_noise = stars.project_little_group(*mpi, sM, vector, tr_odd);
-      app_log(2, "project_little_group_field_stars: vector {}, tr_odd {}: defect {:.3e} -> {:.3e}, removed {:.3e}, then {:.3e}",
-              vector, tr_odd, before, after, removed, removed_noise);
+      const double removed_noise = stars.project_little_group(*mpi, sM, c);
+      app_log(2, "project_little_group_response_stars: chi = det {}, eta {}: defect {:.3e} -> {:.3e}, removed {:.3e}, then {:.3e}",
+              chi == &det, eta, before, after, removed, removed_noise);
       REQUIRE(before > 1e-1);
       REQUIRE(removed > 1e-1);
       REQUIRE(after < 1e-12);
@@ -627,8 +751,7 @@ namespace bdft_tests {
   // the union of the pair masks of all tiles and 0 elsewhere (a sentinel on the inactive entries of the tile). Synthetic X (a stand-in for the THC reader: any
   // number of spins and pivots), the k list of 3 entries with X(k+1) on the left, ragged tiles (pivot_pair_mask_t::a2p_groups, L = 2), every (np_P, np_Q) grid
   // with np_P np_Q = np, with Np = 37, 2 and 1 pivots (np_P, np_Q > Np leaves empty tiles on several grid rows, which must not share a communicator), ns = 1 and
-  // 2, one batch, one k per batch, and a Y budget between the tiles of
-  // different NP_loc (the number of batches must not depend on the rank). The projection is added twice. Relative L2 difference
+  // 2. The projection is added twice. Relative L2 difference
   // over the list, round-off only; also into a window without the tau axis. Negative control: the projection with k_left = k_right differs from the reference by O(1).
   TEST_CASE("two_stage_a2p_synthetic", "[methods][thc][gw]") {
     auto& mpi = utils::make_unit_test_mpi_context();
@@ -653,7 +776,7 @@ namespace bdft_tests {
     for (long NP : {37L, 2L, 1L}) for (long ns : {1L, 2L}) {
       fake_thc_t thc{NP, nbnd};
       auto Sigma_PQ = [&](long is, long ik, long P, long Q) { return ComplexType(std::sin(0.7 * P + 1.9 * Q + ik + 2 * is), std::cos(1.1 * P - 0.6 * Q + 0.5 * ik)); };
-      for (long Y_budget : {0L, 1L, -1L}) for (bool wrong_left : {false, true}) {
+      for (bool wrong_left : {false, true}) {
         for (int np_P = 1; np_P <= np; ++np_P) {
           if (np % np_P != 0) continue;
           int np_Q = np / np_P;
@@ -681,13 +804,9 @@ namespace bdft_tests {
           sc::thc_solver_comm::a2p_k_list_t kl;
           for (long k : reps) { kl.k_aux.push_back(k); kl.k_right.push_back(k); kl.k_left.push_back(wrong_left ? k : (k + 1) % nkpts); }
           kl.nk_out = nk_out;
-          // Y budget 1 element: one k per batch; -1: the whole list fits for the smallest tile of the grid but not for the largest one
-          long NPl_min = NP;
-          for (int i = 0; i < np_P; ++i) NPl_min = std::min(NPl_min, cut_end(np_P, i) - cut(np_P, i));
-          long budget = Y_budget >= 0 ? Y_budget : std::max(1L, nlist * ns * NPl_min * nbnd);
           math::shm::shared_array<nda::array<ComplexType, 5>> sS(std::addressof(node_comm), {2, ns, nk_out, nbnd, nbnd}, false);
           sS.set_zero();
-          sc::thc_solver_comm::two_stage_a2p_t a2p(mpi->comm, np_Q, P0, Q0, NPl, ns, nbnd, kl, budget);
+          sc::thc_solver_comm::two_stage_a2p_t a2p(mpi->comm, np_Q, P0, Q0, NPl, ns, nbnd, kl);
           sS.win().fence();
           a2p.project(Sigma_tile, thc, groups, sS, 1, timer, "", "", "", "");
           a2p.project(Sigma_tile, thc, groups, sS, 1, timer, "", "", "", "");   // the window is added to: twice the projection
@@ -715,7 +834,7 @@ namespace bdft_tests {
           if (wrong_left) {
             REQUIRE(rel > 1e-2);   // negative control
           } else {
-            app_log(2, "two_stage_a2p: Np {}, ns {}, grid {} x {}, Y budget {}: {:.3e}", NP, ns, np_P, np_Q, Y_budget, rel);
+            app_log(2, "two_stage_a2p: Np {}, ns {}, grid {} x {}: {:.3e}", NP, ns, np_P, np_Q, rel);
             REQUIRE(rel < 1e-13);
             REQUIRE(std::sqrt(n_diff4 / n_ref) < 1e-13);   // the window without the tau axis holds half of that sum
           }
@@ -821,16 +940,21 @@ namespace bdft_tests {
     REQUIRE(solvers::scr_coulomb_t::pivot_permutation_ineligibility(*mf, false, false).find("in core") != std::string::npos);
   }
 
-  // fits_in_node_memory at the boundary: with 0.6 of the free memory of the node the cache fits alone, and does not fit together with
-  // other arrays of the same size (the margin of 0.4 covers the change of the free memory between the reads).
+  // fits_in_node_memory at the boundary: with 0.6 of the memory left to the job on the node the cache fits alone, and does not fit together with
+  // other arrays of the same size (the margin of 0.4 covers the change of the free memory between the reads). In a Slurm job the memory limit is
+  // below the free memory of an idle node: a cache between the two does not fit.
   TEST_CASE("fits_in_node_memory_boundary", "[methods][thc][gw][pivot_permutation]") {
     auto& mpi = utils::make_unit_test_mpi_context();
-    double avail_node = 0.0;   // free memory of this node, as read by the node root
-    if (mpi->node_comm.root()) avail_node = double(utils::read_proc_mem().mem_available_kb) * 1024.0;
-    mpi->node_comm.broadcast_n(&avail_node, 1, 0);
+    std::array<double, 2> left = utils::node_memory_left();
+    mpi->node_comm.broadcast_n(left.data(), 2, 0);
+    const double avail_node = std::min(left[0], left[1]);   // memory left to the job on this node, as read by the node root
     double cache_per_rank = 0.6 * avail_node / double(mpi->node_comm.size());
     REQUIRE(solvers::scr_coulomb_t::fits_in_node_memory(*mpi, cache_per_rank, 0.0));
     REQUIRE(not solvers::scr_coulomb_t::fits_in_node_memory(*mpi, cache_per_rank, cache_per_rank));
+    if (1.02 * left[1] < left[0]) {
+      REQUIRE(not solvers::scr_coulomb_t::fits_in_node_memory(*mpi, 1.02 * left[1] / double(mpi->node_comm.size()), 0.0));
+    } else if (mpi->comm.root())
+      WARN("the memory limit of the job is not below the free memory: its use is not tested here");
   }
 
   // head of the inverse dielectric function. The fast symmetry path (pivot_permutation) computes one of the blocks (o, o') and (o', o) of
@@ -942,6 +1066,136 @@ namespace bdft_tests {
     app_log(2, "new cache after a change of G vs no cache: Sigma {:.3e}", s_sigma);
     REQUIRE(s_sigma < 1e-12);
     cleanup();
+  }
+
+  // scGW iteration from G0 for mean fields with fractional translations (He3 in P3_121: screws; diamond Si: glides and
+  // zone-boundary q with a projective little group). Per crystal, one THC with orbit-closed pivots and three runs:
+  //  fast:  pivot_permutation (pair orbits, irrep blocks of the little groups), symmetry mean field;
+  //  dense: the same THC without pivot_permutation;
+  //  twin:  the mean field without symmetry (the same QE input with nosym and noinv) on the same pivots, dense.
+  // fast against dense: Sigma, F, Dm, eps_inv head (relative L2) and energies. fast against twin: energies and, at every
+  // IBZ k, the traces of Sigma, F, Dm over the degenerate multiplets (invariant under the choice of orbitals).
+  // The THC mesh must be that of both mean fields: ecut = f ecutrho with f = 0.82 (He3) and 1 (Si).
+  TEST_CASE("thc_gw_nonsymmorphic_qe", "[methods][thc][gw][qe][nonsymmorphic]") {
+    auto& mpi = utils::make_unit_test_mpi_context();
+    imag_axes_ft::IAFT ft(100, 8.0, imag_axes_ft::ir_basis, "medium");
+    for (auto const& [name, ecut_factor] : {std::pair<std::string, double>{"qe_he3_p3121", 0.82}, {"qe_si222_oh", 1.0}}) {
+      // 1. both mean fields with the largest band count that splits no multiplet of the twin
+      auto full = mf::default_MF(mpi, name + "_nosym", mf::h5_input_type);
+      long nb = full.nbnd() - 1;
+      auto split = [&](long n) {
+        for (long k = 0; k < full.nkpts(); ++k)
+          if (full.eigval()(0, k, n) - full.eigval()(0, k, n - 1) < 1e-3) return true;
+        return false;
+      };
+      while (nb > 1 and split(nb)) --nb;
+      auto load = [&](std::string const& key) {
+        auto [outdir, prefix] = utils::utest_filename(key);
+        return std::make_shared<mf::MF>(mf::make_MF(mpi, mf::qe_source, outdir, prefix, mf::h5_input_type, 0.0, int(nb)));
+      };
+      auto mf_sym = load(name), mf_nosym = load(name + "_nosym");
+      long nk = mf_sym->nkpts_ibz();
+      REQUIRE(utils::has_translation(mf_sym->symm_list()));
+      REQUIRE(nk < mf_sym->nkpts());
+      REQUIRE(mf_nosym->nkpts_ibz() == mf_sym->nkpts());
+
+      // 2. THC on the same pivots
+      double ecut = ecut_factor * mf_sym->ecutrho();
+      std::string pivots = "pivots_gw_" + name + ".h5";
+      auto pp = methods::make_thc_ptree(ecut, 8, 1024, 1e-3);
+      pp.put("save", pivots);
+      pp.put("ecut_center", "q");
+      pp.put("pivot_selection", "orbit_closed");
+      methods::make_thc_pivots(mf_sym, pp);
+      mpi->comm.barrier();
+      auto pt = methods::make_thc_reader_ptree(0, "", "incore", "", "bdft", 1e-3, ecut, 8, 1024);
+      pt.put("pivot_file", pivots);
+      pt.put("ecut_center", "q");
+      thc_reader_t thc_sym(mf_sym, pt), thc_nosym(mf_nosym, pt);
+      REQUIRE(thc_sym.Np() == thc_nosym.Np());
+
+      // 3. one scGW iteration
+      struct result_t { nda::array<ComplexType, 5> Sigma; nda::array<ComplexType, 4> F, Dm; nda::array<ComplexType, 1> head; double e_hf, e_corr; };
+      auto run = [&](std::shared_ptr<mf::MF>& mf, thc_reader_t& thc, bool fast, std::string const& prefix) {
+        solvers::hf_t hf("ignore_g0", fast);
+        solvers::gw_t gw(&ft, "ignore_g0", prefix, fast);
+        solvers::scr_coulomb_t scr_eri(&ft, "rpa", "ignore_g0", fast);
+        simple_dyson dyson(mf.get(), &ft);
+        MBState mb_state(mpi, ft, prefix);
+        auto eri = mb_eri_t(thc, thc);
+        iter_scf::iter_scf_t iter_sol("damping");
+        auto [e_hf, e_corr] = scf_loop(mb_state, dyson, eri, ft, solvers::mb_solver_t(&hf, &gw, &scr_eri), &iter_sol,
+                                       1, false, 1e-9, true);
+        // the paths that ran: these timers are started by the pivot_permutation kernels only
+        auto ran = [](utils::TimerManager& t, std::string const& name) { return t.has(name) and t.elapsed(name) > 0.0; };
+        REQUIRE(ran(hf.timer(), "SETUP") == fast);
+        REQUIRE(ran(gw.timer(), "SIGMA_UNPACK_ORBITS") == fast);
+        REQUIRE(ran(scr_eri.timer(), "PI_UNPACK_ORBITS") == fast);
+        result_t r{nda::array<ComplexType, 5>(mb_state.sSigma_tskij->local()), nda::array<ComplexType, 4>(mb_state.sF_skij->local()),
+                   nda::array<ComplexType, 4>(mb_state.sDm_skij->local()), nda::array<ComplexType, 1>(*mb_state.eps_inv_head), e_hf, e_corr};
+        mpi->comm.barrier();
+        if (mpi->comm.root()) std::remove((prefix + ".mbpt.h5").c_str());
+        mpi->comm.barrier();
+        return r;
+      };
+      REQUIRE(solvers::scr_coulomb_t::pivot_permutation_ineligibility(*mf_sym, thc_sym.dZ_incore(), false).empty());
+      auto fast = run(mf_sym, thc_sym, true, "coqui_ns_fast");
+      auto dense = run(mf_sym, thc_sym, false, "coqui_ns_dense");
+      auto twin = run(mf_nosym, thc_nosym, false, "coqui_ns_nosym");
+
+      // 4. fast against dense (same orbitals)
+      auto rel = [](auto const& A, auto const& B) {
+        double d = 0.0, n = 0.0;
+        for (long i = 0; i < A.size(); ++i) { d += std::norm(A.data()[i] - B.data()[i]); n += std::norm(B.data()[i]); }
+        return std::sqrt(d / n);
+      };
+      double d_sigma = rel(fast.Sigma, dense.Sigma), d_F = rel(fast.F, dense.F), d_Dm = rel(fast.Dm, dense.Dm), d_head = rel(fast.head, dense.head);
+      double d_e = std::max(std::abs(fast.e_hf - dense.e_hf), std::abs(fast.e_corr - dense.e_corr));
+      app_log(0, "{}: Np {}, fast vs dense: Sigma {:.3e}, F {:.3e}, Dm {:.3e}, eps_inv_head {:.3e}, |dE| {:.3e}", name, thc_sym.Np(),
+              d_sigma, d_F, d_Dm, d_head, d_e);
+
+      // 5. fast against the twin: multiplet traces at the IBZ k of the symmetry mean field
+      nda::array<double, 2> ks = mf_sym->kpts_crystal(), kn = mf_nosym->kpts_crystal();
+      std::vector<long> k_of(nk, -1);
+      for (long k = 0; k < nk; ++k)
+        for (long j = 0; j < kn.extent(0); ++j) {
+          double d = 0.0;
+          for (int a = 0; a < 3; ++a) d += std::abs(ks(k, a) - kn(j, a) - std::round(ks(k, a) - kn(j, a)));
+          if (d < 1e-6) k_of[k] = j;
+        }
+      auto traces = [&](auto const& A, bool is_twin) {
+        std::vector<ComplexType> t;
+        for (long k = 0; k < nk; ++k) {
+          REQUIRE(k_of[k] >= 0);
+          long ik = is_twin ? k_of[k] : k, lo = 0;
+          for (long n = 1; n <= nb; ++n) {
+            if (n < nb and mf_sym->eigval()(0, k, n) - mf_sym->eigval()(0, k, n - 1) < 1e-4) continue;
+            if constexpr (nda::get_rank<decltype(A)> == 5) {
+              for (long it = 0; it < A.extent(0); ++it) {
+                ComplexType x = 0.0;
+                for (long i = lo; i < n; ++i) x += A(it, 0, ik, i, i);
+                t.push_back(x);
+              }
+            } else {
+              ComplexType x = 0.0;
+              for (long i = lo; i < n; ++i) x += A(0, ik, i, i);
+              t.push_back(x);
+            }
+            lo = n;
+          }
+        }
+        return nda::array<ComplexType, 1>(nda::basic_array_view<ComplexType, 1, nda::C_layout>({long(t.size())}, t.data()));
+      };
+      double t_sigma = rel(traces(fast.Sigma, false), traces(twin.Sigma, true)), t_F = rel(traces(fast.F, false), traces(twin.F, true));
+      double t_Dm = rel(traces(fast.Dm, false), traces(twin.Dm, true));
+      double t_e = std::max(std::abs(fast.e_hf - twin.e_hf), std::abs(fast.e_corr - twin.e_corr));
+      app_log(0, "{}: fast vs twin without symmetry: Sigma {:.3e}, F {:.3e}, Dm {:.3e}, |dE| {:.3e}", name, t_sigma, t_F, t_Dm, t_e);
+      // round-off: measured at most 8e-12 in every one of these
+      for (double d : {d_sigma, d_F, d_Dm, d_head, d_e, t_sigma, t_F, t_Dm, t_e}) REQUIRE(d < 1e-9);
+      mpi->comm.barrier();
+      if (mpi->comm.root()) std::remove(pivots.c_str());
+      mpi->comm.barrier();
+    }
   }
 
   TEST_CASE("thc_rpa_qe", "[methods][thc][rpa][qe]") {

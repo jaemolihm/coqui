@@ -170,7 +170,6 @@ auto scdm(utils::mpi_context_t<mpi3::communicator> &mpi, mf::MF &mf, ptree const
   auto fft2gv = wfc_g->fft_to_gv();
   auto gvecs = wfc_g->g_vectors();
   nda::array<long,1> k2g(wfc_g->size());
-  nda::array<ComplexType,1> *Xft = nullptr;
   long isp = 0;
   auto rho_g = grids::truncated_g_grid( mf.ecutrho(), mf.fft_grid_dim(), mf.recv() );
   auto mesh = rho_g.mesh();
@@ -257,7 +256,7 @@ auto scdm(utils::mpi_context_t<mpi3::communicator> &mpi, mf::MF &mf, ptree const
         // for dG = wann_kp(ik,all)-mf.kpts_crystal(kl) 
         utils::transform_k2g(false, mf.symm_list(0),
                              mf.kpts_crystal(kl)-wann_kp(ik,all),
-                             wfc_g->mesh(), wann_kp(ik,all), k2g, Xft);
+                             wfc_g->mesh(), k2g);
         for(auto [j,m] : itertools::enumerate(k2g))
           buff_r(j) = buff_w(fft2gv(m)); 
         buff_w() = buff_r(nda::range(wfc_g->size())); 

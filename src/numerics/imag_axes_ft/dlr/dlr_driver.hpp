@@ -663,12 +663,19 @@ namespace imag_axes_ft {
         tau_mesh_b() = tau_mesh_f;
 
         // get DLR imaginary frequency objects
-        _if_ops_f = cppdlr::imfreq_ops(lambda, dlr_rf, cppdlr::Fermion, cppdlr::SYM);
-        _if_ops_b = cppdlr::imfreq_ops(lambda, dlr_rf, cppdlr::Boson, cppdlr::SYM);
-
         if (dlr_nodes == "value_based") {
-          _if_ops_f = imfreq_ops_on_nodes(_if_ops_f, select_matsubara_nodes(_if_ops_f, imag_axes_ft::fermion), imag_axes_ft::fermion);
-          _if_ops_b = imfreq_ops_on_nodes(_if_ops_b, select_matsubara_nodes(_if_ops_b, imag_axes_ft::boson), imag_axes_ft::boson);
+          // Objects without nodes: the selection evaluates the kernel at the poles only (build_evalvec). The other constructor
+          // selects its own nodes among all |n| <= nmax by a Gram-Schmidt that takes seconds at Lambda ~ 1e5.
+          auto on_poles = [&](cppdlr::statistic_t statistic) {
+            return cppdlr::imfreq_ops(lambda, dlr_rf, statistic, nda::vector<int>(0), nda::matrix<ComplexType>(0, dlr_rank),
+                                      nda::matrix<ComplexType>(0, 0), nda::vector<int>(0));
+          };
+          auto poles_f = on_poles(cppdlr::Fermion), poles_b = on_poles(cppdlr::Boson);
+          _if_ops_f = imfreq_ops_on_nodes(poles_f, select_matsubara_nodes(poles_f, imag_axes_ft::fermion), imag_axes_ft::fermion);
+          _if_ops_b = imfreq_ops_on_nodes(poles_b, select_matsubara_nodes(poles_b, imag_axes_ft::boson), imag_axes_ft::boson);
+        } else {
+          _if_ops_f = cppdlr::imfreq_ops(lambda, dlr_rf, cppdlr::Fermion, cppdlr::SYM);
+          _if_ops_b = cppdlr::imfreq_ops(lambda, dlr_rf, cppdlr::Boson, cppdlr::SYM);
         }
 
         nw_f = _if_ops_f.get_ifnodes().size();

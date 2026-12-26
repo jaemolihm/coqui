@@ -113,7 +113,7 @@ public:
     _context->comm.barrier();
   }
 
-  /// Construct from caller-provided pre-unfolded H0 and S shared arrays (full-BZ view: field_ibz, Mf.full_bz_view).
+  /// Construct from caller-provided pre-unfolded H0 and S shared arrays (full-BZ view: run_lr_efield, Mf.full_bz_view).
   simple_dyson(mf::MF* MF, imag_axes_ft::IAFT* FT,
                sArray_t<Array_view_4D_t>&& sH0_skij,
                sArray_t<Array_view_4D_t>&& sS_skij,

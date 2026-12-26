@@ -39,7 +39,7 @@
 
 #include "numerics/imag_axes_ft/IAFT.hpp"
 #include "methods/ERI/detail/concepts.hpp"
-#include "methods/ERI/lr_field_stars.hpp"
+#include "methods/ERI/response_stars.hpp"
 #include "methods/scr_coulomb/lr_w_irrep.hpp"
 #include "methods/scr_coulomb/scr_coulomb_fourier_t.h"
 #include "methods/scr_coulomb/wq_tail_balance.hpp"
@@ -64,7 +64,7 @@ namespace solvers {
   class lr_scr_coulomb_t {
   public:
     long n_field_slots() const { return long(_reps().size()); }
-    void set_field_stars(lr_field_stars const& stars) { _stars = &stars; }
+    void set_stars(response_stars const& stars) { _stars = &stars; }
 
     // Concrete LR distributed-array type (host, mpi3); used by the W_full(q+Q)
     // member cache below.
@@ -102,26 +102,30 @@ namespace solvers {
      * representatives, and the balance and the lent rows are built on those. Valid for a TR-even static
      * perturbation (ΔΠ(-(q+Q)) = ΔΠ(q)^T) and W(-q) = W(q)^T.
      *
-     * With field stars (field_ibz) W_full is the compact field W, one q row per representative, and the Dyson runs on it.
+     * With response stars W_full is the compact field W, one q row per representative, and the Dyson runs on it. At Q != 0
+     * the caller gives W_full(q+Q) of the same rows on the same layout (star_W_builder writes both).
      *
-     * With `blocks` (and no field stars) every rank needs whole matrices. If ft_buffer_dist of the q slots splits them over
+     * With `blocks` (and no response stars) every rank needs whole matrices. If ft_buffer_dist of the q slots splits them over
      * (P, Q) tiles, W_full(q) and W_full(q+Q) of the slots are copied to a layout with one rank per matrix: contiguous q
      * pools for np <= n_slots, the frequency rectangles of the cache (blocks->frequency_W) for n_slots < np <= nw*n_slots.
      * With more ranks than (iω, q) matrices the products stay dense.
      *
      * @param dW_full_wqPQ - [IN] W_full(iω) on the q-dist distribution (scr_coulomb_fourier_t::ft_buffer_dist), not consumed;
-     *                       with field stars in the frequency layout of `blocks`, it must be blocks->frequency_W
+     *                       with response stars in the frequency layout of `blocks`, it must be blocks->frequency_W
      * @param thc          - [IN] THC-ERI handler
      * @param tr_pairing   - [IN] evaluate ΔW on the representatives of the TR pairs only
      * @param blocks       - [IN] a fresh cache, built here once (one cache per lr_driver)
      * @param ranks_per_node - [IN] mpi_context_t::ranks_per_node of the LR communicator, for the q-local τ layouts
+     * @param dW_full_qpQ_wqPQ - [IN] response stars at Q != 0 only: W_full(q+Q) of the rows of dW_full_wqPQ, read by the
+     *                       solves without a copy, so it must outlive them
      */
     void build_W_full_operands(const dArr4D_concrete_t& dW_full_wqPQ, THC_ERI auto& thc, bool tr_pairing = false,
                                std::shared_ptr<lr_w_irrep_cache> blocks = {},
-                               long ranks_per_node = 0);
+                               long ranks_per_node = 0,
+                               const dArr4D_concrete_t* dW_full_qpQ_wqPQ = nullptr);
 
     /**
-     * Whether build_W_full_operands with irrep blocks (no field stars) copies the W(q) operands of the Dyson to its own
+     * Whether build_W_full_operands with irrep blocks (no response stars) copies the W(q) operands of the Dyson to its own
      * layout: ft_buffer_dist of the n_slots q points splits the matrices over (P, Q) tiles, and there are at least as many
      * (iω, q) matrices as ranks. Also read by the memory estimate of lr_driver.
      */
@@ -135,7 +139,7 @@ namespace solvers {
      * Input: dDeltaPi_tqPQ in q-local (τ-dist) distribution.
      * On output: dDeltaPi_tqPQ is overwritten with ΔW_c(τ) in q-local distribution.
      *
-     * With field stars, ΔΠ and W_full are both on the representative slots and the Dyson runs on them directly.
+     * With response stars, ΔΠ and W_full are both on the representative slots and the Dyson runs on them directly.
      * With tr_pairing (build_W_full_operands) the Dyson runs on the representatives of the pairs {q, -(q+Q)},
      * and ΔW(τ, -(q+Q)) = ΔW(τ, q)^T fills the other q points. Every call checks the pair relation of ΔΠ, or, when ΔΠ
      * comes masked (pi_masked), completes the representatives: ΔΠ(q) = M ⊙ ΔΠ(q) + (M ⊙ ΔΠ(-(q+Q)))^T.
@@ -152,7 +156,22 @@ namespace solvers {
         memory::darray_t<local_Array_t, communicator_t>& dDeltaPi_tqPQ,
         const dW_full_t& dW_full_wqPQ,
         THC_ERI auto& thc,
-        bool pi_masked = false);
+        bool pi_masked = false,
+        bool fill_tiles = true);
+
+    /// ΔW on the node-shared τ plane of this node: set if the last solve_lr_dyson_W solved on the node planes and Σ takes
+    /// its representatives from them. dDeltaPi_tqPQ then holds ΔW as well only if that solve had fill_tiles.
+    std::optional<lr_node_W> plane_dW() const {
+      if (!_plane_dW_t0) return std::nullopt;
+      auto const& plane = _blocks->tau_plane ? *_blocks->tau_plane : *_blocks->omega_plane;
+      return lr_node_W{nda::array_const_view<ComplexType,4>(plane.local()), *_plane_dW_t0};
+    }
+
+    /// Time of each rank in the W products (lr_dyson_W_in_place) over all solves, with the hosts. Collective over comm.
+    void print_pool_times(boost::mpi3::communicator& comm) {
+      if (_Timer.number_of_calls("EVALUATE_LR_W") > 0)
+        utils::log_pool_times(comm, "LR W products", _Timer.elapsed("EVALUATE_LR_W"));
+    }
 
     /**
      * LR W Dyson in Matsubara frequency space (in-place).
@@ -220,8 +239,15 @@ namespace solvers {
               _Timer.elapsed("LR_W_BASIS"), _Timer.elapsed("LR_W_BLOCK_MULT"));
     }
     app_log(level, "{0}  - LR W FT (τ→ω):              {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("LR_W_FT_TAU_TO_W"), _Timer.number_of_calls("LR_W_FT_TAU_TO_W"));
-    app_log(level, "{0}    - shared plane stage copies: {1:8.3f} sec, shared FT gemms: {2:8.3f} sec (with node syncs)", indent,
+    app_log(level, "{0}    - node planes: stage copies {1:8.3f} sec, FT gemms {2:8.3f} sec (with node syncs)", indent,
             _Timer.elapsed("LR_W_FT_STAGE"), _Timer.elapsed("LR_W_FT_TRANSFORM"));
+    if (_Timer.number_of_calls("LR_W_NODE_WAIT") > 0)
+      app_log(level, "{}    - wait for the slowest node before the backward exchange: {:8.3f} sec", indent,
+              _Timer.elapsed("LR_W_NODE_WAIT"));
+    if (_Timer.number_of_calls("LR_W_NODE_EXCHANGE") > 0)
+      app_log(level, "{}    - exchange of the planes between the nodes: {:8.3f} sec  {:4d} calls, {:.2f} GiB left this node, {:.2f} GB/s",
+              indent, _Timer.elapsed("LR_W_NODE_EXCHANGE"), _Timer.number_of_calls("LR_W_NODE_EXCHANGE"),
+              _exchange_bytes / double(1L << 30), _exchange_bytes / 1e9 / _Timer.elapsed("LR_W_NODE_EXCHANGE"));
     app_log(level, "{0}  - LR W Dyson (iω):            {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("EVALUATE_LR_W"), _Timer.number_of_calls("EVALUATE_LR_W"));
     app_log(level, "{0}  - LR W (q+Q)-operand comm:    {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("LR_W_COMM_QPQ"), _Timer.number_of_calls("LR_W_COMM_QPQ"));
     app_log(level, "{0}  - LR W setup lent W_full rows:{1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("LR_W_COMM_BALANCE"), _Timer.number_of_calls("LR_W_COMM_BALANCE"));
@@ -233,7 +259,7 @@ namespace solvers {
   }
 
   private:
-    lr_field_stars const* _stars = nullptr;
+    response_stars const* _stars = nullptr;
     std::vector<long> const& _reps() const {
       static const std::vector<long> empty;
       return _stars ? _stars->q.representatives : (_pairs ? _pairs->reps : empty);
@@ -252,13 +278,17 @@ namespace solvers {
     nda::array<int, 1> _kpq_map;       // iq → iq+q_pert (full BZ); only built for Q≠Γ
 
     // q-shifted W_full(q+Q) for the Q≠Γ Dyson. Built once during setup and reused during
-    // LR iterations. Empty for Q=Γ (the operand is then W_full itself).
+    // LR iterations. Empty for Q=Γ (the operand is then W_full itself) and with response stars (the caller's, _W_qpQ).
     std::optional<dArr4D_concrete_t> _dW_full_qpQ_wqPQ;
+    /// The W_full(q+Q) operand of the Dyson at Q != 0: _dW_full_qpQ_wqPQ, or with response stars the caller's
+    const dArr4D_concrete_t* _W_qpQ = nullptr;
     // Tail balance of the q-dist layout and the W_full(q), W_full(q+Q) rows of the borrowed matrices
     // (build_W_full_operands); the W_full(q+Q) rows stay empty for Q=Γ.
     std::optional<wq_tail_balance_t> _balance;
     std::optional<mpi3::communicator> _pool_comm;
     long _ranks_per_node = 0;          // mpi_context_t::ranks_per_node of the LR communicator (build_W_full_operands)
+    std::optional<long> _plane_dW_t0;  // set iff ΔW of the last solve is read from the τ plane; its first τ (plane_dW)
+    double _exchange_bytes = 0;        // bytes of the planes that left this node (LR_W_NODE_EXCHANGE), over all solves
     nda::array<ComplexType, 3> _W_full_borrowed;
     nda::array<ComplexType, 3> _W_full_qpQ_borrowed;
 
@@ -307,7 +337,7 @@ namespace solvers {
     /// The Dyson ΔΠ(τ) → ΔW(τ) on the arrays given: the operands are the member caches built for dW_wqPQ's layout
     template<nda::MemoryArrayOfRank<4> local_Array_t, typename communicator_t, typename dW_full_t>
     void _solve_lr_dyson_W_on(memory::darray_t<local_Array_t, communicator_t>& dDeltaPi_tqPQ,
-                              const dW_full_t& dW_wqPQ, THC_ERI auto& thc);
+                              const dW_full_t& dW_wqPQ, THC_ERI auto& thc, bool fill_tiles = true);
 
   }; // lr_scr_coulomb_t
 

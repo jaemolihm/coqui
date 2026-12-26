@@ -28,7 +28,6 @@ namespace detail {
     nda::stack_array<int, 3> mesh;
     mesh()=0;
     utils::check(sys.nspin==1 or sys.nspin==2, "Error: Invalid nspin:{}",sys.nspin);
-    //nda::array<ComplexType,1> *Xft = nullptr;
     nda::stack_array<double, 3> Gs;
     Gs() = 0; // in case PBC shift is needed
     nda::array<int,2> miller;

@@ -1,5 +1,6 @@
 #ifndef COQUI_LR_W_LEG_HPP
 #define COQUI_LR_W_LEG_HPP
+#include <algorithm>
 #include "methods/ERI/little_group_basis.hpp"
 #include "utilities/Timer.hpp"
 
@@ -69,10 +70,18 @@ struct lr_w_leg {
   std::vector<double> real_blocks;          // B_i of the lg_real irreps (exactly real), back to back in irrep order (real_offset)
   std::vector<long> block_offset, real_offset;   // offset of irrep i in blocks / real_blocks (-1 if i is of the other kind)
   nda::array<ComplexType, 2> dense_W;
+  /// Leg of an image W(Sq) (use_shared): the blocks are those of the parent matrix, stored in node-shared memory at these
+  /// addresses in the layout of `blocks` and `real_blocks`, which stay empty
+  ComplexType const* shared_blocks = nullptr;
+  double const* shared_real = nullptr;
+  bool transposed = false;  ///< true: every block of the leg is B_i^T (antiunitary image)
 
-  /// Sizes `blocks`, `real_blocks` and the offsets for the irreps of b. Called by setup and, for a leg whose blocks are
-  /// received from another rank, before the receive.
-  void allocate_blocks(little_group_basis_t const& b) {
+  bool has_real() const {
+    return std::any_of(real_offset.begin(), real_offset.end(), [](long o) { return o >= 0; });
+  }
+
+  /// Offsets of the blocks of the irreps of b in `blocks` and `real_blocks`; returns the two sizes
+  std::pair<long, long> set_offsets(little_group_basis_t const& b) {
     block_offset.assign(b.n_irrep(), -1);
     real_offset.assign(b.n_irrep(), -1);
     long n_complex = 0, n_real = 0;
@@ -81,8 +90,24 @@ struct lr_w_leg {
       if (b.irrep_kind[i] == lg_real) { real_offset[i] = n_real; n_real += m2; }
       else { block_offset[i] = n_complex; n_complex += m2; }
     }
+    return {n_complex, n_real};
+  }
+
+  /// Sizes `blocks`, `real_blocks` and the offsets for the irreps of b. Called by setup and, for a leg whose blocks are
+  /// received from another rank, before the receive.
+  void allocate_blocks(little_group_basis_t const& b) {
+    auto [n_complex, n_real] = set_offsets(b);
     blocks.resize(n_complex);
     real_blocks.resize(n_real);
+  }
+
+  /// Leg on the basis b of an image point with the shared blocks of the parent (lr_w_parent_blocks::set_leg)
+  void use_shared(little_group_basis_t const& b, ComplexType const* cplx, double const* real, bool transpose) {
+    basis = &b;
+    set_offsets(b);
+    shared_blocks = cplx;
+    shared_real = real;
+    transposed = transpose;
   }
 
   double setup(little_group_basis_t const& b, auto const& W, std::vector<ComplexType>& tmp,
@@ -163,27 +188,31 @@ struct lr_w_leg {
     }
     timer.stop("LR_W_BASIS");
     timer.start("LR_W_BLOCK_MULT");
+    ComplexType* cplx = shared_blocks ? const_cast<ComplexType*>(shared_blocks) : blocks.data();
+    double* real = shared_real ? const_cast<double*>(shared_real) : real_blocks.data();
+    // the right leg multiplies with B^T, and a transposed leg with the transpose of that
+    const bool trans = right != transposed;
     for (long i = 0; i < long(b.irrep_mult.size()); ++i) {
       long m = b.irrep_mult[i];
       if (b.irrep_kind[i] == lg_real) {
         // B_i is real: one dgemm on the rows viewed as 2n doubles
-        nda::array_view<double, 2> Br({m,m}, real_blocks.data()+real_offset[i]);
+        nda::array_view<double, 2> Br({m,m}, real+real_offset[i]);
         for (long r = 0; r < b.irrep_dim[i]; ++r) {
           long c = b.col0[i]+m*r;
-          // 2. out = B t (left) or B^T t (right)
+          // 2. out = B t or B^T t
           nda::array_view<double, 2> t({m, 2*n}, reinterpret_cast<double*>(T.data() + c*n));
           nda::array_view<double, 2> out({m, 2*n}, reinterpret_cast<double*>(X.data() + c*n));
-          if constexpr (right) nda::blas::gemm(1.0, nda::transpose(Br), t, 0.0, out);
+          if (trans) nda::blas::gemm(1.0, nda::transpose(Br), t, 0.0, out);
           else nda::blas::gemm(1.0, Br, t, 0.0, out);
         }
       } else {
-        nda::array_view<ComplexType, 2> B({m,m}, blocks.data()+block_offset[i]);
+        nda::array_view<ComplexType, 2> B({m,m}, cplx+block_offset[i]);
         for (long r = 0; r < b.irrep_dim[i]; ++r) {
           long c = b.col0[i]+m*r;
-          // 2. out = B t (left) or B^T t (right)
+          // 2. out = B t or B^T t
           auto t = T(nda::range(c,c+m), nda::range::all);
           auto out = X(nda::range(c,c+m), nda::range::all);
-          if constexpr (right) nda::blas::gemm(ComplexType(1), nda::transpose(B), t, ComplexType(0), out);
+          if (trans) nda::blas::gemm(ComplexType(1), nda::transpose(B), t, ComplexType(0), out);
           else nda::blas::gemm(ComplexType(1), B, t, ComplexType(0), out);
         }
       }

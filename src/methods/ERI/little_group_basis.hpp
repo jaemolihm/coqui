@@ -46,6 +46,10 @@ struct little_group_rep_t {
   long n_anti = 0;
   nda::array<long, 1> anti_perm;                  // pi_a(P)
   nda::array<ComplexType, 1> anti_theta;          // theta_a(P)
+  // the phases of the products (translations t_g of the operations S_g = {R_g|t_g}): D_g D_h = product_phase(g, h) D_k
+  // and A_0^2 = anti_square_phase D_k, D_k the element of the product of the operations; g, h run over ops
+  nda::array<ComplexType, 2> product_phase;       // exp(-2 pi i G_g.t_h), G_g = R_g^T x - x
+  ComplexType anti_square_phase = 1.0;            // exp(-2 pi i G_a.t_a), G_a = R_a^T x + x, a the first antiunitary element
 };
 
 /**
@@ -63,6 +67,14 @@ inline little_group_rep_t make_little_group_rep(pivot_symmetry_t const& ps, std:
   nda::array<double, 1> x(3), y(3);
   for (int a = 0; a < 3; ++a) x(a) = x_crys(a);
   utils::rspace_phase_factor(x, ps.mesh, ps.pivots, ph_x);
+  // exp(-2 pi i G.t) with G = y - s x the reciprocal lattice vector of y = R_g^T x and t the translation of operation h
+  auto translation_phase = [&](nda::array<double, 1> const& y_g, double s, long h) {
+    auto const t = symm_list[h].translation();
+    double Gt = 0.0;
+    for (int a = 0; a < 3; ++a) Gt += std::round(y_g(a) - s * x(a)) * t(a);
+    return std::exp(ComplexType(0.0, -2.0 * M_PI * Gt));
+  };
+  std::vector<nda::array<double, 1>> y_of_op;  // R_g^T x of the elements of H_x
   for (long g = 0; g < nsym; ++g) {
     // 1. y = R_g^T x; g is in H_x if y = x mod 1, and gT is antiunitary in the magnetic little group if y = -x mod 1
     //    (umklapp = false: y = x and y = -x)
@@ -78,6 +90,7 @@ inline little_group_rep_t make_little_group_rep(pivot_symmetry_t const& ps, std:
     utils::rspace_phase_factor(y, ps.mesh, ps.pivots, ph_y);
     if (in_anti) {
       if (rep.n_anti == 0) {
+        rep.anti_square_phase = translation_phase(y, -1.0, g);
         rep.anti_perm = nda::array<long, 1>(Np);
         rep.anti_theta = nda::array<ComplexType, 1>(Np);
         for (long P = 0; P < Np; ++P) {
@@ -89,6 +102,7 @@ inline little_group_rep_t make_little_group_rep(pivot_symmetry_t const& ps, std:
     }
     if (not in_H) continue;
     rep.ops.push_back(g);
+    y_of_op.push_back(y);
     rep.perm.emplace_back(Np);
     rep.theta.emplace_back(Np);
     for (long P = 0; P < Np; ++P) {
@@ -96,6 +110,9 @@ inline little_group_rep_t make_little_group_rep(pivot_symmetry_t const& ps, std:
       rep.theta.back()(P) = ph_x(P) / ph_y(ps.op_perm(g, P));
     }
   }
+  rep.product_phase = nda::array<ComplexType, 2>(rep.size(), rep.size());
+  for (long g = 0; g < rep.size(); ++g)
+    for (long h = 0; h < rep.size(); ++h) rep.product_phase(g, h) = translation_phase(y_of_op[g], 1.0, rep.ops[h]);
   return rep;
 }
 
@@ -187,17 +204,37 @@ inline double average_little_group_vector(little_group_rep_t const& rep, nda::ar
   return std::sqrt(diff / norm);
 }
 
-/// Largest deviation of {D_g} from a group (closure_defect) and the pair of elements (g, h) that attains it.
+/// Largest deviation of {D_g} from a true or projective representation and the pair of elements (g, h) that attains it.
 struct little_group_closure_t {
   double defect = 0.0;
   long g = 0, h = 0;
 };
 
 /**
- * Closure of {D_g} under products: for every pair (g, h) of H_x the product D_g D_h, (D_g D_h v)_P = theta_g(P)
- * theta_h(pi_g P) v_{pi_h pi_g P}, must equal some D_k of H_x. defect = max over (g, h) of the smallest max_P |phase of the
- * product - theta_k(P)| over the k with the same permutation (infinity if no k has it). A true (not projective)
- * representation has defect at round-off. Called by make_little_group_basis and its test.
+ * Smallest over the elements D_k of the little group of max_P |value(P) - c theta_k(P)|, among the k whose permutation is
+ * P -> image(P) (infinity if no k has it): the distance of the monomial matrix v_P -> value(P) v_{image(P)} from c times
+ * the group. Called by little_group_closure and little_group_antiunitary_square_defect.
+ */
+inline double little_group_phase_defect(little_group_rep_t const& rep, long Np, ComplexType c, auto&& image, auto&& value) {
+  double best = std::numeric_limits<double>::infinity();
+  for (long k = 0; k < rep.size(); ++k) {
+    double d = 0.0;
+    for (long P = 0; P < Np and d < best; ++P) {
+      if (rep.perm[k](P) != image(P)) { d = std::numeric_limits<double>::infinity(); break; }
+      d = std::max(d, std::abs(value(P) - c * rep.theta[k](P)));
+    }
+    best = std::min(best, d);
+  }
+  return best;
+}
+
+/**
+ * Closure of {D_g} under products: for every pair (g, h) of H_x the product D_g D_h,
+ * (D_g D_h v)_P = theta_g(P) theta_h(pi_g P) v_{pi_h pi_g P}, must equal c D_k for some D_k of H_x with the phase
+ * c = rep.product_phase(g, h) = exp(-2 pi i G_g.t_h), G_g = R_g^T x - x: 1 for symmorphic operations and inside the zone
+ * (a true representation), a root of unity at zone-boundary x with translations (projective representation). defect = max
+ * over (g, h) of the smallest max_P |phase of the product - c theta_k(P)| over the k with the same permutation (infinity if
+ * no k has it). Called by make_little_group_basis and its test.
  */
 inline little_group_closure_t little_group_closure(little_group_rep_t const& rep) {
   long nH = rep.size();
@@ -205,16 +242,9 @@ inline little_group_closure_t little_group_closure(little_group_rep_t const& rep
   little_group_closure_t out;
   for (long g = 0; g < nH; ++g)
     for (long h = 0; h < nH; ++h) {
-      double best = std::numeric_limits<double>::infinity();
-      for (long k = 0; k < nH; ++k) {
-        double d = 0.0;
-        for (long P = 0; P < Np and d < best; ++P) {
-          long Pg = rep.perm[g](P);
-          if (rep.perm[h](Pg) != rep.perm[k](P)) { d = std::numeric_limits<double>::infinity(); break; }
-          d = std::max(d, std::abs(rep.theta[g](P) * rep.theta[h](Pg) - rep.theta[k](P)));
-        }
-        best = std::min(best, d);
-      }
+      double best = little_group_phase_defect(
+          rep, Np, rep.product_phase(g, h), [&](long P) { return rep.perm[h](rep.perm[g](P)); },
+          [&](long P) { return rep.theta[g](P) * rep.theta[h](rep.perm[g](P)); });
       if (best > out.defect or (g == 0 and h == 0)) { out.defect = best; out.g = rep.ops[g]; out.h = rep.ops[h]; }
     }
   return out;
@@ -222,23 +252,15 @@ inline little_group_closure_t little_group_closure(little_group_rep_t const& rep
 
 /**
  * Defect of A_0^2 = D_a conj(D_a), (A_0^2 v)_P = theta_a(P) conj(theta_a(pi_a P)) v_{pi_a pi_a P}, being an element D_k of the
- * little group (0 without antiunitary elements; infinity if no k has the permutation pi_a pi_a). Called by
+ * little group times c = rep.anti_square_phase = exp(-2 pi i G_a.t_a), G_a = R_a^T x + x (c = -1 is possible with
+ * fractional translations). 0 without antiunitary elements; infinity if no k has the permutation pi_a pi_a. Called by
  * make_little_group_basis, which aborts above 1e-10.
  */
 inline double little_group_antiunitary_square_defect(little_group_rep_t const& rep) {
   if (rep.n_anti == 0) return 0.0;
-  long Np = rep.anti_perm.size();
-  double best = std::numeric_limits<double>::infinity();
-  for (long k = 0; k < rep.size(); ++k) {
-    double d = 0.0;
-    for (long P = 0; P < Np and d < best; ++P) {
-      long Pa = rep.anti_perm(P);
-      if (rep.perm[k](P) != rep.anti_perm(Pa)) { d = std::numeric_limits<double>::infinity(); break; }
-      d = std::max(d, std::abs(rep.anti_theta(P) * std::conj(rep.anti_theta(Pa)) - rep.theta[k](P)));
-    }
-    best = std::min(best, d);
-  }
-  return best;
+  return little_group_phase_defect(
+      rep, rep.anti_perm.size(), rep.anti_square_phase, [&](long P) { return rep.anti_perm(rep.anti_perm(P)); },
+      [&](long P) { return rep.anti_theta(P) * std::conj(rep.anti_theta(rep.anti_perm(P))); });
 }
 
 /**
@@ -319,12 +341,13 @@ struct little_group_basis_t {
 /**
  * Fills B.plan from the sparse columns of B: 1. components of the pivots by union-find over the rows of every column; 2. per block the
  * pivots, the columns and the dense F_g (a block must hold as many columns as pivots, U being unitary). Called by make_little_group_basis
- * and broadcast_little_group_basis, so that every basis carries its plan.
+ * and broadcast_little_group_basis, so that every basis carries its plan; a trivial() basis gets none, its U being the identity, except
+ * with trivial_too (lr_w_parent_blocks::image, whose identity carries the permutation and phases of an image).
  */
-inline void build_irrep_transform_plan(little_group_basis_t& B) {
+inline void build_irrep_transform_plan(little_group_basis_t& B, bool trivial_too = false) {
   auto& pl = B.plan;
   pl = irrep_transform_plan_t{};
-  if (B.trivial()) return;
+  if (B.trivial() and not trivial_too) return;
   long Np = B.Np, ni = B.n_irrep();
   // 1. components
   std::vector<long> parent(Np);
@@ -866,8 +889,8 @@ inline std::string little_group_basis_attempt(little_group_rep_t const& rep, std
 
 /**
  * little_group_basis_t of the q-point x_crys (crystal coordinates) for the closed pivot set of ps: H_x and D_g
- * (make_little_group_rep), the closure of {D_g} (abort naming x and the pair of operations if it fails), the H_x-orbits
- * of the pivots, and the symmetry-adapted basis from a random element of the group algebra (retried with new random
+ * (make_little_group_rep), the closure of {D_g} up to the phases of the translations (abort naming x and the pair of
+ * operations if it fails), the H_x-orbits of the pivots, and the symmetry-adapted basis from a random element of the group algebra (retried with new random
  * coefficients if two irrep rows come out nearly degenerate or a check fails; aborts after 8 attempts).
  * Called once per run per IBZ q by scr_coulomb_t::build_w_irrep_cache on rank q mod nranks.
  */
@@ -877,14 +900,14 @@ inline little_group_basis_t make_little_group_basis(pivot_symmetry_t const& ps, 
   long nH = rep.size(), Np = ps.op_perm.extent(1);
   utils::check(nH >= 1, "make_little_group_basis: the identity is not in the little group of x = ({:.4f}, {:.4f}, {:.4f})",
                x_crys(0), x_crys(1), x_crys(2));
-  // 1. {D_g} is a representation
+  // 1. {D_g} is a true or projective representation
   auto clo = little_group_closure(rep);
   utils::check(clo.defect <= 1e-10, "make_little_group_basis: x = ({:.4f}, {:.4f}, {:.4f}): D_{} D_{} is not an element of "
-               "the little group representation (defect {:.3e}).", x_crys(0), x_crys(1), x_crys(2), clo.g, clo.h, clo.defect);
-  // 1b. A_0^2 is an element of the little group
+               "the little group representation times exp(-2 pi i G_g.t_h) (defect {:.3e}).", x_crys(0), x_crys(1), x_crys(2), clo.g, clo.h, clo.defect);
+  // 1b. A_0^2 is exp(-2 pi i G_a.t_a) times an element of the little group
   double sq = little_group_antiunitary_square_defect(rep);
   utils::check(sq <= 1e-10, "make_little_group_basis: x = ({:.4f}, {:.4f}, {:.4f}): the square of the antiunitary element is not an "
-               "element of the little group representation (defect {:.3e}).", x_crys(0), x_crys(1), x_crys(2), sq);
+               "element of the little group representation times exp(-2 pi i G_a.t_a) (defect {:.3e}).", x_crys(0), x_crys(1), x_crys(2), sq);
   // 2. orbits of the pivots under H_x (smallest pivot first)
   std::vector<long> parent(Np);
   std::iota(parent.begin(), parent.end(), 0L);

@@ -115,9 +115,9 @@ namespace methods {
         _Timer.stop("EVALUATE_SIGMA");
       }
       _Timer.start("COMM");
-      sSigma_tskij.win().fence();
+      sSigma_tskij.node_sync();
       sSigma_tskij.all_reduce();
-      sSigma_tskij.win().fence();
+      sSigma_tskij.node_sync();
       _Timer.stop("COMM");
       _Timer.stop("TOTAL");
       print_chol_gw_timers();
@@ -195,9 +195,9 @@ namespace methods {
         _Timer.stop("EVALUATE_SIGMA");
       }
       _Timer.start("COMM");
-      sSigma_tskij.win().fence();
+      sSigma_tskij.node_sync();
       sSigma_tskij.all_reduce();
-      sSigma_tskij.win().fence();
+      sSigma_tskij.node_sync();
       _Timer.stop("COMM");
       _Timer.stop("TOTAL");
       print_chol_gw_timers();
@@ -339,7 +339,7 @@ namespace methods {
       auto L_bQ_j_conj = nda::reshape(L_bQj_conj, shape_t<2>{nbnd*Np, nbnd});
       _Timer.stop("ALLOC");
 
-      sSigma_tskij.win().fence();
+      sSigma_tskij.node_sync();
       for (size_t it = dim0_rank; it < nts; it += dim0_comm_size) {
         size_t it_b = (it < nt_half)? it : nts-it-1;
         auto PtF_QP = nda::transpose(P_tPQ(it_b, nda::ellipsis{}));
@@ -369,7 +369,7 @@ namespace methods {
           } 
         } 
       } 
-      sSigma_tskij.win().fence();
+      sSigma_tskij.node_sync();
     } 
 
     // instantiations

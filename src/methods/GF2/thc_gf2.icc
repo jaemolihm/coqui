@@ -2155,7 +2155,7 @@ namespace methods {
         math::nda::gather(0, dSigma_kPR, &loc_Sigma_kPR);
 
         _Timer.start("EVALUATE_SIGMA_EXC_NP");
-        sSigma_tskij.win().fence();
+        sSigma_tskij.node_sync();
         if(_context->comm.rank() == 0) {
             for(size_t k = 0; k < nkpts; k++) {
                 ComplexType factor = -1.0/(nkpts*nkpts);
@@ -2163,13 +2163,8 @@ namespace methods {
                 transform_Sigma(sSigma_tskij, S_RP, is, k, it, thc);
             }
         }
-        sSigma_tskij.win().fence();
+        sSigma_tskij.node_sync();
         _Timer.stop("EVALUATE_SIGMA_EXC_NP");
-/*
-        sSigma_tskij.win().fence();
-        sSigma_tskij.all_reduce();
-        sSigma_tskij.win().fence();
-*/
 
     }
 
@@ -2205,7 +2200,7 @@ namespace methods {
 
         // TODO: replace with distributed transform later
         _Timer.start("EVALUATE_SIGMA_EXC_NP");
-        sSigma_tskij.win().fence();
+        sSigma_tskij.node_sync();
         if(_context->comm.rank() == 0) {
             for(size_t k = 0; k < nkpts; k++) {
                 ComplexType factor = -1.0/(nkpts*nkpts);
@@ -2213,13 +2208,8 @@ namespace methods {
                 transform_Sigma(sSigma_tskij, S_RP, is, k, it, thc);
             }
         }
-        sSigma_tskij.win().fence();
+        sSigma_tskij.node_sync();
         _Timer.stop("EVALUATE_SIGMA_EXC_NP");
-/*
-        sSigma_tskij.win().fence();
-        sSigma_tskij.all_reduce();
-        sSigma_tskij.win().fence();
-*/
 
     }
 

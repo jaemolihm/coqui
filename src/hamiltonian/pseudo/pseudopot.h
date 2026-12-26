@@ -264,6 +264,7 @@ class pseudopot
    * The result is then the same at q and q + G0 up to e^{-i G0.r}. Returns
    * (nmodes, nnr) in **Hartree** (the UPF vloc is Rydberg; converted here),
    * C order (ix*NY+iy)*NZ+iz — the layout eph_vertex_local expects.
+   * Collective over mf.mpi()->comm: the ranks share the G points.
    */
   template<typename MF_t>
   auto build_dvloc_ion(MF_t& mf, nda::array_const_view<double,1> q_cryst)
@@ -280,6 +281,7 @@ class pseudopot
    * Uses the same per-species radial local pseudopotential (h5 "vloc_radial")
    * and radial FT (vloc_of_g) as build_dvloc_ion. Returns (6·nat, nnr) in
    * Hartree, C order (ix*NY+iy)*NZ+iz — the layout eph_vertex_local expects.
+   * Collective over mf.mpi()->comm: the ranks share the G points.
    */
   template<typename MF_t>
   auto build_d2vloc_ion(MF_t& mf)
@@ -355,12 +357,11 @@ class pseudopot
   /* kpoints and symmetry properties */
   long nkpts = 0;
   long nkpts_ibz = 0;
-  nda::array<double, 2> kpts;      // in cartesian coordinates
   nda::array<double, 2> kpts_crys; // in crystal coordinates
   nda::array<int, 1> kp_to_ibz;
   nda::array<bool, 1> kp_trev; // symmetry operations
   std::vector<utils::symm_op> symm_list; // symmetry operations
-  nda::array<int, 1> kp_symm;   // index of symmetry operation that connects kpts/kpts_crys to IRBZ
+  nda::array<int, 1> kp_symm;   // index of symmetry operation that connects kpts_crys to IRBZ
 
   // type of pseudo for each atom
   nda::array<int,1> ityp;

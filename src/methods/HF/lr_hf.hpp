@@ -34,7 +34,7 @@
 #include "numerics/distributed_array/nda.hpp"
 #include "numerics/fft/fft_kR.hpp"
 #include "methods/ERI/detail/concepts.hpp"
-#include "methods/ERI/lr_field_stars.hpp"
+#include "methods/ERI/response_stars.hpp"
 #include "methods/HF/thc_solver_comm.hpp"
 #include "methods/SCF/lr_ibc.hpp"
 #include "utilities/lr_utils.hpp"
@@ -76,19 +76,19 @@ struct lr_hf_U_cache {
 /// phase owns one, shared by its two lr_hf objects (operator, preconditioner), which evaluate one after the other and have the same
 /// symmetry stars and tile; each evaluation consumes the lifted pairs before it returns.
 struct lr_hf_field_cache {
-  std::optional<lr_field_pairs> spatial;
+  std::optional<response_pairs> spatial;
   std::optional<math::shm::shared_array<nda::array_view<ComplexType, 3>>> field_slab;
-  lr_field_stars const* stars = nullptr;   // stars and tile (P_origin, NP_loc, Q_origin, NQ_loc) that `spatial` was built for
+  response_stars const* stars = nullptr;   // stars and tile (P_origin, NP_loc, Q_origin, NQ_loc) that `spatial` was built for
   std::array<long, 4> tile{};
   std::optional<thc_solver_comm::two_stage_a2p_t> a2p;   // Aux->Primary of the compact ΔF_PQ tile at the representatives
 };
 
 class lr_hf {
 public:
-  void set_field_stars(lr_field_stars const* stars, bool vector, bool tr_odd = false) {
+  /// Response stars of the solve and the law of its perturbation on them (nullptr: no stars, `character` unused)
+  void set_stars(response_stars const* stars, star_character const& character) {
     _stars = stars;
-    _vector = vector;
-    _tr_odd = tr_odd;
+    _character = character;
   }
   void set_shared_U_cache(lr_hf_U_cache* cache) { _shared_U = cache; }
   /// Optional: share the field-lift workspace with another lr_hf of the same stars and tile (see lr_hf_field_cache). Not owned.
@@ -253,10 +253,9 @@ public:
   }
 
 private:
-  lr_field_stars const* _stars = nullptr;
-  bool _vector = false;
-  bool _tr_odd = false;
-  lr_hf_field_cache* _shared_field = nullptr;   // field-lift workspace shared with the other lr_hf of the driver, required with field stars; non-owning
+  response_stars const* _stars = nullptr;
+  star_character _character;
+  lr_hf_field_cache* _shared_field = nullptr;   // field-lift workspace shared with the other lr_hf of the driver, required with response stars; non-owning
   std::shared_ptr<mpi_context_t> _mpi;
   const mf::MF* _MF;
 

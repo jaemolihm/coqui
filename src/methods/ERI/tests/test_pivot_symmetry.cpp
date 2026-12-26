@@ -24,6 +24,7 @@
 
 #include <chrono>
 #include <iostream>
+#include <numbers>
 #include <random>
 #include <set>
 
@@ -33,13 +34,15 @@
 #include "mean_field/default_MF.hpp"
 #include "grids/g_grids.hpp"
 #include "methods/ERI/pivot_symmetry.hpp"
-#include "methods/ERI/lr_field_stars.hpp"
+#include "methods/ERI/response_stars.hpp"
 #include "utilities/test_common.hpp"
 #include "methods/ERI/little_group_basis.hpp"
 #include "methods/ERI/lr_w_leg.hpp"
 #include "numerics/fft/nda.hpp"
 #include "numerics/fft/fft_kR.hpp"
 #include "methods/tests/test_common.hpp"
+#include "methods/ERI/tests/star_mock.hpp"
+#include "utilities/tests/p3121_ops.hpp"
 
 namespace bdft_tests {
 using namespace methods;
@@ -103,30 +106,6 @@ TEST_CASE("pair_orbit_maps_c4", "[pivot_symmetry]") {
     }
 }
 
-// C4v group of the square lattice in crystal coordinates (C4^k and C4^k times the mirror swapping the two axes), no translation.
-static std::vector<utils::symm_op> c4v_symm_list() {
-  std::vector<utils::symm_op> symm_list(8);
-  double R1[3][3] = {{0, -1, 0}, {1, 0, 0}, {0, 0, 1}}, Mx[3][3] = {{0, 1, 0}, {1, 0, 0}, {0, 0, 1}};
-  double Rk[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
-  for (long k = 0; k < 4; ++k) {
-    double RM[3][3];
-    for (int a = 0; a < 3; ++a)
-      for (int b = 0; b < 3; ++b) RM[a][b] = Rk[a][0] * Mx[0][b] + Rk[a][1] * Mx[1][b] + Rk[a][2] * Mx[2][b];
-    for (int a = 0; a < 3; ++a)
-      for (int b = 0; b < 3; ++b) {
-        symm_list[k].R(a, b) = Rk[a][b]; symm_list[k].Rinv(a, b) = Rk[b][a];
-        symm_list[4 + k].R(a, b) = RM[a][b]; symm_list[4 + k].Rinv(a, b) = RM[b][a];
-      }
-    symm_list[k].ft = 0.0; symm_list[4 + k].ft = 0.0;
-    double next[3][3];
-    for (int a = 0; a < 3; ++a)
-      for (int b = 0; b < 3; ++b) next[a][b] = R1[a][0] * Rk[0][b] + R1[a][1] * Rk[1][b] + R1[a][2] * Rk[2][b];
-    for (int a = 0; a < 3; ++a)
-      for (int b = 0; b < 3; ++b) Rk[a][b] = next[a][b];
-  }
-  return symm_list;
-}
-
 // The n x n mesh of pivots (a, b, 0) with the permutation pi_g(P) = index of Rinv_g r_P of every operation of symm_list.
 static pivot_symmetry_t square_mesh_pivots(long n, std::vector<utils::symm_op> const& symm_list) {
   long Np = n * n, nsym = symm_list.size();
@@ -150,12 +129,12 @@ static pivot_symmetry_t square_mesh_pivots(long n, std::vector<utils::symm_op> c
 
 // Compare split-tile representatives with a direct enumeration of the local
 // intersection of each C4 orbit. A non-square cut crosses many orbit boundaries.
-TEST_CASE("field_pairs_split_tile", "[pivot_symmetry]") {
+TEST_CASE("response_pairs_split_tile", "[pivot_symmetry]") {
   auto ops = c4_symm_list();
   auto ps = square_mesh_pivots(4, ops);
   nda::array<double,2> pts = {{0.25,0.,0.}, {0.5,0.25,0.}};
   nda::array<long,1> grid{4,4,1};
-  auto m = make_pair_orbit_maps(ps, ops, pts, grid, 1, 12, 3, 9, nullptr, true);
+  auto m = make_pair_orbit_maps(ps, ops, pts, grid, 1, 12, 3, 9, {}, true);
   for (long p = 1; p < 13; ++p)
     for (long q = 3; q < 12; ++q) {
       long best = p * 16 + q;
@@ -168,6 +147,36 @@ TEST_CASE("field_pairs_split_tile", "[pivot_symmetry]") {
     }
 }
 
+// mirror_pair_selected on all pivot pairs of a 4x4x1 mesh under C4 and under C4 with the reflections, against a direct
+// enumeration of the orbits: exactly one of (P,Q), (Q,P) is computed, both if one orbit holds them, and the images of a pair
+// under the group agree.
+TEST_CASE("mirror_pair_rule", "[pivot_symmetry]") {
+  auto c4 = c4_symm_list();
+  auto ps = square_mesh_pivots(4, c4);
+  const long Np = 16;
+  // C4v: the permutations of C4 and their products with the reflection (a, b) -> (b, a)
+  nda::array<long, 2> c4v(8, Np);
+  for (long g = 0; g < 4; ++g)
+    for (long P = 0; P < Np; ++P) {
+      c4v(g, P) = ps.op_perm(g, P);
+      c4v(g + 4, P) = ps.op_perm(g, (P % 4) * 4 + P / 4);
+    }
+  for (auto const& perm : {ps.op_perm, c4v}) {
+    long both = 0;
+    for (long P = 0; P < Np; ++P)
+      for (long Q = 0; Q < Np; ++Q) {
+        bool same_orbit = false;
+        for (long g = 0; g < perm.extent(0); ++g) same_orbit = same_orbit || (perm(g, P) == Q && perm(g, Q) == P);
+        const bool sel = mirror_pair_selected(perm, P, Q), mirror = mirror_pair_selected(perm, Q, P);
+        REQUIRE((same_orbit ? sel && mirror : sel != mirror));
+        both += sel && mirror;
+        for (long g = 0; g < perm.extent(0); ++g) REQUIRE(mirror_pair_selected(perm, perm(g, P), perm(g, Q)) == sel);
+      }
+    REQUIRE(both >= Np);
+    REQUIRE(both < Np * Np / 2);
+  }
+}
+
 // Compare the theta tables of make_pair_orbit_maps on a tile with the matching slice of the full build, exactly: the phases are evaluated
 // only at the pivots of the tile and their images. (make_little_group_projector: exact theta check in the blockwise little-group projection test.)
 TEST_CASE("pair_orbit_phases_tile_equals_full_slice", "[pivot_symmetry]") {
@@ -177,7 +186,7 @@ TEST_CASE("pair_orbit_phases_tile_equals_full_slice", "[pivot_symmetry]") {
   nda::array<long,1> grid{4,4,1};
   long P0 = 1, NP = 11, Q0 = 3, NQ = 6;
   auto full = make_pair_orbit_maps(ps, ops, pts, grid, 0, 16, 0, 16);
-  auto tile = make_pair_orbit_maps(ps, ops, pts, grid, P0, NP, Q0, NQ, nullptr, true);
+  auto tile = make_pair_orbit_maps(ps, ops, pts, grid, P0, NP, Q0, NQ, {}, true);
   long nbad = 0;
   for (long g = 0; g < 4; ++g)
     for (long ix = 0; ix < 4; ++ix) {
@@ -187,69 +196,40 @@ TEST_CASE("pair_orbit_phases_tile_equals_full_slice", "[pivot_symmetry]") {
   REQUIRE(nbad == 0);
 }
 
-// Compare select_pair_columns of the subgroup C4 -> the supergroup C4v with a direct gather on the non-square tile of
-// field_pairs_split_tile (points that are not TRIM): every C4v representative is a C4 representative (the C4v orbit
-// contains the C4 orbit, so its smallest key is the smallest key of its own C4 orbit), and the selected columns are the
-// C4 columns at the same pair, located through pair_rep of the C4 maps instead of the merge walk.
-TEST_CASE("field_pairs_subgroup_columns", "[pivot_symmetry]") {
-  auto c4 = c4_symm_list(), c4v = c4v_symm_list();
-  auto ps_c4 = square_mesh_pivots(4, c4), ps_c4v = square_mesh_pivots(4, c4v);
-  nda::array<double,2> pts = {{0.25,0.,0.}, {0.25,0.25,0.}};
-  nda::array<long,1> grid{4,4,1};
-  auto sub = make_pair_orbit_maps(ps_c4, c4, pts, grid, 1, 12, 3, 9, nullptr, true);
-  auto sup = make_pair_orbit_maps(ps_c4v, c4v, pts, grid, 1, 12, 3, 9, nullptr, true);
-  REQUIRE(sup.reps.size() < sub.reps.size());
-  // 1. Every C4v tile representative is a C4 tile representative
-  for (auto const& r : sup.reps) REQUIRE(sub.reps[sub.pair_rep(r.first, r.second)] == r);
-  // 2. Random packed array on the C4 columns (nt = 2, nk = 3)
-  std::mt19937 gen(7);
-  std::normal_distribution<double> dist;
-  nda::array<ComplexType,4> from(2, 3, sub.reps.size(), 1), to(2, 3, sup.reps.size(), 1);
-  for (auto& x : nda::reshape(from, std::array<long,1>{from.size()})) x = ComplexType(dist(gen), dist(gen));
-  to() = ComplexType(0.);
-  select_pair_columns(from, sub.reps, sup.reps, to);
-  // 3. Direct gather: the column of the C4 maps holding the pair of each C4v representative
-  for (long c = 0; c < long(sup.reps.size()); ++c) {
-    long col = sub.pair_rep(sup.reps[c].first, sup.reps[c].second);
-    for (long t = 0; t < 2; ++t)
-      for (long k = 0; k < 3; ++k) REQUIRE(to(t, k, c, 0) == from(t, k, col, 0));
-  }
-}
-
 // Compare stars of a z-reflection with hand-enumerated fixed points and one
-// signed doublet. A fixed point counts once, including at the zone boundary.
-TEST_CASE("field_stars_reflection", "[pivot_symmetry]") {
+// doublet reached by the reflection. A fixed point counts once, including at the zone boundary.
+TEST_CASE("mesh_stars_reflection", "[pivot_symmetry]") {
   auto ops = c4_symm_list();
   ops.resize(2);
   ops[1] = ops[0];
   ops[1].R(2,2) = ops[1].Rinv(2,2) = -1;
   nda::array<double,2> pts = {{0.,0.,0.},{0.,0.,0.25},{0.,0.,0.50},{0.,0.,0.75}};
-  field_stars stars(pts, ops, {1.,-1.});
+  mesh_stars stars(pts, ops, {0., 0., 0.}, {}, false);
   REQUIRE(stars.representatives.size() == 3);
   REQUIRE(stars.target.size() == 6);
   REQUIRE(stars.target[4] == 0);
   REQUIRE(stars.target[5] == 2);
-  REQUIRE(stars.sign[4] == -1.);
+  REQUIRE(stars.operation[4] == 1);
   REQUIRE(stars.rep(3) == 1);
-  REQUIRE(stars.sign[3] == -1.);
-  REQUIRE(stars.weight[1] == std::sqrt(2.));
-  REQUIRE(stars.weight[2] == 1.);
-  REQUIRE(stars.weight[3] == 0.);
+  REQUIRE(stars.operation[3] == 1);
+  REQUIRE(stars.star_size[1] == 2);
+  REQUIRE(stars.star_size[2] == 1);
+  REQUIRE(stars.star_size[3] == 0);
 }
 
 // Compare pure TR stars to explicit ±k pairs. Fixed points are counted once
 // but their antiunitary stabilizer is still checked, even for operation zero.
-TEST_CASE("field_stars_time_reversal", "[pivot_symmetry]") {
+TEST_CASE("mesh_stars_time_reversal", "[pivot_symmetry]") {
   auto ops = c4_symm_list();
   ops.resize(1);
   nda::array<double,2> pts = {{0.,0.,0.},{0.,0.,0.25},{0.,0.,0.50},{0.,0.,0.75}};
-  field_stars spatial(pts, ops, {1.});
-  field_stars magnetic(pts, ops, {1.}, true);
+  mesh_stars spatial(pts, ops, {0., 0., 0.}, {}, false);
+  mesh_stars magnetic(pts, ops, {0., 0., 0.});
   REQUIRE(spatial.representatives.size() == 4);
   REQUIRE(magnetic.representatives.size() == 3);
   REQUIRE(magnetic.rep(3) == 1);
   REQUIRE(magnetic.anti[3]);
-  REQUIRE(magnetic.weight[1] == std::sqrt(2.));
+  REQUIRE(magnetic.star_size[1] == 2);
   REQUIRE(magnetic.target.size() == 6);
   REQUIRE(magnetic.anti[4]);
   REQUIRE(magnetic.target[4] == 0);
@@ -259,24 +239,411 @@ TEST_CASE("field_stars_time_reversal", "[pivot_symmetry]") {
 
 // Compare physical-to-compact q slots against a mesh in which the first
 // doublet precedes the final representative, for spatial and magnetic stars.
-TEST_CASE("field_stars_compact_W", "[pivot_symmetry]") {
+TEST_CASE("mesh_stars_compact_W", "[pivot_symmetry]") {
   auto ops = c4_symm_list();
   ops.resize(2);
   ops[1] = ops[0];
   ops[1].R(2,2) = ops[1].Rinv(2,2) = -1;
   nda::array<double,2> pts = {{0.,0.,0.},{0.,0.,0.25},{0.,0.,0.75},{0.,0.,0.50}};
-  field_stars spatial(pts, ops, {1.,-1.});
+  mesh_stars spatial(pts, ops, {0., 0., 0.}, {}, false);
   ops.resize(1);
-  field_stars magnetic(pts, ops, {1.}, true);
+  mesh_stars magnetic(pts, ops, {0., 0., 0.});
   const std::vector<long> slots{0,1,1,2};
   REQUIRE(spatial.slot == slots);
   REQUIRE(magnetic.slot == slots);
-  REQUIRE(spatial.sign[2] == -1.);
+  REQUIRE(spatial.operation[2] == 1);
   REQUIRE(magnetic.anti[2]);
   for (long i = 0; i < 4; ++i) {
     REQUIRE(spatial.representatives[spatial.slot[i]] == spatial.rep(i));
     REQUIRE(magnetic.representatives[magnetic.slot[i]] == magnetic.rep(i));
   }
+}
+
+// ---- Response stars at Q != 0 with complex characters -------------------------------------------------------------------
+// Synthetic kernels on the full n x n x 1 pivot grid of an n x n x 1 k mesh, built on real-space points without use of the
+// star law (docs prototype check_star_law_q.py):
+//   A(r+R, r'+R) = e^{iQ·R} A(r,r'),  A(S r, S r') = chi(S)^* A(r,r') for S in H (SQ = Q+G),  A(r,r') = eta A(r',r),
+//   A(k)_{PQ} = Σ_R e^{ik·R} A(r_P, r_Q+R) = [X(k+Q) M(k) X(k)^†]_{PQ}.
+// The orbitals X(k) are random unitary (nbnd = Np), so M(k) = X(k+Q)^† A(k) X(k) and every sewing fit is exact.
+
+// Mean field and THC with the members that response_stars, response_pairs and lift_response_pairs read
+struct star_case {
+  star_mock_thc thc;
+  std::vector<utils::symm_op> ops;
+  std::array<double, 3> Q;
+  star_character character;
+  nda::array<ComplexType, 3> A;   // (k, P, Q) dense kernel
+  nda::array<ComplexType, 3> M;   // (k, n, m) its band matrices
+};
+
+// chi(ops[g]) = exp(2 pi i j g / |H|) for the cyclic group ops = {S^g}. real: A(r,r') is replaced by its real part, so that
+// A(-k) = A(k)^* (at Q = 0, j = 0, eta = 1 the law of the unperturbed G: A(k) Hermitian, A(R) real). n3: points of the third
+// direction of the pivot grid and k mesh (the ops act in the first two).
+static star_case make_star_case(std::vector<utils::symm_op> const& ops, long n, std::array<double, 3> const& Q, long j, int eta,
+                                bool real = false, long n3 = 1) {
+  const long np = n * n * n3, nk = n * n * n3, ng = ops.size();
+  const double tpi = 2.0 * std::numbers::pi;
+  std::mt19937 gen(11);
+  std::normal_distribution<double> dist;
+  auto mf = std::make_shared<star_mock_mf>();
+  mf->grid = nda::array<long, 1>{n, n, n3};
+  mf->nb = np;
+  mf->kpts = nda::array<double, 2>(nk, 3);
+  for (long k = 0; k < nk; ++k) {
+    mf->kpts(k, 0) = double(k / (n * n3)) / n;
+    mf->kpts(k, 1) = double(k / n3 % n) / n;
+    mf->kpts(k, 2) = double(k % n3) / n3;
+  }
+  auto points = nda::array<long, 1>(np);
+  for (long P = 0; P < np; ++P) points(P) = P;
+  nda::array<ComplexType, 3> orb(nk, np, np);
+  for (long k = 0; k < nk; ++k) orb(k, nda::ellipsis{}) = random_unitary(np, gen);
+  star_case c{{utils::make_unit_test_mpi_context(), mf, orb, points, {mf->grid}}, ops, Q, {}, {}, {}};
+  c.character.eta = eta;
+  for (long g = 0; g < ng; ++g) c.character.chi.push_back(std::exp(ComplexType(0.0, tpi * double(j * g) / double(ng))));
+
+  // 1. periodic parts of the Bloch functions of momenta k+Q (u) and k (v)
+  nda::array<ComplexType, 2> u(nk, np), v(nk, np);
+  for (auto& x : u) x = ComplexType(dist(gen), dist(gen));
+  for (auto& x : v) x = ComplexType(dist(gen), dist(gen));
+  auto wrap = [](long a, long m) { return ((a % m) + m) % m; };
+  auto cell = [&](std::array<long, 3> x) { return (wrap(x[0], n) * n + wrap(x[1], n)) * n3 + wrap(x[2], n3); };
+  auto psi = [&](nda::array<ComplexType, 2> const& f, long k, std::array<double, 3> const& shift, std::array<long, 3> x) {
+    const double phase = tpi * ((c.thc.mf->kpts(k, 0) + shift[0]) * double(x[0]) / double(n) +
+                                (c.thc.mf->kpts(k, 1) + shift[1]) * double(x[1]) / double(n) +
+                                (c.thc.mf->kpts(k, 2) + shift[2]) * double(x[2]) / double(n3));
+    return std::exp(ComplexType(0.0, phase)) * f(k, cell(x));
+  };
+  // grid point S x, S = ops[g] acting on crystal coordinates
+  auto rotate = [&](long g, std::array<long, 3> x) {
+    auto const& R = ops[g].R;
+    auto const t = ops[g].translation();
+    return std::array<long, 3>{std::lround(R(0, 0) * x[0] + R(0, 1) * x[1] + double(n) * t(0)),
+                               std::lround(R(1, 0) * x[0] + R(1, 1) * x[1] + double(n) * t(1)),
+                               x[2] + std::lround(double(n3) * t(2))};
+  };
+  // Σ_k psi_{k+Q}(x) psi_k(y)^*
+  auto A0 = [&](std::array<long, 3> x, std::array<long, 3> y) {
+    ComplexType s = 0.0;
+    for (long k = 0; k < nk; ++k) s += psi(u, k, Q, x) * std::conj(psi(v, k, {0., 0., 0.}, y));
+    return s;
+  };
+  // 2. A(r_P, r_Q' + R) as the group average, then A(k) = Σ_R e^{ik·R} A(R)
+  c.A = nda::array<ComplexType, 3>::zeros({nk, np, np});
+  for (long P = 0; P < np; ++P)
+    for (long Qp = 0; Qp < np; ++Qp)
+      for (long R = 0; R < nk; ++R) {
+        const std::array<long, 3> cells{R / (n * n3), R / n3 % n, R % n3};
+        const std::array<long, 3> x{P / (n * n3), P / n3 % n, P % n3},
+            y{Qp / (n * n3) + n * cells[0], Qp / n3 % n + n * cells[1], Qp % n3 + n3 * cells[2]};
+        ComplexType a = 0.0;
+        for (long g = 0; g < ng; ++g)
+          a += c.character.chi[g] * (A0(rotate(g, x), rotate(g, y)) + double(eta) * A0(rotate(g, y), rotate(g, x)));
+        a /= double(ng);
+        if (real) a = a.real();
+        for (long k = 0; k < nk; ++k)
+          c.A(k, P, Qp) += std::exp(ComplexType(0.0, tpi * (c.thc.mf->kpts(k, 0) * double(cells[0]) +
+                                                           c.thc.mf->kpts(k, 1) * double(cells[1]) +
+                                                           c.thc.mf->kpts(k, 2) * double(cells[2])))) * a;
+      }
+  // 3. M(k) = X(k+Q)^† A(k) X(k)
+  c.M = nda::array<ComplexType, 3>(nk, np, np);
+  nda::array<long, 1> kpq(nk);
+  utils::calculate_kpq_map(c.thc.mf->kpts, nda::array<double, 1>{Q[0], Q[1], Q[2]}, kpq);
+  nda::array<ComplexType, 2> tmp(np, np);
+  for (long k = 0; k < nk; ++k) {
+    nda::blas::gemm(ComplexType(1), c.A(k, nda::ellipsis{}), c.thc.orb(k, nda::ellipsis{}), ComplexType(0), tmp);
+    nda::blas::gemm(ComplexType(1), nda::dagger(c.thc.orb(kpq(k), nda::ellipsis{})), tmp, ComplexType(0), c.M(k, nda::ellipsis{}));
+  }
+  return c;
+}
+
+// The (group, mesh, Q, chi, eta) cases: C4 at Q = 0 and M = (1/2,1/2) (SQ = Q+G), C3 at Q = 0 and K = (1/3,1/3); every
+// character (complex ones included) and eta = ±1. At M and K, G != 0 and e^{iQ·L_P} != 1 for some (S, P).
+static void for_star_cases(auto const& f) {
+  struct mesh_case { std::vector<utils::symm_op> ops; long n; std::array<double, 3> Q; };
+  for (auto const& m : {mesh_case{c4_symm_list(), 4, {0., 0., 0.}}, mesh_case{c4_symm_list(), 4, {0.5, 0.5, 0.}},
+                        mesh_case{c3_symm_list(), 3, {0., 0., 0.}}, mesh_case{c3_symm_list(), 3, {1. / 3., 1. / 3., 0.}}})
+    for (long j = 0; j < long(m.ops.size()); ++j)
+      for (int eta : {1, -1}) {
+        auto c = make_star_case(m.ops, m.n, m.Q, j, eta);
+        const std::string name = "|H| " + std::to_string(m.ops.size()) + " Q " + std::to_string(m.Q[0]) + " j " + std::to_string(j) +
+                                 " eta " + std::to_string(eta);
+        f(c, name);
+      }
+}
+
+// phase_Q(g,P) of response_stars against e^{iQ·L_P}, L_P = floor(R^-1 (r_P - t)) from the pivot coordinates r_P in
+// [0,1), for operations with a translation: P3_121 (t_z = 1/3, 2/3) at reciprocal lattice vectors Q (the phases are
+// ones), and its C3 screws at Q = (0,0,1/3) and (1/3,1/3,0), which they keep. The phase e^{iy·r_P}/e^{iQ·r_π(P)} of
+// the point Q differs by e^{iy·t}, y = Q + G.
+TEST_CASE("response_stars_phase_Q_translation", "[pivot_symmetry]") {
+  const auto p3121 = utils::test::p3121_ops();
+  const std::vector<utils::symm_op> c3(p3121.begin(), p3121.begin() + 3);
+  struct phase_case { std::vector<utils::symm_op> ops; std::array<double, 3> Q; };
+  const long n = 3, n3 = 3;
+  for (auto const& m : {phase_case{p3121, {0., 0., 1.}}, phase_case{p3121, {1., -1., 1.}},
+                        phase_case{c3, {0., 0., 1. / 3.}}, phase_case{c3, {1. / 3., 1. / 3., 0.}}}) {
+    auto c = make_star_case(m.ops, n, {0., 0., 0.}, 0, 1, /*real=*/false, n3);
+    response_stars stars(c.thc.context->comm, c.thc, m.ops, m.Q);
+    double error = 0.0;
+    for (long g = 0; g < long(m.ops.size()); ++g) {
+      auto const t = m.ops[g].translation();
+      for (long P = 0; P < n * n * n3; ++P) {
+        const std::array<double, 3> r = {double(P / (n * n3)) / n, double(P / n3 % n) / n, double(P % n3) / n3};
+        double QL = 0.0;
+        for (int a = 0; a < 3; ++a) {
+          double x = 0.0;
+          for (int b = 0; b < 3; ++b) x += m.ops[g].Rinv(a, b) * (r[b] - t(b));
+          QL += m.Q[a] * std::floor(x + 1e-8);
+        }
+        error = std::max(error, std::abs(stars.phase_Q(g, P) - std::exp(ComplexType(0.0, 2.0 * std::numbers::pi * QL))));
+      }
+    }
+    app_log(2, "response_stars_phase_Q_translation: Q = ({}, {}, {}), max error {:.3e}", m.Q[0], m.Q[1], m.Q[2], error);
+    CHECK(error < 1e-12);
+  }
+}
+
+// Compare the members of the stars at Q != 0 with their defining map: k_i = k_rep Rinv (unitary) or -k_rep Rinv - Q
+// (transpose member) modulo G; the star sizes add up to the mesh and every (op, transpose) with k_i = k is listed once.
+TEST_CASE("mesh_stars_finite_Q", "[pivot_symmetry]") {
+  auto ops = c3_symm_list();
+  nda::array<double, 2> pts(9, 3);
+  for (long k = 0; k < 9; ++k) { pts(k, 0) = double(k / 3) / 3; pts(k, 1) = double(k % 3) / 3; pts(k, 2) = 0; }
+  const std::array<double, 3> Q{1. / 3., 1. / 3., 0.};
+  mesh_stars stars(pts, ops, Q);
+  auto maps = [&](long from, long g, bool anti, long to) {
+    for (int a = 0; a < 3; ++a) {
+      double y = 0;
+      for (int b = 0; b < 3; ++b) y += pts(from, b) * ops[g].Rinv(b, a);
+      if (anti) y = -y - Q[a];
+      if (std::abs(y - pts(to, a) - std::round(y - pts(to, a))) > 1e-8) return false;
+    }
+    return true;
+  };
+  for (long i = 0; i < long(stars.target.size()); ++i)
+    REQUIRE(maps(stars.rep(stars.target[i]), stars.operation[i], stars.anti[i], stars.target[i]));
+  double total = 0;
+  for (long k : stars.representatives) {
+    total += stars.star_size[k];
+    long nstab = 0, nlisted = 0;
+    for (long g = 0; g < 3; ++g)
+      for (bool anti : {false, true}) nstab += maps(k, g, anti, k);
+    for (long i = 9; i < long(stars.target.size()); ++i) nlisted += (stars.target[i] == k);
+    REQUIRE(nlisted == nstab - 1);
+  }
+  REQUIRE(std::abs(total - 9) < 1e-12);
+}
+
+// Compare response_stars::rotate (left and right sewing, through defect) with the band matrices M(k) of the dense kernel on
+// every member and stabilizer, and project_little_group: it leaves M on the representatives unchanged and turns random
+// matrices into invariant ones (defect of the projection of its own output).
+TEST_CASE("response_stars_star_law", "[pivot_symmetry]") {
+  double worst_member = 0, worst_keep = 0, worst_idem = 0;
+  for_star_cases([&](star_case& c, std::string const& name) {
+    auto& mpi = *c.thc.context;
+    response_stars stars(mpi.comm, c.thc, c.ops, c.Q);
+    const long nk = stars.k.rep.size(), nr = stars.k.representatives.size(), nb = c.thc.Np();
+    nda::array<ComplexType, 4> full(1, nk, nb, nb);
+    full(0, nda::ellipsis{}) = c.M;
+    const double d = stars.defect(mpi.comm, full, c.character);
+    auto slots = math::shm::make_shared_array<nda::array_view<ComplexType, 3>>(mpi, {nr, nb, nb});
+    if (mpi.node_comm.root())
+      for (long s = 0; s < nr; ++s) slots.local()(s, nda::ellipsis{}) = c.M(stars.k.representatives[s], nda::ellipsis{});
+    slots.node_sync();
+    const double keep = stars.project_little_group(mpi, slots, c.character);
+    slots.node_sync();
+    if (mpi.node_comm.root()) {
+      std::mt19937 gen(3);
+      std::normal_distribution<double> dist;
+      for (auto& x : slots.local()) x = ComplexType(dist(gen), dist(gen));
+    }
+    slots.node_sync();
+    stars.project_little_group(mpi, slots, c.character);
+    const double idem = stars.project_little_group(mpi, slots, c.character);
+    app_log(2, "response_stars_star_law {}: members {:.3e}, projection of M {:.3e}, of a projected random {:.3e}", name, d, keep, idem);
+    worst_member = std::max(worst_member, d);
+    worst_keep = std::max(worst_keep, keep);
+    worst_idem = std::max(worst_idem, idem);
+  });
+  app_log(1, "response_stars_star_law: worst members {:.3e}, projection {:.3e}, idempotency {:.3e}", worst_member, worst_keep, worst_idem);
+  REQUIRE(worst_member < 1e-12);
+  REQUIRE(worst_keep < 1e-12);
+  REQUIRE(worst_idem < 1e-12);
+}
+
+// Compare rotate_back(rotate(X)) with the random band matrix X on every member and stabilizer of the k stars: rotate_back
+// inverts rotate for complex characters, eta = ±1, transpose members and, at Q != 0, the two different sewing matrices.
+TEST_CASE("response_stars_rotate_back", "[pivot_symmetry]") {
+  double worst = 0;
+  for_star_cases([&](star_case& c, std::string const&) {
+    response_stars stars(c.thc.context->comm, c.thc, c.ops, c.Q);
+    const long nb = c.thc.Np();
+    std::mt19937 gen(5);
+    std::normal_distribution<double> dist;
+    nda::array<ComplexType, 2> x(nb, nb), member(nb, nb), back(nb, nb), tmp(nb, nb);
+    for (long i = 0; i < long(stars.k.target.size()); ++i) {
+      for (auto& v : x) v = ComplexType(dist(gen), dist(gen));
+      stars.rotate(i, c.character, x, member, tmp);
+      stars.rotate_back(i, c.character, member, back, tmp);
+      back -= x;
+      worst = std::max(worst, nda::frobenius_norm(back) / nda::frobenius_norm(x));
+    }
+  });
+  app_log(1, "response_stars_rotate_back: worst {:.3e}", worst);
+  REQUIRE(worst < 1e-12);
+}
+
+// Compare, on a (P,Q) tile that does not start at pivot 0: lift_response_pairs from the band matrices on the representatives
+// with the dense kernel A(k) at the pair columns of every k (and its accumulated diagonal with 2/nk Σ_k A(k)_PP);
+// response_pairs::gather_star_members with the q-mesh lists (the ΔW of the LR Σ) from A at the q representatives, stored
+// as the whole matrix and inside a larger array with another first pivot pair and row stride, with A(q) at the pair
+// columns of every q; and response_pairs::inverse from the dense kernel at the pair columns with the full tile of A at
+// the representatives. Last, inverse with the mirror exchange over all ranks, one tile each of an uneven (P,Q) grid with an
+// empty first row (ranks without columns that still receive or send), against the dense kernel on the tile.
+TEST_CASE("response_pairs_star_law", "[pivot_symmetry]") {
+  double worst_lift = 0, worst_gather = 0, worst_diag = 0, worst_inverse = 0, worst_mirror = 0;
+  long no_columns = 0;   // cases in which rank 0 of the second tile layout only receives
+  for_star_cases([&](star_case& c, std::string const& name) {
+    auto& mpi = *c.thc.context;
+    response_stars stars(mpi.comm, c.thc, c.ops, c.Q);
+    const long nk = stars.k.rep.size(), nr = stars.k.representatives.size(), np = c.thc.Np(), n = c.thc.mf->grid(0);
+    const long p0 = 2, nP = np - 2, q0 = 1, nQ = np - 3;
+    nda::array<double, 2> lattv = {{1., 0., 0.}, {0., 1., 0.}, {0., 0., 1.}};
+    nda::array<double, 2> kcart = (2.0 * std::numbers::pi) * c.thc.mf->kpts;
+    math::fft::fft_kR_t fft(kcart, lattv, c.thc.mf->grid);
+    response_pairs pairs(stars, *c.thc.mf, false, p0, nP, q0, nQ);
+    const long nc = pairs.cols.size();
+    REQUIRE(nk == n * n);
+    // 1. lift of M on the representatives
+    nda::array<ComplexType, 4> input(1, nr, np, np);
+    for (long s = 0; s < nr; ++s) input(0, s, nda::ellipsis{}) = c.M(stars.k.representatives[s], nda::ellipsis{});
+    math::shm::shared_array<nda::array_view<ComplexType, 3>> slab(std::addressof(mpi.node_comm),
+        std::array<long, 3>{std::min(nr, long(mpi.node_comm.size())), np, np}, false, true);
+    nda::array<ComplexType, 2> out(nk, nc);
+    std::vector<long> diag_P;
+    for (long P = 0; P < np; ++P) diag_P.push_back(P);
+    nda::array<ComplexType, 1> diag = nda::array<ComplexType, 1>::zeros({np});
+    lift_response_pairs(slab, stars, pairs, fft, c.thc, input, out, p0, q0, c.character, &diag_P, &diag);
+    double num = 0, den = 0, num_d = 0, den_d = 0;
+    for (long k = 0; k < nk; ++k)
+      for (long j = 0; j < nc; ++j) {
+        const ComplexType ref = c.A(k, p0 + pairs.cols[j] / nQ, q0 + pairs.cols[j] % nQ);
+        num += std::norm(out(fft.mesh_slot(k), j) - ref);
+        den += std::norm(ref);
+      }
+    // the kernel trace over k vanishes for a character that is not invariant: the error is relative to ‖A‖
+    for (long P = 0; P < np; ++P) {
+      ComplexType ref = 0.0;
+      for (long k = 0; k < nk; ++k) ref += 2.0 * c.A(k, P, P) / double(nk);
+      num_d += std::norm(diag(P) - ref);
+    }
+    for (auto const& x : c.A) den_d += std::norm(x);
+    // 2. the q-mesh gather (the mock q points are the k points); element 0 of the stored matrix is the pivot pair (a0, b0)
+    double gather = 0;
+    for (auto [a0, b0, stride] : {std::array<long, 3>{0, 0, np}, std::array<long, 3>{-1, -2, np + 3}}) {
+      response_pairs::star_lists lists;
+      pairs.prepare_lists(lists, stars.q, stars, p0, q0, a0, b0, stride);
+      nda::array<ComplexType, 1> matrix((np - a0) * stride);
+      nda::array<ComplexType, 2> rows(nk, nc);
+      for (long s = 0; s < long(stars.q.representatives.size()); ++s) {
+        matrix() = ComplexType(1e3);
+        for (long P = 0; P < np; ++P)
+          for (long Qp = 0; Qp < np; ++Qp) matrix((P - a0) * stride + Qp - b0) = c.A(stars.q.representatives[s], P, Qp);
+        pairs.gather_star_members(stars, stars.q, stars.piv.q_phase, lists, s, c.character, fft, matrix.data(), rows);
+      }
+      double num_w = 0;
+      for (long q = 0; q < nk; ++q)
+        for (long j = 0; j < nc; ++j)
+          num_w += std::norm(rows(fft.mesh_slot(q), j) - c.A(q, p0 + pairs.cols[j] / nQ, q0 + pairs.cols[j] % nQ));
+      gather = std::max(gather, std::sqrt(num_w / den));
+    }
+    // 3. inverse: pairs.first holds A(R) at the pair columns
+    for (long k = 0; k < nk; ++k)
+      for (long j = 0; j < nc; ++j) pairs.first(fft.mesh_slot(k), j) = c.A(k, p0 + pairs.cols[j] / nQ, q0 + pairs.cols[j] % nQ);
+    fft.k_to_R_mesh_ordered(pairs.first);
+    pairs.first *= 1.0 / double(nk);
+    nda::array<ComplexType, 2> tile(nr, nP * nQ);
+    pairs.inverse(fft, tile, c.character, /*packed=*/true);
+    double num_i = 0, den_i = 0;
+    for (long s = 0; s < nr; ++s)
+      for (long p = 0; p < nP; ++p)
+        for (long q = 0; q < nQ; ++q) {
+          const ComplexType ref = c.A(stars.k.representatives[s], p0 + p, q0 + q);
+          num_i += std::norm(tile(s, p * nQ + q) - ref);
+          den_i += std::norm(ref);
+        }
+    // 4. the mirror exchange, one tile of the pivot pairs per rank; `half` without columns on a tile of unselected pairs
+    double num_m = 0;
+    auto mirrored = [&](long mp0, long mnP, long mq0, long mnQ) {
+      response_pairs half(stars, *c.thc.mf, false, mp0, mnP, mq0, mnQ, std::addressof(mpi.comm));
+      const long nh = half.cols.size();
+      for (long k = 0; k < nk; ++k)
+        for (long j = 0; j < nh; ++j) half.first(fft.mesh_slot(k), j) = c.A(k, mp0 + half.cols[j] / mnQ, mq0 + half.cols[j] % mnQ);
+      if (nh) {
+        fft.k_to_R_mesh_ordered(half.first);
+        half.first *= 1.0 / double(nk);
+      }
+      nda::array<ComplexType, 2> mtile(nr, mnP * mnQ);
+      mtile = ComplexType(1e3);
+      half.inverse(fft, mtile, c.character, /*packed=*/true);
+      double num_t = 0;
+      for (long s = 0; s < nr; ++s)
+        for (long p = 0; p < mnP; ++p)
+          for (long q = 0; q < mnQ; ++q)
+            num_t += std::norm(mtile(s, p * mnQ + q) - c.A(stars.k.representatives[s], mp0 + p, mq0 + q));
+      mpi.comm.all_reduce_in_place_n(&num_t, 1, std::plus<>{});
+      num_m += num_t;
+      return nh;
+    };
+    const long nranks = mpi.comm.size(), rank = mpi.comm.rank();
+    {
+      // a gp x gq grid, row chunk 0 empty if gp > 1
+      long gp = 1;
+      for (long d = 2; d * d <= nranks; ++d)
+        if (nranks % d == 0) gp = d;
+      if (gp == 1) gp = nranks;
+      const long gq = nranks / gp, ip = rank / gq, iq = rank % gq;
+      auto cut_p = [&](long i) { return gp == 1 ? i * np : (i == 0 ? 0 : np * (i - 1) * i / (gp * (gp - 1))); };
+      const auto [mq0, mq1] = itertools::chunk_range(0, np, gq, iq);
+      mirrored(cut_p(ip), cut_p(ip + 1) - cut_p(ip), mq0, mq1 - mq0);
+    }
+    if (nranks >= 4) {
+      // rank 0 holds one unselected pair (0, u) only, ranks 1 and 2 the rest of row 0, the others the rows below
+      long u = 1;
+      while (u < np - 1 && mirror_pair_selected(stars.piv.op_perm, 0, u)) ++u;
+      const auto [r0, r1] = itertools::chunk_range(1, np, nranks - 3, std::max(rank - 3, 0l));
+      const long nh = rank == 0 ? mirrored(0, 1, u, 1)
+                    : rank == 1 ? mirrored(0, 1, 0, u)
+                    : rank == 2 ? mirrored(0, 1, u + 1, np - u - 1)
+                                : mirrored(r0, r1 - r0, 0, np);
+      if (!mirror_pair_selected(stars.piv.op_perm, 0, u)) {
+        REQUIRE((rank != 0 || nh == 0));
+        ++no_columns;
+      }
+    }
+    double den_m = 0;
+    for (long s = 0; s < nr; ++s)
+      for (long p = 0; p < np; ++p)
+        for (long q = 0; q < np; ++q) den_m += std::norm(c.A(stars.k.representatives[s], p, q));
+    worst_mirror = std::max(worst_mirror, std::sqrt(num_m / den_m));
+    const double lift = std::sqrt(num / den), dg = std::sqrt(num_d / den_d), inv = std::sqrt(num_i / den_i);
+    app_log(2, "response_pairs_star_law {}: {} / {} columns, lift {:.3e}, q gather {:.3e}, diagonal {:.3e}, inverse {:.3e}",
+            name, nc, nP * nQ, lift, gather, dg, inv);
+    worst_gather = std::max(worst_gather, gather);
+    worst_lift = std::max(worst_lift, lift);
+    worst_diag = std::max(worst_diag, dg);
+    worst_inverse = std::max(worst_inverse, inv);
+  });
+  app_log(1, "response_pairs_star_law: worst lift {:.3e}, q gather {:.3e}, diagonal {:.3e}, inverse {:.3e}, mirror {:.3e}",
+          worst_lift, worst_gather, worst_diag, worst_inverse, worst_mirror);
+  REQUIRE(worst_mirror < 1e-12);
+  if (utils::make_unit_test_mpi_context()->comm.size() >= 4) REQUIRE(no_columns > 0);
+  REQUIRE(worst_lift < 1e-12);
+  REQUIRE(worst_gather < 1e-12);
+  REQUIRE(worst_diag < 1e-12);
+  REQUIRE(worst_inverse < 1e-12);
 }
 
 // Reference projection onto the pair law of the little group of every point x (the sum over H_x, one pass per operation):
@@ -313,6 +680,128 @@ static void project_little_group_full(nda::array<ComplexType, 3>& M, pivot_symme
 
 static double frob(nda::array<ComplexType, 3> const& A) {
   double s2 = 0; for (long i = 0; i < A.size(); ++i) s2 += std::norm(A.data()[i]); return std::sqrt(s2);
+}
+
+// Compare, on the pair columns of stars of a subgroup H at Q != 0 (a tile that does not start at pivot 0), the lift of a
+// Q = 0 invariant kernel with the stars of the full group (input on their representatives: the unperturbed G of the LR G^R
+// pair) with the dense kernel A(k) at every k.
+TEST_CASE("response_pairs_parent_lift", "[pivot_symmetry]") {
+  struct lift_case { std::vector<utils::symm_op> parent, H; long n; std::array<double, 3> Q; };
+  const auto c4 = c4_symm_list(), c3 = c3_symm_list();
+  double worst = 0;
+  for (auto const& m : {lift_case{c4, c4, 4, {0.5, 0.5, 0.}}, lift_case{c4, {c4[0], c4[2]}, 4, {0.5, 0., 0.}},
+                        lift_case{c4, {c4[0]}, 4, {0.25, 0., 0.}}, lift_case{c3, c3, 3, {1. / 3., 1. / 3., 0.}}}) {
+    auto c = make_star_case(m.parent, m.n, {0., 0., 0.}, 0, 1);
+    auto& mpi = *c.thc.context;
+    response_stars parent(mpi.comm, c.thc, m.parent, {0., 0., 0.});
+    response_stars stars(mpi.comm, c.thc, m.H, m.Q);
+    const long nk = parent.k.rep.size(), nr = parent.k.representatives.size(), np = c.thc.Np();
+    const long p0 = 2, nP = np - 2, q0 = 1, nQ = np - 3;
+    nda::array<double, 2> lattv = {{1., 0., 0.}, {0., 1., 0.}, {0., 0., 1.}};
+    nda::array<double, 2> kcart = (2.0 * std::numbers::pi) * c.thc.mf->kpts;
+    math::fft::fft_kR_t fft(kcart, lattv, c.thc.mf->grid);
+    response_pairs pairs(stars, *c.thc.mf, false, p0, nP, q0, nQ);
+    const long nc = pairs.cols.size();
+    nda::array<ComplexType, 4> input(1, nr, np, np);
+    for (long s = 0; s < nr; ++s) input(0, s, nda::ellipsis{}) = c.M(parent.k.representatives[s], nda::ellipsis{});
+    math::shm::shared_array<nda::array_view<ComplexType, 3>> slab(std::addressof(mpi.node_comm),
+        std::array<long, 3>{std::min(nr, long(mpi.node_comm.size())), np, np}, false, true);
+    nda::array<ComplexType, 2> out(nk, nc);
+    lift_response_pairs(slab, parent, pairs, fft, c.thc, input, out, p0, q0, parent.invariant_character());
+    double num = 0, den = 0;
+    for (long k = 0; k < nk; ++k)
+      for (long j = 0; j < nc; ++j) {
+        const ComplexType ref = c.A(k, p0 + pairs.cols[j] / nQ, q0 + pairs.cols[j] % nQ);
+        num += std::norm(out(fft.mesh_slot(k), j) - ref);
+        den += std::norm(ref);
+      }
+    const double err = std::sqrt(num / den);
+    app_log(2, "response_pairs_parent_lift |H| {} Q {}: {} pair columns, error {:.3e}", m.H.size(), m.Q[0], nc, err);
+    worst = std::max(worst, err);
+  }
+  app_log(1, "response_pairs_parent_lift: worst {:.3e}", worst);
+  REQUIRE(worst < 1e-12);
+}
+
+// Compare, on the pair columns of stars of a subgroup H (a tile that does not start at pivot 0), G^R(R) of a real invariant
+// kernel read by pair_orbit_reader from the real parts of the G0 orbit columns (lift and k -> R of the G0 representatives)
+// with the complex k -> R transform of the lift on the H columns. The shifts L_Q - L_P are nonzero for some columns, so a
+// wrong sign of the shift fails. The last cases have translations: C4 about the point (1/4, 0, 0) (t = c - R c) and a
+// glide plane {m_x | (0, 1/2, 0)}, where L_P contains -R^-1 t and dropping t aborts.
+TEST_CASE("pair_orbit_reader_real_space", "[pivot_symmetry][pair_orbit_reader]") {
+  struct lift_case { std::vector<utils::symm_op> parent, H; long n; std::array<double, 3> Q; long n3 = 1; };
+  const auto c4 = c4_symm_list(), c3 = c3_symm_list();
+  auto c4_shifted = c4;
+  for (auto& S : c4_shifted)
+    for (int a = 0; a < 3; ++a) S.ft(a) = 0.25 * S.R(a, 0) - (a == 0 ? 0.25 : 0.0);
+  nda::stack_array<double, 3, 3> mx;
+  mx() = 0.0;
+  mx(0, 0) = -1.0;
+  mx(1, 1) = 1.0;
+  mx(2, 2) = 1.0;
+  const std::vector<utils::symm_op> glide = {c4[0], {mx, mx, {0.0, -0.5, 0.0}}};
+  double worst = 0, worst_imag = 0;
+  for (auto const& m : {lift_case{c4, c4, 4, {0.5, 0.5, 0.}}, lift_case{c4, {c4[0], c4[2]}, 4, {0.5, 0., 0.}},
+                        lift_case{c4, {c4[0]}, 4, {0.25, 0., 0.}}, lift_case{c3, {c3[0]}, 3, {0., 0., 0.}},
+                        lift_case{c4, {c4[0], c4[2]}, 4, {0.5, 0., 0.}, 3},   // 4 x 4 x 3 mesh
+                        lift_case{c4_shifted, {c4_shifted[0]}, 4, {0., 0., 0.}}, lift_case{glide, {glide[0]}, 4, {0., 0., 0.}},
+                        lift_case{glide, glide, 4, {0., 0., 0.}}}) {
+    auto c = make_star_case(m.parent, m.n, {0., 0., 0.}, 0, 1, /*real=*/true, m.n3);
+    auto& mpi = *c.thc.context;
+    response_stars parent(mpi.comm, c.thc, m.parent, {0., 0., 0.});
+    response_stars stars(mpi.comm, c.thc, m.H, m.Q);
+    const long nk = parent.k.rep.size(), nr = parent.k.representatives.size(), np = c.thc.Np();
+    const long p0 = 2, nP = np - 2, q0 = 1, nQ = np - 3;
+    nda::array<double, 2> lattv = {{1., 0., 0.}, {0., 1., 0.}, {0., 0., 1.}};
+    nda::array<double, 2> kcart = (2.0 * std::numbers::pi) * c.thc.mf->kpts;
+    math::fft::fft_kR_t fft(kcart, lattv, c.thc.mf->grid);
+    nda::array<ComplexType, 4> input(1, nr, np, np);
+    for (long s = 0; s < nr; ++s) input(0, s, nda::ellipsis{}) = c.M(parent.k.representatives[s], nda::ellipsis{});
+    math::shm::shared_array<nda::array_view<ComplexType, 3>> slab(std::addressof(mpi.node_comm),
+        std::array<long, 3>{std::min(nr, long(mpi.node_comm.size())), np, np}, false, true);
+    // G(R) at the columns of `pairs`
+    auto lift = [&](response_pairs& pairs) {
+      nda::array<ComplexType, 2> out(nk, long(pairs.cols.size()));
+      lift_response_pairs(slab, parent, pairs, fft, c.thc, input, out, p0, q0, parent.invariant_character());
+      fft.k_to_R_mesh_ordered(out);
+      out *= 1.0 / double(nk);
+      return out;
+    };
+    response_pairs columns(stars, *c.thc.mf, false, p0, nP, q0, nQ), orbits(parent, *c.thc.mf, false, p0, nP, q0, nQ);
+    auto reader = std::make_shared<pair_orbit_reader const>(parent, stars, *c.thc.mf, p0, nP, q0, nQ);
+    // the reader's columns: the H columns with the mirror selection
+    std::vector<long> selected;
+    for (long c : columns.cols)
+      if (mirror_pair_selected(stars.piv.op_perm, p0 + c / nQ, q0 + c % nQ)) selected.push_back(c);
+    REQUIRE(reader->cols == selected);
+    REQUIRE(reader->orbits == orbits.map.reps);
+    const long nc = reader->cols.size();
+    lr_star_R stored{nda::array<double, 3>(1, nk, long(orbits.cols.size())), reader};
+    std::array<double, 2> defect{};
+    take_real_R(lift(orbits), stored.values.data(), defect);
+    auto ref = lift(columns);
+    std::vector<double> row(nc);
+    double num = 0, den = 0;
+    for (long R = 0; R < nk; ++R) {
+      stored.row(0, R, row.data());
+      for (long j = 0; j < nc; ++j) {
+        const long c = std::find(columns.cols.begin(), columns.cols.end(), reader->cols[j]) - columns.cols.begin();
+        num += std::norm(row[j] - ref(R, c));
+        den += std::norm(ref(R, c));
+      }
+    }
+    const double err = std::sqrt(num / den);
+    app_log(2, "pair_orbit_reader_real_space |G0| {} |H| {}: {} columns from {} orbits, {} tables, error {:.3e}, |Im|/|M| {:.3e}",
+            m.parent.size(), m.H.size(), nc, orbits.cols.size(), reader->source_R.extent(0), err, defect[0] / defect[1]);
+    // at H = G0 every column is its own orbit, for a proper subgroup several columns share one
+    const long nH = columns.cols.size();   // columns of H before the mirror selection
+    REQUIRE((m.H.size() == m.parent.size() ? long(orbits.cols.size()) == nH : long(orbits.cols.size()) < nH));
+    worst = std::max(worst, err);
+    worst_imag = std::max(worst_imag, defect[0] / defect[1]);
+  }
+  INFO("worst error " << worst << ", |Im|/|M| " << worst_imag);
+  CHECK(worst < 1e-12);
+  REQUIRE(worst_imag < 1e-12);
 }
 
 // project_little_group (orbit tables) on the 16 pivots of a 4x4x1 mesh under the C4 group at the points x = (1/2, 1/2, 0) (little group:
@@ -1347,7 +1836,7 @@ TEST_CASE("pair_orbits_unordered", "[pivot_symmetry]") {
         for (long iQ = 0; iQ < np_Q; ++iQ) {
           long P0 = P_cuts[iP], NP = P_cuts[iP + 1] - P0, Q0 = Q_cuts[iQ], NQ = Q_cuts[iQ + 1] - Q0;
           auto mu = make_pair_orbit_maps(ps, list, x_crys, kp_grid, P0, NP, Q0, NQ);
-          auto mf = make_pair_orbit_maps(ps, list, x_crys, kp_grid, P0, NP, Q0, NQ, &sel);
+          auto mf = make_pair_orbit_maps(ps, list, x_crys, kp_grid, P0, NP, Q0, NQ, sel.local_mask(P0, NP, Q0, NQ));
           // 2. representatives
           std::set<std::pair<long, long>> unf_selected;
           for (auto [a, c] : mu.reps) {
@@ -1416,7 +1905,7 @@ TEST_CASE("pair_orbits_real_half_spectrum", "[pivot_symmetry]") {
   nda::array<long, 1> kp_grid{n, n, nz};
   nda::array<double, 2> x_crys = {{0.25, 0.125, 1.0 / 3.0}, {0.5, 0.5, 0.0}, {0.0, 0.0, 2.0 / 3.0}};
   const long nx = x_crys.extent(0);
-  auto m = make_pair_orbit_maps(ps, symm_list, x_crys, kp_grid, 0, Np, 0, Np, &sel);
+  auto m = make_pair_orbit_maps(ps, symm_list, x_crys, kp_grid, 0, Np, 0, Np, sel.local_mask(0, Np, 0, Np));
   const long nrep = m.reps.size();
 
   nda::array<double, 2> kpts(nk, 3);
@@ -1656,16 +2145,14 @@ TEST_CASE("irrep_transforms_timing", "[.bench]") {
 
 // B-T1: fft_grid_rotation_map (I2 of the ISDF pivot symmetry) for every operation of a mean field. For random
 // coefficients f_G on the density G-grid, scatter_S f puts f_G at the G-vector rotated by transform_k2g(S) (as the ISDF
-// build does for a k-point outside the IBZ), and a direct sum f_S(r) = sum_G f_G exp(2 pi i n_S(G).r/N) must equal the
+// build does for a k-point outside the IBZ, with the phases translation_phases of a fractional translation), and a
+// direct sum f_S(r) = sum_G f_G exp(2 pi i n_S(G).r/N) must equal the
 // sum of the unrotated coefficients at M(r): max |f_S(r) - f_0(M(r))| / max|f_0| <= 1e-13 over 300 random grid points
 // (direct sums of ~1e3 terms). The map of the inverse operation (the mutation) must fail by O(1) for the operations
 // that are not their own inverse, so the test fixes which of S and S^-1 the map uses.
-static void check_fft_grid_rotation_map(std::string const& mf_name) {
-  auto& mpi = utils::make_unit_test_mpi_context();
-  auto mf = mf::default_MF(mpi, mf_name);
-  grids::truncated_g_grid grid(0.3 * mf.ecutrho(), mf.fft_grid_dim(), mf.recv());
-  auto mesh = grid.mesh();
-  long NX = mesh(0), NY = mesh(1), NZ = mesh(2), nnr = NX * NY * NZ, nG = grid.size();
+static void check_fft_grid_rotation_map(std::string const& name, std::vector<utils::symm_op> const& symm_list,
+                                        nda::stack_array<long, 3> const& mesh, nda::array<long, 1> const& g0) {
+  long NX = mesh(0), NY = mesh(1), NZ = mesh(2), nnr = NX * NY * NZ, nG = g0.size();
   auto signed_index = [&](long n) {
     std::array<long, 3> m;
     m[2] = n % NZ; if (m[2] > NZ / 2) m[2] -= NZ;
@@ -1683,44 +2170,55 @@ static void check_fft_grid_rotation_map(std::string const& mf_name) {
   std::vector<long> pts(300);
   for (auto& r : pts) r = pick(gen);
   // direct sum sum_G f_G exp(2 pi i n(G).r/N) at grid point r, with the G-vector of coefficient i at linear index g(i)
-  auto dft = [&](nda::array<long, 1> const& g, long r) {
+  auto dft = [&](nda::array<long, 1> const& g, long r, nda::array<ComplexType, 1> const& c) {
     auto rr = signed_index(r);
     long r0 = rr[0], r1 = rr[1], r2 = rr[2];
     ComplexType sum = 0.0;
     for (long i = 0; i < nG; ++i) {
       auto n = signed_index(g(i));
       double ph = 2.0 * M_PI * (double(n[0] * r0) / NX + double(n[1] * r1) / NY + double(n[2] * r2) / NZ);
-      sum += f(i) * ComplexType(std::cos(ph), std::sin(ph));
+      sum += c(i) * f(i) * ComplexType(std::cos(ph), std::sin(ph));
     }
     return sum;
   };
-  nda::array<long, 1> g0(nG);
-  for (long i = 0; i < nG; ++i) g0(i) = grid.gv_to_fft(i);
+  nda::array<ComplexType, 1> one(nG);
+  one() = ComplexType(1.0);
   double fmax = 0.0;
-  for (long r : pts) fmax = std::max(fmax, std::abs(dft(g0, r)));
+  for (long r : pts) fmax = std::max(fmax, std::abs(dft(g0, r, one)));
   // 2. every operation: scatter_S, and the grid map of S and (mutation) of S^-1
   long n_mutation_fails = 0;
-  nda::array<double, 1> Gs = {0.0, 0.0, 0.0}, kin = {0.0, 0.0, 0.0};
-  auto symm_list = mf.symm_list();
+  nda::array<double, 1> Gs = {0.0, 0.0, 0.0};
   for (auto const& S : symm_list) {
     nda::array<long, 1> g_rot(g0);
-    nda::array<ComplexType, 1>* Xft = nullptr;
-    utils::transform_k2g(false, S, Gs, mesh, kin, g_rot, Xft);
+    utils::transform_k2g(false, S, Gs, mesh, g_rot);
+    // scatter_S f: the coefficients at the rotated G with the phase of the fractional translation
+    nda::array<ComplexType, 1> ph(nG);
+    utils::translation_phases(S.translation(), mesh, g_rot, ph);
     nda::array<long, 1> M(nnr), M_inv(nnr);
     methods::fft_grid_rotation_map(S, mesh, M);
-    utils::symm_op Sinv{S.Rinv, S.R, S.ft};
-    methods::fft_grid_rotation_map(Sinv, mesh, M_inv);
+    methods::fft_grid_rotation_map(utils::inverse(S), mesh, M_inv);
     double err = 0.0, err_inv = 0.0;
     for (long r : pts) {
-      ComplexType lhs = dft(g_rot, r);
-      err = std::max(err, std::abs(lhs - dft(g0, M(r))));
-      err_inv = std::max(err_inv, std::abs(lhs - dft(g0, M_inv(r))));
+      ComplexType lhs = dft(g_rot, r, ph);
+      err = std::max(err, std::abs(lhs - dft(g0, M(r), one)));
+      err_inv = std::max(err_inv, std::abs(lhs - dft(g0, M_inv(r), one)));
     }
+    INFO("err " << err / fmax);
     REQUIRE(err <= 1e-13 * fmax);
     if (err_inv > 1e-3 * fmax) ++n_mutation_fails;
   }
-  app_log(0, "fft_grid_rotation_map {}: {} operations, mutation (S^-1) fails for {}", mf_name, symm_list.size(), n_mutation_fails);
+  app_log(0, "fft_grid_rotation_map {}: {} operations, mutation (S^-1) fails for {}", name, symm_list.size(), n_mutation_fails);
   REQUIRE(n_mutation_fails > 0);
+}
+
+// The operations and the truncated G grid of a mean field
+static void check_fft_grid_rotation_map(std::string const& mf_name) {
+  auto& mpi = utils::make_unit_test_mpi_context();
+  auto mf = mf::default_MF(mpi, mf_name);
+  grids::truncated_g_grid grid(0.3 * mf.ecutrho(), mf.fft_grid_dim(), mf.recv());
+  nda::array<long, 1> g0(grid.size());
+  for (long i = 0; i < grid.size(); ++i) g0(i) = grid.gv_to_fft(i);
+  check_fft_grid_rotation_map(mf_name, mf.symm_list(), grid.mesh(), g0);
 }
 
 // pivot_symmetry_defect, the check of X(k)_{P,a} = k_phase(k,P) X(k_ibz)_{k_perm(k,P),a} that the ISDF build with
@@ -1785,5 +2283,305 @@ TEST_CASE("pivot_symmetry_defect_rejects_corruption", "[pivot_symmetry]") {
 
 TEST_CASE("fft_grid_rotation_map_si333", "[pivot_symmetry]") { check_fft_grid_rotation_map("qe_si333_sym"); }
 TEST_CASE("fft_grid_rotation_map_lih222", "[pivot_symmetry]") { check_fft_grid_rotation_map("qe_lih222_sym"); }
+// The same with screw axes (the 6 operations of P3_121 written by hand, t = 1/3 and 2/3 along c, R != R^-1), on the
+// G-vectors of a box closed under them: the scattered coefficients need the phase exp(-2 pi i G.t) and M = S^-1 r.
+TEST_CASE("fft_grid_rotation_map_p3121", "[pivot_symmetry]") {
+  auto symm_list = utils::test::p3121_ops();
+  nda::stack_array<long, 3> mesh{12, 12, 12};
+  std::set<long> g;
+  for (long a = -1; a <= 1; ++a)
+    for (long b = -1; b <= 1; ++b)
+      for (long c = -1; c <= 1; ++c) {
+        nda::array<long, 1> n{((((a + 12) % 12) * 12 + (b + 12) % 12) * 12 + (c + 12) % 12)};
+        nda::array<double, 1> Gs = {0.0, 0.0, 0.0};
+        for (auto const& S : symm_list) {
+          nda::array<long, 1> n_rot(n);
+          utils::transform_k2g(false, S, Gs, mesh, n_rot);
+          g.insert(n_rot(0));
+        }
+      }
+  nda::array<long, 1> g0(g.size());
+  std::copy(g.begin(), g.end(), g0.begin());
+  check_fft_grid_rotation_map("P3_121", symm_list, mesh, g0);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Operations with fractional translations: at a zone-boundary q the D_g multiply up to one phase (projective
+// representation). The groups are written by hand and the pivots are all points of an N x N x N mesh.
+
+// Group generated by the given operations (R, t), t modulo the lattice.
+static std::vector<utils::symm_op> generated_group(std::vector<std::pair<std::array<int, 9>, std::array<double, 3>>> ops) {
+  auto wrap = [](double t) { double w = t - std::floor(t + 1e-6); return std::abs(w) < 1e-6 ? 0.0 : w; };
+  std::vector<std::pair<std::array<int, 9>, std::array<double, 3>>> group = {{{1, 0, 0, 0, 1, 0, 0, 0, 1}, {0.0, 0.0, 0.0}}};
+  for (size_t a = 0; a < group.size(); ++a)
+    for (auto const& [R2, t2] : ops) {
+      auto const [R1, t1] = group[a];
+      std::array<int, 9> R{};
+      std::array<double, 3> t{};
+      for (int i = 0; i < 3; ++i) {
+        t[i] = t1[i];
+        for (int k = 0; k < 3; ++k) {
+          t[i] += R1[3 * i + k] * t2[k];
+          for (int j = 0; j < 3; ++j) R[3 * i + j] += R1[3 * i + k] * R2[3 * k + j];
+        }
+        t[i] = wrap(t[i]);
+      }
+      bool found = false;
+      for (auto const& g : group) found = found or g.first == R;
+      if (not found) group.push_back({R, t});
+    }
+  std::vector<utils::symm_op> list;
+  for (auto const& [R, t] : group) {
+    nda::stack_array<double, 3, 3> Rm;
+    for (int i = 0; i < 3; ++i)
+      for (int j = 0; j < 3; ++j) Rm(i, j) = R[3 * i + j];
+    utils::append_symm_op(list, Rm, nda::stack_array<double, 3>{-t[0], -t[1], -t[2]});
+  }
+  return list;
+}
+
+// Fd-3m of diamond in the crystal coordinates of the fcc cell of QE (ibrav = 2), atoms at 0 and (1/4,1/4,1/4):
+// three generators of O_h; the operations outside T_d carry t = (1/4,1/4,1/4).
+static std::vector<utils::symm_op> diamond_symm_list() {
+  // C4 about z, C3 about (111) and the inversion, in crystal coordinates
+  return generated_group({{{1, 1, 1, 0, 0, -1, -1, 0, 0}, {0.25, 0.25, 0.25}},
+                          {{0, 0, 1, 0, 1, 0, -1, -1, -1}, {0.0, 0.0, 0.0}},
+                          {{-1, 0, 0, 0, -1, 0, 0, 0, -1}, {0.25, 0.25, 0.25}}});
+}
+
+// every operation maps each atom onto an atom modulo the lattice
+static bool maps_crystal(std::vector<utils::symm_op> const& ops, std::vector<std::array<double, 3>> const& atoms) {
+  for (auto const& op : ops) {
+    auto t = op.translation();
+    for (auto const& a : atoms) {
+      bool found = false;
+      for (auto const& b : atoms) {
+        bool same = true;
+        for (int i = 0; i < 3; ++i) {
+          double d = op.R(i, 0) * a[0] + op.R(i, 1) * a[1] + op.R(i, 2) * a[2] + t(i) - b[i];
+          same = same and std::abs(d - std::round(d)) < 1e-6;
+        }
+        found = found or same;
+      }
+      if (not found) return false;
+    }
+  }
+  return true;
+}
+
+// P6_3mc of wurtzite, atoms at (1/3,2/3,0), (2/3,1/3,1/2): C3, the screw C2z and a mirror.
+static std::vector<utils::symm_op> wurtzite_symm_list() {
+  return generated_group({{{0, -1, 0, 1, -1, 0, 0, 0, 1}, {0.0, 0.0, 0.0}},
+                          {{-1, 0, 0, 0, -1, 0, 0, 0, 1}, {0.0, 0.0, 0.5}},
+                          {{0, -1, 0, -1, 0, 0, 0, 0, 1}, {0.0, 0.0, 0.0}}});
+}
+
+// every point of the N x N x N mesh as a pivot, with the permutations of pivot_permutations
+static pivot_symmetry_t cube_mesh_pivots(long n, std::vector<utils::symm_op> const& symm_list) {
+  pivot_symmetry_t ps;
+  ps.mesh = nda::array<long, 1>{n, n, n};
+  ps.pivots = nda::array<long, 1>(n * n * n);
+  for (long P = 0; P < n * n * n; ++P) ps.pivots(P) = P;
+  ps.op_perm = detail::pivot_permutations(symm_list, ps.pivots, ps.mesh, detail::sorted_pivot_list(ps.pivots));
+  return ps;
+}
+
+// M = sum_u sum_g X_{g,u} X_{g,u}^H over the elements g of the little group of x, X_{g,u}(P) = psi_u(S_g^-1 r_P) with
+// psi_u a random Bloch function of x, and, for the antiunitary elements (R_g^T x = -x), conj(X_{g,u}): invariant under
+// the magnetic little group by the action on functions alone, independent of make_little_group_rep.
+static nda::array<ComplexType, 2> bloch_symmetric_matrix(std::vector<utils::symm_op> const& symm_list,
+                                                         std::array<double, 3> x, long n, long n_u, unsigned seed) {
+  const long Np = n * n * n;
+  const double pi = 3.14159265358979323846;
+  std::mt19937 gen(seed);
+  std::normal_distribution<double> nd(0.0, 1.0);
+  nda::array<ComplexType, 2> M = nda::zeros<ComplexType>(Np, Np);
+  for (long iu = 0; iu < n_u; ++iu) {
+    std::vector<ComplexType> u(Np);
+    for (auto& v : u) v = ComplexType(nd(gen), nd(gen));
+    for (auto const& op : symm_list)
+      for (int sign : {1, -1}) {
+        bool in_group = true;
+        for (int c = 0; c < 3; ++c) {
+          double y = op.R(0, c) * x[0] + op.R(1, c) * x[1] + op.R(2, c) * x[2] - sign * x[c];
+          if (std::abs(y - std::round(y)) > 1e-9) in_group = false;
+        }
+        if (not in_group) continue;
+        auto t = op.translation();
+        std::vector<ComplexType> X(Np);
+        for (long P = 0; P < Np; ++P) {
+          std::array<double, 3> r = {double(P / (n * n)), double((P / n) % n), double(P % n)}, s{};
+          // s = R^-1 (r - t) in units of 1/n, unwrapped
+          for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j) s[i] += op.Rinv(i, j) * (r[j] - n * t(j));
+          long i0 = ((std::llround(s[0]) % n) + n) % n, i1 = ((std::llround(s[1]) % n) + n) % n,
+               i2 = ((std::llround(s[2]) % n) + n) % n;
+          X[P] = std::exp(ComplexType{0.0, 2 * pi * (x[0] * s[0] + x[1] * s[1] + x[2] * s[2]) / n}) * u[(i0 * n + i1) * n + i2];
+          if (sign < 0) X[P] = std::conj(X[P]);
+        }
+        for (long P = 0; P < Np; ++P)
+          for (long Q = 0; Q < Np; ++Q) M(P, Q) += X[P] * std::conj(X[Q]);
+      }
+  }
+  return M;
+}
+
+// largest |c - 1| over the elements g, h with D_g D_h = c D_k, c the phase at the first pivot: 0 for a true representation
+// (from D_g alone, without rep.product_phase)
+static double largest_factor(little_group_rep_t const& rep) {
+  double worst = 0.0;
+  long nH = rep.size(), Np = rep.perm[0].size();
+  for (long g = 0; g < nH; ++g)
+    for (long h = 0; h < nH; ++h)
+      for (long k = 0; k < nH; ++k) {
+        bool same = true;
+        for (long P = 0; P < Np and same; ++P) same = rep.perm[h](rep.perm[g](P)) == rep.perm[k](P);
+        if (same) worst = std::max(worst, std::abs(rep.theta[g](0) * rep.theta[h](rep.perm[g](0)) / rep.theta[k](0) - 1.0));
+      }
+  return worst;
+}
+
+// make_little_group_basis for projective representations (operations with fractional translations at zone-boundary q),
+// against a matrix built from Bloch functions (bloch_symmetric_matrix): the basis is unitary, the matrix is
+// block diagonal with equal copies, its blocks reproduce it, real blocks of real irreps are real and paired blocks are
+// conjugates (all 1e-12, round-off). D_g D_h = c D_k with c != 1 needs (R_g^T x - x).t_h not an integer:
+//   - diamond (O_h) at X: c != 1, |H| = 16 and only 2-dimensional irreps; at L: c != 1, |H| = 12; at Gamma: c = 1;
+//   - wurtzite (C_6v) at a general in-plane point with kz = 1/2: A_0^2 = -1, the block stays complex;
+//   - a 2_1 screw at x = (0,0,1/2): c = 1, D_g = +-i, so A_0 D_g = -D_g A_0;
+//   - wurtzite at (0,0,1/2): every operation leaves x unchanged, c = 1;
+//   - P3_121 (3_1 screw, pivots of a 6x6x6 mesh) at (0,0,1/2): c = exp(+-2 pi i/3), |H| = 6.
+// Negative controls: a D_g with the phase of one pivot changed is neither closed nor has A_0^2 in the group; a D_g times a
+// constant phase e^{0.3i} is not closed (symmorphic and P3_121 alike: the phase c of a product is exp(-2 pi i G_g.t_h),
+// not read off the product).
+TEST_CASE("little_group_basis_projective", "[pivot_symmetry]") {
+  auto diamond = diamond_symm_list();
+  auto wurtzite = wurtzite_symm_list();
+  auto screw = generated_group({{{-1, 0, 0, 0, -1, 0, 0, 0, 1}, {0.0, 0.0, 0.5}}});
+  REQUIRE(diamond.size() == 48);
+  REQUIRE(wurtzite.size() == 12);
+  REQUIRE(screw.size() == 2);
+  REQUIRE(maps_crystal(diamond, {{0.0, 0.0, 0.0}, {0.25, 0.25, 0.25}}));
+  REQUIRE(maps_crystal(wurtzite, {{1.0 / 3.0, 2.0 / 3.0, 0.0}, {2.0 / 3.0, 1.0 / 3.0, 0.5}}));
+  auto p3121 = utils::test::p3121_ops();
+  struct case_t { std::string name; std::vector<utils::symm_op> const& ops; std::array<double, 3> x; long nH; bool factor; long n = 4; };
+  std::vector<case_t> cases = {{"diamond X", diamond, {0.5, 0.0, 0.5}, 16, true},
+                               {"diamond L", diamond, {0.5, 0.5, 0.5}, 12, true},
+                               {"diamond Gamma", diamond, {0.0, 0.0, 0.0}, 48, false},
+                               {"wurtzite kz=1/2", wurtzite, {0.1, 0.27, 0.5}, 1, false},
+                               {"wurtzite (0,0,1/2)", wurtzite, {0.0, 0.0, 0.5}, 12, false},
+                               {"2_1 screw", screw, {0.0, 0.0, 0.5}, 2, false},
+                               {"P3_121 (0,0,1/2)", p3121, {0.0, 0.0, 0.5}, 6, true, 6}};
+  int n_square_controls = 0;
+  for (auto const& c : cases) {
+    const long n = c.n, Np = n * n * n;
+    auto ps = cube_mesh_pivots(n, c.ops);
+    nda::array<double, 1> x = {c.x[0], c.x[1], c.x[2]};
+    auto rep = make_little_group_rep(ps, c.ops, x);
+    REQUIRE(rep.size() == c.nH);
+    double factor = largest_factor(rep);
+    if (c.factor)
+      REQUIRE(factor > 1.0);
+    else
+      REQUIRE(factor < 1e-12);
+    double closure = little_group_closure(rep).defect, square = little_group_antiunitary_square_defect(rep);
+    auto basis = make_little_group_basis(ps, c.ops, x);
+    auto M = bloch_symmetric_matrix(c.ops, c.x, n, 4, 17);
+    double M_norm = nda::frobenius_norm(M);
+    REQUIRE(M_norm > 0.0);
+    // 1. U^H U = 1
+    nda::array<ComplexType, 2> U = nda::zeros<ComplexType>(Np, Np);
+    for (long col = 0; col < Np; ++col)
+      for (long e = basis.col_ptr[col]; e < basis.col_ptr[col + 1]; ++e) U(basis.row[e], col) = basis.val[e];
+    double unit = 0.0;
+    for (long a = 0; a < Np; ++a)
+      for (long b = 0; b < Np; ++b) {
+        ComplexType s = 0.0;
+        for (long P = 0; P < Np; ++P) s += std::conj(U(P, a)) * U(P, b);
+        unit = std::max(unit, std::abs(s - (a == b ? 1.0 : 0.0)));
+      }
+    REQUIRE(unit <= 1e-11);
+    // 2. blocks: every row the same, the matrix is rebuilt, reality of the blocks by the kind of the irrep
+    auto flat = to_irrep_blocks_flat(M, basis);
+    double rebuilt = nda::frobenius_norm(from_irrep_blocks_flat(flat, basis) - M) / M_norm;
+    double rows = 0.0, reality = 0.0;
+    long max_dim = 0, n_real = 0, n_pair = 0, n_complex = 0;
+    std::vector<ComplexType> T;
+    for (long i = 0; i < basis.n_irrep(); ++i) {
+      long m = basis.irrep_mult[i], p = basis.irrep_partner[i];
+      nda::array<ComplexType, 2> B0(m, m), Br(m, m);
+      to_irrep_block(i, M, basis, B0, T, 0);
+      for (long r = 1; r < basis.irrep_dim[i]; ++r) {
+        to_irrep_block(i, M, basis, Br, T, r);
+        rows = std::max(rows, nda::frobenius_norm(Br - B0) / M_norm);
+      }
+      max_dim = std::max(max_dim, basis.irrep_dim[i]);
+      if (basis.irrep_kind[i] == lg_real) {
+        ++n_real;
+        for (long a = 0; a < m; ++a)
+          for (long b = 0; b < m; ++b) reality = std::max(reality, std::abs(B0(a, b).imag()) / M_norm);
+      } else if (basis.irrep_kind[i] == lg_pair_first) {
+        ++n_pair;
+        nda::array<ComplexType, 2> Bp(m, m);
+        to_irrep_block(p, M, basis, Bp, T, 0);
+        reality = std::max(reality, nda::frobenius_norm(Bp - nda::conj(B0)) / M_norm);
+      } else if (basis.irrep_kind[i] == lg_complex)
+        ++n_complex;
+    }
+    app_log(0, "little_group_basis_projective {}: |H| {}, {} irreps (max dim {}, real {}, pairs {}, complex {}), factor {:.2f}, "
+               "closure {:.1e}, A0^2 {:.1e}, unitarity {:.1e}, rows {:.1e}, rebuild {:.1e}, reality {:.1e}",
+            c.name, rep.size(), basis.n_irrep(), max_dim, n_real, n_pair, n_complex, factor, closure, square, unit, rows, rebuilt, reality);
+    REQUIRE(closure <= 1e-12);
+    REQUIRE(square <= 1e-12);
+    REQUIRE(rows <= 1e-12);
+    REQUIRE(rebuilt <= 1e-12);
+    REQUIRE(reality <= 1e-12);
+    if (c.name == "diamond X") {
+      for (long i = 0; i < basis.n_irrep(); ++i) REQUIRE(basis.irrep_dim[i] == 2);
+      REQUIRE(basis.n_irrep() == 4);
+    }
+    // diamond has the inversion: every block is real
+    if (c.name.rfind("diamond", 0) == 0) REQUIRE(n_real == basis.n_irrep());
+    if (c.name == "wurtzite kz=1/2") {
+      REQUIRE(rep.n_anti == 1);
+      // A_0^2 = -D_identity
+      for (long P = 0; P < Np; ++P)
+        REQUIRE(std::abs(rep.anti_theta(P) * std::conj(rep.anti_theta(rep.anti_perm(P))) + 1.0) < 1e-12);
+      REQUIRE(basis.irrep_kind[0] == lg_complex);
+    }
+    if (c.name == "2_1 screw") {
+      // A_0 D_g = -D_g A_0 for the screw g
+      REQUIRE(rep.n_anti > 0);
+      for (long P = 0; P < Np; ++P) {
+        long Pa = rep.anti_perm(P), Pg = rep.perm[1](P);
+        REQUIRE(rep.perm[1](Pa) == rep.anti_perm(Pg));
+        REQUIRE(std::abs(rep.anti_theta(P) * std::conj(rep.theta[1](Pa)) + rep.theta[1](P) * rep.anti_theta(Pg)) < 1e-12);
+      }
+    }
+    // 3. negative control: one element times a constant phase
+    if (rep.size() > 1) {
+      auto shifted = rep;
+      shifted.theta[1] = nda::make_regular(std::exp(ComplexType(0.0, 0.3)) * rep.theta[1]);
+      REQUIRE(little_group_closure(shifted).defect > 0.1);
+    }
+    // 4. negative control: the phase of one pivot of one element changed
+    if (rep.size() > 1) {
+      auto bad = rep;
+      bad.theta[1] = rep.theta[1];
+      bad.theta[1](Np - 1) *= std::exp(ComplexType{0.0, 0.3});
+      REQUIRE(little_group_closure(bad).defect > 0.1);
+    }
+    // the phase of a pivot fixed by A_0 drops out of A_0^2: change one that A_0 moves
+    for (long P = 0; rep.n_anti > 0 and P < Np; ++P)
+      if (rep.anti_perm(P) != P) {
+        auto bad = rep;
+        bad.anti_theta = rep.anti_theta;
+        bad.anti_theta(P) *= std::exp(ComplexType{0.0, 0.3});
+        REQUIRE(little_group_antiunitary_square_defect(bad) > 0.1);
+        ++n_square_controls;
+        break;
+      }
+  }
+  REQUIRE(n_square_controls > 0);
+}
 
 }

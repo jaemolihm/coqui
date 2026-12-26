@@ -48,7 +48,7 @@ namespace methods {
  * be the same on every rank: evaluate gates collective traces (trace_matsubara) on it.
  */
 struct lr_mode_source {
-  opt_const_view_4D_t DeltaH0;  ///< static source (ns, n_resp, nb, nb) on the slots of the solve: the IBZ, or with field stars the representatives
+  opt_const_view_4D_t DeltaH0;  ///< static source (ns, n_resp, nb, nb) on the slots of the solve: the IBZ, or with response stars the representatives
   /// Dynamic source ΔH(iω) (nw, ns, nk, nb, nb): none, the caller's view, or a node-shared array shared by several modes,
   /// for which the hessian keeps this mode's ΔH(iω) (store_source) and fills it before each use (source_of_mode)
   std::variant<std::monostate, nda::array_const_view<ComplexType, 5>,
@@ -287,7 +287,7 @@ public:
    * @param nmodes      - [INPUT] perturbations solved in this batch
    * @param has_sigma   - [INPUT] the kernel carries a dynamic ΔΣ, so `Tr_ω` is live
    * @param ns, nk_resp, nbnd - [INPUT] band-array dimensions; nk_resp is the number of slots of the solves (the IBZ,
-   *                      or with field stars the star representatives)
+   *                      or with response stars the star representatives)
    * @param has_dynamic_source  - [INPUT] some solve carries a dynamic one-body source ΔH(iω): the left
    *                      operand of the plain and static' terms gains Tr_ω(ΔH_λ, ΔG_p) and
    *                      Tr_ω(ΔH_λ, ΔG'_p), the ΔH(iω) store is kept (it is used only by the contraction;

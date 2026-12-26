@@ -121,7 +121,7 @@ def make_thc_coulomb(mf, params):
           it. A member of an orbit whose residual is not above ``thresh`` stays a pivot
           without a Cholesky vector. It gives more points than ``"cholesky"`` at the
           same ``thresh``, and aborts with ``nIpts``, ``pivot_file``, a mean field
-          with only the identity as symmetry, ``npol = 2`` and device memory.
+          with ``npol = 2`` and device memory.
         - ``storage`` *(str, optional, default ``"incore"``)* — how integrals are
           stored after construction. ``"incore"`` keeps them in memory;
           ``"outcore"`` reads them from the HDF5 file on demand.
