@@ -336,7 +336,7 @@ namespace methods {
       _Timer.stop("SIGMA_FT_COEFF");
 
       if (_stars && _fft_k)
-        _spatial.emplace(*_stars, *MF, false, origin[2], NP_loc, origin[3], NQ_loc);
+        _spatial.emplace(*_stars, *MF, false, origin[2], NP_loc, origin[3], NQ_loc, std::addressof(*_tau_comm));
       if (_spatial && do_term1 && !_tr_pairing) {
         // A τ pool may span hosts. Each host independently forms complete batches
         // from its node-replicated ΔG, so the shared window needs no inter-host reduction.

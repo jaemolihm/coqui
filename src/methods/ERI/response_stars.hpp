@@ -749,7 +749,7 @@ inline void lift_response_pairs(auto& slab, response_stars const& stars, respons
  * Built by star_W_builder::pack; read for W_c^R and G^R through lr_star_R.
  */
 struct pair_orbit_reader {
-  std::vector<long> cols;                        ///< pair columns of H, p*nq + q of the tile
+  std::vector<long> cols;                        ///< pair columns of H with the mirror selection, p*nq + q of the tile
   std::vector<std::pair<long, long>> orbits;     ///< (p,q) of the G0 orbit representatives: the stored columns
   struct run_t { long table, begin, end; };      ///< entries [begin, end) read through one table
   std::vector<run_t> runs;
@@ -760,7 +760,7 @@ struct pair_orbit_reader {
     auto const& piv = parent.piv;
     const auto gamma = nda::array<double,2>::zeros({1, 3});
     for (auto [p, q] : make_pair_orbit_maps(stars.piv, stars.operations, gamma, mf.kp_grid(), p0, np, q0, nq,
-                                            /*selected=*/{}, /*local_orbits=*/true).reps)
+                                            mirror_pair_mask(stars.piv.op_perm, p0, np, q0, nq), /*local_orbits=*/true).reps)
       cols.push_back(p * nq + q);
     auto const map = make_pair_orbit_maps(piv, parent.operations, gamma, mf.kp_grid(), p0, np, q0, nq,
                                           /*selected=*/{}, /*local_orbits=*/true);

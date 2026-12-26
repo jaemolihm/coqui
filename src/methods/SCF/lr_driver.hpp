@@ -126,7 +126,7 @@ struct lr_slot_sizes {
   bool stars = false;           ///< response stars (else every k and q of the mesh)
   long n_k = 0;                 ///< k slots of the response arrays
   long n_q = 0;                 ///< q rows of ΔΠ/ΔW and W_full
-  long pair_columns = 0;        ///< pivot-pair columns of H (ΔG^R, pair buffers), over all (P,Q) tiles
+  long pair_columns = 0;        ///< pivot-pair columns of H with the mirror selection (ΔG^R, pair buffers), over all (P,Q) tiles
   long orbit_columns = 0;       ///< G0 orbit columns of the real W(t,R) and G^R pair, over all (P,Q) tiles
   double t_node_factor = 1.0;   ///< busiest node's share of the pair columns over an even split
   double orbit_node_factor = 1.0;   ///< the same of the orbit columns
@@ -373,9 +373,10 @@ struct lr_phase {
 };
 
 /// The pivot-pair orbits under `operations`, summed over the (P,Q) tiles of W(t,R) on nt_f imaginary times, and the busiest
-/// node's share of them over an even split, as star_W_builder::pack lays them out. Collective on mpi.comm.
+/// node's share of them over an even split, as star_W_builder::pack lays them out. With `mirrored` only one orbit of two
+/// mirror pairs counts, the columns of the Π and Σ kernels (mirror_pair_selected). Collective on mpi.comm.
 std::pair<long, double> star_pair_columns(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_t& thc,
-                                          std::vector<utils::symm_op> const& operations, long nt_f);
+                                          std::vector<utils::symm_op> const& operations, long nt_f, bool mirrored = false);
 
 /// The slot sizes of the response stars of `operations` at Q (crystal), without building the stars: the representatives of
 /// the k and q meshes and, for a kernel with a Σ, the pair columns under `operations` and `orbit_columns`, the

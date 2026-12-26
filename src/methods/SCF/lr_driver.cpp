@@ -587,7 +587,8 @@ void lr_driver::allocate_dG_R_caches(const lr_params& p, long field_slots, long 
   const bool lending = blocks && blocks->frequency_W && is_q_gamma();   // true: blocks are shared, at Q = 0 only
   const double bytes_lend = lending ? double(blocks->max_node_bytes) / double(_mpi->node_comm.size()) * (planes ? 1.0 : 2.0) : 0.0;
   const double bytes_Sigma_PQ = double(_ns) * _n_resp * g.np * g.nq * B;   // ΔΣ_PQ(s, representatives, P, Q)
-  const double bytes_pairs = 2.0 * 2.0 * nR * ncols * B;   // first and second of the pair buffers of Π and of Σ
+  // first and second of the pair buffers of Π and of Σ, and their mirror messages (at most ncols pairs out and in, per slot)
+  const double bytes_pairs = 2.0 * 2.0 * (nR + _n_resp) * ncols * B;
   const double bytes_slabs = 2.0 * double(Np) * Np * B;   // the node slabs of Π and Σ, one (Np,Np) matrix per rank
   const double bytes_hist = _accel_hist_bytes_per_rank;   // the accelerator history, allocated as the iteration proceeds
   // Σ's gather of one τ of ΔW, shared by the ranks of a τ pool on a node (lr_gw: _w_slab, not needed if the tiles are closed under the
@@ -1608,10 +1609,12 @@ lr_driver::lr_memory_totals lr_driver::memory_totals(lr_params const& p, lr_memo
     }
     arrays.push_back({"Σ projection Y, C (a2p)", fmt::format("{:.3f} GiB x{} ranks", mem.a2p_bytes_per_rank * to_GiB, _mpi->comm.size()),
                       mem.a2p_bytes_per_rank / bytes_per * _mpi->comm.size(), true, on_stars ? PERSIST : T_SIGMA});
-    // the buffers (R, local columns) of one τ on each rank: two of Π and two of Σ
+    // the buffers (R, local columns) of one τ on each rank: two of Π and two of Σ, and the messages of the mirror exchange,
+    // at most the columns out and in for every slot
     if (mem.packed_G_elements >= 0)
-      arrays.push_back({"pair buffers (Π, Σ)", fmt::format("4x(R,local columns)x{} pools", n_pools),
-                        4.0 * n_pools * double(mem.packed_dG_elements) / double(nth * ns), true, PERSIST});
+      arrays.push_back({"pair buffers (Π, Σ)", fmt::format("4x(R+slots,local columns)x{} pools", n_pools),
+                        4.0 * n_pools * double(mem.packed_dG_elements) / double(nth * ns) * (1.0 + double(mem.n_resp) / _nkpts),
+                        true, PERSIST});
     if (on_stars)   // one (NP,NP) matrix per rank in Σ, and with the ΔW rung in Π
       arrays.push_back({"node slabs (Π, Σ)", fmt::format("{}x({},{})x{} ranks", needs_dW ? 2 : 1, NP, NP, _mpi->comm.size()),
                         (needs_dW ? 2.0 : 1.0) * NP * NP * _mpi->comm.size(), true, PERSIST});
@@ -1798,7 +1801,7 @@ lr_memory_sizes lr_driver::memory_sizes(lr_params const& p, lr_slot_sizes const&
 }
 
 std::pair<long, double> star_pair_columns(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_t& thc,
-                                          std::vector<utils::symm_op> const& operations, long nt_f) {
+                                          std::vector<utils::symm_op> const& operations, long nt_f, bool mirrored) {
   auto& mf = *thc.MF();
   pivot_symmetry_t piv;
   piv.pivots = nda::array<long, 1>(thc.ri());
@@ -1806,9 +1809,11 @@ std::pair<long, double> star_pair_columns(utils::mpi_context_t<mpi3::communicato
   piv.op_perm = detail::pivot_permutations(operations, piv.pivots, piv.mesh, detail::sorted_pivot_list(piv.pivots));
   const long nh = (nt_f + 1) / 2;
   auto const tile = response_stars_W_tile(mpi.comm.size(), mpi.comm.rank(), mpi.ranks_per_node, nh, mf.nkpts(), thc.Np());
-  const long local = tile.shape[0] * long(make_pair_orbit_maps(piv, operations, nda::array<double, 2>::zeros({1, 3}), mf.kp_grid(),
-                                                               tile.origin[2], tile.shape[2], tile.origin[3], tile.shape[3],
-                                                               /*selected=*/{}, /*local_orbits=*/true).reps.size());
+  const long local = tile.shape[0] * long(make_pair_orbit_maps(
+      piv, operations, nda::array<double, 2>::zeros({1, 3}), mf.kp_grid(), tile.origin[2], tile.shape[2], tile.origin[3],
+      tile.shape[3], mirrored ? mirror_pair_mask(piv.op_perm, tile.origin[2], tile.shape[2], tile.origin[3], tile.shape[3])
+                              : nda::array<bool, 2>{},
+      /*local_orbits=*/true).reps.size());
   // every τ pool holds all (P,Q) tiles
   const long total = mpi.comm.all_reduce_value(local, std::plus<>{});
   const long node = mpi.node_comm.all_reduce_value(local, std::plus<>{});
@@ -1828,7 +1833,7 @@ lr_slot_sizes star_slot_sizes(utils::mpi_context_t<mpi3::communicator>& mpi, thc
   slots.n_q = long(mesh_stars(qpts_to_crystal(mf, mf.Qpts()), operations, Q).representatives.size());
   if (!orbit_columns) return slots;
   // 2. The pivot-pair columns of W(t,R): the local orbits under H (ΔG^R, pair buffers) and under G0 (W(t,R), G^R pair)
-  std::tie(slots.pair_columns, slots.t_node_factor) = star_pair_columns(mpi, thc, operations, nt_f);
+  std::tie(slots.pair_columns, slots.t_node_factor) = star_pair_columns(mpi, thc, operations, nt_f, /*mirrored=*/true);
   std::tie(slots.orbit_columns, slots.orbit_node_factor) = *orbit_columns;
   return slots;
 }

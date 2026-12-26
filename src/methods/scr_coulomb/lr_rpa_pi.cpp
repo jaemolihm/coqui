@@ -122,7 +122,7 @@ namespace methods {
       utils::check(_t_intra_comm->size()==np_P*np_Q, "t_intra_comm.size() = {} != np_P*np_Q", _t_intra_comm->size());
 
       if (_stars && _fft_q)
-        _spatial.emplace(*_stars, *MF, true, P_origin, NP_loc, Q_origin, NQ_loc);
+        _spatial.emplace(*_stars, *MF, true, P_origin, NP_loc, Q_origin, NQ_loc, std::addressof(*_t_intra_comm));
       if (_spatial && !_tr_pairing) {
         _tau_mpi.emplace(utils::make_mpi_context(*_t_intra_comm));
         // A τ pool may span hosts. Each host independently forms complete batches

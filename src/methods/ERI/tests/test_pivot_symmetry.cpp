@@ -721,9 +721,13 @@ TEST_CASE("pair_orbit_reader_real_space", "[pivot_symmetry][pair_orbit_reader]")
     };
     response_pairs columns(stars, *c.thc.mf, false, p0, nP, q0, nQ), orbits(parent, *c.thc.mf, false, p0, nP, q0, nQ);
     auto reader = std::make_shared<pair_orbit_reader const>(parent, stars, *c.thc.mf, p0, nP, q0, nQ);
-    REQUIRE(reader->cols == columns.cols);
+    // the reader's columns: the H columns with the mirror selection
+    std::vector<long> selected;
+    for (long c : columns.cols)
+      if (mirror_pair_selected(stars.piv.op_perm, p0 + c / nQ, q0 + c % nQ)) selected.push_back(c);
+    REQUIRE(reader->cols == selected);
     REQUIRE(reader->orbits == orbits.map.reps);
-    const long nc = columns.cols.size();
+    const long nc = reader->cols.size();
     lr_star_R stored{nda::array<double, 3>(1, nk, long(orbits.cols.size())), reader};
     std::array<double, 2> defect{};
     take_real_R(lift(orbits), stored.values.data(), defect);
@@ -733,15 +737,17 @@ TEST_CASE("pair_orbit_reader_real_space", "[pivot_symmetry][pair_orbit_reader]")
     for (long R = 0; R < nk; ++R) {
       stored.row(0, R, row.data());
       for (long j = 0; j < nc; ++j) {
-        num += std::norm(row[j] - ref(R, j));
-        den += std::norm(ref(R, j));
+        const long c = std::find(columns.cols.begin(), columns.cols.end(), reader->cols[j]) - columns.cols.begin();
+        num += std::norm(row[j] - ref(R, c));
+        den += std::norm(ref(R, c));
       }
     }
     const double err = std::sqrt(num / den);
     app_log(2, "pair_orbit_reader_real_space |G0| {} |H| {}: {} columns from {} orbits, {} tables, error {:.3e}, |Im|/|M| {:.3e}",
             m.parent.size(), m.H.size(), nc, orbits.cols.size(), reader->source_R.extent(0), err, defect[0] / defect[1]);
     // at H = G0 every column is its own orbit, for a proper subgroup several columns share one
-    REQUIRE((m.H.size() == m.parent.size() ? long(orbits.cols.size()) == nc : long(orbits.cols.size()) < nc));
+    const long nH = columns.cols.size();   // columns of H before the mirror selection
+    REQUIRE((m.H.size() == m.parent.size() ? long(orbits.cols.size()) == nH : long(orbits.cols.size()) < nH));
     worst = std::max(worst, err);
     worst_imag = std::max(worst_imag, defect[0] / defect[1]);
   }
