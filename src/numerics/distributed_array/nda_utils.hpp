@@ -773,9 +773,9 @@ struct redistribute_staging_t {
 };
 
 /**
- * @param chunk_cap_bytes - staging-buffer budget per rank; 0 selects
- *        redistribute_chunk_cap_bytes. Only the blocking of the exchange
- *        depends on it, never the result.
+ * @param chunk_cap_bytes - budget of each of the send and the receive buffer of a rank, exceeded by at most one slice of
+ *        a block per peer; 0 selects redistribute_chunk_cap_bytes. Only the blocking of the exchange depends on it,
+ *        never the result.
  * @param staging - buffers kept by the caller between calls; nullptr allocates them for this call only.
  */
 template<DistributedArray Arr1_t, DistributedArray Arr2_t>
@@ -901,8 +901,8 @@ void redistribute_alltoallv(Arr1_t& A, Arr2_t& B, get_value_t<Arr1_t> a = 1, get
 
   // Offset-round chunking: rather than staging the whole local block of both
   // endpoints, exchange with a subset of the peers at a time, so the pack/unpack
-  // buffers hold ~1/nchunk of it. Which elements go where, and in what order they
-  // are packed, does not depend on nchunk.
+  // buffers hold ~1/nchunk of it. Which elements go where does not depend on the
+  // chunking.
   //
   // The rounds group *rank offsets*, not peer indices: in round c this rank sends
   // to (my_rank + o) % mpi_size and receives from (my_rank - o) % mpi_size, for
@@ -917,41 +917,80 @@ void redistribute_alltoallv(Arr1_t& A, Arr2_t& B, get_value_t<Arr1_t> a = 1, get
   // traffic: at each offset every rank has a distinct partner, instead of the
   // whole communicator pushing into the same group of ranks.
   //
-  // nchunk comes from the *globally* largest local block, which the all_gather
-  // above already put on every rank, so the round count is agreed without extra
-  // communication.
-  // This also bounds the displacements, which are int: they now span one round
-  // instead of the whole block. (The per-peer counts are unchanged and still
-  // int; one peer's sub-block exceeding 2^31 elements would overflow as before,
-  // but such a chunk is already past the byte budget.)
-  long nchunk = 1;
-  {
-    const size_t cap = (chunk_cap_bytes > 0) ? chunk_cap_bytes : redistribute_chunk_cap_bytes();
-    const size_t cap_elem = std::max(size_t(1), cap / sizeof(value_t));
-    size_t gmax = 0;
-    for( auto p : itertools::range(mpi_size) ) {
-      size_t szA = 1, szB = 1;
-      for( auto r : itertools::range(rank) ) {
-        szA *= size_t(blocks(p,1,r));
-        szB *= size_t(blocks(p,3,r));
-      }
-      gmax = std::max(gmax, std::max(szA, szB));
+  // Offsets alone do not bound the buffers: between two layouts whose rank pairs
+  // are neighbors (e.g. (1,n/2,2) and (1,n,1)) all the traffic of a rank is in one
+  // or two offsets. A round whose blocks exceed the cap is therefore exchanged in
+  // npass[c] passes, pass k moving slice k of the block of every rank pair of the
+  // round, cut along the longest axis of the block. Both ends of a pair see the
+  // same block extents, so they make the same cut.
+  //
+  // nchunk and npass come from the blocks of all ranks, which the all_gather
+  // above already put on every rank, so both are agreed without extra
+  // communication. This also bounds the displacements, which are int: they span
+  // one pass. (The full per-peer counts A_counts and B_counts are int; one peer's
+  // block must stay below 2^31 elements.)
+  const size_t cap = (chunk_cap_bytes > 0) ? chunk_cap_bytes : redistribute_chunk_cap_bytes();
+  const size_t cap_elem = std::max(size_t(1), cap / sizeof(value_t));
+  size_t gmax = 0;   // largest local block of any rank, in either layout
+  for( auto p : itertools::range(mpi_size) ) {
+    size_t szA = 1, szB = 1;
+    for( auto r : itertools::range(rank) ) {
+      szA *= size_t(blocks(p,1,r));
+      szB *= size_t(blocks(p,3,r));
     }
-    nchunk = std::clamp(long((gmax + cap_elem - 1) / cap_elem), 1l, mpi_size);
+    gmax = std::max(gmax, std::max(szA, szB));
   }
+  const long nchunk = std::clamp(long((gmax + cap_elem - 1) / cap_elem), 1l, mpi_size);
   const redistribute_schedule sched(mpi_size, nchunk);
   const long grp_size = sched.grp;  // offsets per round
   const long my_rank = comm->rank();
   auto send_peer = [&](long o) { return sched.send_peer(my_rank, o); };
   auto recv_peer = [&](long o) { return sched.recv_peer(my_rank, o); };
 
+  // passes of each round: enough for the largest send or receive volume of any rank in it
+  std::vector<long> npass(nchunk, 1);
+  if( gmax > cap_elem ) {   // otherwise no round exceeds the cap
+    auto pair_size = [&](long i, long j) {   // number of elements that rank i sends to rank j
+      size_t n = 1;
+      for( auto r : itertools::range(rank) )
+        n *= size_t(std::max(0l, std::min(blocks(i,0,r)+blocks(i,1,r), blocks(j,2,r)+blocks(j,3,r))
+                                 - std::max(blocks(i,0,r), blocks(j,2,r))));
+      return n;
+    };
+    for( long c = 0; c < nchunk; ++c )
+      for( long m = 0; m < mpi_size; ++m ) {
+        size_t sa = 0, sb = 0;
+        for( long o = std::min(c*grp_size, mpi_size); o < std::min((c+1)*grp_size, mpi_size); ++o ) {
+          sa += pair_size(m, sched.send_peer(m,o));
+          sb += pair_size(sched.recv_peer(m,o), m);
+        }
+        npass[c] = std::max(npass[c], long((std::max(sa, sb) + cap_elem - 1) / cap_elem));
+      }
+  }
+  // slice k of n of the block of a rank pair (the whole block for n = 1), and its number of elements
+  auto slice = [](std::vector<::nda::range> block, long k, long n) {
+    auto longest = std::max_element(block.begin(), block.end(),
+                                    [](auto const& x, auto const& y) { return x.size() < y.size(); });
+    auto [first, last] = itertools::chunk_range(longest->first(), longest->first() + longest->size(), n, k);
+    *longest = ::nda::range(first, last);
+    return block;
+  };
+  auto slice_size = [&](bool ovlp, std::vector<::nda::range> const& block, long k, long n) {
+    if( not ovlp ) return 0;
+    long size = 1;
+    for( auto const& range : slice(block, k, n) ) size *= range.size();
+    return int(size);
+  };
+
+  // buffer sizes: the largest pass of each round is its first one
   size_t max_A = 0, max_B = 0;
   for( long c = 0; c < nchunk; ++c ) {
     const long o0 = std::min(c*grp_size, mpi_size), o1 = std::min(o0+grp_size, mpi_size);
     size_t sa = 0, sb = 0;
     for( long o = o0; o < o1; ++o ) {
-      sa += size_t(A_counts[send_peer(o)]);
-      sb += size_t(B_counts[recv_peer(o)]);
+      const long ps = send_peer(o), pr = recv_peer(o);
+      sa += size_t(slice_size(ovlps_from_A[ps], subblocks_from_A[ps], 0, npass[c]));
+      sb += size_t(slice_size(ovlps_from_B[pr], subblocks_from_B[pr], 0, npass[c]));
     }
     max_A = std::max(max_A, sa);
     max_B = std::max(max_B, sb);
@@ -972,52 +1011,54 @@ void redistribute_alltoallv(Arr1_t& A, Arr2_t& B, get_value_t<Arr1_t> a = 1, get
   for( long c = 0; c < nchunk; ++c ) {
     const long o0 = std::min(c*grp_size, mpi_size), o1 = std::min(o0+grp_size, mpi_size);
     if(o1 <= o0) continue;
-    std::fill(A_cnt.begin(), A_cnt.end(), 0);
-    std::fill(B_cnt.begin(), B_cnt.end(), 0);
-    std::fill(A_disp.begin(), A_disp.end(), 0);
-    std::fill(B_disp.begin(), B_disp.end(), 0);
-    int offA = 0, offB = 0;
-    for( long o = o0; o < o1; ++o ) {
-      const long ps = send_peer(o), pr = recv_peer(o);
-      A_cnt[ps] = A_counts[ps];  A_disp[ps] = offA;  offA += A_counts[ps];
-      B_cnt[pr] = B_counts[pr];  B_disp[pr] = offB;  offB += B_counts[pr];
-    }
-
-    // copy intersections of A with this round's peers into the send buffer
-    for( long o = o0; o < o1; ++o ) {
-      const long p = send_peer(o);
-      if(ovlps_from_A[p]) {
-        auto A_ = detail::get_sub_matrix<rank>(Aloc,subblocks_from_A[p]);
-        if constexpr( ::nda::mem::have_host_compatible_addr_space<local_Arr1_t,local_Arr2_t> ) {
-          // pack strided sub-block directly into the contiguous send buffer
-          ::nda::array_view<value_t,rank>(A_.shape(), buffer_A.data()+A_disp[p]) = A_;
-        } else {
-          auto A_reg = make_regular(A_);
-          std::copy_n(A_reg.data(),A_reg.size(),buffer_A.data()+A_disp[p]);
-        }
-        count_sz_check += A_.size();
+    for( long k = 0; k < npass[c]; ++k ) {
+      std::fill(A_cnt.begin(), A_cnt.end(), 0);
+      std::fill(B_cnt.begin(), B_cnt.end(), 0);
+      std::fill(A_disp.begin(), A_disp.end(), 0);
+      std::fill(B_disp.begin(), B_disp.end(), 0);
+      int offA = 0, offB = 0;
+      for( long o = o0; o < o1; ++o ) {
+        const long ps = send_peer(o), pr = recv_peer(o);
+        A_cnt[ps] = slice_size(ovlps_from_A[ps], subblocks_from_A[ps], k, npass[c]);  A_disp[ps] = offA;  offA += A_cnt[ps];
+        B_cnt[pr] = slice_size(ovlps_from_B[pr], subblocks_from_B[pr], k, npass[c]);  B_disp[pr] = offB;  offB += B_cnt[pr];
       }
-    }
 
-    comm->all_to_all_v_n(buffer_A.data(), A_cnt.data(), A_disp.data(),
-                         buffer_B.data(), B_cnt.data(), B_disp.data());
+      // copy intersections of A with this round's peers into the send buffer
+      for( long o = o0; o < o1; ++o ) {
+        const long p = send_peer(o);
+        if(A_cnt[p] > 0) {
+          auto A_ = detail::get_sub_matrix<rank>(Aloc,slice(subblocks_from_A[p], k, npass[c]));
+          if constexpr( ::nda::mem::have_host_compatible_addr_space<local_Arr1_t,local_Arr2_t> ) {
+            // pack strided sub-block directly into the contiguous send buffer
+            ::nda::array_view<value_t,rank>(A_.shape(), buffer_A.data()+A_disp[p]) = A_;
+          } else {
+            auto A_reg = make_regular(A_);
+            std::copy_n(A_reg.data(),A_reg.size(),buffer_A.data()+A_disp[p]);
+          }
+          count_sz_check += A_.size();
+        }
+      }
 
-    for( long o = o0; o < o1; ++o ) {
-      const long p = recv_peer(o);
-      if(ovlps_from_B[p]) {
-        auto B_ = detail::get_sub_matrix<rank>(Bloc,subblocks_from_B[p]);
-        if constexpr( ::nda::mem::have_host_compatible_addr_space<local_Arr1_t,local_Arr2_t> ) {
-          // Direct overwrite of the strided sub-block from the contiguous recv
-          // buffer. This relies on the a==1 && b==0 assertion at the top of the
-          // function. If that restriction is ever lifted, this must become
-          //   B_ += a * (buffer view)
-          // and the b-scaling prologue (currently only in the serial branch) must
-          // return to the parallel path.
-          B_ = ::nda::array_view<const value_t,rank>(B_.shape(), buffer_B.data()+B_disp[p]);
-        } else {
-          auto B_reg = make_regular(B_);
-          std::copy_n(buffer_B.data()+B_disp[p],B_reg.size(),B_reg.data());
-          B_ = B_reg;
+      comm->all_to_all_v_n(buffer_A.data(), A_cnt.data(), A_disp.data(),
+                           buffer_B.data(), B_cnt.data(), B_disp.data());
+
+      for( long o = o0; o < o1; ++o ) {
+        const long p = recv_peer(o);
+        if(B_cnt[p] > 0) {
+          auto B_ = detail::get_sub_matrix<rank>(Bloc,slice(subblocks_from_B[p], k, npass[c]));
+          if constexpr( ::nda::mem::have_host_compatible_addr_space<local_Arr1_t,local_Arr2_t> ) {
+            // Direct overwrite of the strided sub-block from the contiguous recv
+            // buffer. This relies on the a==1 && b==0 assertion at the top of the
+            // function. If that restriction is ever lifted, this must become
+            //   B_ += a * (buffer view)
+            // and the b-scaling prologue (currently only in the serial branch) must
+            // return to the parallel path.
+            B_ = ::nda::array_view<const value_t,rank>(B_.shape(), buffer_B.data()+B_disp[p]);
+          } else {
+            auto B_reg = make_regular(B_);
+            std::copy_n(buffer_B.data()+B_disp[p],B_reg.size(),B_reg.data());
+            B_ = B_reg;
+          }
         }
       }
     }

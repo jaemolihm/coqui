@@ -596,6 +596,70 @@ TEST_CASE("redistribute_chunked_equivalence", "[math]")
 }
 
 /**
+ * The chunk cap between layouts whose rank pairs are neighbors, where one rank offset carries the whole local block and
+ * the pair blocks are split into passes. Compares every element of the target with the value of its global index, and
+ * the send and receive buffers with twice the cap (the cap plus one slice per peer). Layouts: uneven blocks on a
+ * (1,n/2,2,1) -> (1,n,1,1) grid and back, extents below the rank count (empty blocks) and transposed grids.
+ */
+TEST_CASE("redistribute_split_pair_blocks", "[math]")
+{
+  auto world = boost::mpi3::environment::get_world_instance();
+  const long size = world.size();
+  if (size < 2) {
+    WARN("redistribute_split_pair_blocks skipped: needs >= 2 ranks, got " << size);
+    return;
+  }
+  using larray = nda::array<ComplexType, 4>;
+  const long half = (size % 2 == 0) ? size / 2 : size, two = size / half;
+
+  auto run = [&](shape_t<4> gshape, shape_t<4> from, shape_t<4> to) {
+    auto value = [&](long i, long j, long k, long l) {
+      return ComplexType(double(((i*gshape[1] + j)*gshape[2] + k)*gshape[3] + l), double(l - i));
+    };
+    auto A = make_distributed_array<larray>(world, from, gshape);
+    {
+      auto Aloc = A.local();
+      auto o = A.origin();
+      for (long i = 0; i < Aloc.shape(0); ++i)
+        for (long j = 0; j < Aloc.shape(1); ++j)
+          for (long k = 0; k < Aloc.shape(2); ++k)
+            for (long l = 0; l < Aloc.shape(3); ++l)
+              Aloc(i,j,k,l) = value(o[0]+i, o[1]+j, o[2]+k, o[3]+l);
+    }
+    auto B = make_distributed_array<larray>(world, to, gshape);
+    // a cap of 1/8 of the largest block of the source
+    long local_max = world.all_reduce_value(long(A.local().size()), boost::mpi3::max<>{});
+    const long cap_elem = std::max(1l, local_max / 8);
+    redistribute_staging_t<ComplexType> staging;
+    redistribute_alltoallv(A, B, ComplexType(1.0), ComplexType(0.0), size_t(cap_elem) * sizeof(ComplexType), &staging);
+    auto Bloc = B.local();
+    auto o = B.origin();
+    long wrong = 0;
+    for (long i = 0; i < Bloc.shape(0); ++i)
+      for (long j = 0; j < Bloc.shape(1); ++j)
+        for (long k = 0; k < Bloc.shape(2); ++k)
+          for (long l = 0; l < Bloc.shape(3); ++l)
+            if (Bloc(i,j,k,l) != value(o[0]+i, o[1]+j, o[2]+k, o[3]+l)) ++wrong;
+    wrong = world.all_reduce_value(wrong, std::plus<>{});
+    long send = world.all_reduce_value(long(staging.send.size()), boost::mpi3::max<>{});
+    long recv = world.all_reduce_value(long(staging.recv.size()), boost::mpi3::max<>{});
+    INFO("shape " << gshape[0] << " " << gshape[1] << " " << gshape[2] << " " << gshape[3] << ", cap " << cap_elem
+                  << ", send buffer " << send << ", recv buffer " << recv);
+    REQUIRE(wrong == 0);
+    REQUIRE(send <= 2*cap_elem);
+    REQUIRE(recv <= 2*cap_elem);
+  };
+
+  // neighbor pairs, uneven blocks on both sides
+  run({3, 2*size + 1, 7, 101}, {1, half, two, 1}, {1, size, 1, 1});
+  run({3, 2*size + 1, 7, 101}, {1, size, 1, 1}, {1, half, two, 1});
+  // fewer entries than ranks on the distributed axis: the trailing ranks hold empty blocks
+  run({3, 2, 5, 101}, {size, 1, 1, 1}, {1, size, 1, 1});
+  // transposed grids
+  run({2, half + 1, two + 3, 103}, {1, half, two, 1}, {1, two, half, 1});
+}
+
+/**
  * redistribute_alltoallv with staging buffers kept by the caller (redistribute_staging_t) vs without: the same
  * staging object is reused for a small, a large and again a small transfer (growth, then reuse of a longer buffer
  * than the call needs), each result bit-identical to the call that allocates its own buffers.

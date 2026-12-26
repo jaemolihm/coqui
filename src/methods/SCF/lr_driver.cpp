@@ -581,7 +581,9 @@ void lr_driver::allocate_dG_R_caches(const lr_params& p, long field_slots, long 
   // distributed FT copies of ΔΠ, with the redistribute staging of two more if the W blocks have their own layout
   const bool staged = blocks && solvers::lr_scr_coulomb_t::w_blocks_need_own_layout(
       _mpi->comm.size(), (_dyson.FT()->nw_b() + 1) / 2, long(p.stars->q.representatives.size()));
-  const double bytes_W = planes ? (blocks->omega_plane ? 0.0 : (one_host ? 1.0 : 2.0) * bytes_dPi) : (staged ? 4.0 : 2.0) * bytes_dPi;
+  const double staging_cap = double(math::nda::redistribute_chunk_cap_bytes());   // of each of the two staging buffers of a redistribute
+  const double bytes_W = planes ? (blocks->omega_plane ? 0.0 : (one_host ? 1.0 : 2.0) * bytes_dPi)
+                                : 2.0 * bytes_dPi + (staged ? 2.0 * std::min(bytes_dPi, staging_cap) : 0.0);
   // W lending (lr_w_irrep_cache::lend_checked): here the legs are read from the parent blocks and none are sent, and on the node planes the
   // guests work in place; without them a node holds at most max_node_bytes of guest ΔΠ buffers
   const bool lending = blocks && blocks->frequency_W;   // true: the frequency layout, whose blocks are shared
@@ -1481,9 +1483,11 @@ lr_driver::lr_memory_totals lr_driver::memory_totals(lr_params const& p, lr_memo
   }
 
   // --- Persistent, distributed, band basis ---
-  // Pack and unpack buffers of the ΔG(iω)/ΔΣ(iω) redistributes, each at most the local block of ΔG(iω) (redistribute_staging_t),
-  // kept for the life of lr_dyson
-  arrays.push_back({"redistribute staging (lr_dyson)", shp5r(nw), 2 * resp5(nw), true, PERSIST});
+  // Pack and unpack buffers of the ΔG(iω)/ΔΣ(iω) redistributes (redistribute_staging_t), kept for the life of lr_dyson.
+  // Each of the two is at most the local block of ΔG(iω) and at most the chunk cap of redistribute on every rank.
+  const double staging_cap_elements = double(math::nda::redistribute_chunk_cap_bytes() / sizeof(ComplexType)) * _mpi->comm.size();
+  arrays.push_back({"redistribute staging (lr_dyson)", "2x min(" + shp5r(nw) + ", cap per rank)",
+                    2 * std::min(resp5(nw), staging_cap_elements), true, PERSIST});
   // Partial ΔDm blocks of the dm_only pass (_dm_only_parts): 2 per node rank, one copy per node
   arrays.push_back({"dm_only partial blocks (lr_dyson)", fmt::format("({},{},{})", 2 * _mpi->node_comm.size(), nb, nb),
                     2.0 * _mpi->node_comm.size() * nb * nb, false, PERSIST});
@@ -1608,10 +1612,12 @@ lr_driver::lr_memory_totals lr_driver::memory_totals(lr_params const& p, lr_memo
     } else {
       const long n_tw = std::max(nth, nwbh);
       arrays.push_back({"ΔΠ/ΔW copies (τ, iω)", "2x" + response_shape(n_tw), 2 * response_size(n_tw), true, T_W, mem.q_node_factor});
-      // The chunk cap of redistribute bounds its staging only if the peers of a rank are spread over the rounds. Between
-      // the FT layout and the W layout they are neighboring ranks, so one round stages the whole send and receive blocks.
+      // the redistribute between the FT layout and the W layout: a send and a receive buffer, each at most the local block
+      // and at most the chunk cap on every rank (every rank, so without the uneven-pool factor when the cap applies)
       if (mem.W_redistribute_staged)
-        arrays.push_back({"W redistribute staging", "2x" + response_shape(n_tw), 2 * response_size(n_tw), true, T_W, mem.q_node_factor});
+        arrays.push_back({"W redistribute staging", "2x min(" + response_shape(n_tw) + ", cap per rank)",
+                          2 * std::min(response_size(n_tw), staging_cap_elements), true, T_W,
+                          response_size(n_tw) > staging_cap_elements ? 1.0 : mem.q_node_factor});
     }
   }
   // Π and Σ work buffers, nk·NP² arrays on each τ pool, and the Y and C arrays of the Σ projection to the band basis
