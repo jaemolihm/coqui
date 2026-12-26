@@ -322,7 +322,8 @@ namespace solvers {
     nda::array<double, 2> q_ibz_crys = qpts_to_crystal(*MF, MF->Qpts_ibz());
     // Unordered pair orbits: Pi(q, tau) is Hermitian in (P, Q), so only one of the block pairs (o, o') and (o', o) is computed
     auto const sel = make_pair_orbit_selection(ps, P_cuts, Q_cuts);
-    auto orbits = make_pair_orbit_maps(ps, symm_list, q_ibz_crys, MF->kp_grid(), P_origin, NP_loc, Q_origin, NQ_loc, std::addressof(sel));
+    auto orbits = make_pair_orbit_maps(ps, symm_list, q_ibz_crys, MF->kp_grid(), P_origin, NP_loc, Q_origin, NQ_loc,
+                                       sel.local_mask(P_origin, NP_loc, Q_origin, NQ_loc));
     long nrep = orbits.reps.size();
     _Timer.start("PI_PROJECT_SETUP");
     auto projector_k = make_little_group_projector(ps, symm_list, nda::array<double, 2>(MF->kpts_crystal_ibz()), P_origin, NP_loc, Q_origin, NQ_loc,

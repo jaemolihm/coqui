@@ -138,6 +138,7 @@ namespace methods {
       app_log(level, "{0}    - P2A slab gather:          {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("P2A_GATHER"), _Timer.number_of_calls("P2A_GATHER"));
       app_log(level, "{0}    - FT pure FFT (k<->R):      {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("FIELD_FFT"), _Timer.number_of_calls("FIELD_FFT"));
       app_log(level, "{0}    - FT dense unpack (inverse):{1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("FIELD_UNPACK"), _Timer.number_of_calls("FIELD_UNPACK"));
+      app_log(level, "{0}    - FT mirror exchange:       {1:8.3f} sec  {2:4d} calls", indent, _Timer.elapsed("FIELD_MIRROR"), _Timer.number_of_calls("FIELD_MIRROR"));
     }
 
     /// Log the per-rank time of Π's loop over its τ points with the slowest and fastest host. Called by lr_driver's

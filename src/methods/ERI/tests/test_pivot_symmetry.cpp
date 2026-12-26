@@ -133,7 +133,7 @@ TEST_CASE("response_pairs_split_tile", "[pivot_symmetry]") {
   auto ps = square_mesh_pivots(4, ops);
   nda::array<double,2> pts = {{0.25,0.,0.}, {0.5,0.25,0.}};
   nda::array<long,1> grid{4,4,1};
-  auto m = make_pair_orbit_maps(ps, ops, pts, grid, 1, 12, 3, 9, nullptr, true);
+  auto m = make_pair_orbit_maps(ps, ops, pts, grid, 1, 12, 3, 9, {}, true);
   for (long p = 1; p < 13; ++p)
     for (long q = 3; q < 12; ++q) {
       long best = p * 16 + q;
@@ -146,6 +146,36 @@ TEST_CASE("response_pairs_split_tile", "[pivot_symmetry]") {
     }
 }
 
+// mirror_pair_selected on all pivot pairs of a 4x4x1 mesh under C4 and under C4 with the reflections, against a direct
+// enumeration of the orbits: exactly one of (P,Q), (Q,P) is computed, both if one orbit holds them, and the images of a pair
+// under the group agree.
+TEST_CASE("mirror_pair_rule", "[pivot_symmetry]") {
+  auto c4 = c4_symm_list();
+  auto ps = square_mesh_pivots(4, c4);
+  const long Np = 16;
+  // C4v: the permutations of C4 and their products with the reflection (a, b) -> (b, a)
+  nda::array<long, 2> c4v(8, Np);
+  for (long g = 0; g < 4; ++g)
+    for (long P = 0; P < Np; ++P) {
+      c4v(g, P) = ps.op_perm(g, P);
+      c4v(g + 4, P) = ps.op_perm(g, (P % 4) * 4 + P / 4);
+    }
+  for (auto const& perm : {ps.op_perm, c4v}) {
+    long both = 0;
+    for (long P = 0; P < Np; ++P)
+      for (long Q = 0; Q < Np; ++Q) {
+        bool same_orbit = false;
+        for (long g = 0; g < perm.extent(0); ++g) same_orbit = same_orbit || (perm(g, P) == Q && perm(g, Q) == P);
+        const bool sel = mirror_pair_selected(perm, P, Q), mirror = mirror_pair_selected(perm, Q, P);
+        REQUIRE((same_orbit ? sel && mirror : sel != mirror));
+        both += sel && mirror;
+        for (long g = 0; g < perm.extent(0); ++g) REQUIRE(mirror_pair_selected(perm, perm(g, P), perm(g, Q)) == sel);
+      }
+    REQUIRE(both >= Np);
+    REQUIRE(both < Np * Np / 2);
+  }
+}
+
 // Compare the theta tables of make_pair_orbit_maps on a tile with the matching slice of the full build, exactly: the phases are evaluated
 // only at the pivots of the tile and their images. (make_little_group_projector: exact theta check in the blockwise little-group projection test.)
 TEST_CASE("pair_orbit_phases_tile_equals_full_slice", "[pivot_symmetry]") {
@@ -155,7 +185,7 @@ TEST_CASE("pair_orbit_phases_tile_equals_full_slice", "[pivot_symmetry]") {
   nda::array<long,1> grid{4,4,1};
   long P0 = 1, NP = 11, Q0 = 3, NQ = 6;
   auto full = make_pair_orbit_maps(ps, ops, pts, grid, 0, 16, 0, 16);
-  auto tile = make_pair_orbit_maps(ps, ops, pts, grid, P0, NP, Q0, NQ, nullptr, true);
+  auto tile = make_pair_orbit_maps(ps, ops, pts, grid, P0, NP, Q0, NQ, {}, true);
   long nbad = 0;
   for (long g = 0; g < 4; ++g)
     for (long ix = 0; ix < 4; ++ix) {
@@ -434,9 +464,11 @@ TEST_CASE("response_stars_rotate_back", "[pivot_symmetry]") {
 // response_pairs::gather_star_members with the q-mesh lists (the ΔW of the LR Σ) from A at the q representatives, stored
 // as the whole matrix and inside a larger array with another first pivot pair and row stride, with A(q) at the pair
 // columns of every q; and response_pairs::inverse from the dense kernel at the pair columns with the full tile of A at
-// the representatives.
+// the representatives. Last, inverse with the mirror exchange over all ranks, one tile each of an uneven (P,Q) grid with an
+// empty first row (ranks without columns that still receive or send), against the dense kernel on the tile.
 TEST_CASE("response_pairs_star_law", "[pivot_symmetry]") {
-  double worst_lift = 0, worst_gather = 0, worst_diag = 0, worst_inverse = 0;
+  double worst_lift = 0, worst_gather = 0, worst_diag = 0, worst_inverse = 0, worst_mirror = 0;
+  long no_columns = 0;   // cases in which rank 0 of the second tile layout only receives
   for_star_cases([&](star_case& c, std::string const& name) {
     auto& mpi = *c.thc.context;
     response_stars stars(mpi.comm, c.thc, c.ops, c.Q);
@@ -506,6 +538,60 @@ TEST_CASE("response_pairs_star_law", "[pivot_symmetry]") {
           num_i += std::norm(tile(s, p * nQ + q) - ref);
           den_i += std::norm(ref);
         }
+    // 4. the mirror exchange, one tile of the pivot pairs per rank; `half` without columns on a tile of unselected pairs
+    double num_m = 0;
+    auto mirrored = [&](long mp0, long mnP, long mq0, long mnQ) {
+      response_pairs half(stars, *c.thc.mf, false, mp0, mnP, mq0, mnQ, std::addressof(mpi.comm));
+      const long nh = half.cols.size();
+      for (long k = 0; k < nk; ++k)
+        for (long j = 0; j < nh; ++j) half.first(fft.mesh_slot(k), j) = c.A(k, mp0 + half.cols[j] / mnQ, mq0 + half.cols[j] % mnQ);
+      if (nh) {
+        fft.k_to_R_mesh_ordered(half.first);
+        half.first *= 1.0 / double(nk);
+      }
+      nda::array<ComplexType, 2> mtile(nr, mnP * mnQ);
+      mtile = ComplexType(1e3);
+      half.inverse(fft, mtile, c.character, /*packed=*/true);
+      double num_t = 0;
+      for (long s = 0; s < nr; ++s)
+        for (long p = 0; p < mnP; ++p)
+          for (long q = 0; q < mnQ; ++q)
+            num_t += std::norm(mtile(s, p * mnQ + q) - c.A(stars.k.representatives[s], mp0 + p, mq0 + q));
+      mpi.comm.all_reduce_in_place_n(&num_t, 1, std::plus<>{});
+      num_m += num_t;
+      return nh;
+    };
+    const long nranks = mpi.comm.size(), rank = mpi.comm.rank();
+    {
+      // a gp x gq grid, row chunk 0 empty if gp > 1
+      long gp = 1;
+      for (long d = 2; d * d <= nranks; ++d)
+        if (nranks % d == 0) gp = d;
+      if (gp == 1) gp = nranks;
+      const long gq = nranks / gp, ip = rank / gq, iq = rank % gq;
+      auto cut_p = [&](long i) { return gp == 1 ? i * np : (i == 0 ? 0 : np * (i - 1) * i / (gp * (gp - 1))); };
+      const auto [mq0, mq1] = itertools::chunk_range(0, np, gq, iq);
+      mirrored(cut_p(ip), cut_p(ip + 1) - cut_p(ip), mq0, mq1 - mq0);
+    }
+    if (nranks >= 4) {
+      // rank 0 holds one unselected pair (0, u) only, ranks 1 and 2 the rest of row 0, the others the rows below
+      long u = 1;
+      while (u < np - 1 && mirror_pair_selected(stars.piv.op_perm, 0, u)) ++u;
+      const auto [r0, r1] = itertools::chunk_range(1, np, nranks - 3, std::max(rank - 3, 0l));
+      const long nh = rank == 0 ? mirrored(0, 1, u, 1)
+                    : rank == 1 ? mirrored(0, 1, 0, u)
+                    : rank == 2 ? mirrored(0, 1, u + 1, np - u - 1)
+                                : mirrored(r0, r1 - r0, 0, np);
+      if (!mirror_pair_selected(stars.piv.op_perm, 0, u)) {
+        REQUIRE((rank != 0 || nh == 0));
+        ++no_columns;
+      }
+    }
+    double den_m = 0;
+    for (long s = 0; s < nr; ++s)
+      for (long p = 0; p < np; ++p)
+        for (long q = 0; q < np; ++q) den_m += std::norm(c.A(stars.k.representatives[s], p, q));
+    worst_mirror = std::max(worst_mirror, std::sqrt(num_m / den_m));
     const double lift = std::sqrt(num / den), dg = std::sqrt(num_d / den_d), inv = std::sqrt(num_i / den_i);
     app_log(2, "response_pairs_star_law {}: {} / {} columns, lift {:.3e}, q gather {:.3e}, diagonal {:.3e}, inverse {:.3e}",
             name, nc, nP * nQ, lift, gather, dg, inv);
@@ -514,8 +600,10 @@ TEST_CASE("response_pairs_star_law", "[pivot_symmetry]") {
     worst_diag = std::max(worst_diag, dg);
     worst_inverse = std::max(worst_inverse, inv);
   });
-  app_log(1, "response_pairs_star_law: worst lift {:.3e}, q gather {:.3e}, diagonal {:.3e}, inverse {:.3e}",
-          worst_lift, worst_gather, worst_diag, worst_inverse);
+  app_log(1, "response_pairs_star_law: worst lift {:.3e}, q gather {:.3e}, diagonal {:.3e}, inverse {:.3e}, mirror {:.3e}",
+          worst_lift, worst_gather, worst_diag, worst_inverse, worst_mirror);
+  REQUIRE(worst_mirror < 1e-12);
+  if (utils::make_unit_test_mpi_context()->comm.size() >= 4) REQUIRE(no_columns > 0);
   REQUIRE(worst_lift < 1e-12);
   REQUIRE(worst_gather < 1e-12);
   REQUIRE(worst_diag < 1e-12);
@@ -1694,7 +1782,7 @@ TEST_CASE("pair_orbits_unordered", "[pivot_symmetry]") {
         for (long iQ = 0; iQ < np_Q; ++iQ) {
           long P0 = P_cuts[iP], NP = P_cuts[iP + 1] - P0, Q0 = Q_cuts[iQ], NQ = Q_cuts[iQ + 1] - Q0;
           auto mu = make_pair_orbit_maps(ps, list, x_crys, kp_grid, P0, NP, Q0, NQ);
-          auto mf = make_pair_orbit_maps(ps, list, x_crys, kp_grid, P0, NP, Q0, NQ, &sel);
+          auto mf = make_pair_orbit_maps(ps, list, x_crys, kp_grid, P0, NP, Q0, NQ, sel.local_mask(P0, NP, Q0, NQ));
           // 2. representatives
           std::set<std::pair<long, long>> unf_selected;
           for (auto [a, c] : mu.reps) {
@@ -1763,7 +1851,7 @@ TEST_CASE("pair_orbits_real_half_spectrum", "[pivot_symmetry]") {
   nda::array<long, 1> kp_grid{n, n, nz};
   nda::array<double, 2> x_crys = {{0.25, 0.125, 1.0 / 3.0}, {0.5, 0.5, 0.0}, {0.0, 0.0, 2.0 / 3.0}};
   const long nx = x_crys.extent(0);
-  auto m = make_pair_orbit_maps(ps, symm_list, x_crys, kp_grid, 0, Np, 0, Np, &sel);
+  auto m = make_pair_orbit_maps(ps, symm_list, x_crys, kp_grid, 0, Np, 0, Np, sel.local_mask(0, Np, 0, Np));
   const long nrep = m.reps.size();
 
   nda::array<double, 2> kpts(nk, 3);

@@ -411,8 +411,14 @@ inline response_stars::W_tile response_stars_W_tile(long nproc, long rank, long 
   return {grid, block, org, shape};
 }
 
-/// S3 pivot orbits restricted to a rank's tile. A split orbit has one
-/// representative on every participating rank, so the unpack needs no MPI.
+/**
+ * S3 pivot orbits restricted to a rank's tile. A split orbit has one representative on every participating rank, so the
+ * unpack needs no MPI.
+ * With `pool`, the ranks of the (P,Q) grid (one tile each), only one of the two mirror pairs (P,Q), (Q,P) gets a column
+ * (mirror_pair_selected) and inverse() completes the tiles from the transpose law of a response,
+ *   A(k)_QP = η A(-k-Q)_PQ   (A(R)_PQ = η e^{iQ·R} A(-R)_QP),
+ * by computing the selected pairs at -k-Q too and sending them to the rank that holds (Q,P).
+ */
 struct response_pairs {
   pair_orbit_maps_t map;
   std::vector<long> cols;
@@ -436,6 +442,15 @@ struct response_pairs {
   };
   star_lists k_lists, q_lists;
   std::vector<std::vector<unpack_entry>> unpack_by_g;
+
+  // The exchange of the mirror pairs, set up if `pool` is given. Messages hold (pair, output slot), pairs of one peer contiguous.
+  struct peer_t { int rank; long begin, end; };   // the pairs [begin, end) of a message buffer go to or come from `rank`
+  mpi3::communicator* pool;
+  std::vector<long> partner;                             // per output slot, the mesh point -k-Q
+  std::vector<std::vector<unpack_entry>> send_by_g;      // as unpack_by_g; dst_pq is the pair's row in send_buf
+  std::vector<uint32_t> received_pq;                     // the unselected pair of the tile that each row of recv_buf sets
+  std::vector<peer_t> send_peers, recv_peers;
+  nda::array<ComplexType,2> send_buf, recv_buf;
 
   // Lists for representative matrices whose element 0 is the pivot pair (a0, b0) and whose rows are `stride` apart
   void prepare_lists(star_lists& lists, mesh_stars const& mesh, response_stars const& stars, long p0, long q0,
@@ -494,11 +509,13 @@ struct response_pairs {
     }
   }
 
-  response_pairs(response_stars const& stars, auto const& mf, bool polarization, long p0, long np, long q0, long nq)
+  response_pairs(response_stars const& stars, auto const& mf, bool polarization, long p0, long np, long q0, long nq,
+                 mpi3::communicator* pool_ = nullptr)
       : map(make_pair_orbit_maps(stars.piv, stars.operations,
                    polarization ? qpts_to_crystal(mf, mf.Qpts()) : nda::array<double,2>(mf.kpts_crystal()),
-                   mf.kp_grid(), p0, np, q0, nq, /*selection=*/nullptr, /*local_orbits=*/true)),
-        p_origin(p0), phase_Q(stars.phase_Q), output((polarization ? stars.q : stars.k).representatives) {
+                   mf.kp_grid(), p0, np, q0, nq,
+                   pool_ ? mirror_pair_mask(stars.piv.op_perm, p0, np, q0, nq) : nda::array<bool,2>{}, /*local_orbits=*/true)),
+        p_origin(p0), phase_Q(stars.phase_Q), output((polarization ? stars.q : stars.k).representatives), pool(pool_) {
     const long nk = mf.nkpts(), n = map.reps.size();
     for (auto [p,q] : map.reps) cols.push_back(p * nq + q);
     // Keep map.src_slot in native lexicographic mesh order to match R_to_k_mesh_ordered directly.
@@ -510,11 +527,66 @@ struct response_pairs {
     unpack_by_g.resize(ng);
     for (long p = 0; p < nP_loc; ++p)
       for (long q = 0; q < nQ_loc; ++q) {
+        if (map.selected.size() && !map.selected(p, q)) continue;   // received
         int g = map.pair_op(p, q);
         unpack_by_g[g].push_back({uint32_t(p * nQ_loc + q), uint32_t(map.pair_rep(p, q)),
                                   uint16_t(p), uint16_t(q)});
       }
     app_log(2, "response stars: {} local pair columns {} / {}", polarization ? "Pi" : "exchange/Sigma", n, np*nq);
+    if (pool)
+      prepare_exchange(stars, polarization ? qpts_to_crystal(mf, mf.Qpts()) : nda::array<double,2>(mf.kpts_crystal()),
+                       p0, np, q0, nq);
+  }
+
+  // Peers and lists of the mirror exchange of the constructor's tile; `pts` are the mesh points of the output. Collective on pool.
+  void prepare_exchange(response_stars const& stars, nda::array<double,2> const& pts, long p0, long np, long q0, long nq) {
+    // 1. the tiles {p0, np, q0, nq} of the ranks of the pool
+    std::array<long,4> tile{p0, np, q0, nq};
+    std::vector<long> tiles(4 * pool->size());
+    pool->all_gather_n(tile.data(), 4, tiles.data());
+    auto owner = [&](long P, long Q) {
+      for (int r = 0; r < pool->size(); ++r)
+        if (P >= tiles[4*r] && P < tiles[4*r] + tiles[4*r+1] && Q >= tiles[4*r+2] && Q < tiles[4*r+2] + tiles[4*r+3]) return r;
+      utils::check(false, "response_pairs: no rank of the pool holds the pivot pair ({}, {})", P, Q);
+      return -1;
+    };
+    // 2. partner momenta
+    for (long i : output) {
+      auto j = utils::find_kpoint(pts, -pts(i,0) - stars.Q[0], -pts(i,1) - stars.Q[1], -pts(i,2) - stars.Q[2], 1e-8);
+      utils::check(j >= 0, "response_pairs: the point -k-Q of point {} is not on the mesh", i);
+      partner.push_back(j);
+    }
+    // 3. send: the selected pairs (P,Q) with (Q,P) unselected, per owner of (Q,P), in row-major order of (P,Q)
+    std::vector<std::vector<unpack_entry>> to(pool->size());
+    std::vector<std::vector<uint32_t>> from(pool->size());
+    for (long p = 0; p < np; ++p)
+      for (long q = 0; q < nq; ++q) {
+        const long P = p0 + p, Q = q0 + q;
+        if (map.selected(p, q) && !mirror_pair_selected(stars.piv.op_perm, Q, P))
+          to[owner(Q, P)].push_back({uint32_t(p * nq + q), uint32_t(map.pair_rep(p, q)), uint16_t(p), uint16_t(q)});
+      }
+    // 4. receive: the unselected pairs, per owner of the mirror, in the sender's order (column-major here)
+    for (long q = 0; q < nq; ++q)
+      for (long p = 0; p < np; ++p)
+        if (!map.selected(p, q)) from[owner(q0 + q, p0 + p)].push_back(uint32_t(p * nq + q));
+    // 5. the message layout, peers one after the other; the send entries are regrouped by operation
+    send_by_g.resize(unpack_by_g.size());
+    long nsend = 0;
+    for (int r = 0; r < pool->size(); ++r) {
+      if (to[r].size()) send_peers.push_back({r, nsend, nsend + long(to[r].size())});
+      for (auto e : to[r]) {
+        const int g = map.pair_op(e.p, e.q);
+        e.dst_pq = uint32_t(nsend++);
+        send_by_g[g].push_back(e);
+      }
+      if (from[r].size())
+        recv_peers.push_back({r, long(received_pq.size()), long(received_pq.size() + from[r].size())});
+      received_pq.insert(received_pq.end(), from[r].begin(), from[r].end());
+    }
+    utils::check(std::max(nsend, long(received_pq.size())) * long(output.size()) <= std::numeric_limits<int>::max(),
+                 "response_pairs: a mirror exchange of more than 2^31 elements");
+    send_buf.resize(nsend, output.size());
+    recv_buf.resize(received_pq.size(), output.size());
   }
 
   // Unnormalized mesh-ordered FFT (omits 1/nkpts; caller folds 1/nkpts into its Hadamard product).
@@ -530,31 +602,57 @@ struct response_pairs {
   // Sum both terms before unpacking: each has exactly one perturbed leg,
   // so the spatial character multiplies the sum once, for both time parities.
   // A(k)_PQ = χ(g)* e^{iQ·L_P(g)} θ_P θ*_Q A(R_g^T k)_{gP gQ} for the pair (P, Q) with representative (gP, gQ).
+  // With `pool` the call is collective on it, also on a rank without columns, which only receives.
   void inverse(auto& fft, auto&& dst, star_character const& character, bool packed = false, field_probe_t const* probe = nullptr) {
-    if (cols.empty()) return;
+    if (cols.empty() && !pool) return;
     if (probe) probe->start("FIELD_FFT");
-    fft.R_to_k_mesh_ordered(first, first.extent(1) % 256 == 0);
+    if (!cols.empty()) fft.R_to_k_mesh_ordered(first, first.extent(1) % 256 == 0);
     if (probe) { probe->stop("FIELD_FFT"); probe->start("FIELD_UNPACK"); }
     // Only the destination axis changes. Source slots, character and phase
     // remain indexed by the physical momentum, including antiunitary stars.
     // Group by spatial op g so src_row stays L2-resident and theta_P/Q L1-resident.
     nda::array<ComplexType,1> row_P(map.pair_op.extent(0));   // χ(g)* e^{iQ·L_P(g)} θ_P
+    // set(e, A(point)_PQ) for every pair e of the lists
+    auto unpack = [&](long point, std::vector<std::vector<unpack_entry>> const& lists, auto&& set) {
+      for (long g = 0; g < long(lists.size()); ++g) {
+        auto const& list = lists[g];
+        if (list.empty()) continue;
+        const ComplexType chi_conj = std::conj(character.chi[g]);
+        for (long p = 0; p < row_P.size(); ++p) row_P(p) = chi_conj * phase_Q(g, p_origin + p) * map.theta_P(g, point, p);
+        auto const* src_row = first(map.src_slot(g, point), nda::range::all).data();
+        auto const* thP = row_P.data();
+        auto const* thQ = map.theta_Q_conj(g, point, nda::range::all).data();
+        for (auto const& e : list)
+          set(e, thP[e.p] * thQ[e.q] * src_row[e.rep]);
+      }
+    };
     for (long slot = 0; slot < long(output.size()); ++slot) {
       long i = output[slot];
       auto* dst_mat = dst(packed ? slot : i, nda::ellipsis{}).data();
-      for (long g = 0; g < long(unpack_by_g.size()); ++g) {
-        auto const& list = unpack_by_g[g];
-        if (list.empty()) continue;
-        const ComplexType chi_conj = std::conj(character.chi[g]);
-        for (long p = 0; p < row_P.size(); ++p) row_P(p) = chi_conj * phase_Q(g, p_origin + p) * map.theta_P(g, i, p);
-        auto const* src_row = first(map.src_slot(g, i), nda::range::all).data();
-        auto const* thP = row_P.data();
-        auto const* thQ = map.theta_Q_conj(g, i, nda::range::all).data();
-        for (auto const& e : list)
-          dst_mat[e.dst_pq] = thP[e.p] * thQ[e.q] * src_row[e.rep];
-      }
+      unpack(i, unpack_by_g, [&](unpack_entry const& e, ComplexType v) { dst_mat[e.dst_pq] = v; });
+      if (pool)
+        unpack(partner[slot], send_by_g, [&](unpack_entry const& e, ComplexType v) { send_buf(e.dst_pq, slot) = v; });
     }
     if (probe) probe->stop("FIELD_UNPACK");
+    if (!pool) return;
+    // the mirror pairs: A(k)_QP = η A(-k-Q)_PQ, received from the rank that computed (P,Q)
+    if (probe) probe->start("FIELD_MIRROR");
+    const long ns = output.size();
+    std::vector<MPI_Request> requests(recv_peers.size() + send_peers.size());
+    long n = 0;
+    for (auto const& r : recv_peers)
+      MPI_Irecv(recv_buf.data() + r.begin * ns, int((r.end - r.begin) * ns), MPI_C_DOUBLE_COMPLEX, r.rank, 0, pool->get(),
+                &requests[n++]);
+    for (auto const& s : send_peers)
+      MPI_Isend(send_buf.data() + s.begin * ns, int((s.end - s.begin) * ns), MPI_C_DOUBLE_COMPLEX, s.rank, 0, pool->get(),
+                &requests[n++]);
+    MPI_Waitall(int(n), requests.data(), MPI_STATUSES_IGNORE);
+    for (long slot = 0; slot < ns; ++slot) {
+      auto* dst_mat = dst(packed ? slot : output[slot], nda::ellipsis{}).data();
+      for (long m = 0; m < long(received_pq.size()); ++m)
+        dst_mat[received_pq[m]] = double(character.eta) * recv_buf(m, slot);
+    }
+    if (probe) probe->stop("FIELD_MIRROR");
   }
 };
 
@@ -662,10 +760,10 @@ struct pair_orbit_reader {
     auto const& piv = parent.piv;
     const auto gamma = nda::array<double,2>::zeros({1, 3});
     for (auto [p, q] : make_pair_orbit_maps(stars.piv, stars.operations, gamma, mf.kp_grid(), p0, np, q0, nq,
-                                            /*selection=*/nullptr, /*local_orbits=*/true).reps)
+                                            /*selected=*/{}, /*local_orbits=*/true).reps)
       cols.push_back(p * nq + q);
     auto const map = make_pair_orbit_maps(piv, parent.operations, gamma, mf.kp_grid(), p0, np, q0, nq,
-                                          /*selection=*/nullptr, /*local_orbits=*/true);
+                                          /*selected=*/{}, /*local_orbits=*/true);
     orbits = map.reps;
     const std::array<long,3> mesh{mf.kp_grid()(0), mf.kp_grid()(1), mf.kp_grid()(2)};
     const std::array<long,3> grid{piv.mesh(0), piv.mesh(1), piv.mesh(2)};

@@ -13,7 +13,7 @@ struct field_probe_t {
 };
 
 /// Names of the field-kernel sub-timers added by `field_probe_t` users; register them in the kernel's TimerManager.
-inline constexpr const char* field_subtimer_names[] = {"FIELD_FFT", "FIELD_UNPACK", "FIELD_W_SLAB", "FIELD_W_GATHER",
+inline constexpr const char* field_subtimer_names[] = {"FIELD_FFT", "FIELD_UNPACK", "FIELD_MIRROR", "FIELD_W_SLAB", "FIELD_W_GATHER",
                                                        "P2A_GEMM", "P2A_SYNC", "P2A_GATHER"};
 
 }  // namespace methods

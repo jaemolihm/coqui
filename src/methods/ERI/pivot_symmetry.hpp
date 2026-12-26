@@ -573,19 +573,47 @@ inline void log_pair_orbit_counts(auto& comm, long nrep) {
 }
 
 /**
+ * Of the two mirror pairs (P,Q) and (Q,P) of pivots, one is computed: true if it is (P,Q). Both are true if one orbit under the
+ * pivot permutations op_perm (|G|, Np) holds them. The answer is the same for all pairs of an orbit, so a selection never splits one.
+ */
+inline bool mirror_pair_selected(nda::array<long, 2> const& op_perm, long P, long Q) {
+  const long Np = op_perm.extent(1);
+  long key = P * Np + Q, mirror = Q * Np + P;   // the smallest keys of the two orbits
+  for (long g = 1; g < op_perm.extent(0); ++g) {
+    const long gP = op_perm(g, P), gQ = op_perm(g, Q);
+    key = std::min(key, gP * Np + gQ);
+    mirror = std::min(mirror, gQ * Np + gP);
+  }
+  if (key == mirror) return true;
+  // a scrambled parity of the smaller key picks the orientation, which spreads the two evenly over the tiles
+  const bool parity = ((std::min(key, mirror) * 2654435761L) >> 13) & 1;
+  return (key < mirror) == parity;
+}
+
+/// mirror_pair_selected on the block [P_origin, P_origin + NP) x [Q_origin, Q_origin + NQ). Passed to make_pair_orbit_maps by
+/// response_pairs (ERI/response_stars.hpp) where the unselected pairs are received as transposes.
+inline nda::array<bool, 2> mirror_pair_mask(nda::array<long, 2> const& op_perm, long P_origin, long NP, long Q_origin, long NQ) {
+  nda::array<bool, 2> mask(NP, NQ);
+  for (long p = 0; p < NP; ++p)
+    for (long q = 0; q < NQ; ++q) mask(p, q) = mirror_pair_selected(op_perm, P_origin + p, Q_origin + q);
+  return mask;
+}
+
+/**
  * pair_orbit_maps_t of the local (P, Q) block for the points x_crys (n_x, 3) (crystal coordinates), on the full
  * Gamma-centered mesh kp_grid. Aborts if an image of a local pivot leaves the block (the layout is not cut at closed
  * pivot blocks) or if R_g^T x is not a mesh point. Called once per call by scr_coulomb_t::eval_Pi_rpa_perm (x = IBZ q),
  * gw_t::eval_Sigma_all_perm (x = IBZ k) and hf_t::thc_hf_Xqindep_perm (x = IBZ k), so that only one pair per orbit goes through the k<->R FFTs.
- * With a selection (pair_orbit_selection_t, for Hermitian matrices) only the orbits in selected block pairs get a column: the
- * unselected pairs are the conjugate transpose of selected ones, unpack_pair_orbits leaves them unset, and m.selected is their mask.
+ * With a mask `selected` (NP, NQ; empty: every pair) only the orbits of selected pairs get a column and m.selected is the mask: the
+ * unselected pairs are transposes of selected ones, which the caller completes (unpack_pair_orbits leaves them unset). The mask is
+ * pair_orbit_selection_t::local_mask (Hermitian matrices) or mirror_pair_mask (response_pairs); it must not split an orbit.
  * With local_orbits an image of a local pivot may leave the block: an orbit is then its intersection with the block.
  */
 inline pair_orbit_maps_t make_pair_orbit_maps(pivot_symmetry_t const& ps, std::vector<utils::symm_op> const& symm_list,
                                               nda::array<double, 2> const& x_crys,
                                               nda::ArrayOfRank<1> auto const& kp_grid,
                                               long P_origin, long NP, long Q_origin, long NQ,
-                                              pair_orbit_selection_t const* selection = nullptr,
+                                              nda::array<bool, 2> selected = {},
                                               bool local_orbits = false) {
   long nsym = ps.op_perm.extent(0), Np = ps.op_perm.extent(1), nx = x_crys.extent(0);
   utils::check(nsym == long(symm_list.size()), "make_pair_orbit_maps: {} permutations for {} operations",
@@ -617,20 +645,25 @@ inline pair_orbit_maps_t make_pair_orbit_maps(pivot_symmetry_t const& ps, std::v
                "layout is not cut at closed pivot blocks.", nout, P_origin, P_origin + NP, Q_origin, Q_origin + NQ);
 
   // 2. columns: the pairs that are their own representative, in scan order (with a selection, those in selected block pairs)
-  if (selection) m.selected = selection->local_mask(P_origin, NP, Q_origin, NQ);
+  const bool folded = selected.size() > 0;   // true: only the selected pairs get a column
+  m.selected = std::move(selected);
+  utils::check(not folded or m.selected.shape() == std::array<long, 2>{NP, NQ}, "make_pair_orbit_maps: mask shape");
   nda::array<long, 2> column_of_pair = nda::array<long, 2>::zeros({NP, NQ});   // column of a representative pair
   for (long iP = 0; iP < NP; ++iP)
     for (long iQ = 0; iQ < NQ; ++iQ)
-      if (rep_key(iP, iQ) == (P_origin + iP) * Np + Q_origin + iQ and (not selection or m.selected(iP, iQ))) {
+      if (rep_key(iP, iQ) == (P_origin + iP) * Np + Q_origin + iQ and (not folded or m.selected(iP, iQ))) {
         column_of_pair(iP, iQ) = long(m.reps.size());
         m.reps.emplace_back(iP, iQ);
       }
-  // every representative lies in the local block (checked in 1.), so its key decodes to local indices; the pairs of an unselected
-  // block pair get column 0 (never read)
+  // every representative lies in the local block (checked in 1.), so its key decodes to local indices; the unselected pairs
+  // get column 0 (never read)
   m.pair_rep = nda::array<long, 2>(NP, NQ);
   for (long iP = 0; iP < NP; ++iP)
-    for (long iQ = 0; iQ < NQ; ++iQ)
-      m.pair_rep(iP, iQ) = selection and not m.selected(iP, iQ) ? 0 : column_of_pair(rep_key(iP, iQ) / Np - P_origin, rep_key(iP, iQ) % Np - Q_origin);
+    for (long iQ = 0; iQ < NQ; ++iQ) {
+      const long rP = rep_key(iP, iQ) / Np - P_origin, rQ = rep_key(iP, iQ) % Np - Q_origin;
+      utils::check(not folded or m.selected(iP, iQ) == m.selected(rP, rQ), "make_pair_orbit_maps: the selection splits a pair orbit");
+      m.pair_rep(iP, iQ) = folded and not m.selected(iP, iQ) ? 0 : column_of_pair(rP, rQ);
+    }
 
   // 3. source slot and theta of every (g, x)
   m.src_slot = nda::array<long, 2>(nsym, nx);

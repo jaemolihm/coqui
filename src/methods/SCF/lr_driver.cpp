@@ -1808,7 +1808,7 @@ std::pair<long, double> star_pair_columns(utils::mpi_context_t<mpi3::communicato
   auto const tile = response_stars_W_tile(mpi.comm.size(), mpi.comm.rank(), mpi.ranks_per_node, nh, mf.nkpts(), thc.Np());
   const long local = tile.shape[0] * long(make_pair_orbit_maps(piv, operations, nda::array<double, 2>::zeros({1, 3}), mf.kp_grid(),
                                                                tile.origin[2], tile.shape[2], tile.origin[3], tile.shape[3],
-                                                               /*selection=*/nullptr, /*local_orbits=*/true).reps.size());
+                                                               /*selected=*/{}, /*local_orbits=*/true).reps.size());
   // every τ pool holds all (P,Q) tiles
   const long total = mpi.comm.all_reduce_value(local, std::plus<>{});
   const long node = mpi.node_comm.all_reduce_value(local, std::plus<>{});
