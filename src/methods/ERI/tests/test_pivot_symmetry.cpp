@@ -375,6 +375,38 @@ static void for_star_cases(auto const& f) {
 
 // Compare the members of the stars at Q != 0 with their defining map: k_i = k_rep Rinv (unitary) or -k_rep Rinv - Q
 // (transpose member) modulo G; the star sizes add up to the mesh and every (op, transpose) with k_i = k is listed once.
+// phase_Q(g,P) of response_stars against e^{iQ·L_P}, L_P = floor(R^-1 (r_P - t)) from the pivot coordinates r_P in
+// [0,1), for operations with a translation: P3_121 (t_z = 1/3, 2/3) at reciprocal lattice vectors Q (the phases are
+// ones), and its C3 screws at Q = (0,0,1/3) and (1/3,1/3,0), which they keep. The phase e^{iy·r_P}/e^{iQ·r_π(P)} of
+// the point Q differs by e^{iy·t}, y = Q + G.
+TEST_CASE("response_stars_phase_Q_translation", "[pivot_symmetry]") {
+  const auto p3121 = utils::test::p3121_ops();
+  const std::vector<utils::symm_op> c3(p3121.begin(), p3121.begin() + 3);
+  struct phase_case { std::vector<utils::symm_op> ops; std::array<double, 3> Q; };
+  const long n = 3, n3 = 3;
+  for (auto const& m : {phase_case{p3121, {0., 0., 1.}}, phase_case{p3121, {1., -1., 1.}},
+                        phase_case{c3, {0., 0., 1. / 3.}}, phase_case{c3, {1. / 3., 1. / 3., 0.}}}) {
+    auto c = make_star_case(m.ops, n, {0., 0., 0.}, 0, 1, /*real=*/false, n3);
+    response_stars stars(c.thc.context->comm, c.thc, m.ops, m.Q);
+    double error = 0.0;
+    for (long g = 0; g < long(m.ops.size()); ++g) {
+      auto const t = m.ops[g].translation();
+      for (long P = 0; P < n * n * n3; ++P) {
+        const std::array<double, 3> r = {double(P / (n * n3)) / n, double(P / n3 % n) / n, double(P % n3) / n3};
+        double QL = 0.0;
+        for (int a = 0; a < 3; ++a) {
+          double x = 0.0;
+          for (int b = 0; b < 3; ++b) x += m.ops[g].Rinv(a, b) * (r[b] - t(b));
+          QL += m.Q[a] * std::floor(x + 1e-8);
+        }
+        error = std::max(error, std::abs(stars.phase_Q(g, P) - std::exp(ComplexType(0.0, 2.0 * std::numbers::pi * QL))));
+      }
+    }
+    app_log(2, "response_stars_phase_Q_translation: Q = ({}, {}, {}), max error {:.3e}", m.Q[0], m.Q[1], m.Q[2], error);
+    CHECK(error < 1e-12);
+  }
+}
+
 TEST_CASE("mesh_stars_finite_Q", "[pivot_symmetry]") {
   auto ops = c3_symm_list();
   nda::array<double, 2> pts(9, 3);

@@ -126,7 +126,9 @@ struct response_stars {
   std::vector<utils::symm_op> operations;
   pivot_symmetry_t piv;
   nda::array<long,1> kpq;                    // index of k+Q for every k of the mesh
-  nda::array<ComplexType,2> phase_Q;         // (g, P) e^{iQ·L_P(g)}, L_P the lattice vector of S⁻¹ r_P = r_π(P) + L_P; ones at Q = 0
+  // (g, P) e^{iQ·L_P(g)}, L_P the lattice vector of S⁻¹ r_P = r_π(P) + L_P with S = {R|t} = operations[g],
+  // S⁻¹ r = R⁻¹ (r - t); ones at Q = G
+  nda::array<ComplexType,2> phase_Q;
   // u of every member (and stabilizer) of the k stars: X(i) = (S X(k)) u_right and X(i+Q) = (S X(k+Q)) u_left
   math::shm::shared_array<nda::array_view<ComplexType,3>> sewing_right;
   std::optional<math::shm::shared_array<nda::array_view<ComplexType,3>>> sewing_left;   // at Q != 0 only, else u_left = u_right
@@ -177,8 +179,8 @@ struct response_stars {
     };
     maps(nda::array<double, 2>(thc.MF()->kpts_crystal()), k, piv.k_perm, piv.k_phase, "k");
     maps(qpts_to_crystal(*thc.MF(), thc.MF()->Qpts()), q, piv.q_perm, piv.q_phase, "q");
-    // phase_Q(g,P) = e^{iy·r_P} / e^{iQ·r_π(P)}, y = Rinv_g^T Q = Q + G: the pivot phases at the single point Q
-    // (aborts if an operation does not keep Q)
+    // phase_Q(g,P) = e^{iQ·L_P}, from the pivot phases at the single point Q (aborts if an operation does not keep Q):
+    // e^{iy·r_P} / e^{iQ·r_π(P)} = e^{iQ·L_P} e^{iy·t}, r_P = R (r_π(P) + L_P) + t, y = Rinv_g^T Q = Q + G
     {
       const long ng = ops.size();
       nda::array<double,2> points(ng, 3);
@@ -192,6 +194,15 @@ struct response_stars {
       nda::array<long,2> perm_Q(ng, np);
       phase_Q = nda::array<ComplexType,2>(ng, np);
       detail::fill_pivot_maps(points, rows, rows, skip, ops, piv.pivots, piv.mesh, sorted, perm_Q, phase_Q, "Q");
+      // times e^{-iy·t}, for the operations with a translation
+      for (long g = 0; g < ng; ++g) {
+        if (not utils::has_translation(ops[g])) continue;
+        auto const t = ops[g].translation();
+        double yt = 0.0;
+        for (int a = 0; a < 3; ++a)
+          for (int b = 0; b < 3; ++b) yt += ops[g].Rinv(b,a) * Q[b] * t(a);
+        phase_Q(g, nda::range::all) *= std::exp(ComplexType(0.0, -2.0 * M_PI * yt));
+      }
     }
     // Sewing of the two legs. Unitary member i = Sk: X(i) = (S X(k)) u_right, X(i+Q) = (S X(k+Q)) u_left, with
     // (S X(p)) = diag(φ) perm(X(p)), φ = k_phase at k, times phase_Q at k+Q. Antiunitary member i = -Sk-Q:
