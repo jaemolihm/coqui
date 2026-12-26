@@ -524,7 +524,9 @@ struct pair_orbit_maps_t {
   nda::array<long, 2>        src_slot;       // (nsym, n_x) mesh slot of y = R_g^T x
   nda::array<ComplexType, 3> theta_P;        // (nsym, n_x, NP)
   nda::array<ComplexType, 3> theta_Q_conj;   // (nsym, n_x, NQ)
-  nda::array<bool, 2>        selected;       // (NP, NQ) pair in a selected block pair of the unordered orbits; empty: every pair (unfolded)
+  // (NP, NQ) pairs that have a column: those in selected block pairs (unordered orbits, Hermitian matrices) or one of each mirror
+  // pair (P,Q), (Q,P) (response_pairs); the others are filled from the transposes. Empty: every pair (unfolded)
+  nda::array<bool, 2>        selected;
 };
 
 /**
@@ -603,7 +605,8 @@ inline nda::array<bool, 2> mirror_pair_mask(nda::array<long, 2> const& op_perm, 
  * pair_orbit_maps_t of the local (P, Q) block for the points x_crys (n_x, 3) (crystal coordinates), on the full
  * Gamma-centered mesh kp_grid. Aborts if an image of a local pivot leaves the block (the layout is not cut at closed
  * pivot blocks) or if R_g^T x is not a mesh point. Called once per call by scr_coulomb_t::eval_Pi_rpa_perm (x = IBZ q),
- * gw_t::eval_Sigma_all_perm (x = IBZ k) and hf_t::thc_hf_Xqindep_perm (x = IBZ k), so that only one pair per orbit goes through the k<->R FFTs.
+ * gw_t::eval_Sigma_all_perm (x = IBZ k), hf_t::thc_hf_Xqindep_perm (x = IBZ k) and the LR response_pairs and pair_orbit_reader, so that
+ * only one pair per orbit goes through the k<->R FFTs.
  * With a mask `selected` (NP, NQ; empty: every pair) only the orbits of selected pairs get a column and m.selected is the mask: the
  * unselected pairs are transposes of selected ones, which the caller completes (unpack_pair_orbits leaves them unset). The mask is
  * pair_orbit_selection_t::local_mask (Hermitian matrices) or mirror_pair_mask (response_pairs); it must not split an orbit.
@@ -644,7 +647,7 @@ inline pair_orbit_maps_t make_pair_orbit_maps(pivot_symmetry_t const& ps, std::v
   utils::check(local_orbits || nout == 0, "pivot_permutation: {} pair images leave the local (P, Q) block [{}, {}) x [{}, {}): the "
                "layout is not cut at closed pivot blocks.", nout, P_origin, P_origin + NP, Q_origin, Q_origin + NQ);
 
-  // 2. columns: the pairs that are their own representative, in scan order (with a selection, those in selected block pairs)
+  // 2. columns: the pairs that are their own representative, in scan order (with a selection, the selected ones)
   const bool folded = selected.size() > 0;   // true: only the selected pairs get a column
   m.selected = std::move(selected);
   utils::check(not folded or m.selected.shape() == std::array<long, 2>{NP, NQ}, "make_pair_orbit_maps: mask shape");
