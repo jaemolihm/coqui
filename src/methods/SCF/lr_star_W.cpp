@@ -554,8 +554,10 @@ void star_W_builder::build_parent_blocks() {
     }
     solvers::lr_w_leg leg;
     worst = std::max(worst, leg.setup(b, W, tmp, projected));
-    utils::check(leg.basis != nullptr, "star_W_builder: W(q_p = {}, iw = {}) violates its little group (defect {:.3e})", qp,
-                 iw, worst);
+    utils::check(leg.basis != nullptr,
+                 "star_W_builder: W(q_p = {}, iw = {}) violates the symmetry of its little group (relative L2 {:.3e} > 1e-7). Make the "
+                 "THC and the ground state with thc_symmetry = True, or solve on the full BZ with perturbation_symmetry = False.",
+                 qp, iw, worst);
     std::copy(leg.blocks.begin(), leg.blocks.end(), out);
     std::copy(leg.real_blocks.begin(), leg.real_blocks.end(), reinterpret_cast<double*>(out + blocks->n_complex[qp]));
   }

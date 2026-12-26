@@ -310,6 +310,9 @@ void add_partner_response(partner_rotation_t const& rotation, mf::irrep_partners
                           boost::mpi3::shared_communicator& node_comm, nda::array_const_view<ComplexType, 4> A_slots,
                           nda::array_view<ComplexType, 4> A_mode);
 
+/// Result of run_lr_partners: niter and Δμ per user mode, or the reason why the sources cannot take the partner path
+using lr_partner_result = std::variant<std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>>, std::string>;
+
 /**
  * The linear response at Q of the static sources ΔV_m on irrep partners (perturbation_symmetry): find_lr_partners,
  * then for every distinct subgroup H the stars of H, the W operands on them from the parent IBZ q points and one
@@ -323,10 +326,10 @@ void add_partner_response(partner_rotation_t const& rotation, mf::irrep_partners
  * Called by run_lr_calc (and through it run_phonon_calc) after partner_path_ineligible_reason gave no reason. Kept apart
  * from the mode loop of run_lr_calc, which solves every mode on the full-BZ view: state, W operands and response arrays
  * differ. With settings.fix_density at Q = 0, Δμ and its response head are those of the identity irrep, every other irrep has Δμ = 0
- * by symmetry. Returns niter (the
- * largest iteration count of the partners that enter the mode) and Δμ per user mode. If the sources have no common
- * transpose parity, or it is odd with the ΔW rung, returns that reason instead, before anything is loaded or written, and
- * the caller aborts or solves on the full BZ. Collective on mpi->comm.
+ * by symmetry. Returns niter (the largest iteration count of the
+ * partners that enter the mode) and Δμ per user mode. If the sources have no common transpose parity, or it is odd with
+ * the ΔW rung, returns that reason instead, before anything is loaded or written, and the caller aborts or solves on the
+ * full BZ. Collective on mpi->comm.
  *
  * @param thc                - [INPUT] the THC of the full-BZ view
  * @param Q                  - [INPUT] wavevector of the sources in crystal coordinates, a difference of k mesh points
@@ -335,7 +338,6 @@ void add_partner_response(partner_rotation_t const& rotation, mf::irrep_partners
  *                             save_DeltaG (the per-mode output has ΔG)
  * @param DeltaH0_mskij_root - [INPUT] (nmodes, ns, nk, nb, nb) on every k, root only
  */
-using lr_partner_result = std::variant<std::pair<nda::array<long, 1>, nda::array<ComplexType, 1>>, std::string>;
 lr_partner_result run_lr_partners(
     std::shared_ptr<utils::mpi_context_t<mpi3::communicator>> const& mpi, thc_reader_t& thc, imag_axes_ft::IAFT& ft,
     std::array<double, 3> const& Q, lr_params const& settings, lr_partner_options const& options,
