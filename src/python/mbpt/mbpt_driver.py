@@ -620,7 +620,9 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
         iter_alg GCR; with a W, recompute_W (reuse_W has no effect there, W is solved on the IBZ); nspin = npol = 1;
         with a W or an HSEX preconditioner, enough closed pivot blocks for the ranks; no fractional translations;
         static sources with a common transpose parity ΔV(-k-Q) = ±ΔV(k)^T (even with the ΔW rung); no DeltaX,
-        DeltaV_qPQ, embedding, include_xc, exclude_hartree_head, split_sigma_terms or output_aux_fock.
+        DeltaV_qPQ, embedding, include_xc, split_sigma_terms or output_aux_fock.
+        With exclude_hartree_head the stars at Q != 0 take only the operations with S q = q for the q of the THC (without a
+        reciprocal lattice vector), the group under which the Hartree kernel without its G = 0 term is invariant.
         The output is that of the full-BZ solve, the per-mode datasets rotated from the partners; niter of a mode is the
         largest count of the partners that enter it; tr_pairing does not apply. fix_density acts only at q = 0, on the
         totally symmetric part (every other irrep has Δμ = 0).

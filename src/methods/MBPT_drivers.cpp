@@ -1689,11 +1689,12 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
     partner_settings.fix_density = fix_density;
     partner_settings.hessian_stationary = hessian_stationary;
     partner_settings.save_DeltaG = save_DeltaG;
+    partner_settings.exclude_hartree_head = exclude_hartree_head;
     partner_options = {
         .exchange_static_W = exchange_static_W, .unperturbed = unperturbed,
         .recompute_W = recompute_W, .dynamic_source = has_dynamic_source, .embedding = local != nullptr,
         .ibc_or_DeltaV = has_pert_arrays != 0, .qp_static_sigma = qp_static_sigma, .split_sigma_terms = split_sigma_terms,
-        .include_xc = include_xc, .exclude_hartree_head = exclude_hartree_head, .output_aux_fock = output_aux_fock,
+        .include_xc = include_xc, .output_aux_fock = output_aux_fock,
         .prefix = prefix, .input_grp = input_grp, .h0_source = h0_source, .input_iter = input_iter,
         .response_div_treatment = response_div_treatment, .thc_symmetry = thc_symmetry, .hessian = hessian,
         .w_irrep_blocks = io::get_value_with_default<bool>(pt, "w_irrep_blocks", false),

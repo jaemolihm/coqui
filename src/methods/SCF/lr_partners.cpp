@@ -114,21 +114,22 @@ lr_source_overlaps source_overlaps(utils::mpi_context_t<mpi3::communicator>& mpi
   return overlaps;
 }
 
+/// S k = k Rinv (crystal rows)
+static std::array<double, 3> operation_image(utils::symm_op const& op, std::array<double, 3> const& k) {
+  std::array<double, 3> out{};
+  for (int a = 0; a < 3; ++a) out[a] = k[0] * op.Rinv(0, a) + k[1] * op.Rinv(1, a) + k[2] * op.Rinv(2, a);
+  return out;
+}
+
 std::vector<long> mesh_operations(nda::array<double, 2> const& kpts_crys, std::vector<utils::symm_op> const& ops,
                                   std::array<double, 3> const& Q) {
-  // S k = k Rinv (crystal rows)
-  auto image = [](utils::symm_op const& op, double x, double y, double z) {
-    std::array<double, 3> out{};
-    for (int a = 0; a < 3; ++a) out[a] = x * op.Rinv(0, a) + y * op.Rinv(1, a) + z * op.Rinv(2, a);
-    return out;
-  };
   std::vector<long> out;
   for (long g = 0; g < long(ops.size()); ++g) {
     auto const& op = ops[g];
-    const auto SQ = image(op, Q[0], Q[1], Q[2]);
+    const auto SQ = operation_image(op, Q);
     bool keeps = utils::is_q_gamma(nda::array<double, 1>{SQ[0] - Q[0], SQ[1] - Q[1], SQ[2] - Q[2]});
     for (long i = 0; keeps && i < kpts_crys.extent(0); ++i) {
-      const auto Sk = image(op, kpts_crys(i, 0), kpts_crys(i, 1), kpts_crys(i, 2));
+      const auto Sk = operation_image(op, {kpts_crys(i, 0), kpts_crys(i, 1), kpts_crys(i, 2)});
       keeps = utils::find_kpoint(kpts_crys, Sk[0], Sk[1], Sk[2], 1e-8) >= 0;
     }
     if (keeps) out.push_back(g);
@@ -681,7 +682,7 @@ void write_partner_modes(utils::mpi_context_t<mpi3::communicator>& mpi, nda::arr
     chkpt::dump_lr(node, file, q_vec, sDeltaG, sDm, sF, pSigma, Delta_mu(m), int(niter(m)), kernel.hartree,
                    kernel.exchange, no_Sigma2, no_Vcorr, n_mode > 1 ? std::optional<long>(m + 1) : std::nullopt, has_G,
                    options.nbnd_save, kernel.sigma_G_dW ? "full" : kernel.sigma_dG_W ? "fixed_W" : "none", options.precond_method,
-                   std::nullopt, /*exclude_hartree_head=*/false,
+                   std::nullopt, settings.exclude_hartree_head,
                    options.save_response);
     t_write += MPI_Wtime() - t0;
   }
@@ -713,7 +714,6 @@ std::string partner_path_ineligible_reason(thc_reader_t& thc, std::array<double,
   if (options.qp_static_sigma) return "qp_static_sigma";
   if (options.split_sigma_terms) return "split_sigma_terms";
   if (options.include_xc) return "include_xc";
-  if (options.exclude_hartree_head) return "exclude_hartree_head";
   if (options.output_aux_fock) return "output_aux_fock (the aux-basis Fock matrices are not formed on the stars)";
   if (options.unperturbed != "checkpoint") return "unperturbed is not 'checkpoint'";
   // 4. the THC pivot blocks and the rank grid: W and Sigma are kept in closed pivot blocks
@@ -735,6 +735,25 @@ std::string partner_path_ineligible_reason(thc_reader_t& thc, std::array<double,
                        "use a k mesh with the symmetry of the point group (equal divisions)", ops.size(), n_star,
                        parent.nkpts_ibz());
   return "";
+}
+
+/**
+ * The operations S of `ops` with S Q_thc = Q_thc without wrapping, Q_thc the image of Q at which the THC has V(Q). Called by
+ * run_lr_partners with exclude_hartree_head: V̄(Q) = V(Q) − v(Q_thc) h* hᵀ/Ω lacks the G = 0 term of v(Q_thc + G), which an
+ * operation with S Q_thc = Q_thc + G0, G0 ≠ 0, maps to the term G = −G0, so V̄ does not transform under it.
+ */
+static std::vector<utils::symm_op> operations_fixing_thc_q(mf::MF const& mf, std::vector<utils::symm_op> const& ops,
+                                                           std::array<double, 3> const& Q) {
+  const nda::array<double, 2> kpts(mf.kpts_crystal());
+  const long iq = utils::find_q_ibz_index(kpts, nda::array<double, 1>{Q[0], Q[1], Q[2]}, mf.qp_to_ibz());  // as lr_hf
+  const auto qpts = qpts_to_crystal(mf, mf.Qpts());
+  const std::array<double, 3> Q_thc{qpts(iq, 0), qpts(iq, 1), qpts(iq, 2)};
+  std::vector<utils::symm_op> out;
+  for (auto const& op : ops) {
+    const auto SQ = operation_image(op, Q_thc);
+    if (std::abs(SQ[0] - Q_thc[0]) + std::abs(SQ[1] - Q_thc[1]) + std::abs(SQ[2] - Q_thc[2]) < 1e-8) out.push_back(op);
+  }
+  return out;
 }
 
 lr_partner_result run_lr_partners(
@@ -781,7 +800,10 @@ lr_partner_result run_lr_partners(
 
   // 2. Irreps, partners and their subgroups H
   const auto parent_ops = mf::parent_symmetry_ops(mf::parent_symmetry_from_mf(parent), *mf);
-  auto set = find_lr_partners(*mpi, thc, parent_ops, Q, sDeltaH0.local());
+  // the group of the sources' stars; the stars of the unperturbed G and W (Q = 0) take every operation of parent_ops
+  auto set = find_lr_partners(*mpi, thc,
+                              settings.exclude_hartree_head ? operations_fixing_thc_q(*mf, parent_ops, Q) : parent_ops, Q,
+                              sDeltaH0.local());
   // the two conditions of the path that need the sources (see partner_path_ineligible_reason for the others)
   if (set.eta == 0) return "the sources have no common transpose parity ΔV(-k-Q) = ±ΔV(k)^T, or they all vanish";
   if (set.eta < 0 && kernel.sigma_G_dW) return "sources odd under the transpose (eta = -1) with the ΔW rung";

@@ -242,7 +242,7 @@ struct lr_partner_options {
   std::string unperturbed = "checkpoint";
   bool recompute_W = false;
   bool dynamic_source = false, embedding = false, ibc_or_DeltaV = false, qp_static_sigma = false,
-       split_sigma_terms = false, include_xc = false, exclude_hartree_head = false, output_aux_fock = false;
+       split_sigma_terms = false, include_xc = false, output_aux_fock = false;
   // read by run_lr_partners
   std::string prefix, input_grp, h0_source;  ///< the ground-state checkpoint, as run_lr
   long input_iter = -1;
