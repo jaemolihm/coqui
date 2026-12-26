@@ -560,23 +560,7 @@ namespace {
 
     // System of the unfolded mean field: full-BZ k list in the order of mf, identity as the only symmetry
     bdft::bdft_system sys(mf, filename, false);
-    {
-      nda::array<double,2> latt(3,3), recv(3,3);
-      latt() = mf.lattv();
-      recv() = mf.recv();
-      nda::array<double,1> kp_grid(3);
-      for (int i=0; i<3; ++i) kp_grid(i) = mf.kp_grid()(i);
-      nda::array<double,2> kpts(mf.kpts());
-      // Setup trivial symmetry (identity operation only)
-      nda::stack_array<double,3,3> E;
-      E() = 0.0;
-      for (int i=0; i<3; ++i) E(i,i) = 1.0;
-      nda::stack_array<double,3> ft;
-      ft() = 0.0;
-      std::vector<utils::symm_op> symm_list;
-      symm_list.emplace_back(utils::symm_op{E, E, ft});
-      sys._symm = bz_symm(mpi->comm, true, latt, recv, kp_grid, kpts, symm_list, false);
-    }
+    sys._symm = make_identity_bz_symm(mf);   // identity as the only symmetry
     // k_weight of mf is per IBZ k; the unfolded mean field has nkpts equivalent k
     sys.k_weight = nda::array<double,1>(mf.nkpts(), 1.0/double(mf.nkpts()));
     long nkpts = mf.nkpts();

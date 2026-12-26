@@ -381,11 +381,9 @@ struct response_stars {
     nda::array<ComplexType, 2> tmp(nb,nb), rot(nb,nb);
     double norms[2]{};
     const long ncheck = k.target.size();
-    for (long j = comm.rank(); j < (a.size()/(nk*nb*nb))*ncheck; j += comm.size()) {
-      auto block = [&](long i) {
-        if constexpr (nda::get_rank<std::decay_t<decltype(a)>> == 4) return a(0,i,nda::ellipsis{});
-        else return a(j/ncheck,0,i,nda::ellipsis{});
-      };
+    auto const m = nda::reshape(a, std::array<long,4>{a.size()/(nk*nb*nb), nk, nb, nb});   // (leading axes, k, nb, nb)
+    for (long j = comm.rank(); j < m.extent(0)*ncheck; j += comm.size()) {
+      auto block = [&](long i) { return m(j/ncheck, i, nda::ellipsis{}); };
       long idx = j % ncheck, i = k.target[idx];
       auto rhs = block(i);
       norms[1] += std::pow(nda::frobenius_norm(rhs), 2);

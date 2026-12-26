@@ -34,6 +34,7 @@
 namespace mf {
 
 std::vector<double> mode_norms(nda::matrix<ComplexType> const& O) {
+  utils::check(O.extent(0) > 0, "mode_norms: no user modes");
   std::vector<double> norm(O.extent(0));
   for (long m = 0; m < O.extent(0); ++m) norm[m] = std::sqrt(std::max(0.0, std::real(O(m, m))));
   const double floor = 1e-12 * *std::max_element(norm.begin(), norm.end());

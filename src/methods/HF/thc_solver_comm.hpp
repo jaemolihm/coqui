@@ -459,18 +459,18 @@ namespace methods {
         double _bytes = 0.0;
       };
 
-      /**
-       * k-points projected by two_stage_a2p_t, in the order of the output: for list entry j, the k index of the Sigma_PQ tile (k_aux), of the X on
-       * the left (k_left, the conjugated one) and on the right (k_right); the window holds the list entries in order (nk_out slots).
-       * The ground state projects the nk k-points of the IBZ (identity); the linear response projects its field representatives (or the whole BZ)
-       * with X(k+q) on the left and X(k) on the right.
-       */
       /// Row group of the (P,Q) tile read by two_stage_a2p_t::project: rows [row0, row0 + nrow) with the runs [c0, c1) of local columns
       struct a2p_group_t {
         long row0, nrow;
         std::vector<std::array<long, 2>> runs;
       };
 
+      /**
+       * k-points projected by two_stage_a2p_t, in the order of the output: for list entry j, the k index of the Sigma_PQ tile (k_aux), of the X on
+       * the left (k_left, the conjugated one) and on the right (k_right); the window holds the list entries in order (nk_out slots).
+       * The ground state projects the nk k-points of the IBZ (identity); the linear response projects its field representatives (or the whole BZ)
+       * with X(k+q) on the left and X(k) on the right.
+       */
       struct a2p_k_list_t {
         std::vector<long> k_aux, k_left, k_right;
         long nk_out = 0;           // extent of the k axis of the window

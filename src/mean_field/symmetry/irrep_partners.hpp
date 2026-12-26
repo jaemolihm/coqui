@@ -23,7 +23,7 @@
  * user mode and its response follow from them. Plain arrays only, no communication: the caller computes on one rank and
  * broadcasts the result.
  *
- * A group G is given by its product table, product(a, b) = index of the operation a∘b. The input is
+ * A group G of unitary (linear) operations is given by its product table, product(a, b) = index of the operation a∘b. The input is
  * S_gmn(g, m, n) = <V_m|S_g V_n> of the user modes V_m under the candidate operations S_g. With the orthonormal basis
  * E = V U of their span (U from the overlap O = S_gmn of the identity),
  *   D(S) = <E|S E> = U† S_gmn(S) U,

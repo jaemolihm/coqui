@@ -356,14 +356,16 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
   _Timer.start("ALLOC");
   // ΔDm_skPQ is needed at all k-points in 1st-BZ; the field lift only uses its (P,Q) tiling, so it gets one k-point.
   // ΔF_PQ has one k-point per field representative with the lift (slot order of the stars), else one per IBZ k-point.
-  auto dDeltaDm_skPQ = make_distributed_array<local_Array_4D_t>(_mpi->comm, {1, 1, np_P, np_Q},
-                                                                 {ns, use_field_lift ? 1 : nkpts, NP, NP});
   auto dDeltaF_skPQ = make_distributed_array<local_Array_4D_t>(_mpi->comm, {1, 1, np_P, np_Q},
                                                                 {ns, use_field_lift ? long(_stars->k.representatives.size()) : nkpts_ibz, NP, NP});
-  auto NP_loc = dDeltaDm_skPQ.local_shape()[2];
-  auto NQ_loc = dDeltaDm_skPQ.local_shape()[3];
-  auto P_origin = dDeltaDm_skPQ.origin()[2];
-  auto Q_origin = dDeltaDm_skPQ.origin()[3];
+  // ΔDm on every k, on the (P,Q) tiles of ΔF; the response-star path lifts ΔDm on the representatives instead
+  std::optional<decltype(dDeltaF_skPQ)> dDeltaDm_skPQ;
+  if (!use_field_lift)
+    dDeltaDm_skPQ.emplace(make_distributed_array<local_Array_4D_t>(_mpi->comm, {1, 1, np_P, np_Q}, {ns, nkpts, NP, NP}));
+  auto NP_loc = dDeltaF_skPQ.local_shape()[2];
+  auto NQ_loc = dDeltaF_skPQ.local_shape()[3];
+  auto P_origin = dDeltaF_skPQ.origin()[2];
+  auto Q_origin = dDeltaF_skPQ.origin()[3];
   _Timer.stop("ALLOC");
 
   // Direct-channel kernel V(q) (+ Vxc(q)) on this rank's tile, cached across calls
@@ -469,7 +471,7 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
   // read from dDeltaDm_skPQ once it holds R = 0 in row 0.
   auto add_DeltaDm_diag = [&]() {
     double factor = (ns == 1 and npol == 1) ? 2.0 : 1.0;
-    auto DeltaDm_sRPQ_loc = dDeltaDm_skPQ.local();
+    auto DeltaDm_sRPQ_loc = dDeltaDm_skPQ->local();
     for (long is = 0; is < ns; ++is) {
       for (auto idx : diag_idx)
         DeltaDm_QQ(idx.first + P_origin) += factor * DeltaDm_sRPQ_loc(is, 0, idx.first, idx.second);
@@ -479,7 +481,7 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
   // diagonal of dDeltaF_skPQ at every (s, k).
   auto add_DeltaJ = [&]() {
     // MAM: communication not optimized
-    dDeltaDm_skPQ.communicator()->all_reduce_in_place_n(DeltaDm_QQ.data(), DeltaDm_QQ.size(), std::plus<>{});
+    dDeltaF_skPQ.communicator()->all_reduce_in_place_n(DeltaDm_QQ.data(), DeltaDm_QQ.size(), std::plus<>{});
     nda::array<ComplexType, 1> DeltaJ_PP(NP, ComplexType(0.0));
     math::detail::gemv_guarded(Uq_PQ, DeltaDm_QQ(Q_rng), DeltaJ_PP(P_rng));
     if (DeltaV_qPQ) {
@@ -487,7 +489,7 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
                                  Dm_QQ_unpert(Q_rng),
                                  ComplexType(1.0), DeltaJ_PP(P_rng));
     }
-    dDeltaDm_skPQ.communicator()->all_reduce_in_place_n(DeltaJ_PP.data(), DeltaJ_PP.size(), std::plus<>{});
+    dDeltaF_skPQ.communicator()->all_reduce_in_place_n(DeltaJ_PP.data(), DeltaJ_PP.size(), std::plus<>{});
 
     auto DeltaF_skPQ = dDeltaF_skPQ.local();
     for (long is = 0; is < ns; ++is) {
@@ -505,7 +507,7 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
     for (auto ip : nda::range(npol)) {
 
       _Timer.start("PRIM_TO_AUX");
-      lr_thc_comm::primary_to_aux<AF_t>(ip, ip, sDeltaDm_skij.local(), dDeltaDm_skPQ, thc,
+      lr_thc_comm::primary_to_aux<AF_t>(ip, ip, sDeltaDm_skij.local(), *dDeltaDm_skPQ, thc,
                                               _MF->kp_to_ibz(), _MF->kp_trev(), _kpq_map,
                                               ibc, Dm_unpert);
       _Timer.stop("PRIM_TO_AUX");
@@ -513,7 +515,7 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
       _Timer.start("COULOMB");
       // Only ΔDm(R = 0) = 1/nk Σ_k ΔDm(k) is read below; it is formed in row 0.
       if (nkpts != 1) {
-        auto DeltaDm_3D = nda::reshape(dDeltaDm_skPQ.local(),
+        auto DeltaDm_3D = nda::reshape(dDeltaDm_skPQ->local(),
                                        shape_t<3>{ns, nkpts, NP_loc * NQ_loc});
         for (int s = 0; s < ns; ++s) {
           auto R0 = DeltaDm_3D(s, 0, nda::range::all);
@@ -672,7 +674,7 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
         }
 
         _Timer.start("PRIM_TO_AUX");
-        lr_thc_comm::primary_to_aux<AF_t>(ip, iq, sDeltaDm_skij.local(), dDeltaDm_skPQ, thc,
+        lr_thc_comm::primary_to_aux<AF_t>(ip, iq, sDeltaDm_skij.local(), *dDeltaDm_skPQ, thc,
                                                 _MF->kp_to_ibz(), _MF->kp_trev(), _kpq_map,
                                                 ibc, Dm_unpert);
         _Timer.stop("PRIM_TO_AUX");
@@ -680,11 +682,11 @@ void lr_hf::thc_lr_hf(const sArray_t<AF_t>& sDeltaDm_skij,
         // FT ΔDm from k-space to R-space
         _Timer.start("EXCHANGE");
         if (nkpts != 1)
-          k_to_R(nda::reshape(dDeltaDm_skPQ.local(), shape_t<3>{ns, nkpts, NP_loc * NQ_loc}),
+          k_to_R(nda::reshape(dDeltaDm_skPQ->local(), shape_t<3>{ns, nkpts, NP_loc * NQ_loc}),
                  false);
         _Timer.stop("EXCHANGE");
         // After FT: dDeltaDm_skPQ is now dDeltaDm_sRPQ
-        auto& dDeltaDm_sRPQ = dDeltaDm_skPQ;
+        auto& dDeltaDm_sRPQ = *dDeltaDm_skPQ;
 
         // Hartree contribution (diagonal blocks only)
         if (compute_hartree and ip == iq) {

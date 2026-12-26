@@ -741,7 +741,7 @@ namespace methods {
       nda::h5_read(grp, "interpolating_vectors_G0", _Chi_head);
       nda::h5_read(grp, "dual_interpolating_vectors_G0", _Chi_bar_head);
       utils::check(_rp.shape(0) == _Np,
-                   "thc_reader_t::build: rp.shape() != Np. Inconsistent dimensions from the precomputed THC-ERI.");
+                   "thc_reader_t::read: rp.shape() != Np. Inconsistent dimensions from the precomputed THC-ERI.");
 
       if(_X_shm.shape() != std::array<long,4>{_ns_in_basis*_npol_in_basis, _nkpts, _Np, x_range.size()})
         _X_shm = make_collocation_shm(x_range.size());
@@ -752,7 +752,7 @@ namespace methods {
         auto lengths = h5::array_interface::get_dataset_info(grp, name).lengths;
         auto shape = Xloc.shape();
         utils::check(lengths.size() >= shape.size() && std::equal(shape.begin(), shape.end(), lengths.begin()),
-                     "thc_reader_t::build: {} of {} does not have the shape of the collocation matrix of this run", name, _eri_file);
+                     "thc_reader_t::read: {} of {} does not have the shape of the collocation matrix of this run", name, _eri_file);
         auto [k0, k1] = itertools::chunk_range(0, long(Xloc.extent(1)), long(_mpi->node_comm.size()), long(_mpi->node_comm.rank()));
         shm.node_sync();
         for (long id = 0; id < long(Xloc.extent(0)) && k1 > k0; ++id) {
@@ -761,6 +761,7 @@ namespace methods {
         }
         shm.node_sync();
       };
+      _Timer.start("READ_X");
       read_collocation(_X_shm, "collocation_matrix");
 
       if(x_range != y_range) {
@@ -768,6 +769,7 @@ namespace methods {
           _Y_shm = make_collocation_shm(y_range.size());
         read_collocation(_Y_shm.value(), "Y_collocation_matrix");
       }
+      _Timer.stop("READ_X");
 
       const bool read_Z   = (_storage == eri_storage_e::incore);
       // Vxc is read for either storage mode: the build path keeps it resident under
@@ -779,14 +781,15 @@ namespace methods {
       if (read_Z or read_Vxc) {
         int np = _mpi->comm.size();
         long nqpools = utils::find_proc_grid_max_npools(np, _nqpts_ibz, 0.2);
-        utils::check(nqpools > 0 and nqpools <= _nqpts_ibz, "thc_reader_t::build: nqpools <= 0 or nqpools > nqpts");
-        utils::check(np % nqpools == 0, "thc_reader_t::build: comm.size() % nqpools != 0");
+        utils::check(nqpools > 0 and nqpools <= _nqpts_ibz, "thc_reader_t::read: nqpools <= 0 or nqpools > nqpts");
+        utils::check(np % nqpools == 0, "thc_reader_t::read: comm.size() % nqpools != 0");
         int np_PQ = np / nqpools;
         int np_P = utils::find_proc_grid_min_diff(np_PQ, 1, 1);
         int np_Q = np_PQ / np_P;
         q_pgrid = {nqpools, np_P, np_Q};
       }
 
+      _Timer.start("READ_V");
       if (read_Z) {
         _dZ = math::nda::make_distributed_array<Array_t<HOST_MEMORY,3>>(_mpi->comm, q_pgrid, {_nqpts_ibz, _Np, _Np});
         math::nda::h5_read(grp, "coulomb_matrix", _dZ);
@@ -801,6 +804,8 @@ namespace methods {
         app_log(1, "  THC: found a semilocal xc-kernel matrix (Vxc) in {}{}.", _eri_file,
                 _vxc_source.empty() ? "" : fmt::format(" (from {})", _vxc_source));
       }
+
+      _Timer.stop("READ_V");
 
       if (read_Z or read_Vxc) _mpi->comm.barrier();
       _Timer.stop("BUILD_TOTAL");
@@ -1006,26 +1011,7 @@ namespace methods {
           _mpi->comm.all_reduce_in_place_n(&iqq, 1, std::plus<>{});
           gather_Z_to_shm(*pv.parent, pv.q_to_ibz(iqq), sZj);
           if (qpool_id == iqpool) {
-            auto Zj = sZj.local();
-            const bool conj_z = (pv.q_sign(iqq) < 0);
-            const long nP_loc = P_rng.size(), nQ_loc = Q_rng.size();
-            std::vector<long> uQ(nQ_loc);
-            std::vector<ComplexType> conj_aQ(nQ_loc);
-            for (long b = 0; b < nQ_loc; ++b) {
-              const long l = Q_rng.first() + b;
-              uQ[b] = pv.u_q(iqq, l);
-              conj_aQ[b] = std::conj(pv.a_q(iqq, l));
-            }
-            for (long a = 0; a < nP_loc; ++a) {
-              const long p = P_rng.first() + a;
-              const long up = pv.u_q(iqq, p);
-              const auto ap = pv.a_q(iqq, p);
-              auto const* zrow = Zj(up, nda::range::all).data();
-              for (long b = 0; b < nQ_loc; ++b) {
-                const auto zval = zrow[uQ[b]];
-                Z_PQ(a, b) = ap * conj_aQ[b] * (conj_z ? std::conj(zval) : zval);
-              }
-            }
+            pv.rotate_Z_tile(iqq, sZj.local().data(), P_rng, Q_rng, Z_PQ.data());
           }
         }
         if constexpr (MEM == HOST_MEMORY) return Z_PQ;
@@ -1084,48 +1070,26 @@ namespace methods {
     }
 
 
-    // Z(q)[P_rng, Q_rng] for every q of q_list (rank-local list, any length) of a parent view, written to Z_loc(i, :, :):
-    // Z(q)(P,Q) = a_P conj(a_Q) Zj(u_P, u_Q) (conjugated if q_sign < 0) with Zj the parent Z(q_ibz), the formula of
-    // rotate_Z. With parent_Z (from parent_Z_to_shm) the call is rank-local, else one node-shared gather of Zj per parent
+    // Z(q)[P_rng, Q_rng] for every q of q_list (rank-local list, any length) of a parent view, written to Z_loc(i, :, :),
+    // from the parent Z(q_ibz) (parent_unfold_data_t::rotate_Z_tile). With parent_Z (from parent_Z_to_shm) the call is rank-local, else one node-shared gather of Zj per parent
     // IBZ q serves every rank and the call is collective on _mpi->comm.
     template<typename Out>
     void fill_Z_tiles_from_parent(std::vector<long> const& q_list, nda::range P_rng, nda::range Q_rng, Out& Z_loc,
                                   math::shm::shared_array<nda::array_view<ComplexType, 3>> const* parent_Z = nullptr) const {
       auto const& pv = *_parent_view;
       const long nq_ibz = pv.parent->nqpts_ibz();
-      const long nP_loc = P_rng.size(), nQ_loc = Q_rng.size();
       std::optional<math::shm::shared_array<nda::array_view<ComplexType, 2>>> sZj;  // the gathered parent Z, without parent_Z
       if (!parent_Z) sZj.emplace(*_mpi, std::array<long, 2>{_Np, _Np});
       std::vector<std::vector<std::pair<long, long>>> q_by_ibz(nq_ibz);
       for (long iq_l = 0; iq_l < long(q_list.size()); ++iq_l)
         q_by_ibz[pv.q_to_ibz(q_list[iq_l])].push_back({iq_l, q_list[iq_l]});
-      std::vector<long> uQ(nQ_loc);
-      std::vector<ComplexType> conj_aQ(nQ_loc);
       for (long qj = 0; qj < nq_ibz; ++qj) {
         if (!parent_Z) gather_Z_to_shm(*pv.parent, qj, *sZj);
         ComplexType const* Zj = parent_Z ? parent_Z->local().data() + qj * _Np * _Np : sZj->local().data();
-        for (auto [iq_l, q] : q_by_ibz[qj]) {
-          const bool conj_z = (pv.q_sign(q) < 0);
-          for (long b = 0; b < nQ_loc; ++b) {
-            const long l = Q_rng.first() + b;
-            uQ[b] = pv.u_q(q, l);
-            conj_aQ[b] = std::conj(pv.a_q(q, l));
-          }
-          auto* dst_mat = Z_loc(iq_l, nda::ellipsis{}).data();
-          for (long a = 0; a < nP_loc; ++a) {
-            const long p = P_rng.first() + a;
-            const long up = pv.u_q(q, p);
-            const auto ap = pv.a_q(q, p);
-            auto const* zrow = Zj + up * _Np;
-            auto* drow = dst_mat + a * nQ_loc;
-            if (conj_z)
-              for (long b = 0; b < nQ_loc; ++b) drow[b] = ap * conj_aQ[b] * std::conj(zrow[uQ[b]]);
-            else
-              for (long b = 0; b < nQ_loc; ++b) drow[b] = ap * conj_aQ[b] * zrow[uQ[b]];
-          }
-        }
+        for (auto [iq_l, q] : q_by_ibz[qj]) pv.rotate_Z_tile(q, Zj, P_rng, Q_rng, Z_loc(iq_l, nda::ellipsis{}).data());
       }
     }
+
 
     // With use_cache = true (incore storage only), the redistributed array is kept and later
     // calls with the same (pgrid, bsize) copy it instead of redistributing. The cache is
@@ -1378,10 +1342,11 @@ namespace methods {
     const std::string thc_X_type() const { return _X_type; }
     /// The THC of the symmetry-reduced mean field behind a full-BZ view (make_parent_unfold_view). The view does not own
     /// it: whoever built the view keeps it alive as long as the view (ThcCoulomb.full_bz_view holds a shared_ptr).
-    thc_reader_t& parent_thc() const {
+    thc_reader_t const& parent_thc() const {
       utils::check(_parent_view.has_value(), "thc_reader_t::parent_thc: this THC is not a full-BZ view.");
       return *_parent_view->parent;
     }
+    thc_reader_t& parent_thc() { return const_cast<thc_reader_t&>(std::as_const(*this).parent_thc()); }
 
     // True when the Coulomb matrix _dZ is held in memory (incore), so a redistribute
     // in dZ() reuses resident data rather than re-reading from disk.
@@ -1568,18 +1533,32 @@ namespace methods {
       nda::array<long, 2> u_q;
       nda::array<ComplexType, 2> a_q;
 
-      void rotate_Z(long iq, nda::array<ComplexType, 2> const& Zj, nda::array<ComplexType, 2>& Zq) const {
-        const long Np = u_q.extent(1);
-        const bool conj_z = (q_sign(iq) < 0);
-        for (long p = 0; p < Np; ++p) {
-          const long up = u_q(iq, p);
-          const auto ap = a_q(iq, p);
-          for (long l = 0; l < Np; ++l) {
-            const long ul = u_q(iq, l);
-            const auto zval = Zj(up, ul);
-            Zq(p, l) = ap * std::conj(a_q(iq, l)) * (conj_z ? std::conj(zval) : zval);
-          }
+      // Z(q)[P_rng, Q_rng] (row-major) from the Np x Np parent matrix Zj = Z(q_ibz):
+      // Z(q)_PQ = a_P conj(a_Q) Zj(u_P, u_Q), with Zj conjugated if q_sign < 0
+      void rotate_Z_tile(long q, ComplexType const* Zj, nda::range P_rng, nda::range Q_rng, ComplexType* Z) const {
+        const long Np = u_q.extent(1), nQ = Q_rng.size();
+        const bool conj_z = (q_sign(q) < 0);
+        std::vector<long> uQ(nQ);
+        std::vector<ComplexType> conj_aQ(nQ);
+        for (long b = 0; b < nQ; ++b) {
+          const long l = Q_rng.first() + b;
+          uQ[b] = u_q(q, l);
+          conj_aQ[b] = std::conj(a_q(q, l));
         }
+        for (long a = 0; a < P_rng.size(); ++a) {
+          const long p = P_rng.first() + a;
+          const auto ap = a_q(q, p);
+          auto const* zrow = Zj + u_q(q, p) * Np;
+          auto* row = Z + a * nQ;
+          if (conj_z)
+            for (long b = 0; b < nQ; ++b) row[b] = ap * conj_aQ[b] * std::conj(zrow[uQ[b]]);
+          else
+            for (long b = 0; b < nQ; ++b) row[b] = ap * conj_aQ[b] * zrow[uQ[b]];
+        }
+      }
+      void rotate_Z(long iq, nda::array<ComplexType, 2> const& Zj, nda::array<ComplexType, 2>& Zq) const {
+        const nda::range all_P(u_q.extent(1));
+        rotate_Z_tile(iq, Zj.data(), all_P, all_P, Zq.data());
       }
     };
     std::optional<parent_unfold_data_t> _parent_view;

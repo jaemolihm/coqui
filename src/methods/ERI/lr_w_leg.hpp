@@ -48,7 +48,8 @@ inline void lr_block_map(ComplexType const* M, long s, long const* sidx, Complex
     for (long j = 0; j < nj; ++j) G[k * nj + j] = sk[j * scs];
   }
   // 2. H = C G
-  nda::array_view<ComplexType, 2> Mv({s, s}, const_cast<ComplexType*>(M)), Gv({s, nj}, G), Hv({s, nj}, H);
+  nda::array_const_view<ComplexType, 2> Mv({s, s}, M);
+  nda::array_view<ComplexType, 2> Gv({s, nj}, G), Hv({s, nj}, H);
   if constexpr (trans) nda::blas::gemm(ComplexType(1), nda::transpose(Mv), Gv, ComplexType(0), Hv);
   else nda::blas::gemm(ComplexType(1), Mv, Gv, ComplexType(0), Hv);
   // 3. dst row i = H(i, :)
@@ -188,15 +189,15 @@ struct lr_w_leg {
     }
     timer.stop("LR_W_BASIS");
     timer.start("LR_W_BLOCK_MULT");
-    ComplexType* cplx = shared_blocks ? const_cast<ComplexType*>(shared_blocks) : blocks.data();
-    double* real = shared_real ? const_cast<double*>(shared_real) : real_blocks.data();
+    ComplexType const* cplx = shared_blocks ? shared_blocks : blocks.data();
+    double const* real = shared_real ? shared_real : real_blocks.data();
     // the right leg multiplies with B^T, and a transposed leg with the transpose of that
     const bool trans = right != transposed;
     for (long i = 0; i < long(b.irrep_mult.size()); ++i) {
       long m = b.irrep_mult[i];
       if (b.irrep_kind[i] == lg_real) {
         // B_i is real: one dgemm on the rows viewed as 2n doubles
-        nda::array_view<double, 2> Br({m,m}, real+real_offset[i]);
+        nda::array_const_view<double, 2> Br({m,m}, real+real_offset[i]);
         for (long r = 0; r < b.irrep_dim[i]; ++r) {
           long c = b.col0[i]+m*r;
           // 2. out = B t or B^T t
@@ -206,7 +207,7 @@ struct lr_w_leg {
           else nda::blas::gemm(1.0, Br, t, 0.0, out);
         }
       } else {
-        nda::array_view<ComplexType, 2> B({m,m}, cplx+block_offset[i]);
+        nda::array_const_view<ComplexType, 2> B({m,m}, cplx+block_offset[i]);
         for (long r = 0; r < b.irrep_dim[i]; ++r) {
           long c = b.col0[i]+m*r;
           // 2. out = B t or B^T t

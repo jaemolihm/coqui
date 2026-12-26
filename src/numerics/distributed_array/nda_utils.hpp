@@ -841,15 +841,6 @@ void redistribute_alltoallv(Arr1_t& A, Arr2_t& B, get_value_t<Arr1_t> a = 1, get
   std::copy_n(B.local_shape().data(),rank,local_blocks.data()+3*rank);
   comm->all_gather_n(local_blocks.data(),4*rank,blocks.data(),4*rank);
 
-//   if constexpr (alg_type == 0) // iSend/iRecv
-  std::vector<local_Arr2_t> send, recv;
-  send.reserve(mpi_size);
-  recv.reserve(mpi_size);
-  std::vector<decltype(comm->isend_n(Aloc.data(),1,0))> stat_send;
-//  std::vector<std::pair<int,decltype(comm->isend_n(Aloc.data(),1,0))>> stat_recv;
-  std::vector<boost::mpi3::request> stat_recv2;
-  std::vector<size_t> stat_recv2_p;
-
   // prepare subblock ranges from A
   for( auto p : itertools::range(mpi_size) ) { 
     ovlps_from_A[p] = true;
@@ -886,15 +877,12 @@ void redistribute_alltoallv(Arr1_t& A, Arr2_t& B, get_value_t<Arr1_t> a = 1, get
     }
   }
 
-  std::vector<int> A_counts(mpi_size);
-  std::vector<int> B_counts(mpi_size);
+  // elements exchanged with all peers, which cover the local blocks of A and of B
+  size_t sz_buf_A = 0, sz_buf_B = 0;
   for( auto p : itertools::range(mpi_size) ) {
-    A_counts[p] = (ovlps_from_A[p]) ? detail::get_sub_matrix<rank>(Aloc,subblocks_from_A[p]).size() : 0;
-    B_counts[p] = (ovlps_from_B[p]) ? detail::get_sub_matrix<rank>(Bloc,subblocks_from_B[p]).size() : 0;
+    if(ovlps_from_A[p]) sz_buf_A += size_t(detail::get_sub_matrix<rank>(Aloc,subblocks_from_A[p]).size());
+    if(ovlps_from_B[p]) sz_buf_B += size_t(detail::get_sub_matrix<rank>(Bloc,subblocks_from_B[p]).size());
   }
-
-  size_t sz_buf_A = std::accumulate(A_counts.begin(), A_counts.end(), size_t(0), std::plus<>());
-  size_t sz_buf_B = std::accumulate(B_counts.begin(), B_counts.end(), size_t(0), std::plus<>());
 
   utils::check(sz_buf_A == size_t(Aloc.size()), "A Size mismatch.");
   utils::check(sz_buf_B == size_t(Bloc.size()), "B Size mismatch.");
@@ -927,8 +915,7 @@ void redistribute_alltoallv(Arr1_t& A, Arr2_t& B, get_value_t<Arr1_t> a = 1, get
   // nchunk and npass come from the blocks of all ranks, which the all_gather
   // above already put on every rank, so both are agreed without extra
   // communication. This also bounds the displacements, which are int: they span
-  // one pass. (The full per-peer counts A_counts and B_counts are int; one peer's
-  // block must stay below 2^31 elements.)
+  // one pass.
   const size_t cap = (chunk_cap_bytes > 0) ? chunk_cap_bytes : redistribute_chunk_cap_bytes();
   const size_t cap_elem = std::max(size_t(1), cap / sizeof(value_t));
   size_t gmax = 0;   // largest local block of any rank, in either layout
