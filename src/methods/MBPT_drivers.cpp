@@ -2390,6 +2390,15 @@ run_phonon_calc(eri_t &eri, ptree const& pt, nda::array<double, 1> const& q_vec)
   for (auto key : {"fix_density", "lr_hessian", "precond_method", "efield", "thc_symmetry"})
     if (io::check_child_exists(pt_efield, key)) pt_efield.erase(key);
   pt_efield.put("born_charges", true);  // Z_E and Z_ion (Z_ph, Z_sym need Z_κ; Z_E is checked against H_plain below)
+  // The head of the response Δε⁻¹ of a GW run with thc_symmetry is chosen here: the efield phases, which get no
+  // thc_symmetry key, take the option response_div_treatment as it is
+  if (method == "GW" && io::get_value_with_default<bool>(pt, "thc_symmetry", false)) {
+    const auto input_grp = io::get_value_with_default<std::string>(pt, "input_type", "scf");
+    const auto response_div = select_response_div_treatment(
+        io::tolower_copy(io::get_value_with_default<std::string>(pt, "response_div_treatment", "")),
+        read_div_treatment(*mpi, prefix + ".mbpt.h5", input_grp), /*thc_symmetry=*/true);
+    if (!response_div.empty()) pt_efield.put("response_div_treatment", response_div);
+  }
   const bool save_DeltaG = io::get_value_with_default<bool>(pt, "save_DeltaG", false);
   const bool save_response = io::get_value_with_default<bool>(pt, "save_response", true);
   std::optional<long> nbnd_save;
