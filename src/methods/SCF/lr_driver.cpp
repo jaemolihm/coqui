@@ -430,8 +430,8 @@ void lr_driver::lr_setup(
     _lr_gw = std::make_unique<solvers::lr_gw>(_lr_dyson.q_vec(), p.div_treatment, p.tr_pairing, p.response_div_treatment);
     _lr_gw->set_ibz_G_map(p.ibz_G_map);
   }
-  // Split-term mode (one-shot G0W0) needs a second lr_gw for term 2: each solver
-  // caches a workspace keyed on its (term1,term2) usage.
+  // Split-term mode (one-shot G0W0) needs a second lr_gw, for term 2 on the full BZ and for term 1 with response stars:
+  // each solver caches a workspace keyed on its (term1,term2) usage.
   if (p.split_sigma_terms) {
     _lr_gw2 = std::make_unique<solvers::lr_gw>(_lr_dyson.q_vec(), p.div_treatment, p.tr_pairing, p.response_div_treatment);
     _lr_gw2->set_ibz_G_map(p.ibz_G_map);
@@ -648,17 +648,20 @@ void lr_driver::apply_kernel_gw(
   nda::array<long, 1> kpq_map;  // the k+Q (= q+Q) map; local_projection takes it 64-bit
   if (p.embedding) kpq_map = nda::array<long, 1>(_lr_dyson.kpq_map());
   // ΔΣ(τ) stays on the τ slabs of each node through the per-τ steps (divergence correction, little-group average) and is gathered after them.
-  // The upfold of the embedding needs every τ, and the split terms are summed over all τ.
-  gw_solver.defer_sigma_gather(!p.embedding && !p.split_sigma_terms);
+  // The upfold of the embedding needs every τ, and the split terms of the full BZ are summed over all τ.
+  // true: the two ΔΣ terms are evaluated apart and summed. With response stars the total is the fused call and term 2 is its
+  // difference from term 1, so no solver for term 2 alone is needed
+  const bool split_apart = p.split_sigma_terms && !p.stars;
+  gw_solver.defer_sigma_gather(!p.embedding && !split_apart);
   // The little-group average of ΔΣ on the τ this node holds, then the gather over the nodes
-  auto average_and_complete_sigma = [&]() {
+  auto average_and_complete_sigma = [&](solvers::lr_gw& solver, sArray_t<Array_view_5D_t>& sSigma) {
     std::vector<long> lead;   // the leading axes of ΔΣ are (τ, spin)
-    for (long it : gw_solver.sigma_tau_points(_nts))
+    for (long it : solver.sigma_tau_points(_nts))
       for (long s = 0; s < _ns; ++s) lead.push_back(it * _ns + s);
     _Timer.start("LR_GW_SIGMA_LITTLE_GROUP");
-    average_little_group(sSigma_tskij_out, p, lead);
+    average_little_group(sSigma, p, lead);
     _Timer.stop("LR_GW_SIGMA_LITTLE_GROUP");
-    gw_solver.complete_sigma(sSigma_tskij_out);
+    solver.complete_sigma(sSigma);
   };
   if (!p.kernel.sigma_G_dW) {
     // Term 1 only: ΔΣ = -ΔG ⊙ W_c
@@ -678,13 +681,13 @@ void lr_driver::apply_kernel_gw(
       local_projection::upfold_accumulate(sSigma_tskij_out, dSigma_imp_tsIab, p.embedding->C_skIai, p.embedding->W_rng,
                                           &kpq_map, ComplexType(1.0));
     }
-    average_and_complete_sigma();
+    average_and_complete_sigma(gw_solver, sSigma_tskij_out);
     _Timer.stop("LR_GW_SIGMA");
     _mpi->comm.barrier();
     return;
   }
 
-  const long field_slots = p.stars && !p.embedding && !p.split_sigma_terms &&
+  const long field_slots = p.stars && !p.embedding &&
                            p.kernel.sigma_dG_W &&
                            _lr_scr->n_field_slots() < _nkpts ? _lr_scr->n_field_slots() : 0;
   const bool compact = field_slots > 0;
@@ -727,7 +730,7 @@ void lr_driver::apply_kernel_gw(
   // With response stars Δh = 0 by symmetry unless the perturbation is invariant: skipped then, and Σ gets no head term
   const bool need_head = response_div != "ignore_g0" && is_q_gamma() && (!p.stars || p.character.invariant());
   // true: ΔW has a reader of the tiles besides Σ, which takes it from the node plane of the W solve where there is one
-  const bool fill_tiles = p.embedding || p.split_sigma_terms || need_head;
+  const bool fill_tiles = p.embedding || split_apart || need_head;
   _lr_scr->solve_lr_dyson_W(dDeltaPi_tqPQ, *active_W(*_W_ops,p), thc, p.tr_pairing, fill_tiles);  // ΔΠ is pair-masked when tr_pairing
   // dDeltaPi_tqPQ now contains ΔW_c(τ) in q-local distribution, unless !fill_tiles and ΔW is in the plane (plane_dW)
   auto& dDeltaW_tqPQ = dDeltaPi_tqPQ;  // alias for clarity
@@ -757,7 +760,7 @@ void lr_driver::apply_kernel_gw(
   // ΔW stays in (t,q,P,Q): the Σ evaluator consumes one τ slice at a time,
   // which is contiguous in this layout and matches term 1's dW_tRPQ.
   _Timer.start("LR_GW_SIGMA");
-  if (p.split_sigma_terms) {
+  if (split_apart) {
     // One-shot G0W0: compute the two terms separately, then store
     //   sDeltaSigma_tskij       = term1 + term2  (total ΔΣ, same as fused)
     //   sDeltaSigma_term2_tskij = term2 (G0·dW0)  [written as DeltaSigma_GdW]
@@ -801,7 +804,19 @@ void lr_driver::apply_kernel_gw(
     local_projection::upfold_accumulate(sSigma_tskij_out, dSigma_imp_tsIab, p.embedding->C_skIai, p.embedding->W_rng,
                                         &kpq_map, ComplexType(1.0));
   }
-  average_and_complete_sigma();
+  average_and_complete_sigma(gw_solver, sSigma_tskij_out);
+  if (p.split_sigma_terms && p.stars) {
+    // 1. term 1, -ΔG⊙W_c with its divergence correction, into the term-2 array
+    auto S_loc = sS_skij.local();
+    _lr_gw2->defer_sigma_gather(true);
+    _lr_gw2->evaluate_sigma_DeltaG(*sDeltaSigma_term2_tskij, sDeltaG_tskij.local(), W_tR(), thc, ibc_ptr, &S_loc, p.eps_inv_head);
+    average_and_complete_sigma(*_lr_gw2, *sDeltaSigma_term2_tskij);
+    // 2. term 2 = total - term 1
+    sDeltaSigma_term2_tskij->node_sync();
+    if (_mpi->node_comm.root())
+      sDeltaSigma_term2_tskij->local() = sSigma_tskij_out.local() - sDeltaSigma_term2_tskij->local();
+    sDeltaSigma_term2_tskij->node_sync();
+  }
   _mpi->comm.barrier();
   _Timer.stop("LR_GW_SIGMA");
 }
@@ -971,6 +986,7 @@ std::tuple<int, ComplexType> lr_driver::lr_solve_one(
   if (_lr_hf) _lr_hf->set_stars(p.stars, p.character);
   if (_lr_hf_pc) _lr_hf_pc->set_stars(p.stars, p.character);
   if (_lr_gw) _lr_gw->set_stars(p.stars, p.character);
+  if (_lr_gw2) _lr_gw2->set_stars(p.stars, p.character);
   if (_lr_pi) _lr_pi->set_stars(p.stars, p.character);
   _DeltaWloc_tabcd.reset();
   _little_group_scale = {0.0, 0.0};
@@ -1792,7 +1808,7 @@ lr_memory_sizes lr_driver::memory_sizes(lr_params const& p, lr_slot_sizes const&
     m.packed_dG_elements = nth * _ns * _nkpts * slots.pair_columns;
   }
   // as in lr_setup: ΔΠ/ΔW on the q representatives only in the field layout of full GW
-  m.response_slots = field_G && K.sigma_dG_W && !p.embedding && !p.split_sigma_terms ? slots.n_q : _nkpts;
+  m.response_slots = field_G && K.sigma_dG_W && !p.embedding ? slots.n_q : _nkpts;
   if (K.has_sigma()) m.W_tR_elements = nth * _nkpts * (slots.stars ? slots.orbit_columns : NP * NP);
   // true: the legs of this set are read from the parent blocks (star_W_builder::pack), no W_full
   const bool parent_legs = slots.stars && slots.w_blocks && _mpi->comm.size() <= nwbh * slots.n_q;

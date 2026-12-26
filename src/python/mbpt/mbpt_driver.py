@@ -620,7 +620,7 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
         iter_alg GCR; with a W, recompute_W (reuse_W has no effect there, W is solved on the IBZ); nspin = npol = 1;
         with a W or an HSEX preconditioner, enough closed pivot blocks for the ranks; no fractional translations;
         static sources with a common transpose parity ΔV(-k-Q) = ±ΔV(k)^T (even with the ΔW rung); no DeltaX,
-        DeltaV_qPQ, embedding, include_xc, split_sigma_terms or output_aux_fock.
+        DeltaV_qPQ, embedding, include_xc or output_aux_fock.
         With exclude_hartree_head the stars at Q != 0 take only the operations with S q = q for the q of the THC (without a
         reciprocal lattice vector), the group under which the Hartree kernel without its G = 0 term is invariant.
         The output is that of the full-BZ solve, the per-mode datasets rotated from the partners; niter of a mode is the
@@ -993,7 +993,7 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
     return niter, delta_mu
 
 def run_lr_g0w0(params, h_int, q_vec, DeltaH0_skij, div_treatment=None,
-                save_DeltaG=False, nbnd_save=None):
+                save_DeltaG=False, nbnd_save=None, *, thc_symmetry=False):
     """
     One-shot G0W0@DFT electron-phonon linear response.
 
@@ -1031,8 +1031,7 @@ def run_lr_g0w0(params, h_int, q_vec, DeltaH0_skij, div_treatment=None,
         The checkpoint is used only for the IAFT grid + metadata; G0 is rebuilt
         from the mean field.
     h_int : ThcCoulomb
-        THC ERI handler. Requires the no-symmetry (full-q) ground state; a
-        full_bz_view is rejected.
+        THC ERI handler: that of a no-symmetry mean field, or, with thc_symmetry=True, that of a symmetry-reduced one.
     q_vec : array-like
         Perturbation wavevector in crystal coordinates, shape (3,).
     DeltaH0_skij : np.ndarray or None
@@ -1054,6 +1053,12 @@ def run_lr_g0w0(params, h_int, q_vec, DeltaH0_skij, div_treatment=None,
         Keep only the leading nbnd_save x nbnd_save band block of the
         imaginary-time arrays. See run_lr for the full description.
 
+    thc_symmetry : bool, optional
+        As in run_lr (default False): h_int is the THC of a symmetry-reduced mean field, made with thc_symmetry=True; G0
+        and W0 are built on its IBZ and the perturbations are solved on irrep partners (a run that cannot take that path
+        aborts). DeltaH0_skij and the outputs are on the full BZ (mf.full_bz_view()). As in run_lr, the head of ΔW is then
+        "gygi_closed" if div_treatment is "gygi".
+
     Returns
     -------
     tuple[int, complex]
@@ -1064,7 +1069,7 @@ def run_lr_g0w0(params, h_int, q_vec, DeltaH0_skij, div_treatment=None,
                   gw_mode="full", max_iter=1,
                   unperturbed="mf_dft", split_sigma_terms=True,
                   div_treatment=div_treatment,
-                  save_DeltaG=save_DeltaG, nbnd_save=nbnd_save)
+                  save_DeltaG=save_DeltaG, nbnd_save=nbnd_save, thc_symmetry=thc_symmetry)
 
 def run_lr_qpgw(params, h_int, q_vec, DeltaH0_skij,
                 gw_mode="full", max_iter=50, tol=1e-8,

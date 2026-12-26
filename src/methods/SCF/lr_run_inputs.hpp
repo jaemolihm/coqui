@@ -528,8 +528,8 @@ lr_unperturbed_state load_lr_unperturbed_state(utils::mpi_context_t<mpi3::commun
                                                utils::TimerManager& init_timer);
 
 /**
- * The unperturbed state of a run on response stars: the checkpoint of the symmetry-reduced parent of `view_mf`, with G, Σ,
- * F and Dm left on the IBZ (ibz_G_map is set) and only H0 and S expanded, so dyson lives on every k of `view_mf`.
+ * The unperturbed state of a run on response stars: that of the symmetry-reduced parent of `view_mf` (the checkpoint, or
+ * the DFT reference with unperturbed "mf_dft"), with G, Σ, F and Dm left on the IBZ (ibz_G_map is set) and only H0 and S expanded, so dyson lives on every k of `view_mf`.
  *
  * Called by run_lr_efield_calc (on partners) and run_lr_partners, whose solves read the unperturbed G at the star representatives only: the
  * full-BZ state of load_lr_unperturbed_state on a view would allocate G(iω), G(τ) and Σ(τ) on every k. The timers are
@@ -537,7 +537,8 @@ lr_unperturbed_state load_lr_unperturbed_state(utils::mpi_context_t<mpi3::commun
  */
 lr_unperturbed_state load_lr_ibz_state(utils::mpi_context_t<mpi3::communicator>& mpi, mf::MF& view_mf,
                                        imag_axes_ft::IAFT& ft, std::string const& h0_source, std::string const& prefix,
-                                       std::string const& input_grp, long input_iter, utils::TimerManager& init_timer);
+                                       std::string const& input_grp, long input_iter, std::string const& unperturbed,
+                                       utils::TimerManager& init_timer);
 
 /**
  * The slice of a node-replicated (ns, nk, nb, nb) array at the star representatives, node-shared (ns, n_slot, nb, nb).

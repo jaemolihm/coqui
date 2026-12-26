@@ -1191,7 +1191,7 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& orig_thc, ptree const& pt,
   // 4. Unperturbed state: Dyson solver, G(iω), G(τ), Σ(τ), μ; the ground-state diagnostics
   // On the partner path, G, Sigma, F and Dm stay on the IBZ so full-BZ 5D G(iw)/G(tau)/Sigma(tau) are never allocated!
   auto state = partner_path ? load_lr_ibz_state(*mpi, *mf, ft, options.h0_source, options.prefix, options.input_grp,
-                                             options.input_iter, init_timer)
+                                             options.input_iter, "checkpoint", init_timer)
                          : load_lr_unperturbed_state(*mpi, *mf, ft, options.h0_source, options.prefix, options.input_grp,
                                                      options.input_iter, "checkpoint", init_timer);
   auto const& sS_skij = state.dyson.sS_skij();

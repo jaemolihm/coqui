@@ -98,12 +98,14 @@ struct lr_slot_workspace {
    */
   lr_slot_workspace(utils::mpi_context_t<mpi3::communicator>& mpi, response_stars const* stars,
                     nda::array<double, 1> const& k_weight_full, lr_W_inputs const& W,
-                    std::shared_ptr<solvers::lr_w_irrep_cache> w_blocks, long ns, long nb, long nt, bool has_sigma);
+                    std::shared_ptr<solvers::lr_w_irrep_cache> w_blocks, long ns, long nb, long nt, bool has_sigma,
+                    bool split_sigma_terms = false);
 
   /// node-shared arrays on the slots: (n_w, ns, n_slot, nb, nb) and (ns, n_slot, nb, nb)
   sArray_5D_t make_5D(long n_w) const;
   sArray_4D_t make_4D() const;
   sArray_5D_t* Sigma() { return sDeltaSigma_tskij ? &*sDeltaSigma_tskij : nullptr; }
+  sArray_5D_t* Sigma_GdW() { return sDeltaSigma_GdW_tskij ? &*sDeltaSigma_GdW_tskij : nullptr; }
 
   /// The lr_params of a solve with `kernel` and the source law `character` on these slots: `settings` (accelerator,
   /// tolerance, preconditioner, ibz_G_map, U(R) cache) plus the slots and the W operands
@@ -118,6 +120,7 @@ struct lr_slot_workspace {
   sArray_4D_t sDeltaDm_skij, sDeltaF_skij;
   sArray_5D_t sDeltaG_tskij;
   std::optional<sArray_5D_t> sDeltaSigma_tskij;
+  std::optional<sArray_5D_t> sDeltaSigma_GdW_tskij;  ///< the G·ΔW term of ΔΣ, with split_sigma_terms
 };
 
 /// The indices of the operations of `ops`, ascending, that keep Q (SQ = Q + G) and map every point of the mesh `kpts_crys`
@@ -242,11 +245,12 @@ struct lr_partner_options {
   std::string unperturbed = "checkpoint";
   bool recompute_W = false;
   bool dynamic_source = false, embedding = false, ibc_or_DeltaV = false, qp_static_sigma = false,
-       split_sigma_terms = false, include_xc = false, output_aux_fock = false;
+       include_xc = false, output_aux_fock = false;
   // read by run_lr_partners
   std::string prefix, input_grp, h0_source;  ///< the ground-state checkpoint, as run_lr
   long input_iter = -1;
   std::string response_div_treatment;        ///< the option; empty: select_response_div_treatment chooses
+  std::string div_treatment = "gygi";        ///< unperturbed "mf_dft" only: that of W0, which no checkpoint holds
   bool thc_symmetry = false;                 ///< read by select_response_div_treatment
   bool hessian = false;                      ///< lr_hessian is not "none" (stationary: lr_params::hessian_stationary)
   bool w_irrep_blocks = false;               ///< W blocks of the irreps of H in the ΔW Dyson equation

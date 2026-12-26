@@ -734,7 +734,7 @@ private:
   std::unique_ptr<solvers::lr_hf> _lr_hf;        // ΔF of the operator, and the ΔF_PQ output
   std::unique_ptr<solvers::lr_hf> _lr_hf_pc;     // ΔF of the preconditioner kernel
   std::unique_ptr<solvers::lr_gw> _lr_gw;        // ΔΣ (term 1 in split-output mode)
-  std::unique_ptr<solvers::lr_gw> _lr_gw2;       // ΔΣ term 2, split-output path only
+  std::unique_ptr<solvers::lr_gw> _lr_gw2;       // the second ΔΣ evaluation of split_sigma_terms
   std::unique_ptr<solvers::lr_rpa_pi> _lr_pi;
   std::unique_ptr<solvers::lr_scr_coulomb_t> _lr_scr;
   /// DIIS, when iter_params.alg == "DIIS" and the kernel is not empty.

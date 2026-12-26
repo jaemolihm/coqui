@@ -1605,7 +1605,6 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   // A full_bz_view mean field reads the IBZ checkpoint and expands it in memory (load_lr_unperturbed_state); the
   // inputs below have no such expansion
   if (mf->is_parent_unfold_view()) {
-    utils::check(unperturbed == "checkpoint", "run_lr_calc: unperturbed = 'mf_dft' is not supported on a full_bz_view.");
     utils::check(!qp_static_sigma, "run_lr_calc: qp_static_sigma is not supported on a full_bz_view.");
     utils::check(local == nullptr,
                  "run_lr_calc: the local projection (embedding) is not supported on a full_bz_view.");
@@ -1659,6 +1658,8 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
                "Remove the argument (it is only meaningful for unperturbed='mf_dft').",
                unperturbed, input_grp, input_file);
 
+  utils::check(!split_sigma_terms || total_kernel.sigma_G_dW, "run_lr_calc: split_sigma_terms requires gw_mode='full'.");
+
   // perturbation_symmetry: one irrep partner per solve on the stars of its subgroup, W from the IBZ (run_lr_partners).
   // Unset: thc_symmetry. A run that cannot take that path aborts if it was asked for, else every perturbation is solved on
   // the full BZ. The mean field, the THC and the options are checked here, before anything is written; the checks that need
@@ -1690,10 +1691,11 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
     partner_settings.hessian_stationary = hessian_stationary;
     partner_settings.save_DeltaG = save_DeltaG;
     partner_settings.exclude_hartree_head = exclude_hartree_head;
+    partner_settings.split_sigma_terms = split_sigma_terms;
     partner_options = {
         .exchange_static_W = exchange_static_W, .unperturbed = unperturbed,
         .recompute_W = recompute_W, .dynamic_source = has_dynamic_source, .embedding = local != nullptr,
-        .ibc_or_DeltaV = has_pert_arrays != 0, .qp_static_sigma = qp_static_sigma, .split_sigma_terms = split_sigma_terms,
+        .ibc_or_DeltaV = has_pert_arrays != 0, .qp_static_sigma = qp_static_sigma,
         .include_xc = include_xc, .output_aux_fock = output_aux_fock,
         .prefix = prefix, .input_grp = input_grp, .h0_source = h0_source, .input_iter = input_iter,
         .response_div_treatment = response_div_treatment, .thc_symmetry = thc_symmetry, .hessian = hessian,
@@ -1701,6 +1703,7 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
         .save_response = save_response,
         .output = output, .precond_method = precond_method != "none" ? precond_method : std::string(),
         .nbnd_save = nbnd_save, .replace_lr_results = replace_lr_results};
+    if (unperturbed == "mf_dft") partner_options.div_treatment = io::get_value_with_default<std::string>(pt, "div_treatment", "gygi");
     const auto reason = partner_path_ineligible_reason(eri.corr_eri->get(), {q_vec(0), q_vec(1), q_vec(2)}, partner_settings,
                                                        partner_options);
     if (!reason.empty()) leave_partner_path(reason);
@@ -1742,6 +1745,9 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   // On the full BZ, thc_symmetry also sets tr_pairing for the ΔW rung; it takes neither a dynamic source nor nspin = 2
   const bool tr_pairing = tr_pairing_option.value_or(tr_pairing_default && total_kernel.sigma_G_dW && !has_dynamic_source &&
                                                      mf->nspin() == 1);
+
+  utils::check(!mf->is_parent_unfold_view() || unperturbed == "checkpoint",
+               "run_lr_calc: unperturbed = 'mf_dft' is not supported on a full_bz_view.");
 
   // Dyson solver and the unperturbed F, Σ, μ, G(τ), Dm, G(iω)
   auto state = load_lr_unperturbed_state(*mpi, *mf, ft, h0_source, prefix, input_grp, input_iter, unperturbed,
@@ -1858,9 +1864,6 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   }
   // Split-term output (one-shot G0W0): array for the G0·dW0 piece; the total
   // ΔΣ (= dG0·W_c0 + G0·dW0) stays in sDeltaSigma_tskij.
-  if (split_sigma_terms)
-    utils::check(total_kernel.sigma_G_dW,
-                 "run_lr_calc: split_sigma_terms requires gw_mode='full'.");
   std::optional<math::shm::shared_array<Array_view_5D_t>> opt_sDeltaSigma2;
   if (include_gw_sigma && split_sigma_terms) {
     opt_sDeltaSigma2.emplace(math::shm::make_shared_array<Array_view_5D_t>(

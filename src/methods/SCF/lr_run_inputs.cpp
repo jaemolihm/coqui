@@ -193,11 +193,12 @@ lr_unperturbed_state load_lr_unperturbed_state(utils::mpi_context_t<mpi3::commun
 
 lr_unperturbed_state load_lr_ibz_state(utils::mpi_context_t<mpi3::communicator>& mpi, mf::MF& view_mf,
                                        imag_axes_ft::IAFT& ft, std::string const& h0_source, std::string const& prefix,
-                                       std::string const& input_grp, long input_iter, utils::TimerManager& init_timer) {
+                                       std::string const& input_grp, long input_iter, std::string const& unperturbed,
+                                       utils::TimerManager& init_timer) {
   utils::check(view_mf.is_parent_unfold_view(), "load_lr_ibz_state: the mean field must be a full-BZ view of its IBZ parent.");
   auto& parent = *view_mf.parent_mf();
   // 1. F, Sigma, mu from the checkpoint and G, Dm from the Dyson equation, all on the IBZ
-  auto state = load_lr_unperturbed_state(mpi, parent, ft, h0_source, prefix, input_grp, input_iter, "checkpoint",
+  auto state = load_lr_unperturbed_state(mpi, parent, ft, h0_source, prefix, input_grp, input_iter, unperturbed,
                                          init_timer);
   // 2. H0 and S on every k of the view, for the Dyson solves of the response
   init_timer.start("LR_INIT_UPDATE_G");

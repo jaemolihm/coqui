@@ -429,11 +429,12 @@ bool lr_partner_set::enters(long irrep, long alpha, long mode) const {
 lr_slot_workspace::lr_slot_workspace(utils::mpi_context_t<mpi3::communicator>& mpi_, response_stars const* stars_,
                                      nda::array<double, 1> const& k_weight_full, lr_W_inputs const& W_,
                                      std::shared_ptr<solvers::lr_w_irrep_cache> w_blocks_, long ns_, long nb_, long nt,
-                                     bool has_sigma)
+                                     bool has_sigma, bool split_sigma_terms)
   : mpi(mpi_), ns(ns_), n_slot(stars_ ? long(stars_->k.representatives.size()) : long(k_weight_full.size())), nb(nb_),
     stars(stars_), k_weight(n_slot), W(W_), w_blocks(std::move(w_blocks_)), sDeltaDm_skij(make_4D()),
     sDeltaF_skij(make_4D()), sDeltaG_tskij(make_5D(nt)) {
   if (has_sigma) sDeltaSigma_tskij.emplace(make_5D(nt));
+  if (split_sigma_terms) sDeltaSigma_GdW_tskij.emplace(make_5D(nt));
   for (long slot = 0; slot < n_slot; ++slot) {
     const long ik = stars ? stars->k.representatives[slot] : slot;
     k_weight(slot) = stars ? k_weight_full(ik) * stars->k.star_size[ik] : k_weight_full(ik);
@@ -591,6 +592,7 @@ namespace {
 struct lr_partner_response_t {
   std::optional<math::shm::shared_array<Array_view_4D_t>> DeltaDm_skij, DeltaF_skij;       ///< save_response
   std::optional<math::shm::shared_array<Array_view_5D_t>> DeltaSigma_tskij, DeltaG_tskij;  ///< save_response, Σ kernel; save_DeltaG
+  std::optional<math::shm::shared_array<Array_view_5D_t>> DeltaSigma_GdW_tskij;            ///< save_response, split_sigma_terms
 };
 
 /// What the per-mode output needs of one irrep.
@@ -644,8 +646,10 @@ void write_partner_modes(utils::mpi_context_t<mpi3::communicator>& mpi, nda::arr
   std::optional<math::shm::shared_array<Array_view_5D_t>> sG;
   if (write_sigma && has_G) sG.emplace(make_5D(nt));
   auto* pSigma = has_sigma ? &sTau : nullptr;
+  std::optional<math::shm::shared_array<Array_view_5D_t>> sSigma_GdW;
+  if (settings.split_sigma_terms) sSigma_GdW.emplace(make_5D(write_sigma ? nt : 1));
   auto& sDeltaG = sG ? *sG : sTau;
-  const double buffer_GiB = double((sDm.size() + sF.size() + sTau.size() + (sG ? sG->size() : 0)) * sizeof(ComplexType)) /
+  const double buffer_GiB = double((sDm.size() + sF.size() + sTau.size() + (sG ? sG->size() : 0) + (sSigma_GdW ? sSigma_GdW->size() : 0)) * sizeof(ComplexType)) /
                             double(1L << 30);
   app_log(2, "run_lr_partners: output buffer of one mode {:.3f} GiB on the root's node ({} of {} bands of ΔΣ, ΔG kept)",
           buffer_GiB, nbs, nb);
@@ -673,14 +677,15 @@ void write_partner_modes(utils::mpi_context_t<mpi3::communicator>& mpi, nda::arr
       rotate(sDm, [](auto const& r) -> auto const& { return *r.DeltaDm_skij; });
       rotate(sF, [](auto const& r) -> auto const& { return *r.DeltaF_skij; });
       if (has_sigma) rotate(sTau, [](auto const& r) -> auto const& { return *r.DeltaSigma_tskij; });
+      if (sSigma_GdW) rotate(*sSigma_GdW, [](auto const& r) -> auto const& { return *r.DeltaSigma_GdW_tskij; });
     }
     if (has_G) rotate(sDeltaG, [](auto const& r) -> auto const& { return *r.DeltaG_tskij; });
     t_rotate += MPI_Wtime() - t0;
     t0 = MPI_Wtime();
-    decltype(&sTau) no_Sigma2 = nullptr;
+    decltype(&sTau) pSigma_GdW = sSigma_GdW ? &*sSigma_GdW : nullptr;
     decltype(&sDm) no_Vcorr = nullptr;
     chkpt::dump_lr(node, file, q_vec, sDeltaG, sDm, sF, pSigma, Delta_mu(m), int(niter(m)), kernel.hartree,
-                   kernel.exchange, no_Sigma2, no_Vcorr, n_mode > 1 ? std::optional<long>(m + 1) : std::nullopt, has_G,
+                   kernel.exchange, pSigma_GdW, no_Vcorr, n_mode > 1 ? std::optional<long>(m + 1) : std::nullopt, has_G,
                    options.nbnd_save, kernel.sigma_G_dW ? "full" : kernel.sigma_dG_W ? "fixed_W" : "none", options.precond_method,
                    std::nullopt, settings.exclude_hartree_head,
                    options.save_response);
@@ -700,7 +705,7 @@ std::string partner_path_ineligible_reason(thc_reader_t& thc, std::array<double,
   if (!mf.is_parent_unfold_view()) return "the mean field is not the full-BZ view of a symmetry-reduced one";
   if (!kernel.exchange || options.exchange_static_W) return "the method is not HF, GW0 or GW";
   if (settings.iter_params.alg != "GCR") return fmt::format("iter_alg '{}' is not GCR", settings.iter_params.alg);
-  if (kernel.has_sigma() && !options.recompute_W) return "a GW kernel needs recompute_W = true: W is solved on the parent IBZ q points";
+  if (kernel.has_sigma() && !options.recompute_W && options.unperturbed != "mf_dft") return "a GW kernel needs recompute_W = true: W is solved on the parent IBZ q points";
   // 2. the mean field and the THC
   if (mf.nspin() != 1 || mf.npol() != 1) return "spin-polarized or noncollinear mean field";
   auto const& parent = *mf.parent_mf();
@@ -712,10 +717,8 @@ std::string partner_path_ineligible_reason(thc_reader_t& thc, std::array<double,
   if (options.embedding) return "embedding";
   if (options.ibc_or_DeltaV) return "DeltaX (IBC) or DeltaV_qPQ";
   if (options.qp_static_sigma) return "qp_static_sigma";
-  if (options.split_sigma_terms) return "split_sigma_terms";
   if (options.include_xc) return "include_xc";
   if (options.output_aux_fock) return "output_aux_fock (the aux-basis Fock matrices are not formed on the stars)";
-  if (options.unperturbed != "checkpoint") return "unperturbed is not 'checkpoint'";
   // 4. the THC pivot blocks and the rank grid: W and Sigma are kept in closed pivot blocks
   const long n_blocks = thc.parent_thc().pivot_symmetry().block_start.size();
   if ((kernel.has_sigma() || settings.precond_hsex) &&
@@ -820,7 +823,7 @@ lr_partner_result run_lr_partners(
   utils::TimerManager init_timer;
   for (auto timer : {"LR_INIT_DYSON", "LR_INIT_READ_SCF", "LR_INIT_UPDATE_G"}) init_timer.add(timer);
   auto state = load_lr_ibz_state(*mpi, *mf, ft, options.h0_source, options.prefix, options.input_grp, options.input_iter,
-                                 init_timer);
+                                 options.unperturbed, init_timer);
   { auto released = std::move(state.sF_skij); }
   { auto released = std::move(state.sSigma_tskij); }
   lap("3 unperturbed state on the IBZ");
@@ -831,7 +834,9 @@ lr_partner_result run_lr_partners(
   // 4. What all H share: divergence treatments, U(R) cache
   lr_W_inputs W_head;
   W_head.hf_div_treatment = read_hf_div_treatment(*mpi, input_file, options.input_grp);
-  if (has_sigma) W_head.div_treatment = read_div_treatment(*mpi, input_file, options.input_grp);
+  if (has_sigma)
+    W_head.div_treatment = options.unperturbed == "mf_dft" ? options.div_treatment  // W0 is built from G0 here
+                                                           : read_div_treatment(*mpi, input_file, options.input_grp);
   if (kernel.sigma_G_dW) {
     const auto response_div =
         select_response_div_treatment(options.response_div_treatment, W_head.div_treatment, options.thc_symmetry);
@@ -921,7 +926,7 @@ lr_partner_result run_lr_partners(
       lap(tag + "W operands");
 
       // 5.2 Response arrays on the slots, and the driver
-      lr_slot_workspace ws(*mpi, &stars, k_weight, W, w_blocks, ns, nb, ft.nt_f(), has_sigma);
+      lr_slot_workspace ws(*mpi, &stars, k_weight, W, w_blocks, ns, nb, ft.nt_f(), has_sigma, settings.split_sigma_terms);
       auto& sDeltaG = ws.sDeltaG_tskij;
       auto& sDeltaDm = ws.sDeltaDm_skij;
       auto& sDeltaF = ws.sDeltaF_skij;
@@ -980,7 +985,7 @@ lr_partner_result run_lr_partners(
           p.tol = set.partner_tol(settings.tol, r, alpha);
           app_log(1, "Irrep partners: tol of this partner = {:.2e} / {:.4e} = {:.2e}", settings.tol, s, p.tol);
           const auto [niter, Delta_mu] = driver.lr_solve_one(sDeltaG, sDeltaDm, sDeltaF, pDeltaSigma,
-                                                             modes.back().DeltaH0, thc, p);
+                                                             modes.back().DeltaH0, thc, p, ws.Sigma_GdW());
           if (p.fix_density) Delta_mu_partner[r].push_back(Delta_mu);
           for (long m = 0; m < n_mode; ++m)
             if (set.enters(r, alpha, m)) niter_mode(m) = std::max(niter_mode(m), long(niter));
@@ -993,6 +998,7 @@ lr_partner_result run_lr_partners(
               kept.DeltaDm_skij.emplace(keep(sDeltaDm));
               kept.DeltaF_skij.emplace(keep(sDeltaF));
               if (pDeltaSigma) kept.DeltaSigma_tskij.emplace(keep(*pDeltaSigma));
+              if (ws.Sigma_GdW()) kept.DeltaSigma_GdW_tskij.emplace(keep(*ws.Sigma_GdW()));
             }
             if (settings.save_DeltaG) kept.DeltaG_tskij.emplace(keep(sDeltaG));
             irrep_outputs.back().partners.push_back(std::move(kept));
