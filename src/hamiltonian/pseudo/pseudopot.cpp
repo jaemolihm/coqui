@@ -65,7 +65,6 @@ pseudopot::pseudopot(MF_t &mf, std::string const filename) :
   lattv(mf.lattv()),
   nkpts(mf.nkpts()),
   nkpts_ibz(mf.nkpts_ibz()),
-  kpts(mf.kpts()),
   kpts_crys(mf.kpts_crystal()),
   kp_to_ibz(mf.kp_to_ibz()),
   kp_trev(mf.kp_trev()),

@@ -889,8 +889,8 @@ inline std::string little_group_basis_attempt(little_group_rep_t const& rep, std
 
 /**
  * little_group_basis_t of the q-point x_crys (crystal coordinates) for the closed pivot set of ps: H_x and D_g
- * (make_little_group_rep), the closure of {D_g} up to the phases of the translations (abort naming x and the pair of operations if it fails), the H_x-orbits
- * of the pivots, and the symmetry-adapted basis from a random element of the group algebra (retried with new random
+ * (make_little_group_rep), the closure of {D_g} up to the phases of the translations (abort naming x and the pair of
+ * operations if it fails), the H_x-orbits of the pivots, and the symmetry-adapted basis from a random element of the group algebra (retried with new random
  * coefficients if two irrep rows come out nearly degenerate or a check fails; aborts after 8 attempts).
  * Called once per run per IBZ q by scr_coulomb_t::build_w_irrep_cache on rank q mod nranks.
  */

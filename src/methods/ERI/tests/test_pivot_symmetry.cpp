@@ -373,8 +373,6 @@ static void for_star_cases(auto const& f) {
       }
 }
 
-// Compare the members of the stars at Q != 0 with their defining map: k_i = k_rep Rinv (unitary) or -k_rep Rinv - Q
-// (transpose member) modulo G; the star sizes add up to the mesh and every (op, transpose) with k_i = k is listed once.
 // phase_Q(g,P) of response_stars against e^{iQ·L_P}, L_P = floor(R^-1 (r_P - t)) from the pivot coordinates r_P in
 // [0,1), for operations with a translation: P3_121 (t_z = 1/3, 2/3) at reciprocal lattice vectors Q (the phases are
 // ones), and its C3 screws at Q = (0,0,1/3) and (1/3,1/3,0), which they keep. The phase e^{iy·r_P}/e^{iQ·r_π(P)} of
@@ -407,6 +405,8 @@ TEST_CASE("response_stars_phase_Q_translation", "[pivot_symmetry]") {
   }
 }
 
+// Compare the members of the stars at Q != 0 with their defining map: k_i = k_rep Rinv (unitary) or -k_rep Rinv - Q
+// (transpose member) modulo G; the star sizes add up to the mesh and every (op, transpose) with k_i = k is listed once.
 TEST_CASE("mesh_stars_finite_Q", "[pivot_symmetry]") {
   auto ops = c3_symm_list();
   nda::array<double, 2> pts(9, 3);

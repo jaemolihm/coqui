@@ -877,8 +877,9 @@ inline void check_real_R(auto& comm, std::array<double,2> defect, std::string co
   app_log(2, "response stars: {} in R space: max |Im| / max |M| = {:.3e} (max |Im| {:.3e}, floor {:.3e})", what, rel,
           defect[0], floor);
   utils::check(defect[0] <= 1e-7 * defect[1] + floor,
-               "response stars: {} is not real in R space (max |Im| / max |M| = {:.3e} > 1e-7): M(k) is not Hermitian or "
-               "M(-k) != M(k)^T, or the array has NaN. For G, compute the ground state with thc_symmetry=True.", what, rel);
+               "response stars: {} is not real in R space (max |Im| = {:.3e} > 1e-7 max |M| + {:.3e}, max |M| = {:.3e}): M(k) is not "
+               "Hermitian or M(-k) != M(k)^T, or the array has NaN. For G, compute the ground state with thc_symmetry=True.",
+               what, defect[0], floor, defect[1]);
 }
 
 /// Rank-local G^R cache. The last axis is the dense tile flattened
