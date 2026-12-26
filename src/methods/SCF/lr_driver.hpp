@@ -148,6 +148,9 @@ struct lr_memory_sizes {
   long planes_nq_node = 0;      ///< node planes of the W solve: q of the busiest node; 0: no node planes
   long planes_nq = 0;           ///< q slots of the τ plane
   long planes_nt_node = 0;      ///< τ of the τ plane (0 on one node)
+  /// true: response stars with the irrep W blocks on a layout of their own: without node planes, the W step also holds the
+  /// staging buffers of the redistribute between the FT layout and that layout
+  bool W_redistribute_staged = false;
   lr_hist_t inner_hist;         ///< DIIS history or GCR basis of the SCF loop
   long n_tr_reps = 0;           ///< q representatives of tr_pairing (0: off)
   long packed_G_elements = -1;  ///< real elements of one G0-orbit G^R array of the response stars, -1: dense

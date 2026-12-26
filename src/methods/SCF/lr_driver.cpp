@@ -578,8 +578,10 @@ void lr_driver::allocate_dG_R_caches(const lr_params& p, long field_slots, long 
   // true: the W solve will share the node planes (lr_scr_coulomb_t::_solve_lr_dyson_W_on)
   const bool planes = blocks && blocks->planes_expected();
   // the first W solve: the planes not yet allocated (ω plane, on several nodes also the τ plane), or else the two
-  // distributed FT copies of ΔΠ
-  const double bytes_W = planes ? (blocks->omega_plane ? 0.0 : (one_host ? 1.0 : 2.0) * bytes_dPi) : 2.0 * bytes_dPi;
+  // distributed FT copies of ΔΠ, with the redistribute staging of two more if the W blocks have their own layout
+  const bool staged = blocks && solvers::lr_scr_coulomb_t::w_blocks_need_own_layout(
+      _mpi->comm.size(), (_dyson.FT()->nw_b() + 1) / 2, long(p.stars->q.representatives.size()));
+  const double bytes_W = planes ? (blocks->omega_plane ? 0.0 : (one_host ? 1.0 : 2.0) * bytes_dPi) : (staged ? 4.0 : 2.0) * bytes_dPi;
   // W lending (lr_w_irrep_cache::lend_checked): at most max_node_bytes of received legs per node (a dense loan also allocates its dense W with the
   // node planes), and, without the node planes, as many of guest ΔΠ buffers
   const bool lending = blocks && blocks->frequency_W && is_q_gamma();   // true: blocks are shared, at Q = 0 only
@@ -1544,8 +1546,8 @@ lr_driver::lr_memory_totals lr_driver::memory_totals(lr_params const& p, lr_memo
   // --- Per-iteration transients, alive in one step only.
   //  Dyson : ΔG(iω)/ΔΣ(iω) and ΔG(τ) as lr_dyson hands it over, distributed until it is replicated into shared memory
   //  ΔΠ    : ΔΠ(τ) and the Π work buffers
-  //  W     : two copies of ΔΠ/ΔW (the input of each transform is released before the next array is allocated); with the
-  //          node planes only the tiles
+  //  W     : two copies of ΔΠ/ΔW (the input of each transform is released before the next array is allocated) and on
+  //          response stars the redistribute staging of up to two more; with the node planes only the tiles
   //  ΔΣ    : ΔW(τ) and the Σ work buffers
   arrays.push_back({"ΔG(iω) (lr_dyson)", shp5r(nw), resp5(nw), true, T_DYSON});
   if (any_Sigma)
@@ -1581,6 +1583,10 @@ lr_driver::lr_memory_totals lr_driver::memory_totals(lr_params const& p, lr_memo
     } else {
       const long n_tw = std::max(nth, nwbh);
       arrays.push_back({"ΔΠ/ΔW copies (τ, iω)", "2x" + response_shape(n_tw), 2 * response_size(n_tw), true, T_W, mem.q_node_factor});
+      // The chunk cap of redistribute bounds its staging only if the peers of a rank are spread over the rounds. Between
+      // the FT layout and the W layout they are neighboring ranks, so one round stages the whole send and receive blocks.
+      if (mem.W_redistribute_staged)
+        arrays.push_back({"W redistribute staging", "2x" + response_shape(n_tw), 2 * response_size(n_tw), true, T_W, mem.q_node_factor});
     }
   }
   // Π and Σ work buffers, nk·NP² arrays on each τ pool, and the Y and C arrays of the Σ projection to the band basis
@@ -1782,6 +1788,8 @@ lr_memory_sizes lr_driver::memory_sizes(lr_params const& p, lr_slot_sizes const&
     m.planes_nq_node = nq_node;
     m.planes_nt_node = nodes > 1 ? (nth + nodes - 1) / nodes : 0;
   }
+  m.W_redistribute_staged = slots.stars && slots.w_blocks &&
+      solvers::lr_scr_coulomb_t::w_blocks_need_own_layout(_mpi->comm.size(), nwbh, slots.n_q);
   if (slots.stars) {
     m.t_node_factor = slots.t_node_factor;
     m.orbit_node_factor = slots.orbit_node_factor;
