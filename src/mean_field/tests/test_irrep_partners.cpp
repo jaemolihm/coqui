@@ -347,6 +347,7 @@ std::vector<matrix_t> mixed_representation(std::vector<real_t> const& ops, nda::
 // groups also on a 2^3 mesh, where real and complex chi tie in the number of k representatives. Then D(S) with noise of
 // size 1e-6 and 5e-5 (the source covariance limit is 1e-4) gives the same irreps, H, chi and T, and partners within
 // 100 x noise; the residual limit is raised there, as random noise in D(S) is not the leak of a non-covariant source.
+// The limits without noise (1e-10, 1e-11) are round-off.
 TEST_CASE("irrep_partners_point_groups", "[irrep_partners]") {
   std::mt19937 gen(11);
   std::set<std::vector<std::pair<long, long>>> seen;
@@ -414,7 +415,7 @@ TEST_CASE("irrep_partners_point_groups", "[irrep_partners]") {
       }
     }
   }
-  WARN("groups " << seen.size() << ", irreps " << n_irrep << " (" << n_multi << " with several copies, " << n_complex
+  INFO("groups " << seen.size() << ", irreps " << n_irrep << " (" << n_multi << " with several copies, " << n_complex
                  << " with complex chi); orthonormal " << worst.orthonormal << ", span " << worst.span << ", character "
                  << worst.character << ", hessian " << worst.hessian << ", response " << worst.response
                  << "; partners with noise 1e-6: " << noisy_partner[1e-6] << ", 5e-5: " << noisy_partner[5e-5]);
@@ -476,7 +477,8 @@ TEST_CASE("irrep_partners_vector", "[irrep_partners]") {
 
 // Two atoms in T_d (two vector representations) with the modes of the second atom scaled by 1e-5, then with each of them
 // given twice, then with a zero mode and one at the rounding level (1e-14) added. The span is 6-dimensional in all cases
-// and every user mode and hessian row, the small ones too, is rebuilt to round-off relative to itself (check_partners).
+// and every user mode and hessian row, the small ones too, is rebuilt to round-off relative to itself (check_partners);
+// the limit 1e-10 is round-off.
 TEST_CASE("irrep_partners_unequal_modes", "[irrep_partners]") {
   const auto ops = tetrahedral_operations();
   const auto product = product_table(ops);
@@ -499,7 +501,7 @@ TEST_CASE("irrep_partners_unequal_modes", "[irrep_partners]") {
     REQUIRE(irreps[0].partner.extent(0) == 2);
     check_partners(irreps, D0, V, gen, worst);
   }
-  WARN("unequal modes: orthonormal " << worst.orthonormal << ", per mode " << worst.mode << ", hessian row " << worst.row
+  INFO("unequal modes: orthonormal " << worst.orthonormal << ", per mode " << worst.mode << ", hessian row " << worst.row
                                      << ", character " << worst.character);
   REQUIRE(worst.orthonormal < 1e-10);
   REQUIRE(worst.character < 1e-10);
@@ -533,7 +535,7 @@ TEST_CASE("irrep_partners_nearly_parallel_modes", "[irrep_partners]") {
     REQUIRE(irreps[0].partner.extent(0) == n_copy);
     errors_t worst;
     check_partners(irreps, D0, V, gen, worst);
-    WARN("eps " << eps << " noise " << noise << ": orthonormal " << worst.orthonormal << ", per mode " << worst.mode
+    INFO("eps " << eps << " noise " << noise << ": orthonormal " << worst.orthonormal << ", per mode " << worst.mode
                 << ", hessian " << worst.hessian);
     const double limit = std::max(1e-10, 10 * noise);
     REQUIRE(worst.orthonormal < (eps > 0.0 ? 1e-14 / (eps * eps) : limit));
@@ -544,7 +546,7 @@ TEST_CASE("irrep_partners_nearly_parallel_modes", "[irrep_partners]") {
 
 // User modes that span a proper subspace: the images of one random vector under O_h in the space of the regular and two
 // vector representations (54-dimensional). Their span holds every irrep with as many copies as its dimension (48 in
-// total), and the partners rebuild the modes, hessian and response (check_partners, check_selection).
+// total), and the partners rebuild the modes, hessian and response (check_partners, check_selection) to round-off (1e-10).
 TEST_CASE("irrep_partners_subspace", "[irrep_partners]") {
   const auto ops = cubic_operations();
   const auto product = product_table(ops);
@@ -566,7 +568,7 @@ TEST_CASE("irrep_partners_subspace", "[irrep_partners]") {
   errors_t worst;
   check_partners(irreps, D0, V, gen, worst);
   check_selection(irreps, product, n_fixed, D0, V);
-  WARN("subspace: orthonormal " << worst.orthonormal << ", per mode " << worst.mode << ", hessian " << worst.hessian
+  INFO("subspace: orthonormal " << worst.orthonormal << ", per mode " << worst.mode << ", hessian " << worst.hessian
                                 << ", response " << worst.response);
   REQUIRE(worst.orthonormal < 1e-10);
   REQUIRE(worst.mode < 1e-10);
@@ -575,7 +577,8 @@ TEST_CASE("irrep_partners_subspace", "[irrep_partners]") {
 }
 
 // Many modes: 3 n_atom = 120 displacement-like modes (40 copies of x, y, z) of D2h, D4h and of 40 atoms in T_d, given as
-// random combinations; the decomposition has the multiplicities of the vector representation and rebuilds every mode.
+// random combinations; the decomposition has the multiplicities of the vector representation and rebuilds every mode to
+// round-off (limit 1e-9).
 TEST_CASE("irrep_partners_many_modes", "[irrep_partners]") {
   const auto cubic = cubic_operations();
   std::vector<real_t> d2h, d4h;
@@ -593,7 +596,7 @@ TEST_CASE("irrep_partners_many_modes", "[irrep_partners]") {
     for (auto const& p : irreps) REQUIRE(p.partner.extent(0) == 40);
     check_partners(irreps, D0, modes.V, gen, worst);
   }
-  WARN("120 modes: orthonormal " << worst.orthonormal << ", per mode " << worst.mode << ", hessian " << worst.hessian);
+  INFO("120 modes: orthonormal " << worst.orthonormal << ", per mode " << worst.mode << ", hessian " << worst.hessian);
   REQUIRE(worst.orthonormal < 1e-9);
   REQUIRE(worst.mode < 1e-9);
   REQUIRE(worst.hessian < 1e-9);
@@ -673,8 +676,8 @@ TEST_CASE("irrep_partners_dropped_operations", "[irrep_partners]") {
   }
 }
 
-// atom_map compares species: zincblende with the origin at a bond centre, where the inversion exchanges the two sites.
-// It maps no atom onto an atom of its species (-1); with one species it exchanges the two atoms.
+// atom_map against the images worked out by hand: zincblende with the origin at a bond centre, where the inversion exchanges
+// the two sites. With two species it maps no atom onto an atom of its species (-1); with one species it exchanges the atoms.
 TEST_CASE("irrep_partners_atom_map_species", "[irrep_partners]") {
   const double a = 10.0;
   nda::array<double, 2> latt = {{0, a / 2, a / 2}, {a / 2, 0, a / 2}, {a / 2, a / 2, 0}};
@@ -687,6 +690,7 @@ TEST_CASE("irrep_partners_atom_map_species", "[irrep_partners]") {
 // Cubic AlF3 (Al at the origin, F on the three face normals) at Gamma: D^ph(S) D^ph(T) = D^ph(ST) and D^ph is orthogonal
 // for the 48 operations of O_h, which permute the F atoms. The finder then gives three copies of T1u and one T2u on one
 // subgroup H, and its partners rebuild the displacement modes and an invariant hessian (check_partners, check_selection).
+// The limit 1e-12 on the group law and the limits of the rebuilt quantities are round-off.
 TEST_CASE("irrep_partners_displacement_AlF3", "[irrep_partners]") {
   const double a = 6.8;
   const auto ops = cubic_operations();
@@ -736,7 +740,7 @@ TEST_CASE("irrep_partners_displacement_AlF3", "[irrep_partners]") {
   errors_t worst;
   check_partners(irreps, D0, identity, gen, worst);
   check_selection(irreps, product, n_fixed, D0, identity);
-  WARN("AlF3: D(S)D(T) - D(ST) " << worst_law << ", orthonormal " << worst.orthonormal << ", span " << worst.span
+  INFO("AlF3: D(S)D(T) - D(ST) " << worst_law << ", orthonormal " << worst.orthonormal << ", span " << worst.span
                                  << ", character " << worst.character << ", hessian " << worst.hessian << ", response "
                                  << worst.response);
   REQUIRE(worst.orthonormal < 1e-12);

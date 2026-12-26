@@ -49,7 +49,8 @@ using namespace methods;
  * D(k) is the vertex of the ẑ displacement of atom 0 in the occupied bands: like the density response to a field along
  * ẑ it is a z-vector, D(Sk) = χ(S) u† D(k) u with the band rotation u of the unfolded orbitals, and even under time
  * reversal. It is the response of the partner v_z of a one-dimensional irrep of the z-stabilizer H, with χ = R_zz, one
- * coset and C(z) = 1, so that add_partner_born_charge gives the z row, and vertex_trace_defect its covariance.
+ * coset and C(z) = 1, so that add_partner_born_charge gives the z row. vertex_trace_defect checks that the traces at the
+ * representatives have the covariance of the partner under the operations that keep k up to sign.
  * The operations fix both atoms, so D^ph is R on each atom.
  * Tolerance 1e-5: the stored occupied orbitals of an IBZ k are closed under its little group only to 0.7e-6 to 5.6e-6
  * (convergence of the DFT eigensolver). Wrong rules give order one: without χ, with the inverse rotation or with the two
@@ -99,8 +100,8 @@ TEST_CASE("born_charge_star_sum", "[born_charges]") {
     irrep.chi.push_back(rotations[h](2, 2));
     for (long kappa = 0; kappa < 2; ++kappa) D_ph(h, nda::range(3 * kappa, 3 * kappa + 3), nda::range(3 * kappa, 3 * kappa + 3)) = rotations[h];
   }
-  // relative errors of the z row and |t_xy|/|t|; computed on the root, checked on every rank
-  std::array<double, 2> result = {1.0, 0.0};
+  // relative error of the z row, |t_xy|/|t| and the vertex_trace_defect; computed on the root, checked on every rank
+  std::array<double, 3> result = {1.0, 0.0, 1.0};
   if (mpi->comm.root() && g_reps.extent(2) == nr) {
     long nocc = 0;
     for (long n = 0; n < mf_sym.nbnd(); ++n)
@@ -124,24 +125,32 @@ TEST_CASE("born_charge_star_sum", "[born_charges]") {
       }
     // 4. The partner form: t_n = Σ_slot w t_n(k_r)
     nda::array<ComplexType, 1> t_n = nda::zeros<ComplexType>(6);
+    nda::array<ComplexType, 2> t_nr(6, nr);
+    nda::array<double, 1> slot_weight(nr);
+    for (long r = 0; r < nr; ++r) {
+      const long k = stars.representatives[r];
+      slot_weight(r) = k_weight(k) * double(stars.star_size[k]);
+    }
     for (long mode = 0; mode < 6; ++mode)
       for (long r = 0; r < nr; ++r) {
-        const long k = stars.representatives[r];
-        t_n(mode) += k_weight(k) * double(stars.star_size[k]) * trace(g_reps, mode, r, k);
+        t_nr(mode, r) = trace(g_reps, mode, r, stars.representatives[r]);
+        t_n(mode) += slot_weight(r) * t_nr(mode, r);
       }
+    const double defect = vertex_trace_defect(stars, star_character{irrep.chi, 1}, D_ph, t_nr, slot_weight);
     add_partner_born_charge(irrep, 0, D_ph, t_n, 2.0, Z);
     double diff2 = 0.0, ref2 = 0.0;
     for (long i = 0; i < Z.size(); ++i) {
       diff2 += std::norm(Z.data()[i] - Z_full.data()[i]);
       ref2 += std::norm(Z_full.data()[i]);
     }
-    result = {std::sqrt(diff2 / ref2), std::sqrt(xy / t2)};
-    app_log(1, "born_charge_star_sum: {} ops, {} / {} k, Z relL2 {:.3e}, |t_xy|/|t| {:.3e}", n_h, nr, nk,
-            result[0], result[1]);
+    result = {std::sqrt(diff2 / ref2), std::sqrt(xy / t2), defect};
+    app_log(1, "born_charge_star_sum: {} ops, {} / {} k, Z relL2 {:.3e}, |t_xy|/|t| {:.3e}, vertex_trace_defect {:.3e}", n_h, nr,
+            nk, result[0], result[1], result[2]);
   }
   mpi->comm.broadcast_n(result.data(), result.size(), 0);
   REQUIRE(result[0] <= 1e-5);
   REQUIRE(result[1] > 1e-3);  // the x, y components, which R mixes, are not zero
+  REQUIRE(result[2] <= 1e-5);
   mpi->comm.barrier();
   if (mpi->comm.root()) std::filesystem::remove(prefix + ".h5");
   mpi->comm.barrier();

@@ -65,6 +65,7 @@ TEST_CASE("lr_partners_source_overlaps", "[lr_partners]") {
       const auto V = c.orbit_sources(members, eta);
       auto stars = c.stars(g.ops);
       const auto overlaps = source_overlaps(mpi, *stars, V);
+      const auto product = utils::symm_product_table(g.ops);
       nda::array<ComplexType, 2> O(n_g, n_g);
       for (long m = 0; m < n_g; ++m)
         for (long n = 0; n < n_g; ++n) O(m, n) = inner(V(m, 0, nda::ellipsis{}), V(n, 0, nda::ellipsis{}));
@@ -72,7 +73,7 @@ TEST_CASE("lr_partners_source_overlaps", "[lr_partners]") {
       for (long e = 0; e <= n_g; ++e)
         for (long m = 0; m < n_g; ++m)
           for (long n = 0; n < n_g; ++n) {
-            const ComplexType ref = (e < n_g) ? O(m, c.product(e, n)) : double(eta) * O(m, n);
+            const ComplexType ref = (e < n_g) ? O(m, product(e, n)) : double(eta) * O(m, n);
             num += std::norm(overlaps.M(e, m, n) - ref);
             den += std::norm(ref);
           }

@@ -82,10 +82,10 @@ namespace bdft_tests {
     check(41, 163, 384);
   }
 
+  // exchange_planes against the value each (q, τ, P, Q) element was built from: ω plane (position of q in the node's list, τ)
+  // after the forward exchange, and the τ plane again after the backward one. 2 and 4 nodes made of consecutive ranks of this
+  // host; nt = 9 gives uneven τ ranges, and the unequal costs give q positions that differ from the q slots.
   TEST_CASE("lr_w_node_plane_exchange", "[methods][thc][gw]") {
-    // exchange_planes against the value each (q, τ, P, Q) element was built from: ω plane (position of q in the node's list, τ)
-    // after the forward exchange, and the τ plane again after the backward one. 2 and 4 nodes made of consecutive ranks of this
-    // host; nt = 9 gives uneven τ ranges, and the unequal costs give q positions that differ from the q slots.
     using cache = solvers::lr_w_irrep_cache;
     auto& world = utils::make_unit_test_mpi_context()->comm;
     const long nq = 7, nt = 9, n = 5;
@@ -144,10 +144,10 @@ namespace bdft_tests {
     }
   }
 
+  // frequency_ownership (the layout of frequency_buffer) against exact coverage of every (q, ω): with ranks_per_node > 0 and
+  // |Q_b| < ranks_per_node <= nw |Q_b| the ranks of node b cover all ω of the q of node_q[b]; with ranks_per_node = 0 or
+  // too many q per node the node lists are empty and the rectangles are those of frequency_slice over all ranks.
   TEST_CASE("lr_w_node_frequency_ownership", "[methods][thc][gw]") {
-    // frequency_ownership (the layout of frequency_buffer) against exact coverage of every (q, ω): with ranks_per_node > 0 and
-    // |Q_b| < ranks_per_node <= nw |Q_b| the ranks of node b cover all ω of the q of node_q[b]; with ranks_per_node = 0 or
-    // too many q per node the node lists are empty and the rectangles are those of frequency_slice over all ranks.
     using cache = solvers::lr_w_irrep_cache;
     auto check = [](long nw, long nq, long nodes, long rpn, bool per_node) {
       const long ranks = nodes*rpn;
@@ -175,9 +175,9 @@ namespace bdft_tests {
     check(19, 13, 2, 7, true);   // 7 q on a node of 7 ranks: all ranks split all q
   }
 
+  // node_tau_range against the union of the tiles built here: nodes of consecutive ranks with τ pools inside them; empty if
+  // a pool spans nodes, if a node's pools are not one range, or if the node sizes differ.
   TEST_CASE("lr_w_node_tau_range", "[methods][thc][gw]") {
-    // node_tau_range against the union of the tiles built here: nodes of consecutive ranks with τ pools inside them; empty if
-    // a pool spans nodes, if a node's pools are not one range, or if the node sizes differ.
     auto& world = utils::make_unit_test_mpi_context()->comm;
     if (world.size() < 4 || world.size() % 2 != 0) { WARN("node τ range needs an even number of at least 4 ranks"); return; }
     const long size = world.size(), rank = world.rank();
@@ -432,10 +432,9 @@ namespace bdft_tests {
   // unpacking assumes: A = X M X†, A(P,Q) = χ_g phase_P conj(phase_Q) A(gP,gQ) for every g of the little group of k_rep (transposed, with
   // η, for g with time reversal). The pivot maps are independent of the band matrices that the average uses.
   // Negative control: the defect of the random matrices is O(1). A second call, on the invariant matrices plus 1e-10 noise, removes a share
-  // of the size of the noise. The limit 1e-12 is round-off (measured 1e-14). Runs on one rank with the closed THC pivots of qe_si333_sym.
+  // of the size of the noise. The limit 1e-12 is round-off (measured 1e-14). Closed THC pivots of qe_si333_sym.
   TEST_CASE("project_little_group_response_stars_qe", "[methods][thc][gw][qe][pivot_permutation]") {
     auto& mpi = utils::make_unit_test_mpi_context();
-    if (mpi->comm.size() != 1) { app_log(2, "project_little_group_response_stars_qe skipped: one rank only"); return; }
     auto mf_ibz = std::make_shared<mf::MF>(mf::default_MF(mpi, "qe_si333_sym"));
     std::string pivot_file = "pivots_closed_stars_si333.h5", pivot_seed = "pivots_seed_stars_si333.h5";
     write_closed_pivots(mpi, mf_ibz, 8, pivot_file, pivot_seed);
@@ -485,11 +484,16 @@ namespace bdft_tests {
     for (auto const* chi : {&one, &det}) for (int eta : {1, -1}) {
       const star_character c{*chi, eta};
       auto M = sM.local();
-      for (auto& x : M) x = random();
+      // the same random numbers on every node; one rank of a node writes its copy
+      if (mpi->node_comm.root())
+        for (auto& x : M) x = random();
+      sM.node_sync();
       const double before = defect(M, c);
       const double removed = stars.project_little_group(*mpi, sM, c);
       const double after = defect(M, c);
-      for (auto& x : M) x += 1e-10 * random();
+      if (mpi->node_comm.root())
+        for (auto& x : M) x += 1e-10 * random();
+      sM.node_sync();
       const double removed_noise = stars.project_little_group(*mpi, sM, c);
       app_log(2, "project_little_group_response_stars: chi = det {}, eta {}: defect {:.3e} -> {:.3e}, removed {:.3e}, then {:.3e}",
               chi == &det, eta, before, after, removed, removed_noise);

@@ -46,22 +46,6 @@
 namespace bdft_tests {
 using namespace methods;
 
-// C4 rotation group in crystal coordinates of a square lattice: R^g with R = [[0,-1],[1,0]], Rinv = R^T, no translation.
-static std::vector<utils::symm_op> c4_symm_list() {
-  std::vector<utils::symm_op> symm_list(4);
-  double Rg[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
-  for (long g = 0; g < 4; ++g) {
-    for (int a = 0; a < 3; ++a)
-      for (int b = 0; b < 3; ++b) { symm_list[g].R(a, b) = Rg[a][b]; symm_list[g].Rinv(a, b) = Rg[b][a]; }
-    symm_list[g].ft = 0.0;
-    // Rg <- R1 Rg with R1 = [[0,-1,0],[1,0,0],[0,0,1]]
-    double next[3][3] = {{-Rg[1][0], -Rg[1][1], -Rg[1][2]}, {Rg[0][0], Rg[0][1], Rg[0][2]}, {Rg[2][0], Rg[2][1], Rg[2][2]}};
-    for (int a = 0; a < 3; ++a)
-      for (int b = 0; b < 3; ++b) Rg[a][b] = next[a][b];
-  }
-  return symm_list;
-}
-
 // make_pair_orbit_maps on the 16 pivots of a 4x4x1 mesh under the C4 rotation group (grid
 // coordinates (a, b) -> Rinv^T (a, b), the same set of maps as Rinv (a, b) of the group): for every pair (P, Q) the operation pair_op maps it onto its representative reps[pair_rep],
 // the representative is the smallest pair of the orbit, and the number of representatives is the Burnside count
@@ -242,7 +226,7 @@ TEST_CASE("mesh_stars_time_reversal", "[pivot_symmetry]") {
 
 // Compare physical-to-compact q slots against a mesh in which the first
 // doublet precedes the final representative, reached by a reflection or by the transpose.
-TEST_CASE("mesh_stars_compact_W", "[pivot_symmetry]") {
+TEST_CASE("mesh_stars_slots", "[pivot_symmetry]") {
   auto ops = c4_symm_list();
   ops.resize(2);
   ops[1] = ops[0];
@@ -288,74 +272,34 @@ static star_case make_star_case(std::vector<utils::symm_op> const& ops, long n, 
   const long np = n * n * n3, nk = n * n * n3, ng = ops.size();
   const double tpi = 2.0 * std::numbers::pi;
   std::mt19937 gen(11);
-  std::normal_distribution<double> dist;
-  auto mf = std::make_shared<star_mock_mf>();
-  mf->grid = nda::array<long, 1>{n, n, n3};
-  mf->nb = np;
-  mf->kpts = nda::array<double, 2>(nk, 3);
-  for (long k = 0; k < nk; ++k) {
-    mf->kpts(k, 0) = double(k / (n * n3)) / n;
-    mf->kpts(k, 1) = double(k / n3 % n) / n;
-    mf->kpts(k, 2) = double(k % n3) / n3;
-  }
-  auto points = nda::array<long, 1>(np);
-  for (long P = 0; P < np; ++P) points(P) = P;
-  nda::array<ComplexType, 3> orb(nk, np, np);
-  for (long k = 0; k < nk; ++k) orb(k, nda::ellipsis{}) = random_unitary(np, gen);
-  star_case c{{utils::make_unit_test_mpi_context(), mf, orb, points, {mf->grid}}, ops, Q, {}, {}, {}};
+  star_case c{make_star_mock_thc(n, n3, gen), ops, Q, {}, {}, {}};
   c.character.eta = eta;
   for (long g = 0; g < ng; ++g) c.character.chi.push_back(std::exp(ComplexType(0.0, tpi * double(j * g) / double(ng))));
 
-  // 1. periodic parts of the Bloch functions of momenta k+Q (u) and k (v)
-  nda::array<ComplexType, 2> u(nk, np), v(nk, np);
-  for (auto& x : u) x = ComplexType(dist(gen), dist(gen));
-  for (auto& x : v) x = ComplexType(dist(gen), dist(gen));
-  auto wrap = [](long a, long m) { return ((a % m) + m) % m; };
-  auto cell = [&](std::array<long, 3> x) { return (wrap(x[0], n) * n + wrap(x[1], n)) * n3 + wrap(x[2], n3); };
-  auto psi = [&](nda::array<ComplexType, 2> const& f, long k, std::array<double, 3> const& shift, std::array<long, 3> x) {
-    const double phase = tpi * ((c.thc.mf->kpts(k, 0) + shift[0]) * double(x[0]) / double(n) +
-                                (c.thc.mf->kpts(k, 1) + shift[1]) * double(x[1]) / double(n) +
-                                (c.thc.mf->kpts(k, 2) + shift[2]) * double(x[2]) / double(n3));
-    return std::exp(ComplexType(0.0, phase)) * f(k, cell(x));
-  };
+  // 1. the pair kernel of wavevector Q
+  const auto A0 = random_pair_kernel(c.thc, Q, gen);
   // grid point S x, S = ops[g] acting on crystal coordinates
   auto rotate = [&](long g, std::array<long, 3> x) {
     auto const& R = ops[g].R;
     return std::array<long, 3>{std::lround(R(0, 0) * x[0] + R(0, 1) * x[1]), std::lround(R(1, 0) * x[0] + R(1, 1) * x[1]), x[2]};
   };
-  // Σ_k psi_{k+Q}(x) psi_k(y)^*
-  auto A0 = [&](std::array<long, 3> x, std::array<long, 3> y) {
-    ComplexType s = 0.0;
-    for (long k = 0; k < nk; ++k) s += psi(u, k, Q, x) * std::conj(psi(v, k, {0., 0., 0.}, y));
-    return s;
-  };
   // 2. A(r_P, r_Q' + R) as the group average, then A(k) = Σ_R e^{ik·R} A(R)
-  c.A = nda::array<ComplexType, 3>::zeros({nk, np, np});
+  nda::array<ComplexType, 3> A_R(nk, np, np);
   for (long P = 0; P < np; ++P)
     for (long Qp = 0; Qp < np; ++Qp)
       for (long R = 0; R < nk; ++R) {
-        const std::array<long, 3> cells{R / (n * n3), R / n3 % n, R % n3};
         const std::array<long, 3> x{P / (n * n3), P / n3 % n, P % n3},
-            y{Qp / (n * n3) + n * cells[0], Qp / n3 % n + n * cells[1], Qp % n3 + n3 * cells[2]};
+            y{Qp / (n * n3) + n * (R / (n * n3)), Qp / n3 % n + n * (R / n3 % n), Qp % n3 + n3 * (R % n3)};
         ComplexType a = 0.0;
         for (long g = 0; g < ng; ++g)
           a += c.character.chi[g] * (A0(rotate(g, x), rotate(g, y)) + double(eta) * A0(rotate(g, y), rotate(g, x)));
         a /= double(ng);
         if (real) a = a.real();
-        for (long k = 0; k < nk; ++k)
-          c.A(k, P, Qp) += std::exp(ComplexType(0.0, tpi * (c.thc.mf->kpts(k, 0) * double(cells[0]) +
-                                                           c.thc.mf->kpts(k, 1) * double(cells[1]) +
-                                                           c.thc.mf->kpts(k, 2) * double(cells[2])))) * a;
+        A_R(R, P, Qp) = a;
       }
+  c.A = kernel_to_k(c.thc, A_R);
   // 3. M(k) = X(k+Q)^† A(k) X(k)
-  c.M = nda::array<ComplexType, 3>(nk, np, np);
-  nda::array<long, 1> kpq(nk);
-  utils::calculate_kpq_map(c.thc.mf->kpts, nda::array<double, 1>{Q[0], Q[1], Q[2]}, kpq);
-  nda::array<ComplexType, 2> tmp(np, np);
-  for (long k = 0; k < nk; ++k) {
-    nda::blas::gemm(ComplexType(1), c.A(k, nda::ellipsis{}), c.thc.orb(k, nda::ellipsis{}), ComplexType(0), tmp);
-    nda::blas::gemm(ComplexType(1), nda::dagger(c.thc.orb(kpq(k), nda::ellipsis{})), tmp, ComplexType(0), c.M(k, nda::ellipsis{}));
-  }
+  c.M = kernel_to_bands(c.thc, Q, c.A);
   return c;
 }
 
@@ -757,7 +701,7 @@ TEST_CASE("pair_orbit_reader_real_space", "[pivot_symmetry][pair_orbit_reader]")
     worst_imag = std::max(worst_imag, defect[0] / defect[1]);
   }
   INFO("worst error " << worst << ", |Im|/|M| " << worst_imag);
-  CHECK(worst < 1e-12);
+  REQUIRE(worst < 1e-12);
   REQUIRE(worst_imag < 1e-12);
 }
 

@@ -36,63 +36,29 @@ using methods::response_stars;
 // on all grid points and random unitary orbitals (nbnd = Np), so that every sewing fit is exact. A kernel of wavevector Q
 // obeys B(x+R, y+R) = e^{iQ·R} B(x, y) for lattice vectors R.
 struct source_case {
+  std::mt19937 gen{17};  // draws the orbitals, then the kernels
   star_mock_thc thc;
   std::vector<utils::symm_op> ops;
   long n;
   std::array<double, 3> Q;
-  std::mt19937 gen{17};
 
   source_case(std::vector<utils::symm_op> const& ops_, long n_, std::array<double, 3> const& Q_ = {0., 0., 0.})
-      : thc{utils::make_unit_test_mpi_context(), std::make_shared<star_mock_mf>(), {}, {}, {}}, ops(ops_), n(n_), Q(Q_) {
-    const long np = n * n;
-    thc.mf->grid = nda::array<long, 1>{n, n, 1};
-    thc.mf->nb = np;
-    thc.mf->kpts = nda::array<double, 2>::zeros({np, 3});
-    thc.orb = nda::array<ComplexType, 3>(np, np, np);
-    thc.points = nda::array<long, 1>(np);
-    thc.g.m = thc.mf->grid;
-    for (long k = 0; k < np; ++k) {
-      thc.mf->kpts(k, 0) = double(k / n) / n;
-      thc.mf->kpts(k, 1) = double(k % n) / n;
-      thc.orb(k, nda::ellipsis{}) = random_unitary(np, gen);
-      thc.points(k) = k;
-    }
-  }
+      : thc(make_star_mock_thc(n_, 1, gen)), ops(ops_), n(n_), Q(Q_) {}
 
   // e^{i2πQ·L/n} of the translation L = (l0, l1) in grid points, a multiple of the n grid points of the unit cell
   ComplexType phase_Q(long l0, long l1) const {
     return std::exp(ComplexType(0.0, 2.0 * std::numbers::pi * (Q[0] * double(l0) + Q[1] * double(l1)) / double(n)));
   }
 
-  // index of k+Q
-  long kpq(long k) const {
-    const long a = k / n + std::lround(Q[0] * double(n)), b = k % n + std::lround(Q[1] * double(n));
-    return (((a % n) + n) % n) * n + (((b % n) + n) % n);
-  }
-
   // A kernel B(x, y) of wavevector Q with B(x, y) = eta B(y, x): x on the unit cell, y = y0 + n R
   nda::array<ComplexType, 3> random_kernel(int eta) {
     const long np = n * n, nk = n * n;
-    const double tpi = 2.0 * std::numbers::pi;
-    std::normal_distribution<double> dist;
-    nda::array<ComplexType, 2> u(nk, np), v(nk, np);
-    for (auto& a : u) a = ComplexType(dist(gen), dist(gen));
-    for (auto& a : v) a = ComplexType(dist(gen), dist(gen));
-    auto cell = [&](long a, long b) { return (((a % n) + n) % n) * n + (((b % n) + n) % n); };
-    auto psi = [&](nda::array<ComplexType, 2> const& f, long k, std::array<long, 2> x) {
-      const double phase = tpi * (thc.mf->kpts(k, 0) * double(x[0]) + thc.mf->kpts(k, 1) * double(x[1])) / double(n);
-      return std::exp(ComplexType(0.0, phase)) * f(k, cell(x[0], x[1]));
-    };
-    auto B0 = [&](std::array<long, 2> x, std::array<long, 2> y) {
-      ComplexType s = 0.0;
-      for (long k = 0; k < nk; ++k) s += psi(u, kpq(k), x) * std::conj(psi(v, k, y));
-      return s;
-    };
+    const auto B0 = random_pair_kernel(thc, Q, gen);
     nda::array<ComplexType, 3> B(nk, np, np);
     for (long P = 0; P < np; ++P)
       for (long Q_ = 0; Q_ < np; ++Q_)
         for (long R = 0; R < nk; ++R) {
-          const std::array<long, 2> x{P / n, P % n}, y{Q_ / n + n * (R / n), Q_ % n + n * (R % n)};
+          const std::array<long, 3> x{P / n, P % n, 0}, y{Q_ / n + n * (R / n), Q_ % n + n * (R % n), 0};
           B(R, P, Q_) = B0(x, y) + double(eta) * B0(y, x);
         }
     return B;
@@ -120,22 +86,9 @@ struct source_case {
     return out;
   }
 
-  // Band matrices V(k) = X(k+Q)† V_PQ(k) X(k) with V(k) = Σ_R e^{ik·R} V(x, y0 + n R)
+  // Band matrices V(k) = X(k+Q)† V_PQ(k) X(k) with V_PQ(k) = Σ_R e^{ik·R} V(x, y0 + n R)
   nda::array<ComplexType, 3> bands(nda::array<ComplexType, 3> const& B) const {
-    const long np = n * n;
-    const double tpi = 2.0 * std::numbers::pi;
-    nda::array<ComplexType, 3> M(np, np, np);
-    nda::array<ComplexType, 2> A(np, np), tmp(np, np);
-    for (long k = 0; k < np; ++k) {
-      A() = ComplexType(0.0);
-      for (long R = 0; R < np; ++R) {
-        const double phase = tpi * (thc.mf->kpts(k, 0) * double(R / n) + thc.mf->kpts(k, 1) * double(R % n));
-        A += std::exp(ComplexType(0.0, phase)) * B(R, nda::ellipsis{});
-      }
-      nda::blas::gemm(ComplexType(1), A, thc.orb(k, nda::ellipsis{}), ComplexType(0), tmp);
-      nda::blas::gemm(ComplexType(1), nda::dagger(thc.orb(kpq(k), nda::ellipsis{})), tmp, ComplexType(0), M(k, nda::ellipsis{}));
-    }
-    return M;
+    return kernel_to_bands(thc, Q, kernel_to_k(thc, B));
   }
 
   // Sources V_m = g_m B for the operations g_m in `members` (a subgroup): S V_m = V_{S∘g_m}, the regular representation
@@ -149,21 +102,6 @@ struct source_case {
 
   std::unique_ptr<response_stars> stars(std::vector<utils::symm_op> const& group) {
     return std::make_unique<response_stars>(thc, group, Q);
-  }
-
-  // index of S_a∘S_b (R_ab = R_a R_b)
-  long product(long a, long b) const {
-    for (long c = 0; c < long(ops.size()); ++c) {
-      double miss = 0;
-      for (int i = 0; i < 3; ++i)
-        for (int j = 0; j < 3; ++j) {
-          double v = 0;
-          for (int l = 0; l < 3; ++l) v += ops[a].R(i, l) * ops[b].R(l, j);
-          miss += std::abs(v - ops[c].R(i, j));
-        }
-      if (miss < 1e-8) return c;
-    }
-    return -1;
   }
 };
 
