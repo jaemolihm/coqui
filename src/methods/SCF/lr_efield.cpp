@@ -333,7 +333,7 @@ struct efield_results {
   nda::array<double, 1> trace_GE_rel = nda::zeros<double>(n_dirs);
   /// [A1, v_x, v_y, v_z, Σ'', G^E_x, G^E_y, G^E_z]; for a direction, the largest count of the partners that enter it
   nda::array<long, 1> niter = nda::zeros<long>(8);
-  /// the field was solved on irrep partners (field_ibz); the h5 attribute "perturbation_symmetry"
+  /// the field was solved on irrep partners; the h5 attribute "perturbation_symmetry"
   bool perturbation_symmetry = false;
   // Born charges, written only if born_charges is set
   born_charge_form Z_E;    ///< Z_el, Z_star, Z_sum_rule: Z^el = -Re H_plain[(κβ), a], field solves contracted with g
@@ -394,7 +394,7 @@ struct efield_options {
   int max_iter = 50;
   double tol = 1e-8;
   bool reuse_W = false, thc_symmetry = false, recompute_W = false, born_charges = false;
-  std::optional<bool> field_ibz;  ///< unset: run_lr_efield_calc chooses it under thc_symmetry
+  std::optional<bool> perturbation_symmetry;  ///< unset: run_lr_efield_calc chooses it under thc_symmetry
 };
 
 /// Reads and checks the input keys of run_lr_efield_calc (listed there); called once, by run_lr_efield_calc
@@ -416,7 +416,8 @@ efield_options parse_efield_options(ptree const& pt) {
   o.screened_interaction_file = io::get_value_with_default<std::string>(pt, "screened_interaction_file", "");
   o.response_div_treatment = io::tolower_copy(io::get_value_with_default<std::string>(pt, "response_div_treatment", ""));
   o.born_charges = io::get_value_with_default<bool>(pt, "born_charges", false);
-  if (io::check_child_exists(pt, "field_ibz")) o.field_ibz = io::get_value<bool>(pt, "field_ibz", err + "field_ibz");
+  if (io::check_child_exists(pt, "perturbation_symmetry"))
+    o.perturbation_symmetry = io::get_value<bool>(pt, "perturbation_symmetry", err + "perturbation_symmetry");
   utils::check(o.tol >= 0.0, "run_lr_efield_calc: tol must be >= 0, got {}.", o.tol);
   utils::check(o.max_iter >= 1, "run_lr_efield_calc: max_iter must be >= 1, got {}.", o.max_iter);
   utils::check(o.method == "none" || o.method == "Hartree" || o.method == "HF" || o.method == "GW0" || o.method == "GW",
@@ -427,11 +428,12 @@ efield_options parse_efield_options(ptree const& pt) {
     utils::check(!io::check_child_exists(pt, key),
                  "run_lr_efield_calc: '{}' is set by the driver (method fixes the kernel, fix_density is off, "
                  "the hessian is always evaluated); remove it.", key);
-  // Not options: field_ibz chooses the path and its settings
+  // Not options: perturbation_symmetry chooses the path and its settings
   for (auto key : {"field_from_z", "field_time_reversal", "w_irrep_blocks", "field_shared_w", "field_forward_cache_gib",
                    "field_symmetry_diagnostics", "parent_h_int"})
     utils::check(!io::check_child_exists(pt, key),
-                 "run_lr_efield_calc: '{}' is not an option; field_ibz=True selects the symmetry-reduced path and chooses its settings.", key);
+                 "run_lr_efield_calc: '{}' is not an option; perturbation_symmetry=True selects the symmetry-reduced path "
+                 "and chooses its settings.", key);
   utils::check(io::get_value_with_default<std::string>(pt, "unperturbed", "checkpoint") == "checkpoint",
                "run_lr_efield_calc: unperturbed must be 'checkpoint'.");
   return o;
@@ -453,8 +455,8 @@ struct efield_stage_timer {
 void check_star_symmetry(mpi3::communicator& comm, response_stars const& stars, auto const& a, star_character const& character,
                          std::string const& label) {
   const double err = stars.defect(comm, a, character);
-  app_log(2, "field_ibz: {} relative L2 {:.3e}", label, err);
-  utils::check(err < 1e-8, "field_ibz: {} violates spatial or time-reversal symmetry (relative L2 {:.3e})", label, err);
+  app_log(2, "perturbation_symmetry: {} relative L2 {:.3e}", label, err);
+  utils::check(err < 1e-8, "perturbation_symmetry: {} violates spatial or time-reversal symmetry (relative L2 {:.3e})", label, err);
 }
 
 /// The hessians of one irrep between the first partners of its copies, (n_copy, n_copy)
@@ -954,13 +956,13 @@ efield_trace_terms contract_efield_terms(utils::mpi_context_t<mpi3::communicator
  * not the answer.
  *
  * The fields φ_α. Without symmetry they are the three velocity matrices v0_a on every k of the full BZ (on a
- * trivial_partners set, one irrep of three copies). With field_ibz they are the irrep partners of v0 under the point group
- * of the mean field (find_lr_partners): one complex partner φ_α = Σ_a partner(α, a) v0_a per copy α of each irrep, solved
+ * trivial_partners set, one irrep of three copies). On the partner path they are the irrep partners of v0 under the point group of the
+ * mean field (find_lr_partners): one complex partner φ_α = Σ_a partner(α, a) v0_a per copy α of each irrep, solved
  * on the k stars of its subgroup H extended by time reversal, and the 3 x 3 tensors follow from the values between the
  * copies by rebuild_form. A1 and Σ'' have invariant sources and run on the stars of the whole group. The irreps with the
  * same H share one star set; the stars of the whole group come first, and B and Σ'' are expanded from them to the others.
  * Each star set has its own W operands (star_W_builder::pack replaces W.ops), response arrays and one K_a driver for A1 and
- * A2. Without field_ibz the W operands (lr_W_operands) are loaded and built once with load_lr_W and build_lr_W_operands,
+ * A2. Without the partners the W operands (lr_W_operands) are loaded and built once with load_lr_W and build_lr_W_operands,
  * with the user's flags as run_lr does, and the phases only read them: W_c(t,R) for GW0 and GW, W_full(iω) for GW,
  * W_c(iν=0) for the HSEX preconditioner; W memory 1 W for GW0, 2 W for GW, kept for the next call with reuse_W.
  *
@@ -980,13 +982,13 @@ efield_trace_terms contract_efield_terms(utils::mpi_context_t<mpi3::communicator
  *   born_charges    false; if true, also the Born effective charges Z* = Z_κ δ_αβ + Z^el_κ,αβ (note efield_lr.tex,
  *                   eq:Zstar, form eq:ZE) from the same A2 solves: Z^el_κ,αβ = -Σ_k w_k spin Tr[g_κβ δρ^E_α], the
  *                   bare ionic vertex g contracted with ΔDm after each G^E_α solve (add_partner_born_charge). Writes Z_el,
- *                   Z_star (n_atom, 3, 3), Z_sum_rule (3, 3) = Σ_κ Z*, Z_el_imag_max, and with field_ibz Z_sym_defect.
+ *                   Z_star (n_atom, 3, 3), Z_sum_rule (3, 3) = Σ_κ Z*, Z_el_imag_max, and on the partner path Z_sym_defect.
  *                   Needs nspin = 1 and the vloc_radial/z_valence data of the mean-field h5 (those of Python
  *                   compute_bare_eph_vertex).
  *   thc_symmetry    false; true needs the symmetry-reduced mean field and THC. recompute_W then defaults to true and, unless
- *                   field_ibz is given, field_ibz is chosen: the partner path if it is available (below), else the
+ *                   perturbation_symmetry is given, so is the path: the partner path if it is available (below), else the
  *                   in-memory full-BZ view of the input with the three directions; the reason is logged.
- *   field_ibz       unset; true: the partner path, abort if it is not available; false: every k. It takes the
+ *   perturbation_symmetry  unset; true: the partner path, abort if it is not available; false: every k. It takes the
  *                   symmetry-reduced (IBZ) h_int and mean field, made with closed pivots. Available if
  *                   partner_path_ineligible_reason gives no reason (HF, GW0 or GW; GCR; with a W: recompute_W = true and
  *                   reuse_W = false; nspin = npol = 1; in-core THC; no fractional translations; equal divisions where the
@@ -1026,16 +1028,16 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& orig_thc, ptree const& pt,
   // 1. Parse the input and check it before anything is built
   const efield_options options = parse_efield_options(pt);
   const bool with_extra = extra.has_value();  // true only if called by run_phonon_calc (efield = True)
-  bool field_ibz = options.field_ibz.value_or(options.thc_symmetry);  // the partner path is asked for
-  const bool field_ibz_required = options.field_ibz.value_or(false);  // true: abort instead of taking every k
-  utils::check(!(options.thc_symmetry || field_ibz) || orig_mf->nkpts_ibz() < orig_mf->nkpts(),
+  bool partner_path = options.perturbation_symmetry.value_or(options.thc_symmetry);  // the partner path is asked for
+  const bool partner_path_required = options.perturbation_symmetry.value_or(false);  // true: abort instead of taking every k
+  utils::check(!(options.thc_symmetry || partner_path) || orig_mf->nkpts_ibz() < orig_mf->nkpts(),
                "run_lr_efield_calc: {} needs a symmetry-reduced mean field and THC (nkpts_ibz < nkpts), not its full-BZ view or "
                "an unfolded one; nkpts_ibz = nkpts = {}. Use the IBZ mean field and its THC, or run without it on the full-BZ "
-               "input.", field_ibz_required ? "field_ibz" : "thc_symmetry", orig_mf->nkpts());
+               "input.", partner_path_required ? "perturbation_symmetry" : "thc_symmetry", orig_mf->nkpts());
   std::shared_ptr<mf::MF> full_mf_owner;
   std::optional<thc_reader_t> full_thc_owner;
   lap("1.1 input parse");
-  if (field_ibz || options.thc_symmetry) {
+  if (partner_path || options.thc_symmetry) {
     if (options.born_charges) mf::check_full_bz_projectors(*orig_mf);
     mf::check_unfoldable(*orig_mf, "run_lr_efield_calc");
     full_mf_owner = std::make_shared<mf::MF>(mf::bdft::bdft_readonly(orig_mf));
@@ -1129,7 +1131,7 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& orig_thc, ptree const& pt,
   // trivial set (every k, the three directions) else
   lr_partner_set set;
   nda::array<double, 3> R_cart;  // the Cartesian rotations of set.group->operations
-  if (field_ibz) {
+  if (partner_path) {
     auto parent_group = mf::parent_symmetry_from_mf(*orig_mf);
     const auto parent_ops = mf::parent_symmetry_ops(parent_group, *mf);
     std::string reason;
@@ -1171,19 +1173,19 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& orig_thc, ptree const& pt,
                                std::sqrt(miss) / norm);
       }
     }
-    utils::check(reason.empty() || !field_ibz_required,
-                 "run_lr_efield_calc: field_ibz is not available for this input: {}.", reason);
+    utils::check(reason.empty() || !partner_path_required,
+                 "run_lr_efield_calc: perturbation_symmetry = true is not available for this input: {}.", reason);
     if (!reason.empty()) {
-      field_ibz = false;
+      partner_path = false;
       app_log(1, "run_lr_efield_calc: the symmetry is not used for the field ({}); the three directions are solved on every k.", reason);
     }
   }
-  if (!field_ibz) set = trivial_partners(n_dirs);
+  if (!partner_path) set = trivial_partners(n_dirs);
   lap("2.2 partners of v0 (with the parent-group stars)");
 
   // 4. Unperturbed state: Dyson solver, G(iω), G(τ), Σ(τ), μ; the ground-state diagnostics
-  // On field_ibz, G, Sigma, F and Dm stay on the IBZ so full-BZ 5D G(iw)/G(tau)/Sigma(tau) are never allocated!
-  auto state = field_ibz ? load_lr_ibz_state(*mpi, *mf, ft, options.h0_source, options.prefix, options.input_grp,
+  // On the partner path, G, Sigma, F and Dm stay on the IBZ so full-BZ 5D G(iw)/G(tau)/Sigma(tau) are never allocated!
+  auto state = partner_path ? load_lr_ibz_state(*mpi, *mf, ft, options.h0_source, options.prefix, options.input_grp,
                                              options.input_iter, init_timer)
                          : load_lr_unperturbed_state(*mpi, *mf, ft, options.h0_source, options.prefix, options.input_grp,
                                                      options.input_iter, "checkpoint", init_timer);
@@ -1191,13 +1193,13 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& orig_thc, ptree const& pt,
   app_log(2, "run_lr_efield_calc: LR_INIT timers (s): Dyson {:.3f}, read SCF {:.3f}, update G {:.3f}", init_timer.elapsed("LR_INIT_DYSON"),
           init_timer.elapsed("LR_INIT_READ_SCF"), init_timer.elapsed("LR_INIT_UPDATE_G"));
   lap("2.3 unperturbed state");
-  if (field_ibz) {
+  if (partner_path) {
     check_star_symmetry(mpi->comm, *set.group, sS_skij.local(), set.group->invariant_character(), "S");
     lap("2.4 symmetry check S");
   }
   { auto released = std::move(state.sF_skij); }  // free F of the ground state: dead after the symmetry checks
   efield_results res;
-  res.perturbation_symmetry = field_ibz;
+  res.perturbation_symmetry = partner_path;
   res.method = options.method;
   res.tol = options.tol;
   res.trace_G_half_beta = max_trace_G_half_beta(ft, *state.opt_sG_tskij);
@@ -1208,7 +1210,7 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& orig_thc, ptree const& pt,
                options.method, has_sigma ? "with" : "without", input_file,
                has_sigma_gs ? "carries one (use method = 'GW0' or 'GW')" : "has Σ = 0 (use method = 'HF' or lower)");
   // A full_bz_view input expands the IBZ checkpoint in memory, but not a stored W
-  utils::check(options.recompute_W || !has_sigma || !mf->is_parent_unfold_view() || field_ibz,
+  utils::check(options.recompute_W || !has_sigma || !mf->is_parent_unfold_view() || partner_path,
                "run_lr_efield_calc: a stored W has the IBZ q points of the ground state and cannot be read on a full_bz_view "
                "mean field; pass recompute_W=True.");
   // The equilibrium head (ε⁻¹ of W_c, in ΔG·W_c and HSEX) always takes the div_treatment of the checkpoint, read only if the
@@ -1238,7 +1240,7 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& orig_thc, ptree const& pt,
     return long(mesh_stars(nda::array<double, 2>(mf->kpts_crystal()), set.subgroup_operations(irreps.front()), Q)
                     .representatives.size());
   };
-  if (field_ibz) {
+  if (partner_path) {
     for (auto const& irreps : set.irreps_by_subgroup()) {
       if (set.irreps[irreps.front()].subgroup.size() == set.group->operations.size()) star_sets.front() = irreps;
       else star_sets.push_back(irreps);
@@ -1264,20 +1266,20 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& orig_thc, ptree const& pt,
   // W operands: without symmetry loaded as in run_lr_calc: W_c(t,R) for any Σ, W_full(iω) for the ΔW rung of K_a,
   // W_c(iν=0) for the HSEX preconditioner of the phases that have a Σ; G(τ) is read only by a W recompute
   const lr_W_needs W_needs{.W_tRPQ = has_sigma, .W_full = kernel_a.sigma_G_dW, .Wc0 = has_sigma && use_precond};
-  const bool w_blocks_wanted = field_ibz && kernel_a.sigma_G_dW;  // the ΔW Dyson of a star set in little-group irrep blocks
+  const bool w_blocks_wanted = partner_path && kernel_a.sigma_G_dW;  // the ΔW Dyson of a star set in little-group irrep blocks
   auto make_w_blocks = [&]() {
     return w_blocks_wanted ? std::make_shared<solvers::lr_w_irrep_cache>() : std::shared_ptr<solvers::lr_w_irrep_cache>();
   };
   lr_W_inputs W;
   std::optional<star_W_builder> W_builder;  // on partners: the W Dyson solve on the parent IBZ q, packed per star set
   auto w_blocks = make_w_blocks();
-  if (field_ibz) {
+  if (partner_path) {
     W.div_treatment = equilibrium_div;
     W.hf_div_treatment = read_hf_div_treatment(*mpi, input_file, options.input_grp);
   } else W = load_lr_W(*mpi, thc, ft, input_file, options.input_grp, pt, W_needs, options.recompute_W, options.reuse_W,
                        options.screened_interaction_file, "checkpoint", &*state.opt_sG_tskij, nullptr, init_timer);
   W.response_div_treatment = response_div;  // the equilibrium head is W.div_treatment, that of the checkpoint
-  if (!field_ibz) {
+  if (!partner_path) {
     state.opt_sG_tskij.reset();
     build_lr_W_operands(*mpi, thc, ft, W_needs, W);
   } else if (has_sigma) {
@@ -1299,7 +1301,7 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& orig_thc, ptree const& pt,
   solvers::lr_hf_U_cache hf_U_cache;
   run.settings.ibz_G_map = state.ibz_G_map ? &*state.ibz_G_map : nullptr;
   // G0 stars: the stars of the whole group, with the parent IBZ as representatives; every solve of every phase lifts G on them
-  run.settings.parent_stars = field_ibz ? set.group.get() : nullptr;
+  run.settings.parent_stars = partner_path ? set.group.get() : nullptr;
   run.settings.hf_U_cache = &hf_U_cache;
   run.settings.iter_params = iter_params;
   run.settings.max_iter = options.max_iter;
@@ -1310,7 +1312,7 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& orig_thc, ptree const& pt,
   if (options.born_charges) {
     born.emplace();
     const long n_disp = 3 * Z_ion.size();
-    if (field_ibz) {
+    if (partner_path) {
       born->D_ph = mf::displacement_representation(R_cart, nda::array<double, 2>(mf->atomic_positions()),
                                                    nda::array<int, 1>(mf->atomic_id()), nda::array<double, 2>(mf->lattv()));
     } else {
@@ -1326,10 +1328,10 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& orig_thc, ptree const& pt,
   // demand of the run
   const long n_extra = extra ? extra->DeltaH0_mskij->shape()[0] : 0;
   std::optional<std::pair<long, double>> orbit_columns;   // of the parent group, on the stars with a Σ
-  if (field_ibz && has_sigma) orbit_columns = star_pair_columns(*mpi, thc, set.group->operations, nt);
+  if (partner_path && has_sigma) orbit_columns = star_pair_columns(*mpi, thc, set.group->operations, nt);
   for (long i = 0; i < n_sets; ++i) {
     lr_slot_sizes slots{.n_k = mf->nkpts(), .n_q = mf->nkpts()};
-    if (field_ibz)
+    if (partner_path)
       slots = star_slot_sizes(*mpi, thc, i == 0 ? set.group->operations : set.subgroup_operations(star_sets[i].front()),
                               orbit_columns, Q, nt);
     slots.w_blocks = w_blocks_wanted;
@@ -1352,7 +1354,7 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& orig_thc, ptree const& pt,
     auto const& irreps = star_sets[i];
     const bool first = i == 0, last = i + 1 == n_sets;
     if (!first) run.phases = {run.phases.begin() + 1, run.phases.end()};  // the first one is that of this star set
-    response_stars* stars = field_ibz ? set.group.get() : nullptr;
+    response_stars* stars = partner_path ? set.group.get() : nullptr;
     if (!first) {
       // the arrays of the previous set are dead: freed before the W operands of these stars replace W.ops
       driver_a.reset();

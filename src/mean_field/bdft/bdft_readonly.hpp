@@ -272,7 +272,7 @@ public:
     return mf::read_band_matrix_dataset<5>(sys.filename, "v0_skxij", v0, sys.nbnd_k);
   }
 
-  /// Parent-backed full-BZ view (field_ibz and Mf.full_bz_view). Defined in bdft_readonly.cpp.
+  /// Parent-backed full-BZ view (run_lr_efield and Mf.full_bz_view). Defined in bdft_readonly.cpp.
   explicit bdft_readonly(std::shared_ptr<mf::MF> parent);
 
   bool is_parent_unfold_view() const { return _parent != nullptr; }

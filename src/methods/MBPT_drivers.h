@@ -334,7 +334,7 @@ struct lr_efield_output {
 
 /**
  * Electronic dielectric tensor ε∞ from Q = 0 LR solves on one ground state (note efield_lr.tex): 2 + 2 N of them, N = 3
- * field directions on every k, or with field_ibz the partners of the velocity matrix, their number set by its irreps.
+ * field directions on every k, or on the partner path the partners of the velocity matrix, their number set by its irreps.
  *
  * Needs a full-BZ, npol = 1 mean field with the velocity matrix v0 (pw2coqui add_velocity). Writes
  * linear_response_efield/ (eps_inf, chi2 and its three terms, hessian and thermal diagnostics) to <output>.mbpt.h5.

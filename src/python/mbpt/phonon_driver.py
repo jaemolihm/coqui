@@ -128,7 +128,8 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
     if perturbation_symmetry and not thc_symmetry:
         raise ValueError("run_phonon: perturbation_symmetry=True needs thc_symmetry=True (the THC of the symmetry-reduced mean field).")
     if perturbation_symmetry and efield:
-        raise ValueError("run_phonon: perturbation_symmetry is not available with efield=True (the efield phases use field_ibz).")
+        raise ValueError("run_phonon: perturbation_symmetry is not available with efield=True (the efield phases do not solve "
+                         "the phonon modes on partners).")
     if thc_symmetry:
         h_int = _full_bz_h_int(h_int, "run_phonon")
     # thc_symmetry sets the options that are not given; the two ΔW options exist for the full kernel outside the efield phases
@@ -138,7 +139,7 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
     recompute_W = (thc_symmetry and screened_interaction_file is None) if recompute_W is None else recompute_W
     if w_irrep_blocks and efield:
         raise ValueError("run_phonon: w_irrep_blocks is not available with efield=True (the efield phases do not forward it; "
-                         "run_lr_efield with field_ibz=True applies W blocks itself).")
+                         "run_lr_efield with perturbation_symmetry=True applies W blocks itself).")
     if tr_pairing and efield:
         raise ValueError("run_phonon: tr_pairing is not available with efield=True (the efield phases do not forward it).")
     from coqui._lib.mbpt_module import run_phonon as run_phonon_cpp

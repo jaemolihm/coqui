@@ -531,7 +531,7 @@ lr_unperturbed_state load_lr_unperturbed_state(utils::mpi_context_t<mpi3::commun
  * The unperturbed state of a run on response stars: the checkpoint of the symmetry-reduced parent of `view_mf`, with G, Σ,
  * F and Dm left on the IBZ (ibz_G_map is set) and only H0 and S expanded, so dyson lives on every k of `view_mf`.
  *
- * Called by run_lr_efield_calc (field_ibz) and run_lr_partners, whose solves read the unperturbed G at the star representatives only: the
+ * Called by run_lr_efield_calc (on partners) and run_lr_partners, whose solves read the unperturbed G at the star representatives only: the
  * full-BZ state of load_lr_unperturbed_state on a view would allocate G(iω), G(τ) and Σ(τ) on every k. The timers are
  * those of load_lr_unperturbed_state; the expansion of H0 and S counts in LR_INIT_UPDATE_G.
  */

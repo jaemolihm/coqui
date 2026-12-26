@@ -19,8 +19,8 @@ limitations under the License.
 
 Electronic dielectric tensor from linear response at Q = 0.
 
-Thin wrapper of methods::run_lr_efield_calc: Q = 0 LR solves (eight on every k; with field_ibz 2 + 2 per partner of the velocity matrix, whose number is set by
-its irreps) on one self-consistent ground state give
+Thin wrapper of methods::run_lr_efield_calc: Q = 0 LR solves (eight on every k; on the partner path 2 + 2 per partner of the velocity matrix,
+whose number is set by its irreps) on one self-consistent ground state give
 chi2 = chi_bar^(2) and eps_inf = delta - 4 pi Re chi2 (see the C++ docstring for the three phases and the equations).
 """
 
@@ -33,15 +33,15 @@ from mpi4py import MPI
 from .lr_driver import _as_complex
 
 _METHODS = ("none", "Hartree", "HF", "GW0", "GW")
-# Not options: field_ibz chooses the path and its settings
+# Not options: perturbation_symmetry chooses the path and its settings
 _REMOVED_OPTIONS = ("field_from_z", "field_time_reversal", "w_irrep_blocks", "field_shared_w", "field_forward_cache_gib",
                     "field_symmetry_diagnostics", "parent_h_int")
 
 
 def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=None,
                   reuse_W=False, recompute_W=None,
-                  screened_interaction_file=None, born_charges=False, field_ibz=None, response_div_treatment=None,
-                  thc_symmetry=False, **removed_options):
+                  screened_interaction_file=None, born_charges=False, perturbation_symmetry=None,
+                  response_div_treatment=None, thc_symmetry=False, **removed_options):
     r"""
     Electronic dielectric tensor eps_inf of an insulator from Q = 0 LR solves.
 
@@ -58,8 +58,8 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
         ``prefix`` of the ground-state checkpoint and optionally ``output`` (default prefix), ``input_type``,
         ``input_iter``, ``h0_source``, as run_lr.
     h_int : ThcCoulomb
-        THC Coulomb integrals of a full-BZ, npol = 1 mean field that carries ``Orbitals/v0_skxij`` (with
-        ``field_ibz``: of its symmetry-reduced counterpart). With a symmetry-reduced ground state the in-memory view
+        THC Coulomb integrals of a full-BZ, npol = 1 mean field that carries ``Orbitals/v0_skxij`` (on the
+        partner path: of its symmetry-reduced counterpart). With a symmetry-reduced ground state the in-memory view
         ``h_int.full_bz_view(mf.full_bz_view())`` with ``recompute_W=True`` (required for GW0 and GW) solves the three
         field directions on the full BZ: the IBZ checkpoint is expanded in memory and no unfolded h5 file is written.
     method : {"none", "Hartree", "HF", "GW0", "GW"}
@@ -91,7 +91,7 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
         the bare e-ph vertex at q = 0 (that of ``coqui.compute_bare_eph_vertex``, local + nonlocal), in Hartree/bohr.
         The layout is (n_atom, a, b), the force on atom kappa along b per unit field along a. Needs nspin = 1 and the
         ``vloc_radial`` and ``z_valence`` data of the mean-field h5 (both checked before the solves). The bare vertex
-        (3 n_atom, nk, nb, nb) is held on rank 0 only (it is read by the contraction there), with ``field_ibz`` at the
+        (3 n_atom, nk, nb, nb) is held on rank 0 only (it is read by the contraction there), on the partner path at the
         star representatives only (the other k follow by symmetry); building it peaks at about
         twice that size. This is the cheap path: no phonon solves (``run_phonon(efield=True)`` is the route to the
         phonon modes, Z_ph and Z_sym).
@@ -105,13 +105,13 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
     thc_symmetry : bool
         Use the symmetry among the THC points (default False). With the THC and ground state of a symmetry-reduced (IBZ)
         mean field, both made with ``thc_symmetry=True``, it recomputes W and chooses the path, which is logged: the
-        partner path of ``field_ibz`` where it is available, else the full-BZ view of ``h_int`` in memory with the three
-        field directions. Explicit ``field_ibz`` and ``recompute_W`` win.
+        partner path where it is available, else the full-BZ view of ``h_int`` in memory with the three
+        field directions. Explicit ``perturbation_symmetry`` and ``recompute_W`` win.
 
-    field_ibz : bool or None
+    perturbation_symmetry : bool or None
         Use the point group of the mean field for the field (default None: chosen by ``thc_symmetry``, else off). With it,
         ``h_int`` and the mean field are the symmetry-reduced (IBZ) ones, made with closed pivots; the full-BZ input
-        without ``field_ibz`` is the dense reference. The velocity matrix is split into irrep partners of the point group
+        without ``perturbation_symmetry`` is the dense reference. The velocity matrix is split into irrep partners of the point group
         (for any crystal without fractional translations): one complex field per irrep copy is solved on the k stars of
         the subgroup of its irrep extended by time reversal, and the (3, 3) tensors follow from the values between the
         copies. The invariant solves (B and Sigma'') run on the stars of the whole group. The equilibrium W is solved on
@@ -121,12 +121,13 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
         The error against the dense run is the asymmetry of the LR operator under the point group, set by the THC fit.
         Available for method HF, GW0 or GW with the GCR accelerator, ``recompute_W=True`` and ``reuse_W=False`` (GW0, GW),
         nspin = npol = 1, a symmorphic point group, a mean field reduced with time reversal, an in-core THC with closed
-        pivots and equal divisions where the point group needs them. ``field_ibz=True`` with an input that does not
+        pivots and equal divisions where the point group needs them. ``perturbation_symmetry=True`` with an input that does not
         qualify aborts before any solve with the reason. Not available in ``run_phonon(efield=True)``.
 
     removed_options
         ``field_from_z``, ``field_time_reversal``, ``w_irrep_blocks``, ``field_shared_w``, ``field_forward_cache_gib``,
-        ``field_symmetry_diagnostics`` and ``parent_h_int`` are not options; passing one raises an error naming ``field_ibz``.
+        ``field_symmetry_diagnostics`` and ``parent_h_int`` are not options; passing one raises an error naming
+        ``perturbation_symmetry``.
 
     Returns
     -------
@@ -151,7 +152,7 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
         raise ValueError(f"run_lr_efield: method must be one of {_METHODS}, got {method!r}.")
     if "prefix" not in params:
         raise ValueError("run_lr_efield: params must contain 'prefix'.")
-    for name in ("thc_symmetry", "field_ibz", "recompute_W"):
+    for name in ("thc_symmetry", "perturbation_symmetry", "recompute_W"):
         if name in params:
             raise ValueError(f"run_lr_efield: pass {name} as a keyword argument, not in params.")
     if screened_interaction_file is not None and recompute_W:
@@ -159,7 +160,7 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
 
     for name in removed_options:
         if name in _REMOVED_OPTIONS:
-            raise ValueError(f"run_lr_efield: '{name}' is not an option; field_ibz=True selects the symmetry-reduced path "
+            raise ValueError(f"run_lr_efield: '{name}' is not an option; perturbation_symmetry=True selects the symmetry-reduced path "
                              f"and chooses its settings.")
         raise TypeError(f"run_lr_efield got an unexpected keyword argument '{name}'")
 
@@ -175,8 +176,8 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
         recompute_W = False
     if recompute_W is not None:
         efield_params["recompute_W"] = bool(recompute_W)
-    if field_ibz is not None:
-        efield_params["field_ibz"] = bool(field_ibz)
+    if perturbation_symmetry is not None:
+        efield_params["perturbation_symmetry"] = bool(perturbation_symmetry)
     if screened_interaction_file is not None:
         efield_params["screened_interaction_file"] = str(screened_interaction_file)
     if response_div_treatment is not None:

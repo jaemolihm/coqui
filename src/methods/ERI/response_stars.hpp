@@ -96,8 +96,8 @@ struct mesh_stars {
       utils::check(s >= 0 && s < rep.size(), "response stars: seed representative {} out of range [0, {})", s, rep.size());
       utils::check(rep(s) < 0,
                    "response stars: need a mean field and q points reduced with the parent group and time reversal: the IBZ points {} and {} "
-                   "lie in one star (a mean field made without time reversal, or with no_q_sym). Solve without the symmetry: field_ibz = false (run_lr_efield), "
-                   "perturbation_symmetry = False (run_lr, run_phonon).", rep(s), s);
+                   "lie in one star (a mean field made without time reversal, or with no_q_sym). Solve without the symmetry: "
+                   "perturbation_symmetry = False (run_lr, run_lr_efield, run_phonon).", rep(s), s);
       add_star(int(s));
     }
     for (int i = 0; i < rep.size(); ++i) {
