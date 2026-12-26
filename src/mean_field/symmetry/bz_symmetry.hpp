@@ -132,6 +132,11 @@ struct bz_symm
       utils::check(ngrid > 0, "bz_symmetry: nk_grid:{} with nsymm>1 or use_trev",ngrid); 
       // full kpoint list
 //MAM: Make the grid in range [-0.5,0.5) to be consistent with QE and Wannier90
+      // A mesh without Gamma has k = (n + s/2) / N, s read from the first IBZ point. The k themselves are not folded:
+      // the readers use k = +-R^{-T} k_ibz exactly.
+      auto shift = utils::half_shift(kplist[0], kp_grid);
+      drop_ops_off_mesh(shift);
+      nsymm = symm_list.size();
       v_stack kpoints;
       {
         kpoints.reserve(ngrid);
@@ -144,9 +149,9 @@ struct bz_symm
         for(int i=mni; i<=ni; ++i)
           for(int j=mnj; j<=nj; ++j)
             for(int k=mnk; k<=nk; ++k) {
-              kp[0] = 1.0*i/kp_grid(0); 
-              kp[1] = 1.0*j/kp_grid(1); 
-              kp[2] = 1.0*k/kp_grid(2); 
+              kp[0] = (i + 0.5*shift[0])/kp_grid(0); 
+              kp[1] = (j + 0.5*shift[1])/kp_grid(1); 
+              kp[2] = (k + 0.5*shift[2])/kp_grid(2); 
               kpoints.emplace_back(kp);
             }
       }
@@ -310,6 +315,11 @@ struct bz_symm
     ngrid = std::accumulate(kp_grid.begin(),kp_grid.end(),1,std::multiplies<>{});
     // MAM: calculate_Qpt_maps below checks the consistency between kpts_crys and Qpts 
     //      e.g. Qpts is a gamma_centered grid containing all kpoint differences.
+    utils::check(symm_list.size() == symm_list_.size() or nkpts == ngrid,
+                 "bz_symm: the irreducible k points do not generate the ({},{},{}) k mesh with the {} of {} symmetry operations "
+                 "that map the mesh onto itself (the others are not symmetries of a calculation on this mesh). Use a k mesh with "
+                 "the symmetry of the crystal, or no symmetry (nosym) in the DFT calculation.",
+                 kp_grid(0), kp_grid(1), kp_grid(2), symm_list.size(), symm_list_.size());
     utils::check(nkpts == ngrid, " Error: Failed to generate regular k-point grid. Check your input grid (expected tolerance of 1e-6). Otherwise contact developers if youa re sure your input grid is regular. "); 
 
     // Qpts in 1-BZ
@@ -342,6 +352,13 @@ struct bz_symm
         qp_to_ibz() = kp_to_ibz();
       } else {
         nqpts_ibz = utils::generate_ibz(use_trev,symm_list,Qpts,qp_symm,qp_trev,qp_to_ibz);
+        // generate_ibz matches modulo G: store each q as the exact image Q = +-R^{-T} Q_ibz, as k is stored, since
+        // neither the q->0 head nor the THC view is G-periodic in q
+        for(int iq=nqpts_ibz; iq<nqpts; iq++) {
+          nda::stack_array<double,3> q_ibz = Qpts(qp_to_ibz(iq),all);
+          nda::blas::gemv(qp_trev(iq) ? -1.0 : 1.0,nda::transpose(symm_list[qp_symm(iq)].Rinv),q_ibz,0.0,kp);
+          Qpts(iq,all) = kp;
+        }
       }
     }
 
@@ -664,7 +681,6 @@ struct bz_symm
                    "Error parsing symmetries from qe::xml. nsym:{}, # symmetries found:{}",
                    nsym,symm_list.size());
     }
-
     h5::h5_read_attribute(bgrp, "number_of_qpoints", nqpts);
     h5::h5_read_attribute(bgrp, "number_of_qpoints_ibz", nqpts_ibz);
     Qpts     = nda::array<double, 2>(nqpts, 3);
@@ -691,6 +707,22 @@ struct bz_symm
     nda::h5_read(grp, "BZ/ks_to_k", ks_to_k);
     nda::h5_read(grp, "BZ/Qs", Qs);
     nda::h5_read(grp, "BZ/qs_to_q", qs_to_q);
+
+    // drop the operations that do not keep the mesh and renumber the indices into symm_list; maps that use one of them
+    // cannot be kept. ks_to_k, Qs and qs_to_q are indexed by position in qsymms.
+    auto keep = drop_ops_off_mesh(utils::half_shift(kpts_crys(0,nda::range::all), kp_grid));
+    if(symm_list.size() < keep.size()) {
+      std::vector<int> new_index(keep.size(), -1);
+      for(int i=0, n=0; i<int(keep.size()); ++i)
+        if(keep[i]) new_index[i] = n++;
+      for(auto* map : {&kp_symm, &qp_symm, &qsymms})
+        for(auto& is : *map) {
+          utils::check(new_index[is] >= 0,
+                       "bz_symm: the stored Brillouin-zone maps use a symmetry operation that does not map the ({},{},{}) k mesh "
+                       "onto itself. Rebuild the file.", kp_grid(0), kp_grid(1), kp_grid(2));
+          is = new_index[is];
+        }
+    }
 
     print_logs();
   }
@@ -729,6 +761,23 @@ struct bz_symm
   }
 
   private:
+
+  // Erases from symm_list the operations that do not map the k mesh (kp_grid, shifted by shift/2) onto itself: they are
+  // not symmetries of a calculation on this mesh. Returns, for every operation of the list before erasing, whether it stays.
+  std::vector<bool> drop_ops_off_mesh(std::array<long,3> const& shift)
+  {
+    std::vector<bool> keep(symm_list.size());
+    std::vector<utils::symm_op> kept;
+    for(size_t i=0; i<symm_list.size(); ++i) {
+      keep[i] = utils::symmetry_keeps_mesh(symm_list[i], kp_grid, shift);
+      if(keep[i]) kept.push_back(symm_list[i]);
+    }
+    if(kept.size() < symm_list.size())
+      app_log(2, "  {} of {} symmetry operations do not map the k mesh onto itself and are not used.",
+              symm_list.size() - kept.size(), symm_list.size());
+    symm_list = std::move(kept);
+    return keep;
+  }
 
   void save_to_h5(h5::group& grp) const
   {

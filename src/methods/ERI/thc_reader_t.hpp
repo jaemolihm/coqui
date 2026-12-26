@@ -338,6 +338,8 @@ namespace methods {
           _Timer.start("BUILD_THC");
           auto [_dZ_d, _Chi_head_d, _Chi_bar_head_d, _dSinv_Ivec_d] = _thc_builder_opt.value().evaluate<MEM>(_rp,dXa,dXb,_get_Sinv_Ivec,x_range,y_range);
           utils::check( _get_Sinv_Ivec == _dSinv_Ivec_d.has_value(), "Error: Inconsistent optional return value.");
+          for (long q = 0; q < _nqpts_ibz; ++q)
+            _head_qpts(q, nda::range::all) = utils::head_vector(_MF->Qpts_ibz(q), _MF->recv());
           // both orbital-read phases are done; report the accumulated /evc IO.
           _MF->report_orbital_io();
           _Timer.stop("BUILD_THC");
@@ -424,6 +426,8 @@ namespace methods {
             write_band_counts(grp);
             nda::h5_write(grp, "kpts", _MF->kpts(), false);
             nda::h5_write(grp, "qpts", _MF->Qpts(), false);
+            // vectors of the q -> 0 heads; a file without this dataset is from older code, see read()
+            nda::h5_write(grp, "head_qpts", _head_qpts, false);
             h5::h5_write(grp, "nkpts_ibz", _nkpts_ibz);
             h5::h5_write(grp, "nqpts_ibz", _nqpts_ibz);
             h5::h5_write(grp, "ecut", _thc_builder_opt.value().get_ecut());
@@ -735,6 +739,22 @@ namespace methods {
                      "thc_reader::read(): Invalid Y_orbital_range."); 
         y_range = nda::range(arng[0],arng[1]);
       }
+      // V(q) and the q -> 0 heads are in the order of the q list of the file: it must be that of the mean field
+      if (grp.has_dataset("qpts")) {
+        nda::array<double, 2> qpts;
+        nda::h5_read(grp, "qpts", qpts);
+        utils::check(qpts.extent(0) >= _nqpts_ibz and
+                     nda::max_element(nda::abs(qpts(nda::range(_nqpts_ibz), nda::range::all) - _MF->Qpts_ibz())) < 1e-6,
+                     "thc_reader_t::read: the irreducible q points of {} differ from those of the mean field: rebuild the "
+                     "THC file.", _eri_file);
+      }
+      // absent (file of older code, or of write_thc_h5 for a model): the q -> 0 heads are those of the stored q points
+      if (grp.has_dataset("head_qpts")) {
+        nda::h5_read(grp, "head_qpts", _head_qpts);
+        utils::check(_head_qpts.extent(0) == _nqpts_ibz and _head_qpts.extent(1) == 3,
+                     "thc_reader_t::read: head_qpts of {} has the wrong shape.", _eri_file);
+      }
+
       nda::h5_read(grp, "interpolating_points", _rp);
       nda::h5_read(grp, "interpolating_vectors_G0", _Chi_head);
       nda::h5_read(grp, "dual_interpolating_vectors_G0", _Chi_bar_head);
@@ -1253,6 +1273,11 @@ namespace methods {
       }
     }
 
+    /// Cartesian vector v of the q -> 0 head of every IBZ q, (nqpts_ibz, 3): basis_head() and basis_bar_head() are those of the
+    /// plane wave v, and |v|^2 is the factor of the head. v = q + G, the shortest vector of the class of q (utils::head_vector),
+    /// except for a file without "head_qpts", whose heads belong to the stored q.
+    auto head_qpts() const { return _head_qpts(); }
+
     bool initialized() const { return _initialized; }
     bool thc_builder_is_null() const { return _thc_builder_opt == std::nullopt; }
 
@@ -1497,6 +1522,7 @@ namespace methods {
     std::optional<dArray_t<HOST_MEMORY,3>> _dSinv_Ivec; 
     memory::array<HOST_MEMORY, ComplexType, 2> _Chi_head;
     memory::array<HOST_MEMORY, ComplexType, 2> _Chi_bar_head;
+    nda::array<double, 2> _head_qpts = nda::array<double, 2>(_MF->Qpts_ibz());   // see head_qpts()
     memory::array<HOST_MEMORY, long, 1> _rp;
     mutable std::optional<pivot_symmetry_t> _pivot_symmetry;
 
@@ -1574,6 +1600,9 @@ namespace methods {
       auto const& ch_p = parent_thc.basis_head();
       auto const& chb_p = parent_thc.basis_bar_head();
 
+      auto parent_heads = parent_thc.head_qpts();
+      auto parent_heads_crys = qpts_to_crystal(pmf, parent_heads);
+
       for (long q = 0; q < _nqpts; ++q) {
         long found_qj = -1, found_g = -1;
         int found_s = 0;
@@ -1601,6 +1630,16 @@ namespace methods {
                      q, q_full_crys(q, 0), q_full_crys(q, 1), q_full_crys(q, 2));
         pv.q_to_ibz(q) = found_qj;
         pv.q_sign(q) = found_s;
+        // Head vector of the image: the same operation applied to that of the representative, v -> s Rinv^T v
+        for (int d = 0; d < 3; ++d) {
+          _head_qpts(q, d) = 0.0;
+          for (int a = 0; a < 3; ++a) {
+            auto const& Rinv = symm_list[found_g].Rinv;
+            double v = 0.0;
+            for (int b = 0; b < 3; ++b) v += Rinv(b, a) * parent_heads_crys(found_qj, b);
+            _head_qpts(q, d) += double(found_s) * v * _MF->recv()(a, d);
+          }
+        }
         auto const& img = op_img[found_g];
         for (int a = 0; a < 3; ++a) {
           y_pos(a) = double(found_s) * q_full_crys(q, a);  // = q_j R_g^{-1}

@@ -306,7 +306,7 @@ namespace solvers {
      * Decide the transform path of the k legs and of the q leg independently.
      * Shared by eval_Pi_rpa_Rspace and the SCF memory report so the prediction
      * matches what is allocated. The k legs need MF->kpts() to be the full
-     * Gamma-centered MP mesh; the q leg needs nqpts_ibz == nkpts (no q reduction).
+     * MP mesh (Gamma-centered or half shifted); the q leg needs nqpts_ibz == nkpts (no q reduction).
      * @param kpts_cart - [INPUT] MF->kpts() in Cartesian coordinates
      * @param lattv     - [INPUT] lattice vectors as rows
      * @param kp_grid   - [INPUT] MP mesh dimensions
@@ -414,9 +414,15 @@ namespace solvers {
                   std::optional<std::pair<std::array<long, 4>, std::array<long, 4>>> t_block_out = std::nullopt)
     -> memory::darray_t<local_Array_t, mpi3::communicator>;
 
+    /**
+     * Writes the q -> 0 head of iteration `iter` to scf/iter{iter} of {coqui_h5_prefix}.mbpt.h5: eps_inv_head_(wq|tq) per IBZ q,
+     * eps_inv_head_(w|t) at q = 0, and head_qpts, the cartesian vector of every per-q head (thc.head_qpts()), without which a
+     * reader cannot tell whether a value belongs to the stored q point. Called by update_w; collective, root writes.
+     */
     template<typename comm_t>
     void dump_eps_inv_head(const nda::ArrayOfRank<2> auto &eps_inv_head_tq,
                            const nda::ArrayOfRank<1> auto &eps_inv_head_t,
+                           nda::array_const_view<double, 2> head_qpts,
                            std::string coqui_h5_prefix, long iter,
                            comm_t &comm, mf::MF &mf);
 

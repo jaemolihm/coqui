@@ -26,6 +26,7 @@
 #include <complex>
 #include "stdio.h"
 #include <filesystem>
+#include <set>
 
 #include "mpi3/environment.hpp"
 #include "mpi3/communicator.hpp"
@@ -44,6 +45,7 @@
 #include "grids/r_grids.hpp"
 #include "grids/g_grids.hpp"
 #include "mean_field/distributed_orbital_readers.hpp"
+#include "mean_field/symmetry/bz_symmetry.hpp"
 #include "mean_field/MF.hpp"
 #include "mean_field/default_MF.hpp"
 #include "mean_field/mf_utils.hpp"
@@ -517,6 +519,48 @@ TEST_CASE("unfold_mf", "[mean_field]")
   }
 }
 
+// parent_symmetry_ops(comm, mf) of an unfolded file whose ParentSymmetry/ holds an operation that does not keep the k mesh (the
+// threefold axis x -> y -> z -> x of fcc on 2x2x3), as older code wrote it, against the list of the file without it.
+TEST_CASE("parent_symmetry_ops_mesh_filter", "[mean_field]")
+{
+  auto& mpi = utils::make_unit_test_mpi_context();
+  auto& comm = mpi->comm;
+  std::string prefix = "parent_symmetry_mesh_filter";
+  auto mf_sym = mf::default_MF(mpi, "qe_lih223_sym", mf::h5_input_type);
+  mf::unfold_mf(mf_sym, prefix + ".h5", true);
+  comm.barrier();
+  auto mf_unfold = mf::make_MF(mpi, mf::bdft_source, "./", prefix, mf::h5_input_type);
+  auto ref = mf::parent_symmetry_ops(comm, mf_unfold);
+  REQUIRE(ref.size() == mf_sym.symm_list().size());
+
+  if (comm.root()) {
+    auto ps = *mf::read_parent_symmetry(prefix + ".h5");
+    long nsym = ps.R_cart.extent(0);
+    nda::array<double, 3> R_cart(nsym + 1, 3, 3);
+    nda::array<double, 2> ft(nsym + 1, 3);
+    R_cart() = 0.0;
+    ft() = 0.0;
+    R_cart(nda::range(nsym), nda::ellipsis{}) = ps.R_cart;
+    ft(nda::range(nsym), nda::range::all) = ps.ft;
+    for (int d = 0; d < 3; ++d) R_cart(nsym, (d + 1) % 3, d) = 1.0;
+    h5::file file(prefix + ".h5", 'a');
+    h5::group grp(file);
+    grp.unlink("ParentSymmetry");
+    auto psgrp = grp.create_group("ParentSymmetry");
+    nda::h5_write(psgrp, "R_cart", R_cart, false);
+    nda::h5_write(psgrp, "ft", ft, false);
+  }
+  comm.barrier();
+  // the file holds the extra operation: the list without the filter is one longer
+  REQUIRE(mf::parent_symmetry_ops(mf::broadcast_parent_symmetry(comm, mf_unfold), mf_unfold).size() == ref.size() + 1);
+  auto ops = mf::parent_symmetry_ops(comm, mf_unfold);
+  REQUIRE(ops.size() == ref.size());
+  for (size_t g = 0; g < ops.size(); ++g) CHECK(nda::max_element(nda::abs(ops[g].Rinv - ref[g].Rinv)) < 1e-12);
+  comm.barrier();
+  if (comm.root()) std::filesystem::remove(prefix + ".h5");
+  comm.barrier();
+}
+
 // keep_multiplets=true against the cut-window control (false): per-k nbnd_k star-invariance, zero-padded
 // orbitals/eigenvalues/occupations, D-matrix unitarity, and unfold_mf round-trip persistence of Orbitals/nbnd_k.
 // Tolerances: the D-matrix unitarity error of closed multiplets is <= 3e-7 on qe_si333_sym (loose QE convergence of
@@ -744,5 +788,255 @@ TEST_CASE("active_band_policy", "[mean_field]")
   }
 }
 
+
+// Helpers of the bz_symm mesh tests: all operations of the lattice with rows A (integer matrices M with entries
+// -1, 0, 1 that keep the metric g of the reciprocal lattice, M g M^T = g; identity first), the reciprocal lattice, the
+// irreducible points of the mesh (n + shift/2) / N under `ops` and time reversal as QE reduces them (an image counts if it
+// lies on the mesh), and a bz_symm built from them.
+namespace bz_mesh
+{
+  inline nda::array<double, 2> reciprocal(nda::array<double, 2> const& A) {
+    nda::matrix<double> Ai = nda::matrix<double>(A);
+    nda::inverse3_in_place(Ai);
+    nda::array<double, 2> B(3, 3);
+    for (int a = 0; a < 3; ++a)
+      for (int d = 0; d < 3; ++d) B(a, d) = 2.0 * 3.14159265358979 * Ai(d, a);
+    return B;
+  }
+
+  inline std::vector<utils::symm_op> lattice_ops(nda::array<double, 2> const& A) {
+    auto B = reciprocal(A);
+    nda::array<double, 2> g(3, 3);
+    for (int a = 0; a < 3; ++a)
+      for (int b = 0; b < 3; ++b) g(a, b) = B(a, 0) * B(b, 0) + B(a, 1) * B(b, 1) + B(a, 2) * B(b, 2);
+    std::vector<utils::symm_op> ops;
+    for (long code = 0; code < 19683; ++code) {
+      int M[3][3];
+      long c = code;
+      for (int i = 0; i < 9; ++i, c /= 3) M[i / 3][i % 3] = int(c % 3) - 1;
+      bool isometry = true;
+      for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) {
+          double x = 0.0;
+          for (int a = 0; a < 3; ++a)
+            for (int b = 0; b < 3; ++b) x += M[i][a] * g(a, b) * M[j][b];
+          isometry = isometry and std::abs(x - g(i, j)) < 1e-8;
+        }
+      if (not isometry) continue;
+      utils::symm_op op;
+      bool identity = true;
+      for (int i = 0; i < 3; ++i) {
+        op.ft(i) = 0.0;
+        for (int j = 0; j < 3; ++j) {
+          op.Rinv(i, j) = M[i][j];
+          identity = identity and M[i][j] == (i == j ? 1 : 0);
+        }
+      }
+      op.R = op.Rinv;
+      auto R_op = nda::make_matrix_view(op.R);
+      nda::inverse3_in_place(R_op);
+      ops.insert(identity ? ops.begin() : ops.end(), op);
+    }
+    return ops;
+  }
+
+  // crystal coordinates
+  inline std::vector<std::array<double, 3>> irreducible(std::vector<utils::symm_op> const& ops, std::array<long, 3> N,
+                                                        std::array<long, 3> shift = {0, 0, 0}) {
+    std::set<std::array<long, 3>> seen;
+    std::vector<std::array<double, 3>> reps;
+    for (long i = 0; i < N[0]; ++i)
+      for (long j = 0; j < N[1]; ++j)
+        for (long l = 0; l < N[2]; ++l) {
+          if (seen.count({i, j, l})) continue;
+          std::array<double, 3> k = {(i + 0.5 * shift[0]) / N[0], (j + 0.5 * shift[1]) / N[1], (l + 0.5 * shift[2]) / N[2]};
+          reps.push_back(k);
+          for (auto const& op : ops)
+            for (double sgn : {1.0, -1.0}) {
+              std::array<long, 3> y;
+              bool on_mesh = true;
+              for (int a = 0; a < 3; ++a) {
+                double x = 0.0;
+                for (int b = 0; b < 3; ++b) x += sgn * op.Rinv(b, a) * k[b];
+                double n = x * double(N[a]) - 0.5 * shift[a];
+                on_mesh = on_mesh and std::abs(n - std::round(n)) < 1e-6;
+                y[a] = ((std::llround(n) % N[a]) + N[a]) % N[a];
+              }
+              if (on_mesh) seen.insert(y);
+            }
+        }
+    return reps;
+  }
+
+  inline mf::bz_symm make_bz(utils::mpi_context_t<boost::mpi3::communicator>& mpi, nda::array<double, 2> const& A,
+                             std::array<long, 3> N, std::vector<std::array<double, 3>> const& reps,
+                             std::vector<utils::symm_op> const& ops) {
+    auto B = reciprocal(A);
+    nda::array<double, 2> kpts(long(reps.size()), 3);
+    for (long n = 0; n < long(reps.size()); ++n)
+      for (int d = 0; d < 3; ++d) kpts(n, d) = reps[n][0] * B(0, d) + reps[n][1] * B(1, d) + reps[n][2] * B(2, d);
+    nda::array<double, 1> grid = {double(N[0]), double(N[1]), double(N[2])};
+    return mf::bz_symm(mpi.comm, false, A, B, grid, kpts, ops, true);
+  }
+
+  inline nda::array<double, 2> const fcc = {{0.0, 0.5, 0.5}, {0.5, 0.0, 0.5}, {0.5, 0.5, 0.0}};
+  inline nda::array<double, 2> const hex = {{1.0, 0.0, 0.0}, {-0.5, 0.86602540378443865, 0.0}, {0.0, 0.0, 1.6}};
+}
+
+// bz_symm on a k mesh without Gamma, m x 2m x 2m shifted by (1/2,0,0) on the cell a1 = a (1,0,0), a2 = a (-1/2,1/2,0),
+// a3 = a (-1/2,0,1/2) with the 24 operations of T_d, built from the IBZ k. The full k list and the q list are compared
+// with the mesh sizes, the irreducible counts with the ones of the orbit count, and every q with the exact image
+// Q = +-R^{-T} Q_ibz of its representative (not modulo G), to 1e-12.
+TEST_CASE("bz_symm_shifted_mesh", "[mean_field]")
+{
+  using namespace bz_mesh;
+  auto& mpi = utils::make_unit_test_mpi_context();
+  nda::array<double, 2> A = {{1.0, 0.0, 0.0}, {-0.5, 0.5, 0.0}, {-0.5, 0.0, 0.5}};
+  nda::matrix<double> Am = nda::matrix<double>(A);
+  nda::matrix<double> Ai = Am;
+  nda::inverse3_in_place(Ai);
+
+  // T_d: signed permutations R of x, y, z with an even number of minus signs; in the crystal basis of the reciprocal
+  // lattice R acts as k -> A R A^{-1} k = Rinv^T k
+  std::vector<utils::symm_op> ops;
+  int perm[3] = {0, 1, 2};
+  do {
+    for (auto const& sg : std::vector<std::array<int, 3>>{{1, 1, 1}, {1, -1, -1}, {-1, 1, -1}, {-1, -1, 1}}) {
+      nda::matrix<double> R(3, 3);
+      R() = 0.0;
+      for (int i = 0; i < 3; ++i) R(i, perm[i]) = sg[i];
+      nda::matrix<double> M = Am * R * Ai;
+      utils::symm_op op;
+      for (int i = 0; i < 3; ++i) {
+        op.ft(i) = 0.0;
+        for (int j = 0; j < 3; ++j) op.Rinv(i, j) = std::round(M(j, i));
+      }
+      op.R = op.Rinv;
+      auto R_op = nda::make_matrix_view(op.R);
+      nda::inverse3_in_place(R_op);
+      // the identity is the first operation
+      bool identity = true;
+      for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) identity = identity and std::abs(M(i, j) - (i == j ? 1.0 : 0.0)) < 1e-8;
+      ops.insert(identity ? ops.begin() : ops.end(), op);
+    }
+  } while (std::next_permutation(perm, perm + 3));
+  REQUIRE(ops.size() == 24);
+
+  for (auto [m, nk_ibz, nq_ibz] : std::vector<std::array<long, 3>>{{2, 2, 6}, {3, 6, 10}, {4, 10, 19}}) {
+    std::array<long, 3> N = {m, 2 * m, 2 * m};
+    auto reps = irreducible(ops, N, {1, 0, 0});
+    REQUIRE(long(reps.size()) == nk_ibz);
+    auto symm = make_bz(*mpi, A, N, reps, ops);
+
+    long const nk = N[0] * N[1] * N[2];
+    REQUIRE(symm.nkpts == nk);
+    REQUIRE(symm.nqpts == nk);
+    REQUIRE(symm.nqpts_ibz == nq_ibz);
+    auto crys = [&](auto const& k_cart) {
+      std::array<double, 3> x = {0.0, 0.0, 0.0};
+      for (int a = 0; a < 3; ++a)
+        for (int d = 0; d < 3; ++d) x[a] += A(a, d) * k_cart(d) / (2.0 * 3.14159265358979);
+      return x;
+    };
+    auto all = nda::range::all;
+    double err_q = 0.0, err_k = 0.0;
+    for (long i = 0; i < nk; ++i) {
+      auto k = crys(symm.kpts(i, all));
+      for (int a = 0; a < 3; ++a) {
+        double n = N[a] * k[a] - (a == 0 ? 0.5 : 0.0);
+        err_k = std::max(err_k, std::abs(n - std::round(n)));
+      }
+      auto q = crys(symm.Qpts(i, all));
+      auto q_ibz = crys(symm.Qpts(symm.qp_to_ibz(i), all));
+      auto const& op = ops[symm.qp_symm(i)];
+      double sgn = symm.qp_trev(i) ? -1.0 : 1.0;
+      for (int a = 0; a < 3; ++a) {
+        double x = 0.0;
+        for (int b = 0; b < 3; ++b) x += sgn * op.Rinv(b, a) * q_ibz[b];
+        err_q = std::max(err_q, std::abs(q[a] - x));
+      }
+    }
+    app_log(2, "bz_symm_shifted_mesh m = {}: |k - mesh| = {}, |q - image of q_ibz| = {}", m, err_k, err_q);
+    CHECK(err_k < 1e-12);
+    CHECK(err_q < 1e-12);
+    // T_d keeps this shifted mesh: no operation is dropped
+    CHECK(symm.symm_list.size() == 24);
+  }
+}
+
+// bz_symm keeps the operations of the lattice that map the k mesh onto itself: all 48 of fcc on the cubic mesh 4^3, the 4
+// that keep 2x2x3, the 8 that keep 4x4x2 (the k list given is the set of representatives of the kept operations, so that
+// it generates the mesh), and all 24 of a hexagonal lattice on n x n x m. The kept list is a subset in the original order.
+TEST_CASE("bz_symm_mesh_filter", "[mean_field]")
+{
+  using namespace bz_mesh;
+  auto& mpi = utils::make_unit_test_mpi_context();
+  for (auto [A, N, nops, nkeep] : std::vector<std::tuple<nda::array<double, 2>, std::array<long, 3>, long, long>>{
+           {fcc, {4, 4, 4}, 48, 48}, {fcc, {2, 2, 3}, 48, 4}, {fcc, {4, 4, 2}, 48, 8},
+           {hex, {3, 3, 2}, 24, 24}, {hex, {4, 4, 3}, 24, 24}}) {
+    auto ops = lattice_ops(A);
+    REQUIRE(long(ops.size()) == nops);
+    std::vector<utils::symm_op> kept;
+    for (auto const& op : ops)
+      if (utils::symmetry_keeps_mesh(op, nda::array<long, 1>{N[0], N[1], N[2]}, {0, 0, 0}))
+        kept.push_back(op);
+    auto symm = make_bz(*mpi, A, N, irreducible(kept, N), ops);
+    CHECK(symm.nkpts == N[0] * N[1] * N[2]);
+    CHECK(long(symm.symm_list.size()) == nkeep);
+    for (size_t g = 0; g < symm.symm_list.size(); ++g)
+      CHECK(nda::max_element(nda::abs(symm.symm_list[g].Rinv - kept[g].Rinv)) < 1e-12);
+  }
+}
+
+// Stored Brillouin-zone maps (h5 files of augmented mean fields) whose operation list holds one that does not keep the mesh,
+// as older code wrote it: it is dropped on reading and the maps are renumbered. The file written here is that of fcc 2x2x3
+// with such an operation inserted at position 1.
+TEST_CASE("bz_symm_stored_maps", "[mean_field]")
+{
+  using namespace bz_mesh;
+  auto& mpi = utils::make_unit_test_mpi_context();
+  std::array<long, 3> N = {2, 2, 3};
+  auto ops = lattice_ops(fcc);
+  std::vector<utils::symm_op> kept, broken;
+  for (auto const& op : ops)
+    (utils::symmetry_keeps_mesh(op, nda::array<long, 1>{2, 2, 3}, {0, 0, 0}) ? kept : broken)
+        .push_back(op);
+  auto ref = make_bz(*mpi, fcc, N, irreducible(kept, N), ops);
+  auto old = ref;
+  old.symm_list.insert(old.symm_list.begin() + 1, broken[0]);
+  for (auto* map : {&old.kp_symm, &old.qp_symm, &old.qsymms})
+    for (auto& is : *map)
+      if (is > 0) ++is;
+  std::string file = "bz_symm_stored_maps.h5";
+  if (mpi->comm.root()) {
+    std::filesystem::remove(file);
+    h5::file f(file, 'a');
+    h5::group grp(f);
+    auto sgrp = grp.create_group("System");
+    old.save(sgrp);
+  }
+  mpi->comm.barrier();
+  mf::bz_symm read(file);
+  CHECK(read.symm_list.size() == ref.symm_list.size());
+  CHECK(read.kp_symm == ref.kp_symm);
+  CHECK(read.qp_symm == ref.qp_symm);
+  CHECK(read.qsymms == ref.qsymms);
+  CHECK(read.ks_to_k == ref.ks_to_k);
+  mpi->comm.barrier();
+  if (mpi->comm.root()) std::filesystem::remove(file);
+  mpi->comm.barrier();
+}
+
+// The irreducible points of fcc 2x2x4 under all 48 operations, as QE reduces them, do not generate the mesh with the
+// operations that keep it: bz_symm aborts. Run out of process, the pass condition is the message.
+TEST_CASE("bz_symm_mesh_not_unfoldable_abort", "[.mesh_abort]")
+{
+  using namespace bz_mesh;
+  auto& mpi = utils::make_unit_test_mpi_context();
+  auto ops = lattice_ops(fcc);
+  auto symm = make_bz(*mpi, fcc, {2, 2, 4}, irreducible(ops, {2, 2, 4}), ops);
+  app_log(2, "bz_symm_mesh_not_unfoldable_abort: not aborted, {} k points", symm.nkpts);
+}
 
 } // bdft_tests

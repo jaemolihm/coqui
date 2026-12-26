@@ -588,8 +588,8 @@ inline void log_pair_orbit_counts(auto& comm, long nrep) {
 
 /**
  * pair_orbit_maps_t of the local (P, Q) block for the points x_crys (n_x, 3) (crystal coordinates), on the full
- * Gamma-centered mesh kp_grid. Aborts if an image of a local pivot leaves the block (the layout is not cut at closed
- * pivot blocks) or if R_g^T x is not a mesh point. Called once per call by scr_coulomb_t::eval_Pi_rpa_perm (x = IBZ q),
+ * mesh kp_grid (Gamma-centered or half shifted). Aborts if an image of a local pivot leaves the block (the layout is not
+ * cut at closed pivot blocks) or if R_g^T x is not a mesh point. Called once per call by scr_coulomb_t::eval_Pi_rpa_perm (x = IBZ q),
  * gw_t::eval_Sigma_all_perm (x = IBZ k) and hf_t::thc_hf_Xqindep_perm (x = IBZ k), so that only one pair per orbit goes through the k<->R FFTs.
  * With a selection (pair_orbit_selection_t, for Hermitian matrices) only the orbits in selected block pairs get a column: the
  * unselected pairs are the conjugate transpose of selected ones, unpack_pair_orbits leaves them unset, and m.selected is their mask.
@@ -647,6 +647,8 @@ inline pair_orbit_maps_t make_pair_orbit_maps(pivot_symmetry_t const& ps, std::v
       m.pair_rep(iP, iQ) = selection and not m.selected(iP, iQ) ? 0 : column_of_pair(rep_key(iP, iQ) / Np - P_origin, rep_key(iP, iQ) % Np - Q_origin);
 
   // 3. source slot and theta of every (g, x)
+  // half shift s of the mesh of the list x_crys = (n + s/2) / N: the slot of a point is its n (zero for a q list)
+  auto const shift = utils::half_shift(x_crys(0, nda::range::all), kp_grid);
   m.src_slot = nda::array<long, 2>(nsym, nx);
   m.theta_P = nda::array<ComplexType, 3>(nsym, nx, NP);
   m.theta_Q_conj = nda::array<ComplexType, 3>(nsym, nx, NQ);
@@ -660,7 +662,7 @@ inline pair_orbit_maps_t make_pair_orbit_maps(pivot_symmetry_t const& ps, std::v
         y(a) = symm_list[g].R(0, a) * x_crys(ix, 0) + symm_list[g].R(1, a) * x_crys(ix, 1) + symm_list[g].R(2, a) * x_crys(ix, 2);
       std::array<long, 3> mi;
       for (int a = 0; a < 3; ++a) {
-        double md = y(a) * kp_grid(a);
+        double md = y(a) * kp_grid(a) - 0.5 * double(shift[a]);
         mi[a] = std::llround(md);
         utils::check(std::abs(md - double(mi[a])) < 1e-6, "make_pair_orbit_maps: R_g^T x is not a mesh point");
         mi[a] = ((mi[a] % kp_grid(a)) + kp_grid(a)) % kp_grid(a);

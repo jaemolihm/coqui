@@ -159,6 +159,12 @@ static auto const fun_25 = c2py::dispatcher_f_kw_t{c2py::cmethod(
     },
     "self", "dV", "q_cryst")};
 
+// recv
+static auto const fun_mf_recv = c2py::dispatcher_f_kw_t{c2py::cmethod(
+    [](coqui_py::Mf const &self) { return self.recv(); }, "self")};
+static const auto doc_mf_recv = fun_mf_recv.doc(
+    R"DOC(Reciprocal vectors b_a (rows), cartesian, (3, 3).)DOC");
+
 // kpts_crystal
 static auto const fun_26 = c2py::dispatcher_f_kw_t{c2py::cmethod(
     [](coqui_py::Mf const &self) { return self.kpts_crystal(); }, "self")};
@@ -335,6 +341,8 @@ PyMethodDef c2py::tp_methods<coqui_py::Mf>[] = {
      METH_VARARGS | METH_KEYWORDS, doc_d_24.c_str()},
     {"eph_vertex_local", (PyCFunction)c2py::pyfkw<fun_25>,
      METH_VARARGS | METH_KEYWORDS, doc_d_25.c_str()},
+    {"recv", (PyCFunction)c2py::pyfkw<fun_mf_recv>,
+     METH_VARARGS | METH_KEYWORDS, doc_mf_recv.c_str()},
     {"kpts_crystal", (PyCFunction)c2py::pyfkw<fun_26>,
      METH_VARARGS | METH_KEYWORDS, doc_d_26.c_str()},
     {"filename", (PyCFunction)c2py::pyfkw<fun_27>,

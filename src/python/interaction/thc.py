@@ -79,8 +79,8 @@ def make_thc_coulomb(mf, params):
           FFT (full-mesh complex FFT; the time-reversal partners of the computed
           k-points are filled by conjugation, two real columns per FFT) instead of
           dense matrix products. The result is the same up to round-off. Requires
-          the k-points to be the unshifted full Monkhorst-Pack mesh and host memory
-          with orbitals on an FFT grid (aborts otherwise); not stored in ``save``.
+          the k-points to be the full Monkhorst-Pack mesh, Gamma-centered or shifted
+          by half a step, and host memory with orbitals on an FFT grid (aborts otherwise); not stored in ``save``.
           The transforms treat the pair density as Hermitian over the k mesh, which
           needs three conditions, checked by the build (``use_fft_kR=False`` has none):
           (1) every k-point without a time-reversal partner in the mean field is a
@@ -335,8 +335,8 @@ def write_thc_h5(filename, X, Z, mpi=None):
     ============================== ========= ===================== =============================
 
     ``Z[q]`` is the per-cell ``V(q)``, **not** scaled by the number of k-points or by the cell
-    volume. q runs over the full k-list of the model file (no q symmetry, ``nq = nk``), in the same
-    order, so ``Z[iq] = V(q = kpts_crys[iq])``; the first entry is q = Gamma.
+    volume. q runs over the q points of the mean field, ``Qpts`` (no q symmetry, ``nq = nk``): for a model file
+    they are its k-list, in the same order. ``Z[iq] = V(q = Qpts[iq])``; the first entry is q = Gamma.
 
     The last three datasets are a workaround: they belong to ISDF (interpolating-point grid
     indices and the q->0 heads) and mean nothing for a model, but ``thc_reader_t::read()`` reads

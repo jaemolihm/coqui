@@ -176,6 +176,7 @@ struct qe_system
         input_file_type(input_file_type_),
         ndims(ndims_),
         nspin(nspin_),
+        nspin_in_basis(nspin),      // no choice in this backend
         npol(npol_),                  // no choice right now, hardcoded in QE
         npol_in_basis(npol),
         nbnd(eigval_.shape()[2]),

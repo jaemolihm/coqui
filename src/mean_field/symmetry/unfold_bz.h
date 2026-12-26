@@ -155,11 +155,13 @@ namespace mf {
   /// Collective read for symmetry-aware calculations on an unfolded mesh.
   parent_symmetry_t broadcast_parent_symmetry(boost::mpi3::communicator& comm, MF const& mf);
 
-  /// All parent operations in file order, expressed in the crystal basis.
+  /// The parent operations in the crystal basis, in order: all those of ps, or (comm overload, collective, for the
+  /// callers without stored indices into the list) those of the parent of mf that map the k mesh of mf onto itself.
   std::vector<utils::symm_op> parent_symmetry_ops(parent_symmetry_t const& ps, MF const& mf);
   std::vector<utils::symm_op> parent_symmetry_ops(boost::mpi3::communicator& comm, MF const& mf);
 
-  /// Build an identity-only full-BZ bz_symm preserving exact k-point order of `parent`.
+  /// Build an identity-only full-BZ bz_symm preserving exact k-point order of `parent` and, on a k mesh without Gamma, its q list
+  /// and q tables. Used by unfold_mf and by the parent_unfold_view reader.
   bz_symm make_identity_bz_symm(MF const& parent);
 
   /// Kohn-Sham matrix of an augmented `parent` at every k, H_full (nspin, nkpts, nb, nb) with nb <= parent.nbnd():

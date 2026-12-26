@@ -89,6 +89,41 @@ inline long find_kpoint(nda::ArrayOfRank<2> auto const& kpts_crys,
   return -1;
 }
 
+/**
+ * Half shift s of a k mesh, k = (n + s/2) / N in crystal coordinates, read off one of its points: s_a = 1 if 2 k_a N_a is
+ * an odd integer (1e-6), else 0. A point off both the Gamma-centred and the half-shifted mesh gives 0.
+ * Called by bz_symm to build the k mesh of a symmetry-reduced list and by fft_kR_t and make_pair_orbit_maps.
+ */
+inline std::array<long,3> half_shift(nda::ArrayOfRank<1> auto const& x_crys, nda::ArrayOfRank<1> auto const& kp_grid)
+{
+  std::array<long,3> s{0,0,0};
+  for(int a=0; a<3; ++a) {
+    double y = 2.0 * x_crys(a) * double(kp_grid(a));
+    long n = std::llround(y);
+    if(std::abs(y - double(n)) < 1e-6) s[a] = std::abs(n % 2);
+  }
+  return s;
+}
+
+/**
+ * Whether the operation maps the k mesh x = (n + s/2) / N (crystal coordinates) onto itself, x -> R^T x, i.e.
+ * y_a N_a - s_a/2 is an integer for y = R^T x and every integer n (1e-6). Called by bz_symm and parent_symmetry_ops, which
+ * drop the operations of the crystal that do not.
+ */
+inline bool symmetry_keeps_mesh(auto const& op, nda::ArrayOfRank<1> auto const& kp_grid, std::array<long,3> const& s)
+{
+  for(int a=0; a<3; ++a) {
+    double y0 = -0.5 * double(s[a]);   // y_a N_a - s_a/2 at n = 0
+    for(int b=0; b<3; ++b) {
+      double c = double(kp_grid(a)) * op.R(b,a) / double(kp_grid(b));   // change of y_a N_a with n_b
+      if(std::abs(c - std::round(c)) > 1e-6) return false;
+      y0 += 0.5 * c * double(s[b]);
+    }
+    if(std::abs(y0 - std::round(y0)) > 1e-6) return false;
+  }
+  return true;
+}
+
 /*
  * Flat index of grid point i (mod N) on an N0 x N1 x N2 grid: (i0*N1 + i1)*N2 + i2, each i_d wrapped to [0, N_d).
  */
@@ -482,6 +517,61 @@ nda::array<int,1> kp_grid_dims(nda::ArrayOfRank<2> auto const& kp)
     return nda::array<int,1>::zeros({3});
 }
 
+/**
+ * Miller indices n of every reciprocal vector G = sum_a n_a b_a (b_a: row a of recv) that makes |q + G| minimal (relative tolerance
+ * 1e-5: a lattice given to 6-7 digits separates equivalent vectors by 1e-6), in lexicographic order of n; n_a in {-4..4}, and a minimum
+ * on the edge of this range aborts. The q + G are the shortest vectors of the class of q modulo G: one inside the first zone,
+ * several on its boundary.
+ */
+std::vector<std::array<long, 3>> shortest_G(nda::ArrayOfRank<1> auto const& q_cart, nda::ArrayOfRank<2> auto const& recv)
+{
+  auto abs_qpG = [&](std::array<long, 3> const& n) {
+    double v2 = 0.0;
+    for(int d=0; d<3; ++d) {
+      double v = q_cart(d) + n[0]*recv(0,d) + n[1]*recv(1,d) + n[2]*recv(2,d);
+      v2 += v*v;
+    }
+    return std::sqrt(v2);
+  };
+  std::vector<std::array<long, 3>> all_G;
+  for(long i=-4; i<=4; ++i)
+    for(long j=-4; j<=4; ++j)
+      for(long k=-4; k<=4; ++k) all_G.push_back({i,j,k});
+  double abs_min = abs_qpG({0,0,0});
+  for(auto const& n : all_G) abs_min = std::min(abs_min, abs_qpG(n));
+  std::vector<std::array<long, 3>> G;
+  for(auto const& n : all_G)
+    if( abs_qpG(n) <= abs_min*(1.0 + 1e-5) + 1e-10 ) {
+      utils::check(std::abs(n[0]) < 4 and std::abs(n[1]) < 4 and std::abs(n[2]) < 4,
+                   "shortest_G: a shortest q + G of q = ({}, {}, {}) is at the edge of the search range |n_a| <= 4; use a reduced cell.",
+                   q_cart(0), q_cart(1), q_cart(2));
+      G.push_back(n);
+    }
+  return G;
+}
+
+/// |v|^2 of a cartesian vector v, e.g. the factor of the q -> 0 head for a row of thc_reader_t::head_qpts()
+double abs2_3d(nda::ArrayOfRank<1> auto const& v)
+{
+  return v(0)*v(0) + v(1)*v(1) + v(2)*v(2);
+}
+
+/**
+ * Cartesian vector of the q -> 0 head of q: q + G for the first G of shortest_G(q). It depends on q modulo G only; the other
+ * shortest vectors of a zone-boundary q are its equivalents. Used by the THC (head column of the interpolating vectors, |v|^2 of the head).
+ */
+nda::array<double, 1> head_vector(nda::ArrayOfRank<1> auto const& q_cart, nda::ArrayOfRank<2> auto const& recv)
+{
+  auto n = shortest_G(q_cart, recv).front();
+  nda::array<double, 1> v(3);
+  for(int d=0; d<3; ++d) v(d) = q_cart(d) + n[0]*recv(0,d) + n[1]*recv(1,d) + n[2]*recv(2,d);
+  return v;
+}
+
+/**
+ * Gamma-centered dim(0) x dim(1) x dim(2) q grid in crystal coordinates, in [-0.5, 0.5), with q = 0 as the first point (the THC pivot
+ * search takes q point 0 as q = 0). Called by bz_symm for a k mesh without Gamma, where the k list cannot serve as the q list.
+ */
 void generate_and_check_qgrid(nda::ArrayOfRank<1> auto const& dim,
                               nda::ArrayOfRank<2> auto & qp)
 {
@@ -510,6 +600,13 @@ void generate_and_check_qgrid(nda::ArrayOfRank<1> auto const& dim,
     }
   }	
   utils::check(ik==nq, "Internal Error: ik != nq, ik:{}, nq:{}",ik,nq);
+
+  // q = 0 is the point (i,j,k) = (0,0,0) of the loop above: exchange it with the first one
+  int iq0 = (-mni*int(dim(1)) - mnj)*int(dim(2)) - mnk;
+  for(int a=0; a<3; ++a) {
+    utils::check(qp(iq0,a) == 0.0, "Internal Error: q point {} is not q = 0",iq0);
+    std::swap(qp(0,a),qp(iq0,a));
+  }
 }
 
 void g2kin(nda::ArrayOfRank<1> auto const& kp,

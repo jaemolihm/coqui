@@ -294,8 +294,8 @@ TEST_CASE("fft_nda", "[fft]")
 
 
 #if defined(ENABLE_FFTW)
-// fft_kR_t::is_full_mp_mesh on a permuted full mesh, an IBZ-like subset, a half-shifted mesh and a
-// duplicated point.
+// fft_kR_t::is_full_mp_mesh on a permuted full mesh, an IBZ-like subset, a half-shifted mesh, a mesh shifted by a
+// quarter step and a duplicated point.
 TEST_CASE("fft_kR_mesh_check", "[fft]")
 {
   const std::array<long, 3> n = {2, 2, 3};
@@ -316,10 +316,12 @@ TEST_CASE("fft_kR_mesh_check", "[fft]")
   };
   auto kpts = make_kpts(nk, 0.0);
 
-  // (a) permuted full mesh; (b) subset; (c) half-shifted mesh; (d) duplicate point with the right count
+  // (a) permuted full mesh; (b) subset; (c) half-shifted mesh, accepted; quarter shift, rejected; (d) duplicate point with
+  // the right count
   REQUIRE(math::fft::fft_kR_t::is_full_mp_mesh(kpts, lattv, kp_grid));
   REQUIRE_FALSE(math::fft::fft_kR_t::is_full_mp_mesh(make_kpts(nk - 2, 0.0), lattv, kp_grid));
-  REQUIRE_FALSE(math::fft::fft_kR_t::is_full_mp_mesh(make_kpts(nk, 0.5), lattv, kp_grid));
+  REQUIRE(math::fft::fft_kR_t::is_full_mp_mesh(make_kpts(nk, 0.5), lattv, kp_grid));
+  REQUIRE_FALSE(math::fft::fft_kR_t::is_full_mp_mesh(make_kpts(nk, 0.25), lattv, kp_grid));
   auto kpts_dup = kpts;
   kpts_dup(nk - 1, nda::range::all) = kpts(0, nda::range::all);
   REQUIRE_FALSE(math::fft::fft_kR_t::is_full_mp_mesh(kpts_dup, lattv, kp_grid));
@@ -744,6 +746,187 @@ TEST_CASE("fft_kR_t k_to_q_pair_density", "[fft]")
 {
   check_fft_kR_pair_density({3,4,2});
   check_fft_kR_pair_density({4,4,4});
+}
+
+// fft_kR_t on meshes shifted by half a step, k = (n + s/2) / N, for every s != 0 and N = (3,6,6), (2,4,4), (3,4,5),
+// k listed in reversed slot order. Each transform vs the direct sum with the true phases e^{-+ik.R}, 0 <= R_a < N_a:
+// k_to_R returns e^{+ik0.R} times the sum (k0 = s/2N), k_to_mR e^{-ik0.R} times it, and R_to_k inverts k_to_R (also the
+// runs variants); half_to_real and real_to_half (73 columns, odd) and k_to_q_pair_density (q on the unshifted mesh,
+// time-reversal-reduced rows) return the sums themselves.
+TEST_CASE("fft_kR_shifted_mesh", "[fft]")
+{
+  const double tpi = 2.0 * M_PI;
+  using Arr = nda::array<ComplexType, 2>;
+  auto rel = [](auto const& a, auto const& b) { return nda::frobenius_norm(a - b) / nda::frobenius_norm(b); };
+  double err_max = 0.0;
+  for (std::array<long, 3> n : {std::array<long, 3>{3, 6, 6}, std::array<long, 3>{2, 4, 4}, std::array<long, 3>{3, 4, 5}}) {
+    const long nk = n[0]*n[1]*n[2];
+    const long nc = 73;
+    nda::array<double, 2> lattv = nda::eye<double>(3);
+    nda::array<long, 1> kp_grid = {n[0], n[1], n[2]};
+    auto ints = [&](long p) { return std::array<long, 3>{p / (n[1]*n[2]), (p / n[2]) % n[1], p % n[2]}; };
+    auto flat = [&](std::array<long, 3> const& m) {
+      return (((m[0] % n[0] + n[0]) % n[0]) * n[1] + (m[1] % n[1] + n[1]) % n[1]) * n[2] + (m[2] % n[2] + n[2]) % n[2];
+    };
+    for (int code = 1; code < 8; ++code) {
+      const std::array<long, 3> sh = {code & 1, (code >> 1) & 1, (code >> 2) & 1};
+      INFO("N = " << n[0] << n[1] << n[2] << ", s = " << sh[0] << sh[1] << sh[2]);
+      // k-point r is the mesh point of slot nk-1-r
+      auto slot_of = [&](long r) { return nk - 1 - r; };
+      nda::array<double, 2> kpts(nk, 3), qpts(nk, 3);
+      for (long r = 0; r < nk; ++r) {
+        auto m = ints(slot_of(r)), mq = ints(r);
+        for (int a = 0; a < 3; ++a) {
+          kpts(r, a) = tpi * (double(m[a]) + 0.5 * double(sh[a])) / double(n[a]);
+          qpts(r, a) = tpi * double(mq[a]) / double(n[a]);
+        }
+      }
+      math::fft::fft_kR_t fft(kpts, lattv, kp_grid);
+      REQUIRE(fft.shifted());
+      // e^{i sign k_p.R}: k_p the shifted point of slot p
+      auto phase = [&](long p, long R, double sign) {
+        auto m = ints(p), rr = ints(R);
+        double x = 0.0;
+        for (int a = 0; a < 3; ++a) x += tpi * (double(m[a]) + 0.5 * double(sh[a])) * double(rr[a]) / double(n[a]);
+        return std::exp(ComplexType(0.0, sign * x));
+      };
+      // -k of the point of slot p
+      auto minus = [&](long p) {
+        auto m = ints(p);
+        return flat({-m[0] - sh[0], -m[1] - sh[1], -m[2] - sh[2]});
+      };
+      for (long p = 0; p < nk; ++p) REQUIRE(fft.minus_slot(p) == minus(p));
+
+      // 1. k_to_R: e^{+ik0.R} (1/nk) sum_k e^{-ik.R} in(k); R_to_k inverts it
+      Arr in(nk, nc), out(nk, nc), back(nk, nc), ref(nk, nc);
+      utils::fillRandomArray(in, -1.0, 1.0);
+      ref() = 0.0;
+      for (long R = 0; R < nk; ++R) {
+        const ComplexType k0 = phase(0, R, 1.0);
+        for (long r = 0; r < nk; ++r)
+          for (long c = 0; c < nc; ++c) ref(R, c) += k0 * phase(slot_of(r), R, -1.0) * in(r, c) / double(nk);
+      }
+      fft.k_to_R(in, out);
+      fft.R_to_k(out, back);
+      err_max = std::max({err_max, rel(out, ref), rel(back, in)});
+      REQUIRE(rel(out, ref) < 1e-13);
+      REQUIRE(rel(back, in) < 1e-13);
+
+      // 1b. k_to_mR: e^{-ik0.R} (1/nk) sum_k e^{+ik.R} in(k)
+      Arr mout(nk, nc), mref(nk, nc);
+      mref() = 0.0;
+      for (long R = 0; R < nk; ++R) {
+        const ComplexType k0 = phase(0, R, -1.0);
+        for (long r = 0; r < nk; ++r)
+          for (long c = 0; c < nc; ++c) mref(R, c) += k0 * phase(slot_of(r), R, 1.0) * in(r, c) / double(nk);
+      }
+      fft.k_to_mR(in, mout);
+      err_max = std::max(err_max, rel(mout, mref));
+      REQUIRE(rel(mout, mref) < 1e-13);
+
+      // 1c. the runs overloads on the columns [3, 8) and [70, 73): the same values there, the other columns untouched
+      struct run_t { long c0, len; };
+      std::vector<run_t> runs = {{3, 5}, {70, 3}};
+      auto on_runs = [&](Arr const& full) {
+        Arr a(nk, nc);
+        a() = ComplexType(7.0);
+        for (auto const& run : runs) a(nda::range::all, nda::range(run.c0, run.c0 + run.len)) = full(nda::range::all, nda::range(run.c0, run.c0 + run.len));
+        return a;
+      };
+      Arr o_r(nk, nc), o_mR(nk, nc), o_k(nk, nc);
+      o_r() = ComplexType(7.0);
+      o_mR() = ComplexType(7.0);
+      o_k() = ComplexType(7.0);
+      fft.k_to_R(in, o_r, runs);
+      fft.k_to_mR(in, o_mR, runs);
+      fft.R_to_k(ref, o_k, runs);
+      REQUIRE(rel(o_r, on_runs(ref)) < 1e-13);
+      REQUIRE(rel(o_mR, on_runs(mref)) < 1e-13);
+      REQUIRE(rel(o_k, on_runs(in)) < 1e-13);
+
+      // 2. real x(R), X(slot p) = sum_R e^{+ik_p.R} x(R): X(-k) = conj X(k) and sum_p e^{-ik_p.R} X(p) = nk x(R)
+      nda::array<double, 2> x(nk, nc);
+      utils::fillRandomArray(x, -1.0, 1.0);
+      Arr X(nk, nc);
+      X() = 0.0;
+      for (long p = 0; p < nk; ++p)
+        for (long R = 0; R < nk; ++R) {
+          const ComplexType f = phase(p, R, 1.0);
+          for (long c = 0; c < nc; ++c) X(p, c) += f * x(R, c);
+        }
+      const long nkh = fft.nkpts_half();
+      Arr H(nkh, nc);
+      for (long p = 0; p < nk; ++p) {
+        long h = fft.half_row(fft.minus_slot(p));
+        if (h >= 0) H(h, nda::range::all) = X(p, nda::range::all);
+      }
+      nda::array<double, 2> x_out(nk, nc), nk_x(double(nk) * x);
+      fft.half_to_real(H, x_out);
+      err_max = std::max(err_max, rel(x_out, nk_x));
+      REQUIRE(rel(x_out, nk_x) < 1e-13);
+
+      // 3. real_to_half read with real_to_half_read_rows: Y(s) = sum_R e^{+ik_s.R} x(R) = X(s)
+      Arr Hr(nkh, nc), Y(nk, nc);
+      fft.real_to_half(x, Hr);
+      auto rows = fft.real_to_half_read_rows();
+      for (long p = 0; p < nk; ++p)
+        for (long c = 0; c < nc; ++c) {
+          auto [row, cj] = rows[p];
+          Y(p, c) = cj ? std::conj(Hr(row, c)) : Hr(row, c);
+        }
+      err_max = std::max(err_max, rel(Y, X));
+      REQUIRE(rel(Y, X) < 1e-13);
+
+      // 4. pair density: T_x(k) = sum_R e^{+ik.R} t_x(R), t_x real, rows k and -k given as one row and its image
+      //    (real T at the self-conjugate k); out(q) = sum_R e^{+iq.R} T_a(R) T_b(R), T_x(R) = t_x(R)
+      nda::array<double, 2> ta(nk, nc), tb(nk, nc);
+      utils::fillRandomArray(ta, -1.0, 1.0);
+      utils::fillRandomArray(tb, -1.0, 1.0);
+      std::vector<long> k_rows, k_conj;
+      for (long r = 0; r < nk; ++r) {
+        const long rm = nk - 1 - minus(slot_of(r));
+        if (rm < r) continue;
+        k_rows.push_back(r);
+        k_conj.push_back(rm == r ? -1 : rm);
+      }
+      const long nrow = k_rows.size();
+      nda::array<long, 1> k_of_row(nrow), kconj_of_row(nrow);
+      Arr Ta(nrow, nc), Tb(nrow, nc);
+      Ta() = 0.0;
+      Tb() = 0.0;
+      for (long i = 0; i < nrow; ++i) {
+        k_of_row(i) = k_rows[i];
+        kconj_of_row(i) = k_conj[i];
+        for (long R = 0; R < nk; ++R) {
+          const ComplexType f = phase(slot_of(k_rows[i]), R, 1.0);
+          for (long c = 0; c < nc; ++c) {
+            Ta(i, c) += f * ta(R, c);
+            Tb(i, c) += f * tb(R, c);
+          }
+        }
+      }
+      auto q_slot = math::fft::fft_kR_t::mesh_slots(qpts, lattv, kp_grid);
+      for (bool same_leg : {false, true}) {
+        Arr Z(nk, nc), Zref(nk, nc);
+        fft.k_to_q_pair_density(Ta, same_leg ? Ta : Tb, k_of_row, kconj_of_row, q_slot, Z);
+        Zref() = 0.0;
+        for (long q = 0; q < nk; ++q) {
+          auto mq = ints(q);
+          for (long R = 0; R < nk; ++R) {
+            auto rr = ints(R);
+            double xx = 0.0;
+            for (int a = 0; a < 3; ++a) xx += tpi * double(mq[a]) * double(rr[a]) / double(n[a]);
+            const ComplexType f = std::exp(ComplexType(0.0, xx));
+            for (long c = 0; c < nc; ++c) Zref(q, c) += f * ta(R, c) * (same_leg ? ta(R, c) : tb(R, c));
+          }
+        }
+        err_max = std::max(err_max, rel(Z, Zref));
+        REQUIRE(rel(Z, Zref) < 1e-12);
+      }
+      fft.take_trim_defect();
+    }
+  }
+  app_log(2, "fft_kR_shifted_mesh: largest relative error {}", err_max);
 }
 #endif
 

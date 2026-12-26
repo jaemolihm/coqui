@@ -1,0 +1,29 @@
+ &control
+    calculation = 'nscf',
+    prefix = 'pwscf',
+    outdir = './',
+    pseudo_dir = './',
+ /
+ &system
+    ibrav = 0, celldm(1) = 8.50,
+    nat = 2, ntyp = 2,
+    ecutwfc = 40,
+    occupations = 'fixed',
+   nbnd = 20,
+ /
+ &electrons
+    diagonalization = 'direct',
+    conv_thr = 1.0d-12,
+ /
+ATOMIC_SPECIES
+ Li 6.94  Li_ONCV_PBE-1.2.upf
+ H  1.008 H_ONCV_PBE-1.2.upf
+ATOMIC_POSITIONS alat
+ Li 0.00 0.00 0.00
+ H  0.25 0.25 0.25
+CELL_PARAMETERS alat
+  1.0 0.0 0.0
+ -0.5 0.5 0.0
+ -0.5 0.0 0.5
+K_POINTS automatic
+3 6 6 1 0 0

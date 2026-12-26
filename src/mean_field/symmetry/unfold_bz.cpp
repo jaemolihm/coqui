@@ -560,7 +560,18 @@ namespace {
     ft() = 0.0;
     std::vector<utils::symm_op> symm_list;
     symm_list.emplace_back(utils::symm_op{E, E, ft});
-    return bz_symm(mpi->comm, true, latt, recv, kp_grid, kpts, symm_list, false);
+    bz_symm symm(mpi->comm, true, latt, recv, kp_grid, kpts, symm_list, false);
+    // On a k mesh without Gamma a bz_symm generates its own q list, ordered as a grid and not as the q points of parent: take the
+    // list and the q tables of parent, so that q index j is the same point for both, as the THC view and the IBZ seeds of the
+    // response assume. Meshes with Gamma use the k list as q list, the same for both.
+    bool has_gamma = false;
+    for (long ik = 0; ik < kpts.extent(0); ++ik) has_gamma = has_gamma or nda::norm(kpts(ik, nda::range::all)) < 1e-6;
+    if (not has_gamma) {
+      symm.Qpts = parent.Qpts();
+      symm.qk_to_k2 = parent.qk_to_k2();
+      symm.qminus = parent.qminus();
+    }
+    return symm;
   }
 
   parent_symmetry_t parent_symmetry_from_mf(MF const& parent) {
@@ -600,23 +611,7 @@ namespace {
 
     // System of the unfolded mean field: full-BZ k list in the order of mf, identity as the only symmetry
     bdft::bdft_system sys(mf, filename, false);
-    {
-      nda::array<double,2> latt(3,3), recv(3,3);
-      latt() = mf.lattv();
-      recv() = mf.recv();
-      nda::array<double,1> kp_grid(3);
-      for (int i=0; i<3; ++i) kp_grid(i) = mf.kp_grid()(i);
-      nda::array<double,2> kpts(mf.kpts());
-      // Setup trivial symmetry (identity operation only)
-      nda::stack_array<double,3,3> E;
-      E() = 0.0;
-      for (int i=0; i<3; ++i) E(i,i) = 1.0;
-      nda::stack_array<double,3> ft;
-      ft() = 0.0;
-      std::vector<utils::symm_op> symm_list;
-      symm_list.emplace_back(utils::symm_op{E, E, ft});
-      sys._symm = bz_symm(mpi->comm, true, latt, recv, kp_grid, kpts, symm_list, false);
-    }
+    sys._symm = make_identity_bz_symm(mf);
     // k_weight of mf is per IBZ k; the unfolded mean field has nkpts equivalent k
     sys.k_weight = nda::array<double,1>(mf.nkpts(), 1.0/double(mf.nkpts()));
     long nkpts = mf.nkpts();
@@ -709,7 +704,13 @@ namespace {
   }
 
   std::vector<utils::symm_op> parent_symmetry_ops(boost::mpi3::communicator& comm, MF const& mf) {
-    return parent_symmetry_ops(broadcast_parent_symmetry(comm, mf), mf);
+    auto ops = parent_symmetry_ops(broadcast_parent_symmetry(comm, mf), mf);
+    // as bz_symm, drop the operations that do not map the k mesh onto itself (a file may store every operation of the
+    // parent); no stored index refers to this list
+    auto kp_grid = mf.kp_grid();
+    auto shift = utils::half_shift(mf.kpts_crystal()(0, nda::range::all), kp_grid);
+    std::erase_if(ops, [&](auto const& op) { return not utils::symmetry_keeps_mesh(op, kp_grid, shift); });
+    return ops;
   }
 
   std::vector<utils::symm_op> parent_symmetry_ops(parent_symmetry_t const& ps, MF const& mf) {

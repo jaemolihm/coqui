@@ -580,8 +580,8 @@ class thc
    *         else:
    *           - V_{\mu,\nu}: Distributed array with Coulomb matrix in the basis of interpolating vectors.
    *             dims: (nqpts_ibz, nIpts, nIpts), distributed along q and the columns v; u (rows) is whole.
-   *           - \zeta^{q}_{\mu}(G=0):
-   *           - \tilde{\zeta}^{q}_{\mu}(G=0):
+   *           - \zeta^{q}_{\mu}(G_q): G_q is the G of the shortest q + G (head_qpts)
+   *           - \tilde{\zeta}^{q}_{\mu}(G_q):
    */
   template<MEMORY_SPACE MEM = HOST_MEMORY, bool return_coul_matrix, typename Tensor_t, typename Tensor2_t>
   auto intvec_impl(nda::MemoryArrayOfRank<1> auto const& IPoints, 

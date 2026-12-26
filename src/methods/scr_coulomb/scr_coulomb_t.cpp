@@ -179,7 +179,7 @@ namespace solvers {
     mb_state.screen_type = _screen_type;
 
     if (h5_iter>=0) {
-      dump_eps_inv_head(eps_inv_head_q, eps_inv_head,
+      dump_eps_inv_head(eps_inv_head_q, eps_inv_head, thc.head_qpts(),
                         mb_state.coqui_prefix, h5_iter,
                         thc.mpi()->comm, *thc.MF());
     }
@@ -929,6 +929,7 @@ namespace solvers {
   template<typename comm_t>
   void scr_coulomb_t::dump_eps_inv_head(const nda::ArrayOfRank<2> auto &eps_inv_head_tq,
                                         const nda::ArrayOfRank<1> auto &eps_inv_head_t,
+                                        nda::array_const_view<double, 2> head_qpts,
                                         std::string coqui_h5_prefix, long iter,
                                         comm_t &comm, mf::MF &mf) {
     if (comm.root()) {
@@ -960,6 +961,7 @@ namespace solvers {
       nda::h5_write(iter_grp, "eps_inv_head_tq", eps_inv_head_tq, false);
       nda::h5_write(iter_grp, "eps_inv_head_w", eps_inv_head_w, false);
       nda::h5_write(iter_grp, "eps_inv_head_t", eps_inv_head_t, false);
+      nda::h5_write(iter_grp, "head_qpts", head_qpts, false);
     }
     comm.barrier();
   }
@@ -1006,7 +1008,7 @@ namespace solvers {
   // instantiate templates
   template void scr_coulomb_t::dump_eps_inv_head(
       const nda::array<ComplexType,2> &, const nda::array<ComplexType,1> &,
-      std::string, long, mpi3::communicator &, mf::MF &);
+      nda::array_const_view<double,2>, std::string, long, mpi3::communicator &, mf::MF &);
 
 
 }  // solvers

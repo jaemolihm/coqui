@@ -131,6 +131,71 @@ TEST_CASE("Qpt_maps_regular_grid", "[utilities][kpoint]") {
   }
 }
 
+// generate_and_check_qgrid (q list of a k mesh without Gamma) against the k differences of that mesh: q point 0 is q = 0, qk_to_k2(0, k) = k,
+// every k difference is in the q list.
+TEST_CASE("qgrid_without_gamma", "[utilities][kpoint]") {
+  auto world = boost::mpi3::environment::get_world_instance();
+  for (auto n : std::vector<std::array<long, 3>>{{2, 4, 4}, {3, 6, 6}, {4, 3, 2}, {1, 1, 5}}) {
+    const long nk = n[0] * n[1] * n[2];
+    auto k = make_grid(n, false, {0.5, 0, 0});
+    nda::array<int, 1> dim = {int(n[0]), int(n[1]), int(n[2])};
+    nda::array<double, 2> q(nk, 3);
+    utils::generate_and_check_qgrid(dim, q);
+    REQUIRE((q(0, 0) == 0.0 and q(0, 1) == 0.0 and q(0, 2) == 0.0));
+
+    nda::array<int, 2> qk(nk, nk);
+    nda::array<int, 1> qm(nk);
+    utils::calculate_Qpt_maps_bruteforce(world, k, q, qk, qm);   // aborts if a k difference is not in q
+    for (long ik = 0; ik < nk; ++ik) REQUIRE(qk(0, ik) == ik);
+  }
+}
+
+// symmetry_keeps_mesh on the 48 operations of the cubic group (signed permutations C of the cartesian axes), written as symm_op
+// in the crystal coordinates of a cell: on the cell a1 = (1,0,0), a2 = (-1/2,1/2,0), a3 = (-1/2,0,1/2) all of them keep the mesh
+// m x 2m x 2m shifted by (1/2,0,0); on the primitive fcc cell only 12 keep the mesh N^3 shifted by (1/2,1/2,1/2). On a shifted
+// mesh that is cubic in the reciprocal axes, the three-fold permutation moves the shift to another axis.
+TEST_CASE("symmetry_keeps_mesh", "[utilities][kpoint]") {
+  struct op_t { nda::stack_array<double, 3, 3> R; };
+  // the 48 operations for the cell with the lattice vectors of the rows of A: x' = M x for the crystal k, R = M^T
+  auto cubic_ops = [](nda::array<double, 2> const& A) {
+    nda::matrix<double> Am = nda::matrix<double>(A);   // x = A k_cart / 2 pi, so M = A C A^{-1}
+    nda::matrix<double> Ainv = Am;
+    nda::inverse3_in_place(Ainv);
+    std::vector<op_t> ops;
+    std::array<int, 3> perm = {0, 1, 2};
+    do {
+      for (int signs = 0; signs < 8; ++signs) {
+        nda::matrix<double> C(3, 3);
+        C() = 0.0;
+        for (int a = 0; a < 3; ++a) C(a, perm[a]) = (signs >> a) % 2 ? -1.0 : 1.0;
+        nda::matrix<double> M = Am * nda::matrix<double>(C * Ainv);
+        op_t op;
+        for (int a = 0; a < 3; ++a)
+          for (int b = 0; b < 3; ++b) op.R(a, b) = M(b, a);
+        ops.push_back(op);
+      }
+    } while (std::next_permutation(perm.begin(), perm.end()));
+    return ops;
+  };
+  auto count = [](std::vector<op_t> const& ops, nda::array<long, 1> const& grid, std::array<long, 3> s) {
+    long n = 0;
+    for (auto const& op : ops) n += utils::symmetry_keeps_mesh(op, grid, s);
+    return n;
+  };
+
+  auto cubic_cell = cubic_ops({{1.0, 0.0, 0.0}, {-0.5, 0.5, 0.0}, {-0.5, 0.0, 0.5}});
+  for (long m : {2, 3, 4}) {
+    nda::array<long, 1> grid = {m, 2 * m, 2 * m};
+    REQUIRE(count(cubic_cell, grid, {1, 0, 0}) == 48);
+  }
+  auto fcc = cubic_ops({{0.0, 0.5, 0.5}, {0.5, 0.0, 0.5}, {0.5, 0.5, 0.0}});
+  REQUIRE(count(fcc, {4, 4, 4}, {0, 0, 0}) == 48);
+  REQUIRE(count(fcc, {4, 4, 4}, {1, 1, 1}) == 12);
+  auto sc = cubic_ops({{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}});
+  REQUIRE(count(sc, {4, 4, 4}, {1, 1, 1}) == 48);
+  REQUIRE(count(sc, {4, 4, 4}, {1, 0, 0}) == 16);   // the operations that keep the x axis
+}
+
 // make_tr_pair_map on a permuted 4x4x4 mesh against a direct count: partner is the involution q -> -(q+Q), the fixed
 // points (2q = -Q mod 1) are their own representatives, and every other q has exactly one representative
 TEST_CASE("make_tr_pair_map", "[utilities][kpoint]") {

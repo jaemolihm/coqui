@@ -232,11 +232,13 @@ namespace solvers {
    * is real, and step 3 is the r2c transform fft_kR_t::real_to_half read through real_to_half_read_rows. Only the orbits in the selected block
    * pairs of pair_orbit_selection_t (unordered pair orbits) are computed, and Pi is unpacked in those block pairs only (the unselected block
    * pairs of the tile are not written: their content is undefined and no consumer reads it).
+   * The k and q meshes are two transforms: on a k mesh shifted by half a step, G_R carries the phase that makes it real (fft_kR_t) and the
+   * product G_R G_R is periodic in R, so Pi_R goes back on the q mesh, which holds Gamma.
    * If G_R_reps is not null, it is reset first, and the real G_R of step 2 of every local tau (before the Hadamard product) is copied into it, for
    * the self-energy of the same G (gw_t::eval_Sigma_all_perm; MBState::G_R_reps), when the cache and the other arrays alive with it fit in the
    * free memory of every node (fits_in_node_memory).
    * Called by scr_coulomb_t::eval_Pi_qdep / eval_Pi (screen_type "rpa") instead of eval_Pi_rpa_Rspace when
-   * _pivot_permutation. It needs THC pivots closed under the space group, the full Gamma-centered k mesh (FFT) and
+   * _pivot_permutation. It needs THC pivots closed under the space group, the full k and q meshes (FFT) and
    * more than one k-point. P and Q are cut at closed pivot blocks (orbit-aligned layout, Pi_tau_orbit_block), which
    * makes every permutation rank-local; W(tau) inherits this layout.
    */
@@ -310,9 +312,11 @@ namespace solvers {
 
     // 2. k <-> R transforms by FFT on the full k mesh
     utils::check(nkpts != 1 and math::fft::fft_kR_t::is_full_mp_mesh(MF->kpts(), MF->lattv(), MF->kp_grid()),
-                 "scr_coulomb_t::eval_Pi_rpa_perm: needs more than one k-point on the full Gamma-centered mesh (FFT)");
+                 "scr_coulomb_t::eval_Pi_rpa_perm: needs more than one k-point on the full Monkhorst-Pack mesh (FFT)");
     if (!_fft_k)
       _fft_k.emplace(MF->kpts(), MF->lattv(), MF->kp_grid());
+    if (!_fft_q)
+      _fft_q.emplace(MF->Qpts(), MF->lattv(), MF->kp_grid());
     // row of k-point ik in the representative arrays: its lexicographic mesh slot
     std::vector<long> k_row(nkpts);
     for (long ik = 0; ik < long(nkpts); ++ik) k_row[ik] = _fft_k->mesh_slot(ik);
@@ -344,7 +348,7 @@ namespace solvers {
     // Real R space: G(R) of the representatives is real, so G(k) is permuted to the rows of the half spectrum only and the transforms are
     // real ones
     auto half_rows = half_spectrum_rows(perm_rows, *_fft_k);
-    auto half_read_rows = _fft_k->real_to_half_read_rows();
+    auto half_read_rows = _fft_q->real_to_half_read_rows();   // Pi(q) is read on the q mesh
     // (nkpts_half, nrep): G(k) of the half spectrum before the c2r transform, Pi of the half spectrum after the r2c one
     nda::array<ComplexType, 2> G_half(_fft_k->nkpts_half(), nrep);
 
@@ -420,7 +424,7 @@ namespace solvers {
 
       // r2c transform to the half spectrum, then Pi(q_ibz) of every pair from the representatives
       _Timer.start("PI_FT_R");
-      _fft_k->real_to_half(Gp_real(0, all, all), G_half);
+      _fft_q->real_to_half(Gp_real(0, all, all), G_half);
       _Timer.stop("PI_FT_R");
       _Timer.start("PI_UNPACK_ORBITS");
       unpack_pair_orbits(G_half, Pi_tqPQ_loc(it, nda::ellipsis{}), orbits, &half_read_rows);

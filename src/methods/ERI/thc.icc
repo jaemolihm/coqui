@@ -2381,17 +2381,29 @@ auto thc::intvec_impl(nda::MemoryArrayOfRank<1> auto const& IPts,
 
   if constexpr (return_coul_matrix) {
 
+    // Head slot of every q: the column of the plane wave v = Q + G, the shortest vector of q (utils::head_vector). The slot g
+    // holds the plane wave G_q - Q of the interpolating vectors, whose conjugate is the head vector at Q - G_q, so G_q = -G.
+    std::vector<std::array<long,3>> head_G(nqpts_ibz);
+    nda::array<long,1> head_slot(nqpts_ibz);
+    for( long q=0; q<nqpts_ibz; ++q ) {
+      head_G[q] = utils::shortest_G(Q(q,all), mf->recv()).front();
+      // FFT slot of the Miller index -G, and its position in coul_slots
+      auto grid = rho_g.mesh();
+      long n = 0;
+      for( int a=0; a<3; ++a ) n = n*grid(a) + ((-head_G[q][a]) % grid(a) + grid(a)) % grid(a);
+      head_slot(q) = std::distance(coul_slots.begin(), std::find(coul_slots.begin(), coul_slots.end(), n));
+      utils::check(head_slot(q) < coul_slots.size(),
+                   "thc::intvec_impl: the plane wave of the q -> 0 head of iq = {} is outside the Coulomb sphere: increase ecut.", q);
+    }
+
     // 3. ζ(q,u,g) *= [slot g in S_q] under ecut_center = "q": S = ζ ζ^H, the head vectors, I(q,u,G) and the Coulomb
     // matrix below then all sum over S_q = {G : |G - Q|^2 <= 2 ecut} (the fit itself is column by column in G).
-    // The G = 0 slot is in every S_q, so the head vectors keep their meaning.
     if(ecut_center == "q") {
-      auto gv_to_fft_ = rho_g.gv_to_fft();
-      long g0_ = std::distance(gv_to_fft_.begin(), std::find(gv_to_fft_.begin(), gv_to_fft_.end(), 0));
       memory::unified_array<ComplexType,1> mask(coul_slots.size());
       for( auto [iq,q] : itertools::enumerate(Z_quG.local_range(0)) ) {
         auto [miller,gcart,in_sphere] = coulomb_sphere_labels(Q(q,all));
-        utils::check(in_sphere(g0_), "thc::intvec_impl: the G = 0 slot is outside the sphere |G - Q|^2 <= 2 ecut "
-                                     "at iq = {}: |Q| is larger than the cutoff radius.", q);
+        utils::check(in_sphere(head_slot(q)),
+                     "thc::intvec_impl: the plane wave of the q -> 0 head of iq = {} is outside the Coulomb sphere: increase ecut.", q);
         for( long g=0; g<coul_slots.size(); ++g ) mask(g) = (in_sphere(g) ? ComplexType(1.0) : ComplexType(0.0));
         auto Zl = Z_quG.local();
         for( auto iu : nda::range(Z_quG.local_shape()[1]) )
@@ -2411,21 +2423,15 @@ auto thc::intvec_impl(nda::MemoryArrayOfRank<1> auto const& IPts,
     Timer.start("ZBAR");
     auto Zloc = Z_quG.local();
 
-    // 4. Head vector chi_u(q,G=0) = conj(zeta_u(q,G=0)) of every q, on every rank (the rank owning the G = 0 column
+    // 4. Head vector chi_u(q) = conj(zeta_u(q, head slot)) of every q, on every rank (the rank owning the head column
     // of a pool fills it)
     Timer.start("ZBAR_head");
-    auto gv_to_fft = rho_g.gv_to_fft();
-    auto g_it = std::find(gv_to_fft.begin(), gv_to_fft.end(),0);
-    auto g0_idx = std::distance(gv_to_fft.begin(), g_it);
-    auto g0_vec = rho_g.g_vectors(g0_idx);
-    utils::check(g0_vec(0) == 0.0 and g0_vec(1) == 0.0 and g0_vec(2) == 0.0, "gvec({}) = ({},{},{}) != (0,0,0)",
-                 g0_idx, g0_vec(0), g0_vec(1), g0_vec(2));
 
     memory::array<MEM,ComplexType, 2> Z_qu(nqpts_ibz, nIpts);
     Z_qu() = 0.0;
     for (auto [iq, q]: itertools::enumerate(Z_quG.local_range(0))) {
       for (auto [ig, g]: itertools::enumerate(Z_quG.local_range(2))) {
-        if (g == g0_idx) {
+        if (g == head_slot(q)) {
           // convert from -q to q
           nda::tensor::assign(nda::conj(Zloc(iq,nda::range(Z_quG.local_range(1).size()),ig)),Z_qu(q, Z_quG.local_range(1)));
         }
@@ -2465,9 +2471,9 @@ auto thc::intvec_impl(nda::MemoryArrayOfRank<1> auto const& IPts,
     }
     // Per q of the pool:
     //   5. S(q,u,v) = sum_G ζ(q,u,G) conj(ζ(q,v,G)), summed over the pool, exactly Hermitian;
-    //   6. S [I | x] = [ζ | ζ(G=0)] for the owned columns I = S^-1 ζ (only if return_Sinv_Ivec) and, on one rank of
-    //      the pool per q, the dual head Zbar = conj(x), with ζ(G=0) = conj(chi). isdf_pivot_symmetry: ζ(G=0) and x averaged
-    //      over the operations that map q to q or -q without a reciprocal lattice vector (the others map G = 0 to another G)
+    //   6. S [I | x] = [ζ | ζ_head] for the owned columns I = S^-1 ζ (only if return_Sinv_Ivec) and, on one rank of
+    //      the pool per q, the dual head Zbar = conj(x), with ζ_head = conj(chi). isdf_pivot_symmetry: ζ_head and x averaged
+    //      over the operations that map v = q + G to v or -v (the others map the head's plane wave to another one)
     const long pool_size = q_intra_comm.size(), pool_rank = q_intra_comm.rank();
     for (auto [iq, q]: itertools::enumerate(Z_quG.local_range(0))) {
       Timer.start("ZBAR_gram");
@@ -2490,7 +2496,9 @@ auto thc::intvec_impl(nda::MemoryArrayOfRank<1> auto const& IPts,
           nda::array<ComplexType, 1> x(nIpts);
           x() = B(all, ncol_I);
           if (ps) {
-            auto rep = make_little_group_rep(*ps, symm_list, q_crys(q,all), false);
+            nda::array<double, 1> v_crys(3);
+            for (int a = 0; a < 3; ++a) v_crys(a) = q_crys(q,a) + head_G[q][a];
+            auto rep = make_little_group_rep(*ps, symm_list, v_crys, false);
             nda::array<ComplexType, 1> zeta0(nIpts);
             for (long iu = 0; iu < nIpts; ++iu) zeta0(iu) = std::conj(ComplexType(Z_qu(q,iu)));
             record_change(1, average_little_group_vector(rep, zeta0));

@@ -90,6 +90,12 @@ static auto const fun_9 = c2py::dispatcher_f_kw_t{c2py::cmethod(
 static auto const fun_10 = c2py::dispatcher_f_kw_t{c2py::cmethod(
     [](coqui_py::ThcCoulomb const &self) { return self.nqpts_ibz(); }, "self")};
 
+// head_qpts
+static auto const fun_thc_head_qpts = c2py::dispatcher_f_kw_t{c2py::cmethod(
+    [](coqui_py::ThcCoulomb const &self) { return self.head_qpts(); }, "self")};
+static const auto doc_thc_head_qpts = fun_thc_head_qpts.doc(
+    R"DOC(Cartesian vector q + G of the q -> 0 head of every IBZ q, (nqpts_ibz, 3).)DOC");
+
 // nspin
 static auto const fun_11 = c2py::dispatcher_f_kw_t{c2py::cmethod(
     [](coqui_py::ThcCoulomb const &self) { return self.nspin(); }, "self")};
@@ -158,6 +164,8 @@ PyMethodDef c2py::tp_methods<coqui_py::ThcCoulomb>[] = {
      doc_d_9.c_str()},
     {"nqpts_ibz", (PyCFunction)c2py::pyfkw<fun_10>,
      METH_VARARGS | METH_KEYWORDS, doc_d_10.c_str()},
+    {"head_qpts", (PyCFunction)c2py::pyfkw<fun_thc_head_qpts>,
+     METH_VARARGS | METH_KEYWORDS, doc_thc_head_qpts.c_str()},
     {"nspin", (PyCFunction)c2py::pyfkw<fun_11>, METH_VARARGS | METH_KEYWORDS,
      doc_d_11.c_str()},
     {"nspin_in_basis", (PyCFunction)c2py::pyfkw<fun_12>,

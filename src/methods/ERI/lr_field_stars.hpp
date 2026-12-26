@@ -203,7 +203,8 @@ struct lr_field_stars {
       for (long b = 0; b < nb_act; ++b) unit(b,b) -= 1.0;
       auto err = nda::frobenius_norm(res) / nda::frobenius_norm(xm);
       auto dev = nda::frobenius_norm(unit) / std::sqrt(double(nb_act));
-      utils::check(err < 1e-8 && dev < 1e-8, "field_ibz: k={} sewing fit {:.3e}, unitarity {:.3e}", i, err, dev);
+      utils::check(err < 1e-8 && dev < 1e-8, "field_ibz: k={} sewing fit {:.3e}, unitarity {:.3e}. Check the r grid of the DFT "
+                   "code: it must be mapped onto itself by the crystal symmetry.", i, err, dev);
     }
     sewing.all_reduce_parallel();
     app_log(2,"field_ibz: shared sewing {} actions, {:.6f} GiB/node",k.target.size(),

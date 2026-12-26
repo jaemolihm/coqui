@@ -267,7 +267,7 @@ thc_band_counts_t thc_band_counts(mf::MF& mf, ptree const& pt)
  *          alias-free, the mesh is enlarged (logged).
  *  - use_fft_kR: false. true replaces the dense k->R and R->q gemms of the ISDF build by FFTs (full-mesh c2c, the
  *          time-reversal partners are filled by conjugation; two real columns per FFT). Same result up to round-off. Aborts unless the
- *          k-points are the unshifted full Monkhorst-Pack mesh. Host memory with orbitals on an FFT grid only (aborts otherwise).
+ *          k-points are the full Monkhorst-Pack mesh, Gamma-centered or half shifted. Host memory with orbitals on an FFT grid only (aborts otherwise).
  *          The transforms treat T(k,u,r) as Hermitian over the mesh, which needs three conditions (use_fft_kR = false has none):
  *          (1) every k-point without a time-reversal partner in the mean field is a time-reversal invariant momentum (reduced
  *          coordinates 0 or 1/2), so a mean field without time-reversal pairs (noinv = true, unfolded, read-only) works only
@@ -1025,7 +1025,7 @@ void thc::print_timers()
   const double t_zbar = Timer.elapsed("ZBAR");
   app_log(2,"    S = ζζ^H, dual head, S^-1 ζ: {}",t_zbar);
   app_log(2,"      - S = ζζ^H (herk, pool all_reduce): {}",Timer.elapsed("ZBAR_gram"));
-  app_log(2,"      - solves S [I | x] = [ζ | ζ(G=0)] (local): {}",Timer.elapsed("ZBAR_solve"));
+  app_log(2,"      - solves S [I | x] = [ζ | ζ(head)] (local): {}",Timer.elapsed("ZBAR_solve"));
   app_log(2,"      - head vectors, dual head all_reduce: {}",Timer.elapsed("ZBAR_head"));
   app_log(2,"      - other (allocations, loop): {}",t_zbar - Timer.elapsed("ZBAR_gram") - Timer.elapsed("ZBAR_solve") -
                                              Timer.elapsed("ZBAR_head"));

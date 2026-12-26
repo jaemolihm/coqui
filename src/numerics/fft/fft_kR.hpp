@@ -36,6 +36,7 @@
 #include "configuration.hpp"
 #include "nda/nda.hpp"
 #include "utilities/check.hpp"
+#include "utilities/kpoint_utils.hpp"
 
 #if defined(ENABLE_FFTW)
 #include "numerics/fft/fft_define.hpp"
@@ -63,8 +64,12 @@ namespace fft {
  *   k_to_mR: out(R, c) = (1/nk) Σ_k e^{+i k·R} in(k, c)   [= gemm(conj(f_Rk), in)]
  *   R_to_k : out(k, c) =        Σ_R e^{+i k·R} in(R, c)   [= gemm(f_kR,  in)]
  *
- * Works only for a Gamma-centered, uniform, full Monkhorst-Pack mesh.
- * Otherwise the constructor errors.
+ * Works for a uniform, full Monkhorst-Pack mesh, Gamma-centered or shifted by half a step, k = (n + s/2) / N with
+ * s in {0,1}^3; otherwise the constructor errors. The FFT slot of k is n, so on a shifted mesh the complex transforms
+ * return Σ_n e^{-+2 pi i n·R/N} X(n) = e^{+-i k0·R} Σ_k e^{-+i k·R} X(k), k0 = s / (2N), with 0 <= R_a < N_a. The phase
+ * cancels in the products taken by the complex paths (G W -> Sigma, G conj(G) -> Pi), and every array multiplied by one
+ * of these has to come from the same transforms. The real transforms (half_to_real, real_to_half,
+ * k_to_q_pair_density) return the true real R-space arrays e^{-i k0·R} X~(R).
  */
 class fft_kR_t {
 public:
@@ -90,9 +95,19 @@ public:
                  "fft_kR_t: single-k (Γ-only) grid; the caller must handle this as a do-nothing copy");
 
     // Build _mesh_of_k and validate the grid (see validate_mesh).
-    const std::string mesh_error = validate_mesh(kpts_cart, lattv, kp_grid, _mesh_of_k);
+    const std::string mesh_error = validate_mesh(kpts_cart, lattv, kp_grid, _mesh_of_k, _half_shift);
     utils::check(mesh_error.empty(), "fft_kR_t: {}", mesh_error);
     _scratch.resize(_block, _nk + _scratch_pad);
+    // e^{-i k0·R} of the lexicographic R, k0 = s / (2N): takes e^{+i k0·R} X(R) of an FFT over the slots to X(R)
+    if (shifted()) {
+      _shift_phase.resize(_nk);
+      for (long p = 0; p < _nk; ++p) {
+        const std::array<long, 3> R = {p / (_n[2] * _n[1]), (p / _n[2]) % _n[1], p % _n[2]};
+        double x = 0.0;
+        for (int a = 0; a < 3; ++a) x += double(_half_shift[a] * R[a]) / double(_n[a]);
+        _shift_phase[p] = ComplexType(std::cos(M_PI * x), -std::sin(M_PI * x));
+      }
+    }
 #else
     (void)kpts_cart; (void)lattv; (void)kp_grid;
     utils::check(false, "fft_kR_t: requires an FFTW build");
@@ -100,11 +115,9 @@ public:
   }
 
   /**
-   * Can fft_kR_t be built on this k-point set? True iff it is the full Gamma-centered
-   * Monkhorst-Pack mesh (every point on the mesh, each mesh slot hit exactly once),
-   * i.e. exactly when the constructor does not abort. Never aborts.
-   * For MF->kpts() the symmetry class already enforces nkpts == prod(kp_grid) and a
-   * regular grid (bz_symmetry.hpp), so this returns false there only for a shifted mesh.
+   * Can fft_kR_t be built on this k-point set? True iff it is the full Monkhorst-Pack mesh, Gamma-centered or shifted
+   * by half a step (every point on the mesh, each mesh slot hit exactly once), i.e. exactly when the constructor does
+   * not abort. Never aborts.
    * @param kpts_cart - [INPUT] k-points in CARTESIAN coordinates (nk, 3)
    * @param lattv     - [INPUT] lattice vectors as rows (3, 3)
    * @param kp_grid   - [INPUT] MP mesh dimensions (3)
@@ -113,12 +126,13 @@ public:
                               ::nda::ArrayOfRank<2> auto const& lattv,
                               ::nda::ArrayOfRank<1> auto const& kp_grid) {
     std::vector<long> mesh_of_k;
-    return validate_mesh(kpts_cart, lattv, kp_grid, mesh_of_k).empty();
+    std::array<long, 3> half_shift;
+    return validate_mesh(kpts_cart, lattv, kp_grid, mesh_of_k, half_shift).empty();
   }
 
   /**
-   * Lexicographic mesh slot of every k-point of a list on the full Gamma-centered MP mesh (aborts otherwise, like the
-   * constructor). Gives the output rows of k_to_q_pair_density without building an engine on that list.
+   * Lexicographic mesh slot of every point of a list on the full Gamma-centered MP mesh (aborts otherwise, also on a
+   * shifted mesh: the callers pass q lists). Gives the output rows of k_to_q_pair_density without building an engine on that list.
    * @param kpts_cart - [INPUT] k-points in CARTESIAN coordinates (nk, 3)
    * @param lattv     - [INPUT] lattice vectors as rows (3, 3)
    * @param kp_grid   - [INPUT] MP mesh dimensions (3)
@@ -127,8 +141,10 @@ public:
                                           ::nda::ArrayOfRank<2> auto const& lattv,
                                           ::nda::ArrayOfRank<1> auto const& kp_grid) {
     std::vector<long> mesh_of_k;
-    const std::string mesh_error = validate_mesh(kpts_cart, lattv, kp_grid, mesh_of_k);
+    std::array<long, 3> half_shift;
+    const std::string mesh_error = validate_mesh(kpts_cart, lattv, kp_grid, mesh_of_k, half_shift);
     utils::check(mesh_error.empty(), "fft_kR_t::mesh_slots: {}", mesh_error);
+    utils::check(half_shift == std::array<long, 3>{0, 0, 0}, "fft_kR_t::mesh_slots: the list is a shifted mesh");
     ::nda::array<long, 1> slots(long(mesh_of_k.size()));
     for (long k = 0; k < slots.size(); ++k) slots(k) = mesh_of_k[k];
     return slots;
@@ -145,6 +161,12 @@ public:
     for (auto& [w, p] : _r2c_plans) impl::host::destroy_plan(p);
 #endif
   }
+
+  // On a mesh shifted by half a step, k = k0 + n/N with mesh slot n, the complex transforms (k_to_R, k_to_mR, R_to_k and their
+  // runs, mesh_ordered and clobber variants) are FFTs over the slots n, 0 <= R_a < N_a: k_to_R returns e^{+i k0·R} times the
+  // sum written below, k_to_mR e^{-i k0·R} times it, and R_to_k takes an input that carries e^{+i k0·R}. The factors cancel in
+  // G(R) conj G(R) and in (G(R) W(R)) -> k with W on the q mesh. The real transforms (half_to_real, real_to_half,
+  // k_to_q_pair_density) include the factor.
 
   /// out(R, c) = (1/nk) Σ_k e^{-i k·R} in(k, c)
   void k_to_R(::nda::MemoryArrayOfRank<2> auto const& in,
@@ -263,7 +285,7 @@ public:
     ComplexType* sb = same_leg ? sa : second_scratch();
     // mesh slot of -q of every output row, for the unpacking (1)
     std::vector<long> mq_slot(nq);
-    for (long r = 0; r < nq; ++r) mq_slot[r] = minus_slot(q_slot(r));
+    for (long r = 0; r < nq; ++r) mq_slot[r] = minus_slot(q_slot(r), _n, {0, 0, 0});   // the q mesh is not shifted
     for (long t = 0; t < ntile; ++t) {
       // 1. T_x(k, c) of the tile, k -> R on the packed rows: scratch(m, R) = T_{2m}(R) + i T_{2m+1}(R), T real
       const long b = width(t);
@@ -272,6 +294,13 @@ public:
       load(t, b, sa, sb, ld, slot_of_row, slot_conj_of_row);
       impl::host::fwdfft(plan, sa, sa);
       if (!same_leg) impl::host::fwdfft(plan, sb, sb);
+      // on a shifted k mesh, e^{-i k0·R} takes the transformed rows back to the real T(R), Z = T_a T_b is periodic in R
+      if (shifted())
+        for (long m = 0; m < npair; ++m)
+          for (long p = 0; p < _nk; ++p) {
+            sa[m * ld + p] *= _shift_phase[p];
+            if (!same_leg) sb[m * ld + p] *= _shift_phase[p];
+          }
       // 2. Y_m(R) = Z_{2m}(R) + i Z_{2m+1}(R), Z_j = T_{a,j} T_{b,j}, in place in the first scratch
       for (long m = 0; m < npair; ++m)
         for (long p = 0; p < _nk; ++p) {
@@ -378,11 +407,11 @@ public:
     return m2 <= _n[2] / 2 ? m01 * (_n[2] / 2 + 1) + m2 : -1;
   }
 
-  /// Mesh slot of -k for the k-point of mesh slot p.
-  long minus_slot(long p) const {
-    const long m2 = p % _n[2], m1 = (p / _n[2]) % _n[1], m0 = p / (_n[2] * _n[1]);
-    return (((_n[0] - m0) % _n[0]) * _n[1] + (_n[1] - m1) % _n[1]) * _n[2] + (_n[2] - m2) % _n[2];
-  }
+  /// Whether the mesh is shifted by half a step along some direction.
+  bool shifted() const { return _half_shift != std::array<long, 3>{0, 0, 0}; }
+
+  /// Mesh slot of -k for the k-point of mesh slot p: (-n - s) mod N.
+  long minus_slot(long p) const { return minus_slot(p, _n, _half_shift); }
 
   /**
    * For a real array X(R, c): row and conjugation of every mesh slot s for reading Y(s, c) = Σ_R e^{+i s·R} X(R, c) from the
@@ -475,13 +504,16 @@ private:
   /**
    * Map each k-point to its lexicographic MP-mesh slot and validate the grid.
    * Called by the constructor (which aborts on an error), by is_full_mp_mesh and by mesh_slots.
-   * @param mesh_of_k - [OUTPUT] mesh_of_k[k] = mesh slot of k-point k (valid if the result is empty)
-   * @return empty string if the points are the full Gamma-centered mesh, else the reason it is not
+   * @param mesh_of_k  - [OUTPUT] mesh_of_k[k] = mesh slot of k-point k (valid if the result is empty)
+   * @param half_shift - [OUTPUT] s of k = (n + s/2) / N, read off the first point (valid if the result is empty)
+   * @return empty string if the points are the full mesh, Gamma-centered or half shifted, else the reason it is not
    */
   static std::string validate_mesh(::nda::ArrayOfRank<2> auto const& kpts_cart,
                                    ::nda::ArrayOfRank<2> auto const& lattv,
                                    ::nda::ArrayOfRank<1> auto const& kp_grid,
-                                   std::vector<long>& mesh_of_k) {
+                                   std::vector<long>& mesh_of_k,
+                                   std::array<long, 3>& half_shift) {
+    half_shift = {0, 0, 0};
     const std::array<long, 3> n = {kp_grid(0), kp_grid(1), kp_grid(2)};
     const long nk = n[0] * n[1] * n[2];
     if (kpts_cart.shape(0) != nk)
@@ -491,18 +523,21 @@ private:
     constexpr double tol = 1e-8;
     mesh_of_k.assign(nk, 0);
     std::vector<bool> seen(nk, false);
+    // crystal coordinate of the k-point q along the direction i: k·a_i / 2π
+    auto crys = [&](long q, int i) {
+      return (kpts_cart(q, 0) * lattv(i, 0) + kpts_cart(q, 1) * lattv(i, 1) + kpts_cart(q, 2) * lattv(i, 2)) / tpi;
+    };
+    // the shift of the mesh, read off the first point
+    ::nda::stack_array<double, 3> k0 = {crys(0, 0), crys(0, 1), crys(0, 2)};
+    half_shift = utils::half_shift(k0, kp_grid);
     for (long q = 0; q < nk; ++q) {
       std::array<long, 3> m;
       for (int i = 0; i < 3; ++i) {
-        // crystal coordinate: k·a_i / 2π
-        double kcry = (kpts_cart(q, 0) * lattv(i, 0) +
-                       kpts_cart(q, 1) * lattv(i, 1) +
-                       kpts_cart(q, 2) * lattv(i, 2)) / tpi;
-        double md = kcry * n[i];
+        double md = crys(q, i) * n[i] - 0.5 * double(half_shift[i]);
         long mi = std::llround(md);
         if (std::abs(md - double(mi)) > tol)
-          return fmt::format("shifted / non-Monkhorst-Pack k-grid not supported "
-                             "(k-point not on the Gamma-centered MP mesh, crystal coord {})", md);
+          return fmt::format("non-Monkhorst-Pack k-grid or a shift other than half a step not supported "
+                             "(crystal coord times mesh, after the shift of the first point: {})", md);
         mi %= n[i];
         if (mi < 0) mi += n[i];
         m[i] = mi;
@@ -687,6 +722,7 @@ private:
    * Blocks of _pblock columns are copied to the scratch, transformed there and copied back.
    */
   void real_strided_fft(ComplexType* H, double* R, long nc, bool to_real) {
+    if (shifted()) { shifted_real_fft(H, R, nc, to_real); return; }
     const long nkh = nkpts_half(), ld = _pblock + _scratch_pad;
     if (_rscratch_h.size() == 0) { _rscratch_h.resize(nkh, ld); _rscratch_r.resize(_nk, ld); }
     ComplexType* Sh = _rscratch_h.data();
@@ -706,6 +742,74 @@ private:
         for (long h = 0; h < nkh; ++h) std::copy_n(Sh + h * ld, b, H + h * nc + c0);
       }
     }
+  }
+
+  /**
+   * real_strided_fft on a shifted mesh, where the FFT over the slots returns e^{+i k0·R} times the real X(R), so c2r/r2c
+   * do not apply: two real columns share one complex FFT over all nk slots. to_real: R_a + i R_b = e^{-i k0·R}
+   * FFT[X_a + i X_b], X read from H by real_to_half_read_rows. Else Y = e^{+i k0·R}-weighted inverse FFT of X_a + i X_b,
+   * Y_a(k) = [Y(k) + conj Y(-k)]/2, Y_b(k) = [Y(k) - conj Y(-k)]/2i, and row half_row(t) of H gets Y(minus_slot(t)).
+   * The half-spectrum row set holds k or -k for every k, as on a Gamma-centered mesh.
+   * Called by real_strided_fft (half_to_real, real_to_half).
+   */
+  void shifted_real_fft(ComplexType* H, double* R, long nc, bool to_real) {
+    const long ld = _pblock + _scratch_pad;
+    if (_pscratch.size() == 0) _pscratch.resize(_nk, ld);
+    ComplexType* S = _pscratch.data();
+    const auto rows = real_to_half_read_rows();
+    std::vector<long> mslot(_nk);
+    for (long p = 0; p < _nk; ++p) mslot[p] = minus_slot(p);
+    for (long c0 = 0; c0 < nc; c0 += 2 * _pblock) {
+      const long b = std::min(2 * _pblock, nc - c0);
+      const long npair = (b + 1) / 2;
+      auto& plan = strided_plan(npair, ld, S);
+      if (to_real) {
+        // 1. S(k, m) = X_a(k) + i X_b(k) of the columns a = c0 + 2m, b = a + 1
+        for (long p = 0; p < _nk; ++p) {
+          const auto [h, cj] = rows[p];
+          const ComplexType* x = H + h * nc + c0;
+          for (long m = 0; m < npair; ++m) {
+            const ComplexType xa = cj ? std::conj(x[2 * m]) : x[2 * m];
+            const ComplexType xb = 2 * m + 1 < b ? (cj ? std::conj(x[2 * m + 1]) : x[2 * m + 1]) : ComplexType(0.0);
+            S[p * ld + m] = ComplexType(xa.real() - xb.imag(), xa.imag() + xb.real());
+          }
+        }
+        impl::host::fwdfft(plan, S, S);
+        // 2. R_a + i R_b = e^{-i k0·R} S(R, m)
+        for (long p = 0; p < _nk; ++p)
+          for (long m = 0; m < npair; ++m) {
+            const ComplexType z = _shift_phase[p] * S[p * ld + m];
+            R[p * nc + c0 + 2 * m] = z.real();
+            if (2 * m + 1 < b) R[p * nc + c0 + 2 * m + 1] = z.imag();
+          }
+      } else {
+        // 1. S(R, m) = e^{+i k0·R} [X_a(R) + i X_b(R)]
+        for (long p = 0; p < _nk; ++p)
+          for (long m = 0; m < npair; ++m) {
+            const ComplexType x(R[p * nc + c0 + 2 * m], 2 * m + 1 < b ? R[p * nc + c0 + 2 * m + 1] : 0.0);
+            S[p * ld + m] = std::conj(_shift_phase[p]) * x;
+          }
+        // 2. Y(k) = Σ_R e^{+2 pi i n·R/N} S(R)
+        impl::host::invfft(plan, S, S);
+        // 3. unpack Y_a, Y_b at the points stored in the half spectrum
+        for (long t = 0; t < _nk; ++t) {
+          const long h = half_row(t);
+          if (h < 0) continue;
+          const long p = mslot[t];
+          for (long m = 0; m < npair; ++m) {
+            const ComplexType y = S[p * ld + m], yc = std::conj(S[mslot[p] * ld + m]);
+            H[h * nc + c0 + 2 * m] = 0.5 * (y + yc);
+            if (2 * m + 1 < b) H[h * nc + c0 + 2 * m + 1] = ComplexType(0.0, -0.5) * (y - yc);
+          }
+        }
+      }
+    }
+  }
+
+  // Mesh slot of -k for the point of slot p on the mesh N shifted by s/2: (-m - s) mod N.
+  static long minus_slot(long p, std::array<long, 3> const& n, std::array<long, 3> const& s) {
+    const long m2 = p % n[2], m1 = (p / n[2]) % n[1], m0 = p / (n[2] * n[1]);
+    return (((2 * n[0] - m0 - s[0]) % n[0]) * n[1] + (2 * n[1] - m1 - s[1]) % n[1]) * n[2] + (2 * n[2] - m2 - s[2]) % n[2];
   }
 
   // Plan of the real transform of `width` columns on the real scratch (_rscratch_h, _rscratch_r, both with element stride ld),
@@ -755,6 +859,8 @@ private:
   // maps the transposed writes to one cache set (transposes 1.6-2.6x slower in a micro-benchmark).
   static constexpr long _scratch_pad = 4;
   std::array<long, 3> _n = {0, 0, 0};     // MP mesh dimensions (n0, n1, n2)
+  std::array<long, 3> _half_shift = {0, 0, 0}; // s: the mesh points are (n + s/2) / N
+  std::vector<ComplexType> _shift_phase;  // e^{-i k0·R} per lexicographic R, k0 = s / (2N); empty if not shifted
   long _nk = 0;                           // total k-points = n0*n1*n2
   std::vector<long> _mesh_of_k;           // _mesh_of_k[k] = lexicographic mesh slot of input k-point k
   ::nda::array<ComplexType, 2> _scratch;  // (_block, _nk + _scratch_pad) k-contiguous transpose buffer for the FFT
