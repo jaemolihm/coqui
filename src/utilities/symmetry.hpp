@@ -454,7 +454,10 @@ auto generate_consistent_fft_mesh(nda::ArrayOfRank<1> auto mesh,
   //      Repeat until change stops
   int ndim = mesh.size();
   bool translations = has_translation(symm_list);
-  int nmax = (translations ? 20 : (ndim*(ndim-1))/2);
+  // Each pass applies every operation and only raises entries of the mesh. A value reaches the other coupled axes within
+  // ndim-1 passes; a raise to a multiple of a translation denominator adds at least one to it, and the denominators of
+  // crystallographic translations (2, 3, 4, 6) divide 12, so there are at most 12 raises.
+  int nmax = ndim * 12;
   nda::array<int, 1> new_mesh(mesh);
   bool changed = false;
   do 
@@ -462,7 +465,7 @@ auto generate_consistent_fft_mesh(nda::ArrayOfRank<1> auto mesh,
     changed = false;
     utils::check(nmax-- > 0, "Error: Failed to generate consistent fft grid."); 
     for( auto& S : symm_list )
-      changed = (changed or utils::generate_consistent_fft_mesh(new_mesh,(inverse?S.Rinv:S.R),tol));
+      changed = (utils::generate_consistent_fft_mesh(new_mesh,(inverse?S.Rinv:S.R),tol) or changed);
     if( not translations ) continue;
     // mesh_i t_i must be an integer: raise mesh_i to a multiple of the denominator of t_i
     for( auto& S : symm_list ) {

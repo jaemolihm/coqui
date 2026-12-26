@@ -132,6 +132,22 @@ TEST_CASE("symmetry_r_grid_partition", "[utilities][symmetry]") {
   REQUIRE(orbit.size() == 6);
 }
 
+// generate_consistent_fft_mesh of a list in which every operation couples one pair of axes (x<->y, y<->z): each pass applies
+// every operation, so (10,12,14) becomes (14,14,14) within the pass limit
+TEST_CASE("symmetry_fft_mesh_coupled_pairs", "[utilities][symmetry]") {
+  std::vector<utils::symm_op> ops;
+  for (auto const& perm : {std::array<int, 3>{1, 0, 2}, std::array<int, 3>{0, 2, 1}}) {
+    nda::stack_array<double, 3, 3> R;
+    nda::stack_array<double, 3> ft;
+    R() = 0.0;
+    ft() = 0.0;
+    for (int i = 0; i < 3; ++i) R(i, perm[i]) = 1.0;
+    utils::append_symm_op(ops, R, ft);
+  }
+  auto mesh = utils::generate_consistent_fft_mesh(nda::array<long, 1>{10, 12, 14}, ops, 1e-6, "test");
+  REQUIRE(mesh == nda::array<long, 1>{14, 14, 14});
+}
+
 // generate_consistent_fft_mesh raises the mesh until mesh_i t_i is an integer, for the operations and their inverses
 TEST_CASE("symmetry_fft_mesh_translations", "[utilities][symmetry]") {
   auto ops = p3121_ops();
