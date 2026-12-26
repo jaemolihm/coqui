@@ -1303,7 +1303,7 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& orig_thc, ptree const& pt,
   }
   state.opt_sG_tskij.reset();
   app_log(2, "run_lr_efield_calc: LR_INIT_LOAD_W {:.3f} s", init_timer.elapsed("LR_INIT_LOAD_W"));
-  lap("2a W operands (field W assembly: B3 solve, packing, bare Z) and aux checks");
+  lap("2a W operands (W assembly: parent IBZ W solve, packing, bare Z) and aux checks");
 
   efield_run run{.mpi = mpi, .thc = thc, .mf = *mf, .ft = ft, .state = state, .W = W, .lap = lap, .set = set,
                  .V_mskij = *opt_V_mskij, .settings = {}, .kernel_a = kernel_a, .kernel_x = kernel_x,

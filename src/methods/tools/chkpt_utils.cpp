@@ -769,7 +769,7 @@ void drop_lr_result_groups(mpi3::communicator& comm, std::string const& output, 
     for (std::string name : {"linear_response", "linear_response_efield"})
       if (root_grp.has_subgroup(name)) {
         H5Ldelete(h5::hid_t(root_grp), name.c_str(), H5P_DEFAULT);
-        app_log(1, "run_phonon_calc: removed {}/ of an earlier run from {}.mbpt.h5", name, output);
+        app_log(1, "chkpt: removed {}/ of an earlier run from {}.mbpt.h5", name, output);
       }
     if (!root_grp.has_subgroup("imaginary_fourier_transform")) write_iaft(root_grp, ft);
   }
