@@ -452,15 +452,15 @@ void lr_scr_coulomb_t::lr_dyson_W_in_place(
   };
   if (_blocks && _blocks->kept>=0) {
     // Lent matrices: guests solve in the ω plane of the node, or on ΔΠ rows sent to them (lr_w_irrep_cache::solve_lent)
-    utils::check(nq_loc==1 && _is_q_gamma && !weighted && !balance.active() && (shared || DeltaPi_loc.indexmap().is_contiguous()),
-                 "LR W: lent matrices require whole frequency rows of one q at Q = Γ");
+    utils::check(nq_loc==1 && !weighted && !balance.active() && (shared || DeltaPi_loc.indexmap().is_contiguous()),
+                 "LR W: lent matrices require whole frequency rows of one q");
     _blocks->solve_lent(comm, DeltaPi_loc.data(), origin[1]*nw_g + origin[0], shared, NP_loc, NQ_loc,
         [&](long iw) { solve(iw,0); },
         [&](long i, nda::array_view<ComplexType,2> matrix) {
-          // the guest's own leg on both sides, as for a kept row (dense: the received W)
+          // the guest's own legs, as for a kept row (dense: the received W)
           utils::check(index == size_t(_blocks->kept + i), "LR W: guest {} is not row {} of the cache", i, _blocks->kept + i);
-          auto& dense = _blocks->rows.at(index).right.dense_W;
-          lr_dyson_one(dense, matrix, dense);
+          auto& row = _blocks->rows.at(index);
+          lr_dyson_one((_is_q_gamma ? row.right : row.left).dense_W, matrix, row.right.dense_W);
         });
   } else if (weighted) {
     for (long id : weighted->own()) solve(weighted->w_of(id), weighted->local_q(id));
@@ -889,17 +889,18 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
     nda::array_view<ComplexType,4> local({num,1,n,n},&plane.local()(W_node.origin()[1],lo,0,0));
     memory::darray_view_t<nda::array<ComplexType,4>,mpi3::communicator> view(
         W_node.communicator(),W_node.grid(),W_node.global_shape(),W_node.origin(),W_node.block_size(),local);
-    if (_is_q_gamma) {
-      lr_dyson_W_in_place(view,W_node,W_node,*_balance,_W_full_borrowed,_W_full_borrowed,*_pool_comm,plane.local().data());
-      _Timer.start("LR_W_BLOCK_SETUP");
-      _blocks->share_blocks(thc,W_node,true,node_q);
-      _Timer.stop("LR_W_BLOCK_SETUP");
-    } else {
-      // Two legs, W_full(q+Q) on the rectangles of W_full(q): the split by estimated cost stays (lending moves one leg only)
+    // W_full(q+Q) on the same view; at Γ it is W_full(q)
+    std::optional<decltype(W_node)> W_left;
+    if (not _is_q_gamma) {
       utils::check(_W_qpQ, "solve_lr_dyson_W: W_full(q+Q) operand not prepared");
-      auto W_qpQ_node = _blocks->on_node(*_W_qpQ, mpi);
-      lr_dyson_W_in_place(view,W_node,W_qpQ_node,*_balance,_W_full_borrowed,_W_full_qpQ_borrowed,*_pool_comm);
+      W_left.emplace(_blocks->on_node(*_W_qpQ, mpi));
     }
+    lr_dyson_W_in_place(view,W_node,W_left ? *W_left : W_node,*_balance,_W_full_borrowed,
+                        _is_q_gamma ? _W_full_borrowed : _W_full_qpQ_borrowed,*_pool_comm,plane.local().data());
+    // the first product measures every rank, then matrices are lent between the ranks of the node
+    _Timer.start("LR_W_BLOCK_SETUP");
+    _blocks->share_blocks(thc,W_node,W_left ? &*W_left : nullptr,true,node_q);
+    _Timer.stop("LR_W_BLOCK_SETUP");
     _Timer.start("LR_W_FT_W_TO_TAU");
     plane.node_sync();
     transform(false);
@@ -940,16 +941,12 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
     _Timer.stop("LR_W_FREQ_ALLOC");
     math::nda::redistribute(dDeltaPi_wqPQ, local);
     _Timer.stop("LR_W_FREQ_COMM");
-    if (_is_q_gamma) {
-      lr_dyson_W_in_place(local, W, W, *_balance, _W_full_borrowed, _W_full_borrowed, *_pool_comm);
-      // Frequency layout without node planes: the first product measures every rank, then matrices are lent between ranks
-      _Timer.start("LR_W_BLOCK_SETUP");
-      _blocks->share_blocks(thc, W, false);
-      _Timer.stop("LR_W_BLOCK_SETUP");
-    } else {
-      // Two legs, W_full(q+Q) on the rectangles of W_full(q): the split by estimated cost stays (lending moves one leg only)
-      lr_dyson_W_in_place(local, W, *_W_qpQ, *_balance, _W_full_borrowed, _W_full_qpQ_borrowed, *_pool_comm);
-    }
+    lr_dyson_W_in_place(local, W, _is_q_gamma ? W : *_W_qpQ, *_balance, _W_full_borrowed,
+                        _is_q_gamma ? _W_full_borrowed : _W_full_qpQ_borrowed, *_pool_comm);
+    // Frequency layout without node planes: the first product measures every rank, then matrices are lent between ranks
+    _Timer.start("LR_W_BLOCK_SETUP");
+    _blocks->share_blocks(thc, W, _is_q_gamma ? nullptr : _W_qpQ, false);
+    _Timer.stop("LR_W_BLOCK_SETUP");
     _Timer.start("LR_W_FREQ_COMM");
     math::nda::redistribute(local, dDeltaPi_wqPQ);
     _Timer.stop("LR_W_FREQ_COMM");

@@ -93,6 +93,7 @@ struct lr_w_irrep_cache {
   /// Response stars: every leg is read from these blocks and the W operands carry the layout only (no pivot elements)
   std::shared_ptr<lr_w_parent_blocks const> parent;
   std::vector<long> representatives;
+  std::vector<long> left_q;   ///< q+Q of every q (set by build); empty: Q = Γ, a matrix has the right leg only
   std::optional<wq_weighted_balance_t> schedule;
 
   // At more ranks than q slots of the Dyson, split each q into contiguous
@@ -352,9 +353,11 @@ struct lr_w_irrep_cache {
   double predicted_ratio = 1;             ///< max/mean over the ranks of the load predicted after lending
   bool imbalance_reported = false;        ///< true once lr_dyson_W_in_place has logged a measured max/mean above the prediction
 
-  void share_blocks(auto& thc, auto const& W, bool in_node_planes, std::vector<long> const& slot_of = {}) {
+  template<typename matrices_t>
+  void share_blocks(auto& thc, matrices_t const& W, matrices_t const* W_left, bool in_node_planes,
+                    std::vector<long> const& slot_of = {}) {
     if (kept>=0) return;
-    lend_checked(W,basis_lookup(thc,*W.communicator()),in_node_planes,{},slot_of);
+    lend_checked(W,basis_lookup(thc,*W.communicator()),in_node_planes,{},slot_of,W_left);
   }
 
   /// Chooses, from the measured time `sample` of every rank, which matrices (the last rows of the heaviest ranks) other ranks solve,
@@ -363,11 +366,14 @@ struct lr_w_irrep_cache {
   /// The heaviest donor gives one matrix to the lightest rank of its own node; another node receives it only if its lightest
   /// rank is lighter by `internode_margin`. A node receives at most `max_node_bytes` of legs and of guest ΔΠ buffers.
   /// The assignment is computed from the allgathered samples, so every rank finds the same loans.
+  /// `W` and `W_left`: the operands W(q) and W(q+Q) of the matrices of this rank (W_left is null at Γ and read only for dense
+  /// left legs). A lent matrix takes every leg it has: the projected blocks of a leg, or else its dense W.
   /// `in_node_planes`: the ΔΠ rows are in the ω plane of the node (guests read and write them in place), otherwise
   /// `solve_lent` sends them to the guest ranks. `node_of`: node id of every rank, empty to take it from the shared-memory split of the communicator.
   /// `slot_of`: the q slot of each q index of W (node_q of the node for a view of on_node), empty: the index is the slot.
-  void lend_checked(auto const& W, auto&& basis, bool in_node_planes, std::vector<long> node_of = {},
-                    std::vector<long> const& slot_of = {}) {
+  template<typename matrices_t>
+  void lend_checked(matrices_t const& W, auto&& basis, bool in_node_planes, std::vector<long> node_of = {},
+                    std::vector<long> const& slot_of = {}, matrices_t const* W_left = nullptr) {
     // q label of the q index j of W
     auto physical = [&](long j) {
       const long slot = slot_of.empty() ? j : slot_of[j];
@@ -377,13 +383,22 @@ struct lr_w_irrep_cache {
     const long ranks=comm.size(), me=comm.rank(), nw=W.global_shape()[0];
     const long id=W.origin()[1]*nw+W.origin()[0];
     utils::check(!rows.empty() && long(rows.size())==W.local_shape()[0], "LR W owner extent changed");
-    // 1 if every matrix of this rank has a projected right leg; a dense matrix is lent as a whole matrix
-    long projected_rank = std::all_of(rows.begin(),rows.end(),[](auto const& e){ return e.right.basis!=nullptr; }) ? 1 : 0;
+    // The legs of a matrix: s = 0 is W(q), s = 1 is W(q+Q) (Q != Γ)
+    const long nlegs = left_q.empty() ? 1 : 2;
+    auto leg_of = [](entry& e, long s) -> lr_w_leg& { return s == 0 ? e.right : e.left; };
+    auto leg_q = [&](long s, long q) { return s == 0 ? q : left_q[q]; };
     const long dense_mat_bytes = W.global_shape()[2] * W.global_shape()[3] * long(sizeof(ComplexType));
-    // bytes of the leg of one matrix of this rank (all its matrices belong to one q)
-    auto const& leg0 = rows.front().right;
-    long leg_bytes = projected_rank ? long(sizeof(ComplexType)*leg0.blocks.size() + sizeof(double)*leg0.real_blocks.size()) : dense_mat_bytes;
-    long info[4]={id,long(rows.size()),projected_rank,leg_bytes};
+    // bit s: every matrix of this rank has a projected leg s (else the dense W of that leg is lent); and the bytes of the
+    // legs of one matrix (all matrices of a rank belong to one q)
+    long projected = 0, leg_bytes = 0;
+    for (long s = 0; s < nlegs; ++s) {
+      auto const& leg0 = leg_of(rows.front(), s);
+      if (std::all_of(rows.begin(),rows.end(),[&](entry& e){ return leg_of(e, s).basis!=nullptr; })) {
+        projected |= 1L << s;
+        leg_bytes += long(sizeof(ComplexType)*leg0.blocks.size() + sizeof(double)*leg0.real_blocks.size());
+      } else leg_bytes += dense_mat_bytes;
+    }
+    long info[4]={id,long(rows.size()),projected,leg_bytes};
     std::vector<std::array<long,4>> all(ranks);
     MPI_Allgather(info,4,MPI_LONG,all.data(),4,MPI_LONG,comm.get());
     if (node_of.empty()) {
@@ -456,7 +471,6 @@ struct lr_w_irrep_cache {
       long other=me==r ? peer : r;
       if (checked[other]) continue;  // Each donor has exactly one q.
       checked[other]=true;
-      auto const& b=me==r ? *rows.front().right.basis : basis(physical(slot/nw));
       auto verify=[&]<typename T>(std::vector<T> const& v) {
         if (me==r) {
           utils::check(v.size()<=INT_MAX/sizeof(T),"LR W basis exceeds MPI count");
@@ -472,14 +486,18 @@ struct lr_w_irrep_cache {
           if (incoming!=v) bad_donor[r]=1;
         }
       };
-      verify(b.col_ptr);
-      verify(b.row);
-      verify(b.val);
-      verify(b.irrep_dim);
-      verify(b.irrep_mult);
-      verify(b.col0);
-      verify(b.z_block_offset);
-      verify(b.irrep_kind);
+      for (long s = 0; s < nlegs; ++s) {
+        if (!(all[r][2] >> s & 1)) continue;
+        auto const& b = me==r ? *leg_of(rows.front(), s).basis : basis(leg_q(s, physical(slot/nw)));
+        verify(b.col_ptr);
+        verify(b.row);
+        verify(b.val);
+        verify(b.irrep_dim);
+        verify(b.irrep_mult);
+        verify(b.col0);
+        verify(b.z_block_offset);
+        verify(b.irrep_kind);
+      }
     }
     MPI_Allreduce(MPI_IN_PLACE,bad_donor.data(),int(ranks),MPI_INT,MPI_MAX,comm.get());
     for (long r = 0; r < ranks; ++r)
@@ -502,51 +520,53 @@ struct lr_w_irrep_cache {
     loans = std::move(moves);
     for (long k = 0; k < long(loans.size()); ++k) {
       auto [r,peer,slot] = loans[k];
-      if (!all[r][2]) {
-        ++n_dense;
-        const long n2 = W.global_shape()[2] * W.global_shape()[3];
-        utils::check(n2 <= INT_MAX, "LR W dense matrix exceeds MPI count");
-        if (me == r) {
-          auto mat = W.local()(kept - 1, 0, nda::ellipsis{});
-          MPI_Send(mat.data(), int(n2), MPI_CXX_DOUBLE_COMPLEX, peer, 1, comm.get());
-          rows.pop_back();
-          --kept;
-        } else if (me == peer) {
-          auto& leg = rows.emplace_back().right;
-          leg.dense_W.resize(W.global_shape()[2], W.global_shape()[3]);
-          MPI_Recv(leg.dense_W.data(), int(n2), MPI_CXX_DOUBLE_COMPLEX, r, 1, comm.get(), MPI_STATUS_IGNORE);
-          guest_loan.push_back(k);
-        }
+      if (me != r && me != peer) {
+        for (long s = 0; s < nlegs; ++s) (all[r][2] >> s & 1 ? n_projected : n_dense) += 1;
         continue;
       }
-      ++n_projected;
-      if (parent) {
-        if (me==r) {
-          rows.pop_back();
-          --kept;
-        } else if (me==peer) {
-          auto& leg=rows.emplace_back().right;
-          const long q=physical(slot/nw);
-          parent->set_leg(leg,basis(q),q,slot%nw);
-          guest_loan.push_back(k);
+      entry* guest = me == peer ? &rows.emplace_back() : nullptr;
+      for (long s = 0; s < nlegs; ++s) {
+        if (!(all[r][2] >> s & 1)) {
+          // dense leg: the W matrix of the last kept row of the donor
+          ++n_dense;
+          const long n2 = W.global_shape()[2] * W.global_shape()[3];
+          utils::check(n2 <= INT_MAX, "LR W dense matrix exceeds MPI count");
+          if (guest) {
+            auto& dense = leg_of(*guest, s).dense_W;
+            dense.resize(W.global_shape()[2], W.global_shape()[3]);
+            MPI_Recv(dense.data(), int(n2), MPI_CXX_DOUBLE_COMPLEX, r, 1, comm.get(), MPI_STATUS_IGNORE);
+          } else {
+            auto mat = (s == 0 ? W : *W_left).local()(kept - 1, 0, nda::ellipsis{});
+            MPI_Send(mat.data(), int(n2), MPI_CXX_DOUBLE_COMPLEX, peer, 1, comm.get());
+          }
+          continue;
         }
-        continue;
-      }
-      if (me==r) {
-        auto& leg=rows.back().right;
+        ++n_projected;
+        if (parent) {
+          if (guest) {
+            const long q=leg_q(s, physical(slot/nw));
+            parent->set_leg(leg_of(*guest, s),basis(q),q,slot%nw);
+          }
+          continue;
+        }
+        auto& leg = leg_of(guest ? *guest : rows.back(), s);
+        if (guest) {
+          leg.basis=&basis(leg_q(s, physical(slot/nw)));
+          leg.allocate_blocks(*leg.basis);
+        }
         utils::check(leg.blocks.size()<=INT_MAX && leg.real_blocks.size()<=INT_MAX,"LR W projected block exceeds MPI count");
-        MPI_Send(leg.blocks.data(),int(leg.blocks.size()),MPI_CXX_DOUBLE_COMPLEX,peer,0,comm.get());
-        MPI_Send(leg.real_blocks.data(),int(leg.real_blocks.size()),MPI_DOUBLE,peer,2,comm.get());
+        if (guest) {
+          MPI_Recv(leg.blocks.data(),int(leg.blocks.size()),MPI_CXX_DOUBLE_COMPLEX,r,0,comm.get(),MPI_STATUS_IGNORE);
+          MPI_Recv(leg.real_blocks.data(),int(leg.real_blocks.size()),MPI_DOUBLE,r,2,comm.get(),MPI_STATUS_IGNORE);
+        } else {
+          MPI_Send(leg.blocks.data(),int(leg.blocks.size()),MPI_CXX_DOUBLE_COMPLEX,peer,0,comm.get());
+          MPI_Send(leg.real_blocks.data(),int(leg.real_blocks.size()),MPI_DOUBLE,peer,2,comm.get());
+        }
+      }
+      if (guest) guest_loan.push_back(k);
+      else {
         rows.pop_back();
         --kept;
-      } else if (me==peer) {
-        auto& leg=rows.emplace_back().right;
-        leg.basis=&basis(physical(slot/nw));
-        leg.allocate_blocks(*leg.basis);
-        utils::check(leg.blocks.size()<=INT_MAX && leg.real_blocks.size()<=INT_MAX,"LR W projected block exceeds MPI count");
-        MPI_Recv(leg.blocks.data(),int(leg.blocks.size()),MPI_CXX_DOUBLE_COMPLEX,r,0,comm.get(),MPI_STATUS_IGNORE);
-        MPI_Recv(leg.real_blocks.data(),int(leg.real_blocks.size()),MPI_DOUBLE,r,2,comm.get(),MPI_STATUS_IGNORE);
-        guest_loan.push_back(k);
       }
     }
     auto gib = [](auto bytes) { return double(bytes)/(1L<<30); };
@@ -555,9 +575,9 @@ struct lr_w_irrep_cache {
     for (auto const& [node,bytes] : dP_node_bytes) { dP_total += bytes; dP_node_max = std::max(dP_node_max,bytes); }
     const std::string legs = parent ? std::string("no legs sent")
         : fmt::format("legs {:.2f} GiB (at most {:.2f} per node)", gib(legs_total), gib(legs_node_max));
-    app_log(2,"LR W lending: {} projected + {} dense matrices lent, {} of them to another node; {}, "
+    app_log(2,"LR W lending: {} matrices lent ({} projected + {} dense legs), {} of them to another node; {}, "
               "guest ΔΠ {:.2f} GiB per call ({}, at most {:.2f} per node); max/mean over the ranks measured {:.3f} -> predicted {:.3f}",
-            n_projected, n_dense, internode, legs, gib(dP_total),
+            loans.size(), n_projected, n_dense, internode, legs, gib(dP_total),
             in_node_planes ? "in the shared plane, no transfer" : "sent and returned every call", gib(dP_node_max),
             before/mean, predicted_ratio);
   }
@@ -614,6 +634,7 @@ struct lr_w_irrep_cache {
   void build(auto& thc, auto const& W, auto const* Wp, auto& Wb, auto& Wpb,
              std::vector<long> const& reps, auto const& kpq, bool on_stars) {
     representatives = reps;
+    if (Wp) left_q.assign(kpq.begin(), kpq.end());
     auto& comm = *W.communicator();
     auto basis=basis_lookup(thc,comm);
     long n=thc.Np();

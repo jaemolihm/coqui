@@ -584,7 +584,7 @@ void lr_driver::allocate_dG_R_caches(const lr_params& p, long field_slots, long 
   const double bytes_W = planes ? (blocks->omega_plane ? 0.0 : (one_host ? 1.0 : 2.0) * bytes_dPi) : (staged ? 4.0 : 2.0) * bytes_dPi;
   // W lending (lr_w_irrep_cache::lend_checked): at most max_node_bytes of received legs per node (a dense loan also allocates its dense W with the
   // node planes), and, without the node planes, as many of guest ΔΠ buffers
-  const bool lending = blocks && blocks->frequency_W && is_q_gamma();   // true: blocks are shared, at Q = 0 only
+  const bool lending = blocks && blocks->frequency_W;   // true: the frequency layout, whose blocks are shared
   const double bytes_lend = lending ? double(blocks->max_node_bytes) / double(_mpi->node_comm.size()) * (planes ? 1.0 : 2.0) : 0.0;
   const double bytes_Sigma_PQ = double(_ns) * _n_resp * g.np * g.nq * B;   // ΔΣ_PQ(s, representatives, P, Q)
   // first and second of the pair buffers of Π and of Σ, and their mirror messages (at most ncols pairs out and in, per slot)
