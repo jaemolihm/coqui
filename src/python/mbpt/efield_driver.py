@@ -119,8 +119,8 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
         matrix obeys; operations it breaks are dropped, and a run with none left uses every k, with the reason logged.
 
         The error against the dense run is the asymmetry of the LR operator under the point group, set by the THC fit.
-        Available for method HF, GW0 or GW with the GCR accelerator, ``recompute_W=True`` (GW0, GW; ``reuse_W`` has no effect, W is solved on the IBZ),
-        nspin = npol = 1, a symmorphic point group, a mean field reduced with time reversal, a THC with closed
+        Available for method HF, GW0 or GW with the GCR accelerator, ``recompute_W=True`` (GW0, GW; ``reuse_W``
+        has no effect, W is solved on the IBZ), nspin = npol = 1, a symmorphic point group, a mean field reduced with time reversal, a THC with closed
         pivots and equal divisions where the point group needs them. ``perturbation_symmetry=True`` with an input that does not
         qualify aborts before any solve with the reason. Not available in ``run_phonon(efield=True)``.
 

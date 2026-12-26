@@ -995,10 +995,12 @@ efield_trace_terms contract_efield_terms(utils::mpi_context_t<mpi3::communicator
  *   perturbation_symmetry  unset; true: the partner path, abort if it is not available; false: every k. It takes the
  *                   symmetry-reduced (IBZ) h_int and mean field, made with closed pivots. Available if
  *                   partner_path_ineligible_reason gives no reason (HF, GW0 or GW; GCR; with a W: recompute_W = true;
- *                   nspin = npol = 1; no fractional translations; equal divisions where the point group needs them), the group of the k mesh has an operation besides the identity and the velocity
- *                   matrix obeys one of them, and there are no extra phonon modes.
+ *                   nspin = npol = 1; no fractional translations; equal divisions where the point group needs them), the group of the
+ *                   k mesh has an operation besides the identity and the velocity matrix obeys one of them, and there are
+ *                   no extra phonon modes.
  *   response_div_treatment  unset; the div_treatment of the head of the response Δε⁻¹ (ΔW rung and the ΔΣ term that multiplies G),
- *                   overriding that of the checkpoint (unset with thc_symmetry and "gygi": "gygi_closed"). The equilibrium head (W_c in ΔG·W_c, HSEX) always uses the checkpoint's.
+ *                   overriding that of the checkpoint (unset with thc_symmetry and "gygi": "gygi_closed"). The
+ *                   equilibrium head (W_c in ΔG·W_c, HSEX) always uses the checkpoint's.
  * The kernel, hessian, fix_density and preconditioner keys of run_lr are driven here and rejected if given.
  *
  * Extra static modes (`extra` set, never on partners). Phase A2 also solves the n_extra modes of the stack

@@ -649,8 +649,8 @@ void write_partner_modes(utils::mpi_context_t<mpi3::communicator>& mpi, nda::arr
   std::optional<math::shm::shared_array<Array_view_5D_t>> sSigma_GdW;
   if (settings.split_sigma_terms) sSigma_GdW.emplace(make_5D(write_sigma ? nt : 1));
   auto& sDeltaG = sG ? *sG : sTau;
-  const double buffer_GiB = double((sDm.size() + sF.size() + sTau.size() + (sG ? sG->size() : 0) + (sSigma_GdW ? sSigma_GdW->size() : 0)) * sizeof(ComplexType)) /
-                            double(1L << 30);
+  const long buffer_size = sDm.size() + sF.size() + sTau.size() + (sG ? sG->size() : 0) + (sSigma_GdW ? sSigma_GdW->size() : 0);
+  const double buffer_GiB = double(buffer_size * sizeof(ComplexType)) / double(1L << 30);
   app_log(2, "run_lr_partners: output buffer of one mode {:.3f} GiB on the root's node ({} of {} bands of ΔΣ, ΔG kept)",
           buffer_GiB, nbs, nb);
 
@@ -705,7 +705,8 @@ std::string partner_path_ineligible_reason(thc_reader_t& thc, std::array<double,
   if (!mf.is_parent_unfold_view()) return "the mean field is not the full-BZ view of a symmetry-reduced one";
   if (!kernel.exchange || options.exchange_static_W) return "the method is not HF, GW0 or GW";
   if (settings.iter_params.alg != "GCR") return fmt::format("iter_alg '{}' is not GCR", settings.iter_params.alg);
-  if (kernel.has_sigma() && !options.recompute_W && options.unperturbed != "mf_dft") return "a GW kernel needs recompute_W = true: W is solved on the parent IBZ q points";
+  if (kernel.has_sigma() && !options.recompute_W && options.unperturbed != "mf_dft")
+    return "a GW kernel needs recompute_W = true: W is solved on the parent IBZ q points";
   // 2. the mean field and the THC
   if (mf.nspin() != 1 || mf.npol() != 1) return "spin-polarized or noncollinear mean field";
   auto const& parent = *mf.parent_mf();

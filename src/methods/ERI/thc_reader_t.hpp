@@ -1318,6 +1318,10 @@ namespace methods {
       }
       return _pivot_symmetry.value();
     }
+    /// Limit of check_V_symmetry, the relative L2 distance of V(q) from its little-group average: a THC built with
+    /// thc_symmetry = True averages V(q) and stays at round-off (6e-16), one built without it is at 2e-8 or more.
+    static constexpr double V_symmetry_tolerance = 1e-10;
+
     /**
      * Abort unless V(q) has the symmetry of the magnetic little group of every IBZ q: ||avg V(q) - V(q)|| <=
      * V_symmetry_tolerance ||V(q)|| (average_little_group_columns), and unless the pivots are closed under the group
@@ -1326,9 +1330,6 @@ namespace methods {
      * with thc_symmetry = True (make_thc, mbpt, run_lr_calc, run_lr_efield_calc); measured once per reader, a full-BZ view
      * measures its parent. Collective on _mpi->comm.
      */
-    /// Limit of check_V_symmetry, the relative L2 distance of V(q) from its little-group average: a THC built with
-    /// thc_symmetry = True averages V(q) and stays at round-off (6e-16), one built without it is at 2e-8 or more.
-    static constexpr double V_symmetry_tolerance = 1e-10;
     void check_V_symmetry() const {
       _check_initialized("check_V_symmetry");
       thc_reader_t const& thc = _parent_view ? *_parent_view->parent : *this;
