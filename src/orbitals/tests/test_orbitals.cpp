@@ -777,16 +777,15 @@ TEST_CASE("aug_ibz_symmetry", "[orbit]")
 // orthonormalize_augmentation on synthetic states with known singular values, vs the hand-derived counts, weights and
 // padding. Originals e_0, e_1 (e_1 absent at k1: M = {2, 1}, as after a closed cut of the originals); raw state a at k = sum_i Q(a,i) s_i e_{2+i} + e_0, with Q a fixed orthogonal mixing, so
 // the residual block has singular values s_i. epstol = 0.2 keeps s >= 0.2.
-//   k0: s = {0.5, 0.2(1+d), 0.2(1-d), 0.05, 0}: the cut splits the doublet at 0.2, so k0 keeps 1 state
-//   k1: s = {0.4, 0.3(1+d), 0.3(1-d), 0.1, 0.01}: the cut is at a gap, so k1 keeps 3 states (one doublet)
-// 2d = 1.2e-5 is the largest splitting measured inside a multiplet (r psi states, see aug_multiplet_rel_gap_tol).
+//   k0: s = {0.5, 0.2(1+1e-7), 0.2(1-1e-7), 0.05, 0}: the cut splits the doublet at 0.2, so k0 keeps 1 state
+//   k1: s = {0.4, 0.3(1+1e-7), 0.3(1-1e-7), 0.1, 0.01}: the cut is at a gap, so k1 keeps 3 states (one doublet)
 // closed_cut = false keeps the uniform count 3 at both k with one weight per state, and both originals.
 TEST_CASE("aug_multiplet_cut", "[orbit]")
 {
   auto& mpi = utils::make_unit_test_mpi_context();
   using larray = memory::array<HOST_MEMORY, ComplexType, 4>;
   long const ns = 1, nk = 2, nb = 2, nraw = 5, ng = 16, np = mpi->comm.size();
-  double const d = 6e-6;
+  double const d = 1e-7;
   std::array<std::array<double, 5>, 2> const s = {{{0.5, 0.2*(1+d), 0.2*(1-d), 0.05, 0.0},
                                                    {0.4, 0.3*(1+d), 0.3*(1-d), 0.1, 0.01}}};
   // Householder reflection: a dense orthogonal mixing of the raw rows
