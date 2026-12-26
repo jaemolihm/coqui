@@ -71,6 +71,8 @@ namespace coqui_py {
     auto nkpts_ibz() const { return _thc->nkpts_ibz(); }
     auto nqpts() const { return _thc->nqpts(); }
     auto nqpts_ibz() const { return _thc->nqpts_ibz(); }
+    // cartesian vector v = q + G of the q -> 0 head of every IBZ q, (nqpts_ibz, 3); see thc_reader_t::head_qpts
+    nda::array<double, 2> head_qpts() const { return nda::array<double, 2>(_thc->head_qpts()); }
     auto nspin() const { return _thc->ns(); }
     auto nspin_in_basis() const { return _thc->ns_in_basis(); }
     auto nbnd() const { return _thc->nbnd(); }
@@ -110,7 +112,7 @@ namespace coqui_py {
     auto& get_eri() { return *_thc; }
 
     // Linear response of V^q for a single mode / phonon momentum Q at every
-    // internal q on the BZ k-grid. The pivot response (Δr_P) is ignored.
+    // internal q of the mean field's q list (Qpts order). The pivot response (Δr_P) is ignored.
     // Both +Q (dpsi) and −Q (dpsi_adj) δψ data are required.
     nda::array<ComplexType, 3> compute_delta_V(
         const std::string& Deltapsi_prefix,

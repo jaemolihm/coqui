@@ -27,6 +27,7 @@
 #include "mpi3/communicator.hpp"
 #include "nda/nda.hpp"
 #include "nda/blas.hpp"
+#include "nda/linalg/det_and_inverse.hpp"
 #include "nda/h5.hpp"
 #include "numerics/nda_functions.hpp"
 #include "numerics/gemm_guard.hpp"
@@ -40,6 +41,8 @@
 #include "methods/ERI/lr_field_stars.hpp"
 #include "methods/ERI/pivot_symmetry.hpp"
 #include "mean_field/MF.hpp"
+#include "mean_field/symmetry/unfold_bz.h"
+#include "utilities/kpoint_utils.hpp"
 
 namespace methods {
   namespace solvers {
@@ -48,17 +51,85 @@ namespace methods {
      */
     struct div_utils {
 
+      /**
+       * q-points of the head fit (cartesian vectors, (n, 3)) and the column of eps_inv_wq that holds the value at each of
+       * them. Every full-BZ q contributes all the shortest vectors q + G of its class (utils::shortest_G), several on the
+       * zone boundary, so the fit depends on q modulo G only and +-n get equally many points. Where head_qpts of its column
+       * is not a shortest vector of its own class (a THC file without "head_qpts" that stores a longer q), the stored vector
+       * Qpts(iq) is listed, with -Qpts(iq) if 2 q is a reciprocal vector (the same head by time reversal). The test is made
+       * per column, without the operation that maps the column's q to Qpts(iq): a rounded lattice does not keep |q| under it.
+       * Called by extrapolate_eps_inv_q0.
+       * @param Qpts      - [INPUT] full-BZ q list, cartesian, (nq, 3)
+       * @param recv      - [INPUT] reciprocal vectors b_a (rows)
+       * @param q_to_col  - [INPUT] column of eps_inv_wq of every q (qp_to_ibz)
+       * @param head_qpts - [INPUT] vector of the head of every column (thc.head_qpts()); only its length is used
+       */
+      template<nda::ArrayOfRank<2> Array_q_t, nda::ArrayOfRank<2> Array_latt_t, nda::ArrayOfRank<1> Array_map_t,
+               nda::ArrayOfRank<2> Array_head_t>
+      static auto head_fit_points(Array_q_t const& Qpts, Array_latt_t const& recv, Array_map_t const& q_to_col,
+                                  Array_head_t const& head_qpts)
+      -> std::pair<nda::array<double, 2>, nda::array<long, 1>> {
+        // 1. columns whose head belongs to a shortest vector: |head| = min_G |head + G|
+        std::vector<bool> shortest_head(head_qpts.shape(0));
+        for (long col = 0; col < head_qpts.shape(0); ++col) {
+          auto head = head_qpts(col, nda::range::all);
+          auto v = utils::head_vector(head, recv);
+          shortest_head[col] = std::sqrt(utils::abs2_3d(head)) <= std::sqrt(utils::abs2_3d(v))*(1.0 + 1e-5) + 1e-10;
+        }
+        // b_a . a_b = 2 pi delta_ab: column a of recv^-1 gives the crystal coordinate c_a = q . a_a / (2 pi)
+        nda::matrix<double> recv_inv(3, 3);
+        for (int a = 0; a < 3; ++a)
+          for (int d = 0; d < 3; ++d) recv_inv(a, d) = recv(a, d);
+        nda::inverse3_in_place(recv_inv);
+
+        // 2. the points of every q
+        std::vector<std::array<double, 3>> points;
+        std::vector<long> columns;
+        for (long iq = 0; iq < Qpts.shape(0); ++iq) {
+          long col = q_to_col(iq);
+          if (shortest_head[col]) {
+            for (auto const& n : utils::shortest_G(Qpts(iq, nda::range::all), recv)) {
+              std::array<double, 3> p;
+              for (int d = 0; d < 3; ++d) p[d] = Qpts(iq, d) + n[0]*recv(0,d) + n[1]*recv(1,d) + n[2]*recv(2,d);
+              points.push_back(p);
+              columns.push_back(col);
+            }
+          } else {
+            points.push_back({Qpts(iq,0), Qpts(iq,1), Qpts(iq,2)});
+            columns.push_back(col);
+            // 2 q = G and q != 0
+            bool boundary = utils::abs2_3d(Qpts(iq, nda::range::all)) > 1e-12;
+            for (int a = 0; a < 3; ++a) {
+              double c2 = 2.0 * (Qpts(iq,0)*recv_inv(0,a) + Qpts(iq,1)*recv_inv(1,a) + Qpts(iq,2)*recv_inv(2,a));
+              boundary = boundary and std::abs(c2 - std::round(c2)) < 1e-6;
+            }
+            if (boundary) {
+              points.push_back({-Qpts(iq,0), -Qpts(iq,1), -Qpts(iq,2)});
+              columns.push_back(col);
+            }
+          }
+        }
+        nda::array<double, 2> points_(points.size(), 3);
+        nda::array<long, 1> columns_(columns.size());
+        for (size_t i = 0; i < points.size(); ++i) {
+          for (int d = 0; d < 3; ++d) points_(i, d) = points[i][d];
+          columns_(i) = columns[i];
+        }
+        return {std::move(points_), std::move(columns_)};
+      }
+
       template<nda::ArrayOfRank<2> Array_q_t>
       static auto filter_qpts(Array_q_t &&Qpts, double threshold, int order, bool two_dim=false) {
+        // one point per distinct |q|^order (equal to round-off: symmetry images and boundary partners are one abscissa)
         std::vector<int> q_indices;
-        std::set<double> q_set{};
+        std::vector<double> norms;
         for (int i=0; i<Qpts.shape(0); ++i) {
           auto qpt = Qpts(i,nda::range::all);
           double norm = std::sqrt( qpt(0)*qpt(0) + qpt(1)*qpt(1) + qpt(2)*qpt(2) );
           norm = std::pow(norm, order);
           if (norm > 0.0 && norm <= threshold && (!two_dim or qpt(2)==0.0)) {
-            auto insert_pair = q_set.insert(norm);
-            if (insert_pair.second) {
+            if (std::none_of(norms.begin(), norms.end(), [&](double x) { return std::abs(x - norm) <= 1e-8*norm; })) {
+              norms.push_back(norm);
               q_indices.push_back(i);
             }
           }
@@ -75,11 +146,50 @@ namespace methods {
        *                        constant -1 in the ground state, has derivative 0
        * @return - inverse dielectric function at q=0, shape [niw]
        */
-      template<nda::ArrayOfRank<2> Array_axis_t>
+      template<nda::ArrayOfRank<2> Array_axis_t, nda::ArrayOfRank<2> Array_head_t>
       static auto extrapolate_eps_inv_q0(const Array_axis_t &eps_inv_wq,
                                           mf::MF &mf,
+                                          Array_head_t const& head_qpts,
                                           std::string div_treatment="gygi",
                                           bool is_lr=false)
+      -> nda::array<ComplexType, 1> {
+        // All treatments search their q points on the full BZ (head_fit_points), also when eps_inv_wq holds only the IBZ.
+        // The head is symmetry invariant,
+        //   eps_inv_00(S q) = eps_inv_00(q) for every point-group operation S, and
+        //   eps_inv_00(-q)  = eps_inv_00(q) (time reversal),
+        // so the value at a point of the full BZ is the column of its IBZ q. The points are shortest vectors q + G, not the
+        // stored q: the head is not G-periodic (eps_inv_00(q+G) = eps_inv_GG(q) differs).
+        long nqpts_ibz = eps_inv_wq.shape(1);
+        utils::check(nqpts_ibz == mf.nqpts_ibz(), "extrapolate_eps_inv_q0: eps_inv_wq must have nqpts_ibz columns");
+        utils::check(head_qpts.shape(0) == nqpts_ibz, "extrapolate_eps_inv_q0: head_qpts must have nqpts_ibz rows");
+        auto [Qfit, fit_col] = head_fit_points(mf.Qpts(), mf.recv(), mf.qp_to_ibz(), head_qpts);
+
+        // The closed direction set is built from the lattice and the mesh with bounded matrix entries: it must be closed
+        // under the point group (of the parent for a full-BZ view, which has only the identity), or the head averaged over it
+        // is not invariant
+        if (div_treatment.find("closed") != std::string::npos and Qfit.shape(0) > 1)
+          utils::check(head_directions_closed(head_fit_directions(Qfit, mf.lattv(), true), mf.lattv(),
+                                              mf::parent_symmetry_from_mf(mf.is_parent_unfold_view() ? *mf.parent_mf() : mf).R_cart),
+                       "extrapolate_eps_inv_q0: the fit directions of '{}' are not closed under the point group of the "
+                       "mean field (operations with matrix entries beyond +-2 in this cell basis, or lattice vectors given with "
+                       "fewer than 6 digits); use a reduced cell or a more precise lattice.", div_treatment);
+
+        return extrapolate_fit_points_q0(eps_inv_wq, Qfit, fit_col, mf.lattv(), div_treatment, is_lr);
+      }
+
+      /**
+       * The treatment div_treatment applied to the fit points of head_fit_points. Called by extrapolate_eps_inv_q0.
+       * @param eps_inv_wq - [INPUT] inverse dielectric function, shape [niw, ncols]
+       * @param Qfit       - [INPUT] fit points, cartesian, (n, 3)
+       * @param fit_col    - [INPUT] column of eps_inv_wq of every fit point
+       */
+      template<nda::ArrayOfRank<2> Array_axis_t, nda::ArrayOfRank<2> Array_latt_t>
+      static auto extrapolate_fit_points_q0(const Array_axis_t &eps_inv_wq,
+                                            nda::array<double, 2> const& Qfit,
+                                            nda::array<long, 1> const& fit_col,
+                                            Array_latt_t const& lattv,
+                                            std::string div_treatment,
+                                            bool is_lr=false)
       -> nda::array<ComplexType, 1> {
 
         bool two_dimension = (div_treatment.find("2d") != std::string::npos)? true : false;
@@ -87,18 +197,6 @@ namespace methods {
         auto [niw, nqpts_ibz] = eps_inv_wq.shape();
         nda::array<ComplexType, 1> eps_inv_q0_w(niw);
         eps_inv_q0_w() = 0.0;
-
-        // The gygi fit, gygi_average and gygi_extrplt search their q points on the full BZ, also when eps_inv_wq
-        // holds only the IBZ. The head is symmetry invariant,
-        //   eps_inv_00(S q) = eps_inv_00(q) for every point-group operation S, and
-        //   eps_inv_00(-q)  = eps_inv_00(q) (time reversal),
-        // so the value at full-BZ point iq is the column qp_to_ibz(iq) of eps_inv_wq
-        // (qp_to_ibz is the identity in full-BZ mode).
-        // Qpts(iq) is exactly S q_ibz or -S q_ibz, not folded by a reciprocal-lattice vector G: the head is not
-        // G-periodic (eps_inv_00(q+G) = eps_inv_GG(q) differs), so folding Qpts would make these values wrong.
-        auto Qpts = mf.Qpts();
-        auto qp_to_ibz = mf.qp_to_ibz();
-        utils::check(nqpts_ibz == mf.nqpts_ibz(), "extrapolate_eps_inv_q0: eps_inv_wq must have nqpts_ibz columns");
 
         // The "closed" token acts only in the polynomial fit of plain "gygi"
         utils::check(div_treatment.find("closed") == std::string::npos or
@@ -109,30 +207,30 @@ namespace methods {
                      div_treatment);
 
         if (div_treatment.find("gygi_extrplt") != std::string::npos) {
-          nda::array<ComplexType, 1> Q_abs(mf.nqpts());
-          for (int iq = 0; iq < mf.nqpts(); ++iq) {
-            auto qpt = Qpts(iq, nda::range::all);
+          nda::array<ComplexType, 1> Q_abs(Qfit.shape(0));
+          for (int iq = 0; iq < Qfit.shape(0); ++iq) {
+            auto qpt = Qfit(iq, nda::range::all);
             Q_abs(iq) = ComplexType( std::sqrt( qpt(0)*qpt(0) + qpt(1)*qpt(1) + qpt(2)*qpt(2) ) );
           }
           // TODO Deprecated method. Should be removed in the future. 
-          utils::check(mf.nkpts_ibz() > 1, "extrapolate_eps_inv_q0: nkpts_ibz <= 1 while div_treatment==gygi_extrplt");
+          utils::check(nqpts_ibz > 1, "extrapolate_eps_inv_q0: nqpts_ibz <= 1 while div_treatment==gygi_extrplt");
           
-          auto q_indices = filter_qpts(Qpts, 0.8, 1, two_dimension);
+          auto q_indices = filter_qpts(Qfit, 0.8, 1, two_dimension);
           nda::array<ComplexType, 1> Q_filtered(q_indices.size());
           nda::array<ComplexType, 2> eps_inv_filtered(niw, q_indices.size());
           
           for (size_t i = 0; i < q_indices.size(); ++i) {
             Q_filtered(i) = Q_abs( q_indices[i] );
-            eps_inv_filtered(nda::range::all, i) = eps_inv_wq(nda::range::all, qp_to_ibz(q_indices[i]) );
+            eps_inv_filtered(nda::range::all, i) = eps_inv_wq(nda::range::all, fit_col(q_indices[i]) );
           }
 
           if ( q_indices.empty() ) {
             // If no q-points passed the filter, fall back to the smallest-|q| point
-            int smallest_idx = find_smallest_qabs(Qpts, false);
-            eps_inv_q0_w = eps_inv_wq(nda::range::all, qp_to_ibz(smallest_idx));
+            int smallest_idx = find_smallest_qabs(Qfit, false);
+            eps_inv_q0_w = eps_inv_wq(nda::range::all, fit_col(smallest_idx));
           } else if ( q_indices.size() < 3) {
             // Choose the closest point to the gamma instead
-            eps_inv_q0_w = eps_inv_wq(nda::range::all, qp_to_ibz(q_indices[0]));
+            eps_inv_q0_w = eps_inv_wq(nda::range::all, fit_col(q_indices[0]));
           } else {
             if (two_dimension)
               app_log(3, "  Extrapolate head of the inverse of the dielectric function from {} q-points on the xy-plane", q_indices.size());
@@ -147,12 +245,12 @@ namespace methods {
 
         } else if (div_treatment.find("gygi_average") != std::string::npos) {
 
-          // Average over all full-BZ q-points with smallest |q|
+          // Average over all fit points with smallest |q + G|
           // (a set of n symmetry-equivalent points contributes its value n times)
-          auto smallest_indices = find_smallest_qabs_indices(Qpts, false, false);
+          auto smallest_indices = find_smallest_qabs_indices(Qfit, false, false);
           eps_inv_q0_w = 0.0;
           for (int idx : smallest_indices) {
-            eps_inv_q0_w += eps_inv_wq(nda::range::all, qp_to_ibz(idx));
+            eps_inv_q0_w += eps_inv_wq(nda::range::all, fit_col(idx));
           }
           eps_inv_q0_w /= smallest_indices.size();
 
@@ -160,9 +258,8 @@ namespace methods {
 
           // Approximate q=0 value using the q-point closest to the Gamma point
           // This is the old "gygi" method. 
-          // |S q| = |q| and the IBZ representatives lead Qpts(), so Qpts_ibz() gives the same point as the full BZ.
-          int smallest_idx = find_smallest_qabs(mf.Qpts_ibz(), false);
-          eps_inv_q0_w = eps_inv_wq(nda::range::all, smallest_idx);
+          int smallest_idx = find_smallest_qabs(Qfit, false);
+          eps_inv_q0_w = eps_inv_wq(nda::range::all, fit_col(smallest_idx));
 
         } else if (div_treatment.find("gygi") != std::string::npos) {
 
@@ -205,7 +302,7 @@ namespace methods {
           if (closed_directions)
             app_log(3, "   - Fit directions: orbit of +/-b_i under the lattice and k-mesh holohedry (\"closed\")");
 
-          eps_inv_q0_w = extrapolate_gygi_q0(eps_inv_wq, Qpts, mf.lattv(), qp_to_ibz, fit_order, two_dimension,
+          eps_inv_q0_w = extrapolate_gygi_q0(eps_inv_wq, Qfit, lattv, fit_col, fit_order, two_dimension,
                                              closed_directions);
 
           if (div_treatment.find("metal") != std::string::npos) {
@@ -230,11 +327,10 @@ namespace methods {
        * see head_fit_directions), and average the extrapolated values over the directions
        * that have at least one q-point. Called by extrapolate_eps_inv_q0 for the "gygi" treatment.
        * @param eps_inv_wq - [INPUT] inverse dielectric function, shape [niw, ncols]
-       * @param Qpts       - [INPUT] q-points in which the directions are searched, cartesian, shape [nq, 3].
-       *                     This is the full-BZ list also when eps_inv_wq holds only the IBZ.
+       * @param Qpts       - [INPUT] q-points in which the directions are searched, cartesian, shape [nq, 3]: the points of
+       *                     head_fit_points, over the full BZ also when eps_inv_wq holds only the IBZ.
        * @param lattv      - [INPUT] lattice vectors (shape: [3, 3])
        * @param q_to_col   - [INPUT] column of eps_inv_wq that holds the value at Qpts(iq), shape [nq]
-       *                     (qp_to_ibz of the mean-field object)
        * @param fit_order  - [INPUT] maximum polynomial order, reduced to (number of points - 1) in each direction
        * @param two_dim    - [INPUT] skip the directions with a b3 component
        * @param closed_directions - [INPUT] use the symmetry-closed direction set (default: the signed axes)
@@ -329,7 +425,7 @@ namespace methods {
 
         // Perform q=0 extrapolation on frequency domain data
         nda::array<ComplexType, 1> eps_inv_q0_w = 
-          extrapolate_eps_inv_q0(eps_inv_w, mf, div_treatment, is_lr);
+          extrapolate_eps_inv_q0(eps_inv_w, mf, thc.head_qpts(), div_treatment, is_lr);
 
         // Convert result back to time domain
         nda::array<ComplexType, 1> eps_inv_q0_t(nts);
@@ -366,7 +462,7 @@ namespace methods {
 
         // Perform q=0 extrapolation on frequency domain data
         nda::array<ComplexType, 1> eps_inv_q0_w = 
-          extrapolate_eps_inv_q0(eps_inv_w, mf, div_treatment);
+          extrapolate_eps_inv_q0(eps_inv_w, mf, thc.head_qpts(), div_treatment);
 
         return std::make_tuple(std::move(eps_inv_w), std::move(eps_inv_q0_w));
       }
@@ -407,6 +503,7 @@ namespace methods {
         nda::array<ComplexType, 1> buffer_P(NP_loc);
         const double fpi = 4.0*3.14159265358979323846;
         auto Chi_bar_qu = thc.basis_bar_head();
+        auto head_qpts = thc.head_qpts();   // |v|^2 of the plane wave of the head
         auto Wloc = dW_xqPQ.local();
         std::vector<std::array<long, 4>> diag_blocks;   // diagonal blocks (o, o) of the tile, with the unordered pair orbits
         if (selection) diag_blocks = selection->local_diagonal_blocks(P_rng.first(), NP_loc, Q_rng.first(), NQ_loc);
@@ -416,8 +513,7 @@ namespace methods {
         for (long iq = 0; iq < (stars ? nqpts_ibz : nq_loc); ++iq) {
           long q = stars ? iq : dW_xqPQ.origin()[1] + iq;
           long slot = stars ? stars->q.slot[q] : iq;
-          auto qpts = mf.Qpts_ibz(q);
-          double q_abs2 = qpts(0)*qpts(0) + qpts(1)*qpts(1) + qpts(2)*qpts(2);
+          double q_abs2 = utils::abs2_3d(head_qpts(q, nda::range::all));
 
           double factor = (q_abs2 / fpi) * mf.volume();
           auto contract = [&](auto const& chi) {
@@ -513,10 +609,10 @@ namespace methods {
       }
 
       /**
-       * Signed crystal directions n (integer vectors, entries -1, 0, 1) along which the head is fitted to q=0.
+       * Signed crystal directions n (primitive integer vectors) along which the head is fitted to q=0.
        * closed=false: the six signed axes +b1, -b1, +b2, -b2, +b3, -b3 (the original fit).
-       * closed=true: the orbit of these axes under the integer matrices M (entries -1, 0, 1, which holds for the holohedry of a reduced cell) that are isometries of the
-       * reciprocal lattice, M^T g M = g with g_ab = b_a . b_b, and map the q mesh onto itself, M_ab != 0 => N_b | N_a
+       * closed=true: the orbit of these axes under the integer matrices M (entries -2..2) that are isometries of the
+       * reciprocal lattice, M^T g M = g with g_ab = b_a . b_b, and map the q mesh onto itself, M_ab N_a / N_b integer
        * (N_a = mesh divisions along b_a, read off the crystal coordinates of Qpts). Where the axes are already invariant
        * (simple cubic, tetragonal, orthorhombic) the set is unchanged; face-centered cubic adds +-(1,1,1), body-centered
        * cubic gives the 12 <110> directions, hexagonal adds +-(1,-1,0) when b1, b2 are at 60 degrees (QE ibrav 4). Averaging the extrapolated head over a
@@ -571,42 +667,49 @@ namespace methods {
           }
         }
 
-        // 3. Orbit {M n} of the axes under the mesh-preserving isometries M
-        std::set<std::array<int, 3>> orbit;
-        int M[3][3];
-        for (int code = 0; code < 19683; ++code) { // 3^9 matrices with entries -1, 0, 1
-          int c = code;
-          for (int i = 0; i < 3; ++i)
-            for (int j = 0; j < 3; ++j) { M[i][j] = c % 3 - 1; c /= 3; }
-          bool ok = true;
-          for (int i = 0; i < 3 and ok; ++i)
-            for (int j = 0; j < 3 and ok; ++j)
-              if (M[i][j] != 0 and N[i] % N[j] != 0) ok = false;
-          // M^T g M = g
-          for (int i = 0; i < 3 and ok; ++i)
-            for (int j = 0; j < 3 and ok; ++j) {
-              double mgm = 0.0;
-              for (int k = 0; k < 3; ++k)
-                for (int l = 0; l < 3; ++l) mgm += M[k][i] * g[k][l] * M[l][j];
-              if (std::abs(mgm - g[i][j]) > 1e-8 * gmax) ok = false;
-            }
-          if (not ok) continue;
-          for (auto &n : axes) {
-            std::array<int, 3> Mn = {0, 0, 0};
-            for (int i = 0; i < 3; ++i)
-              for (int j = 0; j < 3; ++j) Mn[i] += M[i][j] * n[j];
-            orbit.insert(Mn);
-          }
+        // 3. Orbit {M n} of the axes under the isometries M, M^T g M = g, that keep the mesh: (M c)_a = sum_b M_ab c_b is
+        //    a mesh coordinate for every mesh point c iff M_ab N_a / N_b is an integer. The entries of M run over -2..2:
+        //    cubic operations in the basis of a non-primitive looking cell, e.g. a1 = a (1,0,0), a2 = a (-1/2,1/2,0),
+        //    a3 = a (-1/2,0,1/2), reach 2.
+        // columns j of M: integer vectors v with v^T g v = g_jj
+        std::array<std::vector<std::array<int, 3>>, 3> columns;
+        for (int code = 0; code < 125; ++code) {
+          std::array<int, 3> v = {code % 5 - 2, (code / 5) % 5 - 2, code / 25 - 2};
+          double vgv = 0.0;
+          for (int k = 0; k < 3; ++k)
+            for (int l = 0; l < 3; ++l) vgv += v[k] * g[k][l] * v[l];
+          for (int j = 0; j < 3; ++j)
+            if (std::abs(vgv - g[j][j]) <= 1e-5 * gmax and (v[0] * N[0]) % N[j] == 0 and (v[1] * N[1]) % N[j] == 0 and
+                (v[2] * N[2]) % N[j] == 0)
+              columns[j].push_back(v);
         }
+        auto dot = [&](std::array<int, 3> const& u, std::array<int, 3> const& v) {
+          double s = 0.0;
+          for (int k = 0; k < 3; ++k)
+            for (int l = 0; l < 3; ++l) s += u[k] * g[k][l] * v[l];
+          return s;
+        };
+        std::set<std::array<int, 3>> orbit;
+        for (auto const& c0 : columns[0])
+          for (auto const& c1 : columns[1]) {
+            if (std::abs(dot(c0, c1) - g[0][1]) > 1e-5 * gmax) continue;
+            for (auto const& c2 : columns[2]) {
+              if (std::abs(dot(c0, c2) - g[0][2]) > 1e-5 * gmax or std::abs(dot(c1, c2) - g[1][2]) > 1e-5 * gmax) continue;
+              for (auto &n : axes) {
+                std::array<int, 3> Mn = {0, 0, 0};
+                for (int i = 0; i < 3; ++i) Mn[i] = c0[i] * n[0] + c1[i] * n[1] + c2[i] * n[2];
+                orbit.insert(Mn);
+              }
+            }
+          }
         return std::vector<std::array<int, 3>>(orbit.begin(), orbit.end());
       }
 
       /**
        * Find up to n closest points to origin along each signed crystal direction (default: the axes
        * +-b1, +-b2, +-b3). The points on the direction n are those with crystal coordinates t n, t > 0.
-       * Qpts are the stored full-BZ images; their crystal coordinates can lie outside (-0.5, 0.5].
-       * A zone-boundary point (c = ±n/2) is put in the list of n and of -n:
-       * eps_inv_00(-q) = eps_inv_00(q) (time reversal), |-q|^2 = |q|^2.
+       * Qpts are cartesian vectors; their crystal coordinates can lie outside (-0.5, 0.5]. The list of head_fit_points
+       * holds both images of a zone-boundary point, so it is in the list of n and of -n.
        * @param Qpts       - [INPUT] array of q-points (shape: [nqpts, 3])
        * @param lattv      - [INPUT] lattice vectors (shape: [3, 3])
        * @param n          - [INPUT] number of closest points (at maximum) to return per direction
@@ -642,12 +745,7 @@ namespace methods {
               if (std::abs(Qpts_crys(i, d) - t * dvec[d]) > tolerance) on_line = false;
             if (not on_line) continue;
 
-            // All directions are primitive with entries 0, ±1. The boundary image t = ±1/2
-            // represents both signs. Use the same tie-breaking key as the original axis fit.
-            if (std::abs(std::abs(t) - 0.5) < 1e-6)
-              coord_idx_pairs.push_back({0.5, i});
-            else if (t > tolerance)
-              coord_idx_pairs.push_back({t, i});
+            if (t > tolerance) coord_idx_pairs.push_back({t, i});
           }
 
           std::sort(coord_idx_pairs.begin(), coord_idx_pairs.end());
@@ -656,6 +754,48 @@ namespace methods {
         }
 
         return result_indices;
+      }
+
+      /**
+       * Whether the set of signed crystal directions n is invariant under the cartesian operations R_cart and inversion:
+       * R v and -v must be in the set for every v = sum_a n_a b_a, b_a = 2 pi (row a of the inverse transpose of lattv).
+       * head_fit_directions builds its set from the lattice and the mesh alone, with bounded matrix entries, so it can
+       * miss operations of the crystal; a head averaged over such a set is not invariant. Called by extrapolate_eps_inv_q0 for
+       * the '_closed' treatments, and by run_lr_efield before it uses the rotated head of one field direction for the others
+       * (field_ibz).
+       * @param directions - [INPUT] crystal directions, as head_fit_directions returns them
+       * @param lattv      - [INPUT] lattice vectors (shape: [3, 3])
+       * @param R_cart     - [INPUT] cartesian operations (shape: [nsym, 3, 3])
+       */
+      template<nda::ArrayOfRank<2> Array_2D_latt_t, nda::ArrayOfRank<3> Array_3D_t>
+      static bool head_directions_closed(std::vector<std::array<int, 3>> const& directions, Array_2D_latt_t &&lattv,
+                                         Array_3D_t &&R_cart) {
+        std::set<std::array<int, 3>> set(directions.begin(), directions.end());
+        // 1. v_cart = sum_a n_a b_a and its crystal coordinates n_a = a_a . v / (2 pi), b_a . a_b = 2 pi delta_ab
+        nda::matrix<double> A(3, 3);
+        for (int a = 0; a < 3; ++a)
+          for (int d = 0; d < 3; ++d) A(a, d) = lattv(a, d);
+        nda::matrix<double> B = A;
+        nda::inverse3_in_place(B); // column a of A^-1 = b_a / 2 pi
+        for (auto const& n : directions) {
+          // 2. -n is in the set
+          if (set.count({-n[0], -n[1], -n[2]}) == 0) return false;
+          double v[3];
+          for (int d = 0; d < 3; ++d) v[d] = B(d, 0) * n[0] + B(d, 1) * n[1] + B(d, 2) * n[2];
+          for (long s = 0; s < R_cart.shape(0); ++s) {
+            // 3. m = A R v is an integer vector of the set
+            std::array<int, 3> m;
+            for (int a = 0; a < 3; ++a) {
+              double x = 0.0;
+              for (int d = 0; d < 3; ++d)
+                for (int e = 0; e < 3; ++e) x += A(a, d) * R_cart(s, d, e) * v[e];
+              m[a] = static_cast<int>(std::llround(x));
+              if (std::abs(x - m[a]) > 1e-6) return false;
+            }
+            if (set.count(m) == 0) return false;
+          }
+        }
+        return true;
       }
 
       template<nda::ArrayOfRank<2> Array_q_t>

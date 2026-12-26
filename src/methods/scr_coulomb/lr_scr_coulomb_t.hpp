@@ -248,8 +248,8 @@ namespace solvers {
     scr_coulomb_fourier_t _scr_fourier;
     nda::array<double, 1> _q_pert;     // perturbation wavevector (size 3, crystal coords)
     bool _is_q_gamma;                  // set in constructor; true iff _q_pert ≈ Γ
-    bool _kpq_map_initialized = false; // lazy init for _kpq_map (needs THC handle)
-    nda::array<int, 1> _kpq_map;       // iq → iq+q_pert (full BZ); only built for Q≠Γ
+    bool _qpq_map_initialized = false; // lazy init for _qpq_map (needs THC handle)
+    nda::array<int, 1> _qpq_map;       // iq → iq+q_pert (full BZ); only built for Q≠Γ
 
     // q-shifted W_full(q+Q) for the Q≠Γ Dyson. Built once during setup and reused during
     // LR iterations. Empty for Q=Γ (the operand is then W_full itself).
@@ -298,7 +298,7 @@ namespace solvers {
     template<typename darray_t>
     void _check_tr_pair_relation(const darray_t& dDeltaPi_rep_tqPQ, const darray_t& dDeltaPi_tqPQ);
 
-    void _init_kpq_map(THC_ERI auto& thc);
+    void _init_qpq_map(THC_ERI auto& thc);
 
     /// Rows `sel` of the q axis of W_full on the q-undivided layout (utils::lr_W_q_local_dist) into dW_out, a
     /// (w, |sel|, P, Q) array on any layout (setup of the compact operands of build_W_full_operands)

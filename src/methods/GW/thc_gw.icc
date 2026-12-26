@@ -98,7 +98,7 @@ namespace methods {
 
       // k<->R transform: blocked FFT by default; COQUI_DEBUG_GEMM_FT=1 forces the
       // dense-gemm path (kept for A/B testing; also the only path in non-FFTW builds).
-      // Preconditions for the FFT (full, Gamma-centered, symmetry-unreduced MP mesh)
+      // Preconditions for the FFT (full, symmetry-unreduced MP mesh, Gamma-centered or half shifted)
       // are guaranteed by the "Symmetry not allowed" check above.
 #if defined(ENABLE_FFTW)
       const bool use_fft = (nkpts != 1) && !utils::debug_gemm_ft();

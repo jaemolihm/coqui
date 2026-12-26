@@ -40,6 +40,7 @@
 #include "methods/ERI/eri_utils.hpp"
 #include "methods/ERI/lr_field_stars.hpp"
 #include "methods/GW/g0_div_utils.hpp"
+#include "utilities/kpoint_utils.hpp"
 #include "methods/HF/thc_solver_comm.hpp"
 #include "methods/HF/pivot_pair_mask.hpp"
 #include "methods/SCF/simple_dyson.h"
@@ -54,6 +55,13 @@
 namespace bdft_tests {
 
   using namespace methods;
+
+  // ||A - B|| / ||B||
+  inline double rel_diff(auto const& A, auto const& B) {
+    double d = 0.0, n = 0.0;
+    for (long i = 0; i < A.size(); ++i) { d += std::norm(A.data()[i] - B.data()[i]); n += std::norm(B.data()[i]); }
+    return std::sqrt(d / n);
+  }
 
   TEST_CASE("lr_field_frequency_ownership", "[methods][thc][gw]") {
     // Compare all per-rank rectangles to exact (q,ω) coverage, the old maximum row count, and q-major owners
@@ -255,6 +263,222 @@ namespace bdft_tests {
       solve_thc_gw(mf, 1.2, true);
     }
 
+  }
+
+  // q -> 0 head of a THC whose stored q carry reciprocal vectors vs the THC of the unshifted q list, on qe_lih223_sym with
+  // ecut_center = "q" and one pivot set. The vector of the head is q + G, the shortest one, in both: with the shift it is read from
+  // the column of slot -G of the interpolating vectors, without it from the G = 0 column (except on the zone boundary). Compared:
+  // head vectors (round-off), head vectors chi and Zbar, V(q), eps^-1(q -> 0, tau) and Sigma(tau) of one scGW iteration with
+  // div_treatment gygi. The fit is deterministic at fixed rank count (two fits of one list agree bitwise), but the shifted list
+  // changes the round-off of its least-squares solve, hence the bounds 1e-5 (V, chi) rather than 1e-12. A THC written and read
+  // back has the same heads. The scGW checkpoint holds head_qpts for both lists, and one
+  // without the dataset restarts. The full-BZ view of the unshifted one, whose IBZ q 3 and 5 store a longer q than the head vector,
+  // is compared with a THC built on the full BZ with the same pivots: V(q) at all 12 q (the view unfolds with the operations
+  // of the mean field, which must map the 2x2x3 mesh onto itself: with the others V(q) differs by 0.2 at two q), and the heads
+  // at the q where both take the same shortest vector (they must where there is only one).
+  TEST_CASE("thc_head_stored_q_independent_qe", "[methods][thc][gw][qe]") {
+    auto& mpi = utils::make_unit_test_mpi_context();
+    auto mf0 = std::make_shared<mf::MF>(mf::default_MF(mpi, "qe_lih223_sym"));
+    auto mf1 = std::make_shared<mf::MF>(mf::default_MF(mpi, "qe_lih223_sym"));
+    auto recv = mf0->recv();
+    // Shift the stored q of every IBZ point but q = 0 by G and its images S q by S G (crystal: +-Rinv^T G)
+    auto set_q = [](mf::MF& mf, long iq, long d, double x) { const_cast<double&>(mf.Qpts().data()[3*iq + d]) = x; };
+    {
+      std::vector<std::array<int, 3>> G = {{1, 0, 0}, {0, -1, 0}, {0, 0, 1}, {1, 1, 0}, {-1, 0, 1}};
+      auto symm_list = mf1->symm_list();
+      for (long iq = 0; iq < mf1->nqpts(); ++iq) {
+        long i0 = mf1->qp_to_ibz(iq);
+        if (i0 == 0) continue;
+        auto const& G0 = G[(i0 - 1) % G.size()];
+        auto const& Rinv = symm_list[mf1->qp_symm(iq)].Rinv;
+        double sgn = mf1->qp_trev(iq) ? -1.0 : 1.0;
+        std::array<double, 3> G_img = {0.0, 0.0, 0.0};
+        for (int a = 0; a < 3; ++a)
+          for (int b = 0; b < 3; ++b) G_img[a] += sgn * Rinv(b, a) * G0[b];
+        for (int d = 0; d < 3; ++d)
+          set_q(*mf1, iq, d, mf1->Qpts()(iq, d) + G_img[0]*recv(0, d) + G_img[1]*recv(1, d) + G_img[2]*recv(2, d));
+      }
+    }
+    REQUIRE(nda::max_element(nda::abs(mf1->Qpts_ibz() - mf0->Qpts_ibz())) > 0.1);
+
+    std::string pivot_file = "thc_head_pivots_lih223.h5", file1 = "thc_head_shifted_lih223.h5",
+                file0 = "thc_head_unshifted_lih223.h5";
+    std::string pivot_seed = "thc_head_seed_lih223.h5";
+    write_closed_pivots(mpi, mf0, 8, pivot_file, pivot_seed);
+    auto pt = methods::make_thc_reader_ptree(0, "", "incore", "", "bdft", 1e-3, 0.4*mf0->ecutrho());
+    pt.put("pivot_file", pivot_file);
+    pt.put("ecut_center", "q");
+    auto pt0 = pt;
+    pt0.put("save", file0);
+    thc_reader_t thc0(mf0, pt0);
+    auto pt1 = pt;
+    pt1.put("save", file1);
+    thc_reader_t thc1(mf1, pt1);
+    mpi->comm.barrier();
+
+    auto norm2 = [](auto const& a) { return std::sqrt(nda::sum(nda::abs2(nda::make_regular(a)))); };
+    auto rel = [&](auto const& a, auto const& b) { return norm2(a - b) / norm2(b); };
+    auto as_matrix = [](auto const& a) { return nda::matrix<ComplexType>(a); };
+    long NP = thc0.Np(), nq = mf0->nqpts_ibz();
+    double d_vec = nda::max_element(nda::abs(thc1.head_qpts() - thc0.head_qpts()));
+    REQUIRE(d_vec < 1e-10);
+    REQUIRE(nda::max_element(nda::abs(thc0.head_qpts() - mf1->Qpts_ibz())) > 0.1);
+    double d_chi = rel(as_matrix(thc1.basis_head()), as_matrix(thc0.basis_head()));
+    double d_chib = rel(as_matrix(thc1.basis_bar_head()), as_matrix(thc0.basis_bar_head()));
+    double d_V = 0.0;
+    for (long iq = 0; iq < nq; ++iq) {
+      auto V0 = as_matrix(thc0.Z(iq, nda::range(NP), nda::range(NP), 0, 1, mpi->comm));
+      auto V1 = as_matrix(thc1.Z(iq, nda::range(NP), nda::range(NP), 0, 1, mpi->comm));
+      d_V = std::max(d_V, rel(V1, V0));
+    }
+
+    imag_axes_ft::IAFT ft(1000, 1.2, imag_axes_ft::ir_basis, "high");
+    struct result_t { nda::array<ComplexType, 5> Sigma; nda::array<ComplexType, 1> head; double e_hf, e_corr; };
+    auto run = [&](std::shared_ptr<mf::MF>& mf, thc_reader_t& thc, std::string const& prefix) {
+      solvers::hf_t hf;
+      solvers::gw_t gw(&ft, "gygi", prefix);
+      solvers::scr_coulomb_t scr_eri(&ft, "rpa", "gygi");
+      simple_dyson dyson(mf.get(), &ft);
+      MBState mb_state(mpi, ft, prefix);
+      auto eri = mb_eri_t(thc, thc);
+      iter_scf::iter_scf_t iter_sol("damping");
+      auto [e_hf, e_corr] = scf_loop(mb_state, dyson, eri, ft, solvers::mb_solver_t(&hf, &gw, &scr_eri), &iter_sol,
+                                     1, false, 1e-9, true);
+      result_t r{nda::array<ComplexType, 5>(mb_state.sSigma_tskij->local()), nda::array<ComplexType, 1>(*mb_state.eps_inv_head),
+                 e_hf, e_corr};
+      mpi->comm.barrier();
+      // scf/iter*/head_qpts of the checkpoint = thc.head_qpts(), also after a restart from a checkpoint without the dataset
+      auto check_heads = [&](long iter) {
+        h5::file f(prefix + ".mbpt.h5", 'r');
+        auto iter_grp = h5::group(f).open_group("scf").open_group("iter" + std::to_string(iter));
+        nda::array<double, 2> head_qpts;
+        nda::h5_read(iter_grp, "head_qpts", head_qpts);
+        CHECK(head_qpts.shape() == thc.head_qpts().shape());
+        CHECK(nda::max_element(nda::abs(head_qpts - thc.head_qpts())) < 1e-14);
+      };
+      check_heads(1);
+      mpi->comm.barrier();
+      if (mpi->comm.root()) {
+        h5::file f(prefix + ".mbpt.h5", 'a');
+        auto iter_grp = h5::group(f).open_group("scf").open_group("iter1");
+        utils::check(H5Ldelete(h5::hid_t(iter_grp), "head_qpts", H5P_DEFAULT) >= 0, "thc_head_stored_q_independent: H5Ldelete failed");
+      }
+      mpi->comm.barrier();
+      scf_loop(mb_state, dyson, eri, ft, solvers::mb_solver_t(&hf, &gw, &scr_eri), &iter_sol, 1, true, 1e-9, true);
+      mpi->comm.barrier();
+      check_heads(2);
+      mpi->comm.barrier();
+      if (mpi->comm.root()) remove((prefix + ".mbpt.h5").c_str());
+      mpi->comm.barrier();
+      return r;
+    };
+    auto r0 = run(mf0, thc0, "thc_head_0");
+    auto r1 = run(mf1, thc1, "thc_head_1");
+    double d_eps = rel(r1.head, r0.head);
+    double d_S = rel(r1.Sigma, r0.Sigma);
+    app_log(1, "thc_head_stored_q_independent: shifted vs unshifted: head_qpts {:.1e}, chi {:.3e}, Zbar {:.3e}, V(q) {:.3e}, "
+               "eps_inv(q->0) {:.3e}, Sigma {:.3e}, E_hf {:.3e}, E_corr {:.3e}; |eps_inv(q->0)| = {:.3e}",
+            d_vec, d_chi, d_chib, d_V, d_eps, d_S, std::abs(r1.e_hf - r0.e_hf), std::abs(r1.e_corr - r0.e_corr), norm2(r0.head));
+    CHECK(d_chi < 1e-5);
+    CHECK(d_chib < 1e-6);
+    CHECK(d_V < 1e-5);
+    CHECK(d_eps < 1e-6);
+    CHECK(d_S < 1e-5);
+    CHECK(std::abs(r1.e_hf - r0.e_hf) < 1e-8);
+    CHECK(std::abs(r1.e_corr - r0.e_corr) < 1e-8);
+
+    // Written and read back: the same head vectors and heads
+    thc_reader_t thc_read(mf1, "incore", file1);
+    CHECK(nda::max_element(nda::abs(thc_read.head_qpts() - thc1.head_qpts())) < 1e-14);
+    CHECK(rel(as_matrix(thc_read.basis_head()), as_matrix(thc1.basis_head())) < 1e-14);
+    CHECK(rel(as_matrix(thc_read.basis_bar_head()), as_matrix(thc1.basis_bar_head())) < 1e-14);
+
+    // Full-BZ view of the unshifted THC vs a THC built on the full BZ with the same pivots
+    thc_reader_t thc_read0(mf0, "incore", file0);
+    CHECK(nda::max_element(nda::abs(thc_read0.head_qpts() - thc0.head_qpts())) < 1e-14);
+    auto mf_full = std::make_shared<mf::MF>(mf::bdft::bdft_readonly(mf0));
+    auto view = thc_reader_t::make_parent_unfold_view(mf_full, thc_read0);
+    thc_reader_t direct(mf_full, pt);
+    double d_vvec = 0.0, d_vchi = 0.0, d_vchib = 0.0, n_chi = 0.0, n_chib = 0.0, d_vV = 0.0;
+    long n_cmp = 0, n_rotated = 0;
+    for (long iq = 0; iq < mf_full->nqpts(); ++iq) {
+      auto all = nda::range::all;
+      double a2 = 0.0, b2 = 0.0;
+      for (int d = 0; d < 3; ++d) {
+        a2 += view.head_qpts()(iq, d) * view.head_qpts()(iq, d);
+        b2 += direct.head_qpts()(iq, d) * direct.head_qpts()(iq, d);
+      }
+      d_vvec = std::max(d_vvec, std::abs(a2 - b2));
+      auto V_view = as_matrix(view.Z(iq, nda::range(NP), nda::range(NP), 0, 1, mpi->comm));
+      auto V_direct = as_matrix(direct.Z(iq, nda::range(NP), nda::range(NP), 0, 1, mpi->comm));
+      d_vV = std::max(d_vV, rel(V_view, V_direct));
+      // the two head vectors are the same, except where q is on the zone boundary and has several shortest vectors
+      if (nda::max_element(nda::abs(view.head_qpts()(iq, all) - direct.head_qpts()(iq, all))) > 1e-8) {
+        REQUIRE(utils::shortest_G(mf_full->Qpts()(iq, all), mf_full->recv()).size() > 1);
+        continue;
+      }
+      ++n_cmp;
+      if (nda::max_element(nda::abs(view.head_qpts()(iq, all) - mf_full->Qpts()(iq, all))) > 1e-8) ++n_rotated;
+      d_vchi += std::pow(nda::norm(view.basis_head()(iq, all) - direct.basis_head()(iq, all)), 2);
+      d_vchib += std::pow(nda::norm(view.basis_bar_head()(iq, all) - direct.basis_bar_head()(iq, all)), 2);
+      n_chi += std::pow(nda::norm(direct.basis_head()(iq, all)), 2);
+      n_chib += std::pow(nda::norm(direct.basis_bar_head()(iq, all)), 2);
+    }
+    d_vchi = std::sqrt(d_vchi / n_chi);
+    d_vchib = std::sqrt(d_vchib / n_chib);
+    app_log(1, "thc_head_stored_q_independent: view vs direct full-BZ fit: V(q) {:.3e} on all {} q; |v|^2 {:.1e}, chi {:.3e}, Zbar {:.3e} "
+               "on {} q, {} of them with a head vector that is not the stored q", d_vV, mf_full->nqpts(), d_vvec, d_vchi, d_vchib,
+            n_cmp, n_rotated);
+    CHECK(d_vV < 1e-4);
+    CHECK(d_vvec < 1e-10);
+    CHECK(d_vchi < 1e-2);
+    CHECK(d_vchib < 1e-2);
+    CHECK(n_cmp >= 8);
+    CHECK(n_rotated >= 1);
+
+    mpi->comm.barrier();
+    if (mpi->comm.root()) { remove(pivot_file.c_str()); remove(pivot_seed.c_str()); remove(file1.c_str()); remove(file0.c_str()); }
+    mpi->comm.barrier();
+  }
+
+  // The THC file at `file` (built here on `mf` with closed pivots) without its "head_qpts" dataset, as older code wrote it.
+  // Returns the THC that wrote the file.
+  inline auto write_thc_without_head_qpts(auto& mpi, std::shared_ptr<mf::MF>& mf, std::string const& file) {
+    std::string pivot_file = file + ".pivots.h5", pivot_seed = file + ".seed.h5";
+    write_closed_pivots(mpi, mf, 8, pivot_file, pivot_seed);
+    auto pt = methods::make_thc_reader_ptree(0, "", "incore", "", "bdft", 1e-3, 0.4*mf->ecutrho());
+    pt.put("pivot_file", pivot_file);
+    pt.put("save", file);
+    thc_reader_t thc(mf, pt);
+    mpi->comm.barrier();
+    if (mpi->comm.root()) {
+      h5::file f(file, 'a');
+      h5::group grp(f);
+      // the dataset is written also when the head vectors are the stored q
+      utils::check(grp.has_dataset("head_qpts"), "write_thc_without_head_qpts: no head_qpts in {}", file);
+      utils::check(H5Ldelete(h5::hid_t(grp), "head_qpts", H5P_DEFAULT) >= 0, "write_thc_without_head_qpts: H5Ldelete failed");
+      remove(pivot_file.c_str());
+      remove(pivot_seed.c_str());
+    }
+    mpi->comm.barrier();
+    return thc;
+  }
+
+  // Every THC file has "head_qpts". One without it (older code) is read with the stored q as head vectors, on a mesh that
+  // all symmetry operations keep (qe_lih222_sym) and on one that some do not (qe_lih223_sym).
+  TEST_CASE("thc_file_without_head_qpts_qe", "[methods][thc][gw][qe]") {
+    auto& mpi = utils::make_unit_test_mpi_context();
+    for (std::string const& src : {std::string("qe_lih222_sym"), std::string("qe_lih223_sym")}) {
+      auto mf = std::make_shared<mf::MF>(mf::default_MF(mpi, src));
+      std::string file = "thc_old_" + src + ".h5";
+      auto thc = write_thc_without_head_qpts(mpi, mf, file);
+      thc_reader_t thc_old(mf, "incore", file);
+      CHECK(nda::max_element(nda::abs(thc_old.head_qpts() - mf->Qpts_ibz())) < 1e-14);
+      CHECK(rel_diff(thc_old.basis_head(), thc.basis_head()) < 1e-14);
+      mpi->comm.barrier();
+      if (mpi->comm.root()) remove(file.c_str());
+      mpi->comm.barrier();
+    }
   }
 
   // eps_inv head of a Hermitian W(tau, q) in the pivot basis, summed from the selected block pairs only (selection of the unordered
@@ -942,6 +1166,141 @@ namespace bdft_tests {
     app_log(2, "new cache after a change of G vs no cache: Sigma {:.3e}", s_sigma);
     REQUIRE(s_sigma < 1e-12);
     cleanup();
+  }
+
+  // thc_symmetry on a k mesh without Gamma, where G(R) on the k side carries a phase and the q mesh holds Gamma: zincblende LiH
+  // (T_d) on the m x 2m x 2m mesh shifted by (1/2,0,0), m = 2 (32 k, 2 irreducible) and m = 3 (108 k, 6 irreducible; it has
+  // self-conjugate points and phases other than +-1, +-i), 12 bands with whole multiplets, one orbit-closed pivot set of the
+  // THC selection at thresh 1e-3 (smaller sets closed from a Cholesky seed have a symmetry defect above the limit on this cell).
+  // (a) THC built with isdf_pivot_symmetry vs without it: Z(q) and the head vectors at the IBZ q.
+  // (b) on the THC of (a) with symmetry, the pivot-permutation paths vs the dense paths (thc_symmetry = False): F, Sigma(tau,k),
+  //     Dm, eps^-1(q->0) and the energies of one scGW iteration with gygi, and Pi(tau,q) of the G of that iteration in the block
+  //     pairs that the permutation path computes. The two differ by the symmetry defect of the THC data; the tolerances are set
+  //     from the values measured here. Skipped as thc_gw_pivot_permutation_qe on a (P, Q) grid with more ranks than closed blocks.
+  TEST_CASE("thc_shifted_mesh_symmetry_qe", "[methods][thc][gw][qe][pivot_permutation]") {
+    auto& mpi = utils::make_unit_test_mpi_context();
+    for (std::string const& src : {std::string("qe_lih244_shifted_sym"), std::string("qe_lih366_shifted_sym")}) {
+      auto [outdir, prefix] = utils::utest_filename(src);
+      ptree pt_mf;
+      pt_mf.put("outdir", outdir);
+      pt_mf.put("prefix", prefix);
+      pt_mf.put("filetype", "h5");
+      pt_mf.put("nbnd", 12);
+      pt_mf.put("keep_multiplets", true);
+      auto mf = std::make_shared<mf::MF>(mf::make_MF(mpi, pt_mf, "qe"));
+      // the k list has no Gamma, the q list starts with it
+      REQUIRE(nda::norm(mf->kpts_crystal()(0, nda::range::all)) > 0.1);
+      REQUIRE(nda::norm(mf->Qpts()(0, nda::range::all)) < 1e-8);
+
+      std::string pivot_file = "pivots_shifted.h5";
+      auto cleanup = [&]() {
+        mpi->comm.barrier();
+        if (mpi->comm.root()) {
+          remove(pivot_file.c_str());
+          remove("coqui_shift_dense.mbpt.h5"); remove("coqui_shift_fast.mbpt.h5");
+        }
+        mpi->comm.barrier();
+      };
+      // orbit-closed pivots selected by the THC itself, shared by the builds with and without isdf_pivot_symmetry
+      auto pt_piv = methods::make_thc_reader_ptree(0, "", "incore", "", "bdft", 1e-3, 0.4*mf->ecutrho());
+      pt_piv.put("isdf_pivot_symmetry", true);
+      pt_piv.put("save", pivot_file);
+      methods::make_thc_pivots(mf, pt_piv);
+      auto pt_thc = methods::make_thc_reader_ptree(0, "", "incore", "", "bdft", 1e-3, 0.4*mf->ecutrho());
+      pt_thc.put("pivot_file", pivot_file);
+      pt_thc.put("ecut_center", "q");
+      pt_thc.put("isdf_pivot_symmetry", true);
+      thc_reader_t thc(mf, pt_thc);
+      pt_thc.put("isdf_pivot_symmetry", false);
+      thc_reader_t thc_nosym(mf, pt_thc);
+
+      // (a) Z(q) and the head vectors
+      double d_Z = 0.0;
+      for (long iq = 0; iq < mf->nqpts_ibz(); ++iq) {
+        auto Z1 = thc.Z(iq);
+        auto Z0 = thc_nosym.Z(iq);
+        d_Z = std::max(d_Z, rel_diff(Z1, Z0));
+      }
+      auto chi1 = nda::make_regular(thc.basis_head());
+      auto chi0 = nda::make_regular(thc_nosym.basis_head());
+      double d_chi = rel_diff(chi1, chi0);
+      app_log(2, "{}: isdf_pivot_symmetry on vs off: Z {:.3e}, head vectors {:.3e}", src, d_Z, d_chi);
+      // the difference is the symmetry error of the fit that the little-group average removes (measured 4e-5 and 7e-5)
+      CHECK(d_Z < 3e-4);
+      CHECK(d_chi < 3e-4);
+
+      // (b) pivot_permutation vs dense
+      imag_axes_ft::IAFT ft(1000, 1.2, imag_axes_ft::ir_basis, "high");
+      long nblocks = thc.pivot_symmetry().block_start.size() - 1;
+      auto [pgrid, bsize] = solvers::scr_coulomb_t::Pi_tau_perm_proc_grid(mpi->comm.size());
+      auto why = solvers::scr_coulomb_t::pivot_permutation_ineligibility(*mf, thc.dZ_incore(), false);
+      REQUIRE(why.empty());
+      if (nblocks < std::max(pgrid[2], pgrid[3])) {
+        app_log(2, "thc_shifted_mesh_symmetry_qe skipped: {} closed blocks, grid {} x {}", nblocks, pgrid[2], pgrid[3]);
+        cleanup();
+        continue;
+      }
+      struct result_t { nda::array<ComplexType, 5> Sigma; nda::array<ComplexType, 4> F, Dm; nda::array<ComplexType, 1> head;
+                        double e_hf, e_corr; nda::array<ComplexType, 4> Pi; };
+      nda::array<ComplexType, 5> G;   // the G whose Pi both paths evaluate: that of the dense iteration
+      auto run = [&](bool fast, std::string const& out) {
+        solvers::hf_t hf("gygi", fast);
+        solvers::gw_t gw(&ft, "gygi", out, fast);
+        solvers::scr_coulomb_t scr_eri(&ft, "rpa", "gygi", fast);
+        simple_dyson dyson(mf.get(), &ft);
+        MBState mb_state(mpi, ft, out);
+        auto eri = mb_eri_t(thc, thc);
+        iter_scf::iter_scf_t iter_sol("damping");
+        auto [e_hf, e_corr] = scf_loop(mb_state, dyson, eri, ft, solvers::mb_solver_t(&hf, &gw, &scr_eri), &iter_sol,
+                                       1, false, 1e-9, true);
+        result_t r{nda::array<ComplexType, 5>(mb_state.sSigma_tskij->local()), nda::array<ComplexType, 4>(mb_state.sF_skij->local()),
+                   nda::array<ComplexType, 4>(mb_state.sDm_skij->local()), nda::array<ComplexType, 1>(*mb_state.eps_inv_head),
+                   e_hf, e_corr, {}};
+        if (G.size() == 0) G = nda::array<ComplexType, 5>(mb_state.sG_tskij->local());
+        // Pi of every block, gathered on every rank
+        auto dPi = scr_eri.eval_Pi_qdep(G, thc);
+        auto shape = dPi.global_shape();
+        r.Pi = nda::array<ComplexType, 4>(shape[0], shape[1], shape[2], shape[3]);
+        r.Pi() = ComplexType(0.0);
+        auto loc = dPi.local();
+        auto o = dPi.origin();
+        auto n = dPi.local_shape();
+        r.Pi(nda::range(o[0], o[0] + n[0]), nda::range(o[1], o[1] + n[1]), nda::range(o[2], o[2] + n[2]),
+             nda::range(o[3], o[3] + n[3])) = loc;
+        mpi->comm.all_reduce_in_place_n(r.Pi.data(), r.Pi.size(), std::plus<>{});
+        mpi->comm.barrier();
+        return r;
+      };
+      auto dense = run(false, "coqui_shift_dense");
+      auto fast = run(true, "coqui_shift_fast");
+      // Pi: the block pairs of the permutation path (the others are not written)
+      auto const& ps = thc.pivot_symmetry();
+      auto sel = make_pair_orbit_selection(ps, pivot_block_cuts(ps.block_start, thc.Np(), pgrid[2]),
+                                           pivot_block_cuts(ps.block_start, thc.Np(), pgrid[3]));
+      double d_Pi2 = 0.0, n_Pi2 = 0.0;
+      for (long it = 0; it < dense.Pi.shape(0); ++it)
+        for (long iq = 0; iq < dense.Pi.shape(1); ++iq)
+          for (long P = 0; P < thc.Np(); ++P)
+            for (long Q = 0; Q < thc.Np(); ++Q)
+              if (sel(P, Q)) {
+                d_Pi2 += std::norm(fast.Pi(it, iq, P, Q) - dense.Pi(it, iq, P, Q));
+                n_Pi2 += std::norm(dense.Pi(it, iq, P, Q));
+              }
+      double d_Pi = std::sqrt(d_Pi2 / n_Pi2);
+      double d_sigma = rel_diff(fast.Sigma, dense.Sigma), d_F = rel_diff(fast.F, dense.F), d_Dm = rel_diff(fast.Dm, dense.Dm),
+             d_head = rel_diff(fast.head, dense.head);
+      double d_e = std::max(std::abs(fast.e_hf - dense.e_hf), std::abs(fast.e_corr - dense.e_corr));
+      app_log(2, "{} (Np {}, {} blocks): permutation vs dense: Pi {:.3e}, Sigma {:.3e}, F {:.3e}, Dm {:.3e}, eps_inv_head {:.3e}, "
+                 "|dE| {:.3e}; e_hf {}, e_corr {}", src, thc.Np(), nblocks, d_Pi, d_sigma, d_F, d_Dm, d_head, d_e, dense.e_hf, dense.e_corr);
+      REQUIRE(d_sigma > 1e-16);   // the permutation path is taken
+      CHECK(d_Pi < 1e-5);
+      CHECK(d_sigma < 1e-5);
+      CHECK(d_F < 1e-5);
+      CHECK(d_Dm < 1e-5);
+      CHECK(d_head < 1e-5);
+      CHECK(d_e < 1e-5);
+      cleanup();
+    }
   }
 
   TEST_CASE("thc_rpa_qe", "[methods][thc][rpa][qe]") {

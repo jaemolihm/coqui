@@ -116,6 +116,8 @@ namespace coqui_py {
     // For quantities that need access in Python, return an nda::array copy instead of a
     // view. Otherwise c2py does not work.
     auto kp_grid() const { return _mf->kp_grid(); }
+    // reciprocal vectors b_a (rows), cartesian
+    auto recv() const { return nda::array<double,2>(_mf->recv()); }
     auto nkpts() const { return _mf->nkpts(); }
     auto kpts() const { return _mf->kpts(); }
     auto kpts_crystal() const { return nda::array<double,2>(_mf->kpts_crystal()); }

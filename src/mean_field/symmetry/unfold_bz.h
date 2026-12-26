@@ -155,7 +155,8 @@ namespace mf {
   /// Collective read for symmetry-aware calculations on an unfolded mesh.
   parent_symmetry_t broadcast_parent_symmetry(boost::mpi3::communicator& comm, MF const& mf);
 
-  /// All parent operations in file order, expressed in the crystal basis.
+  /// The parent operations in the crystal basis, in order: all those of ps, or (comm overload, collective, for the
+  /// callers without stored indices into the list) those of the parent of mf that map the k mesh of mf onto itself.
   std::vector<utils::symm_op> parent_symmetry_ops(parent_symmetry_t const& ps, MF const& mf);
   std::vector<utils::symm_op> parent_symmetry_ops(boost::mpi3::communicator& comm, MF const& mf);
 

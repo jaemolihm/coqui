@@ -99,7 +99,7 @@ public:
   lr_thc(lr_thc const&) = delete;
   lr_thc& operator=(lr_thc const&) = delete;
 
-  // Compute δV^q for every internal q on the BZ k-grid, single phonon Q,
+  // Compute δV^q for every internal q of mf.Qpts() (that order), single phonon Q,
   // single mode. Returns shape (nq, Np, Np) complex.
   //
   //   Deltapsi_prefix     : +Q δψ files. File {prefix}_ik{ik+1}.hdf5 stores
@@ -127,21 +127,24 @@ private:
     nda::array<double, 1> inv_evals;
   };
 
-  // Phonon Q and BZ-index maps on the k-grid (= q-grid). Populated once by
+  // Phonon Q and BZ-index maps on the k list and on the q list (mf.Qpts(), which
+  // on a mesh with Gamma is the k list). Populated once by
   // compute_delta_V and consumed by every step; centralizing avoids
   // passing slightly different map subsets to each callee.
   //   kpQ_map(p):  ip s.t. kpts(ip) ≡  kpts(p) + Q   (mod G)
   //   kmQ_map(p):  ip s.t. kpts(ip) ≡  kpts(p) - Q   (mod G)
-  //   mk_map(p):   ip s.t. kpts(ip) ≡ -kpts(p)       (mod G)
-  //   mkmQ_map(p): ip s.t. kpts(ip) ≡ -kpts(p) - Q   (mod G)
+  //   qpQ_map(p):  iq s.t. q(iq) ≡  q(p) + Q   (mod G)
+  //   mq_map(p):   iq s.t. q(iq) ≡ -q(p)       (mod G)
+  //   mqmQ_map(p): iq s.t. q(iq) ≡ -q(p) - Q   (mod G)
   struct momentum_maps_t {
     nda::stack_array<double, 3> Q_cryst;
     nda::stack_array<double, 3> Q_cart;
-    nda::array<int, 1> kpQ_map, kmQ_map, mk_map, mkmQ_map;
+    nda::array<int, 1> kpQ_map, kmQ_map, qpQ_map, mq_map, mqmQ_map;
   };
 
-  // Build the BZ-index maps for the given perturbation Q on the k-grid.
+  // Build the BZ-index maps for the given perturbation Q on the k and q lists.
   void build_momentum_maps(nda::array<double, 2> const& kpts_crys,
+                           nda::array<double, 2> const& q_crys,
                            nda::stack_array<double, 3> const& Q_cryst,
                            nda::stack_array<double, 3> const& Q_cart);
 
@@ -227,22 +230,23 @@ private:
       nda::matrix<ComplexType, nda::F_layout>& B,
       char const* timer_solve_tag);
 
-  // Step 7: drive steps 3–6 over all q' on the BZ k-grid.
+  // Step 7: drive steps 3–6 over all q' of the q list.
   //   Pass A: build Ξ^q' at every q'; cache real-space Ξ_ur, C-factor, kmq.
-  //   Pass B: build δΞ̃^q' using the cached Ξ_ur at slot _kqpoint_maps.kpQ_map(q').
+  //   Pass B: build δΞ̃^q' using the cached Ξ_ur at slot _kqpoint_maps.qpQ_map(q').
   void solve_xi_dxi_all_q(
       nda::array_view<ComplexType, 4> const T_skur,
       nda::array_view<ComplexType, 4> const DeltaT_pQ_skur,
       nda::array_view<ComplexType, 4> const DeltaT_mQ_skur,
       nda::array<double, 2> const& kpts_crys,
+      nda::array<double, 2> const& q_crys,
       nda::array<long, 1> const& r_P,
       nda::array<ComplexType, 3>& Xi_uG_all,
       nda::array<ComplexType, 3>& DeltaXi_uG_all);
 
   // Step 8: δV^q for one internal q.
-  //   term1[μ,ν] = (1/V) Σ_G v(|kpts(iq_mq)+G|)  · δΞ_uG[iq_mqmQ, μ, G] · conj(Ξ_uG[iq_mq, ν, G])
-  //   term2[μ,ν] = (1/V) Σ_G v(|kpts(iq_qpQ)+G|) · conj(Ξ_uG[iq_qpQ, μ, G]) · δΞ_uG[iq, ν, G]
-  // BZ-folded slot k-points (kpts(iq_mq), kpts(iq_qpQ)) — NOT literal ±q / q+Q.
+  //   term1[μ,ν] = (1/V) Σ_G v(|q(iq_mq)+G|)  · δΞ_uG[iq_mqmQ, μ, G] · conj(Ξ_uG[iq_mq, ν, G])
+  //   term2[μ,ν] = (1/V) Σ_G v(|q(iq_qpQ)+G|) · conj(Ξ_uG[iq_qpQ, μ, G]) · δΞ_uG[iq, ν, G]
+  // BZ-folded slot q points (q(iq_mq), q(iq_qpQ)) — NOT literal ±q / q+Q.
   void compute_delta_V_for_q(
       long iq,
       long iq_mq,

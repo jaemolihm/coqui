@@ -170,11 +170,12 @@ public:
    *                           the exchange kernel V(q) by V(q) + W_c(q, iν=0),
    *                           i.e. ΔK = -ΔDm ⊙ W(iν=0). The direct (ΔJ) channel
    *                           is untouched.
-   * @param exclude_hartree_head - [INPUT] Use V̄(q) = V(q) - v(q)/Ω conj(h_P) h_Q
-   *                           in ΔJ, i.e. drop the G = 0 term of v(q+G) from the
+   * @param exclude_hartree_head - [INPUT] Use V̄(q) = V(q) - v(v_h)/Ω conj(h_P) h_Q
+   *                           in ΔJ, i.e. drop the head term of v(q+G) from the
    *                           Hartree kernel (h = thc.basis_head() at q). The
-   *                           removed plane wave is that of the THC's q image
-   *                           MF->Qpts(q_ibz_idx), and h is used as stored (zero
+   *                           removed plane wave is v_h = thc.head_qpts()(q_ibz_idx),
+   *                           the shortest q + G (the stored q for a THC file without
+   *                           "head_qpts"), and h is used as stored (zero
    *                           h removes nothing). Exchange and the HSEX kernel keep
    *                           the full V. No-op at q = Γ, where the THC carries no
    *                           G = 0 term. Assumes a bare-Coulomb THC, v(q) = 4π/|q|².

@@ -151,7 +151,8 @@ def run_chi(params, h_int, mf, q_vec, G_mill,
         ``chi_plain`` is returned either way. "none", bools and other values raise.
     exclude_hartree_head : bool, optional
         Default False. Solve for chi_bar (see run_lr) and rebuild ``chi`` from it (see
-        Returns). Requires ``G = 0`` in ``G_mill`` and ``q_vec`` in ``mf.qpts_ibz()``.
+        Returns). Requires ``G = 0`` in ``G_mill`` and ``q_vec`` = the head vector of its
+        q point, ``h_int.head_qpts()`` in crystal coordinates (the shortest q + G).
     **kwargs
         Forwarded to run_lr unchanged (e.g. recompute_W, screened_interaction_file,
         precond_method, precond_tol, precond_max_iter, reuse_W); see run_lr.
@@ -188,7 +189,7 @@ def run_chi(params, h_int, mf, q_vec, G_mill,
           would sum the wrong k-set. Both are C++ ``utils::check``\ s, i.e. an
           MPI_Abort a q/G sweep driver cannot catch, so they are re-checked here.
         - ``exclude_hartree_head=True`` without the Hartree rung, without G = 0 in
-          ``G_mill``, or with a ``q_vec`` that is not a point of ``mf.qpts_ibz()``.
+          ``G_mill``, or with a ``q_vec`` that is not a vector of ``h_int.head_qpts()``.
         - A nonzero reciprocal-lattice ``q_vec`` (equivalent to Gamma) with the
           Hartree rung and G = 0 in ``G_mill``: the THC solve is chi_bar there, but
           chi, chi_bar and eps_M would be built from a finite v(q). Pass q_vec = 0.
@@ -318,17 +319,21 @@ def run_chi(params, h_int, mf, q_vec, G_mill,
     M, qpG_cart = compute_pw_matrix_elements(mf, q_vec, G_mill)
 
     if exclude_hartree_head:
-        # The THC removes the G = 0 term at its own q image; that must be q_vec itself,
+        # The THC removes the head term of v at its own vector v_h = q + G of this q; that must be q_vec itself,
         # since chi, chi_bar and eps_M below use the G = 0 row of q_vec.
         q_cart = qpG_cart[i0]
-        dq = np.abs(np.asarray(mf.qpts_ibz()) - q_cart[None, :]).max(axis=1)
+        heads = np.asarray(h_int.head_qpts())
+        dq = np.abs(heads - q_cart[None, :]).max(axis=1)
         if dq.min() > 1e-8:
+            heads_cryst = heads @ np.linalg.inv(np.asarray(mf.recv()))
+            diff = heads_cryst - q_vec
+            same_q = np.flatnonzero(np.abs(diff - np.round(diff)).max(axis=1) < 1e-6)
+            hint = (f"Pass q_vec = {heads_cryst[same_q[0]].tolist()}." if same_q.size
+                    else "It is not an irreducible q point of the THC.")
             raise ValueError(
-                f"run_chi: exclude_hartree_head=True needs q_vec to be a q-point of the "
-                f"THC (one of mf.qpts_ibz()); q_vec = {q_vec.tolist()} (crystal) -> "
-                f"{q_cart.tolist()} a.u. is none of them (nearest differs by "
-                f"{dq.min():.2e}). Pass its THC image q_vec, since the removed term is "
-                "the image's plane wave.")
+                f"run_chi: exclude_hartree_head=True needs q_vec to be the head vector of "
+                f"its q point (one of h_int.head_qpts()), since the removed term is that "
+                f"plane wave; q_vec = {q_vec.tolist()} (crystal) is not. {hint}")
 
     # ---- one solve for the whole column set: the setup and W are shared, and
     # the hessian block is (nG, nG) over exactly the columns of this call.

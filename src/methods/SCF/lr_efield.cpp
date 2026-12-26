@@ -38,6 +38,7 @@
 #include "methods/SCF/lr_driver.hpp"
 #include "methods/ERI/lr_field_stars.hpp"
 #include "methods/SCF/born_charge_form.hpp"
+#include "methods/GW/g0_div_utils.hpp"
 #include "methods/SCF/lr_hessian.hpp"
 #include "methods/SCF/lr_run_inputs.hpp"
 #include "methods/SCF/lr_field_W.hpp"
@@ -955,6 +956,14 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
                  "run_lr_efield_calc: field_ibz needs a point-group invariant response head, but its div_treatment is '{}'; "
                  "set response_div_treatment to a value with the '_closed' suffix (e.g. 'gygi_closed'), 'gygi_average' or 'ignore_g0', or pass "
                  "field_ibz = false to solve the three field directions.", div);
+    if (closed_fit)
+      utils::check(solvers::div_utils::head_directions_closed(
+                       solvers::div_utils::head_fit_directions(mf->Qpts(), mf->lattv(), true), mf->lattv(),
+                       mf::parent_symmetry_from_mf(*orig_mf).R_cart),
+                   "run_lr_efield_calc: the fit directions of the response head '{}' are not closed under the point group of "
+                   "the mean field (operations with matrix entries beyond +-2 in this cell basis, or lattice vectors given with "
+                   "fewer than 6 digits); use a reduced cell, a more precise lattice or "
+                   "response_div_treatment = 'ignore_g0'.", div);
   };
   if (!response_div_treatment.empty()) {
     utils::check(kernel_a.sigma_G_dW,
@@ -1110,6 +1119,10 @@ lr_efield_output run_lr_efield_calc(eri_t &eri, ptree const& pt, std::optional<l
     std::vector<long> seed_k(orig_mf->nkpts_ibz()), seed_q(orig_mf->nqpts_ibz());
     std::iota(seed_k.begin(), seed_k.end(), 0L);
     std::iota(seed_q.begin(), seed_q.end(), 0L);
+    // the q seeds are IBZ indices of orig_mf used as indices of the full-BZ mesh of mf
+    for (long iq : seed_q)
+      utils::check(nda::norm(mf->Qpts(iq) - orig_mf->Qpts_ibz(iq)) < 1e-10,
+                   "run_lr_efield_calc: q point {} of the full-BZ mean field is not q point {} of the parent's IBZ.", iq, iq);
     scalar_stars.emplace(mpi->comm, thc, parent_ops, std::vector<double>(parent_ops.size(), 1.0), seed_k, seed_q);
     scalar_stars->check(mpi->comm, sS_skij.local(), false, "S (parent stars)");
     app_log(2, "field_ibz: A1 and Σ'' solves on the parent-group stars ({} / {} k representatives, {} for the z-subgroup)",

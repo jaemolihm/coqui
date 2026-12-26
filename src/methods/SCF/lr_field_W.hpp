@@ -345,10 +345,11 @@ inline void assemble_field_W_from_parent_B3(
   auto eps = Matrix::zeros({nh, nk});
   {
     nda::array<ComplexType, 1> left(n), v(n), y(n);
+    auto head_qpts = thc_for_fft.head_qpts();   // vector of the q -> 0 head of every full q
     for (auto const& item : solved_omega) {
       for (long q_full : parent_q_star[item.q_p]) {
-        auto k = full_mf.Qpts_ibz(q_full);
-        const double scale = (k(0)*k(0) + k(1)*k(1) + k(2)*k(2)) * full_mf.volume() / (4.0 * 3.14159265358979323846);
+        auto k = head_qpts(q_full, nda::range::all);
+        const double scale = utils::abs2_3d(k) * full_mf.volume() / (4.0 * 3.14159265358979323846);
         auto b = get_chi_q(q_full);
         const bool anti = parent_stars.q.anti[q_full];
         for (long p = 0; p < n; ++p) {
@@ -361,7 +362,7 @@ inline void assemble_field_W_from_parent_B3(
       }
     }
     comm.all_reduce_in_place_n(eps.data(), eps.size(), std::plus<>{});
-    ops.eps_inv_head_w = solvers::div_utils::extrapolate_eps_inv_q0(eps, full_mf, input.div_treatment);
+    ops.eps_inv_head_w = solvers::div_utils::extrapolate_eps_inv_q0(eps, full_mf, head_qpts, input.div_treatment);
     ops.eps_inv_head.resize(nh);
     auto freq = nda::reshape(ops.eps_inv_head_w, std::array<long, 2>{nh, 1});
     auto tau = nda::reshape(ops.eps_inv_head, std::array<long, 2>{nh, 1});

@@ -20,6 +20,7 @@
 
 #include "lr_thc.hpp"
 #include "lr_psi_io.hpp"
+#include "pivot_symmetry.hpp"
 
 #include <cmath>
 #include <cstdlib>
@@ -539,7 +540,7 @@ void lr_thc::solve_xi_for_q(
 // the fact that δC acts only on the μ-index. Working in G-space avoids the
 // (Np × nnr) rhs_ur and Xi_qpQ_ur buffers and saves one (Np × FFT) per q.
 //
-// q_pQ_cart is kpts(iq_qpQ) (BZ-folded), NOT literal q+Q — see step 7. The
+// q_pQ_cart is the stored q(iq_qpQ) (BZ-folded), NOT literal q+Q — see step 7. The
 // gemm against Ξ_uG[iq_qpQ] is therefore consistent: both factors live in the
 // same BZ-folded G basis.
 // ----------------------------------------------------------------------------
@@ -562,8 +563,8 @@ void lr_thc::solve_dxi_for_q(
   long const N1 = mesh(0), N2 = mesh(1), N3 = mesh(2);
   auto lattv_mf = mf.lattv();
 
-  // e^{-i(q+Q)·r}. q_pQ_cart is q' = (q + Q) folded into the kpts BZ
-  // (caller passes kpts(_kqpoint_maps.kpQ_map(iq))), so this differs from
+  // e^{-i(q+Q)·r}. q_pQ_cart is q' = (q + Q) folded into the BZ of the q list
+  // (caller passes q(_kqpoint_maps.qpQ_map(iq))), so this differs from
   // the literal q+Q phase by an integer G when (q + Q) wraps.
   nda::array<ComplexType, 1> phase_mqpQ(nnr);
   {
@@ -610,7 +611,7 @@ void lr_thc::solve_dxi_for_q(
 }
 
 // ----------------------------------------------------------------------------
-// Step 7: drive steps 3–6 over all q' on the BZ k-grid.
+// Step 7: drive steps 3–6 over all q' of the q list.
 //   Pass A: build Ξ^q' at every q'; cache real-space Ξ_ur, C-factor, kmq.
 //   Pass B: build δΞ̃^q' at every q' using the cached Ξ_ur at slot iq_pQ_map(q').
 // ----------------------------------------------------------------------------
@@ -619,12 +620,13 @@ void lr_thc::solve_xi_dxi_all_q(
     nda::array_view<ComplexType, 4> const DeltaT_pQ_skur,
     nda::array_view<ComplexType, 4> const DeltaT_mQ_skur,
     nda::array<double, 2> const& kpts_crys,
+    nda::array<double, 2> const& q_crys,
     nda::array<long, 1> const& r_P,
     nda::array<ComplexType, 3>& Xi_uG_all,
     nda::array<ComplexType, 3>& DeltaXi_uG_all)
 {
   Timer.start("solve_xi_dxi_all_q");
-  long const nq  = kpts_crys.shape(0);
+  long const nq  = q_crys.shape(0);
   long const Np  = T_skur.shape(2);
 
   auto const& mf = *_reader.MF();
@@ -652,7 +654,7 @@ void lr_thc::solve_xi_dxi_all_q(
   for (long iq_loc = 0; iq_loc < nq_loc; ++iq_loc) {
     long const iq = q_origin + iq_loc;
     nda::array<double, 1> q_vec_cryst(3);
-    for (int a = 0; a < 3; ++a) q_vec_cryst(a) = kpts_crys(iq, a);
+    for (int a = 0; a < 3; ++a) q_vec_cryst(a) = q_crys(iq, a);
 
     nda::stack_array<double, 3> q_cart;
     for (int a = 0; a < 3; ++a)
@@ -683,17 +685,17 @@ void lr_thc::solve_xi_dxi_all_q(
   _mpi->comm.all_reduce_in_place_n(Xi_uG_all.data(), Xi_uG_all.size(),
                                    std::plus<>{});
 
-  // Pass B. Same q-partition. The δΞ FFT phase uses kpts(iq_qpQ) (BZ-folded),
-  // not the literal kpts(iq) + Q — required for termwise consistency with
+  // Pass B. Same q-partition. The δΞ FFT phase uses the stored q(iq_qpQ),
+  // not the literal q(iq) + Q — required for termwise consistency with
   // Step 8.
   for (long iq_loc = 0; iq_loc < nq_loc; ++iq_loc) {
     long const iq = q_origin + iq_loc;
-    long const iq_qpQ = _kqpoint_maps.kpQ_map(iq);
+    long const iq_qpQ = _kqpoint_maps.qpQ_map(iq);
     nda::stack_array<double, 3> q_pQ_cart;
     for (int a = 0; a < 3; ++a)
-      q_pQ_cart(a) = kpts_crys(iq_qpQ, 0) * recv_mf(0, a)
-                   + kpts_crys(iq_qpQ, 1) * recv_mf(1, a)
-                   + kpts_crys(iq_qpQ, 2) * recv_mf(2, a);
+      q_pQ_cart(a) = q_crys(iq_qpQ, 0) * recv_mf(0, a)
+                   + q_crys(iq_qpQ, 1) * recv_mf(1, a)
+                   + q_crys(iq_qpQ, 2) * recv_mf(2, a);
 
     nda::array<ComplexType, 2> DeltaZ_q, DeltaC_q;
     build_DeltaZ_DeltaC_for_q(T_skur, DeltaT_pQ_skur, DeltaT_mQ_skur,
@@ -719,11 +721,11 @@ void lr_thc::solve_xi_dxi_all_q(
 // ----------------------------------------------------------------------------
 // Step 8: assemble δV^q for one internal q.
 //
-//   term1[μ,ν] = (1/V) Σ_G v(|kpts(iq_mq) + G|)  · δΞ_uG[iq_mqmQ, μ, G] · conj(Ξ_uG[iq_mq, ν, G])
-//   term2[μ,ν] = (1/V) Σ_G v(|kpts(iq_qpQ) + G|) · conj(Ξ_uG[iq_qpQ, μ, G]) · δΞ_uG[iq, ν, G]
+//   term1[μ,ν] = (1/V) Σ_G v(|q(iq_mq) + G|)  · δΞ_uG[iq_mqmQ, μ, G] · conj(Ξ_uG[iq_mq, ν, G])
+//   term2[μ,ν] = (1/V) Σ_G v(|q(iq_qpQ) + G|) · conj(Ξ_uG[iq_qpQ, μ, G]) · δΞ_uG[iq, ν, G]
 //
-// BZ k-grid indices: iq (current q), iq_mq (−q), iq_qpQ (q+Q), iq_mqmQ (−q−Q).
-// Bloch labels use kpts(iq_mq) / kpts(iq_qpQ), not literal ±q / q+Q — these
+// q-list indices: iq (current q), iq_mq (−q), iq_qpQ (q+Q), iq_mqmQ (−q−Q).
+// Bloch labels use q(iq_mq) / q(iq_qpQ), not literal ±q / q+Q — these
 // match the BZ-folded phases used when the slabs were built. Ξ^{-q} =
 // conj(Ξ^q) lets us read only +G data.
 // ----------------------------------------------------------------------------
@@ -752,7 +754,7 @@ void lr_thc::compute_delta_V_for_q(
   auto DeltaXi_mqmQ = DeltaXi_uG_all(iq_mqmQ, nda::range::all, nda::range::all);
 
   // Coulomb factors. vG().evaluate(V, lattv, gv, kp, kq) gives v(|G + (kp-kq)|),
-  // so passing kp = kpts(iq_*), kq = 0 yields v(|kpts(iq_*) + G|).
+  // so passing kp = q(iq_*), kq = 0 yields v(|q(iq_*) + G|).
   memory::unified_array<ComplexType, 1> v_kmq_G (rho_g.size());
   memory::unified_array<ComplexType, 1> v_kqpQ_G(rho_g.size());
   nda::array<RealType, 1> v_zero = {0.0, 0.0, 0.0};
@@ -855,10 +857,12 @@ void lr_thc::print_timers()
 }
 
 // ----------------------------------------------------------------------------
-// Populate _kqpoint_maps: kpQ_map / kmQ_map via utils::calculate_kpq_map (with
-// ±Q); mk_map, mkmQ_map via utils::find_kpoint.
+// Populate _kqpoint_maps: kpQ_map / kmQ_map on the k list and qpQ_map on the q
+// list via utils::calculate_kpq_map; mq_map, mqmQ_map on the q list via
+// utils::find_kpoint. The two lists differ on a k mesh without Gamma.
 // ----------------------------------------------------------------------------
 void lr_thc::build_momentum_maps(nda::array<double, 2> const& kpts_crys,
+                                     nda::array<double, 2> const& q_crys,
                                      nda::stack_array<double, 3> const& Q_cryst,
                                      nda::stack_array<double, 3> const& Q_cart)
 {
@@ -874,18 +878,22 @@ void lr_thc::build_momentum_maps(nda::array<double, 2> const& kpts_crys,
   _kqpoint_maps.kmQ_map.resize(nk);
   utils::calculate_kpq_map(kpts_crys, Q_neg_cryst, _kqpoint_maps.kmQ_map);
 
-  _kqpoint_maps.mk_map.resize(nk);
-  _kqpoint_maps.mkmQ_map.resize(nk);
-  for (long ip = 0; ip < nk; ++ip) {
-    long const found_mk = utils::find_kpoint(kpts_crys, -kpts_crys(ip, 0), -kpts_crys(ip, 1),
-                                             -kpts_crys(ip, 2));
-    long const found_mkmQ = utils::find_kpoint(kpts_crys, -kpts_crys(ip, 0) - Q_cryst(0),
-                                               -kpts_crys(ip, 1) - Q_cryst(1),
-                                               -kpts_crys(ip, 2) - Q_cryst(2));
-    utils::check(found_mk   >= 0, "lr_thc::build_momentum_maps: -k not found on grid for ip={}.", ip);
-    utils::check(found_mkmQ >= 0, "lr_thc::build_momentum_maps: -k-Q not found on grid for ip={}.", ip);
-    _kqpoint_maps.mk_map  (ip) = found_mk;
-    _kqpoint_maps.mkmQ_map(ip) = found_mkmQ;
+  long const nq = q_crys.shape(0);
+  _kqpoint_maps.qpQ_map.resize(nq);
+  utils::calculate_kpq_map(q_crys, Q_cryst, _kqpoint_maps.qpQ_map);
+
+  _kqpoint_maps.mq_map.resize(nq);
+  _kqpoint_maps.mqmQ_map.resize(nq);
+  for (long iq = 0; iq < nq; ++iq) {
+    long const found_mq = utils::find_kpoint(q_crys, -q_crys(iq, 0), -q_crys(iq, 1),
+                                             -q_crys(iq, 2));
+    long const found_mqmQ = utils::find_kpoint(q_crys, -q_crys(iq, 0) - Q_cryst(0),
+                                               -q_crys(iq, 1) - Q_cryst(1),
+                                               -q_crys(iq, 2) - Q_cryst(2));
+    utils::check(found_mq   >= 0, "lr_thc::build_momentum_maps: -q not found on the q list for iq={}.", iq);
+    utils::check(found_mqmQ >= 0, "lr_thc::build_momentum_maps: -q-Q not found on the q list for iq={}.", iq);
+    _kqpoint_maps.mq_map  (iq) = found_mq;
+    _kqpoint_maps.mqmQ_map(iq) = found_mqmQ;
   }
 }
 
@@ -916,8 +924,8 @@ nda::array<ComplexType, 3> lr_thc::compute_delta_V(
                "(no k-symmetry).");
   utils::check(mf.orb_on_fft_grid(),
                "lr_thc::compute_delta_V: requires mf->orb_on_fft_grid() == true.");
-  // The returned δV is indexed by iq in mf.kpts_crystal() order; require the
-  // BZ q-grid to equal the k-grid.
+  // The returned δV is indexed by iq in mf.Qpts() order, the q order of the THC Coulomb matrix. It is the k list on a
+  // mesh with Gamma, and a Gamma-centred grid of its own on a mesh without.
   utils::check(mf.nqpts() == mf.nkpts(),
                "lr_thc::compute_delta_V: requires nqpts == nkpts "
                "(BZ q-grid must equal the k-grid). got nqpts={}, nkpts={}.",
@@ -945,6 +953,7 @@ nda::array<ComplexType, 3> lr_thc::compute_delta_V(
   nda::array<double, 2> kpts_crys(nkpts, 3);
   for (long ik = 0; ik < nkpts; ++ik)
     for (int a = 0; a < 3; ++a) kpts_crys(ik, a) = kpts_crys_mf(ik, a);
+  nda::array<double, 2> q_crys = qpts_to_crystal(mf, mf.Qpts());
 
   // Q in crystal and Cartesian (2π included).
   nda::stack_array<double, 3> Q_cryst, Q_cart;
@@ -959,7 +968,7 @@ nda::array<ComplexType, 3> lr_thc::compute_delta_V(
   for (long u = 0; u < Np; ++u) r_P_local(u) = r_P(u);
 
   // Build BZ-index maps consumed by every step.
-  build_momentum_maps(kpts_crys, Q_cryst, Q_cart);
+  build_momentum_maps(kpts_crys, q_crys, Q_cryst, Q_cart);
 
   // Memory estimate. Caches live in node-shared memory: one copy per NODE,
   // not per rank. Peak per node = step 1 ψ/δψ + step 2 T caches (both live at
@@ -1019,7 +1028,7 @@ nda::array<ComplexType, 3> lr_thc::compute_delta_V(
   nda::array<ComplexType, 3> DeltaXi_uG_all;
   solve_xi_dxi_all_q(s_T_skur.local(), s_DeltaT_pQ_skur.local(),
                      s_DeltaT_mQ_skur.local(),
-                     kpts_crys, r_P_local,
+                     kpts_crys, q_crys, r_P_local,
                      Xi_uG_all, DeltaXi_uG_all);
 
   // T-caches no longer needed.
@@ -1027,7 +1036,7 @@ nda::array<ComplexType, 3> lr_thc::compute_delta_V(
   s_DeltaT_pQ_skur = shm_arr4_t(*_mpi, {1, 1, 1, 1});
   s_DeltaT_mQ_skur = shm_arr4_t(*_mpi, {1, 1, 1, 1});
 
-  // Step 8: δV^q for every q. Pass BZ-folded slot k-points (not literal ±q /
+  // Step 8: δV^q for every q. Pass the stored slot q points (not literal ±q /
   // q+Q) so the Coulomb factors match the slab Bloch phases termwise.
   // q-distributed across _mpi->comm; rank-local slots are filled, the rest
   // stay zero, then all_reduce gives every rank the same full output.
@@ -1039,17 +1048,17 @@ nda::array<ComplexType, 3> lr_thc::compute_delta_V(
     long const nq_loc = q_end - q_origin;
     for (long iq_loc = 0; iq_loc < nq_loc; ++iq_loc) {
       long const iq      = q_origin + iq_loc;
-      long const iq_mq   = _kqpoint_maps.mk_map(iq);
-      long const iq_qpQ  = _kqpoint_maps.kpQ_map(iq);
-      long const iq_mqmQ = _kqpoint_maps.mkmQ_map(iq);
+      long const iq_mq   = _kqpoint_maps.mq_map(iq);
+      long const iq_qpQ  = _kqpoint_maps.qpQ_map(iq);
+      long const iq_mqmQ = _kqpoint_maps.mqmQ_map(iq);
       nda::stack_array<double, 3> q_mq_cart, q_qpQ_cart;
       for (int a = 0; a < 3; ++a) {
-        q_mq_cart (a) = kpts_crys(iq_mq,  0) * recv_mf(0, a)
-                      + kpts_crys(iq_mq,  1) * recv_mf(1, a)
-                      + kpts_crys(iq_mq,  2) * recv_mf(2, a);
-        q_qpQ_cart(a) = kpts_crys(iq_qpQ, 0) * recv_mf(0, a)
-                      + kpts_crys(iq_qpQ, 1) * recv_mf(1, a)
-                      + kpts_crys(iq_qpQ, 2) * recv_mf(2, a);
+        q_mq_cart (a) = q_crys(iq_mq,  0) * recv_mf(0, a)
+                      + q_crys(iq_mq,  1) * recv_mf(1, a)
+                      + q_crys(iq_mq,  2) * recv_mf(2, a);
+        q_qpQ_cart(a) = q_crys(iq_qpQ, 0) * recv_mf(0, a)
+                      + q_crys(iq_qpQ, 1) * recv_mf(1, a)
+                      + q_crys(iq_qpQ, 2) * recv_mf(2, a);
       }
       nda::array<ComplexType, 2> dV_q;
       compute_delta_V_for_q(iq, iq_mq, iq_qpQ, iq_mqmQ,

@@ -22,6 +22,7 @@
 #include "methods/HF/lr_hf.hpp"
 #include "methods/HF/lr_thc_comm.hpp"
 #include "methods/HF/thc_solver_comm.hpp"
+#include "methods/ERI/pivot_symmetry.hpp"
 #include "methods/ERI/thc_reader_t.hpp"
 
 #include "nda/nda.hpp"
@@ -68,7 +69,7 @@ lr_hf::lr_hf(std::shared_ptr<mpi_context_t> mpi,
   _is_q_gamma = utils::is_q_gamma(_q_vec);
 
   // Find IBZ index of perturbation q (for V(q) lookup)
-  _q_ibz_idx = utils::find_q_ibz_index(kpts_crys, _q_vec, MF->qp_to_ibz());
+  _q_ibz_idx = utils::find_q_ibz_index(qpts_to_crystal(*MF, MF->Qpts()), _q_vec, MF->qp_to_ibz());
 
   // Precompute IBZ k → IBZ k+q mapping (for Madelung correction)
   _kpq_ibz_map.resize(_nkpts_ibz);
@@ -91,7 +92,8 @@ lr_hf::lr_hf(std::shared_ptr<mpi_context_t> mpi,
 
   // k<->R transforms: blocked FFT by default; COQUI_DEBUG_GEMM_FT=1 selects
   // the gemm path with explicit FT coefficients (kept for testing). fft_kR_t
-  // aborts on a shifted / non-Monkhorst-Pack mesh and in a build without FFTW.
+  // takes Monkhorst-Pack meshes, also shifted by half a step, and aborts on any
+  // other mesh and in a build without FFTW.
   _use_fft = (_nkpts != 1 and not utils::debug_gemm_ft());
   if (_use_fft) {
     _fft_k.emplace(MF->kpts(), MF->lattv(), MF->kp_grid());
@@ -133,25 +135,25 @@ void lr_hf::build_Uq_PQ(THC_ERI auto& thc, int np_P, int np_Q,
   if (Uq_PQ.shape() != Vq_buf.shape()) Uq_PQ.resize(Vq_buf.shape());
   Uq_PQ() = Vq_buf();
 
-  // Hartree kernel without the G = 0 term of v(q+G) at the THC's q image Q_thc, in this
-  // private copy only (the cached V(q) and the exchange path keep the full kernel).
+  // Hartree kernel without the head term of v(q+G), in this private copy only (the cached V(q) and the exchange path keep
+  // the full kernel). The head is the plane wave v_h = q + G of thc.head_qpts(), the shortest vector of q.
   if (exclude_hartree_head) {
-    auto Q_thc = _MF->Qpts(_q_ibz_idx);
-    double q2 = Q_thc(0)*Q_thc(0) + Q_thc(1)*Q_thc(1) + Q_thc(2)*Q_thc(2);
+    auto v_h = thc.head_qpts();
+    double q2 = v_h(_q_ibz_idx,0)*v_h(_q_ibz_idx,0) + v_h(_q_ibz_idx,1)*v_h(_q_ibz_idx,1) + v_h(_q_ibz_idx,2)*v_h(_q_ibz_idx,2);
     const bool is_gamma = (q2 <= 1e-8);  // the THC has no G = 0 term, so V is already V̄
     if (is_gamma) { // Gamma: nothing to remove
       app_log(2, "  exclude_hartree_head: q = Gamma, the THC Coulomb has no G = 0 term; no-op.");
-    } else { // Finite q: name the THC image whose G = 0 term is removed
-      app_log(2, "  exclude_hartree_head: q_thc = ({:.6f}, {:.6f}, {:.6f}) a.u., "
-              "v(q) = {:.6f}, q_vec = ({:.6f}, {:.6f}, {:.6f}) (crystal).",
-              Q_thc(0), Q_thc(1), Q_thc(2), 4.0 * std::numbers::pi / q2,
+    } else { // Finite q: name the plane wave whose term is removed
+      app_log(2, "  exclude_hartree_head: q + G = ({:.6f}, {:.6f}, {:.6f}) a.u., "
+              "v(q+G) = {:.6f}, q_vec = ({:.6f}, {:.6f}, {:.6f}) (crystal).",
+              v_h(_q_ibz_idx,0), v_h(_q_ibz_idx,1), v_h(_q_ibz_idx,2), 4.0 * std::numbers::pi / q2,
               _q_vec(0), _q_vec(1), _q_vec(2));
     }
     if (not is_gamma) {
-      // Subtract the head (G=G'=0 term) of the bare interaction. thc::intvec_impl
+      // Subtract the head term of the bare interaction. thc::intvec_impl
       // (ERI/thc.icc) builds V_PQ(q) = 1/Ω Σ_G Zloc_P(q,G) v(q+G) conj(Zloc_Q(q,G)) and
-      // stores h_P = basis_head()(q,P) = conj(Zloc_P(q,G=0)), so the head is
-      // v(q)/Ω conj(h_P) h_Q.
+      // stores h_P = basis_head()(q,P) = conj(Zloc_P(q,G_h)), G_h the slot of v_h, so the head is
+      // v(v_h)/Ω conj(h_P) h_Q.
       auto h_q = thc.basis_head()(_q_ibz_idx, nda::range::all);
       const double coeff = 4.0 * std::numbers::pi / q2 / _MF->volume();
       for (long iP = 0; iP < P_rng.size(); ++iP) {

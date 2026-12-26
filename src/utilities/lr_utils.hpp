@@ -86,28 +86,28 @@ inline bool is_q_gamma(nda::ArrayOfRank<1> auto const& q_vec, double threshold =
 /**
  * @brief Find IBZ index of a given q-vector
  *
- * Searches k-points (k-grid == q-grid) for the one matching q_vec (mod G),
- * then maps to IBZ via qp_to_ibz.
+ * Searches the q-points for the one matching q_vec (mod G), then maps to IBZ via qp_to_ibz.
+ * The k list is not the q list if the k mesh does not contain Gamma.
  *
- * @param kpts_crys   - [INPUT] k-points in crystal coordinates (nkpts, 3)
+ * @param qpts_crys   - [INPUT] q-points in crystal coordinates (nqpts, 3)
  * @param q_vec       - [INPUT] perturbation wavevector in crystal coordinates (3,)
- * @param qp_to_ibz   - [INPUT] full BZ q-point → IBZ q-point mapping (nkpts,)
- * @param threshold   - [INPUT] tolerance for k-point matching
+ * @param qp_to_ibz   - [INPUT] full BZ q-point → IBZ q-point mapping (nqpts,)
+ * @param threshold   - [INPUT] tolerance for q-point matching
  * @return IBZ index of q_vec
  */
-inline long find_q_ibz_index(nda::ArrayOfRank<2> auto const& kpts_crys,
+inline long find_q_ibz_index(nda::ArrayOfRank<2> auto const& qpts_crys,
                              nda::ArrayOfRank<1> auto const& q_vec,
                              nda::ArrayOfRank<1> auto const& qp_to_ibz,
                              double threshold = 1e-6) {
-  long nkpts = kpts_crys.shape(0);
-  utils::check(kpts_crys.shape(1) == 3, "find_q_ibz_index: kpts_crys.shape(1) != 3");
+  long nqpts = qpts_crys.shape(0);
+  utils::check(qpts_crys.shape(1) == 3, "find_q_ibz_index: qpts_crys.shape(1) != 3");
   utils::check(q_vec.shape(0) == 3, "find_q_ibz_index: q_vec.shape(0) != 3");
-  utils::check(qp_to_ibz.shape(0) == nkpts, "find_q_ibz_index: qp_to_ibz size mismatch");
+  utils::check(qp_to_ibz.shape(0) == nqpts, "find_q_ibz_index: qp_to_ibz size mismatch");
 
-  long ik = find_kpoint(kpts_crys, q_vec(0), q_vec(1), q_vec(2), threshold);
-  utils::check(ik >= 0, "find_q_ibz_index: Could not find q=({}, {}, {}) in k-point grid",
+  long iq = find_kpoint(qpts_crys, q_vec(0), q_vec(1), q_vec(2), threshold);
+  utils::check(iq >= 0, "find_q_ibz_index: Could not find q=({}, {}, {}) in q-point grid",
                q_vec(0), q_vec(1), q_vec(2));
-  return qp_to_ibz(ik);
+  return qp_to_ibz(iq);
 }
 
 /**

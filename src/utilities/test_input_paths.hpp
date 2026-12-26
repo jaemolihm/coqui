@@ -111,6 +111,14 @@ inline std::tuple<std::string,std::string> utest_filename(std::string src)
     return std::make_tuple(std::string(PROJECT_SOURCE_DIR)+
                                "/tests/unit_test_files/qe/lih_kp223_nbnd16_sym/",
                            std::string("pwscf"));
+  } else if (src == "qe_lih244_shifted_sym") {
+    return std::make_tuple(std::string(PROJECT_SOURCE_DIR)+
+                               "/tests/unit_test_files/qe/lih_kp244_shifted_sym_nbnd20/",
+                           std::string("pwscf"));
+  } else if (src == "qe_lih366_shifted_sym") {
+    return std::make_tuple(std::string(PROJECT_SOURCE_DIR)+
+                               "/tests/unit_test_files/qe/lih_kp366_shifted_sym_nbnd20/",
+                           std::string("pwscf"));
   } else if (src == "qe_lih222_hf") {
     return std::make_tuple(std::string(PROJECT_SOURCE_DIR)+
                                "/tests/unit_test_files/qe/lih_kp222_nbnd16_hf/",

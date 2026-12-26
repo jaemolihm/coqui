@@ -114,7 +114,9 @@ def run_hf(params, h_int, h_int_exchange=None):
             axes alone. The extrapolated head is then invariant under the point group, as the head
             of a response to a symmetry-breaking perturbation (``run_lr``, ``run_lr_efield``) must
             be. A ``run_lr`` on a ground state reads the treatment from its checkpoint, so the
-            ground state and the response use the same directions. Not the default.
+            ground state and the response use the same directions. Aborts if the set is not
+            closed under the point group of the mean field (a strongly skewed cell, or lattice
+            vectors with fewer than 6 digits). Not the default.
 
         - ``hf_div_treatment`` *(str, optional, default ``"gygi"``)* — divergence
           treatment for the HF exchange Madelung term. Only ``"gygi"`` and
@@ -727,10 +729,11 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
         head of the contracted kernel enters there).
 
     exclude_hartree_head : bool, optional
-        Default False. Drop the G = 0 term of v(q+G) from the Hartree rung (ΔJ), so the
+        Default False. Drop the shortest q + G term of v(q+G) from the Hartree rung (ΔJ), so the
         solve yields the macroscopically unscreened χ̄; exchange, W and GW keep the full v.
-        The removed term is that of the THC's q image, from its stored basis head; a
-        no-op at q = Γ. Requires the Hartree rung. Assumes a bare-Coulomb THC.
+        The removed term is that of the THC's head vector (``head_qpts()``, the shortest
+        q + G), from its stored basis head; a no-op at q = Γ. Requires the Hartree rung.
+        Assumes a bare-Coulomb THC.
     DeltaH_mwskij : ndarray or None, optional
         Dynamic one-body source ΔH(iω), (nmodes, nw_f, ns, nk, nb, nb), or (nw_f, ns, nk, nb, nb) for a
         single perturbation (then DeltaH0_skij must be rank 4), on the fermionic Matsubara grid of the

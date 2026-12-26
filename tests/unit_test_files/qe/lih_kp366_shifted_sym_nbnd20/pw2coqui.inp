@@ -1,0 +1,5 @@
+&input_pw2coqui
+  prefix = 'pwscf'
+  outdir = './'
+  add_pp_fullbz = .true.
+/

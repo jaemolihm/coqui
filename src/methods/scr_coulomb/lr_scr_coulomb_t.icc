@@ -35,22 +35,23 @@ namespace solvers {
 
 /**
  * Lazily initialize the q+Q mapping. No-op for Q=Γ — the Γ branch in
- * lr_dyson_W_in_place uses _is_q_gamma directly and never reads _kpq_map.
+ * lr_dyson_W_in_place uses _is_q_gamma directly and never reads _qpq_map.
  */
-void lr_scr_coulomb_t::_init_kpq_map(THC_ERI auto& thc) {
-  if (_kpq_map_initialized || _is_q_gamma) return;
-  long nkpts = thc.MF()->nkpts();
-  auto kpts_crys = thc.MF()->kpts_crystal();
-  _kpq_map.resize(nkpts);
-  utils::calculate_kpq_map(kpts_crys, _q_pert, _kpq_map);
-  _kpq_map_initialized = true;
+void lr_scr_coulomb_t::_init_qpq_map(THC_ERI auto& thc) {
+  if (_qpq_map_initialized || _is_q_gamma) return;
+  // q + Q on the q list, which on a k mesh without Gamma is not the k list
+  auto mf = thc.MF();
+  auto q_crys = qpts_to_crystal(*mf, mf->Qpts());
+  _qpq_map.resize(mf->nqpts());
+  utils::calculate_kpq_map(q_crys, _q_pert, _qpq_map);
+  _qpq_map_initialized = true;
 }
 
 // Contract in lr_scr_coulomb_t.hpp.
 void lr_scr_coulomb_t::build_W_full_qpQ(
     const dArr4D_concrete_t& dW_full_wqPQ, THC_ERI auto& thc) {
   if (_is_q_gamma) return;  // W_full(q+Q) = W_full(q); no separate operand needed
-  _init_kpq_map(thc);
+  _init_qpq_map(thc);
   _Timer.start("LR_W_COMM_QPQ");
 
   _dW_full_qpQ_wqPQ.emplace(math::nda::make_distributed_array<nda::array<ComplexType, 4>>(
@@ -95,7 +96,7 @@ void lr_scr_coulomb_t::build_W_full_qpQ(
   nda::array<long, 1> kpq_inv(nq_g);
   kpq_inv() = -1;
   for (long iq = 0; iq < nq_g; ++iq) {
-    long jq = _kpq_map(iq);
+    long jq = _qpq_map(iq);
     utils::check(jq >= 0 && jq < nq_g && kpq_inv(jq) == -1,
                  "build_W_full_qpQ: kpq_map is not a valid permutation");
     kpq_inv(jq) = iq;
@@ -116,7 +117,7 @@ void lr_scr_coulomb_t::build_W_full_qpQ(
     long dest_iq_loc = inv - q_pool_origin(dest_rank);
     send_groups[dest_rank].push_back({iq_loc, dest_iq_loc});
 
-    long shifted = _kpq_map(iq_g);
+    long shifted = _qpq_map(iq_g);
     long src_rank = q_pool_owner(shifted);
     long src_iq_loc = shifted - q_pool_origin(src_rank);
     recv_groups[src_rank].push_back({iq_loc, src_iq_loc});
@@ -215,7 +216,7 @@ void lr_scr_coulomb_t::build_W_full_operands(
     // field_ibz: W is the compact field W of the representatives
     utils::check(dW_full_wqPQ.global_shape()[1] == long(_stars->q.representatives.size()) && _is_q_gamma && !tr_pairing,
                  "field_ibz needs the compact field W (one row per representative) at Γ without TR pairing");
-    _init_kpq_map(thc);
+    _init_qpq_map(thc);
     if (blocks) {
       // The field W builder (assemble_field_W_from_parent_B3) writes W into the frequency layout of the cache whenever
       // lr_w_irrep_cache::frequency_layout applies, with the same arguments
@@ -228,7 +229,7 @@ void lr_scr_coulomb_t::build_W_full_operands(
     using math::nda::make_distributed_array;
     // Slots of the Dyson: all q points, or the representatives of the TR pairs {q, -(q+Q)}
     if (tr_pairing) {
-      _pairs.emplace(utils::make_tr_pair_map(thc.MF()->kpts_crystal(), _q_pert));
+      _pairs.emplace(utils::make_tr_pair_map(qpts_to_crystal(*thc.MF(), thc.MF()->Qpts()), _q_pert));
       _partners = _pairs->partners;
     }
     auto [nw, nq, NP, NQ] = dW_full_wqPQ.global_shape();
@@ -244,14 +245,14 @@ void lr_scr_coulomb_t::build_W_full_operands(
       // Compact operands: W_full(q) and W_full(q+Q) of the slots q, on ft_buffer_dist of the slots (tr_pairing), or with
       // one rank per matrix: q pools for np <= n_slots, else frequency rectangles of the block cache
       _Timer.start("LR_W_COMM_QPQ");
-      _init_kpq_map(thc);
+      _init_qpq_map(thc);
       std::vector<long> slot_q = _reps(), slot_qpQ;
       if (not tr_pairing) {
         slot_q.resize(nq);
         std::iota(slot_q.begin(), slot_q.end(), 0L);
       }
       if (not _is_q_gamma)
-        for (long q : slot_q) slot_qpQ.push_back(_kpq_map(q));
+        for (long q : slot_q) slot_qpQ.push_back(_qpq_map(q));
       const bool frequency_rectangles = whole_matrices && lr_w_irrep_cache::frequency_layout(np, nw, n_slots);
 
       // Empty operand of the slots on the layout above
@@ -305,7 +306,7 @@ void lr_scr_coulomb_t::build_W_full_operands(
     utils::check(_blocks->bases.empty(), "build_W_full_operands: a block cache is built once (one cache per lr_driver)");
     _Timer.start("LR_W_BLOCK_SETUP");
     _blocks->build(thc, *dW_ops, _is_q_gamma ? nullptr : &*_dW_full_qpQ_wqPQ,
-                   _W_full_borrowed, _W_full_qpQ_borrowed, _reps(), _kpq_map, _stars != nullptr);
+                   _W_full_borrowed, _W_full_qpQ_borrowed, _reps(), _qpq_map, _stars != nullptr);
     _Timer.stop("LR_W_BLOCK_SETUP");
   } else if (blocks) {
     app_log(1, "LR W blocks: distributed pivot tiles require dense products (a W matrix is split over several ranks: "
@@ -728,7 +729,7 @@ void lr_scr_coulomb_t::_solve_lr_dyson_W_on(
     THC_ERI auto& thc)
 {
   _Timer.start("SOLVE_LR_DYSON_W");
-  _init_kpq_map(thc);
+  _init_qpq_map(thc);
 
   // Leakage diagnostics inside the FT are verbosity-gated on the LR path: two
   // gemms plus two collectives per transform, on the per-iteration path.

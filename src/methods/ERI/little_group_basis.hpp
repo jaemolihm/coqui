@@ -51,7 +51,7 @@ struct little_group_rep_t {
 /**
  * little_group_rep_t of the point x_crys (crystal coordinates). With umklapp = false only the operations with R_g^T x = x (unitary)
  * and R_g^T x = -x (antiunitary) exactly, not modulo a reciprocal lattice vector: the group of a vector that belongs to one
- * reciprocal lattice vector, as the G = 0 component of the interpolating vectors. Called by make_little_group_basis and by
+ * plane wave q + G, as the head (shortest q + G) component of the interpolating vectors. Called by make_little_group_basis and by
  * thc::intvec_impl (isdf_pivot_symmetry; umklapp = false for the head vectors).
  */
 inline little_group_rep_t make_little_group_rep(pivot_symmetry_t const& ps, std::vector<utils::symm_op> const& symm_list,
@@ -168,7 +168,7 @@ inline std::pair<double, double> average_little_group_columns(little_group_rep_t
 
 /**
  * Average of a vector over the magnetic little group, v_P <- (1/n) sum_e phase_e(P) v_{perm_e P} (conj(v) for antiunitary e): the
- * law of zeta(q, P, G = 0) for rep built with umklapp = false. Called by thc::intvec_impl on the head vectors.
+ * law of zeta(q, P, G_q), G_q the G of the shortest q + G, for rep built with umklapp = false. Called by thc::intvec_impl on the head vectors.
  * @return ||v_new - v|| / ||v||
  */
 inline double average_little_group_vector(little_group_rep_t const& rep, nda::array<ComplexType, 1>& v) {

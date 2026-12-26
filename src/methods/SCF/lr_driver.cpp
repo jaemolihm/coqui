@@ -377,7 +377,8 @@ void lr_driver::lr_setup(
   mem.NP = thc.Np();
   mem.nk_G = sG_wskij.shape()[2];
   mem.inner_hist = inner_hist;
-  if (p.tr_pairing && K.sigma_G_dW) mem.n_tr_reps = utils::make_tr_pair_map(_MF->kpts_crystal(), _lr_dyson.q_vec()).reps.size();
+  if (p.tr_pairing && K.sigma_G_dW)
+    mem.n_tr_reps = utils::make_tr_pair_map(qpts_to_crystal(*_MF, _MF->Qpts()), _lr_dyson.q_vec()).reps.size();
   mem.packed_G_elements = packed_G_elements;
   mem.response_slots = G_cols && active_W(*W_ops,p) && !p.embedding && !p.split_sigma_terms && K.sigma_dG_W
       ? active_W(*W_ops,p)->global_shape()[1] : _nkpts;

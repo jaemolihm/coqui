@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <optional>
 
 #include "IO/app_loggers.h"
 #include "nda/blas.hpp"
@@ -346,11 +347,20 @@ auto lr_precompute_G_R_pair(const nda::array_view<ComplexType, 5>& G_tskij,
       t_intra_comm, {1, 1, np_P, np_Q}, {ns, nkpts, Np, Np},
       {1, 1, tau_bsize[2], tau_bsize[3]});
 
+  // On a k mesh shifted by half a step the FFT of the kernels returns e^{+i k0·R} G(R) (fft_kR_t), and the G^R pair is
+  // multiplied by such transforms of ΔG and W: it has to come from the FFT too. Else the gemm with the coefficients.
+  std::optional<math::fft::fft_kR_t> fft; // set only on a shifted mesh with FFT kernels
+  if (nkpts != 1 and not utils::debug_gemm_ft() and
+      math::fft::fft_kR_t::is_full_mp_mesh(MF->kpts(), MF->lattv(), MF->kp_grid())) {
+    fft.emplace(MF->kpts(), MF->lattv(), MF->kp_grid());
+    if (not fft->shifted()) fft.reset();
+  }
   // f_Rk (same transform as Π's term factors and Σ term 2)
-  math::shm::shared_array<nda::array_view<ComplexType, 2>> sf_Rk(*mpi, {nkpts, nkpts});
-  if (nkpts != 1)
-    utils::k_to_R_coefficients(mpi->comm, nda::range(nkpts), MF->kpts(), MF->lattv(), MF->kp_grid(), sf_Rk);
-  auto f_Rk = sf_Rk.local();
+  std::optional<math::shm::shared_array<nda::array_view<ComplexType, 2>>> sf_Rk; // gemm only
+  if (nkpts != 1 and not fft) {
+    sf_Rk.emplace(*mpi, std::array<long, 2>{nkpts, nkpts});
+    utils::k_to_R_coefficients(mpi->comm, nda::range(nkpts), MF->kpts(), MF->lattv(), MF->kp_grid(), *sf_Rk);
+  }
 
   auto [ns_loc,nk_loc,NP_loc,NQ_loc] = dG_skPQ.local_shape();
   auto origin = dG_skPQ.origin();
@@ -380,9 +390,14 @@ auto lr_precompute_G_R_pair(const nda::array_view<ComplexType, 5>& G_tskij,
       for (long is = 0; is < ns; ++is) {
         auto G_2D = nda::reshape(G_skPQ_loc(is, nda::ellipsis{}),
                                  std::array<long, 2>{nkpts, NP_loc * NQ_loc});
-        if (nkpts != 1) {
-          math::detail::gemm_guarded(f_Rk, G_2D, ft_out);
+        if (fft) {
+          // Using FFT (shifted mesh)
+          fft->k_to_R(G_2D, ft_out);
+        } else if (nkpts != 1) {
+          // Using slow FT via gemm
+          math::detail::gemm_guarded(sf_Rk->local(), G_2D, ft_out);
         } else {
+          // Single k point
           ft_out() = G_2D;
         }
         target.values(it,is,all,all) = ft_out;
