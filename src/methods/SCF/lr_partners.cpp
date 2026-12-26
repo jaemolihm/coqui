@@ -46,19 +46,47 @@ constexpr double covariance_limit = 1e-4;
 /// log_source_symmetry_error warns above this relative error of a source at one k point
 constexpr double source_error_warning = 1e-7;
 
+/**
+ * The group G x {1, Θ} of the operations of response stars, the element h = (g, θ) at the index g + θ n_g, and the split
+ * of a k star into its members and the stabilizer of its representative. Built by source_overlaps and
+ * make_partner_rotation.
+ */
+struct magnetic_star_group {
+  mesh_stars const& k;
+  decltype(utils::symm_product_table(std::vector<utils::symm_op>{})) product;
+  long n_g, n_h;
+
+  explicit magnetic_star_group(response_stars const& stars)
+    : k(stars.k), product(utils::symm_product_table(stars.operations)), n_g(stars.operations.size()), n_h(2 * n_g) {}
+
+  /// a∘b, b first
+  long compose(long a, long b) const { return product(a % n_g, b % n_g) + ((a / n_g) ^ (b / n_g)) * n_g; }
+  /// the element that maps the representative to the member i (i >= nk: a stabilizer mapping)
+  long element(long i) const { return k.operation[i] + (k.anti[i] ? n_g : 0); }
+
+  /// {members of the star of `slot`, stabilizer of its representative, the identity first}: every element once as m∘s
+  std::pair<std::vector<long>, std::vector<long>> decomposition(long slot) const {
+    const long nk = k.rep.size(), k0 = k.representatives[slot];
+    std::vector<long> members, stabilizer{k0};
+    for (long i = 0; i < nk; ++i)
+      if (k.slot[i] == slot) members.push_back(i);
+    for (long i = nk; i < long(k.target.size()); ++i)
+      if (k.target[i] == k0) stabilizer.push_back(i);
+    return {std::move(members), std::move(stabilizer)};
+  }
+};
+
 }  // namespace
 
 lr_source_overlaps source_overlaps(utils::mpi_context_t<mpi3::communicator>& mpi, response_stars const& stars,
                                    nda::array_const_view<ComplexType, 5> V_mskij) {
   auto const& k = stars.k;
-  const auto product = utils::symm_product_table(stars.operations);
-  const long n_g = stars.operations.size(), n_h = 2 * n_g, nk = k.rep.size(), nr = k.representatives.size();
+  const magnetic_star_group group(stars);
+  const long n_g = group.n_g, n_h = group.n_h, nk = k.rep.size(), nr = k.representatives.size();
   const long n_mode = V_mskij.extent(0), ns = V_mskij.extent(1), nb = V_mskij.extent(3);
   utils::check(V_mskij.extent(2) == nk && nb == stars.sewing_right.shape()[1] && V_mskij.extent(4) == nb,
                "find_lr_partners: the sources are ({}, {}, {}, {}, {}), expected every k of the mesh ({}) and {} bands",
                n_mode, ns, V_mskij.extent(2), nb, V_mskij.extent(4), nk, stars.sewing_right.shape()[1]);
-  // element h = (g, θ) has the index g + θ n_g
-  auto compose = [&](long a, long b) { return product(a % n_g, b % n_g) + ((a / n_g) ^ (b / n_g)) * n_g; };
   const auto trivial = stars.invariant_character();
   lr_source_overlaps overlaps{nda::array<ComplexType, 3>::zeros({n_g + 1, n_mode, n_mode}), std::vector<long>(n_g, 0)};
   nda::array<double, 1> fixed = nda::zeros<double>(n_h);
@@ -66,20 +94,14 @@ lr_source_overlaps source_overlaps(utils::mpi_context_t<mpi3::communicator>& mpi
   nda::array<ComplexType, 2> at_member(nb, nb), at_k0(nb, nb), tmp(nb, nb), T(n_mode, n_mode);
   auto all = nda::range::all;
   for (long slot = mpi.comm.rank(); slot < nr; slot += mpi.comm.size()) {
-    const long k0 = k.representatives[slot];
     // 1. members i = g_i k0 of the star, and the stabilizer of k0 (the identity is the mapping of k0 to itself)
-    std::vector<long> members, stabilizer{k0};
-    for (long i = 0; i < nk; ++i)
-      if (k.slot[i] == slot) members.push_back(i);
-    for (long i = nk; i < long(k.target.size()); ++i)
-      if (k.target[i] == k0) stabilizer.push_back(i);
+    const auto [members, stabilizer] = group.decomposition(slot);
     utils::check(long(members.size() * stabilizer.size()) == n_h, "find_lr_partners: {} members and {} stabilizers of a star of {} elements",
                  members.size(), stabilizer.size(), n_h);
-    auto element = [&](long i) { return k.operation[i] + (k.anti[i] ? n_g : 0); };
     // 2. Ṽ_m(g_i∘s; k0) = s⁻¹ (g_i⁻¹ V_m(i))
     std::vector<long> point(n_h, -1);
     for (long i : members)
-      for (long s : stabilizer) point[compose(element(i), element(s))] = i;
+      for (long s : stabilizer) point[group.compose(group.element(i), group.element(s))] = i;
     utils::check(std::all_of(point.begin(), point.end(), [](long p) { return p >= 0; }),
                  "find_lr_partners: the members and stabilizers of a star do not give every operation once");
     for (long i : members)
@@ -90,7 +112,7 @@ lr_source_overlaps source_overlaps(utils::mpi_context_t<mpi3::communicator>& mpi
           stars.rotate_back(i, trivial, at_member, image, tmp);
           for (long s : stabilizer) {
             stars.rotate_back(s, trivial, image, at_k0, tmp);
-            frame_tensor(compose(element(i), element(s)), m, is, all) = nda::reshape(at_k0, std::array<long, 1>{nb * nb});
+            frame_tensor(group.compose(group.element(i), group.element(s)), m, is, all) = nda::reshape(at_k0, std::array<long, 1>{nb * nb});
           }
         }
     // 3. e = S_e for e < n_g and Θ = (identity, 1) for e = n_g, the identity being operation 0 of the stars:
@@ -99,14 +121,14 @@ lr_source_overlaps source_overlaps(utils::mpi_context_t<mpi3::communicator>& mpi
       T() = ComplexType(0.0);
       for (long h = 0; h < n_h; ++h) {
         auto A = nda::reshape(frame_tensor(h, nda::ellipsis{}), std::array<long, 2>{n_mode, ns * nb * nb});
-        auto B = nda::reshape(frame_tensor(compose(e, h), nda::ellipsis{}), std::array<long, 2>{n_mode, ns * nb * nb});
+        auto B = nda::reshape(frame_tensor(group.compose(e, h), nda::ellipsis{}), std::array<long, 2>{n_mode, ns * nb * nb});
         nda::blas::gemm(ComplexType(1), A, nda::dagger(B), ComplexType(1), T);  // T(n, m) = <Ṽ_m(e∘h)|Ṽ_n(h)>
       }
       for (long m = 0; m < n_mode; ++m)
         for (long n = 0; n < n_mode; ++n) overlaps.M(e, m, n) += T(n, m) / double(stabilizer.size());
     }
     for (long e = 0; e < n_h; ++e)
-      for (long h = 0; h < n_h; ++h) fixed(e) += double(point[compose(e, h)] == point[h]) / double(stabilizer.size());
+      for (long h = 0; h < n_h; ++h) fixed(e) += double(point[group.compose(e, h)] == point[h]) / double(stabilizer.size());
   }
   mpi.comm.all_reduce_in_place_n(overlaps.M.data(), overlaps.M.size(), std::plus<>{});
   mpi.comm.all_reduce_in_place_n(fixed.data(), fixed.size(), std::plus<>{});
@@ -162,6 +184,12 @@ static std::optional<std::array<double, 3>> mesh_difference(nda::array<double, 2
   return out;
 }
 
+namespace {
+
+/**
+ * The common transpose parity η of the sources, ΔV(-k-Q) = η ΔV(k)^T, from <ΔV_m|Θ ΔV_m>: +1 or -1, or 0 if the
+ * rms of ‖Θ ΔV_m - η ΔV_m‖ / ‖ΔV_m‖ reaches 1e-4 for both, or if all sources vanish. Called by find_lr_partners.
+ */
 int transpose_parity(lr_source_overlaps const& overlaps) {
   // η from ‖Θ ΔV_m - η ΔV_m‖² / ‖ΔV_m‖² = 2 - 2η Re<ΔV_m|Θ ΔV_m> / <ΔV_m|ΔV_m>, rms over the sources
   const long n_g = overlaps.M.extent(0) - 1, n_mode = overlaps.M.extent(1);
@@ -177,6 +205,13 @@ int transpose_parity(lr_source_overlaps const& overlaps) {
   return parity;
 }
 
+/**
+ * The partner set of the sources with the overlaps S_gmn(g, m, n) = <ΔV_m|S_g ΔV_n> of the operations of `group` and the
+ * transpose parity `eta`: the global root runs mf::find_irrep_partners, logs the irreps, and broadcasts. With eta = 0
+ * `irreps` is empty. Called by find_lr_partners. Collective on mpi.comm.
+ *
+ * @param n_fixed - [INPUT] lr_source_overlaps::n_fixed
+ */
 lr_partner_set partners_from_overlaps(utils::mpi_context_t<mpi3::communicator>& mpi, std::unique_ptr<response_stars> group,
                                       nda::array_const_view<ComplexType, 3> S_gmn, std::vector<long> const& n_fixed, int eta) {
   lr_partner_set set;
@@ -257,6 +292,8 @@ lr_partner_set partners_from_overlaps(utils::mpi_context_t<mpi3::communicator>& 
   }
   return set;
 }
+
+}  // namespace
 
 std::unique_ptr<response_stars> parent_response_stars(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_t& thc,
                                                       std::vector<utils::symm_op> const& parent_ops) {
@@ -485,8 +522,8 @@ partner_rotation_t make_partner_rotation(lr_partner_set const& set, long irrep, 
   auto const& G = *set.group;
   auto const& irr = set.irreps[irrep];
   auto const& k = G.k;
-  const auto product = utils::symm_product_table(G.operations);
-  const long n_g = G.operations.size(), n_h = 2 * n_g, nk = k.rep.size(), nr = k.representatives.size();
+  const magnetic_star_group group(G);
+  const long n_h = group.n_h, nk = k.rep.size(), nr = k.representatives.size();
   const long d = irr.coset.size(), nb = G.sewing_right.shape()[1];
   utils::check(H_stars.operations.size() == irr.subgroup.size() && H_stars.k.rep.size() == nk &&
                    G.sewing_left.has_value() == H_stars.sewing_left.has_value(),
@@ -499,9 +536,6 @@ partner_rotation_t make_partner_rotation(lr_partner_set const& set, long irrep, 
   if (G.sewing_left) rot.U_left.emplace(make_U());
   const long n_side = rot.U_left ? 2 : 1;
   const auto character = set.character(irrep);
-  // element h = (g, θ) of G x {1, Θ} has the index g + θ n_g; a∘b applies b first
-  auto compose = [&](long a, long b) { return product(a % n_g, b % n_g) + ((a / n_g) ^ (b / n_g)) * n_g; };
-  auto element = [&](long i) { return k.operation[i] + (k.anti[i] ? n_g : 0); };
   // the sewings and U of leg `side`: 0 right (k), 1 left (k+Q), which is the right one at Q = 0
   auto sewing = [](response_stars const& stars, long side) {
     return (side == 1 && stars.sewing_left ? *stars.sewing_left : stars.sewing_right).local();
@@ -513,20 +547,15 @@ partner_rotation_t make_partner_rotation(lr_partner_set const& set, long irrep, 
   nda::array<ComplexType, 2> u_e(nb, nb), u_s(nb, nb), u_T(nb, nb);
   sync();
   for (long r = 0; r < nr; ++r) {
-    const long k0 = k.representatives[r];
-    // 1. members m and stabilizers s of k0 (k0 itself is the identity one): every element e = m∘s once
-    std::vector<long> members, stabilizer{k0};
-    for (long i = 0; i < nk; ++i)
-      if (k.slot[i] == r) members.push_back(i);
-    for (long i = nk; i < long(k.target.size()); ++i)
-      if (k.target[i] == k0) stabilizer.push_back(i);
+    // 1. members m and stabilizers s of the representative (itself the identity one): every element e = m∘s once
+    const auto [members, stabilizer] = group.decomposition(r);
     std::vector<std::pair<long, long>> split(n_h, {-1, -1});
     for (long m : members)
-      for (long s : stabilizer) split[compose(element(m), element(s))] = {m, s};
+      for (long s : stabilizer) split[group.compose(group.element(m), group.element(s))] = {m, s};
     // 2. T maps the member a of the star to the member m with T∘a = m∘s
     for (long i = 0; i < d; ++i)
       for (long a : members) {
-        const long e = compose(irr.coset[i], element(a));
+        const long e = group.compose(irr.coset[i], group.element(a));
         const auto [m, s] = split[e];
         utils::check(m >= 0, "make_partner_rotation: a star misses a group element");
         rot.slot(i, m) = H_stars.k.slot[a];
@@ -838,16 +867,9 @@ lr_partner_result run_lr_partners(
   if (has_sigma)
     W_head.div_treatment = options.unperturbed == "mf_dft" ? options.div_treatment  // W0 is built from G0 here
                                                            : read_div_treatment(*mpi, input_file, options.input_grp);
-  if (kernel.sigma_G_dW) {
-    const auto response_div =
-        select_response_div_treatment(options.response_div_treatment, W_head.div_treatment, options.thc_symmetry);
-    if (!response_div.empty()) {
-      check_response_div_metal(response_div, W_head.div_treatment, "run_lr_partners");
-      W_head.response_div_treatment = response_div;
-      app_log(2, "run_lr_partners: response div_treatment '{}' (equilibrium head: '{}' of the ground state)", response_div,
-              W_head.div_treatment);
-    }
-  }
+  if (kernel.sigma_G_dW)
+    W_head.response_div_treatment = resolve_response_div_treatment(options.response_div_treatment, W_head.div_treatment,
+                                                                   options.thc_symmetry, "run_lr_partners");
   solvers::lr_hf_U_cache hf_U_cache;
   const double spin_factor = (ns == 1 && mf->npol() == 1) ? 2.0 : 1.0;
   const nda::array<double, 1> k_weight(mf->k_weight());

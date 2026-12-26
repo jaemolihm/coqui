@@ -547,9 +547,18 @@ void efield_run::phase_A1(std::optional<lr_driver>& driver_a, lr_slot_workspace&
   const auto& sS_skij = state.dyson.sS_skij();
   driver_a->lr_setup(state.sG_wskij, thc, W.ops.get(), p, phases);
   // 4.1 ΔH0 = S solve, ΔF and ΔΣ of its final Dyson pass
-  auto sS_slots = slice_at_representatives(*mpi, sS_skij.local(), ws.stars);
-  opt_const_view_4D_t S_h0 = sS_skij.local();  // ΔH0 = S on the slots of the solve
-  if (sS_slots) S_h0.emplace(sS_slots->local());
+  std::optional<math::shm::shared_array<Array_view_4D_t>> sS_slots;  // S at the representatives of the stars
+  opt_const_view_4D_t S_h0 = sS_skij.local();  // ΔH0 = S on the slots of the solve: every k, or the representatives
+  if (ws.stars) {
+    auto const& reps = ws.stars->k.representatives;
+    const long ns = sS_skij.shape()[0], nr = reps.size();
+    sS_slots.emplace(ws.make_4D());
+    sS_slots->node_sync();
+    for (long i = mpi->node_comm.rank(); i < ns * nr; i += mpi->node_comm.size())
+      sS_slots->local()(i / nr, i % nr, nda::ellipsis{}) = sS_skij.local()(i / nr, reps[i % nr], nda::ellipsis{});
+    sS_slots->node_sync();
+    S_h0.emplace(sS_slots->local());
+  }
   res.niter(0) = std::get<0>(driver_a->lr_solve_one(ws.sDeltaG_tskij, ws.sDeltaDm_skij, ws.sDeltaF_skij, ws.Sigma(),
                                                     S_h0, thc, p));
   // 4.2 B(iω) = S + ΔF + τ->ω ΔΣ(τ)
@@ -732,7 +741,7 @@ void efield_run::phase_A2(std::optional<lr_driver>& driver_a, lr_slot_workspace&
       if (ws.stars) {
         nda::array<ComplexType, 3> D_H(long(irrep.subgroup.size()), n_disp, n_disp);
         for (long h = 0; h < D_H.extent(0); ++h) D_H(h, nda::ellipsis{}) = born->D_ph(irrep.subgroup[h], nda::ellipsis{});
-        born->defect = std::max(born->defect, vertex_trace_defect(*ws.stars, character, D_H, t_nr, ws.k_weight));
+        born->defect = std::max(born->defect, vertex_trace_defect(ws.stars->k, character, D_H, t_nr, ws.k_weight));
       }
     }
     // 7.4 Store the mode for the hessian
@@ -1122,11 +1131,11 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& orig_thc, ptree const& pt,
   std::optional<sArray_5D_t> opt_V_mskij;
   opt_V_mskij.emplace(math::shm::make_shared_array<Array_view_5D_t>(*mpi, {n_dirs, ns, nk, nb, nb}, /*striped=*/true));
   {
-    auto sv0 = math::shm::make_shared_array<Array_view_5D_t>(*mpi, {ns, nk, n_dirs, nb, nb}, /*striped=*/true);
     if (mpi->node_comm.root()) {
-      mf->read_v0(sv0.local());
+      nda::array<ComplexType, 5> v0(ns, nk, n_dirs, nb, nb);
+      mf->read_v0(v0());
       decltype(nda::range::all) all;
-      for (long a = 0; a < n_dirs; ++a) opt_V_mskij->local()(a, all, all, all, all) = sv0.local()(all, all, a, all, all);
+      for (long a = 0; a < n_dirs; ++a) opt_V_mskij->local()(a, all, all, all, all) = v0(all, all, a, all, all);
     }
     opt_V_mskij->node_sync();
     mpi->comm.barrier();
@@ -1223,16 +1232,13 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& orig_thc, ptree const& pt,
   // The equilibrium head (ε⁻¹ of W_c, in ΔG·W_c and HSEX) always takes the div_treatment of the checkpoint, read only if the
   // kernel has a W rung since an HF ground state stores none; the response head is the override if given (checked at entry).
   const std::string equilibrium_div = has_sigma ? read_div_treatment(*mpi, input_file, options.input_grp) : std::string();
-  const std::string response_choice = kernel_a.sigma_G_dW
-      ? select_response_div_treatment(options.response_div_treatment, equilibrium_div, options.thc_symmetry)
-      : std::string();
-  const std::string response_div = response_choice.empty() ? equilibrium_div : response_choice;
-  if (!response_choice.empty())
-    app_log(2, "run_lr_efield_calc: response div_treatment '{}' (equilibrium head: '{}' of the checkpoint)", response_div,
-            equilibrium_div);
   if (has_sigma) utils::check(equilibrium_div.find("metal") == std::string::npos,
                               "run_lr_efield_calc: the div_treatment '{}' selects the metallic branch, which is not supported, ε∞ needs the "
                               "gapped treatment (note sec:largeDN).", equilibrium_div);
+  const std::string response_choice = kernel_a.sigma_G_dW
+      ? resolve_response_div_treatment(options.response_div_treatment, equilibrium_div, options.thc_symmetry, "run_lr_efield_calc")
+      : std::string();
+  const std::string response_div = response_choice.empty() ? equilibrium_div : response_choice;
   app_log(2, "run_lr_efield_calc: method {}, K_a = {{{}}}, K^X = {{{}}}; U = {:.2f} MB, efield arrays ≈ 5U per node "
              "(W: the operands shared by the phases, also the W cache with reuse_W; "
              "lr_driver::lr_setup prints the solver's memory estimate)",
@@ -1285,7 +1291,7 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& orig_thc, ptree const& pt,
   auto w_blocks = make_w_blocks();
   if (partner_path) {
     W.div_treatment = equilibrium_div;
-    W.hf_div_treatment = read_hf_div_treatment(*mpi, input_file, options.input_grp);
+    W.hf_div_treatment = hf_div_saved;
   } else W = load_lr_W(*mpi, thc, ft, input_file, options.input_grp, pt, W_needs, options.recompute_W, options.reuse_W,
                        options.screened_interaction_file, "checkpoint", &*state.opt_sG_tskij, nullptr, init_timer);
   W.response_div_treatment = response_div;  // the equilibrium head is W.div_treatment, that of the checkpoint

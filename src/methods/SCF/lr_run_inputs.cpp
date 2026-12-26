@@ -211,19 +211,6 @@ lr_unperturbed_state load_lr_ibz_state(utils::mpi_context_t<mpi3::communicator>&
   return state;
 }
 
-std::optional<math::shm::shared_array<Array_view_4D_t>> slice_at_representatives(
-    utils::mpi_context_t<mpi3::communicator>& mpi, nda::array_const_view<ComplexType, 4> full, response_stars const* stars) {
-  if (!stars) return std::nullopt;
-  const long ns = full.extent(0), nr = stars->k.representatives.size();
-  // 1. Each node rank copies its strided share of the (s, slot) matrices
-  auto slice = math::shm::make_shared_array<Array_view_4D_t>(mpi, {ns, nr, full.extent(2), full.extent(3)}, /*striped=*/true);
-  slice.node_sync();
-  for (long i = mpi.node_comm.rank(); i < ns * nr; i += mpi.node_comm.size())
-    slice.local()(i / nr, i % nr, nda::ellipsis{}) = full(i / nr, stars->k.representatives[i % nr], nda::ellipsis{});
-  slice.node_sync();
-  return slice;
-}
-
 lr_W_inputs load_lr_W(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_t& thc, imag_axes_ft::IAFT const& ft,
                       std::string const& input_file, std::string const& input_grp, ptree const& pt,
                       lr_W_needs const& needs, bool recompute_W, bool reuse_W,

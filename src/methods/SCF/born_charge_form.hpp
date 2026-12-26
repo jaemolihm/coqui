@@ -142,16 +142,15 @@ inline void add_partner_born_charge(mf::irrep_partners_t const& p, long alpha, n
  *
  * Called by run_lr_efield_calc on the global root; 0 without symmetry.
  *
- * @param stars     - [INPUT] the stars of the subgroup H of the partner
- * @param character - [INPUT] χ of the partner, per operation of `stars`
- * @param D_ph      - [INPUT] (|H|, 3 n_atom, 3 n_atom), in the order of the operations of `stars`
+ * @param k         - [INPUT] the k stars of the subgroup H of the partner (response_stars::k)
+ * @param character - [INPUT] χ of the partner, per operation of `k`
+ * @param D_ph      - [INPUT] (|H|, 3 n_atom, 3 n_atom), in the order of the operations of `k`
  * @param t_nr      - [INPUT] (3 n_atom, number of representatives)
  * @param k_weight_slot - [INPUT] weight of each slot
  */
-inline double vertex_trace_defect(response_stars const& stars, star_character const& character,
+inline double vertex_trace_defect(mesh_stars const& k, star_character const& character,
                                   nda::array_const_view<ComplexType, 3> D_ph, nda::array_const_view<ComplexType, 2> t_nr,
                                   nda::array<double, 1> const& k_weight_slot) {
-  auto const& k = stars.k;
   const long n_disp = t_nr.extent(0), n_points = k.rep.size(), n_h = D_ph.extent(0);
   double diff2 = 0.0, norm2 = 0.0;
   for (long r = 0; r < t_nr.extent(1); ++r) {

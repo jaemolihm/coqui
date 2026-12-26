@@ -36,8 +36,8 @@ namespace methods {
 
 /**
  * The equilibrium W operands of the star sets of a run on the full-BZ view (lr_W_operands: W_c(t,R), W_full(iω),
- * W_c(iν=0), response head), from one W Dyson solve on the parent IBZ q points. The constructor solves the Dyson equation,
- * checks the stars and builds what does not depend on them (W_c(iν=0) and the heads); pack() writes the pivot pairs and
+ * W_c(iν=0), response head), from one W Dyson solve on the parent IBZ q points. The constructor solves the Dyson equation
+ * and builds what does not depend on the star set (W_c(iν=0) and the heads); pack() writes the pivot pairs and
  * representatives of one star set. With a block cache the ΔW Dyson equation reads the irrep blocks of W on the parent IBZ
  * q points (lr_w_parent_blocks, built once) instead of W_full matrices of the representatives. Built by run_lr_efield_calc and
  * run_lr_partners, which call pack once per star set.
@@ -52,8 +52,9 @@ public:
    * @param group         - [INPUT] stars of the parent group, seeded with the parent IBZ k and q points; must outlive the builder
    * @param with_W_full   - [INPUT] build W_full(iω) too (the ΔW rung reads it)
    * @param ops           - [OUTPUT] W_c(iν=0) and the response heads; pack() adds the star-dependent operands
-   * Aborts if W_c(iω) does not obey the star law of `group`, of which the star sets of pack are subgroups. Collective on
-   * mpi.comm.
+   * The symmetry of W under `group`, of which the star sets of pack are subgroups, is not checked here: pack() checks that
+   * W_c(t,R) is real and, when the legs are read from the parent blocks, that W(q) has the symmetry of its little group.
+   * Collective on mpi.comm.
    */
   star_W_builder(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_t& parent_thc, thc_reader_t& view_thc,
                  imag_axes_ft::IAFT const& ft, nda::array_view<ComplexType, 5> G_ibz_tau, std::string const& div_treatment,

@@ -542,17 +542,6 @@ lr_unperturbed_state load_lr_ibz_state(utils::mpi_context_t<mpi3::communicator>&
                                        utils::TimerManager& init_timer);
 
 /**
- * The slice of a node-replicated (ns, nk, nb, nb) array at the star representatives, node-shared (ns, n_slot, nb, nb).
- *
- * Called by run_lr_efield_calc for S (phase A1) and v0_α (phase X), the ΔH0 of lr_solve_one, which takes ΔH0 on the slots
- * of ΔF (the layout of ΔG(τ)) while S and v0_α are computed on every k. Collective on the global communicator.
- *
- * @return the slice; std::nullopt without stars (the array is already on its slots)
- */
-std::optional<math::shm::shared_array<Array_view_4D_t>> slice_at_representatives(
-    utils::mpi_context_t<mpi3::communicator>& mpi, nda::array_const_view<ComplexType, 4> full, response_stars const* stars);
-
-/**
  * The treatment of the response head Δε⁻¹ of a run: the option response_div_treatment if given; else "gygi_closed" for a
  * run with thc_symmetry on a ground state with "gygi", whose fit directions ±b_i are not closed under the point group
  * (div_utils::head_fit_directions), so that the head of a source that is not invariant would not vanish; else "" (that of
@@ -570,7 +559,7 @@ inline std::string select_response_div_treatment(std::string const& option, std:
  * A response head in a "_metal" variant goes with a "_metal" ground state only, and vice versa: a "_metal" ground state sets
  * ε⁻¹(q=0, iν=0) to a constant, whose derivative is 0, so that the response head is 0 there too ("_metal" or "ignore_g0").
  *
- * Called by run_lr_calc and run_lr_partners for a given response_div_treatment.
+ * Called by resolve_response_div_treatment for a given response_div_treatment.
  */
 inline void check_response_div_metal(std::string const& response_div_treatment, std::string const& div_treatment,
                                      std::string const& caller) {
@@ -578,6 +567,23 @@ inline void check_response_div_metal(std::string const& response_div_treatment, 
   utils::check(response_div_treatment == "ignore_g0" || is_metal(response_div_treatment) == is_metal(div_treatment),
                "{}: response_div_treatment '{}' and the div_treatment '{}' of the ground state must both be '_metal' "
                "variants or both not.", caller, response_div_treatment, div_treatment);
+}
+
+/**
+ * select_response_div_treatment for a run that solves the ΔW rung, checked against the ground state
+ * (check_response_div_metal) and logged. Called by run_lr_calc, run_lr_partners and run_lr_efield_calc.
+ *
+ * @return the treatment of the response head; empty: that of the ground state
+ */
+inline std::string resolve_response_div_treatment(std::string const& option, std::string const& div_treatment,
+                                                  bool thc_symmetry, std::string const& caller) {
+  const auto choice = select_response_div_treatment(option, div_treatment, thc_symmetry);
+  if (!choice.empty()) {
+    check_response_div_metal(choice, div_treatment, caller);
+    app_log(2, "{}: response div_treatment '{}', used at q = 0 only (equilibrium head: '{}' of the ground state)", caller, choice,
+            div_treatment);
+  }
+  return choice;
 }
 
 /**

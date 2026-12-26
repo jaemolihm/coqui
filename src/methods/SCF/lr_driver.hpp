@@ -436,9 +436,10 @@ public:
    * (kernel, split_sigma_terms, qp_static), the previous-iterate sizes, the DIIS
    * capacity — so every lr_solve_one must be handed the same `p`, except what a solve reads by itself: `p.DeltaH_wskij`
    * (the current mode's source or std::nullopt), `p.character`, `p.tol`, `p.fix_density`, and the hessian settings
-   * (`hessian_nmodes`, `hessian_stationary`, `nmodes_dynamic_source`, `dynamic_source_gathered`, `save_DeltaG`). `W_ops` is only read (it may be shared by
-   * several drivers) and must outlive the driver; it must hold the operands `p` needs (dW_tRPQ for a Σ,
-   * dW_full_wqPQ for the ΔW rung, dWc0_qPQ for HSEX) and may be null if `p` needs none.
+   * (`hessian_nmodes`, `hessian_stationary`, `nmodes_dynamic_source`, `dynamic_source_gathered`, `save_DeltaG`).
+   * `W_ops` is only read (it may be shared by several drivers) and must outlive the driver; it must hold the operands `p`
+   * needs and may be null if `p` needs none: for a Σ dW_tRPQ (with response stars dW_tR_orbits), for the ΔW rung
+   * dW_full_wqPQ (with p.w_irrep_blocks on response stars: the layout or blocks of that cache), for HSEX dWc0_qPQ.
    *
    * `sG_wskij` is the exact unperturbed G(iω) (Dyson: simple_dyson::solve_dyson's G_w; mean field:
    * update_G_omega) and the only unperturbed G the driver takes: lr_dyson linearizes about it, and the G(τ) of the
@@ -460,8 +461,9 @@ public:
   /**
    * @brief Run the LR SCF loop for one perturbation. Requires a prior lr_setup.
    *
-   * `p` must be the one lr_setup was given, except `p.DeltaH_wskij`, which is the source of this call: `p` selects
-   * which solvers and buffers this call reads, and those were allocated by lr_setup.
+   * `p` must be the one lr_setup was given, except the members that a solve reads by itself (listed at lr_setup), e.g.
+   * `p.DeltaH_wskij`, the source of this call: `p` selects which solvers and buffers this call reads, and those were
+   * allocated by lr_setup.
    *
    * Zeros the per-perturbation state (ΔF, ΔΣ, ΔV_QPGW and the accelerator
    * subspace) on entry, so the result depends only on ΔH0 and not on
@@ -483,7 +485,7 @@ public:
    * `p.DeltaH_wskij`, when set, is a dynamic one-body source ΔH(iω); it is a constant of the affine map
    * ΔF, ΔΣ -> ΔDm, ΔG (see lr_params). ΔH0 (`DeltaH0_skij`, a view of node-replicated data;
    * std::nullopt: ΔH0 = 0), ΔDm and ΔF are (ns, n_resp, nb, nb) on the slots of the solve: the IBZ, or with response stars the
-   * representatives p.stars->k.representatives (a ΔH0 computed on every k is sliced with slice_at_representatives).
+   * representatives p.stars->k.representatives (the ΔH0 of a partner is built there by partner_source).
    *
    * @return Tuple of (number of iterations, final Δμ)
    */

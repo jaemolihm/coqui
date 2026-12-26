@@ -151,22 +151,6 @@ lr_source_overlaps source_overlaps(utils::mpi_context_t<mpi3::communicator>& mpi
                                    nda::array_const_view<ComplexType, 5> DeltaH0_mskij);
 
 /**
- * The common transpose parity η of the sources, ΔV(-k-Q) = η ΔV(k)^T, from <ΔV_m|Θ ΔV_m>: +1 or -1, or 0 if the
- * rms of ‖Θ ΔV_m - η ΔV_m‖ / ‖ΔV_m‖ reaches 1e-4 for both, or if all sources vanish. Called by find_lr_partners.
- */
-int transpose_parity(lr_source_overlaps const& overlaps);
-
-/**
- * The partner set of the sources with the overlaps S_gmn(g, m, n) = <ΔV_m|S_g ΔV_n> of the operations of `group` and the
- * transpose parity `eta`: the global root runs mf::find_irrep_partners, logs the irreps, and broadcasts. With eta = 0
- * `irreps` is empty. Called by find_lr_partners. Collective on mpi.comm.
- *
- * @param n_fixed - [INPUT] lr_source_overlaps::n_fixed
- */
-lr_partner_set partners_from_overlaps(utils::mpi_context_t<mpi3::communicator>& mpi, std::unique_ptr<response_stars> group,
-                                      nda::array_const_view<ComplexType, 3> S_gmn, std::vector<long> const& n_fixed, int eta);
-
-/**
  * The partner set of a run without symmetry: no stars, H = {E}, one irrep whose n_mode copies are the user modes
  * themselves (partner = C = 1). Used by run_lr_efield_calc on the full-BZ view.
  */
@@ -217,8 +201,9 @@ struct source_symmetry_error {
  * that its error enters the response only at second order in the hessian; the matrix at the representative alone would
  * enter at first order.
  *
- * Called by the linear-response drivers for the ΔH0 of one solve. Collective on all ranks (mpi.comm); every node fills its own
- * copy of sOut_skij = (s, slot, nb, nb).
+ * Called by the linear-response drivers for the ΔH0 of one solve. Every node fills its own copy of
+ * sOut_skij = (s, slot, nb, nb) and computes the returned error from its own copy of DeltaH0_mskij, which must therefore be
+ * the same on every node. Collective on mpi.comm (the little-group average of step 2 reduces across the nodes).
  */
 source_symmetry_error partner_source(utils::mpi_context_t<mpi3::communicator>& mpi, lr_partner_set const& set, long irrep,
                                      nda::array_const_view<ComplexType, 1> coefficients, int eta,

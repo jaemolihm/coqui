@@ -79,12 +79,11 @@ nda::array<ComplexType, 5> stack(std::vector<field_t> const& V) {
   return out;
 }
 
-double trace_of_chain(std::initializer_list<nda::matrix<ComplexType>> const& factors, ComplexType& out) {
+ComplexType trace_of_chain(std::initializer_list<nda::matrix<ComplexType>> const& factors) {
   auto it = factors.begin();
   nda::matrix<ComplexType> P = *it;
   for (++it; it != factors.end(); ++it) P = nda::matrix<ComplexType>(P * *it);
-  out = nda::trace(P);
-  return std::abs(out);
+  return nda::trace(P);
 }
 
 struct group_case {
@@ -196,9 +195,7 @@ TEST_CASE("lr_efield_partner_tensors", "[lr_efield]") {
                                      Sk = S2[n](k, nda::ellipsis{}), va = v[n][a](k, nda::ellipsis{}),
                                      vb = v[n][b](k, nda::ellipsis{});
             nda::matrix<ComplexType> Gp = -1.0 * nda::matrix<ComplexType>(nda::matrix<ComplexType>(Gk * Bk) * Gk);
-            ComplexType x2, x3;
-            trace_of_chain({va, Gp, vb, Gp}, x2);
-            trace_of_chain({Sk, Gk, va, Gk, vb, Gk}, x3);
+            const ComplexType x2 = trace_of_chain({va, Gp, vb, Gp}), x3 = trace_of_chain({Sk, Gk, va, Gk, vb, Gk});
             t2(n, 0) += spin / double(nk) * x2;
             t3(n, 0) += spin / double(nk) * x3;
           }
@@ -333,9 +330,9 @@ TEST_CASE("lr_efield_partner_born_charges", "[lr_efield]") {
             t_n(n) += w(s) * t_nr(n, s);
           }
         add_partner_born_charge(p, alpha, D_ph, t_n, spin, Z);
-        worst_defect = std::max(worst_defect, vertex_trace_defect(*H_stars, character, D_H, t_nr, w));
+        worst_defect = std::max(worst_defect, vertex_trace_defect(H_stars->k, character, D_H, t_nr, w));
         // (an irrep with a trivial little group at every k has no defect to find)
-        if (n_h > 1) smallest_wrong = std::min(smallest_wrong, vertex_trace_defect(*H_stars, character, D_fixed, t_nr, w));
+        if (n_h > 1) smallest_wrong = std::min(smallest_wrong, vertex_trace_defect(H_stars->k, character, D_fixed, t_nr, w));
       }
     }
     double diff2 = 0.0, ref2 = 0.0;

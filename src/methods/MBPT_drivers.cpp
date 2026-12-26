@@ -1907,13 +1907,8 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   auto& hf_div_treatment = W.hf_div_treatment;
   if (total_kernel.sigma_G_dW) {
     // "ignore_g0" drops the response head; otherwise the derivative of the fitted head is kept
-    const auto response_div = select_response_div_treatment(response_div_treatment, div_treatment, thc_symmetry);
-    if (!response_div.empty()) {
-      check_response_div_metal(response_div, div_treatment, "run_lr_calc");
-      W.response_div_treatment = response_div;
-      app_log(2, "run_lr_calc: response div_treatment '{}', used at q = 0 only (equilibrium head: '{}' of the ground state)",
-              response_div, div_treatment);
-    }
+    W.response_div_treatment =
+        resolve_response_div_treatment(response_div_treatment, div_treatment, thc_symmetry, "run_lr_calc");
   }
 
   // Ground-state local factors of the double counting, on run_lr's own G and W as the ground state's
