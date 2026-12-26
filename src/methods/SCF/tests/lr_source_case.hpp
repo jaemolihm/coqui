@@ -148,7 +148,7 @@ struct source_case {
   }
 
   std::unique_ptr<response_stars> stars(std::vector<utils::symm_op> const& group) {
-    return std::make_unique<response_stars>(thc.context->comm, thc, group, Q);
+    return std::make_unique<response_stars>(thc, group, Q);
   }
 
   // index of S_a∘S_b (R_ab = R_a R_b)

@@ -136,6 +136,30 @@ inline nda::array<long, 2> pivot_permutations(std::vector<utils::symm_op> const&
 }
 
 /**
+ * phase(P) = exp(i y.r_P) / exp(i x_from.r_{img(P)}) with img the pivot permutation of S and y = x_to + G0 = Rinv^T x_from,
+ * G0 = round(Rinv^T x_from - x_to) (crystal coordinates). Returns the distance of Rinv^T x_from - x_to from the integers;
+ * above 1e-6, S does not map x_from onto x_to and the caller aborts. Called by fill_pivot_maps and by response_stars (at Q).
+ * @param phase - [OUTPUT] (Np)
+ * @param ph_from - [WORK] (Np)
+ */
+inline double fill_pivot_phase(utils::symm_op const& S, nda::ArrayOfRank<1> auto const& x_from,
+                               nda::ArrayOfRank<1> auto const& x_to, nda::ArrayOfRank<1> auto const& img,
+                               nda::array<long, 1> const& pivots, nda::array<long, 1> const& mesh,
+                               nda::array<ComplexType, 1>& phase, nda::array<ComplexType, 1>& ph_from) {
+  nda::array<double, 1> y(3);
+  double residual = 0.0;
+  for (int a = 0; a < 3; ++a) {
+    double d = S.Rinv(0, a) * x_from(0) + S.Rinv(1, a) * x_from(1) + S.Rinv(2, a) * x_from(2) - x_to(a);
+    residual = std::max(residual, std::abs(d - std::round(d)));
+    y(a) = x_to(a) + std::round(d);
+  }
+  utils::rspace_phase_factor(y, mesh, pivots, phase);
+  utils::rspace_phase_factor(x_from, mesh, pivots, ph_from);
+  for (long P = 0; P < pivots.size(); ++P) phase(P) /= ph_from(img(P));
+  return residual;
+}
+
+/**
  * perm(i,P), phase(i,P) for the points `pts` (crystal coordinates, one row per i) with i_ibz(i) their IBZ
  * partner and op(i) the symmetry operation that maps the IBZ point onto it; rows with skip(i) are left at the
  * identity permutation and phase 1. The phase uses the unwrapped coordinate y_i = Rinv_op^T x_ibz, which is the stored
@@ -144,6 +168,7 @@ inline nda::array<long, 2> pivot_permutations(std::vector<utils::symm_op> const&
  * "k" or "q", the index and the operation) if the stored operation maps x_ibz onto pts(i) only up to a non-integer vector.
  * Only the rows row_first, row_first + row_step, ... are filled, so that the ranks of a node can fill a node-shared table together.
  * Called by make_pivot_symmetry for the k-points and for the q-points, and by response_stars for its stars.
+ * @param op_perm - pivot_permutations of symm_list
  * @param perm, phase - [OUTPUT] (n, Np) tables, allocated by the caller
  */
 inline void fill_pivot_maps(nda::array<double, 2> const& pts,
@@ -151,43 +176,27 @@ inline void fill_pivot_maps(nda::array<double, 2> const& pts,
                             nda::array<bool, 1> const& skip,
                             std::vector<utils::symm_op> const& symm_list,
                             nda::array<long, 1> const& pivots, nda::array<long, 1> const& mesh,
-                            std::vector<std::pair<long, long>> const& sorted_pivots,
+                            nda::array<long, 2> const& op_perm,
                             nda::MemoryArrayOfRank<2> auto &&perm, nda::MemoryArrayOfRank<2> auto &&phase, std::string const& what,
                             long row_first = 0, long row_step = 1) {
   long n = pts.extent(0), Np = pivots.size();
   utils::check(perm.extent(0) == n and perm.extent(1) == Np and phase.extent(0) == n and phase.extent(1) == Np,
                "fill_pivot_maps: the tables must be ({}, {})", n, Np);
   nda::array<ComplexType, 1> ph(Np), ph_ibz(Np);
-  nda::array<double, 1> y_i(3);
-  std::vector<nda::array<long, 1>> img_of_op(symm_list.size());
-  std::vector<bool> img_built(symm_list.size(), false);
   for (long i = row_first; i < n; i += row_step) {
     if (skip(i)) {
       for (long P = 0; P < Np; ++P) { perm(i, P) = P; phase(i, P) = 1.0; }
       continue;
     }
     // 1. perm(i,P) = index of S^-1 r_P
-    if (not img_built[op(i)]) {
-      img_of_op[op(i)] = pivot_images_closed(symm_list[op(i)], pivots, mesh, sorted_pivots);
-      img_built[op(i)] = true;
-    }
-    auto const& img = img_of_op[op(i)];
-    // 2. phase(i,P) = exp(i y_i.r_P) / exp(i x_ibz.r_{perm(i,P)}), y_i = pts(i) + G0 = Rinv_op^T x_ibz
-    auto const& S = symm_list[op(i)];
-    for (int a = 0; a < 3; ++a) {
-      double y = S.Rinv(0, a) * pts(i_ibz(i), 0) + S.Rinv(1, a) * pts(i_ibz(i), 1) + S.Rinv(2, a) * pts(i_ibz(i), 2);
-      double d = y - pts(i, a);
-      utils::check(std::abs(d - std::round(d)) <= 1e-6,
-                   "pivot_symmetry: the stored operation {} of {}-point {} does not map its IBZ point onto it up to a "
-                   "reciprocal lattice vector (component {}: residual {:.3e}).", op(i), what, i, a, std::abs(d - std::round(d)));
-      y_i(a) = pts(i, a) + std::round(d);
-    }
-    utils::rspace_phase_factor(y_i, mesh, pivots, ph);
-    utils::rspace_phase_factor(pts(i_ibz(i), nda::range::all), mesh, pivots, ph_ibz);
-    for (long P = 0; P < Np; ++P) {
-      perm(i, P) = img(P);
-      phase(i, P) = ph(P) / ph_ibz(img(P));
-    }
+    perm(i, nda::range::all) = op_perm(op(i), nda::range::all);
+    // 2. phase(i,P), x_from = x_ibz, x_to = pts(i)
+    const double d = fill_pivot_phase(symm_list[op(i)], pts(i_ibz(i), nda::range::all), pts(i, nda::range::all),
+                                      op_perm(op(i), nda::range::all), pivots, mesh, ph, ph_ibz);
+    utils::check(d <= 1e-6,
+                 "pivot_symmetry: the stored operation {} of {}-point {} does not map its IBZ point onto it up to a "
+                 "reciprocal lattice vector (residual {:.3e}).", op(i), what, i, d);
+    phase(i, nda::range::all) = ph;
   }
 }
 
@@ -1047,12 +1056,12 @@ inline pivot_symmetry_t make_pivot_symmetry(mf::MF const& mf, nda::array<long, 1
   };
   long row_first = node_comm ? node_comm->rank() : 0, row_step = node_comm ? node_comm->size() : 1;
   node_sync();
-  detail::fill_pivot_maps(kpts_c, kibz, kop, kskip, symm_list, pivots, mesh, sorted_pivots, ps.k_perm, ps.k_phase, "k", row_first, row_step);
-  detail::fill_pivot_maps(Qpts_c, qibz, qop, qskip, symm_list, pivots, mesh, sorted_pivots, ps.q_perm, ps.q_phase, "q", row_first, row_step);
-  // 2. every row is written before any rank reads the tables
-  node_sync();
   // permutation of every operation (the pair orbits use all of them, not only the stored ones)
   ps.op_perm = detail::pivot_permutations(symm_list, pivots, mesh, sorted_pivots);
+  detail::fill_pivot_maps(kpts_c, kibz, kop, kskip, symm_list, pivots, mesh, ps.op_perm, ps.k_perm, ps.k_phase, "k", row_first, row_step);
+  detail::fill_pivot_maps(Qpts_c, qibz, qop, qskip, symm_list, pivots, mesh, ps.op_perm, ps.q_perm, ps.q_phase, "q", row_first, row_step);
+  // 2. every row is written before any rank reads the tables
+  node_sync();
   ps.block_start = detail::closed_block_starts(ps.op_perm);
   ps.pivots = pivots;
   ps.mesh = mesh;

@@ -1369,7 +1369,7 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& orig_thc, ptree const& pt,
       // the arrays of the previous set are dead: freed before the W operands of these stars replace W.ops
       driver_a.reset();
       ws.reset();
-      H_stars.emplace(mpi->comm, thc, set.subgroup_operations(irreps.front()), Q);
+      H_stars.emplace(thc, set.subgroup_operations(irreps.front()), Q);
       stars = &*H_stars;
       w_blocks = make_w_blocks();
       if (W_builder) {

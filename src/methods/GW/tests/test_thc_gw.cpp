@@ -453,7 +453,7 @@ namespace bdft_tests {
       det.push_back(R(0,0)*(R(1,1)*R(2,2) - R(1,2)*R(2,1)) - R(0,1)*(R(1,0)*R(2,2) - R(1,2)*R(2,0)) +
                            R(0,2)*(R(1,0)*R(2,1) - R(1,1)*R(2,0)));
     }
-    response_stars stars(mpi->comm, thc, ops, {0.0, 0.0, 0.0});
+    response_stars stars(thc, ops, {0.0, 0.0, 0.0});
     const long nrep = stars.k.representatives.size(), nb = mf->nbnd(), NP = thc.Np(), nt = 2;
     REQUIRE(stars.k.target.size() > stars.k.rep.size());
 

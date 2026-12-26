@@ -203,12 +203,18 @@ TEST_CASE("mesh_stars_reflection", "[pivot_symmetry]") {
   ops[1] = ops[0];
   ops[1].R(2,2) = ops[1].Rinv(2,2) = -1;
   nda::array<double,2> pts = {{0.,0.,0.},{0.,0.,0.25},{0.,0.,0.50},{0.,0.,0.75}};
-  mesh_stars stars(pts, ops, {0., 0., 0.}, {}, false);
+  mesh_stars stars(pts, ops, {0., 0., 0.});
   REQUIRE(stars.representatives.size() == 3);
-  REQUIRE(stars.target.size() == 6);
+  // 4 mappings and the stabilizers: 3 at each fixed point, the transposed reflection at z = 1/4
+  REQUIRE(stars.target.size() == 11);
   REQUIRE(stars.target[4] == 0);
-  REQUIRE(stars.target[5] == 2);
   REQUIRE(stars.operation[4] == 1);
+  REQUIRE(!stars.anti[4]);
+  REQUIRE(stars.target[7] == 1);
+  REQUIRE(stars.operation[7] == 1);
+  REQUIRE(stars.anti[7]);
+  REQUIRE(stars.target[10] == 2);
+  REQUIRE(!stars.anti[3]);
   REQUIRE(stars.rep(3) == 1);
   REQUIRE(stars.operation[3] == 1);
   REQUIRE(stars.star_size[1] == 2);
@@ -222,9 +228,7 @@ TEST_CASE("mesh_stars_time_reversal", "[pivot_symmetry]") {
   auto ops = c4_symm_list();
   ops.resize(1);
   nda::array<double,2> pts = {{0.,0.,0.},{0.,0.,0.25},{0.,0.,0.50},{0.,0.,0.75}};
-  mesh_stars spatial(pts, ops, {0., 0., 0.}, {}, false);
   mesh_stars magnetic(pts, ops, {0., 0., 0.});
-  REQUIRE(spatial.representatives.size() == 4);
   REQUIRE(magnetic.representatives.size() == 3);
   REQUIRE(magnetic.rep(3) == 1);
   REQUIRE(magnetic.anti[3]);
@@ -237,23 +241,24 @@ TEST_CASE("mesh_stars_time_reversal", "[pivot_symmetry]") {
 }
 
 // Compare physical-to-compact q slots against a mesh in which the first
-// doublet precedes the final representative, for spatial and magnetic stars.
+// doublet precedes the final representative, reached by a reflection or by the transpose.
 TEST_CASE("mesh_stars_compact_W", "[pivot_symmetry]") {
   auto ops = c4_symm_list();
   ops.resize(2);
   ops[1] = ops[0];
   ops[1].R(2,2) = ops[1].Rinv(2,2) = -1;
   nda::array<double,2> pts = {{0.,0.,0.},{0.,0.,0.25},{0.,0.,0.75},{0.,0.,0.50}};
-  mesh_stars spatial(pts, ops, {0., 0., 0.}, {}, false);
+  mesh_stars reflected(pts, ops, {0., 0., 0.});
   ops.resize(1);
   mesh_stars magnetic(pts, ops, {0., 0., 0.});
   const std::vector<long> slots{0,1,1,2};
-  REQUIRE(spatial.slot == slots);
+  REQUIRE(reflected.slot == slots);
   REQUIRE(magnetic.slot == slots);
-  REQUIRE(spatial.operation[2] == 1);
+  REQUIRE(reflected.operation[2] == 1);
+  REQUIRE(!reflected.anti[2]);
   REQUIRE(magnetic.anti[2]);
   for (long i = 0; i < 4; ++i) {
-    REQUIRE(spatial.representatives[spatial.slot[i]] == spatial.rep(i));
+    REQUIRE(reflected.representatives[reflected.slot[i]] == reflected.rep(i));
     REQUIRE(magnetic.representatives[magnetic.slot[i]] == magnetic.rep(i));
   }
 }
@@ -407,7 +412,7 @@ TEST_CASE("response_stars_star_law", "[pivot_symmetry]") {
   double worst_member = 0, worst_keep = 0, worst_idem = 0;
   for_star_cases([&](star_case& c, std::string const& name) {
     auto& mpi = *c.thc.context;
-    response_stars stars(mpi.comm, c.thc, c.ops, c.Q);
+    response_stars stars(c.thc, c.ops, c.Q);
     const long nk = stars.k.rep.size(), nr = stars.k.representatives.size(), nb = c.thc.Np();
     nda::array<ComplexType, 4> full(1, nk, nb, nb);
     full(0, nda::ellipsis{}) = c.M;
@@ -442,7 +447,7 @@ TEST_CASE("response_stars_star_law", "[pivot_symmetry]") {
 TEST_CASE("response_stars_rotate_back", "[pivot_symmetry]") {
   double worst = 0;
   for_star_cases([&](star_case& c, std::string const&) {
-    response_stars stars(c.thc.context->comm, c.thc, c.ops, c.Q);
+    response_stars stars(c.thc, c.ops, c.Q);
     const long nb = c.thc.Np();
     std::mt19937 gen(5);
     std::normal_distribution<double> dist;
@@ -471,7 +476,7 @@ TEST_CASE("response_pairs_star_law", "[pivot_symmetry]") {
   long no_columns = 0;   // cases in which rank 0 of the second tile layout only receives
   for_star_cases([&](star_case& c, std::string const& name) {
     auto& mpi = *c.thc.context;
-    response_stars stars(mpi.comm, c.thc, c.ops, c.Q);
+    response_stars stars(c.thc, c.ops, c.Q);
     const long nk = stars.k.rep.size(), nr = stars.k.representatives.size(), np = c.thc.Np(), n = c.thc.mf->grid(0);
     const long p0 = 2, nP = np - 2, q0 = 1, nQ = np - 3;
     nda::array<double, 2> lattv = {{1., 0., 0.}, {0., 1., 0.}, {0., 0., 1.}};
@@ -657,8 +662,8 @@ TEST_CASE("response_pairs_parent_lift", "[pivot_symmetry]") {
                         lift_case{c4, {c4[0]}, 4, {0.25, 0., 0.}}, lift_case{c3, c3, 3, {1. / 3., 1. / 3., 0.}}}) {
     auto c = make_star_case(m.parent, m.n, {0., 0., 0.}, 0, 1);
     auto& mpi = *c.thc.context;
-    response_stars parent(mpi.comm, c.thc, m.parent, {0., 0., 0.});
-    response_stars stars(mpi.comm, c.thc, m.H, m.Q);
+    response_stars parent(c.thc, m.parent, {0., 0., 0.});
+    response_stars stars(c.thc, m.H, m.Q);
     const long nk = parent.k.rep.size(), nr = parent.k.representatives.size(), np = c.thc.Np();
     const long p0 = 2, nP = np - 2, q0 = 1, nQ = np - 3;
     nda::array<double, 2> lattv = {{1., 0., 0.}, {0., 1., 0.}, {0., 0., 1.}};
@@ -700,8 +705,8 @@ TEST_CASE("pair_orbit_reader_real_space", "[pivot_symmetry][pair_orbit_reader]")
                         lift_case{c4, {c4[0], c4[2]}, 4, {0.5, 0., 0.}, 3}}) {   // 4 x 4 x 3 mesh
     auto c = make_star_case(m.parent, m.n, {0., 0., 0.}, 0, 1, /*real=*/true, m.n3);
     auto& mpi = *c.thc.context;
-    response_stars parent(mpi.comm, c.thc, m.parent, {0., 0., 0.});
-    response_stars stars(mpi.comm, c.thc, m.H, m.Q);
+    response_stars parent(c.thc, m.parent, {0., 0., 0.});
+    response_stars stars(c.thc, m.H, m.Q);
     const long nk = parent.k.rep.size(), nr = parent.k.representatives.size(), np = c.thc.Np();
     const long p0 = 2, nP = np - 2, q0 = 1, nQ = np - 3;
     nda::array<double, 2> lattv = {{1., 0., 0.}, {0., 1., 0.}, {0., 0., 1.}};
@@ -854,8 +859,7 @@ TEST_CASE("fill_pivot_maps_umklapp_c4", "[pivot_symmetry]") {
   // 1. group, pivots (every mesh point), IBZ point and the operation C4 (index 1)
   auto symm_list = c4_symm_list();
   nda::array<long, 1> mesh{n, n, 1}, pivots(Np);
-  std::vector<std::pair<long, long>> sorted_pivots(Np);
-  for (long P = 0; P < Np; ++P) { pivots(P) = P; sorted_pivots[P] = {P, P}; }
+  for (long P = 0; P < Np; ++P) pivots(P) = P;
   nda::array<int, 1> i_ibz{0, 0}, op{0, 1};
   nda::array<bool, 1> skip{false, false};
   const double pi = 3.14159265358979323846;
@@ -863,11 +867,12 @@ TEST_CASE("fill_pivot_maps_umklapp_c4", "[pivot_symmetry]") {
   std::vector<ComplexType> u(Np);
   for (long P = 0; P < Np; ++P) u[P] = ComplexType{std::sin(1.3 * P + 0.4), std::cos(0.7 * P * P + 0.2)};
 
+  const auto op_perm = detail::pivot_permutations(symm_list, pivots, mesh, detail::sorted_pivot_list(pivots));
   for (bool umklapp : {true, false}) {
     nda::array<double, 2> pts = {{0.25, 0.5, 0.0}, {umklapp ? 0.5 : -0.5, 0.25, 0.0}};
     nda::array<long, 2> perm(2, Np);
     nda::array<ComplexType, 2> phase(2, Np);
-    detail::fill_pivot_maps(pts, i_ibz, op, skip, symm_list, pivots, mesh, sorted_pivots, perm, phase, "k");
+    detail::fill_pivot_maps(pts, i_ibz, op, skip, symm_list, pivots, mesh, op_perm, perm, phase, "k");
     // 3. X_k(P) = phase(P) X_ibz(perm(P)) with Rinv r_P = (b, -a)/n
     for (long P = 0; P < Np; ++P) {
       long a = P / n, b = P % n;

@@ -60,93 +60,91 @@ TEST_CASE("born_charge_star_sum", "[born_charges]") {
   decltype(nda::range::all) all;
 
   const std::string prefix = "born_star_si333";
-  for (bool time_reversal : {false, true}) {
-    // 1. Unfolded mean field; the operations with R ẑ = ±ẑ, atoms fixed
-    auto mf_sym = mf::default_MF(mpi, "qe_si333_sym", mf::h5_input_type);
-    mf::unfold_mf(mf_sym, prefix + ".h5");
-    mpi->comm.barrier();
-    auto mf = mf::make_MF(mpi, mf::bdft_source, "./", prefix, mf::h5_input_type);
-    auto group = mf::parent_symmetry_from_mf(mf_sym);
-    auto group_ops = mf::parent_symmetry_ops(group, mf);
-    std::vector<utils::symm_op> ops;
-    std::vector<nda::array<double, 2>> rotations;
-    for (long g = 0; g < long(group_ops.size()); ++g) {
-      nda::array<double, 2> R(group.R_cart(g, all, all));
-      if (std::abs(std::abs(R(2, 2)) - 1.0) > 1e-8) continue;
-      ops.push_back(group_ops[g]);
-      rotations.push_back(R);
-    }
-    const long n_h = ops.size();
-    mesh_stars stars(nda::array<double, 2>(mf.kpts_crystal()), ops, {0.0, 0.0, 0.0}, {}, time_reversal);
-    const long nk = mf.nkpts(), nr = stars.representatives.size();
-    REQUIRE(nr < nk);
-    // Seeded with its own representatives (one seed per star, as the IBZ points of a symmetry-reduced parent), the stars are the same
-    // (a seed in an already seeded star aborts, see mesh_stars::add_star)
-    mesh_stars seeded(nda::array<double, 2>(mf.kpts_crystal()), ops, {0.0, 0.0, 0.0}, stars.representatives, time_reversal);
-    REQUIRE(seeded.representatives == stars.representatives);
-
-    // 2. The vertex at every k and at the representatives
-    nda::array<double, 1> q = {0.0, 0.0, 0.0};
-    auto g_full = orbitals::bare_eph_vertex(mf, q());
-    auto g_reps = orbitals::bare_eph_vertex(mf, q(), stars.representatives);
-    mf::irrep_partners_t irrep;
-    irrep.dim = 1;
-    irrep.coset = {0};
-    irrep.C = nda::zeros<ComplexType>(1, 1, 3);
-    irrep.C(0, 0, 2) = 1.0;
-    nda::array<ComplexType, 3> D_ph = nda::zeros<ComplexType>(n_h, 6, 6);
-    for (long h = 0; h < n_h; ++h) {
-      irrep.subgroup.push_back(h);
-      irrep.chi.push_back(rotations[h](2, 2));
-      for (long kappa = 0; kappa < 2; ++kappa) D_ph(h, nda::range(3 * kappa, 3 * kappa + 3), nda::range(3 * kappa, 3 * kappa + 3)) = rotations[h];
-    }
-    // relative errors of the z row and |t_xy|/|t|; computed on the root, checked on every rank
-    std::array<double, 2> result = {1.0, 0.0};
-    if (mpi->comm.root() && g_reps.extent(2) == nr) {
-      long nocc = 0;
-      for (long n = 0; n < mf_sym.nbnd(); ++n)
-        if (mf_sym.occ()(0, 0, n) > 0.5) ++nocc;
-      // 3. t_κβ(k) = Σ_mn^occ g_κβ(k, m, n) D(k, n, m), D = g_{0z}
-      auto trace = [&](nda::array<ComplexType, 5> const& g, long mode, long j, long ik) {
-        ComplexType t = 0.0;
-        for (long m = 0; m < nocc; ++m)
-          for (long n = 0; n < nocc; ++n) t += g(0, mode, j, m, n) * g_full(0, 2, ik, n, m);
-        return t;
-      };
-      nda::array<double, 1> k_weight(mf.k_weight());
-      nda::array<ComplexType, 3> Z_full = nda::zeros<ComplexType>(2, 3, 3), Z = Z_full;
-      double t2 = 0.0, xy = 0.0;
-      for (long mode = 0; mode < 6; ++mode)
-        for (long ik = 0; ik < nk; ++ik) {
-          const ComplexType t = trace(g_full, mode, ik, ik);
-          Z_full(mode / 3, 2, mode % 3) -= 2.0 * k_weight(ik) * t;
-          t2 += std::norm(t);
-          if (mode % 3 != 2) xy += std::norm(t);
-        }
-      // 4. The partner form: t_n = Σ_slot w t_n(k_r)
-      nda::array<ComplexType, 1> t_n = nda::zeros<ComplexType>(6);
-      for (long mode = 0; mode < 6; ++mode)
-        for (long r = 0; r < nr; ++r) {
-          const long k = stars.representatives[r];
-          t_n(mode) += k_weight(k) * double(stars.star_size[k]) * trace(g_reps, mode, r, k);
-        }
-      add_partner_born_charge(irrep, 0, D_ph, t_n, 2.0, Z);
-      double diff2 = 0.0, ref2 = 0.0;
-      for (long i = 0; i < Z.size(); ++i) {
-        diff2 += std::norm(Z.data()[i] - Z_full.data()[i]);
-        ref2 += std::norm(Z_full.data()[i]);
-      }
-      result = {std::sqrt(diff2 / ref2), std::sqrt(xy / t2)};
-      app_log(1, "born_charge_star_sum TR {}: {} ops, {} / {} k, Z relL2 {:.3e}, |t_xy|/|t| {:.3e}", time_reversal, n_h, nr, nk,
-              result[0], result[1]);
-    }
-    mpi->comm.broadcast_n(result.data(), result.size(), 0);
-    REQUIRE(result[0] <= 1e-5);
-    REQUIRE(result[1] > 1e-3);  // the x, y components, which R mixes, are not zero
-    mpi->comm.barrier();
-    if (mpi->comm.root()) std::filesystem::remove(prefix + ".h5");
-    mpi->comm.barrier();
+  // 1. Unfolded mean field; the operations with R ẑ = ±ẑ, atoms fixed
+  auto mf_sym = mf::default_MF(mpi, "qe_si333_sym", mf::h5_input_type);
+  mf::unfold_mf(mf_sym, prefix + ".h5");
+  mpi->comm.barrier();
+  auto mf = mf::make_MF(mpi, mf::bdft_source, "./", prefix, mf::h5_input_type);
+  auto group = mf::parent_symmetry_from_mf(mf_sym);
+  auto group_ops = mf::parent_symmetry_ops(group, mf);
+  std::vector<utils::symm_op> ops;
+  std::vector<nda::array<double, 2>> rotations;
+  for (long g = 0; g < long(group_ops.size()); ++g) {
+    nda::array<double, 2> R(group.R_cart(g, all, all));
+    if (std::abs(std::abs(R(2, 2)) - 1.0) > 1e-8) continue;
+    ops.push_back(group_ops[g]);
+    rotations.push_back(R);
   }
+  const long n_h = ops.size();
+  mesh_stars stars(nda::array<double, 2>(mf.kpts_crystal()), ops, {0.0, 0.0, 0.0});
+  const long nk = mf.nkpts(), nr = stars.representatives.size();
+  REQUIRE(nr < nk);
+  // Seeded with its own representatives (one seed per star, as the IBZ points of a symmetry-reduced parent), the stars are the same
+  // (a seed in an already seeded star aborts, see mesh_stars::add_star)
+  mesh_stars seeded(nda::array<double, 2>(mf.kpts_crystal()), ops, {0.0, 0.0, 0.0}, stars.representatives);
+  REQUIRE(seeded.representatives == stars.representatives);
+
+  // 2. The vertex at every k and at the representatives
+  nda::array<double, 1> q = {0.0, 0.0, 0.0};
+  auto g_full = orbitals::bare_eph_vertex(mf, q());
+  auto g_reps = orbitals::bare_eph_vertex(mf, q(), stars.representatives);
+  mf::irrep_partners_t irrep;
+  irrep.dim = 1;
+  irrep.coset = {0};
+  irrep.C = nda::zeros<ComplexType>(1, 1, 3);
+  irrep.C(0, 0, 2) = 1.0;
+  nda::array<ComplexType, 3> D_ph = nda::zeros<ComplexType>(n_h, 6, 6);
+  for (long h = 0; h < n_h; ++h) {
+    irrep.subgroup.push_back(h);
+    irrep.chi.push_back(rotations[h](2, 2));
+    for (long kappa = 0; kappa < 2; ++kappa) D_ph(h, nda::range(3 * kappa, 3 * kappa + 3), nda::range(3 * kappa, 3 * kappa + 3)) = rotations[h];
+  }
+  // relative errors of the z row and |t_xy|/|t|; computed on the root, checked on every rank
+  std::array<double, 2> result = {1.0, 0.0};
+  if (mpi->comm.root() && g_reps.extent(2) == nr) {
+    long nocc = 0;
+    for (long n = 0; n < mf_sym.nbnd(); ++n)
+      if (mf_sym.occ()(0, 0, n) > 0.5) ++nocc;
+    // 3. t_κβ(k) = Σ_mn^occ g_κβ(k, m, n) D(k, n, m), D = g_{0z}
+    auto trace = [&](nda::array<ComplexType, 5> const& g, long mode, long j, long ik) {
+      ComplexType t = 0.0;
+      for (long m = 0; m < nocc; ++m)
+        for (long n = 0; n < nocc; ++n) t += g(0, mode, j, m, n) * g_full(0, 2, ik, n, m);
+      return t;
+    };
+    nda::array<double, 1> k_weight(mf.k_weight());
+    nda::array<ComplexType, 3> Z_full = nda::zeros<ComplexType>(2, 3, 3), Z = Z_full;
+    double t2 = 0.0, xy = 0.0;
+    for (long mode = 0; mode < 6; ++mode)
+      for (long ik = 0; ik < nk; ++ik) {
+        const ComplexType t = trace(g_full, mode, ik, ik);
+        Z_full(mode / 3, 2, mode % 3) -= 2.0 * k_weight(ik) * t;
+        t2 += std::norm(t);
+        if (mode % 3 != 2) xy += std::norm(t);
+      }
+    // 4. The partner form: t_n = Σ_slot w t_n(k_r)
+    nda::array<ComplexType, 1> t_n = nda::zeros<ComplexType>(6);
+    for (long mode = 0; mode < 6; ++mode)
+      for (long r = 0; r < nr; ++r) {
+        const long k = stars.representatives[r];
+        t_n(mode) += k_weight(k) * double(stars.star_size[k]) * trace(g_reps, mode, r, k);
+      }
+    add_partner_born_charge(irrep, 0, D_ph, t_n, 2.0, Z);
+    double diff2 = 0.0, ref2 = 0.0;
+    for (long i = 0; i < Z.size(); ++i) {
+      diff2 += std::norm(Z.data()[i] - Z_full.data()[i]);
+      ref2 += std::norm(Z_full.data()[i]);
+    }
+    result = {std::sqrt(diff2 / ref2), std::sqrt(xy / t2)};
+    app_log(1, "born_charge_star_sum: {} ops, {} / {} k, Z relL2 {:.3e}, |t_xy|/|t| {:.3e}", n_h, nr, nk,
+            result[0], result[1]);
+  }
+  mpi->comm.broadcast_n(result.data(), result.size(), 0);
+  REQUIRE(result[0] <= 1e-5);
+  REQUIRE(result[1] > 1e-3);  // the x, y components, which R mixes, are not zero
+  mpi->comm.barrier();
+  if (mpi->comm.root()) std::filesystem::remove(prefix + ".h5");
+  mpi->comm.barrier();
 }
 
 } // namespace bdft_tests

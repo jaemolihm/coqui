@@ -38,9 +38,8 @@ struct star_character {
   }
 };
 
-/// Mapping from a representative to each member of a star of mesh points k under the spatial operations (k -> Sk) and,
-/// with `time_reversal`, the transpose members k -> -Sk-Q (antiunitary). The LR stars always have them; the unit tests also
-/// build the spatial stars alone.
+/// Mapping from a representative to each member of a star of mesh points k under the spatial operations (k -> Sk) and
+/// the transpose members k -> -Sk-Q (antiunitary).
 struct mesh_stars {
   nda::array<int, 1> rep;
   std::vector<long> representatives, slot;
@@ -58,7 +57,7 @@ struct mesh_stars {
   }
 
   mesh_stars(nda::array<double, 2> const& pts, std::vector<utils::symm_op> const& ops, std::array<double, 3> const& Q,
-             std::vector<long> const& seed_reps = {}, bool time_reversal = true)
+             std::vector<long> const& seed_reps = {})
       : rep(pts.extent(0)), star_size(pts.extent(0)) {
     slot.resize(rep.size());
     target.resize(rep.size());
@@ -67,7 +66,7 @@ struct mesh_stars {
     rep = -1;
     auto add_star = [&](int i) {
       representatives.push_back(i);
-      for (int member = 0; member < int(ops.size()) * (time_reversal ? 2 : 1); ++member) {
+      for (int member = 0; member < 2 * int(ops.size()); ++member) {
         const int g = member % int(ops.size());
         bool tr = member >= int(ops.size());
         double y[3]{};
@@ -131,7 +130,7 @@ struct response_stars {
   math::shm::shared_array<nda::array_view<ComplexType,3>> sewing_right;
   std::optional<math::shm::shared_array<nda::array_view<ComplexType,3>>> sewing_left;   // at Q != 0 only, else u_left = u_right
 
-  response_stars(auto& comm, auto& thc, std::vector<utils::symm_op> const& ops, std::array<double,3> const& Q_,
+  response_stars(auto& thc, std::vector<utils::symm_op> const& ops, std::array<double,3> const& Q_,
                  std::vector<long> const& seed_k_reps = {}, std::vector<long> const& seed_q_reps = {})
       : Q(Q_),
         k(nda::array<double, 2>(thc.MF()->kpts_crystal()), ops, Q, seed_k_reps),
@@ -169,7 +168,7 @@ struct response_stars {
       }
       nda::array<long,2> perm_a(n, np);
       nda::array<ComplexType,2> phase_a(n, np);
-      detail::fill_pivot_maps(points, rep, op, skip, ops, piv.pivots, piv.mesh, sorted, perm_a, phase_a, label);
+      detail::fill_pivot_maps(points, rep, op, skip, ops, piv.pivots, piv.mesh, piv.op_perm, perm_a, phase_a, label);
       for (long a = 0; a < n; ++a)
         if (star.anti[a]) for (long p = 0; p < np; ++p) phase_a(a,p) = std::conj(phase_a(a,p));
       piv.adopt(perm, std::move(perm_a));
@@ -177,28 +176,23 @@ struct response_stars {
     };
     maps(nda::array<double, 2>(thc.MF()->kpts_crystal()), k, piv.k_perm, piv.k_phase, "k");
     maps(qpts_to_crystal(*thc.MF(), thc.MF()->Qpts()), q, piv.q_perm, piv.q_phase, "q");
-    // phase_Q(g,P) = e^{iy·r_P} / e^{iQ·r_π(P)}, y = Rinv_g^T Q = Q + G: the pivot phases at the single point Q
-    // (aborts if an operation does not keep Q)
+    // phase_Q(g,P) = e^{iy·r_P} / e^{iQ·r_π(P)}, y = Rinv_g^T Q = Q + G (aborts if an operation does not keep Q)
     {
-      const long ng = ops.size();
-      nda::array<double,2> points(ng, 3);
-      nda::array<int,1> rows(ng);
-      nda::array<bool,1> skip(ng);
-      skip = false;
-      for (long g = 0; g < ng; ++g) {
-        rows(g) = g;
-        for (int c = 0; c < 3; ++c) points(g,c) = Q[c];
+      const nda::array<double,1> x_Q{Q[0], Q[1], Q[2]};
+      nda::array<ComplexType,1> phase(np), ph_Q(np);
+      phase_Q = nda::array<ComplexType,2>(long(ops.size()), np);
+      for (long g = 0; g < long(ops.size()); ++g) {
+        const double d = detail::fill_pivot_phase(ops[g], x_Q, x_Q, piv.op_perm(g, nda::range::all), piv.pivots, piv.mesh, phase, ph_Q);
+        utils::check(d <= 1e-6, "response stars: operation {} does not keep Q (residual {:.3e})", g, d);
+        phase_Q(g, nda::range::all) = phase;
       }
-      nda::array<long,2> perm_Q(ng, np);
-      phase_Q = nda::array<ComplexType,2>(ng, np);
-      detail::fill_pivot_maps(points, rows, rows, skip, ops, piv.pivots, piv.mesh, sorted, perm_Q, phase_Q, "Q");
     }
     // Sewing of the two legs. Unitary member i = Sk: X(i) = (S X(k)) u_right, X(i+Q) = (S X(k+Q)) u_left, with
     // (S X(p)) = diag(φ) perm(X(p)), φ = k_phase at k, times phase_Q at k+Q. Antiunitary member i = -Sk-Q:
     // X(i+Q) = (S X(k))* u_left, X(i) = (S X(k+Q))* u_right. Then M_member = χ* u_left† M_rep u_right (transposed M_rep
     // and a factor η for Θ). The initially zeroed shared window has one global writer per action.
     // Complete all writes before inter-node reduction or any subsequent read.
-    for (long aidx = comm.rank(); aidx < sewing_right.shape()[0]; aidx += comm.size()) {
+    for (long aidx = thc.mpi()->comm.rank(); aidx < sewing_right.shape()[0]; aidx += thc.mpi()->comm.size()) {
       const long i = k.target[aidx], rep = k.rep(i);
       const bool anti = k.anti[aidx];
       for (int side = 0; side < (sewing_left ? 2 : 1); ++side) {

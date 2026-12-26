@@ -268,7 +268,7 @@ std::unique_ptr<response_stars> parent_response_stars(utils::mpi_context_t<mpi3:
   std::vector<long> seed_k(parent->nkpts_ibz()), seed_q(parent->nqpts_ibz());
   std::iota(seed_k.begin(), seed_k.end(), 0L);
   std::iota(seed_q.begin(), seed_q.end(), 0L);
-  return std::make_unique<response_stars>(mpi.comm, thc, ops, Q, seed_k, seed_q);
+  return std::make_unique<response_stars>(thc, ops, Q, seed_k, seed_q);
 }
 
 lr_partner_set trivial_partners(long n_mode) {
@@ -302,7 +302,7 @@ lr_partner_set find_lr_partners(utils::mpi_context_t<mpi3::communicator>& mpi, t
   // at Q = 0 the stars of the group are the parent stars, on which the unperturbed G and W live; parent_response_stars
   // takes the same mesh_operations (Q ≡ 0), so `indices` lists its operations in their order
   auto set = find_lr_partners(mpi, gamma ? parent_response_stars(mpi, thc, parent_ops)
-                                         : std::make_unique<response_stars>(mpi.comm, thc, select_operations(parent_ops, indices), Q),
+                                         : std::make_unique<response_stars>(thc, select_operations(parent_ops, indices), Q),
                               DeltaH0_mskij);
   set.parent_operation = indices;
   return set;
@@ -907,7 +907,7 @@ lr_partner_result run_lr_partners(
     auto const& irreps = groups[h];
     const std::string tag = fmt::format("H{} ", h + 1);
     {
-      response_stars stars(mpi->comm, thc, set.subgroup_operations(irreps.front()), Q);
+      response_stars stars(thc, set.subgroup_operations(irreps.front()), Q);
       const long n_slot = stars.k.representatives.size();
       lap(tag + "stars");
 
