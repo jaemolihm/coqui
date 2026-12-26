@@ -468,7 +468,7 @@ namespace methods {
       /**
        * k-points projected by two_stage_a2p_t, in the order of the output: for list entry j, the k index of the Sigma_PQ tile (k_aux), of the X on
        * the left (k_left, the conjugated one) and on the right (k_right); the window holds the list entries in order (nk_out slots).
-       * The ground state projects the nk k-points of the IBZ (identity); the linear response projects its field representatives (or the whole BZ)
+       * The ground state projects the nk k-points of the IBZ (identity); the linear response projects its star representatives (or the whole BZ)
        * with X(k+q) on the left and X(k) on the right.
        */
       struct a2p_k_list_t {
@@ -487,7 +487,7 @@ namespace methods {
 
       /**
        * Sigma_uv -> Sigma_ij of the (P,Q) tile, with the k-points of a P row split between its ranks. Used by eval_Sigma_all_perm (ground state: unordered
-       * pair orbits; one object per evaluation), by lr_gw (one object per run) and by lr_hf (field lift: one object per phase), both on the whole tile. Every rank of t_intra_comm must construct it and call
+       * pair orbits; one object per evaluation), by lr_gw (one object per run) and by lr_hf (with response stars: one object per phase), both on the whole tile. Every rank of t_intra_comm must construct it and call
        * project() the same number of times. One projection of the local tile at one tau and one spin loop, for the k-points of the list:
        *   (a) Y(P,b;k) = sum_{runs} Sigma_PQ(k) X_right(Q run,b;k) of the rows of every row group
        *   (b) Y summed over the ranks of the P row (Q blocks), each rank keeping its chunk [k0, k0 + nk_loc) of the list: with the row inside one

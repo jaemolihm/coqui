@@ -136,7 +136,7 @@ namespace solvers {
      * cache plus the other arrays alive with it (Pi, the W tiles and block stores, the lift buffers) take at most the memory that
      * the job can still allocate on the node (utils::node_memory_left: free memory and memory limit of the job). Collective over
      * mpi.comm; every rank gets the same answer and the log shows both numbers. Called by eval_Pi_rpa_perm for G_R_reps, and by the
-     * LR field kernels for the forward dG^R leg of Pi and the node planes of the W solve.
+     * LR response-star kernels for the forward dG^R leg of Pi and the node planes of the W solve.
      * @param cache_bytes_per_rank - bytes of the cache on this rank
      * @param other_bytes_per_rank - bytes of those other arrays on this rank
      * @param what - name of the cache in the log line

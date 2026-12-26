@@ -1069,10 +1069,10 @@ namespace methods {
       return sZ;
     }
 
-
     // Z(q)[P_rng, Q_rng] for every q of q_list (rank-local list, any length) of a parent view, written to Z_loc(i, :, :),
-    // from the parent Z(q_ibz) (parent_unfold_data_t::rotate_Z_tile). With parent_Z (from parent_Z_to_shm) the call is rank-local, else one node-shared gather of Zj per parent
-    // IBZ q serves every rank and the call is collective on _mpi->comm.
+    // from the parent Z(q_ibz) (parent_unfold_data_t::rotate_Z_tile). With parent_Z (from parent_Z_to_shm) the call is
+    // rank-local, else one node-shared gather of Zj per parent IBZ q serves every rank and the call is collective on
+    // _mpi->comm.
     template<typename Out>
     void fill_Z_tiles_from_parent(std::vector<long> const& q_list, nda::range P_rng, nda::range Q_rng, Out& Z_loc,
                                   math::shm::shared_array<nda::array_view<ComplexType, 3>> const* parent_Z = nullptr) const {

@@ -428,7 +428,7 @@ namespace methods {
         auto Wloc = dW_xqPQ.local();
         std::vector<std::array<long, 4>> diag_blocks;   // diagonal blocks (o, o) of the tile, with the unordered pair orbits
         if (selection) diag_blocks = selection->local_diagonal_blocks(P_rng.first(), NP_loc, Q_rng.first(), NQ_loc);
-        // On the compact field layout, rotate each physical q's two
+        // On response stars, rotate each physical q's two
         // contraction vectors instead of expanding the Np × Np matrix.
         nda::array<ComplexType,1> rotated(stars ? NP : 0);
         for (long iq = 0; iq < (stars ? nqpts_ibz : nq_loc); ++iq) {
