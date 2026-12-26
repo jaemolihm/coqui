@@ -1319,13 +1319,16 @@ namespace methods {
       return _pivot_symmetry.value();
     }
     /**
-     * Abort unless V(q) has the symmetry of the magnetic little group of every IBZ q: ||avg V(q) - V(q)|| <= 1e-7 ||V(q)||
-     * (average_little_group_columns; the limit of the W legs), and unless the pivots are closed under the group
+     * Abort unless V(q) has the symmetry of the magnetic little group of every IBZ q: ||avg V(q) - V(q)|| <=
+     * V_symmetry_tolerance ||V(q)|| (average_little_group_columns), and unless the pivots are closed under the group
      * (pivot_symmetry). A THC built with thc_symmetry = True averages V(q) over that group and the symmetry paths of the
      * ground state and of linear response assume it; a THC file does not record how it was made. Called for every run
      * with thc_symmetry = True (make_thc, mbpt, run_lr_calc, run_lr_efield_calc); measured once per reader, a full-BZ view
      * measures its parent. Collective on _mpi->comm.
      */
+    /// Limit of check_V_symmetry, the relative L2 distance of V(q) from its little-group average: a THC built with
+    /// thc_symmetry = True averages V(q) and stays at round-off (6e-16), one built without it is at 2e-8 or more.
+    static constexpr double V_symmetry_tolerance = 1e-10;
     void check_V_symmetry() const {
       _check_initialized("check_V_symmetry");
       thc_reader_t const& thc = _parent_view ? *_parent_view->parent : *this;
@@ -1346,11 +1349,11 @@ namespace methods {
         std::array<double, 2> sums = {diff, norm};
         _mpi->comm.all_reduce_in_place_n(sums.data(), 2, std::plus<>{});
         double defect = std::sqrt(sums[0] / sums[1]);
-        utils::check(defect <= 1e-7,
+        utils::check(defect <= V_symmetry_tolerance,
                      "thc_symmetry = True, but the THC was made without the symmetry: V(q) of IBZ point {} (q = ({:.4f}, "
-                     "{:.4f}, {:.4f}) crystal) breaks the symmetry of its little group by {:.1e} (relative L2, limit 1e-7). "
+                     "{:.4f}, {:.4f}) crystal) breaks the symmetry of its little group by {:.1e} (relative L2, limit {:.0e}). "
                      "Delete the THC file{}{} and make the THC and the ground state again with thc_symmetry = True.",
-                     iq, q_crys(iq, 0), q_crys(iq, 1), q_crys(iq, 2), defect, thc._eri_file.empty() ? "" : " ",
+                     iq, q_crys(iq, 0), q_crys(iq, 1), q_crys(iq, 2), defect, V_symmetry_tolerance, thc._eri_file.empty() ? "" : " ",
                      thc._eri_file);
         worst = std::max(worst, defect);
       }

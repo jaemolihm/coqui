@@ -669,7 +669,7 @@ namespace bdft_tests {
   // entries and 0 elsewhere (an irregular selection, deterministic Sigma_PQ of the global indices, a sentinel on the unselected entries of
   // the tile), on every (np_P, np_Q) grid with np_P np_Q = np and no more tiles per axis than closed blocks. Relative L2 difference over all
   // (s, k) of the node window; round-off only (the gemm shapes and the sum order differ). Both reduces do nothing on one rank, so the test
-  // runs on np >= 2; it covers np_Q > nk_ibz when the grid allows it. One node.
+  // runs on np >= 2; it covers np_Q > nk_ibz when the grid allows it. The windows of the nodes are summed.
   // Negative control: the same projection with the window slab of one k-point zeroed afterwards differs by O(1).
   TEST_CASE("unordered_a2p_qe", "[methods][thc][gw][qe][pivot_permutation]") {
     auto& mpi = utils::make_unit_test_mpi_context();
@@ -714,13 +714,14 @@ namespace bdft_tests {
       nda::array<ComplexType, 4> Sigma_tile(ns, nkibz, NPl, NQl);
       for (long is = 0; is < ns; ++is) for (long ik = 0; ik < nkibz; ++ik) for (long P = 0; P < NPl; ++P) for (long Q = 0; Q < NQl; ++Q)
         Sigma_tile(is, ik, P, Q) = sel(P0 + P, Q0 + Q) ? Sigma_PQ(is, ik, P0 + P, Q0 + Q) : ComplexType(5.0, 5.0);
-      math::shm::shared_array<nda::array<ComplexType, 5>> sS(std::addressof(node_comm), {2, ns, nkibz, nbnd, nbnd}, false);
+      auto sS = math::shm::make_shared_array<nda::array_view<ComplexType, 5>>(*mpi, {2, ns, nkibz, nbnd, nbnd});
       sS.set_zero();
       namespace sc = methods::solvers;
       sc::thc_solver_comm::two_stage_a2p_t a2p(mpi->comm, np_Q, P0, Q0, NPl, ns, nbnd, sc::thc_solver_comm::a2p_k_list_t::identity(nkibz));
       sS.win().fence();
       a2p.project(Sigma_tile, thc, groups, sS, 1, timer, "", "", "", "");   // the slab it_global = 1 of 2
       sS.node_sync();
+      sS.all_reduce();   // each node holds the sum of its own ranks
       double n_ref = 0.0, n_diff = 0.0, n_other = 0.0;
       for (long is = 0; is < ns; ++is) for (long ik = 0; ik < nkibz; ++ik) {
         n_ref += std::pow(nda::frobenius_norm(C_ref(is, ik, nda::ellipsis{})), 2);
@@ -803,19 +804,21 @@ namespace bdft_tests {
           sc::thc_solver_comm::a2p_k_list_t kl;
           for (long k : reps) { kl.k_aux.push_back(k); kl.k_right.push_back(k); kl.k_left.push_back(wrong_left ? k : (k + 1) % nkpts); }
           kl.nk_out = nk_out;
-          math::shm::shared_array<nda::array<ComplexType, 5>> sS(std::addressof(node_comm), {2, ns, nk_out, nbnd, nbnd}, false);
+          auto sS = math::shm::make_shared_array<nda::array_view<ComplexType, 5>>(*mpi, {2, ns, nk_out, nbnd, nbnd});
           sS.set_zero();
           sc::thc_solver_comm::two_stage_a2p_t a2p(mpi->comm, np_Q, P0, Q0, NPl, ns, nbnd, kl);
           sS.win().fence();
           a2p.project(Sigma_tile, thc, groups, sS, 1, timer, "", "", "", "");
           a2p.project(Sigma_tile, thc, groups, sS, 1, timer, "", "", "", "");   // the window is added to: twice the projection
           sS.node_sync();
+          sS.all_reduce();   // each node holds the sum of its own ranks
           // window without the tau axis (ns, nk_out, nbnd, nbnd), projected once
-          math::shm::shared_array<nda::array<ComplexType, 4>> sS4(std::addressof(node_comm), {ns, nk_out, nbnd, nbnd}, false);
+          auto sS4 = math::shm::make_shared_array<nda::array_view<ComplexType, 4>>(*mpi, {ns, nk_out, nbnd, nbnd});
           sS4.set_zero();
           sS4.win().fence();
           a2p.project(Sigma_tile, thc, groups, sS4, 0, timer, "", "", "", "");
           sS4.node_sync();
+          sS4.all_reduce();
           double n_ref = 0.0, n_diff = 0.0, n_diff4 = 0.0, n_other = 0.0;
           for (long j = 0; j < nlist; ++j) for (long is = 0; is < ns; ++is) {
             long k = reps[j];

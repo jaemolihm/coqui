@@ -2448,7 +2448,7 @@ auto thc::intvec_impl(nda::MemoryArrayOfRank<1> auto const& IPts,
     // isdf_pivot_symmetry: the symmetry error of the orbitals and the round-off of C(q) and Z(q) are amplified in ζ(q) by the
     // ill-conditioned solve. The average over the little group of q (with time reversal) removes them from the head vectors
     // (step 6) and from V(q) (step 8). Aborts if it changes one of them by more than max_asymmetry (relative L2) or by NaN.
-    constexpr double max_asymmetry = 1e-3;
+    constexpr double max_asymmetry = 1e-3, warn_asymmetry = 1e-5;   // abort, warning
     std::array<double,3> change = {0.0,0.0,0.0};   // largest change of V, chi and Zbar over the IBZ q
     long n_asymmetric = 0;                          // number of changes that are not <= max_asymmetry
     auto record_change = [&](int i, double c) {
@@ -2560,6 +2560,9 @@ auto thc::intvec_impl(nda::MemoryArrayOfRank<1> auto const& IPts,
       utils::check(n_asymmetric == 0, "thc::intvec_impl: the ISDF fit does not have the symmetry of the little group of q: "
                    "relative change by the average of V(q) {:.1e}, chi {:.1e}, Zbar {:.1e} (limit {:.0e}; or NaN).",
                    change[0], change[1], change[2], max_asymmetry);
+      if(not (*std::max_element(change.begin(), change.end()) <= warn_asymmetry))
+        app_log(1, "  [WARNING] thc: the average over the little group of q changed V(q) by {:.1e}, chi by {:.1e} and Zbar by {:.1e} "
+                   "(relative, above {:.0e}): the ISDF fit is far from symmetric.", change[0], change[1], change[2], warn_asymmetry);
     }
     nda::tensor::scale(ComplexType(1.0)/mf->volume()/mf->nkpts(), C_quv.local());
     Timer.stop("VCoul");

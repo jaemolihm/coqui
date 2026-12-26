@@ -100,7 +100,7 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
         Divergence treatment of the response head only (Δε⁻¹ in the ΔW rung of GW, and the head term of ΔΣ that
         multiplies G). The equilibrium head (ε⁻¹ of W_c, in ΔG W_c and the HSEX preconditioner) always uses the
         ``div_treatment`` of the checkpoint. A ``metal`` treatment is rejected for either head. None (default): the
-        response head uses the checkpoint value, and the result is that of a run without the option.
+        response head uses the checkpoint value, or "gygi_closed" with thc_symmetry=True and a checkpoint with "gygi".
 
     thc_symmetry : bool
         Use the symmetry among the THC points (default False). With the THC and ground state of a symmetry-reduced (IBZ)

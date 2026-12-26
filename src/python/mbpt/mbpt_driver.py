@@ -650,8 +650,9 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
     response_div_treatment : str or None, optional
         Divergence treatment of the response head only: Δε⁻¹ in the ΔW rung, which enters the G·ΔW term of ΔΣ at
         q = 0 (no effect at q != 0). None (default): that of the ground state, so that ΔΣ is the derivative of the
-        ground-state Σ. The equilibrium head of W_c always has the ground-state treatment. Requires gw_mode="full"; a
-        "_metal" value needs a "_metal" ground state, which takes no other value but "ignore_g0".
+        ground-state Σ; with thc_symmetry=True and a ground state with "gygi", "gygi_closed". The equilibrium head of
+        W_c always has the ground-state treatment. Requires gw_mode="full"; a "_metal" value needs a "_metal" ground
+        state, which takes no other value but "ignore_g0".
         For a perturbation that is not totally symmetric the head is zero by symmetry, but the fit directions of plain
         "gygi" are not closed under the point group on a hexagonal, face-centered or body-centered lattice (cubic,
         tetragonal or orthorhombic), nor in general are the q points of "gygi_smallest_q" and "gygi_extrplt": ΔΣ then

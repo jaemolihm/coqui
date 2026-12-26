@@ -619,8 +619,14 @@ void lr_driver::allocate_dG_R_caches(const lr_params& p, long field_slots, long 
 template<typename Array_t>
 void lr_driver::average_little_group(Array_t& a, const lr_params& p, std::optional<std::vector<long>> const& lead) {
   // Response stars: remove the numerical error that breaks the little group of k from a kernel output (response_stars::project_little_group)
-  if (p.stars)
-    _little_group_defect = std::max(_little_group_defect, p.stars->project_little_group(*_mpi, a, p.character, lead));
+  if (!p.stars) return;
+  double norm = 0.0;
+  const double share = p.stars->project_little_group(*_mpi, a, p.character, lead, &norm);
+  // The removed part against the largest ΔF (rank 4) or ΔΣ (rank 5) of this solve: the outputs of the later Krylov vectors
+  // are as small as the round-off of the kernel, which would be measured against itself
+  double& scale = _little_group_scale[nda::get_rank<std::decay_t<decltype(a.local())>> - 4];
+  scale = std::max(scale, norm);
+  if (scale > 0.0) _little_group_defect = std::max(_little_group_defect, share * norm / scale);
 }
 
 solvers::lr_W_tR lr_driver::W_tR() const {
@@ -967,6 +973,7 @@ std::tuple<int, ComplexType> lr_driver::lr_solve_one(
   if (_lr_gw) _lr_gw->set_stars(p.stars, p.character);
   if (_lr_pi) _lr_pi->set_stars(p.stars, p.character);
   _DeltaWloc_tabcd.reset();
+  _little_group_scale = {0.0, 0.0};
   const lr_kernel_spec& K = p.kernel;
   const opt_const_view_5D_t& DeltaH_wskij = p.DeltaH_wskij;  // std::nullopt: no dynamic source
   const bool qp = (p.qp_static != nullptr);
@@ -1793,7 +1800,7 @@ lr_memory_sizes lr_driver::memory_sizes(lr_params const& p, lr_slot_sizes const&
   m.W_full_two_legs = m.W_full_slots > 0 && slots.stars && !_lr_dyson.is_q_gamma();
   // node planes as star_W_builder::pack and lr_w_irrep_cache::frequency_buffer choose them
   const long nodes = _mpi->internode_comm.size(), nq_node = (slots.n_q + nodes - 1) / nodes;
-  if (K.sigma_G_dW && slots.stars && slots.w_blocks && _mpi->ranks_per_node > 0 && __app_verbosity__ < 3 &&
+  if (K.sigma_G_dW && slots.stars && slots.w_blocks && _mpi->ranks_per_node > 0 &&
       solvers::lr_w_irrep_cache::frequency_layout(_mpi->comm.size(), nwbh, slots.n_q) && nq_node < _mpi->ranks_per_node) {
     m.planes_nq = slots.n_q;
     m.planes_nq_node = nq_node;

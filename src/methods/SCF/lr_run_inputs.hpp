@@ -551,6 +551,20 @@ std::optional<math::shm::shared_array<Array_view_4D_t>> slice_at_representatives
     utils::mpi_context_t<mpi3::communicator>& mpi, nda::array_const_view<ComplexType, 4> full, response_stars const* stars);
 
 /**
+ * The treatment of the response head Δε⁻¹ of a run: the option response_div_treatment if given; else "gygi_closed" for a
+ * run with thc_symmetry on a ground state with "gygi", whose fit directions ±b_i are not closed under the point group
+ * (div_utils::head_fit_directions), so that the head of a source that is not invariant would not vanish; else "" (that of
+ * the ground state). The equilibrium head (W_c) always has the ground-state treatment.
+ *
+ * Called by run_lr_calc, run_lr_partners and run_lr_efield_calc once the ground-state treatment is read.
+ */
+inline std::string select_response_div_treatment(std::string const& option, std::string const& div_treatment,
+                                                 bool thc_symmetry) {
+  if (!option.empty()) return option;
+  return thc_symmetry && div_treatment == "gygi" ? "gygi_closed" : "";
+}
+
+/**
  * A response head in a "_metal" variant goes with a "_metal" ground state only, and vice versa: a "_metal" ground state sets
  * ε⁻¹(q=0, iν=0) to a constant, whose derivative is 0, so that the response head is 0 there too ("_metal" or "ignore_g0").
  *

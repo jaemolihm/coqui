@@ -246,7 +246,8 @@ struct lr_partner_options {
   // read by run_lr_partners
   std::string prefix, input_grp, h0_source;  ///< the ground-state checkpoint, as run_lr
   long input_iter = -1;
-  std::string response_div_treatment;        ///< empty: that of the ground state
+  std::string response_div_treatment;        ///< the option; empty: select_response_div_treatment chooses
+  bool thc_symmetry = false;                 ///< read by select_response_div_treatment
   bool hessian = false;                      ///< lr_hessian is not "none" (stationary: lr_params::hessian_stationary)
   bool w_irrep_blocks = false;               ///< W blocks of the irreps of H in the ΔW Dyson equation
   bool save_response = true;                 ///< write the per-mode ΔDm, ΔF and ΔΣ

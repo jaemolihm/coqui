@@ -1323,7 +1323,8 @@ std::optional<double> read_fixed_mu(mpi_context_t& mpi,
  *   translate_home_cell    translate the local projector to the home cell (default false;
  *                          read only when the local projection is requested)
  *   response_div_treatment div_treatment of the head of the response Δε⁻¹ (ΔW rung, in the G·ΔW term of ΔΣ; used at q = 0
- *                          only). Default: that of the ground state, which gives the derivative of the ground-state map. The
+ *                          only). Default: that of the ground state, which gives the derivative of the ground-state map; with
+ *                          thc_symmetry and "gygi", "gygi_closed" (select_response_div_treatment). The
  *                          equilibrium head (W_c) always has the ground-state treatment. Needs gw_mode = "full"; "_metal"
  *                          iff the ground state is, or "ignore_g0"
  *   iter_alg.{alg, mixing, max_subsp_size, diis_warmup}
@@ -1694,7 +1695,7 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
         .ibc_or_DeltaV = has_pert_arrays != 0, .qp_static_sigma = qp_static_sigma, .split_sigma_terms = split_sigma_terms,
         .include_xc = include_xc, .exclude_hartree_head = exclude_hartree_head, .output_aux_fock = output_aux_fock,
         .prefix = prefix, .input_grp = input_grp, .h0_source = h0_source, .input_iter = input_iter,
-        .response_div_treatment = response_div_treatment, .hessian = hessian,
+        .response_div_treatment = response_div_treatment, .thc_symmetry = thc_symmetry, .hessian = hessian,
         .w_irrep_blocks = io::get_value_with_default<bool>(pt, "w_irrep_blocks", false),
         .save_response = save_response,
         .output = output, .precond_method = precond_method != "none" ? precond_method : std::string(),
@@ -1920,12 +1921,15 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
                      unperturbed, &sG_tskij, gw_edmft ? &(*opt_mb_local) : nullptr, lr_init_timer);
   auto& div_treatment = W.div_treatment;
   auto& hf_div_treatment = W.hf_div_treatment;
-  if (!response_div_treatment.empty()) {
+  if (total_kernel.sigma_G_dW) {
     // "ignore_g0" drops the response head; otherwise the derivative of the fitted head is kept
-    check_response_div_metal(response_div_treatment, div_treatment, "run_lr_calc");
-    W.response_div_treatment = response_div_treatment;
-    app_log(2, "run_lr_calc: response div_treatment '{}', used at q = 0 only (equilibrium head: '{}' of the ground state)",
-            response_div_treatment, div_treatment);
+    const auto response_div = select_response_div_treatment(response_div_treatment, div_treatment, thc_symmetry);
+    if (!response_div.empty()) {
+      check_response_div_metal(response_div, div_treatment, "run_lr_calc");
+      W.response_div_treatment = response_div;
+      app_log(2, "run_lr_calc: response div_treatment '{}', used at q = 0 only (equilibrium head: '{}' of the ground state)",
+              response_div, div_treatment);
+    }
   }
 
   // Ground-state local factors of the double counting, on run_lr's own G and W as the ground state's

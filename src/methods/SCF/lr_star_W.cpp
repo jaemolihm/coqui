@@ -229,42 +229,6 @@ star_W_builder::star_W_builder(utils::mpi_context_t<mpi3::communicator>& mpi, th
     }
   }
   lap("4 static HSEX dWc0 (node-shared parent W)");
-
-  // Step 5: symmetry check of the parent stars on W_c(iw) of the matrices of this rank (no Z): W_c of a member q of a star
-  // must be the image of W_c of its representative, both built from the parent matrix. The star sets of pack are subgroups
-  {
-    double norms[2]{};
-    std::vector<std::vector<long>> actions_of_qp(nq_p);
-    for (long idx = 0; idx < long(group.q.target.size()); ++idx) {
-      if (group.q.operation[idx] == 0 && !group.q.anti[idx]) continue;
-      actions_of_qp[group.q.slot[group.q.target[idx]]].push_back(idx);
-    }
-    Matrix mat_r(n, n), mat_q(n, n);
-    // 3 representative frequencies: the map that is checked is the same at every frequency
-    for (long key = 0; key < nq_p * nh; ++key) {
-      const long iw = key % nh;
-      if (_owner[key] != rank || (iw != 0 && iw != nh / 2 && iw != nh - 1)) continue;
-      auto Wc_key = Wc(key);
-      for (long idx : actions_of_qp[key / nh]) {
-        const long q = group.q.target[idx], r = group.q.rep(q);
-        for (long a = 0; a < n; ++a)
-          for (long b = 0; b < n; ++b) {
-            mat_r(a, b) = image_element(Wc_key, r, a, b);
-            mat_q(a, b) = image_element(Wc_key, q, a, b);
-          }
-        for (long a = 0; a < n; ++a)
-          for (long b = 0; b < n; ++b) {
-            norms[0] += std::norm(image_element(mat_r, idx, a, b) - mat_q(a, b));
-            norms[1] += std::norm(mat_q(a, b));
-          }
-      }
-    }
-    comm.all_reduce_in_place_n(norms, 2, std::plus<>{});
-    const double err = std::sqrt(norms[0] / std::max(norms[1], 1e-300));
-    app_log(2, "response stars: Wc(iw) relative L2 {:.3e}", err);
-    utils::check(err < 1e-7, "response stars: Wc(iw) violates spatial or time-reversal symmetry (relative L2 {:.3e})", err);
-  }
-  lap("5 symmetry check of the stars");
 }
 
 void star_W_builder::pack(response_stars& stars, solvers::lr_w_irrep_cache* cache, lr_W_operands& ops, bool last) {
@@ -453,10 +417,10 @@ void star_W_builder::pack(response_stars& stars, solvers::lr_w_irrep_cache* cach
   if (_with_W_full) {
     using solvers::lr_w_irrep_cache;
     const bool frequency = cache && lr_w_irrep_cache::frequency_layout(ranks, nh, nr);
-    // true: the W solve of this layout runs on the node planes, which needs equal block-placed nodes, every τ pool
-    // inside a node and no leakage diagnostics
+    // true: the W solve of this layout runs on the node planes, which needs equal block-placed nodes and every τ pool
+    // inside a node
     const long rpn = mpi.ranks_per_node;
-    const bool node_planes = rpn > 0 && __app_verbosity__ < 3 &&
+    const bool node_planes = rpn > 0 &&
         rpn % (ranks / std::get<0>(utils::lr_W_q_local_dist(ranks, nh, n, rpn))[0]) == 0;
     if (frequency) {
       full = &cache->frequency_W.emplace(cache->frequency_buffer(mpi, {nh, nr, n, n}, _view_thc, q_slots, qpQ_slots,

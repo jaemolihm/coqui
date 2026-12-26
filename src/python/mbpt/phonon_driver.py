@@ -102,7 +102,8 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
     screened_interaction_file, save_DeltaG, nbnd_save, tr_pairing, w_irrep_blocks
         Forwarded to run_lr; see run_lr. ``tr_pairing`` (ΔW on the TR-pair representatives, ΔΠ and ΔΣ on half of the pivot pairs) needs ``efield=False``.
     response_div_treatment : str or None
-        Divergence treatment of the response head Δε⁻¹ at q = 0, for method "GW" (default None: that of the ground state).
+        Divergence treatment of the response head Δε⁻¹ at q = 0, for method "GW" (default None: that of the ground state,
+        "gygi_closed" instead of "gygi" with thc_symmetry=True).
         See run_lr, and run_lr_efield for ``efield=True``.
     perturbation_symmetry : bool or None
         As run_lr (default None: thc_symmetry; True needs thc_symmetry=True). With ``efield=True`` the phonon modes are

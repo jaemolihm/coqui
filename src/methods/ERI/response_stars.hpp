@@ -335,9 +335,10 @@ struct response_stars {
   /// lift to the star and the unpacking of the pivot pair orbits assume the law, and turn a part of ΔG that breaks it into a ΔG_PQ
   /// that is not of the form X M X†, which large cancelling V_PQ and W_PQ amplify.
   /// `lead`: the leading indices l to process (default: all), for a node that holds only those (ΔΣ before lr_gw::complete_sigma).
+  /// `norm_of_a`, if given: ||a|| of the processed matrices, so that ratio * norm is the removed part.
   /// Collective on all nodes; the returned ratio sums the norms of the nodes (equal on every node if each holds all of `a`).
   double project_little_group(auto& mpi, auto& a, star_character const& character,
-                              std::optional<std::vector<long>> const& lead = std::nullopt) const {
+                              std::optional<std::vector<long>> const& lead = std::nullopt, double* norm_of_a = nullptr) const {
     const long nb = sewing_right.shape()[1], nk = k.representatives.size();
     auto m = nda::reshape(a.local(), std::array<long, 3>{a.local().size()/(nb*nb), nb, nb});
     utils::check(m.extent(0) % nk == 0, "response_stars::project_little_group: {} matrices on {} slots", m.extent(0), nk);
@@ -369,6 +370,7 @@ struct response_stars {
     a.node_sync();
     mpi.node_comm.all_reduce_in_place_n(norms, 2, std::plus<>{});
     mpi.internode_comm.all_reduce_in_place_n(norms, 2, std::plus<>{});
+    if (norm_of_a) *norm_of_a = std::sqrt(norms[1]);
     return norms[1] > 0.0 ? std::sqrt(norms[0] / norms[1]) : 0.0;
   }
 

@@ -314,7 +314,11 @@ double trace_GE_relative(ComplexType dN, sArray_t<Array_view_4D_t> const& sDelta
   return std::abs(dN) / (spin_factor * dm_scale);
 }
 
-/// Warning level of the run_lr_efield_calc diagnostics (trace_G_half_beta, |κ̄| 4π/|ε∞ - 1|, trace_GE_rel, herm_M): a
+/// trace_GE_rel is a charge response that only the LR solve leaves, so that its warning level is this times the LR tol:
+/// measured trace_GE_rel / tol is 2e-4 at tol 1e-2 and 1e-5 and 7e-4 at tol 1e-8 (wurtzite AlN, along the polar axis).
+constexpr double trace_GE_rel_per_tol = 1e-2;
+
+/// Warning level of the run_lr_efield_calc diagnostics (trace_G_half_beta, |κ̄| 4π/|ε∞ - 1|, herm_M): a
 /// relative size at which the neglected or violated property would show in ε∞; chosen for the warnings, not derived.
 /// trace_G_half_beta is an amplitude, the square root of the thermal occupation, so its 1e-6 is an occupation of ~1e-12.
 constexpr double efield_diagnostic_tol = 1e-6;
@@ -838,9 +842,9 @@ void log_efield_diagnostics(efield_results const& res, lr_kernel_spec const& ker
       app_warning("run_lr_efield_calc: |κ̄| 4π/|ε∞ - 1| = {:.2e} > {:.0e}, the compressibility ∂N/∂μ is not negligible.",
                   kappa_rel, efield_diagnostic_tol);
     const double trace_GE_rel_max = std::max({res.trace_GE_rel(0), res.trace_GE_rel(1), res.trace_GE_rel(2)});
-    if (trace_GE_rel_max > efield_diagnostic_tol)
-      app_warning("run_lr_efield_calc: trace_GE_rel = {:.2e} > {:.0e}, G^E carries a charge response.",
-                  trace_GE_rel_max, efield_diagnostic_tol);
+    if (trace_GE_rel_max > trace_GE_rel_per_tol * res.tol)
+      app_warning("run_lr_efield_calc: trace_GE_rel = {:.2e} > {:.0e} ({:.0e} * tol), G^E carries a charge response.",
+                  trace_GE_rel_max, trace_GE_rel_per_tol * res.tol, trace_GE_rel_per_tol);
     if (res.hess.herm_M > efield_diagnostic_tol) {
       if (kernel_a.sigma_G_dW)
         app_warning("run_lr_efield_calc: herm_M = {:.2e} > {:.0e}, the q = 0 ΔW part of the GW kernel is not self-adjoint "
@@ -995,7 +999,7 @@ efield_trace_terms contract_efield_terms(utils::mpi_context_t<mpi3::communicator
  *                   point group needs them), the group of the k mesh has an operation besides the identity and the velocity
  *                   matrix obeys one of them, and there are no extra phonon modes.
  *   response_div_treatment  unset; the div_treatment of the head of the response Δε⁻¹ (ΔW rung and the ΔΣ term that multiplies G),
- *                   overriding that of the checkpoint. The equilibrium head (W_c in ΔG·W_c, HSEX) always uses the checkpoint's.
+ *                   overriding that of the checkpoint (unset with thc_symmetry and "gygi": "gygi_closed"). The equilibrium head (W_c in ΔG·W_c, HSEX) always uses the checkpoint's.
  * The kernel, hessian, fix_density and preconditioner keys of run_lr are driven here and rejected if given.
  *
  * Extra static modes (`extra` set, never on partners). Phase A2 also solves the n_extra modes of the stack
@@ -1217,8 +1221,11 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& orig_thc, ptree const& pt,
   // The equilibrium head (ε⁻¹ of W_c, in ΔG·W_c and HSEX) always takes the div_treatment of the checkpoint, read only if the
   // kernel has a W rung since an HF ground state stores none; the response head is the override if given (checked at entry).
   const std::string equilibrium_div = has_sigma ? read_div_treatment(*mpi, input_file, options.input_grp) : std::string();
-  const std::string response_div = options.response_div_treatment.empty() ? equilibrium_div : options.response_div_treatment;
-  if (!options.response_div_treatment.empty())
+  const std::string response_choice = kernel_a.sigma_G_dW
+      ? select_response_div_treatment(options.response_div_treatment, equilibrium_div, options.thc_symmetry)
+      : std::string();
+  const std::string response_div = response_choice.empty() ? equilibrium_div : response_choice;
+  if (!response_choice.empty())
     app_log(2, "run_lr_efield_calc: response div_treatment '{}' (equilibrium head: '{}' of the checkpoint)", response_div,
             equilibrium_div);
   if (has_sigma) utils::check(equilibrium_div.find("metal") == std::string::npos,

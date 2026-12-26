@@ -795,17 +795,7 @@ lr_partner_result run_lr_partners(
   });
   lap("2 partner finder (with the parent-group stars)");
 
-  // 3. Unperturbed state: G, Σ, F on the IBZ. The first all-to-all of a communicator sets up its connections: one byte to
-  //    every rank here times that setup apart from the state
-  {
-    // Alltoallv, which exchanges between all pairs of ranks (a 1-byte Alltoall uses a log(n) algorithm)
-    std::vector<char> send(mpi->comm.size(), 0), recv(mpi->comm.size());
-    std::vector<int> count(mpi->comm.size(), 1), displ(mpi->comm.size());
-    std::iota(displ.begin(), displ.end(), 0);
-    MPI_Alltoallv(send.data(), count.data(), displ.data(), MPI_CHAR, recv.data(), count.data(), displ.data(), MPI_CHAR,
-                  mpi->comm.get());
-  }
-  lap("3 connection setup (1-byte all-to-all)");
+  // 3. Unperturbed state: G, Σ, F on the IBZ
   utils::TimerManager init_timer;
   for (auto timer : {"LR_INIT_DYSON", "LR_INIT_READ_SCF", "LR_INIT_UPDATE_G"}) init_timer.add(timer);
   auto state = load_lr_ibz_state(*mpi, *mf, ft, options.h0_source, options.prefix, options.input_grp, options.input_iter,
@@ -821,9 +811,15 @@ lr_partner_result run_lr_partners(
   lr_W_inputs W_head;
   W_head.hf_div_treatment = read_hf_div_treatment(*mpi, input_file, options.input_grp);
   if (has_sigma) W_head.div_treatment = read_div_treatment(*mpi, input_file, options.input_grp);
-  if (!options.response_div_treatment.empty()) {
-    check_response_div_metal(options.response_div_treatment, W_head.div_treatment, "run_lr_partners");
-    W_head.response_div_treatment = options.response_div_treatment;
+  if (kernel.sigma_G_dW) {
+    const auto response_div =
+        select_response_div_treatment(options.response_div_treatment, W_head.div_treatment, options.thc_symmetry);
+    if (!response_div.empty()) {
+      check_response_div_metal(response_div, W_head.div_treatment, "run_lr_partners");
+      W_head.response_div_treatment = response_div;
+      app_log(2, "run_lr_partners: response div_treatment '{}' (equilibrium head: '{}' of the ground state)", response_div,
+              W_head.div_treatment);
+    }
   }
   solvers::lr_hf_U_cache hf_U_cache;
   const double spin_factor = (ns == 1 && mf->npol() == 1) ? 2.0 : 1.0;

@@ -758,7 +758,9 @@ private:
   double _a2p_bytes_per_rank = 0.0;          ///< Y and C of the Σ projection to the band basis (two_stage_a2p_t), of the largest P tile
   /// What run_phases[0] lists beyond this phase, per rank (print_memory_estimate, without ΔG^R caches)
   double _other_phases_bytes_per_rank = 0.0;
-  double _little_group_defect = 0.0;   ///< largest share of ΔF, ΔΣ removed by response_stars::project_little_group (response stars)
+  /// largest part of ΔF, ΔΣ removed by response_stars::project_little_group, relative to _little_group_scale (response stars)
+  double _little_group_defect = 0.0;
+  std::array<double, 2> _little_group_scale = {0.0, 0.0};  ///< largest norm of ΔF, of ΔΣ that was averaged in the current solve
   std::optional<lr_ibc_DeltaX> _opt_ibc;
 
   // --- Per-perturbation buffers: allocated once. Each is either zeroed at the top
