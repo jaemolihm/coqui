@@ -2427,6 +2427,7 @@ static nda::array<ComplexType, 2> bloch_symmetric_matrix(std::vector<utils::symm
 }
 
 // largest |c - 1| over the elements g, h with D_g D_h = c D_k, c the phase at the first pivot: 0 for a true representation
+// (from D_g alone, without rep.product_phase)
 static double largest_factor(little_group_rep_t const& rep) {
   double worst = 0.0;
   long nH = rep.size(), Np = rep.perm[0].size();
@@ -2449,7 +2450,9 @@ static double largest_factor(little_group_rep_t const& rep) {
 //   - a 2_1 screw at x = (0,0,1/2): c = 1, D_g = +-i, so A_0 D_g = -D_g A_0;
 //   - wurtzite at (0,0,1/2): every operation leaves x unchanged, c = 1;
 //   - P3_121 (3_1 screw, pivots of a 6x6x6 mesh) at (0,0,1/2): c = exp(+-2 pi i/3), |H| = 6.
-// Negative control: a D_g with the phase of one pivot changed is neither closed nor has A_0^2 in the group.
+// Negative controls: a D_g with the phase of one pivot changed is neither closed nor has A_0^2 in the group; a D_g times a
+// constant phase e^{0.3i} is not closed (symmorphic and P3_121 alike: the phase c of a product is exp(-2 pi i G_g.t_h),
+// not read off the product).
 TEST_CASE("little_group_basis_projective", "[pivot_symmetry]") {
   auto diamond = diamond_symm_list();
   auto wurtzite = wurtzite_symm_list();
@@ -2554,7 +2557,13 @@ TEST_CASE("little_group_basis_projective", "[pivot_symmetry]") {
         REQUIRE(std::abs(rep.anti_theta(P) * std::conj(rep.theta[1](Pa)) + rep.theta[1](P) * rep.anti_theta(Pg)) < 1e-12);
       }
     }
-    // 3. negative control: the phase of one pivot of one element changed
+    // 3. negative control: one element times a constant phase
+    if (rep.size() > 1) {
+      auto shifted = rep;
+      shifted.theta[1] = nda::make_regular(std::exp(ComplexType(0.0, 0.3)) * rep.theta[1]);
+      REQUIRE(little_group_closure(shifted).defect > 0.1);
+    }
+    // 4. negative control: the phase of one pivot of one element changed
     if (rep.size() > 1) {
       auto bad = rep;
       bad.theta[1] = rep.theta[1];
