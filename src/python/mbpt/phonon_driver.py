@@ -37,7 +37,7 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
                max_iter=50, tol=1e-8, fix_density=False, iter_alg=None,
                precond_method="none", precond_tol=None, precond_max_iter=None,
                reuse_W=False, recompute_W=None, screened_interaction_file=None,
-               save_DeltaG=False, nbnd_save=None, tr_pairing=None, w_irrep_blocks=None, thc_symmetry=False,
+               save_DeltaG=False, nbnd_save=None, w_irrep_blocks=None, thc_symmetry=False,
                response_div_treatment=None, perturbation_symmetry=None, save_response=True):
     r"""
     Phonon linear response at wavevector q: the 3 n_atom bare phonon perturbations solved in one batch.
@@ -97,10 +97,10 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
         Use the symmetry among the THC points (default False), as run_lr: pass the THC and ground state of a symmetry-reduced
         (IBZ) mean field, both made with ``thc_symmetry=True``. ``h_int`` is replaced by its full-BZ view in memory,
         ``recompute_W`` is on and, with ``efield=False``, ``perturbation_symmetry`` is taken where it can be and, for
-        method "GW", ``w_irrep_blocks`` is on, and ``tr_pairing`` on the full BZ. An option given explicitly wins.
+        method "GW", ``w_irrep_blocks`` is on. An option given explicitly wins.
     max_iter, tol, fix_density, iter_alg, precond_method, precond_tol, precond_max_iter, reuse_W, recompute_W,
-    screened_interaction_file, save_DeltaG, nbnd_save, tr_pairing, w_irrep_blocks
-        Forwarded to run_lr; see run_lr. ``tr_pairing`` (ΔW on the TR-pair representatives, ΔΠ and ΔΣ on half of the pivot pairs) needs ``efield=False``.
+    screened_interaction_file, save_DeltaG, nbnd_save, w_irrep_blocks
+        Forwarded to run_lr; see run_lr.
     response_div_treatment : str or None
         Divergence treatment of the response head Δε⁻¹ at q = 0, for method "GW" (default None: that of the ground state,
         "gygi_closed" instead of "gygi" with thc_symmetry=True).
@@ -134,15 +134,13 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
                          "the phonon modes on partners).")
     if thc_symmetry:
         h_int = _full_bz_h_int(h_int, "run_phonon")
-    # thc_symmetry sets the options that are not given (C++ sets tr_pairing and perturbation_symmetry, which depend on the
-    # path); the ΔW options exist for the full kernel outside the efield phases
+    # thc_symmetry sets the options that are not given (C++ sets perturbation_symmetry, which depends on the path); the ΔW
+    # options exist for the full kernel outside the efield phases
     w_irrep_blocks = (thc_symmetry and method == "GW" and not efield) if w_irrep_blocks is None else w_irrep_blocks
     recompute_W = (thc_symmetry and screened_interaction_file is None) if recompute_W is None else recompute_W
     if w_irrep_blocks and efield:
         raise ValueError("run_phonon: w_irrep_blocks is not available with efield=True (the efield phases do not forward it; "
                          "run_lr_efield with perturbation_symmetry=True applies W blocks itself).")
-    if tr_pairing and efield:
-        raise ValueError("run_phonon: tr_pairing is not available with efield=True (the efield phases do not forward it).")
     from coqui._lib.mbpt_module import run_phonon as run_phonon_cpp
 
     iter_alg = dict(iter_alg or {})
@@ -155,10 +153,6 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
                          tol=float(tol), fix_density=bool(fix_density), iter_alg=iter_alg,
                          precond_method=str(precond_method), reuse_W=bool(reuse_W), recompute_W=bool(recompute_W),
                          save_DeltaG=bool(save_DeltaG), save_response=bool(save_response))
-    if tr_pairing is None:  # unset: chosen in C++; a key of params does not count
-        phonon_params.pop("tr_pairing", None)
-    else:
-        phonon_params["tr_pairing"] = bool(tr_pairing)
     phonon_params["thc_symmetry"] = bool(thc_symmetry)  # run_phonon_calc checks the THC; not forwarded to the efield phases
     # run_lr_efield_calc rejects the w_irrep_blocks key (with efield it is rejected above)
     if not efield:

@@ -374,9 +374,8 @@ void lr_driver::lr_setup(
     mem.W_full_slots = 0;
     mem.W_full_two_legs = false;
   }
-  // true if the irrep blocks keep a second copy of W_full(q), with one rank per matrix (with tr_pairing the copies of the
-  // representatives have the size listed for them; response stars have no copy)
-  mem.W_q_copy = K.sigma_G_dW && p.w_irrep_blocks && !p.stars && !p.tr_pairing && active_W(*W_ops,p) &&
+  // true if the irrep blocks keep a second copy of W_full(q), with one rank per matrix (response stars have no copy)
+  mem.W_q_copy = K.sigma_G_dW && p.w_irrep_blocks && !p.stars && active_W(*W_ops,p) &&
       solvers::lr_scr_coulomb_t::w_blocks_need_own_layout(_mpi->comm.size(), active_W(*W_ops,p)->global_shape()[0],
                                                           active_W(*W_ops,p)->global_shape()[1]);
   // Elements of an array on the busiest node, relative to an even split over the nodes; `local` = elements on this rank
@@ -427,17 +426,17 @@ void lr_driver::lr_setup(
     _lr_hf_pc->set_shared_field_cache(&_hf_field);
   }
   if (K.has_sigma()) {
-    _lr_gw = std::make_unique<solvers::lr_gw>(_lr_dyson.q_vec(), p.div_treatment, p.tr_pairing, p.response_div_treatment);
+    _lr_gw = std::make_unique<solvers::lr_gw>(_lr_dyson.q_vec(), p.div_treatment, false, p.response_div_treatment);
     _lr_gw->set_ibz_G_map(p.ibz_G_map);
   }
   // Split-term mode (one-shot G0W0) needs a second lr_gw, for term 2 on the full BZ and for term 1 with response stars:
   // each solver caches a workspace keyed on its (term1,term2) usage.
   if (p.split_sigma_terms) {
-    _lr_gw2 = std::make_unique<solvers::lr_gw>(_lr_dyson.q_vec(), p.div_treatment, p.tr_pairing, p.response_div_treatment);
+    _lr_gw2 = std::make_unique<solvers::lr_gw>(_lr_dyson.q_vec(), p.div_treatment, false, p.response_div_treatment);
     _lr_gw2->set_ibz_G_map(p.ibz_G_map);
   }
   if (K.sigma_G_dW) {
-    _lr_pi = std::make_unique<solvers::lr_rpa_pi>(_lr_dyson.q_vec(), p.tr_pairing);
+    _lr_pi = std::make_unique<solvers::lr_rpa_pi>(_lr_dyson.q_vec());
     _lr_scr = std::make_unique<solvers::lr_scr_coulomb_t>(_dyson.FT(), _lr_dyson.q_vec());
   }
 
@@ -462,7 +461,7 @@ void lr_driver::lr_setup(
     // The Q≠Γ Dyson operand W_full(q+Q) and the borrowed W_full rows. With response stars W(q+Q) is the caller's
     // (star_W_builder::pack), else it is built here as W_full(q) permuted by q → q+Q
     _Timer.start("LR_DRIVER_SETUP_W");
-    _lr_scr->build_W_full_operands(*active_W(*_W_ops,p), thc, p.tr_pairing, p.w_irrep_blocks,
+    _lr_scr->build_W_full_operands(*active_W(*_W_ops,p), thc, false, p.w_irrep_blocks,
                                   _mpi->ranks_per_node,
                                   _W_ops->dW_full_qpQ_wqPQ ? &*_W_ops->dW_full_qpQ_wqPQ : nullptr);
     _Timer.stop("LR_DRIVER_SETUP_W");
@@ -733,7 +732,7 @@ void lr_driver::apply_kernel_gw(
   const bool need_head = response_div != "ignore_g0" && is_q_gamma() && (!p.stars || p.character.invariant());
   // true: ΔW has a reader of the tiles besides Σ, which takes it from the node plane of the W solve where there is one
   const bool fill_tiles = p.embedding || split_apart || need_head;
-  _lr_scr->solve_lr_dyson_W(dDeltaPi_tqPQ, *active_W(*_W_ops,p), thc, p.tr_pairing, fill_tiles);  // ΔΠ is pair-masked when tr_pairing
+  _lr_scr->solve_lr_dyson_W(dDeltaPi_tqPQ, *active_W(*_W_ops,p), thc, false, fill_tiles);
   // dDeltaPi_tqPQ now contains ΔW_c(τ) in q-local distribution, unless !fill_tiles and ΔW is in the plane (plane_dW)
   auto& dDeltaW_tqPQ = dDeltaPi_tqPQ;  // alias for clarity
 
@@ -1549,18 +1548,10 @@ lr_driver::lr_memory_totals lr_driver::memory_totals(lr_params const& p, lr_memo
                         mem.t_node_factor});
       caches_per_node_GiB = gib(2.0 * dG_size) / n_nodes * mem.t_node_factor;
     }
-    if (mem.n_tr_reps > 0) {
-      // tr_pairing: compact W_full(rep) and W_full(rep+Q) of the TR-pair representatives, next to the full W_full
-      auto aux4r = [&](long n0) { return double(n0) * mem.n_tr_reps * NP * NP; };
-      arrays.push_back({"_dW_slots_wqPQ (W(rep))", fmt::format("({},{},{},{})", nwbh, mem.n_tr_reps, NP, NP), aux4r(nwbh), true, PERSIST});
-      if (!is_q_gamma())
-        arrays.push_back({"_dW_full_qpQ (W(rep+Q))", fmt::format("({},{},{},{})", nwbh, mem.n_tr_reps, NP, NP), aux4r(nwbh), true, PERSIST});
-    } else {
-      if (mem.W_q_copy)
-        arrays.push_back({"_dW_slots_wqPQ (W(q), one rank per matrix)", shp4a(nwbh), aux4(nwbh), true, PERSIST, mem.q_node_factor});
-      if (!is_q_gamma() && !on_stars)
-        arrays.push_back({"_dW_full_qpQ (W(q+Q))", shp4a(nwbh), aux4(nwbh), true, PERSIST, mem.q_node_factor});
-    }
+    if (mem.W_q_copy)
+      arrays.push_back({"_dW_slots_wqPQ (W(q), one rank per matrix)", shp4a(nwbh), aux4(nwbh), true, PERSIST, mem.q_node_factor});
+    if (!is_q_gamma() && !on_stars)
+      arrays.push_back({"_dW_full_qpQ (W(q+Q))", shp4a(nwbh), aux4(nwbh), true, PERSIST, mem.q_node_factor});
   }
 
   // Node planes of the W solve (lr_w_irrep_cache::omega_plane, tau_plane), one copy per node, persistent. Per node at
@@ -1587,27 +1578,7 @@ lr_driver::lr_memory_totals lr_driver::memory_totals(lr_params const& p, lr_memo
     auto response_size = [&](long n) { return double(n) * rows * NP * NP; };
     arrays.push_back({"ΔΠ(τ)", response_shape(nth), response_size(nth), true, T_PI, mem.t_node_factor});
     arrays.push_back({"ΔW(τ)", response_shape(nth), response_size(nth), true, T_SIGMA, mem.t_node_factor});
-    if (mem.n_tr_reps > 0) {
-      // Full ΔΠ/ΔW and its compact representatives coexist. Completion of
-      // ΔΠ needs a transpose and its destination, plus up to one send and
-      // one receive buffer of the same size in redistribute_alltoallv.
-      // Expansion of ΔW uses at most as many partner rows as representatives.
-      // These buffers are gone before the FT, so count the larger phase.
-      const double plane = double(mem.n_tr_reps) * NP * NP;
-      const auto shape = fmt::format("({},{},{},{})", nth, mem.n_tr_reps, NP, NP);
-      arrays.push_back({"ΔΠ/ΔW(τ)", response_shape(nth), response_size(nth), true, T_W});
-      arrays.push_back({"ΔΠ/ΔW reps (τ)", shape, nth * plane, true, T_W});
-      // Square grids exchange the transposed tiles directly with their owners.
-      auto [grid, block] = utils::lr_W_q_local_dist(_mpi->comm.size(), nth, NP, _mpi->ranks_per_node);
-      const int n_buffers = grid[2] == grid[3] && block[2] == block[3] ? 2 : 4;
-      const long pair_slices = n_buffers * nth;
-      if (pair_slices >= nth + nwbh)
-        arrays.push_back({"TR transpose + buffers", fmt::format("{}x{}", n_buffers, shape),
-                          pair_slices * plane, true, T_W});
-      else
-        arrays.push_back({"FT buffers (τ, iω)", fmt::format("({}+{},{},{},{})", nth, nwbh, mem.n_tr_reps, NP, NP),
-                          (nth + nwbh) * plane, true, T_W});
-    } else if (node_planes) {
+    if (node_planes) {
       arrays.push_back({"ΔΠ/ΔW tiles (τ)", response_shape(nth), response_size(nth), true, T_W, mem.t_node_factor});
     } else {
       const long n_tw = std::max(nth, nwbh);
@@ -1808,7 +1779,6 @@ lr_memory_sizes lr_driver::memory_sizes(lr_params const& p, lr_slot_sizes const&
   m.n_q = slots.n_q;
   if (K.has_sigma()) m.a2p_bytes_per_rank = a2p_bytes(slots.n_k, NP);
   m.inner_hist = history_sizes(p);
-  if (p.tr_pairing && K.sigma_G_dW) m.n_tr_reps = utils::make_tr_pair_map(_MF->kpts_crystal(), _lr_dyson.q_vec()).reps.size();
   if (field_G) {
     m.packed_G_elements = nth * _ns * _nkpts * slots.orbit_columns;
     m.packed_dG_elements = nth * _ns * _nkpts * slots.pair_columns;
@@ -1832,7 +1802,7 @@ lr_memory_sizes lr_driver::memory_sizes(lr_params const& p, lr_slot_sizes const&
       solvers::lr_scr_coulomb_t::w_blocks_need_own_layout(_mpi->comm.size(), nwbh, slots.n_q);
   // W lending on the frequency layout of the block cache: at most max_node_bytes (and all the matrices) of legs and as much of guest ΔΠ on
   // a node. The legs of response stars are read from the parent blocks, and the guests of the node planes work in place.
-  const long n_dyson = slots.stars ? slots.n_q : (m.n_tr_reps > 0 ? m.n_tr_reps : _nkpts);   // q slots of the W Dyson
+  const long n_dyson = slots.stars ? slots.n_q : _nkpts;   // q slots of the W Dyson
   if (K.sigma_G_dW && slots.w_blocks && solvers::lr_w_irrep_cache::frequency_layout(_mpi->comm.size(), nwbh, n_dyson) &&
       (slots.stars || solvers::lr_scr_coulomb_t::w_blocks_need_own_layout(_mpi->comm.size(), nwbh, n_dyson))) {
     const long matrices = nwbh * n_dyson * NP * NP, cap = solvers::lr_w_irrep_cache{}.max_node_bytes / long(sizeof(ComplexType));

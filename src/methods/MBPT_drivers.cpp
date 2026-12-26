@@ -1318,8 +1318,6 @@ std::optional<double> read_fixed_mu(mpi_context_t& mpi,
  *   perturbation_symmetry  solve one partner per irrep of the sources on response stars (run_lr_partners). Unset:
  *                          thc_symmetry; a run that cannot take that path solves on the full BZ. true: abort then
  *   thc_symmetry           true: h_int is the full-BZ view of a THC with the symmetry among its points (default false)
- *   tr_pairing             on the full BZ, evaluate ΔW, ΔΠ and ΔΣ on time-reversal pairs. Unset: true iff thc_symmetry
- *                          with a ΔW rung, no ΔH(iω), nspin = 1 and sources not found to be uneven under time reversal
  *   translate_home_cell    translate the local projector to the home cell (default false;
  *                          read only when the local projection is requested)
  *   response_div_treatment div_treatment of the head of the response Δε⁻¹ (ΔW rung, in the G·ΔW term of ΔΣ; used at q = 0
@@ -1375,9 +1373,6 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
                "run_lr_calc: unperturbed must be 'checkpoint' or 'mf_dft', got '{}'", unperturbed);
   // One-shot G0W0: store the two ΔΣ terms (dG0·W0, G0·dW0) separately.
   auto split_sigma_terms = io::get_value_with_default<bool>(pt, "split_sigma_terms", false);
-  // ΔW on the representatives of the TR pairs {q, -(q+Q)} (TR-even static perturbations); unset: chosen with the path below
-  std::optional<bool> tr_pairing_option;
-  if (io::check_child_exists(pt, "tr_pairing")) tr_pairing_option = io::get_value<bool>(pt, "tr_pairing", "tr_pairing");
   // true: h_int is the full-BZ view that Python made of a THC with the symmetry among its points
   const bool thc_symmetry = io::get_value_with_default<bool>(pt, "thc_symmetry", false);
   check_thc_symmetry(eri, pt);
@@ -1722,19 +1717,13 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
 
   record_lr_grid(*mpi, prefix, output, ft, /*replaces_results=*/replace_lr_results);
 
-  // true: tr_pairing, unless given, is set for the full BZ
-  bool tr_pairing_default = thc_symmetry;
   if (partner_path) {
     app_log(2, "run_lr_calc timer: {:<52s} {:9.3f} s", "input checks, read_iaft, output grid", MPI_Wtime() - start);
     auto result = run_lr_partners(mpi, eri.corr_eri->get(), ft, {q_vec(0), q_vec(1), q_vec(2)},
                                   partner_settings, partner_options, DeltaH0_mskij_root);
     if (auto const* reason = std::get_if<std::string>(&result)) {
-      // The sources are not even under time reversal, which tr_pairing needs
       leave_partner_path(*reason);
-      tr_pairing_default = false;
     } else {
-      if (tr_pairing_option.value_or(false))
-        app_log(1, "run_lr_calc: tr_pairing applies to the full-BZ view only; the transpose is part of the stars");
       if (reuse_W) app_log(2, "run_lr_calc: reuse_W has no effect on the irrep partners (W is solved on the IBZ q points)");
       auto& [niter, Delta_mu] = std::get<0>(result);
       app_log(2, "run_lr_calc timer: {:<52s} {:9.3f} s", "total", MPI_Wtime() - start);
@@ -1742,9 +1731,6 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
       return std::make_tuple(std::move(niter), std::move(Delta_mu));
     }
   }
-  // On the full BZ, thc_symmetry also sets tr_pairing for the ΔW rung; it takes neither a dynamic source nor nspin = 2
-  const bool tr_pairing = tr_pairing_option.value_or(tr_pairing_default && total_kernel.sigma_G_dW && !has_dynamic_source &&
-                                                     mf->nspin() == 1);
 
   utils::check(!mf->is_parent_unfold_view() || unperturbed == "checkpoint",
                "run_lr_calc: unperturbed = 'mf_dft' is not supported on a full_bz_view.");
@@ -1854,13 +1840,6 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   if (include_gw_sigma) {
     opt_sDeltaSigma.emplace(math::shm::make_shared_array<Array_view_5D_t>(
         *mpi, {ft.nt_f(), mf->nspin(), mf->nkpts_ibz(), mf->nbnd(), mf->nbnd()}));
-  }
-  if (tr_pairing) {
-    utils::check(total_kernel.sigma_G_dW, "run_lr_calc: tr_pairing acts on the ΔW rung and requires gw_mode='full'.");
-    utils::check(mf->nspin() == 1 && mf->npol() == 1,
-                 "run_lr_calc: tr_pairing requires nspin = npol = 1 (nspin={}, npol={}).", mf->nspin(), mf->npol());
-    utils::check(!local, "run_lr_calc: tr_pairing does not support the local projection (embedding sources are not TR-even).");
-    utils::check(!has_dynamic_source, "run_lr_calc: tr_pairing does not support a dynamic source ΔH(iω).");
   }
   // Split-term output (one-shot G0W0): array for the G0·dW0 piece; the total
   // ΔΣ (= dG0·W_c0 + G0·dW0) stays in sDeltaSigma_tskij.
@@ -2051,9 +2030,6 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   auto* pDeltaSigma2 = opt_sDeltaSigma2 ? &(*opt_sDeltaSigma2) : nullptr;
   auto* pDeltaX_left = opt_sDeltaX_left ? &(*opt_sDeltaX_left) : nullptr;
   auto* pDeltaX_right = opt_sDeltaX_right ? &(*opt_sDeltaX_right) : nullptr;
-  utils::check(!tr_pairing || !(pDeltaX_left || pDeltaX_right),
-               "run_lr_calc: tr_pairing does not support DeltaX_left/DeltaX_right: the IBC ΔX terms are not guaranteed "
-               "to be TR-consistent.");
   // Bind a view to the DeltaV shared window (lifetime tied to opt_sDeltaV_qPQ).
   std::optional<Array_view_3D_t> dv_view;
   if (opt_sDeltaV_qPQ) dv_view.emplace(opt_sDeltaV_qPQ->local());
@@ -2119,7 +2095,6 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
   p.qp_static        = pQpStatic;
   p.embedding        = opt_embedding ? &(*opt_embedding) : nullptr;
   p.split_sigma_terms = (pDeltaSigma2 != nullptr);
-  p.tr_pairing       = tr_pairing;
   if (state.ibz_G_map) p.ibz_G_map = &*state.ibz_G_map;  // on a full-BZ view G(iω) is that of the IBZ
   if (io::get_value_with_default<bool>(pt, "w_irrep_blocks", false)) {
     utils::check(p.kernel.sigma_G_dW, "LR W blocks require gw_mode=full");
@@ -2607,7 +2582,7 @@ nda::array<ComplexType, 5> lr_gw_sigma_DeltaG_calc(
   auto dW_tRPQ = lr_precompute_W_tRPQ(dW_tqPQ, thc);
 
   // Create lr_gw solver and compute ΔΣ
-  solvers::lr_gw lr(q_pert, div_treatment, io::get_value_with_default<bool>(pt, "tr_pairing", false));
+  solvers::lr_gw lr(q_pert, div_treatment);
 
   auto sDeltaSigma_tskij = math::shm::make_shared_array<Array_view_5D_t>(
       *mpi, {nt, ns, nkpts_ibz, nbnd, nbnd});
@@ -2989,10 +2964,7 @@ nda::array<ComplexType, 4> lr_gw_W_calc(
   solvers::lr_scr_coulomb_t lr_scr(&ft, q_pert);
   // W_c has no correlation-only consumer here, so += Z right away, in place.
   lr_precompute_W_full(dW_wqPQ, thc);
-  auto tr_pairing = io::get_value_with_default<bool>(pt, "tr_pairing", false);
-  utils::check(!tr_pairing || (mf->nspin() == 1 && mf->npol() == 1),
-               "lr_gw_W_calc: tr_pairing requires nspin = npol = 1.");
-  lr_scr.build_W_full_operands(dW_wqPQ, thc, tr_pairing, {}, mpi->ranks_per_node);
+  lr_scr.build_W_full_operands(dW_wqPQ, thc, false, {}, mpi->ranks_per_node);
   lr_scr.solve_lr_dyson_W(dDeltaPi_tqPQ, dW_wqPQ, thc);
   // dDeltaPi_tqPQ now contains ΔW_c(τ)
   mpi->comm.barrier();
@@ -3130,7 +3102,7 @@ nda::array<ComplexType, 5> lr_gw_sigma_DeltaW_calc(
 
   // Compute ΔΣ = -G ⊙ ΔW using lr_gw::evaluate_sigma_DeltaW
   app_log(1, "\n  lr_gw_sigma_DeltaW_calc: Computing -G ⊙ ΔW...");
-  solvers::lr_gw lr(q_pert, div_treatment, io::get_value_with_default<bool>(pt, "tr_pairing", false));
+  solvers::lr_gw lr(q_pert, div_treatment);
 
   auto sDeltaSigma_tskij = math::shm::make_shared_array<Array_view_5D_t>(
       *mpi, {nt, ns, nkpts_ibz, nbnd, nbnd});

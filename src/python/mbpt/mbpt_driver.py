@@ -458,7 +458,7 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
            precond_tol=None, precond_max_iter=None,
            hessian="none",
            *, projector_info=None, local_polarizabilities=None, lr_impurity_response=None,
-           reuse_W=False, exclude_hartree_head=False, DeltaH_mwskij=None, tr_pairing=None,
+           reuse_W=False, exclude_hartree_head=False, DeltaH_mwskij=None,
            w_irrep_blocks=None, thc_symmetry=False, response_div_treatment=None,
            perturbation_symmetry=None):
     """
@@ -601,17 +601,6 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
         DeltaSigma_tskij = term 1 (dG0·W_c0), DeltaSigma_term2_tskij = term 2
         (G0·dW0). Requires gw_mode="full", max_iter=1 and mixing >= 1. See
         run_lr_g0w0.
-    tr_pairing : bool, optional
-        For a time-reversal-even static perturbation on a full-BZ ground state, solve ΔW for one member
-        of each pair {q, −(q+Q)} and reconstruct its partner by transposition. Evaluate each of ΔΠ and ΔΣ on
-        half of the pivot pairs and use the same transpose relation to complete them.
-        The code checks the sewing relation for ΔG at two τ points. THC fitting errors can break this
-        symmetry, especially at time-reversal-invariant momenta (TRIM), and cause differences from
-        dense results; these depend on the number of ranks, since the halves are cut at the pivot blocks of the ranks.
-        Requires gw_mode="full", nspin = npol = 1, no DeltaX_left/DeltaX_right,
-        no dynamic source and no local projection. Used on the full BZ only (see perturbation_symmetry), where it
-        defaults to thc_symmetry with gw_mode="full"; off by default if the partner path was left because the sources
-        are not even under time reversal.
     perturbation_symmetry : bool or None, optional
         Solve one partner per irrep of the sources on the k and q stars of its subgroup H, with W from the IBZ
         (needs thc_symmetry=True). None (default): thc_symmetry. Such a run takes that path if it can, else it logs the
@@ -624,7 +613,7 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
         With exclude_hartree_head the stars at Q != 0 take only the operations with S q = q for the q of the THC (without a
         reciprocal lattice vector), the group under which the Hartree kernel without its G = 0 term is invariant.
         The output is that of the full-BZ solve, the per-mode datasets rotated from the partners; niter of a mode is the
-        largest count of the partners that enter it; tr_pairing does not apply. fix_density acts only at q = 0, on the
+        largest count of the partners that enter it. fix_density acts only at q = 0, on the
         totally symmetric part (every other irrep has Δμ = 0).
         With the default "gygi" response head, the head term of ΔΣ of a mode that is not totally symmetric is zero here
         (by symmetry), while the full-BZ solve has a spurious one: the per-mode ΔΣ differ by it (about 1e-3 to 1e-2
@@ -633,15 +622,12 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
         Use the symmetry among the THC points (default False): pass the THC and ground state of a symmetry-reduced (IBZ)
         mean field, both made with thc_symmetry=True; ΔH0 and the outputs are on the full BZ (mf.full_bz_view()).
         h_int is replaced by its full-BZ view in memory, recompute_W is on, perturbation_symmetry is taken where it can be
-        and, with gw_mode="full" (method="GW"), w_irrep_blocks is on, and tr_pairing on the full BZ (not with DeltaH_mwskij
-        or nspin = 2). An option given explicitly wins: on the full BZ a ΔH0 that is not time-reversal even needs
-        tr_pairing=False.
+        and, with gw_mode="full" (method="GW"), w_irrep_blocks is on. An option given explicitly wins.
         A view does not take DeltaX, DeltaV_qPQ or a local projection.
     w_irrep_blocks : bool, optional
         In full GW, apply equilibrium W in little-group blocks. Requires closed pivots and stored parent
         symmetry. Retains all ΔΠ blocks. Projecting W can change results if the inputs break symmetry.
-        The products need every W(iω, q) matrix on one rank. The q points of the Dyson (all, or one per pair with
-        tr_pairing) are split in q pools up to as many ranks as q points, and in frequency ranges up to nw times
+        The products need every W(iω, q) matrix on one rank. The q points of the Dyson are split in q pools up to as many ranks as q points, and in frequency ranges up to nw times
         that, with nw the number of bosonic frequencies of the half mesh. With more ranks all products are dense, as
         they are for individual W matrices whose relative Frobenius projection error exceeds 1e-7; with response stars
         (perturbation_symmetry, and the E-field) such a matrix aborts the run. Default: thc_symmetry with gw_mode="full".
@@ -878,8 +864,8 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
         raise ValueError("run_lr: perturbation_symmetry=True needs thc_symmetry=True (the THC of the symmetry-reduced mean field).")
     if thc_symmetry:
         h_int = _full_bz_h_int(h_int, "run_lr")
-    # thc_symmetry sets the options that are not given (C++ sets tr_pairing and perturbation_symmetry, which depend on
-    # the path); the ΔW options exist for the full kernel only
+    # thc_symmetry sets the options that are not given (C++ sets perturbation_symmetry, which depends on the path); the
+    # ΔW options exist for the full kernel only
     full_kernel = (gw_mode == "full") if method is None else (method == "GW")
     w_irrep_blocks = (thc_symmetry and full_kernel) if w_irrep_blocks is None else w_irrep_blocks
     recompute_W = (thc_symmetry and screened_interaction_file is None) if recompute_W is None else recompute_W
@@ -932,10 +918,6 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
     lr_params["unperturbed"] = str(unperturbed)
     lr_params["split_sigma_terms"] = bool(split_sigma_terms)
     lr_params["thc_symmetry"] = bool(thc_symmetry)
-    if tr_pairing is None:  # unset: chosen in C++; a key of params does not count
-        lr_params.pop("tr_pairing", None)
-    else:
-        lr_params["tr_pairing"] = bool(tr_pairing)
     lr_params["w_irrep_blocks"] = bool(w_irrep_blocks)
     if perturbation_symmetry is not None:
         lr_params["perturbation_symmetry"] = bool(perturbation_symmetry)
@@ -1309,8 +1291,6 @@ def run_lr_gw_sigma_DeltaG(params, h_int, q_pert, DeltaG_tskij, div_corr=True):
     params : dict
         Parameters including:
         - prefix: Input checkpoint prefix (reads {prefix}.mbpt.h5)
-        - tr_pairing: bool, default False. Compute ΔΣ on half of the pivot pairs and complete it by time reversal;
-          valid only for a time-reversal-even ΔG, which is checked (the call aborts otherwise).
     h_int : ThcCoulomb
         THC ERI handler
     q_pert : array-like
@@ -1497,8 +1477,6 @@ def run_lr_gw_W(params, h_int, q_pert, DeltaPi_tqPQ):
     params : dict
         Parameters including:
         - prefix: Input checkpoint prefix (reads {prefix}.mbpt.h5)
-        - tr_pairing: bool, default False. Evaluate ΔW on the representatives of the pairs {q, -(q+Q)} only; see
-          run_lr. The ΔΠ parity check covers only pairs whose second member is reconstructed.
     h_int : ThcCoulomb
         THC ERI handler
     q_pert : array-like
@@ -1576,8 +1554,6 @@ def run_lr_gw_sigma_DeltaW(params, h_int, q_pert, G_tskij, DeltaW_qtPQ, div_corr
     params : dict
         Parameters including:
         - prefix: Input checkpoint prefix (reads {prefix}.mbpt.h5)
-        - tr_pairing: bool, default False. Compute ΔΣ on half of the pivot pairs and complete it by time reversal;
-          valid only for a ΔW that is time-reversal even (computed with tr_pairing); not checked.
     h_int : ThcCoulomb
         THC ERI handler
     q_pert : array-like

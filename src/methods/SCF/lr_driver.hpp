@@ -154,7 +154,6 @@ struct lr_memory_sizes {
   /// staging buffers of the redistribute between the FT layout and that layout
   bool W_redistribute_staged = false;
   lr_hist_t inner_hist;         ///< DIIS history or GCR basis of the SCF loop
-  long n_tr_reps = 0;           ///< q representatives of tr_pairing (0: off)
   long packed_G_elements = -1;  ///< real elements of one G0-orbit G^R array of the response stars, -1: dense
   long packed_dG_elements = 0;  ///< complex elements of one ΔG^R array on the pair columns of H
   long response_slots = 0;      ///< q rows of ΔΠ/ΔW (field representatives or the full BZ)
@@ -337,9 +336,6 @@ struct lr_params {
   /// Store ΔΣ term 2 = -G⊙ΔW in its own array as well as in the total (one-shot
   /// G0W0).
   bool split_sigma_terms = false;
-  /// Evaluate ΔW on the representatives of the pairs {q, -(q+Q)} only and fill the partners by ΔW(-(q+Q)) = ΔW(q)^T
-  /// (lr_scr_coulomb_t::build_W_full_operands). Valid for a TR-even static perturbation; set by run_lr_calc.
-  bool tr_pairing = false;
   /// Gather the unperturbed V_HF in the aux basis during the IBC build.
   bool keep_F_PQ = false;
   /// Evaluate the free-energy hessian through the variationally-stationary
