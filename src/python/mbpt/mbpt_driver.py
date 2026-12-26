@@ -616,8 +616,9 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
         Solve one partner per irrep of the sources on the k and q stars of its subgroup H, with W from the IBZ
         (needs thc_symmetry=True). None (default): thc_symmetry. Such a run takes that path if it can, else it logs the
         reason and solves every perturbation on the full BZ; with True it aborts with the reason instead. False: the full
-        BZ. The path needs: every q on the k mesh; HF, GW0 or GW; iter_alg GCR; with a W, recompute_W and no reuse_W;
-        nspin = npol = 1; an in-core THC with enough closed pivot blocks for the ranks; no fractional translations;
+        BZ. The path needs: every q on the k mesh; HF, GW0 or GW (the exchange rung, with or without Hartree);
+        iter_alg GCR; with a W, recompute_W (reuse_W has no effect there, W is solved on the IBZ); nspin = npol = 1;
+        with a W or an HSEX preconditioner, enough closed pivot blocks for the ranks; no fractional translations;
         static sources with a common transpose parity ΔV(-k-Q) = ±ΔV(k)^T (even with the ΔW rung); no DeltaX,
         DeltaV_qPQ, embedding, include_xc, exclude_hartree_head, split_sigma_terms or output_aux_fock.
         The output is that of the full-BZ solve, the per-mode datasets rotated from the partners; niter of a mode is the

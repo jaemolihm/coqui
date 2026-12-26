@@ -1691,7 +1691,7 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
     partner_settings.save_DeltaG = save_DeltaG;
     partner_options = {
         .exchange_static_W = exchange_static_W, .unperturbed = unperturbed,
-        .recompute_W = recompute_W, .reuse_W = reuse_W, .dynamic_source = has_dynamic_source, .embedding = local != nullptr,
+        .recompute_W = recompute_W, .dynamic_source = has_dynamic_source, .embedding = local != nullptr,
         .ibc_or_DeltaV = has_pert_arrays != 0, .qp_static_sigma = qp_static_sigma, .split_sigma_terms = split_sigma_terms,
         .include_xc = include_xc, .exclude_hartree_head = exclude_hartree_head, .output_aux_fock = output_aux_fock,
         .prefix = prefix, .input_grp = input_grp, .h0_source = h0_source, .input_iter = input_iter,
@@ -1731,6 +1731,7 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
     } else {
       if (tr_pairing_option.value_or(false))
         app_log(1, "run_lr_calc: tr_pairing applies to the full-BZ view only; the transpose is part of the stars");
+      if (reuse_W) app_log(2, "run_lr_calc: reuse_W has no effect on the irrep partners (W is solved on the IBZ q points)");
       auto& [niter, Delta_mu] = std::get<0>(result);
       app_log(2, "run_lr_calc timer: {:<52s} {:9.3f} s", "total", MPI_Wtime() - start);
       utils::memlog("run_lr_calc: exit (irrep partners)");

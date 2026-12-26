@@ -697,13 +697,11 @@ std::string partner_path_ineligible_reason(thc_reader_t& thc, std::array<double,
   auto const& kernel = settings.kernel;
   // 1. the run
   if (!mf.is_parent_unfold_view()) return "the mean field is not the full-BZ view of a symmetry-reduced one";
-  if (!(kernel.hartree && kernel.exchange) || options.exchange_static_W) return "the method is not HF, GW0 or GW";
+  if (!kernel.exchange || options.exchange_static_W) return "the method is not HF, GW0 or GW";
   if (settings.iter_params.alg != "GCR") return fmt::format("iter_alg '{}' is not GCR", settings.iter_params.alg);
-  if (kernel.has_sigma() && (!options.recompute_W || options.reuse_W))
-    return "a GW kernel needs recompute_W = true and reuse_W = false: W is solved on the parent IBZ q points";
+  if (kernel.has_sigma() && !options.recompute_W) return "a GW kernel needs recompute_W = true: W is solved on the parent IBZ q points";
   // 2. the mean field and the THC
   if (mf.nspin() != 1 || mf.npol() != 1) return "spin-polarized or noncollinear mean field";
-  if (!thc.dZ_incore()) return "the THC Coulomb kernel is not in core (storage = incore)";
   auto const& parent = *mf.parent_mf();
   for (auto const& op : parent.symm_list())
     if (std::abs(op.ft(0)) + std::abs(op.ft(1)) + std::abs(op.ft(2)) >= 1e-12)
@@ -718,9 +716,10 @@ std::string partner_path_ineligible_reason(thc_reader_t& thc, std::array<double,
   if (options.exclude_hartree_head) return "exclude_hartree_head";
   if (options.output_aux_fock) return "output_aux_fock (the aux-basis Fock matrices are not formed on the stars)";
   if (options.unperturbed != "checkpoint") return "unperturbed is not 'checkpoint'";
-  // 4. the THC pivot blocks and the rank grid
+  // 4. the THC pivot blocks and the rank grid: W and Sigma are kept in closed pivot blocks
   const long n_blocks = thc.parent_thc().pivot_symmetry().block_start.size();
-  if (!solvers::scr_coulomb_t::closed_blocks_fit_grid(thc.mpi()->comm.size(), n_blocks))
+  if ((kernel.has_sigma() || settings.precond_hsex) &&
+      !solvers::scr_coulomb_t::closed_blocks_fit_grid(thc.mpi()->comm.size(), n_blocks))
     return fmt::format("the THC has {} closed pivot blocks, fewer than the ranks along a (P, Q) axis of {} ranks", n_blocks,
                        thc.mpi()->comm.size());
   // 5. k+Q must be a mesh point, and the stars at Q = 0 of the operations that keep the mesh must be the IBZ of the mean

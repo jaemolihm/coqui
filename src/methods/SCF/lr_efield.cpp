@@ -994,9 +994,8 @@ efield_trace_terms contract_efield_terms(utils::mpi_context_t<mpi3::communicator
  *                   in-memory full-BZ view of the input with the three directions; the reason is logged.
  *   perturbation_symmetry  unset; true: the partner path, abort if it is not available; false: every k. It takes the
  *                   symmetry-reduced (IBZ) h_int and mean field, made with closed pivots. Available if
- *                   partner_path_ineligible_reason gives no reason (HF, GW0 or GW; GCR; with a W: recompute_W = true and
- *                   reuse_W = false; nspin = npol = 1; in-core THC; no fractional translations; equal divisions where the
- *                   point group needs them), the group of the k mesh has an operation besides the identity and the velocity
+ *                   partner_path_ineligible_reason gives no reason (HF, GW0 or GW; GCR; with a W: recompute_W = true;
+ *                   nspin = npol = 1; no fractional translations; equal divisions where the point group needs them), the group of the k mesh has an operation besides the identity and the velocity
  *                   matrix obeys one of them, and there are no extra phonon modes.
  *   response_div_treatment  unset; the div_treatment of the head of the response Δε⁻¹ (ΔW rung and the ΔΣ term that multiplies G),
  *                   overriding that of the checkpoint (unset with thc_symmetry and "gygi": "gygi_closed"). The equilibrium head (W_c in ΔG·W_c, HSEX) always uses the checkpoint's.
@@ -1145,7 +1144,7 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& orig_thc, ptree const& pt,
       lr_params path_settings;
       path_settings.kernel = kernel_a;
       path_settings.iter_params = iter_params;
-      reason = partner_path_ineligible_reason(thc, Q, path_settings, {.recompute_W = options.recompute_W, .reuse_W = options.reuse_W});
+      reason = partner_path_ineligible_reason(thc, Q, path_settings, {.recompute_W = options.recompute_W});
     }
     // C1 (only the identity maps the mesh onto itself): the field is solved on every k. The transpose stars of the partner
     // path would halve the k points and are not used here
@@ -1186,6 +1185,7 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& orig_thc, ptree const& pt,
     }
   }
   if (!partner_path) set = trivial_partners(n_dirs);
+  else if (options.reuse_W) app_log(2, "run_lr_efield_calc: reuse_W has no effect on the irrep partners (W is solved on the IBZ q points)");
   lap("2.2 partners of v0 (with the parent-group stars)");
 
   // 4. Unperturbed state: Dyson solver, G(iω), G(τ), Σ(τ), μ; the ground-state diagnostics
