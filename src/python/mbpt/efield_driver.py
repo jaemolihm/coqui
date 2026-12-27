@@ -124,7 +124,8 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
         Available for method HF, GW0 or GW with the GCR accelerator, ``recompute_W=True`` (GW0, GW; ``reuse_W``
         has no effect, W is solved on the IBZ), nspin = npol = 1, a symmorphic point group, a mean field reduced with time reversal, a THC with closed
         pivots and equal divisions where the point group needs them. ``perturbation_symmetry=True`` with an input that does not
-        qualify aborts before any solve with the reason. Not available in ``run_phonon(efield=True)``.
+        qualify aborts before any solve with the reason. In ``run_phonon(efield=True)`` the phonon modes are further
+        copies of the irreps of this partner set; the bare phonon vertex must then be even under the transpose.
 
     removed_options
         ``field_from_z``, ``field_time_reversal``, ``w_irrep_blocks``, ``field_shared_w``, ``field_forward_cache_gib``,

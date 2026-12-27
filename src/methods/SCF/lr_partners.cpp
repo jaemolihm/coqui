@@ -331,6 +331,59 @@ lr_partner_set find_lr_partners(utils::mpi_context_t<mpi3::communicator>& mpi, s
                                 overlaps.n_fixed, transpose_parity(overlaps));
 }
 
+lr_partner_set find_field_phonon_partners(utils::mpi_context_t<mpi3::communicator>& mpi, std::unique_ptr<response_stars> group,
+                                          nda::array_const_view<ComplexType, 5> V_mskij,
+                                          nda::array_const_view<ComplexType, 5> g_mskij) {
+  const auto field = source_overlaps(mpi, *group, V_mskij);
+  const auto phonon = source_overlaps(mpi, *group, g_mskij);
+  const int eta_field = transpose_parity(field);
+  utils::check(eta_field == -1, "run_lr_efield_calc: the velocity matrix must be odd under the transpose, v(-k) = -v(k)^T; "
+                                "its parity is {}.", eta_field);
+  // 1. One set of overlaps. The field-phonon blocks vanish by parity, <v|S g> = <Θv|S Θg> = -<v|S g>
+  const long n_g = group->operations.size(), n_field = V_mskij.extent(0), n_mode = n_field + g_mskij.extent(0);
+  const auto ops = nda::range(n_g), f = nda::range(n_field), p = nda::range(n_field, n_mode);
+  auto S_gmn = nda::array<ComplexType, 3>::zeros({n_g, n_mode, n_mode});
+  S_gmn(ops, f, f) = field.M(ops, nda::range::all, nda::range::all);
+  S_gmn(ops, p, p) = phonon.M(ops, nda::range::all, nda::range::all);
+  auto set = partners_from_overlaps(mpi, std::move(group), S_gmn, field.n_fixed, transpose_parity(phonon) == 1 ? 1 : 0);
+
+  // 2. Every copy is a field or a phonon combination: the other block is round-off and is zeroed. The field copies first
+  const auto norm = mf::mode_norms(nda::matrix<ComplexType>(S_gmn(0, nda::ellipsis{})));
+  for (auto& irrep : set.irreps) {
+    const long n_copy = irrep.partner.extent(0);
+    std::vector<long> order, phonon_copies;
+    for (long alpha = 0; alpha < n_copy; ++alpha) {
+      double weight_f = 0.0, weight_p = 0.0;
+      for (long m = 0; m < n_mode; ++m) (m < n_field ? weight_f : weight_p) += std::norm(irrep.partner(alpha, m) * norm[m]);
+      utils::check(std::min(weight_f, weight_p) < 1e-16 * std::max(weight_f, weight_p),
+                   "find_field_phonon_partners: a partner mixes the field and the phonon modes (weights {:.2e}, {:.2e})",
+                   std::sqrt(weight_f), std::sqrt(weight_p));
+      const bool is_field = weight_f > weight_p;
+      (is_field ? order : phonon_copies).push_back(alpha);
+      const auto other = is_field ? p : f;
+      irrep.partner(alpha, other) = ComplexType(0.0);
+      irrep.C(alpha, nda::range::all, other) = ComplexType(0.0);
+    }
+    order.insert(order.end(), phonon_copies.begin(), phonon_copies.end());
+    const auto partner = irrep.partner;
+    const auto C = irrep.C;
+    for (long alpha = 0; alpha < n_copy; ++alpha) {
+      irrep.partner(alpha, nda::range::all) = partner(order[alpha], nda::range::all);
+      irrep.C(alpha, nda::ellipsis{}) = C(order[alpha], nda::ellipsis{});
+    }
+  }
+  return set;
+}
+
+lr_partner_set find_field_phonon_partners(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_t& thc,
+                                          std::vector<utils::symm_op> const& parent_ops,
+                                          nda::array_const_view<ComplexType, 5> V_mskij,
+                                          nda::array_const_view<ComplexType, 5> g_mskij) {
+  auto set = find_field_phonon_partners(mpi, parent_response_stars(mpi, thc, parent_ops), V_mskij, g_mskij);
+  set.parent_operation = mesh_operations(nda::array<double, 2>(thc.MF()->kpts_crystal()), parent_ops, {0.0, 0.0, 0.0});
+  return set;
+}
+
 lr_partner_set find_lr_partners(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_t& thc,
                                 std::vector<utils::symm_op> const& parent_ops, std::array<double, 3> const& Q,
                                 nda::array_const_view<ComplexType, 5> DeltaH0_mskij) {
@@ -517,6 +570,32 @@ nda::array<ComplexType, 2> rebuild_form(lr_partner_set const& set, std::vector<n
   return nda::array<ComplexType, 2>(H);
 }
 
+lr_hessian_result_t rebuild_hessian(lr_partner_set const& set, std::vector<lr_hessian_result_t> const& blocks, bool stationary) {
+  auto rebuild = [&](nda::array<ComplexType, 2> lr_hessian_result_t::* matrix) {
+    std::vector<nda::array<ComplexType, 2>> square;
+    for (auto const& b : blocks) {
+      // the columns a block does not have (not stationary) are zero
+      const long n_copy = b.hessian_plain.extent(0);
+      auto& h = square.emplace_back(nda::array<ComplexType, 2>::zeros({n_copy, n_copy}));
+      if ((b.*matrix).size() > 0) h(nda::range::all, nda::range((b.*matrix).extent(1))) = b.*matrix;
+    }
+    return rebuild_form(set, square);
+  };
+  lr_hessian_result_t H;
+  H.hessian_plain = rebuild(&lr_hessian_result_t::hessian_plain);
+  H.herm_plain = herm_dev(H.hessian_plain);
+  H.Delta_mu_improved = nda::zeros<ComplexType>(H.hessian_plain.extent(0));
+  if (stationary) {
+    H.hessian_sym = rebuild(&lr_hessian_result_t::hessian_sym);
+    H.M = rebuild(&lr_hessian_result_t::M);
+    H.M_prime = rebuild(&lr_hessian_result_t::M_prime);
+    H.static_prime = rebuild(&lr_hessian_result_t::static_prime);
+    H.herm_sym = herm_dev(H.hessian_sym);
+    H.herm_M = herm_dev(H.M);
+  }
+  return H;
+}
+
 partner_rotation_t make_partner_rotation(lr_partner_set const& set, long irrep, response_stars const& H_stars,
                                          boost::mpi3::shared_communicator& node_comm) {
   auto const& G = *set.group;
@@ -615,27 +694,40 @@ void add_partner_response(partner_rotation_t const& rotation, mf::irrep_partners
   }
 }
 
-namespace {
+lr_partner_response_t keep_partner_response(utils::mpi_context_t<mpi3::communicator>& mpi, lr_slot_workspace& ws,
+                                            bool save_response, bool save_DeltaG) {
+  // a node-shared copy of a response on the slots
+  auto keep = [&](auto const& sA) {
+    using array_t = std::decay_t<decltype(sA)>;
+    array_t out(std::addressof(mpi.node_comm), sA.shape(), /*zero_init=*/false, /*striped=*/true);
+    out.node_sync();
+    const auto [first, last] = itertools::chunk_range(0, sA.size(), mpi.node_comm.size(), mpi.node_comm.rank());
+    std::copy(sA.local().data() + first, sA.local().data() + last, out.local().data() + first);
+    out.node_sync();
+    return out;
+  };
+  lr_partner_response_t kept;
+  if (save_response) {
+    kept.DeltaDm_skij.emplace(keep(ws.sDeltaDm_skij));
+    kept.DeltaF_skij.emplace(keep(ws.sDeltaF_skij));
+    if (ws.Sigma()) kept.DeltaSigma_tskij.emplace(keep(*ws.Sigma()));
+    if (ws.Sigma_GdW()) kept.DeltaSigma_GdW_tskij.emplace(keep(*ws.Sigma_GdW()));
+  }
+  if (save_DeltaG) kept.DeltaG_tskij.emplace(keep(ws.sDeltaG_tskij));
+  return kept;
+}
 
-/// The response of one first partner on the slots of its H, node-shared on the node of the global root.
-struct lr_partner_response_t {
-  std::optional<math::shm::shared_array<Array_view_4D_t>> DeltaDm_skij, DeltaF_skij;       ///< save_response
-  std::optional<math::shm::shared_array<Array_view_5D_t>> DeltaSigma_tskij, DeltaG_tskij;  ///< save_response, Σ kernel; save_DeltaG
-  std::optional<math::shm::shared_array<Array_view_5D_t>> DeltaSigma_GdW_tskij;            ///< save_response, split_sigma_terms
-};
-
-/// What the per-mode output needs of one irrep.
-struct lr_partner_irrep_output_t {
-  mf::irrep_partners_t irrep;
-  partner_rotation_t rotation;
-  std::vector<lr_partner_response_t> partners;  ///< one per copy α
-};
+double lr_partner_response_t::bytes() const {
+  auto size_of = [](auto const& sA) { return sA ? double(sA->size() * sizeof(ComplexType)) : 0.0; };
+  return size_of(DeltaDm_skij) + size_of(DeltaF_skij) + size_of(DeltaSigma_tskij) + size_of(DeltaG_tskij) +
+      size_of(DeltaSigma_GdW_tskij);
+}
 
 /**
  * The per-mode datasets, in the layout of the full-BZ solve (see run_lr_partners). Every mode is rotated into
  * one node-shared buffer per dataset by the ranks of the global root's node (add_partner_response) and written by the
- * root; no data moves between nodes. Called by run_lr_partners once the solves are done, on the node of the
- * global root, which holds the partner responses. Collective on mpi.node_comm.
+ * root; no data moves between nodes. Called once the solves are done by run_lr_partners and by run_lr_efield_calc (the
+ * phonon modes), on the node of the global root, which holds the partner responses. Collective on mpi.node_comm.
  * Without save_response only DeltaG_tskij (save_DeltaG) is rotated, and dump_lr writes the scalars and attributes.
  *
  * @param q_vec    - [INPUT] Q of the caller in crystal coordinates, written by dump_lr
@@ -723,8 +815,6 @@ void write_partner_modes(utils::mpi_context_t<mpi3::communicator>& mpi, nda::arr
   app_log(2, "run_lr_partners timer: {:<52s} {:9.3f} s", "7 rotate", t_rotate);
   app_log(2, "run_lr_partners timer: {:<52s} {:9.3f} s", "7 write", t_write);
 }
-
-}  // namespace
 
 std::string partner_path_ineligible_reason(thc_reader_t& thc, std::array<double, 3> const& Q, lr_params const& settings,
                                            lr_partner_options const& options) {
@@ -982,17 +1072,6 @@ lr_partner_result run_lr_partners(
           kept_bytes += irrep_outputs.back().rotation.bytes();
         }
         lap(fmt::format("{}irrep {} rotation tables", tag, r + 1));
-        // a node-shared copy of a response on the slots
-        auto keep = [&](auto const& sA) {
-          using array_t = std::decay_t<decltype(sA)>;
-          array_t out(std::addressof(mpi->node_comm), sA.shape(), /*zero_init=*/false, /*striped=*/true);
-          out.node_sync();
-          const auto [first, last] = itertools::chunk_range(0, sA.size(), mpi->node_comm.size(), mpi->node_comm.rank());
-          std::copy(sA.local().data() + first, sA.local().data() + last, out.local().data() + first);
-          out.node_sync();
-          kept_bytes += double(sA.size() * sizeof(ComplexType));
-          return out;
-        };
         for (long alpha = 0; alpha < n_copy; ++alpha) {
           app_log(1, "\n===== irrep {} of {}, partner {} of {} =====", r + 1, n_irrep, alpha + 1, n_copy);
           sources.emplace_back(ws.make_4D());
@@ -1016,14 +1095,8 @@ lr_partner_result run_lr_partners(
             opt_hessian->store_mode(alpha, sDeltaDm, sDeltaF, pDeltaSigma, pDeltaSigma ? &sDeltaG : nullptr);
           // before the hessian, which takes the response arrays as scratch
           if (keep_responses) {
-            lr_partner_response_t kept;
-            if (options.save_response) {
-              kept.DeltaDm_skij.emplace(keep(sDeltaDm));
-              kept.DeltaF_skij.emplace(keep(sDeltaF));
-              if (pDeltaSigma) kept.DeltaSigma_tskij.emplace(keep(*pDeltaSigma));
-              if (ws.Sigma_GdW()) kept.DeltaSigma_GdW_tskij.emplace(keep(*ws.Sigma_GdW()));
-            }
-            if (settings.save_DeltaG) kept.DeltaG_tskij.emplace(keep(sDeltaG));
+            auto kept = keep_partner_response(*mpi, ws, options.save_response, settings.save_DeltaG);
+            kept_bytes += kept.bytes();
             irrep_outputs.back().partners.push_back(std::move(kept));
           }
           mpi->comm.barrier();
@@ -1060,27 +1133,12 @@ lr_partner_result run_lr_partners(
   for (long r = 0; r < n_irrep; ++r)
     if (!Delta_mu_partner[r].empty()) add_Delta_mu(Delta_mu_mode, r, Delta_mu_partner[r]);
   if (hessian) {
-    auto rebuild = [&](nda::array<ComplexType, 2> lr_hessian_result_t::* matrix) {
-      std::vector<nda::array<ComplexType, 2>> block;
-      for (auto const& b : blocks) block.push_back(b.*matrix);
-      return rebuild_form(set, block);
-    };
-    auto& H = H_mode.emplace();
-    H.hessian_plain = rebuild(&lr_hessian_result_t::hessian_plain);
-    H.herm_plain = herm_dev(H.hessian_plain);
-    H.Delta_mu_improved = nda::zeros<ComplexType>(n_mode);
+    auto& H = H_mode.emplace(rebuild_hessian(set, blocks, stationary));
     for (long r = 0; r < n_irrep; ++r)
       if (!Delta_mu_partner[r].empty() && stationary) add_Delta_mu(H.Delta_mu_improved, r, blocks[r].Delta_mu_improved);
-    if (stationary) {
-      H.hessian_sym = rebuild(&lr_hessian_result_t::hessian_sym);
-      H.M = rebuild(&lr_hessian_result_t::M);
-      H.M_prime = rebuild(&lr_hessian_result_t::M_prime);
-      H.static_prime = rebuild(&lr_hessian_result_t::static_prime);
-      H.herm_sym = herm_dev(H.hessian_sym);
-      H.herm_M = herm_dev(H.M);
+    if (stationary)
       app_log(2, "Irrep partners: rebuilt hessian ({} x {}): ||H - H†||/||H|| = {:.2e} (plain), {:.2e} (stationary), {:.2e} (M)",
               n_mode, n_mode, H.herm_plain, H.herm_sym, H.herm_M);
-    }
   }
   lap("6 rebuild of the hessian");
 

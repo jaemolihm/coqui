@@ -111,18 +111,34 @@ TEST_CASE("lr_partners_source_overlaps", "[lr_partners]") {
 // over every k and mode with rebuild_form of the values between the first partners, each computed on the star slots of its
 // subgroup from partner_source; and partner_source with Σ_n partner(α, n) V_n at the representatives (the sources are
 // exactly covariant, so the averages must keep them). C4v (2D irrep with two copies), C3 (complex characters) and the
-// sources of the subgroup {E, C2, σ, σ'} of C4v only, where find_lr_partners must drop the other operations.
+// sources of the subgroup {E, C2, σ, σ'} of C4v only, where find_lr_partners must drop the other operations. With `joint`,
+// the set of find_field_phonon_partners from a transpose-odd field stack v_m = g_m B_- and an even phonon stack of 100 times
+// its size: every copy holds one stack only, field copies first, and the even sources are then [g_m B_+; phonons], B_+ the
+// even kernel of the same draw (the role of V^E in run_lr_efield), so the form couples field and phonon copies.
 TEST_CASE("lr_partners_rebuild_form", "[lr_partners]") {
-  struct group_case { std::vector<utils::symm_op> ops; long n; std::vector<long> members; };
+  struct group_case { std::vector<utils::symm_op> ops; long n; std::vector<long> members; bool joint = false; };
   std::vector<long> c4v_all(8), c3_all{0, 1, 2};
   std::iota(c4v_all.begin(), c4v_all.end(), 0L);
   double worst_source = 0, worst_form = 0;
   for (auto const& g : {group_case{c4v_symm_list(), 4, c4v_all}, group_case{c3_symm_list(), 3, c3_all},
-                        group_case{c4v_symm_list(), 4, {0, 2, 4, 6}}}) {
-    source_case c(g.ops, g.n);
+                        group_case{c4v_symm_list(), 4, {0, 2, 4, 6}}, group_case{c4v_symm_list(), 4, c4v_all, true},
+                        group_case{c3_symm_list(), 3, c3_all, true}, group_case{c4v_symm_list(), 4, {0, 2, 4, 6}, true}}) {
+    source_case c(g.ops, g.n), c_odd(g.ops, g.n);
     auto& mpi = *c.thc.context;
-    const long n_g = g.ops.size(), nk = g.n * g.n, nb = nk, n_mode = g.members.size();
-    const auto V = c.orbit_sources(g.members, 1);
+    const long n_g = g.ops.size(), nk = g.n * g.n, nb = nk, n_orbit = g.members.size();
+    const long n_mode = g.joint ? 2 * n_orbit : n_orbit;
+    auto V = c.orbit_sources(g.members, 1);
+    nda::array<ComplexType, 5> v_odd, phonons;
+    if (g.joint) {
+      // the same kernel draw as V, transpose-odd
+      v_odd = c_odd.orbit_sources(g.members, -1);
+      phonons = c.orbit_sources(g.members, 1);
+      phonons *= ComplexType(100.0);
+      nda::array<ComplexType, 5> E(n_mode, 1, nk, nb, nb);
+      E(nda::range(n_orbit), nda::ellipsis{}) = V;
+      E(nda::range(n_orbit, n_mode), nda::ellipsis{}) = phonons;
+      V = E;
+    }
     // W: real symmetric, invariant kernel
     auto B = c.random_kernel(1);
     for (auto& b : B) b = ComplexType(b.real(), 0.0);
@@ -136,8 +152,22 @@ TEST_CASE("lr_partners_rebuild_form", "[lr_partners]") {
       return out;
     };
 
-    const auto set = find_lr_partners(mpi, c.stars(g.ops), V);
+    const auto set = g.joint ? find_field_phonon_partners(mpi, c.stars(g.ops), v_odd, phonons)
+                             : find_lr_partners(mpi, c.stars(g.ops), V);
     REQUIRE(set.eta == 1);
+    if (g.joint)
+      for (auto const& p : set.irreps) {
+        long n_field = 0;
+        for (long a = 0; a < p.partner.extent(0); ++a) {
+          const bool is_field = nda::max_element(nda::abs(p.partner(a, nda::range(n_orbit)))) > 0;
+          const auto other = is_field ? nda::range(n_orbit, n_mode) : nda::range(n_orbit);
+          REQUIRE(nda::max_element(nda::abs(p.partner(a, other))) == 0.0);
+          REQUIRE(nda::max_element(nda::abs(p.C(a, nda::range::all, other))) == 0.0);
+          if (is_field) REQUIRE(a == n_field++);
+        }
+        // the two stacks carry the same representation
+        REQUIRE(2 * n_field == p.partner.extent(0));
+      }
     const auto n_fixed = source_overlaps(mpi, *c.stars(g.ops), V).n_fixed;
     std::vector<nda::array<ComplexType, 2>> blocks;
     for (long r = 0; r < long(set.irreps.size()); ++r) {

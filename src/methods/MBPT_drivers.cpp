@@ -2303,8 +2303,8 @@ template std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>> run_lr_calc
  *
  * Called by Python `run_phonon`. It only dispatches, so that every solver and writer is the one run_lr or run_lr_efield
  * uses: without "efield" the stack g is handed to run_lr_calc (any q, output identical to run_lr with the same stack);
- * with it the stack g is the extra static modes of run_lr_efield_calc (q = 0), and the per-mode dumps, the phonon block
- * of the hessian, Z_ph and Z_sym are written here from its results. The key list and the output layout are on the
+ * with it the stack g is the extra static modes of run_lr_efield_calc (q = 0), which writes the per-mode datasets; the
+ * phonon block of the hessian, Z_ph and Z_sym are written here from its results. The key list and the output layout are on the
  * declaration in MBPT_drivers.h.
  */
 template<typename eri_t>

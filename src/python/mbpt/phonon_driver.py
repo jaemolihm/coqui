@@ -81,7 +81,8 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
         (GW0 on scGW, Hartree on HF) run, with a log line, and are not that derivative.
     efield : bool
         False (default): the run_lr path, unchanged, for any q; every other argument goes to run_lr. True (q = 0 only):
-        the run_lr_efield phases with the phonon modes in the A2 hessian batch, which also writes
+        the run_lr_efield phases with the phonon modes in the A2 hessian batch (with perturbation_symmetry the field and
+        the phonon modes are solved together on their irrep partners, see run_lr_efield), which also writes
         ``linear_response_efield/`` (eps_inf, Z_el, Z_star, Z_ph_*, Z_sym_*; see run_lr_efield) and returns it. The mean
         field must carry v0. ``fix_density`` (must be False: A2 runs at fixed mu) and ``precond_method`` /
         ``precond_tol`` / ``precond_max_iter`` (must be "none" / unset: the HSEX preconditioner is chosen by the driver
@@ -106,8 +107,8 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
         "gygi_closed" instead of "gygi" with thc_symmetry=True).
         See run_lr, and run_lr_efield for ``efield=True``.
     perturbation_symmetry : bool or None
-        As run_lr (default None: thc_symmetry; True needs thc_symmetry=True). With ``efield=True`` the phonon modes are
-        solved on the full BZ, and True is rejected.
+        As run_lr (default None: thc_symmetry; True needs thc_symmetry=True). With ``efield=True`` as in
+        run_lr_efield, for the field and the phonon modes together.
     save_response : bool
         Write the per-mode response arrays DeltaDm, DeltaF and DeltaSigma (default True). False: they are not written;
         the hessian, niter and the other datasets are unchanged.
@@ -129,9 +130,6 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
         raise ValueError("run_phonon: screened_interaction_file and recompute_W are mutually exclusive.")
     if perturbation_symmetry and not thc_symmetry:
         raise ValueError("run_phonon: perturbation_symmetry=True needs thc_symmetry=True (the THC of the symmetry-reduced mean field).")
-    if perturbation_symmetry and efield:
-        raise ValueError("run_phonon: perturbation_symmetry is not available with efield=True (the efield phases do not solve "
-                         "the phonon modes on partners).")
     if thc_symmetry:
         h_int = _full_bz_h_int(h_int, "run_phonon")
     # thc_symmetry sets the options that are not given (C++ sets perturbation_symmetry, which depends on the path); the ΔW
@@ -139,8 +137,8 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
     w_irrep_blocks = (thc_symmetry and method == "GW" and not efield) if w_irrep_blocks is None else w_irrep_blocks
     recompute_W = (thc_symmetry and screened_interaction_file is None) if recompute_W is None else recompute_W
     if w_irrep_blocks and efield:
-        raise ValueError("run_phonon: w_irrep_blocks is not available with efield=True (the efield phases do not forward it; "
-                         "run_lr_efield with perturbation_symmetry=True applies W blocks itself).")
+        raise ValueError("run_phonon: w_irrep_blocks is not available with efield=True (the efield phases choose it "
+                         "themselves: they apply W blocks on the irrep partners).")
     from coqui._lib.mbpt_module import run_phonon as run_phonon_cpp
 
     iter_alg = dict(iter_alg or {})

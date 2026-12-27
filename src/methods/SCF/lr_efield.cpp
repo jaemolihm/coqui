@@ -464,11 +464,19 @@ void check_star_symmetry(mpi3::communicator& comm, response_stars const& stars, 
   utils::check(err < 1e-8, "perturbation_symmetry: {} violates spatial or time-reversal symmetry (relative L2 {:.3e})", label, err);
 }
 
-/// The hessians of one irrep between the first partners of its copies, (n_copy, n_copy)
+/// The values of one irrep between the first partners of its copies
 struct efield_blocks {
-  nda::array<ComplexType, 2> hessian_plain, hessian_sym, M;
-  nda::array<ComplexType, 2> chi2_vGpvGp, chi2_Sigma2;  ///< terms 2 and 3, with the 1/4 and 1/Ω
+  lr_hessian_result_t hess;                             ///< (n_copy, n_copy), stationary columns: the leading ones
+  nda::array<ComplexType, 2> chi2_vGpvGp, chi2_Sigma2;  ///< terms 2 and 3, with the 1/4 and 1/Ω; zero for a phonon copy
 };
+
+/// The copies of irrep r that are field partners; they come first, the others are phonon (extra) modes
+long n_field_copies(lr_partner_set const& set, long r) {
+  long n = 0;
+  for (long alpha = 0; alpha < set.irreps[r].partner.extent(0); ++alpha)
+    n += set.enters(r, alpha, 0) || set.enters(r, alpha, 1) || set.enters(r, alpha, 2);
+  return n;
+}
 
 /// What the A2 solves of the Born charges read and accumulate
 struct efield_born {
@@ -496,6 +504,10 @@ struct efield_run {
   double spin_factor = 2.0;
   efield_results res;
   std::vector<lr_phase> phases{};  ///< the K_a solves of the running and later star sets, for the estimate of a K_a driver
+  bool output_node = false;        ///< true on the ranks of the node of the global root
+  bool keep_responses = false;     ///< true where the phonon partner responses are kept for the per-mode output
+  std::vector<lr_partner_irrep_output_t> phonon_outputs{};  ///< irreps cut to their phonon copies and modes
+  double kept_bytes = 0.0;
 
   /// The lr_params of a phase with `kernel` on the workspace `ws`; `character` is that of its source (unused without
   /// stars). exclude_hartree_head stays false: at Q = 0 the THC Coulomb has no G = 0 term, so V is already V̄.
@@ -513,20 +525,20 @@ struct efield_run {
     }
   }
 
-  /// The hessian and dynamic-source settings of the A2 solves of an irrep with n_copy copies and n_extra static modes
-  static void set_A2_batch(lr_params& p, long n_copy, long n_extra) {
-    p.hessian_nmodes = n_copy + n_extra;
-    p.nmodes_dynamic_source = n_copy;  // the field copies have ΔH(iω) = V^E_α, the extra modes have none
+  /// The hessian and dynamic-source settings of the A2 solves of an irrep with n_field field and n_phonon phonon copies
+  static void set_A2_batch(lr_params& p, long n_field, long n_phonon) {
+    p.hessian_nmodes = n_field + n_phonon;
+    p.nmodes_dynamic_source = n_field;  // the field copies have ΔH(iω) = V^E_α, the phonon copies have none
     p.dynamic_source_gathered = true;  // the field modes share one node-shared array
     p.hessian_stationary = true;
-    // The hessian stores ΔG of every mode; an extra-mode solve of a Σ-free kernel has no dynamic source to trigger it
-    p.save_DeltaG = n_extra > 0;
+    // The hessian stores ΔG of every mode; a phonon solve of a Σ-free kernel has no dynamic source to trigger it
+    p.save_DeltaG = n_phonon > 0;
   }
 
   /// Writes the solve of extra mode m, held by `ws`, to linear_response/mode{m+1} of the output, in the layout of run_lr;
   /// the first call deletes the results of earlier runs if asked. Called by phase_A2 right after that solve. Collective.
   void dump_extra_mode(lr_extra_static_modes const& extra, lr_slot_workspace& ws, long m, long niter) const {
-    app_log(1, "  phonon mode {} (atom {}, direction {}): {} iterations", m, m / 3, m % 3, niter);
+    log_extra_mode(m, niter);
     auto const& output = extra.output;
     if (m == 0 && output.replace_lr_results) chkpt::drop_lr_result_groups(mpi->comm, output.output, ft);
     const math::shm::shared_array<Array_view_5D_t>* no_DeltaSigma2 = nullptr;  // no split-term ΔΣ
@@ -535,18 +547,46 @@ struct efield_run {
                    ws.Sigma(), ComplexType(0.0), niter, kernel_a.hartree, kernel_a.exchange, no_DeltaSigma2, no_DeltaVcorr,
                    std::optional<long>(m + 1), extra.save_DeltaG, output.nbnd_save,
                    kernel_a.sigma_G_dW ? "full" : kernel_a.sigma_dG_W ? "fixed_W" : "none",
-                   res.precond_method != "none" ? res.precond_method : std::string(), std::nullopt,
+                   precond_label(), std::nullopt,
                    /*exclude_hartree_head=*/false, output.save_response);
   }
+
+  /**
+   * The per-mode datasets of the extra modes from the partner solves, the counterpart of dump_extra_mode on every k.
+   * Called by run_lr_efield_calc after the last solve, with the response arrays and W released. Collective.
+   *
+   * @param niter - [INPUT] iterations of each extra mode, the largest of the partners that enter it
+   */
+  void write_extra_partner_modes(lr_extra_static_modes const& extra, nda::array<long, 1> const& niter, long nk, long nb) const {
+    const long n_extra = niter.size();
+    for (long m = 0; m < n_extra; ++m) log_extra_mode(m, niter(m));
+    app_log(2, "run_lr_efield_calc: phonon partner responses kept on the root's node: {:.3f} GiB", kept_bytes / double(1L << 30));
+    auto options = extra.output;
+    options.precond_method = precond_label();
+    if (options.replace_lr_results) chkpt::drop_lr_result_groups(mpi->comm, options.output, ft);
+    auto p = settings;
+    p.kernel = kernel_a;
+    p.save_DeltaG = extra.save_DeltaG;
+    if (output_node)
+      write_partner_modes(*mpi, q_vec, phonon_outputs, niter, nda::zeros<ComplexType>(n_extra), p, options,
+                          {mf.nspin(), nk, nb, ft.nt_f()});
+    mpi->comm.barrier();
+  }
+
+  static void log_extra_mode(long m, long niter) {
+    app_log(1, "  phonon mode {} (atom {}, direction {}): {} iterations", m, m / 3, m % 3, niter);
+  }
+  /// The precond_method that the outputs record
+  std::string precond_label() const { return res.precond_method != "none" ? res.precond_method : std::string(); }
 
   /// The phases, called by run_lr_efield_calc in this order (see the definitions)
   void phase_A1(std::optional<lr_driver>& driver_a, lr_slot_workspace& ws, std::optional<sArray_5D_t>& opt_sB);
   void phase_Sigma2(lr_slot_workspace& ws, sArray_5D_t const& sB_wskij, std::optional<sArray_5D_t>& opt_sSigma2);
-  void phase_v(lr_slot_workspace& ws, std::vector<long> const& irreps, sArray_5D_t const& sB_wskij,
-               sArray_5D_t const& sSigma2_wskij, std::vector<std::vector<std::optional<sArray_5D_t>>>& opt_sv,
+  void phase_v(lr_slot_workspace& ws, std::vector<long> const& irreps, sArray_5D_t const* sB_wskij,
+               sArray_5D_t const* sSigma2_wskij, std::vector<std::vector<std::optional<sArray_5D_t>>>& opt_sv,
                std::vector<efield_blocks>& blocks);
   void phase_A2(std::optional<lr_driver>& driver_a, lr_slot_workspace& ws, long r, std::optional<sArray_5D_t>* opt_sB_release,
-                sArray_5D_t const& sB_wskij, std::vector<std::optional<sArray_5D_t>>& opt_sv,
+                sArray_5D_t const* sB_wskij, std::vector<std::optional<sArray_5D_t>>& opt_sv,
                 std::optional<lr_extra_static_modes> const& extra, efield_born* born, efield_blocks& blocks,
                 lr_efield_output& out);
 };
@@ -615,13 +655,13 @@ void efield_run::phase_Sigma2(lr_slot_workspace& ws, sArray_5D_t const& sB_wskij
 }
 
 /**
- * Phase X of the E-field on one star set: for every copy α of every irrep of `irreps`, v_α = ΔH0 + ΔF + ΔΣ(iω) of the
- * solve with ΔH0 = φ_α, the partner of the velocity matrix, and K^X; then terms 2 and 3 of χ̄ between the copies of each
- * irrep. φ_α is odd under the transpose (η = -1). Without stars (trivial_partners) φ_α is v0 of direction α.
+ * Phase X of the E-field on one star set: for every field copy α of every irrep of `irreps`, v_α = ΔH0 + ΔF + ΔΣ(iω) of the
+ * solve with ΔH0 = φ_α, the partner of the velocity matrix, and K^X; then terms 2 and 3 of χ̄ between the field copies of
+ * each irrep. φ_α is odd under the transpose (η = -1). Without stars (trivial_partners) φ_α is v0 of direction α.
  * Called by run_lr_efield_calc.
  */
-void efield_run::phase_v(lr_slot_workspace& ws, std::vector<long> const& irreps, sArray_5D_t const& sB_wskij,
-                         sArray_5D_t const& sSigma2_wskij, std::vector<std::vector<std::optional<sArray_5D_t>>>& opt_sv,
+void efield_run::phase_v(lr_slot_workspace& ws, std::vector<long> const& irreps, sArray_5D_t const* sB_wskij,
+                         sArray_5D_t const* sSigma2_wskij, std::vector<std::vector<std::optional<sArray_5D_t>>>& opt_sv,
                          std::vector<efield_blocks>& blocks) {
   auto* pDeltaSigma = ws.Sigma();
   const long nw = ft.nw_f();
@@ -634,12 +674,15 @@ void efield_run::phase_v(lr_slot_workspace& ws, std::vector<long> const& irreps,
   const nda::array<double, 2> kpts(mf.kpts_crystal());
   long partner = 0;
   for (long r : irreps) {
-    const long n_copy = set.irreps[r].partner.extent(0);
-    for (long alpha = 0; alpha < n_copy; ++alpha) {
+    const long n_copy = set.irreps[r].partner.extent(0), n_field = n_field_copies(set, r);
+    blocks[r].chi2_vGpvGp = nda::zeros<ComplexType>(n_copy, n_copy);
+    blocks[r].chi2_Sigma2 = nda::zeros<ComplexType>(n_copy, n_copy);
+    if (n_field == 0) continue;  // phonon copies only
+    for (long alpha = 0; alpha < n_field; ++alpha) {
       // 5.1 ΔH0 = φ_α on the slots of the solve
       opt_const_view_4D_t v0_h0;
       if (ws.stars) {
-        const auto error = partner_source(*mpi, set, r, set.irreps[r].partner(alpha, all), -1, *ws.stars,
+        const auto error = partner_source(*mpi, set, r, set.irreps[r].partner(alpha, nda::range(n_dirs)), -1, *ws.stars,
                                           V_mskij.local(), *source);
         log_source_symmetry_error(error, ++partner, "the velocity matrix", kpts);
         v0_h0.emplace(source->local());
@@ -656,28 +699,30 @@ void efield_run::phase_v(lr_slot_workspace& ws, std::vector<long> const& irreps,
       opt_sv[r][alpha].emplace(ws.make_5D(nw));
       lr_total_one_body_perturbation_w(*mpi, ft, v0_h0, ws.sDeltaF_skij, pDeltaSigma, *opt_sv[r][alpha]);
     }
-    // 5.3 Terms 2 and 3 between the copies
+    // 5.3 Terms 2 and 3 between the field copies
     std::vector<sArray_5D_t const*> sv_ptrs;
-    for (auto const& sv : opt_sv[r]) sv_ptrs.push_back(&*sv);
-    auto terms = contract_efield_terms(*mpi, ft, state.sG_wskij, sB_wskij, sv_ptrs, sSigma2_wskij, ws.k_weight,
+    for (auto const& sv : opt_sv[r]) sv_ptrs.push_back(&*sv);  // the field copies
+    auto terms = contract_efield_terms(*mpi, ft, state.sG_wskij, *sB_wskij, sv_ptrs, *sSigma2_wskij, ws.k_weight,
                                        spin_factor, mf.volume(), ws.stars, settings.ibz_G_map);
-    blocks[r].chi2_vGpvGp = std::move(terms.chi2_vGpvGp);
-    blocks[r].chi2_Sigma2 = std::move(terms.chi2_Sigma2);
+    blocks[r].chi2_vGpvGp(nda::range(n_field), nda::range(n_field)) = terms.chi2_vGpvGp;
+    blocks[r].chi2_Sigma2(nda::range(n_field), nda::range(n_field)) = terms.chi2_Sigma2;
   }
   mpi->comm.barrier();
 }
 
 /**
- * Phase A2 of the E-field for irrep r: builds V^E_α of every copy α from v_α and B, solves G^E_α with K_a, the character χ
- * of the irrep (even under the transpose) and the source V^E_α, then the extra static modes, and evaluates their
- * stationary hessian into `blocks`. With born_charges each ΔDm_α adds its part of Z^el (add_partner_born_charge).
- * Called by run_lr_efield_calc for every irrep of a star set, after phase_v of that set.
+ * Phase A2 of the E-field for irrep r. Its field copies come first: builds V^E_α of each from v_α and B and solves G^E_α
+ * with K_a, the character χ of the irrep (even under the transpose) and the source V^E_α. Then its phonon copies (the
+ * extra modes of run_phonon), with the static source of the partner. Evaluates the hessian of all copies into `blocks`.
+ * With born_charges each field ΔDm_α adds its part of Z^el (add_partner_born_charge). Called by run_lr_efield_calc for
+ * every irrep of a star set, after phase_v of that set.
  *
  * @param driver_a       - [IN/OUT] the K_a driver of the star set; set up here if phase A1 did not
  * @param opt_sB_release - [IN/OUT] the array holding B if this is its last use (freed after the V^E), else nullptr
+ * @param sB_wskij       - [INPUT] B on the slots; nullptr if the irrep has no field copy
  */
 void efield_run::phase_A2(std::optional<lr_driver>& driver_a, lr_slot_workspace& ws, long r,
-                          std::optional<sArray_5D_t>* opt_sB_release, sArray_5D_t const& sB_wskij,
+                          std::optional<sArray_5D_t>* opt_sB_release, sArray_5D_t const* sB_wskij,
                           std::vector<std::optional<sArray_5D_t>>& opt_sv, std::optional<lr_extra_static_modes> const& extra,
                           efield_born* born, efield_blocks& blocks, lr_efield_output& out) {
   auto& sDeltaDm_skij = ws.sDeltaDm_skij;
@@ -686,37 +731,57 @@ void efield_run::phase_A2(std::optional<lr_driver>& driver_a, lr_slot_workspace&
   auto* pDeltaSigma = ws.Sigma();
   const long nw = ft.nw_f(), ns = mf.nspin(), nb = mf.nbnd();
   auto const& irrep = set.irreps[r];
-  const long n_copy = irrep.partner.extent(0);
-  const bool with_extra = extra.has_value();
+  const long n_copy = irrep.partner.extent(0), n_field = n_field_copies(set, r), n_phonon = n_copy - n_field;
   const bool has_sigma = kernel_a.has_sigma();
   const star_character character = ws.stars ? star_character{irrep.chi, 1} : star_character{};
-  const long n_extra = with_extra ? extra->DeltaH0_mskij->shape()[0] : 0;  // extra modes of the A2 hessian batch
-  const long n_modes = n_copy + n_extra;                                  // modes 0..n_copy-1: fields, n_copy + m: extra modes
-  out.niter_extra = nda::zeros<long>(n_extra);
+  const bool phonon_stationary = n_phonon > 0 && extra->stationary_hessian;  // true: stationary phonon columns too
   // 6. V^E_α = -(i/2)(v_α G B - B G v_α). The hessian keeps them as striped slices; one node-shared array holds the one
   // in use, gathered once for its solve and once for the hessian evaluation
-  lr_hessian_t hessian(mpi, ft, ws.k_weight, spin_factor, n_modes, has_sigma, ns, ws.n_slot, nb, /*plain_only=*/false,
-                       /*has_dynamic_source=*/true);
-  sArray_5D_t sVE_wskij = ws.make_5D(nw);
-  for (long alpha = 0; alpha < n_copy; ++alpha) {
-    build_efield_lr_source(*mpi, state.sG_wskij, sB_wskij, *opt_sv[alpha], sVE_wskij, ws.stars, settings.ibz_G_map);
-    hessian.store_source(alpha, sVE_wskij.local());
+  lr_hessian_t hessian(mpi, ft, ws.k_weight, spin_factor, n_copy, has_sigma, ns, ws.n_slot, nb,
+                       /*plain_only=*/n_field == 0 && !phonon_stationary, /*has_dynamic_source=*/n_field > 0);
+  std::optional<sArray_5D_t> sVE_wskij;
+  if (n_field > 0) sVE_wskij.emplace(ws.make_5D(nw));
+  for (long alpha = 0; alpha < n_field; ++alpha) {
+    build_efield_lr_source(*mpi, state.sG_wskij, *sB_wskij, *opt_sv[alpha], *sVE_wskij, ws.stars, settings.ibz_G_map);
+    hessian.store_source(alpha, sVE_wskij->local());
     opt_sv[alpha].reset();  // then v is not needed any more
   }
   if (opt_sB_release) opt_sB_release->reset();
   lap("6 V^E");
-  // 7. G^E_α with K_a and the source V^E_α, with the stationary hessian over the copies
-  // One source record per mode, used by the mode's solve and by the hessian: field copy α has ΔH = V^E_α, extra mode m
-  // ΔH0 = slice m of the stack
-  std::vector<lr_mode_source> modes(n_modes);
-  for (long alpha = 0; alpha < n_copy; ++alpha) modes[alpha].DeltaH = &sVE_wskij;
-  for (long m = 0; m < n_extra; ++m)
-    modes[n_copy + m].DeltaH0.emplace(extra->DeltaH0_mskij->local()(m, nda::ellipsis{}));
+  // 7. The solves with K_a and the stationary hessian over the copies
+  // One source record per copy, used by its solve and by the hessian: a field copy has ΔH = V^E_α, a phonon copy
+  // ΔH0 = the partner of the bare vertex (on every k: slice m of the stack)
+  std::vector<lr_mode_source> modes(n_copy);
+  for (long alpha = 0; alpha < n_field; ++alpha) modes[alpha].DeltaH = &*sVE_wskij;
+  std::vector<math::shm::shared_array<Array_view_4D_t>> sources;
+  const nda::array<double, 2> kpts(mf.kpts_crystal());
+  for (long alpha = n_field; alpha < n_copy; ++alpha) {
+    auto const& g_mskij = *extra->DeltaH0_mskij;
+    if (ws.stars) {
+      sources.emplace_back(ws.make_4D());
+      const auto error = partner_source(*mpi, set, r, irrep.partner(alpha, nda::range(n_dirs, irrep.partner.extent(1))), 1,
+                                        *ws.stars, g_mskij.local(), sources.back());
+      log_source_symmetry_error(error, alpha - n_field + 1, "the bare phonon vertex", kpts);
+      modes[alpha].DeltaH0.emplace(sources.back().local());
+    } else {
+      modes[alpha].DeltaH0.emplace(g_mskij.local()(alpha - n_field, nda::ellipsis{}));
+    }
+  }
+  // the rotation of the partner responses into the user modes, built while the stars of this set exist
+  const bool keep = ws.stars && n_phonon > 0 && keep_responses;
+  if (keep) {
+    const auto copies = nda::range(n_field, n_copy), phonons = nda::range(n_dirs, irrep.partner.extent(1));
+    auto phonon_irrep = irrep;
+    phonon_irrep.partner = nda::array<ComplexType, 2>(irrep.partner(copies, phonons));
+    phonon_irrep.C = nda::array<ComplexType, 3>(irrep.C(copies, nda::range::all, phonons));
+    phonon_outputs.push_back({std::move(phonon_irrep), make_partner_rotation(set, r, *ws.stars, mpi->node_comm), {}});
+    kept_bytes += phonon_outputs.back().rotation.bytes();
+  }
   const bool set_up = driver_a.has_value();
   if (!set_up) driver_a.emplace(state.dyson, q_vec);
   auto p = params(ws, kernel_a, character);
-  set_A2_batch(p, n_copy, n_extra);
-  p.DeltaH_wskij.emplace(sVE_wskij.local());
+  set_A2_batch(p, n_field, n_phonon);
+  if (n_field > 0) p.DeltaH_wskij.emplace(sVE_wskij->local());
   // lr_driver::lr_setup reads only the presence of the dynamic source, here mode 0's
   if (!set_up) driver_a->lr_setup(state.sG_wskij, thc, W.ops.get(), p, phases);
   const auto S_norm_sk = norm_S_sk(state.dyson.sS_skij(), ws.stars);
@@ -728,86 +793,83 @@ void efield_run::phase_A2(std::optional<lr_driver>& driver_a, lr_slot_workspace&
                                               modes[m].DeltaH0, thc, p));
   };
   for (long alpha = 0; alpha < n_copy; ++alpha) {
-    // 7.1 The source is V^E_α, ΔH0 = 0
+    // 7.1 ΔH0 = 0 and the source V^E_α for a field copy, ΔH0 alone for a phonon copy; fixed μ
     p.tol = set.partner_tol(settings.tol, r, alpha);
     const long niter = solve_mode(alpha);
-    // 7.2 trace_GE_rel = |ΔN| / (spin Σ_{s,k} w_k ‖S_k‖ ‖ΔDm_k‖), the Cauchy-Schwarz scale of ΔN = Tr[S ΔDm]; it is
-    //     zero by symmetry for χ ≠ 1
-    const double trace_rel = character.invariant()
-        ? trace_GE_relative(driver_a->dyson().compute_lr_Nelec(sDeltaDm_skij), sDeltaDm_skij, S_norm_sk, ws.k_weight,
-                            spin_factor)
-        : 0.0;
-    for (long a = 0; a < n_dirs; ++a)
-      if (set.enters(r, alpha, a)) {
-        res.niter(5 + a) = std::max(res.niter(5 + a), niter);
-        res.trace_GE_rel(a) = std::max(res.trace_GE_rel(a), trace_rel);
-      }
-    // 7.3 Z^el from δρ^E_α = ΔDm: t_{nα} = Σ_slot w tr[g_n ΔDm_α]
-    if (born && mpi->comm.root()) {
-      auto const& g = *born->g_mkij;
-      const long n_disp = g.extent(0);
-      nda::array<ComplexType, 2> t_nr(n_disp, ws.n_slot);
-      nda::array<ComplexType, 1> t_n = nda::zeros<ComplexType>(n_disp);
-      decltype(nda::range::all) all;
-      for (long n = 0; n < n_disp; ++n)
-        for (long slot = 0; slot < ws.n_slot; ++slot) {
-          t_nr(n, slot) = trace_of_product(g(n, slot, all, all), sDeltaDm_skij.local()(0, slot, all, all));
-          t_n(n) += ws.k_weight(slot) * t_nr(n, slot);
+    if (alpha < n_field) {
+      // 7.2 trace_GE_rel = |ΔN| / (spin Σ_{s,k} w_k ‖S_k‖ ‖ΔDm_k‖), the Cauchy-Schwarz scale of ΔN = Tr[S ΔDm]; it is
+      //     zero by symmetry for χ ≠ 1
+      const double trace_rel = character.invariant()
+          ? trace_GE_relative(driver_a->dyson().compute_lr_Nelec(sDeltaDm_skij), sDeltaDm_skij, S_norm_sk, ws.k_weight,
+                              spin_factor)
+          : 0.0;
+      for (long a = 0; a < n_dirs; ++a)
+        if (set.enters(r, alpha, a)) {
+          res.niter(5 + a) = std::max(res.niter(5 + a), niter);
+          res.trace_GE_rel(a) = std::max(res.trace_GE_rel(a), trace_rel);
         }
-      add_partner_born_charge(irrep, alpha, born->D_ph, t_n, spin_factor, born->Z_el_kab);
-      if (ws.stars) {
-        nda::array<ComplexType, 3> D_H(long(irrep.subgroup.size()), n_disp, n_disp);
-        for (long h = 0; h < D_H.extent(0); ++h) D_H(h, nda::ellipsis{}) = born->D_ph(irrep.subgroup[h], nda::ellipsis{});
-        born->defect = std::max(born->defect, vertex_trace_defect(ws.stars->k, character, D_H, t_nr, ws.k_weight));
+      // 7.3 Z^el from δρ^E_α = ΔDm: t_{nα} = Σ_slot w tr[g_n ΔDm_α]
+      if (born && mpi->comm.root()) {
+        auto const& g = *born->g_mkij;
+        const long n_disp = g.extent(0);
+        nda::array<ComplexType, 2> t_nr(n_disp, ws.n_slot);
+        nda::array<ComplexType, 1> t_n = nda::zeros<ComplexType>(n_disp);
+        decltype(nda::range::all) all;
+        for (long n = 0; n < n_disp; ++n)
+          for (long slot = 0; slot < ws.n_slot; ++slot) {
+            t_nr(n, slot) = trace_of_product(g(n, slot, all, all), sDeltaDm_skij.local()(0, slot, all, all));
+            t_n(n) += ws.k_weight(slot) * t_nr(n, slot);
+          }
+        add_partner_born_charge(irrep, alpha, born->D_ph, t_n, spin_factor, born->Z_el_kab);
+        if (ws.stars) {
+          nda::array<ComplexType, 3> D_H(long(irrep.subgroup.size()), n_disp, n_disp);
+          for (long h = 0; h < D_H.extent(0); ++h) D_H(h, nda::ellipsis{}) = born->D_ph(irrep.subgroup[h], nda::ellipsis{});
+          born->defect = std::max(born->defect, vertex_trace_defect(ws.stars->k, character, D_H, t_nr, ws.k_weight));
+        }
+      }
+    } else {
+      // 7.4 The output of a phonon copy: the mode itself on every k, else kept for write_extra_partner_modes
+      for (long m = 0; m < out.niter_extra.size(); ++m)
+        if (set.enters(r, alpha, n_dirs + m)) out.niter_extra(m) = std::max(out.niter_extra(m), niter);
+      if (!ws.stars) dump_extra_mode(*extra, ws, alpha - n_field, niter);
+      else if (keep) {
+        auto kept = keep_partner_response(*mpi, ws, extra->output.save_response, extra->save_DeltaG);
+        kept_bytes += kept.bytes();
+        phonon_outputs.back().partners.push_back(std::move(kept));
       }
     }
-    // 7.4 Store the mode for the hessian
+    // 7.5 Store the mode for the hessian
     hessian.store_mode(alpha, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma, &sDeltaG_tskij);
     mpi->comm.barrier();
   }
-  // 7.5 Extra modes: static source ΔH0 = slice m, no ΔH(iω); no fix_density, as for the fields
-  p.tol = settings.tol;
-  for (long m = 0; m < n_extra; ++m) {
-    out.niter_extra(m) = solve_mode(n_copy + m);
-    dump_extra_mode(*extra, ws, m, out.niter_extra(m));
-    hessian.store_mode(n_copy + m, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma, &sDeltaG_tskij);
-    mpi->comm.barrier();
-  }
-  // 7.6 H_plain from the stored modes; H_sym for the field columns, which ε∞ reads, and for the extra
-  //     columns too if they are stationary
-  auto hess = hessian.evaluate(driver_a->dyson(), sDeltaDm_skij, sDeltaF_skij, pDeltaSigma, &sDeltaG_tskij, modes,
-                               /*fix_density=*/false,
-                               /*n_stationary_columns=*/with_extra && extra->stationary_hessian ? n_modes : n_copy);
+  // 7.6 H_plain from the stored modes; H_sym for the field columns, which ε∞ reads, and for the phonon columns too if
+  //     they are stationary
+  blocks.hess = hessian.evaluate(driver_a->dyson(), sDeltaDm_skij, sDeltaF_skij, pDeltaSigma, &sDeltaG_tskij, modes,
+                                 /*fix_density=*/false, /*n_stationary_columns=*/phonon_stationary ? n_copy : n_field);
   hessian.print_timers();
-  const auto field = nda::range(n_copy);
-  blocks.hessian_plain = hess.hessian_plain(field, field);
-  blocks.hessian_sym = hess.hessian_sym(field, field);
-  blocks.M = hess.M(field, field);
-  if (!ws.stars) out.hess = std::move(hess);  // the modes of the one irrep are the directions and the extra modes
   mpi->comm.barrier();
 }
 
 /**
- * Turns the hessians and trace terms between the partners into the results: T = Σ_irreps C† h C (rebuild_form), the 3 x 3
+ * Turns the hessians and trace terms between the partners into the results: out.hess over all modes (rebuild_hessian),
+ * T = Σ_irreps C† h C of its 3 x 3 field block and of the trace terms, the 3 x 3
  * herm_* diagnostics, χ̄⁽²⁾, ε∞ and, if Z_ion is not empty, Z_E. Called by run_lr_efield_calc after the last solve.
  */
 void finish_efield_results(efield_results& res, lr_efield_output& out, lr_partner_set const& set,
                            std::vector<efield_blocks> const& blocks, double volume,
                            nda::array<ComplexType, 3> const& Z_el_kab, nda::array<double, 1> const& Z_ion) {
-  // The 3 x 3 forms of the directions from the blocks of the irreps
+  // The hessian of all modes, and the 3 x 3 forms of the directions, its leading block
+  std::vector<lr_hessian_result_t> hess_blocks;
+  for (auto const& b : blocks) hess_blocks.push_back(b.hess);
+  out.hess = rebuild_hessian(set, hess_blocks, /*stationary=*/true);
+  const auto field = nda::range(n_dirs);
   auto rebuild = [&](auto member) {
     std::vector<nda::array<ComplexType, 2>> h;
     for (auto const& b : blocks) h.push_back(b.*member);
-    return rebuild_form(set, h);
+    return nda::array<ComplexType, 2>(rebuild_form(set, h)(field, field));
   };
-  const auto H_plain = rebuild(&efield_blocks::hessian_plain), H_sym = rebuild(&efield_blocks::hessian_sym),
-             M = rebuild(&efield_blocks::M);
-  // on partners the returned hessian is the one of the directions; on every k it is evaluate's, set by phase_A2
-  if (res.perturbation_symmetry) {
-    out.hess.hessian_plain = H_plain;
-    out.hess.hessian_sym = H_sym;
-    out.hess.M = M;
-  }
+  const nda::array<ComplexType, 2> H_plain = out.hess.hessian_plain(field, field),
+                                   H_sym = out.hess.hessian_sym(field, field), M = out.hess.M(field, field);
   // The herm_* results are those of the 3 x 3 field block, so that they do not depend on the extra modes
   res.hess.herm_plain = herm_dev(H_plain);
   res.hess.herm_sym = herm_dev(H_sym);
@@ -1019,23 +1081,24 @@ efield_trace_terms contract_efield_terms(utils::mpi_context_t<mpi3::communicator
  *                   view of a symmetry-reduced (IBZ) h_int and mean field, made with closed pivots. Available if
  *                   partner_path_ineligible_reason gives no reason (HF, GW0 or GW; GCR; with a W: recompute_W = true;
  *                   nspin = npol = 1; no fractional translations; equal divisions where the point group needs them), the group of the
- *                   k mesh has an operation besides the identity and the velocity matrix obeys one of them, and there are
- *                   no extra phonon modes.
+ *                   k mesh has an operation besides the identity and the velocity matrix obeys one of them; with extra
+ *                   modes, the bare vertex is even under the transpose.
  *   response_div_treatment  unset; the div_treatment of the head of the response Δε⁻¹ (ΔW rung and the ΔΣ term that multiplies G),
  *                   overriding that of the checkpoint (unset with thc_symmetry and "gygi": "gygi_closed"). The
  *                   equilibrium head (W_c in ΔG·W_c, HSEX) always uses the checkpoint's.
  * The kernel, hessian, fix_density and preconditioner keys of run_lr are driven here and rejected if given.
  *
- * Extra static modes (`extra` set, never on partners). Phase A2 also solves the n_extra modes of the stack
- * extra->DeltaH0_mskij, in the same hessian batch as the three field modes and after them (modes 0..2 are the fields, 3 + m
- * the extra modes): static source ΔH0 = slice m, no ΔH(iω), the field kernel at fixed μ (no fix_density), as the field
- * solves.
- *   - Each extra-mode solve is written to linear_response/mode{m+1} of extra->output, as run_lr writes a mode.
+ * Extra static modes (`extra` set: the phonon modes). Phase A2 also solves the n_extra modes of the stack
+ * extra->DeltaH0_mskij, in the same hessian batch as the field modes (modes 0..2 are the fields, 3 + m the extra
+ * modes): static source ΔH0 = slice m, no ΔH(iω), the field kernel at fixed μ (no fix_density), as the field solves.
+ * On the partner path the field and the extra modes form one partner set (find_field_phonon_partners): the extra modes
+ * are further copies of the irreps, solved on the same star sets.
+ *   - Each extra mode is written to linear_response/mode{m+1} of extra->output, as run_lr writes a mode: right after
+ *     its solve on every k, after the last solve on the partner path.
  *   - The hessian columns of the extra modes are stationary only if extra->stationary_hessian; the three field columns
  *     always are. The returned hessian covers all 3 + n_extra modes; extra mode m is mode 3 + m.
- *   - Cost: n_extra more full-kernel solves, and the hessian's ΔΣ/ΔG ω stores grow from 3 to 3 + n_extra modes.
  *   - The field outputs (eps_inf and the other linear_response_efield/ datasets of the field-only run) do not depend on
- *     the extra modes: herm_plain, herm_sym, herm_M are those of the 3 x 3 field block.
+ *     the extra modes within the solver tolerance: herm_plain, herm_sym, herm_M are those of the 3 x 3 field block.
  * The returned lr_efield_output also carries Z_ion and the field form Z^el when born_charges is set.
  *
  * Requires a full-BZ, npol = 1 mean field (a full_bz_view is one: the IBZ checkpoint is expanded in memory, W recomputed)
@@ -1137,15 +1200,15 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& thc, ptree const& pt,
   }
   lap("2.1 v0 alloc and read");
 
-  // 3. The partners of v0. Without a reason to do otherwise, on the point group of the symmetry-reduced mean field; the
-  // trivial set (every k, the three directions) else
+  // 3. The partners of v0 and of the extra modes. Without a reason to do otherwise, on the point group of the
+  // symmetry-reduced mean field; the trivial set (every k, one mode each) else
+  const long n_extra = extra ? extra->DeltaH0_mskij->shape()[0] : 0;
   lr_partner_set set;
   nda::array<double, 3> R_cart;  // the Cartesian rotations of set.group->operations
   if (partner_path) {
     auto parent_group = mf::parent_symmetry_from_mf(*mf->parent_mf());
     const auto parent_ops = mf::parent_symmetry_ops(parent_group, *mf);
     std::string reason;
-    if (with_extra) reason = "run_phonon (efield = True) adds phonon modes, which are not solved on partners";
     if (reason.empty()) {
       lr_params path_settings;
       path_settings.kernel = kernel_a;
@@ -1157,10 +1220,17 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& thc, ptree const& pt,
     if (reason.empty() && mesh_operations(nda::array<double, 2>(mf->kpts_crystal()), parent_ops, Q).size() == 1)
       reason = "no operation besides the identity maps the k mesh onto itself";
     if (reason.empty()) {
-      set = find_lr_partners(*mpi, thc, parent_ops, Q, opt_V_mskij->local());
-      utils::check(set.eta == -1, "run_lr_efield_calc: the velocity matrix must be odd under the transpose, v(-k) = -v(k)^T; "
-                                  "its parity is {}.", set.eta);
-      if (set.operations.size() == 1) reason = "the velocity matrix breaks every operation of the point group";
+      if (with_extra) {
+        set = find_field_phonon_partners(*mpi, thc, parent_ops, opt_V_mskij->local(), extra->DeltaH0_mskij->local());
+        if (set.eta == 0) reason = "the bare phonon vertex is not even under the transpose";
+      } else {
+        set = find_lr_partners(*mpi, thc, parent_ops, Q, opt_V_mskij->local());
+        utils::check(set.eta == -1, "run_lr_efield_calc: the velocity matrix must be odd under the transpose, v(-k) = -v(k)^T; "
+                                    "its parity is {}.", set.eta);
+      }
+      if (reason.empty() && set.operations.size() == 1)
+        reason = with_extra ? "the velocity matrix and the bare phonon vertex break every operation of the point group"
+                            : "the velocity matrix breaks every operation of the point group";
     }
     if (reason.empty()) {
       // S(g)_ab = <v_a|S_g v_b> = Σ_c <v_a|v_c> R_cb(S_g): the finder's representation must be that of the vectors, which
@@ -1169,7 +1239,7 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& thc, ptree const& pt,
       R_cart = nda::array<double, 3>(n_g, 3, 3);
       for (long g = 0; g < n_g; ++g) R_cart(g, nda::ellipsis{}) = parent_group.R_cart(set.parent_operation[g], nda::ellipsis{});
       auto const& S = set.overlaps;
-      const double norm = nda::frobenius_norm(nda::matrix<ComplexType>(S(0, nda::ellipsis{})));
+      const double norm = nda::frobenius_norm(nda::matrix<ComplexType>(S(0, nda::range(n_dirs), nda::range(n_dirs))));
       for (long g : set.operations) {
         double miss = 0.0;
         for (long a = 0; a < n_dirs; ++a)
@@ -1187,10 +1257,11 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& thc, ptree const& pt,
                  "run_lr_efield_calc: perturbation_symmetry = true is not available for this input: {}.", reason);
     if (!reason.empty()) {
       partner_path = false;
-      app_log(1, "run_lr_efield_calc: the symmetry is not used for the field ({}); the three directions are solved on every k.", reason);
+      app_log(1, "run_lr_efield_calc: the symmetry is not used for the field ({}); the three directions{} are solved on every k.",
+              reason, with_extra ? " and the phonon modes" : "");
     }
   }
-  if (!partner_path) set = trivial_partners(n_dirs);
+  if (!partner_path) set = trivial_partners(n_dirs + n_extra);
   else if (options.reuse_W) app_log(2, "run_lr_efield_calc: reuse_W has no effect on the irrep partners (W is solved on the IBZ q points)");
   lap("2.2 partners of v0 (with the parent-group stars)");
 
@@ -1258,20 +1329,32 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& thc, ptree const& pt,
     }
     std::stable_sort(star_sets.begin() + 1, star_sets.end(),
                      [&](auto const& x, auto const& y) { return n_representatives(x) < n_representatives(y); });
-    long n_partner = 0;
+    long n_solve = 2;  // A1 and Σ''
     std::string others;
     for (long i = 0; i < long(star_sets.size()); ++i) {
-      long n = 0;
-      for (long r : star_sets[i]) n += set.irreps[r].partner.extent(0);
-      n_partner += n;
-      if (n > 0) others += fmt::format("{}{} k ({} partner{})", others.empty() ? "" : " and ",
-                                       i == 0 ? long(set.group->k.representatives.size()) : n_representatives(star_sets[i]), n,
-                                       n > 1 ? "s" : "");
+      long n = 0, n_phonon = 0;
+      for (long r : star_sets[i]) {
+        n += n_field_copies(set, r);
+        n_phonon += set.irreps[r].partner.extent(0) - n_field_copies(set, r);
+      }
+      n_solve += 2 * n + n_phonon;
+      if (n + n_phonon > 0)
+        others += fmt::format("{}{} k ({} partner{}{})", others.empty() ? "" : " and ",
+                              i == 0 ? long(set.group->k.representatives.size()) : n_representatives(star_sets[i]), n,
+                              n == 1 ? "" : "s", n_phonon > 0 ? fmt::format(", {} phonon", n_phonon) : std::string());
     }
-    app_log(1, "run_lr_efield: {} solves on {} star sets: A1, Sigma'' on {} of {} k; v and G^E on {}", 2 + 2 * n_partner,
+    app_log(1, "run_lr_efield: {} solves on {} star sets: A1, Sigma'' on {} of {} k; v and G^E on {}", n_solve,
             star_sets.size(), set.group->k.representatives.size(), nk, others);
   } else {
     star_sets.front() = {0};
+  }
+  // In every set the irreps with a field copy come first: the K_a driver is set up with a dynamic source, and B is
+  // released after the last of them. The last set with a field copy releases V, B and Σ''
+  long last_field_set = 0;
+  for (long i = 0; i < long(star_sets.size()); ++i) {
+    auto has_field = [&](long r) { return n_field_copies(set, r) > 0; };
+    std::stable_partition(star_sets[i].begin(), star_sets[i].end(), has_field);
+    if (std::any_of(star_sets[i].begin(), star_sets[i].end(), has_field)) last_field_set = i;
   }
 
   // W operands: without symmetry loaded as in run_lr_calc: W_c(t,R) for any Σ, W_full(iω) for the ΔW rung of K_a,
@@ -1334,10 +1417,16 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& thc, ptree const& pt,
   }
 
   lr_efield_output out;
+  out.niter_extra = nda::zeros<long>(n_extra);
+  if (partner_path && with_extra) {
+    int roots_on_node = mpi->comm.root() ? 1 : 0;
+    mpi->node_comm.all_reduce_in_place_n(&roots_on_node, 1, std::plus<>{});
+    run.output_node = roots_on_node > 0;
+    run.keep_responses = run.output_node && (extra->output.save_response || extra->save_DeltaG);
+  }
   const long n_sets = star_sets.size();
   // The K_a solves of every star set, its largest phases, so that the memory estimate of each driver covers the largest
   // demand of the run
-  const long n_extra = extra ? extra->DeltaH0_mskij->shape()[0] : 0;
   std::optional<std::pair<long, double>> orbit_columns;   // of the parent group, on the stars with a Σ
   if (partner_path && has_sigma) orbit_columns = star_pair_columns(*mpi, thc, set.group->operations, nt);
   for (long i = 0; i < n_sets; ++i) {
@@ -1346,12 +1435,15 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& thc, ptree const& pt,
       slots = star_slot_sizes(*mpi, thc, i == 0 ? set.group->operations : set.subgroup_operations(star_sets[i].front()),
                               orbit_columns, Q, nt);
     slots.w_blocks = w_blocks_wanted;
-    long n_copy = 0;  // of the A2 batch: the largest irrep of the set
-    for (long r : star_sets[i]) n_copy = std::max(n_copy, set.irreps[r].partner.extent(0));
+    long n_field = 0, n_phonon = 0;  // of the A2 batch: the largest of the irreps of the set
+    for (long r : star_sets[i]) {
+      n_field = std::max(n_field, n_field_copies(set, r));
+      n_phonon = std::max(n_phonon, set.irreps[r].partner.extent(0) - n_field_copies(set, r));
+    }
     lr_phase phase{run.settings, slots};
     phase.params.kernel = kernel_a;
     run.add_preconditioner(phase.params);
-    efield_run::set_A2_batch(phase.params, n_copy, n_copy > 0 ? n_extra : 0);
+    efield_run::set_A2_batch(phase.params, n_field, n_phonon);
     run.phases.push_back(std::move(phase));
   }
   std::vector<efield_blocks> blocks(set.irreps.size());
@@ -1364,6 +1456,7 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& thc, ptree const& pt,
   for (long i = 0; i < n_sets; ++i) {
     auto const& irreps = star_sets[i];
     const bool first = i == 0, last = i + 1 == n_sets;
+    const long n_field_irreps = std::count_if(irreps.begin(), irreps.end(), [&](long r) { return n_field_copies(set, r) > 0; });
     if (!first) run.phases = {run.phases.begin() + 1, run.phases.end()};  // the first one is that of this star set
     response_stars* stars = partner_path ? set.group.get() : nullptr;
     if (!first) {
@@ -1389,44 +1482,61 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& thc, ptree const& pt,
       lap("4 phase A1 solve");
       run.phase_Sigma2(*ws, *opt_sB, opt_sSigma2);
       lap("4a phase Σ'' solve");
-    } else {
+    } else if (n_field_irreps > 0) {
       // B and Σ'' are invariant under the whole group: expanded from its stars to those of this set
       auto expand = [&](std::optional<sArray_5D_t>& from, std::optional<sArray_5D_t>& to) {
         to.emplace(ws->make_5D(nw));
         set.group->expand_to(*mpi, stars->k, *from, *to);
-        if (last) from.reset();
+        if (i == last_field_set) from.reset();
       };
       expand(opt_sB, opt_sB_H);
       expand(opt_sSigma2, opt_sSigma2_H);
       lap("4b B, Sigma'' hand-over");
     }
     if (irreps.empty()) continue;
-    auto const& sB = first ? *opt_sB : *opt_sB_H;
+    sArray_5D_t const* sB = nullptr;  // B on the slots of this set, for its field copies
     std::vector<std::vector<std::optional<sArray_5D_t>>> opt_sv(set.irreps.size());
-    for (long r : irreps) opt_sv[r].resize(set.irreps[r].partner.extent(0));
-    run.phase_v(*ws, irreps, sB, first ? *opt_sSigma2 : *opt_sSigma2_H, opt_sv, blocks);
-    // Σ'' of this set is not needed any more; that of the first set stays for the expansion to the later ones
-    if (!first) opt_sSigma2_H.reset();
-    else if (last) opt_sSigma2.reset();
-    if (last) opt_V_mskij.reset();
-    lap("5 phase X solves and terms 2, 3");
-
-    // The bare ionic vertex g at the slots of this set, spin 0 (born_charges needs nspin = 1), read on the root only
-    if (born) {
-      if (with_extra) {  // the extra modes are the bare vertex
-        decltype(nda::range::all) all;
-        if (mpi->comm.root()) born->g_mkij.emplace(extra->DeltaH0_mskij->local()(all, 0, nda::ellipsis{}));
-      } else {
-        born->g_mkij.reset();
-        g_root_skij = orbitals::bare_eph_vertex(*mf, run.q_vec, stars ? stars->k.representatives : std::vector<long>{});
-        if (mpi->comm.root()) born->g_mkij.emplace(g_root_skij(0, nda::ellipsis{}));
-      }
-      lap("5.1 bare e-ph vertex");
+    for (long r : irreps) opt_sv[r].resize(n_field_copies(set, r));
+    if (n_field_irreps > 0) {
+      sB = first ? &*opt_sB : &*opt_sB_H;
     }
-    for (long r : irreps) {
-      // B of this set is dead after the V^E of its last irrep, unless later sets expand it
+    run.phase_v(*ws, irreps, sB, n_field_irreps > 0 ? (first ? &*opt_sSigma2 : &*opt_sSigma2_H) : nullptr, opt_sv, blocks);
+    if (n_field_irreps > 0) {
+      // Σ'' of this set is not needed any more; that of the first set stays for the expansion to the later ones
+      if (!first) opt_sSigma2_H.reset();
+      else if (i == last_field_set) opt_sSigma2.reset();
+      if (i == last_field_set) opt_V_mskij.reset();
+      lap("5 phase X solves and terms 2, 3");
+
+      // The bare ionic vertex g at the slots of this set, spin 0 (born_charges needs nspin = 1), read on the root only
+      if (born) {
+        if (with_extra) {  // the extra modes are the bare vertex
+          auto const& g = *extra->DeltaH0_mskij;
+          decltype(nda::range::all) all;
+          if (mpi->comm.root()) {
+            if (stars) {
+              auto const& reps = stars->k.representatives;
+              g_root_skij.resize(std::array<long, 5>{1, n_extra, long(reps.size()), nb, nb});
+              for (long n = 0; n < n_extra; ++n)
+                for (long slot = 0; slot < long(reps.size()); ++slot)
+                  g_root_skij(0, n, slot, all, all) = g.local()(n, 0, reps[slot], all, all);
+              born->g_mkij.reset();
+              born->g_mkij.emplace(g_root_skij(0, nda::ellipsis{}));
+            } else born->g_mkij.emplace(g.local()(all, 0, nda::ellipsis{}));
+          }
+        } else {
+          born->g_mkij.reset();
+          g_root_skij = orbitals::bare_eph_vertex(*mf, run.q_vec, stars ? stars->k.representatives : std::vector<long>{});
+          if (mpi->comm.root()) born->g_mkij.emplace(g_root_skij(0, nda::ellipsis{}));
+        }
+        lap("5.1 bare e-ph vertex");
+      }
+    }
+    for (long n = 0; n < long(irreps.size()); ++n) {
+      const long r = irreps[n];
+      // B of this set is dead after the V^E of its last irrep with a field copy, unless later sets expand it
       std::optional<sArray_5D_t>* release = nullptr;
-      if (r == irreps.back()) release = !first ? &opt_sB_H : (last ? &opt_sB : nullptr);
+      if (n + 1 == n_field_irreps) release = !first ? &opt_sB_H : (i == last_field_set ? &opt_sB : nullptr);
       run.phase_A2(driver_a, *ws, r, release, sB, opt_sv[r], extra, born ? &*born : nullptr, blocks[r], out);
     }
     lap("6 phase A2 solves and stationary hessians");
@@ -1434,6 +1544,14 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& thc, ptree const& pt,
   driver_a.reset();
   W.ops.reset();  // the W operands are not read after the last solve (with reuse_W the cache keeps them)
   thc.release_dZ_cache();
+  if (partner_path && with_extra) {
+    // only the solves read the response arrays, U(R) and G(iω): released before the output
+    ws.reset();
+    hf_U_cache = {};
+    { auto released = std::move(state.sG_wskij); }
+    run.write_extra_partner_modes(*extra, out.niter_extra, nk, nb);
+    lap("7 per-mode output of the phonon modes");
+  }
 
   if (born) run.res.Z_sym_defect = born->defect;
   finish_efield_results(run.res, out, set, blocks, volume, born ? born->Z_el_kab : nda::array<ComplexType, 3>{}, Z_ion);

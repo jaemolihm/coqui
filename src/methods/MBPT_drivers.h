@@ -348,9 +348,9 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& thc, ptree const& pt,
  * Called by Python `run_phonon`. Dispatch only: with pt["efield"] = false (default) it forwards to run_lr_calc with the
  * stack g_mskij = (3 n_atom, ns, nk, nb, nb), index m = 3κ+α, so the output (linear_response/mode{m+1}, and the
  * top-level hessian datasets iff lr_hessian is not "none") is that of run_lr. With pt["efield"] = true (q = 0 only)
- * it passes the stack g as the extra static modes of run_lr_efield_calc (born_charges = true) and writes from its results:
- * the per-mode datasets (dump_lr) and the phonon block of the hessian as run_lr does, in linear_response/, and ε∞, Z_E
- * (by run_lr_efield_calc), Z_ph, Z_sym (appended) in linear_response_efield/.
+ * it passes the stack g as the extra static modes of run_lr_efield_calc (born_charges = true), which writes the per-mode
+ * datasets (as run_lr) and ε∞, Z_E; from its results the phonon block of the hessian is written to linear_response/ and
+ * Z_ph, Z_sym are appended to linear_response_efield/.
  * The block is the phonon x phonon electronic part of the force constants only: no ionic, ⟨∂²V_ion⟩ or LO-TO term.
  * It is the exact derivative of the checkpoint's ground-state map only for method none on a bare-G0 checkpoint, HF on
  * HF and GW on scGW; other pairs (GW0 on scGW, Hartree on HF) run and are logged.

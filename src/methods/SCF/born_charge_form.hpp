@@ -129,7 +129,7 @@ inline void add_partner_born_charge(mf::irrep_partners_t const& p, long alpha, n
     for (long n = 0; n < n_disp; ++n) {
       ComplexType x = 0.0;
       for (long m = 0; m < n_disp; ++m) x += D_ph(p.coset[i], n, m) * Pt(m);
-      for (long a = 0; a < p.C.extent(2); ++a) Z_el_kab(n / 3, a, n % 3) -= spin * p.C(alpha, i, a) * x;
+      for (long a = 0; a < Z_el_kab.extent(1); ++a) Z_el_kab(n / 3, a, n % 3) -= spin * p.C(alpha, i, a) * x;
     }
 }
 

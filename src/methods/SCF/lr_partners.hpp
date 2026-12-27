@@ -23,6 +23,7 @@
 
 #include <array>
 #include <memory>
+#include <optional>
 #include <string>
 #include <variant>
 #include <utility>
@@ -33,6 +34,7 @@
 #include "methods/ERI/response_stars.hpp"
 #include "methods/ERI/thc_reader_t.hpp"
 #include "methods/SCF/lr_driver.hpp"
+#include "methods/SCF/lr_hessian.hpp"
 #include "methods/SCF/lr_run_inputs.hpp"
 
 /**
@@ -186,6 +188,27 @@ lr_partner_set find_lr_partners(utils::mpi_context_t<mpi3::communicator>& mpi, t
                                 std::vector<utils::symm_op> const& parent_ops, std::array<double, 3> const& Q,
                                 nda::array_const_view<ComplexType, 5> DeltaH0_mskij);
 
+/**
+ * The partners of a field stack and a phonon stack at Q = 0, one set over n_field + n_phonon modes (the field modes
+ * first), so that equivalent copies of both share H, χ and T_i and can be contracted with each other. Each copy
+ * combines the modes of one stack only, the field copies first in every irrep. The velocity matrix V must be odd under
+ * the transpose (checked); set.eta = +1 is the parity of the phonon copies and of the field sources V^E built from the
+ * field copies, or 0 with `irreps` empty if the phonon stack is not even.
+ *
+ * Called by run_lr_efield_calc with the phonon modes of run_phonon(efield = true). Collective on mpi.comm.
+ *
+ * @param group - [INPUT] the Q = 0 stars of the candidate operations
+ */
+lr_partner_set find_field_phonon_partners(utils::mpi_context_t<mpi3::communicator>& mpi, std::unique_ptr<response_stars> group,
+                                          nda::array_const_view<ComplexType, 5> V_mskij,
+                                          nda::array_const_view<ComplexType, 5> g_mskij);
+
+/// As above on the full-BZ view `thc`, with the parent_response_stars of `parent_ops`
+lr_partner_set find_field_phonon_partners(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_t& thc,
+                                          std::vector<utils::symm_op> const& parent_ops,
+                                          nda::array_const_view<ComplexType, 5> V_mskij,
+                                          nda::array_const_view<ComplexType, 5> g_mskij);
+
 /// What the average of partner_source removed from the source φ, relative to φ.
 struct source_symmetry_error {
   double all_k = 0.0;    ///< sqrt(Σ_i ‖g_i⁻¹ φ(i) - φ_avg‖² / Σ_i ‖φ(i)‖²) over every k of the mesh
@@ -223,7 +246,16 @@ void log_source_symmetry_error(source_symmetry_error const& error, long partner,
  */
 nda::array<ComplexType, 2> rebuild_form(lr_partner_set const& set, std::vector<nda::array<ComplexType, 2>> const& blocks);
 
-/// What the partner path reads from a run, besides the solver settings of lr_params.
+/**
+ * The hessian of the user modes from the hessians between the first partners, one block per irrep: every matrix by
+ * rebuild_form, with herm_* of the rebuilt ones and Delta_mu_improved = 0. A block may have fewer stationary columns
+ * than copies (the leading ones) or none (a plain-only hessian); those entries are zero. Without `stationary` only the
+ * plain matrix is built. Called by run_lr_partners and run_lr_efield_calc after the last solve.
+ */
+lr_hessian_result_t rebuild_hessian(lr_partner_set const& set, std::vector<lr_hessian_result_t> const& blocks, bool stationary);
+
+/// What the partner path reads from a run, besides the solver settings of lr_params. run_lr_efield_calc takes the
+/// output options of its phonon modes in the same form (lr_extra_static_modes).
 struct lr_partner_options {
   // read by partner_path_ineligible_reason
   bool exchange_static_W = false;   ///< method HSEX
@@ -332,6 +364,33 @@ lr_partner_result run_lr_partners(
     std::shared_ptr<utils::mpi_context_t<mpi3::communicator>> const& mpi, thc_reader_t& thc, imag_axes_ft::IAFT& ft,
     std::array<double, 3> const& Q, lr_params const& settings, lr_partner_options const& options,
     std::optional<nda::array<ComplexType, 5>> const& DeltaH0_mskij_root);
+
+/// The response of one first partner on the slots of its H, node-shared on the node of the global root.
+struct lr_partner_response_t {
+  std::optional<math::shm::shared_array<Array_view_4D_t>> DeltaDm_skij, DeltaF_skij;       ///< save_response
+  std::optional<math::shm::shared_array<Array_view_5D_t>> DeltaSigma_tskij, DeltaG_tskij;  ///< save_response, Σ kernel; save_DeltaG
+  std::optional<math::shm::shared_array<Array_view_5D_t>> DeltaSigma_GdW_tskij;            ///< save_response, split_sigma_terms
+  double bytes() const;  ///< of one node
+};
+
+/// What the per-mode output needs of one irrep.
+struct lr_partner_irrep_output_t {
+  mf::irrep_partners_t irrep;
+  partner_rotation_t rotation;
+  std::vector<lr_partner_response_t> partners;  ///< one per copy α of irrep
+};
+
+/// Node-shared copies of the responses held by `ws`, taken right after a partner solve: ΔDm, ΔF, ΔΣ with save_response,
+/// ΔG with save_DeltaG. Collective on mpi.node_comm.
+lr_partner_response_t keep_partner_response(utils::mpi_context_t<mpi3::communicator>& mpi, lr_slot_workspace& ws,
+                                            bool save_response, bool save_DeltaG);
+
+/// Writes the per-mode datasets linear_response/mode{m} of the user modes from the kept partner responses (see the
+/// definition)
+void write_partner_modes(utils::mpi_context_t<mpi3::communicator>& mpi, nda::array<double, 1> const& q_vec,
+                         std::vector<lr_partner_irrep_output_t> const& irrep_outputs, nda::array<long, 1> const& niter,
+                         nda::array<ComplexType, 1> const& Delta_mu, lr_params const& settings, lr_partner_options const& options,
+                         std::array<long, 4> const& shape);
 
 }  // namespace methods
 
