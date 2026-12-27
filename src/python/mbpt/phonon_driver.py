@@ -97,7 +97,7 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
     thc_symmetry : bool
         Use the symmetry among the THC points (default False), as run_lr: pass the THC and ground state of a symmetry-reduced
         (IBZ) mean field, both made with ``thc_symmetry=True``. ``h_int`` is replaced by its full-BZ view in memory,
-        ``recompute_W`` is on and, with ``efield=False``, ``perturbation_symmetry`` is taken where it can be and, for
+        ``recompute_W`` is on, ``perturbation_symmetry`` is taken where it can be and, with ``efield=False`` and
         method "GW", ``w_irrep_blocks`` is on. An option given explicitly wins.
     max_iter, tol, fix_density, iter_alg, precond_method, precond_tol, precond_max_iter, reuse_W, recompute_W,
     screened_interaction_file, save_DeltaG, nbnd_save, w_irrep_blocks
