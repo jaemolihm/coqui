@@ -338,7 +338,7 @@ TEST_CASE("thc_exclude_pairs_k_dependent", "[methods]")
         nda::array<long,2> img(ng, nnr);
         for(long h=0; h<ng; ++h) {
           for(long r=0; r<nnr; ++r) img(h,r) = r;
-          utils::transform_r(symm[h], nda::array<long,1>::zeros({3}), mesh, img(h,all));
+          utils::transform_r(symm[h], mesh, img(h,all));
         }
         nda::array<double,1> Ds(nnr, 0.0);
         Ms() = 0.0;
@@ -377,7 +377,7 @@ TEST_CASE("thc_exclude_pairs_k_dependent", "[methods]")
         nda::array<long,1> img(1);
         for(auto const& op : mf.symm_list()) {
           img(0) = ri(u);
-          utils::transform_r(op, nda::array<long,1>::zeros({3}), mesh, img);
+          utils::transform_r(op, mesh, img);
           orbit.insert(img(0));
         }
         std::vector<long> members;

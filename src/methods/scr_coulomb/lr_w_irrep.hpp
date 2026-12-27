@@ -14,8 +14,6 @@ namespace methods::solvers {
 
 /// Pivot permutations of the symmetry operations `parent` on the THC points of thc, for make_little_group_basis
 inline pivot_symmetry_t lr_w_pivot_symmetry(auto& thc, auto const& parent) {
-  for (auto const& op : parent)
-    utils::check(std::abs(op.ft(0)) + std::abs(op.ft(1)) + std::abs(op.ft(2)) < 1e-9, "LR W blocks require symmorphic operations");
   return make_pivot_permutations(thc, parent);
 }
 

@@ -1080,7 +1080,7 @@ efield_trace_terms contract_efield_terms(utils::mpi_context_t<mpi3::communicator
  *   perturbation_symmetry  unset; true: the partner path, abort if it is not available; false: every k. It takes the
  *                   view of a symmetry-reduced (IBZ) h_int and mean field, made with closed pivots. Available if
  *                   partner_path_ineligible_reason gives no reason (HF, GW0 or GW; GCR; with a W: recompute_W = true;
- *                   nspin = npol = 1; no fractional translations; equal divisions where the point group needs them), the group of the
+ *                   nspin = npol = 1; equal divisions where the point group needs them), the group of the
  *                   k mesh has an operation besides the identity and the velocity matrix obeys one of them; with extra
  *                   modes, the bare vertex is even under the transpose.
  *   response_div_treatment  unset; the div_treatment of the head of the response Δε⁻¹ (ΔW rung and the ΔΣ term that multiplies G),
@@ -1205,6 +1205,7 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& thc, ptree const& pt,
   const long n_extra = extra ? extra->DeltaH0_mskij->shape()[0] : 0;
   lr_partner_set set;
   nda::array<double, 3> R_cart;  // the Cartesian rotations of set.group->operations
+  nda::array<double, 2> t_cart;  // their Cartesian fractional translations
   if (partner_path) {
     auto parent_group = mf::parent_symmetry_from_mf(*mf->parent_mf());
     const auto parent_ops = mf::parent_symmetry_ops(parent_group, *mf);
@@ -1234,7 +1235,15 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& thc, ptree const& pt,
       // the Born charges combine with D^ph(S_g)
       const long n_g = set.group->operations.size();
       R_cart = nda::array<double, 3>(n_g, 3, 3);
-      for (long g = 0; g < n_g; ++g) R_cart(g, nda::ellipsis{}) = parent_group.R_cart(set.parent_operation[g], nda::ellipsis{});
+      t_cart = nda::zeros<double>(n_g, 3);
+      const nda::array<double, 2> latt(mf->lattv());
+      for (long g = 0; g < n_g; ++g) {
+        R_cart(g, nda::ellipsis{}) = parent_group.R_cart(set.parent_operation[g], nda::ellipsis{});
+        // t_cart = Σ_i t_i a_i
+        const auto t = parent_ops[set.parent_operation[g]].translation();
+        for (int a = 0; a < 3; ++a)
+          for (int i = 0; i < 3; ++i) t_cart(g, a) += t(i) * latt(i, a);
+      }
       auto const& S = set.overlaps;
       const double norm = nda::frobenius_norm(nda::matrix<ComplexType>(S(0, nda::range(n_dirs), nda::range(n_dirs))));
       for (long g : set.operations) {
@@ -1404,8 +1413,9 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& thc, ptree const& pt,
     born.emplace();
     const long n_disp = 3 * Z_ion.size();
     if (partner_path) {
-      born->D_ph = mf::displacement_representation(R_cart, nda::array<double, 2>(mf->atomic_positions()),
-                                                   nda::array<int, 1>(mf->atomic_id()), nda::array<double, 2>(mf->lattv()));
+      const nda::array<double, 2> latt(mf->lattv());
+      born->D_ph = mf::displacement_representation(R_cart, t_cart, nda::array<double, 2>(mf->atomic_positions()),
+                                                   nda::array<int, 1>(mf->atomic_id()), latt);
     } else {
       born->D_ph = nda::zeros<ComplexType>(1, n_disp, n_disp);
       for (long n = 0; n < n_disp; ++n) born->D_ph(0, n, n) = 1.0;

@@ -224,6 +224,11 @@ star_W_builder::star_W_builder(utils::mpi_context_t<mpi3::communicator>& mpi, th
     }
   }
   lap("4 static HSEX dWc0 (node-shared parent W)");
+
+  // Step 5: _W_floor, with ||V(q)||_F / Np the RMS element of V(q); 1e-13 is above the round-off of W - V relative to V
+  // (measured 1e-16 where W_c vanishes, AlN without an empty state)
+  const auto V_norm2 = parent_thc.Z_norm2();
+  _W_floor = 1e-13 * std::sqrt(*std::max_element(V_norm2.begin(), V_norm2.end())) / double(n);
 }
 
 void star_W_builder::pack(response_stars const& stars, solvers::lr_w_irrep_cache* cache, lr_W_operands& ops, bool last) {
@@ -394,7 +399,7 @@ void star_W_builder::pack(response_stars const& stars, solvers::lr_w_irrep_cache
     }
   }
   if (last) _dW_tau.reset();
-  check_real_R(comm, defect, "W_c(τ)");
+  check_real_R(comm, defect, "W_c(τ)", _W_floor);
   ops.dW_tR_orbits.emplace(std::move(W_tR));
   lap("1-2 W(t,R) on the orbits from the Dyson solve");
 

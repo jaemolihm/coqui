@@ -145,30 +145,34 @@ irrep_partner_result_t find_irrep_partners(nda::array_const_view<ComplexType, 3>
                                            double residual_limit);
 
 /**
- * The atom at R r_κ for every atom κ, found modulo the lattice and among the atoms of the same species; -1 where there
- * is none.
+ * The atom at R r_κ + t for every atom κ, found modulo the lattice and among the atoms of the same species; -1 where
+ * there is none.
  *
  * Called by displacement_representation.
  *
- * @param R     - [INPUT] (3, 3) Cartesian rotation, x -> R x
+ * @param R     - [INPUT] (3, 3) Cartesian rotation, x -> R x + t_cart
+ * @param t_cart - [INPUT] (3) Cartesian fractional translation of the operation
  * @param pos   - [INPUT] (n_atom, 3) Cartesian atomic positions
  * @param ids   - [INPUT] species of every atom
  * @param latt  - [INPUT] (3, 3) lattice vectors a_i as rows
  */
-std::vector<long> atom_map(nda::array<double, 2> const& R, nda::array<double, 2> const& pos,
-                           nda::array<int, 1> const& ids, nda::array<double, 2> const& latt);
+std::vector<long> atom_map(nda::array<double, 2> const& R, nda::array<double, 1> const& t_cart,
+                           nda::array<double, 2> const& pos, nda::array<int, 1> const& ids,
+                           nda::array<double, 2> const& latt);
 
 /**
  * Representation of the point group on the atomic displacements at Q = 0, one (3 n_atom, 3 n_atom) matrix per operation:
- *   D^ph(S)(κ'β', κβ) = R(β', β) δ_{κ', Sκ},   the row (κ, β) at index 3κ + β.
+ *   D^ph(S)(κ'β', κβ) = R(β', β) δ_{κ', Sκ},   the row (κ, β) at index 3κ + β,  S r_κ = R r_κ + t = r_Sκ.
  *
  * Called by the linear-response drivers for the Born charges, which contract the displacement vertex with the field
  * response of the partners.
  *
- * @param R_cart - [INPUT] (n_ops, 3, 3) Cartesian rotations without fractional translation
+ * @param R_cart - [INPUT] (n_ops, 3, 3) Cartesian rotations
+ * @param t_cart - [INPUT] (n_ops, 3) Cartesian fractional translations, t_cart = Σ_i t_i a_i (symm_op::translation)
  * @param pos, ids, latt - [INPUT] atoms and lattice, as in atom_map
  */
 nda::array<ComplexType, 3> displacement_representation(nda::array<double, 3> const& R_cart,
+                                                       nda::array<double, 2> const& t_cart,
                                                        nda::array<double, 2> const& pos,
                                                        nda::array<int, 1> const& ids,
                                                        nda::array<double, 2> const& latt);

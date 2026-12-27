@@ -364,6 +364,10 @@ private:
   // wfc_k2g: mapping of G-vectors between "kinetic" and  wfc grid 
   std::vector<std::optional<nda::array<int,1>>> wfc_k2g_list;
 
+  // utils::rotation_phases of the k-points of k2g_list / wfc_k2g_list, filled with them; empty where no phase applies
+  std::vector<nda::array<ComplexType,1>> k2g_phase = std::vector<nda::array<ComplexType,1>>(sys.bz().nkpts);
+  std::vector<nda::array<ComplexType,1>> wfc_k2g_phase = std::vector<nda::array<ComplexType,1>>(sys.bz().nkpts);
+
   // shared ptr to pseudopot object. Not constructed here.
   // can be set from the outside to avoid recomputing.
   std::shared_ptr<hamilt::pseudopot> psp;
@@ -427,12 +431,13 @@ private:
       h5_read(*h5file, "/MillerIndices", miller);
       auto& k2g = *(k2g_list[ik]);
       utils::generate_k2g(miller,k2g,fft_mesh);
+      k2g_phase[ik] = nda::array<ComplexType,1>{};
       if(ik >= sys.bz().nkpts_ibz) {
-        nda::array<ComplexType,1> *Xft = nullptr;
         nda::stack_array<double, 3> Gs;
         Gs() = 0; // Gs = ??? , these should be stored in sys! 
         utils::transform_k2g(sys.bz().kp_trev(ik),sys.bz().symm_list[sys.bz().kp_symm(ik)],Gs,fft_mesh,
-                             sys.bz().kpts(sys.bz().kp_to_ibz(ik),nda::range::all),k2g,Xft);
+                             k2g);
+        k2g_phase[ik] = utils::rotation_phases(sys.bz().symm_list[sys.bz().kp_symm(ik)],sys.bz().kp_trev(ik),fft_mesh,k2g);
       }
     }
     if( (OT=='w') and not wfc_k2g_list[ik].has_value() ) {
@@ -447,12 +452,29 @@ private:
            sys.bz().symm_list[sys.bz().kp_symm(ik)],Gs,miller);
       }
       utils::generate_k2g(miller,k2g,wfc_g.mesh());
+      wfc_k2g_phase[ik] = nda::array<ComplexType,1>{};
+      if(ik >= sys.bz().nkpts_ibz) wfc_k2g_phase[ik] = utils::rotation_phases(sys.bz().symm_list[sys.bz().kp_symm(ik)],sys.bz().kp_trev(ik),wfc_g.mesh(),k2g);
       auto fft2g = wfc_g.fft_to_gv();
       for( auto& v : k2g ) {
         v = fft2g(v);  
         utils::check(v >= 0 and v < wfc_g.size(), "wfc_k2g: index out of bounds: {}",v); 
       }
     }
+  }
+
+  // Ok(..., p*npw+i) *= X(i) for every polarization p; nothing to do for an empty X. Called by the readers on the
+  // coefficients read from the IBZ file, before they are scattered onto the grid.
+  template<nda::Array A>
+  static void apply_rotation_phase(A& Ok, nda::array<ComplexType,1> const& X)
+  {
+    long npw = X.size();
+    if(npw == 0) return;
+    long n = Ok.shape()[::nda::get_rank<A> - 1];
+    for(long p0 = 0; p0 < n; p0 += npw)
+      for(long i = 0; i < npw; ++i) {
+        if constexpr (::nda::get_rank<A> == 1) Ok(p0+i) *= X(i);
+        else Ok(nda::range::all,p0+i) *= X(i);
+      }
   }
 
   template<typename Array,
@@ -597,8 +619,7 @@ private:
       nda::array<ComplexType,1> Ok(sys.npol*sys.npw[ik]);
       view Ok_v{{2*sys.npol*sys.npw[ik]},reinterpret_cast<RealType*>(Ok.data())};
       h5_read(*h5file, "/evc", Ok_v, std::tuple{m,all});
-      // MAM: fractional translations!!!
-      //if(ik >= sys.bz().nkpts_ibz and ft>0) Ok(all) *= Xft(all);
+      apply_rotation_phase(Ok, (OT=='w') ? wfc_k2g_phase[ik] : k2g_phase[ik]);
       if(OT=='w')
         utils::check(wfc_k2g_list[ik].has_value(), "Uninitialized state.");
       else 
@@ -654,8 +675,7 @@ private:
 // use fallback allocator
       nda::array<ComplexType,2> Ok(nb_eff,sys.npol*npw);
       read_evc(b_rng_eff,npw,Ok);
-      // MAM: fractional translations!!!
-      //if(ik >= sys.bz().nkpts_ibz and ft>0) Ok(all) *= Xft(all);
+      apply_rotation_phase(Ok, (OT=='w') ? wfc_k2g_phase[ik] : k2g_phase[ik]);
       if(OT=='w')
         utils::check(wfc_k2g_list[ik].has_value(), "Uninitialized state.");
       else
@@ -714,8 +734,7 @@ private:
       // reading all polarizations for efficiency, at the expense of more memory
       nda::array<ComplexType,2> Ok(nb_eff,sys.npol*npw);
       read_evc(b_rng_eff,npw,Ok);
-      // MAM: fractional translations!!!
-      //if(ik >= sys.bz().nkpts_ibz and ft>0) Ok(all) *= Xft(all);
+      apply_rotation_phase(Ok, (OT=='w') ? wfc_k2g_phase[ik] : k2g_phase[ik]);
       if(OT=='w')
         utils::check(wfc_k2g_list[ik].has_value(), "Uninitialized state.");
       else

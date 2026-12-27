@@ -107,8 +107,8 @@ def run_phonon(params, h_int, q_vec, method, efield=False, hessian="none",
         "gygi_closed" instead of "gygi" with thc_symmetry=True).
         See run_lr, and run_lr_efield for ``efield=True``.
     perturbation_symmetry : bool or None
-        As run_lr (default None: thc_symmetry; True needs thc_symmetry=True). With ``efield=True`` as in
-        run_lr_efield, for the field and the phonon modes together.
+        As run_lr (default None: thc_symmetry; True needs thc_symmetry=True; with fractional translations the partner
+        path needs q = 0). With ``efield=True`` as in run_lr_efield, for the field and the phonon modes together.
     save_response : bool
         Write the per-mode response arrays DeltaDm, DeltaF and DeltaSigma (default True). False: they are not written;
         the hessian, niter and the other datasets are unchanged.
