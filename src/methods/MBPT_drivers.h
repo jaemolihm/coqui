@@ -22,7 +22,6 @@
 #ifndef METHODS_MBPT_DRIVERS_H
 #define METHODS_MBPT_DRIVERS_H
 
-#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -40,6 +39,7 @@
 #include "methods/mb_state/mb_state.hpp"
 #include "methods/SCF/lr_driver.hpp"
 #include "methods/SCF/lr_hessian.hpp"
+#include "methods/SCF/lr_partners.hpp"
 
 namespace mpi3 = boost::mpi3;
 namespace methods
@@ -298,13 +298,6 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
 /// Drop the W operands and eps^-1 heads kept by run_lr_calc or run_lr_efield_calc with reuse_W = true. No-op if none is kept.
 void release_lr_W_cache();
 
-/// Labels of an A2 solve of run_lr_efield_calc that chkpt::dump_lr records and only that driver knows.
-struct lr_efield_solve_labels {
-  bool hartree = false, exchange = false;  ///< kernel rungs of the solve (dump_lr include_hartree, include_exchange)
-  std::string gw_mode;                     ///< "full" | "fixed_W" | "none" (dump_lr gw_mode)
-  std::string precond_method;              ///< "HSEX", or empty if the solve is not preconditioned (dump_lr precond_method)
-};
-
 /**
  * Extra static-source modes that run_lr_efield_calc solves in its phase A2 hessian batch after the three field modes
  * (mode 3 + m is slice m of the stack). They are solved with the field kernel at fixed μ, ΔH0 = slice, no ΔH(iω).
@@ -315,13 +308,10 @@ struct lr_extra_static_modes {
   /// true: the hessian columns of the extra modes are stationary too (one extra Dyson solve each); false: only the
   /// three field columns are
   bool stationary_hessian = false;
-  /// Called on every rank after the solve of extra mode m (0-based) with its iteration count, ΔG(τ), ΔDm, ΔF and ΔΣ(τ)
-  /// (nullptr for a Σ-free kernel), before the next solve; ΔG(τ) is always filled
-  std::function<void(long m, long niter, math::shm::shared_array<nda::array_view<ComplexType, 5>> const& sDeltaG_tskij,
-                     math::shm::shared_array<nda::array_view<ComplexType, 4>> const& sDeltaDm_skij,
-                     math::shm::shared_array<nda::array_view<ComplexType, 4>> const& sDeltaF_skij,
-                     math::shm::shared_array<nda::array_view<ComplexType, 5>> const* pDeltaSigma, lr_efield_solve_labels const&)>
-      on_solve;
+  /// true: ΔG(τ) is written with each extra mode
+  bool save_DeltaG = false;
+  /// where the extra modes are written: output, nbnd_save, save_response and replace_lr_results are read
+  lr_partner_options output;
 };
 
 /// What run_lr_efield_calc returns besides the linear_response_efield/ datasets it writes.
@@ -344,16 +334,12 @@ struct lr_efield_output {
  *                 "GW"), max_iter, tol, iter_alg.*, reuse_W, recompute_W, screened_interaction_file, h0_source,
  *                 input_type, input_iter, born_charges; the key list is on the definition in SCF/lr_efield.cpp.
  * @param extra  - [INPUT] std::nullopt: the field-only run of run_lr_efield. Set (by run_phonon_calc): the extra static
- *                 modes are solved in phase A2 and handed to extra->on_solve (see lr_extra_static_modes)
- * @param bare_vertex_mkij - [INPUT] std::nullopt: with born_charges, Z_E contracts a bare vertex that the driver computes
- *                 itself (orbitals::bare_eph_vertex). Set (requires born_charges; every rank must pass it): that vertex,
- *                 spin 0, (3 n_atom, nk, nb, nb) on every k, read on the global root only (run_phonon_calc passes it with
- *                 `extra`, whose modes use the three-direction path)
+ *                 modes are solved in phase A2 and written by the driver (see lr_extra_static_modes); with born_charges
+ *                 they are the bare vertex (3 n_atom modes), which Z_E contracts instead of building its own
  * @return the hessian of all modes, the extra-mode iteration counts, Z_ion and Z_el (see lr_efield_output)
  */
 lr_efield_output run_lr_efield_calc(thc_reader_t& thc, ptree const& pt,
-                                    std::optional<lr_extra_static_modes> const& extra = std::nullopt,
-                                    std::optional<nda::array_const_view<ComplexType, 4>> const& bare_vertex_mkij = std::nullopt);
+                                    std::optional<lr_extra_static_modes> const& extra = std::nullopt);
 
 /**
  * Phonon linear response at wavevector q = `q_vec`: the 3 n_atom bare phonon perturbations g_κα(q) of

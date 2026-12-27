@@ -2382,18 +2382,9 @@ run_phonon_calc(eri_t &eri, ptree const& pt, nda::array<double, 1> const& q_vec)
   // 4. efield = true: the stack is the extra static modes of the run_lr_efield_calc phases (the phonon modes 3 + 3κ + β)
   //    The efield run drives the kernel, the hessian, fix_density and the preconditioner itself, and rejects those keys
   ptree pt_efield(pt);
-  for (auto key : {"fix_density", "lr_hessian", "precond_method", "efield", "thc_symmetry"})
+  for (auto key : {"fix_density", "lr_hessian", "precond_method", "efield"})
     if (io::check_child_exists(pt_efield, key)) pt_efield.erase(key);
   pt_efield.put("born_charges", true);  // Z_E and Z_ion (Z_ph, Z_sym need Z_κ; Z_E is checked against H_plain below)
-  // The head of the response Δε⁻¹ of a GW run with thc_symmetry is chosen here: the efield phases, which get no
-  // thc_symmetry key, take the option response_div_treatment as it is
-  if (method == "GW" && io::get_value_with_default<bool>(pt, "thc_symmetry", false)) {
-    const auto input_grp = io::get_value_with_default<std::string>(pt, "input_type", "scf");
-    const auto response_div = select_response_div_treatment(
-        io::tolower_copy(io::get_value_with_default<std::string>(pt, "response_div_treatment", "")),
-        read_div_treatment(*mpi, prefix + ".mbpt.h5", input_grp), /*thc_symmetry=*/true);
-    if (!response_div.empty()) pt_efield.put("response_div_treatment", response_div);
-  }
   const bool save_DeltaG = io::get_value_with_default<bool>(pt, "save_DeltaG", false);
   const bool save_response = io::get_value_with_default<bool>(pt, "save_response", true);
   std::optional<long> nbnd_save;
@@ -2403,33 +2394,16 @@ run_phonon_calc(eri_t &eri, ptree const& pt, nda::array<double, 1> const& q_vec)
   const bool phonon_block_stationary = hessian == "symmetric";  // true: the phonon columns of the hessian are stationary
   const long n_modes = sg_mskij.shape()[0];                     // 3 n_atom
 
-  // 4.1 Each phonon solve to linear_response/mode{m+1}, as run_lr (Δμ = 0: no fix_density)
+  // 4.1 The driver writes each phonon solve to linear_response/mode{m+1}, as run_lr (Δμ = 0: no fix_density)
   lr_extra_static_modes extra;
   extra.DeltaH0_mskij = &sg_mskij;
   extra.stationary_hessian = phonon_block_stationary;
-  using sArray_5D_t = math::shm::shared_array<nda::array_view<ComplexType, 5>>;
-  using sArray_4D_t = math::shm::shared_array<nda::array_view<ComplexType, 4>>;
-  bool results_dropped = false;  // true once the groups of earlier runs are deleted, at the first solve
-  extra.on_solve = [&](long m, long niter, sArray_5D_t const& sDeltaG_tskij, sArray_4D_t const& sDeltaDm_skij,
-                       sArray_4D_t const& sDeltaF_skij, sArray_5D_t const* pDeltaSigma,
-                       lr_efield_solve_labels const& labels) {
-    app_log(1, "  phonon mode {} (atom {}, direction {}): {} iterations", m, m / 3, m % 3, niter);
-    if (!results_dropped) {
-      chkpt::drop_lr_result_groups(mpi->comm, output, ft);
-    }
-    results_dropped = true;
-    const sArray_5D_t* no_DeltaSigma2 = nullptr;  // no split-term ΔΣ
-    const sArray_4D_t* no_DeltaVcorr = nullptr;   // no IBC correction
-    chkpt::dump_lr(mpi->comm, output + ".mbpt.h5", q_vec, sDeltaG_tskij, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma,
-                   ComplexType(0.0), niter, labels.hartree, labels.exchange, no_DeltaSigma2, no_DeltaVcorr,
-                   std::optional<long>(m + 1), save_DeltaG, nbnd_save, labels.gw_mode, labels.precond_method,
-                   std::nullopt, /*exclude_hartree_head=*/false, save_response);
-  };
-  // The bare vertex of Z_E is the stack already built, spin 0; passed on every rank: run_lr_efield_calc skips the
-  // collective vertex build only if all ranks do
-  decltype(nda::range::all) all;
-  std::optional<nda::array_const_view<ComplexType, 4>> bare_vertex_mkij(sg_mskij.local()(all, 0, nda::ellipsis{}));
-  auto out = run_lr_efield_calc(eri.corr_eri->get(), pt_efield, extra, bare_vertex_mkij);
+  extra.save_DeltaG = save_DeltaG;
+  extra.output.output = output;
+  extra.output.nbnd_save = nbnd_save;
+  extra.output.save_response = save_response;
+  extra.output.replace_lr_results = true;
+  auto out = run_lr_efield_calc(eri.corr_eri->get(), pt_efield, extra);
 
   // 4.2 On the root (out.Z_el is filled there only): the phonon x phonon block of the hessian as run_lr writes it, and
   //     Z_ph^el(κ, a, β) = -Re H_plain[a, 3+3κ+β], Z_sym^el(κ, a, β) = -Re H_sym[3+3κ+β, a] (the hessian omits the 1/Ω

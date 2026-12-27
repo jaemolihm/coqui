@@ -31,6 +31,7 @@ import numpy as np
 from mpi4py import MPI
 
 from .lr_driver import _as_complex
+from .mbpt_driver import _full_bz_h_int
 
 _METHODS = ("none", "Hartree", "HF", "GW0", "GW")
 # Not options: perturbation_symmetry chooses the path and its settings
@@ -59,7 +60,8 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
         ``input_iter``, ``h0_source``, as run_lr.
     h_int : ThcCoulomb
         THC Coulomb integrals of a full-BZ, npol = 1 mean field that carries ``Orbitals/v0_skxij`` (on the
-        partner path: of its symmetry-reduced counterpart). With a symmetry-reduced ground state the in-memory view
+        partner path: of its symmetry-reduced counterpart, or its view; with thc_symmetry or perturbation_symmetry=True
+        the view of a symmetry-reduced input is taken here). With a symmetry-reduced ground state the in-memory view
         ``h_int.full_bz_view(mf.full_bz_view())`` with ``recompute_W=True`` (required for GW0 and GW) solves the three
         field directions on the full BZ: the IBZ checkpoint is expanded in memory and no unfolded h5 file is written.
     method : {"none", "Hartree", "HF", "GW0", "GW"}
@@ -183,6 +185,9 @@ def run_lr_efield(params, h_int, method="GW0", max_iter=50, tol=1e-8, iter_alg=N
     if response_div_treatment is not None:
         efield_params["response_div_treatment"] = str(response_div_treatment)
 
+    # the symmetry-reduced input is solved through its in-memory full-BZ view
+    if thc_symmetry or (perturbation_symmetry and h_int.nkpts_ibz() < h_int.nkpts()):
+        h_int = _full_bz_h_int(h_int, "run_lr_efield")
     from coqui._lib.mbpt_module import run_lr_efield as run_lr_efield_cpp
     run_lr_efield_cpp(json.dumps(efield_params), h_int)
 

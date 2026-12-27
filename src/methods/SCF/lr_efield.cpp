@@ -46,6 +46,7 @@
 #include "methods/SCF/lr_star_W.hpp"
 #include "methods/SCF/lr_dyson.hpp"
 #include "methods/SCF/simple_dyson.h"
+#include "methods/tools/chkpt_utils.h"
 #include "methods/MBPT_drivers.h"
 #include "hamiltonian/pseudo/pseudopot.h"
 #include "orbitals/eph_vertex.h"
@@ -522,6 +523,22 @@ struct efield_run {
     p.save_DeltaG = n_extra > 0;
   }
 
+  /// Writes the solve of extra mode m, held by `ws`, to linear_response/mode{m+1} of the output, in the layout of run_lr;
+  /// the first call deletes the results of earlier runs if asked. Called by phase_A2 right after that solve. Collective.
+  void dump_extra_mode(lr_extra_static_modes const& extra, lr_slot_workspace& ws, long m, long niter) const {
+    app_log(1, "  phonon mode {} (atom {}, direction {}): {} iterations", m, m / 3, m % 3, niter);
+    auto const& output = extra.output;
+    if (m == 0 && output.replace_lr_results) chkpt::drop_lr_result_groups(mpi->comm, output.output, ft);
+    const math::shm::shared_array<Array_view_5D_t>* no_DeltaSigma2 = nullptr;  // no split-term ΔΣ
+    const math::shm::shared_array<Array_view_4D_t>* no_DeltaVcorr = nullptr;   // no IBC correction
+    chkpt::dump_lr(mpi->comm, output.output + ".mbpt.h5", q_vec, ws.sDeltaG_tskij, ws.sDeltaDm_skij, ws.sDeltaF_skij,
+                   ws.Sigma(), ComplexType(0.0), niter, kernel_a.hartree, kernel_a.exchange, no_DeltaSigma2, no_DeltaVcorr,
+                   std::optional<long>(m + 1), extra.save_DeltaG, output.nbnd_save,
+                   kernel_a.sigma_G_dW ? "full" : kernel_a.sigma_dG_W ? "fixed_W" : "none",
+                   res.precond_method != "none" ? res.precond_method : std::string(), std::nullopt,
+                   /*exclude_hartree_head=*/false, output.save_response);
+  }
+
   /// The phases, called by run_lr_efield_calc in this order (see the definitions)
   void phase_A1(std::optional<lr_driver>& driver_a, lr_slot_workspace& ws, std::optional<sArray_5D_t>& opt_sB);
   void phase_Sigma2(lr_slot_workspace& ws, sArray_5D_t const& sB_wskij, std::optional<sArray_5D_t>& opt_sSigma2);
@@ -748,15 +765,11 @@ void efield_run::phase_A2(std::optional<lr_driver>& driver_a, lr_slot_workspace&
     hessian.store_mode(alpha, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma, &sDeltaG_tskij);
     mpi->comm.barrier();
   }
-  const lr_efield_solve_labels labels{.hartree = kernel_a.hartree,
-                                      .exchange = kernel_a.exchange,
-                                      .gw_mode = kernel_a.sigma_G_dW ? "full" : kernel_a.sigma_dG_W ? "fixed_W" : "none",
-                                      .precond_method = res.precond_method != "none" ? res.precond_method : std::string()};
   // 7.5 Extra modes: static source ΔH0 = slice m, no ΔH(iω); no fix_density, as for the fields
   p.tol = settings.tol;
   for (long m = 0; m < n_extra; ++m) {
     out.niter_extra(m) = solve_mode(n_copy + m);
-    extra->on_solve(m, out.niter_extra(m), sDeltaG_tskij, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma, labels);
+    dump_extra_mode(*extra, ws, m, out.niter_extra(m));
     hessian.store_mode(n_copy + m, sDeltaDm_skij, sDeltaF_skij, pDeltaSigma, &sDeltaG_tskij);
     mpi->comm.barrier();
   }
@@ -998,11 +1011,12 @@ efield_trace_terms contract_efield_terms(utils::mpi_context_t<mpi3::communicator
  *                   Z_star (n_atom, 3, 3), Z_sum_rule (3, 3) = Σ_κ Z*, Z_el_imag_max, and on the partner path Z_sym_defect.
  *                   Needs nspin = 1 and the vloc_radial/z_valence data of the mean-field h5 (those of Python
  *                   compute_bare_eph_vertex).
- *   thc_symmetry    false; true needs the symmetry-reduced mean field and THC. recompute_W then defaults to true and, unless
+ *   thc_symmetry    false; true needs the full-BZ view of the symmetry-reduced mean field and THC (Python takes it from a
+ *                   symmetry-reduced h_int). recompute_W then defaults to true and, unless
  *                   perturbation_symmetry is given, so is the path: the partner path if it is available (below), else the
  *                   in-memory full-BZ view of the input with the three directions; the reason is logged.
  *   perturbation_symmetry  unset; true: the partner path, abort if it is not available; false: every k. It takes the
- *                   symmetry-reduced (IBZ) h_int and mean field, made with closed pivots. Available if
+ *                   view of a symmetry-reduced (IBZ) h_int and mean field, made with closed pivots. Available if
  *                   partner_path_ineligible_reason gives no reason (HF, GW0 or GW; GCR; with a W: recompute_W = true;
  *                   nspin = npol = 1; no fractional translations; equal divisions where the point group needs them), the group of the
  *                   k mesh has an operation besides the identity and the velocity matrix obeys one of them, and there are
@@ -1016,8 +1030,7 @@ efield_trace_terms contract_efield_terms(utils::mpi_context_t<mpi3::communicator
  * extra->DeltaH0_mskij, in the same hessian batch as the three field modes and after them (modes 0..2 are the fields, 3 + m
  * the extra modes): static source ΔH0 = slice m, no ΔH(iω), the field kernel at fixed μ (no fix_density), as the field
  * solves.
- *   - After each extra-mode solve the driver calls extra->on_solve (m, iteration count, ΔG(τ), ΔDm, ΔF, ΔΣ(τ) and the
- *     solve's lr_efield_solve_labels); the driver itself writes nothing of the extra modes.
+ *   - Each extra-mode solve is written to linear_response/mode{m+1} of extra->output, as run_lr writes a mode.
  *   - The hessian columns of the extra modes are stationary only if extra->stationary_hessian; the three field columns
  *     always are. The returned hessian covers all 3 + n_extra modes; extra mode m is mode 3 + m.
  *   - Cost: n_extra more full-kernel solves, and the hessian's ΔΣ/ΔG ω stores grow from 3 to 3 + n_extra modes.
@@ -1031,11 +1044,10 @@ efield_trace_terms contract_efield_terms(utils::mpi_context_t<mpi3::communicator
  *
  * @return the hessian of the directions (and of the extra modes), the extra-mode iteration counts, Z_ion and Z^el
  */
-lr_efield_output run_lr_efield_calc(thc_reader_t& orig_thc, ptree const& pt,
-                                    std::optional<lr_extra_static_modes> const& extra,
-                                    std::optional<nda::array_const_view<ComplexType, 4>> const& bare_vertex_mkij) {
-  auto orig_mf = orig_thc.MF();
-  auto& mpi = orig_thc.mpi();
+lr_efield_output run_lr_efield_calc(thc_reader_t& thc, ptree const& pt,
+                                    std::optional<lr_extra_static_modes> const& extra) {
+  auto mf = thc.MF();
+  auto& mpi = thc.mpi();
   efield_stage_timer lap;
   const std::array<double, 3> Q = {0.0, 0.0, 0.0};
 
@@ -1044,24 +1056,13 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& orig_thc, ptree const& pt,
   const bool with_extra = extra.has_value();  // true only if called by run_phonon_calc (efield = True)
   bool partner_path = options.perturbation_symmetry.value_or(options.thc_symmetry);  // the partner path is asked for
   const bool partner_path_required = options.perturbation_symmetry.value_or(false);  // true: abort instead of taking every k
-  utils::check(!(options.thc_symmetry || partner_path) || orig_mf->nkpts_ibz() < orig_mf->nkpts(),
-               "run_lr_efield_calc: {} needs a symmetry-reduced mean field and THC (nkpts_ibz < nkpts), not its full-BZ view or "
-               "an unfolded one; nkpts_ibz = nkpts = {}. Use the IBZ mean field and its THC, or run without it on the full-BZ "
-               "input.", partner_path_required ? "perturbation_symmetry" : "thc_symmetry", orig_mf->nkpts());
-  if (options.thc_symmetry) orig_thc.check_V_symmetry();
-  std::shared_ptr<mf::MF> full_mf_owner;
-  std::optional<thc_reader_t> full_thc_owner;
+  utils::check(!(options.thc_symmetry || partner_path) || mf->is_parent_unfold_view(),
+               "run_lr_efield_calc: {} needs a symmetry-reduced mean field and THC (nkpts_ibz < nkpts) or their full-BZ view; "
+               "this input is a full BZ of its own (nkpts_ibz = nkpts = {}).",
+               partner_path_required ? "perturbation_symmetry" : "thc_symmetry", mf->nkpts());
+  if (options.thc_symmetry) thc.check_V_symmetry();
+  if (options.born_charges && mf->is_parent_unfold_view()) mf::check_full_bz_projectors(*mf->parent_mf());
   lap("1.1 input parse");
-  if (partner_path || options.thc_symmetry) {
-    if (options.born_charges) mf::check_full_bz_projectors(*orig_mf);
-    mf::check_unfoldable(*orig_mf, "run_lr_efield_calc");
-    full_mf_owner = std::make_shared<mf::MF>(mf::bdft::bdft_readonly(orig_mf));
-    full_thc_owner.emplace(thc_reader_t::make_parent_unfold_view(full_mf_owner, orig_thc));
-    app_log(2, "run_lr_efield_calc: unfold-free Γ parent view active ({} IBZ -> {} full k/q, zero unfolded HDF5 files)",
-            orig_mf->nkpts_ibz(), orig_mf->nkpts());
-  }
-  auto mf = full_mf_owner ? full_mf_owner : orig_mf;
-  thc_reader_t& thc = full_thc_owner ? *full_thc_owner : orig_thc;
   utils::check(mf->nkpts() == mf->nkpts_ibz(),
                "run_lr_efield_calc: the mean field is symmetry-reduced (nkpts_ibz = {} < nkpts = {}). Pass "
                "thc_symmetry = true, or h_int.full_bz_view(mean_field.full_bz_view()) with recompute_W = true, or unfold "
@@ -1103,18 +1104,12 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& orig_thc, ptree const& pt,
   // requirements of the bare vertex (NCPP, vloc_radial/z_valence, diagonal D)
   nda::array<double, 1> Z_ion;
   if (options.born_charges) Z_ion = hamilt::valence_charges_of_atoms(mpi->comm, mf->filename());
-  utils::check(options.born_charges || !bare_vertex_mkij.has_value(),
-               "run_lr_efield_calc: bare_vertex_mkij is the vertex of Z_E and needs born_charges.");
-  utils::check(!bare_vertex_mkij.has_value() || !mpi->comm.root() ||
-                   (bare_vertex_mkij->shape() == std::array<long, 4>{3 * Z_ion.size(), mf->nkpts_ibz(), mf->nbnd(), mf->nbnd()}),
-               "run_lr_efield_calc: bare_vertex_mkij must have the shape (3 n_atom, nk, nb, nb) = ({}, {}, {}, {}).",
-               3 * Z_ion.size(), mf->nkpts_ibz(), mf->nbnd(), mf->nbnd());
   if (with_extra) {
     auto const shape_extra = extra->DeltaH0_mskij->shape();
     utils::check(shape_extra[1] == mf->nspin() && shape_extra[2] == mf->nkpts_ibz() && shape_extra[3] == mf->nbnd() &&
-                     shape_extra[4] == mf->nbnd() && static_cast<bool>(extra->on_solve),
-                 "run_lr_efield_calc: the extra modes need a stack (n_extra, {}, {}, {}, {}) and a callback.",
-                 mf->nspin(), mf->nkpts_ibz(), mf->nbnd(), mf->nbnd());
+                     shape_extra[4] == mf->nbnd() && (!options.born_charges || shape_extra[0] == 3 * Z_ion.size()),
+                 "run_lr_efield_calc: the extra modes need a stack (n_extra, {}, {}, {}, {}), with born_charges the "
+                 "bare vertex, n_extra = 3 n_atom.", mf->nspin(), mf->nkpts_ibz(), mf->nbnd(), mf->nbnd());
   }
 
   utils::TimerManager init_timer;
@@ -1125,7 +1120,7 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& orig_thc, ptree const& pt,
   const double spin_factor = (ns == 1 && mf->npol() == 1) ? 2.0 : 1.0;
   nda::array<double, 1> k_weight(mf->k_weight());
   const double U_MB = double(nw) * ns * nk * nb * nb * 16.0 / 1e6;
-  lap("1.2 checks, parent view and MF/THC setup");
+  lap("1.2 checks and MF/THC setup");
 
   // 2. v0 as three sources (a, s, k, nb, nb), node-shared; released after the last phase X
   std::optional<sArray_5D_t> opt_V_mskij;
@@ -1147,7 +1142,7 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& orig_thc, ptree const& pt,
   lr_partner_set set;
   nda::array<double, 3> R_cart;  // the Cartesian rotations of set.group->operations
   if (partner_path) {
-    auto parent_group = mf::parent_symmetry_from_mf(*orig_mf);
+    auto parent_group = mf::parent_symmetry_from_mf(*mf->parent_mf());
     const auto parent_ops = mf::parent_symmetry_ops(parent_group, *mf);
     std::string reason;
     if (with_extra) reason = "run_phonon (efield = True) adds phonon modes, which are not solved on partners";
@@ -1301,7 +1296,7 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& orig_thc, ptree const& pt,
   } else if (has_sigma) {
     init_timer.start("LR_INIT_LOAD_W");
     W.ops = std::make_shared<lr_W_operands>();
-    W_builder.emplace(*mpi, orig_thc, thc, ft, state.opt_sG_tskij->local(), equilibrium_div, *set.group, W_needs.W_full,
+    W_builder.emplace(*mpi, thc.parent_thc(), thc, ft, state.opt_sG_tskij->local(), equilibrium_div, *set.group, W_needs.W_full,
                       *W.ops);
     W_builder->pack(*set.group, w_blocks.get(), *W.ops, /*last=*/star_sets.size() == 1);
     if (star_sets.size() == 1) W_builder.reset();
@@ -1418,8 +1413,9 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& orig_thc, ptree const& pt,
 
     // The bare ionic vertex g at the slots of this set, spin 0 (born_charges needs nspin = 1), read on the root only
     if (born) {
-      if (bare_vertex_mkij) {
-        if (mpi->comm.root()) born->g_mkij.emplace(*bare_vertex_mkij);
+      if (with_extra) {  // the extra modes are the bare vertex
+        decltype(nda::range::all) all;
+        if (mpi->comm.root()) born->g_mkij.emplace(extra->DeltaH0_mskij->local()(all, 0, nda::ellipsis{}));
       } else {
         born->g_mkij.reset();
         g_root_skij = orbitals::bare_eph_vertex(*mf, run.q_vec, stars ? stars->k.representatives : std::vector<long>{});
