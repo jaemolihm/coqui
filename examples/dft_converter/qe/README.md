@@ -57,9 +57,10 @@ downfolding/embedding:
    pw.x < svo.coqui.nscf.in > svo.coqui.nscf.out 
    ```
    It is crucial to enable space-group symmetries (default in `QE`), which will reduce the
-   memory requirements and computational cost in subsequent `CoQui` calculations. Note that
-   setting `force_symmorphic = .true.` is necessary since `CoQui` currently does not support
-   non-symmorphic symmetries.
+   memory requirements and computational cost in subsequent `CoQui` calculations. Operations with
+   fractional translations are supported on CPU. Set `force_symmorphic = .true.` for embedding (DMFT)
+   projectors, THC or the Hartree potential on GPU, and linear response with `perturbation_symmetry`
+   at Q != 0.
 
 #### Step 3: Converting NSCF Outputs into an `CoQui` Readable Format
 1. Run `pw2coqui.x` to convert the outputs of the `svo.coqui.nscf.in`

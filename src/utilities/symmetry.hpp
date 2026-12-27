@@ -42,16 +42,160 @@ namespace utils
 // ends only at a gap of at least this.
 constexpr double degenerate_eigval_tol = 1e-4;
 
+// A multiplet is split by the band window when max |D D^dagger - 1| of the rotation matrix D on its block exceeds
+// multiplet_unitarity_tol. Measured on the test fixtures: a split multiplet gives 0.57-1.0, closed multiplets
+// give <= 3e-7 (loose QE convergence).
+constexpr double multiplet_unitarity_tol = 1e-3;
 
+// Degenerate groups of the sorted eigenvalues ev(0..n-1) of one k-point: a group is a maximal run of bands whose
+// adjacent gaps |e_i - e_{i-1}| are all below degenerate_eigval_tol, so a chain of levels spaced below the tolerance
+// is one group even if its total spread exceeds it. Returns the group boundaries {0, b_1, ..., n}: group g is
+// the band range [bounds[g], bounds[g+1]). The one partition used by generate_dmatrix (blocks of D),
+// mf::nbnd_k_from_eigvals (cutoff at a group boundary) and mf::drop_nonunitary_top_multiplets (unitarity probe);
+// callers pass the spin-0 eigenvalues of the active bands of one IBZ k-point.
+inline std::vector<int> degenerate_group_bounds(nda::ArrayOfRank<1> auto const& ev)
+{
+  long n = ev.extent(0);
+  std::vector<int> bounds{0};
+  for(long ib = 1; ib < n; ++ib)
+    if(std::abs(ev(ib) - ev(ib - 1)) >= degenerate_eigval_tol) bounds.push_back(int(ib));
+  if(n > 0) bounds.push_back(int(n));
+  return bounds;
+}
+
+// Smallest group boundary >= n of the levels ev: the number of bands that holds the first n and whole multiplets,
+// -1 if n exceeds the number of levels. Used for every band count of keep_multiplets that is extended upwards
+// (MF::closed_nbnd_k, the delta-psi source window of add_augmentation_dpsi).
+inline long degenerate_gap_up(nda::ArrayOfRank<1> auto const& ev, long n)
+{
+  for(int b : degenerate_group_bounds(ev))
+    if(b >= n) return b;
+  return -1;
+}
+
+
+// Space group operation S = {R|t}: r -> R r + t, in crystal coordinates. t = -ft (translation()).
 struct symm_op
 {
   // rotation
   nda::stack_array<double, 3, 3> R;
   // inverse rotation
   nda::stack_array<double, 3, 3> Rinv;
-  // fractional translation
+  // fractional translation, as stored in the QE and CoQui files
   nda::stack_array<double, 3> ft;
+
+  // t = -ft. The only place that turns the file convention into the translation of the operation.
+  nda::stack_array<double, 3> translation() const {
+    nda::stack_array<double, 3> t;
+    for (int i = 0; i < 3; ++i) t(i) = -ft(i);
+    return t;
+  }
 };
+
+inline bool has_translation(symm_op const& S) {
+  return std::abs(S.ft(0)) > 1e-12 or std::abs(S.ft(1)) > 1e-12 or std::abs(S.ft(2)) > 1e-12;
+}
+
+inline bool has_translation(std::vector<symm_op> const& ops) {
+  return std::any_of(ops.begin(), ops.end(), [](symm_op const& S) { return has_translation(S); });
+}
+
+// S^-1 = {R^-1 | -R^-1 t}
+inline symm_op inverse(symm_op const& S) {
+  symm_op Sinv{S.Rinv, S.R, S.ft};
+  for (int i = 0; i < 3; ++i)
+    Sinv.ft(i) = -(S.Rinv(i, 0) * S.ft(0) + S.Rinv(i, 1) * S.ft(1) + S.Rinv(i, 2) * S.ft(2));
+  return Sinv;
+}
+
+/**
+ * Appends the operation (R, ft) read from a mean-field file to ops, keeping the identity first. Called by the loaders of
+ * the symmetry list (QE xml, QE h5, bdft). ft is rounded to the nearest multiple of 1/12 (within 1e-5, else abort):
+ * QE finds ft from the atomic positions, and an error of 1e-6 in ft is a phase error 2 pi G 1e-6 of a plane wave.
+ * Returns true if the operation is the identity, for the loader's check that the list contains it.
+ */
+inline bool append_symm_op(std::vector<symm_op>& ops, nda::stack_array<double, 3, 3> const& R,
+                           nda::stack_array<double, 3> ft) {
+  for (int i = 0; i < 3; ++i) {
+    double k = std::round(12.0 * ft(i));
+    utils::check(std::abs(ft(i) - k / 12.0) <= 1e-5,
+                 "append_symm_op: fractional translation ({},{},{}) is not a multiple of 1/12 (to 1e-5). Check the "
+                 "atomic positions of the mean-field input.", ft(0), ft(1), ft(2));
+    ft(i) = k / 12.0 + 0.0;  // + 0.0: no negative zero
+  }
+  bool identity = true;
+  for (int i = 0; i < 3; ++i)
+    for (int j = 0; j < 3; ++j) identity = identity and std::abs(R(i, j) - (i == j ? 1.0 : 0.0)) < 1e-6;
+  if (identity) {
+    utils::check(std::abs(ft(0)) + std::abs(ft(1)) + std::abs(ft(2)) < 1e-12,
+                 "append_symm_op: identity operation has non-zero ft:({},{},{})", ft(0), ft(1), ft(2));
+    if (ops.size() == 0)
+      ops.emplace_back(symm_op{R, R, ft});
+    else {
+      ops.emplace_back(ops[0]);
+      ops[0].R = R;
+      ops[0].Rinv = R;
+      ops[0].ft = ft;
+    }
+  } else {
+    nda::matrix<double> Rinv(3, 3);
+    Rinv = R;
+    nda::inverse3_in_place(Rinv);
+    ops.emplace_back(symm_op{R, Rinv, ft});
+  }
+  return identity;
+}
+
+// Aborts if any operation of ops has a fractional translation. where names the calling path.
+inline void check_no_translation(std::vector<symm_op> const& ops, std::string const& where) {
+  utils::check(not has_translation(ops),
+               "{}: symmetry operations with fractional translations are not supported. Use force_symmorphic=true.", where);
+}
+
+namespace detail {
+
+// Grid index of S r = R r + t for the grid point r of index n (n_i in any period of mesh_i): the result is in
+// [0, mesh_i). R must be compatible with the mesh and mesh_i t_i an integer. Used by transform_r and
+// partition_irreducible_r_grid.
+inline std::array<long, 3> rotate_grid_point(symm_op const& S, nda::ArrayOfRank<1> auto const& mesh,
+                                             std::array<long, 3> n) {
+  auto t = S.translation();
+  std::array<long, 3> out;
+  for (int i = 0; i < 3; ++i) {
+    // n'_i = sum_j R_ij (mesh_i / mesh_j) n_j + mesh_i t_i
+    double n_d = double(mesh(i)) * t(i);
+    for (int j = 0; j < 3; ++j) n_d += S.R(i, j) * (double(mesh(i)) / double(mesh(j))) * double(n[j]);
+    long n_i = long(std::round(n_d));
+    utils::check(std::abs(n_d - double(n_i)) < 1e-6, "rotate_grid_point: Problem with symmetry operation: {}", n_d);
+    n_i %= long(mesh(i));
+    out[i] = (n_i < 0 ? n_i + mesh(i) : n_i);
+  }
+  return out;
+}
+
+} // namespace detail
+
+/// product(a, b) = index in ops of S_a∘S_b, R_ab = R_a R_b; aborts if ops is not closed under composition.
+inline nda::array<long, 2> symm_product_table(std::vector<symm_op> const& ops) {
+  const long n = ops.size();
+  nda::array<long, 2> product(n, n);
+  product = -1;
+  for (long a = 0; a < n; ++a)
+    for (long b = 0; b < n; ++b) {
+      for (long c = 0; c < n && product(a, b) < 0; ++c) {
+        bool equal = true;
+        for (int i = 0; i < 3; ++i)
+          for (int j = 0; j < 3; ++j) {
+            double value = 0.0;
+            for (int l = 0; l < 3; ++l) value += ops[a].R(i, l) * ops[b].R(l, j);
+            equal = equal && std::abs(value - ops[c].R(i, j)) < 1e-8;
+          }
+        if (equal) product(a, b) = c;
+      }
+      utils::check(product(a, b) >= 0, "symm_product_table: the operations are not closed under composition");
+    }
+  return product;
+}
 
 /*
  * Given a set of vectors (Qp), the routine finds all vectors in the IBZ.
@@ -218,7 +362,8 @@ auto generate_kp_maps(long nktot, long nkpts_ibz,
 
 /**
  * This routine checks if a rotation matrix is compatible with a fft mesh.
- * In practice, it checks if R(i,j)*N(j)/N(i) is an integer for all (i,j).
+ * In practice, it checks if R(i,j)*N(i)/N(j) is an integer for all (i,j): with r_i = n_i/N_i the image of a grid
+ * point has n'_i = sum_j R(i,j) (N(i)/N(j)) n_j.
  */ 
 bool is_rotation_compatible_with_fft_mesh(nda::ArrayOfRank<1> auto const& mesh,
                                           nda::ArrayOfRank<2> auto const& R,
@@ -228,9 +373,9 @@ bool is_rotation_compatible_with_fft_mesh(nda::ArrayOfRank<1> auto const& mesh,
   utils::check( R.shape() == std::array<long,2>{ndim,ndim}, "Shape mismatch." );
   for(int i=0; i<ndim; ++i) {
     for(int j=i+1; j<ndim; ++j) {
-      auto x = R(i,j)*mesh(j)/mesh(i);
+      auto x = R(i,j)*mesh(i)/mesh(j);
       if (std::abs(x - std::round(x)) > tol ) return false;
-      x = R(j,i)*mesh(i)/mesh(j);
+      x = R(j,i)*mesh(j)/mesh(i);
       if (std::abs(x - std::round(x)) > tol ) return false;
     }   
   }   
@@ -258,7 +403,7 @@ void check_rotation_compatible_with_fft_mesh(nda::ArrayOfRank<1> auto const& mes
 
 /*
  * Generates a new fft grid that is compatible with the given rotation matrix.
- * Right now sets Ni=Nj whenever R(i,j)*Nj/Ni is not an integer. 
+ * Right now sets Ni=Nj whenever R(i,j)*Ni/Nj is not an integer. 
  * This might not be optimal, reconsider if needed.
  */ 
 auto generate_consistent_fft_mesh(nda::ArrayOfRank<1> auto& mesh,
@@ -274,14 +419,14 @@ auto generate_consistent_fft_mesh(nda::ArrayOfRank<1> auto& mesh,
     redo = false;
     for(int i=0; i<ndim; ++i) {
       for(int j=i+1; j<ndim; ++j) {
-        auto x = R(i,j)*mesh(j)/mesh(i);
+        auto x = R(i,j)*mesh(i)/mesh(j);
         if (std::abs(x - std::round(x)) > tol ) {
           mesh(i) = std::max(mesh(i),mesh(j));
           mesh(j) = mesh(i); 
           redo = true;
           changed = true;
         } 
-        x = R(j,i)*mesh(i)/mesh(j);
+        x = R(j,i)*mesh(j)/mesh(i);
         if (std::abs(x - std::round(x)) > tol ) { 
           mesh(i) = std::max(mesh(i),mesh(j));
           mesh(j) = mesh(i); 
@@ -308,7 +453,11 @@ auto generate_consistent_fft_mesh(nda::ArrayOfRank<1> auto mesh,
   // MAM: everytime a change happens, it invalidates the previous checks
   //      Repeat until change stops
   int ndim = mesh.size();
-  int nmax = (ndim*(ndim-1))/2;
+  bool translations = has_translation(symm_list);
+  // Each pass applies every operation and only raises entries of the mesh. A value reaches the other coupled axes within
+  // ndim-1 passes; a raise to a multiple of a translation denominator adds at least one to it, and the denominators of
+  // crystallographic translations (2, 3, 4, 6) divide 12, so there are at most 12 raises.
+  int nmax = ndim * 12;
   nda::array<int, 1> new_mesh(mesh);
   bool changed = false;
   do 
@@ -316,7 +465,20 @@ auto generate_consistent_fft_mesh(nda::ArrayOfRank<1> auto mesh,
     changed = false;
     utils::check(nmax-- > 0, "Error: Failed to generate consistent fft grid."); 
     for( auto& S : symm_list )
-      changed = (changed or utils::generate_consistent_fft_mesh(new_mesh,(inverse?S.Rinv:S.R),tol));
+      changed = (utils::generate_consistent_fft_mesh(new_mesh,(inverse?S.Rinv:S.R),tol) or changed);
+    if( not translations ) continue;
+    // mesh_i t_i must be an integer: raise mesh_i to a multiple of the denominator of t_i
+    for( auto& S : symm_list ) {
+      auto t = (inverse ? utils::inverse(S) : S).translation();
+      for( int i=0; i<ndim; ++i ) {
+        int d = 1;
+        while( d < 12 and std::abs(d*t(i) - std::round(d*t(i))) > 1e-6 ) ++d;
+        if( new_mesh(i)%d != 0 ) {
+          new_mesh(i) = (new_mesh(i)/d + 1)*d;
+          changed = true;
+        }
+      }
+    }
   } while( changed ); 
   // now check
   for( auto& S : symm_list )
@@ -336,16 +498,17 @@ auto generate_consistent_fft_mesh(nda::ArrayOfRank<1> auto mesh,
  * corresponding to a k-point, k_in, and a symmetry operation, Rinv, 
  * this routine transform the indexes into those corresponding to the rotated kpoint
  * k_out = sg * k_in * Rinv, where sg = -1.0 when trev=true and 1.0 otherwise. 
- * In addition, if the provided pointer is not null, 
- * returns the multiplicative term associated with fractional translations.
  *
  * In general:
  *   k_out = sg * k_in * Rinv + Gs, Gs is a shift 
- *   G_out = sg * G_in * Rinv - Gs
- *   u ( G_out ) = u ( G_in ) * exp(-i sg * Rinv * (G_in + k_in) * T)
+ *   G_out = sg * (G_in * Rinv - Gs)
+ *
+ * The coefficients of an operation with a fractional translation t get the phase of G_out on top (translation_phases):
+ *   u ( G_out ) = exp(-2 pi i G_out.t) u ( G_in ), conj(u ( G_in )) under time reversal.
  *
  * Note: The rotation matrix, Rinv, is compatible with periodic boundary conditions
- * in 'G' space if and only if Rinv(i,j)*mesh(j)/mesh(i) is an integer, for all (i,j).
+ * in 'G' space if and only if Rinv(i,j)*mesh(i)/mesh(j) is an integer, for all (i,j): G'_j = sum_i G_i Rinv(i,j)
+ * must be well defined modulo mesh(j) when G_i is defined modulo mesh(i).
  * The routine checks for this condition.  
  *
  * On entry:
@@ -353,23 +516,17 @@ auto generate_consistent_fft_mesh(nda::ArrayOfRank<1> auto mesh,
  *   
  * On exit:
  *   k2g(n) = index of G_out(n).
- *   Xft(n) = exp(-i sg * Rinv * (G_in + k_in) * T)
  *
  */
 void transform_k2g(bool trev, 
                 nda::stack_array<double, 3, 3> const& Rinv, 
 		nda::stack_array<double, 3> const& Gs, 
 		nda::stack_array<long, 3> const& mesh, 
-		nda::ArrayOfRank<1> auto const& k_in,
-		nda::ArrayOfRank<1> auto &&k2g, 
-		nda::ArrayOfRank<1> auto *Xft)
+		nda::ArrayOfRank<1> auto &&k2g)
 {
   constexpr auto MEM = memory::get_memory_space<std::decay_t<decltype(k2g())>>();
   utils::check(mesh.size() == 3,"transform_k2g: mesh.size() != 3");
-  utils::check(k_in.size() == 3,"transform_k2g: k_in.size() != 3");
   utils::check(Gs.size()   == 3,"transform_k2g: Gs.size() != 3");
-  if( Xft != nullptr )
-    utils::check(Xft->size() == k2g.size(),"transform_k2g: Xft->size() != npw");
 
   // check that Rinv is compatible with mesh
   check_rotation_compatible_with_fft_mesh(mesh,Rinv,1e-6);
@@ -383,8 +540,6 @@ void transform_k2g(bool trev,
     utils::check(err==0, "Error in transform_k2g"); 
   } else {
 #if defined(ENABLE_DEVICE)
-    // MAM: no Xft yet 
-    utils::check(Xft == nullptr, "Finish fractional translations in GPU!");
     kernels::device::transform_k2g(trev,Rinv,Gs,mesh,k2g());
 #else
     static_assert(MEM!=HOST_MEMORY,"Error: Device dispatch without device support.");
@@ -396,11 +551,53 @@ void transform_k2g(bool trev,
 void transform_k2g(bool trev, symm_op const& S,
                 nda::ArrayOfRank<1> auto const& Gs,
                 nda::ArrayOfRank<1> auto const& mesh,
-                nda::ArrayOfRank<1> auto const& k_in,
-                nda::ArrayOfRank<1> auto &&k2g,
-                nda::ArrayOfRank<1> auto *Xft)
+                nda::ArrayOfRank<1> auto &&k2g)
 {
-  transform_k2g(trev,S.Rinv,Gs,mesh,k_in,k2g,Xft); 
+  transform_k2g(trev,S.Rinv,Gs,mesh,k2g); 
+}
+
+/**
+ * X(n) = exp(-2 pi i G(n).t), G(n) the integer G-vector (components in (-mesh_i/2, mesh_i/2]) of the FFT index k2g(n).
+ * The phase of the plane-wave coefficient at G = k2g(n) of an orbital moved by an operation with translation t,
+ * u_{Sk}(r) = u_k(S^-1 r); called with the index of G_out (after transform_k2g) by the orbital readers, the Hartree
+ * term, the D matrices and the THC interpolating vectors. mesh_i t_i must be an integer, so that the phase does not
+ * depend on the period of the mesh chosen for G.
+ */
+void translation_phases(nda::stack_array<double, 3> const& t,
+                        nda::ArrayOfRank<1> auto const& mesh,
+                        nda::ArrayOfRank<1> auto const& k2g,
+                        nda::ArrayOfRank<1> auto &&X)
+{
+  utils::check(X.size() == k2g.size(), "translation_phases: size mismatch: {} and {}", X.size(), k2g.size());
+  long NX = mesh(0), NY = mesh(1), NZ = mesh(2);
+  for (int d = 0; d < 3; ++d)
+    utils::check(std::abs(double(mesh(d)) * t(d) - std::round(double(mesh(d)) * t(d))) < 1e-6,
+                 "translation_phases: mesh ({},{},{}) does not fit the translation ({},{},{})", NX, NY, NZ, t(0), t(1), t(2));
+  for (long i : nda::range(k2g.size())) {
+    long n = k2g(i);
+    long n2 = n % NZ; if (n2 > NZ / 2) n2 -= NZ;
+    long n_ = n / NZ;
+    long n1 = n_ % NY; if (n1 > NY / 2) n1 -= NY;
+    long n0 = n_ / NY; if (n0 > NX / 2) n0 -= NX;
+    double phase = -2.0 * M_PI * (double(n0) * t(0) + double(n1) * t(1) + double(n2) * t(2));
+    X(i) = ComplexType(std::cos(phase), std::sin(phase));
+  }
+}
+
+/**
+ * translation_phases of the plane waves k2g (FFT indices of G_out) of an orbital moved by S, conjugated if conjugate:
+ * for readers that conjugate the whole orbital after scattering it (time reversal). Empty without a translation, so that
+ * the caller multiplies over X.size(). Called by the QE orbital reader and the Hartree term.
+ */
+nda::array<ComplexType, 1> rotation_phases(symm_op const& S, bool conjugate,
+                                           nda::ArrayOfRank<1> auto const& mesh,
+                                           nda::ArrayOfRank<1> auto const& k2g)
+{
+  if (not has_translation(S)) return {};
+  nda::array<ComplexType, 1> X(k2g.size());
+  translation_phases(S.translation(), mesh, k2g, X);
+  if (conjugate) X() = nda::conj(X);
+  return X;
 }
 
 /*
@@ -419,7 +616,7 @@ void transform_miller_indices(bool trev, symm_op const& S,
   utils::check(Gs.size()   == 3,"Size mismatch.");
   double sg = (trev?-1.0:1.0); 
 
-  // ignoring T and Xft term for now, need consistency (e.g. everything in crystal coords)
+  // indices only: the phase of a fractional translation is translation_phases of the rotated G
   for( auto i : nda::range(npw) ) {
 
     double n0(m(i,0)), n1(m(i,1)), n2(m(i,2));
@@ -450,40 +647,30 @@ void transform_miller_indices(bool trev, symm_op const& S,
  *
  * Given a list of r-vector indexes (with respect to the provided fft mesh)
  * this routine transform the indexes into those corresponding to the rotated r-vector
- * r_out = S * r_in. 
+ * r_out = S * r_in = R r_in + t.
  *
- * Note: This routine checks that the rotation is compatible with the fft grid. 
+ * Note: This routine checks that the rotation is compatible with the fft grid,
+ * and that mesh_i t_i is an integer.
  *
  * On entry:
  *   r(n) = array of indexes of r-vectors in fft grid.
  *   
  * On exit:
  *   r(n) = index of r_out(n) = S * r_in(n).
- *
- *  MAM: no fractional translations for now!!! Finish!!!
  */
 void transform_r(symm_op const& S, 
-		nda::ArrayOfRank<1> auto const& T_frac, 
 		nda::ArrayOfRank<1> auto const& mesh, 
 		nda::ArrayOfRank<1> auto &&r) 
 {
   long nr = r.size();
   utils::check(mesh.size() == 3,"Size mismatch.");
-  utils::check(T_frac.size() == 3,"Size mismatch.");
 
   // check that Rinv is compatible with mesh
   check_rotation_compatible_with_fft_mesh(mesh,S.R,1e-6);
 
-  // ignoring T for now, need consistency (e.g. everything in crystal coords)
   long NX = mesh(0), NY = mesh(1), NZ = mesh(2);
   long NX2 = NX/2, NY2 = NY/2, NZ2 = NZ/2;
   long nnr = NX*NY*NZ;
-  double N10 = double(NY)/double(NX);
-  double N01 = double(NX)/double(NY);
-  double N12 = double(NY)/double(NZ);
-  double N21 = double(NZ)/double(NY);
-  double N02 = double(NX)/double(NZ);
-  double N20 = double(NZ)/double(NX);
   for(auto i : nda::range(nr) ) {
 
     long n = r(i);
@@ -495,27 +682,8 @@ void transform_r(symm_op const& S,
     utils::check(std::abs(n1) <= NY2, "transform_r: Index out of range: n1:{}, NY2:{}",n1,NY2);
     utils::check(std::abs(n2) <= NZ2, "transform_r: Index out of range: n2:{}, NZ2:{}",n2,NZ2);
 
-    // R*r + T_frac 
-    double ni_d = S.R(0,0)*double(n0) + S.R(0,1)*N10*double(n1) + S.R(0,2)*N20*double(n2); // + T_frac(0);
-    double nj_d = S.R(1,0)*N01*double(n0) + S.R(1,1)*double(n1) + S.R(1,2)*N21*double(n2); // + T_frac(1);
-    double nk_d = S.R(2,0)*N02*double(n0) + S.R(2,1)*N12*double(n1) + S.R(2,2)*double(n2); // + T_frac(2);
- 
-    long ni_i = long(std::round(ni_d)); 
-    long nj_i = long(std::round(nj_d)); 
-    long nk_i = long(std::round(nk_d)); 
-
-    utils::check(std::abs( ni_d - double(ni_i) ) < 1e-6, "transform_r: Problem with symmetry rotation - ni: {}",ni_d);
-    utils::check(std::abs( nj_d - double(nj_i) ) < 1e-6, "transform_r: Problem with symmetry rotation - nj: {}",nj_d);
-    utils::check(std::abs( nk_d - double(nk_i) ) < 1e-6, "transform_r: Problem with symmetry rotation - nk: {}",nk_d);
-
-    while(ni_i<0) ni_i += NX;
-    while(nj_i<0) nj_i += NY;
-    while(nk_i<0) nk_i += NZ;
-    while(ni_i>=NX) ni_i -= NX;
-    while(nj_i>=NY) nj_i -= NY;
-    while(nk_i>=NZ) nk_i -= NZ;
-
-    r(i) = (ni_i*NY + nj_i)*NZ + nk_i;    
+    auto m = detail::rotate_grid_point(S, mesh, {n0, n1, n2});
+    r(i) = (m[0]*NY + m[1])*NZ + m[2];
 
     utils::check(r(i) >= 0 and r(i) < nnr, "Error in transform_r: Transformed index out of bounds: {}",r(i));
 
@@ -632,28 +800,14 @@ auto partition_irreducible_r_grid(utils::Communicator auto& comm,
   long NX = mesh(0), NY = mesh(1), NZ = mesh(2); 
   long nnr = NX*NY*NZ; 
   nda::array<long,1> rg(nnr,-1);
-  double N10 = double(NY)/double(NX);
-  double N01 = double(NX)/double(NY);
-  double N12 = double(NY)/double(NZ);
-  double N21 = double(NZ)/double(NY);
-  double N02 = double(NX)/double(NZ);
-  double N20 = double(NZ)/double(NX);
 
   // check that Rinv is compatible with mesh
   for( auto& S : symms ) 
     check_rotation_compatible_with_fft_mesh(mesh,S.R,1e-6);
 
-  auto apply_S = [&] (long n0, long n1, long n2, auto const& R) {
-    long ni = long(std::round(R(0,0)*double(n0) + R(0,1)*N10*double(n1) + R(0,2)*N20*double(n2))); // + T_frac(0);
-    long nj = long(std::round(R(1,0)*N01*double(n0) + R(1,1)*double(n1) + R(1,2)*N21*double(n2))); // + T_frac(1);
-    long nk = long(std::round(R(2,0)*N02*double(n0) + R(2,1)*N12*double(n1) + R(2,2)*double(n2))); // + T_frac(2);
-    while(ni<0) ni += NX;
-    while(nj<0) nj += NY;
-    while(nk<0) nk += NZ;
-    while(ni>=NX) ni -= NX;
-    while(nj>=NY) nj -= NY;
-    while(nk>=NZ) nk -= NZ;
-    return std::make_tuple(ni,nj,nk,(ni*NY + nj)*NZ + nk); 
+  auto apply_S = [&] (long n0, long n1, long n2, symm_op const& S) {
+    auto m = detail::rotate_grid_point(S, mesh, {n0, n1, n2});
+    return std::make_tuple(m[0],m[1],m[2],(m[0]*NY + m[1])*NZ + m[2]); 
   };
 
   auto find_sym_eqv = [&] (long n)
@@ -669,9 +823,9 @@ auto partition_irreducible_r_grid(utils::Communicator auto& comm,
 
       long ni=n0,nj=n1,nk=n2,Nr;
       bool found = false;
-      // what is the largest possible order? Guessing 12?
+      // powers of {R|t} return to n modulo the lattice within the order of R
       for( int t=0; t<12; ++t ) {
-        std::tie(ni,nj,nk,Nr) = apply_S(ni,nj,nk,S.R); 
+        std::tie(ni,nj,nk,Nr) = apply_S(ni,nj,nk,S); 
         if(Nr == n) {
           found=true;
           break;
@@ -698,7 +852,7 @@ auto partition_irreducible_r_grid(utils::Communicator auto& comm,
     long n1 = n_%NY; 
     long n0 = n_/NY; 
     for( auto& S : symms ) {
-      auto [ni,nj,nk,Nr] = apply_S(n0,n1,n2,S.R);
+      auto [ni,nj,nk,Nr] = apply_S(n0,n1,n2,S);
       utils::check(Nr >= 0 and Nr < nnr,"Error: Index out of bounds: {}",Nr);
       utils::check(rg(Nr) == Ns, 
                    "Error in partition_irreducible_r_grid: Problems with IR verification: n:{}, Nr:{}, rg(Nr):{}",n,Nr,rg(Nr));
@@ -767,6 +921,100 @@ auto partition_irreducible_r_grid(utils::Communicator auto& comm,
   return r_set_v;
 }
 
+// Largest |(D D^dagger - 1)_ab| of a block D of the symmetry rotation matrix. D is unitary when the block
+// contains whole degenerate multiplets, so a value above multiplet_unitarity_tol marks a split multiplet.
+// Used by generate_dmatrix to report the unitarity error of D and by mf::drop_nonunitary_top_multiplets.
+inline double max_unitary_deviation(nda::ArrayOfRank<2> auto const& Dblk)
+{
+  long n = Dblk.extent(0);
+  nda::array<ComplexType,2> Dh = nda::conj(nda::transpose(Dblk));
+  nda::array<ComplexType,2> DDh(n,n);
+  nda::blas::gemm(ComplexType(1.0), Dblk, Dh, ComplexType(0.0), DDh);
+  double e = 0.0;
+  for(long a=0; a<n; ++a)
+    for(long b=0; b<n; ++b)
+      e = std::max(e, std::abs(DDh(a,b) - (a==b ? ComplexType(1.0) : ComplexType(0.0))));
+  return e;
+}
+
+// Index of the full-BZ k-point k2 with k2 = ik*Rinv modulo a reciprocal lattice vector (crystal coordinates),
+// for the symmetry symm. Used by generate_dmatrix and mf::drop_nonunitary_top_multiplets to find the point
+// whose orbitals rotate into those of ik.
+inline int find_symmetry_image_kpoint(nda::ArrayOfRank<2> auto const& kpts, symm_op const& symm, long ik)
+{
+  decltype(nda::range::all) all;
+  nda::stack_array<double,3> kp;
+  nda::blas::gemv(1.0, nda::transpose(symm.Rinv), kpts(ik,all), 0.0, kp);
+  for(int k2=0; k2<kpts.extent(0); k2++) {
+    double di = std::abs(kpts(k2,0)-kp(0));
+    double dj = std::abs(kpts(k2,1)-kp(1));
+    double dk = std::abs(kpts(k2,2)-kp(2));
+    di -= std::floor(di); if( std::abs(di-1.0) < 1e-4 ) di = 0.0;
+    dj -= std::floor(dj); if( std::abs(dj-1.0) < 1e-4 ) dj = 0.0;
+    dk -= std::floor(dk); if( std::abs(dk-1.0) < 1e-4 ) dk = 0.0;
+    if(di + dj + dk < 1e-12) return k2;
+  }
+  utils::check(false, "Could not find k2.");
+  return -1;
+}
+
+// psi1(b, G) = rotation of the orbitals psi0(b, G) of the IBZ point ik into the frame of the k-point k2
+// (k2 from find_symmetry_image_kpoint(kpts, symms[is], ik)): the plane-wave coefficients are moved by
+// G -> (-1)^{trev} * ( G * Rinv * R0 - kp * R0 ), kp = k2 - ik*Rinv, and conjugated unless k2 is a
+// time-reversal image. With fractional translations the orbitals stored at k2 carry the phase of the operation
+// s0 = kp_symm(k2) (translation_phases) and the rotation back that of s = is: psi1(b, G_i) gets
+// exp(-2 pi i G2.(t_s - t_s0)), G2 = G_i*Rinv - kp the plane wave at k2. D is defined up to a phase per (s, k);
+// with the constant exp(-2 pi i k2.t_s) dropped, D(kp_symm(k), k_ibz) = 1. Used by generate_dmatrix
+// (D = psi1 psi0^T) and mf::drop_nonunitary_top_multiplets, which build D the same way. Gout(wfc_g->size()) is a
+// scratch array owned by the caller, so the loop over (symmetry, k) allocates it once.
+template<typename Bz_t, typename Grid_t>
+void rotate_orbitals_to_symmetry_image(Bz_t const& bz,
+                                       std::vector<symm_op> const& symms,
+                                       nda::ArrayOfRank<2> auto const& kpts,
+                                       Grid_t const* wfc_g,
+                                       long ik, int is, int k2,
+                                       nda::ArrayOfRank<2> auto const& psi0,
+                                       nda::ArrayOfRank<2> auto&& psi1,
+                                       memory::unified_array<long,1>& Gout)
+{
+  decltype(nda::range::all) all;
+  auto const& kp_symm = bz.kp_symm;
+  nda::stack_array<double,3> kp, Gs;
+  nda::array<double,2> RR0(3,3);
+  auto const& fft_to_gv = wfc_g->fft_to_gv();
+
+  // 1. kp = k2 - ik*Rinv
+  nda::blas::gemv(1.0,nda::transpose(symms[is].Rinv),kpts(ik,all),0.0,kp);
+  kp = kpts(k2,all) - kp;
+  // 2. RR0 = Rinv * R0, Gs = kp * R0
+  nda::blas::gemm(1.0,symms[is].Rinv,symms[kp_symm(k2)].R,0.0,RR0);
+  nda::blas::gemv(1.0,nda::transpose(symms[kp_symm(k2)].R),kp,0.0,Gs);
+  // 3. G -> (-1)^{trev} * ( G * Rinv * R0 - kp * R0 ) on the G vectors of the truncated wfc grid
+  Gout() = wfc_g->gv_to_fft();
+  utils::transform_k2g(bz.kp_trev(k2),RR0,Gs,wfc_g->mesh(),Gout);
+  // 4. psi1(b, G) = psi0(b, R G), conjugated unless k2 is a time-reversal image
+  psi1() = ComplexType(0.0);
+  for( auto [i,n]: itertools::enumerate(Gout)) {
+    if(fft_to_gv(n) >= 0) {
+      if(bz.kp_trev(k2)) {
+        psi1(all,i) = psi0(all,fft_to_gv(n));
+      } else {
+        psi1(all,i) = nda::conj(psi0(all,fft_to_gv(n)));
+      }
+    }
+  }
+  // 5. psi1(b, G_i) *= exp(-2 pi i G2.(t_s - t_s0)), G2 = G_i*Rinv - kp
+  nda::stack_array<double,3> dt = symms[is].translation(), t0 = symms[kp_symm(k2)].translation();
+  for(int i=0; i<3; ++i) dt(i) -= t0(i);
+  if(std::abs(dt(0)) + std::abs(dt(1)) + std::abs(dt(2)) > 1e-12) {
+    Gout() = wfc_g->gv_to_fft();
+    utils::transform_k2g(false,symms[is],kp,wfc_g->mesh(),Gout);
+    nda::array<ComplexType,1> X(Gout.size());
+    utils::translation_phases(dt,wfc_g->mesh(),Gout,X);
+    for(long i=0; i<Gout.size(); ++i) psi1(all,i) *= X(i);
+  }
+}
+
 /*
  * MAM: You only need d(R,k) for k_IBZ and for R in the little group of k_IBZ.
  *      Use the fact that any rotation in the left coset can be written in terms of
@@ -795,7 +1043,8 @@ auto generate_dmatrix(MF_t &mf,
                       std::vector<utils::symm_op> const& symms, 
                       nda::ArrayOfRank<1> auto const& slist,
                       bool assume_irreducible=true,
-                      bool normalize=true)
+                      bool normalize=true,
+                      double* D_unitary_error_out=nullptr)
 {
   constexpr auto MEM = HOST_MEMORY;
   decltype(nda::range::all) all;
@@ -823,9 +1072,6 @@ auto generate_dmatrix(MF_t &mf,
   }
   
   auto const & eigv = mf.get_sys().eigval();
-  bool irred = (assume_irreducible and 
-                std::all_of(eigv.begin(),eigv.end(),
-                            [&](auto const& a) {return a!=0;}));
   auto const& bz = mf.bz();
   long nkpts = bz.nkpts;
   long nkpts_ibz = bz.nkpts_ibz;
@@ -834,18 +1080,19 @@ auto generate_dmatrix(MF_t &mf,
   auto const & kp_to_ibz = bz.kp_to_ibz;
   auto const & kp_symm = bz.kp_symm;
   long nbnd = mf.nbnd();
+  bool irred = assume_irreducible;
+  if(irred) {
+    for(long is = 0; is < eigv.extent(0) and irred; ++is)
+      for(long ik = 0; ik < nkpts and irred; ++ik) {
+        long nb_k = mf.nbnd_k(ik);
+        for(long ib = 0; ib < nb_k; ++ib)
+          if(eigv(is, ik, ib) == 0.0) { irred = false; break; }
+      }
+  }
   long ns = slist.extent(0);
   long nstot = symms.size();
   auto wfc_g = mf.wfc_truncated_grid();
-  auto mesh = wfc_g->mesh();
-  // index of G vectors in fft grid (G vectors inside the cutoff)
-  auto gv_to_fft = wfc_g->gv_to_fft();   
-  // inverse mapping to gv_to_fft
-  auto fft_to_gv = wfc_g->fft_to_gv();   
-  nda::array<ComplexType,1> *Xft = nullptr;
   nda::array<ComplexType,3> psi(2,nbnd,wfc_g->size());
-  nda::stack_array<double,3> kp;
-  nda::stack_array<double,3> Gs;
   nda::array<double,2> RR0(3,3);
   memory::unified_array<long,1> Gout(wfc_g->size());
 
@@ -853,12 +1100,14 @@ auto generate_dmatrix(MF_t &mf,
     // a hardcoded threshold for sorted eigenvalues.
     double thresh = 1e-6;
     for (int ik=0; ik<nkpts; ++ik) {
-      auto iter = std::adjacent_find(eigv(0,ik,all).begin(), eigv(0,ik,all).end(),
+      long nb_k = mf.nbnd_k(ik);
+      auto ev_k = eigv(0, ik, nda::range(nb_k));
+      auto iter = std::adjacent_find(ev_k.begin(), ev_k.end(),
                                      [&thresh](double a, double b) { return a-b>thresh; });
-      auto idx = std::distance(eigv(0,ik,all).begin(), iter);
+      auto idx = std::distance(ev_k.begin(), iter);
       // don't use utils::check, since it will evaluate the parameters (e.g. in debug mode) which will
       // cause a seg fault when the check is fine 
-      if( iter!=eigv(0,ik,all).end() )
+      if( iter!=ev_k.end() )
         APP_ABORT("Error in generate_dmat: assume_irreducible with unsorted eigenvalues at ik={}: \n"
                    "Error in generate_dmat: assume_irreducible with unsorted eigenvalues at ik={}: \n"
                    "eigv(i={})={}, eigv(i+1={})={}, threshold = {}.",
@@ -866,29 +1115,8 @@ auto generate_dmatrix(MF_t &mf,
     }
   }
 
-  // cheating a bit, since it is hardwired to compare to kp! Careful!
-  auto comp = [&kp](nda::ArrayOfRank<1> auto&& a) {
-    // doing this by hand, not sure what's a better way
-    double di = std::abs(a(0)-kp(0));
-    double dj = std::abs(a(1)-kp(1));
-    double dk = std::abs(a(2)-kp(2));
-    di -= std::floor(di); if( std::abs(di-1.0) < 1e-4 ) di = 0.0;
-    dj -= std::floor(dj); if( std::abs(dj-1.0) < 1e-4 ) dj = 0.0;
-    dk -= std::floor(dk); if( std::abs(dk-1.0) < 1e-4 ) dk = 0.0;
-    return di + dj + dk < 1e-12;
-  };
-
   auto comp_R = [](nda::ArrayOfRank<2> auto&& R1, nda::ArrayOfRank<2> auto&& R2) {
       return nda::frobenius_norm(R1-R2) < 1e-10;
-  };
-
-  auto find_k2 = [&kpts,&comp] () {
-    for(int ik=0; ik<kpts.extent(0); ik++) {
-      if(comp(kpts(ik,nda::range::all))) 
-        return ik; 
-    }
-    utils::check(false, "Could not find k2.");
-    return -1;
   };
 
   // list of {symm,kp} pairs needed 
@@ -961,7 +1189,16 @@ auto generate_dmatrix(MF_t &mf,
   sp_mat sp_d({1,1},1);
   nda::array<ComplexType,2> Temp(0,0);
   if constexpr (Sparse) {
-    int nz = (irred?long(8):nbnd);
+    // nz: nonzeros per row of D, and the side of the block buffer Temp: the largest degenerate group in the
+    // irreducible case (blocks of D are group x group), nbnd otherwise
+    int nz = nbnd;
+    if(irred) {
+      nz = 1;
+      for(long ik = 0; ik < nkpts; ++ik) {
+        auto bounds = degenerate_group_bounds(eigv(0,ik,nda::range(mf.nbnd_k(ik))));
+        for(size_t ig = 0; ig+1 < bounds.size(); ++ig) nz = std::max(nz, bounds[ig+1] - bounds[ig]);
+      }
+    }
     sp_d = sp_mat({nbnd,nbnd},nz);  
     Temp = nda::array<ComplexType,2>(nz,nz);
   } else {
@@ -989,14 +1226,7 @@ auto generate_dmatrix(MF_t &mf,
   double D_unitary_error = 0.0;
   long isk_D_unitary_error = -1;   // (s,k) index of the largest error; -1 while D_unitary_error = 0
   auto update_D_unitary_error = [&](auto const& Dblk, long isk) {
-    long n = Dblk.extent(0);
-    nda::array<ComplexType,2> Dh = nda::conj(nda::transpose(Dblk));
-    nda::array<ComplexType,2> DDh(n,n);
-    nda::blas::gemm(ComplexType(1.0), Dblk, Dh, ComplexType(0.0), DDh);
-    double e = 0.0;
-    for(long a=0; a<n; ++a)
-      for(long b=0; b<n; ++b)
-        e = std::max(e, std::abs(DDh(a,b) - (a==b ? ComplexType(1.0) : ComplexType(0.0))));
+    double e = max_unitary_deviation(Dblk);
     if(e > D_unitary_error) { D_unitary_error = e; isk_D_unitary_error = isk; }
   };
   for( long isk=isk0; isk<isk1; ++isk ) { 
@@ -1020,72 +1250,59 @@ auto generate_dmatrix(MF_t &mf,
       mf.get_orbital_set('w',0,ik,{0,nbnd},psi(0,all,all)); 
     }
 
-    // kRinv = k2 - kp, kp = k2 - kRinv
-    nda::blas::gemv(1.0,nda::transpose(symms[is].Rinv),kpts(ik,all),0.0,kp); 
-    int k2 = find_k2();
-    kp = kpts(k2,all) - kp;
-
-    // RR0 = Rinv * R0
-    nda::blas::gemm(1.0,symms[is].Rinv,symms[kp_symm(k2)].R,0.0,RR0);
-
-    // Gs = kp * R0
-    nda::blas::gemv(1.0,nda::transpose(symms[kp_symm(k2)].R),kp,0.0,Gs); 
-
-    // rotate indexes
-    // G -> (-1)^{trev} * ( G * Rinv * R0 - kp * R0 ) 
-    Gout() = gv_to_fft();  // list of indexes of G vectors in truncated wfc grid
-    utils::transform_k2g(bz.kp_trev(k2),RR0,Gs,mesh,kpts(ik,all),Gout,Xft);
-
     // rotate psi(k2)
-    psi(1,all,all) = ComplexType(0.0);
-    for( auto [i,n]: itertools::enumerate(Gout)) {
-      if(fft_to_gv(n) >= 0) {
-        if(bz.kp_trev(k2)) {
-          psi(1,all,i) = psi(0,all,fft_to_gv(n));
-        } else {
-          psi(1,all,i) = nda::conj(psi(0,all,fft_to_gv(n)));
-        }
-      }
-    }
+    int k2 = find_symmetry_image_kpoint(kpts, symms[is], ik);
+    rotate_orbitals_to_symmetry_image(bz, symms, kpts, wfc_g, ik, is, k2, psi(0,all,all), psi(1,all,all), Gout);
+    int nb_k = mf.nbnd_k(ik);
     if(irred) {
       // assumes ordered eigenvalues, can be fixed otherwise
       if constexpr (Sparse) 
         sp_d.clear();
-      int ib=0;
-      while(ib < nbnd) {
-        int nb=1;
-        while( ib+nb<nbnd and std::abs(eigv(0,ik,ib)-eigv(0,ik,ib+nb)) < degenerate_eigval_tol ) nb++;
+      auto group_bounds = degenerate_group_bounds(eigv(0,ik,nda::range(nb_k)));
+      for(size_t ig = 0; ig+1 < group_bounds.size(); ++ig) {
+        int ib = group_bounds[ig];
+        int nb = group_bounds[ig+1] - ib;
         nda::range b_rng(ib,ib+nb);
         if constexpr (Sparse) {
           nda::blas::gemm(ComplexType(1.0),psi(1,b_rng,all),
                                            nda::transpose(psi(0,b_rng,all)),
                           ComplexType(0.0),Temp(nda::range(nb),nda::range(nb)));
           update_D_unitary_error(Temp(nda::range(nb),nda::range(nb)), isk);
-          // dump into sp_d
+          // dump into sp_d: all nb*nb entries of the block, so the stored block is the unitary D block
+          // (small entries are genuine rotation components)
           for( int a=0; a<nb; ++a )
             for( int b=0; b<nb; ++b )
-              if( std::abs(Temp(a,b)) > 1e-8 )
-                sp_d[ib+a][ib+b] = Temp(a,b);  
+              sp_d[ib+a][ib+b] = Temp(a,b);
         } else {
           nda::blas::gemm(ComplexType(1.0),psi(1,b_rng,all),
                                            nda::transpose(psi(0,b_rng,all)),
                           ComplexType(0.0),shm_dmat.local()(isk,b_rng,b_rng));
           update_D_unitary_error(shm_dmat.local()(isk,b_rng,b_rng), isk);
         }
-        ib+=nb;
-      };
+      }
+      // Padded decoupled bands [nb_k, nbnd) carry identity rotation so D stays unitary.
+      for(int i = nb_k; i < nbnd; ++i) {
+        if constexpr (Sparse)
+          sp_d[i][i] = ComplexType(1.0);
+        else
+          shm_dmat.local()(isk, i, i) = ComplexType(1.0);
+      }
       if constexpr (Sparse)
         dmat_s.emplace_back(math::sparse::to_compact(sp_d));
     } else {
+      nda::range act(0, nb_k);
       if constexpr (Sparse) {
-        nda::blas::gemm(ComplexType(1.0),psi(1,all,all),nda::transpose(psi(0,all,all)),
-                        ComplexType(0.0),Temp);
-        update_D_unitary_error(Temp, isk);
+        Temp() = ComplexType(0.0);
+        nda::blas::gemm(ComplexType(1.0),psi(1,act,all),nda::transpose(psi(0,act,all)),
+                        ComplexType(0.0),Temp(act,act));
+        update_D_unitary_error(Temp(act,act), isk);
+        for(int i = nb_k; i < nbnd; ++i) Temp(i, i) = ComplexType(1.0);
         dmat_s.emplace_back(math::sparse::to_csr<MEM,int,int>(Temp,1e-8));
       } else {
-        nda::blas::gemm(ComplexType(1.0),psi(1,all,all),nda::transpose(psi(0,all,all)),
-                        ComplexType(0.0),shm_dmat.local()(isk,all,all));
-        update_D_unitary_error(shm_dmat.local()(isk,all,all), isk);
+        nda::blas::gemm(ComplexType(1.0),psi(1,act,all),nda::transpose(psi(0,act,all)),
+                        ComplexType(0.0),shm_dmat.local()(isk,act,act));
+        update_D_unitary_error(shm_dmat.local()(isk,act,act), isk);
+        for(int i = nb_k; i < nbnd; ++i) shm_dmat.local()(isk, i, i) = ComplexType(1.0);
       }
     }
     
@@ -1109,6 +1326,15 @@ auto generate_dmatrix(MF_t &mf,
   // Report D_unitary_error and where it occurs (lowest isk among the ranks holding the maximum)
   {
     double D_unitary_error_max = comm.all_reduce_value(D_unitary_error, boost::mpi3::max<>{});
+    // A padded mean field is built to keep whole multiplets (keep_multiplets): a D that is not unitary
+    // on the active bands means the window still splits one.
+    // a caller that asks for the error judges it itself
+    if(D_unitary_error_out != nullptr) *D_unitary_error_out = D_unitary_error_max;
+    utils::check(D_unitary_error_out != nullptr or not mf.has_padded_bands()
+                 or D_unitary_error_max <= multiplet_unitarity_tol,
+                 "generate_dmatrix: max ||D D^dagger - 1||_max = {:.3e} > {:.1e} on the active bands of a mean field "
+                 "with padded bands: the active window splits a degenerate multiplet.",
+                 D_unitary_error_max, multiplet_unitarity_tol);
     long isk_max = comm.all_reduce_value(D_unitary_error == D_unitary_error_max ? isk_D_unitary_error : long(sk.size()),
                                          boost::mpi3::min<>{});
     if(D_unitary_error_max > 0.0 and isk_max >= 0 and isk_max < long(sk.size()))
@@ -1198,7 +1424,6 @@ auto generate_dmatrix_old(utils::Communicator auto& comm,
   size_t ns = slist.extent(0);
   auto npw = mf.npw();
   auto mesh = mf.fft_grid_dim();
-  nda::array<ComplexType,1> *Xft = nullptr;
   memory::unified_array<long,2> k2g(1,mf.max_npw()); 
   nda::array<ComplexType,3> psi(2,nbnd,mf.max_npw());
   nda::stack_array<double,3> kp;
@@ -1223,15 +1448,6 @@ auto generate_dmatrix_old(utils::Communicator auto& comm,
     return di + dj + dk < 1e-12;
   };
 
-  auto find_k2 = [&kpts,&comp] () {
-    for(int ik=0; ik<kpts.extent(0); ik++) {
-      if(comp(kpts(ik,nda::range::all))) 
-        return ik; 
-    }
-    utils::check(false, "Could not find k2.");
-    return -1;
-  };
-
 // MAM: This assumes an orthonormal basis, the general formula is:
 //      F = d * S, where F is the overlap evaluated below (the current dmat) and S is the overlap matrix 
 // for states at k*Rinv. FIX!!!
@@ -1252,7 +1468,7 @@ auto generate_dmatrix_old(utils::Communicator auto& comm,
         inv_map(b) = a;
       // get k2g for ik
       mf.get_k2g(nda::range(ik,ik+1),nda::range(npw(ik)),k2g_);
-      utils::transform_k2g(false,symms[slist(is)],kp,mesh,kpts(ik,all),k2g_(0,all),Xft);
+      utils::transform_k2g(false,symms[slist(is)],kp,mesh,k2g_(0,all));
       // rotate psi(k2)
       psi(1,all,all) = ComplexType(0.0);
       for( auto [i,n]: itertools::enumerate(k2g_))

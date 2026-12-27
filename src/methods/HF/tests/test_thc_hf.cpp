@@ -25,16 +25,22 @@
 
 #include "utilities/test_common.hpp"
 #include "methods/tests/test_common.hpp"
+#include "methods/tests/closed_pivots.hpp"
 
 #include "mpi3/environment.hpp"
 #include "mpi3/communicator.hpp"
 #include "mpi3/shared_communicator.hpp"
 #include "utilities/mpi_context.h"
 
+#include <algorithm>
+#include <cmath>
+#include <set>
+
 #include "nda/h5.hpp"
 
 #include "utilities/mpi_context.h"
 #include "mean_field/default_MF.hpp"
+#include "utilities/symmetry.hpp"
 #include "methods/ERI/mb_eri_context.h"
 #include "methods/ERI/eri_utils.hpp"
 #include "methods/SCF/mb_solver_t.h"
@@ -248,6 +254,102 @@ namespace bdft_tests {
       auto mf = std::make_shared<mf::MF>(mf::default_MF(mpi_context, "qe_lih222_sym"));
       solve_thc_qphf(mf);
     }
+  }
+
+  // hf_t(pivot_permutation) (exchange on pair orbits, one projection per k_ibz) vs hf_t (sum of the symmetry groups with
+  // the D matrices) on LiH 2x2x2 with symmetry, THC on 79 pivots closed under the space group and listed orbit by orbit
+  // (4 closed blocks), a smeared density matrix; Fock matrix, exchange part and Hartree part, as
+  // ||F_perm - F_wsymm|| / S with S = ||exchange||. The pair orbits take every pair from the representative of its orbit
+  // at another k, which is the pair at k_ibz only if Dm(k_ibz) and Z(q_ibz) obey the pair law of their little group; the
+  // path projects both onto it for the exchange. Without the projection the exchange differs by 1.4, because the
+  // little-group asymmetry of the THC data (1e-8 of Dm, 1e-7 to 1e-5 of Z) is amplified by the cancellation between the
+  // auxiliary matrices and the Fock matrix. The Hartree term is not evaluated on pair orbits and uses the unprojected Dm
+  // and Z(0) as hf_t does: both paths agree to 1e-10 (they lift Dm differently, and Dm obeys the little-group law to 1e-8). The exchange differs by the projection of the THC data, which
+  // changes it by the asymmetry of the data (tolerance 1e-6, measured value in the REQUIRE). The new path must be taken: the
+  // exchange difference is nonzero. The k and q points of this MF are all time-reversal even, so the trev rows of the maps
+  // are not tested. A rank grid with more (P, Q) chunks than closed blocks (more than 4: np >= 32) aborts in
+  // pivot_block_cuts: the comparison is skipped then.
+  TEST_CASE("thc_hf_pivot_permutation_qe", "[methods][thc][hf][qe][pivot_permutation]") {
+   {
+    const int nIpts_seed = 8;   // 79 pivots after closing, 4 closed blocks
+    auto& mpi = utils::make_unit_test_mpi_context();
+    auto mf = std::make_shared<mf::MF>(mf::default_MF(mpi, "qe_lih222_sym"));
+    long nspin = mf->nspin(), nkpts_ibz = mf->nkpts_ibz(), nbnd = mf->nbnd();
+    std::string pivot_file = "pivots_closed_lih222.h5";
+    std::string pivot_seed = "pivots_seed_lih222.h5";
+
+    // 1. pivots of the IBZ fit, closed under the space group: the orbit of every pivot, listed orbit by orbit
+    write_closed_pivots(mpi, mf, nIpts_seed, pivot_file, pivot_seed);
+
+    // 2. THC on the closed pivots and a smeared density matrix, f(e) = erfc((e - mu)/w)/2 (a function of the energy
+    //    only, so that it is invariant under the little group)
+    auto pt_thc = methods::make_thc_reader_ptree(0, "", "incore", "", "bdft", 1e-3, 0.4*mf->ecutrho());
+    pt_thc.put("pivot_file", pivot_file);
+    thc_reader_t thc(mf, pt_thc);
+    double e_homo = -1e10, e_lumo = 1e10;
+    for (long s = 0; s < nspin; ++s)
+      for (long k = 0; k < nkpts_ibz; ++k)
+        for (long a = 0; a < nbnd; ++a) {
+          double e = mf->eigval(s, k, a);
+          if (mf->occ(s, k, a) > 0.5) e_homo = std::max(e_homo, e); else e_lumo = std::min(e_lumo, e);
+        }
+    double mu = 0.5*(e_homo + e_lumo), width = 0.1*(e_lumo - e_homo);
+    nda::array<ComplexType, 4> Dm(nspin, nkpts_ibz, nbnd, nbnd);
+    Dm() = ComplexType(0.0);
+    for (long s = 0; s < nspin; ++s)
+      for (long k = 0; k < nkpts_ibz; ++k)
+        for (long a = 0; a < nbnd; ++a) Dm(s, k, a, a) = 0.5*std::erfc((mf->eigval(s, k, a) - mu)/width);
+    nda::array<ComplexType, 4> S_skij(nspin, nkpts_ibz, nbnd, nbnd);
+    S_skij() = ComplexType(0.0);
+    for (long s = 0; s < nspin; ++s)
+      for (long k = 0; k < nkpts_ibz; ++k)
+        for (long a = 0; a < nbnd; ++a) S_skij(s, k, a, a) = 1.0;
+
+    // 3. Fock matrix of both paths
+    {
+      int np = mpi->comm.size();
+      int np_P = utils::find_proc_grid_min_diff(np, 1, 1);
+      long nblocks = thc.pivot_symmetry().block_start.size();
+      if (nblocks < std::max<long>(np_P, np / np_P)) {
+        app_log(2, "thc_hf_pivot_permutation_qe skipped: {} closed blocks, rank grid {} x {}", nblocks, np_P, np / np_P);
+        if (mpi->comm.root()) { remove(pivot_file.c_str()); remove(pivot_seed.c_str()); }
+        mpi->comm.barrier();
+        return;
+      }
+    }
+    auto fock = [&](bool pivot_permutation, bool hartree, bool exchange) {
+      solvers::hf_t hf("ignore_g0", pivot_permutation);
+      auto sF = make_shared_array<array_view_4d_t>(*mpi, {nspin, nkpts_ibz, nbnd, nbnd});
+      hf.evaluate(sF, Dm, thc, S_skij, hartree, exchange);
+      mpi->node_comm.barrier();
+      nda::array<ComplexType, 4> F(sF.local());
+      mpi->comm.broadcast_n(F.data(), F.size(), 0);
+      return F;
+    };
+    auto fnorm = [](nda::array<ComplexType, 4> const& A) {
+      double n2 = 0.0;
+      for (long i = 0; i < A.size(); ++i) n2 += std::norm(A.data()[i]);
+      return std::sqrt(n2);
+    };
+    auto K_old = fock(false, false, true);
+    double S = fnorm(K_old);
+    REQUIRE(S > 1e-3);
+    for (auto [hartree, exchange] : {std::pair{false, true}, std::pair{true, false}, std::pair{true, true}}) {
+      auto F_old = fock(false, hartree, exchange);
+      auto F_new = fock(true, hartree, exchange);
+      nda::array<ComplexType, 4> dF(F_new - F_old);
+      double rel = fnorm(dF) / S;
+      app_log(2, "pivot_permutation F: hartree {} exchange {}: ||F_perm - F_wsymm|| / S = {:.3e}", hartree, exchange, rel);
+      if (exchange) {
+        REQUIRE(rel < 1e-6);   // measured 2.8e-8 (the projection of the THC data); 1.4 without it
+        REQUIRE(rel > 1e-15);
+      } else {
+        REQUIRE(rel < 1e-9);   // Hartree only: measured 1.3e-10 to 3.2e-10 (6.9e-8 with the projected Z(0) and Dm), the lifts of Dm(k_ibz) differ by its little-group asymmetry (1e-8)
+      }
+    }
+    if (mpi->comm.root()) { remove(pivot_file.c_str()); remove(pivot_seed.c_str()); }
+    mpi->comm.barrier();
+   }
   }
 
   TEST_CASE("thc_hf_pyscf", "[methods][thc][hf][pyscf]") {
@@ -502,7 +604,7 @@ namespace bdft_tests {
 
   // lr_thc_comm::aux_to_primary on a one-orbital (Np = 1) aux array whose (P,Q) grid exceeds the extent,
   // so most ranks hold NP_loc = 0 or NQ_loc = 0. The contraction over the empty axis must give an
-  // all-zero partial even though the caller's scratch buffer holds garbage (k = 0 gemm).
+  // all-zero partial (k = 0 gemm).
   TEST_CASE("lr_aux_to_primary_empty_block", "[methods][thc][hf][model][lr]") {
     auto& mpi = utils::make_unit_test_mpi_context();
     using local_Array_4D_t = memory::array<HOST_MEMORY, ComplexType, 4>;
@@ -538,10 +640,8 @@ namespace bdft_tests {
 
       auto sO = make_shared_array<array_view_4d_t>(*mpi, {1, nk, 1, 1});
       sO.set_zero();
-      nda::array<ComplexType,3> buf(nk, 1, 1);
-      buf() = ComplexType(1e3, -1e3);  // garbage: must be overwritten, also on ranks with an empty block
-      solvers::lr_thc_comm::aux_to_primary<array_view_4d_t>(0, 0, ComplexType(1.0), dO, sO, 0,
-                                                            *sO.node_comm(), thc, kmap, kmap, nullptr, &buf);
+      solvers::lr_thc_comm::aux_to_primary<array_view_4d_t>(0, 0, ComplexType(1.0), dO, sO,
+                                                            *sO.node_comm(), thc, kmap, kmap);
       sO.all_reduce_parallel();
 
       double err = 0.0;

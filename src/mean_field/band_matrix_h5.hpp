@@ -44,10 +44,13 @@ namespace mf
  * bdft_readonly::read_v0 (name = "v0_skxij", R = 5), which share this schema. Only the leading nb x nb bands
  * are fetched, as an h5 hyperslab, so a basis with fewer bands never materializes the full stored matrix.
  * Returns nbnd_stored, so the caller can report a truncating read.
+ * nbnd_k (per-k active band count, indexed by the k axis of A) zeroes the rows and columns of the padded bands
+ * [nbnd_k(ik), nb) of each k, which hold the stored values of bands that the k-dependent window dropped.
  */
 template <int R>
 long read_band_matrix_dataset(std::string const& filename, std::string const& name,
-                              nda::array_view<ComplexType,R> A)
+                              nda::array_view<ComplexType,R> A,
+                              nda::array<int,1> const& nbnd_k)
 {
   static_assert(R >= 3, "read_band_matrix_dataset: A needs at least one leading axis and two band axes.");
   long nb = A.extent(R-2);
@@ -75,6 +78,14 @@ long read_band_matrix_dataset(std::string const& filename, std::string const& na
     return std::tuple{(void(I), nda::range::all)..., nda::range(nb), nda::range(nb)};
   }(std::make_index_sequence<R-2>{});
   nda::h5_read(ogrp, name, A, slice);
+  // zero the padded rows and columns
+  for (long is = 0; is < A.extent(0); ++is)
+    for (long ik = 0; ik < A.extent(1); ++ik) {
+      long nb_k = nbnd_k(ik);
+      if (nb_k >= nb) continue;
+      A(is, ik, nda::ellipsis{}, nda::range(nb_k, nb), nda::range::all) = ComplexType(0.0);
+      A(is, ik, nda::ellipsis{}, nda::range::all, nda::range(nb_k, nb)) = ComplexType(0.0);
+    }
   return nbnd_stored;
 }
 

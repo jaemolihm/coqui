@@ -75,7 +75,8 @@ namespace imag_axes_ft {
           string_to_basis_enum(io::get_value_with_default<std::string>(iaft_pt, "basis", "dlr")), 
           prec,
           eps,
-          print_meta_log
+          print_meta_log,
+          io::get_value_with_default<std::string>(iaft_pt, "dlr_nodes", "value_based")
         );
       }
 
@@ -95,12 +96,15 @@ namespace imag_axes_ft {
       }
     } 
 
-    IAFT(double beta, double wmax, basis_e basis, std::string prec="medium", bool print_meta_log = false) {
-      init_grid_variant(beta, wmax, basis, prec, std::nullopt, print_meta_log);
+    // dlr_nodes: selection of the DLR tau and Matsubara nodes, "value_based" or "cppdlr" (see dlr::DLR); not used by IR
+    IAFT(double beta, double wmax, basis_e basis, std::string prec="medium", bool print_meta_log = false,
+         std::string dlr_nodes = "value_based") {
+      init_grid_variant(beta, wmax, basis, prec, std::nullopt, print_meta_log, dlr_nodes);
     }
 
-    IAFT(double beta, double wmax, basis_e basis, double eps, bool print_meta_log = false) {
-      init_grid_variant(beta, wmax, basis, std::nullopt, eps, print_meta_log);
+    IAFT(double beta, double wmax, basis_e basis, double eps, bool print_meta_log = false,
+         std::string dlr_nodes = "value_based") {
+      init_grid_variant(beta, wmax, basis, std::nullopt, eps, print_meta_log, dlr_nodes);
     }
 
     // ir interface
@@ -273,16 +277,17 @@ namespace imag_axes_ft {
     void init_grid_variant(double beta, double wmax, basis_e basis,
                            std::optional<std::string> prec,
                            std::optional<double> eps,
-                           bool print_meta_log = false) {
+                           bool print_meta_log = false,
+                           [[maybe_unused]] std::string dlr_nodes = "value_based") {
       validate_accuracy_inputs(basis, prec, eps);
 
       if (basis == dlr_basis) {
 #ifdef ENABLE_DLR
         bool const build_with_eps = eps.has_value() && (!prec.has_value() || *prec == "custom");
         if (build_with_eps) {
-          grid_var = dlr::DLR(beta, wmax, *eps, print_meta_log);
+          grid_var = dlr::DLR(beta, wmax, *eps, print_meta_log, dlr_nodes);
         } else {
-          grid_var = dlr::DLR(beta, wmax, *prec, print_meta_log);
+          grid_var = dlr::DLR(beta, wmax, *prec, print_meta_log, dlr_nodes);
         }
 #else
         APP_ABORT(" imag_axes_ft::IAFT(): DLR backend requested but ENABLE_DLR is OFF at build time. \n");
@@ -322,6 +327,16 @@ namespace imag_axes_ft {
     }
     double eps() const {
       return std::visit( [&](auto&& v) { return v.eps; }, grid_var);
+    }
+    // Selection of the DLR tau and Matsubara nodes ("value_based" or "cppdlr"); empty for IR
+    C2PY_IGNORE
+    std::string dlr_nodes() const {
+      return std::visit( [&](auto&& v) -> std::string {
+#ifdef ENABLE_DLR
+        if constexpr (std::is_same_v<std::decay_t<decltype(v)>, dlr::DLR>) return v.dlr_nodes;
+#endif
+        return "";
+      }, grid_var);
     }
     int nt_f() const {
       return std::visit( [&](auto&& v) { return v.nt_f; }, grid_var);
@@ -383,6 +398,34 @@ namespace imag_axes_ft {
     }
     decltype(auto) Twt_bb() const {
       return std::visit( [&](auto&& v) { return v.Twt_bb(); }, grid_var);
+    }
+    nda::matrix<ComplexType> Twt_bb_PHsym() const {
+      size_t nt_half = (nt_b()%2==0)? nt_b()/2 : nt_b()/2 + 1;
+      size_t nw_half = (nw_b()%2==0)? nw_b()/2 : nw_b()/2 + 1;
+      auto Twt = Twt_bb();
+      nda::matrix<ComplexType> Twt_pos(nw_half, nt_half);
+      for (long n = 0; n < nw_half; ++n) {
+        long iw = nw_b()/2 + n;
+        for (long it = 0; it < nt_half; ++it) {
+          long imt = nt_b() - it - 1;
+          Twt_pos(n, it) = (it == imt)? Twt(iw, it) : Twt(iw, it) + Twt(iw, imt);
+        }
+      }
+      return Twt_pos;
+    }
+    nda::matrix<ComplexType> Ttw_bb_PHsym() const {
+      size_t nt_half = (nt_b()%2==0)? nt_b()/2 : nt_b()/2 + 1;
+      size_t nw_half = (nw_b()%2==0)? nw_b()/2 : nw_b()/2 + 1;
+      auto Ttw = Ttw_bb();
+      nda::matrix<ComplexType> Ttw_pos(nt_half, nw_half);
+      for (long it = 0; it < nt_half; ++it) {
+        for (long n = 0; n < nw_half; ++n) {
+          long iw = nw_b()/2 + n;
+          long imw = nw_b()/2 - n;
+          Ttw_pos(it, n) = (iw == imw)? Ttw(it, iw) : Ttw(it, iw) + Ttw(it, imw);
+        }
+      }
+      return Ttw_pos;
     }
     decltype(auto) Ttt_bf() const {
       return std::visit( [&](auto&& v) { return v.Ttt_bf(); }, grid_var);

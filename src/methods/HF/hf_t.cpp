@@ -48,7 +48,8 @@ namespace methods {
      *   myhf.evaluate(F_chol, Dm, cholesky_eri); // Cholesky-HF
      *
      */
-    hf_t::hf_t(std::string div): _div_treatment(div), _Timer() {
+    hf_t::hf_t(std::string div, bool pivot_permutation):
+        _div_treatment(div), _pivot_permutation(pivot_permutation), _Timer() {
       if (_div_treatment!="ignore_g0" and _div_treatment!="gygi") {
         app_log(2, " hf_t: div_treatment only supports \"ignore_g0\" and \"gygi\". "
                    " coqui will take div_treatment = \"gygi\" instead.");
@@ -85,7 +86,7 @@ namespace methods {
       int rank = sDelta_skij.communicator()->rank();
       int size = sDelta_skij.communicator()->size();
       nda::matrix<ComplexType> buffer(nbnd, nbnd);
-      sDelta_skij.win().fence();
+      sDelta_skij.node_sync();
       for (int i = rank; i < ns*nkpts_ibz; i += size) {
         int is = i / nkpts_ibz;
         int ik = i % nkpts_ibz;
@@ -96,7 +97,7 @@ namespace methods {
         nda::blas::gemm(ComplexType(-1.0*madelung),Ssk, Dmsk, ComplexType(0.0),buffer);
         nda::blas::gemm(ComplexType(1.0),buffer, Ssk, ComplexType(0.0),Delta_sk);
       }
-      sDelta_skij.win().fence();
+      sDelta_skij.node_sync();
       sDelta_skij.all_reduce();
 
       if (sF_skij.node_comm()->root())
@@ -111,6 +112,15 @@ namespace methods {
       app_log(2, "    Allocations:           {0:.3f} sec", _Timer.elapsed("ALLOC"));
       app_log(2, "    Read Z (dZ redist):    {0:.3f} sec", _Timer.elapsed("READ_Z"));
       app_log(2, "    U(q)->U(R) FT:         {0:.3f} sec", _Timer.elapsed("U_FT"));
+      if (_Timer.elapsed("SETUP") > 0) {
+        app_log(2, "    Setup (maps, FFT plans): {0:.3f} sec", _Timer.elapsed("SETUP"));
+        app_log(2, "    Little-group projection: {0:.3f} sec", _Timer.elapsed("PROJECT_LG"));
+        app_log(2, "    Z permute (orbits):    {0:.3f} sec", _Timer.elapsed("PERM_Z"));
+        app_log(2, "    Dm permute (orbits):   {0:.3f} sec", _Timer.elapsed("PERM_DM"));
+        app_log(2, "    k<->R FFT:             {0:.3f} sec", _Timer.elapsed("FT_R"));
+        app_log(2, "    Hadamard product (R):  {0:.3f} sec", _Timer.elapsed("HADPROD_R"));
+        app_log(2, "    Unpack pair orbits:    {0:.3f} sec", _Timer.elapsed("UNPACK_ORBITS"));
+      }
       app_log(2, "    Primary_to_aux:        {0:.3f} sec", _Timer.elapsed("PRIM_TO_AUX"));
       app_log(2, "    Coulomb:               {0:.3f} sec", _Timer.elapsed("COULOMB"));
       app_log(2, "    Exchange:              {0:.3f} sec", _Timer.elapsed("EXCHANGE"));

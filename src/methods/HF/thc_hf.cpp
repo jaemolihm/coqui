@@ -60,7 +60,8 @@ namespace methods {
 
       for( auto& v: {"TOTAL", "ALLOC",
                      "PRIM_TO_AUX", "AUX_TO_PRIM",
-                     "COULOMB", "EXCHANGE", "READ_Z", "U_FT", "SYNC"} ) {
+                     "COULOMB", "EXCHANGE", "READ_Z", "U_FT", "SYNC",
+                     "SETUP", "PROJECT_LG", "PERM_Z", "PERM_DM", "FT_R", "HADPROD_R", "UNPACK_ORBITS"} ) {
         _Timer.add(v);
       }
 
@@ -68,9 +69,12 @@ namespace methods {
       if (thc.thc_X_type() == "q_dep") {
         APP_ABORT("hf_t: HF with q-dependent Inpts is not implemented!");
       } else if (thc.thc_X_type() == "q_indep") {
-        if(thc.MF()->nqpts_ibz() < thc.MF()->nqpts())
-          thc_hf_Xqindep_wsymm(Dm_skij, sF_skij, thc, S_skij, hartree, exchange);
-        else
+        if(thc.MF()->nqpts_ibz() < thc.MF()->nqpts()) {
+          if (_pivot_permutation)
+            thc_hf_Xqindep_perm(Dm_skij, sF_skij, thc, S_skij, hartree, exchange);
+          else
+            thc_hf_Xqindep_wsymm(Dm_skij, sF_skij, thc, S_skij, hartree, exchange);
+        } else
           thc_hf_Xqindep(Dm_skij, sF_skij, thc, S_skij, hartree, exchange);
       } else {
         APP_ABORT("hf_t::evaluate: Invalid thc_X_type.\n");

@@ -235,7 +235,7 @@ def read_lr_results(filename: str,
     tuple
         (q_vec, DeltaG_tskij, DeltaDm_skij, DeltaF_PQ_skij, F_PQ_skij), always of
         this length. DeltaG_tskij is None when the run was made with
-        save_DeltaG=False. The two aux-basis arrays are None unless aux_fock=True,
+        save_DeltaG=False, DeltaDm_skij when it was made with save_response=False. The two aux-basis arrays are None unless aux_fock=True,
         and F_PQ_skij is None unless the run also did IBC.
 
     Raises
@@ -271,12 +271,13 @@ def read_lr_results(filename: str,
                 f"pass mode=<n> to pick one.")
 
         q_vec = lr_grp['q_vec'][:]
-        DeltaDm_skij = _as_complex(lr_grp['DeltaDm_skij'])
+        # Absent when the run set save_response=False.
+        DeltaDm_skij = _as_complex(lr_grp.get('DeltaDm_skij'))
         # Absent when the run set save_DeltaG=False.
         DeltaG_tskij = _as_complex(lr_grp.get('DeltaG_tskij'))
 
         for name, dset in (('DeltaG_tskij', lr_grp.get('DeltaG_tskij')),
-                           ('DeltaDm_skij', lr_grp['DeltaDm_skij'])):
+                           ('DeltaDm_skij', lr_grp.get('DeltaDm_skij'))):
             if dset is not None and 'nbnd_save' in dset.attrs:
                 warnings.warn(
                     f"{name} is a protected-band block of "

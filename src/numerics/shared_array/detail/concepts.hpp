@@ -27,6 +27,10 @@
 namespace math::shm
 {
 
+/// Elements of the scratch window of the internode exchanges of node-shared arrays (internode_sum_in_place, gather_to_shm): 32 MB of complex per rank
+inline constexpr long internode_window_elems = 1L << 21;
+
+
 /*
  * Some concepts
  */

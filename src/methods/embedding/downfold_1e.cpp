@@ -376,6 +376,7 @@ namespace methods {
       _Timer.stop("DF_ALLOC");
 
       _Timer.start("DF_READ");
+      chkpt::check_nbnd_k(mpi->comm, *_MF, mb_state.coqui_prefix);
       utils::check(chkpt::read_scf(mpi->node_comm, sVhf_skij, sSigma_tskij,
                                    mu, mb_state.coqui_prefix, g_k_grp, g_k_iter) == g_k_iter,
                    "embed_t::downfold_mb_solution_impl: "
@@ -594,6 +595,7 @@ namespace methods {
 
     _Timer.start("DF_READ");
     // Read GW results: Vhf_skij, sSigma_tskij, and mu
+    chkpt::check_nbnd_k(mpi->comm, *_MF, mb_state.coqui_prefix);
     utils::check(chkpt::read_scf(mpi->node_comm, sVhf_skij, sSigma_tskij, mu, mb_state.coqui_prefix) == gw_iter,
                  "embed_t::downfold_mb_solution_qp_impl: "
                  "Inconsistent gw iterations. gw_iter ({}) is not the last iteration in {}",
@@ -608,10 +610,10 @@ namespace methods {
       // b) compute qp energies; sbuff_tskij = Sigma_tskij, sbuff_skij = Vhf_skij
       if (sVhf_skij.node_comm()->root()) sVhf_skij.local() += dyson.H0();
       mpi->comm.barrier();
-      solve_qp_eqn(sE_ska, sSigma_tskij, sVhf_skij, sMO_skia, mu, *ft, qp_params);
+      solve_qp_eqn(sE_ska, sSigma_tskij, sVhf_skij, sMO_skia, mu, *ft, qp_params, _MF->nbnd_k_ibz());
 
       // c) qp approximation for V_QPGW^{k}
-      sVcorr_skij = qp_approx(sSigma_tskij,  sMO_skia, sE_ska, mu, *ft, qp_params);
+      sVcorr_skij = qp_approx(sSigma_tskij,  sMO_skia, sE_ska, mu, *ft, qp_params, _MF->nbnd_k_ibz());
       // this is not necessary but useful.
       double mu_qpgw = update_mu(mu, *_MF, sE_ska, ft->beta());
 
@@ -916,7 +918,7 @@ namespace methods {
         *_context, {_MF->nspin(), _MF->nkpts_ibz(), _MF->nbnd()});
     auto sDm_skij = make_shared_array<Array_view_4D_t>(
         *_context, {_MF->nspin(), _MF->nkpts_ibz(), _MF->nbnd(), _MF->nbnd()});
-    update_MOs(sMO_skia, sE_ska, sHeff_skij, sS_skij);
+    update_MOs(sMO_skia, sE_ska, sHeff_skij, sS_skij, _MF->nbnd_k_ibz());
     mu = update_mu(mu, *_MF, sE_ska, ft.beta());
     update_Dm(sDm_skij, sMO_skia, sE_ska, mu, ft.beta());
     _Timer.stop("DF_ALLOC");
@@ -1335,7 +1337,7 @@ namespace methods {
             *_context, {ft.nt_f(), _MF->nspin(), _MF->nkpts_ibz(), _MF->nbnd(), _MF->nbnd()});
         Sigma_dc_tsIab = gw_double_counting_dmft<false>(_context->comm, Gloc_tsIab, Uw0_abcd, ft);
         _proj.value().upfold(sSigma_dc_tskij, Sigma_dc_tsIab); // upfold to the primary basis
-        auto sVcorr_skij = qp_approx(sSigma_dc_tskij,  sMO_skia, sE_ska, mu, ft, qp_params); // static approximation
+        auto sVcorr_skij = qp_approx(sSigma_dc_tskij,  sMO_skia, sE_ska, mu, ft, qp_params, _MF->nbnd_k_ibz()); // static approximation
         // downfolding
         Vcorr_dc_sIab = (force_real)?
             _proj.value().downfold_loc<true>(sVcorr_skij, "Vcorr_dc_loc") :
@@ -1358,7 +1360,7 @@ namespace methods {
         nda::h5_read(weiss_b_grp, "iter" + std::to_string(weiss_b_iter) + "/Uloc_wabcd", U_wabcd);
         Sigma_dc_tsIab = gw_double_counting_dmft<false>(_context->comm, Gloc_tsIab, V_abcd, U_wabcd, ft);
         _proj.value().upfold(sSigma_dc_tskij, Sigma_dc_tsIab); // upfold to the primary basis
-        auto sVcorr_skij = qp_approx(sSigma_dc_tskij,  sMO_skia, sE_ska, mu, ft, qp_params); // static approximation
+        auto sVcorr_skij = qp_approx(sSigma_dc_tskij,  sMO_skia, sE_ska, mu, ft, qp_params, _MF->nbnd_k_ibz()); // static approximation
         // downfolding
         Vcorr_dc_sIab = (force_real)?
             _proj.value().downfold_loc<true>(sVcorr_skij, "Vcorr_dc_loc") :
@@ -1394,7 +1396,7 @@ namespace methods {
           auto sSigma_dc_tskij = math::shm::make_shared_array<Array_view_5D_t>(
                 *_context, {ft.nt_f(), _MF->nspin(), _MF->nkpts_ibz(), _MF->nbnd(), _MF->nbnd()});
           _proj.value().upfold(sSigma_dc_tskij, Sigma_dc_tsIab); // upfold to the primary basis
-          auto sVcorr_skij = qp_approx(sSigma_dc_tskij,  sMO_skia, sE_ska, mu, ft, qp_params); 
+          auto sVcorr_skij = qp_approx(sSigma_dc_tskij,  sMO_skia, sE_ska, mu, ft, qp_params, _MF->nbnd_k_ibz()); 
           // downfolding
           Vcorr_dc_sIab = (force_real)?
                 _proj.value().downfold_loc<true>(sVcorr_skij, "Vcorr_dc_loc") :

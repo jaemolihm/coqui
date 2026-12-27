@@ -24,11 +24,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 #include "configuration.hpp"
 #include "utilities/check.hpp"
+#include "IO/app_loggers.h"
 
 #include "mpi3/communicator.hpp"
 #include "nda/nda.hpp"
@@ -57,17 +59,17 @@ namespace utils {
  * Parts are numbered by (node index, rank-within-node) rather than by global
  * rank: global ranks are not guaranteed to be numbered contiguously by node,
  * and each node owning one *contiguous* run of parts is what lets the
- * completion step be a single allgatherv over the node roots.
+ * completion step be one allgatherv per node rank (a single one over the node roots for nodes of unequal size).
  */
 struct part_map {
   long part_idx   = 0;  ///< this rank's part, in [0, nparts)
   long nparts     = 1;  ///< == comm.size()
-  long node_first = 0;  ///< first part owned by this rank's node
-  long node_count = 1;  ///< number of parts owned by this rank's node
-  /// Exclusive scan of the per-node part counts (size n_nodes + 1, last entry
-  /// == nparts). Filled on node roots only — it is what the completion
-  /// allgatherv needs to build its counts/displacements.
-  std::vector<long> node_part_offsets;
+  /// First part and number of parts of the node of every member of this rank's internode communicator, in its rank order (the
+  /// internode communicator of node rank r holds rank r of every node, ordered by global rank, so its order can differ from
+  /// the node order of the part numbering).
+  std::vector<long> peer_first, peer_count;
+  /// true if every node has the same number of ranks, so that rank r of every node is in one internode communicator
+  bool equal_nodes = true;
 
   /// Contiguous [i0, i1) slice of [0, n) owned by part `idx` of `np`.
   /// Deterministic and identical on every rank.
@@ -86,78 +88,113 @@ struct part_map {
  * @brief Build the part_map for `mpi`. Collective on mpi.comm.
  *
  * Node roots all-gather their node_comm size over internode_comm and
- * exclusive-scan it; the result is broadcast within each node.
+ * exclusive-scan it; the result is broadcast within each node. Every rank then
+ * all-gathers the first part and the part count of the node of each member of its own internode communicator.
  */
 template<typename MPI_Context_t>
 part_map make_part_map(MPI_Context_t& mpi) {
   part_map pmap;
-  pmap.nparts     = mpi.comm.size();
-  pmap.node_count = mpi.node_comm.size();
+  pmap.nparts = mpi.comm.size();
+  long node_count = mpi.node_comm.size();   // number of parts owned by this rank's node
 
-  long node_first = 0;
+  // 1. Part numbering and node sizes, from the node roots (the order of their internode communicator)
+  long node_first = 0;   // first part owned by this rank's node
+  long n_nodes = 0;
+  int equal_nodes = 1;   // true if every node has the same number of ranks
   if (mpi.node_comm.root()) {
-    const long n_nodes = mpi.internode_comm.size();
+    n_nodes = mpi.internode_comm.size();
     std::vector<long> sizes(n_nodes, 0);
-    long my_size = pmap.node_count;
+    long my_size = node_count;
     mpi.internode_comm.all_gather_n(&my_size, 1, sizes.data());
-    pmap.node_part_offsets.assign(n_nodes + 1, 0);
-    for (long j = 0; j < n_nodes; ++j)
-      pmap.node_part_offsets[j + 1] = pmap.node_part_offsets[j] + sizes[j];
-    check(pmap.node_part_offsets[n_nodes] == pmap.nparts,
-          "make_part_map: per-node sizes sum to {} != comm.size() {}",
-          pmap.node_part_offsets[n_nodes], pmap.nparts);
-    node_first = pmap.node_part_offsets[mpi.internode_comm.rank()];
+    long total = 0;
+    for (long j = 0; j < n_nodes; ++j) {
+      if (j == mpi.internode_comm.rank()) node_first = total;
+      total += sizes[j];
+      if (sizes[j] != sizes[0]) equal_nodes = 0;
+    }
+    check(total == pmap.nparts, "make_part_map: per-node sizes sum to {} != comm.size() {}", total, pmap.nparts);
   }
   mpi.node_comm.broadcast_n(&node_first, 1, 0);
+  mpi.node_comm.broadcast_n(&n_nodes, 1, 0);
+  mpi.node_comm.broadcast_n(&equal_nodes, 1, 0);
+  pmap.equal_nodes = equal_nodes;
+  // The completion of nodes of equal size relies on the internode communicator of every node rank holding one rank of every node
+  check(not equal_nodes or mpi.internode_comm.size() == n_nodes,
+        "make_part_map: internode communicator has {} ranks for {} nodes of equal size", mpi.internode_comm.size(), n_nodes);
+  if (not equal_nodes)
+    app_log(2, "make_part_map: nodes of unequal size, the node root alone completes the node-shared slices");
 
-  pmap.node_first = node_first;
-  pmap.part_idx   = node_first + mpi.node_comm.rank();
+  pmap.part_idx = node_first + mpi.node_comm.rank();
   check(pmap.part_idx >= 0 && pmap.part_idx < pmap.nparts,
         "make_part_map: part_idx {} outside [0, {})", pmap.part_idx, pmap.nparts);
+
+  // 2. The nodes of this rank's internode communicator, in its rank order
+  pmap.peer_first.resize(mpi.internode_comm.size());
+  pmap.peer_count.resize(mpi.internode_comm.size());
+  mpi.internode_comm.all_gather_n(&node_first, 1, pmap.peer_first.data());
+  mpi.internode_comm.all_gather_n(&node_count, 1, pmap.peer_count.data());
   return pmap;
 }
 
 /**
- * @brief Complete a node-replicated array after every rank wrote only its own
- *        part_map slice.
+ * @brief In-place allgatherv over `inter` of the element ranges [lo[k], hi[k]) of data[0, n), where member k of `inter` holds
+ *        range k (and every member holds the whole array otherwise). The range core of complete_node_slices; also called for
+ *        the node's τ slabs of the LR ΔΣ (lr_gw). Collective on `inter`.
  *
- * Called on node roots only, with `data`/`n` the flattened shared array. Each
- * node holds one contiguous element run, so one allgatherv over the node roots
- * fills in the rest. Chunked because MPI counts are `int`; without it the LR
- * ΔΣ (10 GB in one call) silently truncates.
- *
- * MPI_IN_PLACE (rather than mpi3's all_gatherv_n) because the send region is
- * this node's slice *of the receive buffer*, which a non-in-place allgatherv
- * may not alias.
+ * Chunked because MPI counts are `int`; without it the LR ΔΣ (10 GB in one call) silently truncates.
+ * MPI_IN_PLACE (rather than mpi3's all_gatherv_n) because the send region is this rank's range *of the receive buffer*,
+ * which a non-in-place allgatherv may not alias.
  */
-template<typename Comm>
-void complete_node_slices(Comm& internode_comm, part_map const& pmap,
-                          ComplexType* data, long n) {
-  const long n_nodes = internode_comm.size();
-  if (n_nodes <= 1 || n <= 0) return;
-  check((long)pmap.node_part_offsets.size() == n_nodes + 1,
-        "complete_node_slices: node_part_offsets not built (call on node roots only)");
-
-  // First element owned by each node; node j covers [beg[j], beg[j+1]).
-  std::vector<long> beg(n_nodes + 1);
-  for (long j = 0; j < n_nodes; ++j)
-    beg[j] = part_map::slice(n, pmap.nparts, pmap.node_part_offsets[j]).first;
-  beg[n_nodes] = n;
-
+inline void allgatherv_ranges_in_place(boost::mpi3::communicator& inter, ComplexType* data, long n,
+                                       std::vector<long> const& lo, std::vector<long> const& hi) {
+  const long n_peers = inter.size();
   const long max_chunk = 1000000000L;  // < 2^31, so counts/displs fit in int
-  std::vector<int> counts(n_nodes), displs(n_nodes);
+  std::vector<int> counts(n_peers), displs(n_peers);
   for (long c0 = 0; c0 < n; c0 += max_chunk) {
     const long c1 = std::min(c0 + max_chunk, n);
-    for (long j = 0; j < n_nodes; ++j) {
-      const long a = std::max(beg[j], c0);
-      const long b = std::min(beg[j + 1], c1);
-      counts[j] = (int)std::max(0L, b - a);
-      displs[j] = (counts[j] > 0) ? (int)(a - c0) : 0;
+    for (long k = 0; k < n_peers; ++k) {
+      const long a = std::max(lo[k], c0);
+      const long b = std::min(hi[k], c1);
+      counts[k] = (int)std::max(0L, b - a);
+      displs[k] = (counts[k] > 0) ? (int)(a - c0) : 0;
     }
-    MPI_Allgatherv(MPI_IN_PLACE, 0, MPI_CXX_DOUBLE_COMPLEX,
-                   data + c0, counts.data(), displs.data(),
-                   MPI_CXX_DOUBLE_COMPLEX, internode_comm.handle());
+    check(MPI_Allgatherv(MPI_IN_PLACE, 0, MPI_CXX_DOUBLE_COMPLEX, data + c0, counts.data(), displs.data(),
+                         MPI_CXX_DOUBLE_COMPLEX, inter.handle()) == MPI_SUCCESS,
+          "allgatherv_ranges_in_place: MPI_Allgatherv failed");
   }
+}
+
+/**
+ * @brief Complete the node-replicated array data[0, n) after every rank wrote only its own part_map slice.
+ *        Called by every rank of the node, between the node syncs of complete_shared_slices and, directly, by
+ *        lr_hessian_t::complete_rows_in_shm; collective on the internode communicators.
+ *
+ * Nodes of equal size: rank r of the node does an in-place allgatherv of its own slices over its internode communicator, which holds
+ * rank r of every node, so all node ranks move data between the nodes at once. Nodes of unequal size: the internode communicator of
+ * rank r > 0 does not reach every node, so the node root alone does the allgatherv of the whole run of parts of its node.
+ * The allgatherv itself is allgatherv_ranges_in_place.
+ */
+template<typename MPI_Context_t>
+void complete_node_slices(MPI_Context_t& mpi, part_map const& pmap, ComplexType* data, long n) {
+  auto& inter = mpi.internode_comm;
+  const long n_peers = inter.size();
+  const bool own_slices = pmap.equal_nodes;   // true: every node rank moves its own slices; false: the node root moves the node's run
+  if (n_peers <= 1 || n <= 0 || (not own_slices and not mpi.node_comm.root())) return;
+  check((long)pmap.peer_first.size() == n_peers, "complete_node_slices: part_map does not belong to this context");
+
+  // 1. Elements [lo[k], hi[k]) that member k of the internode communicator holds
+  std::vector<long> lo(n_peers), hi(n_peers);
+  for (long k = 0; k < n_peers; ++k) {
+    if (own_slices) {
+      std::tie(lo[k], hi[k]) = part_map::slice(n, pmap.nparts, pmap.peer_first[k] + mpi.node_comm.rank());
+    } else {
+      lo[k] = part_map::slice(n, pmap.nparts, pmap.peer_first[k]).first;
+      hi[k] = part_map::slice(n, pmap.nparts, pmap.peer_first[k] + pmap.peer_count[k]).first;
+    }
+  }
+
+  // 2. In-place allgatherv of the ranges
+  allgatherv_ranges_in_place(inter, data, n, lo, hi);
 }
 
 /**
@@ -169,24 +206,23 @@ void complete_node_slices(Comm& internode_comm, part_map const& pmap,
  * the node's shared-memory window. Afterwards each node's copy is valid only on
  * the slices of that node's own ranks, while the next step (Dyson solve, kernel
  * apply) reads the whole array on every rank. This wraps complete_node_slices
- * with the window synchronization it needs: fence + node barrier so the node root
- * sees its peers' writes, the allgatherv over node roots, then fence + barrier so
- * the peers see the root's.
+ * with the window synchronization it needs: fence + node barrier so the transferring
+ * ranks see their peers' writes, the allgatherv between the nodes, then fence + barrier so
+ * the node ranks see what was received.
  *
  * The completed array is exact when the update is elementwise with coefficients identical
  * on every rank, and every producer of the arrays ends in an internode all_reduce, so that
  * no node holds a private variant of the input.
  *
  * Used by the mixing (iter_scf::hist_vec_layout, scf_common.cpp and
- * lr_driver.cpp) and lr_hessian_t::rebuild_raw_kernel.
+ * lr_driver.cpp) and lr_hessian_t::complete_rows_in_shm.
  */
 template<typename MPI_Context_t, typename... sArr_t>
 void complete_shared_slices(MPI_Context_t& mpi, part_map const& pmap, sArr_t&... arrs) {
-  (arrs.win().fence(), ...);
+  (arrs.node_sync(), ...);
   mpi.node_comm.barrier();
-  if (mpi.node_comm.root())
-    (complete_node_slices(mpi.internode_comm, pmap, arrs.local().data(), arrs.local().size()), ...);
-  (arrs.win().fence(), ...);
+  (complete_node_slices(mpi, pmap, arrs.local().data(), arrs.local().size()), ...);
+  (arrs.node_sync(), ...);
   mpi.comm.barrier();
 }
 
@@ -223,6 +259,32 @@ std::pair<double, double> striped_norm(Comm& comm, ArrA const& a, ArrB const& b,
     }
   }
   double acc[2] = {n2, d2};
+  comm.all_reduce_in_place_n(acc, 2, std::plus<>{});
+  return {std::sqrt(acc[0]), std::sqrt(acc[1])};
+}
+
+/**
+ * @brief striped_norm of arrays on the slots of field stars: slot j counts weight[j]^2 times.
+ *
+ * The flattened arrays are (ns, n_slot, nb, nb) (or with a leading time axis), so the element g = first + i of
+ * the flattened full array belongs to slot (g / nb2) % weight.size(), nb2 = nb². `first` is the position of this rank's
+ * slice in the full array. An empty `weight` is the plain striped_norm. Called for the ΔF and ΔDm norms of the LR
+ * driver and for the full-BZ norm of ΔDm of run_lr_efield_calc.
+ *
+ * @return {||A||, ||A - A_prev||} over the full BZ
+ */
+template<typename Comm, typename ArrA, typename ArrB>
+std::pair<double, double> striped_norm_slots(Comm& comm, ArrA const& a, ArrB const& b, bool compute_diff,
+                                             long first, long nb2, std::vector<double> const& weight) {
+  if (weight.empty()) return striped_norm(comm, a, b, compute_diff);
+  if (compute_diff)
+    check(a.size() == b.size(), "striped_norm_slots: slice sizes differ ({} vs {})", a.size(), b.size());
+  double acc[2] = {0.0, 0.0};
+  for (long i = 0; i < long(a.size()); ++i) {
+    const double w = weight[((first + i) / nb2) % weight.size()];
+    acc[0] += w * w * std::norm(a(i));
+    if (compute_diff) acc[1] += w * w * std::norm(a(i) - b(i));
+  }
   comm.all_reduce_in_place_n(acc, 2, std::plus<>{});
   return {std::sqrt(acc[0]), std::sqrt(acc[1])};
 }

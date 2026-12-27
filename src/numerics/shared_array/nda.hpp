@@ -22,12 +22,20 @@
 #ifndef NUMERICS_SHARED_ARRAY_NDA_HPP
 #define NUMERICS_SHARED_ARRAY_NDA_HPP
 
+#include <algorithm>
+#include <atomic>
+#include <span>
+#include <type_traits>
+#include <utility>
+#include <vector>
 #include "configuration.hpp"
 #include "mpi3/communicator.hpp"
 #include "mpi3/shared_window.hpp"
 #include "nda/nda.hpp"
 #include "numerics/distributed_array/nda.hpp"
 #include "utilities/mpi_context.h"
+#include "numerics/shared_array/striped_shm.hpp"
+#include "numerics/shared_array/detail/concepts.hpp"
 
 #include "utilities/check.hpp"
 
@@ -35,6 +43,55 @@ namespace math {
   namespace shm {
 
     namespace mpi3 = boost::mpi3;
+
+    /**
+     * Sum x[0,n) in place over the ranks of `inter`: Alltoallv of n/p pieces, each rank sums its piece over the ranks in
+     * rank order, Allgatherv of the sums. Called by shared_array::all_reduce_parallel for the node-to-node step.
+     *
+     * Every rank of `inter` must pass the same n. It moves 2(p-1)/p of the array per rank as MPI_Allreduce does, but in
+     * one exchange each way instead of the recursive halving of Open MPI, which for 3 and 5 nodes first hands the whole
+     * array of some nodes to another one. The sum is done by one rank per element and distributed, so all ranks hold the
+     * same bits. For p = 1 nothing is done, for p = 2 it is a + b, as in MPI_Allreduce; for p >= 3 the order of the
+     * additions is the rank order, which may differ from MPI_Allreduce in the last digit.
+     * The array is cut into windows of `window` elements (a count below 2^31 bytes, and a scratch of one window).
+     */
+    template<typename T>
+    void internode_sum_in_place(mpi3::communicator& inter, T* x, long n, long window = internode_window_elems) {
+      static_assert(std::is_trivially_copyable_v<T>, "internode_sum_in_place: T must be trivially copyable");
+      const long p = inter.size(), me = inter.rank();
+      if (p == 1 or n == 0) return;
+      std::vector<T> scratch;
+      std::vector<int> send_bytes(p), send_displ(p), recv_bytes(p), recv_displ(p);
+      for (long w0 = 0; w0 < n; w0 += window) {
+        const long len = std::min(window, n - w0);
+        T* xw = x + w0;
+        // 1. Piece j of this window is [lo_j, hi_j), the last pieces may be empty if len < p
+        const long m = (len + p - 1) / p;
+        auto piece = [&](long j) { return std::pair<long, long>{std::min(j * m, len), std::min((j + 1) * m, len)}; };
+        auto [my_lo, my_hi] = piece(me);
+        const long my_len = my_hi - my_lo;
+        for (long j = 0; j < p; ++j) {
+          auto [lo, hi] = piece(j);
+          send_bytes[j] = int((hi - lo) * sizeof(T));
+          send_displ[j] = int(lo * sizeof(T));
+          recv_bytes[j] = int(my_len * sizeof(T));
+          recv_displ[j] = int(j * my_len * sizeof(T));
+        }
+        // 2. Rank j gets piece j of every rank; own piece is summed in rank order, 3. then sent to all
+        scratch.resize(p * my_len);
+        utils::check(MPI_Alltoallv(xw, send_bytes.data(), send_displ.data(), MPI_BYTE, scratch.data(), recv_bytes.data(),
+                                   recv_displ.data(), MPI_BYTE, inter.get()) == MPI_SUCCESS,
+                     "internode_sum_in_place: MPI_Alltoallv failed");
+        for (long e = 0; e < my_len; ++e) {
+          T s = scratch[e];
+          for (long j = 1; j < p; ++j) s += scratch[j * my_len + e];
+          xw[my_lo + e] = s;
+        }
+        utils::check(MPI_Allgatherv(MPI_IN_PLACE, 0, MPI_BYTE, xw, send_bytes.data(), send_displ.data(), MPI_BYTE,
+                                    inter.get()) == MPI_SUCCESS,
+                     "internode_sum_in_place: MPI_Allgatherv failed");
+      }
+    }
 
     // TODO
     //   - merge this with distributed array
@@ -63,36 +120,39 @@ namespace math {
         or Array_view_t::layout_t::is_stride_order_C(), "Ordering mismatch.");
     public:
       shared_array(mpi3::shared_communicator* node_comm,
-                   std::array<long, rank> shape, bool zero_init = true) :
+                   std::array<long, rank> shape, bool zero_init = true, bool striped = false) :
           _node_comm(node_comm),
           _size(std::accumulate(shape.cbegin(), shape.cend(), (mpi3::size_t)1, std::multiplies<>{})),
           _shape(shape),
-          _win(std::make_unique<mpi3::shared_window<value_type>>(*node_comm, (node_comm->root()) ? _size : 0))
+          _striped(striped)
       {
+        allocate();
         check_and_init(zero_init);
       }
 
       shared_array(mpi3::communicator *gcomm,
                    mpi3::communicator *internode_comm,
                    mpi3::shared_communicator *node_comm,
-                   std::array<long, rank> shape, bool zero_init = true):
+                   std::array<long, rank> shape, bool zero_init = true, bool striped = false):
           _gcomm(gcomm), _internode_comm(internode_comm), _node_comm(node_comm),
           _size(std::accumulate(shape.cbegin(), shape.cend(), (mpi3::size_t)1, std::multiplies<>{})),
           _shape(shape),
-          _win(std::make_unique<mpi3::shared_window<value_type>>(*node_comm, (node_comm->root()) ? _size : 0))
+          _striped(striped)
       {
+        allocate();
         check_and_init(zero_init);
       }
 
       shared_array(utils::mpi_context_t<mpi3::communicator,mpi3::shared_communicator> &ctxt,
-                   std::array<long, rank> shape, bool zero_init = true):
+                   std::array<long, rank> shape, bool zero_init = true, bool striped = false):
           _gcomm(std::addressof(ctxt.comm)),
           _internode_comm(std::addressof(ctxt.internode_comm)),
           _node_comm(std::addressof(ctxt.node_comm)),
           _size(std::accumulate(shape.cbegin(), shape.cend(), (mpi3::size_t)1, std::multiplies<>{})),
           _shape(shape),
-          _win(std::make_unique<mpi3::shared_window<value_type>>(*_node_comm, (_node_comm->root()) ? _size : 0))
+          _striped(striped)
       {
+        allocate();
         check_and_init(zero_init);
       }
 
@@ -102,8 +162,9 @@ namespace math {
           _node_comm(other.node_comm()),
           _size(other.size()),
           _shape(other.shape()),
-          _win(std::make_unique<mpi3::shared_window<value_type>>(*_node_comm, (_node_comm->root()) ? _size : 0))
+          _striped(other._striped)
       {
+        allocate();
         check_and_init();
         node_sync();
         if (_node_comm->root()) 
@@ -119,7 +180,10 @@ namespace math {
         _size = other.size();
         _shape = other.shape();
         _reduce_nchunks = -1;
-        _win = std::move(std::make_unique<mpi3::shared_window<value_type>>(*_node_comm, (_node_comm->root()) ? _size : 0));
+        _striped = other._striped;
+        _win.reset();
+        _striped_mem.reset();
+        allocate();
         node_sync();
         if (_node_comm->root()) 
           this->local() = other.local(); 
@@ -130,11 +194,27 @@ namespace math {
 
       ~shared_array() = default; 
 
+      /// Creates the node-shared storage: an MPI shared window, or striped /dev/shm files if
+      /// striped (see striped_shm_t). _data points at its first element on every rank.
+      void allocate() {
+        if (_striped) {
+          // Striped files: page allocation proceeds in parallel over the files
+          _striped_mem = std::make_unique<striped_shm_t>(*_node_comm, size_t(_size) * sizeof(value_type));
+          _data = static_cast<value_type*>(_striped_mem->data());
+        } else {
+          // One MPI shared window (a single file)
+          _win = std::make_unique<mpi3::shared_window<value_type>>(*_node_comm, (_node_comm->root()) ? _size : 0);
+          _data = static_cast<value_type*>(_win->base(0));
+        }
+      }
+
       void check_and_init(bool zero_init = true) {
-        utils::check(_win->base(0) != nullptr, "shm::shared_array: win.base(0) == nullptr");
-        utils::check(_win->size(0) == _size, "shm::shared_array: win.size(0) has incorrect dimension");
-        if (_node_comm->size() > 1) {
-          utils::check(_win->size(1) == 0, "shm::shared_array: win.size(!=0) has incorrect dimension");
+        utils::check(_data != nullptr, "shm::shared_array: data == nullptr");
+        if (_win) {
+          utils::check(_win->size(0) == _size, "shm::shared_array: win.size(0) has incorrect dimension");
+          if (_node_comm->size() > 1) {
+            utils::check(_win->size(1) == 0, "shm::shared_array: win.size(!=0) has incorrect dimension");
+          }
         }
         // initialize array to 0.0, unless the caller opts out (buffer fully written before read)
         if (zero_init)
@@ -145,7 +225,7 @@ namespace math {
         node_sync();
         auto[origin_i, end_i] = itertools::chunk_range(0, _size, _node_comm->size(), _node_comm->rank());
         ::nda::range i_range(origin_i, end_i);
-        auto _array = Array_view_t(_shape, (value_type*) _win->base(0));
+        auto _array = Array_view_t(_shape, _data);
         auto array_1D = ::nda::reshape(_array, std::array<long, 1>{_size});
         array_1D(i_range) = value_type(0.0);
         node_sync();
@@ -156,7 +236,7 @@ namespace math {
         if (_node_comm->root()) {
           // split all_reduce() to avoid mpi count overflow
           for (size_t shift=0; shift<_size; shift+=size_t(1e9)) {
-            value_type *start = (value_type*)_win->base(0) + shift;
+            value_type *start = _data + shift;
             size_t count = (shift+size_t(1e9) < _size)? size_t(1e9) : _size-shift;
             _internode_comm->all_reduce_in_place_n(start, count, std::plus<>{});
           }
@@ -202,13 +282,7 @@ namespace math {
         if (_node_comm->rank() < nchunks) {
           auto [origin_i, end_i] =
               itertools::chunk_range(0, _size, nchunks, _node_comm->rank());
-          // split into <1e9-element messages to avoid mpi count overflow
-          for (size_t shift = size_t(origin_i); shift < size_t(end_i); shift += size_t(1e9)) {
-            value_type *start = (value_type*)_win->base(0) + shift;
-            size_t count = (shift + size_t(1e9) < size_t(end_i)) ? size_t(1e9)
-                                                                 : size_t(end_i) - shift;
-            _internode_comm->all_reduce_in_place_n(start, count, std::plus<>{});
-          }
+          internode_sum_in_place(*_internode_comm, _data + origin_i, end_i - origin_i);
         }
         node_sync();
       }
@@ -217,7 +291,7 @@ namespace math {
         node_sync();
         if (_node_comm->root()) {
           for (size_t shift=0; shift<_size; shift+=size_t(1e9)) {
-            value_type *start = (value_type *)_win->base(0) + shift;
+            value_type *start = _data + shift;
             size_t count = (shift+size_t(1e9) < _size) ? size_t(1e9) : _size-shift;
             _internode_comm->broadcast_n(start, count, src_node);
           }
@@ -229,23 +303,35 @@ namespace math {
       /// everyone else's, so callers that wrote into it need no fence of their own.
       /// Both syncs are needed: a bare barrier orders the ranks but publishes nothing.
       void node_sync() {
-        _win->sync();
-        _node_comm->barrier();
-        _win->sync();
+        if (_win) {
+          _win->sync();
+          _node_comm->barrier();
+          _win->sync();
+        } else {
+          // Striped mapping: the ranks share coherent memory, a fence on each side of the barrier orders the accesses
+          std::atomic_thread_fence(std::memory_order_seq_cst);
+          _node_comm->barrier();
+          std::atomic_thread_fence(std::memory_order_seq_cst);
+        }
       }
 
       mpi3::shared_communicator* node_comm() const { return _node_comm; }
       mpi3::communicator* communicator() const { return _gcomm; }
       mpi3::communicator* internode_comm() const { return _internode_comm; }
-      mpi3::shared_window<value_type>& win() { return *_win; }
+      /// true if the storage is striped /dev/shm files (no MPI window)
+      bool is_striped() const { return _striped; }
+      mpi3::shared_window<value_type>& win() {
+        utils::check(_win != nullptr, "shm::shared_array::win: a striped array has no MPI window");
+        return *_win;
+      }
 
       auto const& shape() const { return _shape; }
       // for ::nda::get_rank() interface
       auto const& global_shape() const { return _shape; }
       auto size() const { return _size; }
 
-      auto local() { return Array_view_t(_shape, (value_type*) _win->base(0)); }
-      auto local() const { return Array_view_t(_shape, (value_type*) _win->base(0)); }
+      auto local() { return Array_view_t(_shape, _data); }
+      auto local() const { return Array_view_t(_shape, _data); }
 
     protected:
       mpi3::communicator *_gcomm = nullptr;
@@ -253,7 +339,10 @@ namespace math {
       mpi3::shared_communicator *_node_comm = nullptr;
       mpi3::size_t _size;
       std::array<long, rank> _shape;
+      bool _striped = false;  // true: storage is _striped_mem (no MPI window)
       std::unique_ptr<mpi3::shared_window<value_type>> _win;
+      std::unique_ptr<striped_shm_t> _striped_mem;
+      value_type* _data = nullptr;  // first element of the node-shared storage
       // Chunk count used by all_reduce_parallel; < 0 until resolved. Follows the
       // communicators, so it must be invalidated whenever those are replaced.
       long _reduce_nchunks = -1;
@@ -324,17 +413,21 @@ namespace math {
     }
 
     /**
-     * Shared memory array, one copy per node
+     * Shared memory array, one copy per node.
+     *
+     * striped = true backs the array with one /dev/shm file per node rank (striped_shm_t), so that the first touch of
+     * a large array runs in parallel. A striped array has no MPI window: synchronise it with node_sync(), not
+     * win().fence().
      */
     template<::nda::MemoryArray Array_base_t>
     auto make_shared_array(utils::mpi_context_t<mpi3::communicator,mpi3::shared_communicator> &ctxt,
-             std::array<long, ::nda::get_rank<std::decay_t<Array_base_t>>> shape) {
+             std::array<long, ::nda::get_rank<std::decay_t<Array_base_t>>> shape, bool striped = false) {
       using Array_t = shared_array<Array_base_t>;
 
       return Array_t(std::addressof(ctxt.comm),
                      std::addressof(ctxt.internode_comm),
                      std::addressof(ctxt.node_comm),
-                     shape);
+                     shape, true, striped);
     }    
 
     /**
@@ -442,8 +535,8 @@ namespace math {
         MPI_Reduce_scatter(MPI_IN_PLACE, partial + c0, counts.data(), dtype, MPI_SUM,
                            comm.get());
         long i0 = itertools::chunk_range(0, len, np, r).first;
-        value_type* dst = win + offset + c0 + i0;
         const value_type* src = partial + c0;
+        value_type* dst = win + offset + c0 + i0;
         for (long i = 0; i < counts[r]; ++i) dst[i] += scl * src[i];
       }
     }

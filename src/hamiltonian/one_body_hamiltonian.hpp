@@ -557,6 +557,7 @@ void dump_hartree(MPI_t &mpi, mf::MF &mf, pseudopot *psp, std::string coqui_outp
   using larray_view = memory::array_view<HOST_MEMORY,ComplexType,4>;
   using math::shm::make_shared_array;
   auto sDm_skij = make_shared_array<larray_view>(mpi, {mf.nspin(), mf.nkpts_ibz(), mf.nbnd(), mf.nbnd()});
+  methods::chkpt::check_nbnd_k(mpi.comm, mf, coqui_output);
   methods::chkpt::read_dm(mpi.node_comm, coqui_output, dm_iter, sDm_skij);
 
   std::string filename = coqui_output + ".mbpt.h5";

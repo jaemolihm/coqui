@@ -25,6 +25,22 @@
 namespace methods {
 namespace solvers {
 
+  namespace {
+  /**
+   * Distributed array of global shape gshape on the grid pgrid with this rank's block given explicitly (origin,
+   * local shape), and the block size make_distributed_array stores for (pgrid, gshape, bsize). Called by tau_to_w
+   * (ω-side buffer on the input's block) and w_to_tau (output on t_block_out): a τ-side layout that is not the
+   * chunk layout of its grid (the orbit-aligned one of pivot_permutation) passes through the τ↔ω FT unchanged.
+   */
+  template<nda::MemoryArrayOfRank<4> local_Array_t>
+  auto make_array_on_block(mpi3::communicator *comm, std::array<long, 4> pgrid, std::array<long, 4> gshape,
+                           std::array<long, 4> origin, std::array<long, 4> lshape, std::array<long, 4> bsize)
+  -> memory::darray_t<local_Array_t, mpi3::communicator> {
+    for (int n = 0; n < 4; ++n) bsize[n] = std::max(1L, std::min(std::max(1L, bsize[n]), gshape[n] / pgrid[n]));
+    return memory::darray_t<local_Array_t, mpi3::communicator>(comm, pgrid, gshape, lshape, origin, bsize);
+  }
+  } // namespace
+
   template<nda::MemoryArrayOfRank<4> local_Array_t, typename communicator_t>
   auto scr_coulomb_fourier_t::tau_to_w(
       memory::darray_t<local_Array_t, communicator_t> &dPi_tqPQ_pos,
@@ -60,6 +76,40 @@ namespace solvers {
     // redistribute to cover (tau, w)-axes locally -> FT locally -> redistribute back
     // Buffer distributes over q AND PQ (tau/omega axis 0 stays undivided for FT).
     auto [b_pgrid, b_bsize] = ft_buffer_dist(comm->size(), t_gshape);
+
+    // τ axis already rank-local in the input and the output not on the buffer
+    // distribution: FT on the input's own distribution, then one redistribute into
+    // the output, instead of one into the τ-side buffer and one out of the ω-side one.
+    if (dPi_tqPQ_pos.grid()[0] == 1 and not (w_pgrid_out == b_pgrid && w_bsize_out == b_bsize)) {
+      if (check_leakage) {
+        _ft->check_leakage(dPi_tqPQ_pos, imag_axes_ft::boson, "polarizability", true);
+      }
+      auto in_pgrid = dPi_tqPQ_pos.grid();
+      auto in_bsize = dPi_tqPQ_pos.block_size();
+      // ω-side buffer on the input's (q, P, Q) block, ω axis whole (the input's τ axis is whole)
+      auto buf_origin = dPi_tqPQ_pos.origin();
+      auto buf_lshape = dPi_tqPQ_pos.local_shape();
+      buf_origin[0] = 0;
+      buf_lshape[0] = nw_half;
+      auto buffer_wi = make_array_on_block<local_Array_t>(comm, in_pgrid, w_gshape, buf_origin, buf_lshape, in_bsize);
+      {
+        auto Pi_ti_loc = dPi_tqPQ_pos.local();
+        auto buf_wi_loc = buffer_wi.local();
+        _ft->tau_to_w_PHsym(Pi_ti_loc, buf_wi_loc);
+      }
+      if (reset_input) dPi_tqPQ_pos.reset();
+      if (w_pgrid_out == in_pgrid && w_bsize_out == in_bsize) {
+        _Timer.stop("IMAG_FT_TtoW");
+        return buffer_wi;
+      }
+      auto dPi_wqPQ = make_distributed_array<local_Array_t>(*comm, w_pgrid_out, w_gshape, w_bsize_out);
+      _Timer.start("FT_REDISTRIBUTE");
+      math::nda::redistribute(buffer_wi, dPi_wqPQ);
+      _Timer.stop("FT_REDISTRIBUTE");
+      buffer_wi.reset();
+      _Timer.stop("IMAG_FT_TtoW");
+      return dPi_wqPQ;
+    }
 
     // τ-side staging buffer: the input keeps τ distributed, the local FT needs it
     // rank-local. Released as soon as the FT has consumed it.
@@ -114,7 +164,8 @@ namespace solvers {
   auto scr_coulomb_fourier_t::w_to_tau(
       memory::darray_t<local_Array_t, communicator_t> &dW_wqPQ_pos,
       std::array<long, 4> t_pgrid_out, std::array<long, 4> t_bsize_out,
-      bool reset_input, bool check_leakage)
+      bool reset_input, bool check_leakage,
+      std::optional<std::pair<std::array<long, 4>, std::array<long, 4>>> t_block_out)
   -> memory::darray_t<local_Array_t, mpi3::communicator>
   {
     using math::nda::make_distributed_array;
@@ -146,6 +197,44 @@ namespace solvers {
     // redistribute to cover (tau, w)-axes locally -> FT locally -> redistribute back
     // Buffer distributes over q AND PQ (tau/omega axis 0 stays undivided for FT).
     auto [b_pgrid, b_bsize] = ft_buffer_dist(comm->size(), t_gshape);
+
+    // τ-side output (or, with gshape = w_gshape, its ω-side twin) on t_pgrid_out: the chunk layout of
+    // (t_pgrid_out, t_bsize_out), or the block t_block_out, whose τ/ω axis is whole when t_pgrid_out[0] == 1
+    auto make_t_side = [&](std::array<long, 4> gshape) {
+      if (not t_block_out.has_value())
+        return make_distributed_array<local_Array_t>(*comm, t_pgrid_out, gshape, t_bsize_out);
+      auto [origin, lshape] = t_block_out.value();
+      if (t_pgrid_out[0] == 1) {
+        origin[0] = 0;
+        lshape[0] = gshape[0];
+      }
+      utils::check(origin[0] + lshape[0] <= gshape[0], "w_to_tau: t_block_out exceeds the τ/ω extent {}", gshape[0]);
+      return make_array_on_block<local_Array_t>(comm, t_pgrid_out, gshape, origin, lshape, t_bsize_out);
+    };
+
+    // τ axis rank-local in the output and the input not on the buffer distribution:
+    // one redistribute of the input onto the output's distribution, then FT straight
+    // into the output, instead of one redistribute into the ω-side buffer and one out
+    // of the τ-side one.
+    if (t_pgrid_out[0] == 1 and not (dW_wqPQ_pos.grid() == b_pgrid && dW_wqPQ_pos.block_size() == b_bsize)) {
+      auto buffer_wi = make_t_side(w_gshape);
+      _Timer.start("FT_REDISTRIBUTE");
+      math::nda::redistribute(dW_wqPQ_pos, buffer_wi);
+      _Timer.stop("FT_REDISTRIBUTE");
+      if (reset_input) dW_wqPQ_pos.reset();
+      auto dW_tqPQ = make_t_side(t_gshape);
+      {
+        auto buf_wi_loc = buffer_wi.local();
+        auto W_ti_loc = dW_tqPQ.local();
+        _ft->w_to_tau_PHsym(buf_wi_loc, W_ti_loc);
+      }
+      buffer_wi.reset();
+      if (check_leakage) {
+        _ft->check_leakage(dW_tqPQ, imag_axes_ft::boson, "screened interaction", true);
+      }
+      _Timer.stop("IMAG_FT_WtoT");
+      return dW_tqPQ;
+    }
 
     // τ-side staging buffer: the FT needs τ rank-local, while t_pgrid_out keeps τ
     // distributed, so the result cannot be written straight into dW_tqPQ. Released
@@ -184,8 +273,7 @@ namespace solvers {
       _ft->check_leakage(buffer_ti, imag_axes_ft::boson, "screened interaction", true);
     }
 
-    auto dW_tqPQ = make_distributed_array<local_Array_t>(
-        *comm, t_pgrid_out, t_gshape, t_bsize_out);
+    auto dW_tqPQ = make_t_side(t_gshape);
 
     _Timer.start("FT_REDISTRIBUTE");
     math::nda::redistribute(buffer_ti, dW_tqPQ);
@@ -205,7 +293,8 @@ namespace solvers {
 
   template memory::darray_t<Arr4D, mpi3::communicator>
   scr_coulomb_fourier_t::w_to_tau(memory::darray_t<Arr4D, mpi3::communicator> &,
-                 std::array<long, 4>, std::array<long, 4>, bool, bool);
+                 std::array<long, 4>, std::array<long, 4>, bool, bool,
+                 std::optional<std::pair<std::array<long, 4>, std::array<long, 4>>>);
 
 }  // solvers
 }  // methods

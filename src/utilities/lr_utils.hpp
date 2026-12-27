@@ -25,12 +25,16 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <map>
+#include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include "IO/app_loggers.h"
 #include "utilities/check.hpp"
 #include "utilities/kpoint_utils.hpp"
+#include "utilities/mpi_context.h"
 #include "utilities/proc_grid_partition.hpp"
 #include "utilities/element_partition.hpp"
 #include "numerics/distributed_array/nda.hpp"
@@ -69,6 +73,14 @@ inline void calculate_kpq_map(nda::ArrayOfRank<2> auto const& kpts_crys,
                  ik, kpts_crys(ik, 0), kpts_crys(ik, 1), kpts_crys(ik, 2),
                  q_vec(0), q_vec(1), q_vec(2));
   }
+}
+
+/// Fill the k -> k+q map of the mean field `mf` if `kpq_map` is still empty. Called by the LR solvers (lr_rpa_pi, lr_gw,
+/// lr_scr_coulomb_t), which get the mean field with their first THC handle.
+inline void ensure_kpq_map(nda::array<int, 1>& kpq_map, auto const& mf, nda::array<double, 1> const& q_vec) {
+  if (kpq_map.size() != 0) return;
+  kpq_map.resize(mf.nkpts());
+  calculate_kpq_map(mf.kpts_crystal(), q_vec, kpq_map);
 }
 
 /**
@@ -132,12 +144,99 @@ inline long find_q_full_index(nda::ArrayOfRank<2> auto const& qpts_crys,
   return ik;
 }
 
+/**
+ * @brief Log the min, median and max over the ranks of a time, each with its host, and the mean per host.
+ *
+ * Called once per solve from the timer print of the LR kernels, with the time a rank spent in its loop over its own τ
+ * points: the slowest host sets how long the other pools wait. Collective over `comm`.
+ *
+ * @param name    - [INPUT] what was timed
+ * @param seconds - [INPUT] this rank's time
+ */
+inline void log_pool_times(boost::mpi3::communicator& comm, std::string const& name, double seconds) {
+  struct sample_t { double seconds; char host[MPI_MAX_PROCESSOR_NAME]; };
+  // 1. Gather (seconds, host) of every rank on the root
+  sample_t mine{seconds, {}};
+  int len = 0;
+  MPI_Get_processor_name(mine.host, &len);
+  std::vector<sample_t> all(comm.root() ? comm.size() : 0);
+  MPI_Gather(&mine, sizeof(sample_t), MPI_BYTE, all.data(), sizeof(sample_t), MPI_BYTE, 0, comm.get());
+  if (not comm.root()) return;
+  // 2. Min, median and max over the ranks
+  std::sort(all.begin(), all.end(), [](auto const& a, auto const& b) { return a.seconds < b.seconds; });
+  auto const& lo = all.front(), &med = all[all.size() / 2], &hi = all.back();
+  app_log(2, "  {}: per rank min {:.3f} s ({}), median {:.3f} s ({}), max {:.3f} s ({})",
+          name, lo.seconds, lo.host, med.seconds, med.host, hi.seconds, hi.host);
+  // 3. Mean over the ranks of each host
+  std::map<std::string, std::pair<double, long>> hosts;
+  for (auto const& s : all) { auto& h = hosts[s.host]; h.first += s.seconds; ++h.second; }
+  std::string line;
+  for (auto const& [host, h] : hosts) line += fmt::format(" {} {:.3f} s;", host, h.first / double(h.second));
+  app_log(2, "  {}: mean per host:{}", name, line);
+}
+
+/**
+ * @brief τ range [first, last) whose complete (q, P, Q) tiles the ranks of this node hold.
+ *
+ * Empty (on every rank) if a τ pool spans nodes, if the nodes differ in size, or if the pools of some node do not hold one
+ * contiguous range; {0, 0} on a node without τ points. Called by lr_gw (gather of ΔΣ over the nodes) and by the LR W
+ * solve (the τ plane of a node). Collective over mpi.comm.
+ *
+ * @param t_origin     - [INPUT] first τ of this rank's tile
+ * @param nt_loc       - [INPUT] number of τ of this rank's tile
+ * @param pool_in_node - [INPUT] true if every τ pool is inside one node (same on every rank)
+ */
+template<typename mpi_t>
+std::optional<std::array<long, 2>> node_tau_range(mpi_t& mpi, long t_origin, long nt_loc, bool pool_in_node) {
+  // 1. The ranges [t_origin, t_origin + nt_loc) of the node's ranks, sorted; one contiguous range?
+  std::array<long, 2> mine = {t_origin, t_origin + nt_loc};
+  std::vector<std::array<long, 2>> all(mpi.node_comm.size());
+  MPI_Allgather(mine.data(), 2, MPI_LONG, all.data(), 2, MPI_LONG, mpi.node_comm.get());
+  std::sort(all.begin(), all.end());
+  std::array<long, 2> range = {0, 0};
+  bool contiguous = true;
+  for (auto const& [t0, t1] : all) {
+    if (t1 == t0) continue;
+    if (range[1] == range[0]) range = {t0, t1};
+    else if (t0 > range[1]) contiguous = false;
+    else range[1] = std::max(range[1], t1);
+  }
+  // 2. Equal node sizes: min of {size, -size} is {smallest, -largest}
+  std::array<long, 2> nsize = {long(mpi.node_comm.size()), -long(mpi.node_comm.size())};
+  mpi.comm.all_reduce_in_place_n(nsize.data(), 2, boost::mpi3::min<>{});
+  long ok = pool_in_node and contiguous and nsize[0] == -nsize[1];
+  mpi.comm.all_reduce_in_place_n(&ok, 1, boost::mpi3::min<>{});
+  if (not ok) return std::nullopt;
+  return range;
+}
+
 /// q-local distribution: pgrid = {tpools, 1, np_P, np_Q}
-/// q-axis is local (undivided). Distributes over τ and PQ.
-inline auto lr_W_q_local_dist(long nproc, long nt, long NP)
+/// q-axis is local (undivided). Distributes over τ and PQ. Rank r of the communicator has the τ-pool coordinate
+/// r / (np_P np_Q), so a τ pool is a block of consecutive ranks; with consecutive ranks on a node (block placement)
+/// a pool of size dividing the ranks per node lies inside one node. `rpn` is mpi_context_t::ranks_per_node of the
+/// communicator (0: unknown or not block placed, which keeps the idle-slot rule alone).
+inline auto lr_W_q_local_dist(long nproc, long nt, long NP, long rpn = 0)
     -> std::tuple<std::array<long,4>, std::array<long,4>>
 {
-  long tpools = find_proc_grid_max_npools(nproc, nt, 0.2);
+  // τ pools: among the divisors of nproc from tpools_max/2 to tpools_max, the number with the fewest idle τ slots
+  // (the busiest pool takes ceil(nt/i) points, so i*ceil(nt/i) - nt slots idle); ties go to more pools.
+  // E.g. nt = 41, nproc = 96: 8 pools idle 7 slots (6 points on the busiest), 6 pools idle 1 (7 points).
+  // On several nodes (uniform nodes, nproc a multiple of the ranks per node) only pool counts whose pool size divides
+  // the ranks per node qualify, so that a τ pool is inside one node; if none does, all of them qualify.
+  // E.g. nt = 41, 5 nodes of 96: 6 pools (80 ranks each, across nodes) are replaced by 5 pools (one node each).
+  const long tpools_max = find_proc_grid_max_npools(nproc, nt, 0.2);
+  auto idle_slots = [nt](long i) { return i * ((nt + i - 1) / i) - nt; };
+  auto pick_tpools = [&](bool node_local_only) {
+    long best = 0;
+    for (long i = tpools_max; 2 * i >= tpools_max; --i) {
+      if (nproc % i != 0 or (node_local_only and rpn % (nproc / i) != 0)) continue;
+      if (best == 0 or idle_slots(i) < idle_slots(best)) best = i;
+    }
+    return best;
+  };
+  const bool multi_node = rpn > 0 and nproc > rpn and nproc % rpn == 0;
+  long tpools = multi_node ? pick_tpools(true) : 0;  // true if some pool count puts every pool inside one node
+  if (tpools == 0) tpools = pick_tpools(false);
   long np_PQ = nproc / tpools;
   long np_P = find_proc_grid_min_diff(np_PQ, 1, 1);
   long np_Q = np_PQ / np_P;
@@ -154,61 +253,10 @@ inline auto lr_W_q_local_dist(long nproc, long nt, long NP)
 
 /// lr_W_q_local_dist of the PH-symmetric half of a fermionic τ axis with `nt_f` points: the tiling of W_c(t,R,P,Q)
 /// (lr_W_operands::dW_tRPQ). The build and the cache check (build_lr_W_operands, lr_W_cache_mismatch) use this one.
-inline auto lr_W_tRPQ_dist(long nproc, long nt_f, long NP)
+inline auto lr_W_tRPQ_dist(long nproc, long nt_f, long NP, long rpn = 0)
 {
   long nt_half = (nt_f + 1) / 2;
-  return lr_W_q_local_dist(nproc, nt_half, NP);
-}
-
-/**
- * The q-dist distribution for W(iω) on the LR path: pgrid = {1, nqpools, np_P,
- * np_Q}, i.e. the ω axis local, distributed over q and then (P, Q). Square,
- * 1024-capped (P, Q) block.
- *
- * This is *the* distribution every LR W(iω) is carried on, and that is an
- * invariant rather than any one producer's preference: it is what makes both
- * Fourier transforms fuse — tau_to_w writes straight into W(iω) and w_to_tau
- * reads straight out of it, one global redistribute each instead of two — at the
- * price of the ω-side W Dyson running as a SLATE SUMMA on the (P, Q) subgrid
- * instead of a rank-local gemm. Square is what makes that legal: the C-order
- * branch of slate_ops::multiply issues slate::multiply(a, Bs, As, b, Cs), which
- * requires Bs.nt() == As.mt().
- *
- * Deliberately a DUPLICATE of solvers::scr_coulomb_fourier_t::ft_buffer_dist
- * (user, 2026-08-23), rather than a call to it: the LR and ground-state
- * distribution helpers stay separate for now. The consequence is a hard
- * constraint — this function MUST stay value-identical to ft_buffer_dist. The FT
- * engine decides internally whether to fuse by comparing the requested layout
- * against its own ft_buffer_dist, so the moment the two drift, fusion silently
- * stops firing and the LR-GW run pays two extra global redistributes per
- * iteration (~24% of it) with nothing in the output to say so. Two things enforce
- * the equality: the guard at the top of lr_scr_coulomb_t::solve_lr_dyson_W, which
- * compares against ft_buffer_dist at runtime, and the equality sweep in
- * test_slate.cpp ("ft_buffer_dist" test case) at build time.
- *
- * Planned direction: fold this and ft_buffer_dist into one distribution_utils
- * that owns every distribution pattern, at which point the duplication goes away.
- *
- * Returns a std::pair, mirroring ft_buffer_dist, so the two can be compared
- * directly. nw_half does not enter the layout (the ω axis is undivided); it is in
- * the signature to name the array's shape. Argument order follows the gshape
- * order {nw_half, nq, NP, NP}.
- */
-inline auto lr_W_tau_local_dist([[maybe_unused]] long nproc,
-                                [[maybe_unused]] long nw_half, long nq, long NP)
-    -> std::pair<std::array<long,4>, std::array<long,4>>
-{
-  std::array<long, 4> b_pgrid = {1, 1, 1, 1};
-  std::array<long, 4> b_bsize = {1, 1, 1, 1};
-  b_pgrid[1] = find_proc_grid_max_npools(nproc, nq, 0.2);
-  long np_PQ = nproc / b_pgrid[1];
-  b_pgrid[2] = find_proc_grid_min_diff(np_PQ, NP, NP);
-  b_pgrid[3] = np_PQ / b_pgrid[2];
-  b_bsize[2] = std::min({1024L, NP / std::max(b_pgrid[2], 1L),
-                                NP / std::max(b_pgrid[3], 1L)});
-  b_bsize[2] = std::max(b_bsize[2], 1L);
-  b_bsize[3] = b_bsize[2];
-  return {b_pgrid, b_bsize};
+  return lr_W_q_local_dist(nproc, nt_half, NP, rpn);
 }
 
 /// Aux-basis kernel distribution: pgrid = {1, np_P, np_Q} over (q, P, Q), q
@@ -250,8 +298,12 @@ auto transpose_axes_01(
       "transpose_axes_01: one of the first two axes must be undivided "
       "(pgrid[0]={}, pgrid[1]={})", g0, g1);
 
-  auto d_out = math::nda::make_distributed_array<Array_4D_t>(
-      comm, {g1, g0, g2, g3}, {s1, s0, s2, s3}, {b1, b0, b2, b3});
+  // output block = the input's block with axes 0 and 1 swapped (keeps an orbit-aligned (P, Q) block of
+  // pivot_permutation; for a chunk layout it is the block make_distributed_array gives the swapped grid)
+  auto [o0, o1, o2, o3] = d_in.origin();
+  auto [l0, l1, l2, l3] = d_in.local_shape();
+  memory::darray_t<Array_4D_t, communicator_t> d_out(
+      std::addressof(comm), {g1, g0, g2, g3}, {s1, s0, s2, s3}, {l1, l0, l2, l3}, {o1, o0, o2, o3}, {b1, b0, b2, b3});
 
   auto in_loc = d_in.local();
   auto out_loc = d_out.local();

@@ -7,6 +7,7 @@ SET(SRCS
   scr_coulomb_chol.cpp
   lr_rpa_pi.cpp
   lr_scr_coulomb_t.cpp
+  lr_w_irrep.cpp
   )
 
 if(USE_DEVICE_COMPILER)

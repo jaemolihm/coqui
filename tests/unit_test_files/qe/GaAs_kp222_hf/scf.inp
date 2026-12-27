@@ -23,7 +23,8 @@
 /
 
 &ELECTRONS
-  conv_thr = 1e-08
+  diago_full_acc = .true.
+  conv_thr = 1e-12
   electron_maxstep = 80
   mixing_beta = 0.3
 /

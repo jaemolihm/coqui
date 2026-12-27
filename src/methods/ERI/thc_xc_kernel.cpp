@@ -202,36 +202,34 @@ xc_kernel_fields_t read_xc_kernel_fields(std::string const& fname,
 
 namespace detail {
 
-// (G - q) in Cartesian coordinates and the position of each truncated-grid G on
-// the kernel's (finer or equal) FFT mesh. Errors out if any G of rho_g cannot be
-// represented on that mesh.
+// (G - q) in Cartesian coordinates and the position of each active G on the kernel's
+// (finer or equal) FFT mesh. Errors out if any active G cannot be represented on that mesh.
 struct g_map_t {
-  nda::array<long, 1> idx;      // (nG) linear index on the kernel mesh, C order
+  nda::array<long, 1> idx;      // (nG) linear index on the kernel mesh, C order; -1 for an inactive G
   nda::array<double, 2> kG;     // (3, nG) G - q, Cartesian
 };
 
-g_map_t build_g_map(grids::truncated_g_grid const& rho_g,
+g_map_t build_g_map(nda::array<long, 2> const& miller,
+                    nda::array<double, 2> const& gcart,
+                    nda::array<bool, 1> const& active,
                     nda::stack_array<long, 3> const& mesh,
                     nda::stack_array<double, 3> const& q_cart) {
-  long const nG = rho_g.size();
-  auto src = rho_g.mesh();
-  long const n[3] = {src(0), src(1), src(2)};
+  long const nG = miller.extent(0);
   long const m[3] = {mesh(0), mesh(1), mesh(2)};
 
   g_map_t map;
   map.idx.resize(nG);
   map.kG.resize(3, nG);
-  auto gv = rho_g.g_vectors();
 
   for (long g = 0; g < nG; ++g) {
-    long N = rho_g.gv_to_fft(g);
-    long src_i[3];
-    src_i[2] = N % n[2];
-    src_i[1] = (N / n[2]) % n[1];
-    src_i[0] = N / (n[2] * n[1]);
+    if (not active(g)) {
+      map.idx(g) = -1;
+      for (int a = 0; a < 3; ++a) map.kG(a, g) = 0.0;
+      continue;
+    }
     long dst = 0;
     for (int a = 0; a < 3; ++a) {
-      long mi = (src_i[a] > n[a] / 2) ? src_i[a] - n[a] : src_i[a];
+      long mi = miller(g, a);
       utils::check(mi <= m[a] / 2 and mi > m[a] / 2 - m[a],
                    "thc_xc_kernel: G-vector with Miller index {} along axis {} does "
                    "not fit the xc-kernel FFT mesh ({},{},{}). The kernel grid must "
@@ -241,7 +239,7 @@ g_map_t build_g_map(grids::truncated_g_grid const& rho_g,
       dst = dst * m[a] + di;
     }
     map.idx(g) = dst;
-    for (int a = 0; a < 3; ++a) map.kG(a, g) = gv(g, a) - q_cart(a);
+    for (int a = 0; a < 3; ++a) map.kG(a, g) = gcart(g, a) - q_cart(a);
   }
   return map;
 }
@@ -250,7 +248,9 @@ g_map_t build_g_map(grids::truncated_g_grid const& rho_g,
 
 nda::array<ComplexType, 2> compute_Vxc_for_q(
     xc_kernel_fields_t const& xc,
-    grids::truncated_g_grid const& rho_g,
+    nda::array<long, 2> const& miller,
+    nda::array<double, 2> const& gcart,
+    nda::array<bool, 1> const& active,
     nda::array<ComplexType, 2> const& zeta_uG,
     nda::stack_array<double, 3> const& q_cart,
     double volume,
@@ -258,8 +258,8 @@ nda::array<ComplexType, 2> compute_Vxc_for_q(
     mpi3::communicator& comm) {
 
   long const Np = zeta_uG.shape(0);
-  long const nG = rho_g.size();
-  utils::check(zeta_uG.shape(1) == nG,
+  long const nG = miller.extent(0);
+  utils::check(zeta_uG.shape(1) == nG and gcart.extent(0) == nG and active.extent(0) == nG,
                "compute_Vxc_for_q: zeta_uG has {} G-vectors, expected {}.",
                zeta_uG.shape(1), nG);
   utils::check(block_size > 0, "compute_Vxc_for_q: block_size must be > 0.");
@@ -271,7 +271,7 @@ nda::array<ComplexType, 2> compute_Vxc_for_q(
   long const nc = xc.is_gradient ? 4 : 1;
   long const B  = std::min(block_size, Np);
 
-  auto gmap = detail::build_g_map(rho_g, xc.mesh, q_cart);
+  auto gmap = detail::build_g_map(miller, gcart, active, xc.mesh, q_cart);
 
   // Batched inverse FFT over (component, pivot). Row (a*B + i) holds component a
   // of the i-th pivot of the current block.
@@ -289,6 +289,7 @@ nda::array<ComplexType, 2> compute_Vxc_for_q(
     auto flat = nda::array_view<ComplexType, 2>({nc * B, Nd}, buf.data());
     for (auto [i, u] : itertools::enumerate(rng)) {
       for (long g = 0; g < nG; ++g) {
+        if (gmap.idx(g) < 0) continue;     // outside the Coulomb sphere: zeta = 0
         ComplexType const z = zeta_uG(u, g);
         long const ir = gmap.idx(g);
         flat(i, ir) = z;

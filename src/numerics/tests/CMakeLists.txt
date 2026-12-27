@@ -7,6 +7,7 @@ set(TEST_ID nda_functions)
 
 set( TEST_SRCS
      test_nda_functions.cpp
+     test_hadamard_sum.cpp
    )
 
 if(USE_DEVICE_COMPILER)

@@ -130,3 +130,4 @@ TEST_CASE("Qpt_maps_regular_grid", "[utilities][kpoint]") {
     REQUIRE_FALSE(utils::calculate_Qpt_maps_regular_grid(nda::array<long, 1>{3, 1, 1}, kinc, kinc, qk3, qm3));
   }
 }
+

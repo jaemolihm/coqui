@@ -134,7 +134,7 @@ namespace methods::local_projection {
     int rank = O_tskij.node_comm()->rank();
     int size = O_tskij.node_comm()->size();
 
-    O_tskij.win().fence();
+    O_tskij.node_sync();
     for (long imp = 0; imp < nImps; ++imp) {
       for (long tsk = rank; tsk < nts*ns*nkpts; tsk += size) {
         long it = tsk / (ns*nkpts); // tsk = it * ns*nkpts + is * nkpts + ik
@@ -151,7 +151,7 @@ namespace methods::local_projection {
         O_loc(it, is, ik, W_rng[imp], W_rng[imp]) += alpha * block;
       }
     }
-    O_tskij.win().fence();
+    O_tskij.node_sync();
   }
 
   // W_cd_ab += conj(B^{iq_l}_{P,dc}) W_PQ B^{iq_r}_{Q,ab}, with P = P_origin + [0, NP_loc) and Q in Q_rng

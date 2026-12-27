@@ -22,7 +22,9 @@
 #ifndef COQUI_LR_DRIVER_HPP
 #define COQUI_LR_DRIVER_HPP
 
+#include <array>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "utilities/Timer.hpp"
@@ -33,6 +35,7 @@
 #include "numerics/imag_axes_ft/IAFT.hpp"
 #include "numerics/shared_array/nda.hpp"
 #include "methods/SCF/simple_dyson.h"
+#include "methods/ERI/response_stars.hpp"
 #include "methods/SCF/lr_dyson.hpp"
 #include "numerics/iter_scf/mixing.hpp"
 #include "methods/SCF/lr_krylov.hpp"
@@ -47,6 +50,7 @@
 namespace methods {
 
 class thc_reader_t;
+struct response_stars;
 
 /**
  * The kernel components K = δ(ΔF + ΔΣ)/δΔG applied by the LR SCF loop.
@@ -117,6 +121,48 @@ struct lr_hist_t {
   long n_Sigma = 0;   ///< # of ΔΣ-sized (nt,ns,nk,nb,nb) quantities per vector
 };
 
+/// The sizes of an LR phase that depend on the slots it solves on (lr_driver::memory_sizes).
+struct lr_slot_sizes {
+  bool stars = false;           ///< response stars (else every k and q of the mesh)
+  long n_k = 0;                 ///< k slots of the response arrays
+  long n_q = 0;                 ///< q rows of ΔΠ/ΔW and W_full
+  long pair_columns = 0;        ///< pivot-pair columns of H with the mirror selection (ΔG^R, pair buffers), over all (P,Q) tiles
+  long orbit_columns = 0;       ///< G0 orbit columns of the real W(t,R) and G^R pair, over all (P,Q) tiles
+  double t_node_factor = 1.0;   ///< busiest node's share of the pair columns over an even split
+  double orbit_node_factor = 1.0;   ///< the same of the orbit columns
+  bool w_blocks = false;        ///< the ΔW rung uses irrep blocks (lr_w_irrep_cache)
+};
+
+/// The inputs of lr_driver::memory_totals: what lr_setup derives from the run's layouts and solvers.
+struct lr_memory_sizes {
+  long NP = 0;                  ///< THC auxiliary basis
+  long nk_G = 0;                ///< k points of the unperturbed G (the IBZ with lr_params::ibz_G_map)
+  bool stars = false;           ///< response stars
+  bool w_blocks = false;        ///< the ΔW rung uses irrep blocks
+  long n_resp = 0;              ///< k slots of the response arrays
+  long n_q = 0;                 ///< q slots of the response stars (output slots of Π)
+  long W_lending_elements = 0;  ///< bound on the received legs and guest ΔΠ of W lending on one node
+  double a2p_bytes_per_rank = 0.0;  ///< Y and C of the Σ projection to the band basis (two_stage_a2p_t)
+  long W_tR_elements = 0;       ///< elements of W_c(t,R); 0: not held (real ones with response stars)
+  long W_full_slots = 0;        ///< q rows of the caller's W_full(iω); 0: none held
+  bool W_full_two_legs = false; ///< W_full(q+Q) too (response stars at Q != 0)
+  long W_parent_elements = 0;   ///< node-shared irrep blocks of W on the parent IBZ q (lr_w_parent_blocks); then no W_full
+  long planes_nq_node = 0;      ///< node planes of the W solve: q of the busiest node; 0: no node planes
+  long planes_nq = 0;           ///< q slots of the τ plane
+  long planes_nt_node = 0;      ///< τ of the τ plane (0 on one node)
+  /// true: response stars with the irrep W blocks on a layout of their own: without node planes, the W step also holds the
+  /// staging buffers of the redistribute between the FT layout and that layout
+  bool W_redistribute_staged = false;
+  lr_hist_t inner_hist;         ///< DIIS history or GCR basis of the SCF loop
+  long packed_G_elements = -1;  ///< real elements of one G0-orbit G^R array of the response stars, -1: dense
+  long packed_dG_elements = 0;  ///< complex elements of one ΔG^R array on the pair columns of H
+  long response_slots = 0;      ///< q rows of ΔΠ/ΔW (q representatives of the response stars or the full BZ)
+  bool W_q_copy = false;        ///< the irrep W blocks keep a second W_full(q)
+  double q_node_factor = 1.0;   ///< busiest node's share of an array distributed over q (W_full) over an even split
+  double t_node_factor = 1.0;   ///< the same for an array on the τ pools (ΔG^R caches, ΔΠ(τ), ΔW(τ))
+  double orbit_node_factor = 1.0;   ///< the same for the orbit columns (W(t,R) and the G^R pair of the response stars)
+};
+
 /**
  * Embedding data of an LR run: the projector C and the aux-basis projector B,
  * from which the driver forms δG^loc (by the caller, from the returned ΔG) and
@@ -155,8 +201,16 @@ struct lr_W_operands {
   using dArr_3D_t = memory::darray_t<nda::array<ComplexType, 3>, mpi3::communicator>;
   using dArr_4D_t = memory::darray_t<nda::array<ComplexType, 4>, mpi3::communicator>;
 
-  std::optional<dArr_4D_t> dW_tRPQ;         ///< W_c(t,R,P,Q), τ-dist (utils::lr_W_q_local_dist)
-  std::optional<dArr_4D_t> dW_full_wqPQ;    ///< W_c(iω) + Z(q), q-dist (utils::lr_W_tau_local_dist)
+  std::optional<dArr_4D_t> dW_tRPQ;         ///< W_c(t,R,P,Q), τ-dist (utils::lr_W_q_local_dist); without response stars
+  /// W_c(t,R) of the response stars: real, on the G0 orbits of the pair columns of this rank's tile (lr_star_R::tile),
+  /// with the reader of the pair columns of H; set by star_W_builder instead of dW_tRPQ
+  std::optional<lr_star_R> dW_tR_orbits;
+  /// W_c(iω) + Z(q), q-dist (scr_coulomb_fourier_t::ft_buffer_dist); response stars with lr_w_irrep_cache::parent: the
+  /// layout only, without elements (also dW_full_qpQ_wqPQ and the frequency layout of the cache)
+  std::optional<dArr_4D_t> dW_full_wqPQ;
+  /// W_c(iω) + Z at q+Q of the q rows of the response stars, on the layout of W_full(q) (dW_full_wqPQ or the frequency
+  /// layout of the block cache); set by star_W_builder at Q != 0 only
+  std::optional<dArr_4D_t> dW_full_qpQ_wqPQ;
   std::optional<dArr_3D_t> dWc0_qPQ;        ///< W_c(iν=0)(q,P,Q) on utils::lr_aux_kernel_pgrid, HSEX kernel
   double hsex_head_factor = 1.0;            ///< Re ε⁻¹(iν=0) = 1 + Re eps_inv_head_w(0), the q→0 Madelung scale of dWc0_qPQ
   nda::array<ComplexType, 1> eps_inv_head;   ///< ε⁻¹ - 1 head on τ (lr_gw term-1 correction)
@@ -165,6 +219,9 @@ struct lr_W_operands {
   /// the embedding library, so run_lr_calc fills it
   std::optional<nda::array<ComplexType, 5>> Wloc_gs_wabcd;
 };
+
+/// The equilibrium G^R(τ) and G^R(β-τ) of a driver in the aux basis
+using lr_G_R_pair_t = std::pair<lr_G_R_cache, lr_G_R_cache>;
 
 /**
  * Everything an LR solve needs that does not depend on the perturbation ΔH0:
@@ -180,6 +237,13 @@ struct lr_W_operands {
  * field it was computed from.
  */
 struct lr_params {
+  response_stars const* stars = nullptr;        ///< stars of the solve's Q; owned by the caller
+  /// Q = 0 stars of the full point group (representatives: the parent IBZ), needed with stars: G is lifted on them
+  response_stars const* parent_stars = nullptr;
+  ibz_G_map_t const* ibz_G_map = nullptr;  ///< Optional IBZ compaction map for equilibrium sG_wskij / _sG_tskij
+  star_character character;                     ///< law of the perturbation of the solve on `stars`; unused without stars
+  std::shared_ptr<solvers::lr_w_irrep_cache> w_irrep_blocks;
+  solvers::lr_hf_U_cache* hf_U_cache = nullptr;  ///< Optional shared U(R)/V(q) cache across phases
   using sArray_4D_t = math::shm::shared_array<nda::array_view<ComplexType, 4>>;
 
   // --- Active terms ---
@@ -218,7 +282,7 @@ struct lr_params {
   /// Whether the caller reads sDeltaG_tskij after the solve (checkpoint dump or a hessian store_mode).
   /// A batch that mixes solves with and without a dynamic source sets it; this matters only for a Σ-free kernel,
   /// since a kernel with a Σ forms ΔG(τ) in every pass.
-  bool save_DeltaG = true;
+  bool save_DeltaG = false;
   lr_iter_params iter_params{};   ///< GCR, DIIS or damping
 
   // --- Preconditioner (GCR or damping) ---
@@ -248,7 +312,8 @@ struct lr_params {
   /// round trip smears exactly that value.
   const nda::array<ComplexType, 1>* eps_inv_head_w = nullptr;
   /// Divergence treatments the unperturbed run used, read from the checkpoint.
-  std::string div_treatment = "gygi";       ///< correlation / GW head
+  std::string div_treatment = "gygi";       ///< correlation / GW head: the equilibrium head of W_c
+  std::string response_div_treatment;       ///< head of the response Δε⁻¹ in the ΔW rung; empty: div_treatment
   std::string hf_div_treatment = "gygi";    ///< HF exchange Madelung term
 
   // --- Optional inputs ---
@@ -263,7 +328,7 @@ struct lr_params {
   /// The caller's dynamic one-body source ΔH(iω) (nw_f, ns, nk, nb, nb); std::nullopt: none. A view of the caller's
   /// node-replicated memory, which the caller sets to the source of the current mode before each lr_solve_one;
   /// lr_setup reads only its presence, for the memory report (it does not size the hessian stores). It enters every outer
-  /// Dyson pass (the preconditioner's start solve, the per-iteration and final passes, update_DeltaG) and never the
+  /// Dyson pass (the preconditioner's start solve, the per-iteration and final passes) and never the
   /// preconditioner applies.
   opt_const_view_5D_t DeltaH_wskij = std::nullopt;
 
@@ -281,10 +346,13 @@ struct lr_params {
   /// A count rather than a flag because print_memory_estimate sizes the ω stores
   /// from it. See lr_hessian.hpp for the functional and its conventions.
   long hessian_nmodes = 0;
-  /// count_dynamic_modes of the caller's mode records: the number of ΔH(iω) slices of the caller's node-shared stack.
-  /// Sizes the "ΔH(iω) caller stack" line of the memory report and, with a hessian, its striped ΔH(iω) store;
+  /// count_dynamic_modes of the caller's mode records, the number of modes with a ΔH(iω). Sizes the node-shared ΔH(iω)
+  /// line of the memory report (see dynamic_source_gathered) and, with a hessian, its striped ΔH(iω) store;
   /// > 0 iff DeltaH_wskij is set at lr_setup (checked there; a phase that sets its source after lr_setup keeps 0).
   long nmodes_dynamic_source = 0;
+  /// true: the caller keeps the ΔH(iω) of the modes in the hessian's striped store and holds one node-shared slice,
+  /// refilled per mode (lr_hessian_t::source_of_mode); else the caller holds all of them. Read by the memory report.
+  bool dynamic_source_gathered = false;
 
   bool has_deltax() const { return sDeltaX_left && sDeltaX_right; }
   bool has_dynamic_source() const { return DeltaH_wskij.has_value(); }
@@ -293,6 +361,28 @@ struct lr_params {
   /// needs one kernel evaluation at the returned ΔDm/ΔG(τ); false: plain hessian only.
   bool hessian_stationary = true;
 };
+
+/// A phase of a run that uses several drivers: its solves (kernel, preconditioner, accelerator, hessian and dynamic-source
+/// settings; no operands) and its slots. lr_setup takes them so that the memory estimate of a driver covers the largest
+/// demand of the run.
+struct lr_phase {
+  lr_params params;
+  lr_slot_sizes slots;
+};
+
+/// The pivot-pair orbits under `operations`, summed over the (P,Q) tiles of W(t,R) on nt_f imaginary times, and the busiest
+/// node's share of them over an even split, as star_W_builder::pack lays them out. With `mirrored` only one orbit of two
+/// mirror pairs counts, the columns of the Π and Σ kernels (mirror_pair_selected). Collective on mpi.comm.
+std::pair<long, double> star_pair_columns(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_t& thc,
+                                          std::vector<utils::symm_op> const& operations, long nt_f, bool mirrored = false);
+
+/// The slot sizes of the response stars of `operations` at Q (crystal), without building the stars: the representatives of
+/// the k and q meshes and, for a kernel with a Σ, the pair columns under `operations` and `orbit_columns`, the
+/// star_pair_columns of the parent group. Collective on mpi.comm.
+lr_slot_sizes star_slot_sizes(utils::mpi_context_t<mpi3::communicator>& mpi, thc_reader_t& thc,
+                              std::vector<utils::symm_op> const& operations,
+                              std::optional<std::pair<long, double>> const& orbit_columns, std::array<double, 3> const& Q,
+                              long nt_f);
 
 /**
  * @class lr_driver
@@ -326,7 +416,7 @@ public:
   lr_driver(simple_dyson& dyson, nda::array<double, 1> const& q_vec);
 
   lr_driver(lr_driver const&) = delete;
-  lr_driver(lr_driver &&) = default;
+  lr_driver(lr_driver &&) = delete;   // the lr_hf objects point to the member _hf_star
   lr_driver & operator=(const lr_driver &) = delete;
   lr_driver & operator=(lr_driver &&) = delete;
 
@@ -344,10 +434,12 @@ public:
    *
    * The solvers and buffers built here are shaped by `p` — which solvers exist
    * (kernel, split_sigma_terms, qp_static), the previous-iterate sizes, the DIIS
-   * capacity — so every lr_solve_one must be handed the same `p`, except `p.DeltaH_wskij`, which the caller sets to the
-   * current mode's source (or std::nullopt) before each lr_solve_one. `W_ops` is only read (it may be shared by
-   * several drivers) and must outlive the driver; it must hold the operands `p` needs (dW_tRPQ for a Σ,
-   * dW_full_wqPQ for the ΔW rung, dWc0_qPQ for HSEX) and may be null if `p` needs none.
+   * capacity — so every lr_solve_one must be handed the same `p`, except what a solve reads by itself: `p.DeltaH_wskij`
+   * (the current mode's source or std::nullopt), `p.character`, `p.tol`, `p.fix_density`, and the hessian settings
+   * (`hessian_nmodes`, `hessian_stationary`, `nmodes_dynamic_source`, `dynamic_source_gathered`, `save_DeltaG`).
+   * `W_ops` is only read (it may be shared by several drivers) and must outlive the driver; it must hold the operands `p`
+   * needs and may be null if `p` needs none: for a Σ dW_tRPQ (with response stars dW_tR_orbits), for the ΔW rung
+   * dW_full_wqPQ (with p.w_irrep_blocks on response stars: the layout or blocks of that cache), for HSEX dWc0_qPQ.
    *
    * `sG_wskij` is the exact unperturbed G(iω) (Dyson: simple_dyson::solve_dyson's G_w; mean field:
    * update_G_omega) and the only unperturbed G the driver takes: lr_dyson linearizes about it, and the G(τ) of the
@@ -363,13 +455,15 @@ public:
       const sArray_t<Array_view_5D_t>& sG_wskij,
       thc_reader_t& thc,
       const lr_W_operands* W_ops,
-      const lr_params& p);
+      const lr_params& p,
+      std::vector<lr_phase> const& run_phases = {});
 
   /**
    * @brief Run the LR SCF loop for one perturbation. Requires a prior lr_setup.
    *
-   * `p` must be the one lr_setup was given, except `p.DeltaH_wskij`, which is the source of this call: `p` selects
-   * which solvers and buffers this call reads, and those were allocated by lr_setup.
+   * `p` must be the one lr_setup was given, except the members that a solve reads by itself (listed at lr_setup), e.g.
+   * `p.DeltaH_wskij`, the source of this call: `p` selects which solvers and buffers this call reads, and those were
+   * allocated by lr_setup.
    *
    * Zeros the per-perturbation state (ΔF, ΔΣ, ΔV_QPGW and the accelerator
    * subspace) on entry, so the result depends only on ΔH0 and not on
@@ -385,11 +479,13 @@ public:
    * sDeltaG_tskij is the one exception: it holds the ΔG(τ) of the returned ΔDm
    * only if p.save_DeltaG or p.embedding is set, or p.hessian() with a dynamic source ΔH(iω)
    * (p.has_dynamic_source()): the hessian's Tr_ω(ΔH, ΔG) term and its ΔG store read it. A kernel with
-   * a Σ materializes it in every Dyson pass anyway.
+   * a Σ materializes it in every Dyson pass anyway, and a preconditioned run also gathers r_Σ in the array
+   * between those passes.
    *
    * `p.DeltaH_wskij`, when set, is a dynamic one-body source ΔH(iω); it is a constant of the affine map
-   * ΔF, ΔΣ -> ΔDm, ΔG (see lr_params). `DeltaH0_skij` is a view of node-replicated ΔH0 (ns, nk, nb, nb);
-   * std::nullopt: ΔH0 = 0.
+   * ΔF, ΔΣ -> ΔDm, ΔG (see lr_params). ΔH0 (`DeltaH0_skij`, a view of node-replicated data;
+   * std::nullopt: ΔH0 = 0), ΔDm and ΔF are (ns, n_resp, nb, nb) on the slots of the solve: the IBZ, or with response stars the
+   * representatives p.stars->k.representatives (the ΔH0 of a partner is built there by partner_source).
    *
    * @return Tuple of (number of iterations, final Δμ)
    */
@@ -429,52 +525,27 @@ public:
 
   /**
    * Estimate and report (verbosity 1 summary, verbosity 2 breakdown) the
-   * per-node memory footprint of the large LR arrays: the node-replicated
-   * shared band-basis arrays (~ nk·nt·nb²) and the comm-distributed aux-basis
-   * arrays (~ nk·nt·NP²), the striped previous-iterate/DIIS history, and the
-   * per-iteration transients. Called once at the top of lr_setup so the layout
-   * can be inspected before the arrays allocate.
+   * per-node memory footprint of the large LR arrays (memory_totals). Called once at the top of
+   * lr_setup so the layout can be inspected before the arrays allocate.
    *
-   * `n_sigma_prev` counts the ΔΣ-sized striped previous iterates.
+   * The line "Peak with the unlisted memory included" is the largest demand of the run: the memory in use on the node at
+   * this point (measured, so with THC, the arrays of the caller and the processes) plus the listed arrays of this phase that
+   * are allocated later, plus what the largest of `run_phases` lists beyond this phase. It is compared with what the node
+   * allows, and a warning is printed if it does not fit. run_phases[0] is that of the running star set: its drivers live
+   * beside this one's ΔG^R caches, so allocate_dG_R_caches reserves its excess.
    *
-   * `inner_hist` is the DIIS history (or GCR basis) of the SCF loop. Each
-   * subspace entry holds a trial AND a residual vector, so a depth-d history is
-   * 2d arrays striped over the global comm — at the default depth this dominates
-   * every other LR array at production sizes, which is why it is listed rather
-   * than left implicit.
-   *
-   * `precond` marks a preconditioned GCR run, which keeps one more ΔΣ-sized
-   * shared array (the gathered residual's ΔΣ part).
-   *
-   * `need_Delta_mu` marks the fix_density, q=Γ path — the only one that allocates
-   * lr_dyson's Δμ response dG/dμ(τ), a second ΔG(τ)-sized distributed array.
-   *
-   * `exchange_static_W` marks the HSEX kernel, which keeps W_c(iν=0) resident.
-   *
-   * `hessian_nmodes` is the perturbation batch of the stationary hessian estimator
-   * (0 = off). Its two striped ω stores scale with it and are the largest thing the
-   * feature allocates, so they are listed here with everything else rather than
-   * reported separately by lr_hessian_t.
-   *
-   * `nmodes_dynamic_source` is the number of ΔH(iω) slices of the caller's node-shared stack (0: no dynamic
-   * source); it sizes the "ΔH(iω) caller stack" line and, with a hessian, the hessian's ΔH(iω) ω store (and
-   * the ΔG ω store a Σ-free kernel does not otherwise keep).
+   * @param p            - [INPUT] the run: kernel, hessian, dynamic source
+   * @param mem          - [INPUT] sizes lr_setup derives from the layouts
+   * @param run_phases   - [INPUT] the running and later star sets (lr_setup)
    */
-  void print_memory_estimate(long NP, bool any_Sigma, bool needs_dW,
-                             long n_sigma_prev = 0,
-                             lr_hist_t inner_hist = {},
-                             bool precond = false,
-                             bool need_Delta_mu = false,
-                             bool exchange_static_W = false,
-                             long hessian_nmodes = 0,
-                             long nmodes_dynamic_source = 0);
+  void print_memory_estimate(lr_params const& p, lr_memory_sizes const& mem, std::vector<lr_phase> const& run_phases);
 
   /**
    * Report (verbosity 2) the MPI distribution (proc-grid) each family of large
    * LR arrays uses, so the estimate above can be cross-checked against the
    * actual layouts. Printed right after print_memory_estimate.
    */
-  void print_distribution_summary(long NP, bool any_Sigma, bool needs_dW);
+  void print_distribution_summary(long NP, bool any_Sigma, bool needs_dW, long nq_W, long n_resp_k = 0);
 
   void print_setup_timers();
 
@@ -501,6 +572,55 @@ public:
   const std::optional<nda::array<ComplexType, 5>>& DeltaWloc() const { return _DeltaWloc_tabcd; }
 
 private:
+  /// Lifetime of an array of the memory estimate: resident for the whole run (HELD: already allocated by the caller or
+  /// lr_setup when the table is printed, PERSIST: allocated later), or alive only in one step of an iteration (Dyson solve,
+  /// ΔΠ, W solve, ΔΣ) or in the hessian evaluation that follows the solves.
+  enum lr_life_t { HELD, PERSIST, T_DYSON, T_PI, T_W, T_SIGMA, T_HESS, N_LIFE };
+  struct lr_memory_entry {
+    std::string name;
+    std::string shape;
+    double nelem;
+    bool dist;
+    lr_life_t life;
+    double node_factor = 1.0;   ///< busiest node's share of a distributed array over an even split
+  };
+  /// The large arrays of one phase and their sums in GiB per node (of the busiest node)
+  struct lr_memory_totals {
+    std::vector<lr_memory_entry> arrays;
+    double shared = 0.0, dist = 0.0, dist_per_node = 0.0;   ///< persistent, in use or allocated later (dist: all nodes)
+    double later_per_node = 0.0;                            ///< persistent, allocated later
+    std::array<double, N_LIFE> step{};
+    long peak_step = 0;
+    double caches_per_node = 0.0;   ///< the ΔG^R caches of allocate_dG_R_caches, listed at their full size
+    double persistent() const { return shared + dist_per_node; }
+    /// Persistent arrays plus the largest step
+    double peak() const { return persistent() + step[peak_step]; }
+  };
+
+  /**
+   * The large arrays of an LR phase with their lifetimes and per-node sums, without logging: the node-replicated band-basis
+   * arrays (~ nk·nt·nb²), the comm-distributed aux-basis arrays (~ nk·nt·NP²), the striped previous-iterate/accelerator
+   * history, the hessian stores and the per-iteration transients. The peak is the persistent arrays plus the largest of the
+   * steps (Dyson, ΔΠ, W, ΔΣ, hessian evaluation), each with what is alive in it. With response stars Σ's ΔΣ_PQ buffer, the
+   * pair buffers and the Σ projection arrays are kept (listed as persistent, as the optional ΔG^R caches); without them
+   * the Π and Σ work buffers are listed in their steps. Called by print_memory_estimate for its phase and every other one.
+   */
+  lr_memory_totals memory_totals(lr_params const& p, lr_memory_sizes const& mem) const;
+  /// Bytes per rank of Y and C of the Σ projection to the band basis (two_stage_a2p_t) with n_resp k slots
+  double a2p_bytes(long n_resp, long Np) const;
+  /// Accelerator history of a phase with `p`, from its settings. Called by lr_setup and print_memory_estimate.
+  static lr_hist_t history_sizes(lr_params const& p);
+  /// The GCR basis capacity of a phase with `p`
+  static size_t gcr_capacity(lr_params const& p);
+  /// DIIS extrapolates from this many entries; a shallower subspace keeps no history
+  static constexpr size_t diis_min_subsp = 3;
+  /// The sizes of an LR phase with `p` on `slots`, from its settings; lr_setup replaces those of arrays it holds
+  lr_memory_sizes memory_sizes(lr_params const& p, lr_slot_sizes const& slots, long NP) const;
+  /// Average a ΔF or ΔΣ kernel output over the little group of each k (response stars; no-op without).
+  /// Called by apply_kernel and apply_kernel_gw inside the timer of the kernel that produced it.
+  template<typename Array_t>
+  void average_little_group(Array_t& a, const lr_params& p, std::optional<std::vector<long>> const& lead = std::nullopt);
+
   /**
    * Apply one whole kernel — the operator's p.kernel or the preconditioner's
    * p.precond_kernel — to the supplied ΔDm / ΔG. Both branches are optional — a
@@ -524,7 +644,7 @@ private:
                     sArray_t<Array_view_4D_t>& sDeltaF_out,
                     sArray_t<Array_view_5D_t>* pDeltaSigma_out,
                     const sArray_t<Array_view_4D_t>& sDeltaDm_skij,
-                    const sArray_t<Array_view_5D_t>& sDeltaG_tskij,
+                    const sArray_t<Array_view_5D_t>* pDeltaG_tskij,
                     thc_reader_t& thc,
                     const lr_params& p,
                     sArray_t<Array_view_5D_t>* sDeltaSigma_term2_tskij = nullptr,
@@ -540,6 +660,12 @@ private:
    * concept: the static ΔF branch is one lr_hf::evaluate call with none of this
    * pipeline behind it.
    */
+  /// Allocate _forward_dG_R and _backward_dG_R if they fit in the node memory; see the definition.
+  void allocate_dG_R_caches(const lr_params& p, long Np);
+
+  /// The W_c(t,R) of _W_ops as Σ reads it
+  solvers::lr_W_tR W_tR() const;
+
   void apply_kernel_gw(sArray_t<Array_view_5D_t>& sSigma_tskij_out,
                        const sArray_t<Array_view_5D_t>& sDeltaG_tskij,
                        thc_reader_t& thc,
@@ -553,11 +679,12 @@ private:
    *
    * Solves z_F = r_F + K_pc[Pχ(z_F, r_Σ)] for the ΔF part and passes ΔΣ through,
    * z_Σ = r_Σ: gather r, then precond_solve(r_F, &r_Σ, std::nullopt), then z = (r_F + y_F, r_Σ).
+   * r_S is scratch of the shape of ΔG(τ), overwritten by the gathered r_Σ (lr_solve_one passes ΔG(τ)).
    *
    * Collective on comm.
    */
   void precond_apply(nda::array<ComplexType, 1> const& r, nda::array<ComplexType, 1>& z,
-                     thc_reader_t& thc, const lr_params& p);
+                     thc_reader_t& thc, const lr_params& p, sArray_t<Array_view_5D_t>& r_S);
 
   /**
    * The inner solve of precond_apply on shared arrays: y_F = K_pc[Pχ(r_F + y_F, r_Σ)]
@@ -601,10 +728,11 @@ private:
   //     from the operator's.
   //     Declared before the arrays below: darray_t stores a raw communicator_t*,
   //     so communicator-owning objects must outlive the arrays built on them.
+  solvers::lr_hf_star_cache _hf_star;           // representative-lift workspace shared by _lr_hf and _lr_hf_pc (declared first: destroyed last)
   std::unique_ptr<solvers::lr_hf> _lr_hf;        // ΔF of the operator, and the ΔF_PQ output
   std::unique_ptr<solvers::lr_hf> _lr_hf_pc;     // ΔF of the preconditioner kernel
   std::unique_ptr<solvers::lr_gw> _lr_gw;        // ΔΣ (term 1 in split-output mode)
-  std::unique_ptr<solvers::lr_gw> _lr_gw2;       // ΔΣ term 2, split-output path only
+  std::unique_ptr<solvers::lr_gw> _lr_gw2;       // the second ΔΣ evaluation of split_sigma_terms
   std::unique_ptr<solvers::lr_rpa_pi> _lr_pi;
   std::unique_ptr<solvers::lr_scr_coulomb_t> _lr_scr;
   /// DIIS, when iter_params.alg == "DIIS" and the kernel is not empty.
@@ -618,7 +746,19 @@ private:
   // --- Cached operands (constant across perturbations and SCF iterations) ---
   std::optional<sArray_t<Array_view_5D_t>> _sG_tskij;  // unperturbed G(τ), fitted from lr_setup's G(iω)
   const lr_W_operands* _W_ops = nullptr;         // caller-owned W operands, read only (set by lr_setup)
-  std::optional<dArr_5D_t> _opt_dG_tsRPQ, _opt_dG_mtau_tsRPQ;  // G^R(τ)/G^R(β−τ)
+  std::optional<lr_G_R_pair_t> _G_pair;  // equilibrium G^R pair of this driver (sigma_G_dW kernels), built by lr_setup
+  /// Forward ΔG^R(τ) written by Π and read by Σ in the same kernel call (GW on response stars); allocated in the first call of the driver
+  /// (one phase) if it fits in the node memory, empty otherwise (Σ recomputes it)
+  std::optional<lr_G_R_cache> _forward_dG_R;
+  std::optional<lr_G_R_cache> _backward_dG_R;   ///< ΔG^R(β-τ), Π's second leg and Σ's backward leg; only with _forward_dG_R
+  bool _forward_dG_R_decided = false;
+  double _accel_hist_bytes_per_rank = 0.0;   ///< the accelerator history (GCR basis or DIIS entries) per rank, striped over the global comm
+  double _a2p_bytes_per_rank = 0.0;          ///< Y and C of the Σ projection to the band basis (two_stage_a2p_t), of the largest P tile
+  /// What run_phases[0] lists beyond this phase, per rank (print_memory_estimate, without ΔG^R caches)
+  double _other_phases_bytes_per_rank = 0.0;
+  /// largest part of ΔF, ΔΣ removed by response_stars::project_little_group, relative to _little_group_scale (response stars)
+  double _little_group_defect = 0.0;
+  std::array<double, 2> _little_group_scale = {0.0, 0.0};  ///< largest norm of ΔF, of ΔΣ that was averaged in the current solve
   std::optional<lr_ibc_DeltaX> _opt_ibc;
 
   // --- Per-perturbation buffers: allocated once. Each is either zeroed at the top
@@ -644,17 +784,18 @@ private:
   /// The same for ΔDm, which is not mixed (dyson_pass overwrites it): read only by the convergence norm ‖ΔDm - ΔDm_prev‖.
   nda::array<ComplexType, 1> _DeltaDm_prev;
 
-  // --- ΔDm-only Dyson pass (Σ-free operator kernel).
-  /// The ΔF the last ΔDm-only pass was fed. The ΔG(τ) of that ΔDm is formed from
-  /// it, since the caller's ΔF has been mixed by then.
-  std::optional<sArray_t<Array_view_4D_t>> _sDeltaF_dyson_in;
+  // --- response stars: ΔF, ΔDm and ΔH0 of the solve are on the slots of the star representatives (the layout of ΔG(τ), ΔΣ(τ)).
+  /// sqrt of the star size of each slot (empty without stars): the full-BZ norms and GCR products of ΔF, ΔDm count slot j _slot_weight[j]^2 times
+  std::vector<double> _slot_weight;
+  /// Number of k of ΔF, ΔDm, ΔH0, the slots (star representatives with response stars, else the IBZ), set by lr_setup
+  long _n_resp = 0;
+
   /// δW^loc(τ) of the last kernel evaluation of the current lr_solve_one.
   std::optional<nda::array<ComplexType, 5>> _DeltaWloc_tabcd;
 
-  // --- Preconditioner buffers (preconditioned runs only): the gathered residual
-  //     (r_F, r_Σ), the ΔDm of r_Σ, the inner iterate y_F and its ΔDm.
+  // --- Preconditioner buffers (preconditioned runs only): r_F, the ΔDm of r_Σ, the inner iterate y_F and its
+  //     ΔDm. r_Σ itself is gathered in the caller's ΔG(τ).
   std::optional<sArray_t<Array_view_4D_t>> _sDeltaF_pc_r, _sDeltaF_pc_y;
-  std::optional<sArray_t<Array_view_5D_t>> _sDeltaSigma_r;
   std::optional<sArray_t<Array_view_4D_t>> _sDeltaDm_pc, _sDeltaDm_pc_y;
   /// Sweeps made by the last precond_apply, for the iteration log.
   int _pc_sweeps = 0;

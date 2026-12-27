@@ -46,7 +46,7 @@ namespace methods {
     auto sB_qIPab = math::shm::make_shared_array<Array_view_5D_t>(
         *mpi, {nqpts, nImps, thc.Np(), nImpOrbs, nImpOrbs});
     auto B_qIPab = sB_qIPab.local();
-    sB_qIPab.win().fence();
+    sB_qIPab.node_sync();
     for (size_t iqIP = mpi->comm.rank(); iqIP < nkpts*nImps*thc.Np(); iqIP += mpi->comm.size()) {
       size_t iq = iqIP / (nImps * thc.Np()); // iqIP = iq * nImps * Np + I * Np + p
       size_t I  = (iqIP / thc.Np()) % nImps;
@@ -60,7 +60,7 @@ namespace methods {
                         T_skIPa(is, ik, I, P, nda::range::all), B_qIPab(iq, I, P, nda::ellipsis{}));
       }
     }
-    sB_qIPab.win().fence();
+    sB_qIPab.node_sync();
     sB_qIPab.all_reduce();
     if (mpi->node_comm.root())
       B_qIPab() /= nqpts;
@@ -77,11 +77,14 @@ namespace methods {
     auto [ns, nkpts, nImps, nImpOrbs, nOrbs_W] = C_skIai.shape();
     auto nqpts = _MF->nqpts();
     auto qsymms = _MF->qsymms();
+    // the product of the collocation at two k-points mixes their D, whose phases differ with fractional translations.
+    // projector_t aborts for nkpts != nkpts_ibz; q can be reduced while every k is listed (k mesh without Gamma).
+    if (qsymms.size() > 1) utils::check_no_translation(_MF->symm_list(), "projector_boson_t");
 
     auto sB_qIPab = math::shm::make_shared_array<Array_view_5D_t>(
         *mpi, {nqpts, nImps, thc.Np(), nImpOrbs, nImpOrbs});
     auto B_qIPab = sB_qIPab.local();
-    sB_qIPab.win().fence();
+    sB_qIPab.node_sync();
     // intermediate objects
     nda::array<ComplexType, 5> T_skIPb(ns, nkpts, nImps, thc.Np(), nImpOrbs);
     nda::array<ComplexType, 2> Cfull_jb(_MF->nbnd(), nImpOrbs);
@@ -89,7 +92,7 @@ namespace methods {
 
     using math::sparse::T;
     using math::sparse::csrmm;
-    sB_qIPab.win().fence();
+    sB_qIPab.node_sync();
     for (size_t iq=mpi->comm.rank(); iq<nqpts; iq+=mpi->comm.size()) {
       // symmetry index
       auto sym_it = std::find(qsymms.begin(), qsymms.end(), _MF->qp_symm(iq));
@@ -136,7 +139,7 @@ namespace methods {
         }
       }
     }
-    sB_qIPab.win().fence();
+    sB_qIPab.node_sync();
     sB_qIPab.all_reduce();
     if (mpi->node_comm.root())
       B_qIPab() /= nqpts;

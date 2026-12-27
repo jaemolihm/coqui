@@ -221,13 +221,15 @@ auto load_W_and_eps_inv_head(
   // axis order: h5_read maps the array's index space onto
   // the dataset's and cannot permute axes.
   // τ-dist for (q,t,P,Q): swap axes 0,1 of the (t,q) τ-dist grid
-  auto [tq_pgrid, tq_bsize] = utils::lr_W_q_local_dist(mpi.comm.size(), nt_half, NP);
+  auto [tq_pgrid, tq_bsize] = utils::lr_W_q_local_dist(mpi.comm.size(), nt_half, NP, mpi.ranks_per_node);
   std::array<long,4> qt_pgrid = {tq_pgrid[1], tq_pgrid[0], tq_pgrid[2], tq_pgrid[3]};
   std::array<long,4> qt_bsize = {tq_bsize[1], tq_bsize[0], tq_bsize[2], tq_bsize[3]};
 
   using local_Array_4D_t = nda::array<ComplexType, 4>;
   auto dW_qtPQ = math::nda::make_distributed_array<local_Array_4D_t>(
       mpi.comm, qt_pgrid, {nkpts, nt_half, NP, NP}, qt_bsize);
+
+  imag_axes_ft::IAFT ft(imag_axes_ft::read_iaft(input_file, false));
 
   // Each rank reads only its local (q,t,P,Q) slab via the distributed h5_read.
   // A "root reads full + broadcast" pattern OOMs at scale: full W for nkpts=512,
@@ -249,6 +251,20 @@ auto load_W_and_eps_inv_head(
                  "different THC decomposition; regenerate it (or re-run GW) "
                  "with the current THC before calling run_lr.",
                  w_file, ds_np_a, ds_np_b, NP);
+    // W has to be on the tau nodes of the checkpoint. The shape does not show it: the two choices of dlr_nodes give the
+    // same number of nodes. A W file without tau_mesh was written on the cppdlr (or IR) nodes.
+    if (not grp.has_dataset("tau_mesh")) {
+      utils::check(ft.dlr_nodes() != "value_based", "load_W_and_eps_inv_head: {} stores no tau_mesh, so its W_qtPQ cannot be "
+                   "checked against the value_based tau nodes of the checkpoint {}. Regenerate it, or if it is on these nodes add "
+                   "the dataset tau_mesh = imaginary_fourier_transform/tau_mesh/fermion of the checkpoint.", w_file, input_file);
+    } else {
+      nda::array<double, 1> tau_W;
+      nda::h5_read(grp, "tau_mesh", tau_W);
+      auto tau = ft.tau_mesh_f();
+      utils::check(tau_W.size() == tau.size() and nda::max_element(nda::abs(tau_W - tau)) <= 1e-10,
+                   "load_W_and_eps_inv_head: W_qtPQ in {} is on other tau nodes than the checkpoint {}. "
+                   "Regenerate it with the run that wrote the checkpoint.", w_file, input_file);
+    }
     math::nda::h5_read(grp, "W_qtPQ", dW_qtPQ);
   }
   mpi.comm.barrier();
@@ -257,7 +273,6 @@ auto load_W_and_eps_inv_head(
 
   // Recompute eps_inv_head from the loaded W_c
   // We don't read eps_inv_head from input_file to make sure it is consistent with W_c
-  imag_axes_ft::IAFT ft(imag_axes_ft::read_iaft(input_file, false));
   auto dW_tqPQ = utils::transpose_axes_01(dW_qtPQ, mpi.comm);
   dW_qtPQ.reset();
   auto [eps_inv_head_q, eps_inv_head] =
@@ -284,7 +299,7 @@ auto load_W_and_eps_inv_head(
  * @param input_grp   - SCF group name in checkpoint
  * @param screened_interaction_file - Explicit path to W_qtPQ, "" = auto-derive
  * @return (dW_wqPQ, eps_inv_head, div_treatment) — W on the Matsubara axis on
- *         the q-dist distribution (utils::lr_W_tau_local_dist),
+ *         the q-dist distribution (scr_coulomb_fourier_t::ft_buffer_dist),
  *         head on the τ axis
  */
 template<typename mpi_context_t, typename THC_t>
@@ -300,8 +315,8 @@ auto lr_load_W_omega(
       mpi, thc, input_file, input_grp, ft.nt_f(), screened_interaction_file);
 
   long nw_half = (ft.nw_b() % 2 == 0) ? ft.nw_b() / 2 : ft.nw_b() / 2 + 1;
-  auto [w_pgrid, w_bsize] = utils::lr_W_tau_local_dist(
-      mpi.comm.size(), nw_half, thc.MF()->nkpts(), thc.Np());
+  auto [w_pgrid, w_bsize] = solvers::scr_coulomb_fourier_t::ft_buffer_dist(
+      mpi.comm.size(), {nw_half, thc.MF()->nkpts(), thc.Np(), thc.Np()});
 
   solvers::scr_coulomb_fourier_t setup_ft(&ft);
   auto dW_wqPQ = setup_ft.tau_to_w(dW_tqPQ, w_pgrid, w_bsize, /*reset_input=*/true,
@@ -333,7 +348,7 @@ auto lr_load_W_omega(
  * scr_coulomb_t::eval_Pi_qdep, as in run_gw. cRPA is not supported.
  *
  * W comes back on the **frequency** axis as (w,q,P,Q), on the grid the LR path
- * wants (utils::lr_W_tau_local_dist) — the one layout lr_driver accepts.
+ * wants (scr_coulomb_fourier_t::ft_buffer_dist) — the one layout lr_driver accepts.
  * The W Dyson is solved in ω anyway, so returning ω saves the ω→τ transform
  * back onto Π's τ grid *and* the redistribute onto the LR tiling that would
  * follow it — the LR driver does one ω→τ straight onto its own grid instead.
@@ -372,8 +387,8 @@ auto recompute_W_and_eps_inv_head(
   solvers::scr_coulomb_t scr(&ft, (mb_local == nullptr) ? "rpa" : "gw_edmft", div_treatment);
 
   long nw_half = (ft.nw_b() % 2 == 0) ? ft.nw_b() / 2 : ft.nw_b() / 2 + 1;
-  auto [w_pgrid, w_bsize] = utils::lr_W_tau_local_dist(
-      mpi.comm.size(), nw_half, nkpts, thc.Np());
+  auto [w_pgrid, w_bsize] = solvers::scr_coulomb_fourier_t::ft_buffer_dist(
+      mpi.comm.size(), {nw_half, nkpts, thc.Np(), thc.Np()});
 
   auto dPi_tqPQ = [&]() {
     if (mb_local == nullptr) {
@@ -431,10 +446,69 @@ struct lr_unperturbed_state {
   /// G(τ), read by the W recompute and the GW+EDMFT Gloc before lr_driver::lr_setup and released there
   std::optional<math::shm::shared_array<Array_view_5D_t>> opt_sG_tskij;
   math::shm::shared_array<Array_view_5D_t> sSigma_tskij;
-  /// Exact unperturbed G(iω) that lr_dyson linearizes about
+  /// Exact unperturbed G(iω) that lr_dyson linearizes about; with ibz_G_map on the IBZ k points only
   math::shm::shared_array<Array_view_5D_t> sG_wskij;
   double mu = 0.0;
+  /// Set on a parent_unfold_view: sG_wskij is that of the IBZ parent; pass the map to lr_params::ibz_G_map
+  std::optional<ibz_G_map_t> ibz_G_map = std::nullopt;
 };
+
+/**
+ * The map from the full-BZ k points of the parent_unfold_view of `parent` to the IBZ of `parent`: in the rotated orbital
+ * basis of the view G(k) = G(kp_to_ibz(k)), transposed at the k points of kp_trev (time-reversal images).
+ *
+ * Called by load_lr_unperturbed_state on a view and by load_lr_ibz_state, for an unperturbed G kept on the
+ * IBZ. Logs the number of time-reversal images.
+ */
+inline ibz_G_map_t make_ibz_G_map(mf::MF const& parent) {
+  ibz_G_map_t map;
+  map.nk_ibz = parent.nkpts_ibz();
+  map.kp_to_ibz = nda::array<int, 1>(parent.kp_to_ibz());
+  map.kp_trev = nda::array<bool, 1>(parent.kp_trev());
+  app_log(2, "Unperturbed G on the {} IBZ k points: {} of {} full-BZ k points are time-reversal images", map.nk_ibz,
+          std::count(map.kp_trev.begin(), map.kp_trev.end(), true), map.kp_trev.size());
+  return map;
+}
+
+/**
+ * Expands a node-shared one-particle quantity from the IBZ of `parent` to the full BZ in the gauge of its
+ * parent_unfold_view: in the rotated orbital basis of the view A(k) = A(kp_to_ibz(k)), conjugated at the k points
+ * of kp_trev (the rule of H0, S, F, Dm, G(τ) and Σ(τ)). `sA_ibz` is (..., nkpts_ibz, nbnd, nbnd); the result is
+ * (..., nkpts, nbnd, nbnd), striped. Collective over the node; each rank copies its share of the (leading index, k) blocks.
+ *
+ * Called by load_lr_unperturbed_state on a view and by load_lr_ibz_state for H0 and S, so that no
+ * unfolded file is written.
+ */
+template<typename array_view_t>
+math::shm::shared_array<array_view_t> expand_ibz_to_full_bz(utils::mpi_context_t<mpi3::communicator>& mpi,
+                                                            mf::MF const& parent,
+                                                            math::shm::shared_array<array_view_t> const& sA_ibz) {
+  constexpr int rank = math::shm::shared_array<array_view_t>::rank;
+  auto A_ibz = sA_ibz.local();
+  auto shape = A_ibz.shape();
+  const long nk_ibz = shape[rank - 3], nb = shape[rank - 1];
+  utils::check(nk_ibz == parent.nkpts_ibz(), "expand_ibz_to_full_bz: the array has {} k points, the IBZ {}.",
+               nk_ibz, parent.nkpts_ibz());
+  const long nk = parent.nkpts();
+  shape[rank - 3] = nk;
+  auto sA = math::shm::make_shared_array<array_view_t>(mpi, shape, /*striped=*/true);
+  auto A = sA.local();
+  long nlead = 1;
+  for (int d = 0; d < rank - 3; ++d) nlead *= shape[d];
+  auto kp_to_ibz = parent.kp_to_ibz();
+  auto kp_trev = parent.kp_trev();
+  for (long i = mpi.node_comm.rank(); i < nlead * nk; i += mpi.node_comm.size()) {
+    const long il = i / nk, ik = i % nk;
+    nda::array_const_view<ComplexType, 2> in({nb, nb}, A_ibz.data() + (il * nk_ibz + kp_to_ibz(ik)) * nb * nb);
+    nda::array_view<ComplexType, 2> out({nb, nb}, A.data() + i * nb * nb);
+    if (kp_trev(ik))
+      out = nda::conj(in);
+    else
+      out = in;
+  }
+  sA.node_sync();
+  return sA;
+}
 
 /**
  * Builds the unperturbed Dyson solver, F, Σ(τ), μ, G(τ), Dm and G(iω) of an LR run.
@@ -443,12 +517,74 @@ struct lr_unperturbed_state {
  * and solves the Dyson equation; "mf_dft" builds the DFT/KS mean-field G0 (F, Σ stay unused). `ft` stays
  * caller-owned: the Dyson solver keeps a pointer to it. The timers LR_INIT_DYSON, LR_INIT_READ_SCF and
  * LR_INIT_UPDATE_G of `init_timer` are the run's init table.
+ *
+ * On a parent_unfold_view `mf`, the state is loaded on the symmetry-reduced parent (whose checkpoint `prefix` is)
+ * and expanded in memory to the full BZ of the view, except G(iω), which stays on the IBZ with its map (ibz_G_map).
  */
 lr_unperturbed_state load_lr_unperturbed_state(utils::mpi_context_t<mpi3::communicator>& mpi, mf::MF& mf,
                                                imag_axes_ft::IAFT& ft, std::string const& h0_source,
                                                std::string const& prefix, std::string const& input_grp,
                                                long input_iter, std::string const& unperturbed,
                                                utils::TimerManager& init_timer);
+
+/**
+ * The unperturbed state of a run on response stars: that of the symmetry-reduced parent of `view_mf` (the checkpoint, or
+ * the DFT reference with unperturbed "mf_dft"), with G, Σ, F and Dm left on the IBZ (ibz_G_map is set) and only H0 and S
+ * expanded, so dyson lives on every k of `view_mf`.
+ *
+ * Called by run_lr_efield_calc (on partners) and run_lr_partners, whose solves read the unperturbed G at the star representatives only: the
+ * full-BZ state of load_lr_unperturbed_state on a view would allocate G(iω), G(τ) and Σ(τ) on every k. The timers are
+ * those of load_lr_unperturbed_state; the expansion of H0 and S counts in LR_INIT_UPDATE_G.
+ */
+lr_unperturbed_state load_lr_ibz_state(utils::mpi_context_t<mpi3::communicator>& mpi, mf::MF& view_mf,
+                                       imag_axes_ft::IAFT& ft, std::string const& h0_source, std::string const& prefix,
+                                       std::string const& input_grp, long input_iter, std::string const& unperturbed,
+                                       utils::TimerManager& init_timer);
+
+/**
+ * The treatment of the response head Δε⁻¹ of a run: the option response_div_treatment if given; else "gygi_closed" for a
+ * run with thc_symmetry on a ground state with "gygi", whose fit directions ±b_i are not closed under the point group
+ * (div_utils::head_fit_directions), so that the head of a source that is not invariant would not vanish; else "" (that of
+ * the ground state). The equilibrium head (W_c) always has the ground-state treatment.
+ *
+ * Called by run_lr_calc, run_lr_partners and run_lr_efield_calc once the ground-state treatment is read.
+ */
+inline std::string select_response_div_treatment(std::string const& option, std::string const& div_treatment,
+                                                 bool thc_symmetry) {
+  if (!option.empty()) return option;
+  return thc_symmetry && div_treatment == "gygi" ? "gygi_closed" : "";
+}
+
+/**
+ * A response head in a "_metal" variant goes with a "_metal" ground state only, and vice versa: a "_metal" ground state sets
+ * ε⁻¹(q=0, iν=0) to a constant, whose derivative is 0, so that the response head is 0 there too ("_metal" or "ignore_g0").
+ *
+ * Called by resolve_response_div_treatment for a given response_div_treatment.
+ */
+inline void check_response_div_metal(std::string const& response_div_treatment, std::string const& div_treatment,
+                                     std::string const& caller) {
+  auto is_metal = [](std::string const& div) { return div.find("metal") != std::string::npos; };
+  utils::check(response_div_treatment == "ignore_g0" || is_metal(response_div_treatment) == is_metal(div_treatment),
+               "{}: response_div_treatment '{}' and the div_treatment '{}' of the ground state must both be '_metal' "
+               "variants or both not.", caller, response_div_treatment, div_treatment);
+}
+
+/**
+ * select_response_div_treatment for a run that solves the ΔW rung, checked against the ground state
+ * (check_response_div_metal) and logged. Called by run_lr_calc, run_lr_partners and run_lr_efield_calc.
+ *
+ * @return the treatment of the response head; empty: that of the ground state
+ */
+inline std::string resolve_response_div_treatment(std::string const& option, std::string const& div_treatment,
+                                                  bool thc_symmetry, std::string const& caller) {
+  const auto choice = select_response_div_treatment(option, div_treatment, thc_symmetry);
+  if (!choice.empty()) {
+    check_response_div_metal(choice, div_treatment, caller);
+    app_log(2, "{}: response div_treatment '{}', used at q = 0 only (equilibrium head: '{}' of the ground state)", caller, choice,
+            div_treatment);
+  }
+  return choice;
+}
 
 /**
  * Which processed screened-interaction operands (lr_W_operands) an LR run reads; derived by the caller from the
@@ -475,7 +611,8 @@ struct lr_W_inputs {
   /// The raw W_c(iω) that load_lr_W read or recomputed and build_lr_W_operands consumes; empty when `ops` came from
   /// the cache.
   std::optional<lr_W_operands::dArr_4D_t> opt_dWc_wqPQ;
-  std::string div_treatment = "gygi";
+  std::string div_treatment = "gygi";  ///< the equilibrium head (of W_c), always that of the checkpoint
+  std::string response_div_treatment;  ///< head of the response Δε⁻¹; empty: div_treatment
   std::string hf_div_treatment;
 };
 
@@ -490,7 +627,7 @@ struct lr_W_inputs {
  * kept set is used only if it holds every operand of `needs` with this call's shapes; else it is dropped and
  * rebuilt from the source, and the call keeps the new set (under reuse_W `W.ops` is that set, filled by
  * build_lr_W_operands, and W^loc by run_lr_calc). On a build, `W.opt_dWc_wqPQ` holds W_c(iω) on the q-dist
- * distribution (utils::lr_W_tau_local_dist) and `W.ops` the heads; build_lr_W_operands turns them into the operands. `needs.any()` is
+ * distribution (scr_coulomb_fourier_t::ft_buffer_dist) and `W.ops` the heads; build_lr_W_operands turns them into the operands. `needs.any()` is
  * false when the kernel carries neither a Σ nor the HSEX exchange; then only the divergence treatment of the
  * exchange side is read. `init_timer` carries LR_INIT_LOAD_W.
  */
@@ -512,14 +649,12 @@ void build_lr_W_operands(utils::mpi_context_t<mpi3::communicator>& mpi, thc_read
                          imag_axes_ft::IAFT const& ft, lr_W_needs const& needs, lr_W_inputs& W);
 
 /**
- * Sets the kernel, solver and W fields of `p` that every LR driver takes from its inputs.
+ * Sets the kernel and W fields of `p` that every LR driver takes from its inputs.
  *
  * Called by run_lr_calc and run_lr_efield_calc right before lr_driver::lr_setup. The pointers into `W.ops` stay valid only while
  * `W.ops` lives, which is as long as the lr_driver that `p` is given to.
  */
-void fill_lr_kernel_params(lr_params& p, lr_kernel_spec const& kernel, lr_W_inputs const& W,
-                           lr_iter_params const& iter_params, long max_iter, double tol, bool fix_density,
-                           bool save_DeltaG);
+void fill_lr_kernel_params(lr_params& p, lr_kernel_spec const& kernel, lr_W_inputs const& W);
 
 } // namespace methods
 
