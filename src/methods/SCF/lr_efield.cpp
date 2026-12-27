@@ -701,7 +701,7 @@ void efield_run::phase_v(lr_slot_workspace& ws, std::vector<long> const& irreps,
     }
     // 5.3 Terms 2 and 3 between the field copies
     std::vector<sArray_5D_t const*> sv_ptrs;
-    for (auto const& sv : opt_sv[r]) sv_ptrs.push_back(&*sv);  // the field copies
+    for (auto const& sv : opt_sv[r]) sv_ptrs.push_back(&*sv);
     auto terms = contract_efield_terms(*mpi, ft, state.sG_wskij, *sB_wskij, sv_ptrs, *sSigma2_wskij, ws.k_weight,
                                        spin_factor, mf.volume(), ws.stars, settings.ibz_G_map);
     blocks[r].chi2_vGpvGp(nda::range(n_field), nda::range(n_field)) = terms.chi2_vGpvGp;
@@ -1208,13 +1208,10 @@ lr_efield_output run_lr_efield_calc(thc_reader_t& thc, ptree const& pt,
   if (partner_path) {
     auto parent_group = mf::parent_symmetry_from_mf(*mf->parent_mf());
     const auto parent_ops = mf::parent_symmetry_ops(parent_group, *mf);
-    std::string reason;
-    if (reason.empty()) {
-      lr_params path_settings;
-      path_settings.kernel = kernel_a;
-      path_settings.iter_params = iter_params;
-      reason = partner_path_ineligible_reason(thc, Q, path_settings, {.recompute_W = options.recompute_W});
-    }
+    lr_params path_settings;
+    path_settings.kernel = kernel_a;
+    path_settings.iter_params = iter_params;
+    std::string reason = partner_path_ineligible_reason(thc, Q, path_settings, {.recompute_W = options.recompute_W});
     // C1 (only the identity maps the mesh onto itself): the field is solved on every k. The transpose stars of the partner
     // path would halve the k points and are not used here
     if (reason.empty() && mesh_operations(nda::array<double, 2>(mf->kpts_crystal()), parent_ops, Q).size() == 1)
