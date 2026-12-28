@@ -369,6 +369,10 @@ namespace solvers {
       return (_w_tile_cache and _w_tile_cache->selection) ? std::addressof(*_w_tile_cache->selection) : nullptr;
     }
 
+    /// w = (1 + Wbar Pi) h and a_0 of the last W Dyson step, for div_treatment "yukawa" with more than one IBZ q point
+    /// (methods/scr_coulomb/screened_head.hpp); empty otherwise. eps_inf and F are set by update_w.
+    std::optional<MBState::screened_head_t> const& screened_head() const { return _screened_head; }
+
     /**
      * Evaluate q-dependent polarization function
      *
@@ -427,6 +431,7 @@ namespace solvers {
 
   private:
     w_omega_sink_t _w_omega_sink;
+    std::optional<MBState::screened_head_t> _screened_head;   // head of the q = 0 matrices of the last Dyson step (screened_head())
     /**
      * Evaluate polarization function by computing the convolution on the R space
      * @param G_tskij - [INPUT] Green's function in a primary basis on shared memory:

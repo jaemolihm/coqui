@@ -28,6 +28,7 @@
 #include <set>
 #include "methods/HF/thc_solver_comm.hpp"
 #include "methods/GW/g0_div_utils.hpp"
+#include "methods/scr_coulomb/screened_head.hpp"
 #include "utilities/proc_meminfo.hpp"
 #include <sys/statvfs.h>
 #include "scr_coulomb_t.h"
@@ -336,6 +337,29 @@ namespace solvers {
     // Z(q) blocks of all local q on the (q, P, Q) layout of Pi, from one redistribute (nullopt: per-q thc.Z)
     auto dZ_qPQ = dZ_on_wqPQ_layout(dPi_wqPQ, thc);
 
+    // Screened head of W at q -> 0: p = Pi(q=0) h and Z(0) p, before Pi is overwritten by W
+    _screened_head.reset();
+    bool screened = is_screened_head(_div_treatment) and nqpts > 1;   // true if w and a_0 of the q = 0 term are needed
+    nda::array<ComplexType, 2> h_row, p_wP, w_wP;
+    if (screened) {
+      h_row = nda::array<ComplexType, 2>(1, NP);
+      h_row(0, nda::range::all) = screened_head_vector(thc);
+      // 1. p = Pi(q=0) h
+      p_wP = apply_at_q0(dPi_wqPQ, h_row);
+      // 2. Z(0) p: Z(q=0) from the (q, P, Q) array, else from thc.Z, which is collective (one rank grid adds)
+      w_wP = nda::array<ComplexType, 2>(nw, NP);
+      w_wP() = 0.0;
+      if (dZ_qPQ) {
+        if (nq_loc > 0 and q_origin == 0)
+          for (long n = 0; n < nw; ++n) add_block_times_row(dZ_qPQ->local()(0, nda::ellipsis{}), P_origin, Q_origin, p_wP, n, w_wP, n);
+      } else {
+        nda::array<ComplexType, 2> Z0 = thc.Z(0, P_rng, Q_rng, qpool_id, pgrid[1], q_intra_comm);
+        if (wq_pool_id == 0)
+          for (long n = 0; n < nw; ++n) add_block_times_row(Z0, P_origin, Q_origin, p_wP, n, w_wP, n);
+      }
+      dPi_wqPQ.communicator()->all_reduce_in_place_n(w_wP.data(), w_wP.size(), std::plus<>{});
+    }
+
     // Matrices of the tail q of over-loaded q pools lent to the other pools (wq_tail_balance_t), on the dZ path,
     // where the Z(q) block to lend with them is local
     std::optional<wq_tail_balance_t> balance;
@@ -408,6 +432,14 @@ namespace solvers {
     if (!dZ_qPQ)
       for (long iq_loc = nq_loc; iq_loc < nq_loc_max; ++iq_loc)
         Z_PQ = thc.Z(0, P_rng, Q_rng, qpool_id, pgrid[1], q_intra_comm);
+
+    if (screened) {
+      // 3. w = h + Z(0) p + Wbar_c p, with Wbar_c = W(q=0) - Z(0) now in dPi_wqPQ
+      w_wP += apply_at_q0(dPi_wqPQ, p_wP);
+      for (long n = 0; n < nw; ++n) w_wP(n, nda::range::all) += h_row(0, nda::range::all);
+      _screened_head = make_screened_head(nda::array<ComplexType, 1>{h_row(0, nda::range::all)}, p_wP, std::move(w_wP),
+                                          thc.MF()->volume());
+    }
 
     {
       // Load of the (w, q) pools: matrices and solve time per rank
@@ -678,12 +710,51 @@ namespace solvers {
     _Timer.start("W_SOLVE");
     ComplexType const* Z_blocks = cache.sZ_blocks->local().data();
     w_irrep_workspace_t ws;
+    // Screened head of W at q -> 0: p = Pi(q=0) h and w = h + Z(0) p + Wbar_c p of the q = 0 matrices solved here, h the
+    // totally symmetric part of the head vector: all of it is in the block of the invariant irrep
+    _screened_head.reset();
+    bool screened = is_screened_head(_div_treatment) and nq > 1;   // true if w and a_0 of the q = 0 term are needed
+    nda::array<ComplexType, 1> h;
+    nda::array<ComplexType, 2> p_wP, w_wP;
+    std::optional<invariant_block_t> inv;
+    if (screened) {
+      // 1. h = totally symmetric part of conj(basis_head)
+      h = screened_head_vector(thc);
+      nda::array<ComplexType, 2> row(1, Np);
+      row(0, nda::range::all) = h;
+      nda::array<ComplexType, 1> h_sym = symmetric_part_on_pivots(row, thc.pivot_symmetry())(0, nda::range::all);
+      double h_norm = nda::norm(h);
+      double defect = h_norm > 0.0 ? nda::norm(nda::make_regular(h - h_sym)) / h_norm : 0.0;
+      app_log(2, "    - screened head: ||h - h_sym|| / ||h|| = {:.3e}", defect);
+      if (defect > 1e-2)
+        app_log(1, "  [WARNING] screened head: the head vector of the THC basis breaks the symmetry by {:.3e} of its norm; "
+                   "its totally symmetric part is used. A tighter THC threshold reduces it.", defect);
+      h = std::move(h_sym);
+      inv.emplace(cache.basis[0], h);
+      p_wP = nda::array<ComplexType, 2>(nw, Np);
+      w_wP = nda::array<ComplexType, 2>(nw, Np);
+      p_wP() = 0.0;
+      w_wP() = 0.0;
+    }
     for (size_t k = 0; k < tc.solved.size(); ++k) {
-      long q = tc.solved[k] / nw;
+      long q = tc.solved[k] / nw, iw = tc.solved[k] % nw;
       // Entries of the unselected block pairs: conjugate of the transposed (selected) entries
       fill_hermitian_irrep_blocks(cache.basis[q], slots.data() + tc.slot_off[k], *sel);
+      nda::array<ComplexType, 1> c_p;
+      if (screened and q == 0) {
+        // 2. p = Pi(q=0) h = F c_p, before Pi is overwritten by W
+        c_p = inv->apply(slots.data() + tc.slot_off[k], inv->c, /*real_part=*/true);
+        p_wP(iw, nda::range::all) = inv->on_pivots(c_p);
+      }
       long info = solve_W_irrep_store(cache.basis[q], Z_blocks + cache.z_offset[q], slots.data() + tc.slot_off[k], ws);
       utils::check(info == 0, "dyson_W_tau_irreps: LU info {} at q {}.", info, q);
+      if (screened and q == 0) {
+        // 3. w = h + Z(0) p + Wbar_c p, with Wbar_c = W(q=0) - Z(0) now in the store
+        nda::array<ComplexType, 1> c_w = inv->c;
+        c_w += inv->apply(Z_blocks + cache.z_offset[0], c_p);
+        c_w += inv->apply(slots.data() + tc.slot_off[k], c_p);
+        w_wP(iw, nda::range::all) = inv->on_pivots(c_w);
+      }
     }
     _Timer.stop("W_SOLVE");
     double t_solve = ws.t_solve;
@@ -732,6 +803,14 @@ namespace solvers {
     }
     _Timer.stop("W_XCHG_BACK");
     _W_irrep_t_solve += t_solve;
+
+    // w and p are reduced here, where the ranks have just met: a reduction after the solves would make all ranks wait
+    // there, and again after the work above, whose load differs from that of the solves
+    if (screened) {
+      comm.all_reduce_in_place_n(p_wP.data(), p_wP.size(), std::plus<>{});
+      comm.all_reduce_in_place_n(w_wP.data(), w_wP.size(), std::plus<>{});
+      _screened_head = make_screened_head(h, p_wP, std::move(w_wP), MF->volume());
+    }
 
     // 8. omega -> tau of the entries
     _Timer.start("W_TILE_FT_WtoT");

@@ -147,6 +147,19 @@ public:
   std::string screen_type = "";
   // Head (G=G'=0) of the inverse dielectric function in the long wavelength limit (q->0 and w->0)
   std::optional<nda::array<ComplexType, 1> > eps_inv_head;
+  // q = 0 term of W with a screened head (div_treatment "yukawa", methods/scr_coulomb/screened_head.hpp), on the
+  // non-negative bosonic Matsubara frequencies. With h the head vector of the THC basis, conj(basis_head()(0,:)) (its
+  // totally symmetric part after the Dyson step in irrep blocks), Wbar the screened interaction of the code at q = 0
+  // (without head) and M = madelung(), what the q mesh misses is factor_w w w^H - M h h^H. Set by
+  // scr_coulomb_t::update_w; read by embed_eri_t::W_div_correction.
+  struct screened_head_t {
+    nda::array<ComplexType, 1> h_P;           // h as used by the Dyson step, [P]
+    nda::array<ComplexType, 2> w_wP;          // w = (1 + Wbar Pi(q=0)) h, [w >= 0][P]
+    nda::array<double, 1> a_0_w;              // a_0 = -(4 pi / Omega) h^H Pi(q=0) w, as calculated
+    nda::array<double, 1> eps_infty_w;        // eps_inf, average over the fit directions
+    nda::array<double, 1> factor_w;           // F, average over the fit directions
+  };
+  std::optional<screened_head_t> screened_head;
 
   /** Quasiparticle SCF specific */
   // Effective QP Hamiltonian in QP-SCF

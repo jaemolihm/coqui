@@ -42,6 +42,7 @@
 #include "methods/ERI/eri_utils.hpp"
 #include "methods/ERI/response_stars.hpp"
 #include "methods/GW/g0_div_utils.hpp"
+#include "methods/scr_coulomb/screened_head.hpp"
 #include "methods/HF/thc_solver_comm.hpp"
 #include "methods/SCF/simple_dyson.h"
 #include "methods/SCF/scf_driver.hpp"
@@ -1205,6 +1206,178 @@ namespace bdft_tests {
       for (double d : {d_sigma, d_F, d_Dm, d_head, d_e, t_sigma, t_F, t_Dm, t_e}) REQUIRE(d < 1e-9);
       mpi->comm.barrier();
       if (mpi->comm.root()) std::remove(pivots.c_str());
+      mpi->comm.barrier();
+    }
+  }
+
+  // w = (1 + Wbar Pi) h and a_0 of the two W Dyson steps (div_treatment "yukawa"): the dense one, on its default grid (Z from
+  // one redistribute) and on a grid with several w pools (Z from thc.Z), and the irrep-block one of pivot_permutation. The
+  // reference is w = h + (Z(0) + Wbar_c) Pi h and a_0 = -(4 pi / Omega) Re(h^H Pi w) with Pi(w, q=0), Z(0) and the W_c(w, q=0)
+  // that the dense step returns, each gathered on every rank. The irrep blocks are compared with the dense step in a_0, in the
+  // band matrix elements of w, and in the totally symmetric part of w.
+  // a_0 and its factors are tested by the identity W_q = Wbar_q + 4 pi w w^H / (Omega (a_0 + q^2)), W_q solved as one matrix.
+  // With the ranks of a unit test (> number of IBZ q) some ranks hold no q = 0 block.
+  TEST_CASE("thc_screened_head_qe", "[methods][thc][gw][qe][pivot_permutation][screened_head]") {
+    auto& mpi = utils::make_unit_test_mpi_context();
+    imag_axes_ft::IAFT ft(1000, 1.2, imag_axes_ft::ir_basis, "high");
+    for (auto const& [name, nseed] : {std::pair<std::string, int>{"qe_lih222_sym", 8}, {"qe_svo222_sym", 24}}) {
+      auto mf = std::make_shared<mf::MF>(mf::default_MF(mpi, name));
+      if (name == "qe_svo222_sym") {
+        // the largest band count that splits no multiplet, as Pi is covariant under the symmetry operations only then
+        long nb = mf->nbnd() - 1;
+        auto split = [&](long n) {
+          for (long k = 0; k < mf->nkpts(); ++k)
+            if (mf->eigval()(0, k, n) - mf->eigval()(0, k, n - 1) < 1e-3) return true;
+          return false;
+        };
+        while (nb > 1 and split(nb)) --nb;
+        auto [outdir, prefix] = utils::utest_filename(name);
+        mf = std::make_shared<mf::MF>(mf::make_MF(mpi, mf::qe_source, outdir, prefix, mf::h5_input_type, 0.0, int(nb)));
+      }
+      std::string pivot_file = "pivots_closed_head_" + name + ".h5", pivot_seed = "pivots_seed_head_" + name + ".h5";
+      write_closed_pivots(mpi, mf, nseed, pivot_file, pivot_seed);
+      auto pt_thc = methods::make_thc_reader_ptree(0, "", "incore", "", "bdft", 1e-3, 0.4*mf->ecutrho());
+      pt_thc.put("pivot_file", pivot_file);
+      thc_reader_t thc(mf, pt_thc);
+      long NP = thc.Np(), nblocks = thc.pivot_symmetry().block_start.size();
+      auto [pg, bs] = solvers::scr_coulomb_t::Pi_tau_perm_proc_grid(mpi->comm.size());
+      bool fast_runs = nblocks >= std::max(pg[2], pg[3]);   // true if the closed blocks fit on the (P, Q) grid of the fast path
+      REQUIRE(fast_runs);
+
+      // G of one HF iteration
+      MBState mb_state(mpi, ft, "coqui_screened_head");
+      {
+        solvers::hf_t hf("ignore_g0", false);
+        simple_dyson dyson(mf.get(), &ft);
+        auto eri = mb_eri_t(thc, thc);
+        iter_scf::iter_scf_t iter_sol("damping");
+        scf_loop(mb_state, dyson, eri, ft, solvers::mb_solver_t(&hf), &iter_sol, 1, false, 1e-9, true);
+      }
+
+      long nw = (ft.nw_b() % 2 == 0) ? ft.nw_b() / 2 : ft.nw_b() / 2 + 1;
+      auto [w_pg, w_bs] = solvers::scr_coulomb_t::W_omega_proc_grid(mpi->comm.size(), mf->nqpts_ibz(), ft.nw_b(), NP);
+      // q = 0 matrices of a (w, q, P, Q) array, gathered on every rank
+      auto gather_q0 = [&](auto const& dA) {
+        nda::array<ComplexType, 3> A(nw, NP, NP);
+        A() = 0.0;
+        if (dA.local_shape()[1] > 0 and dA.origin()[1] == 0)
+          for (long n = 0; n < dA.local_shape()[0]; ++n)
+            A(dA.origin()[0] + n, dA.local_range(2), dA.local_range(3)) = dA.local()(n, 0, nda::ellipsis{});
+        mpi->comm.all_reduce_in_place_n(A.data(), A.size(), std::plus<>{});
+        return A;
+      };
+
+      // the heads of the Dyson steps; w_pools: the dense step on a grid with several w pools
+      auto head_of = [&](bool fast, bool w_pools) {
+        solvers::scr_coulomb_t scr(&ft, "rpa", "yukawa", fast);
+        auto dPi_tqPQ = scr.eval_Pi_qdep(mb_state, thc);
+        std::array<long, 4> w_pgrid = {0, 0, 0, 0}, w_bsize = {0, 0, 0, 0};
+        if (w_pools) { w_pgrid = w_pg; w_bsize = w_bs; }
+        auto dW = scr.dyson_W_from_Pi_tau<false>(dPi_tqPQ, thc, true, w_pgrid, w_bsize);
+        mb_state.G_R_reps.reset();
+        REQUIRE(scr.screened_head().has_value());
+        return *scr.screened_head();
+      };
+      auto dense = head_of(false, false);
+      auto pools = head_of(false, true);
+      auto fast = head_of(true, false);
+
+      // reference from the gathered matrices
+      nda::array<ComplexType, 3> Pi0, Wc0;
+      {
+        solvers::scr_coulomb_t scr(&ft, "rpa", "ignore_g0", false);
+        auto dPi_tqPQ = scr.eval_Pi_qdep(mb_state, thc);
+        auto dPi_wqPQ = scr.tau_to_w(dPi_tqPQ, w_pg, w_bs, false);
+        Pi0 = gather_q0(dPi_wqPQ);
+        auto dW_wqPQ = scr.dyson_W_from_Pi_tau<true>(dPi_tqPQ, thc, true, w_pg, w_bs);
+        Wc0 = gather_q0(dW_wqPQ);
+      }
+      auto dZ = thc.dZ({1, mpi->comm.size(), 1});
+      nda::array<ComplexType, 2> Z0(NP, NP);
+      Z0() = 0.0;
+      if (dZ.origin()[0] == 0 and dZ.local_shape()[0] > 0)
+        Z0(dZ.local_range(1), dZ.local_range(2)) = dZ.local()(0, nda::ellipsis{});
+      mpi->comm.all_reduce_in_place_n(Z0.data(), Z0.size(), std::plus<>{});
+      nda::array<ComplexType, 1> h = nda::conj(thc.basis_head()(0, nda::range::all));
+      nda::array<ComplexType, 2> w_ref(nw, NP);
+      nda::array<double, 1> a0_ref(nw);
+      for (long n = 0; n < nw; ++n) {
+        nda::array<ComplexType, 2> W = Z0 + Wc0(n, nda::range::all, nda::range::all);
+        nda::array<ComplexType, 2> Pi_n = Pi0(n, nda::ellipsis{});
+        nda::array<ComplexType, 1> w(NP), p(NP);
+        for (long P = 0; P < NP; ++P) p(P) = nda::sum(Pi_n(P, nda::range::all) * h);
+        for (long P = 0; P < NP; ++P) w(P) = h(P) + nda::sum(W(P, nda::range::all) * p);
+        w_ref(n, nda::range::all) = w;
+        ComplexType hPw = 0.0;
+        for (long P = 0; P < NP; ++P) hPw += std::conj(p(P)) * w(P);
+        a0_ref(n) = -4.0 * std::numbers::pi / mf->volume() * hPw.real();
+      }
+
+      auto rel = [](auto const& A, auto const& B) { return nda::norm(nda::make_regular(A - B)) / nda::norm(B); };
+      auto flat = [](nda::array<ComplexType, 2> const& A) { return nda::array<ComplexType, 1>(nda::reshape(A, std::array<long, 1>{A.size()})); };
+      double w_dense = rel(flat(dense.w_wP), flat(w_ref)), w_pool = rel(flat(pools.w_wP), flat(w_ref));
+      double a_dense = rel(dense.a_0_w, a0_ref), a_pool = rel(pools.a_0_w, a0_ref);
+      // the irrep step takes the totally symmetric part of h: its w is that of the dense step
+      nda::array<ComplexType, 2> w_sym = solvers::symmetric_part_on_pivots(dense.w_wP, thc.pivot_symmetry());
+      double w_fast = rel(flat(fast.w_wP), flat(w_sym)), a_fast = rel(fast.a_0_w, dense.a_0_w);
+      // b_ij(k) = sum_P conj(X_Pi(k)) w_P X_Pj(k): the band matrix elements of w, the only part of w that Sigma sees
+      double b_diff = 0.0, b_norm = 0.0;
+      nda::matrix<ComplexType> b_dense(mf->nbnd(), mf->nbnd()), b_fast(mf->nbnd(), mf->nbnd()), wX(NP, mf->nbnd());
+      auto band_elements = [&](auto const& X, auto const& w, nda::matrix<ComplexType>& b) {
+        for (long P = 0; P < NP; ++P) wX(P, nda::range::all) = w(P) * X(P, nda::range::all);
+        nda::blas::gemm(ComplexType(1.0), nda::dagger(nda::matrix<ComplexType>(X)), wX, ComplexType(0.0), b);
+      };
+      for (long ik = 0; ik < mf->nkpts(); ++ik) {
+        auto X = thc.X(0, 0, ik);
+        for (long n = 0; n < nw; ++n) {
+          band_elements(X, dense.w_wP(n, nda::range::all), b_dense);
+          band_elements(X, fast.w_wP(n, nda::range::all), b_fast);
+          b_diff += std::pow(nda::frobenius_norm(nda::make_regular(b_fast - b_dense)), 2);
+          b_norm += std::pow(nda::frobenius_norm(b_dense), 2);
+        }
+      }
+      double b_rel = std::sqrt(b_diff / b_norm);
+      // W_q of v = Z(0) + 4 pi/(Omega q^2) h h^H, solved as one matrix, against Wbar + 4 pi/(Omega (a_0 + q^2)) w w^H with the w
+      // and a_0 of the dense step: exact at every q^2
+      double identity = 0.0;
+      for (long n : {0l, 1l, nw / 2}) {
+        nda::array<ComplexType, 2> Wbar = Z0 + Wc0(n, nda::range::all, nda::range::all);
+        nda::matrix<ComplexType> Pi_n = Pi0(n, nda::ellipsis{});
+        for (double q2 : {1e-4, 1e-2}) {   // q^2 of the order of a_0 and below
+          nda::matrix<ComplexType> v(NP, NP);
+          const double v_head = 4.0 * std::numbers::pi / (mf->volume() * q2);
+          for (long P = 0; P < NP; ++P)
+            for (long Q = 0; Q < NP; ++Q) v(P, Q) = Z0(P, Q) + v_head * h(P) * std::conj(h(Q));
+          nda::matrix<ComplexType> A = -1.0 * (v * Pi_n);
+          for (long P = 0; P < NP; ++P) A(P, P) += 1.0;
+          nda::matrix<ComplexType> W_q = nda::inverse(A) * v;
+          const double f = 4.0 * std::numbers::pi / (mf->volume() * (dense.a_0_w(n) + q2));
+          nda::matrix<ComplexType> head_part(NP, NP), difference(NP, NP);
+          for (long P = 0; P < NP; ++P)
+            for (long Q = 0; Q < NP; ++Q) {
+              head_part(P, Q) = f * dense.w_wP(n, P) * std::conj(dense.w_wP(n, Q));
+              difference(P, Q) = W_q(P, Q) - Wbar(P, Q) - head_part(P, Q);
+            }
+          identity = std::max(identity, nda::frobenius_norm(difference) / nda::frobenius_norm(head_part));
+        }
+      }
+      double h_imag = nda::max_element(nda::abs(nda::imag(h))) / nda::max_element(nda::abs(h));
+
+      app_log(0, "{}: W_q - Wbar against 4 pi w w^H / (Omega (a_0 + q^2)): {:.3e}; max |Im h| / max |h| = {:.3e}", name, identity, h_imag);
+      app_log(0, "{}: Np {}, a_0(w=0) {:.6e}; w and a_0 against the gathered matrices: dense {:.3e} {:.3e}, w pools {:.3e} {:.3e}; "
+                 "irrep blocks against dense {:.3e} {:.3e}, band elements of w {:.3e}", name, NP, dense.a_0_w(0), w_dense, a_dense, w_pool,
+                 a_pool, w_fast, a_fast, b_rel);
+      REQUIRE(w_dense < 1e-10);
+      REQUIRE(a_dense < 1e-10);
+      REQUIRE(w_pool < 1e-10);
+      REQUIRE(a_pool < 1e-10);
+      // the part of the dense w that is not totally symmetric is seen by X at 1e-6 on LiH (h breaks the symmetry by 6e-2)
+      REQUIRE(b_rel < 1e-5);
+      REQUIRE(w_fast < 1e-6);
+      REQUIRE(identity < 1e-5);
+      REQUIRE(a_fast < 1e-6);
+      mpi->comm.barrier();
+      if (mpi->comm.root()) { remove(pivot_file.c_str()); remove(pivot_seed.c_str()); remove("coqui_screened_head.mbpt.h5"); }
       mpi->comm.barrier();
     }
   }
