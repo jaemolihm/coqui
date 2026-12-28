@@ -29,6 +29,9 @@ import coqui.dmft as coqui_dmft
 from coqui import app_log
 
 
+Hartree_eV = 27.211386245988
+
+
 def make_h5_sumk_format(mlwf_h5, orb_list=None):
     l, SO = 2, 0
     n_inequiv_shells = 1

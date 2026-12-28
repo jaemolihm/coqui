@@ -303,6 +303,13 @@ def lr_flags(impurity):
     _check_ground_state_flags({"impurity": impurity, "wloc": {"screen_type": "gw_edmft"}})
 
 
+def convert(folder, **edmft):
+    """convert_gw_edmft_params of a minimal parameter set; folder needs a GW checkpoint file, which is not read."""
+    (folder / "x.mbpt.h5").touch()
+    return dmft_io.convert_gw_edmft_params(
+        {"niter": 1, "outdir": str(folder), "prefix": "x", "edmft": {"impurity": {}, **edmft}})
+
+
 @pytest.mark.parametrize("call, message", [
     (lambda tmp: normalize({"degenerate_blk": [[0, 1]]}, "all"), "degenerate_blk"),
     (lambda tmp: normalize({"screen_j": True}, "all"), "screen_j"),
@@ -312,7 +319,9 @@ def lr_flags(impurity):
     (lambda tmp: normalize({"site_symmetry": [np.eye(3)]}), "site_symmetry"),
     (lambda tmp: normalize({**CTSEG_CYCLES, "hund_coupling": "static"}), "valid options"),
     (lambda tmp: normalize({**CTSEG_CYCLES, "hund_coupling": "weiss", "screen_j": True}), "twice"),
+    *[(lambda tmp, grid=grid: convert(tmp, weiss_kp_grid=grid), "weiss_kp_grid") for grid in (0, [4, 4], 2.5)],
     (lambda tmp: lr_flags({"solver": [{"hund_coupling": "weiss"}]}), "hund_coupling"),
+    (lambda tmp: lr_flags({"weiss_kp_grid": 16, "solver": {}}), "weiss_kp_grid"),
 ])
 def test_refused_options(tmp_path, call, message):
     with pytest.raises(ValueError, match=message):
@@ -441,8 +450,8 @@ def solver_chkpt(folder):
     return f"{folder}/{PREFIX}.dmft.h5"
 
 
-# the q = 0 term of the screened head
-YUKAWA = ({"div_treatment": "yukawa"}, {})
+# the case in which the loop is meant to be used: the q = 0 term of the screened head and a denser mesh for G_loc
+YUKAWA_DENSE = ({"div_treatment": "yukawa"}, {"weiss_kp_grid": 4})
 
 
 def gw_edmft_params(folder, impurity, *, niter=1, mixing=1.0, top=(), edmft=()):
@@ -490,8 +499,8 @@ def lattice_sigma(folder, group):
     return out
 
 
-@pytest.mark.parametrize("top, edmft, alg", [({}, {}, 1), ({}, {}, 2), (*YUKAWA, 1)],
-                         ids=["gygi", "gygi_fixed_gloc", "yukawa"])
+@pytest.mark.parametrize("top, edmft, alg", [({}, {}, 1), ({}, {}, 2), (*YUKAWA_DENSE, 1)],
+                         ids=["gygi", "gygi_fixed_gloc", "yukawa_dense"])
 def test_double_counting_solver_gives_scgw(mpi, svo, monkeypatch, top, edmft, alg):
     # Sigma_imp = Sigma_dc and Pi_imp = Pi_dc: two cycles of GW+EDMFT are two iterations of scGW
     div = top.get("div_treatment", "gygi")
@@ -646,7 +655,7 @@ def static_self_energy(h_int, u_weiss_iw, gf_struct, occupations):
     return np.einsum('saub,ub->sa', K + dU, occupations), K
 
 
-@pytest.mark.parametrize("top, edmft", [({}, {}), YUKAWA], ids=["gygi", "yukawa"])
+@pytest.mark.parametrize("top, edmft", [({}, {}), YUKAWA_DENSE], ids=["gygi", "yukawa_dense"])
 def test_hund_coupling_weiss(mpi, svo, monkeypatch, top, edmft):
     # one static J in the solver and in Sigma_dc, so that their static parts agree; U with the bubble of the pairs
     folder = copy_of_start(mpi, svo, "density", top.get("div_treatment", "gygi"))
@@ -690,7 +699,7 @@ def test_hund_coupling_weiss_in_both_loops(mpi, svo, monkeypatch):
     results = []
     for alg, name in ((1, "one"), (2, "two")):
         folder = copy_of_start(mpi, svo, name, "yukawa")
-        run_densities(mpi, svo, folder, monkeypatch, niter=2, alg=alg, top=YUKAWA[0], edmft=YUKAWA[1],
+        run_densities(mpi, svo, folder, monkeypatch, niter=2, alg=alg, top=YUKAWA_DENSE[0], edmft=YUKAWA_DENSE[1],
                       hund_coupling="weiss")
         results.append({**last_results(folder), **last_results(folder, "inputs")})
     for key in results[1].keys() - {"convergence"}:
@@ -763,3 +772,62 @@ def test_run_refusals(mpi, svo):
     with pytest.raises(ValueError, match="only with"):
         scf_driver.run_gw_edmft(svo["thc"], t2g_embedding(), params=gw_edmft_params(folder, CTSEG_CYCLES),
                                 proj_info=svo["proj_info"], impurity_solver=print)
+
+
+def test_weiss_kp_grid(mpi, svo, monkeypatch):
+    # G_loc of the Weiss field on a denser k mesh: that of CoQuí on the GW mesh, everything of the double counting stays
+    iaft = IAFT.from_coqui_chkpt(f"{svo['start']['gygi']}/{PREFIX}.mbpt.h5", verbose=False)
+    gloc_params = {"outdir": svo["start"]["gygi"], "prefix": PREFIX, "greens_func_source": "scf", "greens_func_iteration": 1}
+    default = scf_driver._local_greens_functions(svo["thc"].mf(), gloc_params, svo["proj_info"], iaft, None)
+    same_mesh = scf_driver._local_greens_functions(svo["thc"].mf(), gloc_params, svo["proj_info"], iaft, (2, 2, 2))
+    for name, a, b in zip(("Hloc", "Gloc_t", "Gloc_w"), same_mesh, default):
+        assert rel(a, b) < 1e-12, name
+    Hloc, Gloc_t, Gloc_w = scf_driver._local_greens_functions(svo["thc"].mf(), gloc_params, svo["proj_info"], iaft,
+                                                              (4, 4, 3))
+    assert np.array_equal(Gloc_t, default[1])
+    assert rel(Gloc_w, default[2]) > 1e-3
+    # Hloc - default is -dmu times the unit matrix
+    shift = Hloc - default[0]
+    assert np.linalg.norm(shift - shift[0, 0, 0] * np.eye(3)) < 1e-12 and abs(shift[0, 0, 0]) > 1e-6
+
+    # Delta(iw) = iw - Hloc - G_loc^-1 goes to zero at large w with the Hloc of its mesh
+    wn = np.asarray(iaft.wn_mesh('f'))
+    top = int(np.argmax(wn))
+    iw = 1j * np.pi / iaft.beta * wn[top] * np.eye(3)
+    Delta = iw - Hloc - np.linalg.inv(Gloc_w[top])
+    Delta_gw = iw - default[0] - np.linalg.inv(default[2][top])
+    assert np.linalg.norm(Delta - Delta_gw) < 0.1 * abs(shift[0, 0, 0]) * np.sqrt(3)
+
+    # through run_gw_edmft: G_loc of the dense mesh enters the Weiss field, G_loc(tau) of the double counting does not
+    results = {}
+    for name, grid in (("one", None), ("two", 4)):
+        folder = copy_of_start(mpi, svo, name)
+        solver = DoubleCountingSolver(monkeypatch)
+        run(mpi, svo, folder, solver, edmft={"weiss_kp_grid": grid})
+        monkeypatch.undo()
+        results[name] = (solver.calls[0], last_results(folder, "inputs"))
+    (call, inputs), (call_dense, inputs_dense) = results["one"], results["two"]
+    assert rel(call_dense["delta_iw"], call["delta_iw"]) > 1e-3
+    for key in ("Gloc_t/0", "Wloc_t", "u_weiss_iw"):
+        assert rel(inputs_dense[key], inputs[key]) < 1e-12, key
+
+
+def test_weiss_kp_grid_refusals(mpi, svo):
+    from coqui.dmft.weiss_kmesh import lattice_h_eff
+    folder = copy_of_start(mpi, svo, "density")
+    for grid in (0, [4, 4], 2.5, 1, [4, 4, 1]):
+        params = gw_edmft_params(folder, CTSEG_CYCLES, edmft={"weiss_kp_grid": grid})
+        with pytest.raises(ValueError, match="weiss_kp_grid"):
+            scf_driver.run_gw_edmft(svo["thc"], t2g_embedding(), params=params, proj_info=svo["proj_info"])
+    # a k mesh without Gamma
+    checkpoint = f"{folder}/{PREFIX}.mbpt.h5"
+    iaft = IAFT.from_coqui_chkpt(checkpoint, verbose=False)
+    proj_info = dict(svo["proj_info"])
+    proj_info["kpts_w90"] = np.asarray(proj_info["kpts_w90"]) + 0.25
+    mpi.barrier()    # all ranks have read the file
+    if mpi.root():
+        with h5py.File(checkpoint, "r+") as f:
+            f["system/kpoints_crys"][...] += 0.25
+    mpi.barrier()
+    with pytest.raises(ValueError, match="Gamma-centered"):
+        lattice_h_eff(checkpoint, "scf/iter1", proj_info, iaft)

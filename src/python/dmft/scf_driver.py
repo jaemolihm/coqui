@@ -29,8 +29,9 @@ import coqui
 from coqui.utils.imag_axes_ft import IAFT
 import coqui.dmft as coqui_dmft
 from coqui.dmft.io import convert_gw_edmft_params, _normalize_solver_params_list, _read_impurity_mu_imp
+from coqui.dmft.weiss_kmesh import lattice_h_eff, dense_local_gf
+from coqui.dmft.weiss import Hartree_eV
 
-Hartree_eV = 27.211386245988
 
 def run_gw_edmft(h_int, embedding, inner_loop_alg=1, *, proj_info=None, params: dict, impurity_solver=None):
     """
@@ -134,6 +135,11 @@ def run_gw_edmft(h_int, embedding, inner_loop_alg=1, *, proj_info=None, params: 
             - ``chkpt_h5`` (str, default ``{outdir}/{prefix}.mbpt.h5``): impurity
                 solver checkpoint file path. If the file exists and ``restart=True``,
                 previous EDMFT impurity results are loaded as the initial guess.
+            - ``weiss_kp_grid`` (int or [N1, N2, N3], default ``None``: the GW mesh): k mesh of G_loc(iw) of the Weiss
+                field, denser than that of the GW calculation, whose mesh has to have Gamma. h_eff(k, iw) =
+                iw + mu - [P G(k, iw) P^dagger]^-1 is Fourier interpolated to it and mu is shifted such that the
+                density of the shell stays (Hloc with it). Sigma_dc, Pi_dc, W_loc, mu and the density of the lattice
+                stay those of the GW mesh. No N_i may be smaller than that of the GW mesh. Not with ``run_lr_gw_edmft``.
             - ``iaft`` (dict, optional): impurity DLR mesh controls.
                 - ``wmax`` (float, default GW ``wmax``): impurity DLR frequency cutoff.
                 - ``eps`` (float, default GW ``eps``): impurity DLR precision.
@@ -337,6 +343,7 @@ def run_gw_edmft(h_int, embedding, inner_loop_alg=1, *, proj_info=None, params: 
         impurity_params  = params.pop('impurity')
         imp_iaft_params  = impurity_params.pop('iaft', {})
         impurity_channels = impurity_params.pop('impurity_channels')
+        weiss_kp_grid    = impurity_params.pop('weiss_kp_grid', None)
         iterative_params = impurity_params.pop('iter_alg', None)
     except KeyError as e:
         raise KeyError(f"run_gw_edmft: Missing required params key: {e.args[0]}")
@@ -381,6 +388,8 @@ def run_gw_edmft(h_int, embedding, inner_loop_alg=1, *, proj_info=None, params: 
     for Input, solver_params in zip(dmft_state.solver_inputs, impurity_params['solver']):
         Input['impurity_channels'] = impurity_channels
         Input['hund_coupling'] = solver_params['hund_coupling']
+        if weiss_kp_grid is not None:
+            Input['weiss_kp_grid'] = list(weiss_kp_grid)
     if impurity_channels == 'all':
         # the group of the site symmetry of each impurity from its generators (default: the identity)
         for solver_params, gf_struct in zip(impurity_params['solver'], embedding_1e.imp_block_structure):
@@ -429,7 +438,7 @@ def run_gw_edmft(h_int, embedding, inner_loop_alg=1, *, proj_info=None, params: 
                 gloc_params, wloc_params, impurity_params['solver'], embed_params, 
                 iterative_params, edmft_iter_per_loop,
                 w_loc_of_gw_step=gw_params is not None and gw_iter_per_loop == 1 and gw_params.get("save_w_loc", False),
-                impurity_solver=impurity_solver
+                impurity_solver=impurity_solver, weiss_kp_grid=weiss_kp_grid
             )
 
 
@@ -515,9 +524,30 @@ def _local_interactions(h_int, wloc_params, proj_info, dmft_state, coqui_chkpt_h
     return Vloc, Wloc_t
 
 
+def _local_greens_functions(mf, gloc_params, proj_info, iaft, weiss_kp_grid):
+    """
+    Hloc [s][a][b], G_loc(tau) [t][s][a][b] and G_loc(iw) [w][s][a][b] of the correlated shell from the Green's function of
+    gloc_params, for both EDMFT loops.
+
+    G_loc(iw) and Hloc enter the Weiss field. With weiss_kp_grid they are those of that denser k mesh (dense_local_gf).
+    G_loc(tau) is always that of the GW mesh: Sigma_dc and Pi_dc are made from it, so that the local self-energy of the
+    lattice is Sigma_imp; with the dense G_loc in Sigma_dc the error of the GW mesh in the local part would stay.
+    W_loc, mu and the density of the lattice are also those of the GW mesh.
+    """
+    Hloc, Gloc_t = coqui.downfold_local_gf(mf, gloc_params, projector_info=proj_info)
+    if weiss_kp_grid is None:
+        return Hloc, Gloc_t, coqui.downfold_local_gf_w(mf, gloc_params, projector_info=proj_info)
+
+    checkpoint = f"{gloc_params['outdir']}/{gloc_params['prefix']}.mbpt.h5"
+    group = f"{gloc_params['greens_func_source']}/iter{gloc_params['greens_func_iteration']}"
+    h_eff, kpoints, kp_grid, mu, recv = lattice_h_eff(checkpoint, group, proj_info, iaft)
+    Gloc_w, shift = dense_local_gf(h_eff, kpoints, kp_grid, weiss_kp_grid, mu, iaft, recv)
+    return Hloc - shift * np.eye(Hloc.shape[-1]), Gloc_t, Gloc_w
+
+
 def _edmft_loop(mf, h_int, proj_info, dmft_state, solver_chkpt_h5, coqui_chkpt_h5, 
                gloc_params, wloc_params, solver_params_list, embed_params,
-               iterative_params, num_iter, w_loc_of_gw_step=False, impurity_solver=None):
+               iterative_params, num_iter, w_loc_of_gw_step=False, impurity_solver=None, weiss_kp_grid=None):
 
     coqui_mpi = mf.mpi()
 
@@ -535,8 +565,7 @@ def _edmft_loop(mf, h_int, proj_info, dmft_state, solver_chkpt_h5, coqui_chkpt_h
         # downfold for G_loc
         gloc_params["greens_func_source"] = greens_func_source
         gloc_params["greens_func_iteration"] = greens_func_iteration
-        Hloc, Gloc_t = coqui.downfold_local_gf(mf, gloc_params, projector_info=proj_info)
-        Gloc_w = coqui.downfold_local_gf_w(mf, gloc_params, projector_info=proj_info)
+        Hloc, Gloc_t, Gloc_w = _local_greens_functions(mf, gloc_params, proj_info, dmft_state.iaft, weiss_kp_grid)
 
         if coqui_mpi.root():
             dmft_state.iaft.check_leakage(Gloc_t, stats='f', name='Gloc in the full MLWF space')
@@ -676,7 +705,7 @@ def _edmft_loop(mf, h_int, proj_info, dmft_state, solver_chkpt_h5, coqui_chkpt_h
 def _edmft_loop_fixed_gloc_and_wloc(
         mf, h_int, proj_info, dmft_state, solver_chkpt_h5, coqui_chkpt_h5, 
         gloc_params, wloc_params, solver_params_list, embed_params,
-        iterative_params, num_iter, w_loc_of_gw_step=False, impurity_solver=None):
+        iterative_params, num_iter, w_loc_of_gw_step=False, impurity_solver=None, weiss_kp_grid=None):
     coqui_mpi = mf.mpi()
     with HDFArchive(coqui_chkpt_h5, 'r') as ar:
         greens_func_source = "embed" if "embed" in ar.keys() else "scf"
@@ -689,8 +718,7 @@ def _edmft_loop_fixed_gloc_and_wloc(
     # downfold for G_loc
     gloc_params["greens_func_source"] = greens_func_source
     gloc_params["greens_func_iteration"] = greens_func_iteration
-    Hloc, Gloc_t = coqui.downfold_local_gf(mf, gloc_params, projector_info=proj_info)
-    Gloc_w = coqui.downfold_local_gf_w(mf, gloc_params, projector_info=proj_info)
+    Hloc, Gloc_t, Gloc_w = _local_greens_functions(mf, gloc_params, proj_info, dmft_state.iaft, weiss_kp_grid)
 
     if coqui_mpi.root():
         dmft_state.iaft.check_leakage(Gloc_t, stats='f', name='Gloc in the full MLWF space')
@@ -1207,6 +1235,7 @@ def _edmft_convergence_check(coqui_mpi, imp_index, Input, Res, iaft,
         diff_g_weiss : |g_weiss_tau - g_weiss_prev_tau| (-1.0 if prev not available)
         diff_w       : |Wloc_tau - Wimp_tau| (-1.0 if W_iw_data is None)
         diff_u_weiss : |u_weiss_tau - u_weiss_prev_tau| (-1.0 if prev not available)
+    G_loc of diff_g is that of the Weiss field: of the denser k mesh with Input['weiss_kp_grid'].
     The norms of W and U are over the density-density elements for impurity_channels = "density", else over all elements.
     """
     metrics = {'diff_g': -1.0, 'diff_g_weiss': -1.0, 'diff_w': -1.0, 'diff_u_weiss': -1.0}
@@ -1218,7 +1247,10 @@ def _edmft_convergence_check(coqui_mpi, imp_index, Input, Res, iaft,
     density_only = Input['impurity_channels'] == 'density'
 
     # |Gloc - Gimp| on the imaginary-time axis
-    gloc_t      = coqui_dmft.blk_arr_to_arr(Input['Gloc_t'], gf_struct)
+    if 'weiss_kp_grid' in Input:
+        gloc_t = iaft.w_to_tau(coqui_dmft.blk_arr_to_arr(Input['Gloc_w'], gf_struct), stats='f')
+    else:
+        gloc_t = coqui_dmft.blk_arr_to_arr(Input['Gloc_t'], gf_struct)
     gimp_iw_mat = coqui_dmft.blk_arr_to_arr(Res['G_iw_data'], gf_struct)
     gimp_t      = iaft.w_to_tau(gimp_iw_mat, stats='f')
     norm_grid   = np.linalg.norm(gloc_t - gimp_t, axis=tuple(range(2, gloc_t.ndim)))

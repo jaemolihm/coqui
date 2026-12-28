@@ -25,6 +25,17 @@ import numpy as np
 from coqui import app_log
 
 
+def _read_weiss_kp_grid(weiss_kp_grid):
+    """(N1, N2, N3) of edmft.weiss_kp_grid (a positive integer or three of them), None if it is not set."""
+    if weiss_kp_grid is None:
+        return None
+    given = np.atleast_1d(weiss_kp_grid)
+    grid = np.repeat(given, 3) if given.shape == (1,) else given
+    if grid.shape != (3,) or grid.dtype.kind != 'i' or np.any(grid < 1):
+        raise ValueError(f"edmft.weiss_kp_grid = {weiss_kp_grid!r}: a positive integer or [N1, N2, N3]")
+    return tuple(int(n) for n in grid)
+
+
 def convert_gw_edmft_params(gw_edmft_params: dict):
     gw_edmft_group = deepcopy(gw_edmft_params)
 
@@ -134,6 +145,8 @@ def convert_gw_edmft_params(gw_edmft_params: dict):
     impurity_channels = edmft_section.pop('impurity_channels', 'density')
     if impurity_channels not in ('density', 'all'):
         raise ValueError(f"edmft.impurity_channels = {impurity_channels!r}: valid options are 'density' and 'all'")
+    if 'weiss_kp_grid' in edmft_section:
+        edmft_section['weiss_kp_grid'] = _read_weiss_kp_grid(edmft_section['weiss_kp_grid'])
     
     gw_edmft_params['impurity'] = {
         'impurity_channels': impurity_channels,
