@@ -131,7 +131,9 @@ struct response_stars {
   std::vector<utils::symm_op> operations;
   pivot_symmetry_t piv;
   nda::array<long,1> kpq;                    // index of k+Q for every k of the mesh
-  nda::array<ComplexType,2> phase_Q;         // (g, P) e^{iQ·L_P(g)}, L_P the lattice vector of S⁻¹ r_P = r_π(P) + L_P; ones at Q = 0
+  // (g, P) e^{iQ·L_P(g)}, L_P the lattice vector of S⁻¹ r_P = r_π(P) + L_P with S = {R|t} = operations[g],
+  // S⁻¹ r = R⁻¹ (r - t); ones at Q = G
+  nda::array<ComplexType,2> phase_Q;
   // u of every member (and stabilizer) of the k stars: X(i) = (S X(k)) u_right and X(i+Q) = (S X(k+Q)) u_left
   math::shm::shared_array<nda::array_view<ComplexType,3>> sewing_right;
   std::optional<math::shm::shared_array<nda::array_view<ComplexType,3>>> sewing_left;   // at Q != 0 only, else u_left = u_right
@@ -179,7 +181,8 @@ struct response_stars {
     };
     maps(nda::array<double, 2>(thc.MF()->kpts_crystal()), k, piv.k_perm, piv.k_phase, "k");
     maps(qpts_to_crystal(*thc.MF(), thc.MF()->Qpts()), q, piv.q_perm, piv.q_phase, "q");
-    // phase_Q(g,P) = e^{iy·r_P} / e^{iQ·r_π(P)}, y = Rinv_g^T Q = Q + G (aborts if an operation does not keep Q)
+    // phase_Q(g,P) = e^{iQ·L_P}, from the pivot phase at Q (aborts if an operation does not keep Q):
+    // e^{iy·r_P} / e^{iQ·r_π(P)} = e^{iQ·L_P} e^{iy·t}, r_P = R (r_π(P) + L_P) + t, y = Rinv_g^T Q = Q + G
     {
       const nda::array<double,1> x_Q{Q[0], Q[1], Q[2]};
       nda::array<ComplexType,1> phase(np), ph_Q(np);
@@ -188,6 +191,13 @@ struct response_stars {
         const double d = detail::fill_pivot_phase(ops[g], x_Q, x_Q, piv.op_perm(g, nda::range::all), piv.pivots, piv.mesh, phase, ph_Q);
         utils::check(d <= 1e-6, "response stars: operation {} does not keep Q (residual {:.3e})", g, d);
         phase_Q(g, nda::range::all) = phase;
+        // times e^{-iy·t}, for the operations with a translation
+        if (not utils::has_translation(ops[g])) continue;
+        auto const t = ops[g].translation();
+        double yt = 0.0;
+        for (int a = 0; a < 3; ++a)
+          for (int b = 0; b < 3; ++b) yt += ops[g].Rinv(b,a) * Q[b] * t(a);
+        phase_Q(g, nda::range::all) *= std::exp(ComplexType(0.0, -2.0 * M_PI * yt));
       }
     }
     // Sewing of the two legs. Unitary member i = Sk: X(i) = (S X(k)) u_right, X(i+Q) = (S X(k+Q)) u_left, with
@@ -742,8 +752,9 @@ inline void lift_response_pairs(auto& slab, response_stars const& stars, respons
  * Reader of M(R) on the pair columns of the stars of H from an array on the orbits of the columns under the full group G0
  * (the stars `parent`), both restricted to one (P,Q) tile. M is real and invariant under G0: M(k)^† = M(k) and
  * M(-k) = M(k)^T give a real M(R), and the law M(k)_PQ = θ_P θ*_Q M(R_g^T k)_{πP,πQ} of make_pair_orbit_maps reads
- *   M(R)_{PQ} = M(S^-1 R - L_P + L_Q)_{πP,πQ},   S^-1 r_P = r_{πP} + L_P,   M(R) = 1/nk Σ_k e^{-ik·R} M(k),
- * with S^-1 = operations[g].Rinv, π = op_perm(g,·), r_P the crystal coordinates of pivot P in [0,1) and g the operation
+ *   M(R)_{PQ} = M(R_g^-1 R - L_P + L_Q)_{πP,πQ},   S^-1 r_P = r_{πP} + L_P,   M(R) = 1/nk Σ_k e^{-ik·R} M(k),
+ * with S = {R_g|t} = operations[g], S^-1 r = R_g^-1 (r - t) (the translation t enters through π and L_P only, its phase
+ * cancels in θ_P θ*_Q), π = op_perm(g,·), r_P the crystal coordinates of pivot P in [0,1) and g the operation
  * that takes (P,Q) to its orbit representative. One table of source R per distinct (g, L_Q - L_P mod mesh).
  * The maps (reps, pair_rep, pair_op) do not depend on the point, so they are built at Γ alone, without phase tables over the mesh.
  * Built by star_W_builder::pack; read for W_c^R and G^R through lr_star_R.
@@ -774,11 +785,12 @@ struct pair_orbit_reader {
     };
     // 1. L_P(g) = S^-1 r_P - r_{πP}
     auto lattice_shift = [&](long g, long P) {
-      auto const& S = parent.operations[g].Rinv;
+      auto const S = utils::inverse(parent.operations[g]);
+      auto const t = S.translation();
       auto const r = position(P), image = position(piv.op_perm(g, P));
       std::array<long,3> L{};
       for (int a = 0; a < 3; ++a) {
-        const double d = S(a,0) * r[0] + S(a,1) * r[1] + S(a,2) * r[2] - image[a];
+        const double d = S.R(a,0) * r[0] + S.R(a,1) * r[1] + S.R(a,2) * r[2] + t(a) - image[a];
         L[a] = std::llround(d);
         utils::check(std::abs(d - double(L[a])) < 1e-6, "pair_orbit_reader: S^-1 r_P - r_πP is not a lattice vector");
       }
@@ -795,7 +807,7 @@ struct pair_orbit_reader {
       auto it = table_of.try_emplace(key, long(table_of.size())).first;
       key_of[c] = {it->second, map.pair_rep(p, q), c};
     }
-    // 3. source R = S^-1 R - L_P + L_Q (mod mesh) of every table
+    // 3. source R = R_g^-1 R - L_P + L_Q (mod mesh) of every table
     source_R = nda::array<long,2>(long(table_of.size()), mf.nkpts());
     for (auto const& [key, t] : table_of) {
       auto const& S = parent.operations[key[0]].Rinv;
@@ -851,14 +863,17 @@ inline void take_real_R(auto const& z, double* values, std::array<double,2>& def
   }
 }
 
-/// Abort unless max |Im M(R)| <= 1e-7 max |M(R)| over all ranks of comm (the tolerance of the star law check)
-inline void check_real_R(auto& comm, std::array<double,2> defect, std::string const& what) {
+/// Abort unless max |Im M(R)| <= 1e-7 max |M(R)| + floor over all ranks of comm.
+/// floor: the round-off of M where it is a difference of larger numbers (W_c = W - V), else 0.
+inline void check_real_R(auto& comm, std::array<double,2> defect, std::string const& what, double floor = 0.0) {
   comm.all_reduce_in_place_n(defect.data(), 2, mpi3::max<>{});
   const double rel = defect[0] > 0.0 ? defect[0] / defect[1] : 0.0;
-  app_log(2, "response stars: {} in R space: max |Im| / max |M| = {:.3e}", what, rel);
-  utils::check(rel <= 1e-7,
-               "response stars: {} is not real in R space (max |Im| / max |M| = {:.3e} > 1e-7): M(k) is not Hermitian or "
-               "M(-k) != M(k)^T, or the array has NaN. For G, compute the ground state with thc_symmetry=True.", what, rel);
+  app_log(2, "response stars: {} in R space: max |Im| / max |M| = {:.3e} (max |Im| {:.3e}, floor {:.3e})", what, rel,
+          defect[0], floor);
+  utils::check(defect[0] <= 1e-7 * defect[1] + floor,
+               "response stars: {} is not real in R space (max |Im| = {:.3e} > 1e-7 max |M| + {:.3e}, max |M| = {:.3e}): M(k) is not "
+               "Hermitian or M(-k) != M(k)^T, or the array has NaN. For G, compute the ground state with thc_symmetry=True.",
+               what, defect[0], floor, defect[1]);
 }
 
 /// Rank-local G^R cache. The last axis is the dense tile flattened

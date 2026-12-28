@@ -65,7 +65,6 @@ pseudopot::pseudopot(MF_t &mf, std::string const filename) :
   lattv(mf.lattv()),
   nkpts(mf.nkpts()),
   nkpts_ibz(mf.nkpts_ibz()),
-  kpts(mf.kpts()),
   kpts_crys(mf.kpts_crystal()),
   kp_to_ibz(mf.kp_to_ibz()),
   kp_trev(mf.kp_trev()),
@@ -784,10 +783,10 @@ void pseudopot::add_vpp_impl(boost::mpi3::communicator& comm,
                  "Error in add_vloc: add_hartree requires full kpoint range.");
     // calculate and add hartree term with diagonal occupation matrix
     if( nii != nullptr)
-      hamilt::v_h(*mpi, vG, npol, fft_mesh, lattv, recv, swfc_to_rho.local(), kpts, kp_to_ibz,
+      hamilt::v_h(*mpi, vG, npol, fft_mesh, lattv, recv, swfc_to_rho.local(), kp_to_ibz,
                   kp_trev, kp_symm, symm_list, *nii, psi, false, svr);
     else
-      hamilt::v_h(*mpi, vG, npol, fft_mesh, lattv, recv, swfc_to_rho.local(), kpts, kp_to_ibz,
+      hamilt::v_h(*mpi, vG, npol, fft_mesh, lattv, recv, swfc_to_rho.local(), kp_to_ibz,
                   kp_trev, kp_symm, symm_list, *nij, psi, false, svr);
 
     mpi->node_comm.barrier();
@@ -914,10 +913,10 @@ void pseudopot::add_Hartree_impl(nda::range k_range,
                "Error in add_Hartree_impl: add_hartree requires full kpoint range.");
   // calculate and add hartree term with diagonal occupation matrix
   if (nii != nullptr)
-    hamilt::v_h(*mpi, vG, npol, fft_mesh, lattv, recv, swfc_to_rho.local(), kpts, kp_to_ibz,
+    hamilt::v_h(*mpi, vG, npol, fft_mesh, lattv, recv, swfc_to_rho.local(), kp_to_ibz,
                 kp_trev, kp_symm, symm_list, *nii, psi, symmetrize, sv_hartree);
   else
-    hamilt::v_h(*mpi, vG, npol, fft_mesh, lattv, recv, swfc_to_rho.local(), kpts, kp_to_ibz,
+    hamilt::v_h(*mpi, vG, npol, fft_mesh, lattv, recv, swfc_to_rho.local(), kp_to_ibz,
                 kp_trev, kp_symm, symm_list, *nij, psi, symmetrize, sv_hartree);
 
   // add v_hartree to hpsi

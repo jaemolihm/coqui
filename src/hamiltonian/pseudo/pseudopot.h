@@ -357,12 +357,11 @@ class pseudopot
   /* kpoints and symmetry properties */
   long nkpts = 0;
   long nkpts_ibz = 0;
-  nda::array<double, 2> kpts;      // in cartesian coordinates
   nda::array<double, 2> kpts_crys; // in crystal coordinates
   nda::array<int, 1> kp_to_ibz;
   nda::array<bool, 1> kp_trev; // symmetry operations
   std::vector<utils::symm_op> symm_list; // symmetry operations
-  nda::array<int, 1> kp_symm;   // index of symmetry operation that connects kpts/kpts_crys to IRBZ
+  nda::array<int, 1> kp_symm;   // index of symmetry operation that connects kpts_crys to IRBZ
 
   // type of pseudo for each atom
   nda::array<int,1> ityp;

@@ -59,10 +59,9 @@ using boost::mpi3::shared_communicator;
  * @param lattv - [input] Lattice vectors
  * @param recv - [input] Reciprocal vectors
  * @param k2g - [input] Mapping from the "wfc" to the "density" g-grid.
- * @param kpts - [input] K-points (nkpts, 3) in cartesian coordinates
  * @param kp_to_ibz - [input] Mapping from a k-point to its symmetry-related one
  * @param kp_trev   - [input] Whether time-reversal symmetry is needed in combination with the symmetry in kp_symm
- * @param kp_symm   - [input] Index of symmetry operation that connects kpts/kpts_crys to IRBZ
+ * @param kp_symm   - [input] Index of symmetry operation that connects a k-point to the IBZ
  * @param symm_list - [input] List of symmetry operations
  * @param nii - [input] Diagonals of the density matrix (s, k, a)
  * @param psi - [input] Single-particle basis in a distributed array (s,k,a,g),
@@ -77,7 +76,6 @@ void v_h(mpi_context_t<communicator,shared_communicator> &mpi,
          nda::stack_array<double, 3, 3> const& lattv,
          nda::stack_array<double, 3, 3> const& recv,
          nda::ArrayOfRank<1> auto const& k2g_,
-         nda::ArrayOfRank<2> auto const& kpts,
          nda::ArrayOfRank<1> auto const& kp_to_ibz,
          nda::ArrayOfRank<1> auto const& kp_trev,
          nda::ArrayOfRank<1> auto const& kp_symm,
@@ -89,6 +87,8 @@ void v_h(mpi_context_t<communicator,shared_communicator> &mpi,
 {
   decltype(nda::range::all) all;
   constexpr auto MEM = memory::get_memory_space<std::decay_t<decltype(psi.local())>>();
+  // translation_phases are applied on the host only
+  if constexpr (MEM != HOST_MEMORY) utils::check_no_translation(symm_list, "v_h on GPU");
 #if defined(ENABLE_DEVICE)
   using nda::tensor::reduce;
   using nda::tensor::cutensor::cutensor_desc;
@@ -140,7 +140,6 @@ void v_h(mpi_context_t<communicator,shared_communicator> &mpi,
 
   auto pr4d = nda::reshape(pr,std::array<long,4>{nb_per_blk,mesh(0),mesh(1),mesh(2)});
   math::nda::fft<true> F(pr4d);
-  nda::array<ComplexType,1> *Xft = nullptr;
   nda::stack_array<double, 3> Gs;
   Gs() = 0.0;
 
@@ -158,8 +157,11 @@ void v_h(mpi_context_t<communicator,shared_communicator> &mpi,
         k2g_rotate() = k2g();
         if(kp_symm(k) > 0) {
           utils::transform_k2g(false, symm_list[kp_symm(k)], Gs, mesh,
-                                 kpts(k_sym, all), k2g_rotate, Xft);
+                                 k2g_rotate);
         }
+        // phase of a fractional translation on the rotated G (unconjugated: time reversal does not enter the density)
+        nda::array<ComplexType,1> X;
+        if constexpr (MEM==HOST_MEMORY) X = utils::rotation_phases(symm_list[kp_symm(k)], false, mesh, k2g_rotate);
          
         for (auto p: nda::range(npol) ) {
           for (auto ia: nda::range(psi.local_range(2).first(), 
@@ -175,6 +177,8 @@ void v_h(mpi_context_t<communicator,shared_communicator> &mpi,
                              ComplexType(1.0), ploc(is, ik_sym, a_rng + (-psi.local_range(2).first()), 
                              nda::range(p*ngm,(p+1)*ngm)),
                              ComplexType(0.0), pr_l);
+            if constexpr (MEM==HOST_MEMORY)
+              for(long n=0; n<X.size(); ++n) pr_l(all,k2g_rotate(n)) *= X(n);
 
             // g -> r
             F.backward(pr4d);
@@ -294,10 +298,9 @@ void v_h(mpi_context_t<communicator,shared_communicator> &mpi,
  * @param lattv - [input] Lattice vectors
  * @param recv - [input] Reciprocal vectors
  * @param k2g  - [input] Mapping from the "wavefunction" to the "density" g-grid.
- * @param kpts - [input] K-points (nkpts, 3) in cartesian coordinates
  * @param kp_to_ibz - [input] Mapping from a k-point to its symmetry-related one
  * @param kp_trev   - [input] Whether time-reversal symmetry is needed in combination with the symmetry in kp_symm
- * @param kp_symm   - [input] Index of symmetry operation that connects kpts/kpts_crys to IRBZ
+ * @param kp_symm   - [input] Index of symmetry operation that connects a k-point to the IBZ
  * @param symm_list - [input] List of symmetry operations
  * @param nij  - [input] Electron density (s, k, a, b)
  * @param psi  - [input] Single-particle basis (s, k, a, g) where g in on the "wavefunction" g-grid
@@ -311,7 +314,6 @@ void v_h(mpi_context_t<communicator,shared_communicator> &mpi,
          nda::stack_array<double, 3, 3> const& lattv,
          nda::stack_array<double, 3, 3> const& recv,
          nda::ArrayOfRank<1> auto const& k2g_,
-         nda::ArrayOfRank<2> auto const& kpts,
          nda::ArrayOfRank<1> auto const& kp_to_ibz,
          nda::ArrayOfRank<1> auto const& kp_trev,
          nda::ArrayOfRank<1> auto const& kp_symm,
@@ -333,6 +335,8 @@ void v_h(mpi_context_t<communicator,shared_communicator> &mpi,
   using nda::range;
   decltype(range::all) all;
   constexpr auto MEM = memory::get_memory_space<std::decay_t<decltype(psi.local())>>();
+  // translation_phases are applied on the host only
+  if constexpr (MEM != HOST_MEMORY) utils::check_no_translation(symm_list, "v_h on GPU");
 
   // copy to MEM if needed. 
   auto nij = memory::to_memory_space<MEM>(nij_());
@@ -412,7 +416,6 @@ void v_h(mpi_context_t<communicator,shared_communicator> &mpi,
 
     auto pb4d = nda::reshape(psi_b,std::array<long,4>{psi_b.extent(0),mesh(0),mesh(1),mesh(2)});
     math::nda::fft<true> F(pb4d);
-    nda::array<ComplexType,1> *Xft = nullptr;
     nda::stack_array<double, 3> Gs;
     Gs() = 0.0;
     memory::array<MEM,long,1> k2g_rotate(k2g.shape(0));
@@ -429,7 +432,10 @@ void v_h(mpi_context_t<communicator,shared_communicator> &mpi,
           k2g_rotate() = k2g();
           if(kp_symm(k) > 0)
             utils::transform_k2g(false, symm_list[kp_symm(k)], Gs, mesh,
-                                 kpts(k_sym,all), k2g_rotate, Xft);
+                                 k2g_rotate);
+          // phase of a fractional translation on the rotated G; under time reversal psi_r is conjugated below
+          nda::array<ComplexType,1> X;
+          if constexpr (MEM==HOST_MEMORY) X = utils::rotation_phases(symm_list[kp_symm(k)], false, mesh, k2g_rotate);
 
           for( auto p : range(npol) ) {
 
@@ -438,6 +444,8 @@ void v_h(mpi_context_t<communicator,shared_communicator> &mpi,
             nda::copy_select(true, 1, k2g_rotate, 
                              ComplexType(1.0), ploc(is, ik_sym, all, range(p*ngm,(p+1)*ngm)), 
                              ComplexType(0.0), psi_b);
+            if constexpr (MEM==HOST_MEMORY)
+              for(long n=0; n<X.size(); ++n) psi_b(all,k2g_rotate(n)) *= X(n);
 
             // g -> r
             F.backward(pb4d);

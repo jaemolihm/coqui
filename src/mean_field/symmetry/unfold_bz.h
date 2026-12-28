@@ -116,7 +116,7 @@ namespace mf {
    * projector at k_qe with Miller index mill_qe is beta(k_qe + mill_qe), so the projector at k has the Miller index
    * mill = mill_qe - G0 = mill_qe - (k - k_qe), so that mill + k = mill_qe + k_qe.
    * k_weight is 1/nkpts at every k. Aborts if the h5 file of mf has no such group, or if a k of mf
-   * is not in its k list. Only symmorphic systems (force_symmorphic) and npol = 1 are supported.
+   * is not in its k list. Only npol = 1 is supported.
    * An augmented mf (basis augmentation, bdft h5) is unfolded with its flags, per-band fit weights and Kohn-Sham
    * matrix Orbitals/H_KS_skij (IBZ k copied to every k of its star, conjugated at time-reversal k). Its full-BZ
    * projectors are the group copied from the pw2coqui h5 of its parent when the basis was written.
@@ -139,7 +139,7 @@ namespace mf {
   void check_unfoldable(MF const& mf, std::string const& caller);
 
   /// Point group of the symmetry-reduced mean field that an unfolded mean field was written from (unfold_mf with
-  /// store_parent_symmetry): operation i maps cartesian x to R_cart[i] x; ft(i, :) is System/BZ/Symmetries/s{i}/ft as stored (the only consumer uses the operations with ft = 0).
+  /// store_parent_symmetry): operation i maps cartesian x to R_cart[i] x; ft(i, :) is System/BZ/Symmetries/s{i}/ft as stored.
   struct parent_symmetry_t {
     nda::array<double,3> R_cart;  ///< Cartesian rotations (nsym, 3, 3)
     nda::array<double,2> ft;                   ///< fractional translations (nsym, 3), crystal coordinates

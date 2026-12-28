@@ -286,7 +286,6 @@ namespace methods {
     nda::array<int, 1> kp_maps(nkpts);
     utils::calculate_kp_map(kp_maps, mf_nosym.kpts_crystal(), mf_sym.kpts_crystal());
 
-    nda::array<ComplexType,1> *Xft = nullptr;
     nda::array<ComplexType,2> psi(nbnd,ngm);
     using view = nda::basic_array_view<RealType, 2, nda::C_layout, 'A', nda::default_accessor, nda::borrowed<>>;
 
@@ -310,7 +309,7 @@ namespace methods {
       // shift k2g based on the difference between ik2 and ik2_sym
       utils::transform_k2g(false, mf_sym.symm_list(0),
                            mf_sym.kpts_crystal(ik2_sym)-mf_nosym.kpts_crystal(ik2),
-                           wfc_g->mesh(), mf_sym.kpts(ik2_sym), k2g, Xft);
+                           wfc_g->mesh(), k2g);
 
       // orbital at ik2_sym
       mf_sym.get_orbital_set('w', is, ik2_sym, nda::range(nbnd), psi(all, all));

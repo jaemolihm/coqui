@@ -610,7 +610,8 @@ def run_lr(params, h_int, q_vec, DeltaH0_skij,
         reason and solves every perturbation on the full BZ; with True it aborts with the reason instead. False: the full
         BZ. The path needs: every q on the k mesh; HF, GW0 or GW (the exchange rung, with or without Hartree);
         iter_alg GCR; with a W, recompute_W (reuse_W has no effect there, W is solved on the IBZ); nspin = npol = 1;
-        with a W or an HSEX preconditioner, enough closed pivot blocks for the ranks; no fractional translations;
+        with a W or an HSEX preconditioner, enough closed pivot blocks for the ranks; with symmetry operations with
+        fractional translations only Q = 0;
         static sources with a common transpose parity ΔV(-k-Q) = ±ΔV(k)^T (even with the ΔW rung); no DeltaX,
         DeltaV_qPQ, embedding, include_xc or output_aux_fock.
         With exclude_hartree_head the stars at Q != 0 take only the operations with S q = q for the q of the THC (without a
@@ -1069,7 +1070,7 @@ def run_lr_g0w0(params, h_int, q_vec, DeltaH0_skij, div_treatment=None,
     thc_symmetry : bool, optional
         As in run_lr (default False): h_int is the THC of a symmetry-reduced mean field, made with thc_symmetry=True; G0
         and W0 are built on its IBZ and the perturbations are solved on irrep partners (a run that cannot take that path
-        aborts). DeltaH0_skij and the outputs are on the full BZ (mf.full_bz_view()). As in run_lr, the head of ΔW is then
+        aborts; with fractional translations only q_vec = 0). DeltaH0_skij and the outputs are on the full BZ (mf.full_bz_view()). As in run_lr, the head of ΔW is then
         "gygi_closed" if div_treatment is "gygi".
 
     Returns
