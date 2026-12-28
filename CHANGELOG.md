@@ -9,6 +9,7 @@
 
 ### Added
 
+- `div_treatment = "yukawa"` (THC): the `q -> 0` term of `W` from the screened head, `F w w^H - M h h^H` with `w = (1 + Wbar Pi) h`, one formula for metals and insulators, in `Sigma_GW` and in the downfolded local interaction. Three dimensions only; not for GF2, Cholesky ERIs, linear response or LS-THC (`cd_dir`).
 - Imaginary-time and Matsubara meshes to h5 checkpoint, written by both the C++ and the Python IAFT. (#51)
 - `CPPDLR` CMake variable to configure against a local cppdlr source tree instead of the one fetched by `FetchContent`. (#51)
 - `IAFT.w_to_tau_w_weighted(Ow, stats)` in Python: the `|omega|`-weighted fermionic Matsubara -> tau fit of the C++ `IAFT::w_to_tau_w_weighted` (IR: same as `w_to_tau`); `stats` as in `w_to_tau`, fermions only (bosons raise `NotImplementedError`).

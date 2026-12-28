@@ -92,8 +92,12 @@ inline std::string resolve_mbpt_output_stem(ptree const& pt) {
  *
  * W is held in (t,q,P,Q); the on-disk dataset keeps its (q,t,P,Q) ordering, so
  * the transposed copy is built here and released as soon as it is written.
+ *
+ * The file records div_treatment: with "yukawa" W_qtPQ holds the q = 0 term of the screened head, N_q (F w w^H - M h h^H),
+ * in its q = 0 matrix, so a reader must not add a head term (madelung() x eps_inv_head) of its own; with the other
+ * treatments the q = 0 matrix is without one.
  */
-inline void dump_W_to_h5(MBState& mb_state, const std::string& output) {
+inline void dump_W_to_h5(MBState& mb_state, const std::string& output, std::string const& div_treatment) {
   auto W_qtPQ = utils::transpose_axes_01(mb_state.dW_tqPQ.value(), mb_state.mpi->comm);
   auto w_path = (std::filesystem::path(output).parent_path() / "thc_screened_interaction.h5").string();
   if (mb_state.mpi->comm.root()) {
@@ -101,6 +105,7 @@ inline void dump_W_to_h5(MBState& mb_state, const std::string& output) {
     h5::group grp(file);
     nda::h5_write(grp, "tau_mesh", mb_state.ft->tau_mesh_f(), false); // checked by load_W_and_eps_inv_head
     math::nda::h5_write(grp, "W_qtPQ", W_qtPQ);
+    h5::h5_write(grp, "div_treatment", div_treatment);
   } else {
     h5::group grp;
     math::nda::h5_write(grp, "W_qtPQ", W_qtPQ);
@@ -505,7 +510,7 @@ void mbpt(std::string solver_type, eri_t &eri, ptree const& pt)
                /*compute_exchange=*/compute_exchange, /*keep_w=*/dump_w_to_h5,
                /*chkpt_slim=*/chkpt_slim, /*dump_exchange=*/dump_exchange);
 
-      if (dump_w_to_h5) dump_W_to_h5(mb_state, output);
+      if (dump_w_to_h5) dump_W_to_h5(mb_state, output, div_treatment);
 
     } else {
 
@@ -517,7 +522,7 @@ void mbpt(std::string solver_type, eri_t &eri, ptree const& pt)
                /*compute_exchange=*/compute_exchange, /*keep_w=*/dump_w_to_h5,
                /*chkpt_slim=*/chkpt_slim, /*dump_exchange=*/dump_exchange);
 
-      if (dump_w_to_h5) dump_W_to_h5(mb_state, output);
+      if (dump_w_to_h5) dump_W_to_h5(mb_state, output, div_treatment);
     }
 
   } else if(solver_type == "gf2") {

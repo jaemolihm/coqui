@@ -946,10 +946,10 @@ TEST_CASE("downfold_1e_mb_qp", "[methods][embed][df_1e]") {
     }
 
     struct result_t { nda::array<ComplexType, 5> Sigma, W; nda::array<ComplexType, 4> F, V; nda::array<ComplexType, 1> head; };
-    auto run = [&](bool fast, bool correction, std::string const& prefix) {
+    auto run = [&](bool fast, bool correction, std::string const& prefix, std::string const& div) {
       solvers::hf_t hf("gygi", fast);
-      solvers::gw_t gw(&ft, "gygi", prefix, fast);
-      solvers::scr_coulomb_t scr_eri(&ft, "gw_edmft", "gygi", fast);
+      solvers::gw_t gw(&ft, div, prefix, fast);
+      solvers::scr_coulomb_t scr_eri(&ft, "gw_edmft", div, fast);
       simple_dyson dyson(mf.get(), &ft);
       MBState mb_state(ft, prefix, mf, wannier_file, false);
       auto set_pi = [&](MBState& state) {
@@ -958,7 +958,7 @@ TEST_CASE("downfold_1e_mb_qp", "[methods][embed][df_1e]") {
       set_pi(mb_state);
       auto eri = mb_eri_t(thc, thc);
       iter_scf::iter_scf_t iter_sol("damping");
-      embed_eri_t embed_gw(*mf, "gygi", "gygi", "default", fast);
+      embed_eri_t embed_gw(*mf, div, "gygi", "default", fast);
       if (fast) embed_gw.start_local_w(mb_state, thc, ft, scr_eri);
       scf_loop(mb_state, dyson, eri, ft, solvers::mb_solver_t(&hf, &gw, &scr_eri), &iter_sol, 1, false, 1e-9, true);
       result_t r;
@@ -968,7 +968,7 @@ TEST_CASE("downfold_1e_mb_qp", "[methods][embed][df_1e]") {
       // W_loc of the mean-field G
       MBState loc_state(ft, prefix, mf, wannier_file, false);
       set_pi(loc_state);
-      embed_eri_t embed_2e(*mf, "gygi", "gygi", "default", fast);
+      embed_eri_t embed_2e(*mf, div, "gygi", "default", fast);
       std::tie(r.V, r.W) = embed_2e.compute_downfolded_coulomb_tensors(thc, loc_state, "gw_edmft", true, false, &ft, "scf", 0);
       // W_loc collected in the GW step (save_w_loc of run_gw) vs W_loc evaluated again
       if (fast) {
@@ -991,17 +991,111 @@ TEST_CASE("downfold_1e_mb_qp", "[methods][embed][df_1e]") {
               what, d[0], d[1], d[2], d[3], d[4]);
       return d;
     };
-    auto dense = run(false, true, "coqui_edmft_dense"), fast = run(true, true, "coqui_edmft_fast");
-    auto dense0 = run(false, false, "coqui_edmft_dense"), fast0 = run(true, false, "coqui_edmft_fast");
-    auto d = compare("with Pi_imp - Pi_dc, fast path vs dense", fast, dense);
-    auto d0 = compare("without the correction, fast path vs dense", fast0, dense0);
-    auto size = compare("dense path, with vs without the correction", dense, dense0);
-    for (auto x : d0) REQUIRE(x < 1e-6);
-    for (auto x : d) REQUIRE(x < 1e-3);
-    REQUIRE(size[0] > 1e-2);   // the correction changes Sigma and W_loc by much more than the tolerance
-    REQUIRE(size[3] > 1e-2);
-    REQUIRE(d[0] > 1e-16);     // the fast path is taken
-    REQUIRE(d[3] > 1e-16);
+    // the same checks for the two forms of the q = 0 term: the extrapolated head ("gygi") and the screened head ("yukawa")
+    for (std::string const div : {"gygi", "yukawa"}) {
+      app_log(2, "edmft_pivot_permutation: div_treatment {}", div);
+      auto dense = run(false, true, "coqui_edmft_dense", div), fast = run(true, true, "coqui_edmft_fast", div);
+      auto dense0 = run(false, false, "coqui_edmft_dense", div), fast0 = run(true, false, "coqui_edmft_fast", div);
+      auto d = compare("with Pi_imp - Pi_dc, fast path vs dense", fast, dense);
+      auto d0 = compare("without the correction, fast path vs dense", fast0, dense0);
+      auto size = compare("dense path, with vs without the correction", dense, dense0);
+      for (auto x : d0) REQUIRE(x < 1e-6);
+      for (auto x : d) REQUIRE(x < 1e-3);
+      REQUIRE(size[0] > 1e-2);   // the correction changes Sigma and W_loc by much more than the tolerance
+      REQUIRE(size[3] > 1e-2);
+      REQUIRE(d[0] > 1e-16);     // the fast path is taken
+      REQUIRE(d[3] > 1e-16);
+    }
+
+    // The q = 0 term of the screened head in W_loc, on the W_loc of the mean-field G (scf/iter0, RPA):
+    //  1. W_loc("yukawa") - W_loc("ignore_g0") = F (B w^H)^H (B w^H) - madelung (B h^H)^H (B h^H), B at q = 0, with w and F of
+    //     the Dyson step of scr_coulomb_t::update_w.
+    //  2. With the orbital axes turned by a rotation R, W_loc("yukawa") turns with R on its four indices.
+    {
+      auto w_loc = [&](std::string const& div, MBState& state) {
+        embed_eri_t embed_2e(*mf, div, "gygi", "default", false);
+        return std::get<1>(embed_2e.compute_downfolded_coulomb_tensors(thc, state, "rpa", false, false, &ft, "scf", 0));
+      };
+      MBState state(ft, "coqui_edmft_dense", mf, wannier_file, false);
+      auto W_y = w_loc("yukawa", state), W_i = w_loc("ignore_g0", state);
+      const long nw_h = W_y.shape(0);
+
+      // 1. by hand
+      {
+        solvers::scr_coulomb_t scr(&ft, "rpa", "yukawa", false);
+        scr.update_w(state, thc);
+        state.dW_tqPQ.reset();
+        state.G_R_reps.reset();
+      }
+      REQUIRE(state.screened_head.has_value());
+      auto const head = *state.screened_head;
+      auto sB = state.proj_boson->calc_bosonic_projector_symm(thc);
+      auto B = sB.local();
+      const long NP = thc.Np();
+      auto expected = nda::zeros<ComplexType>(nw_h, n, n, n, n);
+      for (long iw = 0; iw < nw_h; ++iw) {
+        nda::array<ComplexType, 2> Bw(n, n), Bh(n, n);
+        Bw() = 0.0;
+        Bh() = 0.0;
+        for (long P = 0; P < NP; ++P) {
+          Bw += std::conj(head.w_wP(iw, P)) * B(0, 0, P, nda::ellipsis{});
+          Bh += thc.basis_head()(0, P) * B(0, 0, P, nda::ellipsis{});
+        }
+        for (long c = 0; c < n; ++c)
+          for (long d = 0; d < n; ++d)
+            for (long a = 0; a < n; ++a)
+              for (long b = 0; b < n; ++b)
+                expected(iw, c, d, a, b) = head.factor_w(iw) * std::conj(Bw(d, c)) * Bw(a, b) -
+                                           mf->madelung() * std::conj(Bh(d, c)) * Bh(a, b);
+      }
+      auto D_part = nda::make_regular(W_y - W_i);
+      double d_hand = rel(D_part, expected);
+
+      // 2. rotation of the orbital axes
+      nda::matrix<double> R(n, n);
+      {
+        double c1 = std::cos(0.3), s1 = std::sin(0.3), c2 = std::cos(0.7), s2 = std::sin(0.7);
+        nda::matrix<double> R1 = {{c1, -s1, 0.0}, {s1, c1, 0.0}, {0.0, 0.0, 1.0}};
+        nda::matrix<double> R2 = {{1.0, 0.0, 0.0}, {0.0, c2, -s2}, {0.0, s2, c2}};
+        R = R1 * R2;
+      }
+      auto C = state.proj_boson->C_skIai();   // (s, k, I, a, i)
+      auto [ns, nk, nI, na, ni] = C.shape();
+      nda::array<ComplexType, 5> C_rot(nk, ns, nI, na, ni);
+      C_rot() = 0.0;
+      for (long k = 0; k < nk; ++k)
+        for (long s = 0; s < ns; ++s)
+          for (long I = 0; I < nI; ++I)
+            for (long a = 0; a < na; ++a)
+              for (long b = 0; b < na; ++b) C_rot(k, s, I, a, nda::range::all) += R(a, b) * C(s, k, I, b, nda::range::all);
+      nda::array<long, 3> band_window(nI, nk, 2);
+      for (long I = 0; I < nI; ++I)
+        for (long k = 0; k < nk; ++k) {
+          band_window(I, k, 0) = state.proj_boson->W_rng()[I].first() + 1;
+          band_window(I, k, 1) = state.proj_boson->W_rng()[I].last();
+        }
+      nda::array<RealType, 2> kpts = mf->kpts_crystal();
+      MBState rotated(ft, "coqui_edmft_dense", mf, C_rot, band_window, kpts);
+      auto W_rot = w_loc("yukawa", rotated);
+      auto turned = nda::zeros<ComplexType>(nw_h, n, n, n, n);
+      for (long c = 0; c < n; ++c)
+        for (long d = 0; d < n; ++d)
+          for (long a = 0; a < n; ++a)
+            for (long b = 0; b < n; ++b)
+              for (long c_ = 0; c_ < n; ++c_)
+                for (long d_ = 0; d_ < n; ++d_)
+                  for (long a_ = 0; a_ < n; ++a_)
+                    for (long b_ = 0; b_ < n; ++b_)
+                      turned(nda::range::all, c, d, a, b) +=
+                          R(c, c_) * R(d, d_) * R(a, a_) * R(b, b_) * W_y(nda::range::all, c_, d_, a_, b_);
+      double d_rot = rel(W_rot, turned);
+      double size = nda::frobenius_norm(nda::reshape(D_part, std::array<long, 2>{D_part.size(), 1}));
+      app_log(0, "W_loc, q = 0 term of the screened head: by hand {:.3e}, turned axes {:.3e}, norm of the term {:.3e}", d_hand, d_rot,
+              size);
+      REQUIRE(size > 1e-2);
+      REQUIRE(d_hand < 1e-10);
+      REQUIRE(d_rot < 1e-10);
+    }
     cleanup();
   }
 

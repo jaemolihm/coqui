@@ -344,6 +344,30 @@ namespace methods {
     }
 
     /**
+     * eps^-1 - 1 of the W of a Dyson step on the frequency axis: at the q points of the mesh and at q = 0, and, if the step
+     * has set a screened head ("yukawa"), that head with eps_inf and F. The q = 0 value is extrapolated (div_treatment) or,
+     * with a screened head, F / M - 1. Called by embed_eri_t for the W of its own Dyson step.
+     *
+     * @param head    - [INPUT] scr_coulomb_t::screened_head() of the step
+     * @param dW_wqPQ - [INPUT] W_c(iw) of the step
+     * @return {eps^-1 - 1 at [w][q_ibz], at q = 0 [w], head (empty without a screened head)}
+     */
+    template<typename darray_t>
+    auto eps_inv_head_of_dyson_step(std::optional<MBState::screened_head_t> head, darray_t& dW_wqPQ, THC_ERI auto& thc,
+                                    mf::MF& mf, imag_axes_ft::IAFT const& ft, std::string const& div_treatment) {
+      nda::array<ComplexType, 2> eps_inv_wq;
+      nda::array<ComplexType, 1> eps_inv_w;
+      if (head) {
+        eps_inv_wq = div_utils::eval_eps_inv_q(dW_wqPQ, thc, mf);
+        eval_screened_head_factor(*head, eps_inv_wq, mf, ft, div_treatment);
+        eps_inv_w = screened_eps_inv_head_w(*head, mf.madelung());
+      } else {
+        std::tie(eps_inv_wq, eps_inv_w) = div_utils::eps_inv_head_w(dW_wqPQ, thc, mf, div_treatment);
+      }
+      return std::make_tuple(std::move(eps_inv_wq), std::move(eps_inv_w), std::move(head));
+    }
+
+    /**
      * Totally symmetric part of vectors on the pivots, x_P -> (1/N_g) sum_g x_{gP} (op_perm: the pivot permutation of every
      * symmetry operation). The vectors are the rows of x. Used for h by dyson_W_tau_irreps.
      */

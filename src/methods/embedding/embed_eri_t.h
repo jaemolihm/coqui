@@ -290,7 +290,8 @@ namespace methods {
     template<THC_ERI thc_t, nda::MemoryArray Array_4D_t, typename communicator_t,
         nda::ArrayOfRank<5> B_t>
     auto downfold_W(thc_t &thc, memory::darray_t<Array_4D_t, communicator_t> &dW_wqPQ,
-                    const B_t &B_qIPab, const nda::array<ComplexType, 1> &eps_inv_head)
+                    const B_t &B_qIPab, const nda::array<ComplexType, 1> &eps_inv_head,
+                    std::optional<MBState::screened_head_t> const& screened_head = std::nullopt)
         -> nda::array<ComplexType, 5>;
 
     template<THC_ERI thc_t, nda::MemoryArray Array_4D_t, typename communicator_t, nda::ArrayOfRank<5> B_t>
@@ -312,11 +313,19 @@ namespace methods {
     template<THC_ERI thc_t, nda::ArrayOfRank<5> B_t>
     void V_div_correction(nda::array<ComplexType, 4> &V_cdab, const B_t &B_qIPab, thc_t &thc);
 
+    /**
+     * q -> 0 term of the screened part W - V in the local basis, added to W_wcdab(w, c, d, a, b) with (B x^H)_ab =
+     * sum_P conj(x_P) B^{q=0}_{P,ab}:
+     *   "gygi*":  madelung() eps_inv_head(w) (B h^H)^H (B h^H),
+     *   "yukawa": F(w) (B w^H)^H (B w^H) - madelung() (B h^H)^H (B h^H), from screened_head (w, F of the Dyson step),
+     * with h = conj(basis_head), for "yukawa" the h of screened_head. V_div_correction puts madelung() (B h^H)^H (B h^H) into V.
+     */
     template<THC_ERI thc_t>
     void W_div_correction(thc_t &thc,
                           nda::array<ComplexType, 5> &W_wcdab,
                           const nda::array<ComplexType, 5> &B_qIPab,
-                          const nda::array<ComplexType, 1> &eps_inv_head);
+                          const nda::array<ComplexType, 1> &eps_inv_head,
+                          std::optional<MBState::screened_head_t> const& screened_head = std::nullopt);
 
     template<nda::MemoryArrayOfRank<4> Array_4D_t>
     auto orbital_average_int(const Array_4D_t &V_abcd) -> std::tuple<ComplexType, ComplexType, ComplexType, ComplexType>;
