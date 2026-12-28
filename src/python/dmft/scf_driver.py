@@ -18,6 +18,7 @@ limitations under the License.
 ==========================================================================
 """
 from functools import partial
+import os
 import numpy as np
 from h5 import HDFArchive
 
@@ -31,8 +32,7 @@ from coqui.dmft.io import convert_gw_edmft_params, _normalize_solver_params_list
 
 Hartree_eV = 27.211386245988
 
-
-def run_gw_edmft(h_int, embedding, inner_loop_alg=1, *, proj_info=None, params: dict):
+def run_gw_edmft(h_int, embedding, inner_loop_alg=1, *, proj_info=None, params: dict, impurity_solver=None):
     """
     Run the GW+EDMFT self-consistency workflow.
 
@@ -57,6 +57,31 @@ def run_gw_edmft(h_int, embedding, inner_loop_alg=1, *, proj_info=None, params: 
     proj_info : dict, optional
         Projector metadata for the correlated subspace. If ``None``,
         ``wannier_file`` must be provided in ``params``.
+    impurity_solver : callable, optional
+        Required with ``edmft.impurity_channels = "all"``, and not used otherwise. Called for each impurity on all MPI
+        ranks with the same arguments,
+        ``impurity_solver(iaft, h0, delta_iw, V, U_iw, symmetry=symmetry, density=density, **parameters)``.
+        All arrays are in Hartree, on the nodes of the GW mesh ``iaft``; s = 0, 1 is up, down, and a, b, c, d run over all
+        orbitals of the shell. No element vanishes by a block structure.
+
+            - ``iaft``: ``coqui.utils.imag_axes_ft.IAFT``. nu_n = ``iaft.wn_mesh('f') * pi / beta`` (both signs),
+              omega_m = ``iaft.wn_mesh('b', positive_only=True) * pi / beta``, omega_0 = 0.
+            - ``h0`` [s][a][b], real: level eps(infinity), with -mu and the shift by mu_imp in it.
+            - ``delta_iw`` [n][s][a][b]: Delta(i nu_n), without constant.
+            - ``V`` [a][b][c][d], real: U(infinity). U_{pqrs} = (pq|rs) is ``V[q,p,r,s]``.
+            - ``U_iw`` [m][a][b][c][d], real: U(i omega_m) - V.
+            - ``symmetry`` [g][a][b]: the site symmetry D(g) of the shell, D[0] = 1. The arguments are invariant.
+            - ``density``: electrons of the shell in the lattice, both spins.
+            - ``**parameters``: the entries of the impurity dictionary that CoQuí does not use.
+
+        It returns a dictionary, the same on all ranks, of ``G_iw`` [n][s][a][b], ``Sigma_infty`` [s][a][b] for the level
+        ``h0`` as given, ``Sigma_iw`` [n][s][a][b] = Sigma(i nu_n) - Sigma(infinity), ``Pi_iw`` [m][a][b][c][d] (real,
+        symmetric pairs, zero for the antisymmetric ones) and ``density`` [s][a], the diagonal of the density matrix.
+        Further keys are kept in ``dmft_state.solver_results`` and not written. CoQuí calculates W_imp and chi from
+        ``Pi_iw``. With the matrix product in [ab][cd] and U = V + U_iw, Pi = chi (U chi - 1)^-1 and
+        W = U + U Pi W = U - U chi U, where chi_{[ab][cd]}(i omega) = int_0^beta dtau e^{i omega tau}
+        <rho_ab(tau) rho_dc>_c and rho_ab = sum_s d^dag_as d_bs. The solver averages its G and chi over ``symmetry``
+        (``coqui.dmft.average_over_symmetry``) before it inverts U chi - 1.
     params : dict
         GW+EDMFT control parameter dictionary.
 
@@ -112,14 +137,25 @@ def run_gw_edmft(h_int, embedding, inner_loop_alg=1, *, proj_info=None, params: 
             - ``iaft`` (dict, optional): impurity DLR mesh controls.
                 - ``wmax`` (float, default GW ``wmax``): impurity DLR frequency cutoff.
                 - ``eps`` (float, default GW ``eps``): impurity DLR precision.
+            - ``impurity_channels`` (``"density"`` or ``"all"``, default ``"density"``): the orbital pairs of the
+                impurity problem, of Pi_imp, Pi_dc and U. ``"density"``: CT-SEG with density-density interactions.
+                ``"all"``: every pair, with the solver ``impurity_solver``; one block for each spin, so ``degenerate_blk``,
+                ``screen_j``, causal projection of the impurity Pi and ``chemical_potential.update = "search"`` are
+                refused. The checkpoint stores Pi, W and chi with four orbital indices; a loop with densities can be
+                continued with ``"all"`` (the pairs of Pi_imp and Pi_dc start from the bubble of G_loc), not the other
+                way round.
             - ``impurity`` (dict or list[dict], required): per-impurity solver
                 configuration. A single dict applies to one impurity; use a list for
                 multiple impurities.
 
                 Per-impurity solver parameters (``edmft.impurity``)
                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-                Only TRIQS/CT-SEG is currently supported. Post-processing options are
-                part of the same impurity-solver parameter block.
+                With ``impurity_channels = "density"`` only TRIQS/CT-SEG is supported. Post-processing options are
+                part of the same impurity-solver parameter block. With ``"all"`` the CT-SEG controls below do not apply.
+
+                    - ``site_symmetry`` (only ``"all"``, default: the identity): list of orthogonal matrices [a][b] that
+                        generate the site symmetry of the shell. CoQuí closes the group and checks that Hloc, Delta, V
+                        and Wloc are invariant.
 
                 Required CT-SEG run controls:
 
@@ -292,21 +328,39 @@ def run_gw_edmft(h_int, embedding, inner_loop_alg=1, *, proj_info=None, params: 
         embed_params     = params.pop('dmft_embed')
         impurity_params  = params.pop('impurity')
         imp_iaft_params  = impurity_params.pop('iaft', {})
+        impurity_channels = impurity_params.pop('impurity_channels')
         iterative_params = impurity_params.pop('iter_alg', None)
     except KeyError as e:
         raise KeyError(f"run_gw_edmft: Missing required params key: {e.args[0]}")
 
     # Scale Monte-Carlo cycle counts by MPI communicator size.
     impurity_params['solver'] = _normalize_solver_params_list(
-        impurity_params['solver'], coqui_mpi.comm_size()
+        impurity_params['solver'], coqui_mpi.comm_size(), impurity_channels
     )
+    if impurity_channels == 'all' and impurity_solver is None:
+        raise ValueError("run_gw_edmft: edmft.impurity_channels = \"all\" needs impurity_solver")
+    if impurity_channels == 'density' and impurity_solver is not None:
+        raise ValueError("run_gw_edmft: impurity_solver is used only with edmft.impurity_channels = \"all\"")
 
     coqui_chkpt_h5 = embed_params['outdir']+"/"+embed_params['prefix']+".mbpt.h5"
     solver_chkpt_h5 = impurity_params.pop('chkpt_h5', coqui_chkpt_h5)
 
+    # W_loc, U and Sigma_dc take the q = 0 term of these parameters, which has to be that of the GW step of the
+    # checkpoint: run_gw compares the two, but there may be no GW step (gw_iter_per_loop = 0)
+    with HDFArchive(coqui_chkpt_h5, 'r') as ar:
+        # no name for the group: it would keep the file open, and the GW step could not write it
+        stored = ar["scf/div_treatment"].lower() if "div_treatment" in ar["scf"].keys() else None
+    requested = wloc_params['div_treatment'].lower()
+    if stored not in (None, requested) and any(name.startswith("yukawa") for name in (stored, requested)):
+        raise ValueError(f"run_gw_edmft: {coqui_chkpt_h5} was made with div_treatment = {stored!r}, not {requested!r}")
+
+    # all pairs: one block for each spin, so that no element of a one-body quantity is dropped
+    embedding_1e = embedding.merge_embed_block_by_imp if impurity_channels == 'all' else embedding
+
     # DMFT state container
     dmft_state = coqui_dmft.DMFTState.make_dmft_state(
-        coqui_chkpt_h5, embedding, embedding_2e, 
+        coqui_chkpt_h5, embedding_1e, embedding_2e, 
+        impurity_channels=impurity_channels,
         wmax_imp=imp_iaft_params.get('wmax', None),
         eps_imp=imp_iaft_params.get('eps', None),
         spin_average=mf.nspin()==1,
@@ -315,6 +369,18 @@ def run_gw_edmft(h_int, embedding, inner_loop_alg=1, *, proj_info=None, params: 
     )
     if impurity_params.pop('restart', True):
         dmft_state.load(solver_chkpt_h5)
+    # the options of each impurity problem, which the loops read from its inputs
+    for Input, solver_params in zip(dmft_state.solver_inputs, impurity_params['solver']):
+        Input['impurity_channels'] = impurity_channels
+    if impurity_channels == 'all':
+        # the group of the site symmetry of each impurity from its generators (default: the identity)
+        for solver_params, gf_struct in zip(impurity_params['solver'], embedding_1e.imp_block_structure):
+            nbnd = gf_struct[0][1]
+            generators = solver_params.get('site_symmetry', [np.eye(nbnd)])
+            if any(np.shape(D) != (nbnd, nbnd) for D in generators):
+                raise ValueError(f"edmft.impurity.site_symmetry: a list of {nbnd} x {nbnd} matrices for a shell of "
+                                 f"{nbnd} orbitals")
+            solver_params['site_symmetry'] = coqui_dmft.close_group(generators)
     
     coqui_mpi.barrier()
 
@@ -353,7 +419,8 @@ def run_gw_edmft(h_int, embedding, inner_loop_alg=1, *, proj_info=None, params: 
                 mf, h_int, proj_info, dmft_state, solver_chkpt_h5, coqui_chkpt_h5, 
                 gloc_params, wloc_params, impurity_params['solver'], embed_params, 
                 iterative_params, edmft_iter_per_loop,
-                w_loc_of_gw_step=gw_params is not None and gw_iter_per_loop == 1 and gw_params.get("save_w_loc", False)
+                w_loc_of_gw_step=gw_params is not None and gw_iter_per_loop == 1 and gw_params.get("save_w_loc", False),
+                impurity_solver=impurity_solver
             )
 
 
@@ -394,6 +461,23 @@ def _gw_loop(mf, h_int, proj_info,
             coqui_mpi.barrier()
 
 
+def _check_real_orbitals(coqui_mpi, wloc_params, coqui_chkpt_h5):
+    """
+    ValueError if the symmetrization of V_loc and W_loc in the last downfolding, which assumes real orbitals, changed one of
+    them by more than 1e-3 of its norm (permut_symm_change of downfolded_model). Used for impurity_channels = "all", whose
+    solver gets every element of V and U; the imaginary parts that the symmetrization drops cannot be seen afterwards.
+    """
+    change = None
+    if coqui_mpi.root():
+        with HDFArchive(coqui_chkpt_h5, 'r') as ar:
+            model = ar[f"{wloc_params['greens_func_source']}/iter{wloc_params['greens_func_iteration']}/downfolded_model"]
+            change = np.asarray(model["permut_symm_change"])
+    change = mpi.bcast(change)
+    if np.max(change) > 1e-3:
+        raise ValueError(f"impurity_channels = \"all\" needs real orbitals: the symmetrization changes V_loc by "
+                         f"{change[0]:.2e} and W_loc by {change[1]:.2e} of their norms")
+
+
 def _local_interactions(h_int, wloc_params, proj_info, dmft_state, coqui_chkpt_h5, w_loc_of_gw_step):
     """
     Vloc and Wloc(tau) for the EDMFT loops. With w_loc_of_gw_step, the caller states that the last GW step of this cycle used the Green's
@@ -401,8 +485,8 @@ def _local_interactions(h_int, wloc_params, proj_info, dmft_state, coqui_chkpt_h
     wrote it (not on the dense path). Otherwise Pi and W are evaluated again.
     """
     coqui_mpi = h_int.mpi()
+    saved = None
     if w_loc_of_gw_step:
-        saved = None
         if coqui_mpi.root():
             with HDFArchive(coqui_chkpt_h5, 'r') as ar:
                 it = ar[f"{wloc_params['greens_func_source']}/iter{wloc_params['greens_func_iteration']}"]
@@ -410,17 +494,21 @@ def _local_interactions(h_int, wloc_params, proj_info, dmft_state, coqui_chkpt_h
                 if "gw_step_iter" in model and model["gw_step_iter"] == ar["scf/final_iter"]:
                     saved = np.asarray(model["Vloc_abcd"]), np.asarray(model["Uloc_wabcd"])
         saved = mpi.bcast(saved)
-        if saved is not None:
-            coqui.app_log(1, "W_loc: read from the checkpoint, written by the GW step of this cycle.\n")
-            return saved[0], dmft_state.iaft.w_to_tau_phsym(saved[1], stats='b')
-    return coqui.downfold_coulomb(
-        h_int, wloc_params, projector_info=proj_info, local_polarizabilities=dmft_state.local_pi_w
-    )
+    if saved is not None:
+        coqui.app_log(1, "W_loc: read from the checkpoint, written by the GW step of this cycle.\n")
+        Vloc, Wloc_t = saved[0], dmft_state.iaft.w_to_tau_phsym(saved[1], stats='b')
+    else:
+        Vloc, Wloc_t = coqui.downfold_coulomb(
+            h_int, wloc_params, projector_info=proj_info, local_polarizabilities=dmft_state.local_pi_w
+        )
+    if dmft_state.impurity_channels == 'all':
+        _check_real_orbitals(coqui_mpi, wloc_params, coqui_chkpt_h5)
+    return Vloc, Wloc_t
 
 
 def _edmft_loop(mf, h_int, proj_info, dmft_state, solver_chkpt_h5, coqui_chkpt_h5, 
                gloc_params, wloc_params, solver_params_list, embed_params,
-               iterative_params, num_iter, w_loc_of_gw_step=False):
+               iterative_params, num_iter, w_loc_of_gw_step=False, impurity_solver=None):
 
     coqui_mpi = mf.mpi()
 
@@ -521,44 +609,8 @@ def _edmft_loop(mf, h_int, proj_info, dmft_state, solver_chkpt_h5, coqui_chkpt_h
 
             dmft_state.save_impurity_inputs(solver_chkpt_h5, imp_index)
 
-            # Convert CoQuí outputs to TRIQS containers
-            h0, delta_iw, h_int, u_weiss_iw = coqui_dmft.to_triqs_containers(
-                Input['h0'], Input['delta_iw'], Input['Vloc'], Input['u_weiss_iw'],
-                dmft_state.iaft, gf_struct = Res['gf_struct'],
-                triqs_iw_mesh = {"fermion": Res['iw_mesh_f'], "boson": Res['iw_mesh_b']},
-                density_hamiltonian = True, real_hamiltonian = True,
-                screen_j_in_u_dd = solver_params.get('screen_j', False)
-            )
-
-            # Analyze block symmetry
-            if solver_params.get('degenerate_blk') is None and solver_params.get('degenerate_blk_thresh'):
-                coqui.app_log(2, "Analyzing block symmetries via the hybridization function...\n")
-                # Cache the result so subsequent EDMFT iterations skip re-analysis
-                solver_params['degenerate_blk'] = modest.analyze_degenerate_blocks(
-                    delta_iw, threshold=solver_params['degenerate_blk_thresh']
-                )
-            degenerate_blk = solver_params.get('degenerate_blk')
-            if degenerate_blk is not None:
-                coqui_dmft.print_degenerate_blks(degenerate_blk, Res['gf_struct'])
-                delta_iw   = modest.symmetrize(delta_iw, degenerate_blk)
-                h0         = coqui_dmft.symmetrize_h0_op(h0, degenerate_blk, Res['gf_struct'])
-                h_int      = coqui_dmft.symmetrize_h_int_op(h_int, degenerate_blk, Res['gf_struct'])
-                u_weiss_iw = coqui_dmft.symmetrize_blk2_gf(u_weiss_iw, degenerate_blk, Res['gf_struct'])
-
-            mu_params = solver_params.get('chemical_potential')
-            mu_imp_predicted = 0.0
-            if mu_params is not None and mu_params.get('update', 'search') == 'predict':
-                mu_imp_predicted = _predict_mu_imp(Input, Res, prev_h0, prev_u_weiss_iw, mu_params)
-
-            # Call impurity solver, and store sigma_imp, vhf_imp, and pi_imp in "Res"
-            Res.update(
-                _solver_inner_loop(coqui_mpi, h0, delta_iw, u_weiss_iw, h_int, Input['density'],
-                                   mu_imp_predicted=mu_imp_predicted, **solver_params)
-            )
-            # convert from triqs Gf to numpy arrays and ir mesh
-            Res.update(coqui_dmft.imp_results_to_raw_data(
-                Res['G_iw'], Res['Sigma_iw'], Res['W_iw'], Res['Pi_iw'], dmft_state.iaft)
-            )
+            _solve_impurity(coqui_mpi, Input, Res, solver_params, dmft_state.iaft, prev_h0, prev_u_weiss_iw,
+                            impurity_solver)
             # Causal projection
             coqui_dmft.fit_impurity_results_boson(
                 Res, dmft_state.iaft, solver_params.get("causal_projection"))
@@ -587,14 +639,7 @@ def _edmft_loop(mf, h_int, proj_info, dmft_state, solver_chkpt_h5, coqui_chkpt_h
                 ])
 
             # GW double counting contributions (current implementation uses Gloc/Wloc inputs)
-            Res.update(
-                coqui_dmft.solve_gw_dc(
-                    coqui_dmft.blk_arr_to_arr(Input['Gloc_t'], Res['gf_struct']),
-                    Input['Vloc'], Input['Wloc_t'], Input['u_weiss_iw'],
-                    dmft_state.iaft, density_only=True,
-                    gf_struct=Res['gf_struct']
-                )
-            )
+            _double_counting(Input, Res, dmft_state.iaft)
 
             # mixing impurity and dc solutions to facilitate convergence
             dmft_state.damp_impurity_results(
@@ -622,7 +667,7 @@ def _edmft_loop(mf, h_int, proj_info, dmft_state, solver_chkpt_h5, coqui_chkpt_h
 def _edmft_loop_fixed_gloc_and_wloc(
         mf, h_int, proj_info, dmft_state, solver_chkpt_h5, coqui_chkpt_h5, 
         gloc_params, wloc_params, solver_params_list, embed_params,
-        iterative_params, num_iter, w_loc_of_gw_step=False):
+        iterative_params, num_iter, w_loc_of_gw_step=False, impurity_solver=None):
     coqui_mpi = mf.mpi()
     with HDFArchive(coqui_chkpt_h5, 'r') as ar:
         greens_func_source = "embed" if "embed" in ar.keys() else "scf"
@@ -720,44 +765,8 @@ def _edmft_loop_fixed_gloc_and_wloc(
 
             dmft_state.save_impurity_inputs(solver_chkpt_h5, imp_index)
 
-            # Convert CoQuí outputs to TRIQS containers
-            h0, delta_iw, h_int, u_weiss_iw = coqui_dmft.to_triqs_containers(
-                Input['h0'], Input['delta_iw'], Input['Vloc'], Input['u_weiss_iw'],
-                dmft_state.iaft, gf_struct = Res['gf_struct'],
-                triqs_iw_mesh = {"fermion": Res['iw_mesh_f'], "boson": Res['iw_mesh_b']},
-                density_hamiltonian = True, real_hamiltonian = True,
-                screen_j_in_u_dd = solver_params.get('screen_j', False)
-            )
-
-            # Analyze block symmetry
-            if solver_params.get('degenerate_blk') is None and solver_params.get('degenerate_blk_thresh'):
-                coqui.app_log(2, "Analyzing block symmetries via the hybridization function...\n")
-                # Cache the result so subsequent EDMFT iterations skip re-analysis
-                solver_params['degenerate_blk'] = modest.analyze_degenerate_blocks(
-                    delta_iw, threshold=solver_params['degenerate_blk_thresh']
-                )
-            degenerate_blk = solver_params.get('degenerate_blk') 
-            if degenerate_blk is not None:
-                coqui_dmft.print_degenerate_blks(degenerate_blk, Res['gf_struct'])
-                delta_iw   = modest.symmetrize(delta_iw, degenerate_blk)
-                h0         = coqui_dmft.symmetrize_h0_op(h0, degenerate_blk, Res['gf_struct'])
-                h_int      = coqui_dmft.symmetrize_h_int_op(h_int, degenerate_blk, Res['gf_struct'])
-                u_weiss_iw = coqui_dmft.symmetrize_blk2_gf(u_weiss_iw, degenerate_blk, Res['gf_struct'])
-
-            mu_params = solver_params.get('chemical_potential')
-            mu_imp_predicted = 0.0
-            if mu_params is not None and mu_params.get('update', 'search') == 'predict':
-                mu_imp_predicted = _predict_mu_imp(Input, Res, prev_h0, prev_u_weiss_iw, mu_params)
-
-            # Call impurity solver, and store sigma_imp, vhf_imp, and pi_imp in "Res"
-            Res.update(
-                _solver_inner_loop(coqui_mpi, h0, delta_iw, u_weiss_iw, h_int, Input['density'],
-                                   mu_imp_predicted=mu_imp_predicted, **solver_params)
-            )
-            # convert from triqs Gf to numpy arrays and ir mesh
-            Res.update(coqui_dmft.imp_results_to_raw_data(
-                Res['G_iw'], Res['Sigma_iw'], Res['W_iw'], Res['Pi_iw'], dmft_state.iaft)
-            )
+            _solve_impurity(coqui_mpi, Input, Res, solver_params, dmft_state.iaft, prev_h0, prev_u_weiss_iw,
+                            impurity_solver)
             # Causal projection
             coqui_dmft.fit_impurity_results_boson(
                 Res, dmft_state.iaft, solver_params.get("causal_projection"))
@@ -775,14 +784,7 @@ def _edmft_loop_fixed_gloc_and_wloc(
                 ])
 
             # GW double counting contributions
-            Res.update(
-                coqui_dmft.solve_gw_dc(
-                    coqui_dmft.blk_arr_to_arr(Input['Gloc_t'], Res['gf_struct']),
-                    Input['Vloc'], Input['Wloc_t'], Input['u_weiss_iw'],
-                    dmft_state.iaft, density_only=True,
-                    gf_struct=Res['gf_struct']
-                )
-            )
+            _double_counting(Input, Res, dmft_state.iaft)
 
             # mixing impurity and dc solutions to facilitate convergence
             dmft_state.damp_impurity_results(
@@ -809,8 +811,164 @@ def _edmft_loop_fixed_gloc_and_wloc(
     coqui_mpi.barrier()
 
 
+# entries of an impurity dictionary that CoQuí uses; with impurity_channels = "all" the others go to the impurity solver
+_KEYS_OF_COQUI = ('init_imp_results', 'degenerate_blk', 'degenerate_blk_thresh', 'screen_j', 'causal_projection',
+                  'chemical_potential', 'set_sigma_infty_to_dc', 'site_symmetry')
+
+
+def _real_part(X, name):
+    """X.real, with a warning if the imaginary part, zero for real orbitals, is not small."""
+    imag = np.linalg.norm(X.imag)
+    if imag > 1e-3 * np.linalg.norm(X):
+        coqui.app_log(1, f"[WARNING] the imaginary part of {name} is {imag:.2e} of norm {np.linalg.norm(X):.2e}; it is "
+                         f"dropped. Are the orbitals real?")
+    return X.real
+
+
+def _solve_impurity_all_pairs(impurity_solver, Input, iaft, symmetry, parameters, mu_imp=0.0):
+    """
+    Results of one impurity for impurity_channels = "all" (the keys of Res): impurity_solver is called with the arrays of
+    Input averaged over the site symmetry [g][a][b], and its results are averaged again; W_imp and chi follow from its Pi.
+    The interface of impurity_solver is described in run_gw_edmft. parameters is the impurity dictionary.
+    """
+    gf_struct = Input['gf_struct']
+    nbnd = Input['h0'].shape[-1]
+    # 1. the inputs have to be invariant under the site symmetry
+    for name, X, pairs in (('Hloc', Input['Hloc'], False), ('Delta', Input['delta_iw'], False),
+                           ('V', Input['Vloc'], True), ('Wloc', Input['Wloc_t'], True)):
+        change = np.linalg.norm(coqui_dmft.average_over_symmetry(X, symmetry, pairs) - X)
+        if change > 1e-3 * np.linalg.norm(X):
+            coqui.app_log(1, f"[WARNING] {name} is not invariant under site_symmetry: the average changes it by "
+                             f"{change:.2e} of norm {np.linalg.norm(X):.2e}")
+
+    # 2. arguments: h0 - mu_imp and Delta, V and U(iw) - V, averaged over the symmetry. V_loc of downfold_coulomb is
+    #    real and symmetric in ab and in cd (complex orbitals are refused by _check_real_orbitals)
+    h0 = coqui_dmft.average_over_symmetry(_real_part(Input['h0'], 'h0'), symmetry)
+    h0 = h0 - mu_imp * np.eye(nbnd)
+    delta = coqui_dmft.average_over_symmetry(Input['delta_iw'], symmetry)
+    V = coqui_dmft.average_over_symmetry(Input['Vloc'].real, symmetry, pairs=True)
+    U_iw = coqui_dmft.average_over_symmetry(_real_part(Input['u_weiss_iw'], 'U(iw)'), symmetry, pairs=True)
+
+    # 3. the solver
+    extras = {key: value for key, value in parameters.items() if key not in _KEYS_OF_COQUI}
+    result = impurity_solver(iaft, h0, delta, V, U_iw, symmetry=symmetry, density=Input['density'], **extras)
+
+    nw_f, nw_b = delta.shape[0], U_iw.shape[0]
+    shapes = {'G_iw': (nw_f, 2, nbnd, nbnd), 'Sigma_infty': (2, nbnd, nbnd), 'Sigma_iw': (nw_f, 2, nbnd, nbnd),
+              'Pi_iw': (nw_b,) + (nbnd,) * 4, 'density': (2, nbnd)}
+    for key, shape in shapes.items():
+        if key not in result:
+            raise KeyError(f"impurity_solver: the result has no {key}")
+        if np.shape(result[key]) != shape:
+            raise ValueError(f"impurity_solver: {key} has the shape {np.shape(result[key])}, not {shape}")
+
+    # 4. results averaged over the symmetry, complex for the mixing and the double counting
+    one_body = {key: coqui_dmft.average_over_symmetry(np.asarray(result[key], dtype=complex), symmetry)
+                for key in ('G_iw', 'Sigma_infty', 'Sigma_iw')}
+    Pi = coqui_dmft.average_over_symmetry(np.asarray(result['Pi_iw'], dtype=complex), symmetry, pairs=True)
+    # the solver's densities as they are: the average of the diagonal alone would miss the off-diagonal density matrix
+    occupations = np.asarray(result['density'])
+    # 5. W_imp - V and chi from Pi
+    W, chi = coqui_dmft.screened_from_polarization(V, U_iw, Pi)
+
+    results = {key: value for key, value in result.items() if key not in shapes}
+    results.update({
+        'G_iw_data': coqui_dmft.arr_to_blk_arr(one_body['G_iw'], gf_struct),
+        'Sigma_infty': coqui_dmft.arr_to_blk_arr(one_body['Sigma_infty'], gf_struct),
+        'Sigma_iw_data': coqui_dmft.arr_to_blk_arr(one_body['Sigma_iw'], gf_struct),
+        'Pi_iw_data': [Pi], 'W_iw_data': [W], 'Chi_iw_data': [chi],
+        'orbital_occupations': occupations, 'density': occupations.sum(),
+        'mu_imp': mu_imp, 'impurity_channels': 'all'
+    })
+    coqui.app_log(1, f"Total impurity densities = {results['density']}")
+    coqui.app_log(1, f"Convergence of impurity density: {results['density'] - Input['density']}\n")
+    return results
+
+
+def _solve_impurity(coqui_mpi, Input, Res, solver_params, iaft, prev_h0, prev_u_weiss_iw, impurity_solver):
+    """
+    Solves one impurity problem from its inputs Input and stores the results in Res, for both EDMFT loops: with
+    impurity_solver for impurity_channels = "all", else with CT-SEG. prev_h0 and prev_u_weiss_iw, the Weiss fields of
+    the iteration before (None if there are none), enter the predicted mu_imp.
+    """
+    mu_params = solver_params.get('chemical_potential') or {}
+    mu_imp = 0.0
+    if mu_params.get('update', 'search') == 'predict':
+        mu_imp = _predict_mu_imp(Input, Res, prev_h0, prev_u_weiss_iw, mu_params)
+
+    if Input['impurity_channels'] == 'all':
+        # arrays to the solver that was passed to run_gw_edmft
+        Res.update(_solve_impurity_all_pairs(
+            impurity_solver, Input, iaft, solver_params['site_symmetry'], solver_params, mu_imp
+        ))
+    else:
+        # TRIQS containers to CT-SEG, on the meshes of the impurity
+        Res.update(_solve_impurity_ctseg(
+            coqui_mpi, Input, solver_params, iaft, {"fermion": Res['iw_mesh_f'], "boson": Res['iw_mesh_b']}, mu_imp
+        ))
+
+
+def _solve_impurity_ctseg(coqui_mpi, Input, solver_params, iaft, triqs_iw_mesh, mu_imp):
+    """
+    Results of one density-density impurity from CT-SEG (the keys of Res): the inputs of Input as TRIQS containers on
+    triqs_iw_mesh (the argument of to_triqs_containers), symmetrized over degenerate_blk, the solver, and its results as
+    arrays on the nodes of iaft. mu_imp is used for chemical_potential.update = "predict" only. Called by _solve_impurity
+    and solve_impurities_from_chkpt. The degenerate blocks of degenerate_blk_thresh are kept in solver_params.
+    """
+    gf_struct = Input['gf_struct']
+    # 1. TRIQS containers
+    h0, delta_iw, h_int, u_weiss_iw = coqui_dmft.to_triqs_containers(
+        Input['h0'], Input['delta_iw'], Input['Vloc'], Input['u_weiss_iw'],
+        iaft, gf_struct = gf_struct,
+        triqs_iw_mesh = triqs_iw_mesh,
+        density_hamiltonian = True, real_hamiltonian = True,
+        screen_j_in_u_dd = solver_params.get('screen_j', False)
+    )
+
+    # 2. equal blocks: analyzed in the first iteration and cached for the later ones
+    if solver_params.get('degenerate_blk') is None and solver_params.get('degenerate_blk_thresh'):
+        coqui.app_log(2, "Analyzing block symmetries via the hybridization function...\n")
+        solver_params['degenerate_blk'] = modest.analyze_degenerate_blocks(
+            delta_iw, threshold=solver_params['degenerate_blk_thresh']
+        )
+    degenerate_blk = solver_params.get('degenerate_blk')
+    if degenerate_blk is not None:
+        coqui_dmft.print_degenerate_blks(degenerate_blk, gf_struct)
+        delta_iw   = modest.symmetrize(delta_iw, degenerate_blk)
+        h0         = coqui_dmft.symmetrize_h0_op(h0, degenerate_blk, gf_struct)
+        h_int      = coqui_dmft.symmetrize_h_int_op(h_int, degenerate_blk, gf_struct)
+        u_weiss_iw = coqui_dmft.symmetrize_blk2_gf(u_weiss_iw, degenerate_blk, gf_struct)
+
+    # 3. solver, then sigma_imp, vhf_imp and pi_imp from the triqs Gfs to arrays on the nodes of iaft
+    results = _solver_inner_loop(coqui_mpi, h0, delta_iw, u_weiss_iw, h_int, Input['density'],
+                                 mu_imp_predicted=mu_imp, **solver_params)
+    results.update(coqui_dmft.imp_results_to_raw_data(
+        results['G_iw'], results['Sigma_iw'], results['W_iw'], results['Pi_iw'], iaft)
+    )
+    return results
+
+
+def _double_counting(Input, Res, iaft):
+    """
+    GW double counting of one impurity (Sigma_infty_dc, Sigma_iw_dc_data, Pi_iw_dc_data of Res), called by both EDMFT loops
+    after the impurity solution. For impurity_channels = "all", Pi_dc has all pairs, and Pi_imp takes from it what the
+    impurity solver does not have.
+    """
+    Res.update(
+        coqui_dmft.solve_gw_dc(
+            coqui_dmft.blk_arr_to_arr(Input['Gloc_t'], Res['gf_struct']),
+            Input['Vloc'], Input['Wloc_t'], Input['u_weiss_iw'],
+            iaft, density_only=Input['impurity_channels'] == 'density',
+            gf_struct=Res['gf_struct']
+        )
+    )
+    if Input['impurity_channels'] == 'all':
+        Res['Pi_iw_data'][0] = coqui_dmft.replace_antisymmetric_pairs(Res['Pi_iw_data'][0], Res['Pi_iw_dc_data'][0])
+
+
 def _compute_weiss_fields(coqui_mpi, imp_results, imp_inputs, solver_params, iaft):
 
+    density_only = imp_inputs['impurity_channels'] == 'density'
     gloc_t_mat = coqui_dmft.blk_arr_to_arr(imp_inputs['Gloc_t'], imp_inputs['gf_struct'])
     gloc_w_mat = coqui_dmft.blk_arr_to_arr(imp_inputs['Gloc_w'], imp_inputs['gf_struct'])
 
@@ -825,7 +983,7 @@ def _compute_weiss_fields(coqui_mpi, imp_results, imp_inputs, solver_params, iaf
                              "Set impurity polarizability to RPA for bosonic Weiss field.\n")
             # eval Pi_dc using the current Gloc
             pi_imp = iaft.tau_to_w_phsym(
-                coqui_dmft.eval_pi_rpa(gloc_t_mat, density_only=True), stats='b'
+                coqui_dmft.eval_pi_rpa(gloc_t_mat, density_only=density_only), stats='b'
             )
         else:
             pi_imp = imp_results['Pi_iw_data'][0] if imp_results['Pi_iw_data'] else None
@@ -845,7 +1003,7 @@ def _compute_weiss_fields(coqui_mpi, imp_results, imp_inputs, solver_params, iaf
                     "Sigma_imp_w": coqui_dmft.blk_arr_to_arr(imp_results['Sigma_iw_data'], imp_results['gf_struct']),
                     "Pi_imp_w": pi_imp
                 },
-                density_only=True
+                density_only=density_only
             )
         )
     else:
@@ -860,7 +1018,7 @@ def _compute_weiss_fields(coqui_mpi, imp_results, imp_inputs, solver_params, iaf
                     "Vloc": imp_inputs['Vloc']
                 },
                 init_imp_results = solver_params.get('init_imp_results', 'dc'),
-                density_only=True
+                density_only=density_only
             )
         )
 
@@ -956,12 +1114,10 @@ def _stored_mu_imp_for_resolve(solver_params, stored_mu_imp, dmft_iteration):
 def _solver_inner_loop(coqui_mpi, h0, delta_iw, u_weiss_iw, h_int,
                        target_density, mu_imp_predicted=0.0, **solver_params):
 
-    solver_params.pop('degenerate_blk_thresh', None)
-    solver_params.pop('set_sigma_infty_to_dc', None)
-    solver_params.pop('init_imp_results', None)
-    solver_params.pop("causal_projection", None)
-    solver_params.pop("screen_j", None)
-    mu_params = solver_params.pop('chemical_potential', None)
+    mu_params = solver_params.get('chemical_potential')
+    # of the entries that CoQuí uses, CT-SEG gets degenerate_blk only
+    solver_params = {key: value for key, value in solver_params.items()
+                     if key not in _KEYS_OF_COQUI or key == 'degenerate_blk'}
 
     if mu_params is not None and mu_params.get('update', 'search') == 'predict':
         mu_imp = mu_imp_predicted
@@ -1023,8 +1179,9 @@ def _edmft_convergence_check(coqui_mpi, imp_index, Input, Res, iaft,
     dict with keys:
         diff_g       : |Gloc_tau - Gimp_tau| (always computed)
         diff_g_weiss : |g_weiss_tau - g_weiss_prev_tau| (-1.0 if prev not available)
-        diff_w       : |Wloc_tau - Wimp_tau| dd (-1.0 if W_iw_data is None)
-        diff_u_weiss : |u_weiss_tau - u_weiss_prev_tau| dd (-1.0 if prev not available)
+        diff_w       : |Wloc_tau - Wimp_tau| (-1.0 if W_iw_data is None)
+        diff_u_weiss : |u_weiss_tau - u_weiss_prev_tau| (-1.0 if prev not available)
+    The norms of W and U are over the density-density elements for impurity_channels = "density", else over all elements.
     """
     metrics = {'diff_g': -1.0, 'diff_g_weiss': -1.0, 'diff_w': -1.0, 'diff_u_weiss': -1.0}
 
@@ -1032,6 +1189,7 @@ def _edmft_convergence_check(coqui_mpi, imp_index, Input, Res, iaft,
         return metrics
 
     gf_struct = Res['gf_struct']
+    density_only = Input['impurity_channels'] == 'density'
 
     # |Gloc - Gimp| on the imaginary-time axis
     gloc_t      = coqui_dmft.blk_arr_to_arr(Input['Gloc_t'], gf_struct)
@@ -1051,16 +1209,20 @@ def _edmft_convergence_check(coqui_mpi, imp_index, Input, Res, iaft,
         metrics['diff_g_weiss'] = float(np.max(np.abs(norm_grid_gw)))
         coqui.app_log(1, f"  |g_weiss_tau - g_weiss_prev_tau|        = {metrics['diff_g_weiss']}")
 
+    # elements of W and U that enter the norms
+    compared = coqui_dmft.product_basis_to_density_density if density_only else (lambda x: x)
+
     if Res['W_iw_data'] is not None:
-        # |Wloc - Wimp| restricted to density-density components (always computed)
-        wloc_dd  = coqui_dmft.product_basis_to_density_density(Input['Wloc_t'])
+        wloc_compared = compared(Input['Wloc_t'])
         wimp_raw = iaft.w_to_tau_phsym(Res["W_iw_data"][0], stats='b')
-        wimp_dd  = wimp_raw if wimp_raw.ndim == 3 else coqui_dmft.product_basis_to_density_density(wimp_raw)
-        norm_grid_w = np.linalg.norm(wloc_dd - wimp_dd, axis=tuple(range(1, wloc_dd.ndim)))
+        wimp_compared = wimp_raw if wimp_raw.ndim == 3 else compared(wimp_raw)
+        diff_wloc = wloc_compared - wimp_compared
+        norm_grid_w = np.linalg.norm(diff_wloc.reshape(len(diff_wloc), -1), axis=1)
         metrics['diff_w'] = float(np.max(np.abs(norm_grid_w)))
         # Only print when screen_type != 'rpa' since diff_w is not expected to converge there
         if Input['screen_type'] != 'rpa':
-            coqui.app_log(1, f"  |Wloc_tau - Wimp_tau| (density-density) = {metrics['diff_w']}")
+            elements = 'density-density' if density_only else 'all elements'
+            coqui.app_log(1, f"  |Wloc_tau - Wimp_tau| ({elements}) = {metrics['diff_w']}")
 
     if prev_u_weiss_iw is not None:
         u_weiss_t      = iaft.w_to_tau_phsym(Input['u_weiss_iw'], stats='b')
@@ -1069,11 +1231,13 @@ def _edmft_convergence_check(coqui_mpi, imp_index, Input, Res, iaft,
             u_weiss_dd      = u_weiss_t
             u_weiss_prev_dd = u_weiss_prev_t
         else:
-            u_weiss_dd      = coqui_dmft.product_basis_to_density_density(u_weiss_t)
-            u_weiss_prev_dd = coqui_dmft.product_basis_to_density_density(u_weiss_prev_t)
-        norm_grid_uw = np.linalg.norm(u_weiss_dd - u_weiss_prev_dd, axis=tuple(range(1, u_weiss_dd.ndim)))
+            u_weiss_dd      = compared(u_weiss_t)
+            u_weiss_prev_dd = compared(u_weiss_prev_t)
+        diff_uw = u_weiss_dd - u_weiss_prev_dd
+        norm_grid_uw = np.linalg.norm(diff_uw.reshape(len(diff_uw), -1), axis=1)
         metrics['diff_u_weiss'] = float(np.max(np.abs(norm_grid_uw)))
-        coqui.app_log(1, f"  |u_weiss_tau - u_weiss_prev_tau| (dd)   = {metrics['diff_u_weiss']}")
+        tag = '(dd)' if density_only else '(all)'
+        coqui.app_log(1, f"  |u_weiss_tau - u_weiss_prev_tau| {tag:7s} = {metrics['diff_u_weiss']}")
 
     coqui.app_log(1, "")
     return metrics
@@ -1126,6 +1290,8 @@ def solve_impurities_from_chkpt(coqui_mpi, *, dmft_iteration=-1, imp_indices=Non
     
     imp_params = params.pop('impurity')
     imp_iaft_params = imp_params.pop('iaft', {})
+    if imp_params.pop('impurity_channels') != 'density':
+        raise NotImplementedError("solve_impurities_from_chkpt: edmft.impurity_channels = \"all\" is not supported")
 
     # Scale Monte-Carlo cycle counts by MPI communicator size.
     solver_params_list = _normalize_solver_params_list(
@@ -1171,41 +1337,13 @@ def solve_impurities_from_chkpt(coqui_mpi, *, dmft_iteration=-1, imp_indices=Non
             iaft.check_leakage(Input['delta_iw'], 'f', 'delta', w_input=True)
             iaft.check_leakage_phsym(Input['u_weiss_iw'], 'b', 'u_weiss', w_input=True)
 
-        # Convert CoQuí outputs to TRIQS containers
-        h0, delta_iw, h_int, u_weiss_iw = coqui_dmft.to_triqs_containers(
-            Input['h0'], Input['delta_iw'], Input['Vloc'], Input['u_weiss_iw'],
-            iaft, gf_struct = Input['gf_struct'],
-            triqs_iw_mesh = {
-                "dlr_wmax": imp_iaft_params.get('wmax', iaft.wmax), 
-                "dlr_eps": imp_iaft_params.get('eps', iaft.eps)
-            },
-            density_hamiltonian = True, real_hamiltonian = True,
-            screen_j_in_u_dd = solver_params.get('screen_j', False)
-        )
-
-        # Analyze block symmetry
-        if solver_params.get('degenerate_blk') is None and solver_params.get('degenerate_blk_thresh'):
-            coqui.app_log(2, "Analyzing block symmetries via the hybridization function...\n")
-            solver_params['degenerate_blk'] = modest.analyze_degenerate_blocks(
-                delta_iw, threshold=solver_params['degenerate_blk_thresh']
-            )
-        degenerate_blk = solver_params.get('degenerate_blk')
-        if degenerate_blk is not None:
-            coqui_dmft.print_degenerate_blks(degenerate_blk, Input['gf_struct'])
-            delta_iw   = modest.symmetrize(delta_iw, degenerate_blk)
-            h0         = coqui_dmft.symmetrize_h0_op(h0, degenerate_blk, Input['gf_struct'])
-            h_int      = coqui_dmft.symmetrize_h_int_op(h_int, degenerate_blk, Input['gf_struct'])
-            u_weiss_iw = coqui_dmft.symmetrize_blk2_gf(u_weiss_iw, degenerate_blk, Input['gf_struct'])
-
-        mu_imp_predicted = _stored_mu_imp_for_resolve(solver_params, stored_mu_imp[imp_index], dmft_iteration)
+        mu_imp = _stored_mu_imp_for_resolve(solver_params, stored_mu_imp[imp_index], dmft_iteration)
 
         # Call impurity solver, and store sigma_imp, vhf_imp, and pi_imp in "Res"
-        Res = _solver_inner_loop(coqui_mpi, h0, delta_iw, u_weiss_iw, h_int, Input['density'],
-                                 mu_imp_predicted=mu_imp_predicted, **solver_params)
-
-        # convert from triqs Gf to numpy arrays and ir mesh
-        Res.update(coqui_dmft.imp_results_to_raw_data(
-            Res['G_iw'], Res['Sigma_iw'], Res['W_iw'], Res['Pi_iw'], iaft)
+        Res = _solve_impurity_ctseg(
+            coqui_mpi, Input, solver_params, iaft,
+            {"dlr_wmax": imp_iaft_params.get('wmax', iaft.wmax), "dlr_eps": imp_iaft_params.get('eps', iaft.eps)},
+            mu_imp
         )
 
         # Causal projection

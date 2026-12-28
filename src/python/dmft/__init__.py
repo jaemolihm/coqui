@@ -28,6 +28,7 @@ try:
   from .triqs_utils import *
   from .chemical_potential import *
   from .weiss import *
+  from .site_symmetry import *
   from .lr_weiss import *
   from .impurity_block_map import ImpurityBlockMap
   from .lr_scf_driver import *

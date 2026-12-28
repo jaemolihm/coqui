@@ -1,0 +1,657 @@
+"""
+==========================================================================
+CoQuí: Correlated Quantum ínterface
+
+Copyright (c) 2022-2026 Simons Foundation & The CoQuí developer team
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==========================================================================
+"""
+"""
+impurity_channels = "all": the functions of GW+EDMFT between all orbital pairs, on small synthetic shells of three orbitals.
+The interaction and the screening are positive matrices in the symmetric pairs, the orbital axes turned by an orthogonal
+matrix, so that densities and pairs mix.
+"""
+
+import os
+import shutil
+
+import h5py
+import numpy as np
+import pytest
+
+pytest.importorskip("triqs", reason="triqs is required for dmft tests")
+modest_embedding = pytest.importorskip("triqs_modest.embedding", reason="triqs_modest is required")
+Embedding, ImpBlockT = modest_embedding.Embedding, modest_embedding.ImpBlockT
+
+import coqui
+import coqui.dmft
+from h5 import HDFArchive
+from coqui.utils.imag_axes_ft import IAFT
+from coqui.utils.tests.test_coqui_env import mpi
+from coqui.mean_field.tests.test_qe import utest_filename
+from coqui.dmft import dmft_state, io as dmft_io, scf_driver, site_symmetry, weiss
+from coqui.dmft.dmft_state import mix_polarization
+from coqui.dmft.triqs_utils import blk_arr_to_arr
+
+NORB = 3
+# Monte-Carlo parameters of CT-SEG that pass the checks; no test runs it
+CTSEG_CYCLES = {"n_cycles": 4, "n_warmup_cycles": 1, "length_cycle": 1}
+
+
+def rel(a, b):
+    return np.linalg.norm(a - b) / np.linalg.norm(b)
+
+
+def rotation(angle=0.4, axis=(1.0, 2.0, 3.0)):
+    """Orthogonal matrix of the rotation by angle around axis."""
+    n = np.array(axis) / np.linalg.norm(axis)
+    K = np.array([[0, -n[2], n[1]], [n[2], 0, -n[0]], [-n[1], n[0], 0]])
+    return np.eye(3) + np.sin(angle) * K + (1 - np.cos(angle)) * K @ K
+
+
+def turned(O, X, nidx):
+    """X with its last nidx orbital axes turned by O."""
+    for axis in range(X.ndim - nidx, X.ndim):
+        X = np.moveaxis(np.tensordot(O, X, axes=(1, axis)), 0, axis)
+    return X
+
+
+def positive_pair_matrix(rng, scale):
+    """[a][b][c][d] = sum Lambda_A,ab M_AB Lambda_B,cd with a positive M in the symmetric pairs."""
+    Lambda = weiss.symmetric_pairs(NORB)
+    X = rng.standard_normal((len(Lambda), len(Lambda)))
+    M = scale * (X @ X.T + len(Lambda) * np.eye(len(Lambda))) / len(Lambda)
+    return np.einsum('Aab,AB,Bcd->abcd', Lambda, M, Lambda)
+
+
+@pytest.fixture(scope="module")
+def shell():
+    """Interaction, dynamic screened interaction and local Green's function of a shell of low symmetry."""
+    pytest.importorskip("coqui._lib.iaft_module")
+    rng = np.random.default_rng(5)
+    iaft = IAFT(beta=10.0, wmax=10.0, prec="medium", basis="dlr", verbose=False)
+    V = positive_pair_matrix(rng, 1.0)
+    W_screen = positive_pair_matrix(rng, 0.2)
+    nu = iaft.wn_mesh('b', positive_only=True) * np.pi / iaft.beta
+    W_w = -np.einsum('w,abcd->wabcd', 4.0 / (nu**2 + 4.0), W_screen)
+    # G(tau) = -exp(-tau e) / (1 + exp(-beta e)) of a level e with its axes turned
+    e = np.array([-0.3, 0.1, 0.5])
+    tau = iaft.tau_mesh('f')
+    G_diag = -np.exp(-np.outer(tau, e)) / (1 + np.exp(-iaft.beta * e))
+    G_t = turned(rotation(0.9, (0, 1, 1)), np.einsum('ta,ab->tab', G_diag, np.eye(NORB)), 2)
+    G_t = np.stack([G_t, G_t], axis=1).astype(complex)
+    return dict(iaft=iaft, V=V.astype(complex), W_w=W_w.astype(complex), G_t=G_t)
+
+
+def test_symmetric_pairs():
+    # orthonormal, symmetric, the densities first
+    Lambda = weiss.symmetric_pairs(NORB)
+    assert Lambda.shape == (6, NORB, NORB)
+    assert rel(np.einsum('Aab,Bab->AB', Lambda, Lambda), np.eye(6)) < 1e-14
+    assert np.array_equal(Lambda, np.swapaxes(Lambda, 1, 2))
+    assert np.array_equal(Lambda[:NORB], [np.outer(x, x) for x in np.eye(NORB)])
+
+
+def pi_dc_and_u(shell, G_t, V, W_w):
+    iaft = shell["iaft"]
+    Pi = iaft.tau_to_w_phsym(weiss.eval_pi_rpa(G_t, density_only=False), stats='b')
+    return Pi, weiss.compute_weiss_boson_w(V, W_w, Pi)
+
+
+def test_weiss_interaction_of_all_pairs_is_covariant(shell):
+    # Pi_dc and U of the turned shell are the turned Pi_dc and U; elements between densities and pairs do not vanish
+    O = rotation()
+    Pi, U = pi_dc_and_u(shell, shell["G_t"], shell["V"], shell["W_w"])
+    Pi_o, U_o = pi_dc_and_u(shell, turned(O, shell["G_t"], 2), turned(O, shell["V"], 4), turned(O, shell["W_w"], 4))
+    assert rel(Pi_o, turned(O, Pi, 4)) < 1e-12
+    assert rel(U_o, turned(O, U, 4)) < 1e-12
+    assert np.max(np.abs(U_o[0, 0, 0, 1, 2])) > 1e-3 * np.max(np.abs(U_o[0]))
+
+
+def test_fill_pairs_with_bubble(shell):
+    # densities of the input, all other elements from the bubble of G
+    iaft = shell["iaft"]
+    bubble = iaft.tau_to_w_phsym(weiss.eval_pi_rpa(shell["G_t"], density_only=False), stats='b')
+    Pi_dd = np.random.default_rng(1).standard_normal((bubble.shape[0], NORB, NORB))
+    Pi = weiss.fill_pairs_with_bubble(Pi_dd, shell["G_t"], iaft)
+    assert np.array_equal(weiss.product_basis_to_density_density(Pi), Pi_dd)
+    others = ~weiss.density_density_to_product_basis(np.ones((NORB, NORB))).astype(bool)
+    assert np.array_equal(Pi[:, others], bubble[:, others])
+    assert np.array_equal(weiss.product_basis_to_density_density(weiss.fill_pairs_with_bubble(None, shell["G_t"], iaft)),
+                          np.zeros_like(Pi_dd))
+
+
+def test_replace_antisymmetric_pairs():
+    # symmetric pairs of Pi_imp, everything else of Pi_dc
+    rng = np.random.default_rng(3)
+    Pi_imp, Pi_dc = (rng.standard_normal((2,) + (NORB,) * 4) for _ in range(2))
+    Pi = weiss.replace_antisymmetric_pairs(Pi_imp, Pi_dc)
+    assert rel(weiss.symmetric_pair_part(Pi), weiss.symmetric_pair_part(Pi_imp)) < 1e-14
+    assert rel(Pi - weiss.symmetric_pair_part(Pi), Pi_dc - weiss.symmetric_pair_part(Pi_dc)) < 1e-14
+
+
+def test_mix_polarization():
+    # x = 1 and x = 0 give the new and the previous Pi; for a Pi diagonal in the symmetric pairs, P is the inverse of the
+    # mean inverse
+    rng = np.random.default_rng(4)
+    new, prev = (-np.array([positive_pair_matrix(rng, 1.0), positive_pair_matrix(rng, 2.0)]) + 0j for _ in range(2))
+    assert rel(mix_polarization(new, prev, 1.0), new) < 1e-12
+    assert rel(mix_polarization(new, prev, 0.0), prev) < 1e-12
+    Lambda = weiss.symmetric_pairs(NORB)
+    a, b = -(1 + rng.random((2, 6)))
+    diagonal = lambda x: np.einsum('Aab,A,Acd->abcd', Lambda, x, Lambda)[None] + 0j
+    assert rel(mix_polarization(diagonal(a), diagonal(b), 0.3), diagonal(1 / (0.3 / a + 0.7 / b))) < 1e-12
+
+
+def test_pi_dc_of_one_level():
+    # Pi_dc of one level e, both spins: -2 beta f (1 - f) at nu = 0, zero at all other frequencies
+    pytest.importorskip("coqui._lib.iaft_module")
+    iaft = IAFT(beta=10.0, wmax=10.0, prec="high", basis="dlr", verbose=False)
+    e = 0.15
+    G = -np.exp(-iaft.tau_mesh('f') * e) / (1 + np.exp(-iaft.beta * e))
+    G_t = np.stack([G, G], axis=1)[:, :, None, None].astype(complex)
+    nw = len(iaft.wn_mesh('b', positive_only=True))
+    U_iw = np.zeros((nw, 1, 1, 1, 1), complex)
+    V = np.ones((1, 1, 1, 1), complex)
+    W_t = iaft.w_to_tau_phsym(U_iw, stats='b')
+    f = 1 / (np.exp(iaft.beta * e) + 1)
+    expected = np.where(iaft.wn_mesh('b', positive_only=True) == 0, -2 * iaft.beta * f * (1 - f), 0.0)
+    for density_only in (True, False):
+        Pi = weiss.solve_gw_dc(G_t, V, W_t, U_iw, iaft, density_only=density_only)["Pi_iw_dc_data"]
+        assert rel(Pi.reshape(nw), expected) < 1e-8
+
+
+def test_solve_all_pairs():
+    # a two-fold rotation about (1, 2, 3): the solver gets h0 - mu_imp, its G, Sigma and Pi are stored averaged, its
+    # densities as they are (an invariant density matrix has off-diagonal elements, without which the average of the
+    # diagonal is wrong)
+    pytest.importorskip("coqui._lib.iaft_module")
+    iaft = IAFT(beta=10.0, wmax=10.0, prec="medium", basis="dlr", verbose=False)
+    symmetry = site_symmetry.close_group([rotation(np.pi)])
+    average = site_symmetry.average_over_symmetry
+    n = np.array([[0.278, 0.348, 0.374], [0.4, 0.3, 0.2]])
+    nw_f = len(iaft.wn_mesh('f'))
+    nw_b = len(iaft.wn_mesh('b', positive_only=True))
+    rng = np.random.default_rng(8)
+    one_body = rng.standard_normal((nw_f, 2, 3, 3))
+    Pi = np.array([-positive_pair_matrix(rng, 1.0) for _ in range(nw_b)])
+    got = {}
+
+    def solver(iaft, h0, delta_iw, V, U_iw, *, symmetry, density):
+        got["h0"] = h0
+        return {"G_iw": one_body, "Sigma_infty": one_body[0], "Sigma_iw": 2 * one_body, "Pi_iw": Pi, "density": n}
+
+    V = average(positive_pair_matrix(rng, 1.0), symmetry, pairs=True)
+    h0 = average(rng.standard_normal((2, 3, 3)), symmetry) + 0j
+    zero = np.zeros((2, 3, 3), complex)
+    Input = {"gf_struct": [("up", 3), ("down", 3)], "h0": h0, "Hloc": zero, "delta_iw": np.zeros((nw_f, 2, 3, 3), complex),
+             "Vloc": V.astype(complex), "Wloc_t": np.zeros((3,) + (3,) * 4, complex),
+             "u_weiss_iw": np.zeros((nw_b,) + (3,) * 4, complex), "density": 1.0}
+    results = scf_driver._solve_impurity_all_pairs(solver, Input, iaft, symmetry, {}, mu_imp=0.3)
+    assert rel(got["h0"], h0.real - 0.3 * np.eye(3)) < 1e-14
+    assert np.array_equal(results["orbital_occupations"], n) and results["density"] == n.sum()
+    gf_struct = Input["gf_struct"]
+    for key, X in (("G_iw_data", one_body), ("Sigma_iw_data", 2 * one_body)):
+        assert rel(average(X, symmetry), X) > 1e-2, key
+        assert rel(blk_arr_to_arr(results[key], gf_struct), average(X, symmetry)) < 1e-12, key
+    assert rel(np.array(results["Sigma_infty"]), average(one_body[0], symmetry)) < 1e-12
+    assert rel(average(Pi, symmetry, pairs=True), Pi) > 1e-2
+    assert rel(results["Pi_iw_data"][0], average(Pi, symmetry, pairs=True)) < 1e-12
+
+
+def test_mix_polarization_warns(monkeypatch):
+    # a pair without polarizability: the inverse mixing is ill defined
+    warnings = []
+    monkeypatch.setattr(dmft_state, "app_log", lambda level, text: warnings.append(text))
+    Lambda = weiss.symmetric_pairs(NORB)
+    Pi = lambda values: np.einsum('Aab,A,Acd->abcd', Lambda, values, Lambda)[None] + 0j
+    a = -np.arange(1.0, 7.0)
+    mix_polarization(Pi(a), Pi(2 * a), 0.5)
+    assert not warnings
+    empty = np.where(np.arange(6) == 5, -1e-9, a)
+    mix_polarization(Pi(empty), Pi(empty), 0.5)
+    assert len(warnings) == 1 and "mix_polarization" in warnings[0]
+
+
+def test_embed_all_pairs_on_equivalent_shells():
+    # two equivalent shells of three orbitals with one block per orbital: the merged embedding keeps every element of a
+    # one-body quantity, and embed_impurities passes a Pi with four orbital axes to both shells
+    psi = np.empty((6, 2), dtype=object)
+    for alpha in range(6):
+        for sigma in range(2):
+            psi[alpha, sigma] = ImpBlockT(0, alpha % 3, sigma)
+    fine = Embedding([1] * 6, [[1, 1, 1]], psi, ["up", "down"])
+    one = fine.merge_embed_block_by_imp
+    two = one.slice_sigma
+    rng = np.random.default_rng(0)
+    rand = lambda *shape: rng.standard_normal(shape) + 1j * rng.standard_normal(shape)
+    X = np.zeros((4, 6, 6), complex)
+    X[:, :3, :3] = X[:, 3:, 3:] = rand(4, 3, 3)
+    blocks = one.extract([X, 2 * X])
+    assert [b.shape for b in blocks[0]] == [(4, 3, 3), (4, 3, 3)]
+    assert rel(one.embed(blocks)[0], X) < 1e-15
+    # the merged block is made of the blocks of the finer structure in their order
+    diagonal = np.zeros_like(X)
+    for a in range(6):
+        diagonal[:, a, a] = X[:, a, a]
+    fine_struct = fine.imp_block_structure[0]
+    merged_blocks, fine_blocks = one.extract([diagonal, diagonal])[0], fine.extract([diagonal, diagonal])[0]
+    assert np.array_equal(np.diagonal(merged_blocks[0], axis1=1, axis2=2),
+                          np.diagonal(blk_arr_to_arr(fine_blocks, fine_struct)[:, 0], axis1=1, axis2=2))
+
+    Pi = rand(2, 3, 3, 3, 3)
+    result = {
+        "Sigma_iw_data": blocks[0], "Sigma_infty": [b[0] for b in blocks[0]], "Pi_iw_data": [Pi],
+        "Sigma_iw_dc_data": blocks[0], "Sigma_infty_dc": [b[0] for b in blocks[0]], "Pi_iw_dc_data": [2 * Pi],
+    }
+    _, _, pi = weiss.embed_impurities(one, two, [result])
+    for key, factor in (("imp", 1), ("dc", 2)):
+        assert np.array_equal(pi[key][:, :3, :3, :3, :3], factor * Pi)
+        assert np.array_equal(pi[key][:, 3:, 3:, 3:, 3:], factor * Pi)
+        assert np.all(pi[key][:, :3, :3, 3:, 3:] == 0)
+
+
+def test_close_group_and_average():
+    # the cubic t2g shell: the sign changes of two orbitals and the permutations generate 24 signed permutation matrices,
+    # which leave only Kanamori-like elements; non-orthogonal generators are refused
+    cyclic = np.eye(3)[[1, 2, 0]]
+    swap = np.eye(3)[[1, 0, 2]]
+    group = site_symmetry.close_group([cyclic, swap, np.diag([-1.0, -1.0, 1.0])])
+    assert group.shape == (24, 3, 3)
+    assert np.array_equal(group[0], np.eye(3))
+    rng = np.random.default_rng(6)
+    X = site_symmetry.average_over_symmetry(rng.standard_normal((3, 3)), group)
+    assert rel(X, X[0, 0] * np.eye(3)) < 1e-14
+    X = site_symmetry.average_over_symmetry(rng.standard_normal((3,) * 4), group, pairs=True)
+    assert abs(X[0, 0, 0, 1]) < 1e-14 and abs(X[0, 0, 1, 2]) < 1e-14
+    assert abs(X[0, 0, 0, 0] - X[2, 2, 2, 2]) < 1e-14 and abs(X[0, 1, 0, 1] - X[1, 2, 1, 2]) < 1e-14
+    with pytest.raises(ValueError, match="not orthogonal"):
+        site_symmetry.close_group([2 * np.eye(3)])
+    with pytest.raises(ValueError, match="finite group"):
+        angle = 1.0
+        site_symmetry.close_group([[[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]]])
+
+
+def test_screened_from_polarization_inverts_the_weiss_field(shell):
+    # U = W (1 + Pi W)^-1 of W_imp(U, Pi) is U again, for a U that is singular in the pairs
+    iaft = shell["iaft"]
+    Pi, U = pi_dc_and_u(shell, shell["G_t"], shell["V"], shell["W_w"])
+    W, chi = weiss.screened_from_polarization(shell["V"], U, Pi)
+    assert rel(weiss.compute_weiss_boson_w(shell["V"], W, Pi), U) < 1e-7
+    # Pi = chi (U chi - 1)^-1
+    Us, Ps, Cs = (x.reshape(-1, 9, 9) for x in (shell["V"] + U, Pi, chi))
+    assert rel(Cs @ np.linalg.inv(Us @ Cs - np.eye(9)), Ps) < 1e-10
+
+
+def normalize(params, channels="density"):
+    return dmft_io._normalize_solver_params_list([params], 4, channels)
+
+
+@pytest.mark.parametrize("call, message", [
+    (lambda tmp: normalize({"degenerate_blk": [[0, 1]]}, "all"), "degenerate_blk"),
+    (lambda tmp: normalize({"screen_j": True}, "all"), "screen_j"),
+    (lambda tmp: normalize({"causal_projection": {"w0_treatment_for_pi": "flatten"}}, "all"), "causal_projection"),
+    (lambda tmp: normalize({"chemical_potential": {"tolerance": 0.1}}, "all"), "chemical_potential"),
+    (lambda tmp: normalize({"site_symmetry": [np.eye(3)]}), "site_symmetry"),
+])
+def test_refused_options(tmp_path, call, message):
+    with pytest.raises(ValueError, match=message):
+        call(tmp_path)
+
+
+def test_accepted_options():
+    params = {"solver_option": "x", "chemical_potential": {"update": "predict"}, "n_cycles": 100}
+    assert normalize(params, "all")[0] == params
+
+
+# ---------------------------------------------------------------------------------------------------------
+# run_gw_edmft with a solver passed in, on the t2g shell of SrVO3 (2 x 2 x 2), with the THC symmetry path (thc_symmetry)
+# ---------------------------------------------------------------------------------------------------------
+
+PREFIX = "svo_pairs"
+# the THC build, the GW steps and W_loc on the symmetry path
+SYMMETRY = {"thc_symmetry": True}
+
+
+def t2g_embedding():
+    psi = np.empty((3, 2), dtype=object)
+    for alpha in range(3):
+        for sigma in range(2):
+            psi[alpha, sigma] = ImpBlockT(0, alpha, sigma)
+    return Embedding([1] * 3, [[1, 1, 1]], psi, ["up", "down"])
+
+
+@pytest.fixture(scope="module")
+def svo(mpi):
+    """
+    scGW checkpoints of one iteration (one for each div_treatment, which a restart cannot change), the THC object and the
+    projectors of the t2g shell.
+    """
+    pytest.importorskip("coqui._lib.iaft_module")
+    modest = pytest.importorskip("triqs_modest")
+    outdir, prefix = utest_filename("qe_svo222_sym")
+    # 38 bands, the most of the 40 that split no multiplet: the symmetry path needs closed multiplets
+    mf = coqui.make_mf(mpi, {"prefix": prefix, "outdir": outdir, "filetype": "h5", "nbnd": 38}, "qe")
+    thc = coqui.make_thc_coulomb(mf, {"storage": "incore", "thresh": 1e-4, "ecut": mf.ecutwfc() * 1.5, "init": True,
+                                      **SYMMETRY})
+    start = {div: os.path.abspath(f"{PREFIX}_start_{div}") for div in ("gygi", "yukawa", "ignore_g0")}
+    for div, folder in start.items():
+        if mpi.root():
+            shutil.rmtree(folder, ignore_errors=True)
+            os.makedirs(folder)
+        mpi.barrier()
+        coqui.run_gw({"restart": False, "output": f"{folder}/{PREFIX}", "niter": 1, "beta": 100, "iaft": {"prec": "high"},
+                      "iter_alg": {"alg": "damping", "mixing": 0.7}, "div_treatment": div, **SYMMETRY}, h_int=thc)
+        mpi.barrier()
+    wan_h5 = coqui.TEST_INPUT_DIR + "qe/svo_kp222_nbnd40/mlwf/svo.mlwf.h5"
+    proj_info = coqui.dmft.get_proj_info(modest.make_one_body_elements_gw(wan_h5).P)
+    yield {"thc": thc, "start": start, "proj_info": proj_info}
+    if mpi.root():
+        for folder in [*start.values(), *(f"{PREFIX}_{x}" for x in ("scgw", "dc", "turned", "one", "two", "density"))]:
+            shutil.rmtree(folder, ignore_errors=True)
+    mpi.barrier()
+
+
+def copy_of_start(mpi, svo, name, div_treatment="gygi"):
+    folder = os.path.abspath(f"{PREFIX}_{name}")
+    if mpi.root():
+        shutil.rmtree(folder, ignore_errors=True)
+        shutil.copytree(svo["start"][div_treatment], folder)
+    mpi.barrier()
+    return folder
+
+
+class DoubleCountingSolver:
+    """
+    Stand-in for an impurity solver: the GW double counting of the G_loc and W_loc of the running iteration (recorded from
+    the calls of the driver), times scale. With scale = 1, Sigma_imp = Sigma_dc and Pi_imp = Pi_dc.
+    """
+
+    def __init__(self, monkeypatch, scale=1.0):
+        self.scale, self.calls = scale, []
+        gf, interactions = coqui.downfold_local_gf, scf_driver._local_interactions
+
+        def record_gf(*args, **kwargs):
+            result = gf(*args, **kwargs)
+            self.G_t = result[1] if result[1].shape[1] == 2 else np.repeat(result[1], 2, axis=1)
+            return result
+
+        def record_interactions(*args, **kwargs):
+            result = interactions(*args, **kwargs)
+            self.W_t = weiss.chemistry_to_product_basis(result[1])
+            return result
+
+        monkeypatch.setattr(coqui, "downfold_local_gf", record_gf)
+        monkeypatch.setattr(scf_driver, "_local_interactions", record_interactions)
+
+    def __call__(self, iaft, h0, delta_iw, V, U_iw, *, symmetry, density, **parameters):
+        self.calls.append(dict(h0=h0, delta_iw=delta_iw, V=V, U_iw=U_iw, symmetry=symmetry, parameters=parameters))
+        dc = weiss.solve_gw_dc(self.G_t, V, self.W_t, U_iw, iaft, density_only=False)
+        Sigma_infty, Sigma = self.scale * dc["Sigma_infty_dc"], self.scale * dc["Sigma_iw_dc_data"]
+        iw = 1j * iaft.wn_mesh('f')[:, None, None, None] * np.pi / iaft.beta * np.eye(V.shape[0])
+        rho = -iaft.tau_interpolate(self.G_t, iaft.beta, stats='f')[0]
+        self.calls[-1]["Pi_returned"] = self.scale * dc["Pi_iw_dc_data"].real
+        return {"G_iw": np.linalg.inv(iw - h0 - delta_iw - Sigma_infty - Sigma), "Sigma_infty": Sigma_infty,
+                "Sigma_iw": Sigma, "Pi_iw": self.scale * dc["Pi_iw_dc_data"].real,
+                "density": np.diagonal(rho, axis1=1, axis2=2).real, "note": "kept in memory"}
+
+
+def solver_chkpt(folder):
+    return f"{folder}/{PREFIX}.dmft.h5"
+
+
+# the q = 0 term of the screened head
+YUKAWA = ({"div_treatment": "yukawa"}, {})
+
+
+def gw_edmft_params(folder, impurity, *, niter=1, mixing=1.0, top=(), edmft=()):
+    """Parameters of run_gw_edmft in folder, with the impurity dictionary impurity and additions to the two sections."""
+    params = {"niter": niter, "outdir": folder, "prefix": PREFIX, "iter_alg": {"alg": "damping", "mixing": mixing},
+              **SYMMETRY, "edmft": {"chkpt_h5": solver_chkpt(folder), "impurity": impurity}}
+    params.update(top)
+    params["edmft"].update(edmft)
+    return params
+
+
+def run(mpi, svo, folder, solver, *, niter=1, mixing=1.0, proj_info=None, channels="all", top=(), edmft=(), alg=1):
+    params = gw_edmft_params(folder, {"solver_option": 3}, niter=niter, mixing=mixing, top=top,
+                             edmft={"impurity_channels": channels, **dict(edmft)})
+    scf_driver.run_gw_edmft(svo["thc"], t2g_embedding(), alg, params=params, proj_info=proj_info or svo["proj_info"],
+                            impurity_solver=solver)
+    mpi.barrier()
+
+
+def last_results(folder, group="results", iteration=None):
+    """The arrays of dmft/iter{iteration}/impurity_0/{group} (the last iteration by default)."""
+    with h5py.File(solver_chkpt(folder), "r") as f:
+        it = f["dmft/final_iter"][()] if iteration is None else iteration
+        out = {}
+
+        def read(name, node):
+            if isinstance(node, h5py.Dataset):
+                x = node[()]
+                if np.issubdtype(getattr(x, "dtype", np.dtype(object)), np.number):
+                    out[name] = x[..., 0] + 1j * x[..., 1] if node.attrs.get("__complex__") is not None else x
+
+        f[f"dmft/iter{it}/impurity_0/{group}"].visititems(read)
+    return out
+
+
+def lattice_sigma(folder, group):
+    """Static and dynamic lattice self-energy of the last iteration in scf or embed."""
+    with h5py.File(f"{folder}/{PREFIX}.mbpt.h5", "r") as f:
+        it = f[f"{group}/final_iter"][()]
+        out = {}
+        for name, node in f[f"{group}/iter{it}"].items():
+            if name.startswith(("Sigma_", "F_")) and isinstance(node, h5py.Dataset) and node.dtype == np.float64:
+                x = node[()]
+                out[name] = x[..., 0] + 1j * x[..., 1] if node.attrs.get("__complex__") is not None else x
+    return out
+
+
+@pytest.mark.parametrize("top, edmft, alg", [({}, {}, 1), ({}, {}, 2), (*YUKAWA, 1)],
+                         ids=["gygi", "gygi_fixed_gloc", "yukawa"])
+def test_double_counting_solver_gives_scgw(mpi, svo, monkeypatch, top, edmft, alg):
+    # Sigma_imp = Sigma_dc and Pi_imp = Pi_dc: two cycles of GW+EDMFT are two iterations of scGW
+    div = top.get("div_treatment", "gygi")
+    folder = copy_of_start(mpi, svo, "dc", div)
+    solver = DoubleCountingSolver(monkeypatch)
+    run(mpi, svo, folder, solver, niter=2, top=top, edmft=edmft, alg=alg)
+    monkeypatch.undo()
+    reference = copy_of_start(mpi, svo, "scgw", div)
+    coqui.run_gw({"restart": True, "output": f"{reference}/{PREFIX}", "niter": 2,
+                  "iter_alg": {"alg": "damping", "mixing": 1.0}, **SYMMETRY, **top}, h_int=svo["thc"])
+    mpi.barrier()
+
+    assert len(solver.calls) == 2
+    assert solver.calls[0]["parameters"] == {"solver_option": 3}
+    assert np.array_equal(solver.calls[0]["symmetry"], np.eye(3)[None])
+    results = last_results(folder)
+    assert results["Pi_iw_data/0"].shape[1:] == (3,) * 4
+    assert rel(results["Pi_iw_data/0"], results["Pi_iw_dc_data/0"]) < 1e-8
+    with h5py.File(solver_chkpt(folder), "r") as f:
+        saved = f[f"dmft/iter{f['dmft/final_iter'][()]}/impurity_0/results"]
+        assert saved["impurity_channels"][()].decode() == "all"
+        assert "Chi_iw_data" in saved and "W_iw_data" in saved and "G_iw" not in saved and "note" not in saved
+    lattice, expected = lattice_sigma(folder, "scf"), lattice_sigma(reference, "scf")
+    print("lattice datasets:", {name: rel(lattice[name], expected[name]) for name in expected})
+    assert lattice and lattice.keys() == expected.keys()
+    for name in lattice:
+        assert rel(lattice[name], expected[name]) < 1e-8, name
+
+
+def test_turned_shell_is_covariant(mpi, svo, monkeypatch):
+    # the shell turned by a rotation in the projectors: all local arrays turn with it, the lattice is the same
+    O = rotation()
+    proj = dict(svo["proj_info"])
+    proj["proj_mat"] = np.einsum('ai,skmin->skman', O, proj["proj_mat"])
+    plain, turned_folder = copy_of_start(mpi, svo, "dc"), copy_of_start(mpi, svo, "turned")
+    for folder, proj_info in ((plain, None), (turned_folder, proj)):
+        solver = DoubleCountingSolver(monkeypatch, scale=1.05)
+        run(mpi, svo, folder, solver, niter=2, mixing=0.5, proj_info=proj_info)
+        monkeypatch.undo()
+    a, b = last_results(plain), last_results(turned_folder)
+    for key, nidx in (("Pi_iw_data/0", 4), ("Pi_iw_dc_data/0", 4), ("W_iw_data/0", 4), ("Sigma_iw_data/0", 2),
+                      ("Sigma_infty/0", 2), ("Sigma_iw_dc_data/1", 2)):
+        assert rel(b[key], turned(O, a[key], nidx)) < 1e-8, key
+    a_in, b_in = last_results(plain, "inputs"), last_results(turned_folder, "inputs")
+    for key, nidx in (("Vloc", 4), ("u_weiss_iw", 4), ("delta_iw", 2), ("h0", 2)):
+        assert rel(b_in[key], turned(O, a_in[key], nidx)) < 1e-8, key
+    lattice, expected = lattice_sigma(turned_folder, "embed"), lattice_sigma(plain, "embed")
+    for name in expected:
+        assert rel(lattice[name], expected[name]) < 1e-8, name
+
+
+def test_mixing_of_the_loop(mpi, svo, monkeypatch):
+    # Pi_imp of the solver is mixed by mix_polarization, with Pi_dc in the first iteration and then with the previous one
+    folder = copy_of_start(mpi, svo, "one")
+    solver = DoubleCountingSolver(monkeypatch, scale=1.05)
+    run(mpi, svo, folder, solver, niter=2, mixing=0.4)
+    monkeypatch.undo()
+    stored = [coqui.dmft.read_impurity_chkpt(solver_chkpt(folder), it, read="results")[0] for it in (0, 1)]
+    previous = stored[0]["Pi_iw_dc_data"][0]
+    for call, results in zip(solver.calls, stored):
+        Pi_dc = results["Pi_iw_dc_data"][0]
+        mixed = mix_polarization(call["Pi_returned"] + 0j, previous, 0.4)
+        assert rel(results["Pi_iw_data"][0], weiss.replace_antisymmetric_pairs(mixed, Pi_dc)) < 1e-10
+        previous = results["Pi_iw_data"][0]
+
+
+def test_complex_orbitals_are_refused(mpi, svo, monkeypatch):
+    # (xz + i yz), (xz - i yz): the symmetrization of V_loc and W_loc for real orbitals changes them
+    C = np.array([[1, 1j, 0], [1, -1j, 0], [0, 0, np.sqrt(2)]]) / np.sqrt(2)
+    proj = dict(svo["proj_info"])
+    proj["proj_mat"] = np.einsum('ai,skmin->skman', C, proj["proj_mat"])
+    folder = copy_of_start(mpi, svo, "turned")
+    with pytest.raises(ValueError, match="needs real orbitals"):
+        run(mpi, svo, folder, DoubleCountingSolver(monkeypatch), proj_info=proj)
+
+
+def test_restart(mpi, svo, monkeypatch):
+    # one cycle and a restart give the second iteration of a run of two cycles
+    two, one = copy_of_start(mpi, svo, "two"), copy_of_start(mpi, svo, "one")
+    for folder, niters in ((two, (2,)), (one, (1, 1))):
+        for niter in niters:
+            solver = DoubleCountingSolver(monkeypatch, scale=1.05)
+            run(mpi, svo, folder, solver, niter=niter, mixing=0.5)
+            monkeypatch.undo()
+    a, b = last_results(two), last_results(one)
+    assert a.keys() == b.keys()
+    # a restarted run has no Weiss fields of the previous iteration: their two convergence metrics are -1 there
+    computed = b["convergence"] != -1.0
+    a["convergence"], b["convergence"] = a["convergence"][computed], b["convergence"][computed]
+    for key in a:
+        assert np.linalg.norm(b[key] - a[key]) <= 1e-12 * np.linalg.norm(a[key]), key
+
+
+def run_densities(mpi, svo, folder, monkeypatch, *, niter=1, alg=1, top=(), edmft=(), **impurity):
+    """
+    run_gw_edmft with impurity_channels = "density" and a stand-in for CT-SEG (made-up G, Sigma and Pi); returns the
+    interactions (h_int, u_weiss_iw) that the last impurity solution got. No mixing: the stored results are those of the
+    last inputs.
+    """
+    from triqs.gfs import Gf
+    got = {}
+
+    def ctseg(delta_iw, h0, u_weiss_iw, h_int, **parameters):
+        got.update(h_int=h_int, u_weiss_iw=u_weiss_iw.copy())
+        mesh_b = next(iter(u_weiss_iw))[1].mesh
+        G = delta_iw.copy()
+        for _, block in G:
+            for w in block.mesh:
+                block[w] = 1 / (complex(w.value) - 0.1)
+        Sigma = G.copy()
+        for _, block in Sigma:
+            block.data[:] = 0.01 * block.data
+        pi = Gf(mesh=mesh_b, target_shape=(3, 3))
+        for w in mesh_b:
+            pi[w] = -0.1 / (1 + abs(complex(w.value))**2) * np.eye(3)
+        return {"G_iw": G, "Sigma_iw": Sigma, "Sigma_infty": [np.zeros((1, 1), complex) for _ in G], "Pi_iw": pi,
+                "W_iw": pi.copy(), "Chi_iw": pi.copy(), "orbital_occupations": {n: np.array([0.3]) for n, _ in G},
+                "average_order": 0.0, "average_sign": 1.0}
+
+    monkeypatch.setattr(coqui.dmft.ctseg, "solve_dynamic_imp", ctseg)
+    params = gw_edmft_params(folder, {**CTSEG_CYCLES, **impurity}, niter=niter, top=top, edmft=edmft)
+    scf_driver.run_gw_edmft(svo["thc"], t2g_embedding(), alg, params=params, proj_info=svo["proj_info"])
+    mpi.barrier()
+    monkeypatch.undo()
+    return got
+
+
+def test_densities_continued_with_all_pairs(mpi, svo, monkeypatch):
+    # a loop with densities goes on with "all": Pi_imp - Pi_dc stays, the pairs of both start from the bubble of G_loc
+    folder = copy_of_start(mpi, svo, "density")
+
+    run_densities(mpi, svo, folder, monkeypatch)
+    results, inputs = coqui.dmft.read_impurity_chkpt(solver_chkpt(folder), read="both")
+    results, inputs = results[0], inputs[0]
+    expected = results["Pi_iw_data"][0] - results["Pi_iw_dc_data"][0]
+    assert expected.ndim == 3 and np.linalg.norm(expected) > 1e-3
+    merged = t2g_embedding().merge_embed_block_by_imp.imp_block_structure[0]
+    iaft = IAFT.from_coqui_chkpt(solver_chkpt(folder), verbose=False)
+    dmft_state._all_pairs_from_densities(results, inputs, iaft, merged)
+    difference = results["Pi_iw_data"][0] - results["Pi_iw_dc_data"][0]
+    assert np.array_equal(difference, weiss.density_density_to_product_basis(expected))
+
+    solver = DoubleCountingSolver(monkeypatch)
+    run(mpi, svo, folder, solver, mixing=1.0)
+    monkeypatch.undo()
+    completed = last_results(folder)
+    assert completed["Pi_iw_data/0"].shape[1:] == (3,) * 4
+    assert completed["Sigma_iw_data/0"].shape[1:] == (3, 3)
+
+
+def local_sigma(folder, proj_info):
+    """sum_k P(k) Sigma(tau, k) P(k)^dagger / N_k [t][a][b] of the first iteration of the GW checkpoint in folder."""
+    with h5py.File(f"{folder}/{PREFIX}.mbpt.h5", "r", locking=False) as f:
+        kp_to_ibz, time_reversed = f["system/kp_to_ibz"][()], f["system/k_trev"][()]
+        Sigma = f["scf/iter1/Sigma_tskij"][:, 0] @ [1, 1j]
+    P = np.asarray(proj_info["proj_mat"])[:, 0, 0]                                      # [k][a][band]
+    windows = np.asarray(proj_info["band_window"])[0] - [1, 0]
+    out = 0
+    for k, j in enumerate(kp_to_ibz):
+        X = Sigma[:, j][:, slice(*windows[k]), slice(*windows[k])]
+        out = out + P[k] @ (np.swapaxes(X, -2, -1) if time_reversed[k] else X) @ P[k].conj().T
+    return out / len(kp_to_ibz)
+
+
+@pytest.mark.parametrize("div_treatment", ["gygi", "yukawa"])
+def test_q0_term_of_sigma_dc_is_that_of_sigma_gw(mpi, svo, div_treatment):
+    # one G (that of the mean field): what the q = 0 term adds to the local Sigma_GW is what it adds to Sigma_dc through
+    # W_loc
+    Sigma_gw, Sigma_dc = {}, {}
+    for div in (div_treatment, "ignore_g0"):
+        folder = copy_of_start(mpi, svo, "dc", div)
+        gloc_params = {"outdir": folder, "prefix": PREFIX, "greens_func_source": "scf", "greens_func_iteration": 0}
+        G_t = coqui.downfold_local_gf(svo["thc"].mf(), gloc_params, projector_info=svo["proj_info"])[1]
+        W_t = coqui.downfold_coulomb(
+            svo["thc"], {**gloc_params, "screen_type": "rpa", "div_treatment": div, "output_in_tau": True, **SYMMETRY},
+            projector_info=svo["proj_info"])[1]
+        Sigma_dc[div] = weiss.eval_gw_dc_t(G_t, weiss.chemistry_to_product_basis(W_t))[:, 0]
+        Sigma_gw[div] = local_sigma(folder, svo["proj_info"])
+        mpi.barrier()
+    difference = Sigma_gw[div_treatment] - Sigma_gw["ignore_g0"]
+    assert np.linalg.norm(difference) > 1e-3 * np.linalg.norm(Sigma_gw["ignore_g0"])
+    error = rel(Sigma_dc[div_treatment] - Sigma_dc["ignore_g0"], difference)
+    print(f"q = 0 term, {div_treatment}: relative difference {error:.2e}")
+    assert error < 1e-3
+
+
+def test_run_refusals(mpi, svo):
+    folder = copy_of_start(mpi, svo, "density")
+    with pytest.raises(ValueError, match="needs impurity_solver"):
+        run(mpi, svo, folder, None)
+    with pytest.raises(ValueError, match="only with"):
+        scf_driver.run_gw_edmft(svo["thc"], t2g_embedding(), params=gw_edmft_params(folder, CTSEG_CYCLES),
+                                proj_info=svo["proj_info"], impurity_solver=print)

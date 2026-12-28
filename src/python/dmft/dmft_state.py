@@ -25,7 +25,8 @@ import triqs.utility.mpi as mpi
 from h5 import HDFArchive
 
 from coqui.utils.imag_axes_ft import IAFT
-from coqui.dmft.weiss import embed_impurities
+from coqui.dmft.triqs_utils import blk_arr_to_arr, arr_to_blk_arr
+from coqui.dmft.weiss import embed_impurities, fill_pairs_with_bubble, replace_antisymmetric_pairs, symmetric_pairs
 import coqui.dmft.io as dmft_io
 from coqui import app_log
 
@@ -64,6 +65,50 @@ def _mix_into(curr, prev, mixing_factor=0.7):
     curr *= mixing_factor
     curr += (1 - mixing_factor) * prev
     return
+
+
+def mix_polarization(Pi_new, Pi_prev, mixing):
+    """
+    Mixing of Pi^-1 as a matrix in the symmetric pairs (symmetric_pairs), P = [x P_new^-1 + (1 - x) P_prev^-1]^-1 with x =
+    mixing, at each frequency of Pi [w][a][b][c][d]. Used by damp_impurity_results for impurity_channels = "all": Pi has
+    poles where an eigenvalue of W_imp changes sign, which a linear mixing does not pass. The result has symmetric pairs
+    only; the fixed point is that of the linear mixing.
+    """
+    Lambda = symmetric_pairs(Pi_new.shape[-1])
+    # 1. P_AB = sum Lambda_A,ab Pi_abcd Lambda_B,cd
+    P_new, P_prev = (np.einsum('Aab,wabcd,Bcd->wAB', Lambda, Pi, Lambda, optimize=True) for Pi in (Pi_new, Pi_prev))
+    # 2. P = [x P_new^-1 + (1 - x) P_prev^-1]^-1
+    P = np.linalg.inv(mixing * np.linalg.inv(P_new) + (1 - mixing) * np.linalg.inv(P_prev))
+    # an eigenvalue near zero, or a number of positive ones that neither input has: the inverses are then ill defined
+    E, E_new, E_prev = (np.linalg.eigvalsh(0.5 * (X + np.swapaxes(X, -2, -1).conj())) for X in (P, P_new, P_prev))
+    small = np.abs(E).min(axis=1) < 1e-6 * np.abs(E).max(axis=1)
+    n_positive = (E > 0).sum(axis=1)
+    changed = (n_positive != (E_new > 0).sum(axis=1)) & (n_positive != (E_prev > 0).sum(axis=1))
+    if np.any(small | changed):
+        app_log(1, f"[WARNING] mix_polarization: the mixed Pi has an eigenvalue near zero (at {int(small.sum())} "
+                   f"frequencies) or of changed sign (at {int(changed.sum())}); the inverse mixing may not be reliable.\n")
+    # 3. Pi_abcd = sum Lambda_A,ab P_AB Lambda_B,cd
+    return np.einsum('Aab,wAB,Bcd->wabcd', Lambda, P, Lambda, optimize=True)
+
+
+def _all_pairs_from_densities(results, inputs, iaft, gf_struct):
+    """
+    Changes the impurity results of one iteration, in place, to the form of impurity_channels = "all": the one-body blocks
+    of results['gf_struct'] merged into those of gf_struct (one block for each spin), and, for a Pi of densities, all other
+    elements of Pi_imp and Pi_dc filled with the bubble of that iteration's G_loc (inputs['Gloc_t']), the same in both, so
+    that Pi_imp - Pi_dc is unchanged. Used to continue a loop with densities.
+    """
+    old = results['gf_struct']
+    # 1. one block for each spin
+    for key in ('Sigma_infty', 'Sigma_iw_data', 'Sigma_infty_dc', 'Sigma_iw_dc_data', 'G_iw_data'):
+        results[key] = arr_to_blk_arr(blk_arr_to_arr(results[key], old), gf_struct)
+    results['gf_struct'] = gf_struct
+    # 2. pairs of Pi_imp and Pi_dc
+    if results['Pi_iw_data'][0].ndim == 3:
+        Gloc_t = blk_arr_to_arr(inputs['Gloc_t'], inputs['gf_struct'])
+        for key in ('Pi_iw_data', 'Pi_iw_dc_data'):
+            results[key] = [fill_pairs_with_bubble(results[key][0], Gloc_t, iaft)]
+    results['impurity_channels'] = 'all'
 
 
 def _save_impurities(solver_chkpt, iaft=None, **impurities):
@@ -105,8 +150,9 @@ class DMFTState(object):
     def __init__(self, embedding_1e, embedding_2e,
                  iw_mesh_f, iw_mesh_b, iaft_crystal,
                  spin_average=False, screen_type='gw_edmft',
-                 verbal=False):
+                 verbal=False, impurity_channels='density'):
         self.iteration = 0
+        self.impurity_channels = impurity_channels
         self.spin_average = spin_average
         self.embedding = {'1e': embedding_1e, '2e': embedding_2e}
         self.iaft = iaft_crystal
@@ -171,7 +217,7 @@ class DMFTState(object):
     @classmethod
     def make_dmft_state(cls, coqui_h5, embedding_1e, embedding_2e,
                         wmax_imp=None, eps_imp=None, spin_average=False,
-                        screen_type='gw_edmft', verbal=False):
+                        screen_type='gw_edmft', verbal=False, impurity_channels='density'):
         from triqs.gfs import MeshDLRImFreq
         iaft = IAFT.from_coqui_chkpt(coqui_h5, verbose=verbal)
         # Compatible TRIQS meshes: one for fermion and one for boson, where all triqs Gfs live.
@@ -186,7 +232,7 @@ class DMFTState(object):
             beta=iaft.beta, statistic='Boson', w_max=wmax_imp, eps=eps_imp, symmetrize=True
         )
         return cls(embedding_1e, embedding_2e, iw_mesh_f, iw_mesh_b,
-                   iaft, spin_average, screen_type, verbal)
+                   iaft, spin_average, screen_type, verbal, impurity_channels)
 
 
     def load(self, solver_chkpt):
@@ -213,6 +259,13 @@ class DMFTState(object):
                     f"DMFTState.load: the impurity results in {solver_chkpt} are on other Matsubara nodes ({stats}) than the "
                     f"GW checkpoint. Use a new impurity checkpoint, or a GW checkpoint with the same iaft parameters "
                     f"(\"dlr_nodes\": \"cppdlr\" for a file that stores no dlr_nodes).")
+
+        # results with densities are completed for "all"
+        stored_all = [res.get('impurity_channels') == 'all' for res in self.solver_results]
+        if self.impurity_channels == 'all' and not all(stored_all):
+            inputs = dmft_io.read_impurity_chkpt(solver_chkpt, self.iteration - 1, read="inputs")
+            for res, inp, gf_struct in zip(self.solver_results, inputs, self.embedding['1e'].imp_block_structure):
+                _all_pairs_from_densities(res, inp, self.iaft, gf_struct)
 
         # check dimensions of loaded impurity results
         nw_b_half = self.iaft.nw_b//2 if self.iaft.nw_b%2==0 else self.iaft.nw_b//2 + 1
@@ -322,6 +375,7 @@ class DMFTState(object):
             app_log(2, "Skipping damping the impurity results in the first iteration.\n")
             return
 
+        all_pairs = self.impurity_channels == 'all'
         if self.iteration == 0 and mix_in_first_iter:
             # first iteration: mix impurity results with the dc terms in the first iteration 
             app_log(2, f"Mixing impurity results with DC terms for impurities {impurity_indices}\n")
@@ -334,7 +388,10 @@ class DMFTState(object):
                         raise KeyError(f"Missing key '{imp}' for impurity {imp_idx} during damping.")
                     if dc not in res:
                         raise KeyError(f"Missing key '{dc}' for impurity {imp_idx} during damping.")
-                    _mix_into(res[imp], res[dc], mixing)
+                    if all_pairs and imp == 'Pi_iw_data':
+                        self._mix_all_pairs_pi(res, res[dc], mixing)
+                    else:
+                        _mix_into(res[imp], res[dc], mixing)
             return
         
         app_log(2, f"Mixing impurity results with the previous iteration for impurities {impurity_indices}\n")
@@ -348,7 +405,25 @@ class DMFTState(object):
         for idx, imp_idx in enumerate(impurity_indices):
             res = self.solver_results[imp_idx]
             res_prev = solver_results_prev[idx]
+            if all_pairs and res_prev.get('impurity_channels') != 'all':
+                inputs_prev = dmft_io.read_impurity_chkpt(
+                    solver_chkpt, self.iteration-1, read="inputs", impurity_indices=[int(imp_idx)]
+                )[0]
+                _all_pairs_from_densities(res_prev, inputs_prev, self.iaft, res['gf_struct'])
             for key in keys_to_damp:
                 if key not in res or key not in res_prev:
                     raise KeyError(f"Missing key '{key}' for impurity {imp_idx} during damping.")
-                _mix_into(res[key], res_prev[key], mixing)
+                # Pi_dc is mixed before Pi_imp (all pairs), so that Pi_imp can take its antisymmetric pairs
+                if not (all_pairs and key == 'Pi_iw_data'):
+                    _mix_into(res[key], res_prev[key], mixing)
+            if all_pairs:
+                self._mix_all_pairs_pi(res, res_prev['Pi_iw_data'], mixing)
+
+
+    def _mix_all_pairs_pi(self, res, Pi_prev, mixing):
+        """
+        Pi_imp of one impurity (res, in place) mixed with Pi_prev for impurity_channels = "all": mix_polarization in the
+        symmetric pairs, and the other pairs from Pi_dc of res.
+        """
+        mixed = mix_polarization(res['Pi_iw_data'][0], Pi_prev[0], mixing)
+        res['Pi_iw_data'][0] = replace_antisymmetric_pairs(mixed, res['Pi_iw_dc_data'][0])

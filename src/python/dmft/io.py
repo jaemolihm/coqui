@@ -130,8 +130,13 @@ def convert_gw_edmft_params(gw_edmft_params: dict):
     if 'edmft' not in gw_edmft_group:
         raise KeyError("Missing 'edmft' section in 'gw_edmft' parameters to specify the EDMFT part of the workflow.")
     edmft_section = gw_edmft_group.pop('edmft')
+    # orbital pairs of the impurity problem and of Pi_imp, Pi_dc and U: the densities only, or all pairs
+    impurity_channels = edmft_section.pop('impurity_channels', 'density')
+    if impurity_channels not in ('density', 'all'):
+        raise ValueError(f"edmft.impurity_channels = {impurity_channels!r}: valid options are 'density' and 'all'")
     
     gw_edmft_params['impurity'] = {
+        'impurity_channels': impurity_channels,
         'restart': restart, 
         'iter_alg': edmft_iter_params,
         'chkpt_h5': edmft_section.pop('chkpt_h5', outdir+"/"+prefix+".mbpt.h5")
@@ -165,9 +170,11 @@ def convert_gw_edmft_params(gw_edmft_params: dict):
 
 
 # Need to be careful with non-ct-qmc solver
-def _normalize_solver_params_list(solver_params_list, comm_size):
+def _normalize_solver_params_list(solver_params_list, comm_size, impurity_channels='density'):
     """
-    Scale Monte-Carlo cycle counts by MPI communicator size.
+    Checks the per-impurity solver parameters and, for impurity_channels = "density" (CT-SEG), scales the Monte-Carlo
+    cycle counts by the MPI communicator size. With "all" the keys that CoQuí does not use go to the impurity solver as
+    they are; the options of CT-SEG and of its containers are refused.
     """
     assert isinstance(solver_params_list, list), "solver_params_list must be a list of dictionaries."
     normalized_list = []
@@ -175,6 +182,13 @@ def _normalize_solver_params_list(solver_params_list, comm_size):
         solver_params_norm = deepcopy(solver_params)
 
         mu_params = solver_params_norm.get('chemical_potential')
+        if impurity_channels == 'all':
+            _check_all_pairs_params(solver_params_norm)
+            normalized_list.append(solver_params_norm)
+            continue
+        if 'site_symmetry' in solver_params_norm:
+            raise ValueError("edmft.impurity.site_symmetry is used only with edmft.impurity_channels = \"all\"")
+
         if mu_params is not None and mu_params.get('update', 'search') not in ('search', 'predict'):
             raise ValueError(f"chemical_potential.update = {mu_params['update']!r}: "
                              "valid options are 'search' and 'predict'")
@@ -191,6 +205,22 @@ def _normalize_solver_params_list(solver_params_list, comm_size):
         normalized_list.append(solver_params_norm)
 
     return normalized_list
+
+
+def _check_all_pairs_params(solver_params):
+    """Raises ValueError for the impurity options that impurity_channels = "all" does not have."""
+    refused = [key for key in ('degenerate_blk', 'degenerate_blk_thresh', 'screen_j') if solver_params.get(key)]
+    if refused:
+        raise ValueError(f"edmft.impurity_channels = \"all\" does not have {', '.join(refused)}; equal orbitals are "
+                         f"given by site_symmetry, and U has J already")
+    causal = solver_params.get('causal_projection') or {}
+    if causal.get('nbath_per_orbital_impurity', -1) != -1 or causal.get('w0_treatment_for_pi') \
+            or causal.get('w0_treatment_for_w'):
+        raise ValueError("edmft.impurity_channels = \"all\" has no causal_projection of the impurity Pi and W")
+    mu_params = solver_params.get('chemical_potential')
+    if mu_params is not None and mu_params.get('update', 'search') != 'predict':
+        raise ValueError("edmft.impurity_channels = \"all\": chemical_potential.update = \"search\" needs a solver "
+                         "for the density only; use \"predict\"")
 
 
 def print_title_box(name, box_width=19):
@@ -323,19 +353,22 @@ def _write_impurity_results(h5_grp, impurity_results):
     optional_keys = [
         'gf_struct', 'mu_imp', 'convergence', 'density',
         'G_iw_data', 'Sigma_iw_data',
-        'Pi_iw_data', 'W_iw_data',
+        'Pi_iw_data', 'W_iw_data', 'Chi_iw_data', 'impurity_channels',
         'Sigma_infty_dc', 'Sigma_iw_dc_data', 'Pi_iw_dc_data'
     ]
     for key in optional_keys:
         if key in impurity_results:
             res_grp[key] = impurity_results[key]
 
-    # ----- mandatory TRIQS objects directly from the solver -----
-    mandatory_keys = [
-        'Sigma_infty', 'G_iw', 'Sigma_iw',
-        'Pi_iw', 'W_iw', 'Chi_iw',
-        'orbital_occupations', 'average_order', 'average_sign'
-    ]
+    # ----- mandatory keys, with impurity_channels = "density" the TRIQS objects directly from the solver -----
+    if impurity_results.get('impurity_channels') == 'all':
+        mandatory_keys = ['Sigma_infty', 'orbital_occupations']
+    else:
+        mandatory_keys = [
+            'Sigma_infty', 'G_iw', 'Sigma_iw',
+            'Pi_iw', 'W_iw', 'Chi_iw',
+            'orbital_occupations', 'average_order', 'average_sign'
+        ]
     for key in mandatory_keys:
         res_grp[key] = impurity_results[key]
 

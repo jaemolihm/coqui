@@ -135,6 +135,64 @@ def density_density_to_product_basis(A_ab):
     return A_abcd
 
 
+def symmetric_pairs(n):
+    """
+    Orthonormal symmetric matrices Lambda[A][a][b] of n orbitals (tr Lambda_A Lambda_B = delta_AB), the n densities first:
+    |a><a|, then (|a><b| + |b><a|)/sqrt(2) for a < b. Used by the mixing of Pi between all pairs, since U and W of the
+    antisymmetric pairs vanish for real orbitals, so that Pi is invertible only in this space.
+    """
+    e = np.eye(n)
+    densities = [np.outer(e[a], e[a]) for a in range(n)]
+    pairs = [(np.outer(e[a], e[b]) + np.outer(e[b], e[a])) / np.sqrt(2) for a, b in itertools.combinations(range(n), 2)]
+    return np.array(densities + pairs)
+
+
+def symmetric_pair_part(X_abcd):
+    """X [..][a][b][c][d] projected on the symmetric pairs in (ab) and in (cd)."""
+    X = 0.5 * (X_abcd + np.swapaxes(X_abcd, -4, -3))
+    return 0.5 * (X + np.swapaxes(X, -2, -1))
+
+
+def replace_antisymmetric_pairs(Pi_imp, Pi_dc):
+    """
+    Pi_imp [w][a][b][c][d] with everything outside the symmetric pairs taken from Pi_dc: the impurity solver has nothing to
+    say there (U = 0), so Pi_imp - Pi_dc of the antisymmetric pairs must not reach the lattice. Used for the solver results
+    and after their mixing.
+    """
+    return symmetric_pair_part(Pi_imp) + Pi_dc - symmetric_pair_part(Pi_dc)
+
+
+def screened_from_polarization(V, U_iw, Pi_iw):
+    """
+    W_imp - V and chi, each [w][a][b][c][d], of an impurity with interaction V + U_iw and polarizability Pi_iw, matrix
+    products in the pairs [ab][cd]. Used for the results of the impurity solver of impurity_channels = "all", which
+    returns Pi only. U is not inverted, so it may be singular.
+    """
+    shape, npair = U_iw.shape, V.shape[0]**2
+    U = (V + U_iw).reshape(-1, npair, npair)
+    Pi = Pi_iw.reshape(-1, npair, npair)
+    # 1. chi = Pi (U Pi - 1)^-1
+    chi = Pi @ np.linalg.inv(U @ Pi - np.eye(npair))
+    # 2. W = U - U chi U
+    W = U - U @ chi @ U
+    return W.reshape(shape) - V, chi.reshape(shape)
+
+
+def fill_pairs_with_bubble(Pi_dd, Gloc_t, iaft):
+    """
+    Pi [w][a][b][c][d] on the positive bosonic nodes: the bubble of the local Green's function Gloc_t [t][s][a][b] in all
+    elements, with the density-density elements [aa][cc] replaced by Pi_dd [w][a][c] (by zero if Pi_dd is None).
+    Used for the start of impurity_channels = "all" from impurity results with densities only.
+    """
+    # 1. Pi_abcd(w) = F[-sum_s G_bd(tau) G_ca(-tau)]
+    Pi = iaft.tau_to_w_phsym(eval_pi_rpa(Gloc_t, density_only=False), stats='b')
+    # 2. Pi_aacc(w) = Pi_dd_ac(w)
+    nbnd = Pi.shape[-1]
+    is_dd = density_density_to_product_basis(np.ones((nbnd, nbnd))).astype(bool)
+    Pi_dd = np.zeros((Pi.shape[0], nbnd, nbnd)) if Pi_dd is None else Pi_dd
+    return np.where(is_dd, density_density_to_product_basis(Pi_dd), Pi)
+
+
 def dynamic_4idx_u_to_dd_basis(u_wabcd_pb, nspin=2, screen_j=False):
     """
     :param u_wabcd_pb: bosonic Weiss field in the product basis
@@ -447,9 +505,10 @@ def embed_impurities(embeding_1e, embeding_2e, solver_results, spin_average=Fals
 
     local_sigma_w = {'imp': Sigma_imp_embed, 'dc': Sigma_dc_embed}
     local_hf      = {'imp': Vhf_imp_embed, 'dc': Vhf_dc_embed}
+    # Pi has two orbital axes (densities) or four (all pairs)
     local_pi_w    = {
-        'imp': density_density_to_product_basis(Pi_imp_embed),
-        'dc': density_density_to_product_basis(Pi_dc_embed)
+        'imp': density_density_to_product_basis(Pi_imp_embed) if Pi_imp_embed.ndim == 3 else Pi_imp_embed,
+        'dc': density_density_to_product_basis(Pi_dc_embed) if Pi_dc_embed.ndim == 3 else Pi_dc_embed
     }
 
     return local_sigma_w, local_hf, local_pi_w

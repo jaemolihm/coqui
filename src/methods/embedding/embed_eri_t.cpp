@@ -284,10 +284,27 @@ namespace methods {
     int nts_half = (ft.nt_b() % 2 == 0) ? ft.nt_b() / 2 : ft.nt_b() / 2 + 1;
     nda::array<ComplexType, 5> U_tabcd(nts_half, nImpOrbs, nImpOrbs, nImpOrbs, nImpOrbs);
     ft.w_to_tau_PHsym(U_wabcd, U_tabcd);
+    // relative change of V_loc and W_loc(tau) by the symmetrization. It is not small for complex orbitals, for which
+    // the 8-fold symmetry does not hold
+    nda::array<double, 1> permut_symm_change(2);
     if (permut_symm != "none") {
       _Timer.start("DF_SYMM");
+      auto rel_change = [](auto const& after, auto const& before) {
+        double diff = 0.0, norm = 0.0;
+        for (long i = 0; i < before.size(); ++i) {
+          diff += std::norm(after.data()[i] - before.data()[i]);
+          norm += std::norm(before.data()[i]);
+        }
+        return norm > 0.0 ? std::sqrt(diff / norm) : 0.0;
+      };
+      auto V_in = nda::make_regular(V_abcd);
+      auto U_in = nda::make_regular(U_tabcd);
       apply_permut_symm(V_abcd, permut_symm, "bare interactions");
       apply_permut_symm(U_tabcd, permut_symm, "screened interactions");
+      permut_symm_change(0) = rel_change(V_abcd, V_in);
+      permut_symm_change(1) = rel_change(U_tabcd, U_in);
+      app_log(1, "  Relative change by the {} symmetrization: V_loc {:.2e}, W_loc {:.2e}\n",
+              permut_symm, permut_symm_change(0), permut_symm_change(1));
       ft.tau_to_w_PHsym(U_tabcd, U_wabcd);
       _Timer.stop("DF_SYMM");
     }
@@ -341,6 +358,8 @@ namespace methods {
         if (pi_head_wq.size() > 0) nda::h5_write(downfolded_model_grp, "pi_head_wq", pi_head_wq, false);
         else downfolded_model_grp.unlink("pi_head_wq");
         h5::h5_write(downfolded_model_grp, "permut_symm", permut_symm);
+        if (permut_symm != "none") nda::h5_write(downfolded_model_grp, "permut_symm_change", permut_symm_change, false);
+        else downfolded_model_grp.unlink("permut_symm_change");
         h5::h5_write(downfolded_model_grp, "screening_type", screen_type);
         // Write q-dependent tensors if present
         if (q_dependent_output && V_qabcd_opt.has_value() && U_qwabcd_opt.has_value()) {
