@@ -34,7 +34,7 @@ from coqui.mbpt.lr_driver import _as_complex
 
 from .dmft_state import DMFTState, _mix_into
 from .impurity_block_map import ImpurityBlockMap
-from .io import convert_gw_edmft_params, read_impurity_chkpt
+from .io import check_impurity_settings, convert_gw_edmft_params, read_impurity_chkpt
 from .lr_weiss import lr_compute_weiss_fields_w
 from .triqs_utils import blk_arr_to_arr, arr_to_blk_arr
 from .weiss import chemistry_to_product_basis, compute_weiss_fields_w, embed_impurities, get_proj_info
@@ -160,6 +160,11 @@ def run_lr_gw_edmft(h_int, embedding, *, proj_info=None, params: dict, q_vec, De
     state = DMFTState.make_dmft_state(
         coqui_chkpt, embedding, embedding_2e, wmax_imp=imp_iaft.get("wmax"), eps_imp=imp_iaft.get("eps"),
         spin_average=mf.nspin() == 1, screen_type=wloc_params["screen_type"], verbal=root)
+    # before load, whose shapes would not fit a checkpoint of other impurity_channels
+    if os.path.isfile(solver_chkpt):
+        check_impurity_settings(solver_chkpt, None, impurity_channels="density",
+                                hund_couplings=["bare"] * len(state.solver_results), weiss_kp_grid=None,
+                                caller="run_lr_gw_edmft")
     state.load(solver_chkpt)
     if state.local_pi_w is None:
         raise FileNotFoundError(f"run_lr_gw_edmft: no impurity results in {solver_chkpt}.")

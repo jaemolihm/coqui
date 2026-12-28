@@ -171,6 +171,13 @@ def convert_gw_edmft_params(gw_edmft_params: dict):
         
         gw_edmft_params['impurity']['solver'] = solver_list
 
+    # keys of the edmft section that the drivers read
+    if 'hund_coupling' in edmft_section:
+        raise ValueError("hund_coupling is an option of edmft.impurity, not of edmft")
+    unknown = sorted(set(edmft_section) - {'weiss_kp_grid', 'iaft', 'iter_alg', 'restart', 'solver'})
+    if unknown:
+        app_log(1, f"[WARNING] unknown keys of the edmft section, ignored: {', '.join(unknown)}\n")
+
     # Copy any remaining keys in the edmft section
     for key, value in edmft_section.items():
         gw_edmft_params['impurity'][key] = value
@@ -407,6 +414,9 @@ def _write_impurity_inputs(h5_grp, impurity_inputs):
     inp_grp['g_weiss_iw'] = impurity_inputs['g_weiss_iw']
     inp_grp['delta_iw'] = impurity_inputs['delta_iw']
     inp_grp['h0'] = impurity_inputs['h0']
+    for key in ('impurity_channels', 'hund_coupling', 'weiss_kp_grid'):
+        if key in impurity_inputs:
+            inp_grp[key] = impurity_inputs[key]
 
 
 def read_impurity_chkpt(h5_filename, iteration=-1, *, read="both", impurity_indices=None):
@@ -496,6 +506,71 @@ def read_impurity_chkpt(h5_filename, iteration=-1, *, read="both", impurity_indi
         return solver_inputs
     else:
         return solver_results, solver_inputs
+
+
+def check_impurity_settings(h5_filename, iteration, *, impurity_channels, hund_couplings, weiss_kp_grid, caller,
+                            impurity_indices=None):
+    """
+    ValueError, on all ranks, if a stored iteration was made with other values of impurity_channels, hund_coupling
+    (hund_couplings, one for each impurity in the order of impurity_indices, all if None; not compared for
+    impurity_channels = "all", which has no such option) or weiss_kp_grid ((N1, N2, N3) or None) than those requested: its
+    Weiss fields and results mean something else then. The one allowed step is from densities to "all". Missing inputs or
+    missing entries of them stand for "density", "bare" and None. iteration = -1 is the final_iter of the file, None the
+    last iteration with results, from which a restart continues (nothing is compared if there is none). Called by
+    run_gw_edmft, solve_impurities_from_chkpt and run_lr_gw_edmft. Collective.
+    """
+    inputs, error = None, None
+    if mpi.is_master_node():
+        try:
+            inputs = _read_impurity_settings(h5_filename, iteration, impurity_indices)
+        except (KeyError, OSError) as e:
+            error = f"{caller}: the impurity inputs of {h5_filename} cannot be read: {e}"
+    error = mpi.bcast(error)
+    if error:
+        raise ValueError(error)
+    for (index, inp), hund_coupling in zip(mpi.bcast(inputs), hund_couplings):
+        grid = inp.get('weiss_kp_grid')
+        stored = {'impurity_channels': inp.get('impurity_channels', 'density'),
+                  'weiss_kp_grid': None if grid is None else tuple(int(n) for n in grid),
+                  'hund_coupling': inp.get('hund_coupling', 'bare')}
+        requested = {'impurity_channels': impurity_channels, 'weiss_kp_grid': weiss_kp_grid,
+                     'hund_coupling': hund_coupling}
+        if impurity_channels == 'all':
+            del requested['hund_coupling']
+            if stored['impurity_channels'] == 'density':
+                del requested['impurity_channels']
+        for key, value in requested.items():
+            if stored[key] != value:
+                raise ValueError(f"{caller}: {h5_filename} was made with {key} = {stored[key]!r} (impurity {index}), "
+                                 f"not {value!r}")
+
+
+def _read_impurity_settings(h5_filename, iteration, impurity_indices):
+    """
+    [(impurity index, the entries of its inputs that check_impurity_settings compares)] of one iteration of the impurity
+    checkpoint, see there for iteration. Read on one rank.
+    """
+    with HDFArchive(h5_filename, 'r') as ar:
+        if iteration is None and "dmft" not in ar.keys():
+            return []
+        dmft_grp = ar["dmft"]
+        if iteration is None or iteration == -1:
+            final = dmft_grp["final_iter" if "final_iter" in dmft_grp.keys() else "final_iteration"]
+            if iteration is None and "results" not in dmft_grp[f"iter{final}/impurity_0"].keys():
+                final -= 1
+                if final < 0:
+                    return []
+            iteration = final
+        iter_grp = dmft_grp[f"iter{iteration}"]
+        if impurity_indices is None:
+            impurity_indices = range(len([k for k in iter_grp.keys() if k.startswith("impurity_")]))
+        settings = []
+        for index in impurity_indices:
+            imp_grp = iter_grp[f"impurity_{index}"]
+            inputs = imp_grp["inputs"] if "inputs" in imp_grp.keys() else {}
+            keys = ('impurity_channels', 'hund_coupling', 'weiss_kp_grid')
+            settings.append((index, {key: inputs[key] for key in keys if key in inputs.keys()}))
+    return settings
 
 
 def _read_impurity_mu_imp(h5_filename, iteration=-1, impurity_indices=None):

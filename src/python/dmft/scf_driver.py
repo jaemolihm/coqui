@@ -135,6 +135,8 @@ def run_gw_edmft(h_int, embedding, inner_loop_alg=1, *, proj_info=None, params: 
             - ``chkpt_h5`` (str, default ``{outdir}/{prefix}.mbpt.h5``): impurity
                 solver checkpoint file path. If the file exists and ``restart=True``,
                 previous EDMFT impurity results are loaded as the initial guess.
+                ``weiss_kp_grid``, ``impurity_channels`` and ``hund_coupling`` are stored with the impurity inputs, and
+                a loop is not continued with other values (except from ``"density"`` to ``"all"``).
             - ``weiss_kp_grid`` (int or [N1, N2, N3], default ``None``: the GW mesh): k mesh of G_loc(iw) of the Weiss
                 field, denser than that of the GW calculation, whose mesh has to have Gamma. h_eff(k, iw) =
                 iw + mu - [P G(k, iw) P^dagger]^-1 is Fourier interpolated to it and mu is shifted such that the
@@ -357,6 +359,12 @@ def run_gw_edmft(h_int, embedding, inner_loop_alg=1, *, proj_info=None, params: 
     if impurity_channels == 'density' and impurity_solver is not None:
         raise ValueError("run_gw_edmft: impurity_solver is used only with edmft.impurity_channels = \"all\"")
 
+    # spin-orbit: the embedding would take G of the spinor orbitals as one spin channel
+    hund_couplings = [params_['hund_coupling'] for params_ in impurity_params['solver']]
+    if mf.npol() != 1 and (impurity_channels == 'all' or weiss_kp_grid is not None or 'weiss' in hund_couplings):
+        raise ValueError("run_gw_edmft: edmft.impurity_channels = \"all\", edmft.weiss_kp_grid and hund_coupling = "
+                         "\"weiss\" are not supported for npol = 2")
+
     coqui_chkpt_h5 = embed_params['outdir']+"/"+embed_params['prefix']+".mbpt.h5"
     solver_chkpt_h5 = impurity_params.pop('chkpt_h5', coqui_chkpt_h5)
 
@@ -383,8 +391,14 @@ def run_gw_edmft(h_int, embedding, inner_loop_alg=1, *, proj_info=None, params: 
         verbal=coqui_mpi.root()
     )
     if impurity_params.pop('restart', True):
+        if os.path.isfile(solver_chkpt_h5):
+            coqui_dmft.check_impurity_settings(
+                solver_chkpt_h5, None, impurity_channels=impurity_channels, hund_couplings=hund_couplings,
+                weiss_kp_grid=weiss_kp_grid, caller="run_gw_edmft"
+            )
         dmft_state.load(solver_chkpt_h5)
-    # the options of each impurity problem, which the loops read from its inputs
+    # the options that fix the meaning of an iteration: the loops read them from the inputs of each impurity, with
+    # which they are saved and compared by check_impurity_settings
     for Input, solver_params in zip(dmft_state.solver_inputs, impurity_params['solver']):
         Input['impurity_channels'] = impurity_channels
         Input['hund_coupling'] = solver_params['hund_coupling']
@@ -1348,6 +1362,7 @@ def solve_impurities_from_chkpt(coqui_mpi, *, dmft_iteration=-1, imp_indices=Non
     
     imp_params = params.pop('impurity')
     imp_iaft_params = imp_params.pop('iaft', {})
+    weiss_kp_grid = imp_params.get('weiss_kp_grid')
     if imp_params.pop('impurity_channels') != 'density':
         raise NotImplementedError("solve_impurities_from_chkpt: edmft.impurity_channels = \"all\" is not supported")
 
@@ -1356,6 +1371,11 @@ def solve_impurities_from_chkpt(coqui_mpi, *, dmft_iteration=-1, imp_indices=Non
         imp_params['solver'], coqui_mpi.comm_size()
     )
 
+    coqui_dmft.check_impurity_settings(
+        imp_params['chkpt_h5'], dmft_iteration, impurity_channels='density',
+        hund_couplings=[p['hund_coupling'] for p in solver_params_list], weiss_kp_grid=weiss_kp_grid,
+        impurity_indices=imp_indices, caller="solve_impurities_from_chkpt"
+    )
     iaft = IAFT.from_coqui_chkpt(imp_params['chkpt_h5'], verbose=coqui_mpi.root())
 
     solver_inputs = coqui_dmft.read_impurity_chkpt(

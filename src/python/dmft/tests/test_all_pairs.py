@@ -319,6 +319,7 @@ def convert(folder, **edmft):
     (lambda tmp: normalize({"site_symmetry": [np.eye(3)]}), "site_symmetry"),
     (lambda tmp: normalize({**CTSEG_CYCLES, "hund_coupling": "static"}), "valid options"),
     (lambda tmp: normalize({**CTSEG_CYCLES, "hund_coupling": "weiss", "screen_j": True}), "twice"),
+    (lambda tmp: convert(tmp, hund_coupling="weiss"), "edmft.impurity, not of edmft"),
     *[(lambda tmp, grid=grid: convert(tmp, weiss_kp_grid=grid), "weiss_kp_grid") for grid in (0, [4, 4], 2.5)],
     (lambda tmp: lr_flags({"solver": [{"hund_coupling": "weiss"}]}), "hund_coupling"),
     (lambda tmp: lr_flags({"weiss_kp_grid": 16, "solver": {}}), "weiss_kp_grid"),
@@ -332,6 +333,65 @@ def test_accepted_options():
     params = {"solver_option": "x", "chemical_potential": {"update": "predict"}, "n_cycles": 100, "hund_coupling": "bare"}
     assert normalize(params, "all")[0] == params
     assert normalize(CTSEG_CYCLES)[0]["hund_coupling"] == "bare"
+
+
+def test_unknown_keys_of_the_edmft_section(tmp_path, monkeypatch):
+    warnings = []
+    monkeypatch.setattr(dmft_io, "app_log", lambda level, text: warnings.append(text))
+    convert(tmp_path, weiss_kp_grid=4)
+    assert not warnings
+    convert(tmp_path, weiss_kpgrid=4)
+    assert len(warnings) == 1 and "weiss_kpgrid" in warnings[0]
+
+
+def write_iterations(path, *iterations):
+    """An impurity checkpoint with one list per iteration: the inputs of each impurity (None: no inputs, only results)."""
+    with HDFArchive(str(path), "w") as ar:
+        ar.create_group("dmft")
+        dmft = ar["dmft"]
+        dmft["final_iter"] = len(iterations) - 1
+        for it, impurities in enumerate(iterations):
+            dmft.create_group(f"iter{it}")
+            for index, inputs in enumerate(impurities):
+                dmft[f"iter{it}"].create_group(f"impurity_{index}")
+                grp = dmft[f"iter{it}"][f"impurity_{index}"]
+                if inputs is None or it < len(iterations) - 1:
+                    grp.create_group("results")
+                if inputs is not None:
+                    grp.create_group("inputs")
+                    for key, value in inputs.items():
+                        grp["inputs"][key] = value
+
+
+def test_settings_of_files_made_by_hand(tmp_path):
+    path = tmp_path / "imp.h5"
+
+    def check(iteration=-1, hund_couplings=("bare",), impurity_indices=None):
+        dmft_io.check_impurity_settings(
+            str(path), iteration, impurity_channels="density", hund_couplings=list(hund_couplings), weiss_kp_grid=None,
+            impurity_indices=impurity_indices, caller="test")
+
+    # hund_couplings is in the order of impurity_indices, not of the impurities of the file
+    write_iterations(path, [{"hund_coupling": "bare"}, {"hund_coupling": "weiss"}])
+    check(hund_couplings=["weiss"], impurity_indices=[1])
+    with pytest.raises(ValueError, match=r"'weiss' \(impurity 1\)"):
+        check(impurity_indices=[1])
+
+    # results without inputs stand for the defaults
+    write_iterations(path, [None])
+    check(iteration=None)
+    with pytest.raises(ValueError, match="hund_coupling"):
+        check(hund_couplings=["weiss"])
+
+    # a restart continues from the last iteration with results, not from inputs that were never solved
+    write_iterations(path, [{"hund_coupling": "bare"}], [{"hund_coupling": "weiss"}])
+    check(iteration=None)
+    with pytest.raises(ValueError, match="hund_coupling"):
+        check(iteration=-1)
+
+    # an error of the reading rank is raised on all ranks
+    with pytest.raises(ValueError, match="cannot be read"):
+        check(iteration=7)
 
 
 def test_initial_double_counting_of_weiss(shell):
@@ -577,6 +637,55 @@ def test_complex_orbitals_are_refused(mpi, svo, monkeypatch):
         run(mpi, svo, folder, DoubleCountingSolver(monkeypatch), proj_info=proj)
 
 
+def test_settings_of_the_checkpoint(mpi, svo, monkeypatch):
+    # a loop, a re-solve and the linear response do not go on with other options than those of the stored iteration
+    folder = copy_of_start(mpi, svo, "density")
+    run_densities(mpi, svo, folder, monkeypatch)
+    inputs = coqui.dmft.read_impurity_chkpt(solver_chkpt(folder), read="inputs")[0]
+    assert inputs["impurity_channels"] == "density" and inputs["hund_coupling"] == "bare"
+    assert "weiss_kp_grid" not in inputs
+    with pytest.raises(ValueError, match="hund_coupling = 'bare'"):
+        run_densities(mpi, svo, folder, monkeypatch, hund_coupling="weiss")
+    with pytest.raises(ValueError, match="weiss_kp_grid = None"):
+        run_densities(mpi, svo, folder, monkeypatch, edmft={"weiss_kp_grid": 4})
+
+    resolve = lambda **impurity: scf_driver.solve_impurities_from_chkpt(
+        mpi, params=gw_edmft_params(folder, {**CTSEG_CYCLES, **impurity}))
+    with pytest.raises(ValueError, match="solve_impurities_from_chkpt.*hund_coupling"):
+        resolve(hund_coupling="weiss")
+
+    # an iteration without the entries was made with the defaults
+    if mpi.root():
+        with h5py.File(solver_chkpt(folder), "r+") as f:
+            group = f[f"dmft/iter{f['dmft/final_iter'][()]}/impurity_0/inputs"]
+            del group["impurity_channels"], group["hund_coupling"]
+    mpi.barrier()
+    check = lambda **kw: dmft_io.check_impurity_settings(
+        solver_chkpt(folder), -1, **{"impurity_channels": "density", "hund_couplings": ["bare"], "weiss_kp_grid": None,
+                                     "caller": "test", **kw})
+    check()
+    check(impurity_channels="all", hund_couplings=[None])
+    with pytest.raises(ValueError, match="hund_coupling"):
+        check(hund_couplings=["weiss"])
+
+    # a loop with "all" is not solved again with densities
+    run(mpi, svo, folder, DoubleCountingSolver(monkeypatch))
+    monkeypatch.undo()
+    with pytest.raises(ValueError, match="impurity_channels = 'all'"):
+        resolve()
+
+
+def test_spin_orbit_is_refused(mpi, svo):
+    # a mean field with npol = 2 stands in for a run with spin-orbit coupling
+    from types import SimpleNamespace
+    folder = copy_of_start(mpi, svo, "density")
+    h_int = SimpleNamespace(mpi=svo["thc"].mpi, mf=lambda: SimpleNamespace(npol=lambda: 2))
+    for impurity, edmft in ((CTSEG_CYCLES, {"weiss_kp_grid": 4}), ({**CTSEG_CYCLES, "hund_coupling": "weiss"}, {})):
+        params = gw_edmft_params(folder, impurity, edmft=edmft)
+        with pytest.raises(ValueError, match="npol = 2"):
+            scf_driver.run_gw_edmft(h_int, t2g_embedding(), params=params, proj_info=svo["proj_info"])
+
+
 def test_restart(mpi, svo, monkeypatch):
     # one cycle and a restart give the second iteration of a run of two cycles
     two, one = copy_of_start(mpi, svo, "two"), copy_of_start(mpi, svo, "one")
@@ -707,7 +816,8 @@ def test_hund_coupling_weiss_in_both_loops(mpi, svo, monkeypatch):
 
 
 def test_densities_continued_with_all_pairs(mpi, svo, monkeypatch):
-    # a loop with densities goes on with "all": Pi_imp - Pi_dc stays, the pairs of both start from the bubble of G_loc
+    # a loop with densities goes on with "all": Pi_imp - Pi_dc stays, the pairs of both start from the bubble of G_loc; a
+    # loop with "all" is not continued with "density"
     folder = copy_of_start(mpi, svo, "density")
 
     run_densities(mpi, svo, folder, monkeypatch)
@@ -727,6 +837,17 @@ def test_densities_continued_with_all_pairs(mpi, svo, monkeypatch):
     completed = last_results(folder)
     assert completed["Pi_iw_data/0"].shape[1:] == (3,) * 4
     assert completed["Sigma_iw_data/0"].shape[1:] == (3, 3)
+    with pytest.raises(ValueError, match="impurity_channels = 'all'"):
+        run_densities(mpi, svo, folder, monkeypatch)
+
+
+def test_div_treatment_without_gw_step(mpi, svo, monkeypatch):
+    # gw_iter_per_loop = 0: W_loc, U and Sigma_dc may not take another q = 0 term than the checkpoint
+    for start, given in (("gygi", {"div_treatment": "yukawa"}), ("yukawa", {})):
+        folder = copy_of_start(mpi, svo, "density", start)
+        with pytest.raises(ValueError, match="div_treatment"):
+            run_densities(mpi, svo, folder, monkeypatch, top={"gw_iter_per_loop": 0, **given})
+        monkeypatch.undo()
 
 
 def local_sigma(folder, proj_info):
