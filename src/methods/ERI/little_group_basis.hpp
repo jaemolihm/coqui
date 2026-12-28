@@ -129,8 +129,8 @@ struct magnetic_element_t {
 
 /**
  * All elements of the magnetic little group of rep: D_g for g in H_x and, with antiunitary elements, the coset A_0 D_g,
- * (A_0 D_g v)_P = theta_a(P) conj(theta_g(pi_a P)) conj(v_{pi_g pi_a P}). Called by average_little_group_columns and
- * average_little_group_vector.
+ * (A_0 D_g v)_P = theta_a(P) conj(theta_g(pi_a P)) conj(v_{pi_g pi_a P}). Called by average_little_group_columns,
+ * average_little_group_vector and scr_coulomb_t::add_pi_local_symmetrized.
  */
 inline std::vector<magnetic_element_t> magnetic_little_group_elements(little_group_rep_t const& rep) {
   std::vector<magnetic_element_t> elements;

@@ -269,6 +269,35 @@ static void check_thc_symmetry(eri_t& eri, ptree const& pt) {
   check(eri.exchange_eri);
 }
 
+/// pivot_permutation option of a GW, HF or downfolding run (default: thc_symmetry). If true, the THC pivots must be cut into the chunks of the
+/// (P, Q) grid of the ranks, since the HF exchange has no dense fallback. Called by both mbpt overloads and downfold_coulomb_impl.
+template<typename corr_eri_t>
+static bool read_pivot_permutation(corr_eri_t& corr_eri, ptree const& pt) {
+  auto pivot_permutation = io::get_value_with_default<bool>(pt, "pivot_permutation",
+                                                            io::get_value_with_default<bool>(pt, "thc_symmetry", false));
+  if (pivot_permutation) {
+    if constexpr (requires { corr_eri.pivot_symmetry(); })
+      solvers::scr_coulomb_t::check_closed_blocks_fit_grid(corr_eri.mpi()->comm.size(), corr_eri.pivot_symmetry().block_start.size());
+    else utils::check(false, "pivot_permutation needs a THC ERI (closed pivot blocks).");
+  }
+  return pivot_permutation;
+}
+
+/// Whether Pi, W (and Sigma) of a run with pivot_permutation use the fast symmetry path: true where it can run, else false (the dense path)
+/// with the reason in the log. Called by both mbpt overloads and downfold_coulomb_impl.
+template<typename corr_eri_t>
+static bool use_fast_symmetry_path(corr_eri_t& corr_eri, bool pivot_permutation, std::string const& screen_type, bool dump_w_to_h5) {
+  if (not pivot_permutation) return false;
+  utils::check(screen_type == "rpa" or screen_type.starts_with("gw_edmft"),
+               "pivot_permutation requires screen_type = \"rpa\" or \"gw_edmft*\" (got \"{}\").", screen_type);
+  bool dZ_incore = false;   // true if the THC Coulomb kernel of the correlated THC is in core (a Cholesky ERI has none)
+  if constexpr (requires { corr_eri.dZ_incore(); }) dZ_incore = corr_eri.dZ_incore();
+  auto why_not = solvers::scr_coulomb_t::pivot_permutation_ineligibility(*corr_eri.MF(), dZ_incore, dump_w_to_h5);
+  if (why_not.empty()) app_log(1, "pivot_permutation: Pi and W (and Sigma of a GW run) use the fast symmetry path.");
+  else app_log(1, "pivot_permutation: {}; Pi and W (and Sigma of a GW run) use the dense path; the HF exchange keeps the permutation.", why_not);
+  return why_not.empty();
+}
+
 /// Abort a ground-state solver on a full_bz_view mean field, which only the linear-response drivers expand.
 static void reject_full_bz_view(mf::MF const& mf, std::string const& solver_type) {
   utils::check(not mf.is_parent_unfold_view(),
@@ -400,14 +429,7 @@ void mbpt(std::string solver_type, eri_t &eri, ptree const& pt)
   std::unique_ptr<iter_scf::iter_scf_t> iter_solver;
 
   using namespace solvers;
-  auto pivot_permutation = io::get_value_with_default<bool>(pt, "pivot_permutation",
-                                                            io::get_value_with_default<bool>(pt, "thc_symmetry", false));
-  if (pivot_permutation) {
-    // The HF exchange and the GW fast path cut the (P, Q) grid at closed pivot blocks (no dense fallback for this)
-    if constexpr (requires { eri.corr_eri->get().pivot_symmetry(); })
-      scr_coulomb_t::check_closed_blocks_fit_grid(mpi->comm.size(), eri.corr_eri->get().pivot_symmetry().block_start.size());
-    else utils::check(false, "pivot_permutation needs a THC ERI (closed pivot blocks).");
-  }
+  bool pivot_permutation = read_pivot_permutation(eri.corr_eri->get(), pt);
   hf_t hf(hf_div_treatment, pivot_permutation);
   if(solver_type == "rpa") {
 
@@ -450,17 +472,8 @@ void mbpt(std::string solver_type, eri_t &eri, ptree const& pt)
       utils::check(not pt.get_child_optional(name),
                    "The option \"{}\" of the GW solver has been removed; the fast symmetry path of Pi, W and Sigma is selected by "
                    "\"pivot_permutation\" alone.", name);
-    // pivot_permutation selects the fast path of Pi, W and Sigma where it can run, else the dense path (the HF exchange keeps the permutation)
-    bool gw_pivot_permutation = false;   // true if Pi, W and Sigma use the fast symmetry path
-    if (pivot_permutation) {
-      utils::check(screen_type == "rpa", "pivot_permutation requires screen_type = \"rpa\" (got \"{}\").", screen_type);
-      bool dZ_incore = false;   // true if the THC Coulomb kernel of the correlated THC is in core (a Cholesky ERI has none)
-      if constexpr (requires { eri.corr_eri->get().dZ_incore(); }) dZ_incore = eri.corr_eri->get().dZ_incore();
-      auto why_not = scr_coulomb_t::pivot_permutation_ineligibility(*mf, dZ_incore, dump_w_to_h5);
-      gw_pivot_permutation = why_not.empty();
-      if (gw_pivot_permutation) app_log(1, "pivot_permutation: Pi, W and Sigma use the fast symmetry path.");
-      else app_log(1, "pivot_permutation: {}; Pi, W and Sigma use the dense path (the HF exchange keeps the permutation).", why_not);
-    }
+    // the fast path of Pi, W and Sigma where it can run, else the dense path (the HF exchange keeps the permutation)
+    bool gw_pivot_permutation = use_fast_symmetry_path(eri.corr_eri->get(), pivot_permutation, screen_type, dump_w_to_h5);
     solvers::scr_coulomb_t scr_eri(&ft, screen_type, div_treatment, gw_pivot_permutation);
     solvers::gw_t gw(&ft, div_treatment, output, gw_pivot_permutation);
     if (screen_type.substr(0,8)=="gw_edmft") {
@@ -693,7 +706,8 @@ void mbpt(std::string solver_type, eri_t &eri, ptree const& pt,
   std::unique_ptr<iter_scf::iter_scf_t> iter_solver;
 
   using namespace solvers;
-  hf_t hf(hf_div_treatment);
+  bool pivot_permutation = read_pivot_permutation(eri.corr_eri->get(), pt);
+  hf_t hf(hf_div_treatment, pivot_permutation);
   if (solver_type == "gw") {
 
     auto screen_type = io::get_value_with_default<std::string>(pt,"screen_type", "rpa");
@@ -705,12 +719,23 @@ void mbpt(std::string solver_type, eri_t &eri, ptree const& pt,
     } else {
       iter_solver = nullptr;
     }
-    solvers::scr_coulomb_t scr_eri(&ft, screen_type, div_treatment);
-    solvers::gw_t gw(&ft, div_treatment, output);
+    bool gw_pivot_permutation = use_fast_symmetry_path(eri.corr_eri->get(), pivot_permutation, screen_type, /*dump_w_to_h5=*/false);
+    solvers::scr_coulomb_t scr_eri(&ft, screen_type, div_treatment, gw_pivot_permutation);
+    solvers::gw_t gw(&ft, div_treatment, output, gw_pivot_permutation);
     MBState mb_state(ft, output, mf, projector_ksIai, band_window, kpts_crys, trans_home_cell, false);
     if (local_polarizabilities) {
       mb_state.set_local_polarizabilities(std::move(local_polarizabilities.value()));
       local_polarizabilities.reset();
+    }
+
+    // save_w_loc: V_loc and W_loc of the W of this GW step, written as by downfold_coulomb (group <source>/iter<n>/downfolded_model of the
+    // input G) with the iteration of this GW step in "gw_step_iter"; on the dense path it is skipped, and downfold_coulomb has to be called
+    bool save_w_loc = io::get_value_with_default<bool>(pt, "save_w_loc", false) and gw_pivot_permutation;
+    std::optional<embed_eri_t> embed_eri;
+    if (save_w_loc) {
+      utils::check(niter == 1 and greens_func_iteration >= 0, "save_w_loc needs niter = 1 and an explicit greens_func_iteration.");
+      embed_eri.emplace(*mf, div_treatment, "gygi", "default", /*pivot_permutation=*/true);
+      if constexpr (requires { eri.corr_eri->get().dZ_incore(); }) embed_eri->start_local_w(mb_state, eri.corr_eri->get(), ft, scr_eri);
     }
 
     scf_loop(mb_state, dyson, eri, ft, mb_solver_t(&hf, &gw, &scr_eri),
@@ -718,6 +743,19 @@ void mbpt(std::string solver_type, eri_t &eri, ptree const& pt,
              greens_func_source, greens_func_iteration, 
              /*eval_thermodynamics=*/io::get_value_with_default<bool>(pt, "eval_thermodynamics", false),
              /*compute_exchange=*/compute_exchange, /*keep_w=*/false, /*chkpt_slim=*/chkpt_slim, /*dump_exchange=*/dump_exchange);
+    if (save_w_loc) {
+      if constexpr (requires { eri.corr_eri->get().dZ_incore(); })
+        embed_eri->compute_downfolded_coulomb_tensors(eri.corr_eri->get(), mb_state, screen_type, /*permut_symm=*/true, /*force_real=*/true, &ft,
+                                                     greens_func_source, greens_func_iteration, /*write_to_hdf5=*/true);
+      if (mpi->comm.root()) {
+        h5::file file(output + ".mbpt.h5", 'a');
+        long gw_iter;
+        h5::h5_read(h5::group(file).open_group("scf"), "final_iter", gw_iter);
+        auto grp = h5::group(file).open_group(greens_func_source + "/iter" + std::to_string(greens_func_iteration) + "/downfolded_model");
+        h5::h5_write(grp, "gw_step_iter", gw_iter);
+      }
+      mpi->comm.barrier();
+    }
 
   } else
     APP_ABORT("mbpt: Unknown solver type: {}",solver_type);
@@ -879,7 +917,10 @@ downfold_coulomb_impl(eri_t &eri, MBState&& mb_state, ptree const& pt,
     mb_state.set_local_polarizabilities(std::move(local_polarizabilities.value()));
     local_polarizabilities.reset();
   }
-  embed_eri_t embed_eri(*mf, div_treatment, bare_div_treatment, "default");
+  if (io::get_value_with_default<bool>(pt, "thc_symmetry", false))
+    if constexpr (requires { eri.check_V_symmetry(); }) eri.check_V_symmetry();
+  embed_eri_t embed_eri(*mf, div_treatment, bare_div_treatment, "default",
+                        use_fast_symmetry_path(eri, read_pivot_permutation(eri, pt), screen_type, /*dump_w_to_h5=*/false));
   return (output_in_tau)?
     embed_eri.compute_downfolded_coulomb_tensors<true>(
       eri, mb_state, screen_type, permut_symm, force_real, mb_state.ft, 

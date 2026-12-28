@@ -330,9 +330,12 @@ namespace methods {
         nda::h5_write(downfolded_model_grp, "C_skIai", proj_boson.C_skIai(), false);
         nda::h5_write(downfolded_model_grp, "Vloc_abcd", V_abcd, false);
         nda::h5_write(downfolded_model_grp, "Uloc_wabcd", U_wabcd, false);
-        nda::h5_write(downfolded_model_grp, "eps_inv_head_wq", eps_inv_head_wq, false);
+        // the fast symmetry path does not evaluate the q-resolved heads: remove those of an earlier run in this group
+        if (eps_inv_head_wq.size() > 0) nda::h5_write(downfolded_model_grp, "eps_inv_head_wq", eps_inv_head_wq, false);
+        else downfolded_model_grp.unlink("eps_inv_head_wq");
         nda::h5_write(downfolded_model_grp, "eps_inv_head_w", eps_inv_head_w, false);
-        nda::h5_write(downfolded_model_grp, "pi_head_wq", pi_head_wq, false);
+        if (pi_head_wq.size() > 0) nda::h5_write(downfolded_model_grp, "pi_head_wq", pi_head_wq, false);
+        else downfolded_model_grp.unlink("pi_head_wq");
         h5::h5_write(downfolded_model_grp, "permut_symm", permut_symm);
         h5::h5_write(downfolded_model_grp, "screening_type", screen_type);
         // Write q-dependent tensors if present
@@ -1405,6 +1408,11 @@ namespace methods {
                                    std::string screen_type) {
 
     app_log(1, "\n[==== Local Screened Interactions Routines ====]\n");
+    if (_pivot_permutation) {
+      auto r = finish_local_w(mb_state, thc, ft, screen_type);
+      if constexpr (return_eps_inv) return r;
+      else return std::make_tuple(std::move(std::get<0>(r)), std::move(std::get<1>(r)));
+    }
     auto mpi = thc.mpi();
     auto& proj_boson = mb_state.proj_boson.value();
 
@@ -1443,9 +1451,93 @@ namespace methods {
     }
   }
 
+  template<THC_ERI thc_t>
+  void embed_eri_t::start_local_w(MBState &mb_state, thc_t &thc, const imag_axes_ft::IAFT &ft, solvers::scr_coulomb_t &scr_coulomb) {
+    auto& proj_boson = mb_state.proj_boson.value();
+    _Timer.add("DF_LOCAL_W");   // a rank that solves no matrix (q_ibz, w) never starts it
+    _Timer.start("DF_LOCAL_B");
+    _local_w = std::make_shared<local_w_t>(local_w_t{
+        (_MF->nqpts_ibz()==_MF->nqpts()) ? proj_boson.calc_bosonic_projector(thc)
+                                         : proj_boson.calc_bosonic_projector_symm(thc, -1, /*skip_zero_bands=*/true), {}});
+    _Timer.stop("DF_LOCAL_B");
+    auto [nqpts, nImps, Np, nOrb, nOrb2] = _local_w->sB_qIPab.shape();
+    const long n2 = nOrb * nOrb;
+    _local_w->W_wabcd = nda::zeros<ComplexType>((ft.nw_b() + 1) / 2, nOrb, nOrb, nOrb, nOrb);
+
+    // full-mesh q-points of the star of each IBZ q: images without [0] and with [1] time reversal
+    std::vector<std::array<std::vector<long>, 2>> star(_MF->nqpts_ibz());
+    for (long q = 0; q < nqpts; ++q) star[_MF->qp_to_ibz(q)][_MF->qp_trev(q) ? 1 : 0].push_back(q);
+
+    // W(w)_{cd,ab} += sum_{q in star(q_ibz)} conj(B^q_{P,dc}) W^q(w)_{PQ} B^q_{Q,ab} for every matrix (q_ibz, w) solved on this rank;
+    // W^q = conj(W^{q_ibz}) for a time-reversal image, whose term is the conjugate of B^q_{P,dc} W^{q_ibz}_{PQ} conj(B^q_{Q,ab})
+    scr_coulomb.set_w_omega_sink([this, star, lw = _local_w, Np, nOrb, n2](long iq, long iw, nda::array_const_view<ComplexType, 2> W) {
+      _Timer.start("DF_LOCAL_W");
+      auto B_qPm = nda::reshape(lw->sB_qIPab.local(), shape_t<3>{lw->sB_qIPab.shape()[0], Np, n2});
+      for (int trev = 0; trev < 2; ++trev) {
+        auto const& qs = star[iq][trev];
+        const long ns = qs.size();
+        if (ns == 0) continue;
+        // 1. R_{Q,(q,ab)} = B^q_{Q,ab} of all q of the star side by side, T = W R
+        nda::matrix<ComplexType> R(Np, ns * n2), T(Np, ns * n2), M(n2, n2);
+        for (long Q = 0; Q < Np; ++Q)
+          for (long s = 0; s < ns; ++s)
+            for (long m = 0; m < n2; ++m) R(Q, s * n2 + m) = trev ? std::conj(B_qPm(qs[s], Q, m)) : B_qPm(qs[s], Q, m);
+        nda::blas::gemm(ComplexType(1.0), W, R, ComplexType(0.0), T);
+        // 2. M_{dc,ab} = sum_{q,P} conj(R_{P,(q,dc)}) T_{P,(q,ab)}
+        M = ComplexType(0.0);
+        for (long s = 0; s < ns; ++s) {
+          nda::range r(s * n2, (s + 1) * n2);
+          nda::blas::gemm(ComplexType(1.0), nda::dagger(R(nda::range::all, r)), T(nda::range::all, r), ComplexType(1.0), M);
+        }
+        for (long c = 0; c < nOrb; ++c)
+          for (long d = 0; d < nOrb; ++d)
+            for (long a = 0; a < nOrb; ++a)
+              for (long b = 0; b < nOrb; ++b) {
+                ComplexType x = M(d * nOrb + c, a * nOrb + b);
+                lw->W_wabcd(iw, c, d, a, b) += trev ? std::conj(x) : x;
+              }
+      }
+      _Timer.stop("DF_LOCAL_W");
+    });
+  }
+
+  template<THC_ERI thc_t>
+  auto embed_eri_t::finish_local_w(MBState &mb_state, thc_t &thc, const imag_axes_ft::IAFT &ft, std::string screen_type)
+  -> std::tuple<nda::array<ComplexType, 4>, nda::array<ComplexType, 5>, nda::array<ComplexType, 2>, nda::array<ComplexType, 1>, nda::array<ComplexType, 2> > {
+    // 1. Pi and W of this call, unless scr_coulomb_t::update_w has solved W since start_local_w (GW step)
+    if (not _local_w) {
+      solvers::scr_coulomb_t scr_coulomb(&ft, screen_type, _div_treatment, /*pivot_permutation=*/true);
+      start_local_w(mb_state, thc, ft, scr_coulomb);
+      scr_coulomb.update_w(mb_state, thc);
+      mb_state.G_R_reps.reset();   // cache for the self-energy, which is not evaluated here
+      mb_state.dW_tqPQ.reset();
+    }
+    auto lw = std::exchange(_local_w, nullptr);
+    auto [nqpts, nImps, Np, nOrb, nOrb2] = lw->sB_qIPab.shape();
+    auto W_wabcd = std::move(lw->W_wabcd);
+    thc.mpi()->comm.all_reduce_in_place_n(W_wabcd.data(), W_wabcd.size(), std::plus<>{});
+    W_wabcd() /= nqpts;
+
+    // 2. V, and the q -> 0 term of W from the head of eps^-1 on the frequency axis
+    _Timer.start("DF_LOCAL_V");
+    auto V_abcd = downfold_V(thc, lw->sB_qIPab.local());
+    _Timer.stop("DF_LOCAL_V");
+    auto& head_t = mb_state.eps_inv_head.value();
+    nda::array<ComplexType, 2> head_w(W_wabcd.shape(0), 1);
+    ft.tau_to_w_PHsym(nda::reshape(head_t, shape_t<2>{head_t.size(), 1}), head_w);
+    nda::array<ComplexType, 1> eps_inv_head_w = head_w(nda::range::all, 0);
+    // W_div_correction reads B at q = 0 only and takes an array: pass this q only
+    nda::array<ComplexType, 5> B_q0 = lw->sB_qIPab.local()(nda::range(0, 1), nda::ellipsis{});
+    W_div_correction(thc, W_wabcd, B_q0, eps_inv_head_w);
+    app_log(2, "  W_loc on the fast symmetry path: B {:.3f} sec, contraction with W {:.3f} sec (rank 0), V {:.3f} sec\n",
+            _Timer.elapsed("DF_LOCAL_B"), _Timer.elapsed("DF_LOCAL_W"), _Timer.elapsed("DF_LOCAL_V"));
+    return {std::move(V_abcd), std::move(W_wabcd), nda::array<ComplexType, 2>{}, std::move(eps_inv_head_w), nda::array<ComplexType, 2>{}};
+  }
+
   template<bool return_eps_inv, THC_ERI thc_t>
   auto embed_eri_t::rpa_q_eri_impl(MBState &mb_state, thc_t &thc, const imag_axes_ft::IAFT &ft,
                                    std::string screen_type) {
+    utils::check(not _pivot_permutation, "q_dependent_output = true is not implemented with thc_symmetry / pivot_permutation = true.");
     app_log(1, "\nQ-dependent downfolded screened interactions routines begin:\n"
                "------------------------------------------------------------\n");
     auto mpi = thc.mpi();
@@ -2345,6 +2437,8 @@ namespace methods {
       nda::array_view<ComplexType, 4>, const nda::array_view<ComplexType, 5>&, const nda::array<long, 1>&);
 
   template void embed_eri_t::downfolding_edmft(thc_reader_t&, MBState&, ptree const&, std::string);
+
+  template void embed_eri_t::start_local_w(MBState&, thc_reader_t&, const imag_axes_ft::IAFT&, solvers::scr_coulomb_t&);
 
   template void embed_eri_t::downfolding_crpa(thc_reader_t&, MBState&, ptree const&, std::string, std::string, double);
 

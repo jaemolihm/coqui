@@ -69,7 +69,12 @@ namespace methods {
     auto calc_bosonic_projector(THC_ERI auto &thc) const
     -> sArray_t<Array_view_5D_t>;
 
-    auto calc_bosonic_projector_symm(THC_ERI auto &thc) const
+    /**
+     * B^q_{P,ab} as calc_bosonic_projector, with the T of each IBZ k-point and q-point rotated by the symmetry of the q-star.
+     * @param nq - q-points 0..nq-1 only (the IBZ q-points come first); -1: the full mesh
+     * @param skip_zero_bands - leave the leading and trailing bands without weight in the rotated Wannier functions out of the products
+     */
+    auto calc_bosonic_projector_symm(THC_ERI auto &thc, long nq = -1, bool skip_zero_bands = false) const
     -> sArray_t<Array_view_5D_t>;
 
   private:

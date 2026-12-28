@@ -94,7 +94,7 @@ namespace solvers {
 
   public:
     /**
-     * @param pivot_permutation - opt-in (screen_type "rpa" only; the driver runs the dense path unless pivot_permutation_ineligibility is empty): the
+     * @param pivot_permutation - opt-in (screen_type "rpa" or "gw_edmft*"; the driver runs the dense path unless pivot_permutation_ineligibility is empty): the
      *                            fast symmetry path. The tau axis of Pi and W is whole on every rank (Pi_tau_perm_proc_grid), and their (P, Q)
      *                            tiles are cut at closed pivot blocks (Pi_tau_orbit_block). Pi (eval_Pi_rpa_perm) lifts G at the IBZ k-points
      *                            only (stage 1 of the lift once per node), runs the k<->R FFTs on one pair per orbit of the space group and
@@ -480,6 +480,24 @@ namespace solvers {
         const projector_boson_t &proj,
         std::array<long, 4> pgrid, std::array<long, 4> bsize)
     -> memory::darray_t<memory::array<HOST_MEMORY, ComplexType, 4>, mpi3::communicator>;
+
+    /**
+     * Add the local correction to Pi(tau) on the orbit-aligned layout of pivot_permutation, averaged over the magnetic little group of q:
+     *
+     *   Pi(t, q)_{PQ} += (1/n_q) sum_e [ B_e Pi_h(t) B_e^H ]_{PQ},   (B_e)_{P,ab} = phase_e(P) B^q_{perm_e(P),ab},
+     *
+     * with conj(B^q) and conj(Pi_h) for the antiunitary e (magnetic_element_t), and Pi_h the Hermitian part of Pi_loc in (ab, cd). The
+     * irrep-block Dyson step and the unordered pair orbits of this path hold only for a Pi with these symmetries, which the Wannier
+     * functions behind B obey approximately; the size of the part removed at tau = 0 is logged. Called by eval_Pi_qdep in place of
+     * upfold_pi_local, which knows the chunk layout only and adds the correction without the average.
+     * @param Pi_loc_tabcd - [INPUT] Pi_imp - Pi_dc: (nt_half, nImpOrbs, nImpOrbs, nImpOrbs, nImpOrbs)
+     * @param dPi_tqPQ     - [INPUT/OUTPUT] Pi(tau) with whole tau and q axes
+     */
+    void add_pi_local_symmetrized(
+        const nda::MemoryArrayOfRank<5> auto &Pi_loc_tabcd,
+        THC_ERI auto &thc,
+        const projector_boson_t &proj,
+        memory::darray_t<memory::array<HOST_MEMORY, ComplexType, 4>, mpi3::communicator> &dPi_tqPQ);
 
   private:
     const imag_axes_ft::IAFT* _ft = nullptr;

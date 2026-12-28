@@ -45,6 +45,7 @@
 #include "methods/ERI/mb_eri_context.h"
 #include "methods/SCF/simple_dyson.h"
 #include "methods/SCF/scf_driver.hpp"
+#include "methods/tests/closed_pivots.hpp"
 
 namespace bdft_tests {
 
@@ -899,6 +900,163 @@ TEST_CASE("downfold_1e_mb_qp", "[methods][embed][df_1e]") {
       std::string wannier_file = outdir+"/lih_wan.h5";
       downfold_edmft(mf, wannier_file);
     }
+  }
+
+  // GW step and W_loc with a local correction Pi_imp - Pi_dc: the fast symmetry path (pivot_permutation) vs the dense path, for the V t2g
+  // shell of SrVO3. The two differ by the little-group asymmetry of the Wannier functions, which the fast path averages out of
+  // B (Pi_imp - Pi_dc) B^H (the log line of add_pi_local_symmetrized), so the tolerances are not round-off.
+  TEST_CASE("edmft_pivot_permutation", "[methods][embed][gw][pivot_permutation]") {
+    auto& mpi = utils::make_unit_test_mpi_context();
+    auto [outdir, mf_prefix] = utils::utest_filename("qe_svo222_sym");
+    // the 40 bands of the fixture split a degenerate set at one k-point, which breaks the symmetry of G; keep_multiplets drops the split sets
+    auto mf = std::make_shared<mf::MF>(mf::make_MF(mpi, mf::qe_source, outdir, mf_prefix, mf::h5_input_type, 0.0, 39, /*keep_multiplets=*/true));
+    std::string wannier_file = outdir + "/../mlwf/svo.mlwf.h5";
+    std::string pivot_file = "pivots_closed_edmft_svo222.h5", pivot_seed = "pivots_seed_edmft_svo222.h5";
+    auto cleanup = [&]() {
+      mpi->comm.barrier();
+      if (mpi->comm.root())
+        for (std::string name : {pivot_file, pivot_seed, std::string("coqui_edmft_dense.mbpt.h5"), std::string("coqui_edmft_fast.mbpt.h5")})
+          remove(name.c_str());
+      mpi->comm.barrier();
+    };
+    write_closed_pivots(mpi, mf, 24, pivot_file, pivot_seed);
+    auto pt_thc = make_thc_reader_ptree(0, "", "incore", "", "bdft", 1e-3, 0.4*mf->ecutrho());
+    pt_thc.put("pivot_file", pivot_file);
+    thc_reader_t thc(mf, pt_thc);
+    imag_axes_ft::IAFT ft(300.0, 3.0, imag_axes_ft::ir_basis, "medium");
+    long nblocks = thc.pivot_symmetry().block_start.size();
+    if (not solvers::scr_coulomb_t::closed_blocks_fit_grid(mpi->comm.size(), nblocks)) {
+      app_log(2, "edmft_pivot_permutation skipped: {} closed blocks on {} ranks", nblocks, mpi->comm.size());
+      cleanup();
+      return;
+    }
+
+    // Pi_imp(nu)_{aa,bb} = (A delta_ab + B) f(nu), Pi_imp(nu)_{ab,ab} = Pi_imp(nu)_{ab,ba} = C f(nu) for a != b, f(nu) = 1 / (1 + (nu/nu_0)^2), Pi_dc = 0
+    const long nw = (ft.nw_b() + 1) / 2, n = 3;
+    auto wn = ft.wn_mesh_b();
+    auto Pi_imp = nda::zeros<ComplexType>(nw, n, n, n, n);
+    auto Pi_dc = nda::zeros<ComplexType>(nw, n, n, n, n);
+    for (long iw = 0; iw < nw; ++iw) {
+      double nu = double(wn(ft.nw_b() / 2 + iw)) * M_PI / ft.beta(), f = 1.0 / (1.0 + std::pow(nu / 0.2, 2));
+      for (long a = 0; a < n; ++a)
+        for (long b = 0; b < n; ++b) {
+          Pi_imp(iw, a, a, b, b) = f * ((a == b ? -3.0 : 0.0) + 0.8);
+          if (a != b) Pi_imp(iw, a, b, a, b) = Pi_imp(iw, a, b, b, a) = -0.7 * f;
+        }
+    }
+
+    struct result_t { nda::array<ComplexType, 5> Sigma, W; nda::array<ComplexType, 4> F, V; nda::array<ComplexType, 1> head; };
+    auto run = [&](bool fast, bool correction, std::string const& prefix) {
+      solvers::hf_t hf("gygi", fast);
+      solvers::gw_t gw(&ft, "gygi", prefix, fast);
+      solvers::scr_coulomb_t scr_eri(&ft, "gw_edmft", "gygi", fast);
+      simple_dyson dyson(mf.get(), &ft);
+      MBState mb_state(ft, prefix, mf, wannier_file, false);
+      auto set_pi = [&](MBState& state) {
+        if (correction) state.set_local_polarizabilities(std::map<std::string, nda::array<ComplexType, 5>>{{"imp", Pi_imp}, {"dc", Pi_dc}});
+      };
+      set_pi(mb_state);
+      auto eri = mb_eri_t(thc, thc);
+      iter_scf::iter_scf_t iter_sol("damping");
+      embed_eri_t embed_gw(*mf, "gygi", "gygi", "default", fast);
+      if (fast) embed_gw.start_local_w(mb_state, thc, ft, scr_eri);
+      scf_loop(mb_state, dyson, eri, ft, solvers::mb_solver_t(&hf, &gw, &scr_eri), &iter_sol, 1, false, 1e-9, true);
+      result_t r;
+      r.Sigma = mb_state.sSigma_tskij->local();
+      r.F = mb_state.sF_skij->local();
+      r.head = *mb_state.eps_inv_head;
+      // W_loc of the mean-field G
+      MBState loc_state(ft, prefix, mf, wannier_file, false);
+      set_pi(loc_state);
+      embed_eri_t embed_2e(*mf, "gygi", "gygi", "default", fast);
+      std::tie(r.V, r.W) = embed_2e.compute_downfolded_coulomb_tensors(thc, loc_state, "gw_edmft", true, false, &ft, "scf", 0);
+      // W_loc collected in the GW step (save_w_loc of run_gw) vs W_loc evaluated again
+      if (fast) {
+        auto [V, W] = embed_gw.compute_downfolded_coulomb_tensors(thc, mb_state, "gw_edmft", true, false, &ft, "scf", 0);
+        utils::ARRAY_EQUAL(V, r.V, 1e-12, 1e-12);
+        utils::ARRAY_EQUAL(W, r.W, 1e-10, 1e-10);
+      }
+      mpi->comm.barrier();
+      return r;
+    };
+    auto rel = [](auto const& A, auto const& B) {
+      double d = 0.0, norm = 0.0;
+      for (long i = 0; i < A.size(); ++i) { d += std::norm(A.data()[i] - B.data()[i]); norm += std::norm(B.data()[i]); }
+      return std::sqrt(d / norm);
+    };
+    auto compare = [&](std::string const& what, result_t const& x, result_t const& y) {
+      std::array<double, 5> d = {rel(x.Sigma, y.Sigma), rel(x.F, y.F), rel(x.head, y.head), rel(x.W, y.W),
+                                 rel(x.V, y.V)};
+      app_log(2, "{}: Sigma {:.3e}, F {:.3e}, eps_inv_head {:.3e}, W_loc {:.3e}, V_loc {:.3e}",
+              what, d[0], d[1], d[2], d[3], d[4]);
+      return d;
+    };
+    auto dense = run(false, true, "coqui_edmft_dense"), fast = run(true, true, "coqui_edmft_fast");
+    auto dense0 = run(false, false, "coqui_edmft_dense"), fast0 = run(true, false, "coqui_edmft_fast");
+    auto d = compare("with Pi_imp - Pi_dc, fast path vs dense", fast, dense);
+    auto d0 = compare("without the correction, fast path vs dense", fast0, dense0);
+    auto size = compare("dense path, with vs without the correction", dense, dense0);
+    for (auto x : d0) REQUIRE(x < 1e-6);
+    for (auto x : d) REQUIRE(x < 1e-3);
+    REQUIRE(size[0] > 1e-2);   // the correction changes Sigma and W_loc by much more than the tolerance
+    REQUIRE(size[3] > 1e-2);
+    REQUIRE(d[0] > 1e-16);     // the fast path is taken
+    REQUIRE(d[3] > 1e-16);
+    cleanup();
+  }
+
+  // W_loc of the mean-field G, fast symmetry path vs dense path, on a mesh where some q-points are reached from the IBZ by time reversal only
+  // (Si 3x3x3): the conjugate terms of the q-star sum of embed_eri_t::start_local_w. The projector on the two lowest bands is arbitrary.
+  TEST_CASE("local_w_time_reversal_star", "[methods][embed][pivot_permutation]") {
+    auto& mpi = utils::make_unit_test_mpi_context();
+    auto mf = std::make_shared<mf::MF>(mf::default_MF(mpi, "qe_si333_sym"));
+    long n_trev = 0;
+    for (long q = 0; q < mf->nqpts(); ++q) n_trev += mf->qp_trev(q);
+    REQUIRE(n_trev > 0);
+    std::string pivot_file = "pivots_closed_wloc_si333.h5", pivot_seed = "pivots_seed_wloc_si333.h5", prefix = "coqui_wloc_si333";
+    write_closed_pivots(mpi, mf, 40, pivot_file, pivot_seed);
+    auto pt_thc = make_thc_reader_ptree(0, "", "incore", "", "bdft", 1e-3, 0.4*mf->ecutrho());
+    pt_thc.put("pivot_file", pivot_file);
+    thc_reader_t thc(mf, pt_thc);
+    imag_axes_ft::IAFT ft(2.0, 3.0, imag_axes_ft::ir_basis, "low");   // few matrices (q_ibz, w): on 32 ranks some ranks solve none
+
+    const long nblocks = thc.pivot_symmetry().block_start.size(), nmat = mf->nqpts_ibz() * ((ft.nw_b() + 1) / 2);
+    if (not solvers::scr_coulomb_t::closed_blocks_fit_grid(mpi->comm.size(), nblocks)) {
+      app_log(2, "local_w_time_reversal_star skipped: {} closed blocks on {} ranks", nblocks, mpi->comm.size());
+    } else {
+      {   // G of the mean field in scf/iter0
+        solvers::hf_t hf("gygi");
+        simple_dyson dyson(mf.get(), &ft);
+        MBState mb_state(mpi, ft, prefix);
+        auto eri = mb_eri_t(thc, thc);
+        iter_scf::iter_scf_t iter_sol("damping");
+        scf_loop(mb_state, dyson, eri, ft, solvers::mb_solver_t(&hf), &iter_sol, 1, false, 1e-9, true);
+      }
+      const long nk = mf->nkpts();
+      auto C = nda::zeros<ComplexType>(nk, mf->nspin(), 1, 2, 2);
+      nda::array<long, 3> band_window(1, nk, 2);
+      for (long ik = 0; ik < nk; ++ik) {
+        for (long is = 0; is < mf->nspin(); ++is) C(ik, is, 0, 0, 0) = C(ik, is, 0, 1, 1) = 1.0;
+        band_window(0, ik, 0) = 1;
+        band_window(0, ik, 1) = 2;
+      }
+      nda::array<RealType, 2> kpts = mf->kpts_crystal();
+      auto w_loc = [&](bool fast) {
+        MBState state(ft, prefix, mf, C, band_window, kpts);
+        embed_eri_t embed_2e(*mf, "gygi", "gygi", "default", fast);
+        return std::get<1>(embed_2e.compute_downfolded_coulomb_tensors(thc, state, "rpa", false, false, &ft, "scf", 0));
+      };
+      auto W_dense = w_loc(false), W_fast = w_loc(true);
+      double d = nda::frobenius_norm(nda::reshape(nda::make_regular(W_fast - W_dense), std::array<long, 2>{W_dense.size(), 1})) /
+                 nda::frobenius_norm(nda::reshape(W_dense, std::array<long, 2>{W_dense.size(), 1}));
+      app_log(2, "local_w_time_reversal_star: {} of {} q by time reversal, {} matrices on {} ranks, W_loc fast vs dense {:.3e}",
+              n_trev, mf->nqpts(), nmat, mpi->comm.size(), d);
+      REQUIRE(d < 1e-6);
+    }
+    mpi->comm.barrier();
+    if (mpi->comm.root())
+      for (std::string name : {pivot_file, pivot_seed, prefix + ".mbpt.h5"}) remove(name.c_str());
+    mpi->comm.barrier();
   }
 
   TEST_CASE("downfold_model_cholesky", "[methods][embed][df_2e]") {

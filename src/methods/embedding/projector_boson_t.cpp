@@ -69,17 +69,18 @@ namespace methods {
     return sB_qIPab;
   }
 
-  auto projector_boson_t::calc_bosonic_projector_symm(THC_ERI auto &thc) const
+  auto projector_boson_t::calc_bosonic_projector_symm(THC_ERI auto &thc, long nq, bool skip_zero_bands) const
   -> sArray_t<Array_view_5D_t> {
     auto mpi = thc.mpi();
     auto C_skIai = _proj_fermi.C_skIai();
     auto W_rng = _proj_fermi.W_rng();
     auto [ns, nkpts, nImps, nImpOrbs, nOrbs_W] = C_skIai.shape();
-    auto nqpts = _MF->nqpts();
+    const long nqpts = _MF->nqpts();
+    if (nq < 0) nq = nqpts;
     auto qsymms = _MF->qsymms();
 
     auto sB_qIPab = math::shm::make_shared_array<Array_view_5D_t>(
-        *mpi, {nqpts, nImps, thc.Np(), nImpOrbs, nImpOrbs});
+        *mpi, {nq, nImps, thc.Np(), nImpOrbs, nImpOrbs});
     auto B_qIPab = sB_qIPab.local();
     sB_qIPab.node_sync();
     // intermediate objects
@@ -90,7 +91,7 @@ namespace methods {
     using math::sparse::T;
     using math::sparse::csrmm;
     sB_qIPab.node_sync();
-    for (size_t iq=mpi->comm.rank(); iq<nqpts; iq+=mpi->comm.size()) {
+    for (long iq=mpi->comm.rank(); iq<nq; iq+=mpi->comm.size()) {
       // symmetry index
       auto sym_it = std::find(qsymms.begin(), qsymms.end(), _MF->qp_symm(iq));
       auto isym = std::distance(qsymms.begin(), sym_it);
@@ -118,7 +119,16 @@ namespace methods {
               tmp_ib = nda::conj(tmp_ib);
             }
             // X_Pi * tmp_ib = TskI_Pb
-            nda::blas::gemm(thc.X(is, 0, ikR), tmp_ib, T_skIPb(is,ik,I,nda::ellipsis{}));
+            nda::range bands(0, tmp_ib.shape(0));
+            if (skip_zero_bands) {
+              // D couples the bands of W_rng to their own multiplets only: the rows of tmp_ib outside [b0, b1) are zero
+              auto is_zero = [&](long b) { for (long o = 0; o < nImpOrbs; ++o) if (tmp_ib(b, o) != ComplexType(0.0)) return false; return true; };
+              long b0 = 0, b1 = tmp_ib.shape(0);
+              while (b0 < b1 - 1 and is_zero(b0)) ++b0;
+              while (b1 > b0 + 1 and is_zero(b1 - 1)) --b1;
+              bands = nda::range(b0, b1);
+            }
+            nda::blas::gemm(thc.X(is, 0, ikR)(nda::range::all, bands), tmp_ib(bands, nda::range::all), T_skIPb(is,ik,I,nda::ellipsis{}));
           }
         }
       }
@@ -155,6 +165,6 @@ namespace methods {
   using Array_view_5D_t = nda::array_view<ComplexType, 5>;
 
   template sArray_t<Array_view_5D_t> projector_boson_t::calc_bosonic_projector(thc_reader_t &thc) const;
-  template sArray_t<Array_view_5D_t> projector_boson_t::calc_bosonic_projector_symm(thc_reader_t &thc) const;
+  template sArray_t<Array_view_5D_t> projector_boson_t::calc_bosonic_projector_symm(thc_reader_t &thc, long nq, bool skip_zero_bands) const;
 
 } //

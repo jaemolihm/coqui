@@ -21,6 +21,7 @@ from functools import partial
 import numpy as np
 from h5 import HDFArchive
 
+import triqs.utility.mpi as mpi
 import triqs_modest as modest
 
 import coqui
@@ -81,6 +82,10 @@ def run_gw_edmft(h_int, embedding, inner_loop_alg=1, *, proj_info=None, params: 
                 screening prescription for the lattice irreducible polarization. 
             - ``div_treatment`` (str, default ``"gygi"``): treatment for the
                 ``q -> 0`` divergence.
+            - ``thc_symmetry`` (bool, default ``False``): use the space-group symmetry among the THC
+                points in the GW step and in ``W_loc``, as in ``run_gw``. Needs a THC made with
+                ``thc_symmetry=True``. ``Pi_imp - Pi_dc`` is averaged over the little group of each q;
+                the log gives the size of the part this removes.
             - ``corr_only`` (bool, default ``True``): embmeding dynamic part of 
                 the self-energy only. 
             - ``mu`` (float, optional): fixed lattice chemical potential (a.u.) in the
@@ -346,7 +351,8 @@ def run_gw_edmft(h_int, embedding, inner_loop_alg=1, *, proj_info=None, params: 
             edmft_impl(
                 mf, h_int, proj_info, dmft_state, solver_chkpt_h5, coqui_chkpt_h5, 
                 gloc_params, wloc_params, impurity_params['solver'], embed_params, 
-                iterative_params, edmft_iter_per_loop
+                iterative_params, edmft_iter_per_loop,
+                w_loc_of_gw_step=gw_params is not None and gw_iter_per_loop == 1 and gw_params.get("save_w_loc", False)
             )
 
 
@@ -387,9 +393,33 @@ def _gw_loop(mf, h_int, proj_info,
             coqui_mpi.barrier()
 
 
+def _local_interactions(h_int, wloc_params, proj_info, dmft_state, coqui_chkpt_h5, w_loc_of_gw_step):
+    """
+    Vloc and Wloc(tau) for the EDMFT loops. With w_loc_of_gw_step, the caller states that the last GW step of this cycle used the Green's
+    function of wloc_params and the current local_pi_w; its W_loc (save_w_loc of run_gw) is then read from the checkpoint if that step
+    wrote it (not on the dense path). Otherwise Pi and W are evaluated again.
+    """
+    coqui_mpi = h_int.mpi()
+    if w_loc_of_gw_step:
+        saved = None
+        if coqui_mpi.root():
+            with HDFArchive(coqui_chkpt_h5, 'r') as ar:
+                it = ar[f"{wloc_params['greens_func_source']}/iter{wloc_params['greens_func_iteration']}"]
+                model = it["downfolded_model"] if "downfolded_model" in it else {}
+                if "gw_step_iter" in model and model["gw_step_iter"] == ar["scf/final_iter"]:
+                    saved = np.asarray(model["Vloc_abcd"]), np.asarray(model["Uloc_wabcd"])
+        saved = mpi.bcast(saved)
+        if saved is not None:
+            coqui.app_log(1, "W_loc: read from the checkpoint, written by the GW step of this cycle.\n")
+            return saved[0], dmft_state.iaft.w_to_tau_phsym(saved[1], stats='b')
+    return coqui.downfold_coulomb(
+        h_int, wloc_params, projector_info=proj_info, local_polarizabilities=dmft_state.local_pi_w
+    )
+
+
 def _edmft_loop(mf, h_int, proj_info, dmft_state, solver_chkpt_h5, coqui_chkpt_h5, 
                gloc_params, wloc_params, solver_params_list, embed_params,
-               iterative_params, num_iter):
+               iterative_params, num_iter, w_loc_of_gw_step=False):
 
     coqui_mpi = mf.mpi()
 
@@ -400,10 +430,8 @@ def _edmft_loop(mf, h_int, proj_info, dmft_state, solver_chkpt_h5, coqui_chkpt_h
 
         # downfold for W_loc
         # greens_func_source and greens_func_iteration should be fixed during the inner loop
-        Vloc, Wloc_t = coqui.downfold_coulomb(
-            h_int, wloc_params,
-            projector_info=proj_info,
-            local_polarizabilities=dmft_state.local_pi_w
+        Vloc, Wloc_t = _local_interactions(
+            h_int, wloc_params, proj_info, dmft_state, coqui_chkpt_h5, w_loc_of_gw_step and iteration == 0
         )
 
         # downfold for G_loc
@@ -593,7 +621,7 @@ def _edmft_loop(mf, h_int, proj_info, dmft_state, solver_chkpt_h5, coqui_chkpt_h
 def _edmft_loop_fixed_gloc_and_wloc(
         mf, h_int, proj_info, dmft_state, solver_chkpt_h5, coqui_chkpt_h5, 
         gloc_params, wloc_params, solver_params_list, embed_params,
-        iterative_params, num_iter):
+        iterative_params, num_iter, w_loc_of_gw_step=False):
     coqui_mpi = mf.mpi()
     with HDFArchive(coqui_chkpt_h5, 'r') as ar:
         greens_func_source = "embed" if "embed" in ar.keys() else "scf"
@@ -601,11 +629,7 @@ def _edmft_loop_fixed_gloc_and_wloc(
 
     # downfold for W_loc
     # greens_func_source and greens_func_iteration should be fixed during the inner loop
-    Vloc, Wloc_t = coqui.downfold_coulomb(
-        h_int, wloc_params,
-        projector_info=proj_info,
-        local_polarizabilities=dmft_state.local_pi_w
-    )
+    Vloc, Wloc_t = _local_interactions(h_int, wloc_params, proj_info, dmft_state, coqui_chkpt_h5, w_loc_of_gw_step)
 
     # downfold for G_loc
     gloc_params["greens_func_source"] = greens_func_source

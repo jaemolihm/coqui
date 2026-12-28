@@ -122,6 +122,8 @@ def downfold_coulomb(h_int, params, *, projector_info=None, local_polarizabiliti
             class provides methods to access properties such as the number of
             k-points, spin states, and bands, as well as MPI and mean-field data.
         params (dict): A dictionary of parameters required for the downfolding process.
+            ``thc_symmetry`` (default ``False``) uses the fast symmetry path of ``run_gw``
+            for W with ``screen_type="gw_edmft"``.
         projector_info (dict, optional): A dictionary containing projector-related
             information. Expected keys include:
             - "proj_mat": The projector matrix.

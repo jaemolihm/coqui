@@ -72,12 +72,13 @@ namespace methods {
     using mpi_context_t = utils::mpi_context_t<mpi3::communicator>;
 
   public:
+    /// pivot_permutation: Pi and W of local_eri_impl on the fast symmetry path of scr_coulomb_t (screen_type "rpa" or "gw_edmft*")
     embed_eri_t(mf::MF &MF,
                 std::string div = "gygi", std::string bare_div = "gygi",
-                std::string output_type = "default"):
+                std::string output_type = "default", bool pivot_permutation = false):
     _context(MF.mpi()), _MF(std::addressof(MF)),
     _div_treatment(div), _bare_div_treatment(bare_div), _Timer(),
-    _output_type(output_type) {
+    _output_type(output_type), _pivot_permutation(pivot_permutation) {
 
       if (_MF->nkpts_ibz() == 1 and _div_treatment != "ignore_g0") {
         app_log(2, " embed_eri_t: nkpts_ibz == 1 while div_treatment != ignore. Will take div_treatment = ignore_g0 anyway!");
@@ -100,6 +101,15 @@ namespace methods {
       std::string greens_func_source, long greens_func_iteration,
       bool write_to_hdf5 = false, bool q_dependent_output = false)
     -> std::tuple<nda::array<ComplexType, 4>, nda::array<ComplexType, 5> >;
+
+    /**
+     * Collect W_loc(w) during the next W solve of scr_coulomb (fast symmetry path): every matrix W(q_ibz, w) is contracted with B on the rank
+     * that solves it (w_omega_sink_t), so W is not solved again for W_loc. The next compute_downfolded_coulomb_tensors of this object
+     * finishes and returns it. The caller makes sure that this W has the G, Pi_imp, Pi_dc and screen_type of that call, and that W is solved once
+     * in between. Called by the GW driver (save_w_loc) and by finish_local_w.
+     */
+    template<THC_ERI thc_t>
+    void start_local_w(MBState &mb_state, thc_t &thc, const imag_axes_ft::IAFT &ft, solvers::scr_coulomb_t &scr_coulomb);
 
     template<THC_ERI thc_t>
     void downfolding_edmft(thc_t &eri, MBState &mb_state, ptree const& pt,
@@ -238,6 +248,16 @@ namespace methods {
     template<bool return_eps_inv=false, THC_ERI thc_t>
     auto local_eri_impl(MBState &mb_state, thc_t &thc, const imag_axes_ft::IAFT &ft,
                         std::string screen_type="rpa");
+    /**
+     * V_loc and W_loc(w) on the fast symmetry path (pivot_permutation). Without a preceding start_local_w it evaluates Pi and W itself;
+     * after start_local_w and the W solve of a GW step it only finishes that W_loc (sum over the ranks, q -> 0 term, V_loc). Called by
+     * local_eri_impl. If mb_state has no local polarizabilities, scr_coulomb_t::update_w takes those of the checkpoint (downfold_2e) as in the
+     * GW step, while the dense path of local_eri_impl uses none.
+     * @return {V_abcd, W_wabcd, empty, eps_inv_head_w, empty}: the q-resolved heads of eps^-1 and Pi, which the dense path returns, are not evaluated
+     */
+    template<THC_ERI thc_t>
+    auto finish_local_w(MBState &mb_state, thc_t &thc, const imag_axes_ft::IAFT &ft, std::string screen_type)
+    -> std::tuple<nda::array<ComplexType, 4>, nda::array<ComplexType, 5>, nda::array<ComplexType, 2>, nda::array<ComplexType, 1>, nda::array<ComplexType, 2> >;
     template<bool return_eps_inv=false, THC_ERI thc_t>
     auto rpa_q_eri_impl(MBState &mb_state, thc_t &thc, const imag_axes_ft::IAFT &ft,
                         std::string screen_type="rpa");
@@ -324,6 +344,13 @@ namespace methods {
     utils::TimerManager _Timer;
 
     std::string _output_type = "default";
+    bool _pivot_permutation = false;
+    // W_loc collected by start_local_w: B^q_{P,ab} of all q, and the sum over the matrices (q_ibz, w) solved on this rank
+    struct local_w_t {
+      sArray_t<Array_view_5D_t> sB_qIPab;
+      nda::array<ComplexType, 5> W_wabcd;
+    };
+    std::shared_ptr<local_w_t> _local_w;
 
   public:
     mf::MF* MF() const { return _MF; }

@@ -60,6 +60,8 @@ def convert_gw_edmft_params(gw_edmft_params: dict):
     
     screen_type = gw_edmft_group.pop('screen_type', 'gw_edmft')
     div_treatment = gw_edmft_group.pop('div_treatment', 'gygi')
+    # fast symmetry path of the GW step and of W_loc; needs a THC made with thc_symmetry=True
+    thc_symmetry = gw_edmft_group.pop('thc_symmetry', False)
     outdir = gw_edmft_group.pop('outdir', './')
     prefix = gw_edmft_group.pop('prefix', 'coqui')
     # fixed lattice chemical potential (a.u.) for the GW and embedding Dyson solves; None: search for nelec
@@ -101,6 +103,9 @@ def convert_gw_edmft_params(gw_edmft_params: dict):
             'screen_type': screen_type,
             'niter': 1,
             'div_treatment': div_treatment,
+            'thc_symmetry': thc_symmetry,
+            # the GW step writes W_loc from its own W, which the first EDMFT iteration after it reads
+            'save_w_loc': thc_symmetry and gw_iter_per_loop == 1 and edmft_iter_per_loop > 0,
             'iter_alg': gw_iter_params
         }
         if mu is not None:
@@ -108,7 +113,7 @@ def convert_gw_edmft_params(gw_edmft_params: dict):
 
     # wloc parameters
     gw_edmft_params['wloc'] = {'outdir': outdir, 'prefix': prefix, 'screen_type': screen_type, 
-                               'div_treatment': div_treatment, 'output_in_tau': True}
+                               'div_treatment': div_treatment, 'thc_symmetry': thc_symmetry, 'output_in_tau': True}
     # gloc parameters
     gw_edmft_params['gloc'] = {'outdir': outdir, 'prefix': prefix}
     # embed parameters

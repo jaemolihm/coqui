@@ -249,13 +249,16 @@ def run_gw(params, h_int,
             ``local_polarizabilities`` to be provided so that the local EDMFT
             polarizability is added on top of the RPA contribution within the 
             correlated subspace.
+        - ``save_w_loc`` *(bool, optional, default ``False``)* — with ``thc_symmetry=True`` and ``projector_info``: write
+          ``V_loc`` and ``W_loc`` of the W of this GW step, as ``downfold_coulomb`` does for the same input Green's function, so that
+          W is not solved again. Needs ``niter=1``; skipped when the run falls back to the dense path.
         - ``dump_w_to_h5`` *(bool, optional, default ``False``)* — if ``True``,
           saves the screened interaction W to the checkpoint file.
         - ``thc_symmetry`` *(bool, optional, default ``False``)* — use the space-group symmetry
           among the THC points, on top of the reduction of the k and q meshes to the IBZ: sets the default of
           ``pivot_permutation`` to ``True``. Needs a THC made with ``thc_symmetry=True``.
         - ``pivot_permutation`` *(bool, optional, default ``thc_symmetry``)* — opt-in fast symmetry
-          path of Pi, W and the self-energy (``screen_type="rpa"``, THC pivots closed under the space group
+          path of Pi, W and the self-energy (``screen_type`` ``"rpa"`` or ``"gw_edmft"``, THC pivots closed under the space group
           and listed orbit by orbit). Pi and Sigma lift G at the IBZ k-points only, W is solved in the irrep
           blocks of the little group of each IBZ q, and only one of the pivot blocks (o, o') and (o', o) is
           computed. It replaces the former ``w_irrep_blocks``, ``unordered_pair_orbits``,

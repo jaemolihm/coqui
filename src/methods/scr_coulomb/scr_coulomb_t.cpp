@@ -119,8 +119,8 @@ namespace solvers {
     };
     utils::check(valid_pi_scheme.find(_screen_type)!=valid_pi_scheme.end(),
                  "scr_coulomb_t: unknown type of polarizability.");
-    utils::check(not _pivot_permutation or _screen_type == "rpa",
-                 "scr_coulomb_t: pivot_permutation requires screen_type = \"rpa\" (got \"{}\").", _screen_type);
+    utils::check(not _pivot_permutation or _screen_type == "rpa" or _screen_type.starts_with("gw_edmft"),
+                 "scr_coulomb_t: pivot_permutation requires screen_type = \"rpa\" or \"gw_edmft*\" (got \"{}\").", _screen_type);
 
     // Check if tau_mesh is symmetric w.r.t. beta/2
     auto tau_mesh = _ft->tau_mesh();
@@ -210,6 +210,7 @@ namespace solvers {
       if (_pivot_permutation) app_log(level, "      - Projection tables: {0:8.3f} sec", pi("PI_PROJECT_SETUP"));
       if (_pivot_permutation) app_log(level, "      - Project G:         {0:8.3f} sec", pi("PI_PROJECT"));
       if (_pivot_permutation) app_log(level, "      - Permute pairs:     {0:8.3f} sec", pi("PI_UNPACK"));
+      if (pi("PI_UPFOLD_LOCAL") > 0.0) app_log(level, "      - Upfold Pi_imp-Pi_dc:{0:7.3f} sec (not in the total above)", pi("PI_UPFOLD_LOCAL"));
       if (pi("PI_CACHE_G_R") > 0.0) app_log(level, "      - Cache G_R_reps:    {0:8.3f} sec", pi("PI_CACHE_G_R"));
       app_log(level, "      - FT (k<->R):        {0:8.3f} sec", pi("PI_FT_R"));
       app_log(level, "      - Hadamard product:  {0:8.3f} sec", pi("PI_HADPROD_R"));
@@ -812,6 +813,7 @@ namespace solvers {
     if (_screen_type.find("edmft") != std::string::npos) {
 
       utils::check(proj != nullptr, "scr_coulomb_t::eval_Pi_qdep: projector is missing in edmft mode.");
+      utils::check(not _pivot_permutation, "scr_coulomb_t::eval_Pi_qdep: pivot_permutation in edmft mode needs the MBState overload.");
       utils::check(pi_imp != nullptr and pi_dc != nullptr,
                    "scr_coulomb_t::eval_Pi_qdep: "
                    "pi_imp or pi_dc must be provided in edmft mode.");
@@ -901,9 +903,13 @@ namespace solvers {
         }
         thc.mpi()->comm.barrier();
 
-        auto dPi_tqPQ_correction = upfold_pi_local(sPi_t_correction.local(), thc, proj_boson,
-                                                   dPi_tqPQ.grid(), dPi_tqPQ.block_size());
-        dPi_tqPQ.local() += dPi_tqPQ_correction.local();
+        if (_pivot_permutation) {
+          add_pi_local_symmetrized(sPi_t_correction.local(), thc, proj_boson, dPi_tqPQ);
+        } else {
+          auto dPi_tqPQ_correction = upfold_pi_local(sPi_t_correction.local(), thc, proj_boson,
+                                                     dPi_tqPQ.grid(), dPi_tqPQ.block_size());
+          dPi_tqPQ.local() += dPi_tqPQ_correction.local();
+        }
         thc.mpi()->comm.barrier();
       }
     }

@@ -58,6 +58,104 @@ namespace solvers {
     return dPi_tqPQ;
   }
 
+  void scr_coulomb_t::add_pi_local_symmetrized(
+      const nda::MemoryArrayOfRank<5> auto &Pi_loc_tabcd,
+      THC_ERI auto &thc,
+      const projector_boson_t &proj,
+      memory::darray_t<memory::array<HOST_MEMORY, ComplexType, 4>, mpi3::communicator> &dPi_tqPQ) {
+    decltype(nda::range::all) all;
+    _Timer.start("PI_UPFOLD_LOCAL");
+    auto MF = thc.MF();
+    auto sB_qIPab = (MF->nqpts_ibz()==MF->nqpts()) ? proj.calc_bosonic_projector(thc)
+                                                   : proj.calc_bosonic_projector_symm(thc, MF->nqpts_ibz());
+    auto [nq_B, nImps, Np, nOrb, nOrb2] = sB_qIPab.shape();
+    const long nab = nOrb * nOrb;
+    auto [nt, nq, NP, NQ] = dPi_tqPQ.local_shape();
+    auto [t0, q0, P0, Q0] = dPi_tqPQ.origin();
+    utils::check(nt == dPi_tqPQ.global_shape()[0] and nq == dPi_tqPQ.global_shape()[1] and Pi_loc_tabcd.shape(0) == nt,
+                 "add_pi_local_symmetrized: the tau and q axes must be whole on every rank.");
+    auto Pi_loc = dPi_tqPQ.local();
+
+    // 1. Pi_h(t) = [Pi_loc(t) + Pi_loc(t)^H] / 2 in (ab, cd), on the n2 pairs ab with a nonzero row or column (the density pairs aa for a
+    //    density-density impurity)
+    auto Pi_full = nda::reshape(Pi_loc_tabcd, std::array<long, 3>{nt, nab, nab});
+    auto B_full = nda::reshape(sB_qIPab.local(), std::array<long, 3>{nq_B, Np, nab});
+    std::vector<long> pairs;
+    for (long m = 0; m < nab; ++m) {
+      bool nonzero = false;
+      for (long t = 0; t < nt; ++t)
+        for (long n = 0; n < nab; ++n) nonzero = nonzero or Pi_full(t, m, n) != ComplexType(0.0) or Pi_full(t, n, m) != ComplexType(0.0);
+      if (nonzero) pairs.push_back(m);
+    }
+    const long n2 = pairs.size();
+    if (n2 == 0) {
+      _Timer.stop("PI_UPFOLD_LOCAL");
+      return;
+    }
+    nda::array<ComplexType, 3> Pi_tmn(nt, n2, n2);
+    for (long t = 0; t < nt; ++t)
+      for (long m = 0; m < n2; ++m)
+        for (long n = 0; n < n2; ++n) Pi_tmn(t, m, n) = Pi_full(t, pairs[m], pairs[n]);
+    auto B_qPm = [&](long q, long P, long m) { return B_full(q, P, pairs[m]); };
+    nda::array<ComplexType, 3> Pi_h(nt, n2, n2), Pi_h_conj(nt, n2, n2);
+    for (long t = 0; t < nt; ++t)
+      for (long m = 0; m < n2; ++m)
+        for (long n = 0; n < n2; ++n) Pi_h(t, m, n) = 0.5 * (Pi_tmn(t, m, n) + std::conj(Pi_tmn(t, n, m)));
+    Pi_h_conj = nda::conj(Pi_h);
+
+    auto symm_list = MF->symm_list();
+    nda::array<double, 2> q_crys = qpts_to_crystal(*MF, MF->Qpts_ibz());
+    std::array<double, 2> asym = {0.0, 0.0};   // sum |average - correction|^2 and sum |correction|^2 at tau = 0
+    for (long iq = 0; iq < nq; ++iq) {
+      // 2. B_e of the rows P and conj(B_e) of the columns Q of the tile, stacked over the elements e
+      auto elements = magnetic_little_group_elements(make_little_group_rep(thc.pivot_symmetry(), symm_list, q_crys(iq, all)));
+      const long ne = elements.size();
+      nda::matrix<ComplexType> L(NP, ne * n2), R_conj(ne * n2, NQ), X(ne * n2, NQ);
+      for (long e = 0; e < ne; ++e) {
+        auto const& el = elements[e];
+        for (long iP = 0; iP < NP; ++iP)
+          for (long m = 0; m < n2; ++m) {
+            ComplexType b = B_qPm(iq, el.perm(P0 + iP), m);
+            L(iP, e * n2 + m) = el.phase(P0 + iP) * (el.antiunitary ? std::conj(b) : b);
+          }
+        for (long iQ = 0; iQ < NQ; ++iQ)
+          for (long m = 0; m < n2; ++m) {
+            ComplexType b = B_qPm(iq, el.perm(Q0 + iQ), m);
+            R_conj(e * n2 + m, iQ) = std::conj(el.phase(Q0 + iQ) * (el.antiunitary ? std::conj(b) : b));
+          }
+      }
+      for (long t = 0; t < nt; ++t) {
+        // 3. X_e = Pi_h(t) B_e^H / n_q  (conj(Pi_h) for antiunitary e)
+        for (long e = 0; e < ne; ++e) {
+          nda::range r(e * n2, (e + 1) * n2);
+          math::detail::gemm_guarded(ComplexType(1.0 / double(ne)), elements[e].antiunitary ? Pi_h_conj(t, all, all) : Pi_h(t, all, all),
+                                     R_conj(r, all), ComplexType(0.0), X(r, all));
+        }
+        // 4. asymmetry at tau = 0: the average against B Pi_loc B^H
+        if (t == 0) {
+          nda::matrix<ComplexType> avg(NP, NQ), raw(NP, NQ), Y(n2, NQ), B_P(NP, n2), B_Q_conj(n2, NQ);
+          for (long m = 0; m < n2; ++m) {
+            for (long iP = 0; iP < NP; ++iP) B_P(iP, m) = B_qPm(iq, P0 + iP, m);
+            for (long iQ = 0; iQ < NQ; ++iQ) B_Q_conj(m, iQ) = std::conj(B_qPm(iq, Q0 + iQ, m));
+          }
+          math::detail::gemm_guarded(ComplexType(1.0), L, X, ComplexType(0.0), avg);
+          math::detail::gemm_guarded(ComplexType(1.0), Pi_tmn(0, all, all), B_Q_conj, ComplexType(0.0), Y);
+          math::detail::gemm_guarded(ComplexType(1.0), B_P, Y, ComplexType(0.0), raw);
+          for (long i = 0; i < raw.size(); ++i) {
+            asym[0] += std::norm(avg.data()[i] - raw.data()[i]);
+            asym[1] += std::norm(raw.data()[i]);
+          }
+        }
+        // 5. Pi(t, q) += sum_e B_e X_e
+        math::detail::gemm_guarded(ComplexType(1.0), L, X, ComplexType(1.0), Pi_loc(t, iq, nda::ellipsis{}));
+      }
+    }
+    dPi_tqPQ.communicator()->all_reduce_in_place_n(asym.data(), 2, std::plus<>{});
+    app_log(2, "  Local correction Pi_imp - Pi_dc averaged over the little group of q; part removed at tau = 0: {:.3e} of its norm\n",
+            asym[1] > 0.0 ? std::sqrt(asym[0] / asym[1]) : 0.0);
+    _Timer.stop("PI_UPFOLD_LOCAL");
+  }
+
 } // solvers
 } // methods
 
