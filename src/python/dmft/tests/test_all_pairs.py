@@ -25,8 +25,10 @@ matrix, so that densities and pairs mix.
 
 import os
 import shutil
+import time
 
 import h5py
+from mpi4py import MPI
 import numpy as np
 import pytest
 
@@ -456,16 +458,26 @@ def svo(mpi):
     wan_h5 = coqui.TEST_INPUT_DIR + "qe/svo_kp222_nbnd40/mlwf/svo.mlwf.h5"
     proj_info = coqui.dmft.get_proj_info(modest.make_one_body_elements_gw(wan_h5).P)
     yield {"thc": thc, "start": start, "proj_info": proj_info}
-    if mpi.root():
-        for folder in [*start.values(), *(f"{PREFIX}_{x}" for x in ("scgw", "dc", "turned", "one", "two", "density"))]:
-            shutil.rmtree(folder, ignore_errors=True)
+    remove_folders(mpi, *start.values(), *(f"{PREFIX}_{x}" for x in ("scgw", "dc", "turned", "one", "two", "density")))
     mpi.barrier()
+
+
+def remove_folders(mpi, *folders):
+    """
+    Deletes the folders on rank 0 when all ranks have left the runs that used them. A run that is refused ends on each rank
+    on its own: without the barrier a slower rank would still read a folder that is gone, take another path than the others
+    (no impurity checkpoint: no refusal) and wait for them forever.
+    """
+    mpi.barrier()
+    if mpi.root():
+        for folder in folders:
+            shutil.rmtree(folder, ignore_errors=True)
 
 
 def copy_of_start(mpi, svo, name, div_treatment="gygi"):
     folder = os.path.abspath(f"{PREFIX}_{name}")
+    remove_folders(mpi, folder)
     if mpi.root():
-        shutil.rmtree(folder, ignore_errors=True)
         shutil.copytree(svo["start"][div_treatment], folder)
     mpi.barrier()
     return folder
@@ -839,6 +851,19 @@ def test_densities_continued_with_all_pairs(mpi, svo, monkeypatch):
     assert completed["Sigma_iw_data/0"].shape[1:] == (3, 3)
     with pytest.raises(ValueError, match="impurity_channels = 'all'"):
         run_densities(mpi, svo, folder, monkeypatch)
+
+
+def test_folder_stays_until_all_ranks_have_left(mpi, svo):
+    # the last rank is late: it still finds the impurity checkpoint of a folder that the next test starts again
+    folder = copy_of_start(mpi, svo, "density")
+    if mpi.root():
+        open(solver_chkpt(folder), "w").close()
+    mpi.barrier()
+    if mpi.comm_rank() == mpi.comm_size() - 1:
+        time.sleep(1)
+    found = os.path.isfile(solver_chkpt(folder))
+    copy_of_start(mpi, svo, "density")
+    assert MPI.COMM_WORLD.allreduce(found, op=MPI.LAND)
 
 
 def test_div_treatment_without_gw_step(mpi, svo, monkeypatch):
