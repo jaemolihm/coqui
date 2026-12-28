@@ -81,7 +81,8 @@ def run_gw_edmft(h_int, embedding, inner_loop_alg=1, *, proj_info=None, params: 
             - ``screen_type`` (``"rpa"``, ``"gw_edmft"``; default ``"gw_edmft"``): 
                 screening prescription for the lattice irreducible polarization. 
             - ``div_treatment`` (str, default ``"gygi"``): treatment for the
-                ``q -> 0`` divergence.
+                ``q -> 0`` divergence. ``"yukawa"`` takes the ``q = 0`` term of W from the screened head,
+                in ``Sigma_GW``, ``W_loc`` and through it ``U`` and ``Sigma_dc`` (see ``run_gw``).
             - ``thc_symmetry`` (bool, default ``False``): use the space-group symmetry among the THC
                 points in the GW step and in ``W_loc``, as in ``run_gw``. Needs a THC made with
                 ``thc_symmetry=True``. ``Pi_imp - Pi_dc`` is averaged over the little group of each q;

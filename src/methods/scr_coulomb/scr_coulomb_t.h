@@ -427,7 +427,8 @@ namespace solvers {
     void dump_eps_inv_head(const nda::ArrayOfRank<2> auto &eps_inv_head_tq,
                            const nda::ArrayOfRank<1> auto &eps_inv_head_t,
                            std::string coqui_h5_prefix, long iter,
-                           comm_t &comm, mf::MF &mf);
+                           comm_t &comm, mf::MF &mf,
+                           std::optional<MBState::screened_head_t> const& screened_head = std::nullopt);
 
   private:
     w_omega_sink_t _w_omega_sink;

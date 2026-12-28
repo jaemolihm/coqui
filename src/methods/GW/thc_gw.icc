@@ -19,6 +19,7 @@
 #include "methods/ERI/detail/concepts.hpp"
 #include "methods/HF/thc_solver_comm.hpp"
 #include "methods/GW/g0_div_utils.hpp"
+#include "methods/scr_coulomb/screened_head.hpp"
 
 namespace methods {
   namespace solvers {
@@ -747,6 +748,9 @@ namespace methods {
       }
 
       if (div_treatment == "ignore_g0") {
+        return;
+      } else if (is_screened_head(div_treatment)) {
+        // the q = 0 term of the screened head is in W (add_screened_head)
         return;
       } else if (div_treatment.find("gygi") != std::string::npos) {
         auto MF = thc.MF();

@@ -1009,10 +1009,10 @@ namespace bdft_tests {
                       nda::array<ComplexType, 5> Sigma_nocache, Sigma_stale, Sigma_nevercached; };
     // fast: pivot_permutation of Pi, W and Sigma (else the dense path); drop_cache: after the scGW iteration, Pi (and its G_R_reps cache) is
     // evaluated again and Sigma is evaluated with the cache (Sigma) and without it (Sigma_nocache, which lifts G itself)
-    auto run = [&](bool fast, std::string const& prefix, bool drop_cache = false) {
+    auto run = [&](bool fast, std::string const& prefix, bool drop_cache = false, std::string const& div = "ignore_g0") {
       solvers::hf_t hf("ignore_g0", true);
-      solvers::gw_t gw(&ft, "ignore_g0", prefix, fast);
-      solvers::scr_coulomb_t scr_eri(&ft, "rpa", "ignore_g0", fast);
+      solvers::gw_t gw(&ft, div, prefix, fast);
+      solvers::scr_coulomb_t scr_eri(&ft, "rpa", div, fast);
       simple_dyson dyson(mf.get(), &ft);
       MBState mb_state(mpi, ft, prefix);
       auto eri = mb_eri_t(thc, thc);
@@ -1069,6 +1069,15 @@ namespace bdft_tests {
     REQUIRE(d_Dm < 1e-8);
     REQUIRE(d_head < 1e-7);
     REQUIRE(d_e < 1e-7);
+    // the q = 0 term of the screened head, in W(tau) of both paths
+    auto dense_q0 = run(false, "coqui_pp_dense", false, "yukawa");
+    auto fast_q0 = run(true, "coqui_pp_fast", false, "yukawa");
+    double q_sigma = rel(fast_q0.Sigma, dense_q0.Sigma), q_head = rel(fast_q0.head, dense_q0.head);
+    app_log(0, "yukawa, fast path vs dense: Sigma {:.3e}, eps_inv_head {:.3e}; yukawa vs ignore_g0: Sigma {:.3e}", q_sigma, q_head,
+            rel(dense_q0.Sigma, dense.Sigma));
+    REQUIRE(q_sigma < 1e-6);
+    REQUIRE(q_head < 1e-7);
+    REQUIRE(rel(dense_q0.Sigma, dense.Sigma) > 1e-3);
     // cached vs uncached G_R_reps: the same G and W, so the two Sigma agree to round-off
     auto nc = run(true, "coqui_pp_fast", true);
     double c_sigma = rel(nc.Sigma_nocache, nc.Sigma);
@@ -1128,10 +1137,11 @@ namespace bdft_tests {
 
       // 3. one scGW iteration
       struct result_t { nda::array<ComplexType, 5> Sigma; nda::array<ComplexType, 4> F, Dm; nda::array<ComplexType, 1> head; double e_hf, e_corr; };
-      auto run = [&](std::shared_ptr<mf::MF>& mf, thc_reader_t& thc, bool fast, std::string const& prefix) {
+      auto run = [&](std::shared_ptr<mf::MF>& mf, thc_reader_t& thc, bool fast, std::string const& prefix,
+                     std::string const& div = "ignore_g0") {
         solvers::hf_t hf("ignore_g0", fast);
-        solvers::gw_t gw(&ft, "ignore_g0", prefix, fast);
-        solvers::scr_coulomb_t scr_eri(&ft, "rpa", "ignore_g0", fast);
+        solvers::gw_t gw(&ft, div, prefix, fast);
+        solvers::scr_coulomb_t scr_eri(&ft, "rpa", div, fast);
         simple_dyson dyson(mf.get(), &ft);
         MBState mb_state(mpi, ft, prefix);
         auto eri = mb_eri_t(thc, thc);
@@ -1165,6 +1175,14 @@ namespace bdft_tests {
       double d_e = std::max(std::abs(fast.e_hf - dense.e_hf), std::abs(fast.e_corr - dense.e_corr));
       app_log(0, "{}: Np {}, fast vs dense: Sigma {:.3e}, F {:.3e}, Dm {:.3e}, eps_inv_head {:.3e}, |dE| {:.3e}", name, thc_sym.Np(),
               d_sigma, d_F, d_Dm, d_head, d_e);
+
+      // the q = 0 term of the screened head: h = basis_head is used on the irrep blocks and on the dense matrices
+      auto fast_q0 = run(mf_sym, thc_sym, true, "coqui_ns_fast", "yukawa");
+      auto dense_q0 = run(mf_sym, thc_sym, false, "coqui_ns_dense", "yukawa");
+      double q_sigma = rel(fast_q0.Sigma, dense_q0.Sigma), q_head = rel(fast_q0.head, dense_q0.head);
+      app_log(0, "{}: yukawa, fast vs dense: Sigma {:.3e}, eps_inv_head {:.3e}", name, q_sigma, q_head);
+      REQUIRE(q_sigma < 1e-6);
+      REQUIRE(q_head < 1e-7);
 
       // 5. fast against the twin: multiplet traces at the IBZ k of the symmetry mean field
       nda::array<double, 2> ks = mf_sym->kpts_crystal(), kn = mf_nosym->kpts_crystal();
@@ -1380,6 +1398,95 @@ namespace bdft_tests {
       if (mpi->comm.root()) { remove(pivot_file.c_str()); remove(pivot_seed.c_str()); remove("coqui_screened_head.mbpt.h5"); }
       mpi->comm.barrier();
     }
+  }
+
+  // Sigma_GW with the q = 0 term of the screened head (div_treatment "yukawa"), LiH 2x2x2, THC threshold 1e-4, G of one HF
+  // iteration.
+  //  1. yukawa = ignore_g0 + Delta, Delta_ij(t, k) = -sum_PQ conj(X_Pi) [G_PQ(t) D_PQ(t)] X_Qj with G_PQ = sum_ab X_Pa G_ab conj(X_Qb)
+  //     and D(iw) = F(iw) w(iw) w(iw)^H - M h h^H built by hand from w, F of the MBState: the term is in W(tau), on every
+  //     rank of q = 0, and nothing is added twice by Sigma_div_correction.
+  //  2. An insulator: F(0) differs from the q = 0 value of "gygi", M (1 + eps_inv_head(0)), by the part that a_0 adds, i.e. by
+  //     F(0) - M / eps_inf(0), up to 0.03 meV.
+  TEST_CASE("thc_gw_screened_head_qe", "[methods][thc][gw][qe][screened_head]") {
+    auto& mpi = utils::make_unit_test_mpi_context();
+    imag_axes_ft::IAFT ft(1000, 1.2, imag_axes_ft::ir_basis, "high");
+    auto mf = std::make_shared<mf::MF>(mf::default_MF(mpi, "qe_lih222_sym"));
+    thc_reader_t thc(mf, methods::make_thc_reader_ptree(0, "", "incore", "", "bdft", 1e-4, 0.4 * mf->ecutrho()));
+    long NP = thc.Np(), nb = mf->nbnd();
+
+    MBState mb_state(mpi, ft, "coqui_screened_sigma");
+    {
+      solvers::hf_t hf("ignore_g0", false);
+      simple_dyson dyson(mf.get(), &ft);
+      auto eri = mb_eri_t(thc, thc);
+      iter_scf::iter_scf_t iter_sol("damping");
+      scf_loop(mb_state, dyson, eri, ft, solvers::mb_solver_t(&hf), &iter_sol, 1, false, 1e-9, true);
+    }
+    nda::array<ComplexType, 1> head_gygi_t;
+    auto sigma = [&](std::string const& div) {
+      solvers::gw_t gw(&ft, div, "coqui_screened_sigma", false);
+      solvers::scr_coulomb_t scr(&ft, "rpa", div, false);
+      scr.update_w(mb_state, thc);
+      gw.evaluate(mb_state, thc, false);
+      if (div == "gygi") head_gygi_t = *mb_state.eps_inv_head;
+      return nda::array<ComplexType, 5>(mb_state.sSigma_tskij->local());
+    };
+    auto S_ignore = sigma("ignore_g0");
+    auto S_gygi = sigma("gygi");
+    auto S_yukawa = sigma("yukawa");
+    REQUIRE(mb_state.screened_head.has_value());
+    auto const head = *mb_state.screened_head;
+
+    // 1. by hand
+    const double M = mf->madelung();
+    nda::array<ComplexType, 1> h = nda::conj(thc.basis_head()(0, nda::range::all));
+    auto T = ft.Ttw_bb_PHsym();
+    auto G = mb_state.sG_tskij->local();
+    auto [nts, ns, nk, ni, nj] = S_ignore.shape();
+    double diff = 0.0, norm = 0.0;
+    nda::matrix<ComplexType> D(NP, NP), GX(NP, nb), G_PQ(NP, NP), DX(NP, nb), Delta(nb, nb);
+    for (long k = 0; k < nk; ++k) {
+      nda::matrix<ComplexType> X = thc.X(0, 0, k);   // (P, a)
+      for (long it : {0l, 1l, nts / 2, nts - 2, nts - 1}) {
+        long it_pos = std::min(it, nts - it - 1);
+        D() = 0.0;
+        for (long n = 0; n < head.factor_w.size(); ++n)
+          for (long P = 0; P < NP; ++P)
+            for (long Q = 0; Q < NP; ++Q)
+              D(P, Q) += T(it_pos, n) * (head.factor_w(n) * head.w_wP(n, P) * std::conj(head.w_wP(n, Q)) - M * h(P) * std::conj(h(Q)));
+        for (long s = 0; s < ns; ++s) {
+          nda::matrix<ComplexType> Gab = G(it, s, k, nda::ellipsis{});
+          GX = X * Gab;
+          G_PQ = GX * nda::dagger(X);
+          for (long P = 0; P < NP; ++P)
+            for (long Q = 0; Q < NP; ++Q) G_PQ(P, Q) *= D(P, Q);
+          DX = G_PQ * X;
+          Delta = -1.0 * (nda::dagger(X) * DX);
+          auto expected = nda::make_regular(S_ignore(it, s, k, nda::ellipsis{}) + Delta);
+          diff += std::pow(nda::frobenius_norm(nda::make_regular(S_yukawa(it, s, k, nda::ellipsis{}) - expected)), 2);
+          norm += std::pow(nda::frobenius_norm(Delta), 2);
+        }
+      }
+    }
+    app_log(0, "yukawa - ignore_g0 - hand-built q = 0 term: {:.3e} of its norm {:.3e}", std::sqrt(diff / norm), std::sqrt(norm));
+    REQUIRE(std::sqrt(norm) > 1e-3);
+    REQUIRE(std::sqrt(diff / norm) < 1e-10);
+
+    // 2. against gygi at w = 0
+    long nt_half = head_gygi_t.size();
+    nda::array<ComplexType, 2> head_t(nt_half, 1), head_w(head.factor_w.size(), 1);
+    head_t(nda::range::all, 0) = head_gygi_t;
+    ft.tau_to_w_PHsym(head_t, head_w);
+    double F_gygi = M * (1.0 + head_w(0, 0).real());
+    double a0_part = head.factor_w(0) - M / head.eps_infty_w(0);
+    double meV = 27211.386;
+    app_log(0, "w = 0: a_0 {:.3e} bohr^-2, F - gygi = {:.4f} meV, F - M/eps_inf = {:.4f} meV; max |Sigma(yukawa) - Sigma(gygi)| "
+               "{:.3e} Ha", head.a_0_w(0), (head.factor_w(0) - F_gygi) * meV, a0_part * meV,
+            nda::max_element(nda::abs(S_yukawa - S_gygi)));
+    REQUIRE(std::abs(head.factor_w(0) - F_gygi - a0_part) * meV < 0.03);
+    mpi->comm.barrier();
+    if (mpi->comm.root()) remove("coqui_screened_sigma.mbpt.h5");
+    mpi->comm.barrier();
   }
 
   TEST_CASE("thc_rpa_qe", "[methods][thc][rpa][qe]") {

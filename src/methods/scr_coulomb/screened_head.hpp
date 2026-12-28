@@ -334,6 +334,16 @@ namespace methods {
     }
 
     /**
+     * eps^-1 - 1 at q = 0 as the mesh sum sees it, F(iw) / M - 1 (0 if M = madelung() = 0): the head that "yukawa" reports
+     * where the other treatments report their extrapolated head.
+     */
+    inline nda::array<ComplexType, 1> screened_eps_inv_head_w(MBState::screened_head_t const& head, double M) {
+      nda::array<ComplexType, 1> head_w(head.factor_w.size());
+      for (long n = 0; n < head_w.size(); ++n) head_w(n) = M != 0.0 ? head.factor_w(n) / M - 1.0 : 0.0;
+      return head_w;
+    }
+
+    /**
      * Totally symmetric part of vectors on the pivots, x_P -> (1/N_g) sum_g x_{gP} (op_perm: the pivot permutation of every
      * symmetry operation). The vectors are the rows of x. Used for h by dyson_W_tau_irreps.
      */
@@ -375,15 +385,15 @@ namespace methods {
 
       nda::matrix<ComplexType> w_P(NP_loc, nw), w_Q(nw, NQ_loc), D(NP_loc, NQ_loc);
       for (long n = 0; n < nw; ++n)
-        for (long P = 0; P < NP_loc; ++P) w_P(P, n) = head.w_wP(n, P0 + P);
+        for (long P = 0; P < NP_loc; ++P) w_P(P, n) = w_wP(n, P0 + P);
       auto W_loc = dW_tqPQ.local();
       for (long it = 0; it < nt_loc; ++it) {
         long t = t0 + it;
-        // D_PQ(t) = sum_w w_P(w) [T(t, w) F(w) conj(w_Q(w))] - M [sum_w T(t, w)] h_P conj(h_Q)
+        // 2. D_PQ(t) = sum_w w_P(w) [T(t, w) F(w) conj(w_Q(w))] - M [sum_w T(t, w)] h_P conj(h_Q)
         ComplexType constant = 0.0;
         for (long n = 0; n < nw; ++n) {
           constant += T(t, n);
-          for (long Q = 0; Q < NQ_loc; ++Q) w_Q(n, Q) = T(t, n) * head.factor_w(n) * std::conj(head.w_wP(n, Q0 + Q));
+          for (long Q = 0; Q < NQ_loc; ++Q) w_Q(n, Q) = T(t, n) * head.factor_w(n) * std::conj(w_wP(n, Q0 + Q));
         }
         math::detail::gemm_guarded(w_P, w_Q, D);
         for (long P = 0; P < NP_loc; ++P)

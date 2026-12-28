@@ -293,6 +293,10 @@ def _check_ground_state_flags(params):
     if screen_type not in ("gw_edmft", "gw_edmft_density"):
         raise ValueError(f"run_lr_gw_edmft: screen_type = {screen_type!r} is not supported "
                          f"(gw_edmft, gw_edmft_density).")
+    div_treatment = params["wloc"].get("div_treatment", "gygi")
+    if div_treatment.lower().startswith("yukawa"):
+        raise ValueError(f"run_lr_gw_edmft: div_treatment = {div_treatment!r} is not supported: the q = 0 term of the "
+                         f"screened head has no linear response.")
     if not params["dmft_embed"].get("corr_only", True):
         raise ValueError("run_lr_gw_edmft: corr_only = False is not supported: the lattice must get the dynamic "
                          "Sigma_imp - Sigma_dc only.")

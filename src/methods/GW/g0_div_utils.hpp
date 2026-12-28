@@ -235,7 +235,8 @@ namespace methods {
 
         } else {
 
-          utils::check(false, "extrapolate_eps_inv_q0: unrecognized div_treatment method: {}", div_treatment);
+          utils::check(false, "extrapolate_eps_inv_q0: unrecognized div_treatment method: {}. Use 'ignore_g0', 'gygi' or one of its "
+                              "variants, or, for the screened head of W in GW and W_loc, 'yukawa'.", div_treatment);
 
         }
 

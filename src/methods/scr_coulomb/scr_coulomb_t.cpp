@@ -177,8 +177,30 @@ namespace solvers {
     // W(tau) of the tau-side irrep-block Dyson step holds the selected block pairs of the unordered pair orbits only: the head
     // takes their weights (dyson_W_tau_irreps has set the selection of the tile cache)
     pair_orbit_selection_t const* sel = w_tau_pair_selection();
-    auto [eps_inv_head_q, eps_inv_head] =
-        div_utils::eps_inv_head_t(dW_tqPQ, thc, *thc.MF(), _ft, _div_treatment, false, nullptr, sel);
+    mb_state.screened_head.reset();
+    nda::array<ComplexType, 2> eps_inv_head_q;
+    nda::array<ComplexType, 1> eps_inv_head;
+    if (_screened_head) {
+      // q = 0 term of the screened head ("yukawa"): F from eps^-1 on the mesh, and D = F w w^H - M h h^H added to W(q=0)
+      // 1. eps^-1(q) of the mesh, from W before D is added
+      eps_inv_head_q = div_utils::eval_eps_inv_q(dW_tqPQ, thc, *thc.MF(), nullptr, sel);
+      long nw = _screened_head->a_0_w.size(), nt = eps_inv_head_q.shape(0);
+      nda::array<ComplexType, 2> eps_inv_wq(nw, eps_inv_head_q.shape(1));
+      _ft->tau_to_w_PHsym(eps_inv_head_q, eps_inv_wq);
+      // 2. eps_inf and F, then D
+      eval_screened_head_factor(*_screened_head, eps_inv_wq, *thc.MF(), *_ft, _div_treatment);
+      add_screened_head(dW_tqPQ, *_screened_head, thc, *_ft, sel);
+      mb_state.screened_head = _screened_head;
+      // 3. head of eps^-1 - 1 at q = 0 as the mesh sum sees it: F / M - 1
+      nda::array<ComplexType, 2> head_w(nw, 1), head_t(nt, 1);
+      head_w(nda::range::all, 0) = screened_eps_inv_head_w(*_screened_head, thc.MF()->madelung());
+      _ft->w_to_tau_PHsym(head_w, head_t);
+      eps_inv_head = head_t(nda::range::all, 0);
+    } else {
+      // head of eps^-1 - 1 at q = 0 from the extrapolation of div_treatment
+      std::tie(eps_inv_head_q, eps_inv_head) =
+          div_utils::eps_inv_head_t(dW_tqPQ, thc, *thc.MF(), _ft, _div_treatment, false, nullptr, sel);
+    }
     mb_state.eps_inv_head = eps_inv_head;
 
     mb_state.dW_tqPQ.emplace(std::move(dW_tqPQ));
@@ -189,7 +211,7 @@ namespace solvers {
     if (h5_iter>=0) {
       dump_eps_inv_head(eps_inv_head_q, eps_inv_head,
                         mb_state.coqui_prefix, h5_iter,
-                        thc.mpi()->comm, *thc.MF());
+                        thc.mpi()->comm, *thc.MF(), _screened_head);
     }
 
     print_timers();
@@ -1022,7 +1044,8 @@ namespace solvers {
   void scr_coulomb_t::dump_eps_inv_head(const nda::ArrayOfRank<2> auto &eps_inv_head_tq,
                                         const nda::ArrayOfRank<1> auto &eps_inv_head_t,
                                         std::string coqui_h5_prefix, long iter,
-                                        comm_t &comm, mf::MF &mf) {
+                                        comm_t &comm, mf::MF &mf,
+                                        std::optional<MBState::screened_head_t> const& screened_head) {
     if (comm.root()) {
       long nw_half = (_ft->nw_b() % 2 == 0) ? _ft->nw_b() / 2 : _ft->nw_b() / 2 + 1;
       nda::array<ComplexType, 2> eps_inv_head_wq(nw_half, mf.nqpts_ibz());
@@ -1052,6 +1075,11 @@ namespace solvers {
       nda::h5_write(iter_grp, "eps_inv_head_tq", eps_inv_head_tq, false);
       nda::h5_write(iter_grp, "eps_inv_head_w", eps_inv_head_w, false);
       nda::h5_write(iter_grp, "eps_inv_head_t", eps_inv_head_t, false);
+      // a_0(iw) and eps_inf(iw) of the screened head ("yukawa")
+      if (screened_head) {
+        nda::h5_write(iter_grp, "a_0_w", screened_head->a_0_w, false);
+        nda::h5_write(iter_grp, "eps_infty_w", screened_head->eps_infty_w, false);
+      }
     }
     comm.barrier();
   }
@@ -1098,7 +1126,7 @@ namespace solvers {
   // instantiate templates
   template void scr_coulomb_t::dump_eps_inv_head(
       const nda::array<ComplexType,2> &, const nda::array<ComplexType,1> &,
-      std::string, long, mpi3::communicator &, mf::MF &);
+      std::string, long, mpi3::communicator &, mf::MF &, std::optional<MBState::screened_head_t> const&);
 
 
 }  // solvers
