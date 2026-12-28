@@ -76,8 +76,8 @@ namespace solvers {
                  "add_pi_local_symmetrized: the tau and q axes must be whole on every rank.");
     auto Pi_loc = dPi_tqPQ.local();
 
-    // 1. Pi_h(t) = [Pi_loc(t) + Pi_loc(t)^H] / 2 in (ab, cd), on the n2 pairs ab with a nonzero row or column (the density pairs aa for a
-    //    density-density impurity)
+    // 1. Pi_h(t) = [Pi_loc(t) + Pi_loc(t)^H] / 2 in (ab, cd), on the n2 pairs ab with a nonzero row or column (all pairs, or the densities aa
+    //    only for an impurity with densities)
     auto Pi_full = nda::reshape(Pi_loc_tabcd, std::array<long, 3>{nt, nab, nab});
     auto B_full = nda::reshape(sB_qIPab.local(), std::array<long, 3>{nq_B, Np, nab});
     std::vector<long> pairs;

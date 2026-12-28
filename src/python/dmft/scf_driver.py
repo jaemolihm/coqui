@@ -201,6 +201,14 @@ def run_gw_edmft(h_int, embedding, inner_loop_alg=1, *, proj_info=None, params: 
                          ``degenerate_blk`` from hybridization when explicit blocks are absent.
                      - ``screen_j`` (bool, default ``False``): include screened Hund's
                          coupling in density-density mapping.
+                     - ``hund_coupling`` (``"bare"`` or ``"weiss"``, default ``"bare"``; only
+                         ``impurity_channels = "density"``): the static J, the interaction between the
+                         pairs [ab][cd] with a != b and c != d. ``"bare"``: that of V in CT-SEG and in the
+                         exchange of Sigma_dc, while Pi_imp and Pi_dc have the densities only. ``"weiss"``:
+                         that of the static Weiss field V + U(0), where Pi of the pairs is Pi_dc (the bubble
+                         of G_loc); CT-SEG and the exchange of Sigma_dc use it, and the dynamic part of
+                         Sigma_dc holds the densities of W only, so that no first-order term of J is left
+                         in Sigma_imp - Sigma_dc. Not with ``screen_j`` or ``run_lr_gw_edmft``.
                      - ``causal_projection`` (dict, default ``None``): options for bosonic
                          causal projection. A bath-fitting step is skipped when its
                          ``nbath_per_orbital_*`` key is absent or set to ``-1``; the
@@ -372,6 +380,7 @@ def run_gw_edmft(h_int, embedding, inner_loop_alg=1, *, proj_info=None, params: 
     # the options of each impurity problem, which the loops read from its inputs
     for Input, solver_params in zip(dmft_state.solver_inputs, impurity_params['solver']):
         Input['impurity_channels'] = impurity_channels
+        Input['hund_coupling'] = solver_params['hund_coupling']
     if impurity_channels == 'all':
         # the group of the site symmetry of each impurity from its generators (default: the identity)
         for solver_params, gf_struct in zip(impurity_params['solver'], embedding_1e.imp_block_structure):
@@ -813,7 +822,7 @@ def _edmft_loop_fixed_gloc_and_wloc(
 
 # entries of an impurity dictionary that CoQuí uses; with impurity_channels = "all" the others go to the impurity solver
 _KEYS_OF_COQUI = ('init_imp_results', 'degenerate_blk', 'degenerate_blk_thresh', 'screen_j', 'causal_projection',
-                  'chemical_potential', 'set_sigma_infty_to_dc', 'site_symmetry')
+                  'chemical_potential', 'set_sigma_infty_to_dc', 'site_symmetry', 'hund_coupling')
 
 
 def _real_part(X, name):
@@ -918,7 +927,7 @@ def _solve_impurity_ctseg(coqui_mpi, Input, solver_params, iaft, triqs_iw_mesh, 
     gf_struct = Input['gf_struct']
     # 1. TRIQS containers
     h0, delta_iw, h_int, u_weiss_iw = coqui_dmft.to_triqs_containers(
-        Input['h0'], Input['delta_iw'], Input['Vloc'], Input['u_weiss_iw'],
+        Input['h0'], Input['delta_iw'], _solver_interaction(Input), Input['u_weiss_iw'],
         iaft, gf_struct = gf_struct,
         triqs_iw_mesh = triqs_iw_mesh,
         density_hamiltonian = True, real_hamiltonian = True,
@@ -948,6 +957,19 @@ def _solve_impurity_ctseg(coqui_mpi, Input, solver_params, iaft, triqs_iw_mesh, 
     return results
 
 
+def _solver_interaction(Input):
+    """
+    Static interaction V [a][b][c][d] of the density-density containers of one impurity, for both impurity solutions of
+    this module: the bare V, or, for Input['hund_coupling'] = "weiss", V with the static J of the Weiss field.
+    """
+    if Input['hund_coupling'] != "weiss":
+        return Input['Vloc']
+    V = coqui_dmft.static_pair_interaction(Input['Vloc'], Input['u_weiss_iw'])
+    J = coqui_dmft.hubbard_kanamori_coulomb(V)[3]
+    coqui.app_log(1, f"hund_coupling = \"weiss\": J of the impurity solver and of Sigma_dc = {J * Hartree_eV:.4f} eV\n")
+    return V
+
+
 def _double_counting(Input, Res, iaft):
     """
     GW double counting of one impurity (Sigma_infty_dc, Sigma_iw_dc_data, Pi_iw_dc_data of Res), called by both EDMFT loops
@@ -959,7 +981,7 @@ def _double_counting(Input, Res, iaft):
             coqui_dmft.blk_arr_to_arr(Input['Gloc_t'], Res['gf_struct']),
             Input['Vloc'], Input['Wloc_t'], Input['u_weiss_iw'],
             iaft, density_only=Input['impurity_channels'] == 'density',
-            gf_struct=Res['gf_struct']
+            gf_struct=Res['gf_struct'], hund_coupling=Input['hund_coupling']
         )
     )
     if Input['impurity_channels'] == 'all':
@@ -987,6 +1009,10 @@ def _compute_weiss_fields(coqui_mpi, imp_results, imp_inputs, solver_params, iaf
             )
         else:
             pi_imp = imp_results['Pi_iw_data'][0] if imp_results['Pi_iw_data'] else None
+
+        if imp_inputs['hund_coupling'] == 'weiss':
+            # the pairs, which the density-density solver does not have, from the bubble of G_loc as in Pi_dc
+            pi_imp = coqui_dmft.fill_pairs_with_bubble(pi_imp, gloc_t_mat, iaft)
 
         return (
             coqui_dmft.compute_weiss_fields_w(
@@ -1018,7 +1044,7 @@ def _compute_weiss_fields(coqui_mpi, imp_results, imp_inputs, solver_params, iaf
                     "Vloc": imp_inputs['Vloc']
                 },
                 init_imp_results = solver_params.get('init_imp_results', 'dc'),
-                density_only=density_only
+                density_only=density_only, hund_coupling=imp_inputs['hund_coupling']
             )
         )
 
@@ -1337,6 +1363,7 @@ def solve_impurities_from_chkpt(coqui_mpi, *, dmft_iteration=-1, imp_indices=Non
             iaft.check_leakage(Input['delta_iw'], 'f', 'delta', w_input=True)
             iaft.check_leakage_phsym(Input['u_weiss_iw'], 'b', 'u_weiss', w_input=True)
 
+        Input['hund_coupling'] = solver_params['hund_coupling']
         mu_imp = _stored_mu_imp_for_resolve(solver_params, stored_mu_imp[imp_index], dmft_iteration)
 
         # Call impurity solver, and store sigma_imp, vhf_imp, and pi_imp in "Res"

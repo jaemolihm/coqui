@@ -182,12 +182,19 @@ def _normalize_solver_params_list(solver_params_list, comm_size, impurity_channe
         solver_params_norm = deepcopy(solver_params)
 
         mu_params = solver_params_norm.get('chemical_potential')
+        # static J of the density-density solver and of Sigma_dc: of the bare V, or of the Weiss field
+        solver_params_norm.setdefault('hund_coupling', 'bare')
         if impurity_channels == 'all':
             _check_all_pairs_params(solver_params_norm)
             normalized_list.append(solver_params_norm)
             continue
         if 'site_symmetry' in solver_params_norm:
             raise ValueError("edmft.impurity.site_symmetry is used only with edmft.impurity_channels = \"all\"")
+        if solver_params_norm['hund_coupling'] not in ('bare', 'weiss'):
+            raise ValueError(f"edmft.impurity.hund_coupling = {solver_params_norm['hund_coupling']!r}: "
+                             "valid options are 'bare' and 'weiss'")
+        if solver_params_norm['hund_coupling'] == 'weiss' and solver_params_norm.get('screen_j'):
+            raise ValueError("edmft.impurity: hund_coupling = \"weiss\" and screen_j would screen J twice")
 
         if mu_params is not None and mu_params.get('update', 'search') not in ('search', 'predict'):
             raise ValueError(f"chemical_potential.update = {mu_params['update']!r}: "
@@ -210,6 +217,8 @@ def _normalize_solver_params_list(solver_params_list, comm_size, impurity_channe
 def _check_all_pairs_params(solver_params):
     """Raises ValueError for the impurity options that impurity_channels = "all" does not have."""
     refused = [key for key in ('degenerate_blk', 'degenerate_blk_thresh', 'screen_j') if solver_params.get(key)]
+    if solver_params['hund_coupling'] != 'bare':
+        refused.append('hund_coupling')
     if refused:
         raise ValueError(f"edmft.impurity_channels = \"all\" does not have {', '.join(refused)}; equal orbitals are "
                          f"given by site_symmetry, and U has J already")

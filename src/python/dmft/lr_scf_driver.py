@@ -292,6 +292,10 @@ def _check_ground_state_flags(params):
     if params["impurity"].get("impurity_channels", "density") != "density":
         raise ValueError("run_lr_gw_edmft: edmft.impurity_channels = \"all\" is not supported: the linear response "
                          "of the Weiss fields and of the double counting is for densities.")
+    solver = params["impurity"].get("solver", {})
+    if any(s.get("hund_coupling", "bare") != "bare" for s in (solver if isinstance(solver, list) else [solver])):
+        raise ValueError("run_lr_gw_edmft: hund_coupling = \"weiss\" is not supported: the linear response of the "
+                         "double counting is for hund_coupling = \"bare\".")
     screen_type = params["wloc"]["screen_type"]
     if screen_type not in ("gw_edmft", "gw_edmft_density"):
         raise ValueError(f"run_lr_gw_edmft: screen_type = {screen_type!r} is not supported "

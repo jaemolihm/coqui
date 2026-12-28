@@ -182,7 +182,8 @@ def fill_pairs_with_bubble(Pi_dd, Gloc_t, iaft):
     """
     Pi [w][a][b][c][d] on the positive bosonic nodes: the bubble of the local Green's function Gloc_t [t][s][a][b] in all
     elements, with the density-density elements [aa][cc] replaced by Pi_dd [w][a][c] (by zero if Pi_dd is None).
-    Used for the start of impurity_channels = "all" from impurity results with densities only.
+    Used where the impurity has densities only: hund_coupling = "weiss", and the start of impurity_channels = "all" from
+    impurity results with densities.
     """
     # 1. Pi_abcd(w) = F[-sum_s G_bd(tau) G_ca(-tau)]
     Pi = iaft.tau_to_w_phsym(eval_pi_rpa(Gloc_t, density_only=False), stats='b')
@@ -191,6 +192,29 @@ def fill_pairs_with_bubble(Pi_dd, Gloc_t, iaft):
     is_dd = density_density_to_product_basis(np.ones((nbnd, nbnd))).astype(bool)
     Pi_dd = np.zeros((Pi.shape[0], nbnd, nbnd)) if Pi_dd is None else Pi_dd
     return np.where(is_dd, density_density_to_product_basis(Pi_dd), Pi)
+
+
+def static_pair_interaction(V, U_iw):
+    """
+    V [a][b][c][d] with the elements between pairs, [ab][cd] with a != b and c != d, replaced by those of V + U_iw[0], the
+    static Weiss field; U_iw [w][a][b][c][d] is U(iw) - V. hund_coupling = "weiss" uses it as the static interaction of
+    the pairs (Hund's J) both in the density-density impurity solver and in the exchange of the double counting.
+    """
+    off_diagonal = ~np.eye(V.shape[0], dtype=bool)
+    between_pairs = off_diagonal[:, :, None, None] & off_diagonal[None, None, :, :]
+    return np.where(between_pairs, V + U_iw[0], V)
+
+
+def _double_counting_interactions(V, W_t, U_iw, hund_coupling):
+    """
+    Static interaction of the exchange and dynamic interaction W(tau) - V of Sigma_dc, for solve_gw_dc and the initial
+    double counting of init_weiss_fields_w. "bare": (V, W_t). "weiss", a functional of densities only for the dynamics:
+    static_pair_interaction(V, U_iw), the static J of the solver, and the density-density elements of W_t.
+    """
+    if hund_coupling != "weiss":
+        return V, W_t
+    W_densities = density_density_to_product_basis(product_basis_to_density_density(W_t))
+    return static_pair_interaction(V, U_iw), W_densities
 
 
 def dynamic_4idx_u_to_dd_basis(u_wabcd_pb, nspin=2, screen_j=False):
@@ -223,10 +247,11 @@ def dynamic_4idx_u_to_dd_basis(u_wabcd_pb, nspin=2, screen_j=False):
     return U_s1s2
 
 
-def init_weiss_fields_w(*, iaft, local_gf, init_imp_results="dc", density_only=False):
+def init_weiss_fields_w(*, iaft, local_gf, init_imp_results="dc", density_only=False, hund_coupling="bare"):
     """
     Weiss fields (g_weiss_w, u_weiss_w, h0, delta_w) of the initial impurity results: the DC (RPA polarizability,
-    local GW self-energy and HF potential evaluated on local_gf) or zero impurity self-energies.
+    local GW self-energy and HF potential evaluated on local_gf) or zero impurity self-energies. hund_coupling = "weiss"
+    (see solve_gw_dc) adds the bubble of the pairs to Pi_imp in both cases.
     """
     # checking inputs: Gloc_t for the double counting, Gloc_w for the Weiss field (compute_weiss_fields_w)
     missing = {"Gloc_t", "Gloc_w", "Hloc", "Wloc_t", "Vloc"} - local_gf.keys()
@@ -238,24 +263,28 @@ def init_weiss_fields_w(*, iaft, local_gf, init_imp_results="dc", density_only=F
 
     if init_imp_results == "dc":
         app_log(2, "Evaluate the impurity self-energies from the local GW and RPA double counting.")
-        pi_imp_w = iaft.tau_to_w_phsym(eval_pi_rpa(local_gf["Gloc_t"], density_only=density_only), stats='b')
+        # the bubble of the pairs too without density_only, and for "weiss", whose solver does not have them
+        all_elements = not density_only or hund_coupling == "weiss"
+        pi_imp_w = iaft.tau_to_w_phsym(eval_pi_rpa(local_gf["Gloc_t"], density_only=not all_elements), stats='b')
         u_weiss_w = compute_weiss_boson_w(
             local_gf["Vloc"],
             iaft.tau_to_w_phsym(local_gf["Wloc_t"], stats='b'),
             density_density_to_product_basis(pi_imp_w) if pi_imp_w.ndim == 3 else pi_imp_w
         )
+        V_dc, W_dc = _double_counting_interactions(local_gf["Vloc"], local_gf["Wloc_t"], u_weiss_w, hund_coupling)
         impurity_selfenergies = {
             "Vhf_imp": eval_hf_dc(
                 -iaft.tau_interpolate(local_gf["Gloc_t"], iaft.beta, stats='f')[0],
-                local_gf["Vloc"],
+                V_dc,
                 u_weiss_w[0]+local_gf["Vloc"]
             ),
-            "Sigma_imp_w": iaft.tau_to_w(eval_gw_dc_t(local_gf["Gloc_t"], local_gf["Wloc_t"]), stats='f'),
+            "Sigma_imp_w": iaft.tau_to_w(eval_gw_dc_t(local_gf["Gloc_t"], W_dc), stats='f'),
             "Pi_imp_w": pi_imp_w,
         }
     else:
         app_log(2, "Evaluate the Weiss fields using zero impurity self-energies.")
-        impurity_selfenergies = {"Vhf_imp": None, "Sigma_imp_w": None, "Pi_imp_w": None}
+        pi_imp_w = fill_pairs_with_bubble(None, local_gf["Gloc_t"], iaft) if hund_coupling == "weiss" else None
+        impurity_selfenergies = {"Vhf_imp": None, "Sigma_imp_w": None, "Pi_imp_w": pi_imp_w}
 
     return compute_weiss_fields_w(
         iaft=iaft, local_gf=local_gf, impurity_selfenergies=impurity_selfenergies, density_only=density_only
@@ -453,12 +482,19 @@ def eval_gw_dc_t(G_tsab, W_tabcd):
 
 
 def solve_gw_dc(G_t, V, W_t, u_weiss_iw, iaft, density_only=True,
-                *, gf_struct=None):
-    # TODO density-density approximation to V and W_t
+                *, gf_struct=None, hund_coupling="bare"):
+    """
+    GW double counting of one impurity from its local Green's function G_t, the bare V, W_t = W(tau) - V and the Weiss
+    field u_weiss_iw = U(iw) - V: Sigma_infty_dc (Hartree with U(0), exchange), Sigma_iw_dc_data (G W) and Pi_iw_dc_data
+    (bubble; of the densities if density_only). hund_coupling = "bare": exchange with V, dynamic part with all elements of
+    W_t. "weiss", for the density-density solver: exchange with static_pair_interaction(V, u_weiss_iw) and the dynamic
+    part with the density-density elements of W_t only.
+    """
+    V_dc, W_dc = _double_counting_interactions(V, W_t, u_weiss_iw, hund_coupling)
     dm = -iaft.tau_interpolate(G_t, iaft.beta, stats='f')[0]
-    vhf_dc = eval_hf_dc(dm, V, u_weiss_iw[0]+V)
+    vhf_dc = eval_hf_dc(dm, V_dc, u_weiss_iw[0]+V)
     
-    sigma_dc_iw = iaft.tau_to_w(eval_gw_dc_t(G_t, W_t), stats='f')
+    sigma_dc_iw = iaft.tau_to_w(eval_gw_dc_t(G_t, W_dc), stats='f')
 
     # (niw, norb, norb) if density_only else (niw, norb, norb, norb, norb)
     pi_dc_iw = iaft.tau_to_w_phsym(eval_pi_rpa(G_t, density_only=density_only), stats='b')

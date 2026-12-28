@@ -298,12 +298,21 @@ def normalize(params, channels="density"):
     return dmft_io._normalize_solver_params_list([params], 4, channels)
 
 
+def lr_flags(impurity):
+    from coqui.dmft.lr_scf_driver import _check_ground_state_flags
+    _check_ground_state_flags({"impurity": impurity, "wloc": {"screen_type": "gw_edmft"}})
+
+
 @pytest.mark.parametrize("call, message", [
     (lambda tmp: normalize({"degenerate_blk": [[0, 1]]}, "all"), "degenerate_blk"),
     (lambda tmp: normalize({"screen_j": True}, "all"), "screen_j"),
     (lambda tmp: normalize({"causal_projection": {"w0_treatment_for_pi": "flatten"}}, "all"), "causal_projection"),
     (lambda tmp: normalize({"chemical_potential": {"tolerance": 0.1}}, "all"), "chemical_potential"),
+    (lambda tmp: normalize({"hund_coupling": "weiss"}, "all"), "hund_coupling"),
     (lambda tmp: normalize({"site_symmetry": [np.eye(3)]}), "site_symmetry"),
+    (lambda tmp: normalize({**CTSEG_CYCLES, "hund_coupling": "static"}), "valid options"),
+    (lambda tmp: normalize({**CTSEG_CYCLES, "hund_coupling": "weiss", "screen_j": True}), "twice"),
+    (lambda tmp: lr_flags({"solver": [{"hund_coupling": "weiss"}]}), "hund_coupling"),
 ])
 def test_refused_options(tmp_path, call, message):
     with pytest.raises(ValueError, match=message):
@@ -311,8 +320,29 @@ def test_refused_options(tmp_path, call, message):
 
 
 def test_accepted_options():
-    params = {"solver_option": "x", "chemical_potential": {"update": "predict"}, "n_cycles": 100}
+    params = {"solver_option": "x", "chemical_potential": {"update": "predict"}, "n_cycles": 100, "hund_coupling": "bare"}
     assert normalize(params, "all")[0] == params
+    assert normalize(CTSEG_CYCLES)[0]["hund_coupling"] == "bare"
+
+
+def test_initial_double_counting_of_weiss(shell):
+    # hund_coupling = "weiss": the Weiss fields of the starting double counting are made with the Sigma of solve_gw_dc
+    iaft = shell["iaft"]
+    G_t, V = shell["G_t"], shell["V"]
+    W_t = iaft.w_to_tau_phsym(shell["W_w"], stats='b')
+    wn = np.asarray(iaft.wn_mesh('f')) * np.pi / iaft.beta
+    Gloc_w = np.linalg.inv(1j * wn[:, None, None, None] * np.eye(NORB) - np.diag([-0.3, 0.1, 0.5]))
+    Gloc_w = np.repeat(Gloc_w, 2, axis=1)
+    Hloc = np.zeros((2, NORB, NORB), complex)
+    local_gf = {"Gloc_t": G_t, "Gloc_w": Gloc_w, "Hloc": Hloc, "Wloc_t": W_t, "Vloc": V}
+    g_weiss, u_weiss, h0, _ = weiss.init_weiss_fields_w(iaft=iaft, local_gf=local_gf, density_only=True,
+                                                        hund_coupling="weiss")
+    dc = weiss.solve_gw_dc(G_t, V, W_t, u_weiss, iaft, hund_coupling="weiss")
+    bare = weiss.solve_gw_dc(G_t, V, W_t, u_weiss, iaft, hund_coupling="bare")
+    assert rel(bare["Sigma_infty_dc"], dc["Sigma_infty_dc"]) > 1e-4
+    assert rel(h0, Hloc - dc["Sigma_infty_dc"]) < 1e-12
+    expected = weiss.compute_weiss_fermion_w(Gloc_w, dc["Sigma_infty_dc"], dc["Sigma_iw_dc_data"])
+    assert rel(g_weiss, expected) < 1e-12
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -587,6 +617,84 @@ def run_densities(mpi, svo, folder, monkeypatch, *, niter=1, alg=1, top=(), edmf
     mpi.barrier()
     monkeypatch.undo()
     return got
+
+
+def static_self_energy(h_int, u_weiss_iw, gf_struct, occupations):
+    """
+    Sigma(infinity) [s][a] of a density-density impurity in Hartree-Fock, from what CT-SEG gets: the coefficients K of
+    n_i n_j in h_int and the dynamic interaction at zero frequency, Sigma_i = sum_j (K_ij + dU_ij(0)) n_j.
+    occupations[s][a] are n_i.
+    """
+    from coqui.dmft.triqs_utils import get_c_to_solver_mapping
+    # (block, index) of the solver -> (spin, orbital)
+    spin_orbital = {block: (0 if spin == "up" else 1, a)
+                    for (spin, a), block in get_c_to_solver_mapping(gf_struct).items()}
+    nbnd = occupations.shape[1]
+    K = np.zeros((2, nbnd, 2, nbnd))
+    for monomial, coefficient in h_int:
+        assert [op[0] for op in monomial] == [True, True, False, False]
+        i, j, p, q = [spin_orbital[tuple(op[1])] for op in monomial]
+        # c+_i c+_j c_j c_i = n_i n_j
+        assert {p, q} == {i, j}
+        K[i + j] = K[j + i] = coefficient.real if (p, q) == (j, i) else -coefficient.real
+    dU = np.zeros_like(K)
+    for (block_1, i), (s1, a) in spin_orbital.items():
+        for (block_2, j), (s2, b) in spin_orbital.items():
+            block = u_weiss_iw[(block_1, block_2)]
+            zero = [w.index for w in block.mesh].index(0)
+            dU[s1, a, s2, b] = block.data[zero, i, j].real
+    return np.einsum('saub,ub->sa', K + dU, occupations), K
+
+
+@pytest.mark.parametrize("top, edmft", [({}, {}), YUKAWA], ids=["gygi", "yukawa"])
+def test_hund_coupling_weiss(mpi, svo, monkeypatch, top, edmft):
+    # one static J in the solver and in Sigma_dc, so that their static parts agree; U with the bubble of the pairs
+    folder = copy_of_start(mpi, svo, "density", top.get("div_treatment", "gygi"))
+    got = run_densities(mpi, svo, folder, monkeypatch, niter=2, top=top, edmft=edmft, hund_coupling="weiss")
+
+    results, inputs = coqui.dmft.read_impurity_chkpt(solver_chkpt(folder), read="both")
+    results, inputs = results[0], inputs[0]
+    gf_struct = inputs["gf_struct"]
+    iaft = IAFT.from_coqui_chkpt(solver_chkpt(folder), verbose=False)
+    G_t = blk_arr_to_arr(inputs["Gloc_t"], gf_struct)
+    dm = -iaft.tau_interpolate(G_t, iaft.beta, stats='f')[0]
+    V, U_iw = inputs["Vloc"], inputs["u_weiss_iw"]
+
+    # U of the second iteration: Pi_imp of the first one, the pairs from the bubble of the present G_loc
+    Pi_first = coqui.dmft.read_impurity_chkpt(solver_chkpt(folder), 0, read="results")[0]["Pi_iw_data"][0]
+    Pi = weiss.fill_pairs_with_bubble(Pi_first, G_t, iaft)
+    W_w = iaft.tau_to_w_phsym(inputs["Wloc_t"], stats='b')
+    assert rel(U_iw, weiss.compute_weiss_boson_w(V, W_w, Pi)) < 1e-10
+
+    # J between the orbitals a != b in h_int = the static J of V + U(0), below the bare one
+    Sigma_solver, K = static_self_energy(got["h_int"], got["u_weiss_iw"], gf_struct,
+                                         np.diagonal(dm, axis1=1, axis2=2).real)
+    for a, b in ((0, 1), (0, 2), (1, 2)):
+        J = (V + U_iw[0])[a, b, b, a].real
+        assert abs((K[0, a, 1, b] - K[0, a, 0, b]) - J) < 1e-10
+        assert V[a, b, b, a].real - J > 1e-3 * J
+
+    # Hartree-Fock of the solver and of the double counting: the same Sigma(infinity)
+    Sigma_dc = blk_arr_to_arr(results["Sigma_infty_dc"], gf_struct)
+    assert np.max(np.abs(dm - np.einsum('saa,ab->sab', dm, np.eye(3)))) < 1e-8
+    assert rel(np.diagonal(Sigma_dc, axis1=1, axis2=2).real, Sigma_solver) < 1e-8
+
+    # Sigma_dc(iw) holds the densities of W only
+    W_densities = weiss.density_density_to_product_basis(weiss.product_basis_to_density_density(inputs["Wloc_t"]))
+    Sigma_iw = iaft.tau_to_w(weiss.eval_gw_dc_t(G_t, W_densities), stats='f')
+    assert rel(blk_arr_to_arr(results["Sigma_iw_dc_data"], gf_struct), Sigma_iw) < 1e-10
+
+
+def test_hund_coupling_weiss_in_both_loops(mpi, svo, monkeypatch):
+    # with one inner iteration the two EDMFT loops do the same
+    results = []
+    for alg, name in ((1, "one"), (2, "two")):
+        folder = copy_of_start(mpi, svo, name, "yukawa")
+        run_densities(mpi, svo, folder, monkeypatch, niter=2, alg=alg, top=YUKAWA[0], edmft=YUKAWA[1],
+                      hund_coupling="weiss")
+        results.append({**last_results(folder), **last_results(folder, "inputs")})
+    for key in results[1].keys() - {"convergence"}:
+        assert np.linalg.norm(results[1][key] - results[0][key]) <= 1e-12 * np.linalg.norm(results[0][key]), key
 
 
 def test_densities_continued_with_all_pairs(mpi, svo, monkeypatch):
