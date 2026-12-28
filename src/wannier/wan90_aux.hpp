@@ -26,6 +26,7 @@
 #include <iomanip>
 #include <fstream>
 #include <algorithm>
+#include <limits>
 
 #include "configuration.hpp"
 
@@ -1000,16 +1001,56 @@ auto compute_amn_projections_2(utils::mpi_context_t<mpi3::communicator> &mpi, mf
 /*
  * Eigenvalues (Ha) of the bands in band_list at the k-points in kp_map, (nspin, nk, nband).
  * Local: every rank holds the mean-field eigenvalues, so no communication is involved.
+ *
+ * A padded band of a keep_multiplets mean field (n >= nbnd_k(k), zero orbital, stored eigenvalue 0) gets an eigenvalue 1000 eV above the
+ * highest real band of band_list. Wannier90 orders the bands by energy, so a dis_win_max below it leaves the padded band out at this k-point
+ * only. Without dis_win_max its zero rows of Amn and Mmn give it no weight. With nwann > 0 the call stops if fewer than nwann real
+ * bands are left at some k-point.
  */
-inline auto get_eig(mf::MF &mf, nda::array<int, 1> const& kp_map, nda::array<int,1> const& band_list)
+inline auto get_eig(mf::MF &mf, nda::array<int, 1> const& kp_map, nda::array<int,1> const& band_list, long nwann = 0)
 {
-  utils::check(not mf.has_padded_bands(), "wannier::get_eig: not supported with keep_multiplets "
-               "(k-dependent active band count)");
   nda::array<double,3> eigv(mf.nspin(),kp_map.size(),band_list.size());
+  double emax = std::numeric_limits<double>::lowest();
+  long nk_padded = 0, nreal_min = band_list.size();
+  for( auto [ik, k] : itertools::enumerate(kp_map) ) {
+    long nreal = 0;
+    for( auto [in,n] : itertools::enumerate(band_list) ) {
+      eigv(::nda::range::all,ik,in) = mf.eigval()(::nda::range::all,k,n);
+      if(n >= mf.nbnd_k(k)) continue;
+      ++nreal;
+      for( long is=0; is<mf.nspin(); ++is ) emax = std::max(emax, eigv(is,ik,in));
+    }
+    if(nreal < band_list.size()) ++nk_padded;
+    nreal_min = std::min(nreal_min, nreal);
+    utils::check(nreal >= nwann, "wannier::get_eig: k-point {} has {} bands in the Wannier window (keep_multiplets dropped the others), fewer than "
+                 "num_wann = {}. Use a mean field with more bands.", k, nreal, nwann);
+  }
+  if(nk_padded == 0) return eigv;
+  const double e_padded = emax + 1000.0*3.674932540e-2;
   for( auto [ik, k] : itertools::enumerate(kp_map) )
     for( auto [in,n] : itertools::enumerate(band_list) )
-      eigv(::nda::range::all,ik,in) = mf.eigval()(::nda::range::all,k,n);
+      if(n >= mf.nbnd_k(k)) eigv(::nda::range::all,ik,in) = e_padded;
+  app_log(1, " - keep_multiplets: the bands dropped at {} of {} k-points are left out of the Wannier window there (eigenvalue {:.1f} eV); "
+             "num_wann can be at most {}", nk_padded, kp_map.size(), e_padded/3.674932540e-2, nreal_min);
   return eigv;
+}
+
+/*
+ * Set the padded bands (see get_eig) of Pkwa (spin, k in the order of kp_map, wannier, band) to exactly zero. Stops if one has weight, which means
+ * that the outer window holds fewer than num_wann real bands at that k-point. Called with the matrices that Wannier90 returns.
+ */
+inline void remove_padded_bands(mf::MF &mf, nda::array<int, 1> const& kp_map, nda::array<int,1> const& band_list,
+                                nda::MemoryArrayOfRank<4> auto && Pkwa)
+{
+  auto all = nda::range::all;
+  for( auto [ik, k] : itertools::enumerate(kp_map) )
+    for( auto [i,n] : itertools::enumerate(band_list) ) {
+      if(n < mf.nbnd_k(k)) continue;
+      double w = nda::max_element(nda::abs(Pkwa(all,ik,all,i)));
+      utils::check(w < 1e-8, "wannier: band {}, which keep_multiplets dropped at k-point {}, has weight {} in the Wannier functions: "
+                   "the outer window has fewer than num_wann bands there.", n+1, k, w);
+      Pkwa(all,ik,all,i) = ComplexType(0.0);
+    }
 }
 
 /*
@@ -1030,6 +1071,23 @@ inline void write_eig_file(utils::mpi_context_t<mpi3::communicator> &mpi, std::s
     out.close();
   }
   mpi.comm.barrier();
+}
+
+/*
+ * Reads the kpoints block of a .win file into wann_kp (crystal coordinates) and maps its k-points to those of the mean field, kp_map(ik of the
+ * .win file) = ik of mf. Without the block the arguments are unchanged. Stops if a k-point is not in the mean field.
+ */
+inline void read_win_kpoints(mf::MF &mf, std::string const& file_data, nda::array<int, 1> &kp_map, nda::array<double, 2> &wann_kp)
+{
+  if(io::tolower_copy(file_data).find("begin kpoints") == std::string::npos) return;
+  auto read = [&](std::istringstream & iss)  {
+    for(int i=0; i<wann_kp.extent(0); i++) {
+      if(iss >> wann_kp(i,0) >>wann_kp(i,1) >> wann_kp(i,2)) { }
+      else utils::check(false, "read_block: Error reading input block: begin kpoints");
+    }
+  };
+  if(read_block<false>(file_data,"begin kpoints","end kpoints",read))
+    utils::calculate_kp_map(kp_map, wann_kp, mf.kpts_crystal());
 }
 
 auto wannier90_library_run(utils::mpi_context_t<mpi3::communicator> &mpi, mf::MF &mf, ptree pt)
@@ -1105,17 +1163,7 @@ auto wannier90_library_run(utils::mpi_context_t<mpi3::communicator> &mpi, mf::MF
     }
 
     // if provided, read them kpoints
-    if(file_data_lower.find("begin kpoints") != std::string::npos) {
-      auto read = [&](std::istringstream & iss)  {
-        for(int i=0; i<nkpts; i++) {
-          if(iss >> wann_kp(i,0) >>wann_kp(i,1) >> wann_kp(i,2)) { }
-          else utils::check(false, "read_block: Error reading input block: begin kpoints");
-        }
-      };
-      bool found = read_block<false>(file_data,"begin kpoints","end kpoints",read);
-      // this routine will abort if the mapping is not complete/correct
-      if(found) utils::calculate_kp_map(kp_map, wann_kp, mf.kpts_crystal());
-    }
+    read_win_kpoints(mf,file_data,kp_map,wann_kp);
 
     // check lattv and atom_positions
     {
@@ -1297,7 +1345,7 @@ auto wannier90_library_run(utils::mpi_context_t<mpi3::communicator> &mpi, mf::MF
   mpi.broadcast(str_len);
  
   // eigenvalues with wann_kp ordering in eV
-  auto eigv = get_eig(mf,kp_map,band_list);
+  auto eigv = get_eig(mf,kp_map,band_list,nwann);
   if(write_eigv) write_eig_file(mpi,resolved_prefix,eigv);
   eigv() /= 3.674932540e-2;
 
@@ -1418,6 +1466,7 @@ auto wannier90_library_run(utils::mpi_context_t<mpi3::communicator> &mpi, mf::MF
     utils::check(false,"Calling wann90_XXX without wannier90 support. Compile with ENABLE_WANNIER90.");
 #endif
     utils::check(err == 0, "Error returned by FC_wann90_setup: err:{}",err);
+    remove_padded_bands(mf,kp_map,band_list,Amn);
   }
 
   // keep shared array Amn and return it
@@ -1426,7 +1475,7 @@ auto wannier90_library_run(utils::mpi_context_t<mpi3::communicator> &mpi, mf::MF
   mpi.broadcast(wann_spreads);
 
   if(mpi.comm.root() and write_h5) {
-    write_wan90_h5(mf,pt,band_list,eigv,Amn,wann_center);
+    write_wan90_h5(mf,pt,kp_map,band_list,eigv,Amn,wann_center);
   }
   mpi.comm.barrier();
 
@@ -1450,7 +1499,7 @@ inline auto wannier90_library_run_from_files(utils::mpi_context_t<mpi3::communic
   ::nda::array<double,2> wann_spreads(nspin,nwann);
 
   if(mpi.comm.root()) {
-    auto eigv = get_eig(mf,kp_map,band_list);
+    auto eigv = get_eig(mf,kp_map,band_list,nwann);
     eigv() /= 3.674932540e-2;
 #if defined(ENABLE_WANNIER90)
     FC_wann90_run_from_files(resolved_prefix.c_str(),resolved_prefix.size(),nband,nwann,eigv.data(),lattv.data(),
@@ -1542,6 +1591,10 @@ inline void mlwf_h5_from_wannier90_output_impl(
   auto nkpts = mf.nkpts();
   auto nspin = mf.nspin();
   nda::array<double, 3> eigv;
+  // the Wannier90 output files are in the k-point order of the .win file
+  nda::array<int, 1> kp_map = nda::arange<int>(nkpts);
+  nda::array<double, 2> wann_kp = mf.kpts_crystal();
+  read_win_kpoints(mf, file_data, kp_map, wann_kp);
 
   if(std::filesystem::exists(resolved_prefix + ".eig")) {
     app_log(2, "Reading eigenvalues from {}.eig...\n", resolved_prefix);
@@ -1552,8 +1605,7 @@ inline void mlwf_h5_from_wannier90_output_impl(
     eigv = read_eig_file(resolved_prefix + ".eig", nkpts, wan_band_list);
   } else {
     app_log(2, "Eigenvalue file not found, generating from DFT calculation\n");
-    auto kp_map = nda::arange<int>(nkpts);
-    eigv = get_eig(mf, kp_map, band_list);
+    eigv = get_eig(mf, kp_map, band_list, nwann);
     // Convert Hartree -> eV for HDF5 output
     eigv() /= 3.674932540e-2;
   }
@@ -1615,7 +1667,8 @@ inline void mlwf_h5_from_wannier90_output_impl(
   // =======================================================================
   // Call write_wan90_h5 to generate HDF5 output
   // =======================================================================
-  write_wan90_h5(mf, pt, band_list, eigv, Pkwa, R_wan);
+  remove_padded_bands(mf, kp_map, band_list, Pkwa);
+  write_wan90_h5(mf, pt, kp_map, band_list, eigv, Pkwa, R_wan);
 
 }
 

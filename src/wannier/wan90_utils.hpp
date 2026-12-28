@@ -577,15 +577,27 @@ auto read_amn_file(std::string fname, bool transposed)
   return A;
 }
 
-void write_wan90_h5(mf::MF &mf, ptree pt, nda::array<int,1> const& band_list,
-                     nda::MemoryArrayOfRank<3> auto const& eigv, nda::Array auto && Pkwa,
+/*
+ * Writes the Wannier functions to <prefix>.mlwf.h5 in the k-point order of the mean field.
+ * @param kp_map   - kp_map(ik) = mean-field index of the k-point ik of eigv_win and Pkwa_win (the order of the .win file)
+ * @param eigv_win - eigenvalues in eV, (nspin, nk, nband)
+ * @param Pkwa_win - Wannier functions in the Bloch bands, (nspin, nk, nwann, nband)
+ */
+void write_wan90_h5(mf::MF &mf, ptree pt, nda::array<int,1> const& kp_map, nda::array<int,1> const& band_list,
+                     nda::MemoryArrayOfRank<3> auto const& eigv_win, nda::MemoryArrayOfRank<4> auto const& Pkwa_win,
                      nda::MemoryArrayOfRank<3> auto && R_wan) {
 
   auto all = nda::range::all;
   app_log(2, "\n");
   app_log(2," Writing Wannier90 results into h5 file...");
 
-  auto [nspin,nkpts,nwann,nband] = Pkwa.shape();
+  auto [nspin,nkpts,nwann,nband] = Pkwa_win.shape();
+  nda::array<double,3> eigv(nspin,nkpts,nband);
+  nda::array<ComplexType,4> Pkwa(nspin,nkpts,nwann,nband);
+  for( long ik=0; ik<nkpts; ++ik ) {
+    eigv(all,kp_map(ik),all) = eigv_win(all,ik,all);
+    Pkwa(all,kp_map(ik),nda::ellipsis{}) = Pkwa_win(all,ik,nda::ellipsis{});
+  }
 
   auto outdir = io::get_value_with_default<std::string>(pt,"outdir","./");
   auto prefix = io::get_value<std::string>(pt,"prefix");
