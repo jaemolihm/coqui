@@ -41,13 +41,14 @@ namespace methods {
 
   /**
    * G(iω_n) = [(iω_n + μ) S - H0 - F - (B Σ)(iω_n)]⁻¹ for one (s, k) block and every fermionic n, as
-   * simple_dyson::solve_dyson (B = tau_to_w).
+   * simple_dyson::solve_dyson (B = tau_to_w). nb_k: number of active bands of the k point (MF::nbnd_k); S is singular on
+   * the padding [nb_k, nb), so the inverse is that of the active block and G is zero on the padding.
    * Sigma_tij: (nt_f, nb, nb), G_wij: (nw_f, nb, nb).
    */
   inline void dyson_G_omega_block(const imag_axes_ft::IAFT& ft, double mu,
                                   const nda::MemoryArrayOfRank<2> auto& H0, const nda::MemoryArrayOfRank<2> auto& S,
                                   const nda::MemoryArrayOfRank<2> auto& F,
-                                  const nda::MemoryArrayOfRank<3> auto& Sigma_tij,
+                                  const nda::MemoryArrayOfRank<3> auto& Sigma_tij, long nb_k,
                                   nda::MemoryArrayOfRank<3> auto&& G_wij) {
     long nw = ft.nw_f();
     long nb = H0.shape(0);
@@ -56,22 +57,25 @@ namespace methods {
                  "dyson_G_omega_block: shape mismatch (Sigma ({}, {}, {}), G ({}, {}, {}), nb = {}).",
                  Sigma_tij.shape(0), Sigma_tij.shape(1), Sigma_tij.shape(2), G_wij.shape(0), G_wij.shape(1),
                  G_wij.shape(2), nb);
+    utils::check(nb_k > 0 and nb_k <= nb, "dyson_G_omega_block: {} active bands of {}.", nb_k, nb);
     nda::array<ComplexType, 3> Sigma_t(Sigma_tij);
     nda::array<ComplexType, 3> Sigma_w(nw, nb, nb);
     ft.tau_to_w(Sigma_t, Sigma_w, imag_axes_ft::fermion);
-    nda::matrix<ComplexType> X(nb, nb);
+    nda::range active(nb_k);
+    nda::matrix<ComplexType> X(nb_k, nb_k);
+    G_wij() = ComplexType(0.0);
     for (long n = 0; n < nw; ++n) {
       ComplexType omega_mu = ft.omega(ft.wn_mesh_f()(n)) + mu;
-      X = omega_mu * S - H0 - F - Sigma_w(n, nda::ellipsis{});
+      X = omega_mu * S(active, active) - H0(active, active) - F(active, active) - Sigma_w(n, active, active);
       nda::matrix<ComplexType> Xinv = nda::inverse(X);
-      G_wij(n, nda::ellipsis{}) = Xinv;
+      G_wij(n, active, active) = Xinv;
     }
   }
 
   /**
    * G(iω) of the whole IBZ in node-shared memory, (nw_f, ns, nk_ibz, nb, nb), from dyson_G_omega_block.
    * The (s, k) blocks are dealt round-robin over mpi.comm and combined with shared_array::all_reduce(), as
-   * lr_precompute_G_omega. Collective on mpi.comm.
+   * lr_precompute_G_omega. All nb bands are active at every k. Collective on mpi.comm.
    */
   template<math::shm::SharedArray sArr4_t, math::shm::SharedArray sArr5_t>
   auto pointwise_G_omega(utils::mpi_context_t<mpi3::communicator>& mpi, double mu, const sArr4_t& sH0_skij,
@@ -94,7 +98,7 @@ namespace methods {
       long is = i / nk;
       long ik = i % nk;
       dyson_G_omega_block(ft, mu, H0(is, ik, nda::ellipsis{}), S(is, ik, nda::ellipsis{}), F(is, ik, nda::ellipsis{}),
-                          Sigma(nda::range::all, is, ik, nda::range::all, nda::range::all), G_w);
+                          Sigma(nda::range::all, is, ik, nda::range::all, nda::range::all), nb, G_w);
       G(nda::range::all, is, ik, nda::range::all, nda::range::all) = G_w;
     }
     sG_wskij.win().fence();

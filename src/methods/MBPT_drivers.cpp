@@ -1971,7 +1971,7 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
     auto const& proj_f = proj_boson.proj_fermi();
     Gloc_gs_tsIab = proj_f.downfold_loc<true>(sG_tskij, "Gloc");
     Hloc_gs_sIab = proj_f.downfold_loc<true>(dyson.sH0_skij(), "H0_loc");
-    Hloc_gs_sIab += proj_f.downfold_loc<true>(sF_skij, "F_loc");
+    Hloc_gs_sIab += proj_f.downfold_loc<true>(state.sF_skij, "F_loc");
     for (long s = 0; s < Hloc_gs_sIab.shape(0); ++s)
       for (long I = 0; I < Hloc_gs_sIab.shape(1); ++I)
         for (long a = 0; a < Hloc_gs_sIab.shape(2); ++a)
@@ -2242,7 +2242,7 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
         return nda::reshape(A, std::array<long, 5>{1, A.shape(0), A.shape(1), A.shape(2), A.shape(3)});
       };
       auto DeltaHloc_tsIab = methods::local_projection::sum_C_O_Cdag(
-          as_rank5(sDeltaH0_skij.local()), emb.C_skIai, emb.W_rng, nullptr, nullptr, &kpq_map, mpi->comm);
+          as_rank5(*modes[m].DeltaH0), emb.C_skIai, emb.W_rng, nullptr, nullptr, &kpq_map, mpi->comm);
       DeltaHloc_tsIab += methods::local_projection::sum_C_O_Cdag(
           as_rank5(sDeltaF_skij.local()), emb.C_skIai, emb.W_rng, nullptr, nullptr, &kpq_map, mpi->comm);
       if (pDeltaVcorr)
@@ -2255,7 +2255,7 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
       // δG_loc^pw(iω) of the converged source: collective, kept for δΔ below
       nda::array<ComplexType, 5> DeltaGloc_wsIab;
       if (emb.dc) {
-        DeltaGloc_wsIab = lr_local_DeltaG_omega(mpi->comm, ft, sG_wskij, sDeltaH0_skij, sDeltaF_skij, pDeltaSigma,
+        DeltaGloc_wsIab = lr_local_DeltaG_omega(mpi->comm, ft, sG_wskij, *modes[m].DeltaH0, sDeltaF_skij, pDeltaSigma,
                                                 Delta_mu, dyson.sS_skij(), emb.C_skIai, emb.W_rng, kpq_map);
         nda::array<ComplexType, 5> DeltaGloc_t_check(DeltaGloc_tsIab.shape());
         ft.w_to_tau(DeltaGloc_wsIab, DeltaGloc_t_check, imag_axes_ft::fermion);

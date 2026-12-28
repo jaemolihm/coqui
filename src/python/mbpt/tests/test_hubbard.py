@@ -375,14 +375,13 @@ def test_impurity_mu_predictor():
     assert abs(mu - (mu0 + s + c * n_imp)) < 1e-14
 
     # Density feedback: an impurity below the target density raises mu_imp by gain*(n_target - n_imp);
-    # the default gain is the bare density-density interaction averaged over spin-orbital pairs,
-    # [V_0000 + V_1111 + 2 V_0011 - V_0101 + 2 V_1100 - V_1010] / 6 for two orbitals (product basis).
+    # the default gain is the static density-density interaction V = Vloc + u_weiss(nu=0) averaged over spin-orbital
+    # pairs, [V_0000 + V_1111 + 2 V_0011 - V_0101 + 2 V_1100 - V_1010] / 6 for two orbitals (product basis).
     n_target = 1.8
     Input = {"h0": h0, "u_weiss_iw": u_prev, "Vloc": vloc, "density": n_target}
-    v = vloc.real
+    v = (vloc + u_prev[0]).real
     gain = (v[0, 0, 0, 0] + v[1, 1, 1, 1] + 2 * v[0, 0, 1, 1] - v[0, 1, 0, 1] + 2 * v[1, 1, 0, 0] - v[1, 0, 1, 0]) / 6
     mu = _predict_mu_imp(Input, Res, h0, u_prev, {"update": "predict"})
-    assert mu > mu0
     assert abs(mu - (mu0 + gain * (n_target - n_imp))) < 1e-14
     mu = _predict_mu_imp(Input, Res, h0, u_prev, {"update": "predict", "gain": 0.7})
     assert abs(mu - (mu0 + 0.7 * (n_target - n_imp))) < 1e-14

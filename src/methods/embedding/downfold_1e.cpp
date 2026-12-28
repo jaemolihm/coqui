@@ -194,9 +194,10 @@ namespace methods {
 
     nda::array<int, 1> kp_to_ibz = _MF->kp_to_ibz();
     nda::array<bool, 1> kp_trev = _MF->kp_trev();
+    nda::array<int, 1> nbnd_k = _MF->nbnd_k_ibz();
     nda::array<ComplexType, 5> C_skIai = proj.C_skIai();
     auto Gloc_wsIab = local_G_omega(mpi->comm, *ft, mu, sH0_skij, sS_skij, sF_skij, sSigma_tskij,
-                                    C_skIai, proj.W_rng(), &kp_to_ibz, &kp_trev, force_real);
+                                    C_skIai, proj.W_rng(), &kp_to_ibz, &kp_trev, &nbnd_k, force_real);
     return Gloc_wsIab;
   }
 

@@ -122,6 +122,7 @@ namespace methods {
    *
    * H0, S, F, Σ(τ) are IBZ arrays; kp_to_ibz / kp_trev (both nullptr: identity, no time reversal) unfold them to the
    * k mesh of C. Time reversal: G_{-k}(τ) = conj G_k(τ), hence G_{-k}(iω_n) = conj G_k(iω_{-n}).
+   * nbnd_k: active bands of each IBZ k point (MF::nbnd_k_ibz; nullptr: all bands), see dyson_G_omega_block.
    * force_real: force_real_omega (the iω form of downfold_loc<true>). Collective on comm; the (s, k_ibz) blocks are
    * dealt round-robin and no G_k is kept.
    */
@@ -131,7 +132,7 @@ namespace methods {
                                            const sArr5_t& sSigma_tskij, const nda::array<ComplexType, 5>& C_skIai,
                                            const std::vector<nda::range>& W_rng,
                                            const nda::array<int, 1>* kp_to_ibz, const nda::array<bool, 1>* kp_trev,
-                                           bool force_real) {
+                                           const nda::array<int, 1>* nbnd_k, bool force_real) {
     auto [nt, ns, nk_ibz, nb, nb2] = sSigma_tskij.shape();
     long nw = ft.nw_f();
     long nk = C_skIai.shape(1);
@@ -144,6 +145,8 @@ namespace methods {
                  "local_G_omega: without kp_to_ibz the arrays must be on the full mesh (nk = {}, C nk = {}).", nk_ibz, nk);
     utils::check(kp_to_ibz == nullptr or kp_to_ibz->shape(0) == nk,
                  "local_G_omega: kp_to_ibz size != nk = {}.", nk);
+    utils::check(nbnd_k == nullptr or nbnd_k->shape(0) == nk_ibz,
+                 "local_G_omega: nbnd_k size != nk_ibz = {}.", nk_ibz);
     check_antisymmetric_fermionic_mesh(ft);
 
     nda::array<ComplexType, 5> G_loc(nw, ns, nImps, n, n);
@@ -158,7 +161,8 @@ namespace methods {
       long ik_ibz = i % nk_ibz;
       dyson_G_omega_block(ft, mu, H0(is, ik_ibz, nda::ellipsis{}), S(is, ik_ibz, nda::ellipsis{}),
                           F(is, ik_ibz, nda::ellipsis{}),
-                          Sigma(nda::range::all, is, ik_ibz, nda::range::all, nda::range::all), G_w);
+                          Sigma(nda::range::all, is, ik_ibz, nda::range::all, nda::range::all),
+                          nbnd_k == nullptr ? nb : long((*nbnd_k)(ik_ibz)), G_w);
       for (long ik = 0; ik < nk; ++ik) {
         if ((kp_to_ibz == nullptr ? ik : (*kp_to_ibz)(ik)) != ik_ibz) continue;
         add_local_G_k(G_loc, G_w, is, ik, kp_trev != nullptr and (*kp_trev)(ik), C_skIai, W_rng);
@@ -207,8 +211,8 @@ namespace methods {
    */
   template<math::shm::SharedArray sArr4_t, math::shm::SharedArray sArr5_t, typename comm_t>
   nda::array<ComplexType, 5> lr_local_DeltaG_omega(comm_t comm, const imag_axes_ft::IAFT& ft, const sArr5_t& sG_wskij,
-                                                   const sArr4_t& sDeltaH0_skij, const sArr4_t& sDeltaF_skij,
-                                                   const sArr5_t* pDeltaSigma_tskij, double Delta_mu,
+                                                   const nda::ArrayOfRank<4> auto& DeltaH0_skij, const sArr4_t& sDeltaF_skij,
+                                                   const sArr5_t* pDeltaSigma_tskij, ComplexType Delta_mu,
                                                    const sArr4_t& sS_skij, const nda::array<ComplexType, 5>& C_skIai,
                                                    const std::vector<nda::range>& W_rng,
                                                    const nda::array<long, 1>& kpq_map) {
@@ -226,7 +230,6 @@ namespace methods {
     nda::array<ComplexType, 5> dG_loc(nw, ns, 1, n, n);
     dG_loc() = 0.0;
     auto G = sG_wskij.local();
-    auto dH0 = sDeltaH0_skij.local();
     auto dF = sDeltaF_skij.local();
     auto S = sS_skij.local();
     nda::array<ComplexType, 3> dSigma_t(nt, nb, nb), dSigma_w(nw, nb, nb);
@@ -241,7 +244,7 @@ namespace methods {
         ft.tau_to_w(dSigma_t, dSigma_w, imag_axes_ft::fermion);
       }
       for (long iw = 0; iw < nw; ++iw) {
-        X = dH0(is, ik, nda::ellipsis{}) + dF(is, ik, nda::ellipsis{}) - Delta_mu * S(is, ik, nda::ellipsis{});
+        X = DeltaH0_skij(is, ik, nda::ellipsis{}) + dF(is, ik, nda::ellipsis{}) - Delta_mu * S(is, ik, nda::ellipsis{});
         if (pDeltaSigma_tskij) X += dSigma_w(iw, nda::ellipsis{});
         auto G_k = G(iw, is, ik, nda::range::all, W_rng[0]);
         auto G_kq = G(iw, is, ikq, W_rng[0], nda::range::all);

@@ -299,7 +299,7 @@ namespace local_projection_tests {
       nda::array<ComplexType, 3> Gb(nw, nbnd, nbnd), Sig_t(fx.ft.nt_f(), nbnd, nbnd), Sig_w(nw, nbnd, nbnd);
       methods::dyson_G_omega_block(fx.ft, fx.mu, fx.sH0.local()(1, 2, nda::ellipsis{}), fx.sS.local()(1, 2, nda::ellipsis{}),
                                    fx.sF.local()(1, 2, nda::ellipsis{}),
-                                   fx.sSigma.local()(nda::range::all, 1, 2, nda::range::all, nda::range::all), Gb);
+                                   fx.sSigma.local()(nda::range::all, 1, 2, nda::range::all, nda::range::all), nbnd, Gb);
       Sig_t = fx.sSigma.local()(nda::range::all, 1, 2, nda::range::all, nda::range::all);
       fx.ft.tau_to_w(Sig_t, Sig_w, imag_axes_ft::fermion);
       double res = 0.0;
@@ -380,9 +380,9 @@ namespace local_projection_tests {
             expect(w, s, 0, a, b) = 0.5 * (sym(w, s, 0, a, b) + std::conj(sym(nw - 1 - w, s, 0, a, b)));
         }
         auto got_ibz = methods::local_G_omega(comm, full.ft, full.mu, sH0, sS, sF, sSigma, fx.C, fx.W_rng,
-                                              &kp_to_ibz, &kp_trev, force_real);
+                                              &kp_to_ibz, &kp_trev, nullptr, force_real);
         auto got_full = methods::local_G_omega(comm, full.ft, full.mu, full.sH0, full.sS, full.sF, full.sSigma, fx.C,
-                                               fx.W_rng, nullptr, nullptr, force_real);
+                                               fx.W_rng, nullptr, nullptr, nullptr, force_real);
         nda::array<ComplexType, 5> d1 = got_ibz - expect, d2 = got_full - expect;
         CHECK(fnorm(d1) < 1e-12 * fnorm(expect));
         CHECK(fnorm(d2) < 1e-12 * fnorm(expect));
@@ -449,7 +449,7 @@ namespace local_projection_tests {
             }
           }
         }
-        auto got = methods::lr_local_DeltaG_omega(context->comm, d.ft, sG, sdH0, sdF, with_sigma ? &sdSigma : nullptr,
+        auto got = methods::lr_local_DeltaG_omega(context->comm, d.ft, sG, sdH0.local(), sdF, with_sigma ? &sdSigma : nullptr,
                                                   dmu, d.sS, fx.C, fx.W_rng, kpq);
         nda::array<ComplexType, 5> diff = got - ref;
         CHECK(fnorm(diff) < 1e-12 * fnorm(ref));
@@ -494,6 +494,41 @@ namespace local_projection_tests {
       if (blk(a) < 0 or blk(a) != blk(b)) CHECK(got(w, s, 0, a, b) == ComplexType(0.0));
   }
 
+  TEST_CASE("local_G_omega_padded_bands", "[methods_embed]") {
+    // local_G_omega with one more band vs the same fixture without it: at k = 1 the band is padding (S = H0 = F = Σ = 0,
+    // nbnd_k = nbnd), at the other k points a decoupled band (S = 1, H0 = 0.7) outside of W. G_k on W, hence G_loc,
+    // does not change (tolerance: round-off).
+    auto& context = utils::make_unit_test_mpi_context();
+    fixture_t fx;
+    dyson_fixture_t d(*context, imag_axes_ft::dlr_basis);
+    auto padded = [&](auto const& src, double diag) {
+      auto a = math::shm::make_shared_array<Array_view_4D_t>(*context, {ns, nk, nbnd + 1, nbnd + 1});
+      a.set_zero(); a.win().fence();
+      if (a.node_comm()->root()) {
+        a.local()(nda::range::all, nda::range::all, nda::range(nbnd), nda::range(nbnd)) = src.local();
+        for (long s = 0; s < ns; ++s) for (long k = 0; k < nk; ++k) if (k != 1) a.local()(s, k, nbnd, nbnd) = diag;
+      }
+      a.win().fence();
+      return a;
+    };
+    auto sH0 = padded(d.sH0, 0.7), sS = padded(d.sS, 1.0), sF = padded(d.sF, 0.0);
+    auto sSigma = math::shm::make_shared_array<Array_view_5D_t>(*context, {d.ft.nt_f(), ns, nk, nbnd + 1, nbnd + 1});
+    sSigma.set_zero(); sSigma.win().fence();
+    if (sSigma.node_comm()->root())
+      sSigma.local()(nda::range::all, nda::range::all, nda::range::all, nda::range(nbnd), nda::range(nbnd)) = d.sSigma.local();
+    sSigma.win().fence();
+    nda::array<int, 1> nbnd_k(nk);
+    nbnd_k() = nbnd + 1;
+    nbnd_k(1) = nbnd;
+    auto ref = methods::local_G_omega(context->comm, d.ft, d.mu, d.sH0, d.sS, d.sF, d.sSigma, fx.C, fx.W_rng,
+                                      nullptr, nullptr, nullptr, false);
+    auto got = methods::local_G_omega(context->comm, d.ft, d.mu, sH0, sS, sF, sSigma, fx.C, fx.W_rng,
+                                      nullptr, nullptr, &nbnd_k, false);
+    nda::array<ComplexType, 5> diff = got - ref;
+    CHECK(fnorm(diff) < 1e-12 * fnorm(ref));
+    CHECK(fnorm(ref) > 1e-3);
+  }
+
   TEST_CASE("local_G_omega_from_G", "[methods_embed]") {
     // local_G_omega_from_G(pointwise_G_omega(...)) vs local_G_omega of the same (H0, S, F, Σ) on the full mesh, with and
     // without force_real, IR and DLR grid: the same sum in the same order, so the difference is exactly zero.
@@ -504,7 +539,7 @@ namespace local_projection_tests {
       auto sG = methods::pointwise_G_omega(*context, d.mu, d.sH0, d.sS, d.sF, d.sSigma, d.ft);
       for (bool force_real : {false, true}) {
         auto ref = methods::local_G_omega(context->comm, d.ft, d.mu, d.sH0, d.sS, d.sF, d.sSigma, fx.C, fx.W_rng,
-                                          nullptr, nullptr, force_real);
+                                          nullptr, nullptr, nullptr, force_real);
         auto got = methods::local_G_omega_from_G(context->comm, d.ft, sG, fx.C, fx.W_rng, force_real);
         nda::array<ComplexType, 5> diff = got - ref;
         CHECK(fnorm(diff) == 0.0);
@@ -547,7 +582,7 @@ namespace local_projection_tests {
       auto sdF = math::shm::make_shared_array<Array_view_4D_t>(*context, {ns, nk, nbnd, nbnd});
       sdF.set_zero(); sdF.win().fence();
       auto lr_dG = [&](auto& sdH0) {
-        return methods::lr_local_DeltaG_omega(comm, d.ft, sG, sdH0, sdF, static_cast<decltype(&d.sSigma)>(nullptr), 0.0, d.sS,
+        return methods::lr_local_DeltaG_omega(comm, d.ft, sG, sdH0.local(), sdF, static_cast<decltype(&d.sSigma)>(nullptr), 0.0, d.sS,
                                               fx.C, fx.W_rng, kpq_id);
       };
       auto static_dH = [&](auto& sdH0) {
@@ -568,7 +603,7 @@ namespace local_projection_tests {
           if (d.sH0.node_comm()->root())
             nda::for_each(d.sH0.local().shape(), [&](auto... i) { d.sH0.local()(i...) += h * sdH0.local()(i...); });
           d.sH0.win().fence();
-          auto g = methods::local_G_omega(comm, d.ft, d.mu, d.sH0, d.sS, d.sF, d.sSigma, fx.C, fx.W_rng, nullptr, nullptr, true);
+          auto g = methods::local_G_omega(comm, d.ft, d.mu, d.sH0, d.sS, d.sF, d.sSigma, fx.C, fx.W_rng, nullptr, nullptr, nullptr, true);
           if (d.sH0.node_comm()->root())
             nda::for_each(d.sH0.local().shape(), [&](auto... i) { d.sH0.local()(i...) -= h * sdH0.local()(i...); });
           d.sH0.win().fence();

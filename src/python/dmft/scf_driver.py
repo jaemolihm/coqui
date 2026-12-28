@@ -191,9 +191,9 @@ def run_gw_edmft(h_int, embedding, inner_loop_alg=1, *, proj_info=None, params: 
                            with density-only solves each iteration; ``"predict"`` sets mu_imp
                            from the previous iteration without extra solves (see
                            ``_predict_mu_imp``), and the keys below except ``gain`` are unused.
-                         - ``gain`` (float, default ``_mean_density_density_interaction(Vloc)``: the
-                           bare density-density interaction averaged over spin-orbital pairs, U for
-                           one orbital): density feedback gain of ``"predict"``, in energy per electron.
+                         - ``gain`` (float, default ``_mean_density_density_interaction(Vloc + u_weiss(0))``: the
+                           static (nu = 0) density-density interaction of the impurity averaged over
+                           spin-orbital pairs, U(nu = 0) for one orbital): density feedback gain of ``"predict"``, in energy per electron.
                          - ``tolerance`` (float, default ``0.1``)
                          - ``suppress_solver_output`` (bool, default ``True``)
                          - ``solver_output_file`` (str)
@@ -842,7 +842,7 @@ def _compute_weiss_fields(coqui_mpi, imp_results, imp_inputs, solver_params, iaf
 
 def _mean_density_density_interaction(V_abcd):
     """
-    Bare density-density interaction of the product-basis tensor V_abcd (V_pb[i,j,k,l] <-> c+_j c+_k c_l c_i,
+    Density-density interaction of the product-basis tensor V_abcd (V_pb[i,j,k,l] <-> c+_j c+_k c_l c_i,
     see triqs_utils.v_pb_to_triqs_notation) averaged over the n_orb(2 n_orb - 1) spin-orbital pairs:
         U_bar = [sum_a V_aaaa + sum_{a != b} (2 V_aabb - V_abab)] / (n_orb (2 n_orb - 1)),
     i.e. [U + (n_orb - 1)(2U' - J)] / (2 n_orb - 1) for Kanamori, and U for one orbital.
@@ -878,10 +878,12 @@ def _predict_mu_imp(Input, Res, prev_h0, prev_u_weiss_iw, mu_params):
     - Once U(0) is stationary (dU = 0), a stationary eps requires N = N_target if gain > 0: the fixed point
       of the bisection. With gain = 0 nothing constrains N: the first density error is carried forward and
       mu_imp stays nonzero.
-    - The default gain is U_bar = _mean_density_density_interaction(Vloc). The feedback acts on the total
-      density, whose RPA response to a uniform level shift is |dN/deps| = 2 norb chi0 / (1 + chi0 (2 norb - 1) U_bar),
+    - The default gain is U_bar = _mean_density_density_interaction(Vloc + u_weiss(nu=0)), the static interaction of
+      the impurity. The feedback acts on the total density, whose RPA response to a uniform level shift is
+      |dN/deps| = 2 norb chi0 / (1 + chi0 (2 norb - 1) U_bar),
       so the per-iteration factor 1 - gain |dN/deps| stays above -1/(2 norb - 1): in this estimate the
-      feedback never diverges, and for one orbital it is at most marginally oscillatory (chi0 U >> 1).
+      feedback never diverges, and for one orbital it is at most marginally oscillatory (chi0 U >> 1). A gain above
+      about twice U_bar, such as the bare Vloc of a strongly screened shell, can diverge.
 
     Returns 0 when no previous solve exists, and the stored mu_imp of the previous solve when its h0 or
     u_weiss_iw is not available (first iteration after a restart, or a restart from results without a stored
@@ -898,7 +900,7 @@ def _predict_mu_imp(Input, Res, prev_h0, prev_u_weiss_iw, mu_params):
     dU_dd = np.array([[dU[a, a, b, b] for b in range(norb)] for a in range(norb)])
     n_prev = float(np.real(Res['density']))
     d_hartree = np.mean(dU_dd.sum(axis=1)) * n_prev / norb
-    gain = mu_params.get('gain', _mean_density_density_interaction(Input['Vloc']))
+    gain = mu_params.get('gain', _mean_density_density_interaction(Input['Vloc'] + Input['u_weiss_iw'][0]))
     d_feedback = gain * (Input['density'] - n_prev)
     eps_prev = level(prev_h0) - float(np.real(Res['mu_imp']))
     eps_new = eps_prev - d_hartree - d_feedback
