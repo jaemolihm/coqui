@@ -1018,7 +1018,7 @@ TEST_CASE("downfold_1e_mb_qp", "[methods][embed][df_1e]") {
     auto pt_thc = make_thc_reader_ptree(0, "", "incore", "", "bdft", 1e-3, 0.4*mf->ecutrho());
     pt_thc.put("pivot_file", pivot_file);
     thc_reader_t thc(mf, pt_thc);
-    imag_axes_ft::IAFT ft(2.0, 3.0, imag_axes_ft::ir_basis, "low");   // few matrices (q_ibz, w): on 32 ranks some ranks solve none
+    imag_axes_ft::IAFT ft(2.0, 3.0, imag_axes_ft::dlr_basis, "low");   // few matrices (q_ibz, w): on 32 ranks some ranks solve none
 
     const long nblocks = thc.pivot_symmetry().block_start.size(), nmat = mf->nqpts_ibz() * ((ft.nw_b() + 1) / 2);
     if (not solvers::scr_coulomb_t::closed_blocks_fit_grid(mpi->comm.size(), nblocks)) {
