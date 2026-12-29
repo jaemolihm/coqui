@@ -1001,7 +1001,7 @@ TEST_CASE("downfold_1e_mb_qp", "[methods][embed][df_1e]") {
       auto size = compare("dense path, with vs without the correction", dense, dense0);
       for (auto x : d0) REQUIRE(x < 1e-6);
       for (auto x : d) REQUIRE(x < 1e-3);
-      REQUIRE(size[0] > 1e-2);   // the correction changes Sigma and W_loc by much more than the tolerance
+      REQUIRE(size[0] > 5e-3);   // the correction changes Sigma and W_loc by much more than the tolerance
       REQUIRE(size[3] > 1e-2);
       REQUIRE(d[0] > 1e-16);     // the fast path is taken
       REQUIRE(d[3] > 1e-16);

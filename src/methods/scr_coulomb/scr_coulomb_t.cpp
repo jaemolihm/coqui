@@ -181,13 +181,14 @@ namespace solvers {
     nda::array<ComplexType, 2> eps_inv_head_q;
     nda::array<ComplexType, 1> eps_inv_head;
     if (_screened_head) {
-      // q = 0 term of the screened head ("yukawa"): F from eps^-1 on the mesh, and D = F w w^H - M h h^H added to W(q=0)
-      // 1. eps^-1(q) of the mesh, from W before D is added
+      // q = 0 term of the screened head ("yukawa"), D = F w w^H - M h h^H: F from eps^-1 on the mesh; F (w w^H - h h^H)
+      // is added to W(q=0) and (F - M) h h^H is left to the head eps^-1 - 1 of the self-energy
+      // 1. eps^-1(q) of the mesh, from W before anything is added
       eps_inv_head_q = div_utils::eval_eps_inv_q(dW_tqPQ, thc, *thc.MF(), nullptr, sel);
       long nw = _screened_head->a_0_w.size(), nt = eps_inv_head_q.shape(0);
       nda::array<ComplexType, 2> eps_inv_wq(nw, eps_inv_head_q.shape(1));
       _ft->tau_to_w_PHsym(eps_inv_head_q, eps_inv_wq);
-      // 2. eps_inf and F, then D
+      // 2. eps_inf and F, then the part in W
       eval_screened_head_factor(*_screened_head, eps_inv_wq, *thc.MF(), *_ft, _div_treatment);
       add_screened_head(dW_tqPQ, *_screened_head, thc, *_ft, sel);
       mb_state.screened_head = _screened_head;

@@ -1069,7 +1069,7 @@ namespace bdft_tests {
     REQUIRE(d_Dm < 1e-8);
     REQUIRE(d_head < 1e-7);
     REQUIRE(d_e < 1e-7);
-    // the q = 0 term of the screened head, in W(tau) of both paths
+    // the q = 0 term of the screened head (in W(tau) and in the head eps^-1 - 1), on both paths
     auto dense_q0 = run(false, "coqui_pp_dense", false, "yukawa");
     auto fast_q0 = run(true, "coqui_pp_fast", false, "yukawa");
     double q_sigma = rel(fast_q0.Sigma, dense_q0.Sigma), q_head = rel(fast_q0.head, dense_q0.head);
@@ -1402,9 +1402,10 @@ namespace bdft_tests {
 
   // Sigma_GW with the q = 0 term of the screened head (div_treatment "yukawa"), LiH 2x2x2, THC threshold 1e-4, G of one HF
   // iteration.
-  //  1. yukawa = ignore_g0 + Delta, Delta_ij(t, k) = -sum_PQ conj(X_Pi) [G_PQ(t) D_PQ(t)] X_Qj with G_PQ = sum_ab X_Pa G_ab conj(X_Qb)
-  //     and D(iw) = F(iw) w(iw) w(iw)^H - M h h^H built by hand from w, F of the MBState: the term is in W(tau), on every
-  //     rank of q = 0, and nothing is added twice by Sigma_div_correction.
+  //  1. yukawa = ignore_g0 + Delta_W + Delta_S. Delta_W,ij(t, k) = -sum_PQ conj(X_Pi) [G_PQ(t) R_PQ(t)] X_Qj with
+  //     G_PQ = sum_ab X_Pa G_ab conj(X_Qb) and R(iw) = F(iw) [w(iw) w(iw)^H - h h^H], in W(tau) on every rank of q = 0.
+  //     Delta_S = -[F(t) - M delta(t)] S G S, the head eps^-1 - 1 = F / M - 1 of Sigma_div_correction. Both built by
+  //     hand from w, F of the MBState.
   //  2. An insulator: F(0) differs from the q = 0 value of "gygi", M (1 + eps_inv_head(0)), by the part that a_0 adds, i.e. by
   //     F(0) - M / eps_inf(0), up to 0.03 meV.
   TEST_CASE("thc_gw_screened_head_qe", "[methods][thc][gw][qe][screened_head]") {
@@ -1444,24 +1445,31 @@ namespace bdft_tests {
     auto G = mb_state.sG_tskij->local();
     auto [nts, ns, nk, ni, nj] = S_ignore.shape();
     double diff = 0.0, norm = 0.0;
-    nda::matrix<ComplexType> D(NP, NP), GX(NP, nb), G_PQ(NP, NP), DX(NP, nb), Delta(nb, nb);
+    auto S = mb_state.sS_skij->local();
+    nda::matrix<ComplexType> R(NP, NP), GX(NP, nb), G_PQ(NP, NP), RX(NP, nb), Delta(nb, nb);
     for (long k = 0; k < nk; ++k) {
       nda::matrix<ComplexType> X = thc.X(0, 0, k);   // (P, a)
       for (long it : {0l, 1l, nts / 2, nts - 2, nts - 1}) {
         long it_pos = std::min(it, nts - it - 1);
-        D() = 0.0;
-        for (long n = 0; n < head.factor_w.size(); ++n)
+        R() = 0.0;
+        ComplexType head_t = 0.0;   // [F - M](t), the transform of M (eps^-1 - 1)
+        for (long n = 0; n < head.factor_w.size(); ++n) {
+          head_t += T(it_pos, n) * (head.factor_w(n) - M);
           for (long P = 0; P < NP; ++P)
             for (long Q = 0; Q < NP; ++Q)
-              D(P, Q) += T(it_pos, n) * (head.factor_w(n) * head.w_wP(n, P) * std::conj(head.w_wP(n, Q)) - M * h(P) * std::conj(h(Q)));
+              R(P, Q) += T(it_pos, n) * head.factor_w(n) *
+                  (head.w_wP(n, P) * std::conj(head.w_wP(n, Q)) - h(P) * std::conj(h(Q)));
+        }
         for (long s = 0; s < ns; ++s) {
           nda::matrix<ComplexType> Gab = G(it, s, k, nda::ellipsis{});
           GX = X * Gab;
           G_PQ = GX * nda::dagger(X);
           for (long P = 0; P < NP; ++P)
-            for (long Q = 0; Q < NP; ++Q) G_PQ(P, Q) *= D(P, Q);
-          DX = G_PQ * X;
-          Delta = -1.0 * (nda::dagger(X) * DX);
+            for (long Q = 0; Q < NP; ++Q) G_PQ(P, Q) *= R(P, Q);
+          RX = G_PQ * X;
+          Delta = -1.0 * (nda::dagger(X) * RX);
+          nda::matrix<ComplexType> Sk = S(s, k, nda::ellipsis{}), SG = Sk * Gab;
+          Delta -= head_t.real() * (SG * Sk);
           auto expected = nda::make_regular(S_ignore(it, s, k, nda::ellipsis{}) + Delta);
           diff += std::pow(nda::frobenius_norm(nda::make_regular(S_yukawa(it, s, k, nda::ellipsis{}) - expected)), 2);
           norm += std::pow(nda::frobenius_norm(Delta), 2);

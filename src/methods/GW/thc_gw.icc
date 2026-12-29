@@ -749,10 +749,8 @@ namespace methods {
 
       if (div_treatment == "ignore_g0") {
         return;
-      } else if (is_screened_head(div_treatment)) {
-        // the q = 0 term of the screened head is in W (add_screened_head)
-        return;
-      } else if (div_treatment.find("gygi") != std::string::npos) {
+      } else if (div_treatment.find("gygi") != std::string::npos or is_screened_head(div_treatment)) {
+        // the head of eps^-1 - 1 acts with S, on G as it is, as the exchange head does; for "yukawa" it is F / madelung - 1
         auto MF = thc.MF();
         app_log(2, "    - madelung = {}", MF->madelung());
         auto [nts, ns, nkpts, nbnd, nbnd2] = sSigma_tskij.shape();

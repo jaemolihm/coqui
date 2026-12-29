@@ -44,8 +44,12 @@
  * exactly. a_0 > 0 is the charge that can move (metal), a_0 = 0 an insulator. The part that the sum over the N_q points of
  * the mesh misses, minus the part M h h^H that the exchange has already (hf_div_treatment "gygi"), is
  *   D(iw) = F w w^H - M h h^H,     F = M(kappa^2) / eps_inf,     kappa^2 = a_0 / eps_inf,     M = M(0) = madelung().
- * h, w and a_0 come from the Dyson step of scr_coulomb_t, eps_inf and F from eval_screened_head_factor, and
- * add_screened_head puts D into W(tau) for the self-energy.
+ * h, w and a_0 come from the Dyson step of scr_coulomb_t, eps_inf and F from eval_screened_head_factor. The
+ * self-energy takes D = (F - M) h h^H + F (w w^H - h h^H) in two parts. The first is the head eps^-1 - 1 = F / M - 1
+ * of gw_t::Sigma_div_correction, -M (F / M - 1) S G S, which like the exchange head -M S Dm S acts with the overlap S
+ * on G and Dm as they are. The second is in W(tau) (add_screened_head), which the fast symmetry path contracts with G
+ * projected onto the little group: a part of G that breaks the symmetry feels only the small F, not the bare M of the
+ * exchange. The downfolded W_loc takes all of D (embed_eri_t::W_div_correction).
  *
  * The Dyson step in irrep blocks (fast symmetry path) takes the totally symmetric part of h: the symmetry operations leave
  * the head invariant, but the h of a THC fit breaks the invariance, strongly for an ill-conditioned fit, in parts that the
@@ -334,8 +338,8 @@ namespace methods {
     }
 
     /**
-     * eps^-1 - 1 at q = 0 as the mesh sum sees it, F(iw) / M - 1 (0 if M = madelung() = 0): the head that "yukawa" reports
-     * where the other treatments report their extrapolated head.
+     * eps^-1 - 1 at q = 0 as the mesh sum sees it, F(iw) / M - 1 (0 if M = madelung() = 0): the head of "yukawa" where the
+     * other treatments have their extrapolated head, reported and applied to Sigma (gw_t::Sigma_div_correction).
      */
     inline nda::array<ComplexType, 1> screened_eps_inv_head_w(MBState::screened_head_t const& head, double M) {
       nda::array<ComplexType, 1> head_w(head.factor_w.size());
@@ -384,11 +388,11 @@ namespace methods {
     }
 
     /**
-     * Add the q = 0 term of the screened head to W(tau): dW(t, q=0, P, Q) += N_q D_PQ(t),
-     * D(iw) = F(iw) w(iw) w(iw)^H - M h h^H, transformed with the particle-hole symmetric w -> tau matrix. The
-     * convolution of G with W then holds the correction. With a selection of pivot pairs (fast symmetry path) only the
-     * selected entries of the tile are filled; the readers of W(tau) weight them. No communication. Called by
-     * scr_coulomb_t::update_w.
+     * Add to W(tau) the part of the q = 0 term of the screened head that w differs from h in:
+     * dW(t, q=0, P, Q) += N_q R_PQ(t), R(iw) = F(iw) [w(iw) w(iw)^H - h h^H], transformed with the particle-hole
+     * symmetric w -> tau matrix. The rest, (F - M) h h^H, is applied with S by gw_t::Sigma_div_correction from
+     * eps^-1 - 1 = F / M - 1. With a selection of pivot pairs (fast symmetry path) only the selected entries of the
+     * tile are filled; the readers of W(tau) weight them. No communication. Called by scr_coulomb_t::update_w.
      */
     template<typename darray_t>
     void add_screened_head(darray_t& dW_tqPQ, MBState::screened_head_t const& head, THC_ERI auto& thc,
@@ -396,9 +400,7 @@ namespace methods {
       auto [nt_loc, nq_loc, NP_loc, NQ_loc] = dW_tqPQ.local_shape();
       auto [t0, q0, P0, Q0] = dW_tqPQ.origin();
       if (nq_loc == 0 or q0 != 0 or NP_loc == 0 or NQ_loc == 0) return;   // no q = 0 block on this rank
-      auto MF = thc.MF();
-      const double M = MF->madelung();
-      const double N_q = double(MF->nqpts());
+      const double N_q = double(thc.MF()->nqpts());
       auto T = ft.Ttw_bb_PHsym();     // [tau][w >= 0]
       long nw = head.factor_w.size();
       utils::check(T.shape(0) == dW_tqPQ.global_shape()[0] and T.shape(1) == nw,
@@ -413,17 +415,17 @@ namespace methods {
       auto W_loc = dW_tqPQ.local();
       for (long it = 0; it < nt_loc; ++it) {
         long t = t0 + it;
-        // 2. D_PQ(t) = sum_w w_P(w) [T(t, w) F(w) conj(w_Q(w))] - M [sum_w T(t, w)] h_P conj(h_Q)
-        ComplexType constant = 0.0;
+        // 2. R_PQ(t) = sum_w w_P(w) [T(t, w) F(w) conj(w_Q(w))] - [sum_w T(t, w) F(w)] h_P conj(h_Q)
+        ComplexType F_t = 0.0;
         for (long n = 0; n < nw; ++n) {
-          constant += T(t, n);
+          F_t += T(t, n) * head.factor_w(n);
           for (long Q = 0; Q < NQ_loc; ++Q) w_Q(n, Q) = T(t, n) * head.factor_w(n) * std::conj(w_wP(n, Q0 + Q));
         }
         math::detail::gemm_guarded(w_P, w_Q, D);
         for (long P = 0; P < NP_loc; ++P)
           for (long Q = 0; Q < NQ_loc; ++Q) {
             if (selection and not (*selection)(P0 + P, Q0 + Q)) continue;
-            W_loc(it, 0, P, Q) += N_q * (D(P, Q) - M * constant * h_P(P0 + P) * std::conj(h_P(Q0 + Q)));
+            W_loc(it, 0, P, Q) += N_q * (D(P, Q) - F_t * h_P(P0 + P) * std::conj(h_P(Q0 + Q)));
           }
       }
     }

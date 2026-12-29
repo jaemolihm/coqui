@@ -150,8 +150,10 @@ public:
   // q = 0 term of W with a screened head (div_treatment "yukawa", methods/scr_coulomb/screened_head.hpp), on the
   // non-negative bosonic Matsubara frequencies. With h the head vector of the THC basis, conj(basis_head()(0,:)) (its
   // totally symmetric part after the Dyson step in irrep blocks), Wbar the screened interaction of the code at q = 0
-  // (without head) and M = madelung(), what the q mesh misses is factor_w w w^H - M h h^H. Set by
-  // scr_coulomb_t::update_w; read by embed_eri_t::W_div_correction.
+  // (without head) and M = madelung(), what the q mesh misses is factor_w w w^H - M h h^H. Of it,
+  // factor_w (w w^H - h h^H) is added to dW_tqPQ at q = 0 and (factor_w - M) h h^H is carried by eps_inv_head =
+  // factor_w / M - 1, which the self-energy applies with the overlap. Set by scr_coulomb_t::update_w; read by
+  // embed_eri_t::W_div_correction, which takes both parts.
   struct screened_head_t {
     nda::array<ComplexType, 1> h_P;           // h as used by the Dyson step, [P]
     nda::array<ComplexType, 2> w_wP;          // w = (1 + Wbar Pi(q=0)) h, [w >= 0][P]

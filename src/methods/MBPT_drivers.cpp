@@ -93,9 +93,9 @@ inline std::string resolve_mbpt_output_stem(ptree const& pt) {
  * W is held in (t,q,P,Q); the on-disk dataset keeps its (q,t,P,Q) ordering, so
  * the transposed copy is built here and released as soon as it is written.
  *
- * The file records div_treatment: with "yukawa" W_qtPQ holds the q = 0 term of the screened head, N_q (F w w^H - M h h^H),
- * in its q = 0 matrix, so a reader must not add a head term (madelung() x eps_inv_head) of its own; with the other
- * treatments the q = 0 matrix is without one.
+ * The file records div_treatment: with "yukawa" the q = 0 matrix of W_qtPQ holds N_q F (w w^H - h h^H) of the screened
+ * head, and the rest of its q = 0 term is the head eps^-1 - 1 = F / madelung() - 1 (eps_inv_head of the checkpoint),
+ * which a reader adds as with the other treatments; with those the q = 0 matrix is without a head term.
  */
 inline void dump_W_to_h5(MBState& mb_state, const std::string& output, std::string const& div_treatment) {
   auto W_qtPQ = utils::transpose_axes_01(mb_state.dW_tqPQ.value(), mb_state.mpi->comm);
