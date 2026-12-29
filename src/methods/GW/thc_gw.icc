@@ -19,6 +19,7 @@
 #include "methods/ERI/detail/concepts.hpp"
 #include "methods/HF/thc_solver_comm.hpp"
 #include "methods/GW/g0_div_utils.hpp"
+#include "methods/scr_coulomb/screened_head.hpp"
 
 namespace methods {
   namespace solvers {
@@ -748,7 +749,8 @@ namespace methods {
 
       if (div_treatment == "ignore_g0") {
         return;
-      } else if (div_treatment.find("gygi") != std::string::npos) {
+      } else if (div_treatment.find("gygi") != std::string::npos or is_screened_head(div_treatment)) {
+        // the head of eps^-1 - 1 acts with S, on G as it is, as the exchange head does; for "yukawa" it is F / madelung - 1
         auto MF = thc.MF();
         app_log(2, "    - madelung = {}", MF->madelung());
         auto [nts, ns, nkpts, nbnd, nbnd2] = sSigma_tskij.shape();

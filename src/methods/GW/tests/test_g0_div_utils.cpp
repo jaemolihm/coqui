@@ -27,6 +27,8 @@
 #include "utilities/mpi_context.h"
 #include "mean_field/default_MF.hpp"
 #include "methods/GW/g0_div_utils.hpp"
+#include "methods/scr_coulomb/screened_head.hpp"
+#include "numerics/imag_axes_ft/IAFT.hpp"
 
 namespace g0_div_utils_tests {
 
@@ -364,6 +366,203 @@ namespace g0_div_utils_tests {
          << "), |closed - exact| = " << nda::norm(head_closed - exact));
     CHECK(std::abs(nda::norm(head_axes - exact) - c/9.0*std::sqrt(3.0)) < 1e-11);
     CHECK(nda::norm(head_closed - exact) < 1e-11);
+  }
+
+  // eps(q) = eps_inf + a_0/q^2 + c q^2 on the q mesh Q: eps^-1 - 1 of nw frequencies
+  nda::array<ComplexType, 2> make_screened_eps_inv(nda::array<double, 2> const& Q, nda::array<double, 1> const& eps_inf,
+                                                   nda::array<double, 1> const& a0, double c) {
+    nda::array<ComplexType, 2> eps_inv(a0.size(), Q.shape(0));
+    for (long w = 0; w < a0.size(); ++w)
+      for (long iq = 0; iq < Q.shape(0); ++iq) {
+        double q2 = Q(iq,0)*Q(iq,0) + Q(iq,1)*Q(iq,1) + Q(iq,2)*Q(iq,2);
+        eps_inv(w, iq) = (q2 > 1e-12) ? 1.0 / (eps_inf(w) + a0(w) / q2 + c * q2) - 1.0 : 0.0;
+      }
+    return eps_inv;
+  }
+
+  // F of screened_head_factor_on_mesh on the cubic 4x4x4 mesh of cubic_q4_t
+  nda::array<double, 1> screened_factor(cubic_q4_t const& g, nda::array<double, 1> const& a0,
+                                        nda::array<ComplexType, 2> const& eps_inv, nda::array<double, 1> const& omega,
+                                        double wmax, double M, nda::array<double, 1>* eps_inf_out = nullptr) {
+    nda::array<int, 1> identity(g.Q_bz.shape(0));
+    for (int i = 0; i < identity.shape(0); ++i) identity(i) = i;
+    methods::MBState::screened_head_t head;
+    head.a_0_w = a0;
+    methods::solvers::screened_head_factor_on_mesh(head, eps_inv, omega, wmax, g.Q_bz, nda::matrix<double>(g.lattv), identity,
+                                                   nda::array<int, 1>{4, 4, 4}, M, "yukawa");
+    if (eps_inf_out) *eps_inf_out = head.eps_infty_w;
+    return head.factor_w;
+  }
+
+  TEST_CASE("screened_head_factor", "[methods_gw][div_utils]") {
+    // screened_head_factor_on_mesh for a made-up eps(q) = eps_inf + a_0/q^2 + c q^2 (two points per direction, so the
+    // fit in q^2 is exact) against F = M(a_0'/eps_inf)/eps_inf with a_0' = a_0 wmax^2/(w^2 + wmax^2)
+    cubic_q4_t g;
+    nda::matrix<double> lattv(g.lattv);
+    const nda::array<int, 1> mesh = {4, 4, 4};
+    const double M = utils::yukawa_madelung(0.0, lattv, mesh), wmax = 3.0;
+    const double N_q = 64.0;
+    nda::array<double, 1> omega = {0.0, 0.5, 2.0, 7.0}, eps_inf = {5.0, 3.0, 1.5, 1.01}, a0 = {0.7, 0.2, 0.03, 0.0};
+    auto eps_inv = make_screened_eps_inv(g.Q_bz, eps_inf, a0, 0.02);
+    nda::array<double, 1> eps_inf_found;
+    auto F = screened_factor(g, a0, eps_inv, omega, wmax, M, &eps_inf_found);
+    for (long n = 0; n < 4; ++n) {
+      double a0_reg = a0(n) * wmax * wmax / (omega(n) * omega(n) + wmax * wmax);
+      double exact = utils::yukawa_madelung(a0_reg / eps_inf(n), lattv, mesh) / eps_inf(n);
+      INFO("w = " << omega(n) << ": F = " << F(n) << ", exact " << exact << ", eps_inf " << eps_inf_found(n));
+      CHECK(std::abs(eps_inf_found(n) - eps_inf(n)) < 1e-8);
+      CHECK(std::abs(F(n) - exact) < 1e-8);
+    }
+    // F(a_0 = 0) is M / eps_inf, and the unregulated a_0 would give another F at w > 0
+    CHECK(std::abs(F(3) - M / eps_inf(3)) < 1e-12);
+    CHECK(std::abs(F(2) - utils::yukawa_madelung(a0(2) / eps_inf(2), lattv, mesh) / eps_inf(2)) > 1e-4);
+
+    // F is continuous through eps_inf = 0, where it is 4 pi / (N_q Omega a_0'); a_0 < 0 is taken as 0
+    nda::array<double, 1> omega2 = {0.0, 0.0, 0.0}, eps_small = {1e-6, -1e-6, 5.0}, a02 = {0.7, 0.7, -0.3};
+    auto eps_inv2 = make_screened_eps_inv(g.Q_bz, eps_small, a02, 0.0);
+    // the third row: eps(q) = 5 - 0.3/q^2 has eps_inf = 5, and a_0 < 0 is dropped from the fit and from F
+    for (long iq = 0; iq < g.Q_bz.shape(0); ++iq) eps_inv2(2, iq) = 1.0 / 5.0 - 1.0;
+    auto F2 = screened_factor(g, a02, eps_inv2, omega2, wmax, M);
+    double limit = 4.0 * std::numbers::pi / (N_q * 1.0 * 0.7);
+    INFO("F(eps_inf = +-1e-6) = " << F2(0) << " " << F2(1) << ", limit " << limit << ", F(a_0 < 0) = " << F2(2));
+    CHECK(std::abs(F2(0) / limit - 1.0) < 1e-4);
+    CHECK(std::abs(F2(1) / limit - 1.0) < 1e-12);
+    CHECK(std::abs(F2(2) - M / 5.0) < 1e-12);
+
+    // M = 0 (models): F = 0
+    auto F0 = screened_factor(g, a0, eps_inv, omega, wmax, 0.0);
+    CHECK(nda::max_element(nda::abs(F0)) == 0.0);
+  }
+
+  TEST_CASE("screened_head_identity_complex", "[methods_gw][div_utils]") {
+    // W_q = Wbar + 4 pi w w^H / (Omega (a_0 + q^2)) with v = vbar + 4 pi h h^H / (Omega q^2) for complex h, complex Hermitian
+    // Pi < 0 and vbar > 0: p, w and a_0 by apply_at_q0 and make_screened_head, as the dense Dyson step builds them. The mean
+    // fields of the tests have a real h and Pi at q = 0, where a wrong conjugate or a transposed block is not seen.
+    auto& mpi = utils::make_unit_test_mpi_context();
+    using math::nda::make_distributed_array;
+    const long n = 32;
+    const double volume = 250.0;
+    nda::matrix<ComplexType> A(n, n), B(n, n);
+    nda::array<ComplexType, 2> h_row(1, n);
+    // the same numbers on every rank
+    for (long i = 0; i < n; ++i) {
+      h_row(0, i) = ComplexType(std::sin(1.3 * i + 0.4), std::cos(0.7 * i * i + 0.1));
+      for (long j = 0; j < n; ++j) {
+        A(i, j) = ComplexType(std::sin(0.9 * i + 2.3 * j * j + 0.2), std::cos(1.7 * i * i + 0.5 * j)) / double(n);
+        B(i, j) = ComplexType(std::cos(2.1 * i + 0.3 * j * j), std::sin(0.4 * i * i + 1.9 * j + 1.0)) / double(n);
+      }
+    }
+    nda::matrix<ComplexType> Pi = -1.0 * (A * nda::dagger(A)), vbar = B * nda::dagger(B);
+    auto one_minus = [&](nda::matrix<ComplexType> const& v) {
+      nda::matrix<ComplexType> M = -1.0 * (v * Pi);
+      for (long i = 0; i < n; ++i) M(i, i) += 1.0;
+      return nda::matrix<ComplexType>(nda::inverse(M) * v);
+    };
+    nda::matrix<ComplexType> Wbar = one_minus(vbar);
+
+    auto distributed = [&](nda::matrix<ComplexType> const& M) {
+      auto dM = make_distributed_array<nda::array<ComplexType, 4>>(mpi->comm, {1, 1, mpi->comm.size(), 1}, {1, 1, n, n});
+      for (long i = 0; i < dM.local_shape()[2]; ++i)
+        for (long j = 0; j < dM.local_shape()[3]; ++j)
+          dM.local()(0, 0, i, j) = M(dM.origin()[2] + i, dM.origin()[3] + j);
+      return dM;
+    };
+    auto p_wP = methods::solvers::apply_at_q0(distributed(Pi), h_row);
+    nda::array<ComplexType, 2> w_wP = methods::solvers::apply_at_q0(distributed(vbar), p_wP);
+    w_wP += methods::solvers::apply_at_q0(distributed(nda::matrix<ComplexType>(Wbar - vbar)), p_wP);
+    w_wP += h_row;
+    auto head = methods::solvers::make_screened_head(nda::array<ComplexType, 1>{h_row(0, nda::range::all)}, p_wP, w_wP, volume);
+    REQUIRE(head.a_0_w(0) > 0.0);
+
+    for (double q2 : {0.1 * head.a_0_w(0), 3.0 * head.a_0_w(0)}) {
+      nda::matrix<ComplexType> v = vbar;
+      for (long i = 0; i < n; ++i)
+        for (long j = 0; j < n; ++j) v(i, j) += 4.0 * std::numbers::pi / (volume * q2) * h_row(0, i) * std::conj(h_row(0, j));
+      nda::matrix<ComplexType> difference = one_minus(v) - Wbar, expected(n, n);
+      for (long i = 0; i < n; ++i)
+        for (long j = 0; j < n; ++j)
+          expected(i, j) = 4.0 * std::numbers::pi / (volume * (head.a_0_w(0) + q2)) * head.w_wP(0, i) * std::conj(head.w_wP(0, j));
+      double error = nda::frobenius_norm(nda::make_regular(difference - expected)) / nda::frobenius_norm(expected);
+      app_log(0, "q^2 = {:.3e}, a_0 = {:.3e}: W_q - Wbar against the head, {:.3e}", q2, head.a_0_w(0), error);
+      CHECK(error < 1e-10);
+    }
+  }
+
+  TEST_CASE("screened_head_factor_gygi_limit", "[methods_gw][div_utils]") {
+    // a_0 = 0 and one point per direction (2x2x2): M (eps^-1 - 1) of "gygi" is F - M
+    nda::array<double, 2> Q(8, 3);
+    nda::array<int, 1> identity(8);
+    for (int iq = 0; iq < 8; ++iq) {
+      identity(iq) = iq;
+      for (int d = 0; d < 3; ++d) Q(iq, d) = -two_pi * 0.5 * ((iq >> d) & 1);
+    }
+    nda::matrix<double> lattv = {{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}};
+    const nda::array<int, 1> mesh = {2, 2, 2};
+    const double M = utils::yukawa_madelung(0.0, lattv, mesh);
+    nda::array<ComplexType, 2> eps_inv(2, 8);
+    for (long w = 0; w < 2; ++w)
+      for (long iq = 0; iq < 8; ++iq) eps_inv(w, iq) = -0.8 + 0.1 * double(w) + 0.07 * double(iq % 5);
+    methods::MBState::screened_head_t head;
+    head.a_0_w = nda::array<double, 1>::zeros({2});
+    methods::solvers::screened_head_factor_on_mesh(head, eps_inv, nda::array<double, 1>{0.0, 1.0}, 3.0, Q, lattv, identity, mesh,
+                                                   M, "yukawa");
+    auto head_gygi = div_utils::extrapolate_gygi_q0(eps_inv, Q, lattv, identity, 10, false);
+    for (long w = 0; w < 2; ++w) {
+      INFO("F - M = " << head.factor_w(w) - M << ", M (eps^-1 - 1) = " << M * head_gygi(w).real());
+      CHECK(std::abs(head.factor_w(w) - M - M * head_gygi(w).real()) < 1e-12);
+    }
+  }
+
+  TEST_CASE("screened_head_factor_tail", "[methods_gw][div_utils]") {
+    // D(iw) = F(iw) - M for a Pi that does not conserve charge, a_0 ~ 1/w^2: D on the DLR nodes, transformed to tau and
+    // back to frequencies between the nodes, against D evaluated there. Without the regulator D has a 1/w tail.
+    const double beta = 100.0, wmax = 3.0, M = 0.2;
+    imag_axes_ft::IAFT ft(beta, wmax, imag_axes_ft::dlr_basis, "high");
+    cubic_q4_t g;
+    nda::matrix<double> lattv(g.lattv);
+    const nda::array<int, 1> mesh = {4, 4, 4};
+    const double M_mesh = utils::yukawa_madelung(0.0, lattv, mesh);
+    const double c = 0.4, delta = 0.3, plasmon = 1.0;
+    // eps_inf -> 1 as w -> infinity, so D -> 0 there
+    auto factor = [&](nda::array<double, 1> const& omega) {
+      nda::array<double, 1> eps(omega.size()), a0(omega.size());
+      for (long n = 0; n < omega.size(); ++n) {
+        eps(n) = 1.0 + 2.0 * plasmon * plasmon / (omega(n) * omega(n) + plasmon * plasmon);
+        a0(n) = c * delta * delta / (omega(n) * omega(n) + delta * delta);
+      }
+      return screened_factor(g, a0, make_screened_eps_inv(g.Q_bz, eps, a0, 0.0), omega, wmax, M_mesh);
+    };
+
+    auto wn_nodes = ft.wn_mesh_b();
+    long nw = (ft.nw_b() % 2 == 0) ? ft.nw_b() / 2 : ft.nw_b() / 2 + 1;
+    nda::array<double, 1> omega(nw);
+    for (long n = 0; n < nw; ++n) omega(n) = wn_nodes(ft.nw_b() / 2 + n) * std::numbers::pi / beta;
+    auto F = factor(omega);
+    nda::array<ComplexType, 2> D_w(nw, 1);
+    for (long n = 0; n < nw; ++n) D_w(n, 0) = F(n) - M_mesh;
+    long nt = (ft.nt_b() % 2 == 0) ? ft.nt_b() / 2 : ft.nt_b() / 2 + 1;
+    nda::array<ComplexType, 2> D_t(nt, 1), D_back(nw, 1);
+    ft.w_to_tau_PHsym(D_w, D_t);
+
+    // frequencies between the nodes (bosonic indices 2m)
+    std::vector<long> wn_out;
+    for (long m = 1; m < 2000; m = long(1.15 * double(m)) + 1) wn_out.push_back(2 * m);
+    nda::array<long, 1> wn_new(wn_out.size());
+    std::copy(wn_out.begin(), wn_out.end(), wn_new.data());
+    nda::array<double, 1> omega_new(wn_out.size());
+    for (long n = 0; n < wn_new.size(); ++n) omega_new(n) = double(wn_new(n)) * std::numbers::pi / beta;
+    auto T_ww = ft.construct_w_interpolate_matrix(wn_new, imag_axes_ft::boson, true);
+    auto F_new = factor(omega_new);
+    double err = 0.0, scale = 0.0;
+    for (long i = 0; i < wn_new.size(); ++i) {
+      ComplexType D = 0.0;
+      for (long n = 0; n < nw; ++n) D += T_ww(i, n) * D_w(n, 0);
+      err = std::max(err, std::abs(D - (F_new(i) - M_mesh)));
+      scale = std::max(scale, std::abs(F_new(i) - M_mesh));
+    }
+    INFO("largest error of D between the nodes " << err << " Ha, largest D " << scale << " Ha");
+    CHECK(scale > 1e-3);
+    CHECK(err < 1e-6);
   }
 
 } // g0_div_utils_tests

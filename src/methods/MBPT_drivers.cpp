@@ -52,6 +52,7 @@
 #include "methods/HF/lr_thc_comm.hpp"
 #include "methods/GW/lr_gw.hpp"
 #include "methods/GW/g0_div_utils.hpp"
+#include "methods/scr_coulomb/screened_head.hpp"
 #include "methods/scr_coulomb/lr_rpa_pi.hpp"
 #include "methods/scr_coulomb/lr_scr_coulomb_t.hpp"
 #include "methods/tools/chkpt_utils.h"
@@ -91,8 +92,12 @@ inline std::string resolve_mbpt_output_stem(ptree const& pt) {
  *
  * W is held in (t,q,P,Q); the on-disk dataset keeps its (q,t,P,Q) ordering, so
  * the transposed copy is built here and released as soon as it is written.
+ *
+ * The file records div_treatment: with "yukawa" the q = 0 matrix of W_qtPQ holds N_q F (w w^H - h h^H) of the screened
+ * head, and the rest of its q = 0 term is the head eps^-1 - 1 = F / madelung() - 1 (eps_inv_head of the checkpoint),
+ * which a reader adds as with the other treatments; with those the q = 0 matrix is without a head term.
  */
-inline void dump_W_to_h5(MBState& mb_state, const std::string& output) {
+inline void dump_W_to_h5(MBState& mb_state, const std::string& output, std::string const& div_treatment) {
   auto W_qtPQ = utils::transpose_axes_01(mb_state.dW_tqPQ.value(), mb_state.mpi->comm);
   auto w_path = (std::filesystem::path(output).parent_path() / "thc_screened_interaction.h5").string();
   if (mb_state.mpi->comm.root()) {
@@ -100,6 +105,7 @@ inline void dump_W_to_h5(MBState& mb_state, const std::string& output) {
     h5::group grp(file);
     nda::h5_write(grp, "tau_mesh", mb_state.ft->tau_mesh_f(), false); // checked by load_W_and_eps_inv_head
     math::nda::h5_write(grp, "W_qtPQ", W_qtPQ);
+    h5::h5_write(grp, "div_treatment", div_treatment);
   } else {
     h5::group grp;
     math::nda::h5_write(grp, "W_qtPQ", W_qtPQ);
@@ -228,6 +234,19 @@ inline void ensure_checkpoint(std::shared_ptr<mf::MF> mf, std::string const& out
 
   }
 }
+
+/**
+ * The q = 0 term of div_treatment "yukawa" is F w w^H - M h h^H: its second part takes the madelung() h h^H out of the
+ * exchange, so the bare term (`key`: "hf_div_treatment" or "bare_div_treatment") has to hold it, i.e. be "gygi".
+ * Called where the pair is read.
+ */
+static void check_bare_div_treatment(std::string const& div_treatment, std::string const& bare, const std::string& key) {
+  if (not solvers::is_screened_head(io::tolower_copy(div_treatment))) return;
+  utils::check(io::tolower_copy(bare) == "gygi",
+               "mbpt: div_treatment = \"{}\" needs {} = \"gygi\", got \"{}\": the q = 0 term of the screened head "
+               "replaces the exchange term that {} puts there.", div_treatment, key, bare, key);
+}
+
 /**
  * The divergence treatment `key` ("div_treatment" or "hf_div_treatment") of a ground-state run that restarts from
  * `chkpt_file`. scf/<key> is written once, by the first run on the checkpoint that evaluates W (div_treatment) or
@@ -312,7 +331,8 @@ static void reject_full_bz_view(mf::MF const& mf, std::string const& solver_type
  *  - wmax: Optional. Frequency cutoff for the IAFT grids (a.u.).
  *          If not provided, wmax is estimated from mean_field. 
  *  - iaft_prec: "high" Precision of IAFT grids. {choices: "high", "medium", "low"}
- *  - div_treatment: "gygi" Divergent treatment for Coulomb kernel. {choices: "ignore_g0", "gygi"}
+ *  - div_treatment: "gygi" Divergent treatment for Coulomb kernel. {choices: "ignore_g0", "gygi", "yukawa"}
+ *                   "yukawa": the q = 0 term of W from the screened head (methods/scr_coulomb/screened_head.hpp).
  *  - hf_div_treatment: "gygi" Divergent treatment for Coulomb kernel in HF. {choices: "ignore_g0", "gygi"}
  *  - niter: "1" Number of iterations in the self-consistent loop.
  *  - conv_thr: "1e-9" Convergence threshold for the self-consistent loop.
@@ -420,6 +440,7 @@ void mbpt(std::string solver_type, eri_t &eri, ptree const& pt)
     div_treatment = restart_div_treatment(*mpi, pt, output + ".mbpt.h5", "div_treatment");
     hf_div_treatment = restart_div_treatment(*mpi, pt, output + ".mbpt.h5", "hf_div_treatment");
   }
+  check_bare_div_treatment(div_treatment, hf_div_treatment, "hf_div_treatment");
 
   imag_axes_ft::IAFT ft(
     !restart ? imag_axes_ft::IAFT(pt, false, mf::wmax_from_mf(*mf))
@@ -489,7 +510,7 @@ void mbpt(std::string solver_type, eri_t &eri, ptree const& pt)
                /*compute_exchange=*/compute_exchange, /*keep_w=*/dump_w_to_h5,
                /*chkpt_slim=*/chkpt_slim, /*dump_exchange=*/dump_exchange);
 
-      if (dump_w_to_h5) dump_W_to_h5(mb_state, output);
+      if (dump_w_to_h5) dump_W_to_h5(mb_state, output, div_treatment);
 
     } else {
 
@@ -501,7 +522,7 @@ void mbpt(std::string solver_type, eri_t &eri, ptree const& pt)
                /*compute_exchange=*/compute_exchange, /*keep_w=*/dump_w_to_h5,
                /*chkpt_slim=*/chkpt_slim, /*dump_exchange=*/dump_exchange);
 
-      if (dump_w_to_h5) dump_W_to_h5(mb_state, output);
+      if (dump_w_to_h5) dump_W_to_h5(mb_state, output, div_treatment);
     }
 
   } else if(solver_type == "gf2") {
@@ -525,6 +546,9 @@ void mbpt(std::string solver_type, eri_t &eri, ptree const& pt)
     } else {
       iter_solver = nullptr;
     }
+    utils::check(not solvers::is_screened_head(div_treatment),
+                 "mbpt: the GF2 solver has no q = 0 term of the screened head; use div_treatment = \"gygi\" instead of \"{}\".",
+                 div_treatment);
     solvers::gf2_t gf2(mf.get(), &ft, div_treatment,
                        gf2_direct_type, gf2_exchange_alg, gf2_exchange_type, output,
                        gf2_save_C, gf2_sosex_save_memory);
@@ -697,6 +721,7 @@ void mbpt(std::string solver_type, eri_t &eri, ptree const& pt,
     div_treatment = restart_div_treatment(*mpi, pt, output + ".mbpt.h5", "div_treatment");
     hf_div_treatment = restart_div_treatment(*mpi, pt, output + ".mbpt.h5", "hf_div_treatment");
   }
+  check_bare_div_treatment(div_treatment, hf_div_treatment, "hf_div_treatment");
 
   imag_axes_ft::IAFT ft(
     !restart ? imag_axes_ft::IAFT(pt, false, mf::wmax_from_mf(*mf))
@@ -904,6 +929,7 @@ downfold_coulomb_impl(eri_t &eri, MBState&& mb_state, ptree const& pt,
   auto force_real = io::get_value_with_default<bool>(pt, "force_real", true);
   auto div_treatment = io::tolower_copy(io::get_value_with_default<std::string>(pt, "div_treatment", "gygi"));
   auto bare_div_treatment = io::tolower_copy(io::get_value_with_default<std::string>(pt, "bare_div_treatment", "gygi"));
+  check_bare_div_treatment(div_treatment, bare_div_treatment, "bare_div_treatment");
   auto output_in_tau = io::get_value_with_default<bool>(pt, "output_in_tau", false);
   bool write_to_hdf5 = io::get_value_with_default<bool>(pt, "write_to_hdf5", true);
   bool q_dependent_output = io::get_value_with_default<bool>(pt, "q_dependent_output", false);
@@ -986,7 +1012,7 @@ downfold_coulomb(eri_t &eri, ptree const& pt,
  *  - screen_type: Screening types for the partially screened interaction u(iw). {choices: "bare", "crpa", "edmft"}
  * Optional arguments (with default values):
  *  - outdir: "./" Directory where the source and output files are.
- *  - div_treatment: "gygi" Divergent treatment for Coulomb kernel. {choices: "ignore_g0", "gygi"}
+ *  - div_treatment: "gygi" Divergent treatment for Coulomb kernel. {choices: "ignore_g0", "gygi", "yukawa" (needs bare_div_treatment "gygi")}
  *  - bare_div_treatment: "gygi" Divergent treatment for the bare Coulomb kernel. {choices: "ignore_g0", "gygi"}
  * Optional arguments used only when outdir/prefix.mbpt.h5 does not exist:
  *  - beta: "1000" Inverse temperature (a.u.)
@@ -1004,6 +1030,7 @@ void downfolding_2e(eri_t &eri, ptree const& pt,
   auto greens_func_source = io::tolower_copy(io::get_value<std::string>(pt, "greens_func_source", "downfolding_2e - Incorrect input - greens_func_source"));
   auto div_treatment = io::tolower_copy(io::get_value_with_default<std::string>(pt, "div_treatment", "gygi"));
   auto bare_div_treatment = io::tolower_copy(io::get_value_with_default<std::string>(pt, "bare_div_treatment", "gygi"));
+  check_bare_div_treatment(div_treatment, bare_div_treatment, "bare_div_treatment");
 
   auto mf = eri.MF();
   std::string output = outdir + "/" + prefix;
@@ -1110,7 +1137,9 @@ void hf_downfold(eri_t &eri, ptree const& pt) {
  *  - wannier_file: h5 file in which the Wannier transformation matrices are stored.
  * Optional arguments (with default values):
  *  - outdir: "./" Directory where the resulting prefix.model.h5 files will be placed.
- *  - div_treatment: "gygi" Divergent treatment for Coulomb kernel. {choices: "ignore_g0", "gygi"}
+ *  - div_treatment: "gygi" Divergent treatment for Coulomb kernel. {choices: "ignore_g0", "gygi", "yukawa" (needs
+ *                   hf_div_treatment "gygi" and factorization_type "none" or "cholesky_from_4index": the Cholesky decomposition
+ *                   of the cRPA interaction has no q = 0 term of the screened head)}
  *  - hf_div_treatment: "gygi" Divergent treatment for the bare Coulomb kernel. {choices: "ignore_g0", "gygi"}
  *  - permut_symm: false. If true, applies 4-/8-fold permutation symmetry to 2-electron interaction. Only applies if factorization="none".
  *  - force_real: false. If true, forces the 2-electron interaction tensor to be real. 
@@ -1138,6 +1167,7 @@ void gw_downfold(eri_t &eri, ptree &pt) {
   io::tolower(div_treatment);
   io::tolower(hf_div_treatment);
   io::tolower(factorization_type);
+  check_bare_div_treatment(div_treatment, hf_div_treatment, "hf_div_treatment");
 
   utils::check( factorization_type=="none"                  or
                 factorization_type=="cholesky"              or
@@ -1733,6 +1763,8 @@ std::tuple<nda::array<long, 1>, nda::array<ComplexType, 1>>
                "Remove the argument (it is only meaningful for unperturbed='mf_dft').",
                unperturbed, input_grp, input_file);
 
+  // with unperturbed='mf_dft' the value comes from pt (else read_div_treatment checks the checkpoint's)
+  if (unperturbed == "mf_dft") check_lr_div_treatment(io::get_value_with_default<std::string>(pt, "div_treatment", "gygi"));
   utils::check(!split_sigma_terms || total_kernel.sigma_G_dW, "run_lr_calc: split_sigma_terms requires gw_mode='full'.");
 
   // perturbation_symmetry: one irrep partner per solve on the stars of its subgroup, W from the IBZ (run_lr_partners).

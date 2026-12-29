@@ -40,6 +40,7 @@
 #include "methods/SCF/scf_common.hpp"
 #include "methods/SCF/simple_dyson.h"
 #include "methods/GW/g0_div_utils.hpp"
+#include "methods/scr_coulomb/screened_head.hpp"
 #include "methods/scr_coulomb/lr_scr_coulomb_t.hpp"
 #include "methods/scr_coulomb/scr_coulomb_t.h"
 #include "methods/tools/chkpt_utils.h"
@@ -120,6 +121,14 @@ std::optional<std::string> read_scf_string(mpi_context_t& mpi,
   return std::string(buf);
 }
 
+/// Aborts for div_treatment "yukawa": the linear response of its q = 0 term, which depends on Pi through a_0 and w, is not
+/// implemented. Called by read_div_treatment and, for W0 built from the DFT G0, by run_lr_calc.
+inline void check_lr_div_treatment(std::string const& div_treatment) {
+  utils::check(not solvers::is_screened_head(io::tolower_copy(div_treatment)),
+               "div_treatment \"{}\" is not implemented for linear response, nor for the functions that read a stored W: use a "
+               "ground state with \"gygi\".", div_treatment);
+}
+
 /**
  * Read the div_treatment the scGW run used (stashed in the checkpoint scf
  * group by scr_coulomb_t::dump_eps_inv_head); checkpoints that predate this
@@ -143,6 +152,7 @@ std::string read_div_treatment(mpi_context_t& mpi,
                "This checkpoint predates div_treatment dump; please regenerate "
                "the scGW checkpoint with the current code.",
                input_grp, input_file);
+  check_lr_div_treatment(*div);
   return *div;
 }
 

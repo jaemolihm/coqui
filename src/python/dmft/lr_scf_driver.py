@@ -34,7 +34,7 @@ from coqui.mbpt.lr_driver import _as_complex
 
 from .dmft_state import DMFTState, _mix_into
 from .impurity_block_map import ImpurityBlockMap
-from .io import convert_gw_edmft_params, read_impurity_chkpt
+from .io import check_impurity_settings, convert_gw_edmft_params, read_impurity_chkpt
 from .lr_weiss import lr_compute_weiss_fields_w
 from .triqs_utils import blk_arr_to_arr, arr_to_blk_arr
 from .weiss import chemistry_to_product_basis, compute_weiss_fields_w, embed_impurities, get_proj_info
@@ -160,6 +160,11 @@ def run_lr_gw_edmft(h_int, embedding, *, proj_info=None, params: dict, q_vec, De
     state = DMFTState.make_dmft_state(
         coqui_chkpt, embedding, embedding_2e, wmax_imp=imp_iaft.get("wmax"), eps_imp=imp_iaft.get("eps"),
         spin_average=mf.nspin() == 1, screen_type=wloc_params["screen_type"], verbal=root)
+    # before load, whose shapes would not fit a checkpoint of other impurity_channels
+    if os.path.isfile(solver_chkpt):
+        check_impurity_settings(solver_chkpt, None, impurity_channels="density",
+                                hund_couplings=["bare"] * len(state.solver_results), weiss_kp_grid=None,
+                                caller="run_lr_gw_edmft")
     state.load(solver_chkpt)
     if state.local_pi_w is None:
         raise FileNotFoundError(f"run_lr_gw_edmft: no impurity results in {solver_chkpt}.")
@@ -289,10 +294,24 @@ def _split_lr_params(lr_params):
 
 def _check_ground_state_flags(params):
     """The linearization is defined for the ground-state settings documented in run_lr_gw_edmft."""
+    if params["impurity"].get("impurity_channels", "density") != "density":
+        raise ValueError("run_lr_gw_edmft: edmft.impurity_channels = \"all\" is not supported: the linear response "
+                         "of the Weiss fields and of the double counting is for densities.")
+    if params["impurity"].get("weiss_kp_grid") is not None:
+        raise ValueError("run_lr_gw_edmft: edmft.weiss_kp_grid is not supported: the linear response of G_loc is "
+                         "that of the GW mesh.")
+    solver = params["impurity"].get("solver", {})
+    if any(s.get("hund_coupling", "bare") != "bare" for s in (solver if isinstance(solver, list) else [solver])):
+        raise ValueError("run_lr_gw_edmft: hund_coupling = \"weiss\" is not supported: the linear response of the "
+                         "double counting is for hund_coupling = \"bare\".")
     screen_type = params["wloc"]["screen_type"]
     if screen_type not in ("gw_edmft", "gw_edmft_density"):
         raise ValueError(f"run_lr_gw_edmft: screen_type = {screen_type!r} is not supported "
                          f"(gw_edmft, gw_edmft_density).")
+    div_treatment = params["wloc"].get("div_treatment", "gygi")
+    if div_treatment.lower().startswith("yukawa"):
+        raise ValueError(f"run_lr_gw_edmft: div_treatment = {div_treatment!r} is not supported: the q = 0 term of the "
+                         f"screened head has no linear response.")
     if not params["dmft_embed"].get("corr_only", True):
         raise ValueError("run_lr_gw_edmft: corr_only = False is not supported: the lattice must get the dynamic "
                          "Sigma_imp - Sigma_dc only.")

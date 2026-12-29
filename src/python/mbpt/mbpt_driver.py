@@ -101,6 +101,14 @@ def run_hf(params, h_int, h_int_exchange=None):
             |q| point; this was the behavior of ``"gygi"`` in earlier versions.
           - ``"ignore_g0"`` — identical to ``"gygi_smallest_q"``; used
             automatically when only one q-point is available.
+          - ``"yukawa"`` — the q→0 term of W from the screened head at the zone
+            centre, one formula for metals and insulators:
+            F w w† − M h h† with w = (1 + W̄Π)h, F = M(a₀/ε∞)/ε∞, where a₀ is
+            minus 4π/Ω times h†Πw at q=0, ε∞ is extrapolated as for ``"gygi"``,
+            and M(κ²) is the Madelung constant of 4π/(q² + κ²). Needs THC and
+            ``hf_div_treatment="gygi"``. Takes ``"_closed"`` and ``"_order_N"``.
+            Not for ``gf2``, ``run_lr``, 2D materials, a Cholesky ERI or a THC without
+            the G = 0 component of its interpolating vectors (``cd_dir``).
 
           Suffix modifiers (combinable, e.g. ``"gygi_2d"`` or ``"gygi_metal"``):
 

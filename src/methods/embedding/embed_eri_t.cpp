@@ -35,6 +35,7 @@
 #include "methods/scr_coulomb/scr_coulomb_t.h"
 #include "methods/embedding/local_projection.hpp"
 #include "methods/GW/g0_div_utils.hpp"
+#include "methods/scr_coulomb/screened_head.hpp"
 #include "embed_eri_t.h"
 #include "cholesky.hpp"
 
@@ -283,10 +284,27 @@ namespace methods {
     int nts_half = (ft.nt_b() % 2 == 0) ? ft.nt_b() / 2 : ft.nt_b() / 2 + 1;
     nda::array<ComplexType, 5> U_tabcd(nts_half, nImpOrbs, nImpOrbs, nImpOrbs, nImpOrbs);
     ft.w_to_tau_PHsym(U_wabcd, U_tabcd);
+    // relative change of V_loc and W_loc(tau) by the symmetrization. It is not small for complex orbitals, for which
+    // the 8-fold symmetry does not hold
+    nda::array<double, 1> permut_symm_change(2);
     if (permut_symm != "none") {
       _Timer.start("DF_SYMM");
+      auto rel_change = [](auto const& after, auto const& before) {
+        double diff = 0.0, norm = 0.0;
+        for (long i = 0; i < before.size(); ++i) {
+          diff += std::norm(after.data()[i] - before.data()[i]);
+          norm += std::norm(before.data()[i]);
+        }
+        return norm > 0.0 ? std::sqrt(diff / norm) : 0.0;
+      };
+      auto V_in = nda::make_regular(V_abcd);
+      auto U_in = nda::make_regular(U_tabcd);
       apply_permut_symm(V_abcd, permut_symm, "bare interactions");
       apply_permut_symm(U_tabcd, permut_symm, "screened interactions");
+      permut_symm_change(0) = rel_change(V_abcd, V_in);
+      permut_symm_change(1) = rel_change(U_tabcd, U_in);
+      app_log(1, "  Relative change by the {} symmetrization: V_loc {:.2e}, W_loc {:.2e}\n",
+              permut_symm, permut_symm_change(0), permut_symm_change(1));
       ft.tau_to_w_PHsym(U_tabcd, U_wabcd);
       _Timer.stop("DF_SYMM");
     }
@@ -340,6 +358,8 @@ namespace methods {
         if (pi_head_wq.size() > 0) nda::h5_write(downfolded_model_grp, "pi_head_wq", pi_head_wq, false);
         else downfolded_model_grp.unlink("pi_head_wq");
         h5::h5_write(downfolded_model_grp, "permut_symm", permut_symm);
+        if (permut_symm != "none") nda::h5_write(downfolded_model_grp, "permut_symm_change", permut_symm_change, false);
+        else downfolded_model_grp.unlink("permut_symm_change");
         h5::h5_write(downfolded_model_grp, "screening_type", screen_type);
         // Write q-dependent tensors if present
         if (q_dependent_output && V_qabcd_opt.has_value() && U_qwabcd_opt.has_value()) {
@@ -1443,8 +1463,9 @@ namespace methods {
 
     // Dyson for screened interaction. Here we assume particle-hole symmetry
     scr_coulomb.dyson_W_in_place(dW_wqPQ, thc);
-    auto [eps_inv_head_wq, eps_inv_head_w] = solvers::div_utils::eps_inv_head_w(dW_wqPQ, thc, *_MF, _div_treatment);
-    auto W_wabcd = downfold_W(thc, dW_wqPQ, B_qIPab, eps_inv_head_w);
+    auto [eps_inv_head_wq, eps_inv_head_w, screened_head] =
+        solvers::eps_inv_head_of_dyson_step(scr_coulomb.screened_head(), dW_wqPQ, thc, *_MF, ft, _div_treatment);
+    auto W_wabcd = downfold_W(thc, dW_wqPQ, B_qIPab, eps_inv_head_w, screened_head);
 
     if constexpr (return_eps_inv) {
       return std::make_tuple(std::move(V_abcd), std::move(W_wabcd), std::move(eps_inv_head_wq),
@@ -1531,7 +1552,7 @@ namespace methods {
     nda::array<ComplexType, 1> eps_inv_head_w = head_w(nda::range::all, 0);
     // W_div_correction reads B at q = 0 only and takes an array: pass this q only
     nda::array<ComplexType, 5> B_q0 = lw->sB_qIPab.local()(nda::range(0, 1), nda::ellipsis{});
-    W_div_correction(thc, W_wabcd, B_q0, eps_inv_head_w);
+    W_div_correction(thc, W_wabcd, B_q0, eps_inv_head_w, mb_state.screened_head);
     app_log(2, "  W_loc on the fast symmetry path: B {:.3f} sec, contraction with W {:.3f} sec (rank 0), V {:.3f} sec\n",
             _Timer.elapsed("DF_LOCAL_B"), _Timer.elapsed("DF_LOCAL_W"), _Timer.elapsed("DF_LOCAL_V"));
     return {std::move(V_abcd), std::move(W_wabcd), nda::array<ComplexType, 2>{}, std::move(eps_inv_head_w), nda::array<ComplexType, 2>{}};
@@ -1568,7 +1589,8 @@ namespace methods {
     // Dyson for screened interaction
     // FIXME We assume particle-hole symmetry. This may not always be the case!
     scr_coulomb.dyson_W_in_place(dW_wqPQ, thc);
-    auto [eps_inv_head_wq, eps_inv_head_w] = solvers::div_utils::eps_inv_head_w(dW_wqPQ, thc, *_MF, _div_treatment);
+    auto [eps_inv_head_wq, eps_inv_head_w, screened_head] =
+        solvers::eps_inv_head_of_dyson_step(scr_coulomb.screened_head(), dW_wqPQ, thc, *_MF, ft, _div_treatment);
     auto W_wqabcd = downfold_Wq(thc, dW_wqPQ, B_qIPab);
 
     // projection for local quantities
@@ -1584,7 +1606,7 @@ namespace methods {
     // finite-size correction to V_abcd
     V_div_correction(V_abcd, B_qIPab, thc);
     // finite-size correction to W_abcd(w)
-    W_div_correction(thc, W_wabcd, B_qIPab, eps_inv_head_w);
+    W_div_correction(thc, W_wabcd, B_qIPab, eps_inv_head_w, screened_head);
 
     if constexpr (return_eps_inv) {
       return std::make_tuple(std::move(V_qabcd), std::move(W_wqabcd), std::move(V_abcd), std::move(W_wabcd),
@@ -1601,6 +1623,9 @@ namespace methods {
                "---------------------------------------------------------------\n");
 
     utils::check(screen_type.substr(0,4)=="crpa", "embed_eri_t::rpa_q_eri_impl: non-crpa type screening is not supported.");
+    utils::check(not solvers::is_screened_head(_div_treatment),
+                 "embed_eri_t: the Cholesky-decomposed cRPA interaction has no q = 0 term of the screened head; use "
+                 "div_treatment = \"gygi\" instead of \"{}\".", _div_treatment);
     auto mpi = thc.mpi();
 
     // Dynamical screened interactions
@@ -2194,7 +2219,8 @@ namespace methods {
       nda::ArrayOfRank<5> B_t>
   auto embed_eri_t::downfold_W(thc_t &thc, memory::darray_t<Array_4D_t, communicator_t> &dW_wqPQ,
                           const B_t &B_qIPab,
-                          const nda::array<ComplexType, 1> &eps_inv_head)
+                          const nda::array<ComplexType, 1> &eps_inv_head,
+                          std::optional<MBState::screened_head_t> const& screened_head)
       -> nda::array<ComplexType, 5>
   {
     auto [nqpts, nImps, NP, nImpOrbs, nImpOrbs2] = B_qIPab.shape();
@@ -2235,7 +2261,7 @@ namespace methods {
     W_wcdab() /= nqpts;
 
     // finite-size correction to W_cdab(w)
-    W_div_correction(thc, W_wcdab, B_qIPab, eps_inv_head);
+    W_div_correction(thc, W_wcdab, B_qIPab, eps_inv_head, screened_head);
 
     return W_wcdab;
   }
@@ -2339,30 +2365,48 @@ namespace methods {
   void embed_eri_t::W_div_correction(thc_t &thc,
                                 nda::array<ComplexType, 5> &W_wcdab,
                                 const nda::array<ComplexType, 5> &B_qIPab,
-                                const nda::array<ComplexType, 1> &eps_inv_head) {
+                                const nda::array<ComplexType, 1> &eps_inv_head,
+                                std::optional<MBState::screened_head_t> const& screened_head) {
     app_log(1, "  Treatment of long-wavelength divergence in W: {}", _div_treatment);
     if (_div_treatment == "ignore_g0") {
       return;
-    } else if (_div_treatment.find("gygi") != std::string::npos) {
+    }
+
+    auto [nqpts, nImps, NP, nImpOrbs, nImpOrbs2] = B_qIPab.shape();
+    auto nw = W_wcdab.shape(0);
+    auto W_w_cd_ab_3D = nda::reshape(W_wcdab, shape_t<3>{nw, nImpOrbs * nImpOrbs, nImpOrbs * nImpOrbs});
+
+    // (B x^H)_ab = sum_P conj(x_P) B^{q=0}_{P,ab} and its partner (B x^H)^H_cd = conj((B x^H)_dc), as vectors
+    auto contract = [&](auto const& x) {
+      nda::array<ComplexType, 1> Bx(nImpOrbs * nImpOrbs), Bx_cd_conj(nImpOrbs * nImpOrbs);
+      Bx() = 0.0;
+      for (long P = 0; P < NP; ++P)
+        for (long a = 0; a < nImpOrbs; ++a)
+          for (long b = 0; b < nImpOrbs; ++b) Bx(a * nImpOrbs + b) += std::conj(x(P)) * B_qIPab(0, 0, P, a, b);
+      for (long c = 0; c < nImpOrbs; ++c)
+        for (long d = 0; d < nImpOrbs; ++d) Bx_cd_conj(c * nImpOrbs + d) = std::conj(Bx(d * nImpOrbs + c));
+      return std::make_pair(std::move(Bx_cd_conj), std::move(Bx));
+    };
+    // W_{cd,ab}(w_n) += coef (B x^H)^H_{cd} (B x^H)_{ab}
+    auto add_term = [&](long n, ComplexType coef, auto const& Bx) {
+      W_w_cd_ab_3D(n, nda::ellipsis{}) += coef * nda::blas::outer_product(Bx.first, Bx.second);
+    };
+
+    if (_div_treatment.find("gygi") != std::string::npos) {
       app_log(1, "    - madelung = {}", _MF->madelung());
-
-      auto [nqpts, nImps, NP, nImpOrbs, nImpOrbs2] = B_qIPab.shape();
-      auto nw = W_wcdab.shape(0);
-
-      nda::array<ComplexType, 2> BB_ab(nImpOrbs, nImpOrbs);
-      nda::array<ComplexType, 2> BB_cd_conj(nImpOrbs, nImpOrbs);
-      auto chi_head = thc.basis_head()(0, nda::range::all);
-      for (size_t P = 0; P < NP; ++P) {
-        BB_ab() += B_qIPab(0, 0, P, nda::ellipsis{}) * chi_head(P);
-      }
-      BB_cd_conj = nda::conj(nda::transpose(BB_ab));
-
-      auto W_w_cd_ab_3D = nda::reshape(W_wcdab, shape_t<3>{nw, nImpOrbs * nImpOrbs, nImpOrbs * nImpOrbs});
-      auto BB_ab_1D = nda::reshape(BB_ab, shape_t<1>{nImpOrbs * nImpOrbs});
-      auto BB_cd_conj_1D = nda::reshape(BB_cd_conj, shape_t<1>{nImpOrbs * nImpOrbs});
-      for (size_t n = 0; n < nw; ++n) {
-        W_w_cd_ab_3D(n, nda::ellipsis{}) +=
-            _MF->madelung() * eps_inv_head(n) * nda::blas::outer_product(BB_cd_conj_1D, BB_ab_1D);
+      auto const Bh = contract(nda::make_regular(nda::conj(thc.basis_head()(0, nda::range::all))));
+      for (long n = 0; n < nw; ++n) add_term(n, _MF->madelung() * eps_inv_head(n), Bh);
+    } else if (solvers::is_screened_head(_div_treatment)) {
+      utils::check(screened_head and screened_head->factor_w.size() == nw,
+                   "W_div_correction: no screened head for div_treatment \"{}\"; W must come from a Dyson step with the "
+                   "same div_treatment.", _div_treatment);
+      app_log(1, "    - madelung = {}", _MF->madelung());
+      auto const Bh = contract(screened_head->h_P);
+      for (long n = 0; n < nw; ++n) {
+        // 1. F(w) w w^H
+        add_term(n, screened_head->factor_w(n), contract(screened_head->w_wP(n, nda::range::all)));
+        // 2. - madelung h h^H
+        add_term(n, -_MF->madelung(), Bh);
       }
     } else {
       utils::check(false, "Unsupported divergence treatment: {}", _div_treatment);
@@ -2434,7 +2478,8 @@ namespace methods {
   template nda::array<ComplexType, 5> embed_eri_t::downfold_W<
       thc_reader_t, nda::array<ComplexType, 4>, mpi3::communicator, nda::array_view<ComplexType, 5> >(
       thc_reader_t&, memory::darray_t<nda::array<ComplexType, 4>, mpi3::communicator>&,
-      const nda::array_view<ComplexType, 5>&, const nda::array<ComplexType, 1>&);
+      const nda::array_view<ComplexType, 5>&, const nda::array<ComplexType, 1>&,
+      std::optional<MBState::screened_head_t> const&);
 
   template nda::array<ComplexType, 5> embed_eri_t::lr_downfold_DeltaW_q(
       nda::array_view<ComplexType, 4>, const nda::array_view<ComplexType, 5>&, const nda::array<long, 1>&);

@@ -25,6 +25,17 @@ import numpy as np
 from coqui import app_log
 
 
+def _read_weiss_kp_grid(weiss_kp_grid):
+    """(N1, N2, N3) of edmft.weiss_kp_grid (a positive integer or three of them), None if it is not set."""
+    if weiss_kp_grid is None:
+        return None
+    given = np.atleast_1d(weiss_kp_grid)
+    grid = np.repeat(given, 3) if given.shape == (1,) else given
+    if grid.shape != (3,) or grid.dtype.kind != 'i' or np.any(grid < 1):
+        raise ValueError(f"edmft.weiss_kp_grid = {weiss_kp_grid!r}: a positive integer or [N1, N2, N3]")
+    return tuple(int(n) for n in grid)
+
+
 def convert_gw_edmft_params(gw_edmft_params: dict):
     gw_edmft_group = deepcopy(gw_edmft_params)
 
@@ -130,8 +141,15 @@ def convert_gw_edmft_params(gw_edmft_params: dict):
     if 'edmft' not in gw_edmft_group:
         raise KeyError("Missing 'edmft' section in 'gw_edmft' parameters to specify the EDMFT part of the workflow.")
     edmft_section = gw_edmft_group.pop('edmft')
+    # orbital pairs of the impurity problem and of Pi_imp, Pi_dc and U: the densities only, or all pairs
+    impurity_channels = edmft_section.pop('impurity_channels', 'density')
+    if impurity_channels not in ('density', 'all'):
+        raise ValueError(f"edmft.impurity_channels = {impurity_channels!r}: valid options are 'density' and 'all'")
+    if 'weiss_kp_grid' in edmft_section:
+        edmft_section['weiss_kp_grid'] = _read_weiss_kp_grid(edmft_section['weiss_kp_grid'])
     
     gw_edmft_params['impurity'] = {
+        'impurity_channels': impurity_channels,
         'restart': restart, 
         'iter_alg': edmft_iter_params,
         'chkpt_h5': edmft_section.pop('chkpt_h5', outdir+"/"+prefix+".mbpt.h5")
@@ -153,6 +171,13 @@ def convert_gw_edmft_params(gw_edmft_params: dict):
         
         gw_edmft_params['impurity']['solver'] = solver_list
 
+    # keys of the edmft section that the drivers read
+    if 'hund_coupling' in edmft_section:
+        raise ValueError("hund_coupling is an option of edmft.impurity, not of edmft")
+    unknown = sorted(set(edmft_section) - {'weiss_kp_grid', 'iaft', 'iter_alg', 'restart', 'solver'})
+    if unknown:
+        app_log(1, f"[WARNING] unknown keys of the edmft section, ignored: {', '.join(unknown)}\n")
+
     # Copy any remaining keys in the edmft section
     for key, value in edmft_section.items():
         gw_edmft_params['impurity'][key] = value
@@ -165,9 +190,11 @@ def convert_gw_edmft_params(gw_edmft_params: dict):
 
 
 # Need to be careful with non-ct-qmc solver
-def _normalize_solver_params_list(solver_params_list, comm_size):
+def _normalize_solver_params_list(solver_params_list, comm_size, impurity_channels='density'):
     """
-    Scale Monte-Carlo cycle counts by MPI communicator size.
+    Checks the per-impurity solver parameters and, for impurity_channels = "density" (CT-SEG), scales the Monte-Carlo
+    cycle counts by the MPI communicator size. With "all" the keys that CoQuí does not use go to the impurity solver as
+    they are; the options of CT-SEG and of its containers are refused.
     """
     assert isinstance(solver_params_list, list), "solver_params_list must be a list of dictionaries."
     normalized_list = []
@@ -175,6 +202,20 @@ def _normalize_solver_params_list(solver_params_list, comm_size):
         solver_params_norm = deepcopy(solver_params)
 
         mu_params = solver_params_norm.get('chemical_potential')
+        # static J of the density-density solver and of Sigma_dc: of the bare V, or of the Weiss field
+        solver_params_norm.setdefault('hund_coupling', 'bare')
+        if impurity_channels == 'all':
+            _check_all_pairs_params(solver_params_norm)
+            normalized_list.append(solver_params_norm)
+            continue
+        if 'site_symmetry' in solver_params_norm:
+            raise ValueError("edmft.impurity.site_symmetry is used only with edmft.impurity_channels = \"all\"")
+        if solver_params_norm['hund_coupling'] not in ('bare', 'weiss'):
+            raise ValueError(f"edmft.impurity.hund_coupling = {solver_params_norm['hund_coupling']!r}: "
+                             "valid options are 'bare' and 'weiss'")
+        if solver_params_norm['hund_coupling'] == 'weiss' and solver_params_norm.get('screen_j'):
+            raise ValueError("edmft.impurity: hund_coupling = \"weiss\" and screen_j would screen J twice")
+
         if mu_params is not None and mu_params.get('update', 'search') not in ('search', 'predict'):
             raise ValueError(f"chemical_potential.update = {mu_params['update']!r}: "
                              "valid options are 'search' and 'predict'")
@@ -191,6 +232,24 @@ def _normalize_solver_params_list(solver_params_list, comm_size):
         normalized_list.append(solver_params_norm)
 
     return normalized_list
+
+
+def _check_all_pairs_params(solver_params):
+    """Raises ValueError for the impurity options that impurity_channels = "all" does not have."""
+    refused = [key for key in ('degenerate_blk', 'degenerate_blk_thresh', 'screen_j') if solver_params.get(key)]
+    if solver_params['hund_coupling'] != 'bare':
+        refused.append('hund_coupling')
+    if refused:
+        raise ValueError(f"edmft.impurity_channels = \"all\" does not have {', '.join(refused)}; equal orbitals are "
+                         f"given by site_symmetry, and U has J already")
+    causal = solver_params.get('causal_projection') or {}
+    if causal.get('nbath_per_orbital_impurity', -1) != -1 or causal.get('w0_treatment_for_pi') \
+            or causal.get('w0_treatment_for_w'):
+        raise ValueError("edmft.impurity_channels = \"all\" has no causal_projection of the impurity Pi and W")
+    mu_params = solver_params.get('chemical_potential')
+    if mu_params is not None and mu_params.get('update', 'search') != 'predict':
+        raise ValueError("edmft.impurity_channels = \"all\": chemical_potential.update = \"search\" needs a solver "
+                         "for the density only; use \"predict\"")
 
 
 def print_title_box(name, box_width=19):
@@ -323,19 +382,22 @@ def _write_impurity_results(h5_grp, impurity_results):
     optional_keys = [
         'gf_struct', 'mu_imp', 'convergence', 'density',
         'G_iw_data', 'Sigma_iw_data',
-        'Pi_iw_data', 'W_iw_data',
+        'Pi_iw_data', 'W_iw_data', 'Chi_iw_data', 'impurity_channels',
         'Sigma_infty_dc', 'Sigma_iw_dc_data', 'Pi_iw_dc_data'
     ]
     for key in optional_keys:
         if key in impurity_results:
             res_grp[key] = impurity_results[key]
 
-    # ----- mandatory TRIQS objects directly from the solver -----
-    mandatory_keys = [
-        'Sigma_infty', 'G_iw', 'Sigma_iw',
-        'Pi_iw', 'W_iw', 'Chi_iw',
-        'orbital_occupations', 'average_order', 'average_sign'
-    ]
+    # ----- mandatory keys, with impurity_channels = "density" the TRIQS objects directly from the solver -----
+    if impurity_results.get('impurity_channels') == 'all':
+        mandatory_keys = ['Sigma_infty', 'orbital_occupations']
+    else:
+        mandatory_keys = [
+            'Sigma_infty', 'G_iw', 'Sigma_iw',
+            'Pi_iw', 'W_iw', 'Chi_iw',
+            'orbital_occupations', 'average_order', 'average_sign'
+        ]
     for key in mandatory_keys:
         res_grp[key] = impurity_results[key]
 
@@ -352,6 +414,9 @@ def _write_impurity_inputs(h5_grp, impurity_inputs):
     inp_grp['g_weiss_iw'] = impurity_inputs['g_weiss_iw']
     inp_grp['delta_iw'] = impurity_inputs['delta_iw']
     inp_grp['h0'] = impurity_inputs['h0']
+    for key in ('impurity_channels', 'hund_coupling', 'weiss_kp_grid'):
+        if key in impurity_inputs:
+            inp_grp[key] = impurity_inputs[key]
 
 
 def read_impurity_chkpt(h5_filename, iteration=-1, *, read="both", impurity_indices=None):
@@ -441,6 +506,71 @@ def read_impurity_chkpt(h5_filename, iteration=-1, *, read="both", impurity_indi
         return solver_inputs
     else:
         return solver_results, solver_inputs
+
+
+def check_impurity_settings(h5_filename, iteration, *, impurity_channels, hund_couplings, weiss_kp_grid, caller,
+                            impurity_indices=None):
+    """
+    ValueError, on all ranks, if a stored iteration was made with other values of impurity_channels, hund_coupling
+    (hund_couplings, one for each impurity in the order of impurity_indices, all if None; not compared for
+    impurity_channels = "all", which has no such option) or weiss_kp_grid ((N1, N2, N3) or None) than those requested: its
+    Weiss fields and results mean something else then. The one allowed step is from densities to "all". Missing inputs or
+    missing entries of them stand for "density", "bare" and None. iteration = -1 is the final_iter of the file, None the
+    last iteration with results, from which a restart continues (nothing is compared if there is none). Called by
+    run_gw_edmft, solve_impurities_from_chkpt and run_lr_gw_edmft. Collective.
+    """
+    inputs, error = None, None
+    if mpi.is_master_node():
+        try:
+            inputs = _read_impurity_settings(h5_filename, iteration, impurity_indices)
+        except (KeyError, OSError) as e:
+            error = f"{caller}: the impurity inputs of {h5_filename} cannot be read: {e}"
+    error = mpi.bcast(error)
+    if error:
+        raise ValueError(error)
+    for (index, inp), hund_coupling in zip(mpi.bcast(inputs), hund_couplings):
+        grid = inp.get('weiss_kp_grid')
+        stored = {'impurity_channels': inp.get('impurity_channels', 'density'),
+                  'weiss_kp_grid': None if grid is None else tuple(int(n) for n in grid),
+                  'hund_coupling': inp.get('hund_coupling', 'bare')}
+        requested = {'impurity_channels': impurity_channels, 'weiss_kp_grid': weiss_kp_grid,
+                     'hund_coupling': hund_coupling}
+        if impurity_channels == 'all':
+            del requested['hund_coupling']
+            if stored['impurity_channels'] == 'density':
+                del requested['impurity_channels']
+        for key, value in requested.items():
+            if stored[key] != value:
+                raise ValueError(f"{caller}: {h5_filename} was made with {key} = {stored[key]!r} (impurity {index}), "
+                                 f"not {value!r}")
+
+
+def _read_impurity_settings(h5_filename, iteration, impurity_indices):
+    """
+    [(impurity index, the entries of its inputs that check_impurity_settings compares)] of one iteration of the impurity
+    checkpoint, see there for iteration. Read on one rank.
+    """
+    with HDFArchive(h5_filename, 'r') as ar:
+        if iteration is None and "dmft" not in ar.keys():
+            return []
+        dmft_grp = ar["dmft"]
+        if iteration is None or iteration == -1:
+            final = dmft_grp["final_iter" if "final_iter" in dmft_grp.keys() else "final_iteration"]
+            if iteration is None and "results" not in dmft_grp[f"iter{final}/impurity_0"].keys():
+                final -= 1
+                if final < 0:
+                    return []
+            iteration = final
+        iter_grp = dmft_grp[f"iter{iteration}"]
+        if impurity_indices is None:
+            impurity_indices = range(len([k for k in iter_grp.keys() if k.startswith("impurity_")]))
+        settings = []
+        for index in impurity_indices:
+            imp_grp = iter_grp[f"impurity_{index}"]
+            inputs = imp_grp["inputs"] if "inputs" in imp_grp.keys() else {}
+            keys = ('impurity_channels', 'hund_coupling', 'weiss_kp_grid')
+            settings.append((index, {key: inputs[key] for key in keys if key in inputs.keys()}))
+    return settings
 
 
 def _read_impurity_mu_imp(h5_filename, iteration=-1, impurity_indices=None):
